@@ -22,10 +22,11 @@ mod journey;
 mod rail;
 mod service;
 
-pub(crate) use journey::validate_journey_snapshot;
+pub(crate) use journey::{validate_journey_snapshot, PENDING_DEADLINE_TICKS};
 pub use journey::{JourneyStats, LineJourneyStats};
 pub(crate) use rail::{
-    forget_rail_rider, rail_train_dropped, validate_rail_snapshot, RailRefresh, MAX_PASSENGER_STOCK,
+    forget_rail_rider, platforms_edited, rail_train_dropped, station_closed, validate_rail_snapshot,
+    RailRefresh, MAX_PASSENGER_STOCK,
 };
 pub use rail::{
     rail_service_update, PassengerRailLine, PassengerRailRun, RailPlatformSpec, RailSchedule,
@@ -344,8 +345,18 @@ pub(crate) fn is_command(command: &WorldCommand) -> bool {
 }
 
 pub fn validate(sim: &Simulation, command: &WorldCommand) -> Result<(), Rejection> {
+    let mut work = crate::map::MAX_WATER_BATCH_WORK;
+    validate_with_work(sim, command, &mut work)
+}
+
+/// Validates against the work left to the command batch, which rail routing spends.
+pub(crate) fn validate_with_work(
+    sim: &Simulation,
+    command: &WorldCommand,
+    work: &mut usize,
+) -> Result<(), Rejection> {
     if is_command(command) {
-        prepare_command(sim, command)?;
+        prepare_command(sim, command, work)?;
     }
     Ok(())
 }
@@ -358,7 +369,11 @@ enum Prepared {
     Edit,
 }
 
-fn prepare_command(sim: &Simulation, command: &WorldCommand) -> Result<Prepared, Rejection> {
+fn prepare_command(
+    sim: &Simulation,
+    command: &WorldCommand,
+    work: &mut usize,
+) -> Result<Prepared, Rejection> {
     use WorldCommand::*;
 
     let transit = sim.read::<Transit>();
@@ -389,7 +404,7 @@ fn prepare_command(sim: &Simulation, command: &WorldCommand) -> Result<Prepared,
             }
             let (seats, _, _) = rail::fleet_spec(consist).ok_or(Rejection::InvalidTrain)?;
             Prepared::RailLine(
-                rail::validate_loop(&sim.map(), &rail.platforms, calls, consist)?,
+                rail::validate_loop(&sim.map(), &rail.platforms, calls, consist, work)?,
                 seats,
             )
         }
@@ -413,7 +428,7 @@ fn prepare_command(sim: &Simulation, command: &WorldCommand) -> Result<Prepared,
                 return Err(Rejection::OccupiedTrack);
             }
             Prepared::RailLine(
-                rail::validate_loop(&sim.map(), &rail.platforms, stops, &config.consist)?,
+                rail::validate_loop(&sim.map(), &rail.platforms, stops, &config.consist, work)?,
                 config.capacity,
             )
         }
@@ -523,7 +538,7 @@ pub fn preview_stop(
     dir: Vec2,
 ) -> Result<(Vec3, Vec3, Vec2), Rejection> {
     let Prepared::Stop(_, walk, berth) =
-        prepare_command(sim, &WorldCommand::TransitAddStop { pos, dir })?
+        prepare_command(sim, &WorldCommand::TransitAddStop { pos, dir }, &mut 0)?
     else {
         return Err(Rejection::InvalidConnection);
     };
@@ -713,7 +728,10 @@ fn line_times<'a>(map: &'a Map, berths: &'a [Berth]) -> impl Iterator<Item = Opt
 pub fn apply(sim: &mut Simulation, command: &WorldCommand) -> Result<(), Rejection> {
     use WorldCommand::*;
 
-    let prepared = prepare_command(sim, command)?;
+    // The command was admitted against its batch's work; the same checks run again
+    // on the unchanged state, with the most a command may spend.
+    let mut work = crate::map::MAX_WATER_BATCH_WORK;
+    let prepared = prepare_command(sim, command, &mut work)?;
     let (world, resources) = sim.world_res();
     let mut transit = resources.write::<Transit>();
     let now = elapsed_ticks(resources);
@@ -767,6 +785,7 @@ pub fn apply(sim: &mut Simulation, command: &WorldCommand) -> Result<(), Rejecti
             transit.lines[*line].stops.clone_from(stops);
             transit.lines[*line].suspended = false;
             rail.pending_lines.remove(line);
+            resources.write::<RailRefresh>().line_changed(*line);
         }
         (TransitRemoveLine { line }, _) if rail.lines.contains_key(line) => {
             if rail.runs.values().any(|run| run.line == *line) {
@@ -775,6 +794,7 @@ pub fn apply(sim: &mut Simulation, command: &WorldCommand) -> Result<(), Rejecti
             } else {
                 rail.lines.remove(line);
                 rail.pending_lines.remove(line);
+                resources.write::<RailRefresh>().line_changed(*line);
                 transit.lines.remove(*line);
                 resources.write::<JourneyStats>().remove_line(*line);
             }

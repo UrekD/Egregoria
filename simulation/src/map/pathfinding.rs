@@ -475,7 +475,13 @@ pub(crate) struct RouteSearch {
     seed: u32,
     open: std::collections::BinaryHeap<SearchCandidate>,
     visits: std::collections::BTreeMap<(TraverseKind, bool), (f32, Option<Traversable>)>,
+    /// Successor enumeration of the last expansion that the allowance has not
+    /// paid for yet. It is paid before the next node is expanded.
+    debt: usize,
 }
+
+/// More successors than any junction has.
+const MAX_SEARCH_DEBT: usize = 4_096;
 
 struct SearchCandidate {
     step: Traversable,
@@ -507,6 +513,14 @@ impl Ord for SearchCandidate {
 }
 
 impl RouteSearch {
+    pub(crate) fn start_lane(&self) -> LaneID {
+        self.start.destination_lane()
+    }
+
+    pub(crate) fn end_lane(&self) -> LaneID {
+        self.end
+    }
+
     pub(crate) fn new(
         map: &Map,
         tick: Tick,
@@ -536,6 +550,7 @@ impl RouteSearch {
                 estimate: OrderedFloat(0.0),
             }]),
             visits: std::collections::BTreeMap::from([(key, (0.0, None))]),
+            debt: 0,
         })
     }
 
@@ -547,7 +562,10 @@ impl RouteSearch {
         use std::task::Poll;
 
         while !self.open.is_empty() {
-            if *remaining == 0 {
+            let paid = self.debt.min(*remaining);
+            self.debt -= paid;
+            *remaining -= paid;
+            if self.debt != 0 || *remaining == 0 {
                 return Poll::Pending;
             }
             *remaining -= 1;
@@ -560,6 +578,7 @@ impl RouteSearch {
             }
             if self.kind == PathKind::Pedestrian {
                 for (next, length) in walk_successors(map, step) {
+                    self.debt += 1;
                     let estimate = walk_heuristic(walk_position(map, next), self.end_pos);
                     self.visit(step, next, cost.0 + length, estimate);
                 }
@@ -571,6 +590,7 @@ impl RouteSearch {
                     lane
                 };
                 for next in lane_turn_successors(map, lane).filter_map(|id| map.lanes.get(id)) {
+                    self.debt += 1;
                     let next_step =
                         Traversable::new(TraverseKind::Lane(next.id), TraverseDirection::Forward);
                     let pos = map.intersections.get(next.dst).map(|junction| junction.pos);
@@ -641,6 +661,7 @@ struct SavedRouteSearch {
         deserialize_with = "crate::world_command::bounded_command_vec::<_, _, MAX_SAVED_SEARCH_NODES>"
     )]
     visits: Vec<(WalkState, (f32, Option<Traversable>))>,
+    debt: usize,
 }
 
 impl Serialize for RouteSearch {
@@ -658,6 +679,7 @@ impl Serialize for RouteSearch {
                 .map(|candidate| (candidate.step, candidate.cost.0, candidate.estimate.0))
                 .collect(),
             visits: self.visits.iter().map(|(&key, &visit)| (key, visit)).collect(),
+            debt: self.debt,
         }
         .serialize(serializer)
     }
@@ -683,7 +705,7 @@ impl<'de> Deserialize<'de> for RouteSearch {
             && visits.values().all(|(_, parent)| {
                 parent.is_none_or(|parent| visits.contains_key(&walk_state(parent)))
             });
-        if !costs_are_sound || !linked || has_parent_cycle(&visits) {
+        if !costs_are_sound || !linked || has_parent_cycle(&visits) || saved.debt > MAX_SEARCH_DEBT {
             return Err(D::Error::custom("saved route search is inconsistent"));
         }
         Ok(Self {
@@ -703,6 +725,7 @@ impl<'de> Deserialize<'de> for RouteSearch {
                 .collect::<Vec<_>>()
                 .into(),
             visits,
+            debt: saved.debt,
         })
     }
 }

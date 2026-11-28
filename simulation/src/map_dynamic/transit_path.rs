@@ -42,6 +42,8 @@ type StopWalks<'a> = Vec<(f64, &'a TransitStop, ValidatedWalk)>;
 #[derive(Serialize, Deserialize)]
 pub(in crate::map_dynamic) struct PendingSearch {
     pub born: Tick,
+    /// When the trip first had to wait for a search. Restarts keep it.
+    enqueued: Tick,
     pub revision: (u64, u64),
     pub origin: Vec3,
     pub destination: Vec3,
@@ -80,6 +82,7 @@ impl PendingSearch {
     pub fn new(born: Tick, revision: (u64, u64), origin: Vec3, destination: Vec3) -> Self {
         Self {
             born,
+            enqueued: born,
             revision,
             origin,
             destination,
@@ -91,8 +94,18 @@ impl PendingSearch {
         }
     }
 
+    pub fn enqueued(&self) -> Tick {
+        self.enqueued
+    }
+
+    pub fn aged_from(mut self, enqueued: Tick) -> Self {
+        self.enqueued = enqueued.min(self.born);
+        self
+    }
+
     pub fn valid(&self) -> bool {
-        self.origin.is_finite()
+        self.enqueued <= self.born
+            && self.origin.is_finite()
             && self.destination.is_finite()
             && self.endpoints.iter().enumerate().all(|(end, progress)| {
                 progress.walks.len() <= progress.checked
@@ -121,8 +134,9 @@ impl PendingSearch {
             })
     }
 
-    pub fn prove_work(&self, transit: &Transit, map: &Map) -> bool {
-        self.work.prove(transit, map)
+    /// `served` holds the stops of every line that is running.
+    pub fn prove_work(&self, transit: &Transit, served: &BTreeSet<StopID>, map: &Map) -> bool {
+        self.work.prove(transit, served, map)
     }
 
     pub fn prove_walks(&self, transit: &Transit, map: &Map) -> bool {
@@ -254,14 +268,14 @@ impl SearchWork {
         })
     }
 
-    fn prove(&self, transit: &Transit, map: &Map) -> bool {
+    fn prove(&self, transit: &Transit, served: &BTreeSet<StopID>, map: &Map) -> bool {
         self.valid()
             && self
                 .endpoints
                 .iter()
                 .chain(self.interchange.iter().map(|(_, progress)| progress))
                 .flat_map(Neighborhood::stops)
-                .all(|id| transit.stops.contains_key(id))
+                .all(|id| transit.stops.contains_key(id) && served.contains(&id))
             && self.route.as_ref().is_none_or(|((_, _, kind), search)| {
                 search
                     .as_ref()
@@ -696,21 +710,15 @@ impl<'a> TransitPaths<'a> {
                 destination,
                 PathKind::Vehicle,
             )?;
-            let access = if access.is_finite() {
-                access
-            } else {
-                f64::from(origin.distance(car))
-            };
-            let drive = if drive.is_finite() {
-                drive
-            } else {
-                f64::from(car.distance(destination))
-            };
-            let car_ticks = seconds(access, walk_speed)
-                + seconds(drive, CAR_SPEED)
-                + PARKING_SECONDS * TICKS_PER_REALTIME_SECOND as f64;
-            if ticks + COST_EPSILON >= car_ticks {
-                return None;
+            // A car nobody can walk to, or that cannot be driven to the
+            // destination, is no alternative to the ride.
+            if access.is_finite() && drive.is_finite() {
+                let car_ticks = seconds(access, walk_speed)
+                    + seconds(drive, CAR_SPEED)
+                    + PARKING_SECONDS * TICKS_PER_REALTIME_SECOND as f64;
+                if ticks + COST_EPSILON >= car_ticks {
+                    return None;
+                }
             }
         }
         let (first, second) = match transfer {
@@ -903,7 +911,10 @@ impl<'a> TransitPaths<'a> {
                         let Some(id) = neighbors(search.as_deref(), neighbor) else {
                             break;
                         };
-                        let interchange = self.stops_by_id[&id];
+                        // A saved frontier can name a stop that no active line serves now.
+                        let Some(&interchange) = self.stops_by_id.get(&id) else {
+                            continue;
+                        };
                         let position = TransferPosition { neighbor, ..prefix };
                         if position < resume {
                             continue;
@@ -1210,7 +1221,13 @@ impl<'a> TransitPaths<'a> {
             {
                 return None;
             }
-            let stop = self.stops_by_id[&id];
+            let Some(&stop) = self.stops_by_id.get(&id) else {
+                // A saved frontier can name a stop that no active line serves now.
+                if let Some(search) = search.as_mut() {
+                    search.pending.endpoints[end].checked = index + 1;
+                }
+                continue;
+            };
             let (from, to) = if end == 0 {
                 (origin, stop.walk_pos)
             } else {
@@ -2001,6 +2018,111 @@ mod tests {
     }
 
     #[test]
+    fn p8_resume_candidate_without_an_active_line_is_skipped() {
+        let ctx = TestCtx::new_fast();
+        let mut transit = wait_limit_line([Vec3::X * 20.0, Vec3::X * 30.0]);
+        let orphan = transit.stops.insert_with_key(|id| TransitStop {
+            id,
+            pos: Vec3::X * 25.0,
+            walk_pos: Vec3::X * 25.0,
+            berth: Vec3::X * 25.0,
+            dir: Vec2::X,
+        });
+        let paths = TransitPaths::new(&transit, Tick(0), |_, _| Some(400));
+        let mut pending = PendingSearch::new(Tick(0), (0, 0), Vec3::ZERO, Vec3::X);
+        // A saved frontier can name a live stop that no active line serves.
+        pending.work.endpoints[0].ordered.push(orphan);
+        let mut allowance = 100;
+        let mut slice = SearchSlice::new(&mut pending, &mut allowance);
+        let walks = paths.route_endpoint(
+            Vec3::ZERO,
+            Vec3::X,
+            &ctx.g.map(),
+            Tick(0),
+            1.0,
+            0,
+            Some(&mut slice),
+            &|_| true,
+        );
+        assert!(walks.is_some());
+        assert!(pending.endpoints[0].checked >= 1);
+    }
+
+    #[test]
+    fn p8_resume_pending_search_frontier_cannot_name_a_stop_no_line_serves() {
+        use crate::map_dynamic::transit::JourneyStats;
+        use crate::souls::human::spawn_human;
+
+        let mut ctx = TestCtx::new_fast();
+        ctx.build_roads(&[vec3(100.0, 500.0, 0.0), vec3(900.0, 500.0, 0.0)]);
+        let home = ctx.build_house_near(Vec2::new(300.0, 500.0));
+        let human = spawn_human(&mut ctx.g, home).unwrap();
+        let (origin, destination) = (vec3(250.0, 510.0, 0.0), vec3(650.0, 510.0, 0.0));
+        let orphan = ctx.g.write::<Transit>().stops.insert_with_key(|id| TransitStop {
+            id,
+            pos: destination,
+            walk_pos: destination,
+            berth: destination,
+            dir: Vec2::X,
+        });
+        let snapshot = |sim: &crate::Simulation| {
+            sim.encode_slot(crate::SnapshotRevision::new(1))
+                .unwrap()
+                .into_snapshot_bytes()
+        };
+        let pending = PendingSearch::new(Tick(0), (0, 0), origin, destination);
+        ctx.g.write::<JourneyStats>().defer_search(human, pending);
+        assert!(crate::Simulation::load_compressed_snapshot(&snapshot(&ctx.g), 32 << 20).is_ok());
+
+        let (mut pending, _) =
+            ctx.g
+                .write::<JourneyStats>()
+                .take_search(human, Tick(0), 0, origin, destination);
+        pending.work.endpoints[0].ordered.push(orphan);
+        ctx.g.write::<JourneyStats>().defer_search(human, pending);
+        assert!(crate::Simulation::load_compressed_snapshot(&snapshot(&ctx.g), 32 << 20).is_err());
+    }
+
+    #[test]
+    fn p8_resume_unreachable_car_does_not_veto_transit() {
+        let ctx = TestCtx::new_fast();
+        ctx.build_roads(&[vec3(100.0, 500.0, 0.0), vec3(1_600.0, 500.0, 0.0)]);
+        // A second road that no walking or driving route connects to the first.
+        ctx.build_roads(&[vec3(200.0, 590.0, 0.0), vec3(320.0, 590.0, 0.0)]);
+        let map = ctx.g.map();
+        let sidewalk = |x: f32| {
+            let pos = vec3(x, 520.0, 0.0);
+            let lane = map
+                .nearest_lane(pos, crate::map::LaneKind::Walking, None)
+                .unwrap();
+            map.get(lane).unwrap().points.project_segment(pos).0
+        };
+        let (origin, board, destination) = (sidewalk(250.0), sidewalk(300.0), sidewalk(1_500.0));
+        let transit = wait_limit_line([board, destination]);
+        // A slow line: it only beats walking, so any usable car beats it.
+        let paths = TransitPaths::new(&transit, Tick(0), |_, _| Some(40_000));
+        let plan = |car: Vec3| {
+            paths.winning_steps(
+                origin,
+                destination,
+                &Location::Outside,
+                &map,
+                Tick(0),
+                Some(car),
+                1.0,
+                None,
+                None,
+                |_| true,
+            )
+        };
+        assert!(plan(origin).is_none(), "a car on the same roads is quicker");
+        assert!(
+            plan(vec3(260.0, 590.0, 0.0)).is_some(),
+            "a car that cannot reach the origin or destination was compared as if it could"
+        );
+    }
+
+    #[test]
     fn p8_w2_r3_endpoint_collection_spends_its_own_work() {
         let ctx = TestCtx::new_fast();
         let transit = wait_limit_line([Vec3::X * 20.0, Vec3::X * 30.0]);
@@ -2048,7 +2170,8 @@ mod tests {
         let successful =
             Itinerary::route(Tick(0), origin, destination, &map, PathKind::Pedestrian).unwrap();
         let distance = f64::from(walking_distance(&successful, origin, destination, &map).unwrap());
-        for pass in 0..20 {
+        // Each expansion now pays for the successors it enumerates as well.
+        for pass in 0..400 {
             let mut work = 1;
             let mut slice = SearchSlice::new(&mut pending, &mut work);
             let result =
@@ -2065,7 +2188,7 @@ mod tests {
     }
 
     #[test]
-    fn p8_w2_saved_endpoint_search_resumes_from_its_saved_frontier() {
+    fn p8_resume_saved_endpoint_search_from_its_saved_frontier() {
         use common::saveload::{Bincode, Encoder};
 
         let ctx = TestCtx::new_fast();

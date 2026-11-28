@@ -12,7 +12,12 @@ use super::{LineID, Router, StopID, Transit};
 use crate::map_dynamic::RoutingStep;
 use crate::map_dynamic::router::PendingSearch;
 
-const MAX_PENDING_PLANS: usize = 4096;
+/// The decode limit of the per-passenger maps. Each entry belongs to a live
+/// human, which the snapshot checks, so this only bounds allocation.
+pub(super) const MAX_SAVED_PASSENGERS: usize = 1 << 20;
+/// A pending search that is still unresolved this many ticks after it was
+/// first deferred gives up on transit and the trip is planned without it.
+pub(crate) const PENDING_DEADLINE_TICKS: u64 = 2_000;
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
 pub struct LineJourneyStats {
@@ -27,13 +32,13 @@ pub struct LineJourneyStats {
 pub struct JourneyStats {
     #[serde(deserialize_with = "super::rail::bounded_map::<_, _, _, 16384>")]
     lines: BTreeMap<LineID, LineJourneyStats>,
-    #[serde(deserialize_with = "super::rail::bounded_map::<_, _, _, 160000>")]
+    #[serde(deserialize_with = "super::rail::bounded_map::<_, _, _, MAX_SAVED_PASSENGERS>")]
     fares: BTreeMap<HumanID, FareWindow>,
     #[serde(deserialize_with = "super::rail::bounded_map::<_, _, _, 16384>")]
     patterns: BTreeMap<LineID, u64>,
-    #[serde(deserialize_with = "super::rail::bounded_map::<_, _, _, 160000>")]
+    #[serde(deserialize_with = "super::rail::bounded_map::<_, _, _, MAX_SAVED_PASSENGERS>")]
     plans: BTreeMap<HumanID, JourneyPlan>,
-    #[serde(deserialize_with = "super::rail::bounded_map::<_, _, _, MAX_PENDING_PLANS>")]
+    #[serde(deserialize_with = "super::rail::bounded_map::<_, _, _, MAX_SAVED_PASSENGERS>")]
     pending: BTreeMap<HumanID, PendingSearch>,
     topology_revision: u64,
 }
@@ -133,21 +138,71 @@ impl JourneyStats {
         let revision = (self.topology_revision, transit_revision);
         let old = self.pending.remove(&human);
         let resuming = old.is_some();
-        let search = old.filter(|pending| {
-            pending.revision == revision && pending.origin == origin && pending.destination == destination
-        }).unwrap_or_else(|| PendingSearch::new(now, revision, origin, destination));
+        let search = match old {
+            Some(pending)
+                if pending.revision == revision
+                    && pending.origin == origin
+                    && pending.destination == destination =>
+            {
+                pending
+            }
+            // The graph changed under the same trip: search again, but the trip
+            // has been waiting since it was first deferred.
+            Some(pending) if pending.origin == origin && pending.destination == destination => {
+                PendingSearch::new(now, revision, origin, destination).aged_from(pending.enqueued())
+            }
+            _ => PendingSearch::new(now, revision, origin, destination),
+        };
         (search, resuming)
     }
 
+    /// Keeps the search however many are waiting. The work each tick can spend
+    /// is metered, and a search that waits past its deadline is discarded.
     pub(in crate::map_dynamic) fn defer_search(&mut self, human: HumanID, search: PendingSearch) {
-        if self.pending.len() < MAX_PENDING_PLANS {
-            self.pending.insert(human, search);
+        self.pending.insert(human, search);
+    }
+
+    /// The searches to resume this tick, oldest first.
+    /// Ordered by the tick the trip first waited, then by full ID.
+    pub(in crate::map_dynamic) fn oldest_pending(&self, limit: usize) -> std::collections::BTreeSet<HumanID> {
+        let mut oldest = std::collections::BinaryHeap::with_capacity(limit.saturating_add(1).min(1024));
+        for (&id, search) in &self.pending {
+            oldest.push((search.enqueued(), id));
+            if oldest.len() > limit {
+                oldest.pop();
+            }
         }
+        oldest.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// How long the longest-waiting trip has been waiting for a search.
+    pub(crate) fn oldest_pending_age(&self, now: Tick) -> u64 {
+        self.pending
+            .values()
+            .map(|search| now.0.saturating_sub(search.enqueued().0))
+            .max()
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_searches(&self) -> usize {
+        self.pending.len()
     }
 
     #[cfg(test)]
     pub(crate) fn pending_with_work(&self) -> usize {
         self.pending.values().filter(|search| search.has_work()).count()
+    }
+
+    /// Discards the trip's search once it has waited for its whole deadline.
+    pub(in crate::map_dynamic) fn search_expired(&mut self, human: HumanID, now: Tick) -> bool {
+        let expired = self.pending.get(&human).is_some_and(|search| {
+            now.0.saturating_sub(search.enqueued().0) >= PENDING_DEADLINE_TICKS
+        });
+        if expired {
+            self.pending.remove(&human);
+        }
+        expired
     }
 
     pub(crate) fn forget_search(&mut self, human: HumanID) {
@@ -393,6 +448,12 @@ pub(crate) fn validate_journey_snapshot(sim: &crate::Simulation) -> Result<(), &
     }
     if !stats.pending.is_empty() {
         let map = sim.map();
+        let served: std::collections::BTreeSet<_> = transit
+            .lines
+            .values()
+            .filter(|line| !line.suspended)
+            .flat_map(|line| line.stops.iter().copied())
+            .collect();
         for (&id, pending) in &stats.pending {
             if !world.humans.contains_key(id) || pending.born > now || !pending.valid() {
                 return Err("Invalid saved pending passenger journey");
@@ -405,7 +466,7 @@ pub(crate) fn validate_journey_snapshot(sim: &crate::Simulation) -> Result<(), &
                 return Err("Unproved saved pending passenger walk");
             }
             if pending.revision == (stats.topology_revision, transit.revision)
-                && !pending.prove_work(&transit, &map)
+                && !pending.prove_work(&transit, &served, &map)
             {
                 return Err("Unproved saved pending passenger search frontier");
             }
@@ -446,6 +507,68 @@ mod tests {
         // Restoring the original call order cannot revive the first pattern.
         journeys.pattern_changed(line);
         assert!(!journeys.valid_wait(human, line, stops[0], &stops));
+    }
+
+    fn humans(count: usize) -> Vec<HumanID> {
+        let mut keys = slotmapd::SlotMap::<HumanID, ()>::with_key();
+        (0..count).map(|_| keys.insert(())).collect()
+    }
+
+    fn search(born: u64) -> PendingSearch {
+        PendingSearch::new(Tick(born), (0, 0), geom::Vec3::ZERO, geom::Vec3::X)
+    }
+
+    #[test]
+    fn p8_resume_oldest_pending_searches_are_admitted_first() {
+        let ids = humans(4);
+        let mut stats = JourneyStats::default();
+        for (&id, born) in ids.iter().zip([30, 10, 40, 20]) {
+            stats.defer_search(id, search(born));
+        }
+        // Ties on age fall back to the full ID, so the choice is canonical.
+        stats.defer_search(ids[2], search(10));
+        assert_eq!(
+            stats.oldest_pending(2),
+            std::collections::BTreeSet::from([ids[1], ids[2]])
+        );
+        assert_eq!(stats.oldest_pending(3).len(), 3);
+        assert!(stats.oldest_pending(0).is_empty());
+    }
+
+    #[test]
+    fn p8_resume_deferred_searches_are_not_dropped_at_a_city_wide_cap() {
+        let ids = humans(4_097);
+        let mut stats = JourneyStats::default();
+        for &id in &ids {
+            stats.defer_search(id, search(0));
+        }
+        assert_eq!(stats.pending_searches(), ids.len());
+    }
+
+    #[test]
+    fn p8_resume_a_restarted_search_keeps_its_age() {
+        let id = humans(1)[0];
+        let mut stats = JourneyStats::default();
+        stats.defer_search(id, search(10));
+        let (restarted, resuming) =
+            stats.take_search(id, Tick(500), 9, geom::Vec3::ZERO, geom::Vec3::X);
+        assert!(resuming);
+        assert_eq!(restarted.enqueued(), Tick(10));
+        let (fresh, resuming) = stats.take_search(id, Tick(600), 9, geom::Vec3::ZERO, geom::Vec3::X);
+        assert!(!resuming);
+        assert_eq!(fresh.enqueued(), Tick(600));
+    }
+
+    #[test]
+    fn p8_resume_a_search_past_its_deadline_is_discarded() {
+        let id = humans(1)[0];
+        let mut stats = JourneyStats::default();
+        stats.defer_search(id, search(10));
+        assert!(!stats.search_expired(id, Tick(10 + PENDING_DEADLINE_TICKS - 1)));
+        assert_eq!(stats.pending_searches(), 1);
+        assert!(stats.search_expired(id, Tick(10 + PENDING_DEADLINE_TICKS)));
+        assert_eq!(stats.pending_searches(), 0);
+        assert!(!stats.search_expired(id, Tick(10 + PENDING_DEADLINE_TICKS)));
     }
 
     #[test]

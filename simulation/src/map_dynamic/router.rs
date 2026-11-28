@@ -34,6 +34,7 @@ use transit_path::{SearchSlice, TransitPaths, ValidatedWalk};
 const PERSONAL_CAR_ACCESS_RADIUS: f32 = 4.0 * NEAR_PARKING_RADIUS;
 
 const PASSENGER_WORK_PER_TICK: usize = 8192;
+const RESUMED_REQUESTS_PER_TICK: usize = 40;
 
 #[cfg(test)]
 thread_local! {
@@ -684,7 +685,17 @@ fn routing_changed(
         );
     }
     let mut new_requests = 24;
-    let mut resumed_requests = 40;
+    // The oldest waiting trips resume first, whatever their IDs, and keep
+    // half of the work: new requests cannot starve them.
+    let resumed_admitted = if transit.lines.is_empty() {
+        std::collections::BTreeSet::new()
+    } else {
+        resources
+            .read::<crate::map_dynamic::transit::JourneyStats>()
+            .oldest_pending(RESUMED_REQUESTS_PER_TICK)
+    };
+    let mut resumed_work = passenger_work / 2;
+    passenger_work -= resumed_work;
 
     world.humans.edit_active(HumanWork::RouteChanged, |id, h| {
         let h: &mut HumanEnt = h;
@@ -841,34 +852,49 @@ fn routing_changed(
                         )
                     };
                     let mut stats = resources.write::<crate::map_dynamic::transit::JourneyStats>();
-                    let (mut pending, resuming) =
-                        stats.take_search(id, now, transit.revision, origin, pos);
-                    let requests = if resuming {
-                        &mut resumed_requests
-                    } else {
-                        &mut new_requests
-                    };
-                    let deferred = if *requests == 0 || passenger_work == 0 {
-                        true
-                    } else {
-                        *requests -= 1;
-                        let mut slice = SearchSlice::new(&mut pending, &mut passenger_work);
-                        transit_steps = plan(Some(&mut slice));
-                        slice.deferred
-                    };
-                    if deferred {
-                        stats.defer_search(id, pending);
-                        stats.discard_plan(id);
-                        router.clear_steps(parking);
-                        if h.location == Location::Outside {
-                            // Keep the start position stable while the saved search advances.
-                            if h.collider.is_none() {
-                                Router::restore_walking(h, origin, resources);
+                    // A trip that waited out its deadline is planned without transit.
+                    if !stats.search_expired(id, now) {
+                        let (mut pending, resuming) =
+                            stats.take_search(id, now, transit.revision, origin, pos);
+                        let admitted = if resuming {
+                            resumed_admitted.contains(&id)
+                        } else {
+                            new_requests != 0
+                        };
+                        // A resumed search may also use what new requests leave.
+                        let available = if resuming {
+                            resumed_work + passenger_work
+                        } else {
+                            passenger_work
+                        };
+                        let deferred = if !admitted || available == 0 {
+                            true
+                        } else {
+                            new_requests -= usize::from(!resuming);
+                            let mut work = available;
+                            let mut slice = SearchSlice::new(&mut pending, &mut work);
+                            transit_steps = plan(Some(&mut slice));
+                            let deferred = slice.deferred;
+                            let spent = available - work;
+                            let reserved = if resuming { spent.min(resumed_work) } else { 0 };
+                            resumed_work -= reserved;
+                            passenger_work -= spent - reserved;
+                            deferred
+                        };
+                        if deferred {
+                            stats.defer_search(id, pending);
+                            stats.discard_plan(id);
+                            router.clear_steps(parking);
+                            if h.location == Location::Outside {
+                                // Keep the start position stable while the saved search advances.
+                                if h.collider.is_none() {
+                                    Router::restore_walking(h, origin, resources);
+                                }
+                                h.it = Itinerary::NONE;
+                                h.speed.0 = 0.0;
                             }
-                            h.it = Itinerary::NONE;
-                            h.speed.0 = 0.0;
+                            return;
                         }
-                        return;
                     }
                 }
             }

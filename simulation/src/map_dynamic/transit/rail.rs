@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use geom::{Segment, Shape, Vec3};
+use geom::{Segment, Shape, Vec2, Vec3};
 use prototypes::{try_prototype, Money, RollingStockID, Tick, TICKS_PER_HOUR};
 use serde::de::{Error as _, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
@@ -22,12 +22,20 @@ pub(crate) const MAX_PASSENGER_STOCK: usize = 8;
 pub(super) const MAX_RAIL_PLATFORMS: usize = 1_024;
 pub(super) const MAX_RAIL_LINES: usize = 256;
 const MAX_RAIL_RUNS: usize = MAX_RAIL_LINES * 10;
-const MAX_HELD_RIDERS: usize = 160_000;
+const MAX_HELD_RIDERS: usize = super::journey::MAX_SAVED_PASSENGERS;
 const MAX_LOOP_TRAVERSALS: usize = 4096;
 const MAX_CONNECTOR_M: f32 = 60.0;
 const PLATFORM_HEIGHT_TOLERANCE: f32 = 2.5;
 const BERTH_TOLERANCE: f32 = 1.0;
 const STOPPED_SPEED: f32 = 0.25;
+const AREA_MARGIN_M: f32 = 4.0;
+
+/// Lower and upper corner of a ground rectangle.
+pub(crate) type Bounds = (Vec2, Vec2);
+
+pub(crate) fn overlaps(a: Bounds, b: Bounds) -> bool {
+    a.0.x <= b.1.x && b.0.x <= a.1.x && a.0.y <= b.1.y && b.0.y <= a.1.y
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RailPlatformSpec {
@@ -165,9 +173,14 @@ pub struct RailTransit {
     pub runs: BTreeMap<TrainID, PassengerRailRun>,
     #[serde(deserialize_with = "bounded_map::<_, _, _, MAX_HELD_RIDERS>")]
     held: BTreeMap<HumanID, HeldRider>,
+    /// Metered departure searches, one per train waiting to leave its platform.
+    #[serde(deserialize_with = "bounded_map::<_, _, _, MAX_RAIL_RUNS>")]
+    departures: BTreeMap<TrainID, crate::map::RouteSearch>,
     #[serde(skip)]
     riders: BTreeMap<TrainID, BTreeSet<HumanID>>,
-    #[serde(skip)]
+    /// Saved with the platforms: whether a pose exists is the state that
+    /// tells a scan the connector came back, so a reload must not recompute it.
+    #[serde(deserialize_with = "bounded_map::<_, _, _, MAX_RAIL_PLATFORMS>")]
     pub(super) poses: BTreeMap<StopID, PlatformPose>,
     #[serde(skip)]
     pub(crate) topology_dirty: bool,
@@ -224,7 +237,7 @@ struct HeldRider {
     deadline: Tick,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub(super) struct PlatformPose {
     pub sidewalk: Vec3,
     pub door: Vec3,
@@ -405,12 +418,19 @@ fn traversal_stamp(map: &Map, traversal: Traversable) -> Option<u64> {
     Some(hasher.finish())
 }
 
+/// Checks a loop of platform calls and routes every leg of it. The routing,
+/// stamping and platform checks all spend `work`, the work left to the batch
+/// the command arrived in: the loop is rejected once that is gone.
 pub(super) fn validate_loop(
     map: &Map,
     platforms: &BTreeMap<StopID, RailPlatformSpec>,
     calls: &[StopID],
     consist: &[RollingStockID],
+    work: &mut usize,
 ) -> Result<RailLoop, Rejection> {
+    let spend = |work: &mut usize, units: usize| {
+        crate::map::spend_water_work(work, units).map_err(|_| Rejection::RoadWorkLimit)
+    };
     if !(2..=30).contains(&calls.len())
         || calls.iter().copied().collect::<BTreeSet<_>>().len() != calls.len()
     {
@@ -422,6 +442,7 @@ pub(super) fn validate_loop(
         .iter()
         .map(|call| {
             let spec = platforms.get(call).ok_or(Rejection::MissingReference)?;
+            spend(work, PLATFORM_REFRESH_WORK)?;
             let pose = platform_pose(map, *spec)?;
             if spec.length < length {
                 return Err(Rejection::InvalidTrain);
@@ -430,26 +451,38 @@ pub(super) fn validate_loop(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let mut paths = Vec::new();
-    let times = stops.iter().zip(stops.iter().cycle().skip(1))
-        .map(|((from, pose), (to, _))| {
-            if from.lane == to.lane && from.offset >= to.offset {
-                return Err(Rejection::InvalidConnection);
-            }
-            let route =
-                Itinerary::route_rail(Tick(0), map, pose.berth, from.lane, to.lane, to.offset)
-                    .ok_or(Rejection::InvalidConnection)?;
-            if let Some(path) = route.get_route() {
-                for &step in std::iter::once(&path.cur).chain(&path.reversed_route) {
-                    if paths.len() == MAX_LOOP_TRAVERSALS {
-                        return Err(Rejection::RoadWorkLimit);
-                    }
-                    let stamp = traversal_stamp(map, step).ok_or(Rejection::InvalidConnection)?;
-                    paths.push((step, stamp));
+    let mut times = Vec::with_capacity(stops.len());
+    for ((from, pose), (to, _)) in stops.iter().zip(stops.iter().cycle().skip(1)) {
+        if from.lane == to.lane && from.offset >= to.offset {
+            return Err(Rejection::InvalidConnection);
+        }
+        let mut search = None;
+        let route = match Itinerary::route_with_work(
+            Tick(0),
+            pose.berth,
+            Some(from.lane),
+            crate::map_dynamic::ItineraryTarget::DirectedLane(to.lane, to.offset),
+            map,
+            crate::map::PathKind::Rail,
+            &mut search,
+            work,
+        ) {
+            std::task::Poll::Pending => return Err(Rejection::RoadWorkLimit),
+            std::task::Poll::Ready(None) => return Err(Rejection::InvalidConnection),
+            std::task::Poll::Ready(Some(route)) => route,
+        };
+        if let Some(path) = route.get_route() {
+            for &step in std::iter::once(&path.cur).chain(&path.reversed_route) {
+                if paths.len() == MAX_LOOP_TRAVERSALS {
+                    return Err(Rejection::RoadWorkLimit);
                 }
+                spend(work, 1)?;
+                let stamp = traversal_stamp(map, step).ok_or(Rejection::InvalidConnection)?;
+                paths.push((step, stamp));
             }
-            rail_leg_time(map, **from, **to, &route).ok_or(Rejection::InvalidConnection)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+        }
+        times.push(rail_leg_time(map, **from, **to, &route).ok_or(Rejection::InvalidConnection)?);
+    }
     Ok(RailLoop { times, paths })
 }
 
@@ -549,6 +582,10 @@ pub(super) fn can_serve(
 }
 
 pub fn rail_service_update(sim: &mut Simulation) {
+    // The passenger budget of this tick subtracts what rail spends below. A
+    // charge left from an earlier tick is not saved, so a resumed run would
+    // plan with more work than the run it continues.
+    sim.write::<RailRefresh>().spent = 0;
     {
         let rail = sim.read::<RailTransit>();
         if rail.lines.is_empty() && rail.held.is_empty() && !rail.topology_dirty {
@@ -556,10 +593,13 @@ pub fn rail_service_update(sim: &mut Simulation) {
         }
     }
     let now = elapsed_ticks(&sim.resources);
+    let budget = rail_refresh_work_per_tick();
     let starts = {
         let (world, resources) = sim.world_res();
         let map = resources.read::<Map>();
-        refresh_rail(world, resources, &map, now);
+        // Refreshing goes first; departing trains search with what it leaves.
+        let mut remaining = budget;
+        refresh_rail(world, resources, &map, now, &mut remaining);
         let mut transit = resources.write::<Transit>();
         let mut rail = resources.write::<RailTransit>();
         let RailTransit {
@@ -569,11 +609,16 @@ pub fn rail_service_update(sim: &mut Simulation) {
             runs,
             riders,
             held,
+            departures,
             upkeep_pending,
             pending_lines,
             topology_dirty,
             ..
         } = &mut *rail;
+        if *topology_dirty {
+            // A saved frontier belongs to the network it was started on.
+            departures.clear();
+        }
         let trains = resources.read::<ParCommandBuffer<TrainEnt>>();
         let mut counts = BTreeMap::<LineID, usize>::new();
         let mut starts = Vec::new();
@@ -671,16 +716,30 @@ pub fn rail_service_update(sim: &mut Simulation) {
                 suspend.insert(run.line);
                 continue;
             };
-            let Some(route) = Itinerary::route_rail(
+            // The search spends the shared rail work and resumes next tick when
+            // it runs out, with its frontier saved.
+            let mut search = departures.remove(&id);
+            let route = match Itinerary::route_with_work(
                 now,
-                &map,
                 train.trans.pos,
-                platform.lane,
-                target.lane,
-                target.offset,
-            ) else {
-                suspend.insert(run.line);
-                continue;
+                Some(platform.lane),
+                crate::map_dynamic::ItineraryTarget::DirectedLane(target.lane, target.offset),
+                &map,
+                crate::map::PathKind::Rail,
+                &mut search,
+                &mut remaining,
+            ) {
+                std::task::Poll::Pending => {
+                    if let Some(search) = search {
+                        departures.insert(id, search);
+                    }
+                    continue;
+                }
+                std::task::Poll::Ready(None) => {
+                    suspend.insert(run.line);
+                    continue;
+                }
+                std::task::Poll::Ready(Some(route)) => route,
             };
             train.it = route;
             run.next_call = next_call;
@@ -728,6 +787,7 @@ pub fn rail_service_update(sim: &mut Simulation) {
         for line in suspend {
             transit.suspend(line, now);
         }
+        resources.write::<RailRefresh>().spent = budget - remaining;
         for run in runs.values() {
             if let Some(config) = lines.get(&run.line) {
                 *upkeep_pending += i128::from(config.daily_upkeep.inner());
@@ -771,13 +831,16 @@ pub fn rail_service_update(sim: &mut Simulation) {
             .filter(|(id, config)| config.removing && !counts.contains_key(id))
             .map(|(&id, _)| id)
             .collect();
+        let mut refresh = resources.write::<RailRefresh>();
         for id in finished {
             lines.remove(&id);
+            refresh.line_changed(id);
             pending_lines.remove(&id);
             transit.lines.remove(id);
             resources.write::<super::JourneyStats>().remove_line(id);
             transit.revision += 1;
         }
+        drop(refresh);
         starts
     };
 
@@ -825,6 +888,7 @@ pub(crate) fn rail_train_dropped(sim: &mut Simulation, id: TrainID, train: &Trai
     let Some(run) = rail.runs.remove(&id) else {
         return;
     };
+    rail.departures.remove(&id);
     let riders = rail.riders.remove(&id).unwrap_or_default();
     let map = resources.read::<Map>();
     let transit = resources.read::<Transit>();
@@ -895,6 +959,10 @@ pub(crate) struct RailRefresh {
 
 #[cfg(test)]
 impl RailRefresh {
+    pub(crate) fn scanning(&self) -> Option<LineID> {
+        self.scan.scanning
+    }
+
     pub(crate) fn work_in_progress(&self) -> (bool, bool) {
         (
             self.scan.platform.is_some() || self.scan.line.is_some() || self.scan.scanning.is_some(),
@@ -930,6 +998,18 @@ struct LoopRefresh {
 }
 
 impl RailRefresh {
+    /// A line was replaced or removed: its saved scan cursor and rebuild no
+    /// longer describe it. The scan starts that line again.
+    pub(super) fn line_changed(&mut self, line: LineID) {
+        if self.scan.scanning == Some(line) {
+            self.scan.scanning = None;
+            self.scan.traversal = 0;
+        }
+        if self.build.as_ref().is_some_and(|(id, _)| *id == line) {
+            self.build = None;
+        }
+    }
+
     /// Check the interrupted scan and rebuild against the loaded rail network.
     fn prove_work(&self, rail: &RailTransit, transit: &Transit, map: &Map) -> bool {
         let scan = &self.scan;
@@ -938,22 +1018,98 @@ impl RailRefresh {
                 .get(&id)
                 .is_some_and(|line| scan.traversal <= line.paths.len())
         }) && (self.dirty || scan.scanning.is_none());
-        let build_fits = self.build.as_ref().is_none_or(|(id, build)| {
-            // The line may have been removed since the last refresh step. Then
-            // the next step discards this work.
-            let line_fits = transit
-                .lines
-                .get(*id)
-                .is_none_or(|line| build.times.len() <= line.stops.len());
-            let search_fits = build.search.as_ref().is_none_or(|search| {
-                search.kind() == crate::map::PathKind::Rail && search.belongs_to(map)
-            });
-            line_fits
-                && search_fits
-                && build.leg.as_ref().is_none_or(|leg| leg.get_route().is_some())
-                && build.recovered.iter().all(|(_, leg)| leg.get_route().is_some())
-        });
+        let build_fits = self
+            .build
+            .as_ref()
+            .is_none_or(|(id, build)| build.fits(*id, rail, transit, map));
         scan_fits && build_fits
+    }
+}
+
+impl LoopRefresh {
+    /// Whether this saved rebuild can be the state of an interrupted `advance`.
+    fn fits(&self, id: LineID, rail: &RailTransit, transit: &Transit, map: &Map) -> bool {
+        use crate::map::PathKind;
+
+        // The line may have been removed since the last refresh step. Then
+        // the next step discards this work.
+        let Some(line) = transit.lines.get(id).filter(|_| rail.lines.contains_key(&id)) else {
+            return true;
+        };
+        let stops = line.stops.len();
+        let platform_lane = |call: usize| Some(rail.platforms.get(line.stops.get(call)?)?.lane);
+        let route_steps = |leg: &Itinerary| leg.get_route().map(|route| 1 + route.reversed_route.len());
+        // A leg has a step cursor, and the cursor never passes the steps stamped.
+        let leg_fits = match &self.leg {
+            None => self.stamp_index == 0,
+            Some(leg) => {
+                self.times.len() < stops
+                    && self.search.is_none()
+                    && route_steps(leg).is_some_and(|steps| self.stamp_index <= steps)
+            }
+        };
+        let search_fits = self.search.as_ref().is_none_or(|search| {
+            // Leg `n` runs from call `n` to the next; recovery heads for a train's next call.
+            let lanes = match self.recovering {
+                None if self.times.len() < stops => platform_lane(self.times.len())
+                    .zip(platform_lane((self.times.len() + 1) % stops))
+                    .map(|(from, to)| (Some(from), to)),
+                None => None,
+                Some(train) => rail
+                    .runs
+                    .get(&train)
+                    .filter(|run| run.line == id)
+                    .and_then(|run| platform_lane(run.next_call))
+                    .map(|to| (None, to)),
+            };
+            search.kind() == PathKind::Rail
+                && search.belongs_to(map)
+                && lanes.is_some_and(|(from, to)| {
+                    from.is_none_or(|from| search.start_lane() == from) && search.end_lane() == to
+                })
+        });
+        self.times.len() <= stops
+            && self.paths.len() >= self.stamp_index
+            && leg_fits
+            && search_fits
+            && self.recovering.is_none_or(|train| {
+                self.times.len() == stops && self.leg.is_none() && rail.runs.contains_key(&train)
+            })
+            && self
+                .recovered
+                .iter()
+                .all(|(train, leg)| rail.runs.contains_key(train) && leg.get_route().is_some())
+    }
+}
+
+/// The edited ground may have changed what a platform stands on: have every
+/// platform in `areas` checked again.
+pub(crate) fn platforms_edited(
+    resources: &crate::utils::resources::Resources,
+    areas: impl IntoIterator<Item = Bounds>,
+) {
+    let touched = {
+        let rail = resources.read::<RailTransit>();
+        let areas: Vec<_> = areas.into_iter().collect();
+        let touched = rail
+            .platform_areas()
+            .any(|platform| areas.iter().any(|&area| overlaps(platform, area)));
+        touched
+    };
+    if touched {
+        revalidate_rail(resources);
+    }
+}
+
+/// A station stopped being a station: every platform of it needs checking.
+pub(crate) fn station_closed(resources: &crate::utils::resources::Resources, station: BuildingID) {
+    let served = resources
+        .read::<RailTransit>()
+        .platforms
+        .values()
+        .any(|platform| platform.station == station);
+    if served {
+        revalidate_rail(resources);
     }
 }
 
@@ -1068,7 +1224,7 @@ fn refresh_dependencies(
         };
         let mut stale = false;
         if !rebound {
-            for &(traversal, stamp) in &line.paths[scan.traversal..] {
+            for &(traversal, stamp) in line.paths.get(scan.traversal..).unwrap_or_default() {
                 if *remaining == 0 {
                     return;
                 }
@@ -1205,29 +1361,20 @@ fn refresh_rail(
     resources: &crate::utils::resources::Resources,
     map: &Map,
     now: Tick,
+    remaining: &mut usize,
 ) {
     let mut refresh = resources.write::<RailRefresh>();
-    refresh.spent = 0;
     let mut rail = resources.write::<RailTransit>();
     if !refresh.dirty && rail.pending_lines.is_empty() {
         refresh.build = None;
         return;
     }
     let mut transit = resources.write::<Transit>();
-    let budget = rail_refresh_work_per_tick();
-    let mut remaining = budget;
     if refresh.dirty {
-        refresh_dependencies(
-            &mut refresh,
-            &mut rail,
-            &mut transit,
-            map,
-            now,
-            &mut remaining,
-        );
+        refresh_dependencies(&mut refresh, &mut rail, &mut transit, map, now, remaining);
     }
     if !refresh.dirty {
-        while remaining != 0 {
+        while *remaining != 0 {
             let Some((&id, ())) = rail.pending_lines.first_key_value() else {
                 break;
             };
@@ -1236,7 +1383,7 @@ fn refresh_rail(
                 .take()
                 .filter(|(previous, _)| *previous == id)
                 .unwrap_or_else(|| (id, LoopRefresh::default()));
-            match build.advance(world, map, &rail, &transit.lines[id], now, &mut remaining) {
+            match build.advance(world, map, &rail, &transit.lines[id], now, remaining) {
                 std::task::Poll::Pending => {
                     refresh.build = Some((id, build));
                     break;
@@ -1271,10 +1418,14 @@ fn refresh_rail(
             }
         }
     }
-    refresh.spent = budget - remaining;
 }
 
 impl RailTransit {
+    #[cfg(test)]
+    pub(crate) fn searching_departures(&self) -> usize {
+        self.departures.len()
+    }
+
     pub(crate) fn has_occupied_runs(&self) -> bool {
         !self.riders.is_empty()
     }
@@ -1311,6 +1462,79 @@ impl RailTransit {
             }
         }
         Ok(())
+    }
+
+    /// Where a platform's deck and passenger connectors lie, with a margin.
+    fn platform_area(&self, stop: StopID) -> Option<(BuildingID, Bounds)> {
+        let spec = self.platforms.get(&stop)?;
+        let pose = self.poses.get(&stop)?;
+        let tail = pose.berth - pose.direction * spec.length;
+        let points = [pose.sidewalk, pose.door, pose.boarding, pose.berth, tail];
+        let low = points.iter().fold(Vec2::splat(f32::INFINITY), |low, p| low.min(p.xy()));
+        let high = points.iter().fold(Vec2::splat(f32::NEG_INFINITY), |high, p| high.max(p.xy()));
+        Some((spec.station, (low - Vec2::splat(AREA_MARGIN_M), high + Vec2::splat(AREA_MARGIN_M))))
+    }
+
+    /// The exit every train with riders aboard is heading for. `None` when one
+    /// of those trains has no known exit, so nothing can be proved safe.
+    pub(crate) fn exit_areas(&self, transit: &Transit) -> Option<Vec<(BuildingID, Bounds)>> {
+        self.riders
+            .keys()
+            .map(|id| {
+                let run = self.runs.get(id)?;
+                let stop = *transit.lines.get(run.line)?.stops.get(run.next_call)?;
+                self.platform_area(stop)
+            })
+            .collect()
+    }
+
+    /// Rejects a water edit that would disturb the exit of a train with riders.
+    pub(crate) fn guard_water(
+        &self,
+        transit: &Transit,
+        prepared: &crate::map::PreparedWaterEdit,
+        remaining: &mut usize,
+    ) -> Result<(), crate::map::WaterEditError> {
+        use crate::map::{spend_water_work, WaterEditError};
+
+        if self.riders.is_empty() || !prepared.changed() {
+            return Ok(());
+        }
+        let exits = self.exit_areas(transit);
+        for tile in prepared.affected_tiles() {
+            spend_water_work(remaining, exits.as_ref().map_or(1, Vec::len).max(1))?;
+            let corner = tile.corner();
+            let area = (corner, tile.center() * 2.0 - corner);
+            let Some(exits) = &exits else {
+                // An aboard train without a known exit cannot be proved safe.
+                return Err(WaterEditError::TopologyConflict { object: ProjectKind::Ground, tile });
+            };
+            if let Some(&(station, _)) = exits.iter().find(|&&(_, exit)| overlaps(exit, area)) {
+                return Err(WaterEditError::TopologyConflict {
+                    object: ProjectKind::Building(station),
+                    tile,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Rejects a terrain edit over the exit of a train with riders.
+    pub(crate) fn guard_terrain(&self, transit: &Transit, area: Bounds) -> Result<(), Rejection> {
+        if self.riders.is_empty() {
+            return Ok(());
+        }
+        match self.exit_areas(transit) {
+            Some(exits) if !exits.iter().any(|&(_, exit)| overlaps(exit, area)) => Ok(()),
+            _ => Err(Rejection::OccupiedTrack),
+        }
+    }
+
+    /// The areas of every platform that currently has a valid pose.
+    pub(crate) fn platform_areas(&self) -> impl Iterator<Item = Bounds> + '_ {
+        self.platforms
+            .keys()
+            .filter_map(|&stop| self.platform_area(stop).map(|(_, area)| area))
     }
 
     pub(crate) fn platform_walk_metres(&self, stop: StopID) -> f32 {
@@ -1457,6 +1681,10 @@ pub(crate) fn validate_rail_snapshot(sim: &Simulation) -> Result<(), &'static st
         return Err("Invalid saved passenger rail refresh work");
     }
     rail.topology_dirty = sim.read::<RailRefresh>().dirty;
+    let saved_poses = std::mem::take(&mut rail.poses);
+    if saved_poses.keys().any(|stop| !rail.platforms.contains_key(stop)) {
+        return Err("Orphaned saved passenger platform pose");
+    }
     let mut poses = BTreeMap::new();
     for (&stop, platform) in &rail.platforms {
         let site = transit.stops.get(stop).ok_or("Missing saved passenger rail stop")?;
@@ -1470,15 +1698,20 @@ pub(crate) fn validate_rail_snapshot(sim: &Simulation) -> Result<(), &'static st
         {
             return Err("Invalid saved passenger rail platform");
         }
-        match platform_pose(&map, *platform) {
-            Ok(pose) if (site.pos, site.berth, site.walk_pos, site.dir)
-                == (pose.berth, pose.berth, pose.sidewalk, pose.direction.xy()) =>
+        // Whether the pose existed is saved state. Recomputing it here would hide
+        // a connector restored since the last scan, which is what queues its repair.
+        match (saved_poses.get(&stop), platform_pose(&map, *platform)) {
+            (Some(saved), Ok(pose))
+                if *saved == pose
+                    && (site.pos, site.berth, site.walk_pos, site.dir)
+                        == (pose.berth, pose.berth, pose.sidewalk, pose.direction.xy()) =>
             {
                 poses.insert(stop, pose);
             }
             _ if !rail.topology_dirty && rail.lines.keys().any(|&id| {
                 transit.lines.get(id).is_some_and(|line| !line.suspended && line.stops.contains(&stop))
             }) => return Err("Invalid or unauthorized active passenger platform"),
+            // A scan still to come recomputes whatever no longer fits.
             _ => {}
         }
     }
@@ -1567,6 +1800,21 @@ pub(crate) fn validate_rail_snapshot(sim: &Simulation) -> Result<(), &'static st
             return Err("Invalid saved passenger rail run");
         }
     }
+    for (&id, search) in &rail.departures {
+        let lanes = rail.runs.get(&id).filter(|run| run.close_at.is_some()).and_then(|run| {
+            let line = transit.lines.get(run.line)?;
+            let lane = |call: usize| Some(rail.platforms.get(line.stops.get(call)?)?.lane);
+            Some((lane(run.next_call)?, lane((run.next_call + 1) % line.stops.len())?))
+        });
+        if lanes.is_none_or(|(from, to)| {
+            search.kind() != crate::map::PathKind::Rail
+                || !search.belongs_to(&map)
+                || search.start_lane() != from
+                || search.end_lane() != to
+        }) {
+            return Err("Invalid saved passenger rail departure search");
+        }
+    }
     let mut riders = BTreeMap::<TrainID, BTreeSet<HumanID>>::new();
     let mut held_count = 0;
     for (id, human) in sim.world().humans.iter() {
@@ -1628,6 +1876,7 @@ pub(crate) fn validate_rail_snapshot(sim: &Simulation) -> Result<(), &'static st
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::world_command::WorldCommand;
     use common::saveload::{Bincode, Encoder};
 
     fn passenger_rail_loop() -> (Simulation, LineID) {
@@ -1752,7 +2001,7 @@ mod tests {
     }
 
     #[test]
-    fn p8_w2_saved_rail_refresh_scan_resumes_like_the_uninterrupted_run() {
+    fn p8_resume_saved_rail_refresh_scan_like_the_uninterrupted_run() {
         let (mut sim, _) = passenger_rail_loop();
         let mut schedule = Simulation::schedule();
         for _ in 0..5 {
@@ -1773,7 +2022,7 @@ mod tests {
     }
 
     #[test]
-    fn p8_w2_saved_rail_loop_rebuild_resumes_like_the_uninterrupted_run() {
+    fn p8_resume_saved_rail_loop_rebuild_like_the_uninterrupted_run() {
         let (mut sim, line) = passenger_rail_loop();
         let mut schedule = Simulation::schedule();
         for _ in 0..5 {
@@ -1794,25 +2043,368 @@ mod tests {
         RAIL_REFRESH_WORK_OVERRIDE.with(|work| work.set(None));
     }
 
+    /// Restores the default refresh budget when a test ends, even by panic.
+    struct RefreshBudget;
+
+    impl RefreshBudget {
+        fn limit(work: usize) -> Self {
+            RAIL_REFRESH_WORK_OVERRIDE.with(|knob| knob.set(Some(work)));
+            Self
+        }
+    }
+
+    impl Drop for RefreshBudget {
+        fn drop(&mut self) {
+            RAIL_REFRESH_WORK_OVERRIDE.with(|knob| knob.set(None));
+        }
+    }
+
+    fn tick_while(sim: &mut Simulation, limit: usize, mut keep_going: impl FnMut(&Simulation) -> bool) {
+        let mut schedule = Simulation::schedule();
+        for _ in 0..limit {
+            if !keep_going(sim) {
+                return;
+            }
+            sim.tick(&mut schedule, []);
+        }
+        panic!("the awaited state was never reached");
+    }
+
+    fn run_ticks(sim: &mut Simulation, count: usize) {
+        let mut schedule = Simulation::schedule();
+        for _ in 0..count {
+            sim.tick(&mut schedule, []);
+        }
+    }
+
+    fn reloads(sim: &Simulation) -> Result<Simulation, String> {
+        Bincode::decode::<Simulation>(&Bincode::encode(sim).unwrap()).map_err(|error| error.to_string())
+    }
+
+    /// Puts a train of the line at its first platform, as a start would.
+    fn start_train(sim: &mut Simulation, line: LineID) -> TrainID {
+        let (stop, consist) = {
+            let transit = sim.read::<Transit>();
+            let rail = sim.read::<RailTransit>();
+            (transit.lines[line].stops[0], rail.lines[&line].consist.clone())
+        };
+        let platform = sim.read::<RailTransit>().platforms[&stop];
+        let train = spawn_train(sim, &consist, RailWagonKind::Passenger, platform.lane, platform.offset).unwrap();
+        let now = elapsed_ticks(&sim.resources);
+        sim.write::<RailTransit>().runs.insert(
+            train,
+            PassengerRailRun {
+                line,
+                next_call: 0,
+                close_at: Some(Tick(now.0 + 100)),
+                braking_at_berth: false,
+                leg_started: now,
+                call_sequence: 0,
+                slot: Some(now.0),
+            },
+        );
+        train
+    }
+
+    fn first_station(sim: &Simulation, line: LineID) -> BuildingID {
+        let stop = sim.read::<Transit>().lines[line].stops[0];
+        sim.read::<RailTransit>().platforms[&stop].station
+    }
+
+    fn rejections(sim: &Simulation) -> Vec<Rejection> {
+        sim.read::<crate::world_command::CommandOutcomes>()
+            .last
+            .iter()
+            .map(|&(_, reason)| reason)
+            .collect()
+    }
+
     #[test]
-    fn p8_w2_pre_passenger_snapshot_loads_with_empty_passenger_state() {
+    fn p8_resume_idle_rail_work_charge_does_not_outlive_its_tick() {
+        let (mut sim, line) = passenger_rail_loop();
+        sim.apply_commands([&WorldCommand::TransitRemoveLine { line }]);
+        assert!(sim.read::<RailTransit>().lines.is_empty());
+        // The last refresh's cost used to stay behind once service stopped, so a
+        // resumed run (which decodes zero) planned with a larger passenger budget.
+        sim.write::<RailRefresh>().spent = 64;
+        run_ticks(&mut sim, 1);
+        assert_eq!(sim.read::<RailRefresh>().spent, 0);
+    }
+
+    #[test]
+    fn p8_resume_removing_a_line_mid_scan_drops_its_cursor() {
+        let (mut sim, line) = passenger_rail_loop();
+        let _budget = RefreshBudget::limit(40);
+        revalidate_rail(&sim.resources);
+        tick_while(&mut sim, 200, |sim| sim.read::<RailRefresh>().scanning() != Some(line));
+        sim.apply_commands([&WorldCommand::TransitRemoveLine { line }]);
+        assert_eq!(rejections(&sim), []);
+        assert!(sim.read::<RailTransit>().lines.is_empty());
+        let reloaded = reloads(&sim);
+        assert!(reloaded.is_ok(), "{:?}", reloaded.err());
+        run_ticks(&mut sim, 50);
+    }
+
+    #[test]
+    fn p8_resume_editing_a_line_mid_scan_restarts_its_scan_and_build() {
+        let (mut sim, line) = passenger_rail_loop();
+        let _budget = RefreshBudget::limit(40);
+        revalidate_rail(&sim.resources);
+        tick_while(&mut sim, 200, |sim| sim.read::<RailRefresh>().scanning() != Some(line));
+        sim.write::<RailRefresh>().build =
+            Some((line, LoopRefresh { times: vec![7], ..LoopRefresh::default() }));
+        let stops: Vec<_> = sim.read::<Transit>().lines[line].stops.iter().rev().copied().collect();
+        sim.apply_commands([&WorldCommand::TransitEditLine { line, stops }]);
+        assert_eq!(rejections(&sim), []);
+        assert_eq!(sim.read::<RailRefresh>().scanning(), None);
+        assert!(!sim.read::<RailRefresh>().work_in_progress().1);
+        // A cursor left beyond a shorter replacement route must not index past it.
+        sim.write::<RailRefresh>().scan.scanning = Some(line);
+        sim.write::<RailRefresh>().scan.traversal = usize::MAX;
+        run_ticks(&mut sim, 50);
+    }
+
+    #[test]
+    fn p8_resume_reload_cannot_hide_a_restored_connector() {
+        let (mut sim, line) = passenger_rail_loop();
+        let stop = *sim.read::<RailTransit>().platforms.keys().next().unwrap();
+        run_ticks(&mut sim, 3);
+        let intact = sim.read::<RailTransit>().platforms[&stop];
+        // A platform shorter than the minimum fails its connector check.
+        sim.write::<RailTransit>().platforms.get_mut(&stop).unwrap().length = 5.0;
+        revalidate_rail(&sim.resources);
+        tick_while(&mut sim, 100, |sim| {
+            sim.read::<RailRefresh>().dirty || !sim.read::<RailTransit>().pending_lines.is_empty()
+        });
+        assert!(sim.read::<Transit>().lines[line].suspended);
+        assert!(!sim.read::<RailTransit>().poses.contains_key(&stop));
+
+        // Restore the connector and save before the next scan can notice.
+        sim.write::<RailTransit>().platforms.insert(stop, intact);
+        revalidate_rail(&sim.resources);
+        assert_resumes_alike(&mut sim, 400, |sim| !sim.read::<Transit>().lines[line].suspended);
+    }
+
+    #[test]
+    fn p8_rail_station_serving_a_train_cannot_be_demolished() {
+        let (mut sim, line) = passenger_rail_loop();
+        start_train(&mut sim, line);
+        let station = first_station(&sim, line);
+        let quote = crate::souls::demolition::demolition_quote(&sim, station).unwrap().quote;
+        sim.apply_commands([&WorldCommand::MapStartDemolition { site: station, quote }]);
+        assert_eq!(rejections(&sim), [Rejection::OccupiedTrack]);
+        assert_eq!(sim.map().get(station).unwrap().kind, BuildingKind::TrainStation);
+    }
+
+    #[test]
+    fn p8_rail_station_demolition_invalidates_its_platforms() {
+        let (mut sim, line) = passenger_rail_loop();
+        let station = first_station(&sim, line);
+        let quote = crate::souls::demolition::demolition_quote(&sim, station).unwrap().quote;
+        sim.apply_commands([&WorldCommand::MapStartDemolition { site: station, quote }]);
+        assert_eq!(rejections(&sim), []);
+        assert_eq!(sim.map().get(station).unwrap().kind, BuildingKind::SiteRemnant);
+        // Without this the service keeps a platform whose station is gone.
+        assert!(sim.read::<RailTransit>().topology_dirty);
+        tick_while(&mut sim, 400, |sim| sim.read::<RailRefresh>().dirty);
+        assert!(sim.read::<Transit>().lines[line].suspended);
+    }
+
+    #[test]
+    fn p8_rail_water_edits_over_an_exit_are_rejected_and_far_ones_leave_service_alone() {
+        use crate::map::{WaterBasin, WaterEdit};
+
+        let (mut sim, line) = passenger_rail_loop();
+        let train = start_train(&mut sim, line);
+        let stop = sim.read::<Transit>().lines[line].stops[0];
+        let pose = sim.read::<RailTransit>().poses[&stop];
+        let transit = sim.read::<Transit>();
+        sim.write::<RailTransit>().board(train, <HumanID as slotmapd::Key>::null());
+        let rail = sim.read::<RailTransit>();
+        let exits = rail.exit_areas(&transit).unwrap();
+        assert_eq!(exits.len(), 1);
+        let on_exit = (pose.door.xy() - Vec2::splat(1.0), pose.door.xy() + Vec2::splat(1.0));
+        let far = (pose.door.xy() + Vec2::splat(500.0), pose.door.xy() + Vec2::splat(520.0));
+        assert!(overlaps(exits[0].1, on_exit));
+        assert!(!overlaps(exits[0].1, far));
+        drop((rail, transit));
+
+        // A lake far from every platform neither collides with an exit nor
+        // makes the platforms recompute.
+        let lake = WaterEdit::FillLake {
+            basin: WaterBasin::new(&[
+                geom::vec2(100.0, 100.0),
+                geom::vec2(164.0, 100.0),
+                geom::vec2(164.0, 164.0),
+                geom::vec2(100.0, 164.0),
+            ])
+            .unwrap(),
+            level_dm: 0,
+            depth_m: 5.0,
+        };
+        sim.apply_commands([&WorldCommand::EditWater(lake)]);
+        assert_eq!(rejections(&sim), []);
+        assert!(!sim.read::<RailTransit>().topology_dirty);
+    }
+
+    #[test]
+    fn p8_rail_water_guard_protects_the_exit_of_a_train_with_riders() {
+        use crate::map::{WaterBasin, WaterEdit, WaterEditError};
+
+        let (mut sim, line) = passenger_rail_loop();
+        let train = start_train(&mut sim, line);
+        let stop = sim.read::<Transit>().lines[line].stops[0];
+        let pose = sim.read::<RailTransit>().poses[&stop];
+        let station = first_station(&sim, line);
+        let prepare = |sim: &Simulation, centre: Vec2| {
+            let corner = |x: f32, y: f32| centre + geom::vec2(x, y);
+            let edit = WaterEdit::FillLake {
+                basin: WaterBasin::new(&[
+                    corner(-10.0, -10.0),
+                    corner(10.0, -10.0),
+                    corner(10.0, 10.0),
+                    corner(-10.0, 10.0),
+                ])
+                .unwrap(),
+                level_dm: 0,
+                depth_m: 5.0,
+            };
+            sim.map().environment().prepare_water_edit(&edit).unwrap()
+        };
+        let over_exit = prepare(&sim, pose.door.xy());
+        let far = prepare(&sim, geom::vec2(130.0, 130.0));
+        let guard = |sim: &Simulation, prepared| {
+            let (rail, transit) = (sim.read::<RailTransit>(), sim.read::<Transit>());
+            rail.guard_water(&transit, prepared, &mut 1_000_000)
+        };
+
+        // Nobody is aboard yet, so nothing needs protecting.
+        assert_eq!(guard(&sim, &over_exit), Ok(()));
+        sim.write::<RailTransit>().board(train, <HumanID as slotmapd::Key>::null());
+        assert!(matches!(
+            guard(&sim, &over_exit),
+            Err(WaterEditError::TopologyConflict { object: ProjectKind::Building(site), .. }) if site == station
+        ));
+        assert_eq!(guard(&sim, &far), Ok(()));
+        // The projected exit work is metered like the rest of the edit.
+        let (rail, transit) = (sim.read::<RailTransit>(), sim.read::<Transit>());
+        assert_eq!(rail.guard_water(&transit, &far, &mut 0), Err(WaterEditError::Limit));
+        // Terrain edits over the exit are refused the same way.
+        let around = |centre: Vec2| (centre - Vec2::splat(5.0), centre + Vec2::splat(5.0));
+        assert_eq!(
+            rail.guard_terrain(&transit, around(pose.door.xy())),
+            Err(Rejection::OccupiedTrack)
+        );
+        assert_eq!(rail.guard_terrain(&transit, around(geom::vec2(130.0, 130.0))), Ok(()));
+    }
+
+    #[test]
+    fn p8_rail_terraforming_beside_a_platform_recomputes_it() {
+        use crate::map::TerraformKind;
+
+        let (mut sim, line) = passenger_rail_loop();
+        let stop = sim.read::<Transit>().lines[line].stops[0];
+        let door = sim.read::<RailTransit>().poses[&stop].door;
+        sim.apply_commands([&WorldCommand::Terraform {
+            kind: TerraformKind::Elevation,
+            center: door.xy(),
+            radius: 20.0,
+            amount: 3.0,
+            level: 0.0,
+            slope: None,
+        }]);
+        assert_eq!(rejections(&sim), []);
+        assert!(sim.read::<RailTransit>().topology_dirty);
+    }
+
+    #[test]
+    fn p8_rail_authoring_spends_the_batch_work_and_is_rejected_when_it_runs_out() {
+        let (sim, line) = passenger_rail_loop();
+        let (calls, consist) = {
+            let transit = sim.read::<Transit>();
+            let rail = sim.read::<RailTransit>();
+            (transit.lines[line].stops.clone(), rail.lines[&line].consist.clone())
+        };
+        let (map, rail) = (sim.map(), sim.read::<RailTransit>());
+        let mut tiny = 40;
+        assert_eq!(
+            validate_loop(&map, &rail.platforms, &calls, &consist, &mut tiny).err(),
+            Some(Rejection::RoadWorkLimit)
+        );
+        assert_eq!(tiny, 0);
+        let mut plenty = 1_000_000;
+        let route = validate_loop(&map, &rail.platforms, &calls, &consist, &mut plenty).unwrap();
+        assert!(!route.paths.is_empty());
+        // Every platform, route step and expanded successor was paid for.
+        assert!(1_000_000 - plenty >= calls.len() * PLATFORM_REFRESH_WORK + route.paths.len());
+    }
+
+    #[test]
+    fn p8_rail_departure_search_is_metered_saved_and_resumes_alike() {
+        let (mut sim, line) = passenger_rail_loop();
+        let train = start_train(&mut sim, line);
+        // The first call is a hard-closed dwell: nothing else may start a train.
+        sim.write::<Transit>().lines[line].target_vehicles = 1;
+        let _budget = RefreshBudget::limit(4);
+        // Wait for a departure whose route search cannot finish in one tick.
+        tick_while(&mut sim, 3_000, |sim| sim.read::<RailTransit>().searching_departures() == 0);
+        assert_eq!(sim.read::<RailTransit>().runs[&train].next_call, 0);
+        assert_resumes_alike(&mut sim, 600, |sim| {
+            sim.read::<RailTransit>().runs.get(&train).is_none_or(|run| run.next_call == 1)
+        });
+    }
+
+    #[test]
+    fn p8_resume_saved_rail_work_is_proved_against_its_line() {
+        let (mut sim, line) = passenger_rail_loop();
+        let _budget = RefreshBudget::limit(6);
+        let now = elapsed_ticks(&sim.resources);
+        sim.write::<RailTransit>().pending_lines.insert(line, ());
+        sim.write::<Transit>().suspend(line, now);
+        tick_while(&mut sim, 60, |sim| !sim.read::<RailRefresh>().work_in_progress().1);
+        assert!(reloads(&sim).is_ok());
+        let mut tamper = |change: &dyn Fn(&mut LoopRefresh)| {
+            let mut refresh = sim.write::<RailRefresh>();
+            change(&mut refresh.build.as_mut().unwrap().1);
+        };
+        // Progress through a leg's steps needs a leg.
+        tamper(&|build| {
+            build.leg = None;
+            build.stamp_index = 3;
+        });
+        assert!(reloads(&sim).is_err(), "a step cursor without a leg was accepted");
+        tamper(&|build| build.stamp_index = 0);
+        // A train that does not exist cannot be recovering.
+        tamper(&|build| build.recovering = Some(<TrainID as slotmapd::Key>::null()));
+        assert!(reloads(&sim).is_err(), "an unknown recovering train was accepted");
+    }
+
+    /// A snapshot as the stock v0.14.0 build, which had no passenger resources, wrote it.
+    fn stock_pre_passenger_snapshot(keep_passenger_state: bool) -> crate::SimulationDeser {
         let ctx = crate::tests::TestCtx::new_fast();
         let bytes = Bincode::encode(&ctx.g).unwrap();
         let mut older: crate::SimulationDeser = Bincode::decode(&bytes).unwrap();
-        for name in ["passenger_rail", "passenger_journey_stats", "passenger_rail_refresh"] {
-            older.res.remove(name).unwrap();
+        if !keep_passenger_state {
+            for name in ["passenger_rail", "passenger_journey_stats", "passenger_rail_refresh"] {
+                older.res.remove(name).unwrap();
+            }
         }
+        older._header.version = crate::PRE_PASSENGER_VERSION.to_owned();
         older.res.insert(
             "prototype_registry".to_owned(),
-            Bincode::encode(&prototypes::prototypes().pre_passenger_fingerprint()).unwrap(),
+            Bincode::encode(&crate::STOCK_PRE_PASSENGER_REGISTRY).unwrap(),
         );
-        // The release string was shared with the first build that had passengers.
         let mut replay = crate::Replay::default();
-        replay.version = format!("{}+commands.7", crate::VERSION);
+        replay.version = format!("{}+commands.7", crate::PRE_PASSENGER_VERSION);
         older
             .res
             .insert("replay".to_owned(), common::saveload::JSON::encode(&replay).unwrap());
-        let migrated = older.into_sim().unwrap();
+        older
+    }
+
+    #[test]
+    fn p8_w2_pre_passenger_snapshot_loads_with_empty_passenger_state() {
+        let migrated = stock_pre_passenger_snapshot(false).into_sim().unwrap();
         assert!(migrated.read::<RailTransit>().lines.is_empty());
         assert!(migrated.read::<crate::map_dynamic::transit::JourneyStats>().pending_with_work() == 0);
         assert_eq!(migrated.read::<RailRefresh>().work_in_progress(), (false, false));
@@ -1820,16 +2412,32 @@ mod tests {
     }
 
     #[test]
-    fn p8_w2_pre_passenger_snapshot_rejects_current_passenger_resources_with_old_registry() {
-        let ctx = crate::tests::TestCtx::new_fast();
-        let bytes = Bincode::encode(&ctx.g).unwrap();
-        let mut older: crate::SimulationDeser = Bincode::decode(&bytes).unwrap();
-        older.res.insert(
-            "prototype_registry".to_owned(),
-            Bincode::encode(&(prototypes::prototypes().pre_passenger_fingerprint() ^ 1)).unwrap(),
-        );
+    fn p8_pre_passenger_snapshot_rejects_passenger_resources() {
+        // The stock registry never came with passenger state.
         assert!(matches!(
-            older.into_sim().err(),
+            stock_pre_passenger_snapshot(true).into_sim().err(),
+            Some(crate::SaveLoadError::Corrupt { .. })
+        ));
+    }
+
+    #[test]
+    fn p8_pre_passenger_registry_is_the_stock_v0140_registry() {
+        crate::tests::init_test_simulation();
+        assert_eq!(
+            prototypes::prototypes().pre_passenger_fingerprint(),
+            crate::STOCK_PRE_PASSENGER_REGISTRY
+        );
+    }
+
+    #[test]
+    fn p8_snapshot_identity_separates_the_passenger_build_from_stock_v0140() {
+        let ctx = crate::tests::TestCtx::new_fast();
+        let mut dev_build: crate::SimulationDeser = Bincode::decode(&Bincode::encode(&ctx.g).unwrap()).unwrap();
+        assert_ne!(dev_build._header.version, crate::PRE_PASSENGER_VERSION);
+        // The passenger build's registry under the stock label is an unreleased dev save.
+        dev_build._header.version = crate::PRE_PASSENGER_VERSION.to_owned();
+        assert!(matches!(
+            dev_build.into_sim().err(),
             Some(crate::SaveLoadError::PrototypeRegistry)
         ));
     }

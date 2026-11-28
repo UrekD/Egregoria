@@ -1265,7 +1265,15 @@ impl WorldCommand {
             return Some(reason);
         }
         if let MapStartDemolition { site, quote } = *self {
-            let result = if water.demolition_preparations == 0 {
+            // Closing a station takes its platforms away like removing it does.
+            let serving = {
+                let rail = sim.read::<crate::map_dynamic::transit::RailTransit>();
+                !rail.runs.is_empty()
+                    && rail.protects_station(&sim.read::<crate::map_dynamic::Transit>(), site)
+            };
+            let result = if serving {
+                Err(Rejection::OccupiedTrack)
+            } else if water.demolition_preparations == 0 {
                 Err(Rejection::DemolitionWorkLimit)
             } else {
                 water.demolition_preparations -= 1;
@@ -1289,19 +1297,42 @@ impl WorldCommand {
                 Err(WaterEditError::Limit)
             } else {
                 let traffic = sim.read::<crate::transportation::DrivewayTraffic>();
+                let has_platforms = !sim
+                    .read::<crate::map_dynamic::transit::RailTransit>()
+                    .platforms
+                    .is_empty();
                 let mut map = sim.map_mut();
-                if traffic.is_empty() {
+                if traffic.is_empty() && !has_platforms {
                     map.apply_water_edit(edit, &mut sim.zone_grid_mut(), &mut water.remaining)
                 } else {
                     map.environment()
                         .prepare_water_edit(edit)
                         .and_then(|prepared| {
                             traffic.guard_water(&prepared, &mut water.remaining)?;
-                            map.commit_water_edit(
+                            sim.read::<crate::map_dynamic::transit::RailTransit>().guard_water(
+                                &sim.read::<crate::map_dynamic::Transit>(),
+                                &prepared,
+                                &mut water.remaining,
+                            )?;
+                            // The tiles are gone once the edit is committed.
+                            let areas: Vec<_> = if has_platforms && prepared.changed() {
+                                prepared
+                                    .affected_tiles()
+                                    .map(|tile| {
+                                        let corner = tile.corner();
+                                        (corner, tile.center() * 2.0 - corner)
+                                    })
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+                            let outcome = map.commit_water_edit(
                                 prepared,
                                 &mut sim.zone_grid_mut(),
                                 &mut water.remaining,
-                            )
+                            )?;
+                            crate::map_dynamic::transit::platforms_edited(&sim.resources, areas);
+                            Ok(outcome)
                         })
                 }
             };
@@ -1328,6 +1359,14 @@ impl WorldCommand {
                 self.reject(sim, Rejection::WaterWorkLimit);
                 return Some(Rejection::WaterWorkLimit);
             }
+            let area = Self::terraform_area(center, radius, slope);
+            if let Err(reason) = sim
+                .read::<crate::map_dynamic::transit::RailTransit>()
+                .guard_terrain(&sim.read::<crate::map_dynamic::Transit>(), area)
+            {
+                self.reject(sim, reason);
+                return Some(reason);
+            }
             let tick = sim.read::<GameTime>().tick;
             let mut map = sim.map_mut();
             if map.needs_topology_preparation() {
@@ -1346,6 +1385,8 @@ impl WorldCommand {
                 let rejection = result.err().map(Self::terraform_error);
                 if let Some(reason) = rejection {
                     self.reject(sim, reason);
+                } else {
+                    crate::map_dynamic::transit::platforms_edited(&sim.resources, [area]);
                 }
                 return rejection;
             }
@@ -1372,8 +1413,29 @@ impl WorldCommand {
         let rejection = result.err();
         if let Some(reason) = rejection {
             self.reject_unadmitted(sim, reason);
+        } else if let Terraform {
+            center,
+            radius,
+            slope,
+            ..
+        } = *self
+        {
+            crate::map_dynamic::transit::platforms_edited(
+                &sim.resources,
+                [Self::terraform_area(center, radius, slope)],
+            );
         }
         rejection
+    }
+
+    /// The ground a terraform command may reshape.
+    fn terraform_area(center: Vec2, radius: f32, slope: Option<(Vec3, Vec3)>) -> (Vec2, Vec2) {
+        let (mut low, mut high) = (center, center);
+        for point in std::iter::once(center).chain(slope.into_iter().flat_map(|(a, b)| [a.xy(), b.xy()])) {
+            (low, high) = (low.min(point), high.max(point));
+        }
+        let reach = Vec2::splat(radius.max(0.0));
+        (low - reach, high + reach)
     }
 
     fn terraform_error(error: WaterEditError) -> Rejection {
@@ -2669,7 +2731,9 @@ impl WorldCommand {
             MapUpdateIntersectionPolicy { inter, turn, light } => map
                 .prepare_intersection_policy(*inter, *turn, *light)
                 .map_err(Rejection::water_connection_error)?,
-            _ if transit::is_command(self) => transit::validate(sim, self)?,
+            _ if transit::is_command(self) => {
+                transit::validate_with_work(sim, self, budget.road_work_remaining())?
+            }
             _ => {}
         }
         let cost = Self::affordable_cost(sim, Government::checked_action_cost(self, sim))?;

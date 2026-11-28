@@ -6,7 +6,9 @@ use goryak::{
 };
 use prototypes::Money;
 use simulation::economy::TransitStats;
-use simulation::map_dynamic::transit::{JourneyStats, LineJourneyStats, PassengerRailLine, RailTransit};
+use simulation::map_dynamic::transit::{
+    JourneyStats, LineJourneyStats, PassengerRailLine, RailSchedule, RailTransit,
+};
 use simulation::map_dynamic::{LineID, Transit, TransitLine};
 use simulation::world_command::WorldCommand;
 use simulation::Simulation;
@@ -23,12 +25,34 @@ pub(crate) struct PanelState {
     edit: Option<LineID>,
 }
 
+/// What the window shows of a rail line. The line itself also holds the
+/// whole loop's route geometry, which a refresh must not copy.
+struct RailSummary {
+    capacity: usize,
+    missed_slots: u64,
+    retiring: bool,
+    schedule: RailSchedule,
+    pattern_revision: u64,
+}
+
+impl RailSummary {
+    fn of(line: &PassengerRailLine) -> Self {
+        Self {
+            capacity: line.capacity,
+            missed_slots: line.missed_slots,
+            retiring: line.is_retiring(),
+            schedule: line.schedule,
+            pattern_revision: line.pattern_revision,
+        }
+    }
+}
+
 struct LineDetails {
     line: TransitLine,
     running: usize,
     boardings: u64,
     journeys: LineJourneyStats,
-    rail: Option<PassengerRailLine>,
+    rail: Option<RailSummary>,
     rail_aboard: usize,
     rail_full: usize,
 }
@@ -80,7 +104,7 @@ impl super::GUIWindows {
                     running: running.get(&line.id).copied().unwrap_or_default(),
                     boardings: stats.boardings.get(&line.id).copied().unwrap_or_default(),
                     journeys: journeys.line(line.id),
-                    rail: rail.lines.get(&line.id).cloned(),
+                    rail: rail.lines.get(&line.id).map(RailSummary::of),
                     rail_aboard: rail_loads.get(&line.id).map_or(0, |load| load.0),
                     rail_full: rail_loads.get(&line.id).map_or(0, |load| load.1),
                 }));
@@ -193,7 +217,7 @@ fn render_line(details: &LineDetails, commands: &mut Vec<WorldCommand>, can_auth
             ),
         );
         textc(color, format!("{} missed starts", rail.missed_slots));
-        if rail.is_retiring() {
+        if rail.retiring {
             textc(color, "Retiring at the next available platform");
         } else {
             let headway = rail.schedule.headway_ticks;

@@ -135,8 +135,12 @@ const PRE_P7_VERSION: &str = "0.11.1";
 #[cfg(test)]
 const PRE_FIRE_VERSION: &str = "0.12.0";
 const PRE_FLEET_VERSION: &str = "0.13.0";
+/// The stock v0.14.0 release, before passenger journeys and rail.
+const PRE_PASSENGER_VERSION: &str = "0.14.0";
 const STOCK_PRE_FIRE_REGISTRY: u64 = 0x3043_cb34_6553_1b7d;
 const STOCK_PRE_SCALE_REGISTRY: u64 = 0x72b8_f131_c320_71d4;
+/// The effective prototype registry of the stock v0.14.0 build (int-0140 62d3d866).
+const STOCK_PRE_PASSENGER_REGISTRY: u64 = 0xe7b8_f079_dac6_0762;
 const VERSION: &str = include_str!("../../VERSION");
 const PRE_PROPERTY_PARKING_VERSION: &str = "0.12.0+pathpark.1";
 const PROPERTY_PARKING_VERSION: &str = "0.12.0+pathpark.2";
@@ -146,7 +150,11 @@ const PATHPARK_SNAPSHOT_VERSION: &str = "0.12.0+pathpark.4";
 fn has_property_parking(version: &str) -> bool {
     matches!(
         version,
-        VERSION | PROPERTY_PARKING_VERSION | SURFACE_LOT_SNAPSHOT_VERSION | PATHPARK_SNAPSHOT_VERSION
+        VERSION
+            | PRE_PASSENGER_VERSION
+            | PROPERTY_PARKING_VERSION
+            | SURFACE_LOT_SNAPSHOT_VERSION
+            | PATHPARK_SNAPSHOT_VERSION
     )
 }
 
@@ -177,6 +185,7 @@ impl SnapshotSchema {
     fn for_version(version: &str) -> Option<Self> {
         Some(match version {
             VERSION => Self::Current,
+            PRE_PASSENGER_VERSION => Self::PrePassenger,
             PRE_P7_VERSION => Self::P6,
             PRE_ORIGIN_VERSION => Self::PreOrigin,
             PRE_SCALE_VERSION => Self::PreScale,
@@ -194,14 +203,11 @@ impl SnapshotSchema {
         let schema = Self::for_version(version).ok_or_else(|| SaveLoadError::Incompatible {
             version: version.to_owned(),
         })?;
-        // The unreleased P9 Wave 1 build shared the v0.13.0 version string,
-        // and the build before P8 shared the v0.14.0 one.
+        // The unreleased P9 Wave 1 build shared the v0.13.0 version string.
         let schema = if version == PRE_FLEET_VERSION
             && Self::P9Wave1.check_registry(fingerprint).is_ok()
         {
             Self::P9Wave1
-        } else if schema == Self::Current && Self::PrePassenger.check_registry(fingerprint).is_ok() {
-            Self::PrePassenger
         } else {
             schema
         };
@@ -248,7 +254,7 @@ impl SnapshotSchema {
     fn accepts_legacy_replay(self, version: &str, snapshot_version: &str) -> bool {
         match self {
             Self::Current => false,
-            Self::PrePassenger => version.split_once('+') == Some((VERSION, "commands.7")),
+            Self::PrePassenger => version.split_once('+') == Some((PRE_PASSENGER_VERSION, "commands.7")),
             Self::P9Wave1 => version == "0.13.0+commands.3",
             Self::PathPark => version == match snapshot_version {
                 PRE_PROPERTY_PARKING_VERSION => "0.12.0+commands.3",
@@ -2232,10 +2238,16 @@ impl SimulationDeser {
         let version = self._header.version.as_str();
         let schema = SnapshotSchema::for_registry(version, registry)?;
         let has_incidents = schema.has_current_layout() || schema == SnapshotSchema::P9Wave1;
+        // Passenger journeys and rail postdate every other layout, which therefore
+        // never carries them: they load as empty.
+        let has_passengers = schema == SnapshotSchema::Current;
         for (resource, required) in [
             ("service_incidents", has_incidents),
             ("site_remnants", has_incidents),
             ("fire_fleet", schema.has_current_layout()),
+            ("passenger_journey_stats", has_passengers),
+            ("passenger_rail", has_passengers),
+            ("passenger_rail_refresh", has_passengers),
         ] {
             if self.res.contains_key(resource) != required {
                 return Err(corrupt(format!("Unexpected presence or absence of resource {resource}")));
@@ -2278,7 +2290,7 @@ impl SimulationDeser {
                 }
                 let Some(data) = self.res.get(l.name) else {
                     // Passenger journeys and rail postdate every other schema.
-                    let required = (schema == SnapshotSchema::Current
+                    let required = (has_passengers
                         && matches!(
                             l.name,
                             "passenger_journey_stats" | "passenger_rail" | "passenger_rail_refresh"
@@ -2288,7 +2300,10 @@ impl SimulationDeser {
                             && l.name == "property_parking")
                         || (matches!(
                             self._header.version.as_str(),
-                            VERSION | PATHPARK_SNAPSHOT_VERSION | SURFACE_LOT_SNAPSHOT_VERSION
+                            VERSION
+                                | PRE_PASSENGER_VERSION
+                                | PATHPARK_SNAPSHOT_VERSION
+                                | SURFACE_LOT_SNAPSHOT_VERSION
                         ) && l.name == "surface_lots");
                     if l.optional && !required {
                         continue;

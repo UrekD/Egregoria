@@ -107,7 +107,7 @@ fn assert_same_trajectory(live: &mut Simulation, resumed: &mut Simulation, ticks
 }
 
 #[test]
-fn p8_w2_saved_passenger_search_resumes_like_the_uninterrupted_run() {
+fn p8_resume_saved_passenger_search_like_the_uninterrupted_run() {
     PASSENGER_WORK_OVERRIDE.with(|work| work.set(Some(3)));
     let (mut ctx, _, rider) = loop_with_eight_stops();
     let mut deferred_at = None;
@@ -124,4 +124,37 @@ fn p8_w2_saved_passenger_search_resumes_like_the_uninterrupted_run() {
     assert_same_trajectory(&mut ctx.g, &mut resumed, 600);
     assert!(ctx.g.get(rider).unwrap().router.cur_step().is_some());
     PASSENGER_WORK_OVERRIDE.with(|work| work.set(None));
+}
+
+#[test]
+fn p8_resume_pending_trip_times_out_into_a_plain_route() {
+    struct NoWork;
+    impl Drop for NoWork {
+        fn drop(&mut self) {
+            PASSENGER_WORK_OVERRIDE.with(|work| work.set(None));
+        }
+    }
+    // No work is ever granted, so the search can only end at its deadline.
+    PASSENGER_WORK_OVERRIDE.with(|work| work.set(Some(0)));
+    let _reset = NoWork;
+    let (mut ctx, _, rider) = loop_with_eight_stops();
+    for _ in 0..200 {
+        ctx.tick_fast();
+        if ctx.g.read::<JourneyStats>().pending_searches() > 0 {
+            break;
+        }
+    }
+    assert_eq!(ctx.g.read::<JourneyStats>().pending_searches(), 1);
+    assert!(ctx.g.get(rider).unwrap().router.cur_step().is_none());
+    for _ in 0..transit::PENDING_DEADLINE_TICKS + 100 {
+        ctx.tick_fast();
+        let now = transit::elapsed_ticks(ctx.g.world_res().1);
+        let age = ctx.g.read::<JourneyStats>().oldest_pending_age(now);
+        assert!(age <= transit::PENDING_DEADLINE_TICKS, "a search stayed pending for {age} ticks");
+    }
+    assert_eq!(ctx.g.read::<JourneyStats>().pending_searches(), 0);
+    assert!(
+        ctx.g.get(rider).unwrap().router.cur_step().is_some(),
+        "the trip was left waiting for transit past its deadline"
+    );
 }

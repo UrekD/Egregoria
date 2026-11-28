@@ -1291,7 +1291,15 @@ fn pathpark_wave3_accepts_parent_snapshot_and_uses_new_protocol() {
     let mut saved: crate::SimulationDeser = Bincode::decode(&current).unwrap();
     assert_eq!(saved._header.version, crate::VERSION);
     saved._header.version = crate::PROPERTY_PARKING_VERSION.to_owned();
-    for name in ["surface_lots", "service_incidents", "site_remnants", "fire_fleet"] {
+    for name in [
+        "surface_lots",
+        "service_incidents",
+        "site_remnants",
+        "fire_fleet",
+        "passenger_journey_stats",
+        "passenger_rail",
+        "passenger_rail_refresh",
+    ] {
         saved.res.remove(name);
     }
     let registry = prototypes::prototypes().pathpark_fingerprint();

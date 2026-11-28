@@ -389,6 +389,8 @@ pub(crate) fn ruin_site(
     if !super::lifecycle::close_site(sim, site, cause) {
         return Err(Rejection::InvalidBuilding);
     }
+    // A station that closes can no longer serve the platforms bound to it.
+    crate::map_dynamic::transit::station_closed(&sim.resources, site);
     sim.write::<SiteRemnants>().sites.insert(
         site,
         SiteRemnant {

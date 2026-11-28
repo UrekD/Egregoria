@@ -1016,7 +1016,7 @@ fn p7_snapshot_discards_active_or_nonempty_p6_replay() {
 fn hotfix_release_rejects_old_replays_and_loads_their_snapshots() {
     let sim = crate::tests::TestCtx::new().g;
     let registry = crate::STOCK_PRE_FIRE_REGISTRY;
-    assert_eq!(replay_version(), "0.14.0+commands.8");
+    assert_eq!(replay_version(), "0.14.1+commands.8");
     for release in ["0.12.0", "0.12.9", "0.13.0", "0.13.1"] {
         let mut prior = Replay {
             version: format!("{release}+commands.2"),
@@ -1065,12 +1065,12 @@ fn hotfix_release_rejects_old_replays_and_loads_their_snapshots() {
 
 #[cfg(test)]
 #[test]
-fn pre_passenger_snapshot_of_the_current_release_discards_its_recording() {
+fn pre_passenger_snapshot_of_the_stock_release_discards_its_recording() {
     let sim = crate::tests::TestCtx::new().g;
-    let registry = prototypes::prototypes().pre_passenger_fingerprint();
+    let registry = crate::STOCK_PRE_PASSENGER_REGISTRY;
     assert_ne!(registry, prototypes::prototypes().fingerprint());
     let mut prior = Replay {
-        version: format!("{}+commands.7", crate::VERSION),
+        version: format!("{}+commands.7", crate::PRE_PASSENGER_VERSION),
         enabled: true,
         registry: Some(registry),
         ..Replay::default()
@@ -1085,7 +1085,7 @@ fn pre_passenger_snapshot_of_the_current_release_discards_its_recording() {
     let header = crate::RegistrySlotSnapshotHeader {
         slot: crate::SlotSnapshotHeader {
             magic: crate::REGISTRY_SLOT_MAGIC,
-            version: crate::VERSION.to_owned(),
+            version: crate::PRE_PASSENGER_VERSION.to_owned(),
             revision,
         },
         registry,
@@ -1097,7 +1097,9 @@ fn pre_passenger_snapshot_of_the_current_release_discards_its_recording() {
     resources.insert("prototype_registry".into(), common::saveload::Bincode::encode(&registry).unwrap());
     resources.insert("replay".to_owned(), bytes);
     let payload = crate::SimulationSer {
-        header: crate::SaveHeader::current(),
+        header: crate::SaveHeader {
+            version: crate::PRE_PASSENGER_VERSION.to_owned(),
+        },
         world: &sim.world,
         res: resources,
     };

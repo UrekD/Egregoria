@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap};
 
 use geom::{Transform, Vec3};
 use prototypes::{Tick, DELTA, TICKS_PER_REALTIME_SECOND};
@@ -584,12 +585,11 @@ pub fn transit_board_update(world: &mut World, resources: &mut Resources) {
         }
     });
 
-    let mut queues: BTreeMap<_, VecDeque<_>> = queues
+    // Boarding takes the longest waiters first. A heap leaves the cohort of a
+    // stop unsorted and only orders the riders a vehicle actually takes.
+    let mut queues: BTreeMap<_, BinaryHeap<Reverse<(Tick, HumanID)>>> = queues
         .into_iter()
-        .map(|(stop, mut queue)| {
-            queue.sort_unstable();
-            (stop, queue.into())
-        })
+        .map(|(stop, queue)| (stop, queue.into_iter().map(Reverse).collect()))
         .collect();
     for (vehicle, at) in service {
         if let ServiceVehicle::Bus(bus) = vehicle {
@@ -605,15 +605,15 @@ pub fn transit_board_update(world: &mut World, resources: &mut Resources) {
         }
         let queue = queues.get_mut(&(at.line, at.stop)).unwrap();
         let mut remaining = at.remaining;
-        let mut other_calls = VecDeque::new();
+        let mut other_calls = Vec::new();
         while remaining < at.capacity {
-            let Some((since, id)) = queue.pop_front() else {
+            let Some(Reverse((since, id))) = queue.pop() else {
                 break;
             };
             if resources.read::<super::JourneyStats>().boarding_ordinal(id)
                 .is_some_and(|ordinal| ordinal != at.occurrence.ordinal)
             {
-                other_calls.push_back((since, id));
+                other_calls.push(Reverse((since, id)));
                 continue;
             }
             world.edit_human(id, |human| {
@@ -658,9 +658,7 @@ pub fn transit_board_update(world: &mut World, resources: &mut Resources) {
                 human.router.trip_mode = TripProgress::RodeTransit;
             });
         }
-        while let Some(waiter) = other_calls.pop_back() {
-            queue.push_front(waiter);
-        }
+        queue.extend(other_calls);
     }
 }
 
