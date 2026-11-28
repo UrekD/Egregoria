@@ -715,7 +715,8 @@ mod pathpark_driveway {
                 road.width * 0.5 + 20.0,
             );
             let env = map.environment();
-            if !map.authorize_driveway_pad(&footprint.corners)
+            let mut pad_work = crate::map::building_parking::DRIVEWAY_PAD_WORK;
+            if !map.authorize_driveway_pad(&footprint.corners, &mut pad_work)
                 || map
                     .spatial_map()
                     .query(

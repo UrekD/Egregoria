@@ -26,6 +26,16 @@ const CAR_RADIUS: f32 = 2.25;
 const MAX_SITES: usize = 65_536;
 const MAX_LIVE_CLAIMS: usize = 262_144;
 const MOUTH_SPACING_CM: u32 = 1_500;
+/// Land and spatial-cell work one property parking layout or proof driveway
+/// may spend authorizing its pads; a layout that needs more is not offered.
+pub(crate) const DRIVEWAY_PAD_WORK: usize = crate::map::MAX_WATER_BATCH_WORK / 4;
+/// Work a load may spend rebuilding every surface lot's footprint, layout and
+/// geometry.
+pub(crate) const SURFACE_LOAD_POOL: usize = 16 * crate::map::MAX_WATER_BATCH_WORK;
+/// Work one lot may cost to place. Loading it again costs no more, so placing
+/// at most `MAX_SURFACE_LOTS` of them always fits the load pool.
+pub(crate) const MAX_SURFACE_LOT_WORK: usize = crate::map::MAX_WATER_BATCH_WORK / 16;
+pub(crate) const MAX_SURFACE_LOTS: usize = SURFACE_LOAD_POOL / MAX_SURFACE_LOT_WORK;
 
 pub(crate) fn bounded_parking_map<'de, D, K, V, const LIMIT: usize>(
     deserializer: D,
@@ -190,6 +200,11 @@ pub(super) struct SurfaceGeometry {
 }
 
 impl ParkingLayout {
+    /// Work to rebuild the lot's stall motion geometry.
+    pub(super) fn surface_geometry_work(&self) -> usize {
+        self.paths.len() * usize::from(MOTION_TICKS + 1) * 4
+    }
+
     pub(super) fn surface_geometry(&self, pad: LotFootprint) -> SurfaceGeometry {
         let apron = self
             .paths
@@ -481,6 +496,7 @@ impl LayoutDraft {
         let mut bounds = self.parcel.bbox();
         let mut masks = BTreeSet::new();
         let environment = map.environment();
+        let mut pad_work = DRIVEWAY_PAD_WORK;
 
         for slot in 0..path_count {
             // A rear aisle can serve successive spaces farther into the parcel.
@@ -526,7 +542,10 @@ impl LayoutDraft {
                 {
                     return Err("parking sweep crosses water or uneven ground");
                 }
-                if !map.authorize_driveway_pad(&OBB::new(xy, direction, 2.5, 2.5).corners) {
+                if !map.authorize_driveway_pad(
+                    &OBB::new(xy, direction, 2.5, 2.5).corners,
+                    &mut pad_work,
+                ) {
                     return Err("parking sweep lacks land access");
                 }
                 if self
@@ -1562,11 +1581,8 @@ impl BuildingParking {
                 let pad = map
                     .surface_lot_footprint(id)
                     .expect("surface parking footprint checked during restore");
-                crate::map::spend_water_work(
-                    work,
-                    site.layout.paths.len() * usize::from(MOTION_TICKS + 1) * 4,
-                )
-                .map_err(|_| "surface parking load work limit exceeded")?;
+                crate::map::spend_water_work(work, site.layout.surface_geometry_work())
+                    .map_err(|_| "surface parking load work limit exceeded")?;
                 let geometry = site.layout.surface_geometry(pad);
                 match map.verify_surface_stalls(id, &geometry.stalls) {
                     Some(true) => (),

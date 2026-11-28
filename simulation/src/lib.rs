@@ -2375,7 +2375,7 @@ impl SimulationDeser {
             .map_err(|reason| corrupt(reason.to_owned()))?;
         sim.map_mut().migrated_roundabout_paths.clear();
         sim.write::<transit::Transit>().rebuild_berth_index();
-        let mut surface_work = 16 * map::MAX_WATER_BATCH_WORK;
+        let mut surface_work = map::building_parking::SURFACE_LOAD_POOL;
         sim.read::<crate::transportation::DrivewayTraffic>()
             .properties
             .restore_surface_footprints(&mut sim.map_mut(), &mut surface_work)

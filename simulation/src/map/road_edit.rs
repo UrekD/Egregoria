@@ -11,6 +11,7 @@ use geom::{PolyLine3, AABB};
 use prototypes::Money;
 use serde::{Deserialize, Serialize};
 use slotmapd::Key;
+use std::collections::{BTreeSet, VecDeque};
 
 const MAX_PROFILE_POINTS: usize = 65_536;
 const MAX_LANES: usize = 32;
@@ -858,6 +859,76 @@ fn prepare_same_width_directions(
     )))
 }
 
+/// Driving lanes reachable from `seeds` along allowed turns, following the
+/// traffic direction when `forward` and against it otherwise. Seeds in
+/// `removed`, and lanes only reachable through them, are left out.
+fn lane_flood(
+    map: &Map,
+    seeds: impl IntoIterator<Item = LaneID>,
+    removed: &[LaneID],
+    forward: bool,
+    budget: &mut PrepareBudget,
+) -> Result<BTreeSet<LaneID>, Rejection> {
+    let mut visited: BTreeSet<_> = seeds
+        .into_iter()
+        .filter(|lane| !removed.contains(lane))
+        .collect();
+    let mut frontier: VecDeque<_> = visited.iter().copied().collect();
+    while let Some(lane) = frontier.pop_front() {
+        budget.spend_road_work(1)?;
+        let data = map.get(lane).ok_or(Rejection::MissingReference)?;
+        let joint = map
+            .get(if forward { data.dst } else { data.src })
+            .ok_or(Rejection::MissingReference)?;
+        for turn in joint.raw_turns() {
+            budget.spend_road_work(1)?;
+            let (near, far) = if forward {
+                (turn.id.src, turn.id.dst)
+            } else {
+                (turn.id.dst, turn.id.src)
+            };
+            if near != lane
+                || turn.kind != super::TurnKind::Driving
+                || removed.contains(&far)
+                || !map.allows_turn(turn.id)
+            {
+                continue;
+            }
+            if visited.insert(far) {
+                frontier.push_back(far);
+            }
+        }
+    }
+    Ok(visited)
+}
+
+/// The part of the driving graph a path can only cross by way of a removed lane.
+struct RemovedScope {
+    /// Lanes that can reach a removed lane, the removed lanes included.
+    upstream: BTreeSet<LaneID>,
+    /// Lanes a removed lane can reach, the removed lanes included.
+    downstream: BTreeSet<LaneID>,
+}
+
+impl RemovedScope {
+    fn new(map: &Map, removed: &[LaneID], budget: &mut PrepareBudget) -> Result<Self, Rejection> {
+        let seeds = || removed.iter().copied();
+        Ok(Self {
+            upstream: lane_flood(map, seeds(), &[], false, budget)?,
+            downstream: lane_flood(map, seeds(), &[], true, budget)?,
+        })
+    }
+
+    /// Whether a route from `from` to `to` can use a removed lane.
+    fn may_touch(&self, from: LaneID, to: LaneID) -> bool {
+        self.upstream.contains(&from) && self.downstream.contains(&to)
+    }
+}
+
+/// Floods once the checks below cover this many routes; fewer routes are
+/// cheaper to search one by one.
+const SCOPED_ROUTE_CHECKS: usize = 8;
+
 fn service_path_survives(
     map: &Map,
     from: (LaneID, f32),
@@ -865,8 +936,6 @@ fn service_path_survives(
     removed: &[LaneID],
     budget: &mut PrepareBudget,
 ) -> Result<bool, Rejection> {
-    use std::collections::{BTreeSet, VecDeque};
-
     if removed.contains(&from.0) || removed.contains(&to.0) {
         return Ok(false);
     }
@@ -899,6 +968,91 @@ fn service_path_survives(
     Ok(false)
 }
 
+/// Fails with `BusyConflict` when the removal would cut a route between two
+/// driving lanes that is open now. Routes that were already closed are not
+/// the edit's doing.
+fn verify_service_routes(
+    sim: &Simulation,
+    map: &Map,
+    removed: &[LaneID],
+    budget: &mut PrepareBudget,
+) -> Result<(), Rejection> {
+    let transit = sim.read::<crate::map_dynamic::Transit>();
+    let mut legs = BTreeSet::new();
+    for line in transit.lines.values().filter(|line| !line.suspended) {
+        budget.spend_road_work(line.stops.len())?;
+        for (&from, &to) in line.stops.iter().zip(line.stops.iter().cycle().skip(1)) {
+            let lanes = transit
+                .stored_stop_lane(from)
+                .zip(transit.stored_stop_lane(to));
+            if let Some(((from, from_at), (to, to_at))) = lanes {
+                legs.insert(((from, from_at.to_bits()), (to, to_at.to_bits())));
+            }
+        }
+    }
+    // Company trucks and freight stations route between the lanes nearest
+    // their doors.
+    let world = sim.world();
+    let mut depots = BTreeSet::new();
+    let companies = world
+        .companies
+        .values()
+        .map(|company| company.comp.building);
+    let stations = world
+        .freight_stations
+        .values()
+        .map(|station| station.f.building);
+    for building in companies.chain(stations) {
+        budget.spend_road_work(16)?;
+        if let Some(door) = map.buildings().get(building).map(|b| b.door_pos) {
+            if let Some(lane) = map.nearest_lane(door, LaneKind::Driving, Some(100.0)) {
+                depots.insert(lane);
+            }
+        }
+    }
+    let routes = legs.len() + depots.len() * depots.len().saturating_sub(1);
+    if routes == 0 {
+        return Ok(());
+    }
+    // Routes that cannot cross the edited road need no search of their own.
+    let scope = if routes >= SCOPED_ROUTE_CHECKS {
+        Some(RemovedScope::new(map, removed, budget)?)
+    } else {
+        None
+    };
+    let may_touch = |from, to| scope.as_ref().is_none_or(|scope| scope.may_touch(from, to));
+    for ((from, from_at), (to, to_at)) in legs {
+        if !may_touch(from, to) {
+            continue;
+        }
+        let (from, to) = ((from, f32::from_bits(from_at)), (to, f32::from_bits(to_at)));
+        if !service_path_survives(map, from, to, removed, budget)?
+            && service_path_survives(map, from, to, &[], budget)?
+        {
+            return Err(Rejection::BusyConflict);
+        }
+    }
+    for &from in &depots {
+        let lost: Vec<_> = depots
+            .iter()
+            .copied()
+            .filter(|&to| to != from && may_touch(from, to))
+            .collect();
+        if lost.is_empty() {
+            continue;
+        }
+        let open = lane_flood(map, [from], removed, true, budget)?;
+        let lost: Vec<_> = lost.into_iter().filter(|to| !open.contains(to)).collect();
+        if !lost.is_empty() {
+            let all = lane_flood(map, [from], &[], true, budget)?;
+            if lost.iter().any(|to| all.contains(to)) {
+                return Err(Rejection::BusyConflict);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn verify_direction_handoff(
     sim: &Simulation,
     road: &Road,
@@ -917,19 +1071,8 @@ fn verify_direction_handoff(
         }
     }
     let map = sim.map();
-    for line in transit.lines.values().filter(|line| !line.suspended) {
-        budget.spend_road_work(line.stops.len())?;
-        for (&from, &to) in line.stops.iter().zip(line.stops.iter().cycle().skip(1)) {
-            let Some((from, to)) = transit.stored_stop_lane(from).zip(transit.stored_stop_lane(to)) else {
-                continue;
-            };
-            if !service_path_survives(&map, from, to, removed, budget)?
-                && service_path_survives(&map, from, to, &[], budget)?
-            {
-                return Err(Rejection::BusyConflict);
-            }
-        }
-    }
+    drop(transit);
+    verify_service_routes(sim, &map, removed, budget)?;
     let vehicles = &sim.world().vehicles;
     budget.spend_road_work(vehicles.len())?;
     let affected = |kind| match kind {

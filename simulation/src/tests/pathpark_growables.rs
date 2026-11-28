@@ -1656,3 +1656,447 @@ fn pathpark_wave3_surface_lot_allows_neighbor_path_removal_with_unchanged_clip()
     let restored: crate::Simulation = Bincode::decode(&Bincode::encode(&ctx.g).unwrap()).unwrap();
     assert_eq!(restored.hashes(), ctx.g.hashes());
 }
+
+/// A surface lot on the straight frontage road with a one-way neighbour that
+/// leaves the frontage's far junction.
+fn surface_lot_beside_neighbor(
+    ctx: &mut TestCtx,
+    neighbor_pattern: &crate::map::LanePattern,
+) -> (crate::map::RoadID, crate::map::RoadID) {
+    use crate::map::building_parking::{
+        parking_entrance_near, LotFrame, LotMouth, MouthUse, SurfaceLotDraft,
+    };
+    use crate::map::{MapProject, ProjectKind};
+    use crate::world_command::{CommandOutcomes, WorldCommand};
+
+    ctx.build_roads(&[vec3(75., 100., 0.), vec3(450., 100., 0.)]);
+    let (frontage, from) = {
+        let map = ctx.g.map();
+        let frontage = parking_entrance_near(&map, vec3(245., 115., 0.))
+            .unwrap()
+            .road;
+        let road = map.get(frontage).unwrap();
+        let joint = map.get(road.dst).unwrap();
+        (
+            road.id,
+            MapProject {
+                kind: ProjectKind::Intersection(joint.id),
+                pos: joint.pos,
+            },
+        )
+    };
+    let neighbor = ctx
+        .g
+        .map_mut()
+        .make_connection(
+            from,
+            MapProject::ground(vec3(450., 280., 0.)),
+            None,
+            neighbor_pattern,
+        )
+        .unwrap()
+        .1;
+    let at = parking_entrance_near(&ctx.g.map(), vec3(245., 115., 0.)).unwrap();
+    assert_eq!(at.road, frontage);
+    let draft = SurfaceLotDraft {
+        frame: LotFrame::Curb(at),
+        width_blocks: 3,
+        mouths: [
+            Some(LotMouth {
+                at,
+                mode: MouthUse::Both,
+            }),
+            None,
+        ],
+        foot_gate: None,
+    };
+    let (quote, _) = ctx.g.quote_surface_lot(draft).unwrap();
+    ctx.g
+        .apply_commands([&WorldCommand::MapPlaceParkingLot { draft, quote }]);
+    assert!(ctx
+        .g
+        .read::<CommandOutcomes>()
+        .parking_lot(0)
+        .unwrap()
+        .is_ok());
+    (frontage, neighbor)
+}
+
+#[test]
+fn pathpark_fu_surface_lot_denies_frontage_upgrade() {
+    use crate::map::road_edit::{preview_road_upgrade, road_edit_stamp, RoadUpgrade};
+    use crate::map::{LanePatternBuilder, SmallRoadPreset};
+    use crate::world_command::{PrepareBudget, Rejection};
+
+    let mut ctx = TestCtx::new();
+    let pat = SmallRoadPreset::LocalOneWay {
+        curb_parking: false,
+    }
+    .lane_pattern();
+    let (frontage, _) = surface_lot_beside_neighbor(&mut ctx, &pat);
+    let before = ctx.g.hashes();
+    let mut budget = PrepareBudget::for_preview(1_000_000);
+    let expected = road_edit_stamp(&ctx.g, frontage, &mut budget).unwrap();
+    let change = RoadUpgrade::Replace(LanePatternBuilder::new().one_way(true).build());
+    assert_eq!(
+        preview_road_upgrade(&ctx.g, frontage, expected, &change, &mut budget).err(),
+        Some(Rejection::ParkingLotAccess),
+    );
+    assert_eq!(ctx.g.hashes(), before);
+}
+
+#[test]
+fn pathpark_fu_surface_lot_denies_neighbor_removal_that_reclips_frontage() {
+    use crate::map::SmallRoadPreset;
+    use crate::world_command::{CommandOutcomes, Rejection, WorldCommand};
+
+    let mut ctx = TestCtx::new();
+    let pat = SmallRoadPreset::LocalOneWay {
+        curb_parking: false,
+    }
+    .lane_pattern();
+    let (frontage, neighbor) = surface_lot_beside_neighbor(&mut ctx, &pat);
+    let before = ctx.g.hashes();
+    ctx.g
+        .apply_commands([&WorldCommand::MapRemoveRoad(neighbor)]);
+    assert_eq!(
+        ctx.g.read::<CommandOutcomes>().last,
+        [("MapRemoveRoad", Rejection::ParkingLotAccess)]
+    );
+    assert!(ctx.g.map().get(neighbor).is_some());
+    assert!(ctx.g.map().get(frontage).is_some());
+    assert_eq!(ctx.g.hashes(), before);
+}
+
+#[test]
+fn pathpark_fu_surface_lot_denies_neighbor_replacement_that_reclips_frontage() {
+    use crate::map::road_edit::{preview_road_upgrade, road_edit_stamp, RoadUpgrade};
+    use crate::map::{LanePatternBuilder, SmallRoadPreset};
+    use crate::world_command::{PrepareBudget, Rejection};
+
+    let mut ctx = TestCtx::new();
+    let pat = SmallRoadPreset::LocalOneWay {
+        curb_parking: false,
+    }
+    .lane_pattern();
+    let (_, neighbor) = surface_lot_beside_neighbor(&mut ctx, &pat);
+    let before = ctx.g.hashes();
+    let mut budget = PrepareBudget::for_preview(1_000_000);
+    let expected = road_edit_stamp(&ctx.g, neighbor, &mut budget).unwrap();
+    let change = RoadUpgrade::Replace(
+        LanePatternBuilder::new()
+            .n_lanes(3)
+            .speed_limit(13.0)
+            .build(),
+    );
+    assert_eq!(
+        preview_road_upgrade(&ctx.g, neighbor, expected, &change, &mut budget).err(),
+        Some(Rejection::ParkingLotAccess),
+    );
+    assert_eq!(ctx.g.hashes(), before);
+}
+
+/// A one-way local loop whose first road is the reversible one. `size` is the
+/// loop's extent from `origin`.
+fn local_loop(ctx: &TestCtx, origin: geom::Vec3, size: geom::Vec2) -> [crate::map::RoadID; 4] {
+    use crate::map::{MapProject, ProjectFilter, SmallRoadPreset};
+
+    let mut map = ctx.g.map_mut();
+    let a = origin;
+    let b = origin + vec3(size.x, 0., 0.);
+    let c = origin + vec3(size.x, size.y, 0.);
+    let d = origin + vec3(0., size.y, 0.);
+    let pat = SmallRoadPreset::LocalOneWay { curb_parking: true }.lane_pattern();
+    let ab = map
+        .make_connection(MapProject::ground(a), MapProject::ground(b), None, &pat)
+        .unwrap()
+        .1;
+    let mut link = |from, to| {
+        let from = map.project(from, 0.0, ProjectFilter::INTER);
+        let to = map.project(to, 0.0, ProjectFilter::INTER);
+        map.make_connection(from, to, None, &pat).unwrap().1
+    };
+    let bc = link(b, c);
+    let cd = link(c, d);
+    let da = link(d, a);
+    [ab, bc, cd, da]
+}
+
+fn place_factory(ctx: &mut TestCtx, pos: geom::Vec2) -> crate::CompanyID {
+    use crate::map::BuildingKind;
+    use crate::souls::goods_company::company_soul;
+    use crate::world_command::{CommandOutcomes, WorldCommand};
+    use crate::SoulID;
+    use geom::OBB;
+    use prototypes::GoodsCompanyID;
+
+    let proto = GoodsCompanyID::new("flour-factory").prototype();
+    ctx.g
+        .apply_commands([&WorldCommand::MapBuildSpecialBuilding {
+            pos: OBB::new(pos, vec2(1.0, 0.0), 20.0, 20.0),
+            kind: BuildingKind::GoodsCompany(proto.id),
+            gen: proto.bgen,
+            zone: None,
+            connected_road: None,
+        }]);
+    assert_eq!(ctx.g.read::<CommandOutcomes>().accepted, [0]);
+    let building = ctx
+        .g
+        .map()
+        .buildings()
+        .iter()
+        .filter(|(_, b)| b.obb.center() == pos)
+        .map(|(id, _)| id)
+        .next()
+        .unwrap();
+    let Some(SoulID::GoodsCompany(company)) = company_soul(&mut ctx.g, building, proto.id) else {
+        panic!("unable to create company");
+    };
+    company
+}
+
+fn reverse_preview(
+    ctx: &TestCtx,
+    road: crate::map::RoadID,
+    work: usize,
+) -> (Result<(), crate::world_command::Rejection>, usize) {
+    use crate::map::road_edit::{preview_road_upgrade, road_edit_stamp, RoadUpgrade};
+    use crate::world_command::PrepareBudget;
+
+    let mut budget = PrepareBudget::for_preview(1_000_000);
+    let expected = road_edit_stamp(&ctx.g, road, &mut budget).unwrap();
+    let mut budget = PrepareBudget::for_preview(work);
+    let start = *budget.road_work_remaining();
+    let result = preview_road_upgrade(
+        &ctx.g,
+        road,
+        expected,
+        &RoadUpgrade::ReverseOneWay,
+        &mut budget,
+    )
+    .map(|_| ());
+    (result, start - *budget.road_work_remaining())
+}
+
+#[test]
+fn pathpark_fu_local_reversal_keeps_company_routes() {
+    use crate::world_command::Rejection;
+
+    let mut ctx = TestCtx::new();
+    ctx.g = crate::Simulation::new_authored_flat(1, 0).unwrap();
+    let [reversible, ..] = local_loop(&ctx, vec3(75., 100., 0.), vec2(350., 265.));
+    // One company beside each of the two roads that only the reversible road
+    // connects in this direction.
+    place_factory(&mut ctx, vec2(380., 230.));
+    place_factory(&mut ctx, vec2(120., 230.));
+
+    let before = ctx.g.hashes();
+    assert_eq!(
+        reverse_preview(&ctx, reversible, 1_000_000).0,
+        Err(Rejection::BusyConflict)
+    );
+    assert_eq!(ctx.g.hashes(), before);
+}
+
+#[test]
+fn pathpark_fu_local_reversal_allows_company_routes_with_a_bypass() {
+    use crate::map::{MapProject, ProjectFilter, SmallRoadPreset};
+
+    let mut ctx = TestCtx::new();
+    ctx.g = crate::Simulation::new_authored_flat(1, 0).unwrap();
+    let [reversible, ..] = local_loop(&ctx, vec3(75., 100., 0.), vec2(350., 265.));
+    {
+        // A second way from the loop's first corner to its second.
+        let mut map = ctx.g.map_mut();
+        let pat = SmallRoadPreset::LocalOneWay { curb_parking: true }.lane_pattern();
+        let detour = MapProject::ground(vec3(250., 30., 0.));
+        let [a, b] = [vec3(75., 100., 0.), vec3(425., 100., 0.)];
+        let a = map.project(a, 0.0, ProjectFilter::INTER);
+        let b = map.project(b, 0.0, ProjectFilter::INTER);
+        map.make_connection(a, detour, None, &pat).unwrap();
+        let detour = map.project(detour.pos, 0.0, ProjectFilter::ALL);
+        map.make_connection(detour, b, None, &pat).unwrap();
+    }
+    place_factory(&mut ctx, vec2(380., 230.));
+    place_factory(&mut ctx, vec2(120., 230.));
+
+    assert_eq!(reverse_preview(&ctx, reversible, 1_000_000).0, Ok(()));
+}
+
+#[test]
+fn pathpark_fu_unrelated_transit_lines_do_not_spend_the_edit_budget() {
+    use crate::map::LaneKind;
+    use crate::map_dynamic::Transit;
+    use crate::world_command::{CommandOutcomes, Rejection, WorldCommand};
+
+    let build = |lines: bool| {
+        let mut ctx = TestCtx::new();
+        ctx.g = crate::Simulation::new_authored_flat(1, 0).unwrap();
+        let [reversible, ..] = local_loop(&ctx, vec3(75., 100., 0.), vec2(350., 265.));
+        if lines {
+            // A second loop with no connection to the edited one.
+            let others = local_loop(&ctx, vec3(75., 500., 0.), vec2(350., 265.));
+            let stops: Vec<_> = {
+                let map = ctx.g.map();
+                others
+                    .iter()
+                    .flat_map(|&road| {
+                        let lane = map
+                            .get(road)
+                            .unwrap()
+                            .lanes_iter()
+                            .find_map(|(id, kind)| {
+                                (kind == LaneKind::Driving).then(|| map.get(id).unwrap())
+                            })
+                            .unwrap();
+                        [0.2, 0.4, 0.6, 0.8].map(|fraction| {
+                            let (pos, dir) =
+                                lane.points.point_dir_along(lane.points.length() * fraction);
+                            WorldCommand::TransitAddStop { pos, dir: dir.xy() }
+                        })
+                    })
+                    .collect()
+            };
+            ctx.g.apply_commands(&stops);
+            assert_eq!(ctx.g.read::<CommandOutcomes>().accepted.len(), stops.len());
+            let ids: Vec<_> = ctx.g.read::<Transit>().stops.keys().collect();
+            let mut creates = vec![];
+            for (i, &a) in ids.iter().enumerate() {
+                for &b in &ids[i + 1..] {
+                    creates.push(WorldCommand::TransitCreateLine { stops: vec![a, b] });
+                }
+            }
+            ctx.g.apply_commands(&creates);
+            assert_eq!(
+                ctx.g.read::<CommandOutcomes>().accepted.len(),
+                creates.len()
+            );
+        }
+        (ctx, reversible)
+    };
+    let (ctx, road) = build(false);
+    let (result, baseline) = reverse_preview(&ctx, road, 1_000_000);
+    assert_eq!(result, Ok(()));
+    let (ctx, road) = build(true);
+    // Checking each of the 240 unrelated legs costs over twice this headroom.
+    let (result, spent) = reverse_preview(&ctx, road, baseline + 1_000);
+    assert_ne!(result, Err(Rejection::RoadWorkLimit), "spent {spent}");
+    assert_eq!(result, Ok(()));
+}
+
+fn surface_lot_draft(
+    map: &crate::map::Map,
+    cursor: geom::Vec3,
+    width_blocks: u8,
+) -> crate::map::building_parking::SurfaceLotDraft {
+    use crate::map::building_parking::{
+        parking_entrance_near, LotFrame, LotMouth, MouthUse, SurfaceLotDraft,
+    };
+
+    let at = parking_entrance_near(map, cursor).unwrap();
+    SurfaceLotDraft {
+        frame: LotFrame::Curb(at),
+        width_blocks,
+        mouths: [
+            Some(LotMouth {
+                at,
+                mode: MouthUse::Both,
+            }),
+            None,
+        ],
+        foot_gate: None,
+    }
+}
+
+#[test]
+fn pathpark_fu_surface_lot_placement_is_capped_to_the_load_pool() {
+    use crate::map::building_parking::{MAX_SURFACE_LOTS, MAX_SURFACE_LOT_WORK, SURFACE_LOAD_POOL};
+    use crate::world_command::Rejection;
+
+    assert!(MAX_SURFACE_LOTS * MAX_SURFACE_LOT_WORK <= SURFACE_LOAD_POOL);
+    let ctx = TestCtx::new();
+    ctx.build_roads(&[vec3(75., 100., 0.), vec3(450., 100., 0.)]);
+    let draft = surface_lot_draft(&ctx.g.map(), vec3(245., 115., 0.), 3);
+
+    let mut allowance = crate::map::MAX_WATER_BATCH_WORK;
+    assert!(ctx
+        .g
+        .map()
+        .prepare_surface_lot(draft, &mut allowance)
+        .is_ok());
+    let spent = crate::map::MAX_WATER_BATCH_WORK - allowance;
+    assert!(spent <= MAX_SURFACE_LOT_WORK);
+    // The cap rejects the lot that would not reload with the rest.
+    ctx.g.map_mut().surface_lot_count = MAX_SURFACE_LOTS - 1;
+    assert!(ctx.g.quote_surface_lot(draft).is_ok());
+    ctx.g.map_mut().surface_lot_count = MAX_SURFACE_LOTS;
+    assert_eq!(
+        ctx.g.quote_surface_lot(draft).err(),
+        Some(Rejection::WaterWorkLimit)
+    );
+}
+
+/// Runs the loader's surface lot phases against a pool of `pool` work and
+/// returns the work they spent.
+fn surface_load_work(sim: &mut crate::Simulation, pool: usize) -> Result<usize, &'static str> {
+    use crate::map_dynamic::ParkingManagement;
+    use crate::transportation::{DrivewayTraffic, TransportGrid};
+
+    let mut work = pool;
+    sim.read::<DrivewayTraffic>()
+        .properties
+        .restore_surface_footprints(&mut sim.map_mut(), &mut work)?;
+    sim.write::<DrivewayTraffic>()
+        .properties
+        .restore(
+            &sim.map(),
+            sim.world(),
+            &sim.read::<TransportGrid>(),
+            &mut sim.write::<ParkingManagement>(),
+            &mut work,
+        )
+        .map_err(|_| "surface lot restore failed")?;
+    sim.read::<DrivewayTraffic>()
+        .properties
+        .restore_surface_geometry(&mut sim.map_mut(), &mut work)?;
+    Ok(pool - work)
+}
+
+#[test]
+fn pathpark_fu_surface_lot_reload_fits_the_work_placement_was_charged() {
+    use crate::map::building_parking::MAX_SURFACE_LOT_WORK;
+    use crate::world_command::{CommandOutcomes, WorldCommand};
+
+    let mut ctx = TestCtx::new();
+    ctx.build_roads(&[vec3(75., 100., 0.), vec3(450., 100., 0.)]);
+    let mut charged = 0;
+    let mut placed = 0;
+    for x in [130., 200., 270., 340., 410.] {
+        let draft = surface_lot_draft(&ctx.g.map(), vec3(x, 115., 0.), 2);
+        let mut allowance = crate::map::MAX_WATER_BATCH_WORK;
+        let Ok((_, _, quote)) = ctx.g.map().prepare_surface_lot(draft, &mut allowance) else {
+            continue;
+        };
+        ctx.g
+            .apply_commands([&WorldCommand::MapPlaceParkingLot { draft, quote }]);
+        if ctx
+            .g
+            .read::<CommandOutcomes>()
+            .parking_lot(0)
+            .is_some_and(|lot| lot.is_ok())
+        {
+            charged += crate::map::MAX_WATER_BATCH_WORK - allowance;
+            placed += 1;
+        }
+    }
+    assert!(placed >= 3, "placed {placed}");
+    assert!(charged <= placed * MAX_SURFACE_LOT_WORK);
+    // A pool sized by the placement charges is enough to reload every lot,
+    // and one short of the reload work is not.
+    let reload = surface_load_work(&mut ctx.g, charged).unwrap();
+    assert!(reload <= charged);
+    assert_eq!(
+        surface_load_work(&mut ctx.g, reload - 1),
+        Err("surface parking load work limit exceeded")
+    );
+}

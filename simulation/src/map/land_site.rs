@@ -578,6 +578,30 @@ mod tests {
     }
 
     #[test]
+    fn pathpark_fu_driveway_pad_authority_is_metered() {
+        use crate::map::building_parking::DRIVEWAY_PAD_WORK;
+
+        let mut map = Map::empty();
+        let pad = OBB::new(vec2(125.0, 125.0), Vec2::X, 2.5, 2.5);
+        let mut work = DRIVEWAY_PAD_WORK;
+        assert!(map.authorize_driveway_pad(&pad.corners, &mut work));
+        assert!(work < DRIVEWAY_PAD_WORK);
+
+        // Every pad of a layout in a crowded cell pays for the cell's raw
+        // memberships, so the layout runs out of work and is refused.
+        for i in 0..256 {
+            map.add_intersection(vec2(101.0 + i as f32 / 128.0, 101.0).z0());
+        }
+        let mut work = DRIVEWAY_PAD_WORK;
+        let mut authorized = 0;
+        while map.authorize_driveway_pad(&pad.corners, &mut work) {
+            authorized += 1;
+        }
+        assert_eq!(work, 0);
+        assert!(authorized <= DRIVEWAY_PAD_WORK / 256);
+    }
+
+    #[test]
     fn tiles_fix_inscribed_reserve_overlap_and_boundary_contact() {
         let reserve = rect_corners(AABB::new_ll_ur(Vec2::ZERO, vec2(10.0, 10.0)));
         let inscribed = [vec2(5.0, 0.0), vec2(10.0, 5.0), vec2(0.0, 5.0)];
