@@ -113,7 +113,7 @@ struct SurfaceStalls(
 #[derive(Clone, Copy)]
 pub(crate) struct ConnectionEndpoint {
     pub pos: Vec3,
-    pub(super) kind: ProjectKind,
+    pub(crate) kind: ProjectKind,
     pub(super) split_point: Option<(Vec3, usize)>,
 }
 

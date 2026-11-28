@@ -1,0 +1,127 @@
+//! A save taken while passenger route searches are deferred resumes exactly
+//! like the uninterrupted run.
+
+use common::saveload::{Bincode, Encoder};
+use geom::{Transform, Vec2, Vec3};
+
+use super::TestCtx;
+use crate::map::LaneKind;
+use crate::map_dynamic::transit::{self, JourneyStats};
+use crate::map_dynamic::{
+    BuildingInfos, BusRun, Destination, LineID, Router, Transit, PASSENGER_WORK_OVERRIDE,
+};
+use crate::souls::human::{spawn_human, HumanDecisionKind};
+use crate::transportation::{spawn_driving_vehicle, VehicleKind};
+use crate::world_command::WorldCommand;
+use crate::{HumanID, Simulation};
+
+/// A counter-clockwise loop with two stops on each side and a bus on each half.
+fn loop_with_eight_stops() -> (TestCtx, LineID, HumanID) {
+    let mut ctx = TestCtx::new();
+    let corners = [
+        Vec3::new(100.0, 100.0, 0.0),
+        Vec3::new(500.0, 100.0, 0.0),
+        Vec3::new(500.0, 500.0, 0.0),
+        Vec3::new(100.0, 500.0, 0.0),
+        Vec3::new(100.0, 100.0, 0.0),
+    ];
+    ctx.build_roads(&corners);
+    let home = ctx.build_house_near(Vec2::new(300.0, 100.0));
+    let destination = ctx.build_house_near(Vec2::new(300.0, 500.0));
+    let add_stops = {
+        let map = ctx.g.map();
+        let mut commands = Vec::new();
+        for side in corners.windows(2) {
+            let (from, to) = (side[0].xy(), side[1].xy());
+            let heading = (to - from).normalize();
+            let lane = map
+                .lanes()
+                .values()
+                .filter(|lane| lane.kind == LaneKind::Driving)
+                .find(|lane| {
+                    lane.points.middle().xy().is_close((from + to) * 0.5, 30.0)
+                        && lane.points.point_dir_along(1.0).1.xy().dot(heading) > 0.9
+                })
+                .unwrap();
+            for fraction in [0.3, 0.7] {
+                let (pos, dir) = lane.points.point_dir_along(lane.points.length() * fraction);
+                commands.push(WorldCommand::TransitAddStop { pos, dir: dir.xy() });
+            }
+        }
+        commands
+    };
+    ctx.apply(&add_stops);
+    let stops: Vec<_> = ctx.g.read::<Transit>().stops.keys().collect();
+    assert_eq!(stops.len(), 8);
+    ctx.apply(&[WorldCommand::TransitCreateLine { stops: stops.clone() }]);
+    let line = ctx.g.read::<Transit>().lines.keys().next().unwrap();
+    for index in [0, 4] {
+        let stop = ctx.g.read::<Transit>().stops[stops[index]].clone();
+        let bus = spawn_driving_vehicle(
+            &mut ctx.g,
+            VehicleKind::Bus,
+            Transform {
+                pos: stop.berth,
+                dir: stop.dir.z0(),
+            },
+        )
+        .unwrap();
+        let now = transit::elapsed_ticks(ctx.g.world_res().1);
+        let mut transit = ctx.g.write::<Transit>();
+        transit.lines[line].target_vehicles += 1;
+        transit.runs.insert(
+            bus,
+            BusRun {
+                line,
+                next_stop_idx: index,
+                dwell_until: None,
+                leg_started: now,
+                failures: 0,
+            },
+        );
+    }
+    let rider = spawn_human(&mut ctx.g, home).unwrap();
+    let human = &mut ctx.g.world.humans[rider];
+    human.pedestrian.walking_speed = 1.25;
+    human.router = Router::new(None);
+    human.router.go_to(Destination::Building(destination));
+    human.decision.kind = HumanDecisionKind::GoTo(Destination::Building(destination));
+    ctx.g.write::<BuildingInfos>();
+    (ctx, line, rider)
+}
+
+fn assert_same_trajectory(live: &mut Simulation, resumed: &mut Simulation, ticks: usize) {
+    let (mut live_schedule, mut resumed_schedule) = (Simulation::schedule(), Simulation::schedule());
+    assert_eq!(live.hashes(), resumed.hashes());
+    for tick in 0..ticks {
+        live.tick(&mut live_schedule, []);
+        resumed.tick(&mut resumed_schedule, []);
+        let (live_hashes, resumed_hashes) = (live.hashes(), resumed.hashes());
+        let differing: Vec<_> = live_hashes
+            .iter()
+            .filter(|(name, hash)| resumed_hashes.get(*name) != Some(hash))
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert!(differing.is_empty(), "{differing:?} diverged {tick} ticks after resume");
+    }
+}
+
+#[test]
+fn p8_w2_saved_passenger_search_resumes_like_the_uninterrupted_run() {
+    PASSENGER_WORK_OVERRIDE.with(|work| work.set(Some(3)));
+    let (mut ctx, _, rider) = loop_with_eight_stops();
+    let mut deferred_at = None;
+    for tick in 0..2_000 {
+        ctx.tick_fast();
+        if ctx.g.read::<JourneyStats>().pending_with_work() > 0 {
+            deferred_at = Some(tick);
+            break;
+        }
+    }
+    assert!(deferred_at.is_some(), "no passenger search was ever deferred");
+    let mut resumed: Simulation = Bincode::decode(&Bincode::encode(&ctx.g).unwrap()).unwrap();
+    assert_eq!(resumed.read::<JourneyStats>().pending_with_work(), 1);
+    assert_same_trajectory(&mut ctx.g, &mut resumed, 600);
+    assert!(ctx.g.get(rider).unwrap().router.cur_step().is_some());
+    PASSENGER_WORK_OVERRIDE.with(|work| work.set(None));
+}

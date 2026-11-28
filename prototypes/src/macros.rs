@@ -42,6 +42,7 @@ macro_rules! gen_prototypes {
             pub(crate) pre_fire_fingerprint: u64,
             pub(crate) pre_parking_fingerprint: u64,
             pub(crate) pathpark_fingerprint: u64,
+            pub(crate) pre_passenger_fingerprint: u64,
             declared_types: std::collections::BTreeMap<String, &'static str>,
             conflicting_declarations: std::collections::BTreeSet<String>,
         }
@@ -89,7 +90,7 @@ macro_rules! gen_prototypes {
                 )+
             }
 
-            pub(crate) fn compute_fingerprints(&self) -> std::io::Result<(u64, u64)> {
+            pub(crate) fn compute_fingerprints(&self) -> std::io::Result<(u64, u64, u64)> {
                 use common::saveload::{Bincode, Encoder};
                 use std::hash::Hasher;
 
@@ -109,7 +110,12 @@ macro_rules! gen_prototypes {
                     .filter_map(|(id, service)| service.fire.map(|spec| (*id, spec)))
                     .collect::<std::collections::BTreeMap<_, _>>();
                 hash.write(&Bincode::encode(&fire)?);
-                Ok((without_fire, hash.finish()))
+                let pre_passenger = hash.finish();
+                let passenger = self.rolling_stock.iter().map(|(id, stock)| {
+                    (id, (stock.passenger_seats, stock.passenger_upkeep_per_day))
+                }).collect::<std::collections::BTreeMap<_, _>>();
+                hash.write(&Bincode::encode(&passenger)?);
+                Ok((without_fire, pre_passenger, hash.finish()))
             }
 
             /// Identifies the pre-P9 effective prototype encoding for stock city imports.

@@ -56,7 +56,7 @@ unsafe fn load_prototypes_str(l: Lua, main: &str) -> Result<(), PrototypeLoadErr
 
     validation::validate(&p)?;
 
-    (p.pathpark_fingerprint, p.fingerprint) = p
+    (p.pathpark_fingerprint, p.pre_passenger_fingerprint, p.fingerprint) = p
         .compute_fingerprints()
         .map_err(PrototypeLoadError::Fingerprint)?;
     // Match the layout used before parking was authored, for snapshot imports.
@@ -70,7 +70,7 @@ unsafe fn load_prototypes_str(l: Lua, main: &str) -> Result<(), PrototypeLoadErr
         .values_mut()
         .map(|p| (p.id, p.parking.take(), p.parking_by_level.take()))
         .collect();
-    (p.pre_fire_fingerprint, p.pre_parking_fingerprint) = p
+    (p.pre_fire_fingerprint, p.pre_parking_fingerprint, _) = p
         .compute_fingerprints()
         .map_err(PrototypeLoadError::Fingerprint)?;
     for (id, parking) in residences {
@@ -97,6 +97,11 @@ impl Prototypes {
 
     pub fn fingerprint(&self) -> u64 {
         self.fingerprint
+    }
+
+    /// Registry encoding used by snapshots before passenger stock policy was added.
+    pub fn pre_passenger_fingerprint(&self) -> u64 {
+        self.pre_passenger_fingerprint
     }
 }
 

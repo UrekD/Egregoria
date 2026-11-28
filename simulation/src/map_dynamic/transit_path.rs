@@ -1,17 +1,27 @@
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound::{Excluded, Unbounded};
 
-use flat_spatial::Grid;
 use geom::{Vec2, Vec3};
 use ordered_float::OrderedFloat;
 use prototypes::{Money, Tick, TICKS_PER_HOUR, TICKS_PER_REALTIME_SECOND};
+use serde::{Deserialize, Serialize};
 
 use super::{LineID, RoutingStep, StopID, Transit};
-use crate::map::{Map, PathKind, Pathfinder, TraverseDirection};
-use crate::map_dynamic::transit::{TransitLine, TransitStop, GIVE_UP_TICKS, WAIT_NOT_STARTED};
-use crate::map_dynamic::{BusRun, Itinerary};
+use crate::map::{Map, PathKind, Pathfinder, RouteSearch, TraverseDirection};
+use crate::map_dynamic::transit::{
+    RailSchedule, RailTransit, TransitLine, TransitStop, GIVE_UP_TICKS, WAIT_NOT_STARTED,
+};
+use crate::map_dynamic::{BusRun, Itinerary, ItineraryTarget};
 use crate::transportation::Location;
 
 const NEAREST_STOPS: usize = 3;
+const TRANSFER_STOPS: usize = 8;
+const TRANSFER_RADIUS: f32 = 250.0;
+const MAX_TRANSFER_LABELS: usize = 256;
+const ROUTE_EXPANSIONS_PER_SLICE: usize = 512;
+const ROUTE_CANDIDATES_PER_SLICE: usize = 64;
+const MAX_CACHED_TRANSFERS: usize = 1_024;
 const STOP_ACCESS_RADIUS: f32 = 600.0;
 const CAR_SPEED: f64 = 10.0;
 const BUS_SPEED: f64 = 8.0;
@@ -23,24 +33,410 @@ const BOARDING_SETUP_TICKS: f64 = TICKS_PER_REALTIME_SECOND as f64;
 const MIN_WALK_SAVINGS: f64 = 0.07;
 const COST_EPSILON: f64 = 0.01;
 
+type TransferWalks = BTreeMap<(StopID, StopID), Option<(f32, ValidatedWalk)>>;
+
+type RideOrdinals = [Option<(u8, u8)>; 2];
+
 type StopWalks<'a> = Vec<(f64, &'a TransitStop, ValidatedWalk)>;
+
+#[derive(Serialize, Deserialize)]
+pub(in crate::map_dynamic) struct PendingSearch {
+    pub born: Tick,
+    pub revision: (u64, u64),
+    pub origin: Vec3,
+    pub destination: Vec3,
+    endpoints: [EndpointProgress; 2],
+    transfer_graph: u64,
+    transfer: TransferProgress,
+    best_transfer: Option<StoredTransfer>,
+    work: SearchWork,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct EndpointProgress {
+    checked: usize,
+    #[serde(
+        deserialize_with = "crate::world_command::bounded_command_vec::<_, _, TRANSFER_STOPS>"
+    )]
+    walks: Vec<(StopID, f64, ValidatedWalk)>,
+}
+
+#[derive(Clone, Copy, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+struct TransferPosition {
+    access: usize,
+    line: usize,
+    call: usize,
+    neighbor: usize,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct TransferProgress {
+    position: TransferPosition,
+    reachable: usize,
+    scored_labels: usize,
+}
+
+impl PendingSearch {
+    pub fn new(born: Tick, revision: (u64, u64), origin: Vec3, destination: Vec3) -> Self {
+        Self {
+            born,
+            revision,
+            origin,
+            destination,
+            endpoints: Default::default(),
+            transfer_graph: 0,
+            transfer: TransferProgress::default(),
+            best_transfer: None,
+            work: SearchWork::default(),
+        }
+    }
+
+    pub fn valid(&self) -> bool {
+        self.origin.is_finite()
+            && self.destination.is_finite()
+            && self.endpoints.iter().enumerate().all(|(end, progress)| {
+                progress.walks.len() <= progress.checked
+                    && progress.walks.iter().all(|(_, ticks, walk)| {
+                        ticks.is_finite()
+                            && *ticks >= 0.0
+                            && walk.start.is_finite()
+                            && walk.end.is_finite()
+                            && if end == 0 {
+                                walk.start == self.origin
+                            } else {
+                                walk.end == self.destination
+                            }
+                    })
+            })
+            && self.work.valid()
+            && self.transfer.position.access < TRANSFER_STOPS
+            && self.transfer.position.call < 30
+            && self.transfer.reachable < TRANSFER_STOPS
+            && self.best_transfer.as_ref().is_none_or(|best| {
+                [best.ticks, best.first.ticks, best.second.ticks]
+                    .into_iter().all(|ticks| ticks.is_finite() && ticks >= 0.0)
+                    && [best.first.board_ordinal, best.first.alight_ordinal,
+                        best.second.board_ordinal, best.second.alight_ordinal]
+                        .into_iter().all(|ordinal| ordinal < 30)
+            })
+    }
+
+    pub fn prove_work(&self, transit: &Transit, map: &Map) -> bool {
+        self.work.prove(transit, map)
+    }
+
+    pub fn prove_walks(&self, transit: &Transit, map: &Map) -> bool {
+        let valid_stop_walks = self.endpoints.iter().enumerate().all(|(end, progress)| {
+            progress.walks.iter().all(|(id, _, walk)| {
+                transit.stops.get(*id).is_some_and(|stop| {
+                    let (from, to) = if end == 0 {
+                        (self.origin, stop.walk_pos)
+                    } else {
+                        (stop.walk_pos, self.destination)
+                    };
+                    walk.proves(from, to, map)
+                })
+            })
+        });
+        valid_stop_walks
+            && self.best_transfer.as_ref().is_none_or(|best| {
+                let stops = transit
+                    .stops
+                    .get(best.first.alight)
+                    .zip(transit.stops.get(best.second.board));
+                stops.is_some_and(|(from, to)| best.walk.proves(from.walk_pos, to.walk_pos, map))
+            })
+    }
+}
+
+#[cfg(test)]
+impl SearchWork {
+    fn is_idle(&self) -> bool {
+        self.endpoints.iter().all(Neighborhood::is_idle)
+            && self.interchange.is_none()
+            && self.route.is_none()
+            && !self.transfer_complete
+            && self.comparisons.is_none()
+    }
+}
+
+#[cfg(test)]
+impl Neighborhood {
+    fn is_idle(&self) -> bool {
+        self.cell == 0 && self.after.is_none() && self.ranked.is_empty() && self.ordered.is_empty()
+    }
+}
+
+#[cfg(test)]
+impl PendingSearch {
+    pub(in crate::map_dynamic) fn has_work(&self) -> bool {
+        !self.work.is_idle()
+    }
+}
+
+/// The frontier of the metered search, saved so that a resumed search
+/// spends its allowance exactly like the uninterrupted one.
+#[derive(Default, Serialize, Deserialize)]
+struct SearchWork {
+    endpoints: [Neighborhood; 2],
+    interchange: Option<(TransferPosition, Neighborhood)>,
+    route: Option<((Vec3, Vec3, PathKind), Option<RouteSearch>)>,
+    transfer_complete: bool,
+    comparisons: Option<(Option<Vec3>, [Option<f64>; 3])>,
+}
+
+const MAX_SAVED_NEIGHBORS: usize = 1 << 18;
+
+#[derive(Default, Serialize, Deserialize)]
+struct Neighborhood {
+    cell: usize,
+    after: Option<StopID>,
+    #[serde(with = "ranked_stops")]
+    ranked: BTreeSet<(OrderedFloat<f32>, StopID)>,
+    #[serde(
+        deserialize_with = "crate::world_command::bounded_command_vec::<_, _, MAX_SAVED_NEIGHBORS>"
+    )]
+    ordered: Vec<StopID>,
+}
+
+mod ranked_stops {
+    use super::{BTreeSet, OrderedFloat, StopID, MAX_SAVED_NEIGHBORS};
+    use serde::de::Error;
+
+    pub fn serialize<S: serde::Serializer>(
+        ranked: &BTreeSet<(OrderedFloat<f32>, StopID)>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(ranked.iter().map(|&(distance, id)| (distance.0, id)))
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeSet<(OrderedFloat<f32>, StopID)>, D::Error> {
+        let saved: Vec<(f32, StopID)> =
+            crate::world_command::bounded_command_vec::<_, _, MAX_SAVED_NEIGHBORS>(deserializer)?;
+        let count = saved.len();
+        let ranked: BTreeSet<_> = saved
+            .into_iter()
+            .map(|(distance, id)| (OrderedFloat(distance), id))
+            .collect();
+        if ranked.len() != count || ranked.iter().any(|(distance, _)| !distance.is_finite()) {
+            return Err(D::Error::custom("saved stop ranking is inconsistent"));
+        }
+        Ok(ranked)
+    }
+}
+
+impl Neighborhood {
+    fn stops(&self) -> impl Iterator<Item = StopID> + '_ {
+        self.after
+            .into_iter()
+            .chain(self.ranked.iter().map(|&(_, id)| id))
+            .chain(self.ordered.iter().copied())
+    }
+}
+
+impl SearchWork {
+    fn valid(&self) -> bool {
+        let neighborhoods = || {
+            self.endpoints
+                .iter()
+                .chain(self.interchange.iter().map(|(_, progress)| progress))
+        };
+        neighborhoods().all(|progress| {
+            progress.ordered.iter().collect::<BTreeSet<_>>().len() == progress.ordered.len()
+        }) && self.interchange.as_ref().is_none_or(|(key, _)| {
+            key.access < TRANSFER_STOPS && key.call < 30
+        }) && self.route.as_ref().is_none_or(|((from, to, _), _)| {
+            from.is_finite() && to.is_finite()
+        }) && self.comparisons.as_ref().is_none_or(|(car, distances)| {
+            car.is_none_or(Vec3::is_finite) && distances.iter().flatten().all(|d| !d.is_nan())
+        })
+    }
+
+    fn prove(&self, transit: &Transit, map: &Map) -> bool {
+        self.valid()
+            && self
+                .endpoints
+                .iter()
+                .chain(self.interchange.iter().map(|(_, progress)| progress))
+                .flat_map(Neighborhood::stops)
+                .all(|id| transit.stops.contains_key(id))
+            && self.route.as_ref().is_none_or(|((_, _, kind), search)| {
+                search
+                    .as_ref()
+                    .is_none_or(|search| search.kind() == *kind && search.belongs_to(map))
+            })
+    }
+}
+
+pub(super) struct SearchSlice<'a> {
+    pending: &'a mut PendingSearch,
+    shared_work: &'a mut usize,
+    route_work: usize,
+    candidates: usize,
+    pub deferred: bool,
+}
+
+impl<'a> SearchSlice<'a> {
+    pub fn new(pending: &'a mut PendingSearch, shared_work: &'a mut usize) -> Self {
+        Self {
+            pending,
+            shared_work,
+            route_work: ROUTE_EXPANSIONS_PER_SLICE,
+            candidates: ROUTE_CANDIDATES_PER_SLICE,
+            deferred: false,
+        }
+    }
+
+    fn visit_candidate(&mut self) -> bool {
+        if self.candidates == 0 || *self.shared_work == 0 {
+            self.deferred = true;
+            return false;
+        }
+        self.candidates -= 1;
+        *self.shared_work -= 1;
+        true
+    }
+
+    fn route(&mut self, from: Vec3, to: Vec3, map: &Map, kind: PathKind) -> Option<Itinerary> {
+        let key = (from, to, kind);
+        let (old_key, search) = self.pending.work.route.get_or_insert((key, None));
+        if *old_key != key {
+            *old_key = key;
+            *search = None;
+        }
+        let allowance = self.route_work.min(*self.shared_work);
+        let mut remaining = allowance;
+        let result = Itinerary::route_with_work(
+            self.pending.born,
+            from,
+            None,
+            ItineraryTarget::Position(to),
+            map,
+            kind,
+            search,
+            &mut remaining,
+        );
+        let spent = allowance - remaining;
+        self.route_work -= spent;
+        *self.shared_work -= spent;
+        match result {
+            std::task::Poll::Pending => {
+                self.deferred = true;
+                None
+            }
+            std::task::Poll::Ready(route) => route,
+        }
+    }
+
+    fn compare_distance(
+        &mut self,
+        index: usize,
+        car: Option<Vec3>,
+        from: Vec3,
+        to: Vec3,
+        map: &Map,
+        kind: PathKind,
+    ) -> Option<f64> {
+        let (old_car, distances) = self
+            .pending
+            .work
+            .comparisons
+            .get_or_insert((car, [None; 3]));
+        if *old_car != car {
+            *old_car = car;
+            distances[1..].fill(None);
+        }
+        if let Some(distance) = distances[index] {
+            return Some(distance);
+        }
+        let distance = self
+            .route(from, to, map, kind)
+            .and_then(|it| itinerary_distance(&it, from, to, map, kind))
+            .map_or(f64::INFINITY, f64::from);
+        if self.deferred {
+            return None;
+        }
+        self.pending.work.comparisons.as_mut().unwrap().1[index] = Some(distance);
+        Some(distance)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct FareQuote {
+    until: f64,
+    paid: f64,
+}
+
+impl FareQuote {
+    fn from_credit(now: Tick, credit: Option<(Tick, Money)>) -> Self {
+        credit.map_or_else(Self::default, |(started, paid)| Self {
+            until: started
+                .0
+                .saturating_add(Transit::FARE_WINDOW_TICKS)
+                .saturating_sub(now.0) as f64,
+            paid: fare_ticks(paid),
+        })
+    }
+
+    fn charge(self, boarding: f64, fare: f64) -> (f64, Self) {
+        if boarding < self.until {
+            (
+                (fare - self.paid).max(0.0),
+                Self {
+                    paid: fare.max(self.paid),
+                    ..self
+                },
+            )
+        } else {
+            (
+                fare,
+                Self {
+                    until: boarding + Transit::FARE_WINDOW_TICKS as f64,
+                    paid: fare,
+                },
+            )
+        }
+    }
+}
+
+fn fare_ticks(fare: Money) -> f64 {
+    fare.inner() as f64 / VALUE_OF_TIME_PER_GAME_HOUR.inner() as f64 * TICKS_PER_HOUR as f64
+}
 
 pub(super) struct TransitPaths<'a> {
     lines: BTreeMap<LineID, ServiceLine<'a>>,
     stop_lines: BTreeMap<StopID, Vec<(LineID, usize)>>,
-    stops: Grid<&'a TransitStop, Vec2>,
+    stops: BTreeMap<(i32, i32), BTreeMap<StopID, &'a TransitStop>>,
+    transfer_walks: RefCell<TransferWalks>,
+    stops_by_id: BTreeMap<StopID, &'a TransitStop>,
+    platform_walks: BTreeMap<StopID, f32>,
 }
 
 impl<'a> TransitPaths<'a> {
+    #[cfg(test)]
     pub(super) fn new(
         transit: &'a Transit,
+        now: Tick,
+        headway: impl Fn(&Transit, LineID) -> Option<u64>,
+    ) -> Self {
+        Self::with_rail(transit, None, now, headway)
+    }
+
+    pub(super) fn with_rail(
+        transit: &'a Transit,
+        rail: Option<&RailTransit>,
         now: Tick,
         headway: impl Fn(&Transit, LineID) -> Option<u64>,
     ) -> Self {
         let mut paths = Self {
             lines: BTreeMap::new(),
             stop_lines: BTreeMap::new(),
-            stops: Grid::new(STOP_ACCESS_RADIUS as i32),
+            stops: BTreeMap::new(),
+            transfer_walks: RefCell::new(BTreeMap::new()),
+            stops_by_id: BTreeMap::new(),
+            platform_walks: BTreeMap::new(),
         };
         let mut runs = BTreeMap::<_, Vec<_>>::new();
         for (&bus, run) in &transit.runs {
@@ -50,8 +446,22 @@ impl<'a> TransitPaths<'a> {
             if line.suspended {
                 continue;
             }
-            let Some(headway) = headway(transit, id) else {
-                continue;
+            let rail_line = rail.and_then(|rail| rail.lines.get(&id).map(|line| (rail, line)));
+            let headway = if let Some((rail, config)) = rail_line {
+                if rail.topology_dirty || line.target_vehicles == 0 || config.is_retiring() {
+                    continue;
+                }
+                let cycle = config.leg_ticks.iter().sum::<u64>()
+                    + config.leg_ticks.len() as u64 * config.schedule.dwell_ticks;
+                config
+                    .schedule
+                    .headway_ticks
+                    .max(cycle.div_ceil(u64::from(line.target_vehicles)))
+            } else {
+                let Some(headway) = headway(transit, id) else {
+                    continue;
+                };
+                headway
             };
             let Some(stops) = line
                 .stops
@@ -61,35 +471,61 @@ impl<'a> TransitPaths<'a> {
             else {
                 continue;
             };
-            let (leg_ticks, dwell_ticks, departures) = match transit.directed_leg_times(id) {
-                Some((times, dwell)) => {
-                    let active_runs = runs
-                        .get(&id)
-                        .into_iter()
-                        .flatten()
-                        .take(usize::from(line.target_vehicles))
-                        .map(|&(bus, run)| (run, transit.recovery_leg_ticks(bus, run)));
-                    let Some(departures) = Departures::new(now, times, dwell, active_runs) else {
-                        continue;
-                    };
-                    (
-                        times.iter().map(|&ticks| ticks as f64).collect(),
-                        dwell,
-                        Some(departures),
-                    )
+            let (leg_ticks, dwell_ticks, departures) = if let Some((rail, config)) = rail_line {
+                let predictions: Vec<_> = rail
+                    .runs
+                    .values()
+                    .filter(|run| run.line == id)
+                    .take(usize::from(line.target_vehicles))
+                    .map(|run| run.forecast(config, now))
+                    .collect();
+                let Some(mut departures) = Departures::new(
+                    now,
+                    &config.leg_ticks,
+                    config.schedule.dwell_ticks,
+                    predictions.iter().map(|run| (run, None)),
+                ) else {
+                    continue;
+                };
+                departures.rail_calendar = Some((now, config.schedule, config.next_slot));
+                (
+                    config.leg_ticks.iter().map(|&ticks| ticks as f64).collect(),
+                    config.schedule.dwell_ticks,
+                    Some(departures),
+                )
+            } else {
+                match transit.directed_leg_times(id) {
+                    Some((times, dwell)) => {
+                        let active_runs = runs
+                            .get(&id)
+                            .into_iter()
+                            .flatten()
+                            .take(usize::from(line.target_vehicles))
+                            .map(|&(bus, run)| (run, transit.recovery_leg_ticks(bus, run)));
+                        let Some(departures) = Departures::new(now, times, dwell, active_runs)
+                        else {
+                            continue;
+                        };
+                        (
+                            times.iter().map(|&ticks| ticks as f64).collect(),
+                            dwell,
+                            Some(departures),
+                        )
+                    }
+                    None => (
+                        stops
+                            .iter()
+                            .zip(stops.iter().cycle().skip(1))
+                            .map(|(from, to)| {
+                                travel_ticks(from.berth.distance(to.berth), BUS_SPEED)
+                            })
+                            .collect(),
+                        0,
+                        None,
+                    ),
                 }
-                None => (
-                    stops
-                        .iter()
-                        .zip(stops.iter().cycle().skip(1))
-                        .map(|(from, to)| travel_ticks(from.berth.distance(to.berth), BUS_SPEED))
-                        .collect(),
-                    0,
-                    None,
-                ),
             };
-            let fare_ticks = line.fare.inner() as f64 / VALUE_OF_TIME_PER_GAME_HOUR.inner() as f64
-                * TICKS_PER_HOUR as f64;
+            let fare_ticks = fare_ticks(line.fare);
             paths.lines.insert(
                 id,
                 ServiceLine {
@@ -104,7 +540,15 @@ impl<'a> TransitPaths<'a> {
             for (index, stop) in stops.into_iter().enumerate() {
                 let lines = paths.stop_lines.entry(stop.id).or_default();
                 if lines.is_empty() {
-                    paths.stops.insert(stop.walk_pos.xy(), stop);
+                    paths
+                        .stops
+                        .entry(Self::cell(stop.walk_pos.xy()))
+                        .or_default()
+                        .insert(stop.id, stop);
+                    paths.stops_by_id.insert(stop.id, stop);
+                    if let Some((rail, _)) = rail_line {
+                        paths.platform_walks.insert(stop.id, rail.platform_walk_metres(stop.id));
+                    }
                 }
                 lines.push((id, index));
             }
@@ -116,6 +560,18 @@ impl<'a> TransitPaths<'a> {
         !self.lines.is_empty()
     }
 
+    pub(super) fn has_interchanges(&self) -> bool {
+        self.lines.len() > 1
+    }
+
+    pub(super) fn needs_search_budget(&self) -> bool {
+        self.has_interchanges()
+            || self
+                .lines
+                .first_key_value()
+                .is_some_and(|(_, service)| service.line.stops.len() > NEAREST_STOPS)
+    }
+
     pub(super) fn winning_steps(
         &self,
         origin: Vec3,
@@ -125,68 +581,475 @@ impl<'a> TransitPaths<'a> {
         now: Tick,
         car_pos: Option<Vec3>,
         walk_speed: f64,
+        credit: Option<(Tick, Money)>,
+        mut search: Option<&mut SearchSlice<'_>>,
         allows_line: impl Fn(LineID) -> bool,
-    ) -> Option<(Vec<RoutingStep>, [ValidatedWalk; 2])> {
-        let access = self.nearest(origin, &allows_line);
-        let egress = self.nearest(destination, &allows_line);
-        let (access, egress) = self.route_stop_walks(
-            access,
-            egress,
-            origin,
-            destination,
-            |from, to| ValidatedWalk::route(now, from, to, map, walk_speed),
-            &allows_line,
-        )?;
-        let ride = self.best_ride(
-            access.iter().map(|&(ticks, stop, _)| (ticks, stop)),
-            egress.iter().map(|&(ticks, stop, _)| (ticks, stop)),
-            allows_line,
-        )?;
-        let walk_ticks = walk_cost(now, origin, destination, map, walk_speed);
-        if ride.ticks >= walk_ticks * (1.0 - MIN_WALK_SAVINGS)
-            || car_pos.is_some_and(|car| {
-                let car_access = walk_cost(now, origin, car, map, walk_speed);
-                let drive_distance =
-                    Itinerary::route(now, car, destination, map, PathKind::Vehicle)
-                        .and_then(|it| {
-                            itinerary_distance(&it, car, destination, map, PathKind::Vehicle)
-                        })
-                        .unwrap_or_else(|| car.distance(destination));
-                let car_ticks = car_access
-                    + travel_ticks(drive_distance, CAR_SPEED)
-                    + PARKING_SECONDS * TICKS_PER_REALTIME_SECOND as f64;
-                ride.ticks + COST_EPSILON >= car_ticks
-            })
-        {
+    ) -> Option<(Vec<RoutingStep>, Vec<ValidatedWalk>, RideOrdinals)> {
+        if let Some(search) = search.as_deref_mut() {
+            let graph = common::hash_u64(
+                self.lines
+                    .keys()
+                    .copied()
+                    .filter(|&line| allows_line(line))
+                    .collect::<Vec<_>>(),
+            );
+            if search.pending.transfer_graph != graph {
+                search.pending.transfer_graph = graph;
+                search.pending.endpoints = Default::default();
+                search.pending.transfer = TransferProgress::default();
+                search.pending.best_transfer = None;
+                search.pending.work = SearchWork::default();
+            }
+        }
+        let credit = FareQuote::from_credit(now, credit);
+        let (mut access, mut egress) = if search.is_none() && !self.needs_search_budget() {
+            self.route_stop_walks(
+                self.nearest(origin, &allows_line),
+                self.nearest(destination, &allows_line),
+                origin,
+                destination,
+                |from, to| ValidatedWalk::route(now, from, to, map, walk_speed),
+                &allows_line,
+            )?
+        } else {
+            let mut endpoint = |end| {
+                self.route_endpoint(
+                    origin,
+                    destination,
+                    map,
+                    now,
+                    walk_speed,
+                    end,
+                    search.as_deref_mut(),
+                    &allows_line,
+                )
+            };
+            let access = endpoint(0)?;
+            let egress = endpoint(1)?;
+            (access, egress)
+        };
+        if search.as_ref().is_some_and(|search| search.deferred) {
             return None;
         }
+        for (ticks, stop, _) in access.iter_mut().chain(&mut egress) {
+            *ticks += self.platform_walk_ticks(stop.id, walk_speed);
+        }
+        let direct = self.best_ride(
+            access.iter().map(|&(ticks, stop, _)| (ticks, stop)),
+            egress.iter().map(|&(ticks, stop, _)| (ticks, stop)),
+            credit,
+            &allows_line,
+        );
+        let transfer = (self.lines.len() > 1)
+            .then(|| {
+                self.best_transfer(&access, &egress, map, now, walk_speed, credit, search.as_deref_mut(), &allows_line)
+            })
+            .flatten()
+            .filter(|trip| {
+                direct
+                    .as_ref()
+                    .is_none_or(|ride| trip.ticks + COST_EPSILON < ride.ticks)
+            });
+        if search.as_ref().is_some_and(|search| search.deferred) {
+            return None;
+        }
+        let ticks = transfer
+            .as_ref()
+            .map(|trip| trip.ticks)
+            .or_else(|| direct.as_ref().map(|ride| ride.ticks))?;
+        let distance = |search: Option<&mut SearchSlice<'_>>, index, from, to, kind| {
+            if let Some(search) = search {
+                search.compare_distance(index, car_pos, from, to, map, kind)
+            } else {
+                Some(
+                    Itinerary::route(now, from, to, map, kind)
+                        .and_then(|it| itinerary_distance(&it, from, to, map, kind))
+                        .map_or(f64::INFINITY, f64::from),
+                )
+            }
+        };
+        let walk_distance = distance(
+            search.as_deref_mut(),
+            0,
+            origin,
+            destination,
+            PathKind::Pedestrian,
+        )?;
+        let seconds = |metres: f64, speed: f64| metres / speed * TICKS_PER_REALTIME_SECOND as f64;
+        let walk_ticks = if walk_distance.is_infinite()
+            && self.platform_walks.is_empty()
+            && !self.has_interchanges()
+        {
+            travel_ticks(origin.distance(destination), walk_speed)
+        } else {
+            seconds(walk_distance, walk_speed)
+        };
+        if ticks >= walk_ticks * (1.0 - MIN_WALK_SAVINGS) {
+            return None;
+        }
+        if let Some(car) = car_pos {
+            let access = distance(search.as_deref_mut(), 1, origin, car, PathKind::Pedestrian)?;
+            let drive = distance(
+                search.as_deref_mut(),
+                2,
+                car,
+                destination,
+                PathKind::Vehicle,
+            )?;
+            let access = if access.is_finite() {
+                access
+            } else {
+                f64::from(origin.distance(car))
+            };
+            let drive = if drive.is_finite() {
+                drive
+            } else {
+                f64::from(car.distance(destination))
+            };
+            let car_ticks = seconds(access, walk_speed)
+                + seconds(drive, CAR_SPEED)
+                + PARKING_SECONDS * TICKS_PER_REALTIME_SECOND as f64;
+            if ticks + COST_EPSILON >= car_ticks {
+                return None;
+            }
+        }
+        let (first, second) = match transfer {
+            Some(trip) => (trip.first, Some((trip.second, trip.walk))),
+            None => (direct?, None),
+        };
+        let last_stop = second
+            .as_ref()
+            .map_or(first.alight.id, |(ride, _)| ride.alight.id);
         let access_path = access
             .into_iter()
-            .find(|(_, stop, _)| stop.id == ride.board.id)?
+            .find(|(_, stop, _)| stop.id == first.board.id)?
             .2;
         let egress_path = egress
             .into_iter()
-            .find(|(_, stop, _)| stop.id == ride.alight.id)?
+            .find(|(_, stop, _)| stop.id == last_stop)?
             .2;
 
-        let mut steps = Vec::with_capacity(5);
+        let mut steps = Vec::with_capacity(8);
+        let mut walks = vec![access_path];
         if let Location::Building(building) = *location {
             steps.push(RoutingStep::GetOutBuilding(building));
         }
-        steps.extend([
-            RoutingStep::WalkTo(ride.board.walk_pos),
-            RoutingStep::WaitAtStop {
-                stop: ride.board.id,
-                line: ride.line,
-                since: WAIT_NOT_STARTED,
-            },
-            RoutingStep::RideTransit {
-                line: ride.line,
-                alight: ride.alight.id,
-            },
-            RoutingStep::WalkTo(destination),
-        ]);
-        Some((steps, [access_path, egress_path]))
+        first.append_steps(&mut steps);
+        let mut ordinals = [Some(first.ordinals()), None];
+        if let Some((second, walk)) = second {
+            second.append_steps(&mut steps);
+            ordinals[1] = Some(second.ordinals());
+            walks.push(walk);
+        }
+        steps.push(RoutingStep::WalkTo(destination));
+        walks.push(egress_path);
+        Some((steps, walks, ordinals))
+    }
+
+    fn best_transfer(
+        &self,
+        access: &StopWalks<'a>,
+        egress: &StopWalks<'a>,
+        map: &Map,
+        now: Tick,
+        walk_speed: f64,
+        credit: FareQuote,
+        mut search: Option<&mut SearchSlice<'_>>,
+        allows_line: &impl Fn(LineID) -> bool,
+    ) -> Option<Transfer<'a>> {
+        let mut best = None;
+        let mut resume = TransferPosition::default();
+        if let Some(search) = search.as_deref_mut() {
+            resume = search.pending.transfer.position;
+            best = search
+                .pending
+                .best_transfer
+                .as_ref()
+                .and_then(|saved| saved.resolve(&self.stops_by_id, map));
+        }
+        if search
+            .as_ref()
+            .is_some_and(|slice| slice.pending.work.transfer_complete)
+        {
+            return best;
+        }
+        let mut paths = self.transfer_walks.borrow_mut();
+        let mut labels = 0;
+        let destination_lines: BTreeSet<_> = egress
+            .iter()
+            .flat_map(|(_, stop, _)| self.stop_lines[&stop.id].iter().map(|&(id, _)| id))
+            .filter(|&id| allows_line(id))
+            .collect();
+        if destination_lines.is_empty() {
+            return None;
+        }
+        'search: for (access_index, &(access_ticks, board, _)) in
+            access.iter().enumerate().skip(resume.access)
+        {
+            for (line_index, &(first_id, from)) in self.stop_lines[&board.id].iter().enumerate() {
+                if access_index == resume.access && line_index < resume.line {
+                    continue;
+                }
+                if !allows_line(first_id) || destination_lines.iter().all(|&id| id == first_id) {
+                    continue;
+                }
+                let first = &self.lines[&first_id];
+                let first_board_ordinal = from;
+                let wait = first.wait_ticks(from, access_ticks);
+                let first_board = (access_ticks + wait.unwrap_or(0.0) - first.dwell_ticks).max(access_ticks);
+                let (first_fare, credit) = credit.charge(first_board, first.fare_ticks);
+                for (alight_offset, &alight) in first
+                    .line
+                    .stops
+                    .iter()
+                    .cycle()
+                    .skip(from + 1)
+                    .take(first.line.stops.len() - 1)
+                    .enumerate()
+                {
+                    let prefix = TransferPosition {
+                        access: access_index,
+                        line: line_index,
+                        call: alight_offset,
+                        neighbor: 0,
+                    };
+                    if prefix
+                        < (TransferPosition {
+                            neighbor: 0,
+                            ..resume
+                        })
+                    {
+                        continue;
+                    }
+                    let first_alight = (from + 1 + alight_offset) % first.line.stops.len();
+                    if alight == board.id {
+                        continue;
+                    }
+                    let alight = self.stops_by_id[&alight];
+                    let Some(first_ride) = first.ride_ticks(from, alight.id) else {
+                        continue;
+                    };
+                    let first_arrival = access_ticks + wait.unwrap_or(0.0) + first_ride;
+                    let filter = |stop: &TransitStop| {
+                        self.stop_lines[&stop.id]
+                            .iter()
+                            .any(|&(id, _)| id != first_id && destination_lines.contains(&id))
+                    };
+                    let mut unmetered = Vec::new();
+                    if let Some(slice) = search.as_deref_mut() {
+                        let mut neighborhood = slice
+                            .pending
+                            .work
+                            .interchange
+                            .take()
+                            .filter(|(key, _)| *key == prefix)
+                            .map_or_else(Neighborhood::default, |(_, progress)| progress);
+                        if prefix
+                            > (TransferPosition {
+                                neighbor: 0,
+                                ..resume
+                            })
+                        {
+                            slice.pending.transfer = TransferProgress {
+                                position: prefix,
+                                ..Default::default()
+                            };
+                        }
+                        self.collect_nearby(
+                            alight.walk_pos,
+                            TRANSFER_RADIUS,
+                            &filter,
+                            &mut neighborhood,
+                            slice,
+                        );
+                        slice.pending.work.interchange = Some((prefix, neighborhood));
+                        if slice.deferred {
+                            return None;
+                        }
+                    } else {
+                        unmetered.extend(
+                            self.nearby(alight.walk_pos, TRANSFER_RADIUS, usize::MAX, filter)
+                                .into_iter()
+                                .map(|(_, stop)| stop.id),
+                        );
+                    }
+                    let neighbors = |slice: Option<&SearchSlice<'_>>, index| {
+                        slice
+                            .map_or(unmetered.as_slice(), |slice| {
+                                slice
+                                    .pending
+                                    .work
+                                    .interchange
+                                    .as_ref()
+                                    .unwrap()
+                                    .1
+                                    .ordered
+                                    .as_slice()
+                            })
+                            .get(index)
+                            .copied()
+                    };
+                    let mut reachable = 0;
+                    let first_neighbor = if prefix
+                        == (TransferPosition {
+                            neighbor: 0,
+                            ..resume
+                        }) {
+                        resume.neighbor
+                    } else {
+                        0
+                    };
+                    for neighbor in first_neighbor.. {
+                        let Some(id) = neighbors(search.as_deref(), neighbor) else {
+                            break;
+                        };
+                        let interchange = self.stops_by_id[&id];
+                        let position = TransferPosition { neighbor, ..prefix };
+                        if position < resume {
+                            continue;
+                        }
+                        let mut already_scored = 0;
+                        if let Some(search) = search.as_deref_mut() {
+                            let progress = &mut search.pending.transfer;
+                            if position == resume {
+                                reachable = progress.reachable;
+                                already_scored = progress.scored_labels;
+                            }
+                            *progress = TransferProgress {
+                                position,
+                                reachable,
+                                scored_labels: already_scored,
+                            };
+                            if !search.visit_candidate() {
+                                return None;
+                            }
+                        }
+                        let walk_key = (alight.id, interchange.id);
+                        let uncached;
+                        let walk = if let Some(walk) = paths.get(&walk_key) {
+                            walk.as_ref()
+                        } else {
+                            let walk = ValidatedWalk::route_with_slice(
+                                now,
+                                alight.walk_pos,
+                                interchange.walk_pos,
+                                map,
+                                1.0,
+                                search.as_deref_mut(),
+                            )
+                            .map(|(ticks, walk)| {
+                                ((ticks / TICKS_PER_REALTIME_SECOND as f64) as f32, walk)
+                            })
+                            .filter(|(distance, _)| *distance <= TRANSFER_RADIUS);
+                            if search.as_ref().is_some_and(|slice| slice.deferred) {
+                                return None;
+                            }
+                            if paths.len() < MAX_CACHED_TRANSFERS {
+                                paths.entry(walk_key).or_insert(walk).as_ref()
+                            } else {
+                                uncached = walk;
+                                uncached.as_ref()
+                            }
+                        };
+                        let Some((distance, walk)) = walk else {
+                            continue;
+                        };
+                        reachable += 1;
+                        let mut neighbor_labels = 0;
+                        let ready = first_arrival
+                            + travel_ticks(*distance, walk_speed)
+                            + self.platform_walk_ticks(alight.id, walk_speed)
+                            + self.platform_walk_ticks(interchange.id, walk_speed);
+                        for &(second_id, from) in &self.stop_lines[&interchange.id] {
+                            if first_id == second_id || !destination_lines.contains(&second_id) {
+                                continue;
+                            }
+                            let second = &self.lines[&second_id];
+                            let second_wait = second.wait_at(from, ready, *distance > 0.0);
+                            for &(egress_ticks, destination, _) in egress {
+                                if destination.id == interchange.id {
+                                    continue;
+                                }
+                                let Some(second_ride) = second.ride_ticks(from, destination.id)
+                                else {
+                                    continue;
+                                };
+                                neighbor_labels += 1;
+                                if neighbor_labels <= already_scored {
+                                    continue;
+                                }
+                                labels += 1;
+                                if labels > MAX_TRANSFER_LABELS {
+                                    if let Some(search) = search.as_deref_mut() {
+                                        search.deferred = true;
+                                        return None;
+                                    }
+                                    break 'search;
+                                }
+                                if let Some(search) = search.as_deref_mut() {
+                                    search.pending.transfer.scored_labels = neighbor_labels;
+                                }
+                                let (Some(_), Some(second_wait)) = (wait, second_wait) else {
+                                    continue;
+                                };
+                                let second_board =
+                                    (ready + second_wait - second.dwell_ticks).max(ready);
+                                let (second_fare, _) =
+                                    credit.charge(second_board, second.fare_ticks);
+                                let ticks = ready
+                                    + second_wait
+                                    + second_ride
+                                    + egress_ticks
+                                    + first_fare
+                                    + second_fare;
+                                let key = (
+                                    OrderedFloat(ticks),
+                                    first_id,
+                                    board.id,
+                                    alight.id,
+                                    second_id,
+                                    interchange.id,
+                                    destination.id,
+                                );
+                                if best.as_ref().is_some_and(|trip| key >= trip.key()) {
+                                    continue;
+                                }
+                                best = Some(Transfer {
+                                    first: Ride {
+                                        line: first_id,
+                                        board,
+                                        board_ordinal: first_board_ordinal,
+                                        alight,
+                                        alight_ordinal: first_alight,
+                                        ticks: first_arrival,
+                                    },
+                                    second: Ride {
+                                        line: second_id,
+                                        board: interchange,
+                                        board_ordinal: from,
+                                        alight: destination,
+                                        alight_ordinal: second.downstream(from, destination.id).unwrap(),
+                                        ticks,
+                                    },
+                                    ticks,
+                                    walk: walk.clone(),
+                                });
+                                if let Some(search) = search.as_deref_mut() {
+                                    search.pending.best_transfer = best.as_ref().map(StoredTransfer::from);
+                                }
+                            }
+                        }
+                        if reachable == TRANSFER_STOPS {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(search) = search {
+            search.pending.work.transfer_complete = true;
+        }
+        best
     }
 
     fn route_stop_walks(
@@ -237,6 +1100,7 @@ impl<'a> TransitPaths<'a> {
         &self,
         access: impl Iterator<Item = (f64, &'a TransitStop)>,
         egress: impl Iterator<Item = (f64, &'a TransitStop)> + Clone,
+        credit: FareQuote,
         allows_line: impl Fn(LineID) -> bool,
     ) -> Option<Ride<'a>> {
         let mut best: Option<Ride<'a>> = None;
@@ -249,6 +1113,8 @@ impl<'a> TransitPaths<'a> {
                 let Some(wait) = line.wait_ticks(from, walk_to_stop) else {
                     continue;
                 };
+                let boarding = (walk_to_stop + wait - line.dwell_ticks).max(walk_to_stop);
+                let (fare, _) = credit.charge(boarding, line.fare_ticks);
                 for (walk_from_stop, alight) in egress.clone() {
                     if board.id == alight.id {
                         continue;
@@ -259,8 +1125,10 @@ impl<'a> TransitPaths<'a> {
                     let ride = Ride {
                         line: id,
                         board,
+                        board_ordinal: from,
                         alight,
-                        ticks: walk_to_stop + wait + bus_ticks + line.fare_ticks + walk_from_stop,
+                        alight_ordinal: line.downstream(from, alight.id).unwrap(),
+                        ticks: walk_to_stop + wait + bus_ticks + fare + walk_from_stop,
                     };
                     if best.as_ref().is_none_or(|other| ride.key() < other.key()) {
                         best = Some(ride);
@@ -271,32 +1139,215 @@ impl<'a> TransitPaths<'a> {
         best
     }
 
+    fn route_endpoint(
+        &self,
+        origin: Vec3,
+        destination: Vec3,
+        map: &Map,
+        now: Tick,
+        speed: f64,
+        end: usize,
+        mut search: Option<&mut SearchSlice<'_>>,
+        allows_line: &impl Fn(LineID) -> bool,
+    ) -> Option<StopWalks<'a>> {
+        let pos = [origin, destination][end];
+        let limit = if self.has_interchanges() {
+            TRANSFER_STOPS
+        } else {
+            NEAREST_STOPS
+        };
+        let filter = |stop: &TransitStop| {
+            self.stop_lines[&stop.id]
+                .iter()
+                .any(|&(line, _)| allows_line(line))
+        };
+        let mut unmetered = Vec::new();
+        if let Some(slice) = search.as_deref_mut() {
+            let mut neighborhood = std::mem::take(&mut slice.pending.work.endpoints[end]);
+            self.collect_nearby(pos, STOP_ACCESS_RADIUS, &filter, &mut neighborhood, slice);
+            slice.pending.work.endpoints[end] = neighborhood;
+            if slice.deferred {
+                return None;
+            }
+        } else {
+            unmetered.extend(
+                self.nearby(pos, STOP_ACCESS_RADIUS, usize::MAX, filter)
+                    .into_iter()
+                    .map(|(_, stop)| stop.id),
+            );
+        }
+        let (checked, cached) = search.as_ref().map_or((0, &[][..]), |search| {
+            let endpoint = &search.pending.endpoints[end];
+            (endpoint.checked, endpoint.walks.as_slice())
+        });
+        let mut reachable = cached
+            .iter()
+            .filter_map(|(stop, ticks, walk)| {
+                let &stop = self.stops_by_id.get(stop)?;
+                let mut walk = walk.clone();
+                walk.topology = map.walking_topology_generation;
+                Some((*ticks, stop, walk))
+            })
+            .collect::<Vec<_>>();
+        let candidate_at = |search: Option<&SearchSlice<'_>>, index| {
+            search
+                .map_or(unmetered.as_slice(), |slice| {
+                    &slice.pending.work.endpoints[end].ordered
+                })
+                .get(index)
+                .copied()
+        };
+        for index in checked.. {
+            let Some(id) = candidate_at(search.as_deref(), index) else {
+                break;
+            };
+            if reachable.len() == limit {
+                break;
+            }
+            if search
+                .as_mut()
+                .is_some_and(|search| !search.visit_candidate())
+            {
+                return None;
+            }
+            let stop = self.stops_by_id[&id];
+            let (from, to) = if end == 0 {
+                (origin, stop.walk_pos)
+            } else {
+                (stop.walk_pos, destination)
+            };
+            let walk =
+                ValidatedWalk::route_with_slice(now, from, to, map, speed, search.as_deref_mut());
+            if search.as_ref().is_some_and(|search| search.deferred) {
+                return None;
+            }
+            if let Some(search) = search.as_mut() {
+                let endpoint = &mut search.pending.endpoints[end];
+                endpoint.checked = index + 1;
+                if let Some((ticks, walk)) = &walk {
+                    endpoint.walks.push((stop.id, *ticks, walk.clone().unstamped()));
+                }
+            }
+            if let Some((ticks, walk)) = walk {
+                reachable.push((ticks, stop, walk));
+            }
+        }
+        Some(reachable)
+    }
+
+    #[cfg(test)]
+    fn reachable_nearby(
+        &self,
+        pos: Vec3,
+        filter: impl Fn(&TransitStop) -> bool,
+        mut route: impl FnMut(&TransitStop) -> Option<(f64, ValidatedWalk)>,
+    ) -> StopWalks<'a> {
+        self.nearby(pos, STOP_ACCESS_RADIUS, usize::MAX, filter)
+            .into_iter()
+            .filter_map(|(_, stop)| {
+                let (ticks, path) = route(stop)?;
+                Some((ticks, stop, path))
+            })
+            .take(TRANSFER_STOPS)
+            .collect()
+    }
+
     fn nearest(
         &self,
         pos: Vec3,
         allows_line: &impl Fn(LineID) -> bool,
     ) -> Vec<(OrderedFloat<f32>, &'a TransitStop)> {
-        let mut stops = Vec::with_capacity(NEAREST_STOPS);
-        let radius = Vec2::splat(STOP_ACCESS_RADIUS);
-        for (handle, _) in self.stops.query_aabb(pos.xy() - radius, pos.xy() + radius) {
-            let &stop = self.stops.get(handle).unwrap().1;
+        self.nearby(pos, STOP_ACCESS_RADIUS, NEAREST_STOPS, |stop| {
+            self.stop_lines[&stop.id]
+                .iter()
+                .any(|&(line, _)| allows_line(line))
+        })
+    }
+
+    fn platform_walk_ticks(&self, stop: StopID, walk_speed: f64) -> f64 {
+        self.platform_walks.get(&stop).map_or(0.0, |&metres| travel_ticks(metres, walk_speed))
+    }
+
+    fn cell(pos: Vec2) -> (i32, i32) {
+        (
+            (pos.x / STOP_ACCESS_RADIUS).floor() as i32,
+            (pos.y / STOP_ACCESS_RADIUS).floor() as i32,
+        )
+    }
+
+    fn collect_nearby(
+        &self,
+        pos: Vec3,
+        radius: f32,
+        filter: &impl Fn(&TransitStop) -> bool,
+        progress: &mut Neighborhood,
+        search: &mut SearchSlice<'_>,
+    ) {
+        let (left, bottom) = Self::cell(pos.xy() - Vec2::splat(radius));
+        let (right, top) = Self::cell(pos.xy() + Vec2::splat(radius));
+        let columns = (left..=right).flat_map(|x| (bottom..=top).map(move |y| (x, y)));
+        for cell in columns.skip(progress.cell) {
+            if let Some(stops) = self.stops.get(&cell) {
+                let lower = progress.after.map_or(Unbounded, Excluded);
+                for (&id, &stop) in stops.range((lower, Unbounded)) {
+                    if !search.visit_candidate() {
+                        return;
+                    }
+                    progress.after = Some(id);
+                    let distance = pos.distance2(stop.walk_pos);
+                    if distance <= radius * radius && filter(stop) {
+                        progress.ranked.insert((OrderedFloat(distance), id));
+                    }
+                }
+            }
+            progress.cell += 1;
+            progress.after = None;
+        }
+        while !progress.ranked.is_empty() {
+            if !search.visit_candidate() {
+                return;
+            }
+            let (_, id) = progress.ranked.pop_first().unwrap();
+            progress.ordered.push(id);
+        }
+    }
+
+    fn nearby(
+        &self,
+        pos: Vec3,
+        radius: f32,
+        limit: usize,
+        filter: impl Fn(&TransitStop) -> bool,
+    ) -> Vec<(OrderedFloat<f32>, &'a TransitStop)> {
+        let mut stops = Vec::with_capacity(limit.min(TRANSFER_STOPS));
+        let bound = Vec2::splat(radius);
+        let (left, bottom) = Self::cell(pos.xy() - bound);
+        let (right, top) = Self::cell(pos.xy() + bound);
+        let cells = (left..=right).flat_map(|x| (bottom..=top).map(move |y| (x, y)));
+        for &stop in cells
+            .filter_map(|cell| self.stops.get(&cell))
+            .flat_map(|stops| stops.values())
+        {
             let distance = OrderedFloat(pos.distance2(stop.walk_pos));
-            if distance.0 > STOP_ACCESS_RADIUS.powi(2)
-                || !self.stop_lines[&stop.id]
-                    .iter()
-                    .any(|&(line, _)| allows_line(line))
-            {
+            if distance.0 > radius * radius || !filter(stop) {
+                continue;
+            }
+            if limit == usize::MAX {
+                stops.push((distance, stop));
                 continue;
             }
             let index = stops.partition_point(|&(d, s): &(OrderedFloat<f32>, &TransitStop)| {
                 (d, s.id) < (distance, stop.id)
             });
-            if index < NEAREST_STOPS {
-                if stops.len() == NEAREST_STOPS {
+            if index < limit {
+                if stops.len() == limit {
                     stops.pop();
                 }
                 stops.insert(index, (distance, stop));
             }
+        }
+        if limit == usize::MAX {
+            stops.sort_unstable_by_key(|&(distance, stop)| (distance, stop.id));
         }
         stops
     }
@@ -312,6 +1363,12 @@ struct ServiceLine<'a> {
 }
 
 impl ServiceLine<'_> {
+    fn downstream(&self, from: usize, stop: StopID) -> Option<usize> {
+        let len = self.line.stops.len();
+        (1..len).map(|offset| (from + offset) % len)
+            .find(|&ordinal| self.line.stops[ordinal] == stop)
+    }
+
     fn ride_ticks(&self, from: usize, alight: StopID) -> Option<f64> {
         let len = self.line.stops.len();
         // The wait includes any dwell before departure.
@@ -333,15 +1390,15 @@ impl ServiceLine<'_> {
     }
 
     fn wait_ticks(&self, stop_index: usize, access_ticks: f64) -> Option<f64> {
+        self.wait_at(stop_index, access_ticks, access_ticks > 0.0)
+    }
+
+    fn wait_at(&self, stop_index: usize, ready_after: f64, on_foot: bool) -> Option<f64> {
         let Some(departures) = &self.departures else {
             return self.can_board().then_some(self.half_headway);
         };
-        let setup = if access_ticks > 0.0 {
-            BOARDING_SETUP_TICKS
-        } else {
-            0.0
-        };
-        let ready = access_ticks + setup;
+        let setup = if on_foot { BOARDING_SETUP_TICKS } else { 0.0 };
+        let ready = ready_after + setup;
         let wait = departures.wait_ticks(stop_index, ready);
         // The wait deadline is for boarding, which opens at the start of dwell.
         if wait - self.dwell_ticks > GIVE_UP_TICKS as f64 {
@@ -350,7 +1407,9 @@ impl ServiceLine<'_> {
         // Keep the departure time of a bus already dwelling at this stop.
         // For other calls, shift the forecast toward the expected residual wait
         // as the access walk grows. At two headways we rely on the gap estimate.
-        let wait = if departures.can_catch_dwelling_bus(stop_index, ready) {
+        let wait = if departures.rail_calendar.is_some()
+            || departures.can_catch_dwelling_bus(stop_index, ready)
+        {
             wait
         } else {
             let phase_uncertainty = (ready / (4.0 * self.half_headway)).clamp(0.0, 1.0);
@@ -365,6 +1424,7 @@ struct Departures {
     stop_offsets: Vec<u64>,
     first_departures: Vec<Departure>,
     mean_wait_ticks: f64,
+    rail_calendar: Option<(Tick, RailSchedule, u64)>,
 }
 
 struct Departure {
@@ -435,6 +1495,7 @@ impl Departures {
             stop_offsets,
             first_departures,
             mean_wait_ticks,
+            rail_calendar: None,
         })
     }
 
@@ -444,6 +1505,53 @@ impl Departures {
                 && departure.stop_offset == self.stop_offsets[stop_index]
                 && ready_ticks < departure.until_departure as f64
         })
+    }
+
+    fn rail_wait(
+        &self,
+        now: Tick,
+        schedule: RailSchedule,
+        mut next_slot: u64,
+        mut ready: u64,
+        offset: u64,
+        access_ticks: f64,
+    ) -> f64 {
+        if !access_ticks.is_finite() {
+            return f64::INFINITY;
+        }
+        let mut departures_by_lateness = BTreeMap::new();
+        loop {
+            let slot = schedule.service_slot(next_slot, ready);
+            let Some(Tick(departure)) = schedule.departure_in_slot(slot, ready) else {
+                return f64::INFINITY;
+            };
+            let wait = departure.saturating_sub(now.0).saturating_add(offset) as f64 - access_ticks;
+            if wait >= 0.0 || departure == u64::MAX {
+                return wait.max(0.0);
+            }
+            // Once the lateness repeats, the slot rule repeats with the same
+            // period. Skip whole cycles while keeping the first catchable call.
+            if let Some(previous) = departures_by_lateness.insert(departure - slot, departure) {
+                let period = departure - previous;
+                if period != 0 {
+                    let remainder = wait.rem_euclid(period as f64);
+                    if remainder == 0.0 {
+                        return 0.0;
+                    }
+                    let skip = ((-wait / period as f64).floor() as u64).saturating_mul(period);
+                    next_slot = slot
+                        .saturating_add(skip)
+                        .saturating_add(schedule.headway_ticks);
+                    ready = departure
+                        .saturating_add(skip)
+                        .saturating_add(self.loop_ticks);
+                    departures_by_lateness.clear();
+                    continue;
+                }
+            }
+            next_slot = slot.saturating_add(schedule.headway_ticks);
+            ready = departure.saturating_add(self.loop_ticks);
+        }
     }
 
     fn wait_ticks(&self, stop_index: usize, access_ticks: f64) -> f64 {
@@ -456,6 +1564,33 @@ impl Departures {
                      until_departure,
                      ..
                  }| {
+                    if let Some((now, schedule, next_slot)) = self.rail_calendar {
+                        if let Some(on_this_lap) = offset.checked_sub(target_offset) {
+                            let wait =
+                                until_departure.saturating_add(on_this_lap) as f64 - access_ticks;
+                            if wait >= 0.0 {
+                                return wait;
+                            }
+                        }
+                        let departure = now.0.saturating_add(until_departure);
+                        let return_ready =
+                            departure.saturating_add(self.loop_ticks - target_offset);
+                        let next_slot = if target_offset == 0 && departure >= next_slot {
+                            schedule
+                                .service_slot(next_slot, departure)
+                                .saturating_add(schedule.headway_ticks)
+                        } else {
+                            next_slot
+                        };
+                        return self.rail_wait(
+                            now,
+                            schedule,
+                            next_slot,
+                            return_ready,
+                            offset,
+                            access_ticks,
+                        );
+                    }
                     let after_target = if offset >= target_offset {
                         offset - target_offset
                     } else {
@@ -478,11 +1613,131 @@ impl Departures {
 struct Ride<'a> {
     line: LineID,
     board: &'a TransitStop,
+    board_ordinal: usize,
     alight: &'a TransitStop,
+    alight_ordinal: usize,
     ticks: f64,
 }
 
+struct Transfer<'a> {
+    first: Ride<'a>,
+    second: Ride<'a>,
+    ticks: f64,
+    walk: ValidatedWalk,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredRide {
+    line: LineID,
+    board: StopID,
+    board_ordinal: usize,
+    alight: StopID,
+    alight_ordinal: usize,
+    ticks: f64,
+}
+
+impl From<&Ride<'_>> for StoredRide {
+    fn from(ride: &Ride<'_>) -> Self {
+        Self {
+            line: ride.line,
+            board: ride.board.id,
+            board_ordinal: ride.board_ordinal,
+            alight: ride.alight.id,
+            alight_ordinal: ride.alight_ordinal,
+            ticks: ride.ticks,
+        }
+    }
+}
+
+impl StoredRide {
+    fn resolve<'a>(&self, stops: &BTreeMap<StopID, &'a TransitStop>) -> Option<Ride<'a>> {
+        Some(Ride {
+            line: self.line,
+            board: stops.get(&self.board)?,
+            board_ordinal: self.board_ordinal,
+            alight: stops.get(&self.alight)?,
+            alight_ordinal: self.alight_ordinal,
+            ticks: self.ticks,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredTransfer {
+    first: StoredRide,
+    second: StoredRide,
+    ticks: f64,
+    walk: ValidatedWalk,
+}
+
+impl From<&Transfer<'_>> for StoredTransfer {
+    fn from(transfer: &Transfer<'_>) -> Self {
+        Self {
+            first: StoredRide::from(&transfer.first),
+            second: StoredRide::from(&transfer.second),
+            ticks: transfer.ticks,
+            walk: transfer.walk.clone().unstamped(),
+        }
+    }
+}
+
+impl StoredTransfer {
+    fn resolve<'a>(&self, stops: &BTreeMap<StopID, &'a TransitStop>, map: &Map) -> Option<Transfer<'a>> {
+        let mut walk = self.walk.clone();
+        walk.topology = map.walking_topology_generation;
+        Some(Transfer {
+            first: self.first.resolve(stops)?,
+            second: self.second.resolve(stops)?,
+            ticks: self.ticks,
+            walk,
+        })
+    }
+}
+
+impl Transfer<'_> {
+    fn key(
+        &self,
+    ) -> (
+        OrderedFloat<f64>,
+        LineID,
+        StopID,
+        StopID,
+        LineID,
+        StopID,
+        StopID,
+    ) {
+        (
+            OrderedFloat(self.ticks),
+            self.first.line,
+            self.first.board.id,
+            self.first.alight.id,
+            self.second.line,
+            self.second.board.id,
+            self.second.alight.id,
+        )
+    }
+}
+
 impl Ride<'_> {
+    fn ordinals(&self) -> (u8, u8) {
+        (self.board_ordinal as u8, self.alight_ordinal as u8)
+    }
+
+    fn append_steps(&self, steps: &mut Vec<RoutingStep>) {
+        steps.extend([
+            RoutingStep::WalkTo(self.board.walk_pos),
+            RoutingStep::WaitAtStop {
+                stop: self.board.id,
+                line: self.line,
+                since: WAIT_NOT_STARTED,
+            },
+            RoutingStep::RideTransit {
+                line: self.line,
+                alight: self.alight.id,
+            },
+        ]);
+    }
+
     fn key(&self) -> (OrderedFloat<f64>, LineID, StopID, StopID) {
         (
             OrderedFloat(self.ticks),
@@ -493,13 +1748,7 @@ impl Ride<'_> {
     }
 }
 
-fn walk_cost(now: Tick, start: Vec3, end: Vec3, map: &Map, speed: f64) -> f64 {
-    ValidatedWalk::route(now, start, end, map, speed).map_or_else(
-        || travel_ticks(start.distance(end), speed),
-        |(ticks, _)| ticks,
-    )
-}
-
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct ValidatedWalk {
     start: Vec3,
     end: Vec3,
@@ -509,7 +1758,22 @@ pub(super) struct ValidatedWalk {
 
 impl ValidatedWalk {
     fn route(now: Tick, start: Vec3, end: Vec3, map: &Map, speed: f64) -> Option<(f64, Self)> {
-        let itinerary = Itinerary::route(now, start, end, map, PathKind::Pedestrian)?;
+        Self::route_with_slice(now, start, end, map, speed, None)
+    }
+
+    fn route_with_slice(
+        now: Tick,
+        start: Vec3,
+        end: Vec3,
+        map: &Map,
+        speed: f64,
+        search: Option<&mut SearchSlice<'_>>,
+    ) -> Option<(f64, Self)> {
+        let itinerary = if let Some(search) = search {
+            search.route(start, end, map, PathKind::Pedestrian)
+        } else {
+            Itinerary::route(now, start, end, map, PathKind::Pedestrian)
+        }?;
         let ticks = travel_ticks(walking_distance(&itinerary, start, end, map)?, speed);
         Some((
             ticks,
@@ -520,6 +1784,21 @@ impl ValidatedWalk {
                 itinerary,
             },
         ))
+    }
+
+    fn proves(&self, start: Vec3, end: Vec3, map: &Map) -> bool {
+        self.start == start
+            && self.end == end
+            && start.is_finite()
+            && end.is_finite()
+            && self.itinerary.proves_pedestrian_route(start, end, map)
+    }
+
+    /// Saved walks are stamped again with the live topology when they are reused.
+    /// The generation counter is not part of a snapshot, so keep it out of them.
+    fn unstamped(mut self) -> Self {
+        self.topology = 0;
+        self
     }
 
     pub(super) fn matches(&self, start: Vec3, end: Vec3, map: &Map) -> bool {
@@ -578,6 +1857,296 @@ mod tests {
     use crate::map_dynamic::transit::recovery_leg_fixture;
     use crate::tests::TestCtx;
     use geom::{vec3, Color};
+
+    #[test]
+    fn p8_w2_reachable_ninth_stop_survives_disconnected_closer_stops() {
+        let mut transit = Transit::default();
+        let mut stops = Vec::new();
+        for i in 1..=9 {
+            let pos = Vec3::X * i as f32;
+            stops.push(transit.stops.insert_with_key(|id| TransitStop {
+                id,
+                pos,
+                walk_pos: pos,
+                berth: pos,
+                dir: Vec2::X,
+            }));
+        }
+        transit.lines.insert_with_key(|id| TransitLine {
+            id,
+            stops: stops.clone(),
+            target_vehicles: 1,
+            fare: Money::ZERO,
+            color: Color::WHITE,
+            suspended: false,
+        });
+        let index = TransitPaths::new(&transit, Tick(0), |_, _| Some(400));
+        let reachable = index.reachable_nearby(
+            Vec3::ZERO,
+            |_| true,
+            |stop| {
+                (stop.id == stops[8]).then(|| {
+                    (
+                        9.0,
+                        ValidatedWalk {
+                            start: Vec3::ZERO,
+                            end: stop.walk_pos,
+                            topology: 0,
+                            itinerary: Itinerary::simple(vec![stop.walk_pos]),
+                        },
+                    )
+                })
+            },
+        );
+        assert_eq!(
+            reachable
+                .iter()
+                .map(|(_, stop, _)| stop.id)
+                .collect::<Vec<_>>(),
+            stops[8..]
+        );
+    }
+
+    #[test]
+    fn p8_w2_r3_recurring_forecast_keeps_legal_late_departures() {
+        let departures = Departures {
+            loop_ticks: 1_050,
+            stop_offsets: vec![0, 450],
+            first_departures: vec![Departure {
+                stop_offset: 0,
+                until_departure: 1_000,
+                dwelling: false,
+            }],
+            mean_wait_ticks: 0.0,
+            rail_calendar: Some((Tick(0), RailSchedule::default(), 2_000)),
+        };
+        assert_eq!(departures.wait_ticks(0, 3_000.0), 100.0);
+        assert_eq!(departures.wait_ticks(1, 3_500.0), 50.0);
+        assert_eq!(departures.wait_ticks(0, 6_000.0), 250.0);
+        assert_eq!(departures.wait_ticks(0, 6_251.0), 1749.0);
+    }
+
+    #[test]
+    fn p8_w2_r3_pending_walk_cannot_load_an_unrelated_itinerary() {
+        use crate::map_dynamic::transit::JourneyStats;
+        use crate::souls::human::spawn_human;
+
+        let mut ctx = TestCtx::new_fast();
+        ctx.build_roads(&[vec3(100.0, 500.0, 0.0), vec3(900.0, 500.0, 0.0)]);
+        let home = ctx.build_house_near(Vec2::new(300.0, 500.0));
+        let human = spawn_human(&mut ctx.g, home).unwrap();
+        let origin = vec3(250.0, 510.0, 0.0);
+        let destination = vec3(650.0, 510.0, 0.0);
+        let stop = ctx
+            .g
+            .write::<Transit>()
+            .stops
+            .insert_with_key(|id| TransitStop {
+                id,
+                pos: destination,
+                walk_pos: destination,
+                berth: destination,
+                dir: Vec2::X,
+            });
+        let mut pending = PendingSearch::new(Tick(0), (0, 0), origin, destination);
+        let (ticks, mut walk) =
+            ValidatedWalk::route(Tick(0), origin, destination, &ctx.g.map(), 1.0).unwrap();
+        pending.endpoints[0].checked = 1;
+        pending.endpoints[0].walks.push((stop, ticks, walk.clone()));
+        ctx.g.write::<JourneyStats>().defer_search(human, pending);
+        let snapshot = |sim: &crate::Simulation| {
+            sim.encode_slot(crate::SnapshotRevision::new(1))
+                .unwrap()
+                .into_snapshot_bytes()
+        };
+        assert!(crate::Simulation::load_compressed_snapshot(&snapshot(&ctx.g), 32 << 20).is_ok());
+
+        let (mut pending, _) =
+            ctx.g
+                .write::<JourneyStats>()
+                .take_search(human, Tick(0), 0, origin, destination);
+        walk.itinerary = Itinerary::simple(vec![origin + Vec3::Y * 500.0]);
+        pending.endpoints[0].walks[0].2 = walk;
+        ctx.g.write::<JourneyStats>().defer_search(human, pending);
+        assert!(crate::Simulation::load_compressed_snapshot(&snapshot(&ctx.g), 32 << 20).is_err());
+    }
+
+    #[test]
+    fn p8_w2_pending_search_frontier_cannot_name_a_missing_stop() {
+        use crate::map_dynamic::transit::JourneyStats;
+        use crate::souls::human::spawn_human;
+        use slotmapd::Key;
+
+        let mut ctx = TestCtx::new_fast();
+        ctx.build_roads(&[vec3(100.0, 500.0, 0.0), vec3(900.0, 500.0, 0.0)]);
+        let home = ctx.build_house_near(Vec2::new(300.0, 500.0));
+        let human = spawn_human(&mut ctx.g, home).unwrap();
+        let (origin, destination) = (vec3(250.0, 510.0, 0.0), vec3(650.0, 510.0, 0.0));
+        let snapshot = |sim: &crate::Simulation| {
+            sim.encode_slot(crate::SnapshotRevision::new(1))
+                .unwrap()
+                .into_snapshot_bytes()
+        };
+        let pending = PendingSearch::new(Tick(0), (0, 0), origin, destination);
+        ctx.g.write::<JourneyStats>().defer_search(human, pending);
+        assert!(crate::Simulation::load_compressed_snapshot(&snapshot(&ctx.g), 32 << 20).is_ok());
+
+        let (mut pending, _) =
+            ctx.g
+                .write::<JourneyStats>()
+                .take_search(human, Tick(0), 0, origin, destination);
+        pending.work.endpoints[0].ordered.push(StopID::null());
+        ctx.g.write::<JourneyStats>().defer_search(human, pending);
+        assert!(crate::Simulation::load_compressed_snapshot(&snapshot(&ctx.g), 32 << 20).is_err());
+    }
+
+    #[test]
+    fn p8_w2_r3_endpoint_collection_spends_its_own_work() {
+        let ctx = TestCtx::new_fast();
+        let transit = wait_limit_line([Vec3::X * 20.0, Vec3::X * 30.0]);
+        let paths = TransitPaths::new(&transit, Tick(0), |_, _| Some(400));
+        let mut pending = PendingSearch::new(Tick(0), (0, 0), Vec3::ZERO, Vec3::X);
+        let mut allowance = 1;
+        let mut slice = SearchSlice::new(&mut pending, &mut allowance);
+        assert!(paths
+            .route_endpoint(
+                Vec3::ZERO,
+                Vec3::X,
+                &ctx.g.map(),
+                Tick(0),
+                1.0,
+                0,
+                Some(&mut slice),
+                &|_| true
+            )
+            .is_none());
+        assert!(slice.deferred);
+        assert_eq!(pending.endpoints[0].checked, 0);
+    }
+
+    #[test]
+    fn p8_w2_r3_walking_comparator_resumes_graph_expansions() {
+        use crate::map::{LaneKind, LanePatternBuilder, RoadSegmentKind};
+
+        let mut map = Map::empty();
+        let intersections = [100.0, 400.0, 700.0, 1_000.0]
+            .map(|x| map.add_intersection(vec3(x, 500.0, 0.3)));
+        let pattern = LanePatternBuilder::new().build();
+        for [from, to] in intersections.windows(2).map(|pair| [pair[0], pair[1]]) {
+            map.connect(from, to, &pattern, RoadSegmentKind::Straight).unwrap();
+        }
+        for id in intersections {
+            map.update_intersection(id, |_| {});
+        }
+        let origin = vec3(250.0, 510.0, 0.3);
+        let destination = vec3(850.0, 510.0, 0.3);
+        assert_ne!(
+            map.nearest_lane(origin, LaneKind::Walking, None).unwrap(),
+            map.nearest_lane(destination, LaneKind::Walking, None).unwrap(),
+        );
+        let mut pending = PendingSearch::new(Tick(0), (0, 0), origin, destination);
+        let successful =
+            Itinerary::route(Tick(0), origin, destination, &map, PathKind::Pedestrian).unwrap();
+        let distance = f64::from(walking_distance(&successful, origin, destination, &map).unwrap());
+        for pass in 0..20 {
+            let mut work = 1;
+            let mut slice = SearchSlice::new(&mut pending, &mut work);
+            let result =
+                slice.compare_distance(0, None, origin, destination, &map, PathKind::Pedestrian);
+            if let Some(result) = result {
+                assert!(pass > 1);
+                assert_eq!(result, distance);
+                return;
+            }
+            assert!(slice.deferred);
+            assert_eq!(work, 0);
+        }
+        panic!("the walking graph search did not advance");
+    }
+
+    #[test]
+    fn p8_w2_saved_endpoint_search_resumes_from_its_saved_frontier() {
+        use common::saveload::{Bincode, Encoder};
+
+        let ctx = TestCtx::new_fast();
+        ctx.build_roads(&[vec3(100.0, 500.0, 0.0), vec3(1_600.0, 500.0, 0.0)]);
+        let map = ctx.g.map();
+        let sidewalk = |x: f32| {
+            let pos = vec3(x, 520.0, 0.0);
+            let lane = map
+                .nearest_lane(pos, crate::map::LaneKind::Walking, None)
+                .unwrap();
+            map.get(lane).unwrap().points.project(pos)
+        };
+        let origin = sidewalk(230.0);
+        let destination = sidewalk(1_500.0);
+        let mut transit = wait_limit_line([sidewalk(280.0), destination]);
+        let line = transit.lines.keys().next().unwrap();
+        for x in [330.0, 380.0, 430.0] {
+            let pos = sidewalk(x);
+            let id = transit.stops.insert_with_key(|id| TransitStop {
+                id,
+                pos,
+                walk_pos: pos,
+                berth: pos,
+                dir: Vec2::X,
+            });
+            transit.lines[line].stops.push(id);
+        }
+        let index = TransitPaths::new(&transit, Tick(0), |_, _| Some(400));
+        let mut pending = PendingSearch::new(Tick(0), (0, 0), origin, destination);
+        let mut allowance = 10;
+        let mut slice = SearchSlice::new(&mut pending, &mut allowance);
+        assert!(index
+            .route_endpoint(
+                origin,
+                destination,
+                &map,
+                Tick(0),
+                1.0,
+                0,
+                Some(&mut slice),
+                &|_| true
+            )
+            .is_none());
+        assert!(slice.deferred);
+        let mut pending: PendingSearch =
+            Bincode::decode(&Bincode::encode(&pending).unwrap()).unwrap();
+        assert!(pending.valid());
+
+        let mut allowance = 12;
+        let mut slice = SearchSlice::new(&mut pending, &mut allowance);
+        let stops = index
+            .route_endpoint(
+                origin,
+                destination,
+                &map,
+                Tick(1),
+                1.0,
+                0,
+                Some(&mut slice),
+                &|_| true,
+            )
+            .unwrap();
+        assert_eq!(
+            stops.iter().map(|(_, stop, _)| stop.id).collect::<Vec<_>>(),
+            [
+                transit.lines[line].stops[0],
+                transit.lines[line].stops[2],
+                transit.lines[line].stops[3],
+            ]
+        );
+        assert!(!slice.deferred);
+
+        // The interruption must not change the total work the search needs.
+        let mut fresh = PendingSearch::new(Tick(0), (0, 0), origin, destination);
+        let mut uninterrupted = 1_000;
+        let mut slice = SearchSlice::new(&mut fresh, &mut uninterrupted);
+        index
+            .route_endpoint(origin, destination, &map, Tick(0), 1.0, 0, Some(&mut slice), &|_| true)
+            .unwrap();
+        assert_eq!(10 + (12 - allowance), 1_000 - uninterrupted);
+    }
 
     #[test]
     fn p3b_wait_prediction_accounts_for_boarding_stop_and_access_time() {
@@ -706,6 +2275,7 @@ mod tests {
                     .best_ride(
                         [(0.0, board)].into_iter(),
                         [(0.0, alight)].into_iter(),
+                        FareQuote::default(),
                         |_| true
                     )
                     .is_some(),
@@ -777,6 +2347,8 @@ mod tests {
                 now,
                 Some(origin + Vec3::Y * 3_000.0),
                 walk_speed,
+                None,
+                None,
                 |_| true
             )
             .is_none());
@@ -813,7 +2385,7 @@ mod tests {
         let paths = TransitPaths::new(&transit, now, |_, _| Some(400));
         assert!(origin.distance(across_road) < origin.distance(same_side));
 
-        let (steps, _) = paths
+        let (steps, _, _) = paths
             .winning_steps(
                 origin,
                 destination,
@@ -822,6 +2394,8 @@ mod tests {
                 now,
                 Some(origin),
                 1.0,
+                None,
+                None,
                 |_| true,
             )
             .expect("the same-side stop offers a faster trip than driving");
@@ -880,6 +2454,7 @@ mod tests {
                 near_destination
                     .iter()
                     .map(|&stop| (0.0, &transit.stops[stop])),
+                FareQuote::default(),
                 |_| true,
             )
             .is_none());

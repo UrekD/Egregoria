@@ -465,6 +465,318 @@ pub(super) fn search_driving(
     .map(|(path, _)| path.into_iter().skip(1).collect())
 }
 
+/// The same directed successor and cost rules as ordinary routing, with an
+/// owned frontier so passenger work can yield between graph expansions.
+pub(crate) struct RouteSearch {
+    kind: PathKind,
+    start: Traversable,
+    end: LaneID,
+    end_pos: Vec3,
+    seed: u32,
+    open: std::collections::BinaryHeap<SearchCandidate>,
+    visits: std::collections::BTreeMap<(TraverseKind, bool), (f32, Option<Traversable>)>,
+}
+
+struct SearchCandidate {
+    step: Traversable,
+    cost: OrderedFloat<f32>,
+    estimate: OrderedFloat<f32>,
+}
+
+impl PartialEq for SearchCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        (self.estimate, self.cost) == (other.estimate, other.cost)
+    }
+}
+
+impl Eq for SearchCandidate {}
+
+impl PartialOrd for SearchCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SearchCandidate {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .estimate
+            .cmp(&self.estimate)
+            .then_with(|| self.cost.cmp(&other.cost))
+    }
+}
+
+impl RouteSearch {
+    pub(crate) fn new(
+        map: &Map,
+        tick: Tick,
+        kind: PathKind,
+        start: Traversable,
+        end: LaneID,
+    ) -> Option<Self> {
+        let end_pos = map.intersections.get(map.lanes.get(end)?.dst)?.pos;
+        let root = if kind == PathKind::Pedestrian {
+            start
+        } else {
+            Traversable::new(
+                TraverseKind::Lane(LaneID::null()),
+                TraverseDirection::Forward,
+            )
+        };
+        let key = walk_state(root);
+        Some(Self {
+            kind,
+            start,
+            end,
+            end_pos,
+            seed: hash_u64((start.destination_lane().data().as_ffi(), tick.0)) as u32,
+            open: std::collections::BinaryHeap::from([SearchCandidate {
+                step: root,
+                cost: OrderedFloat(0.0),
+                estimate: OrderedFloat(0.0),
+            }]),
+            visits: std::collections::BTreeMap::from([(key, (0.0, None))]),
+        })
+    }
+
+    pub(crate) fn advance(
+        &mut self,
+        map: &Map,
+        remaining: &mut usize,
+    ) -> std::task::Poll<Option<Vec<Traversable>>> {
+        use std::task::Poll;
+
+        while !self.open.is_empty() {
+            if *remaining == 0 {
+                return Poll::Pending;
+            }
+            *remaining -= 1;
+            let SearchCandidate { step, cost, .. } = self.open.pop().unwrap();
+            if step.kind == TraverseKind::Lane(self.end) {
+                return Poll::Ready(self.finish(map, step));
+            }
+            if cost.0 > self.visits[&walk_state(step)].0 {
+                continue;
+            }
+            if self.kind == PathKind::Pedestrian {
+                for (next, length) in walk_successors(map, step) {
+                    let estimate = walk_heuristic(walk_position(map, next), self.end_pos);
+                    self.visit(step, next, cost.0 + length, estimate);
+                }
+            } else {
+                let lane = step.destination_lane();
+                let lane = if lane.is_null() {
+                    self.start.destination_lane()
+                } else {
+                    lane
+                };
+                for next in lane_turn_successors(map, lane).filter_map(|id| map.lanes.get(id)) {
+                    let next_step =
+                        Traversable::new(TraverseKind::Lane(next.id), TraverseDirection::Forward);
+                    let pos = map.intersections.get(next.dst).map(|junction| junction.pos);
+                    let estimate = driving_heuristic(pos, self.end_pos);
+                    self.visit(
+                        step,
+                        next_step,
+                        cost.0 + driving_lane_cost(map, next, self.seed),
+                        estimate,
+                    );
+                }
+            }
+        }
+        Poll::Ready(None)
+    }
+
+    fn visit(&mut self, step: Traversable, next: Traversable, cost: f32, estimate: f32) {
+        let key = walk_state(next);
+        if self
+            .visits
+            .get(&key)
+            .is_some_and(|&(previous, _)| previous <= cost)
+        {
+            return;
+        }
+        self.visits.insert(key, (cost, Some(step)));
+        self.open.push(SearchCandidate {
+            step: next,
+            cost: OrderedFloat(cost),
+            estimate: OrderedFloat(cost + estimate),
+        });
+    }
+
+    fn finish(&self, map: &Map, mut step: Traversable) -> Option<Vec<Traversable>> {
+        let mut path = vec![step];
+        while let Some(parent) = self.visits[&walk_state(step)].1 {
+            step = parent;
+            path.push(step);
+        }
+        path.reverse();
+        if self.kind == PathKind::Pedestrian {
+            return Some(path);
+        }
+        build_driving_traversals(
+            map,
+            self.start,
+            path.into_iter().skip(1).map(|step| step.destination_lane()),
+        )
+    }
+}
+
+const MAX_SAVED_SEARCH_NODES: usize = 1 << 21;
+
+/// The heap keeps its in-memory order so equal-priority candidates pop the
+/// same way after a reload.
+#[derive(Clone, Serialize, Deserialize)]
+struct SavedRouteSearch {
+    kind: PathKind,
+    start: Traversable,
+    end: LaneID,
+    end_pos: Vec3,
+    seed: u32,
+    #[serde(
+        deserialize_with = "crate::world_command::bounded_command_vec::<_, _, MAX_SAVED_SEARCH_NODES>"
+    )]
+    open: Vec<(Traversable, f32, f32)>,
+    #[serde(
+        deserialize_with = "crate::world_command::bounded_command_vec::<_, _, MAX_SAVED_SEARCH_NODES>"
+    )]
+    visits: Vec<(WalkState, (f32, Option<Traversable>))>,
+}
+
+impl Serialize for RouteSearch {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        SavedRouteSearch {
+            kind: self.kind,
+            start: self.start,
+            end: self.end,
+            end_pos: self.end_pos,
+            seed: self.seed,
+            open: self
+                .open
+                .as_slice()
+                .iter()
+                .map(|candidate| (candidate.step, candidate.cost.0, candidate.estimate.0))
+                .collect(),
+            visits: self.visits.iter().map(|(&key, &visit)| (key, visit)).collect(),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for RouteSearch {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+
+        let saved = SavedRouteSearch::deserialize(deserializer)?;
+        let visits: std::collections::BTreeMap<_, _> = saved.visits.into_iter().collect();
+        let costs_are_sound = visits.values().all(|(cost, _)| cost.is_finite() && *cost >= 0.0)
+            && saved
+                .open
+                .iter()
+                .all(|(_, cost, estimate)| cost.is_finite() && estimate.is_finite());
+        // Advancing and finishing index `visits` by the keys below, and `finish`
+        // follows parents until it reaches a root.
+        let linked = saved
+            .open
+            .iter()
+            .all(|(step, ..)| visits.contains_key(&walk_state(*step)))
+            && visits.values().all(|(_, parent)| {
+                parent.is_none_or(|parent| visits.contains_key(&walk_state(parent)))
+            });
+        if !costs_are_sound || !linked || has_parent_cycle(&visits) {
+            return Err(D::Error::custom("saved route search is inconsistent"));
+        }
+        Ok(Self {
+            kind: saved.kind,
+            start: saved.start,
+            end: saved.end,
+            end_pos: saved.end_pos,
+            seed: saved.seed,
+            open: saved
+                .open
+                .into_iter()
+                .map(|(step, cost, estimate)| SearchCandidate {
+                    step,
+                    cost: OrderedFloat(cost),
+                    estimate: OrderedFloat(estimate),
+                })
+                .collect::<Vec<_>>()
+                .into(),
+            visits,
+        })
+    }
+}
+
+fn has_parent_cycle(visits: &std::collections::BTreeMap<WalkState, (f32, Option<Traversable>)>) -> bool {
+    let mut rooted = std::collections::BTreeSet::new();
+    for &first in visits.keys() {
+        let mut chain = std::collections::BTreeSet::new();
+        let mut key = first;
+        while !rooted.contains(&key) {
+            if !chain.insert(key) {
+                return true;
+            }
+            match visits.get(&key).and_then(|(_, parent)| *parent) {
+                Some(parent) => key = walk_state(parent),
+                None => break,
+            }
+        }
+        rooted.extend(chain);
+    }
+    false
+}
+
+impl RouteSearch {
+    /// Whether this frontier was built on `map`, so that expanding it only
+    /// reads lanes that still exist.
+    pub(crate) fn belongs_to(&self, map: &Map) -> bool {
+        let junction = map
+            .lanes
+            .get(self.end)
+            .and_then(|lane| map.intersections.get(lane.dst))
+            .map(|junction| junction.pos);
+        junction == Some(self.end_pos)
+            && map.lanes.get(self.start.destination_lane()).is_some()
+    }
+
+    pub(crate) fn kind(&self) -> PathKind {
+        self.kind
+    }
+}
+
+pub(crate) fn live_pedestrian_step(map: &Map, from: Traversable, to: Traversable) -> bool {
+    map.get(to.destination_lane())
+        .is_some_and(|lane| lane.kind == LaneKind::Walking)
+        && to
+            .raw_points(map)
+            .is_some_and(|points| points.iter().all(|p| p.is_finite()))
+        && walk_successors(map, from).any(|(step, _)| step == to)
+}
+
+fn build_driving_traversals(
+    map: &Map,
+    start: Traversable,
+    lanes: impl ExactSizeIterator<Item = LaneID>,
+) -> Option<Vec<Traversable>> {
+    let mut path = Vec::with_capacity(lanes.len() * 2 + 1);
+    path.push(start);
+    let mut last_id = start.destination_lane();
+    for lane in lanes {
+        let inter_end = map.intersections.get(map.lanes.get(lane)?.src)?;
+        let id = TurnID::new(inter_end.id, last_id, lane, false);
+        path.push(Traversable::new(
+            TraverseKind::Turn(id),
+            TraverseDirection::Forward,
+        ));
+        path.push(Traversable::new(
+            TraverseKind::Lane(lane),
+            TraverseDirection::Forward,
+        ));
+        last_id = lane;
+    }
+    Some(path)
+}
+
 impl Pathfinder for CarPath {
     fn path(
         &self,
@@ -501,27 +813,7 @@ impl Pathfinder for CarPath {
                 "reachability rejected a route from {start_lane:?} to {end:?}",
             );
         }
-        let route = route?;
-        let mut path = Vec::with_capacity(route.len() * 2 + 1);
-        path.push(start);
-
-        let mut last_id = start_lane;
-
-        for lane in route {
-            let inter_end = &inters.get(lanes.get(lane)?.src)?;
-            let id = TurnID::new(inter_end.id, last_id, lane, false);
-            path.push(Traversable::new(
-                TraverseKind::Turn(id),
-                TraverseDirection::Forward,
-            ));
-            path.push(Traversable::new(
-                TraverseKind::Lane(lane),
-                TraverseDirection::Forward,
-            ));
-
-            last_id = lane;
-        }
-        Some(path)
+        build_driving_traversals(map, start, route?.into_iter())
     }
 
     fn nearest_lane(&self, map: &Map, pos: Vec3) -> Option<LaneID> {
@@ -586,6 +878,7 @@ mod tests {
         RoadSegmentKind, Turn, TurnKind,
     };
     use common::saveload::{Bincode, Encoder};
+    use geom::vec3;
     use std::collections::{BTreeSet, VecDeque};
 
     fn reachable_lanes(map: &Map, start: LaneID) -> BTreeSet<LaneID> {
@@ -1135,5 +1428,94 @@ mod tests {
         map.remove_road(bridge).unwrap();
         assert!(!map.can_drive_between(start, end));
         assert!(!map.can_drive_between(start, start));
+    }
+    fn walking_search(map: &Map) -> RouteSearch {
+        let walking = |x: f32| {
+            map.nearest_lane(vec3(x, 510.0, 0.3), LaneKind::Walking, None).unwrap()
+        };
+        let (start, end) = (walking(250.0), walking(850.0));
+        assert_ne!(start, end);
+        RouteSearch::new(
+            map,
+            Tick(0),
+            PathKind::Pedestrian,
+            Traversable::new(TraverseKind::Lane(start), TraverseDirection::Forward),
+            end,
+        )
+        .unwrap()
+    }
+
+    fn three_road_map() -> Map {
+        let mut map = Map::empty();
+        let junctions = [100.0, 400.0, 700.0, 1_000.0]
+            .map(|x| map.add_intersection(vec3(x, 500.0, 0.3)));
+        let pattern = LanePatternBuilder::new().build();
+        for pair in junctions.windows(2) {
+            map.connect(pair[0], pair[1], &pattern, RoadSegmentKind::Straight).unwrap();
+        }
+        for id in junctions {
+            map.update_intersection(id, |_| {});
+        }
+        map
+    }
+
+    #[test]
+    fn p8_w2_saved_route_search_resumes_with_the_same_frontier() {
+        let map = three_road_map();
+        let mut live = walking_search(&map);
+        let mut work = 5;
+        assert!(live.advance(&map, &mut work).is_pending());
+        let mut resumed: RouteSearch = Bincode::decode(&Bincode::encode(&live).unwrap()).unwrap();
+        assert!(resumed.belongs_to(&map));
+        for _ in 0..1_000 {
+            assert_eq!(Bincode::encode(&live).unwrap(), Bincode::encode(&resumed).unwrap());
+            let (mut a, mut b) = (1, 1);
+            let (live_poll, resumed_poll) = (live.advance(&map, &mut a), resumed.advance(&map, &mut b));
+            assert_eq!(live_poll.is_pending(), resumed_poll.is_pending());
+            if let (std::task::Poll::Ready(live), std::task::Poll::Ready(resumed)) =
+                (live_poll, resumed_poll)
+            {
+                assert_eq!(live, resumed);
+                assert!(live.is_some());
+                return;
+            }
+        }
+        panic!("the search never finished");
+    }
+
+    #[test]
+    fn p8_w2_saved_route_search_rejects_inconsistent_frontiers() {
+        let map = three_road_map();
+        let mut search = walking_search(&map);
+        let mut work = 5;
+        assert!(search.advance(&map, &mut work).is_pending());
+        let saved: SavedRouteSearch =
+            Bincode::decode(&Bincode::encode(&search).unwrap()).unwrap();
+        assert!(saved.visits.len() >= 2);
+        let traversable = |(kind, forward): WalkState| {
+            Traversable::new(
+                kind,
+                if forward { TraverseDirection::Forward } else { TraverseDirection::Backward },
+            )
+        };
+        let decode = |saved: &SavedRouteSearch| {
+            Bincode::decode::<RouteSearch>(&Bincode::encode(saved).unwrap())
+        };
+        assert!(decode(&saved).is_ok());
+
+        let mut cyclic = saved.clone();
+        let (first, second) = (cyclic.visits[0].0, cyclic.visits[1].0);
+        cyclic.visits[0].1 .1 = Some(traversable(second));
+        cyclic.visits[1].1 .1 = Some(traversable(first));
+        assert!(decode(&cyclic).is_err());
+
+        let mut dangling = saved.clone();
+        dangling.visits.clear();
+        assert!(decode(&dangling).is_err());
+
+        let mut unsound = saved;
+        unsound.open.clear();
+        unsound.visits = vec![((TraverseKind::Lane(LaneID::null()), true), (f32::NAN, None))];
+        assert!(decode(&unsound).is_err());
     }
 }

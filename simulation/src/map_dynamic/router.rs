@@ -28,9 +28,26 @@ use std::collections::BTreeSet;
 
 #[path = "transit_path.rs"]
 mod transit_path;
-use transit_path::{TransitPaths, ValidatedWalk};
+pub(super) use transit_path::PendingSearch;
+use transit_path::{SearchSlice, TransitPaths, ValidatedWalk};
 
 const PERSONAL_CAR_ACCESS_RADIUS: f32 = 4.0 * NEAR_PARKING_RADIUS;
+
+const PASSENGER_WORK_PER_TICK: usize = 8192;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PASSENGER_WORK_OVERRIDE: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn passenger_work_per_tick() -> usize {
+    #[cfg(test)]
+    if let Some(work) = PASSENGER_WORK_OVERRIDE.with(std::cell::Cell::get) {
+        return work;
+    }
+    PASSENGER_WORK_PER_TICK
+}
 const PROPERTY_REQUESTS_PER_TICK: usize = 32;
 const PROPERTY_FEASIBILITY_CHECKS: usize = 8;
 // Thirty-two admitted requests can spend at most 32,768 route work units.
@@ -475,7 +492,7 @@ pub struct Router {
     trip_employer: Option<CompanyID>,
     #[inspect(skip)]
     #[serde(skip)]
-    transit_walks: Option<Box<[Option<ValidatedWalk>; 2]>>,
+    transit_walks: Option<Box<[Option<ValidatedWalk>; 3]>>,
     #[inspect(skip)]
     #[serde(skip)]
     drive_check: Option<Box<DriveCheck>>,
@@ -638,6 +655,10 @@ fn routing_changed(
     let cbuf_human = resources.read::<ParCommandBuffer<HumanEnt>>();
     let cbuf_vehicle = resources.read::<ParCommandBuffer<VehicleEnt>>();
     let transit = resources.read::<Transit>();
+    let rail = (!transit.lines.is_empty())
+        .then(|| resources.read::<crate::map_dynamic::transit::RailTransit>());
+    let active_service = !transit.runs.is_empty()
+        || rail.as_ref().is_some_and(|rail| !rail.runs.is_empty());
     let mut transit_paths = None;
     let mut driveways = resources.write::<DrivewayTraffic>();
     let has_properties = !driveways.properties.is_empty();
@@ -654,11 +675,24 @@ fn routing_changed(
         0
     };
     let has_public_parking = driveways.properties.has_public_parking();
+    let mut passenger_work = passenger_work_per_tick();
+    if rail.as_ref().is_some_and(|rail| !rail.platforms.is_empty()) {
+        passenger_work = passenger_work.saturating_sub(
+            resources
+                .read::<crate::map_dynamic::transit::RailRefresh>()
+                .spent,
+        );
+    }
+    let mut new_requests = 24;
+    let mut resumed_requests = 40;
 
     world.humans.edit_active(HumanWork::RouteChanged, |id, h| {
         let h: &mut HumanEnt = h;
         let router = &mut h.router;
-        if matches!(h.location, Location::Transit(_)) || h.it.is_pedestrian_egress() {
+        if h.location.is_transit()
+            || h.it.is_pedestrian_egress()
+            || (router.replan_at_alight && h.it.is_simple() && !h.it.has_ended(0.0))
+        {
             return;
         }
         if std::mem::take(&mut router.replan_at_alight) {
@@ -724,11 +758,6 @@ fn routing_changed(
             }
         }
 
-        let replacing_wait = matches!(router.cur_step, Some(RoutingStep::WaitAtStop { .. }));
-        router.clear_steps(parking);
-        if replacing_wait && h.location == Location::Outside && h.collider.is_none() {
-            Router::restore_walking(h, h.trans.pos, resources);
-        }
         let router = &mut h.router;
         let (pos, building) = match dest {
             Destination::Outside(pos) => (pos, None),
@@ -765,7 +794,7 @@ fn routing_changed(
         let router = &mut h.router;
 
         let mut transit_steps = None;
-        if !transit.runs.is_empty()
+        if active_service
             && router.allows_transit(&h.household)
             && !matches!(h.location, Location::Vehicle(_))
             && (router.vehicle.is_none() || router.vehicle == router.personal_car)
@@ -782,8 +811,9 @@ fn routing_changed(
                 && car.is_none_or(|vehicle| matches!(vehicle.vehicle.kind, VehicleKind::Car))
             {
                 let now = elapsed_ticks(resources);
-                let paths =
-                    transit_paths.get_or_insert_with(|| TransitPaths::new(&transit, now, &headway));
+                let paths = transit_paths.get_or_insert_with(|| {
+                    TransitPaths::with_rail(&transit, rail.as_deref(), now, &headway)
+                });
                 if paths.has_service() {
                     let origin = match h.location {
                         Location::Building(id) => map.get(id).map_or(h.trans.pos, |b| b.door_pos),
@@ -793,26 +823,78 @@ fn routing_changed(
                         car_pos.distance2(origin) <= PERSONAL_CAR_ACCESS_RADIUS.powi(2)
                     });
                     let walk_speed = f64::from(h.pedestrian.walking_speed);
-                    transit_steps = paths.winning_steps(
-                        origin,
-                        pos,
-                        &h.location,
-                        map,
-                        now,
-                        nearby_car,
-                        walk_speed,
-                        |line| transit.allows_line_for_trip(id, router, line),
-                    );
+                    let credit = resources
+                        .read::<crate::map_dynamic::transit::JourneyStats>()
+                        .credit(id, now);
+                    let plan = |search| {
+                        paths.winning_steps(
+                            origin,
+                            pos,
+                            &h.location,
+                            map,
+                            now,
+                            nearby_car,
+                            walk_speed,
+                            credit,
+                            search,
+                            |line| transit.allows_line_for_trip(id, router, line),
+                        )
+                    };
+                    let mut stats = resources.write::<crate::map_dynamic::transit::JourneyStats>();
+                    let (mut pending, resuming) =
+                        stats.take_search(id, now, transit.revision, origin, pos);
+                    let requests = if resuming {
+                        &mut resumed_requests
+                    } else {
+                        &mut new_requests
+                    };
+                    let deferred = if *requests == 0 || passenger_work == 0 {
+                        true
+                    } else {
+                        *requests -= 1;
+                        let mut slice = SearchSlice::new(&mut pending, &mut passenger_work);
+                        transit_steps = plan(Some(&mut slice));
+                        slice.deferred
+                    };
+                    if deferred {
+                        stats.defer_search(id, pending);
+                        stats.discard_plan(id);
+                        router.clear_steps(parking);
+                        if h.location == Location::Outside {
+                            // Keep the start position stable while the saved search advances.
+                            if h.collider.is_none() {
+                                Router::restore_walking(h, origin, resources);
+                            }
+                            h.it = Itinerary::NONE;
+                            h.speed.0 = 0.0;
+                        }
+                        return;
+                    }
                 }
             }
         }
 
+        let replacing_wait = matches!(router.cur_step, Some(RoutingStep::WaitAtStop { .. }));
+        router.clear_steps(parking);
+        if replacing_wait && h.location == Location::Outside && h.collider.is_none() {
+            Router::restore_walking(h, h.trans.pos, resources);
+        }
+        let router = &mut h.router;
         let pending = has_searches.then(|| driveways.properties.take_search(id)).flatten();
         let mut parking_budget = checked_property.then(|| PropertyBudget::new(now, pending));
-        let mut route = if let Some((steps, paths)) = transit_steps {
-            router.transit_walks = Some(Box::new(paths.map(Some)));
+        let mut route = if let Some((steps, paths, ordinals)) = transit_steps {
+            resources.write::<crate::map_dynamic::transit::JourneyStats>().install_plan(
+                id, router.trip_start.unwrap_or_else(|| elapsed_ticks(resources)), &steps, &transit, ordinals,
+            );
+            let mut paths = paths.into_iter();
+            router.transit_walks = Some(Box::new(std::array::from_fn(|_| paths.next())));
             Ok(steps)
         } else {
+            if !transit.lines.is_empty() {
+                let mut journeys = resources.write::<crate::map_dynamic::transit::JourneyStats>();
+                journeys.forget_search(id);
+                journeys.discard_plan(id);
+            }
             let property_route = if let Some(budget) = parking_budget.as_mut() {
                 let eligible = building.filter(|&site| {
                     parking_eligible(
@@ -1142,8 +1224,8 @@ pub fn routing_update_system(world: &mut World, resources: &mut Resources) {
                 RoutingStep::GetOutVehicle(_) => true,
                 RoutingStep::GetInBuilding(_) => true,
                 RoutingStep::GetOutBuilding(_) => true,
-                RoutingStep::WaitAtStop { .. } => matches!(h.location, Location::Transit(_)),
-                RoutingStep::RideTransit { .. } => !matches!(h.location, Location::Transit(_)),
+                RoutingStep::WaitAtStop { .. } => h.location.is_transit(),
+                RoutingStep::RideTransit { .. } => !h.location.is_transit(),
             };
         }
         if !cur_step_over {
@@ -1152,7 +1234,11 @@ pub fn routing_update_system(world: &mut World, resources: &mut Resources) {
         let trans: &Transform = &h.trans;
 
         let pos = match h.location {
-            Location::Outside => trans.pos,
+            Location::Outside | Location::TransitHeld => trans.pos,
+            Location::RailTransit(id) => world
+                .trains
+                .get(id)
+                .map_or(trans.pos, |train| train.trans.pos),
             Location::Vehicle(id) | Location::Transit(id) => world
                 .vehicles
                 .get(id)
@@ -1199,7 +1285,7 @@ pub fn routing_update_system(world: &mut World, resources: &mut Resources) {
                     .unwrap_or(true),
                 RoutingStep::GetOutBuilding(_) => true,
                 RoutingStep::WaitAtStop { .. } => true,
-                RoutingStep::RideTransit { .. } => matches!(h.location, Location::Transit(_)),
+                RoutingStep::RideTransit { .. } => h.location.is_transit(),
             };
         }
 
@@ -1222,8 +1308,8 @@ pub fn routing_update_system(world: &mut World, resources: &mut Resources) {
                             .router
                             .transit_walks
                             .as_deref_mut()
-                            .and_then(|paths| {
-                                paths.iter_mut().find_map(|path| {
+                            .and_then(|walks| {
+                                walks.iter_mut().find_map(|path| {
                                     if path
                                         .as_ref()
                                         .is_some_and(|path| path.matches(pos, obj, map))
@@ -1770,7 +1856,7 @@ impl Router {
     }
 
     pub(crate) fn needs_route_change(&self, location: &Location) -> bool {
-        if matches!(location, Location::Transit(_)) {
+        if location.is_transit() {
             return false;
         }
         if self.replan_at_alight {
@@ -1793,8 +1879,50 @@ impl Router {
         }
     }
 
+    pub(super) fn has_ridden_transit(&self) -> bool {
+        matches!(self.trip_mode, TripProgress::RodeTransit)
+    }
+
+    pub(super) fn waiting_alight(
+        &self,
+        line: LineID,
+        stop: StopID,
+        calls: &[StopID],
+    ) -> Option<StopID> {
+        match (self.cur_step.as_ref(), self.steps.last()) {
+            (
+                Some(RoutingStep::WaitAtStop {
+                    line: waiting,
+                    stop: boarding,
+                    ..
+                }),
+                Some(RoutingStep::RideTransit {
+                    line: riding,
+                    alight,
+                }),
+            ) if *waiting == line
+                && *boarding == stop
+                && *riding == line
+                && *alight != stop
+                && calls.contains(alight) =>
+            {
+                Some(*alight)
+            }
+            _ => None,
+        }
+    }
+
     /// Start the next ride after the boarding system has checked the bus and stop.
+    #[cfg(test)]
     pub(crate) fn board(human: &mut HumanEnt, bus: VehicleID, resources: &Resources) -> bool {
+        Self::board_transit(human, Location::Transit(bus), resources)
+    }
+
+    pub(crate) fn board_transit(
+        human: &mut HumanEnt,
+        vehicle: Location,
+        resources: &Resources,
+    ) -> bool {
         let router = &mut human.router;
         if human.location != Location::Outside || !router.allows_transit(&human.household) {
             return false;
@@ -1808,7 +1936,7 @@ impl Router {
         }
 
         router.cur_step = router.steps.pop();
-        human.location = Location::Transit(bus);
+        human.location = vehicle;
         human.it = Itinerary::NONE;
         human.speed.0 = 0.0;
         if let Some(collider) = human.collider.take() {
@@ -1821,16 +1949,21 @@ impl Router {
 
     /// End a ride at a walkable stop position, keeping the remaining route.
     pub(crate) fn alight(human: &mut HumanEnt, stop_pos: Vec3, resources: &Resources) {
-        if !matches!(human.location, Location::Transit(_)) {
+        if !human.location.is_transit() {
             return;
         }
         human.router.cur_step = None;
         Self::restore_walking(human, stop_pos, resources);
     }
 
+    pub(super) fn walk_from_platform(human: &mut HumanEnt, door: Vec3, sidewalk: Vec3) {
+        human.router.cur_step = Some(RoutingStep::WalkTo(sidewalk));
+        human.it = Itinerary::simple(vec![door, sidewalk]);
+    }
+
     /// Leave transit at a walkable position and plan again from there.
     pub(crate) fn force_detach(human: &mut HumanEnt, pos: Vec3, resources: &Resources) {
-        if !matches!(human.location, Location::Transit(_))
+        if !human.location.is_transit()
             && !matches!(human.router.cur_step, Some(RoutingStep::WaitAtStop { .. }))
         {
             return;

@@ -1016,7 +1016,7 @@ fn p7_snapshot_discards_active_or_nonempty_p6_replay() {
 fn hotfix_release_rejects_old_replays_and_loads_their_snapshots() {
     let sim = crate::tests::TestCtx::new().g;
     let registry = crate::STOCK_PRE_FIRE_REGISTRY;
-    assert_eq!(replay_version(), "0.14.0+commands.7");
+    assert_eq!(replay_version(), "0.14.0+commands.8");
     for release in ["0.12.0", "0.12.9", "0.13.0", "0.13.1"] {
         let mut prior = Replay {
             version: format!("{release}+commands.2"),
@@ -1040,7 +1040,10 @@ fn hotfix_release_rejects_old_replays_and_loads_their_snapshots() {
             registry,
         };
         let mut resources = sim.snapshot_resources(true, usize::MAX).unwrap();
-        for name in ["service_incidents", "site_remnants", "fire_fleet", "driveway_traffic", "property_parking", "surface_lots"] {
+        for name in [
+            "service_incidents", "site_remnants", "fire_fleet", "driveway_traffic", "property_parking",
+            "surface_lots", "passenger_journey_stats", "passenger_rail", "passenger_rail_refresh",
+        ] {
             resources.remove(name);
         }
         resources.insert("prototype_registry".into(), common::saveload::Bincode::encode(&registry).unwrap());
@@ -1058,6 +1061,51 @@ fn hotfix_release_rejects_old_replays_and_loads_their_snapshots() {
         assert_eq!(loaded.get_tick(), sim.get_tick());
         assert!(loaded.read::<Replay>().obsolete_recording_discarded());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn pre_passenger_snapshot_of_the_current_release_discards_its_recording() {
+    let sim = crate::tests::TestCtx::new().g;
+    let registry = prototypes::prototypes().pre_passenger_fingerprint();
+    assert_ne!(registry, prototypes::prototypes().fingerprint());
+    let mut prior = Replay {
+        version: format!("{}+commands.7", crate::VERSION),
+        enabled: true,
+        registry: Some(registry),
+        ..Replay::default()
+    };
+    prior.push(Tick(INITIAL_TICK), WorldCommand::MapLoadParis);
+    let revision = SnapshotRevision::new(1);
+    let bytes = ReplayJson::encode_sidecar(&prior, revision).unwrap();
+    assert!(matches!(
+        ReplayJson::decode_sidecar(&bytes, Some(revision)),
+        Err(SaveLoadError::IncompatibleReplay { version }) if version == prior.version
+    ));
+    let header = crate::RegistrySlotSnapshotHeader {
+        slot: crate::SlotSnapshotHeader {
+            magic: crate::REGISTRY_SLOT_MAGIC,
+            version: crate::VERSION.to_owned(),
+            revision,
+        },
+        registry,
+    };
+    let mut resources = sim.snapshot_resources(true, usize::MAX).unwrap();
+    for name in ["passenger_journey_stats", "passenger_rail", "passenger_rail_refresh"] {
+        resources.remove(name);
+    }
+    resources.insert("prototype_registry".into(), common::saveload::Bincode::encode(&registry).unwrap());
+    resources.insert("replay".to_owned(), bytes);
+    let payload = crate::SimulationSer {
+        header: crate::SaveHeader::current(),
+        world: &sim.world,
+        res: resources,
+    };
+    let bytes = common::saveload::CompressedBincode::encode(&(header, payload)).unwrap();
+    let loaded = Simulation::load_compressed_snapshot(&bytes, crate::MAX_SNAPSHOT_BYTES).unwrap();
+    assert_eq!(loaded.get_tick(), sim.get_tick());
+    let replay = loaded.read::<Replay>();
+    assert!(replay.obsolete_recording_discarded() && replay.migrated_city() && !replay.enabled);
 }
 
 #[cfg(test)]

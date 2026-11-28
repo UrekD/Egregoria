@@ -163,6 +163,8 @@ fn pathpark_preview_snapshot(version: &str) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SnapshotSchema {
     Current,
+    /// Current layout before passenger journeys, rail and their saved search work.
+    PrePassenger,
     P9Wave1,
     PathPark,
     P7P8,
@@ -192,11 +194,14 @@ impl SnapshotSchema {
         let schema = Self::for_version(version).ok_or_else(|| SaveLoadError::Incompatible {
             version: version.to_owned(),
         })?;
-        // The unreleased P9 Wave 1 build shared the v0.13.0 version string.
+        // The unreleased P9 Wave 1 build shared the v0.13.0 version string,
+        // and the build before P8 shared the v0.14.0 one.
         let schema = if version == PRE_FLEET_VERSION
             && Self::P9Wave1.check_registry(fingerprint).is_ok()
         {
             Self::P9Wave1
+        } else if schema == Self::Current && Self::PrePassenger.check_registry(fingerprint).is_ok() {
+            Self::PrePassenger
         } else {
             schema
         };
@@ -204,11 +209,17 @@ impl SnapshotSchema {
         Ok(schema)
     }
 
+    /// Snapshots written with the current resource layout.
+    fn has_current_layout(self) -> bool {
+        matches!(self, Self::Current | Self::PrePassenger)
+    }
+
     fn registry(self) -> Result<u64, SaveLoadError> {
         let installed = prototypes::try_prototypes().ok_or(SaveLoadError::PrototypeRegistry)?;
         let projection = installed.pre_fire_fingerprint();
         match self {
             Self::Current => Ok(installed.fingerprint()),
+            Self::PrePassenger => Ok(installed.pre_passenger_fingerprint()),
             Self::P9Wave1 => Ok(installed.pre_parking_fingerprint()),
             Self::PathPark => Ok(installed.pathpark_fingerprint()),
             Self::PreScale if matches!(projection, STOCK_PRE_FIRE_REGISTRY | STOCK_PRE_SCALE_REGISTRY) => {
@@ -237,6 +248,7 @@ impl SnapshotSchema {
     fn accepts_legacy_replay(self, version: &str, snapshot_version: &str) -> bool {
         match self {
             Self::Current => false,
+            Self::PrePassenger => version.split_once('+') == Some((VERSION, "commands.7")),
             Self::P9Wave1 => version == "0.13.0+commands.3",
             Self::PathPark => version == match snapshot_version {
                 PRE_PROPERTY_PARKING_VERSION => "0.12.0+commands.3",
@@ -2219,11 +2231,11 @@ impl SimulationDeser {
             .map_err(|error| corrupt(error.to_string()))?;
         let version = self._header.version.as_str();
         let schema = SnapshotSchema::for_registry(version, registry)?;
-        let has_incidents = matches!(schema, SnapshotSchema::Current | SnapshotSchema::P9Wave1);
+        let has_incidents = schema.has_current_layout() || schema == SnapshotSchema::P9Wave1;
         for (resource, required) in [
             ("service_incidents", has_incidents),
             ("site_remnants", has_incidents),
-            ("fire_fleet", schema == SnapshotSchema::Current),
+            ("fire_fleet", schema.has_current_layout()),
         ] {
             if self.res.contains_key(resource) != required {
                 return Err(corrupt(format!("Unexpected presence or absence of resource {resource}")));
@@ -2241,13 +2253,13 @@ impl SimulationDeser {
             }
         }
 
-        let requires_driveways = schema == SnapshotSchema::Current || pathpark_preview_snapshot(version);
+        let requires_driveways = schema.has_current_layout() || pathpark_preview_snapshot(version);
         unsafe {
             for l in &*addr_of!(SAVELOAD_FUNCS) {
                 if schema != SnapshotSchema::Current {
                     match l.name {
                         "service_incidents" | "site_remnants" if !has_incidents => continue,
-                        "fire_fleet" => continue,
+                        "fire_fleet" if !schema.has_current_layout() => continue,
                         "site_remnants" if schema == SnapshotSchema::P9Wave1 => {
                             let remnants = crate::souls::demolition::decode_wave1(&self.res[l.name])
                                 .map_err(|error| corrupt(format!("Could not decode Wave 1 clearance jobs: {error}")))?;
@@ -2265,7 +2277,13 @@ impl SimulationDeser {
                     }
                 }
                 let Some(data) = self.res.get(l.name) else {
-                    let required = (requires_driveways && l.name == "driveway_traffic")
+                    // Passenger journeys and rail postdate every other schema.
+                    let required = (schema == SnapshotSchema::Current
+                        && matches!(
+                            l.name,
+                            "passenger_journey_stats" | "passenger_rail" | "passenger_rail_refresh"
+                        ))
+                        || (requires_driveways && l.name == "driveway_traffic")
                         || (has_property_parking(&self._header.version)
                             && l.name == "property_parking")
                         || (matches!(
@@ -2277,7 +2295,7 @@ impl SimulationDeser {
                     }
                     return Err(corrupt(format!("Missing resource {}", l.name)));
                 };
-                if schema == SnapshotSchema::Current && l.name == "map" {
+                if schema.has_current_layout() && l.name == "map" {
                     let map = Bincode::decode::<map::CurrentSnapshotMap>(data)
                         .map_err(|error| corrupt(format!("Could not decode resource map: {error}")))?;
                     sim.insert(map.0);
@@ -2402,6 +2420,8 @@ impl SimulationDeser {
                 elapsed,
             )
             .map_err(|reason| corrupt(reason.to_owned()))?;
+        transit::validate_rail_snapshot(&sim).map_err(|reason| corrupt(reason.into()))?;
+        transit::validate_journey_snapshot(&sim).map_err(|reason| corrupt(reason.into()))?;
         if sim
             .map()
             .lane_scoring_pilot()
@@ -2508,6 +2528,22 @@ const START_COMMANDS: &str = r#"
 #[cfg(test)]
 mod p4_fix_ac_tests {
     use super::*;
+
+    #[test]
+    fn p8_w2_current_snapshot_requires_passenger_resources() {
+        let ctx = crate::tests::TestCtx::new_fast();
+        for name in ["passenger_journey_stats", "passenger_rail", "passenger_rail_refresh"] {
+            let mut res = ctx.g.snapshot_resources(true, usize::MAX).unwrap();
+            assert!(res.remove(name).is_some());
+            let bytes = Bincode::encode(&SimulationSer {
+                header: SaveHeader::current(),
+                world: ctx.g.world(),
+                res,
+            }).unwrap();
+            let error = Bincode::decode::<Simulation>(&bytes).err().expect("missing resource accepted");
+            assert!(error.to_string().contains(name), "{error}");
+        }
+    }
 
     fn save_root() -> std::path::PathBuf {
         let root = std::env::temp_dir().join(format!(

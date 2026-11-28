@@ -7,9 +7,9 @@ use super::{
     detach_for_replan, elapsed_ticks, walkable_egress, Berth, BusRun, Transit, TransitStop,
     GIVE_UP_TICKS,
 };
-use crate::economy::{on_wait_timeout, transit_stats, TripProgress};
+use crate::economy::{on_wait_timeout, TripProgress};
 use crate::map::Map;
-use crate::map_dynamic::{Itinerary, LineID, Router, RoutingStep, StopID};
+use crate::map_dynamic::{Itinerary, LineID, Router, RoutingStep, StopID, OBJECTIVE_OK_DIST};
 use crate::transportation::{spawn_driving_vehicle, Location, TransportGrid, VehicleKind};
 use crate::utils::resources::Resources;
 use crate::{
@@ -139,6 +139,7 @@ pub fn transit_dispatch_update(world: &mut World, resources: &mut Resources) {
     {
         return;
     }
+    let rail = resources.read::<super::RailTransit>();
     let now = elapsed_ticks(resources);
     let map = resources.read::<Map>();
     let vehicles = resources.read::<ParCommandBuffer<VehicleEnt>>();
@@ -265,6 +266,7 @@ pub fn transit_dispatch_update(world: &mut World, resources: &mut Resources) {
         .iter()
         .filter_map(|(id, line)| {
             (!line.suspended
+                && !rail.lines.contains_key(&id)
                 && counts.get(&id).copied().unwrap_or(0) < line.target_vehicles as usize)
                 .then_some(id)
         })
@@ -332,12 +334,31 @@ fn spawn_bus(sim: &mut Simulation, line: LineID, now: Tick) {
     );
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub(super) enum ServiceVehicle {
+    Bus(VehicleID),
+    Rail(crate::world::TrainID),
+}
+
+impl ServiceVehicle {
+    pub(super) fn location(self) -> Location {
+        match self {
+            Self::Bus(id) => Location::Transit(id),
+            Self::Rail(id) => Location::RailTransit(id),
+        }
+    }
+}
+
 struct StopService {
     line: LineID,
     stop: StopID,
     retiring: bool,
     force_alight: bool,
     remaining: usize,
+    capacity: usize,
+    boarding: bool,
+    platform: Option<super::rail::PlatformPose>,
+    occurrence: super::journey::ServiceOccurrence,
 }
 
 pub fn transit_board_update(world: &mut World, resources: &mut Resources) {
@@ -345,13 +366,15 @@ pub fn transit_board_update(world: &mut World, resources: &mut Resources) {
     if transit.runs.is_empty()
         && transit.trip_exclusions.is_empty()
         && !transit.lines.values().any(|line| line.target_vehicles > 0)
+        && !world.humans.has_active(HumanWork::Transit)
     {
         return;
     }
+    let rail = resources.read::<super::RailTransit>();
     let now = elapsed_ticks(resources);
     let map = resources.read::<Map>();
     let vehicles = resources.read::<ParCommandBuffer<VehicleEnt>>();
-    let mut service = BTreeMap::<VehicleID, StopService>::new();
+    let mut service = BTreeMap::<ServiceVehicle, StopService>::new();
     let mut queues = BTreeMap::<(LineID, StopID), Vec<(Tick, HumanID)>>::new();
     let mut fleet = BTreeMap::<LineID, usize>::new();
 
@@ -380,13 +403,22 @@ pub fn transit_board_update(world: &mut World, resources: &mut Resources) {
         let force_alight = line.suspended || line.target_vehicles == 0;
         let retiring = force_alight || *count > line.target_vehicles as usize;
         service.insert(
-            bus,
+            ServiceVehicle::Bus(bus),
             StopService {
                 line: run.line,
                 stop: stop.id,
                 retiring,
                 force_alight,
                 remaining: 0,
+                capacity: BUS_CAPACITY,
+                boarding: !retiring,
+                platform: None,
+                occurrence: super::journey::ServiceOccurrence {
+                    vehicle: ServiceVehicle::Bus(bus),
+                    ordinal: run.next_stop_idx as u8,
+                    sequence: run.leg_started.0,
+                    scheduled_slot: None,
+                },
             },
         );
         if !retiring {
@@ -394,6 +426,53 @@ pub fn transit_board_update(world: &mut World, resources: &mut Resources) {
         }
     }
 
+    for (&id, run) in rail.runs.iter().filter(|_| !rail.topology_dirty) {
+        let (Some(line), Some(config), Some(train)) = (
+            transit.lines.get(run.line),
+            rail.lines.get(&run.line),
+            world.trains.get(id),
+        ) else {
+            continue;
+        };
+        let count = fleet.entry(run.line).or_default();
+        *count += 1;
+        let Some(stop) = line
+            .stops
+            .get(run.next_call)
+            .and_then(|&stop| transit.stops.get(stop))
+        else {
+            continue;
+        };
+        if !super::rail::can_serve(train, run, &rail, line, stop) {
+            continue;
+        }
+        let retiring = config.is_retiring() || *count > usize::from(line.target_vehicles);
+        let boarding = !retiring && !line.suspended && run.boarding_open(now);
+        service.insert(
+            ServiceVehicle::Rail(id),
+            StopService {
+                line: run.line,
+                stop: stop.id,
+                retiring,
+                force_alight: retiring || line.suspended,
+                remaining: 0,
+                capacity: config.capacity,
+                boarding,
+                platform: rail.poses.get(&stop.id).copied(),
+                occurrence: super::journey::ServiceOccurrence {
+                    vehicle: ServiceVehicle::Rail(id),
+                    ordinal: run.next_call as u8,
+                    sequence: run.call_sequence,
+                    scheduled_slot: run.slot,
+                },
+            },
+        );
+        if boarding {
+            queues.entry((run.line, stop.id)).or_default();
+        }
+    }
+
+    drop(rail);
     transit.trip_exclusions.retain(|&id, exclusions| {
         let Some(human) = world
             .humans
@@ -406,32 +485,52 @@ pub fn transit_board_update(world: &mut World, resources: &mut Resources) {
         exclusions.started = human.router.trip_start;
         true
     });
-    world.humans.edit_active(HumanWork::Outside, |id, human| {
+    if now.0 % 256 == 0 {
+        resources.write::<super::JourneyStats>().expire(now, world);
+    }
+    world.humans.edit_active(HumanWork::Transit, |id, human| {
         let human: &mut HumanEnt = human;
-        if let Location::Transit(bus) = human.location {
-            if let Some(at) = service.get_mut(&bus) {
-                alight_passenger(&mut transit, id, human, at, bus, resources);
+        let aboard = match human.location {
+            Location::Transit(bus) => Some(ServiceVehicle::Bus(bus)),
+            Location::RailTransit(train) => Some(ServiceVehicle::Rail(train)),
+            _ => None,
+        };
+        if let Some(vehicle) = aboard {
+            if let Some(at) = service.get_mut(&vehicle) {
+                alight_passenger(&mut transit, id, human, at, vehicle, resources);
             }
             return;
         }
         if human.location != Location::Outside {
             return;
         }
-        human.router.stamp_wait_start(now);
         let Some(RoutingStep::WaitAtStop { stop, line, since }) = human.router.cur_step() else {
             return;
         };
         let (stop, line, since) = (*stop, *line, *since);
+        let platform = resources.read::<super::RailTransit>().poses.get(&stop).copied();
+        const PLATFORM_WALK_TOLERANCE: f32 = 0.75;
+        let on_platform_walk = platform.as_ref().is_some_and(|pose| {
+            human.it.is_simple() && human.it.local_path().first() == Some(&pose.boarding)
+        });
         let timed_out = now.0.saturating_sub(since.0) > GIVE_UP_TICKS;
         let serving_line = transit.lines.get(line).is_some_and(|info| {
             !info.suspended && info.target_vehicles > 0 && info.stops.contains(&stop)
+                && resources.read::<super::JourneyStats>().valid_wait(id, line, stop, &info.stops)
         });
         let Some(boarding_stop) = transit
             .stops
             .get(stop)
             .filter(|_| serving_line && !timed_out)
         else {
-            let pos = walkable_egress(&map, human.trans.pos);
+            let platform_exit = platform.filter(|pose| {
+                on_platform_walk || human.trans.pos.is_close(pose.boarding, PLATFORM_WALK_TOLERANCE)
+            });
+            let pos = if platform_exit.is_some() {
+                human.trans.pos
+            } else {
+                walkable_egress(&map, human.trans.pos)
+            };
             detach_for_replan(
                 &mut transit,
                 id,
@@ -440,12 +539,39 @@ pub fn transit_board_update(world: &mut World, resources: &mut Resources) {
                 resources,
                 (!timed_out).then_some(line),
             );
+            if let Some(pose) = platform_exit {
+                Router::walk_from_platform(human, pose.door, pose.sidewalk);
+            }
             if timed_out {
                 on_wait_timeout(resources);
             }
             return;
         };
 
+        if let Some(platform) = platform {
+            if !human
+                .trans
+                .pos
+                .is_close(platform.boarding, PLATFORM_WALK_TOLERANCE)
+            {
+                if on_platform_walk {
+                    return;
+                }
+                if human.trans.pos.is_close(platform.sidewalk, OBJECTIVE_OK_DIST) {
+                    human.it = Itinerary::simple(vec![platform.door, platform.boarding]);
+                    return;
+                }
+                let pos = human.trans.pos;
+                detach_for_replan(&mut transit, id, human, pos, resources, Some(line));
+                return;
+            }
+        } else if human.trans.pos.distance2(boarding_stop.walk_pos) > BOARDING_DISTANCE.powi(2) {
+            let position = human.trans.pos;
+            detach_for_replan(&mut transit, id, human, position, resources, Some(line));
+            return;
+        }
+        human.router.stamp_wait_start(now);
+        let since = if since == super::WAIT_NOT_STARTED { now } else { since };
         if let Some(collider) = human.collider.take() {
             resources
                 .write::<TransportGrid>()
@@ -453,12 +579,8 @@ pub fn transit_board_update(world: &mut World, resources: &mut Resources) {
         }
         human.it = Itinerary::NONE;
         human.speed.0 = 0.0;
-        if human.trans.pos.distance2(boarding_stop.walk_pos)
-            <= BOARDING_DISTANCE * BOARDING_DISTANCE
-        {
-            if let Some(queue) = queues.get_mut(&(line, stop)) {
-                queue.push((since, id));
-            }
+        if let Some(queue) = queues.get_mut(&(line, stop)) {
+            queue.push((since, id));
         }
     });
 
@@ -469,42 +591,75 @@ pub fn transit_board_update(world: &mut World, resources: &mut Resources) {
             (stop, queue.into())
         })
         .collect();
-    for (bus, at) in service {
-        if let Some(leg) = transit.legs.get_mut(&bus) {
-            leg.skipped.clear();
-        }
-        if at.retiring {
-            if at.remaining == 0 {
+    for (vehicle, at) in service {
+        if let ServiceVehicle::Bus(bus) = vehicle {
+            if let Some(leg) = transit.legs.get_mut(&bus) {
+                leg.skipped.clear();
+            }
+            if at.retiring && at.remaining == 0 {
                 vehicles.kill(bus);
             }
+        }
+        if !at.boarding {
             continue;
         }
         let queue = queues.get_mut(&(at.line, at.stop)).unwrap();
         let mut remaining = at.remaining;
-        while remaining < BUS_CAPACITY {
+        let mut other_calls = VecDeque::new();
+        while remaining < at.capacity {
             let Some((since, id)) = queue.pop_front() else {
                 break;
             };
+            if resources.read::<super::JourneyStats>().boarding_ordinal(id)
+                .is_some_and(|ordinal| ordinal != at.occurrence.ordinal)
+            {
+                other_calls.push_back((since, id));
+                continue;
+            }
             world.edit_human(id, |human| {
-                if !Router::board(human, bus, resources) {
+                let line = &transit.lines[at.line];
+                let valid = human
+                    .router
+                    .waiting_alight(at.line, at.stop, &line.stops)
+                    .is_some_and(|alight| {
+                        resources.read::<super::JourneyStats>().matches_ride(
+                            id,
+                            alight,
+                            at.platform.is_some(),
+                        )
+                    });
+                if !valid {
+                    let walk_pos = at
+                        .platform
+                        .map_or(transit.stops[at.stop].walk_pos, |pose| pose.boarding);
+                    detach_for_replan(&mut transit, id, human, walk_pos, resources, Some(at.line));
+                    if let Some(platform) = at.platform {
+                        Router::walk_from_platform(human, platform.door, platform.sidewalk);
+                    }
                     return;
                 }
-                let line = &transit.lines[at.line];
-                if matches!(human.router.cur_step(), Some(RoutingStep::RideTransit { alight, .. }) if !line.stops.contains(alight))
-                {
-                    let walk_pos = transit.stops[at.stop].walk_pos;
-                    detach_for_replan(&mut transit, id, human, walk_pos, resources, Some(at.line));
+                if !Router::board_transit(human, vehicle.location(), resources) {
                     return;
                 }
                 remaining += 1;
-                human.router.trip_mode = TripProgress::RodeTransit;
-                transit_stats::on_board_with_fare(
+                if let ServiceVehicle::Rail(train) = vehicle {
+                    resources.write::<super::RailTransit>().board(train, id);
+                }
+                super::journey::record_board(
                     resources,
+                    id,
+                    &human.router,
                     at.line,
                     line.fare,
-                    now.0.saturating_sub(since.0),
+                    now,
+                    since,
+                    at.occurrence,
                 );
+                human.router.trip_mode = TripProgress::RodeTransit;
             });
+        }
+        while let Some(waiter) = other_calls.pop_back() {
+            queue.push_front(waiter);
         }
     }
 }
@@ -514,23 +669,51 @@ fn alight_passenger(
     id: HumanID,
     human: &mut HumanEnt,
     at: &mut StopService,
-    bus: VehicleID,
+    vehicle: ServiceVehicle,
     resources: &Resources,
 ) {
-    let walk_pos = transit.stops[at.stop].walk_pos;
+    let walk_pos = at.platform.map_or(transit.stops[at.stop].walk_pos, |pose| pose.boarding);
     let Some(RoutingStep::RideTransit { line, alight }) = human.router.cur_step() else {
+        if let ServiceVehicle::Rail(train) = vehicle {
+            resources.write::<super::RailTransit>().alight(train, id);
+        }
         detach_for_replan(transit, id, human, walk_pos, resources, Some(at.line));
+        if let Some(platform) = at.platform {
+            Router::walk_from_platform(human, platform.door, platform.sidewalk);
+        }
         return;
     };
     let line_valid = *line == at.line && transit.lines[at.line].stops.contains(alight);
-    let skipped = transit
-        .legs
-        .get(&bus)
-        .is_some_and(|leg| leg.skipped.contains(alight));
-    if line_valid && !skipped && *alight == at.stop {
+    let skipped = match vehicle {
+        ServiceVehicle::Bus(bus) => transit
+            .legs
+            .get(&bus)
+            .is_some_and(|leg| leg.skipped.contains(alight)),
+        ServiceVehicle::Rail(_) => false,
+    };
+    let matching_stop = *alight == at.stop;
+    let planned = matching_stop
+        && resources.read::<super::JourneyStats>().can_alight(id, at.occurrence, at.line, at.stop);
+    let completed = line_valid && !skipped && planned;
+    let forced = at.force_alight || !line_valid || skipped || (matching_stop && !planned);
+    if completed || forced {
+        if let ServiceVehicle::Rail(train) = vehicle {
+            resources.write::<super::RailTransit>().alight(train, id);
+        }
+    }
+    if completed {
         Router::alight(human, walk_pos, resources);
-    } else if at.force_alight || !line_valid || skipped {
+        if let Some(platform) = at.platform {
+            Router::walk_from_platform(human, platform.door, platform.sidewalk);
+        }
+        let mut stats = resources.write::<super::JourneyStats>();
+        stats.on_alight(at.line);
+        stats.finish_ride(id, true);
+    } else if forced {
         detach_for_replan(transit, id, human, walk_pos, resources, Some(at.line));
+        if let Some(platform) = at.platform {
+            Router::walk_from_platform(human, platform.door, platform.sidewalk);
+        }
     } else {
         at.remaining += 1;
     }
