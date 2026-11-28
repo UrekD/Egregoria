@@ -2732,6 +2732,216 @@ fn roundabout_hotfix_four_arm_mixed_traffic_soak() {
     );
 }
 
+// One staged car: its arm and exit arm, the metres before the mouth where it
+// starts, and its initial speed.
+type StagedCar = (usize, usize, f32, f32);
+
+/// Deterministic generator, so a locked sample can be replayed from its seed.
+struct SampleRng(u64);
+
+impl SampleRng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (self.0 >> 33) % n
+    }
+}
+
+/// Runs a few cars and walkers through a ring and reports whether any car
+/// inside the junction is still held after the traffic should have cleared.
+fn tight_ring_locks(
+    directions: &[f32],
+    radius: f32,
+    cars: &[StagedCar],
+    walkers: usize,
+    rng: &mut SampleRng,
+) -> bool {
+    let (mut ctx, junction, ends) = roundabout_fixture(directions, radius, false);
+    let mut schedule = roundabout_hotfix_movement_only();
+    let (approaches, exits, sidewalks) = {
+        let map = ctx.g.map();
+        let inter = map.get(junction).unwrap();
+        let roads = ends
+            .iter()
+            .map(|&end| {
+                let other = junction_at(&map, end);
+                inter
+                    .roads
+                    .iter()
+                    .map(|&id| map.get(id).unwrap())
+                    .find(|road| road.other_end(junction) == Some(other))
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let approaches = roads
+            .iter()
+            .map(|road| {
+                road.incoming_lanes_to(junction)
+                    .iter()
+                    .filter(|(_, kind)| kind.vehicles())
+                    .map(|&(lane, _)| lane)
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let exits = roads
+            .iter()
+            .map(|road| {
+                road.outgoing_lanes_from(junction)
+                    .iter()
+                    .find(|(_, kind)| kind.vehicles())
+                    .unwrap()
+                    .0
+            })
+            .collect::<Vec<_>>();
+        let sidewalks = roads
+            .iter()
+            .flat_map(|road| {
+                let sidewalks = road.sidewalks(junction);
+                [sidewalks.incoming.unwrap(), sidewalks.outgoing.unwrap()]
+            })
+            .collect::<Vec<_>>();
+        (approaches, exits, sidewalks)
+    };
+    let mut taken = std::collections::BTreeSet::new();
+    let mut ids = Vec::new();
+    for (i, &(arm, exit, before_mouth, speed)) in cars.iter().enumerate() {
+        let lane = approaches[arm][i % approaches[arm].len()];
+        // Cars sharing a lane and a start would overlap, so stage the later one further back.
+        let before_mouth =
+            before_mouth + 12.0 * f32::from(!taken.insert((lane, before_mouth.to_bits())));
+        if let Some(id) = try_staged_vehicle(
+            &mut ctx.g,
+            VehicleKind::Car,
+            lane,
+            exits[exit],
+            before_mouth,
+        ) {
+            ctx.g.world.vehicles[id].speed.0 = speed;
+            ids.push(id);
+        }
+    }
+    if walkers > 0 {
+        let house = ctx.build_house_near(ends[0].xy());
+        ctx.g
+            .write::<crate::souls::residence::Residences>()
+            .by_building
+            .get_mut(&house)
+            .unwrap()
+            .capacity = walkers as _;
+        for i in 0..walkers {
+            let (start, route) = {
+                let map = ctx.g.map();
+                let near_mouth = |lane: &crate::map::Lane, distance| {
+                    lane.points.point_along(if lane.dst == junction {
+                        lane.points.length() - distance
+                    } else {
+                        distance
+                    })
+                };
+                let from = map.get(sidewalks[(i + rng.below(12) as usize) % sidewalks.len()]);
+                let to = map.get(sidewalks[(i + 3 + rng.below(5) as usize) % sidewalks.len()]);
+                let start = near_mouth(from.unwrap(), 3.0 + rng.below(20) as f32);
+                let end = near_mouth(to.unwrap(), 12.0);
+                let route = Itinerary::route(
+                    Tick(ctx.g.get_tick()),
+                    start,
+                    end,
+                    &map,
+                    PathKind::Pedestrian,
+                )
+                .unwrap();
+                (start, route)
+            };
+            roundabout_hotfix_walker(&mut ctx.g, house, start, route);
+        }
+    }
+    for _ in 0..2_400 {
+        ctx.g.tick(&mut schedule, &[]);
+    }
+    let center = ctx.g.map().get(junction).unwrap().pos.xy();
+    let held = ids
+        .iter()
+        .filter(|&&id| {
+            let car = &ctx.g.world.vehicles[id];
+            car.it.get_point().is_some()
+                && car.speed.0 < 0.2
+                && car.trans.pos.xy().is_close(center, 32.0)
+        })
+        .count();
+    !crate::transportation::road::movement_cycles_at_cutoff(&ctx.g).is_empty() || held >= 2
+}
+
+const SIX_ARMS: [f32; 6] = [0.0, 60.0, 120.0, 180.0, 240.0, 300.0];
+
+// A car leaving an arm and a car entering by the neighbouring lane head for
+// each other at the mouth. They pass without touching, so neither can hold the other.
+#[test]
+fn roundabout_tight_ring_opposed_mouth_lanes_pass() {
+    let cars = [(3, 5, 4.0, 0.0), (5, 4, 22.0, 0.0)];
+    assert!(!tight_ring_locks(
+        &SIX_ARMS,
+        8.0,
+        &cars,
+        0,
+        &mut SampleRng(0)
+    ));
+}
+
+// An entering car is pinched against a ring car that stopped behind it.
+// The car that is ahead on the ring must be free to move on.
+#[test]
+fn roundabout_tight_ring_pinched_merge_releases_the_leader() {
+    let cars = [
+        (0, 2, 17.5, 0.0),
+        (5, 4, 10.5, 4.0),
+        (5, 2, 16.5, 0.0),
+        (5, 4, 25.0, 4.0),
+    ];
+    assert!(!tight_ring_locks(
+        &SIX_ARMS,
+        8.0,
+        &cars,
+        0,
+        &mut SampleRng(0)
+    ));
+}
+
+#[test]
+fn roundabout_tight_ring_random_traffic_never_locks() {
+    const SAMPLES: usize = 60;
+    let mut rng = SampleRng(12345);
+    let (mut run, mut locked) = (0, Vec::new());
+    while run < SAMPLES {
+        let count = 4 + rng.below(5) as usize;
+        let cars: Vec<StagedCar> = (0..count)
+            .map(|_| {
+                (
+                    rng.below(6) as usize,
+                    rng.below(6) as usize,
+                    1.0 + rng.below(90) as f32 * 0.5,
+                    [0.0, 4.0, 7.0][rng.below(3) as usize],
+                )
+            })
+            .collect();
+        if cars.iter().any(|&(arm, exit, ..)| arm == exit) {
+            continue;
+        }
+        let walkers = 8 * rng.below(6) as usize;
+        let seed = rng.0;
+        if tight_ring_locks(&SIX_ARMS, 8.0, &cars, walkers, &mut SampleRng(seed)) {
+            locked.push((cars, walkers, seed));
+        }
+        run += 1;
+    }
+    assert!(
+        locked.is_empty(),
+        "{} of {SAMPLES} samples locked: {locked:?}",
+        locked.len()
+    );
+}
+
 #[test]
 fn roadtools_roundabout_recovers_saved_two_arm_junctions() {
     for directions in [&[0.0, 180.0][..], &[0.0, 90.0][..]] {

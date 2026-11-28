@@ -914,6 +914,12 @@ fn calc_decision_traced<'a, N>(
 }
 
 const ROUNDABOUT_ARM_REACH: f32 = 24.0;
+// Beyond this radius from the ring a stopped neighbour is an approach queue.
+const RING_FOLLOWER_ZONE: f32 = 4.6;
+// A neighbour this directly ahead is a leader whatever the ring order says.
+const RING_FOLLOWER_COS: f32 = 0.9;
+// Heading dot product below which two vehicles drive in opposite directions.
+const OPPOSED_HEADING: f32 = -0.5;
 
 #[derive(Clone, Copy)]
 enum RoundaboutArea {
@@ -1136,6 +1142,27 @@ impl RingEntry {
         }
         None
     }
+}
+
+/// A stopped vehicle behind us in ring order cannot block our way on. Two
+/// vehicles pinched at a merge otherwise hold each other forever.
+fn stopped_follower_on_ring(
+    ring: crate::map::RoundaboutGeometry,
+    position: Vec2,
+    other: Vec2,
+    cos_angle: f32,
+    other_speed: f32,
+) -> bool {
+    let me = position - ring.center.xy();
+    let him = other - ring.center.xy();
+    let zone = ring.radius + RING_FOLLOWER_ZONE;
+    // Circulating traffic runs counter-clockwise.
+    other_speed <= 0.2
+        && cos_angle < RING_FOLLOWER_COS
+        && me.mag2() <= zone * zone
+        && him.mag2() <= zone * zone
+        && me.dot(him) > 0.0
+        && me.x * him.y - me.y * him.x < 0.0
 }
 
 fn can_clear_merge_contact(
@@ -1464,6 +1491,16 @@ fn calc_front_dist_at_roundabout<'a>(
                 VEHICLE_BODY_RADIUS + nei_physics_obj.radius + GAP * (speed / 3.0).clamp(0.25, 1.0),
             )
             .then_some(0.0)
+        } else if circulating
+            && is_vehicle
+            && (cos_direction_angle < OPPOSED_HEADING
+                || ring.is_some_and(|ring| {
+                    stopped_follower_on_ring(ring, pos2, his_pos, cos_angle, nei_physics_obj.speed)
+                }))
+        {
+            // Opposed traffic passes in the neighbouring lane, and a stopped
+            // follower cannot hold up a vehicle that is ahead of it.
+            None
         } else if circulating && is_vehicle {
             // An entry's tangent can point across the ring even while the
             // driver is yielding at the mouth. Follow its physical body
