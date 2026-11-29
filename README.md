@@ -111,20 +111,27 @@ On Linux, `make p5-shots` regenerates the P5 screenshots under Xvfb from freshly
 
 ![Lesce Town road inspector showing directed traffic, curb parking and a quoted speed-limit change](docs/screenshots/p7-road-quote.png)
 
-### On master (next release)
-
-Changes since v0.12.0, slated for v0.13.0.
+### Released in v0.13.0
 
 - **Freight and vehicle inspection.** P8 wave 1 adds shipment tracing and controls for freight terminals and depots. Vehicle tooltips show destinations, and the inspector shows routes and freight cargo.
 - **Service staffing.** Map icons identify services, and clickable staff lists open individual citizen inspectors.
 - **Road tools.** Corrected roundabout geometry, a bulldoze preview and finer road snapping while holding Shift.
 - **City fixes.** Freight trains can serve Lesce Town's elevated rail terminal again, and Mixed Use residents favor shopping downstairs.
 
-### In progress
+### Milestone P9 — released in v0.14.0
 
-- **PathPark.** Parking on properties and in garages, plus footpaths.
-- **P9 fire service.** Fire engine dispatch, burned-out ruins and timed demolition.
+- **Fire service.** Buildings can catch fire, with risk rising with pollution and falling with fire prevention. Staffed fire stations dispatch crews and trucks along the road network to the scene. Fires leave burned-out ruins that are cleared by a paid, timed demolition. The inspector reports fire arrival and loss history, and the fire overlay shows response routes.
+- **PathPark.** Footpaths and local streets connect neighbourhoods on foot, and zoned buildings grow driveways, rear lots and integrated garages. Surface parking lots can be placed on the map, shared public parking is used for return trips, and the building inspector shows the entrance, capacity, reservations and occupancy.
+- **Faster MAX speed.** The MAX time speed no longer waits on redraws and the view interpolates smoothly between simulation steps, so the camera and the inspectors stay responsive while the city runs flat out.
+- **Food and freight fixes.** Freight books dispatch-ready suppliers first, Lesce Town's shops stay better stocked, and pedestrians keep a working walking fallback when no driving route exists.
+- **Performance.** About 9% fewer instructions per simulation run than v0.13.1 in the same scenarios.
+- **Roundabouts.** Roundabout behaviour is unchanged from v0.13.1 in this release.
+
+### Coming next
+
+- **Roundabout overhaul** in v0.14.1.
 - **P8 passenger transit.** Transfers between services and passenger rail.
+- **Tower capacity** and **CS2-scale maps.**
 
 Developer commands (see `Makefile`): `make check`, `make test`, `make scenarios`, `make determinism`, `make perf`, `make shots`.
 
