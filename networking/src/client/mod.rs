@@ -420,7 +420,12 @@ fn pathpark_w3_rejects_commands_5_handshake() {
 #[cfg(test)]
 #[test]
 fn release_rejects_legacy_handshakes() {
-    for identity in ["0.12.0+commands.2", "0.13.0+commands.2", "0.13.1+commands.2"] {
+    for identity in [
+        "0.12.0+commands.2",
+        "0.13.0+commands.2",
+        "0.13.1+commands.2",
+        "0.14.0+commands.7",
+    ] {
         assert_legacy_handshake_rejected(identity);
     }
 }

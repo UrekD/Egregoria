@@ -50,7 +50,14 @@ fn p9_recorded_p6_snapshot_warns_and_requires_new_slot() {
     // The unwrapped snapshot encodes its version, world and resource payloads in that order.
     let (_, world, mut resources): (String, simulation::World, BTreeMap<String, Vec<u8>>) =
         Bincode::decode(&Bincode::encode(&city).unwrap()).unwrap();
-    for name in ["service_incidents", "site_remnants", "fire_fleet"] {
+    for name in [
+        "service_incidents",
+        "site_remnants",
+        "fire_fleet",
+        "passenger_journey_stats",
+        "passenger_rail",
+        "passenger_rail_refresh",
+    ] {
         assert!(resources.remove(name).is_some());
     }
     let registry = prototypes::prototypes().pre_fire_fingerprint();

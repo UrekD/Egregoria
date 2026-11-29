@@ -139,8 +139,8 @@ const PRE_FLEET_VERSION: &str = "0.13.0";
 const PRE_PASSENGER_VERSION: &str = "0.14.0";
 const STOCK_PRE_FIRE_REGISTRY: u64 = 0x3043_cb34_6553_1b7d;
 const STOCK_PRE_SCALE_REGISTRY: u64 = 0x72b8_f131_c320_71d4;
-/// The effective prototype registry of the stock v0.14.0 build (int-0140 62d3d866).
-const STOCK_PRE_PASSENGER_REGISTRY: u64 = 0xe7b8_f079_dac6_0762;
+/// The effective prototype registry of the released v0.14.0 build (tag v0.14.0, 65b92468).
+const STOCK_PRE_PASSENGER_REGISTRY: u64 = 0x4eae_9d92_7f82_4d13;
 const VERSION: &str = include_str!("../../VERSION");
 const PRE_PROPERTY_PARKING_VERSION: &str = "0.12.0+pathpark.1";
 const PROPERTY_PARKING_VERSION: &str = "0.12.0+pathpark.2";
