@@ -3,8 +3,8 @@
 mod surface;
 use surface::SurfaceAccess;
 pub use surface::{
-    curb_edge, lot_footprint, lot_gate_position, lot_mouth_position, LotFootprint, LotFrame,
-    LotMouth, MouthUse, SurfaceLotDraft, BLOCK_SIZE, MAX_WIDTH_BLOCKS,
+    curb_edge, lot_footprint, lot_gate_position, lot_mouth_fault, lot_mouth_position, LotFault,
+    LotFootprint, LotFrame, LotMouth, MouthUse, SurfaceLotDraft, BLOCK_SIZE, MAX_WIDTH_BLOCKS,
 };
 pub(super) use surface::{gate_corridor, prepare_surface_layout, surface_mesh};
 
@@ -1839,11 +1839,17 @@ impl BuildingParking {
             let layout = &site.layout;
             let building = map.get(id).ok_or("missing property parking building")?;
             let solid = parking_solid(map, building, layout, layout.anchor)?;
+            // The lot tool offers surface lots up to eight blocks deep.
+            let max_depth = if layout.surface.is_some() {
+                BLOCK_SIZE * f32::from(MAX_WIDTH_BLOCKS)
+            } else {
+                40.0
+            };
             if building.connected_road != Some(layout.anchor.road)
                 || layout.capacity == 0
                 || layout.capacity > 256
                 || (!layout.kind.stores_inside() && layout.surface.is_none() && layout.capacity > 8)
-                || !(1.0..=40.0).contains(&layout.depth)
+                || !(1.0..=max_depth).contains(&layout.depth)
                 || site.occupied.len() + site.held.len() > usize::from(layout.capacity)
                 || (!layout.kind.stores_inside() && {
                     let cars = site.occupied.len() + site.held.len();

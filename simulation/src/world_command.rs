@@ -426,6 +426,7 @@ pub enum Rejection {
     StaleFireApronQuote,
     ParkingLotAccess,
     ParkingEntranceTooClose,
+    ParkingLotSite(crate::map::building_parking::LotFault),
 }
 
 impl From<LandDenial> for Rejection {

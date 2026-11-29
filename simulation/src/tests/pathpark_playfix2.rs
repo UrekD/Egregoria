@@ -1,0 +1,473 @@
+//! Owner playtest: surface parking lots are always red. Reproduced through the lot tool's
+//! command path (`quote_surface_lot` -> `MapPlaceParkingLot`).
+use super::TestCtx;
+use crate::map::building_parking::{
+    lot_footprint, lot_mouth_fault, lot_mouth_position, parking_entrance_near, LotFault, LotFrame,
+    LotMouth, MouthUse, SurfaceLotDraft,
+};
+use crate::map::{CurbAnchor, LanePatternBuilder, Map, MapProject, ProjectFilter, RoadSide};
+use crate::world_command::{CommandOutcomes, Rejection, WorldCommand};
+use common::saveload::{Bincode, Encoder};
+use geom::{vec2, vec3};
+use std::collections::BTreeMap;
+
+/// Every curb frame on every road, like a player sweeping the lot tool along the streets.
+/// Returns `(frame, width, draft)` where the draft has the first entrance the tool would let
+/// the player click, or `None` when no entrance can be picked at all.
+fn sweep_curbs(
+    map: &Map,
+    widths: &[u8],
+    depth: Option<u8>,
+) -> Vec<(LotFrame, u8, Option<SurfaceLotDraft>)> {
+    let mut out = Vec::new();
+    for road in map.roads().values() {
+        let length = road.points().length();
+        let mut station = 12.0;
+        while station < length - 12.0 {
+            for side in [RoadSide::Right, RoadSide::Left] {
+                let Some(anchor) = map.pick_curb(road.id, side, (station * 100.0) as u32) else {
+                    continue;
+                };
+                let frame = match depth {
+                    None => LotFrame::Curb(anchor),
+                    Some(depth_blocks) => LotFrame::CurbGrid {
+                        at: anchor,
+                        depth_blocks,
+                    },
+                };
+                for &width in widths {
+                    let Some(pad) = lot_footprint(map, frame, width) else {
+                        continue;
+                    };
+                    let half = f32::from(width) * 4.0;
+                    let mut mouth = None;
+                    let mut x = 0.0_f32;
+                    while x <= half - 3.0 && mouth.is_none() {
+                        for sign in [1.0, -1.0] {
+                            let at = pad.front + (pad.along * (x * sign)).z0()
+                                - (pad.outward * 1.0).z0();
+                            if let Some(a) = parking_entrance_near(map, at) {
+                                if lot_mouth_position(map, pad, a).is_some() {
+                                    mouth = Some(a);
+                                    break;
+                                }
+                            }
+                        }
+                        x += 2.0;
+                    }
+                    out.push((
+                        frame,
+                        width,
+                        mouth.map(|at| SurfaceLotDraft {
+                            frame,
+                            width_blocks: width,
+                            mouths: [
+                                Some(LotMouth {
+                                    at,
+                                    mode: MouthUse::Both,
+                                }),
+                                None,
+                            ],
+                            foot_gate: None,
+                        }),
+                    ));
+                }
+            }
+            station += 14.0;
+        }
+    }
+    out
+}
+
+fn census(sim: &crate::Simulation, label: &str) {
+    census_with(sim, label, &[2, 4], None);
+    if std::env::var_os("EGR_CENSUS_BIG").is_some() {
+        for depth in [4, 6, 8] {
+            census_with(
+                sim,
+                &format!("{label}/grid{depth}"),
+                &[2, 3, 4, 5, 6, 7, 8],
+                Some(depth),
+            );
+        }
+    }
+}
+
+fn census_with(sim: &crate::Simulation, label: &str, widths: &[u8], depth: Option<u8>) {
+    let frames = sweep_curbs(&sim.map(), widths, depth);
+    let mut hist: BTreeMap<String, u32> = BTreeMap::new();
+    for (_, width, draft) in &frames {
+        let key = match draft {
+            None => format!("w{width}: no entrance can be picked"),
+            Some(draft) => match sim.quote_surface_lot(*draft) {
+                Ok(_) => format!("w{width}: OK"),
+                Err(e) => format!("w{width}: {e:?}"),
+            },
+        };
+        *hist.entry(key).or_default() += 1;
+    }
+    println!("LOTCENSUS[{label}] frames {}", frames.len());
+    for (k, v) in hist {
+        println!("LOTCENSUS[{label}]   {k}: {v}");
+    }
+}
+
+#[test]
+#[ignore = "needs a Lesce Town slot; prints a lot-placement census"]
+fn lot_census_lesce() {
+    let Some(root) = std::env::var_os("EGR_LESCE_ROOT") else {
+        return;
+    };
+    super::init_test_simulation();
+    let id = common::saveload::SlotId::new("lesce_osm").unwrap();
+    let sim =
+        crate::Simulation::load_from_slot(std::path::Path::new(&root), &id).expect("slot loads");
+    census(&sim, "lesce");
+}
+
+#[test]
+#[ignore = "prints a lot-placement census for a fresh flat city"]
+fn lot_census_fresh() {
+    let ctx = TestCtx::new();
+    ctx.build_roads(&[vec3(75., 100., 0.), vec3(450., 100., 0.)]);
+    ctx.build_roads(&[vec3(75., 300., 0.), vec3(450., 300., 0.)]);
+    census(&ctx.g, "fresh");
+}
+
+fn fault(reason: LotFault) -> Rejection {
+    Rejection::ParkingLotSite(reason)
+}
+
+fn curb(map: &Map, x: f32, y: f32) -> CurbAnchor {
+    parking_entrance_near(map, vec3(x, y, 0.)).expect("curb near the point")
+}
+
+fn draft(frame: LotFrame, width_blocks: u8, mouths: &[CurbAnchor]) -> SurfaceLotDraft {
+    SurfaceLotDraft {
+        frame,
+        width_blocks,
+        mouths: std::array::from_fn(|i| {
+            mouths.get(i).map(|&at| LotMouth {
+                at,
+                mode: MouthUse::Both,
+            })
+        }),
+        foot_gate: None,
+    }
+}
+
+/// The first curb a player could click as an entrance on the lot's frontage, as the tool does.
+fn first_entrance(map: &Map, frame: LotFrame, width_blocks: u8) -> Option<CurbAnchor> {
+    let pad = lot_footprint(map, frame, width_blocks)?;
+    let half = f32::from(width_blocks) * 4.0 - 3.0;
+    (0..=(half as i32))
+        .step_by(2)
+        .flat_map(|x| [x as f32, -(x as f32)])
+        .find_map(|x| {
+            let at = pad.front + (pad.along * x).z0() - pad.outward.z0();
+            parking_entrance_near(map, at).filter(|&a| lot_mouth_position(map, pad, a).is_some())
+        })
+}
+
+/// Preview, place through the command path, then reload the save: the stored layout must be the
+/// one the reloaded map computes again.
+fn place_and_reload(ctx: &mut TestCtx, draft: SurfaceLotDraft) {
+    let (quote, _) = ctx
+        .g
+        .quote_surface_lot(draft)
+        .unwrap_or_else(|reason| panic!("preview refused: {reason:?}"));
+    let command = WorldCommand::MapPlaceParkingLot { draft, quote };
+    ctx.g.apply_commands([&command]);
+    let lot = ctx
+        .g
+        .read::<CommandOutcomes>()
+        .parking_lot(0)
+        .expect("lot outcome")
+        .unwrap_or_else(|reason| panic!("placement refused: {reason:?}"));
+    let building = ctx.g.map().parking_lot_building(lot).unwrap();
+    assert!(ctx.g.building_parking(building).unwrap().capacity > 0);
+    let bytes = Bincode::encode(&ctx.g).unwrap();
+    if let Err(error) = Bincode::decode::<crate::Simulation>(&bytes) {
+        panic!("the saved lot does not reload: {error}");
+    }
+}
+
+/// A street that bulges to the south: its center of curvature lies north of it, so the north
+/// curb is on the inside of the bend and the south curb on the outside.
+fn bending_street() -> TestCtx {
+    let ctx = TestCtx::new();
+    {
+        let mut map = ctx.g.map_mut();
+        let from = map.project(vec3(75., 200., 0.), 0.0, ProjectFilter::ALL);
+        let to = map.project(vec3(375., 200., 0.), 0.0, ProjectFilter::ALL);
+        map.make_connection(
+            from,
+            to,
+            Some(vec2(225., 20.)),
+            &LanePatternBuilder::default().build(),
+        )
+        .expect("bending street");
+    }
+    ctx
+}
+
+fn bend_road(map: &Map) -> &crate::map::Road {
+    map.roads()
+        .values()
+        .find(|road| road.points().first().x == 75.0)
+        .unwrap()
+}
+
+/// The curb frame at the middle of the bending street on the north or the south side.
+fn bend_frame(ctx: &TestCtx, north: bool) -> LotFrame {
+    let map = ctx.g.map();
+    let road = bend_road(&map);
+    let mid = (road.points().length() * 50.0) as u32;
+    [RoadSide::Right, RoadSide::Left]
+        .into_iter()
+        .filter_map(|side| map.pick_curb(road.id, side, mid))
+        .map(LotFrame::Curb)
+        .find(|&frame| {
+            lot_footprint(&map, frame, 2).is_some_and(|pad| (pad.outward.y > 0.0) == north)
+        })
+        .expect("a curb on that side")
+}
+
+#[test]
+fn lots_on_both_sides_of_a_bending_street_place_and_reload() {
+    for north in [true, false] {
+        let mut ctx = bending_street();
+        let frame = bend_frame(&ctx, north);
+        for width in [2, 4] {
+            let entrance = first_entrance(&ctx.g.map(), frame, width)
+                .unwrap_or_else(|| panic!("no entrance on the {north} side, width {width}"));
+            let lot = draft(frame, width, &[entrance]);
+            assert_eq!(
+                ctx.g.quote_surface_lot(lot).map(|_| ()),
+                Ok(()),
+                "north={north} width={width}"
+            );
+        }
+        let entrance = first_entrance(&ctx.g.map(), frame, 4).unwrap();
+        place_and_reload(&mut ctx, draft(frame, 4, &[entrance]));
+    }
+}
+
+fn straight_street() -> TestCtx {
+    let ctx = TestCtx::new();
+    ctx.build_roads(&[vec3(75., 100., 0.), vec3(450., 100., 0.)]);
+    ctx
+}
+
+#[test]
+fn a_lot_of_every_width_and_depth_places_on_a_straight_street() {
+    let mut ctx = straight_street();
+    let frame = |depth: u8| LotFrame::CurbGrid {
+        at: curb(&ctx.g.map(), 262., 115.),
+        depth_blocks: depth,
+    };
+    for (width, depth) in [(2, 4), (2, 6), (2, 8), (5, 4), (7, 4), (8, 4), (8, 8)] {
+        let frame = frame(depth);
+        let entrance = first_entrance(&ctx.g.map(), frame, width).expect("an entrance");
+        let lot = draft(frame, width, &[entrance]);
+        assert_eq!(
+            ctx.g.quote_surface_lot(lot).map(|_| ()),
+            Ok(()),
+            "width {width} depth {depth}"
+        );
+    }
+    let frame = frame(8);
+    let entrance = first_entrance(&ctx.g.map(), frame, 8).unwrap();
+    place_and_reload(&mut ctx, draft(frame, 8, &[entrance]));
+}
+
+#[test]
+fn a_refused_lot_names_its_reason() {
+    let ctx = straight_street();
+    let map = ctx.g.map();
+    let frame = LotFrame::Curb(curb(&map, 262., 115.));
+    let entrance = first_entrance(&map, frame, 2).unwrap();
+    drop(map);
+
+    // No entrance chosen.
+    assert_eq!(
+        ctx.g.quote_surface_lot(draft(frame, 2, &[])).map(|_| ()),
+        Err(fault(LotFault::Entrance))
+    );
+    // An entrance far outside the frontage.
+    let far = curb(&ctx.g.map(), 400., 115.);
+    assert_eq!(
+        ctx.g.quote_surface_lot(draft(frame, 2, &[far])).map(|_| ()),
+        Err(fault(LotFault::Entrance))
+    );
+    let pad = lot_footprint(&ctx.g.map(), frame, 2).unwrap();
+    assert_eq!(
+        lot_mouth_fault(&ctx.g.map(), pad, far),
+        Some(LotFault::Entrance)
+    );
+    // Two entrances on top of each other.
+    assert_eq!(
+        ctx.g
+            .quote_surface_lot(draft(frame, 2, &[entrance, entrance]))
+            .map(|_| ()),
+        Err(fault(LotFault::EntrancesClose))
+    );
+}
+
+#[test]
+fn a_lot_over_a_street_or_junction_says_so() {
+    let ctx = straight_street();
+    // A cross street that starts at the end of the lot's frontage.
+    ctx.build_roads(&[vec3(300., 100., 0.), vec3(300., 300., 0.)]);
+    let map = ctx.g.map();
+    let wide = LotFrame::CurbGrid {
+        at: (200..300)
+            .rev()
+            .find_map(|x| parking_entrance_near(&map, vec3(x as f32, 115., 0.)))
+            .expect("a curb before the junction"),
+        depth_blocks: 4,
+    };
+    let entrance = first_entrance(&map, wide, 8);
+    drop(map);
+    let reason = entrance.map(|at| ctx.g.quote_surface_lot(draft(wide, 8, &[at])));
+    assert!(
+        matches!(
+            reason,
+            Some(Err(Rejection::ParkingLotSite(
+                LotFault::Road | LotFault::Junction
+            )))
+        ),
+        "{reason:?}"
+    );
+}
+
+#[test]
+fn a_lot_in_a_lake_says_it_is_wet() {
+    let ctx = straight_street();
+    let map = ctx.g.map();
+    let frame = LotFrame::Curb(curb(&map, 262., 115.));
+    let entrance = first_entrance(&map, frame, 2).unwrap();
+    drop(map);
+    ctx.g
+        .map_mut()
+        .environment_mut_for_test()
+        .fill_lake(
+            &geom::Polygon::centered_rect(vec2(262., 123.), 3., 3.),
+            0,
+            1.0,
+        )
+        .unwrap();
+    assert_eq!(
+        ctx.g
+            .quote_surface_lot(draft(frame, 2, &[entrance]))
+            .map(|_| ()),
+        Err(fault(LotFault::Water))
+    );
+}
+
+#[test]
+fn a_lot_on_a_hillside_says_the_slope_is_too_steep() {
+    use crate::map::TerraformKind;
+    use prototypes::Tick;
+    let ctx = TestCtx::new();
+    // A hill north of the street: the street stays level, the ground behind its curb climbs.
+    for _ in 0..12 {
+        ctx.g.map_mut().terraform(
+            Tick(0),
+            TerraformKind::Elevation,
+            vec2(262., 175.),
+            60.,
+            400.,
+            0.,
+            None,
+        );
+    }
+    ctx.build_roads(&[vec3(75., 100., 0.), vec3(450., 100., 0.)]);
+    let map = ctx.g.map();
+    eprintln!(
+        "HILL {:?}",
+        [100., 115., 130., 145., 160., 175.]
+            .map(|y| map.environment().height(vec2(262., y)).unwrap())
+    );
+    let frame = LotFrame::Curb(curb(&map, 262., 115.));
+    let entrance = first_entrance(&map, frame, 4);
+    drop(map);
+    let reason = entrance.map(|at| ctx.g.quote_surface_lot(draft(frame, 4, &[at])));
+    assert_eq!(
+        reason.map(|r| r.map(|_| ())),
+        Some(Err(fault(LotFault::Slope)))
+    );
+}
+
+#[test]
+fn a_lot_on_land_the_city_does_not_own_names_the_tile() {
+    use crate::map::{LandDenial, LandMode};
+    use crate::{MapPreset, NewGameOptions, Simulation};
+    super::init_test_simulation();
+    let sim = Simulation::new_game(&NewGameOptions {
+        preset: MapPreset::Flat,
+        terrain_chunks: 16,
+        land_mode: LandMode::Tiled,
+        ..NewGameOptions::default()
+    })
+    .unwrap();
+    let (lo, hi) = {
+        let map = sim.map();
+        let land = map.land_ownership();
+        let bounds: Vec<_> = land
+            .tiles()
+            .filter(|&tile| land.owns(tile))
+            .map(|tile| land.tile_bounds(tile).unwrap())
+            .collect();
+        (
+            bounds
+                .iter()
+                .fold(vec2(f32::MAX, f32::MAX), |a, b| a.min(b.ll)),
+            bounds
+                .iter()
+                .fold(vec2(f32::MIN, f32::MIN), |a, b| a.max(b.ur)),
+        )
+    };
+    // A street 70 m inside the owned area's north edge: the lot, 64 m deep behind its
+    // north curb, reaches into land the city does not own.
+    let y = hi.y - 70.0;
+    let mid = (lo.x + hi.x) * 0.5;
+    {
+        let mut map = sim.map_mut();
+        let from = map.project(vec3(mid - 150., y, 0.), 0.0, ProjectFilter::ALL);
+        let to = map.project(vec3(mid + 150., y, 0.), 0.0, ProjectFilter::ALL);
+        let built = map.try_connect(from, to, None, &LanePatternBuilder::default().build());
+        assert!(built.is_ok(), "{built:?} owned {lo:?}..{hi:?}");
+    }
+    let map = sim.map();
+    let frame = LotFrame::CurbGrid {
+        at: curb(&map, mid, y + 12.0),
+        depth_blocks: 8,
+    };
+    let pad = lot_footprint(&map, frame, 2).unwrap();
+    assert!(pad.outward.y > 0.0, "the lot faces the unowned land");
+    let entrance = first_entrance(&map, frame, 2).expect("an entrance");
+    drop(map);
+    let reason = sim.quote_surface_lot(draft(frame, 2, &[entrance]));
+    assert!(
+        matches!(reason, Err(Rejection::LandDenied(LandDenial::Unowned(_)))),
+        "{reason:?}"
+    );
+}
+
+#[test]
+fn a_lot_deeper_than_forty_meters_survives_a_save_reload() {
+    let mut ctx = straight_street();
+    for depth in [6, 8] {
+        let frame = LotFrame::CurbGrid {
+            at: curb(&ctx.g.map(), 262., 115.),
+            depth_blocks: depth,
+        };
+        let entrance = first_entrance(&ctx.g.map(), frame, 4).expect("an entrance");
+        place_and_reload(&mut ctx, draft(frame, 4, &[entrance]));
+        let lot = ctx.g.map().buildings().keys().last().unwrap();
+        assert!(ctx.g.building_parking(lot).is_some());
+        ctx.g
+            .apply_commands([&WorldCommand::MapRemoveBuilding(lot)]);
+    }
+}

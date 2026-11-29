@@ -6,7 +6,7 @@ use crate::map_dynamic::DirectedEndpoint;
 use crate::transportation::{prepare_driveway_mouth, Sweep};
 use crate::world_command::Rejection;
 use geom::{
-    BoldLine, Intersect, LinearColor, PolyLine, Polygon, Segment, Shape, Transform, Vec2, Vec3, OBB,
+    BoldLine, Intersect, LinearColor, PolyLine, Polygon, Shape, Transform, Vec2, Vec3, OBB,
 };
 use prototypes::Money;
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,11 @@ const AISLE: f32 = 6.0;
 const STALL_WIDTH: f32 = 2.5;
 const STALL_DEPTH: f32 = 5.0;
 const STALL_CENTER: f32 = DEPTH - STALL_DEPTH * 0.5 - 0.5;
+/// How far the straight front edge may stand back from the curb of a bending road, about the
+/// width of the sidewalk it leaves bare.
+const MAX_FRONT_GAP: f32 = 3.0;
+/// How far a front edge may reach into the carriageway before the lot stands back from the curb.
+const FRONT_OVERLAP: f32 = 0.10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LotFrame {
@@ -103,6 +108,39 @@ impl LotFrame {
             Self::Curb(at) | Self::CurbGrid { at, .. } | Self::CurbPaint { at, .. } => Some(at),
             _ => None,
         }
+    }
+}
+
+/// Why a surface lot draft cannot be built, for the placement preview.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LotFault {
+    /// The terrain under the paving is not level enough.
+    Slope,
+    /// Part of the paving or its approach is under water.
+    Water,
+    /// The front edge does not follow a straight stretch of the road.
+    Frontage,
+    /// No entrance is chosen, or a chosen one is not on the lot's frontage with room for a driveway.
+    Entrance,
+    /// Two vehicle entrances are too close together.
+    EntrancesClose,
+    /// The curb at the entrance cannot take a driveway.
+    EntranceBlocked,
+    /// The pedestrian gate is not beside the lot or its corridor is blocked.
+    Gate,
+    /// The driving paths from the entrances to the stalls leave the paving or the level ground.
+    Aisle,
+    /// The paving has room for no parking stall.
+    NoStalls,
+    /// The paving or a driving path reaches into a junction.
+    Junction,
+    /// The paving or a driving path reaches into a road other than the entrance road.
+    Road,
+}
+
+impl From<LotFault> for Rejection {
+    fn from(fault: LotFault) -> Self {
+        Self::ParkingLotSite(fault)
     }
 }
 
@@ -192,6 +230,29 @@ impl LotFootprint {
     fn local(self, point: Vec3) -> Vec2 {
         let offset = point.xy() - self.front.xy();
         Vec2::new(offset.dot(self.along), offset.dot(self.outward))
+    }
+
+    /// Points along the front edge that touch paving, two meters apart at most.
+    fn front_samples(self) -> impl Iterator<Item = Vec2> {
+        let steps = (self.width / 2.0).round() as u32;
+        (0..=steps).filter_map(move |i| {
+            let at = self.at((i as f32 / steps as f32 - 0.5) * self.width, 0.0);
+            let local = self.local(at);
+            (self.painted.is_none()
+                || self.has_paving(local + Vec2::new(-0.01, 0.01))
+                || self.has_paving(local + Vec2::new(0.01, 0.01)))
+            .then_some(at.xy())
+        })
+    }
+
+    /// Distance from a front-edge point to the carriageway edge: negative when the road reaches
+    /// into the lot, positive when it stands back from the front edge.
+    fn road_clearance(self, road: &crate::map::Road, front: Vec2) -> f32 {
+        road.interfaced_points()
+            .project_2d(front)
+            .xy()
+            .distance(front)
+            - road.width * 0.5
     }
 
     pub(in crate::map) fn same_paving(self, other: Self) -> bool {
@@ -354,7 +415,7 @@ pub fn lot_footprint(map: &Map, frame: LotFrame, width_blocks: u8) -> Option<Lot
     };
     let width = f32::from(width_blocks) * BLOCK_SIZE;
     let depth = f32::from(depth_blocks) * BLOCK_SIZE;
-    Some(LotFootprint {
+    let pad = |front: Vec3| LotFootprint {
         shape: OBB::new(front.xy() + outward * (depth * 0.5), outward, depth, width),
         front,
         outward,
@@ -363,7 +424,31 @@ pub fn lot_footprint(map: &Map, frame: LotFrame, width_blocks: u8) -> Option<Lot
         depth,
         grid: frame.is_grid(),
         painted,
-    })
+    };
+    let pad_at_curb = pad(front);
+    let Some(anchor) = frame.curb() else {
+        return Some(pad_at_curb);
+    };
+    // On the inside of a bend the road's carriageway reaches into the straight front edge. Stand
+    // the lot back from the curb by that much, as far as the sidewalk allows.
+    let road = map.get(anchor.road)?;
+    let mut standoff = 0.0;
+    let mut placed = pad_at_curb;
+    for _ in 0..3 {
+        let intrusion = placed
+            .front_samples()
+            .map(|at| -placed.road_clearance(road, at))
+            .fold(0.0, f32::max);
+        if intrusion <= FRONT_OVERLAP {
+            break;
+        }
+        standoff += intrusion + 0.05;
+        if standoff > MAX_FRONT_GAP {
+            return Some(pad_at_curb);
+        }
+        placed = pad(front + (outward * standoff).z0());
+    }
+    Some(placed)
 }
 
 pub fn curb_edge(map: &Map, anchor: CurbAnchor) -> Option<(Vec3, Vec2)> {
@@ -404,9 +489,18 @@ fn mouth_edge(map: &Map, footprint: LotFootprint, anchor: CurbAnchor) -> Option<
 }
 
 pub fn lot_mouth_position(map: &Map, footprint: LotFootprint, anchor: CurbAnchor) -> Option<Vec3> {
-    let (edge, _) = mouth_edge(map, footprint, anchor)?;
-    prepare_driveway_mouth(map, anchor).ok()?;
-    Some(edge)
+    lot_mouth(map, footprint, anchor).ok()
+}
+
+/// Why `anchor` cannot be a vehicle entrance of the lot, for the lot tool's hover text.
+pub fn lot_mouth_fault(map: &Map, footprint: LotFootprint, anchor: CurbAnchor) -> Option<LotFault> {
+    lot_mouth(map, footprint, anchor).err()
+}
+
+fn lot_mouth(map: &Map, footprint: LotFootprint, anchor: CurbAnchor) -> Result<Vec3, LotFault> {
+    let (edge, _) = mouth_edge(map, footprint, anchor).ok_or(LotFault::Entrance)?;
+    prepare_driveway_mouth(map, anchor).map_err(|_| LotFault::EntranceBlocked)?;
+    Ok(edge)
 }
 
 pub fn lot_gate_position(
@@ -432,7 +526,7 @@ fn authorize_surface_pad(
     map.authorize_surface_footprint(corners, work)
         .map_err(|reason| match reason {
             LandDenial::WorkLimit => Rejection::WaterWorkLimit,
-            _ => Rejection::InvalidBuilding,
+            reason => Rejection::LandDenied(reason),
         })
 }
 
@@ -445,35 +539,31 @@ fn checked_gate_position(
 ) -> Result<Vec3, Rejection> {
     let point = match endpoint {
         PathEndpoint::Sidewalk(anchor) => {
-            let (edge, outward) = curb_edge(map, anchor).ok_or(Rejection::InvalidBuilding)?;
+            let (edge, outward) = curb_edge(map, anchor).ok_or(LotFault::Gate)?;
             edge - outward.z0() * 1.5
         }
-        PathEndpoint::Ground { .. } => return Err(Rejection::InvalidBuilding),
-        _ => {
-            map.path_endpoint_position(endpoint)
-                .ok_or(Rejection::InvalidBuilding)?
-                + Vec3::z(ROAD_Z_OFFSET)
-        }
+        PathEndpoint::Ground { .. } => return Err(LotFault::Gate.into()),
+        _ => map.path_endpoint_position(endpoint).ok_or(LotFault::Gate)? + Vec3::z(ROAD_Z_OFFSET),
     };
     let at = footprint.local(point);
     if (point.z - footprint.front.z).abs() > 0.5 {
-        return Err(Rejection::InvalidBuilding);
+        return Err(LotFault::Gate.into());
     }
     let nearest = Vec2::new(
         at.x.clamp(-footprint.width * 0.5, footprint.width * 0.5),
         at.y.clamp(0.0, footprint.depth),
     );
     if nearest.distance2(at) > 6.0_f32.powi(2) {
-        return Err(Rejection::InvalidBuilding);
+        return Err(LotFault::Gate.into());
     }
     let corridor = footprint.pedestrian_corridor(point.xy());
     if corridor.axis()[1].mag() > 6.01 {
-        return Err(Rejection::InvalidBuilding);
+        return Err(LotFault::Gate.into());
     }
     authorize_surface_pad(map, &corridor.corners, work)?;
     let corridor = Polygon::from(corridor.corners.as_slice());
     if map.environment().intersects_water(&corridor) {
-        return Err(Rejection::InvalidBuilding);
+        return Err(LotFault::Gate.into());
     }
     let bounds = corridor.bbox();
     map.spatial_map()
@@ -502,7 +592,7 @@ fn checked_gate_position(
             _ => false,
         };
         if overlaps {
-            return Err(Rejection::InvalidBuilding);
+            return Err(LotFault::Gate.into());
         }
     }
     Ok(point)
@@ -577,28 +667,34 @@ fn surface_sweep_clear(
                     sweep.points.len() * 4 * other.map_or(1, |pad| pad.blocks().count()),
                 )?;
                 let building = &map.buildings()[id];
-                other.map_or_else(
-                    || footprint.intersects(&building.obb),
-                    |pad| pad.blocks().any(|block| footprint.intersects(&block)),
-                )
+                other
+                    .map_or_else(
+                        || footprint.intersects(&building.obb),
+                        |pad| pad.blocks().any(|block| footprint.intersects(&block)),
+                    )
+                    .then_some(Rejection::BuildingOverlap)
             }
             ProjectKind::Road(id) if id != mouth.spec.at.road => {
                 let road = &map.roads()[id];
                 spend(work, sweep.points.len() * road.points().len())?;
-                footprint.intersects(&road.boldline())
+                footprint
+                    .intersects(&road.boldline())
+                    .then_some(LotFault::Road.into())
             }
             ProjectKind::Intersection(id) => {
                 let joint = &map.intersections()[id];
                 spend(work, sweep.points.len() * joint.roads.len().max(1))?;
-                footprint.intersects(&geom::Circle {
-                    center: joint.pos.xy(),
-                    radius: joint.radius,
-                })
+                footprint
+                    .intersects(&geom::Circle {
+                        center: joint.pos.xy(),
+                        radius: joint.radius,
+                    })
+                    .then_some(LotFault::Junction.into())
             }
-            _ => false,
+            _ => None,
         };
-        if blocked {
-            return Err(Rejection::BuildingOverlap);
+        if let Some(reason) = blocked {
+            return Err(reason);
         }
     }
     Ok(())
@@ -622,6 +718,19 @@ struct Mouth {
     to: Transform,
 }
 
+/// Whether a driving path point lies past the apron but outside the paving.
+fn leaves_pad(pad: LotFootprint, mouth: Mouth, point: Vec3) -> bool {
+    mouth.inward.dot((point - apron_point(pad, mouth)).xy()) > -0.9
+        && !pad.shape.expand(-0.5).contains(point.xy())
+}
+
+fn sweep_leaves_pad(pad: LotFootprint, mouth: Mouth, sweep: &Sweep) -> bool {
+    sweep
+        .points
+        .iter()
+        .any(|&point| leaves_pad(pad, mouth, point))
+}
+
 fn apron_point(pad: LotFootprint, mouth: Mouth) -> Vec3 {
     let local = pad.local(mouth.edge);
     let half_width = pad.width * 0.5;
@@ -632,7 +741,10 @@ fn apron_point(pad: LotFootprint, mouth: Mouth) -> Vec3 {
     edge + mouth.inward.z0() * 2.4
 }
 
-fn grid_sweep(pad: LotFootprint, mouth: Mouth, stall: Vec3, outbound: bool) -> Sweep {
+/// Run-in length of the last turn toward a stall when the direct turn would swing out of the lot.
+const AISLE_TURN: f32 = 4.0;
+
+fn grid_sweep(pad: LotFootprint, mouth: Mouth, stall: Vec3, outbound: bool, guided: bool) -> Sweep {
     let road = if outbound { mouth.to } else { mouth.from };
     let apron = apron_point(pad, mouth);
     let local = pad.local(apron);
@@ -662,9 +774,20 @@ fn grid_sweep(pad: LotFootprint, mouth: Mouth, stall: Vec3, outbound: bool) -> S
             poses.push(Transform::new_dir(point, direction.z0()));
         }
     };
-    push(local.x, entry_aisle, cross);
-    if aisle != entry_aisle {
+    if guided && aisle != entry_aisle {
+        // Spline tangents are as long as the legs between poses. A sideways pose at the start of a
+        // run down the lot depth makes the path swing out of a narrow lot, so head down the lot
+        // first and turn along the aisle at the end of the run.
         push(0.0, entry_aisle, down);
+        let sign = if aisle > entry_aisle { 1.0 } else { -1.0 };
+        push(0.0, aisle - sign * AISLE_TURN, down);
+    } else {
+        push(local.x, entry_aisle, cross);
+        if aisle != entry_aisle {
+            push(0.0, entry_aisle, down);
+        }
+    }
+    if aisle != entry_aisle {
         push(
             0.0,
             aisle,
@@ -674,6 +797,15 @@ fn grid_sweep(pad: LotFootprint, mouth: Mouth, stall: Vec3, outbound: bool) -> S
                 -pad.along
             },
         );
+    }
+    if guided {
+        // A single pose a long way along the aisle makes the spline swing across the whole
+        // lot depth. Turn into the stall over a short run instead.
+        let from = if aisle != entry_aisle { 0.0 } else { local.x };
+        let sign = (stall.x - from).signum();
+        if (stall.x - from).abs() > 2.0 * AISLE_TURN {
+            push(stall.x - sign * AISLE_TURN, aisle, pad.along * sign);
+        }
     }
     push(stall.x, aisle, forward);
     push(stall.x, stall.y, forward);
@@ -689,7 +821,13 @@ fn grid_sweep(pad: LotFootprint, mouth: Mouth, stall: Vec3, outbound: bool) -> S
 
 fn surface_sweep(pad: LotFootprint, mouth: Mouth, stall: Vec3, outbound: bool) -> Sweep {
     if pad.grid {
-        return grid_sweep(pad, mouth, stall, outbound);
+        let direct = grid_sweep(pad, mouth, stall, outbound, false);
+        // Lots whose direct path stays inside the paving keep their stored geometry. Only a path
+        // that used to be refused gets the guided turn.
+        if sweep_leaves_pad(pad, mouth, &direct) {
+            return grid_sweep(pad, mouth, stall, outbound, true);
+        }
+        return direct;
     }
     let x = pad.local(mouth.edge).x;
     let sx = pad.local(stall).x;
@@ -754,23 +892,12 @@ pub(in crate::map) fn validate_surface_pad(
             return Err(Rejection::StaleRoadEdit);
         }
         let road = map.get(at.road).ok_or(Rejection::MissingReference)?;
-        let front = Segment::new(
-            pad.at(-pad.width * 0.5, 0.0).xy(),
-            pad.at(pad.width * 0.5, 0.0).xy(),
-        );
-        for i in 0..=u32::from(draft.width_blocks) * 4 {
-            let t = i as f32 / (f32::from(draft.width_blocks) * 4.0);
-            let at = front.src.lerp(front.dst, t);
-            if pad.painted.is_some()
-                && !pad.has_paving(pad.local(at.z(pad.front.z)) + Vec2::new(-0.01, 0.01))
-                && !pad.has_paving(pad.local(at.z(pad.front.z)) + Vec2::new(0.01, 0.01))
-            {
-                continue;
-            }
-            let want = at - pad.outward * road.width * 0.5;
-            let actual = road.interfaced_points().project_2d(want);
-            if actual.xy().distance2(want) > 0.10_f32.powi(2) {
-                return Err(Rejection::InvalidBuilding);
+        for at in pad.front_samples() {
+            // A bending road leaves a sliver of sidewalk between its curb and the straight front
+            // edge. The paving may never reach into the carriageway.
+            let gap = pad.road_clearance(road, at);
+            if gap < -FRONT_OVERLAP || gap > MAX_FRONT_GAP {
+                return Err(LotFault::Frontage.into());
             }
         }
     }
@@ -787,12 +914,14 @@ pub(in crate::map) fn validate_surface_pad(
             {
                 continue;
             }
-            if env.is_water(point.xy())
-                || env
-                    .height(point.xy())
-                    .is_none_or(|z| (z + ROAD_Z_OFFSET - point.z).abs() > 0.35)
+            if env.is_water(point.xy()) {
+                return Err(LotFault::Water.into());
+            }
+            if env
+                .height(point.xy())
+                .is_none_or(|z| (z + ROAD_Z_OFFSET - point.z).abs() > 0.35)
             {
-                return Err(Rejection::InvalidBuilding);
+                return Err(LotFault::Slope.into());
             }
         }
     }
@@ -828,15 +957,15 @@ pub(in crate::map) fn prepare_surface_layout(
         if map.pick_curb(spec.at.road, spec.at.side, spec.at.station_cm) != Some(spec.at) {
             return Err(Rejection::StaleRoadEdit);
         }
-        let (edge, inward) = mouth_edge(map, pad, spec.at).ok_or(Rejection::InvalidBuilding)?;
+        let (edge, inward) = mouth_edge(map, pad, spec.at).ok_or(LotFault::Entrance)?;
         if mouths
             .iter()
             .any(|other: &Mouth| other.edge.distance2(edge) < 9.0_f32.powi(2))
         {
-            return Err(Rejection::InvalidBuilding);
+            return Err(LotFault::EntrancesClose.into());
         }
         let (_, approach, release, from, to, _) =
-            prepare_driveway_mouth(map, spec.at).map_err(|_| Rejection::InvalidBuilding)?;
+            prepare_driveway_mouth(map, spec.at).map_err(|_| LotFault::EntranceBlocked)?;
         mouths.push(Mouth {
             spec,
             edge,
@@ -853,7 +982,7 @@ pub(in crate::map) fn prepare_surface_layout(
             (at.road, at.side as u8, at.station_cm)
         });
     }
-    let primary = *mouths.first().ok_or(Rejection::InvalidBuilding)?;
+    let primary = *mouths.first().ok_or(LotFault::Entrance)?;
     let gate = draft
         .foot_gate
         .unwrap_or(PathEndpoint::Sidewalk(primary.spec.at));
@@ -874,7 +1003,7 @@ pub(in crate::map) fn prepare_surface_layout(
                 .copied()
                 .filter(|mouth| allows(mouth.spec.mode))
                 .min_by(|a, b| a.edge.distance2(stall).total_cmp(&b.edge.distance2(stall)))
-                .ok_or(Rejection::InvalidBuilding)
+                .ok_or(Rejection::from(LotFault::Entrance))
         };
         let inbound = closest(MouthUse::inbound)?;
         let outbound = closest(MouthUse::outbound)?;
@@ -889,14 +1018,17 @@ pub(in crate::map) fn prepare_surface_layout(
             for point in sweep.points {
                 let xy = point.xy();
                 let clearance = OBB::new(xy, pad.outward, 2.5, 2.5);
-                if environment.is_water(xy)
-                    || environment
-                        .height(xy)
-                        .is_none_or(|z| (z + ROAD_Z_OFFSET - point.z).abs() > 0.6)
-                    || (mouth.inward.dot((point - apron_point(pad, mouth)).xy()) > -0.9
-                        && !pad.shape.expand(-0.5).contains(xy))
+                if environment.is_water(xy) {
+                    return Err(LotFault::Water.into());
+                }
+                if environment
+                    .height(xy)
+                    .is_none_or(|z| (z + ROAD_Z_OFFSET - point.z).abs() > 0.6)
                 {
-                    return Err(Rejection::InvalidBuilding);
+                    return Err(LotFault::Slope.into());
+                }
+                if leaves_pad(pad, mouth, point) {
+                    return Err(LotFault::Aisle.into());
                 }
                 authorize_surface_pad(map, &clearance.corners, work)?;
             }
@@ -935,7 +1067,7 @@ pub(in crate::map) fn prepare_surface_layout(
         paths.push(StallPath { into, out });
     }
     if slots.is_empty() {
-        return Err(Rejection::InvalidBuilding);
+        return Err(LotFault::NoStalls.into());
     }
     Ok(ParkingLayout {
         kind: BuildingParkingKind::SurfaceLot(draft),
