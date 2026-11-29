@@ -24,7 +24,7 @@ const MAX_TURN_SEGMENT_PAIRS: usize = 16_384;
 const STOP_DWELL: u64 = game_secs_to_ticks(1);
 const AGE_PRIORITY: u64 = game_secs_to_ticks(60);
 pub(super) const GAP: f32 = 0.8;
-pub(super) const VEHICLE_BODY_RADIUS: f32 = 1.0;
+pub(crate) const VEHICLE_BODY_RADIUS: f32 = 1.0;
 pub(crate) fn roundabout_exit_storage() -> f32 {
     super::VehicleKind::Bus.width() + GAP
 }
@@ -188,53 +188,82 @@ impl JunctionAdmission {
         if self.waiting.values().any(|clock| clock.seen > tick) {
             return Err("junction admission clock is ahead of the simulation");
         }
-        let valid_crossing = |crossing: Crossing| {
-            (!crossing.backwards || crossing.turn.bidirectional)
-                && map.allows_turn(crossing.turn)
-                && configured(map, crossing.turn.parent).is_some()
-        };
-        let actor_on_grid = |owner| {
-            let actor = Actor::get(world, owner)?;
-            let expected = match owner {
-                EntryOwner::Human(_) => TransportationGroup::Pedestrians,
-                EntryOwner::Vehicle(_) => TransportationGroup::Vehicles,
-            };
-            (grid.get(actor.collider.0)?.1.group == expected).then_some(actor)
-        };
+        let valid_crossing = |crossing| crossing_valid(map, crossing);
         self.waiting.retain(|&owner, clock| {
-            if self.crossings.contains_key(&owner)
-                || !valid_crossing(clock.crossing)
-                || map
-                    .migrated_roundabout_paths
-                    .contains_key(&TraverseKind::Turn(clock.crossing.turn))
-                || tick.saturating_sub(clock.seen) > 1
-            {
+            if tick.saturating_sub(clock.seen) > 1 {
                 return false;
             }
-            let Some(actor) = actor_on_grid(owner) else {
+            let Some(boundary) = clock_approach(map, world, grid, &self.crossings, owner, clock)
+            else {
                 return false;
             };
-            let Some(boundary) = actor.boundary(map) else {
-                return false;
-            };
-            if !boundary.valid
-                || !boundary.bounded
-                || boundary.crossing != clock.crossing
-                || !at_directed_approach(map, clock.crossing, &actor)
-            {
-                return false;
-            }
-            if boundary.distance > HOLD_TOLERANCE || actor.speed.abs() > 0.2 {
+            if boundary.distance > HOLD_TOLERANCE || boundary.speed.abs() > 0.2 {
                 clock.stopped_since = None;
             }
             true
         });
         self.crossings.retain(|&owner, crossing| {
             valid_crossing(*crossing)
-                && actor_on_grid(owner).is_some_and(|actor| still_occupies(map, *crossing, &actor))
+                && actor_on_grid(world, grid, owner)
+                    .is_some_and(|actor| still_occupies(map, *crossing, &actor))
         });
         Ok(())
     }
+}
+
+fn crossing_valid(map: &Map, crossing: Crossing) -> bool {
+    (!crossing.backwards || crossing.turn.bidirectional)
+        && map.allows_turn(crossing.turn)
+        && configured(map, crossing.turn.parent).is_some()
+}
+
+fn actor_on_grid<'a>(
+    world: &'a World,
+    grid: &TransportGrid,
+    owner: EntryOwner,
+) -> Option<Actor<'a>> {
+    let actor = Actor::get(world, owner)?;
+    let expected = match owner {
+        EntryOwner::Human(_) => TransportationGroup::Pedestrians,
+        EntryOwner::Vehicle(_) => TransportationGroup::Vehicles,
+    };
+    (grid.get(actor.collider.0)?.1.group == expected).then_some(actor)
+}
+
+/// The approach a wait clock records is still held by its actor. A loaded
+/// snapshot and a live deferral keep a clock only on this evidence, so a
+/// resumed run carries the same arbitration age as the uninterrupted one.
+fn clock_approach(
+    map: &Map,
+    world: &World,
+    grid: &TransportGrid,
+    crossings: &BTreeMap<EntryOwner, Crossing>,
+    owner: EntryOwner,
+    clock: &WaitClock,
+) -> Option<HeldApproach> {
+    if crossings.contains_key(&owner)
+        || !crossing_valid(map, clock.crossing)
+        || map
+            .migrated_roundabout_paths
+            .contains_key(&TraverseKind::Turn(clock.crossing.turn))
+    {
+        return None;
+    }
+    let actor = actor_on_grid(world, grid, owner)?;
+    let boundary = actor.boundary(map)?;
+    (boundary.valid
+        && boundary.bounded
+        && boundary.crossing == clock.crossing
+        && at_directed_approach(map, clock.crossing, &actor))
+    .then_some(HeldApproach {
+        distance: boundary.distance,
+        speed: actor.speed,
+    })
+}
+
+struct HeldApproach {
+    distance: f32,
+    speed: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -767,7 +796,10 @@ impl JunctionFrame {
             if waiting.len() >= MAX_REQUESTS {
                 break;
             }
-            if deferred.contains(&clock.crossing.turn.parent) {
+            // Only an actor that still holds its approach keeps its age, as in a loaded save.
+            if deferred.contains(&clock.crossing.turn.parent)
+                && clock_approach(map, world, grid, &retained, owner, &clock).is_some()
+            {
                 waiting.entry(owner).or_insert(WaitClock {
                     seen: tick,
                     stopped_since: None,

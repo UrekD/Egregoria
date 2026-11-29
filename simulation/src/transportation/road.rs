@@ -241,6 +241,75 @@ fn staging_clearance(
     distance
 }
 
+/// Where along `it` the nose first comes within `clearance` of the other
+/// driver's remaining path: the nose's travel to that spot, and the other
+/// driver's travel to the point of its path that is close.
+fn path_crossing(
+    it: &Itinerary,
+    trans: &Transform,
+    bumper: f32,
+    other: &Itinerary,
+    other_pos: Vec3,
+    limit: f32,
+    clearance: f32,
+) -> Option<(f32, f32)> {
+    const STEP: f32 = 0.5;
+    const MAX_POINTS: usize = 64;
+    let clearance2 = clearance * clearance;
+    let other_travel = |nose: Vec2| {
+        let mut travelled = 0.0;
+        let mut from = other_pos;
+        for &to in other.local_path().iter().rev().take(MAX_POINTS) {
+            let closest = geom::Segment::new(from.xy(), to.xy()).project(nose);
+            if closest.distance2(nose) <= clearance2 {
+                return Some(travelled + from.xy().distance(closest));
+            }
+            travelled += from.distance(to);
+            from = to;
+        }
+        None
+    };
+    let mut distance = 0.0;
+    let mut from = trans.pos;
+    for &to in it.local_path().iter().rev().take(MAX_POINTS) {
+        let offset = to - from;
+        let length = offset.mag();
+        let Some(direction) = offset.try_normalize() else {
+            continue;
+        };
+        let nose = direction * bumper;
+        let steps = (length / STEP).ceil().max(1.0) as u32;
+        let hit = |along: f32| other_travel((from + direction * along + nose).xy());
+        let mut clear = 0.0;
+        for step in 0..=steps {
+            let along = (step as f32 * STEP).min(length);
+            if distance + along > limit {
+                return None;
+            }
+            let Some(theirs) = hit(along) else {
+                clear = along;
+                continue;
+            };
+            if step == 0 {
+                return Some((distance, theirs));
+            }
+            // Bisect for the first position inside the clearance.
+            let (mut open, mut closed, mut theirs) = (clear, along, theirs);
+            for _ in 0..8 {
+                let middle = (open + closed) * 0.5;
+                match hit(middle) {
+                    Some(travel) => (closed, theirs) = (middle, travel),
+                    None => open = middle,
+                }
+            }
+            return Some((distance + closed, theirs));
+        }
+        distance += length;
+        from = to;
+    }
+    None
+}
+
 fn roundabout_merge_limits(
     world: &World,
     map: &Map,
@@ -280,10 +349,11 @@ fn roundabout_merge_limits(
             &vehicle.it,
             &vehicle.trans,
             half - VEHICLE_BODY_RADIUS,
-            braking + staging_space + 1.0,
+            braking + staging_space + 1.0 + CROSSING_LOOKAHEAD,
         ) else {
             continue;
         };
+        let at_merge = entry.distance_to_hold <= braking + staging_space + 1.0;
         let port = entry.center.xy() + entry.port;
         let mut closest = None;
         for (handle, _) in grid.query_around(port, 35.0) {
@@ -312,7 +382,8 @@ fn roundabout_merge_limits(
                 f32::INFINITY,
             ) {
                 // Only one driver from the converging entry lanes can use the port.
-                if matches!(other_step.kind, TraverseKind::Turn(other_turn) if other_turn.src == turn.src)
+                if !at_merge
+                    || matches!(other_step.kind, TraverseKind::Turn(other_turn) if other_turn.src == turn.src)
                     || !other_entry.port.is_close(entry.port, 2.8)
                     || (
                         ordered_float::OrderedFloat(other_entry.distance_to_port),
@@ -333,6 +404,29 @@ fn roundabout_merge_limits(
                 if closest.is_none_or(|(previous, _)| distance < previous) {
                     closest = Some((distance, handle));
                 }
+                continue;
+            }
+            // Ring traffic has priority over our entry, also where its exit
+            // runs head-on along the lane we would otherwise stop in.
+            if let Some((mine, theirs)) = path_crossing(
+                &vehicle.it,
+                &vehicle.trans,
+                half - VEHICLE_BODY_RADIUS,
+                &actor.it,
+                actor.trans.pos,
+                entry.distance_to_hold,
+                2.0 * VEHICLE_BODY_RADIUS + GAP,
+            ) {
+                // A nose already inside the clearance is committed to the crossing.
+                let hold = (mine - 0.15).max(0.0);
+                if mine > 0.0
+                    && theirs <= actor.speed.0.max(CROSSING_MIN_SPEED) * CROSSING_HORIZON
+                    && closest.is_none_or(|(previous, _)| hold < previous)
+                {
+                    closest = Some((hold, handle));
+                }
+            }
+            if !at_merge {
                 continue;
             }
             let mut from = actor.trans.pos;
@@ -914,12 +1008,20 @@ fn calc_decision_traced<'a, N>(
 }
 
 const ROUNDABOUT_ARM_REACH: f32 = 24.0;
-// Beyond this radius from the ring a stopped neighbour is an approach queue.
-const RING_FOLLOWER_ZONE: f32 = 4.6;
-// A neighbour this directly ahead is a leader whatever the ring order says.
-const RING_FOLLOWER_COS: f32 = 0.9;
+/// How far two vehicle bodies may sink into each other where they pass.
+pub(crate) const BODY_OVERLAP_TOLERANCE: f32 = 0.25;
 // Heading dot product below which two vehicles drive in opposite directions.
 const OPPOSED_HEADING: f32 = -0.5;
+// How far before the ring an entering driver already yields to ring traffic.
+const CROSSING_LOOKAHEAD: f32 = 24.0;
+// An entering driver yields to ring traffic that reaches its path within this time.
+const CROSSING_HORIZON: f32 = 3.0;
+const CROSSING_MIN_SPEED: f32 = 2.0;
+// A driver heading this squarely at the ring, faster than this and within this
+// reach of it, is merging.
+const MERGING_COS: f32 = 0.6;
+const MERGING_SPEED: f32 = 0.5;
+const MERGING_REACH: f32 = 8.0;
 
 #[derive(Clone, Copy)]
 enum RoundaboutArea {
@@ -1144,49 +1246,32 @@ impl RingEntry {
     }
 }
 
-/// A stopped vehicle behind us in ring order cannot block our way on. Two
-/// vehicles pinched at a merge otherwise hold each other forever.
-fn stopped_follower_on_ring(
-    ring: crate::map::RoundaboutGeometry,
-    position: Vec2,
-    other: Vec2,
-    cos_angle: f32,
-    other_speed: f32,
-) -> bool {
-    let me = position - ring.center.xy();
-    let him = other - ring.center.xy();
-    let zone = ring.radius + RING_FOLLOWER_ZONE;
-    // Circulating traffic runs counter-clockwise.
-    other_speed <= 0.2
-        && cos_angle < RING_FOLLOWER_COS
-        && me.mag2() <= zone * zone
-        && him.mag2() <= zone * zone
-        && me.dot(him) > 0.0
-        && me.x * him.y - me.y * him.x < 0.0
+/// How far ahead of a driver rolling in towards the ring its body is about to be.
+fn merging_reach(ring: RoundaboutGeometry, position: Vec2, other: &TransportState) -> f32 {
+    let from_ring = position - ring.center.xy();
+    let outward = from_ring.mag() - ring.radius;
+    let inbound = from_ring
+        .try_normalize()
+        .is_some_and(|radial| other.dir.dot(-radial) > MERGING_COS);
+    if inbound && other.speed > MERGING_SPEED && (0.0..MERGING_REACH).contains(&outward) {
+        outward
+    } else {
+        0.0
+    }
 }
 
-fn can_clear_merge_contact(
-    ring: crate::map::RoundaboutGeometry,
-    it: &Itinerary,
-    trans: &Transform,
-    bumper: f32,
-    other: &TransportState,
-    footprint: Segment3,
-) -> bool {
-    let outward = footprint.middle().xy() - ring.center.xy();
-    if (trans.pos.xy().distance(ring.center.xy()) - ring.radius).abs() > 0.25
-        || outward.mag() <= ring.radius + 0.8
-        || other.speed > 0.2
-        || other.dir.dot(outward) > -0.35 * ring.radius
-        || (footprint.src.z - trans.pos.z).abs() > 0.65
-    {
+/// Bodies already closer than the clearance hold each other for ever when every
+/// contact counts as a block. Let a vehicle move on, provided its next step does
+/// not push its body any closer to the footprint the other vehicle sweeps.
+fn can_clear_contact(it: &Itinerary, trans: &Transform, bumper: f32, footprint: Segment3) -> bool {
+    if (footprint.src.z - trans.pos.z).abs() > 0.65 {
         return false;
     }
     let body = trans.dir * bumper;
     let current = Segment3::new(trans.pos - body, trans.pos + body).flatten();
     let footprint = footprint.flatten();
     let gap = current.distance(&footprint);
-    if gap > 2.0 * VEHICLE_BODY_RADIUS + GAP {
+    if gap > 2.0 * VEHICLE_BODY_RADIUS {
         return false;
     }
     let Some(step) = it
@@ -1199,8 +1284,6 @@ fn can_clear_merge_contact(
         src: current.src + step.xy() * 0.08,
         dst: current.dst + step.xy() * 0.08,
     };
-    // A circulating vehicle can move out of a pinched merge while the
-    // entry is stopped, provided the bodies do not move any closer.
     next.distance(&footprint) + 0.0001 >= gap
 }
 
@@ -1491,22 +1574,24 @@ fn calc_front_dist_at_roundabout<'a>(
                 VEHICLE_BODY_RADIUS + nei_physics_obj.radius + GAP * (speed / 3.0).clamp(0.25, 1.0),
             )
             .then_some(0.0)
-        } else if circulating
-            && is_vehicle
-            && (cos_direction_angle < OPPOSED_HEADING
-                || ring.is_some_and(|ring| {
-                    stopped_follower_on_ring(ring, pos2, his_pos, cos_angle, nei_physics_obj.speed)
-                }))
-        {
-            // Opposed traffic passes in the neighbouring lane, and a stopped
-            // follower cannot hold up a vehicle that is ahead of it.
-            None
         } else if circulating && is_vehicle {
             // An entry's tangent can point across the ring even while the
             // driver is yielding at the mouth. Follow its physical body
             // along our route instead of intersecting the two heading rays.
             let body = (nei_physics_obj.dir * (nei_physics_obj.radius - VEHICLE_BODY_RADIUS)).z0();
-            let footprint = Segment3::new(pedestrian - body, pedestrian + body);
+            let opposed = cos_direction_angle < OPPOSED_HEADING;
+            // An oncoming vehicle keeps rolling until it stops, and a driver
+            // rolling in towards the ring reaches its lane next.
+            let rolling = if opposed {
+                nei_physics_obj.speed.powi(2) / (2.0 * vehicle.kind.deceleration())
+            } else {
+                0.0
+            };
+            let merging = ring.map_or(0.0, |ring| merging_reach(ring, his_pos, nei_physics_obj));
+            let footprint = Segment3::new(
+                pedestrian - body,
+                pedestrian + body + (nei_physics_obj.dir * rolling.max(merging)).z0(),
+            );
             (braking_path_conflicts(
                 map,
                 it,
@@ -1517,11 +1602,10 @@ fn calc_front_dist_at_roundabout<'a>(
                         / (2.0 * vehicle.kind.deceleration()))
                 .max(0.0),
                 footprint,
-                2.0 * VEHICLE_BODY_RADIUS,
-            ) && !(speed <= 1.6
-                && ring.is_some_and(|ring| {
-                    can_clear_merge_contact(ring, it, trans, bumper, nei_physics_obj, footprint)
-                })))
+                // Oncoming vehicles pass in the neighbouring lane and may graze
+                // the swept clearance, never by more than the overlap tolerance.
+                2.0 * VEHICLE_BODY_RADIUS - if opposed { BODY_OVERLAP_TOLERANCE } else { 0.0 },
+            ) && !can_clear_contact(it, trans, bumper, footprint))
             .then_some(0.0)
         } else if in_front_cone {
             let moving_leader = if local_arm && is_vehicle {
