@@ -2378,7 +2378,7 @@ impl SimulationDeser {
         let mut parking_work = sim
             .read::<crate::transportation::DrivewayTraffic>()
             .properties
-            .load_work_pool();
+            .load_work_pool(&sim.map());
         sim.read::<crate::transportation::DrivewayTraffic>()
             .properties
             .restore_surface_footprints(&mut sim.map_mut(), &mut parking_work)

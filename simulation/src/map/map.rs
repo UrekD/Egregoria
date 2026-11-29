@@ -2202,8 +2202,9 @@ impl Map {
     }
 
     /// Prepares a surface lot. One lot may cost `MAX_SURFACE_LOT_WORK` to
-    /// place; a load allows each lot more than that (`SURFACE_LOT_LOAD_WORK`),
-    /// so a city of any size reloads. A lot over its work is rejected with
+    /// place; a load allows each lot more than that (`SURFACE_LOT_LOAD_WORK`)
+    /// and what its neighbourhood costs besides, so a city of any size reloads
+    /// however it grew around the lot. A lot over its work is rejected with
     /// `WaterWorkLimit`.
     pub(crate) fn prepare_surface_lot(
         &self,

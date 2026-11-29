@@ -8,7 +8,9 @@ pub use surface::{
 };
 pub(super) use surface::{gate_corridor, prepare_surface_layout, surface_mesh};
 
-use crate::map::{BuildingID, CurbAnchor, Map, ParkingSpotID, ProjectFilter, RoadID, RoadSide};
+use crate::map::{
+    BuildingID, CurbAnchor, Map, ParkingSpotID, ProjectFilter, ProjectKind, RoadID, RoadSide,
+};
 use crate::map_dynamic::{DirectedEndpoint, DirectedPlan, Itinerary, ParkingManagement};
 use crate::transportation::{
     make_vehicle_entity, prepare_driveway_mouth, sync_actor, DrivewayPhase, Sweep, TransportGrid,
@@ -33,12 +35,80 @@ pub(crate) const DRIVEWAY_PAD_WORK: usize = crate::map::MAX_WATER_BATCH_WORK / 4
 /// Work one surface lot may cost to place. A lot that needs more is not
 /// offered, however large the city.
 pub(crate) const MAX_SURFACE_LOT_WORK: usize = crate::map::MAX_WATER_BATCH_WORK / 16;
-/// Work a load allows for each surface lot's footprint, layout and geometry.
-/// A lot's cost counts the objects near it, so building beside a lot after it
-/// was placed raises what its reload costs; four times the placement ceiling
-/// leaves room for that.
+/// Work a load allows for each surface lot's own footprint, layout and
+/// geometry, before the neighbourhood: four times the placement ceiling. A
+/// lot's cost also counts the objects near it, which building beside it after
+/// it was placed raises, so a load adds what the neighbourhood costs now (see
+/// `site_load_work`).
 pub(crate) const SURFACE_LOT_LOAD_WORK: usize = 4 * MAX_SURFACE_LOT_WORK;
+/// How far past its bounds a layout's checks reach: the placement overlap
+/// tests widen a paving block's box by this much.
+const NEIGHBOURHOOD_M: f32 = 24.0;
+/// Metered queries a rebuild makes besides those of its stalls' sweeps: the
+/// footprint, the gate corridor, each mouth and each paving block.
+const SITE_QUERIES: usize = 256;
 const PAD_WORK_LIMIT: &str = "parking sweep authorization exceeded its work limit";
+
+/// The most one metered query over `bounds` can cost: every membership of the
+/// broad-phase cells under it, and what it is charged for each object it meets
+/// there. A rebuild's queries over its layout all lie inside the layout's
+/// neighbourhood, so none costs more than this.
+pub(crate) fn query_work(map: &Map, bounds: AABB) -> usize {
+    const MEASURE: usize = usize::MAX / 2;
+
+    let mut left = MEASURE;
+    if map
+        .spatial_map()
+        .reserve_construction_query(bounds, &mut left)
+        .is_err()
+    {
+        // A query this wide is refused outright, whatever the pool.
+        return 0;
+    }
+    let filter = ProjectFilter::ROAD | ProjectFilter::INTER | ProjectFilter::BUILDING;
+    map.spatial_map()
+        .construction_candidates(bounds, filter)
+        .map(|object| object_query_work(map, object))
+        .fold(MEASURE - left, usize::saturating_add)
+}
+
+/// The most a metered query over the map is charged for meeting `object`:
+/// the largest of the clearance, sweep and land checks' charges for its kind.
+fn object_query_work(map: &Map, object: ProjectKind) -> usize {
+    match object {
+        ProjectKind::Road(id) => map.get(id).map_or(1, |road| {
+            32 * road.points().len().max(road.interfaced_points().len())
+        }),
+        ProjectKind::Intersection(id) => map.get(id).map_or(1, |joint| {
+            let arms = joint.roads.len();
+            (128 * arms).max((16 * arms + 8).saturating_pow(2))
+        }),
+        ProjectKind::Building(id) => map.get(id).map_or(1, |building| {
+            let blocks = map
+                .surface_lot_footprint(id)
+                .map_or(1, |pad| pad.blocks().count());
+            let vertices = building.zone.as_ref().map_or(0, |zone| zone.poly.len());
+            (68 * blocks).max((vertices + 8).saturating_pow(2))
+        }),
+        _ => 1,
+    }
+}
+
+/// Work a load may spend rebuilding the layout of one property parking site:
+/// `base` for its own geometry, and for each metered query the rebuild makes
+/// the most a query can cost in the neighbourhood the layout reaches today.
+/// A query counts the objects it meets, so what is built beside a site after
+/// it was placed raises its rebuild; the allowance rises with it, and a site
+/// that was valid when saved cannot outgrow it.
+fn site_load_work(map: &Map, layout: &ParkingLayout, base: usize) -> usize {
+    // Each stall's rebuild clears a pad at every point of its two sweeps and
+    // makes one query for each sweep.
+    let queries = layout.paths.iter().fold(SITE_QUERIES, |queries, path| {
+        queries.saturating_add(path.into.points.len() + path.out.points.len() + 2)
+    });
+    let neighbourhood = layout.bounds().expand(NEIGHBOURHOOD_M);
+    base.saturating_add(queries.saturating_mul(query_work(map, neighbourhood)))
+}
 
 pub(crate) fn bounded_parking_map<'de, D, K, V, const LIMIT: usize>(
     deserializer: D,
@@ -1563,17 +1633,18 @@ impl BuildingParking {
         Some(self.sites[site].layout.anchor.road)
     }
 
-    /// Work a load may spend rebuilding this city's property parking: each
-    /// surface lot gets its allowance and every other site one placement's
-    /// pad authorization. The pool grows with the city, so a save reloads
-    /// whatever its size as long as the sites cost what they were allowed.
-    pub(crate) fn load_work_pool(&self) -> usize {
+    /// Work a load may spend rebuilding this city's property parking: the sum
+    /// of what each site is allowed (`site_load_work`). The pool grows with
+    /// the city and with the crowding around its sites, so a save reloads
+    /// whatever its size and however much was built beside a lot after it was
+    /// placed.
+    pub(crate) fn load_work_pool(&self, map: &Map) -> usize {
         self.sites.values().fold(0, |pool: usize, site| {
-            let work = match site.layout.kind {
+            let base = match site.layout.kind {
                 BuildingParkingKind::SurfaceLot(_) => SURFACE_LOT_LOAD_WORK,
                 _ => DRIVEWAY_PAD_WORK,
             };
-            pool.saturating_add(work)
+            pool.saturating_add(site_load_work(map, &site.layout, base))
         })
     }
 
@@ -2245,12 +2316,39 @@ mod tests {
         assert_eq!(draft().prepare_within(&map, &mut work).as_ref(), Ok(layout));
         let spent = 2 * DRIVEWAY_PAD_WORK - work;
         assert!(spent > 0 && spent < DRIVEWAY_PAD_WORK, "spent {spent}");
-        assert_eq!(traffic.properties.load_work_pool(), DRIVEWAY_PAD_WORK);
+        // The load allows the site its base and what its neighbourhood costs.
+        let pool = traffic.properties.load_work_pool(&map);
+        assert!(pool > DRIVEWAY_PAD_WORK, "pool {pool}");
+        assert!(pool >= spent, "pool {pool} against spent {spent}");
         // What a layout cannot pay for is a work limit, not missing land access.
         let mut short = spent - 1;
         assert_eq!(
             draft().prepare_within(&map, &mut short).err(),
             Some(PAD_WORK_LIMIT)
         );
+    }
+
+    #[test]
+    fn a_pad_authorization_costs_no_more_than_its_neighbourhood_query() {
+        let ctx = TestCtx::new();
+        ctx.build_roads(&[vec3(75., 100., 0.), vec3(450., 100., 0.)]);
+        let pad = OBB::new(Vec2::new(250., 140.), Vec2::X, 26.0, 30.0);
+        let mut last = 0;
+        for crowd in [0, 500, 5_000] {
+            for i in 0..crowd {
+                let at = vec3(240. + 2. * (i % 10) as f32, 130. + 2. * (i / 10 % 10) as f32, 0.);
+                ctx.g.map_mut().add_intersection(at);
+            }
+            let map = ctx.g.map();
+            let mut work = usize::MAX / 2;
+            map.authorize_driveway_pad(&pad.corners, &mut work).unwrap();
+            let spent = usize::MAX / 2 - work;
+            let bound = query_work(&map, pad.bbox());
+            // The land tiles under the pad come on top of the neighbourhood.
+            assert!(spent <= bound + 1_000, "spent {spent} against {bound}");
+            assert!(bound >= last, "{last} -> {bound}");
+            last = bound;
+        }
+        assert!(last > 5_000, "crowding must show in the bound: {last}");
     }
 }
