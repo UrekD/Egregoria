@@ -715,7 +715,15 @@ mod pathpark_driveway {
                 road.width * 0.5 + 20.0,
             );
             let env = map.environment();
-            if !map.authorize_driveway_pad(&footprint.corners)
+            // The one pad authorization costs at most what its neighbourhood
+            // does, so a driveway saved valid always reloads however much was
+            // built beside it since.
+            let mut pad_work = crate::map::building_parking::DRIVEWAY_PAD_WORK.saturating_add(
+                crate::map::building_parking::query_work(map, footprint.bbox()),
+            );
+            if map
+                .authorize_driveway_pad(&footprint.corners, &mut pad_work)
+                .is_err()
                 || map
                     .spatial_map()
                     .query(

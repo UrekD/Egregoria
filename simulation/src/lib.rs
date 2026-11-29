@@ -2411,10 +2411,13 @@ impl SimulationDeser {
             .map_err(|reason| corrupt(reason.to_owned()))?;
         sim.map_mut().migrated_roundabout_paths.clear();
         sim.write::<transit::Transit>().rebuild_berth_index();
-        let mut surface_work = 16 * map::MAX_WATER_BATCH_WORK;
+        let mut parking_work = sim
+            .read::<crate::transportation::DrivewayTraffic>()
+            .properties
+            .load_work_pool(&sim.map());
         sim.read::<crate::transportation::DrivewayTraffic>()
             .properties
-            .restore_surface_footprints(&mut sim.map_mut(), &mut surface_work)
+            .restore_surface_footprints(&mut sim.map_mut(), &mut parking_work)
             .map_err(|reason| corrupt(reason.to_owned()))?;
         sim.write::<crate::transportation::DrivewayTraffic>()
             .properties
@@ -2423,12 +2426,12 @@ impl SimulationDeser {
                 sim.world(),
                 &sim.read::<crate::transportation::TransportGrid>(),
                 &mut sim.write::<ParkingManagement>(),
-                &mut surface_work,
+                &mut parking_work,
             )
             .map_err(|reason| corrupt(reason.into_owned()))?;
         sim.read::<crate::transportation::DrivewayTraffic>()
             .properties
-            .restore_surface_geometry(&mut sim.map_mut(), &mut surface_work)
+            .restore_surface_geometry(&mut sim.map_mut(), &mut parking_work)
             .map_err(|reason| corrupt(reason.to_owned()))?;
         sim.read::<crate::transportation::DrivewayTraffic>()
             .validate_loaded(

@@ -748,6 +748,9 @@ pub(crate) fn command_message(command: &str, reason: Rejection) -> std::borrow::
         ("MapPlaceParkingLot", StaleRoadQuote | StaleRoadEdit) => {
             "The lot or its curb changed. Check the layout again."
         }
+        ("MapPlaceParkingLot", WaterWorkLimit) => {
+            "This lot is too complex to place and reload safely, or the batch is too large. Choose a simpler site or place it separately."
+        }
         ("MapPlaceParkingGarage", InvalidBuilding) => {
             "The selected curb needs a clear driveway and a dry, level footprint"
         }

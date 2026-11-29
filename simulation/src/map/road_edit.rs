@@ -11,6 +11,7 @@ use geom::{PolyLine3, AABB};
 use prototypes::Money;
 use serde::{Deserialize, Serialize};
 use slotmapd::Key;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 const MAX_PROFILE_POINTS: usize = 65_536;
 const MAX_LANES: usize = 32;
@@ -745,6 +746,22 @@ pub(crate) fn prepare_upgrade(
     })
 }
 
+/// Work to regenerate one junction's turns: the pairs of vehicle lanes that
+/// can face each other (at most a quarter of the square of their number),
+/// the walking turns around its arms, and the curve each turn is given. A
+/// roundabout layout is generated up to three times.
+fn turn_rebuild_work(vehicle_lanes: usize, arms: usize) -> usize {
+    const TURN_BUILD_WORK: usize = 64;
+    const LAYOUTS: usize = 3;
+
+    let pairs = (vehicle_lanes.saturating_mul(vehicle_lanes) / 4)
+        .saturating_add(arms.saturating_mul(3))
+        .saturating_add(arms.saturating_mul(arms));
+    pairs
+        .saturating_add(1)
+        .saturating_mul(TURN_BUILD_WORK * LAYOUTS)
+}
+
 fn prepare_same_width_directions(
     sim: &Simulation,
     map: &Map,
@@ -776,20 +793,38 @@ fn prepare_same_width_directions(
         }
         map.authorize_land_effects(PreparedEffects::Junction(id))?;
         reserve_junction(map, id, budget)?;
-        // Reserve turn-generation candidates even where no movement is made.
+        // Reserve the turn generation the edit triggers even where no movement
+        // is made: the junction's turns are rebuilt from its lanes as they
+        // stand afterwards.
         let intersection = map.get(id).ok_or(Rejection::MissingReference)?;
         let mut lanes = MAX_LANES;
+        let mut vehicle_lanes = 0usize;
         for &id in &intersection.roads {
             let neighbor = map.get(id).ok_or(Rejection::MissingReference)?;
             if neighbor.lanes_iter().any(|(_, kind)| kind.is_rail()) {
                 return Ok(None);
             }
             lanes += neighbor.n_lanes();
+            vehicle_lanes += neighbor
+                .lanes_iter()
+                .filter(|&(_, kind)| kind.vehicles())
+                .count();
         }
         if lanes > 128 {
             return Err(Rejection::RoadWorkLimit);
         }
-        budget.spend_road_work(lanes * lanes * 16)?;
+        let current = road
+            .lanes_iter()
+            .filter(|&(_, kind)| kind.vehicles())
+            .count();
+        let planned = pattern
+            .lanes()
+            .filter(|&(kind, _, _)| kind.vehicles())
+            .count();
+        vehicle_lanes = vehicle_lanes
+            .saturating_sub(current)
+            .saturating_add(planned);
+        budget.spend_road_work(turn_rebuild_work(vehicle_lanes, intersection.roads.len()))?;
     }
 
     let mut retained = Vec::new();
@@ -861,7 +896,16 @@ fn prepare_same_width_directions(
         }
         remove.push(id);
     }
-    verify_direction_handoff(sim, road, &remove, budget)?;
+    let added: Vec<_> = lanes
+        .iter()
+        .filter_map(|(_, placement)| match placement {
+            LanePlacement::Add(lane) if lane.kind == LaneKind::Driving => {
+                Some((lane.src, lane.dst))
+            }
+            _ => None,
+        })
+        .collect();
+    verify_direction_handoff(sim, road, &remove, &added, budget)?;
     Ok(Some((
         DirectionEdits { remove, lanes },
         retained,
@@ -869,51 +913,680 @@ fn prepare_same_width_directions(
     )))
 }
 
-fn service_path_survives(
-    map: &Map,
-    from: (LaneID, f32),
-    to: (LaneID, f32),
-    removed: &[LaneID],
-    budget: &mut PrepareBudget,
-) -> Result<bool, Rejection> {
-    use std::collections::{BTreeSet, VecDeque};
+/// A lane of the driving graph once the edit is made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Node {
+    Lane(LaneID),
+    /// The `n`th lane the edit adds.
+    Added(usize),
+}
 
-    if removed.contains(&from.0) || removed.contains(&to.0) {
-        return Ok(false);
+/// A lane the edit adds. Its turns come from the junction turn policy once the
+/// edit is made, which a preview cannot project from `&Simulation`, so it is
+/// given every turn a driving lane at its junctions could have. The check
+/// therefore denies an edit only when no turn layout could keep a route; a
+/// route that survives only through turns the policy withholds goes unseen.
+struct AddedLane {
+    src: IntersectionID,
+    dst: IntersectionID,
+    /// Driving lanes that can turn onto it at `src`.
+    entering: Vec<LaneID>,
+    /// Driving lanes it can turn onto at `dst`.
+    leaving: Vec<LaneID>,
+}
+
+/// The driving graph with some lanes taken out and others added.
+struct EditedGraph<'a> {
+    map: &'a Map,
+    removed: &'a [LaneID],
+    added: Vec<AddedLane>,
+}
+
+impl<'a> EditedGraph<'a> {
+    fn unchanged(map: &'a Map) -> Self {
+        Self {
+            map,
+            removed: &[],
+            added: Vec::new(),
+        }
     }
-    if from.0 == to.0 && from.1 <= to.1 {
-        return Ok(true);
+
+    /// The graph without `removed` and with a lane from `src` to `dst` for
+    /// each pair of `added`.
+    fn new(
+        map: &'a Map,
+        removed: &'a [LaneID],
+        added: &[(IntersectionID, IntersectionID)],
+        budget: &mut PrepareBudget,
+    ) -> Result<Self, Rejection> {
+        let mut graph = Self::unchanged(map);
+        graph.removed = removed;
+        for &(src, dst) in added {
+            let entering = graph.driving_lanes_at(src, false, budget)?;
+            let leaving = graph.driving_lanes_at(dst, true, budget)?;
+            graph.added.push(AddedLane {
+                src,
+                dst,
+                entering,
+                leaving,
+            });
+        }
+        Ok(graph)
     }
-    let mut visited = BTreeSet::from([from.0]);
-    let mut frontier = VecDeque::from([from.0]);
-    while let Some(lane) = frontier.pop_front() {
-        budget.spend_road_work(1)?;
-        let joint = map.get(map.get(lane).ok_or(Rejection::MissingReference)?.dst)
-            .ok_or(Rejection::MissingReference)?;
-        for turn in joint.raw_turns() {
-            budget.spend_road_work(1)?;
-            if turn.id.src != lane
-                || turn.kind != super::TurnKind::Driving
-                || removed.contains(&turn.id.dst)
-                || !map.allows_turn(turn.id)
-            {
+
+    /// The driving lanes that start, or end, at `junction` and outlast the edit.
+    fn driving_lanes_at(
+        &self,
+        junction: IntersectionID,
+        starting: bool,
+        budget: &mut PrepareBudget,
+    ) -> Result<Vec<LaneID>, Rejection> {
+        let joint = self.map.get(junction).ok_or(Rejection::MissingReference)?;
+        let mut lanes = Vec::new();
+        for &arm in &joint.roads {
+            let arm = self.map.get(arm).ok_or(Rejection::MissingReference)?;
+            budget.spend_road_work(arm.n_lanes().saturating_mul(self.removed.len() + 1))?;
+            for (id, kind) in arm.lanes_iter() {
+                if kind != LaneKind::Driving || self.removed.contains(&id) {
+                    continue;
+                }
+                let lane = self.map.get(id).ok_or(Rejection::MissingReference)?;
+                if (if starting { lane.src } else { lane.dst }) == junction {
+                    lanes.push(id);
+                }
+            }
+        }
+        Ok(lanes)
+    }
+
+    fn survives(&self, node: Node) -> bool {
+        match node {
+            Node::Lane(lane) => !self.removed.contains(&lane),
+            Node::Added(_) => true,
+        }
+    }
+
+    /// Calls `visit` with each lane that follows `node`, or that precedes it
+    /// when not `forward`.
+    fn step(
+        &self,
+        node: Node,
+        forward: bool,
+        budget: &mut PrepareBudget,
+        visit: &mut impl FnMut(Node),
+    ) -> Result<(), Rejection> {
+        match node {
+            Node::Lane(lane) => {
+                let data = self.map.get(lane).ok_or(Rejection::MissingReference)?;
+                let junction = self
+                    .map
+                    .get(if forward { data.dst } else { data.src })
+                    .ok_or(Rejection::MissingReference)?;
+                budget.spend_road_work(
+                    junction
+                        .raw_turns()
+                        .len()
+                        .saturating_add(self.added.len())
+                        .saturating_add(1),
+                )?;
+                for turn in junction.raw_turns() {
+                    let (near, far) = if forward {
+                        (turn.id.src, turn.id.dst)
+                    } else {
+                        (turn.id.dst, turn.id.src)
+                    };
+                    if near == lane
+                        && turn.kind == super::TurnKind::Driving
+                        && !self.removed.contains(&far)
+                        && self.map.allows_turn(turn.id)
+                    {
+                        visit(Node::Lane(far));
+                    }
+                }
+                for (index, added) in self.added.iter().enumerate() {
+                    let meets = if forward {
+                        added.src == data.dst
+                    } else {
+                        added.dst == data.src
+                    };
+                    if meets {
+                        visit(Node::Added(index));
+                    }
+                }
+            }
+            Node::Added(index) => {
+                let added = self.added.get(index).ok_or(Rejection::MissingReference)?;
+                let lanes = if forward {
+                    &added.leaving
+                } else {
+                    &added.entering
+                };
+                budget.spend_road_work(
+                    lanes
+                        .len()
+                        .saturating_add(self.added.len())
+                        .saturating_add(1),
+                )?;
+                lanes.iter().for_each(|&lane| visit(Node::Lane(lane)));
+                for (other, next) in self.added.iter().enumerate() {
+                    let meets = if forward {
+                        next.src == added.dst
+                    } else {
+                        next.dst == added.src
+                    };
+                    if meets {
+                        visit(Node::Added(other));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Lanes reachable from `seeds` along traffic when `forward`, against it
+    /// otherwise. The flood stops as soon as every lane of `until` is reached.
+    fn flood(
+        &self,
+        seeds: impl IntoIterator<Item = Node>,
+        forward: bool,
+        until: &BTreeSet<Node>,
+        budget: &mut PrepareBudget,
+    ) -> Result<BTreeSet<Node>, Rejection> {
+        let mut visited: BTreeSet<_> = seeds
+            .into_iter()
+            .filter(|&node| self.survives(node))
+            .collect();
+        let mut missing = until.iter().filter(|node| !visited.contains(node)).count();
+        if missing == 0 && !until.is_empty() {
+            return Ok(visited);
+        }
+        let mut frontier: VecDeque<_> = visited.iter().copied().collect();
+        let mut next = Vec::new();
+        while let Some(node) = frontier.pop_front() {
+            next.clear();
+            self.step(node, forward, budget, &mut |found| next.push(found))?;
+            for &found in &next {
+                if visited.insert(found) {
+                    if until.contains(&found) {
+                        missing -= 1;
+                        if missing == 0 {
+                            return Ok(visited);
+                        }
+                    }
+                    frontier.push_back(found);
+                }
+            }
+        }
+        Ok(visited)
+    }
+
+    /// Whether a vehicle can drive from `from` to `to`: along the same lane
+    /// when `to` lies ahead of `from`, otherwise through one or more turns.
+    fn reaches(
+        &self,
+        from: (LaneID, f32),
+        to: (LaneID, f32),
+        budget: &mut PrepareBudget,
+    ) -> Result<bool, Rejection> {
+        let (start, end) = (Node::Lane(from.0), Node::Lane(to.0));
+        if !self.survives(start) || !self.survives(end) {
+            return Ok(false);
+        }
+        if from.0 == to.0 && from.1 <= to.1 {
+            return Ok(true);
+        }
+        let mut visited = BTreeSet::from([start]);
+        let mut frontier = VecDeque::from([start]);
+        let mut next = Vec::new();
+        while let Some(node) = frontier.pop_front() {
+            next.clear();
+            self.step(node, true, budget, &mut |found| next.push(found))?;
+            for &found in &next {
+                if found == end {
+                    return Ok(true);
+                }
+                if visited.insert(found) {
+                    frontier.push_back(found);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// Work charged for one lookup of a lane's driving component or a building's
+/// record.
+const LOOKUP_WORK: usize = 2;
+/// Work charged for the bookkeeping of resolving one depot's truck access,
+/// besides the lookups and searches it metes out.
+const ACCESS_WORK: usize = 16;
+/// Work charged for asking the route index whether a route may exist: the
+/// most component edges it visits before leaving the answer to a search.
+const ROUTE_INDEX_WORK: usize = 256;
+/// How many rounds outward from the nearest lane a curb search takes before it
+/// gives up, as in `ParkingManagement::reserve_near`.
+const CURB_SEARCH_ROUNDS: usize = 7;
+
+/// The driving lane nearest `pos`, charging the broad-phase cells, the roads
+/// and the lane segments the lookup visits. Searches the same widening radii as
+/// `Map::nearest_lane`.
+fn nearest_driving_lane(
+    map: &Map,
+    pos: geom::Vec3,
+    budget: &mut PrepareBudget,
+) -> Result<Option<LaneID>, Rejection> {
+    for radius in [20.0, 100.0] {
+        // The query reads every membership of the cells under its circle,
+        // then tests each road it finds and projects onto its lanes.
+        let reach = geom::vec2(radius, radius);
+        let bounds = AABB::new_ll_ur(pos.xy() - reach, pos.xy() + reach);
+        map.spatial_map()
+            .reserve_construction_query(bounds, budget.road_work_remaining())
+            .map_err(|_| Rejection::RoadWorkLimit)?;
+        for project in map
+            .spatial_map()
+            .construction_candidates(bounds, ProjectFilter::ROAD)
+        {
+            let ProjectKind::Road(id) = project else {
                 continue;
+            };
+            let road = map.get(id).ok_or(Rejection::MissingReference)?;
+            budget.spend_road_work(road.points().len())?;
+            for (lane, kind) in road.lanes_iter() {
+                if kind == LaneKind::Driving {
+                    let lane = map.get(lane).ok_or(Rejection::MissingReference)?;
+                    budget.spend_road_work(lane.points.len())?;
+                }
             }
-            if turn.id.dst == to.0 {
-                return Ok(true);
+        }
+        if let Some(lane) = map.nearest_lane(pos, LaneKind::Driving, Some(radius)) {
+            return Ok(Some(lane));
+        }
+    }
+    // No road within 100 m: the lookup scans every lane, and projects onto
+    // each driving one.
+    budget.spend_road_work(map.lanes().len())?;
+    let points = map
+        .lanes()
+        .values()
+        .filter(|lane| lane.kind == LaneKind::Driving)
+        .fold(0usize, |points, lane| {
+            points.saturating_add(lane.points.len())
+        });
+    budget.spend_road_work(points)?;
+    Ok(map.nearest_lane(pos, LaneKind::Driving, None))
+}
+
+/// Charges the search `ParkingManagement::reserve_near` makes for a curb bay
+/// starting from the driving lane `start`, before it is made. The search
+/// widens by junction turns for up to `CURB_SEARCH_ROUNDS` rounds, scanning the
+/// turns of both junctions of each lane and the bays of its curb lane. A
+/// manager without reservations takes the first bay it meets, so the search
+/// ends at the first lane that has one.
+fn charge_curb_search(
+    map: &Map,
+    start: LaneID,
+    budget: &mut PrepareBudget,
+) -> Result<(), Rejection> {
+    let mut potential = BTreeSet::from([start]);
+    let mut next = BTreeSet::new();
+    let mut visited = BTreeSet::new();
+    for _ in 0..CURB_SEARCH_ROUNDS {
+        if potential.is_empty() {
+            break;
+        }
+        for &id in &potential {
+            budget.spend_road_work(1)?;
+            let Some(lane) = map.get(id).filter(|_| visited.insert(id)) else {
+                continue;
+            };
+            if let Some((dst, src)) = map.get(lane.dst).zip(map.get(lane.src)) {
+                budget.spend_road_work(dst.raw_turns().len() + src.raw_turns().len())?;
+                next.extend(dst.turns_from(id).map(|(turn, _)| turn.dst));
+                next.extend(src.turns_to(id).map(|(turn, _)| turn.src));
             }
-            if visited.insert(turn.id.dst) {
-                frontier.push_back(turn.id.dst);
+            let bays = map
+                .get(lane.parent)
+                .and_then(|road| road.parking_next_to(lane))
+                .and_then(|curb| map.parking.lane_spots.get(curb))
+                .map_or(0, |spots| spots.len());
+            if bays > 0 {
+                return budget.spend_road_work(bays);
+            }
+        }
+        std::mem::swap(&mut potential, &mut next);
+        next.clear();
+    }
+    Ok(())
+}
+
+/// The driving lane a freight truck parks beside for `building`, resolved the
+/// way `economy::cargo` resolves a depot's road access: the building needs a
+/// road connection, the truck takes the curb bay nearest its door, and the lane
+/// beside that bay must be in the same strongly connected driving component as
+/// a lane of the building's own road. A depot without such access takes no
+/// part in freight routes.
+fn freight_access_lane(
+    map: &Map,
+    building: crate::map::BuildingID,
+    budget: &mut PrepareBudget,
+) -> Result<Option<LaneID>, Rejection> {
+    use crate::map_dynamic::ParkingManagement;
+
+    let Some(building) = map.get(building) else {
+        return Ok(None);
+    };
+    let Some(connected) = building.connected_road.and_then(|road| map.get(road)) else {
+        return Ok(None);
+    };
+    budget.spend_road_work(ACCESS_WORK + connected.n_lanes())?;
+    // The curb search starts from the lane nearest the door.
+    let Some(start) = nearest_driving_lane(map, building.door_pos, budget)? else {
+        return Ok(None);
+    };
+    charge_curb_search(map, start, budget)?;
+    let Ok(spot) = ParkingManagement::default().reserve_near(building.door_pos, map) else {
+        return Ok(None);
+    };
+    let Some(drive_pos) = spot.park_pos(map) else {
+        return Ok(None);
+    };
+    let Some(lane) = nearest_driving_lane(map, drive_pos, budget)? else {
+        return Ok(None);
+    };
+    let Some(component) = map.driving_component(lane) else {
+        return Ok(None);
+    };
+    Ok(connected
+        .lanes_iter()
+        .any(|(lane, _)| map.driving_component(lane) == Some(component))
+        .then_some(lane))
+}
+
+/// Every company and freight station: the depots trucks route between.
+fn depot_buildings(
+    sim: &Simulation,
+    budget: &mut PrepareBudget,
+) -> Result<BTreeSet<crate::map::BuildingID>, Rejection> {
+    let world = sim.world();
+    budget.spend_road_work(world.companies.len() + world.freight_stations.len())?;
+    let companies = world
+        .companies
+        .values()
+        .map(|company| company.comp.building);
+    let stations = world
+        .freight_stations
+        .values()
+        .map(|station| station.f.building);
+    Ok(companies.chain(stations).collect())
+}
+
+/// A transit leg: the lane and offset of one stop, and of the next.
+type Leg = ((LaneID, u32), (LaneID, u32));
+
+/// The legs of every running line. Each stop is looked up and each leg stored
+/// once, however many lines share them.
+fn transit_legs(
+    transit: &crate::map_dynamic::Transit,
+    budget: &mut PrepareBudget,
+) -> Result<BTreeSet<Leg>, Rejection> {
+    let mut legs = BTreeSet::new();
+    for line in transit.lines.values().filter(|line| !line.suspended) {
+        budget.spend_road_work(line.stops.len().saturating_mul(2).saturating_add(1))?;
+        for (&from, &to) in line.stops.iter().zip(line.stops.iter().cycle().skip(1)) {
+            let lanes = transit
+                .stored_stop_lane(from)
+                .zip(transit.stored_stop_lane(to));
+            if let Some(((from, from_at), (to, to_at))) = lanes {
+                legs.insert(((from, from_at.to_bits()), (to, to_at.to_bits())));
             }
         }
     }
-    Ok(false)
+    Ok(legs)
+}
+
+/// Driving lanes the removed lanes' junction turns lead into and out of.
+struct RemovedFringe {
+    entering: BTreeSet<LaneID>,
+    leaving: BTreeSet<LaneID>,
+}
+
+impl RemovedFringe {
+    fn new(map: &Map, removed: &[LaneID], budget: &mut PrepareBudget) -> Result<Self, Rejection> {
+        let mut fringe = Self {
+            entering: BTreeSet::new(),
+            leaving: BTreeSet::new(),
+        };
+        for &lane in removed {
+            let data = map.get(lane).ok_or(Rejection::MissingReference)?;
+            for (joint, entering) in [(data.src, true), (data.dst, false)] {
+                let joint = map.get(joint).ok_or(Rejection::MissingReference)?;
+                budget.spend_road_work(joint.raw_turns().len())?;
+                for turn in joint.raw_turns() {
+                    let (near, far) = if entering {
+                        (turn.id.dst, turn.id.src)
+                    } else {
+                        (turn.id.src, turn.id.dst)
+                    };
+                    if near == lane
+                        && turn.kind == super::TurnKind::Driving
+                        && !removed.contains(&far)
+                        && map.allows_turn(turn.id)
+                    {
+                        let side = if entering {
+                            &mut fringe.entering
+                        } else {
+                            &mut fringe.leaving
+                        };
+                        side.insert(far);
+                    }
+                }
+            }
+        }
+        Ok(fringe)
+    }
+}
+
+/// Whether the lanes around the removed ones, and the lanes added in their
+/// place, stay together in one strongly connected part of the edited graph.
+/// That keeps every lane of the removed lanes' own component connected both
+/// ways, and so every route between two of them: a lane of the component that
+/// loses a path through the removed lanes finds one by way of their ends, which
+/// lie on a cycle with them. Lanes outside the component, such as a one-way
+/// dead end the road's turns lead into, have no say. The floods stop as soon as
+/// they have found every end, so in a connected network this costs about the
+/// distance between the junctions.
+fn component_stays_connected(
+    map: &Map,
+    graph: &EditedGraph,
+    removed: &[LaneID],
+    core: &BTreeSet<usize>,
+    budget: &mut PrepareBudget,
+) -> Result<bool, Rejection> {
+    let fringe = RemovedFringe::new(map, removed, budget)?;
+    let mut ends: BTreeMap<usize, BTreeSet<Node>> = BTreeMap::new();
+    for &lane in fringe.entering.iter().chain(&fringe.leaving) {
+        budget.spend_road_work(1)?;
+        if let Some(component) = map.driving_component(lane).filter(|c| core.contains(c)) {
+            ends.entry(component).or_default().insert(Node::Lane(lane));
+        }
+    }
+    for ends in ends.values_mut() {
+        ends.extend((0..graph.added.len()).map(Node::Added));
+        let Some(&seed) = ends.first().filter(|_| ends.len() > 1) else {
+            continue;
+        };
+        for forward in [true, false] {
+            if !ends.is_subset(&graph.flood([seed], forward, ends, budget)?) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Fails with `BusyConflict` when two depots that trucks route between now,
+/// all in the removed lanes' component, would no longer reach each other. A
+/// depot whose access lane is removed uses the lane that replaces it.
+fn verify_depots_connected(
+    map: &Map,
+    graph: &EditedGraph,
+    core: &BTreeSet<usize>,
+    depots: &[crate::map::BuildingID],
+    budget: &mut PrepareBudget,
+) -> Result<(), Rejection> {
+    let mut groups: BTreeMap<usize, (BTreeSet<Node>, usize)> = BTreeMap::new();
+    for &id in depots {
+        let Some(lane) = freight_access_lane(map, id, budget)? else {
+            continue;
+        };
+        let Some(component) = map.driving_component(lane).filter(|c| core.contains(c)) else {
+            continue;
+        };
+        let (nodes, stranded) = groups.entry(component).or_default();
+        if !graph.survives(Node::Lane(lane)) {
+            if graph.added.is_empty() {
+                *stranded += 1;
+            } else {
+                nodes.insert(Node::Added(0));
+            }
+        } else {
+            nodes.insert(Node::Lane(lane));
+        }
+    }
+    for (nodes, stranded) in groups.into_values() {
+        // A stranded depot and any other depot of the component are cut.
+        if stranded > 0 && stranded + nodes.len() > 1 {
+            return Err(Rejection::BusyConflict);
+        }
+        let Some(&seed) = nodes.first().filter(|_| nodes.len() > 1) else {
+            continue;
+        };
+        for forward in [true, false] {
+            if !nodes.is_subset(&graph.flood([seed], forward, &nodes, budget)?) {
+                return Err(Rejection::BusyConflict);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fails with `BusyConflict` when the edit would cut a route between two
+/// driving lanes that is open now: a transit leg, or the way between two
+/// depots. Routes that were already closed are not the edit's doing.
+///
+/// Dispatch serves two depots whose access lanes share a strongly connected
+/// component, and a route that stays inside one never leaves it, so only
+/// services in the component of the removed lanes can lose routes between
+/// them; a leg between components is checked by search when the route index
+/// says it may cross them. The component itself stays connected when the
+/// removed lanes' neighbours do, and `component_stays_connected` proves that
+/// near the edit. The depots are resolved, each at the cost of a curb search,
+/// only when it does not hold.
+fn verify_service_routes(
+    sim: &Simulation,
+    map: &Map,
+    removed: &[LaneID],
+    added: &[(IntersectionID, IntersectionID)],
+    budget: &mut PrepareBudget,
+) -> Result<(), Rejection> {
+    let legs = transit_legs(&sim.read::<crate::map_dynamic::Transit>(), budget)?;
+    let depots = depot_buildings(sim, budget)?;
+    if legs.is_empty() && depots.len() < 2 {
+        return Ok(());
+    }
+    budget.spend_road_work(removed.len())?;
+    let driving: Vec<_> = removed
+        .iter()
+        .copied()
+        .filter(|&lane| {
+            map.get(lane)
+                .is_some_and(|lane| lane.kind == LaneKind::Driving)
+        })
+        .collect();
+    if driving.is_empty() {
+        return Ok(());
+    }
+    let core: BTreeSet<_> = driving
+        .iter()
+        .filter_map(|&lane| map.driving_component(lane))
+        .collect();
+    let graph = EditedGraph::new(map, removed, added, budget)?;
+
+    // Legs inside the component may lose their route, and legs that are not
+    // inside any one component may cross the removed lanes on the way.
+    let mut inside = Vec::new();
+    let mut crossing = Vec::new();
+    for (from, to) in legs {
+        budget.spend_road_work(LOOKUP_WORK)?;
+        let leg = (
+            (from.0, f32::from_bits(from.1)),
+            (to.0, f32::from_bits(to.1)),
+        );
+        match (map.driving_component(from.0), map.driving_component(to.0)) {
+            (Some(a), Some(b)) if a == b => {
+                if core.contains(&a) {
+                    inside.push(leg);
+                }
+            }
+            _ => crossing.push(leg),
+        }
+    }
+    let mut candidates = Vec::new();
+    if depots.len() >= 2 {
+        for &id in &depots {
+            budget.spend_road_work(LOOKUP_WORK)?;
+            let road = map
+                .get(id)
+                .and_then(|building| building.connected_road)
+                .and_then(|road| map.get(road));
+            let Some(road) = road else {
+                continue;
+            };
+            budget.spend_road_work(road.n_lanes())?;
+            if road.lanes_iter().any(|(lane, _)| {
+                map.driving_component(lane)
+                    .is_some_and(|component| core.contains(&component))
+            }) {
+                candidates.push(id);
+            }
+        }
+    }
+    if (!inside.is_empty() || candidates.len() >= 2)
+        && !component_stays_connected(map, &graph, &driving, &core, budget)?
+    {
+        for &(from, to) in &inside {
+            if !graph.reaches(from, to, budget)? {
+                return Err(Rejection::BusyConflict);
+            }
+        }
+        verify_depots_connected(map, &graph, &core, &candidates, budget)?;
+    }
+
+    let unchanged = EditedGraph::unchanged(map);
+    for (from, to) in crossing {
+        // Only a leg that can use a removed lane can lose its route.
+        let mut touches = false;
+        for &lane in &driving {
+            budget.spend_road_work(2 * ROUTE_INDEX_WORK)?;
+            touches = (from.0 == lane || map.can_drive_between(from.0, lane))
+                && (to.0 == lane || map.can_drive_between(lane, to.0));
+            if touches {
+                break;
+            }
+        }
+        if touches && !graph.reaches(from, to, budget)? && unchanged.reaches(from, to, budget)? {
+            return Err(Rejection::BusyConflict);
+        }
+    }
+    Ok(())
 }
 
 fn verify_direction_handoff(
     sim: &Simulation,
     road: &Road,
     removed: &[LaneID],
+    added: &[(IntersectionID, IntersectionID)],
     budget: &mut PrepareBudget,
 ) -> Result<(), Rejection> {
     let transit = sim.read::<crate::map_dynamic::Transit>();
@@ -928,19 +1601,8 @@ fn verify_direction_handoff(
         }
     }
     let map = sim.map();
-    for line in transit.lines.values().filter(|line| !line.suspended) {
-        budget.spend_road_work(line.stops.len())?;
-        for (&from, &to) in line.stops.iter().zip(line.stops.iter().cycle().skip(1)) {
-            let Some((from, to)) = transit.stored_stop_lane(from).zip(transit.stored_stop_lane(to)) else {
-                continue;
-            };
-            if !service_path_survives(&map, from, to, removed, budget)?
-                && service_path_survives(&map, from, to, &[], budget)?
-            {
-                return Err(Rejection::BusyConflict);
-            }
-        }
-    }
+    drop(transit);
+    verify_service_routes(sim, &map, removed, added, budget)?;
     let vehicles = &sim.world().vehicles;
     budget.spend_road_work(vehicles.len())?;
     let affected = |kind| match kind {
@@ -1172,4 +1834,351 @@ fn validate_pattern_layout(pattern: &LanePattern) -> Result<(), Rejection> {
         }
     }
     Err(Rejection::InvalidRoadPattern)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::map::BuildingID;
+    use crate::tests::TestCtx;
+    use crate::world_command::{CommandOutcomes, WorldCommand};
+    use geom::{vec2, vec3, OBB};
+    use prototypes::GoodsCompanyID;
+
+    /// A goods company building beside `road`, connected to it.
+    fn depot(ctx: &mut TestCtx, pos: geom::Vec2, road: RoadID) -> BuildingID {
+        let proto = GoodsCompanyID::new("flour-factory").prototype();
+        ctx.g
+            .apply_commands([&WorldCommand::MapBuildSpecialBuilding {
+                pos: OBB::new(pos, vec2(1.0, 0.0), 20.0, 20.0),
+                kind: crate::map::BuildingKind::GoodsCompany(proto.id),
+                gen: proto.bgen,
+                zone: None,
+                connected_road: Some(road),
+            }]);
+        assert_eq!(ctx.g.read::<CommandOutcomes>().accepted, [0]);
+        let map = ctx.g.map();
+        map.buildings()
+            .iter()
+            .find(|(_, building)| building.obb.center() == pos)
+            .map(|(id, _)| id)
+            .unwrap()
+    }
+
+    fn driving_lanes(map: &Map, road: RoadID) -> Vec<LaneID> {
+        map.get(road)
+            .unwrap()
+            .lanes_iter()
+            .filter(|&(_, kind)| kind == LaneKind::Driving)
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    #[test]
+    fn nearest_lane_lookup_matches_the_map_and_charges_what_it_visits() {
+        let ctx = TestCtx::new();
+        ctx.build_roads(&[vec3(75., 100., 0.), vec3(450., 100., 0.)]);
+        let map = ctx.g.map();
+        // Within 20 m, within 100 m, and with no road in reach.
+        for pos in [vec3(245., 110., 0.), vec3(245., 170., 0.), vec3(245., 400., 0.)] {
+            let mut budget = PrepareBudget::for_preview(1_000_000);
+            let lane = nearest_driving_lane(&map, pos, &mut budget).unwrap();
+            assert_eq!(lane, map.nearest_lane(pos, LaneKind::Driving, None));
+            let spent = 1_000_000 - *budget.road_work_remaining();
+            assert!(spent >= 3, "spent {spent} at {pos:?}");
+            // The lookup fails safe when its work runs out.
+            let mut budget = PrepareBudget::for_preview(spent - 1);
+            assert_eq!(
+                nearest_driving_lane(&map, pos, &mut budget),
+                Err(Rejection::RoadWorkLimit)
+            );
+        }
+        // The lookup with no road in reach scans every lane.
+        let mut near = PrepareBudget::for_preview(1_000_000);
+        nearest_driving_lane(&map, vec3(245., 110., 0.), &mut near).unwrap();
+        let mut far = PrepareBudget::for_preview(1_000_000);
+        nearest_driving_lane(&map, vec3(245., 400., 0.), &mut far).unwrap();
+        assert!(*far.road_work_remaining() < *near.road_work_remaining());
+    }
+
+    #[test]
+    fn nearest_lane_lookup_charges_the_cells_and_lanes_it_scans() {
+        let ctx = TestCtx::new();
+        ctx.build_roads(&[vec3(75., 100., 0.), vec3(450., 100., 0.)]);
+        let map = ctx.g.map();
+        // With no road in reach the lookup scans every lane and projects onto
+        // each driving one: it pays for all their points.
+        let points: usize = map
+            .lanes()
+            .values()
+            .filter(|lane| lane.kind == LaneKind::Driving)
+            .map(|lane| lane.points.len())
+            .sum();
+        let mut budget = PrepareBudget::for_preview(1_000_000);
+        nearest_driving_lane(&map, vec3(245., 400., 0.), &mut budget).unwrap();
+        let spent = 1_000_000 - *budget.road_work_remaining();
+        assert!(spent >= map.lanes().len() + points, "spent {spent}");
+        // Within reach it pays for the cells under its query instead.
+        let (center, radius) = (vec3(245., 110., 0.), 20.0);
+        let reach = vec2(radius, radius);
+        let mut cells = 1_000_000;
+        map.spatial_map()
+            .reserve_construction_query(
+                AABB::new_ll_ur(center.xy() - reach, center.xy() + reach),
+                &mut cells,
+            )
+            .unwrap();
+        let mut near = PrepareBudget::for_preview(1_000_000);
+        nearest_driving_lane(&map, center, &mut near).unwrap();
+        let spent = 1_000_000 - *near.road_work_remaining();
+        assert!(spent >= 1_000_000 - cells, "spent {spent}");
+        assert!(*near.road_work_remaining() > *budget.road_work_remaining());
+    }
+
+    #[test]
+    fn a_depots_truck_access_is_the_lane_dispatch_resolves_and_is_charged() {
+        let mut ctx = TestCtx::new();
+        let street = |y| {
+            ctx.build_roads(&[vec3(75., y, 0.), vec3(450., y, 0.)]);
+            let map = ctx.g.map();
+            map.roads()
+                .iter()
+                .find(|(_, road)| road.points()[0].y == y)
+                .map(|(id, _)| id)
+                .unwrap()
+        };
+        let (near, far) = (street(100.), street(400.));
+        let a = depot(&mut ctx, vec2(245., 130.), near);
+        let b = depot(&mut ctx, vec2(245., 430.), far);
+        let map = ctx.g.map();
+        for (depot, road) in [(a, near), (b, far)] {
+            let mut budget = PrepareBudget::for_preview(1_000_000);
+            let lane = freight_access_lane(&map, depot, &mut budget)
+                .unwrap()
+                .unwrap();
+            assert_eq!(map.get(lane).unwrap().parent, road);
+            // Resolving it is charged, down to the curb search, and fails
+            // safe when the work runs out.
+            let spent = 1_000_000 - *budget.road_work_remaining();
+            assert!(spent >= ACCESS_WORK, "spent {spent}");
+            let mut budget = PrepareBudget::for_preview(spent - 1);
+            assert_eq!(
+                freight_access_lane(&map, depot, &mut budget),
+                Err(Rejection::RoadWorkLimit)
+            );
+        }
+    }
+
+    #[test]
+    fn the_curb_search_is_charged_for_the_lanes_it_wanders_over() {
+        use crate::map::LanePatternBuilder;
+        use crate::map_dynamic::ParkingManagement;
+
+        let ctx = TestCtx::new();
+        let xs = [75., 175., 275., 375., 475.];
+        let first = {
+            let mut map = ctx.g.map_mut();
+            let mut first = None;
+            for (i, w) in xs.windows(2).enumerate() {
+                let a = map.project(vec3(w[0], 100., 0.), 0.0, crate::map::ProjectFilter::ALL);
+                let b = map.project(vec3(w[1], 100., 0.), 0.0, crate::map::ProjectFilter::ALL);
+                // Each block differs in speed, so none of them merge.
+                let pattern = LanePatternBuilder {
+                    speed_limit: 10.0 + i as f32,
+                    parking: i == 3,
+                    ..LanePatternBuilder::default()
+                }
+                .build();
+                let road = map.make_connection(a, b, None, &pattern).unwrap().1;
+                first.get_or_insert(road);
+            }
+            first.unwrap()
+        };
+        let map = ctx.g.map();
+        // A door beside the bare first block, whose trucks park three blocks
+        // on, and a door beside the last block, where bays are at hand.
+        let charge = |door: geom::Vec3| {
+            let start = map.nearest_lane(door, LaneKind::Driving, None).unwrap();
+            let mut budget = PrepareBudget::for_preview(1_000_000);
+            charge_curb_search(&map, start, &mut budget).unwrap();
+            let spent = 1_000_000 - *budget.road_work_remaining();
+            let mut short = PrepareBudget::for_preview(spent - 1);
+            assert_eq!(
+                charge_curb_search(&map, start, &mut short),
+                Err(Rejection::RoadWorkLimit)
+            );
+            spent
+        };
+        let (wandering, direct) = (charge(vec3(100., 120., 0.)), charge(vec3(450., 120., 0.)));
+        let bay = ParkingManagement::default()
+            .reserve_near(vec3(100., 120., 0.), &map)
+            .unwrap();
+        let bay_road = map
+            .get(map.parking.get(bay.id()).unwrap().parent)
+            .unwrap()
+            .parent;
+        assert_ne!(bay_road, first, "the truck must wander off the bare block");
+        assert!(wandering >= 2 * direct, "{wandering} against {direct}");
+    }
+
+    #[test]
+    fn every_stop_of_a_line_is_charged_when_its_legs_are_collected() {
+        use crate::map_dynamic::Transit;
+
+        let mut ctx = TestCtx::new();
+        ctx.build_roads(&[vec3(75., 100., 0.), vec3(450., 100., 0.)]);
+        let stops: Vec<_> = {
+            let map = ctx.g.map();
+            let lane = map
+                .lanes()
+                .values()
+                .find(|lane| lane.kind == LaneKind::Driving)
+                .unwrap();
+            (1..=16)
+                .map(|i| {
+                    let (pos, dir) = lane
+                        .points
+                        .point_dir_along(lane.points.length() * i as f32 / 17.0);
+                    WorldCommand::TransitAddStop { pos, dir: dir.xy() }
+                })
+                .collect()
+        };
+        ctx.g.apply_commands(&stops);
+        assert_eq!(ctx.g.read::<CommandOutcomes>().accepted.len(), stops.len());
+        let ids: Vec<_> = ctx.g.read::<Transit>().stops.keys().collect();
+        ctx.g
+            .apply_commands([&WorldCommand::TransitCreateLine { stops: ids.clone() }]);
+        assert_eq!(ctx.g.read::<CommandOutcomes>().accepted, [0]);
+
+        let transit = ctx.g.read::<Transit>();
+        let mut budget = PrepareBudget::for_preview(1_000_000);
+        let legs = transit_legs(&transit, &mut budget).unwrap();
+        assert_eq!(legs.len(), ids.len());
+        let spent = 1_000_000 - *budget.road_work_remaining();
+        assert!(spent >= ids.len(), "spent {spent} on {} stops", ids.len());
+        let mut short = PrepareBudget::for_preview(spent - 1);
+        assert_eq!(
+            transit_legs(&transit, &mut short),
+            Err(Rejection::RoadWorkLimit)
+        );
+    }
+
+    #[test]
+    fn rebuilding_a_junctions_turns_is_charged_at_least_what_it_generates() {
+        let ctx = TestCtx::new();
+        let center = vec3(300., 300., 0.);
+        let hub = {
+            let mut map = ctx.g.map_mut();
+            for angle in 0..5 {
+                let theta = angle as f32 * std::f32::consts::TAU / 5.0;
+                let end = center + vec3(theta.cos(), theta.sin(), 0.) * 150.;
+                let at = map.project(center, 0.0, crate::map::ProjectFilter::ALL);
+                let end = map.project(end, 0.0, crate::map::ProjectFilter::ALL);
+                map.make_connection(
+                    at,
+                    end,
+                    None,
+                    &crate::map::LanePatternBuilder::default().build(),
+                )
+                .unwrap();
+            }
+            map.project(center, 0.0, crate::map::ProjectFilter::INTER)
+        };
+        let map = ctx.g.map();
+        let ProjectKind::Intersection(hub) = hub.kind else {
+            panic!("no junction at the hub");
+        };
+        let junction = map.get(hub).unwrap();
+        assert_eq!(junction.roads.len(), 5);
+        let vehicle_lanes: usize = junction
+            .roads
+            .iter()
+            .map(|&arm| {
+                map.get(arm)
+                    .unwrap()
+                    .lanes_iter()
+                    .filter(|&(_, kind)| kind.vehicles())
+                    .count()
+            })
+            .sum();
+        let generated: usize = junction.raw_turns().map(|turn| 1 + turn.points.len()).sum();
+        let charged = turn_rebuild_work(vehicle_lanes, junction.roads.len());
+        assert!(charged >= generated, "{charged} charged for {generated}");
+        // A four-way crossing, the commonest junction a reversal touches, is
+        // far below the preview's budget.
+        assert!(turn_rebuild_work(8, 4) < 16_384);
+    }
+
+    /// Three streets end to end with a depot beside the first and the last,
+    /// and the lanes of the middle street.
+    fn street_of_three() -> (TestCtx, [crate::map::BuildingID; 2], [RoadID; 3]) {
+        use crate::map::LanePatternBuilder;
+
+        let mut ctx = TestCtx::new();
+        let xs = [75., 175., 275., 375.];
+        let roads: Vec<_> = {
+            let mut map = ctx.g.map_mut();
+            xs.windows(2)
+                .enumerate()
+                .map(|(i, w)| {
+                    let a = map.project(vec3(w[0], 100., 0.), 0.0, crate::map::ProjectFilter::ALL);
+                    let b = map.project(vec3(w[1], 100., 0.), 0.0, crate::map::ProjectFilter::ALL);
+                    // Each block differs in speed, so none of them merge.
+                    let pattern = LanePatternBuilder {
+                        speed_limit: 10.0 + i as f32,
+                        ..LanePatternBuilder::default()
+                    }
+                    .build();
+                    map.make_connection(a, b, None, &pattern).unwrap().1
+                })
+                .collect()
+        };
+        let first = depot(&mut ctx, vec2(125., 130.), roads[0]);
+        let last = depot(&mut ctx, vec2(325., 130.), roads[2]);
+        (ctx, [first, last], [roads[0], roads[1], roads[2]])
+    }
+
+    #[test]
+    fn depots_separated_by_the_removed_lanes_are_cut_unless_a_lane_replaces_them() {
+        let (ctx, depots, [_, middle, _]) = street_of_three();
+        let map = ctx.g.map();
+        let removed = driving_lanes(&map, middle);
+        let road = map.get(middle).unwrap();
+        let (src, dst) = (road.src, road.dst);
+        let core: BTreeSet<_> = removed
+            .iter()
+            .filter_map(|&lane| map.driving_component(lane))
+            .collect();
+        assert_eq!(core.len(), 1, "one two-way street is one component");
+        let mut budget = PrepareBudget::for_preview(1_000_000);
+
+        // The street has nothing to take the middle block's place.
+        let gap = EditedGraph::new(&map, &removed, &[], &mut budget).unwrap();
+        assert_eq!(
+            component_stays_connected(&map, &gap, &removed, &core, &mut budget),
+            Ok(false)
+        );
+        assert_eq!(
+            verify_depots_connected(&map, &gap, &core, &depots, &mut budget),
+            Err(Rejection::BusyConflict)
+        );
+
+        // With a lane each way across it the street is whole again.
+        let bridged =
+            EditedGraph::new(&map, &removed, &[(src, dst), (dst, src)], &mut budget).unwrap();
+        assert_eq!(
+            component_stays_connected(&map, &bridged, &removed, &core, &mut budget),
+            Ok(true)
+        );
+        assert_eq!(
+            verify_depots_connected(&map, &bridged, &core, &depots, &mut budget),
+            Ok(())
+        );
+
+        // A lone depot has no other to reach.
+        assert_eq!(
+            verify_depots_connected(&map, &gap, &core, &depots[..1], &mut budget),
+            Ok(())
+        );
+    }
 }
