@@ -2049,6 +2049,91 @@ mod tests {
     }
 
     #[test]
+    fn p8_resume_candidate_on_a_line_the_planner_leaves_out_is_skipped() {
+        let ctx = TestCtx::new_fast();
+        let mut transit = wait_limit_line([Vec3::X * 20.0, Vec3::X * 30.0]);
+        let running = transit.lines.keys().next().unwrap();
+        // Not suspended, so a load accepts its stops, but with no vehicles the planner has no use for it.
+        let idle_stop = transit.stops.insert_with_key(|id| TransitStop {
+            id,
+            pos: Vec3::X * 25.0,
+            walk_pos: Vec3::X * 25.0,
+            berth: Vec3::X * 25.0,
+            dir: Vec2::X,
+        });
+        transit.lines.insert_with_key(|id| TransitLine {
+            id,
+            stops: vec![idle_stop],
+            target_vehicles: 0,
+            fare: Money::ZERO,
+            color: Color::WHITE,
+            suspended: false,
+        });
+        let paths = TransitPaths::new(&transit, Tick(0), |_, line| (line == running).then_some(400));
+        assert!(paths.stops_by_id.contains_key(&transit.lines[running].stops[0]));
+        assert!(!paths.stops_by_id.contains_key(&idle_stop));
+        let mut pending = PendingSearch::new(Tick(0), (0, 0), Vec3::ZERO, Vec3::X);
+        pending.work.endpoints[0].ordered.push(idle_stop);
+        let mut allowance = 100;
+        let mut slice = SearchSlice::new(&mut pending, &mut allowance);
+        let walks = paths.route_endpoint(
+            Vec3::ZERO,
+            Vec3::X,
+            &ctx.g.map(),
+            Tick(0),
+            1.0,
+            0,
+            Some(&mut slice),
+            &|_| true,
+        );
+        assert!(walks.is_some());
+        assert!(pending.endpoints[0].checked >= 1, "the skipped candidate was never passed over");
+    }
+
+    #[test]
+    fn p8_resume_saved_search_may_name_a_stop_of_a_line_that_stopped_running() {
+        use crate::map_dynamic::transit::JourneyStats;
+        use crate::souls::human::spawn_human;
+
+        let mut ctx = TestCtx::new_fast();
+        ctx.build_roads(&[vec3(100.0, 500.0, 0.0), vec3(900.0, 500.0, 0.0)]);
+        let home = ctx.build_house_near(Vec2::new(300.0, 500.0));
+        let human = spawn_human(&mut ctx.g, home).unwrap();
+        let (origin, destination) = (vec3(250.0, 510.0, 0.0), vec3(650.0, 510.0, 0.0));
+        let idle_stop = {
+            let mut transit = ctx.g.write::<Transit>();
+            let stop = transit.stops.insert_with_key(|id| TransitStop {
+                id,
+                pos: destination,
+                walk_pos: destination,
+                berth: destination,
+                dir: Vec2::X,
+            });
+            transit.lines.insert_with_key(|id| TransitLine {
+                id,
+                stops: vec![stop],
+                target_vehicles: 0,
+                fare: Money::ZERO,
+                color: Color::WHITE,
+                suspended: false,
+            });
+            stop
+        };
+        let snapshot = |sim: &crate::Simulation| {
+            sim.encode_slot(crate::SnapshotRevision::new(1))
+                .unwrap()
+                .into_snapshot_bytes()
+        };
+        let mut pending = PendingSearch::new(Tick(0), (0, 0), origin, destination);
+        pending.work.endpoints[0].ordered.push(idle_stop);
+        ctx.g.write::<JourneyStats>().defer_search(human, pending);
+        // Vehicles come and go without the search's revision moving, so a line the planner
+        // leaves out is a state the live run can be in. Both runs skip the stop alike.
+        let loaded = crate::Simulation::load_compressed_snapshot(&snapshot(&ctx.g), 32 << 20);
+        assert!(loaded.is_ok(), "{:?}", loaded.err());
+    }
+
+    #[test]
     fn p8_resume_pending_search_frontier_cannot_name_a_stop_no_line_serves() {
         use crate::map_dynamic::transit::JourneyStats;
         use crate::souls::human::spawn_human;

@@ -444,18 +444,23 @@ pub fn transit_board_update(world: &mut World, resources: &mut Resources) {
         else {
             continue;
         };
-        if !super::rail::can_serve(train, run, &rail, line, stop) {
+        let serves = super::rail::can_serve(train, run, &rail, line, stop);
+        // A platform whose station closed has no pose any more. A train that
+        // stops at its berth with riders aboard lets them off there, on the
+        // stop's own walk, and they plan again.
+        let closed = !serves && rail.stands_at_closed_platform(id, train, run, line, stop);
+        if !serves && !closed {
             continue;
         }
         let retiring = config.is_retiring() || *count > usize::from(line.target_vehicles);
-        let boarding = !retiring && !line.suspended && run.boarding_open(now);
+        let boarding = serves && !retiring && !line.suspended && run.boarding_open(now);
         service.insert(
             ServiceVehicle::Rail(id),
             StopService {
                 line: run.line,
                 stop: stop.id,
                 retiring,
-                force_alight: retiring || line.suspended,
+                force_alight: retiring || line.suspended || closed,
                 remaining: 0,
                 capacity: config.capacity,
                 boarding,
@@ -585,12 +590,15 @@ pub fn transit_board_update(world: &mut World, resources: &mut Resources) {
         }
     });
 
-    // Boarding takes the longest waiters first. A heap leaves the cohort of a
-    // stop unsorted and only orders the riders a vehicle actually takes.
-    let mut queues: BTreeMap<_, BinaryHeap<Reverse<(Tick, HumanID)>>> = queues
-        .into_iter()
-        .map(|(stop, queue)| (stop, queue.into_iter().map(Reverse).collect()))
-        .collect();
+    // Boarding takes the longest waiters first. Each stop's cohort is split by
+    // the call its riders board, so a vehicle only ever looks at riders it can take.
+    let mut queues: BTreeMap<_, BoardingQueue> = {
+        let stats = resources.read::<super::JourneyStats>();
+        queues
+            .into_iter()
+            .map(|(stop, waiting)| (stop, BoardingQueue::new(waiting, |id| stats.boarding_ordinal(id))))
+            .collect()
+    };
     for (vehicle, at) in service {
         if let ServiceVehicle::Bus(bus) = vehicle {
             if let Some(leg) = transit.legs.get_mut(&bus) {
@@ -605,17 +613,10 @@ pub fn transit_board_update(world: &mut World, resources: &mut Resources) {
         }
         let queue = queues.get_mut(&(at.line, at.stop)).unwrap();
         let mut remaining = at.remaining;
-        let mut other_calls = Vec::new();
         while remaining < at.capacity {
-            let Some(Reverse((since, id))) = queue.pop() else {
+            let Some((since, id)) = queue.pop_for(at.occurrence.ordinal) else {
                 break;
             };
-            if resources.read::<super::JourneyStats>().boarding_ordinal(id)
-                .is_some_and(|ordinal| ordinal != at.occurrence.ordinal)
-            {
-                other_calls.push(Reverse((since, id)));
-                continue;
-            }
             world.edit_human(id, |human| {
                 let line = &transit.lines[at.line];
                 let valid = human
@@ -658,7 +659,46 @@ pub fn transit_board_update(world: &mut World, resources: &mut Resources) {
                 human.router.trip_mode = TripProgress::RodeTransit;
             });
         }
-        queue.extend(other_calls);
+    }
+}
+
+/// The riders waiting at one stop, longest waiting first.
+#[derive(Default)]
+struct BoardingQueue {
+    /// Riders who take whichever call comes.
+    any_call: BinaryHeap<Reverse<(Tick, HumanID)>>,
+    /// Riders who board one particular call only.
+    by_call: BTreeMap<u8, BinaryHeap<Reverse<(Tick, HumanID)>>>,
+    #[cfg(test)]
+    pops: usize,
+}
+
+impl BoardingQueue {
+    fn new(waiting: Vec<(Tick, HumanID)>, ordinal: impl Fn(HumanID) -> Option<u8>) -> Self {
+        let mut queue = Self::default();
+        for (since, id) in waiting {
+            let heap = match ordinal(id) {
+                Some(call) => queue.by_call.entry(call).or_default(),
+                None => &mut queue.any_call,
+            };
+            heap.push(Reverse((since, id)));
+        }
+        queue
+    }
+
+    /// The longest-waiting rider who may board the call `ordinal`.
+    fn pop_for(&mut self, ordinal: u8) -> Option<(Tick, HumanID)> {
+        let specific = self.by_call.get_mut(&ordinal);
+        let older_specific = match (specific.as_ref().and_then(|heap| heap.peek()), self.any_call.peek()) {
+            (Some(specific), Some(any)) => specific > any,
+            (specific, _) => specific.is_some(),
+        };
+        let popped = if older_specific { specific?.pop() } else { self.any_call.pop() };
+        #[cfg(test)]
+        {
+            self.pops += usize::from(popped.is_some());
+        }
+        popped.map(|Reverse(rider)| rider)
     }
 }
 
@@ -1167,5 +1207,31 @@ pub(in crate::map_dynamic) mod tests {
             );
         }
         assert_eq!(ctx.g.hashes(), loaded.hashes());
+    }
+    #[test]
+    fn p8_rail_boarding_queue_never_looks_at_riders_who_wait_for_another_call() {
+        let mut ids = slotmapd::SlotMap::<crate::HumanID, ()>::with_key();
+        let waiting: Vec<_> = (0..1_000u64).map(|age| (Tick(age), ids.insert(()))).collect();
+        // The oldest thousand riders board call 3 only; two more take any call.
+        let any: Vec<_> = (0..2u64).map(|age| (Tick(5_000 + age), ids.insert(()))).collect();
+        let call_three: std::collections::BTreeSet<_> = waiting.iter().map(|&(_, id)| id).collect();
+        let mut queue = BoardingQueue::new(
+            waiting.iter().chain(&any).copied().collect(),
+            |id| call_three.contains(&id).then_some(3),
+        );
+        // A vehicle on call 0 takes the two who take any call and never
+        // touches the thousand who wait for call 3, however many vehicles call.
+        for _ in 0..4 {
+            let boarded: Vec<_> = std::iter::from_fn(|| queue.pop_for(0)).collect();
+            assert!(boarded.len() <= 2);
+            if !boarded.is_empty() {
+                assert_eq!(boarded, any);
+            }
+        }
+        assert_eq!(queue.pops, 2, "a call popped riders it cannot take");
+        // On call 3 the oldest board first, whatever else waits.
+        assert_eq!(queue.pop_for(3), Some(waiting[0]));
+        assert_eq!(queue.pop_for(3), Some(waiting[1]));
+        assert_eq!(queue.pops, 4);
     }
 }

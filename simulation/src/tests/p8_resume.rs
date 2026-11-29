@@ -5,7 +5,7 @@ use common::saveload::{Bincode, Encoder};
 use geom::{Transform, Vec2, Vec3};
 
 use super::TestCtx;
-use crate::map::LaneKind;
+use crate::map::{BuildingID, LaneKind};
 use crate::map_dynamic::transit::{self, JourneyStats};
 use crate::map_dynamic::{
     BuildingInfos, BusRun, Destination, LineID, Router, Transit, PASSENGER_WORK_OVERRIDE,
@@ -15,8 +15,9 @@ use crate::transportation::{spawn_driving_vehicle, VehicleKind};
 use crate::world_command::WorldCommand;
 use crate::{HumanID, Simulation};
 
-/// A counter-clockwise loop with two stops on each side and a bus on each half.
-fn loop_with_eight_stops() -> (TestCtx, LineID, HumanID) {
+/// A counter-clockwise loop with two stops on each side and a bus on each half,
+/// and a house on two opposite sides.
+fn eight_stop_loop() -> (TestCtx, LineID, BuildingID, BuildingID) {
     let mut ctx = TestCtx::new();
     let corners = [
         Vec3::new(100.0, 100.0, 0.0),
@@ -80,13 +81,29 @@ fn loop_with_eight_stops() -> (TestCtx, LineID, HumanID) {
             },
         );
     }
+    (ctx, line, home, destination)
+}
+
+/// A new resident who has not yet set out.
+fn resident(ctx: &mut TestCtx, home: BuildingID) -> HumanID {
     let rider = spawn_human(&mut ctx.g, home).unwrap();
     let human = &mut ctx.g.world.humans[rider];
     human.pedestrian.walking_speed = 1.25;
     human.router = Router::new(None);
+    ctx.g.write::<BuildingInfos>();
+    rider
+}
+
+fn set_out(ctx: &mut TestCtx, rider: HumanID, destination: BuildingID) {
+    let human = &mut ctx.g.world.humans[rider];
     human.router.go_to(Destination::Building(destination));
     human.decision.kind = HumanDecisionKind::GoTo(Destination::Building(destination));
-    ctx.g.write::<BuildingInfos>();
+}
+
+fn loop_with_eight_stops() -> (TestCtx, LineID, HumanID) {
+    let (mut ctx, line, home, destination) = eight_stop_loop();
+    let rider = resident(&mut ctx, home);
+    set_out(&mut ctx, rider, destination);
     (ctx, line, rider)
 }
 
@@ -108,7 +125,7 @@ fn assert_same_trajectory(live: &mut Simulation, resumed: &mut Simulation, ticks
 
 #[test]
 fn p8_resume_saved_passenger_search_like_the_uninterrupted_run() {
-    PASSENGER_WORK_OVERRIDE.with(|work| work.set(Some(3)));
+    PASSENGER_WORK_OVERRIDE.with(|work| work.set(Some(4)));
     let (mut ctx, _, rider) = loop_with_eight_stops();
     let mut deferred_at = None;
     for tick in 0..2_000 {
@@ -157,4 +174,44 @@ fn p8_resume_pending_trip_times_out_into_a_plain_route() {
         ctx.g.get(rider).unwrap().router.cur_step().is_some(),
         "the trip was left waiting for transit past its deadline"
     );
+}
+
+#[test]
+fn p8_resume_a_budget_for_one_search_serves_the_oldest_whatever_its_entity_order() {
+    struct NoWork;
+    impl Drop for NoWork {
+        fn drop(&mut self) {
+            PASSENGER_WORK_OVERRIDE.with(|work| work.set(None));
+        }
+    }
+    PASSENGER_WORK_OVERRIDE.with(|work| work.set(Some(0)));
+    let _reset = NoWork;
+    let (mut ctx, _, home, destination) = eight_stop_loop();
+    // The entity traversal reaches `first` before `second`, but `second` set out earlier.
+    let first = resident(&mut ctx, home);
+    let second = resident(&mut ctx, home);
+    let wait_for_pending = |ctx: &mut TestCtx, count: usize| {
+        for _ in 0..200 {
+            ctx.tick_fast();
+            if ctx.g.read::<JourneyStats>().pending_searches() == count {
+                return;
+            }
+        }
+        panic!("{count} searches never became pending");
+    };
+    set_out(&mut ctx, second, destination);
+    wait_for_pending(&mut ctx, 1);
+    for _ in 0..20 {
+        ctx.tick_fast();
+    }
+    set_out(&mut ctx, first, destination);
+    wait_for_pending(&mut ctx, 2);
+
+    // Two units leave one for the waiting trips: enough for a single search to advance.
+    PASSENGER_WORK_OVERRIDE.with(|work| work.set(Some(2)));
+    let fingerprint = |ctx: &TestCtx, human| ctx.g.read::<JourneyStats>().search_fingerprint(human);
+    let (first_before, second_before) = (fingerprint(&ctx, first), fingerprint(&ctx, second));
+    ctx.tick_fast();
+    assert_ne!(fingerprint(&ctx, second), second_before, "the oldest search did not advance");
+    assert_eq!(fingerprint(&ctx, first), first_before, "a younger search took the oldest one's work");
 }

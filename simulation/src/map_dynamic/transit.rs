@@ -346,19 +346,23 @@ pub(crate) fn is_command(command: &WorldCommand) -> bool {
 
 pub fn validate(sim: &Simulation, command: &WorldCommand) -> Result<(), Rejection> {
     let mut work = crate::map::MAX_WATER_BATCH_WORK;
-    validate_with_work(sim, command, &mut work)
+    if is_command(command) {
+        prepare_command(sim, command, &mut work)?;
+    }
+    Ok(())
 }
 
-/// Validates against the work left to the command batch, which rail routing spends.
-pub(crate) fn validate_with_work(
+/// A transit command that passed its checks, with what they worked out.
+pub(crate) struct PreparedTransit(Prepared);
+
+/// Prepares against the work left to the command batch, which rail routing spends.
+/// Committing the result repeats none of it.
+pub(crate) fn prepare_with_work(
     sim: &Simulation,
     command: &WorldCommand,
     work: &mut usize,
-) -> Result<(), Rejection> {
-    if is_command(command) {
-        prepare_command(sim, command, work)?;
-    }
-    Ok(())
+) -> Result<PreparedTransit, Rejection> {
+    prepare_command(sim, command, work).map(PreparedTransit)
 }
 
 enum Prepared {
@@ -725,13 +729,13 @@ fn line_times<'a>(map: &'a Map, berths: &'a [Berth]) -> impl Iterator<Item = Opt
 }
 
 /// Applies a validated edit. The command dispatcher handles construction charges and replay.
-pub fn apply(sim: &mut Simulation, command: &WorldCommand) -> Result<(), Rejection> {
+pub(crate) fn apply(
+    sim: &mut Simulation,
+    command: &WorldCommand,
+    PreparedTransit(prepared): PreparedTransit,
+) -> Result<(), Rejection> {
     use WorldCommand::*;
 
-    // The command was admitted against its batch's work; the same checks run again
-    // on the unchanged state, with the most a command may spend.
-    let mut work = crate::map::MAX_WATER_BATCH_WORK;
-    let prepared = prepare_command(sim, command, &mut work)?;
     let (world, resources) = sim.world_res();
     let mut transit = resources.write::<Transit>();
     let now = elapsed_ticks(resources);

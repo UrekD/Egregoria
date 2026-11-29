@@ -561,11 +561,19 @@ impl RouteSearch {
     ) -> std::task::Poll<Option<Vec<Traversable>>> {
         use std::task::Poll;
 
-        while !self.open.is_empty() {
+        loop {
             let paid = self.debt.min(*remaining);
             self.debt -= paid;
             *remaining -= paid;
-            if self.debt != 0 || *remaining == 0 {
+            // The last expansion's successors are paid for before the search can
+            // end, however the frontier emptied.
+            if self.debt != 0 {
+                return Poll::Pending;
+            }
+            if self.open.is_empty() {
+                return Poll::Ready(None);
+            }
+            if *remaining == 0 {
                 return Poll::Pending;
             }
             *remaining -= 1;
@@ -604,7 +612,6 @@ impl RouteSearch {
                 }
             }
         }
-        Poll::Ready(None)
     }
 
     fn visit(&mut self, step: Traversable, next: Traversable, cost: f32, estimate: f32) {
@@ -639,6 +646,54 @@ impl RouteSearch {
             self.start,
             path.into_iter().skip(1).map(|step| step.destination_lane()),
         )
+    }
+}
+
+#[cfg(test)]
+impl RouteSearch {
+    pub(crate) fn visited(&self) -> usize {
+        self.visits.len()
+    }
+
+    pub(crate) fn pending_debt(&self) -> usize {
+        self.debt
+    }
+
+    /// Hangs a visited step off one that is no ancestor of it and cannot expand
+    /// to it, which decoding alone cannot tell apart from a real frontier.
+    pub(crate) fn reparent_illegally(&mut self, map: &Map) -> bool {
+        let step = |(kind, forward): WalkState| {
+            let dir = if forward { TraverseDirection::Forward } else { TraverseDirection::Backward };
+            Traversable::new(kind, dir)
+        };
+        let keys: Vec<_> = self.visits.keys().copied().collect();
+        for &child in &keys {
+            let Some(parent) = self.visits[&child].1 else {
+                continue;
+            };
+            for &other in &keys {
+                if other == child
+                    || other == walk_state(parent)
+                    || self.expands_to(map, step(other), child)
+                {
+                    continue;
+                }
+                let mut at = other;
+                let mut below_child = false;
+                while let Some(up) = self.visits[&at].1.map(walk_state) {
+                    if up == child {
+                        below_child = true;
+                        break;
+                    }
+                    at = up;
+                }
+                if !below_child {
+                    self.visits.get_mut(&child).unwrap().1 = Some(step(other));
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 
@@ -760,6 +815,46 @@ impl RouteSearch {
             .map(|junction| junction.pos);
         junction == Some(self.end_pos)
             && map.lanes.get(self.start.destination_lane()).is_some()
+            && self.frontier_fits(map)
+    }
+
+    /// The step the search began from: a pedestrian's own, or the null lane
+    /// every driving expansion starts from.
+    fn root(&self) -> Traversable {
+        if self.kind == PathKind::Pedestrian {
+            self.start
+        } else {
+            Traversable::new(
+                TraverseKind::Lane(LaneID::null()),
+                TraverseDirection::Forward,
+            )
+        }
+    }
+
+    /// Whether expanding `parent` visits `child` on `map`, as `advance` does.
+    fn expands_to(&self, map: &Map, parent: Traversable, child: WalkState) -> bool {
+        if self.kind == PathKind::Pedestrian {
+            return walk_successors(map, parent).any(|(next, _)| walk_state(next) == child);
+        }
+        let lane = parent.destination_lane();
+        let lane = if lane.is_null() {
+            self.start.destination_lane()
+        } else {
+            lane
+        };
+        matches!(child, (TraverseKind::Lane(next), true)
+            if map.lanes.get(next).is_some() && lane_turn_successors(map, lane).any(|id| id == next))
+    }
+
+    /// Every visited step hangs off a root through steps `advance` could have
+    /// taken on `map`, so that finishing the route never invents a turn.
+    fn frontier_fits(&self, map: &Map) -> bool {
+        let root = walk_state(self.root());
+        self.visits.contains_key(&root)
+            && self.visits.iter().all(|(&key, &(_, parent))| match parent {
+                None => key == root,
+                Some(parent) => self.expands_to(map, parent, key),
+            })
     }
 
     pub(crate) fn kind(&self) -> PathKind {
@@ -1540,5 +1635,57 @@ mod tests {
         unsound.open.clear();
         unsound.visits = vec![((TraverseKind::Lane(LaneID::null()), true), (f32::NAN, None))];
         assert!(decode(&unsound).is_err());
+    }
+    #[test]
+    fn p8_resume_exhausted_search_pays_for_its_last_expansion() {
+        // Two roads no walk connects: every reachable step is expanded, and the
+        // last one's successors still have to be paid before the search can end.
+        let mut map = Map::empty();
+        let pattern = LanePatternBuilder::new().build();
+        for (from, to) in [(100.0, 400.0), (700.0, 1_000.0)] {
+            let [a, b] = [from, to].map(|x| map.add_intersection(vec3(x, 500.0, 0.3)));
+            map.connect(a, b, &pattern, RoadSegmentKind::Straight).unwrap();
+            for id in [a, b] {
+                map.update_intersection(id, |_| {});
+            }
+        }
+        let walking = |x: f32| map.nearest_lane(vec3(x, 510.0, 0.3), LaneKind::Walking, None).unwrap();
+        let mut search = RouteSearch::new(
+            &map,
+            Tick(0),
+            PathKind::Pedestrian,
+            Traversable::new(TraverseKind::Lane(walking(250.0)), TraverseDirection::Forward),
+            walking(850.0),
+        )
+        .unwrap();
+        let mut spent = 0;
+        let found = loop {
+            let mut work = 1;
+            let poll = search.advance(&map, &mut work);
+            spent += 1 - work;
+            if let std::task::Poll::Ready(found) = poll {
+                break found;
+            }
+            assert!(spent < 10_000, "the search never ended");
+        };
+        assert!(found.is_none());
+        assert_eq!(search.pending_debt(), 0, "the last expansion's successors were never paid");
+        assert!(spent >= search.visited(), "{spent} units for {} steps", search.visited());
+    }
+
+    #[test]
+    fn p8_resume_saved_route_search_interior_must_be_legal_on_the_map() {
+        let map = three_road_map();
+        let mut search = walking_search(&map);
+        let mut work = 40;
+        assert!(search.advance(&map, &mut work).is_pending());
+        let mut resumed: RouteSearch = Bincode::decode(&Bincode::encode(&search).unwrap()).unwrap();
+        assert!(resumed.belongs_to(&map));
+        assert!(resumed.visited() >= 3, "too small a frontier to tamper with");
+
+        // Keys and parents still link up and nothing cycles, so decoding accepts it.
+        assert!(resumed.reparent_illegally(&map));
+        let tampered: RouteSearch = Bincode::decode(&Bincode::encode(&resumed).unwrap()).unwrap();
+        assert!(!tampered.belongs_to(&map));
     }
 }

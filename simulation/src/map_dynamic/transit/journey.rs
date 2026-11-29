@@ -162,9 +162,14 @@ impl JourneyStats {
         self.pending.insert(human, search);
     }
 
-    /// The searches to resume this tick, oldest first.
-    /// Ordered by the tick the trip first waited, then by full ID.
-    pub(in crate::map_dynamic) fn oldest_pending(&self, limit: usize) -> std::collections::BTreeSet<HumanID> {
+    /// Splits `work` between the oldest `limit` searches. Age, then full ID,
+    /// decides who is served and who gets the remainder, so the entity
+    /// traversal order never does. A search left without a unit waits.
+    pub(in crate::map_dynamic) fn resume_allotments(
+        &self,
+        limit: usize,
+        work: usize,
+    ) -> BTreeMap<HumanID, usize> {
         let mut oldest = std::collections::BinaryHeap::with_capacity(limit.saturating_add(1).min(1024));
         for (&id, search) in &self.pending {
             oldest.push((search.enqueued(), id));
@@ -172,7 +177,15 @@ impl JourneyStats {
                 oldest.pop();
             }
         }
-        oldest.into_iter().map(|(_, id)| id).collect()
+        let oldest = oldest.into_sorted_vec();
+        let served = oldest.len().min(work);
+        let (share, extra) = (work / served.max(1), work % served.max(1));
+        oldest
+            .into_iter()
+            .take(served)
+            .enumerate()
+            .map(|(rank, (_, id))| (id, share + usize::from(rank < extra)))
+            .collect()
     }
 
     /// How long the longest-waiting trip has been waiting for a search.
@@ -184,9 +197,20 @@ impl JourneyStats {
             .unwrap_or_default()
     }
 
+    /// How many trips wait for a passenger search, and how long the oldest has.
+    pub fn pending_metrics(&self, now: Tick) -> (usize, u64) {
+        (self.pending.len(), self.oldest_pending_age(now))
+    }
+
     #[cfg(test)]
     pub(crate) fn pending_searches(&self) -> usize {
         self.pending.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn search_fingerprint(&self, human: HumanID) -> Option<u64> {
+        use common::saveload::{Bincode, Encoder};
+        Some(common::hash_u64(Bincode::encode(self.pending.get(&human)?).unwrap()))
     }
 
     #[cfg(test)]
@@ -519,7 +543,7 @@ mod tests {
     }
 
     #[test]
-    fn p8_resume_oldest_pending_searches_are_admitted_first() {
+    fn p8_resume_oldest_pending_searches_are_served_first() {
         let ids = humans(4);
         let mut stats = JourneyStats::default();
         for (&id, born) in ids.iter().zip([30, 10, 40, 20]) {
@@ -528,11 +552,31 @@ mod tests {
         // Ties on age fall back to the full ID, so the choice is canonical.
         stats.defer_search(ids[2], search(10));
         assert_eq!(
-            stats.oldest_pending(2),
-            std::collections::BTreeSet::from([ids[1], ids[2]])
+            stats.resume_allotments(2, 10),
+            BTreeMap::from([(ids[1], 5), (ids[2], 5)])
         );
-        assert_eq!(stats.oldest_pending(3).len(), 3);
-        assert!(stats.oldest_pending(0).is_empty());
+        assert_eq!(stats.resume_allotments(3, 3).len(), 3);
+        assert!(stats.resume_allotments(0, 10).is_empty());
+        assert!(stats.resume_allotments(4, 0).is_empty());
+    }
+
+    #[test]
+    fn p8_resume_a_budget_for_one_search_goes_to_the_oldest_whatever_its_id() {
+        let ids = humans(3);
+        let mut stats = JourneyStats::default();
+        // The youngest has the lowest ID, the oldest the highest.
+        for (&id, born) in ids.iter().zip([300, 200, 100]) {
+            stats.defer_search(id, search(born));
+        }
+        assert_eq!(stats.resume_allotments(40, 1), BTreeMap::from([(ids[2], 1)]));
+        // Two units: the two oldest, one each. Five: the oldest gets the remainder.
+        assert_eq!(stats.resume_allotments(40, 2), BTreeMap::from([(ids[1], 1), (ids[2], 1)]));
+        assert_eq!(
+            stats.resume_allotments(40, 5),
+            BTreeMap::from([(ids[0], 1), (ids[1], 2), (ids[2], 2)])
+        );
+        let (count, oldest) = stats.pending_metrics(Tick(500));
+        assert_eq!((count, oldest), (3, 400));
     }
 
     #[test]

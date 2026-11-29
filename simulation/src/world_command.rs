@@ -678,6 +678,7 @@ pub(crate) enum PreparedAction<'a> {
     RoadEdit(PreparedRoadEdit),
     JunctionEdit(PreparedJunctionEdit),
     Command(&'a WorldCommand, Money),
+    Transit(&'a WorldCommand, transit::PreparedTransit, Money),
 }
 
 impl PreparedAction<'_> {
@@ -767,7 +768,10 @@ impl PreparedAction<'_> {
                 let index = outcomes.command_ranges.len();
                 outcomes.junction_edits.insert(index, Ok(receipt));
             }
-            Self::Command(command, cost) => command.apply_one(sim, construction, cost)?,
+            Self::Command(command, cost) => command.apply_one(sim, construction, cost, None)?,
+            Self::Transit(command, prepared, cost) => {
+                command.apply_one(sim, construction, cost, Some(prepared))?
+            }
         }
         Ok(())
     }
@@ -2221,7 +2225,8 @@ impl WorldCommand {
                     ..ActionPreview::priced(cost)
                 }),
                 PreparedAction::ParkingFacility { cost, .. }
-                | PreparedAction::Command(_, cost) => Ok(ActionPreview::priced(cost)),
+                | PreparedAction::Command(_, cost)
+                | PreparedAction::Transit(_, _, cost) => Ok(ActionPreview::priced(cost)),
             },
         }
     }
@@ -2732,7 +2737,9 @@ impl WorldCommand {
                 .prepare_intersection_policy(*inter, *turn, *light)
                 .map_err(Rejection::water_connection_error)?,
             _ if transit::is_command(self) => {
-                transit::validate_with_work(sim, self, budget.road_work_remaining())?
+                let prepared = transit::prepare_with_work(sim, self, budget.road_work_remaining())?;
+                let cost = Self::affordable_cost(sim, Government::checked_action_cost(self, sim))?;
+                return Ok(PreparedAction::Transit(self, prepared, cost));
             }
             _ => {}
         }
@@ -3029,6 +3036,7 @@ impl WorldCommand {
         sim: &mut Simulation,
         construction: BudgetCategory,
         cost: Money,
+        prepared: Option<transit::PreparedTransit>,
     ) -> Result<(), Rejection> {
         match *self {
             MapRemoveIntersection(id) => sim
@@ -3127,7 +3135,9 @@ impl WorldCommand {
             | TransitEditLine { .. }
             | TransitRemoveLine { .. }
             | TransitSetVehicles { .. }
-            | TransitSetFare { .. } => transit::apply(sim, self)?,
+            | TransitSetFare { .. } => {
+                transit::apply(sim, self, prepared.ok_or(Rejection::MissingReference)?)?
+            }
             AddTrain {
                 dist: _,
                 n_wagons: _,

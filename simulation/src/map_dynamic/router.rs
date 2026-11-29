@@ -685,17 +685,18 @@ fn routing_changed(
         );
     }
     let mut new_requests = 24;
-    // The oldest waiting trips resume first, whatever their IDs, and keep
-    // half of the work: new requests cannot starve them.
-    let resumed_admitted = if transit.lines.is_empty() {
-        std::collections::BTreeSet::new()
+    // Most of the work goes to the waiting trips, split between the oldest by
+    // age and then ID. Which of them the entity traversal reaches first decides
+    // nothing, and a quarter stays with new requests so that they are not starved.
+    let resumed_work = passenger_work - passenger_work.div_ceil(4);
+    passenger_work -= resumed_work;
+    let resumed_allotments = if transit.lines.is_empty() {
+        std::collections::BTreeMap::new()
     } else {
         resources
             .read::<crate::map_dynamic::transit::JourneyStats>()
-            .oldest_pending(RESUMED_REQUESTS_PER_TICK)
+            .resume_allotments(RESUMED_REQUESTS_PER_TICK, resumed_work)
     };
-    let mut resumed_work = passenger_work / 2;
-    passenger_work -= resumed_work;
 
     world.humans.edit_active(HumanWork::RouteChanged, |id, h| {
         let h: &mut HumanEnt = h;
@@ -856,29 +857,28 @@ fn routing_changed(
                     if !stats.search_expired(id, now) {
                         let (mut pending, resuming) =
                             stats.take_search(id, now, transit.revision, origin, pos);
-                        let admitted = if resuming {
-                            resumed_admitted.contains(&id)
+                        // A resumed search spends its own allotment only; what it
+                        // leaves goes back to the new requests.
+                        let allotment = if resuming {
+                            resumed_allotments.get(&id).copied().unwrap_or(0)
                         } else {
-                            new_requests != 0
+                            usize::from(new_requests != 0) * passenger_work
                         };
-                        // A resumed search may also use what new requests leave.
-                        let available = if resuming {
-                            resumed_work + passenger_work
-                        } else {
-                            passenger_work
-                        };
-                        let deferred = if !admitted || available == 0 {
+                        let deferred = if allotment == 0 {
                             true
                         } else {
                             new_requests -= usize::from(!resuming);
-                            let mut work = available;
+                            let mut work = allotment;
                             let mut slice = SearchSlice::new(&mut pending, &mut work);
                             transit_steps = plan(Some(&mut slice));
                             let deferred = slice.deferred;
-                            let spent = available - work;
-                            let reserved = if resuming { spent.min(resumed_work) } else { 0 };
-                            resumed_work -= reserved;
-                            passenger_work -= spent - reserved;
+                            // A new request pays from the shared pool; a resumed one
+                            // from its allotment and returns what is left.
+                            if resuming {
+                                passenger_work += work;
+                            } else {
+                                passenger_work -= allotment - work;
+                            }
                             deferred
                         };
                         if deferred {

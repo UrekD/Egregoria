@@ -246,6 +246,14 @@ pub(super) struct PlatformPose {
     pub direction: Vec3,
 }
 
+impl PlatformPose {
+    fn is_finite(&self) -> bool {
+        [self.sidewalk, self.door, self.boarding, self.berth, self.direction]
+            .iter()
+            .all(|point| point.is_finite())
+    }
+}
+
 pub(super) fn platform_pose(map: &Map, spec: RailPlatformSpec) -> Result<PlatformPose, Rejection> {
     let station = map.get(spec.station).ok_or(Rejection::MissingReference)?;
     let track = map.get(spec.lane).ok_or(Rejection::MissingReference)?;
@@ -418,6 +426,12 @@ fn traversal_stamp(map: &Map, traversal: Traversable) -> Option<u64> {
     Some(hasher.finish())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many loops were checked and routed, for tests of repeated work.
+    pub(crate) static LOOP_VALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Checks a loop of platform calls and routes every leg of it. The routing,
 /// stamping and platform checks all spend `work`, the work left to the batch
 /// the command arrived in: the loop is rejected once that is gone.
@@ -428,6 +442,8 @@ pub(super) fn validate_loop(
     consist: &[RollingStockID],
     work: &mut usize,
 ) -> Result<RailLoop, Rejection> {
+    #[cfg(test)]
+    LOOP_VALIDATIONS.with(|count| count.set(count.get() + 1));
     let spend = |work: &mut usize, units: usize| {
         crate::map::spend_water_work(work, units).map_err(|_| Rejection::RoadWorkLimit)
     };
@@ -579,6 +595,27 @@ pub(super) fn can_serve(
                 pose.sidewalk == stop.walk_pos && at_platform(train, spec, pose.berth)
             })
         })
+}
+
+impl RailTransit {
+    /// Whether `train` has riders aboard and stands at the berth of the platform
+    /// it is bound for, which no longer has a pose.
+    pub(super) fn stands_at_closed_platform(
+        &self,
+        id: TrainID,
+        train: &TrainEnt,
+        run: &PassengerRailRun,
+        line: &super::TransitLine,
+        stop: &super::TransitStop,
+    ) -> bool {
+        line.stops.get(run.next_call) == Some(&stop.id)
+            && !self.poses.contains_key(&stop.id)
+            && self.riders.contains_key(&id)
+            && self
+                .platforms
+                .get(&stop.id)
+                .is_some_and(|&spec| at_platform(train, spec, stop.berth))
+    }
 }
 
 pub fn rail_service_update(sim: &mut Simulation) {
@@ -1090,9 +1127,10 @@ pub(crate) fn platforms_edited(
 ) {
     let touched = {
         let rail = resources.read::<RailTransit>();
+        let transit = resources.read::<Transit>();
         let areas: Vec<_> = areas.into_iter().collect();
         let touched = rail
-            .platform_areas()
+            .platform_areas(&transit)
             .any(|platform| areas.iter().any(|&area| overlaps(platform, area)));
         touched
     };
@@ -1530,11 +1568,25 @@ impl RailTransit {
         }
     }
 
-    /// The areas of every platform that currently has a valid pose.
-    pub(crate) fn platform_areas(&self) -> impl Iterator<Item = Bounds> + '_ {
-        self.platforms
-            .keys()
-            .filter_map(|&stop| self.platform_area(stop).map(|(_, area)| area))
+    /// The areas an edit must avoid to leave every platform alone. A platform
+    /// that lost its pose is placed from its stop, with room for the connector
+    /// that would bring it back: an edit there may be the repair.
+    pub(crate) fn platform_areas<'a>(
+        &'a self,
+        transit: &'a Transit,
+    ) -> impl Iterator<Item = Bounds> + 'a {
+        self.platforms.iter().filter_map(move |(&stop, spec)| {
+            if let Some((_, area)) = self.platform_area(stop) {
+                return Some(area);
+            }
+            let site = transit.stops.get(stop)?;
+            let tail = site.berth - site.dir.z0() * spec.length;
+            let points = [site.berth, tail, site.walk_pos];
+            let low = points.iter().fold(Vec2::splat(f32::INFINITY), |low, p| low.min(p.xy()));
+            let high = points.iter().fold(Vec2::splat(f32::NEG_INFINITY), |high, p| high.max(p.xy()));
+            let reach = Vec2::splat(AREA_MARGIN_M + 2.0 * MAX_CONNECTOR_M);
+            Some((low - reach, high + reach))
+        })
     }
 
     pub(crate) fn platform_walk_metres(&self, stop: StopID) -> f32 {
@@ -1707,6 +1759,16 @@ pub(crate) fn validate_rail_snapshot(sim: &Simulation) -> Result<(), &'static st
                         == (pose.berth, pose.berth, pose.sidewalk, pose.direction.xy()) =>
             {
                 poses.insert(stop, pose);
+            }
+            // A scan still to come replaces a pose the ground no longer fits. Until
+            // then the live run uses it (waiters walk to it), so a resumed run keeps it.
+            (Some(saved), _)
+                if rail.topology_dirty
+                    && saved.is_finite()
+                    && (site.pos, site.berth, site.walk_pos, site.dir)
+                        == (saved.berth, saved.berth, saved.sidewalk, saved.direction.xy()) =>
+            {
+                poses.insert(stop, *saved);
             }
             _ if !rail.topology_dirty && rail.lines.keys().any(|&id| {
                 transit.lines.get(id).is_some_and(|line| !line.suspended && line.stops.contains(&stop))
@@ -2183,6 +2245,176 @@ mod tests {
         sim.write::<RailTransit>().platforms.insert(stop, intact);
         revalidate_rail(&sim.resources);
         assert_resumes_alike(&mut sim, 400, |sim| !sim.read::<Transit>().lines[line].suspended);
+    }
+
+    #[test]
+    fn p8_rail_authoring_routes_the_loop_once_per_command() {
+        let (mut sim, line) = passenger_rail_loop();
+        let (calls, consist) = {
+            let transit = sim.read::<Transit>();
+            let rail = sim.read::<RailTransit>();
+            (transit.lines[line].stops.clone(), rail.lines[&line].consist.clone())
+        };
+        let routed = || LOOP_VALIDATIONS.with(std::cell::Cell::get);
+        let before = routed();
+        sim.apply_commands([&WorldCommand::TransitCreateRailLine {
+            calls: calls.clone(),
+            consist,
+            schedule: RailSchedule::default(),
+        }]);
+        assert_eq!(rejections(&sim), []);
+        assert_eq!(sim.read::<RailTransit>().lines.len(), 2);
+        assert_eq!(routed() - before, 1, "the committed command routed its loop again");
+
+        let before = routed();
+        sim.apply_commands([&WorldCommand::TransitEditLine {
+            line,
+            stops: calls.iter().rev().copied().collect(),
+        }]);
+        assert_eq!(rejections(&sim), []);
+        assert_eq!(routed() - before, 1, "the committed edit routed its loop again");
+    }
+
+    #[test]
+    fn p8_rail_terraform_repair_reaches_a_platform_that_lost_its_pose() {
+        use crate::map::TerraformKind;
+
+        let (mut sim, line) = passenger_rail_loop();
+        let stop = sim.read::<Transit>().lines[line].stops[0];
+        run_ticks(&mut sim, 3);
+        let intact = sim.read::<RailTransit>().platforms[&stop];
+        let door = sim.read::<RailTransit>().poses[&stop].door;
+        // A platform shorter than the minimum fails its connector check: the scan
+        // drops its pose and suspends the line.
+        sim.write::<RailTransit>().platforms.get_mut(&stop).unwrap().length = 5.0;
+        revalidate_rail(&sim.resources);
+        tick_while(&mut sim, 200, |sim| {
+            sim.read::<RailRefresh>().dirty || !sim.read::<RailTransit>().pending_lines.is_empty()
+        });
+        assert!(sim.read::<Transit>().lines[line].suspended);
+        assert!(!sim.read::<RailTransit>().poses.contains_key(&stop));
+
+        // The fault goes away, and the next thing to happen near the platform is a
+        // terrain edit. It has to queue the repair although no pose marks the platform.
+        sim.write::<RailTransit>().platforms.insert(stop, intact);
+        assert!(!sim.read::<RailTransit>().topology_dirty);
+        sim.apply_commands([&WorldCommand::Terraform {
+            kind: TerraformKind::Elevation,
+            center: door.xy(),
+            radius: 10.0,
+            amount: 0.2,
+            level: 0.0,
+            slope: None,
+        }]);
+        assert_eq!(rejections(&sim), []);
+        assert!(
+            sim.read::<RailTransit>().topology_dirty,
+            "a terrain edit beside a pose-less platform queued no repair"
+        );
+        tick_while(&mut sim, 400, |sim| sim.read::<Transit>().lines[line].suspended);
+    }
+
+    #[test]
+    fn p8_resume_a_save_before_the_scan_keeps_the_pose_the_live_run_still_uses() {
+        let (mut sim, line) = passenger_rail_loop();
+        let stop = sim.read::<Transit>().lines[line].stops[0];
+        run_ticks(&mut sim, 3);
+        let pose = sim.read::<RailTransit>().poses[&stop];
+        // The platform stops fitting its station; the scan has not looked yet.
+        let other = sim.read::<Transit>().lines[line].stops[1];
+        let other_station = sim.read::<RailTransit>().platforms[&other].station;
+        sim.write::<RailTransit>().platforms.get_mut(&stop).unwrap().station = other_station;
+        revalidate_rail(&sim.resources);
+        let resumed = reloads(&sim).unwrap();
+        assert!(
+            resumed.read::<RailTransit>().poses.get(&stop) == Some(&pose),
+            "the resumed run lost a pose the live run still serves waiters with"
+        );
+        assert_resumes_alike(&mut sim, 400, |sim| {
+            !sim.read::<RailRefresh>().dirty && sim.read::<Transit>().lines[line].suspended
+        });
+    }
+
+    #[test]
+    fn p8_rail_closed_station_lets_the_riders_aboard_off_at_its_berth() {
+        use crate::souls::demolition::{ruin_site, SiteRemnantCause};
+        use crate::souls::human::spawn_human;
+
+        let (mut sim, line) = passenger_rail_loop();
+        let train = start_train(&mut sim, line);
+        let station = first_station(&sim, line);
+        let rider = {
+            let lot = sim.map().lots().values().next().unwrap().id;
+            let house = sim.map_mut().build_house(lot).unwrap();
+            sim.write::<crate::map_dynamic::BuildingInfos>().insert(house);
+            crate::souls::residence::on_house_built(&sim, house);
+            spawn_human(&mut sim, house).unwrap()
+        };
+        sim.world_res().0.edit_human(rider, |human| {
+            human.location = Location::RailTransit(train);
+            human.router = Router::new(None);
+        });
+        sim.write::<RailTransit>().board(train, rider);
+        assert_eq!(sim.get(rider).unwrap().location, Location::RailTransit(train));
+
+        // Fire closes the station: it cannot be refused, so the rider must not be stranded.
+        ruin_site(&mut sim, station, SiteRemnantCause::Fire).unwrap();
+        tick_while(&mut sim, 600, |sim| {
+            sim.get(rider).is_some_and(|human| human.location == Location::RailTransit(train))
+        });
+        assert_eq!(sim.get(rider).unwrap().location, Location::Outside);
+        assert!(sim.read::<RailTransit>().riders(train).next().is_none());
+    }
+
+    #[test]
+    fn p8_resume_saved_rail_frontier_interior_is_proved_against_the_map() {
+        let (mut sim, line) = passenger_rail_loop();
+        let _budget = RefreshBudget::limit(5);
+        let now = elapsed_ticks(&sim.resources);
+        sim.write::<RailTransit>().pending_lines.insert(line, ());
+        sim.write::<Transit>().suspend(line, now);
+        tick_while(&mut sim, 400, |sim| {
+            !sim.read::<RailRefresh>()
+                .build
+                .as_ref()
+                .is_some_and(|(_, build)| build.search.as_ref().is_some_and(|search| search.visited() >= 3))
+        });
+        assert!(reloads(&sim).is_ok());
+        {
+            let map = sim.map();
+            let mut refresh = sim.write::<RailRefresh>();
+            let search = refresh.build.as_mut().unwrap().1.search.as_mut().unwrap();
+            assert!(search.reparent_illegally(&map));
+        }
+        // Endpoints, keys and parents all still check out; only a step no
+        // expansion could have taken is wrong.
+        assert!(reloads(&sim).is_err(), "a rebuild frontier with an impossible step was accepted");
+    }
+
+    #[test]
+    fn p8_resume_saved_departure_frontier_interior_is_proved_against_the_map() {
+        let (mut sim, line) = passenger_rail_loop();
+        let train = start_train(&mut sim, line);
+        sim.write::<Transit>().lines[line].target_vehicles = 1;
+        let _budget = RefreshBudget::limit(4);
+        let mut schedule = Simulation::schedule();
+        let mut most = 0;
+        for _ in 0..3_000 {
+            sim.tick(&mut schedule, []);
+            let visited = sim.read::<RailTransit>().departures.get(&train).map_or(0, |search| search.visited());
+            most = most.max(visited);
+            if visited >= 3 {
+                break;
+            }
+        }
+        assert!(most >= 3, "the departure frontier never grew past {most} steps");
+        assert!(reloads(&sim).is_ok());
+        {
+            let map = sim.map();
+            let mut rail = sim.write::<RailTransit>();
+            assert!(rail.departures.get_mut(&train).unwrap().reparent_illegally(&map));
+        }
+        assert!(reloads(&sim).is_err(), "a departure frontier with an impossible step was accepted");
     }
 
     #[test]

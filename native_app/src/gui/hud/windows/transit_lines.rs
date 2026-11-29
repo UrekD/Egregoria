@@ -7,7 +7,8 @@ use goryak::{
 use prototypes::Money;
 use simulation::economy::TransitStats;
 use simulation::map_dynamic::transit::{
-    JourneyStats, LineJourneyStats, PassengerRailLine, RailSchedule, RailTransit,
+    simulation_elapsed_ticks, JourneyStats, LineJourneyStats, PassengerRailLine, RailSchedule,
+    RailTransit,
 };
 use simulation::map_dynamic::{LineID, Transit, TransitLine};
 use simulation::world_command::WorldCommand;
@@ -23,6 +24,8 @@ pub(crate) struct PanelState {
     lines: Vec<LineDetails>,
     commands: Vec<WorldCommand>,
     edit: Option<LineID>,
+    /// Trips waiting for a passenger route search, and how long the oldest has.
+    waiting: (usize, u64),
 }
 
 /// What the window shows of a rail line. The line itself also holds the
@@ -79,6 +82,7 @@ impl super::GUIWindows {
             let stats = sim.read::<TransitStats>();
             let journeys = sim.read::<JourneyStats>();
             let rail = sim.read::<RailTransit>();
+            state.waiting = journeys.pending_metrics(simulation_elapsed_ticks(sim));
             let mut running = BTreeMap::<_, usize>::new();
             let mut rail_loads = BTreeMap::<_, (usize, usize)>::new();
             for (&id, run) in &rail.runs {
@@ -119,7 +123,7 @@ pub(super) fn transit_lines(uiworld: &UiWorld, opened: &mut bool) {
         lines,
         commands,
         edit,
-        ..
+        waiting,
     } = &mut *state;
     let mut start_edit = false;
     let can_author = uiworld.can_author();
@@ -134,6 +138,17 @@ pub(super) fn transit_lines(uiworld: &UiWorld, opened: &mut bool) {
         if lines.is_empty() {
             textc(on_secondary_container(), "No transit lines");
             return;
+        }
+        if waiting.0 > 0 {
+            let minute = prototypes::TICKS_PER_MINUTE as f64;
+            textc(
+                on_secondary_container(),
+                format!(
+                    "{} trips waiting for a route · oldest {:.1} min",
+                    waiting.0,
+                    waiting.1 as f64 / minute
+                ),
+            );
         }
         VertScrollSize::Fixed(440.0).show(|| {
             mincolumn(10.0, || {
