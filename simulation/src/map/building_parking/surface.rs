@@ -22,6 +22,8 @@ const STALL_CENTER: f32 = DEPTH - STALL_DEPTH * 0.5 - 0.5;
 /// How far the straight front edge may stand back from the curb of a bending road, about the
 /// width of the sidewalk it leaves bare.
 const MAX_FRONT_GAP: f32 = 3.0;
+/// How far geometry may drift when a road edit moves a lot's curb anchors along their roads.
+pub(in crate::map) const RESTORE_TOLERANCE: f32 = 0.05;
 /// How far a front edge may reach into the carriageway before the lot stands back from the curb.
 const FRONT_OVERLAP: f32 = 0.10;
 
@@ -100,6 +102,16 @@ impl LotFrame {
                 facing,
                 rows,
             },
+        }
+    }
+
+    /// The same frame hung on another curb anchor.
+    pub(in crate::map) fn with_curb(self, at: CurbAnchor) -> Self {
+        match self {
+            Self::Curb(_) => Self::Curb(at),
+            Self::CurbGrid { depth_blocks, .. } => Self::CurbGrid { at, depth_blocks },
+            Self::CurbPaint { rows, .. } => Self::CurbPaint { at, rows },
+            ground => ground,
         }
     }
 
@@ -253,6 +265,22 @@ impl LotFootprint {
             .xy()
             .distance(front)
             - road.width * 0.5
+    }
+
+    pub(in crate::map) fn grid(self) -> bool {
+        self.grid
+    }
+
+    /// The same paving up to the rounding of a curb anchor moved along its road.
+    pub(in crate::map) fn matches(self, other: Self) -> bool {
+        self.painted == other.painted
+            && self.grid == other.grid
+            && self
+                .shape
+                .corners
+                .iter()
+                .zip(&other.shape.corners)
+                .all(|(a, b)| a.distance2(*b) < RESTORE_TOLERANCE * RESTORE_TOLERANCE)
     }
 
     pub(in crate::map) fn same_paving(self, other: Self) -> bool {

@@ -506,7 +506,7 @@ fn a_connection_batch_splitting_a_street_with_a_driveway_keeps_the_driveway() {
 }
 
 #[test]
-fn a_surface_lot_keeps_its_own_road_from_being_split_but_not_the_others() {
+fn a_surface_lot_lets_its_street_be_split_away_from_its_frontage() {
     use crate::map::building_parking::{
         parking_entrance_near, LotFrame, LotMouth, MouthUse, SurfaceLotDraft,
     };
@@ -533,10 +533,18 @@ fn a_surface_lot_keeps_its_own_road_from_being_split_but_not_the_others() {
         .parking_lot(0)
         .unwrap()
         .is_ok());
+    // A footpath that joins the lot's street away from its frontage splits the street, and the
+    // lot follows; one that joins beside the frontage is refused before the click.
     let same_road = walk(attach(&ctx, 150., 103.), ground(&ctx, 150., 160.));
+    assert!(
+        same_road.preview(&ctx.g).is_ok(),
+        "{:?}",
+        same_road.preview(&ctx.g).err()
+    );
+    let beside = walk(attach(&ctx, 335., 103.), ground(&ctx, 335., 160.));
     assert_eq!(
-        same_road.preview(&ctx.g).err(),
-        Some(Rejection::ParkingLotAccess)
+        beside.preview(&ctx.g).err(),
+        Some(Rejection::ParkingEntranceTooClose)
     );
     let other_road = walk(attach(&ctx, 150., 217.), ground(&ctx, 150., 170.));
     assert!(
@@ -720,7 +728,7 @@ fn drivers_use_a_public_garage_next_to_their_destination_while_the_curb_is_free(
 /// A resident with no driveway (the car waits on the street) drives to a house that has a
 /// public garage or surface lot beside it. Returns the facility's users and whether the car
 /// ended up on the street.
-fn street_car_visits(lot: bool) -> (u16, bool) {
+fn street_car_visits(lot: bool, split_first: bool) -> (u16, bool) {
     use crate::economy::TripPurpose;
     use crate::map::building_parking::{
         parking_entrance_near, GarageKind, LotFrame, LotMouth, MouthUse, SurfaceLotDraft,
@@ -739,11 +747,6 @@ fn street_car_visits(lot: bool) -> (u16, bool) {
     ctx.set_residential_demand(1.0);
     let home = ctx.build_house_near(vec2(300., 120.));
     let visited = ctx.build_house_near(vec2(190., 120.));
-    let human = crate::souls::human::spawn_human(&mut ctx.g, home).unwrap();
-    let car = ctx.g.world.humans[human]
-        .router
-        .personal_car
-        .expect("resident car");
     assert!(
         ctx.g.building_parking(home).is_none(),
         "legacy houses have no driveway"
@@ -783,6 +786,37 @@ fn street_car_visits(lot: bool) -> (u16, bool) {
             .unwrap()
             .unwrap()
     };
+    if split_first {
+        // A footpath joins the street 100 m from the facility, which splits it in two.
+        let path = walk(attach(&ctx, 250., 103.), ground(&ctx, 250., 160.));
+        assert!(
+            path.preview(&ctx.g).is_ok(),
+            "{:?}",
+            path.preview(&ctx.g).err()
+        );
+        ctx.g.apply_commands([&path]);
+        assert!(
+            ctx.g
+                .read::<CommandOutcomes>()
+                .walking_path(0)
+                .is_some_and(|r| r.is_ok()),
+            "{:?}",
+            ctx.g.read::<CommandOutcomes>().rejections_for(0)
+        );
+        let bytes = Bincode::encode(&ctx.g).unwrap();
+        let reloaded: crate::Simulation = Bincode::decode(&bytes).expect("save reloads");
+        assert_eq!(
+            reloaded.hashes(),
+            ctx.g.hashes(),
+            "reload matches the live world"
+        );
+    }
+    // Street-parked cars do not survive a road split, so the resident arrives afterwards.
+    let human = crate::souls::human::spawn_human(&mut ctx.g, home).unwrap();
+    let car = ctx.g.world.humans[human]
+        .router
+        .personal_car
+        .expect("resident car");
     let door = ctx.g.map().get(visited).unwrap().door_pos;
     assert!(door.distance(ctx.g.map().get(site).unwrap().door_pos) < 120.);
     ctx.g.world.edit_human(human, |human| {
@@ -802,7 +836,20 @@ fn street_car_visits(lot: bool) -> (u16, bool) {
             break;
         }
     }
-    assert!(arrived, "{:?}", ctx.g.world.humans[human].router.cur_step());
+    assert!(
+        arrived,
+        "human {:?} car {:?}",
+        ctx.g.world.humans.get(human).map(|h| format!(
+            "{:?} {:?}",
+            h.router.cur_step(),
+            h.location
+        )),
+        ctx.g
+            .world
+            .vehicles
+            .get(car)
+            .map(|v| format!("{:?}", v.vehicle.state))
+    );
     for _ in 0..300 {
         ctx.g
             .world
@@ -819,12 +866,22 @@ fn street_car_visits(lot: bool) -> (u16, bool) {
 
 #[test]
 fn a_street_parked_car_uses_the_garage_beside_its_destination() {
-    assert_eq!(street_car_visits(false), (1, false));
+    assert_eq!(street_car_visits(false, false), (1, false));
 }
 
 #[test]
 fn a_street_parked_car_uses_the_surface_lot_beside_its_destination() {
-    assert_eq!(street_car_visits(true), (1, false));
+    assert_eq!(street_car_visits(true, false), (1, false));
+}
+
+#[test]
+fn a_street_parked_car_uses_the_surface_lot_after_a_footpath_splits_its_street() {
+    assert_eq!(street_car_visits(true, true), (1, false));
+}
+
+#[test]
+fn a_street_parked_car_uses_the_garage_after_a_footpath_splits_its_street() {
+    assert_eq!(street_car_visits(false, true), (1, false));
 }
 
 /// Prints how many growables of each density get property parking on ordinary streets.

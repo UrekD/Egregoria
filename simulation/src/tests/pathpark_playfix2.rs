@@ -471,3 +471,152 @@ fn a_lot_deeper_than_forty_meters_survives_a_save_reload() {
             .apply_commands([&WorldCommand::MapRemoveBuilding(lot)]);
     }
 }
+
+/// A two-entrance lot with a chosen sidewalk gate on a straight street; returns its building.
+fn placed_lot(ctx: &mut TestCtx) -> crate::map::BuildingID {
+    let (frame, left, right, gate) = {
+        let map = ctx.g.map();
+        let frame = LotFrame::Curb(curb(&map, 262., 115.));
+        (
+            frame,
+            curb(&map, 250., 115.),
+            curb(&map, 274., 115.),
+            curb(&map, 282., 115.),
+        )
+    };
+    let mut lot = draft(frame, 4, &[left, right]);
+    lot.foot_gate = Some(crate::map::PathEndpoint::Sidewalk(gate));
+    place_and_reload(ctx, lot);
+    let id = ctx
+        .g
+        .read::<CommandOutcomes>()
+        .parking_lot(0)
+        .unwrap()
+        .unwrap();
+    ctx.g.map().parking_lot_building(id).unwrap()
+}
+
+fn frame_curb(frame: LotFrame) -> Option<CurbAnchor> {
+    match frame {
+        LotFrame::Curb(at) | LotFrame::CurbGrid { at, .. } | LotFrame::CurbPaint { at, .. } => {
+            Some(at)
+        }
+        _ => None,
+    }
+}
+
+/// Every curb the lot hangs on is a live anchor, and the world reloads as it is.
+fn lot_is_anchored(ctx: &TestCtx, building: crate::map::BuildingID) -> SurfaceLotDraft {
+    use crate::map::building_parking::BuildingParkingKind;
+    let summary = ctx.g.building_parking(building).expect("lot kept");
+    let BuildingParkingKind::SurfaceLot(lot) = summary.kind else {
+        panic!("{:?}", summary.kind);
+    };
+    let map = ctx.g.map();
+    for at in frame_curb(lot.frame)
+        .into_iter()
+        .chain(lot.mouths.iter().flatten().map(|mouth| mouth.at))
+    {
+        assert_eq!(map.pick_curb(at.road, at.side, at.station_cm), Some(at));
+    }
+    assert!(lot
+        .foot_gate
+        .is_some_and(|gate| map.path_endpoint_position(gate).is_some()));
+    drop(map);
+    let bytes = Bincode::encode(&ctx.g).unwrap();
+    let reloaded: crate::Simulation = Bincode::decode(&bytes).expect("save reloads");
+    assert_eq!(
+        reloaded.hashes(),
+        ctx.g.hashes(),
+        "reload matches the live world"
+    );
+    lot
+}
+
+#[test]
+fn a_surface_lot_follows_its_street_when_a_footpath_splits_it() {
+    let mut ctx = straight_street();
+    let building = placed_lot(&mut ctx);
+    let before = ctx.g.building_parking(building).unwrap();
+    let road = before.entrance.road;
+    let split = WorldCommand::MapMakeWalkingPath {
+        from: ctx
+            .g
+            .map()
+            .pick_path_attachment(crate::map::ProjectKind::Road(road), vec3(150., 100., 0.))
+            .expect("attachment"),
+        to: ctx.g.map().pick_path_ground(15_000, 16_000).unwrap(),
+        control: None,
+    };
+    assert_eq!(split.preview(&ctx.g).map(|_| ()), Ok(()));
+    ctx.g.apply_commands([&split]);
+    assert!(ctx.g.read::<CommandOutcomes>().walking_path(0).is_some());
+    let lot = lot_is_anchored(&ctx, building);
+    let after = ctx.g.building_parking(building).unwrap();
+    assert_ne!(
+        frame_curb(lot.frame).unwrap().road,
+        road,
+        "the street was replaced"
+    );
+    assert_eq!(after.capacity, before.capacity);
+    assert_eq!(
+        ctx.g.map().get(building).unwrap().connected_road,
+        Some(after.entrance.road)
+    );
+}
+
+#[test]
+fn a_surface_lot_follows_its_street_when_the_street_is_extended() {
+    let mut ctx = straight_street();
+    let building = placed_lot(&mut ctx);
+    let before = ctx.g.building_parking(building).unwrap();
+    let end = ctx.g.map().project(
+        vec3(75., 100., 0.),
+        2.0,
+        ProjectFilter::ROAD | ProjectFilter::INTER,
+    );
+    let extend = WorldCommand::MapMakeConnection {
+        from: end,
+        to: MapProject {
+            pos: vec3(20., 100., 0.),
+            kind: crate::map::ProjectKind::Ground,
+        },
+        inter: None,
+        pat: LanePatternBuilder::default().build(),
+    };
+    assert_eq!(extend.preview(&ctx.g).map(|_| ()), Ok(()));
+    ctx.g.apply_commands([&extend]);
+    assert!(ctx.g.read::<CommandOutcomes>().last.is_empty());
+    lot_is_anchored(&ctx, building);
+    assert_eq!(
+        ctx.g.building_parking(building).unwrap().capacity,
+        before.capacity
+    );
+}
+
+#[test]
+fn a_footpath_beside_a_lots_frontage_or_gate_is_refused_before_the_click() {
+    let mut ctx = straight_street();
+    let building = placed_lot(&mut ctx);
+    let road = ctx.g.building_parking(building).unwrap().entrance.road;
+    for x in [228., 262., 296.] {
+        let command = WorldCommand::MapMakeWalkingPath {
+            from: ctx
+                .g
+                .map()
+                .pick_path_attachment(crate::map::ProjectKind::Road(road), vec3(x, 100., 0.))
+                .expect("attachment"),
+            to: ctx
+                .g
+                .map()
+                .pick_path_ground((x * 100.) as i32, 16_000)
+                .unwrap(),
+            control: None,
+        };
+        assert_eq!(
+            command.preview(&ctx.g).map(|_| ()),
+            Err(Rejection::ParkingEntranceTooClose),
+            "x = {x}"
+        );
+    }
+}

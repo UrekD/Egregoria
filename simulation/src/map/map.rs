@@ -3867,9 +3867,12 @@ impl Map {
         Some(
             ids.len() == poses.len()
                 && ids.iter().zip(poses).all(|(&id, &pose)| {
-                    self.parking
-                        .get(id)
-                        .is_some_and(|spot| spot.parent.is_null() && spot.trans == pose)
+                    // A road edit moves a lot's curb anchors along their roads by a rounding error.
+                    self.parking.get(id).is_some_and(|spot| {
+                        spot.parent.is_null()
+                            && spot.trans.pos.distance2(pose.pos) < 0.05_f32.powi(2)
+                            && spot.trans.dir.distance2(pose.dir) < 0.05_f32.powi(2)
+                    })
                 }),
         )
     }

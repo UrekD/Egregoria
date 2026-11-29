@@ -2191,13 +2191,8 @@ impl WorldCommand {
         // release 8.5 m after, so a junction needs that much clear road beside it.
         let margin = |width: f32| width.max(9.0) + 1.0;
         let reason_for = |road: RoadID| {
-            if traffic.properties.protects_surface_road(road) {
-                Some(Rejection::ParkingLotAccess)
-            } else if protected.contains(&road) || traffic.properties.road_in_flight(road) {
-                Some(Rejection::BusyConflict)
-            } else {
-                None
-            }
+            (protected.contains(&road) || traffic.properties.road_in_flight(road))
+                .then_some(Rejection::BusyConflict)
         };
         let cm = |meters: f32| (meters * 100.0).ceil() as u32;
         for (from, to, control, width) in &links {
@@ -2249,6 +2244,7 @@ impl WorldCommand {
                         let reach =
                             Intersection::split_interface(road.width, tangent, *width, heading)
                                 + margin(road.width);
+                        traffic.properties.surface_clear(id, station, cm(reach))?;
                         if traffic.properties.entrance_within(id, station, cm(reach)) {
                             return Err(Rejection::ParkingEntranceTooClose);
                         }
@@ -2270,6 +2266,7 @@ impl WorldCommand {
                             } else {
                                 cm(road.length())
                             };
+                            traffic.properties.surface_clear(arm, station, cm(reach))?;
                             if traffic.properties.entrance_within(arm, station, cm(reach)) {
                                 return Err(Rejection::ParkingEntranceTooClose);
                             }
