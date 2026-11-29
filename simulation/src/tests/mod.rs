@@ -24,6 +24,7 @@ mod p5_placement;
 mod p5_spine_followups;
 mod p6_water;
 mod p7_road_edit;
+mod p8_resume;
 pub(crate) mod p9_fire;
 mod pathpark_growables;
 pub(crate) mod pathpark_lifecycle;

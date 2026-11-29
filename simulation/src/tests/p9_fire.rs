@@ -16,6 +16,10 @@ pub(crate) fn pre_fire_snapshot(test: &TestCtx, replay: &str) -> SimulationDeser
     snapshot.res.remove("service_incidents").unwrap();
     snapshot.res.remove("site_remnants").unwrap();
     snapshot.res.remove("fire_fleet").unwrap();
+    // No older layout has passenger resources.
+    for name in ["passenger_journey_stats", "passenger_rail", "passenger_rail_refresh"] {
+        snapshot.res.remove(name).unwrap();
+    }
     snapshot.res.insert(
         "prototype_registry".into(),
         Bincode::encode(&STOCK_PRE_FIRE_REGISTRY).unwrap(),

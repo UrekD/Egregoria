@@ -144,6 +144,7 @@ pub struct TrainEnt {
 
 impl SimDrop for TrainEnt {
     fn sim_drop(self, id: TrainID, sim: &mut Simulation) {
+        crate::map_dynamic::transit::rail_train_dropped(sim, id, &self);
         lifecycle::train_dropped(sim, id);
     }
 }
@@ -196,10 +197,11 @@ pub enum HumanWork {
     Itinerary,
     /// Transit boarding examines humans outside and riders in transit, in one pass.
     Outside,
+    Transit,
 }
 
 impl HumanWork {
-    const COUNT: usize = 5;
+    const COUNT: usize = 6;
 
     const ITINERARY_MEMBERSHIP: u8 =
         (1 << Self::Pedestrian as usize) | (1 << Self::Itinerary as usize);
@@ -219,11 +221,20 @@ impl HumanWork {
         mask |= u8::from(human.router.needs_route_change(&human.location))
             << Self::RouteChanged as usize;
         mask |= u8::from(human.router.has_route_step()) << Self::RouteStep as usize;
-        mask |= u8::from(matches!(
-            human.location,
-            Location::Outside | Location::Transit(_)
-        )) << Self::Outside as usize;
-        mask
+        const OUTSIDE: u8 = 1 << HumanWork::Outside as usize;
+        const TRANSIT: u8 = 1 << HumanWork::Transit as usize;
+        mask | match human.location {
+            Location::Outside => {
+                let waiting = matches!(
+                    human.router.cur_step(),
+                    Some(crate::map_dynamic::RoutingStep::WaitAtStop { .. })
+                );
+                OUTSIDE | u8::from(waiting) * TRANSIT
+            }
+            Location::Transit(_) => OUTSIDE | TRANSIT,
+            Location::RailTransit(_) => TRANSIT,
+            _ => 0,
+        }
     }
 }
 
@@ -523,6 +534,10 @@ impl HumanStorage {
             #[cfg(test)]
             &self.entities,
         );
+    }
+
+    pub(crate) fn has_active(&self, kind: HumanWork) -> bool {
+        self.activity.dirty || !self.activity.sets[kind as usize].nonempty.is_empty()
     }
 
     pub(crate) fn edit_active(

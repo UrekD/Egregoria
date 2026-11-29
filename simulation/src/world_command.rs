@@ -47,6 +47,8 @@ use crate::{
 
 pub(crate) const MAX_TILED_COMMANDS: usize = 256;
 pub(crate) const MAX_WIRE_COMMANDS: usize = 65_536;
+use crate::map_dynamic::transit::{RailPlatformSpec, RailSchedule, MAX_PASSENGER_STOCK};
+
 const MAX_WAGONS: usize = 256;
 const MAX_LINE_STOPS: usize = 30;
 const MAX_ZONE_VERTICES: usize = 256;
@@ -352,6 +354,21 @@ macro_rules! define_world_command {
             MapPlaceParkingGarage { kind: GarageKind, entrance: crate::map::CurbAnchor },
             SetBuildingParkingOpen { building: BuildingID, open: bool },
             MapPlaceParkingLot { draft: SurfaceLotDraft, quote: u64 },
+            TransitAddRailPlatform {
+                platform: RailPlatformSpec,
+            },
+            TransitCreateRailLine {
+                #[serde(deserialize_with = "bounded_command_vec::<_, _, MAX_LINE_STOPS>")]
+                calls: Vec<StopID>,
+                #[serde(deserialize_with = "bounded_command_vec::<_, _, MAX_PASSENGER_STOCK>")]
+                consist: Vec<RollingStockID>,
+                schedule: RailSchedule,
+            },
+            TransitSetRailSchedule {
+                line: LineID,
+                expected_pattern: u64,
+                schedule: RailSchedule,
+            },
         }
     };
 }
@@ -661,6 +678,7 @@ pub(crate) enum PreparedAction<'a> {
     RoadEdit(PreparedRoadEdit),
     JunctionEdit(PreparedJunctionEdit),
     Command(&'a WorldCommand, Money),
+    Transit(&'a WorldCommand, transit::PreparedTransit, Money),
 }
 
 impl PreparedAction<'_> {
@@ -750,7 +768,10 @@ impl PreparedAction<'_> {
                 let index = outcomes.command_ranges.len();
                 outcomes.junction_edits.insert(index, Ok(receipt));
             }
-            Self::Command(command, cost) => command.apply_one(sim, construction, cost)?,
+            Self::Command(command, cost) => command.apply_one(sim, construction, cost, None)?,
+            Self::Transit(command, prepared, cost) => {
+                command.apply_one(sim, construction, cost, Some(prepared))?
+            }
         }
         Ok(())
     }
@@ -1207,6 +1228,9 @@ impl WorldCommand {
                 | ZonePaint { .. }
                 | SetTaxRate { .. }
                 | TransitAddStop { .. }
+                | TransitAddRailPlatform { .. }
+                | TransitCreateRailLine { .. }
+                | TransitSetRailSchedule { .. }
                 | TransitRemoveStop { .. }
                 | TransitCreateLine { .. }
                 | TransitEditLine { .. }
@@ -1245,7 +1269,15 @@ impl WorldCommand {
             return Some(reason);
         }
         if let MapStartDemolition { site, quote } = *self {
-            let result = if water.demolition_preparations == 0 {
+            // Closing a station takes its platforms away like removing it does.
+            let serving = {
+                let rail = sim.read::<crate::map_dynamic::transit::RailTransit>();
+                !rail.runs.is_empty()
+                    && rail.protects_station(&sim.read::<crate::map_dynamic::Transit>(), site)
+            };
+            let result = if serving {
+                Err(Rejection::OccupiedTrack)
+            } else if water.demolition_preparations == 0 {
                 Err(Rejection::DemolitionWorkLimit)
             } else {
                 water.demolition_preparations -= 1;
@@ -1269,19 +1301,42 @@ impl WorldCommand {
                 Err(WaterEditError::Limit)
             } else {
                 let traffic = sim.read::<crate::transportation::DrivewayTraffic>();
+                let has_platforms = !sim
+                    .read::<crate::map_dynamic::transit::RailTransit>()
+                    .platforms
+                    .is_empty();
                 let mut map = sim.map_mut();
-                if traffic.is_empty() {
+                if traffic.is_empty() && !has_platforms {
                     map.apply_water_edit(edit, &mut sim.zone_grid_mut(), &mut water.remaining)
                 } else {
                     map.environment()
                         .prepare_water_edit(edit)
                         .and_then(|prepared| {
                             traffic.guard_water(&prepared, &mut water.remaining)?;
-                            map.commit_water_edit(
+                            sim.read::<crate::map_dynamic::transit::RailTransit>().guard_water(
+                                &sim.read::<crate::map_dynamic::Transit>(),
+                                &prepared,
+                                &mut water.remaining,
+                            )?;
+                            // The tiles are gone once the edit is committed.
+                            let areas: Vec<_> = if has_platforms && prepared.changed() {
+                                prepared
+                                    .affected_tiles()
+                                    .map(|tile| {
+                                        let corner = tile.corner();
+                                        (corner, tile.center() * 2.0 - corner)
+                                    })
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+                            let outcome = map.commit_water_edit(
                                 prepared,
                                 &mut sim.zone_grid_mut(),
                                 &mut water.remaining,
-                            )
+                            )?;
+                            crate::map_dynamic::transit::platforms_edited(&sim.resources, areas);
+                            Ok(outcome)
                         })
                 }
             };
@@ -1308,6 +1363,14 @@ impl WorldCommand {
                 self.reject(sim, Rejection::WaterWorkLimit);
                 return Some(Rejection::WaterWorkLimit);
             }
+            let area = Self::terraform_area(center, radius, slope);
+            if let Err(reason) = sim
+                .read::<crate::map_dynamic::transit::RailTransit>()
+                .guard_terrain(&sim.read::<crate::map_dynamic::Transit>(), area)
+            {
+                self.reject(sim, reason);
+                return Some(reason);
+            }
             let tick = sim.read::<GameTime>().tick;
             let mut map = sim.map_mut();
             if map.needs_topology_preparation() {
@@ -1326,6 +1389,8 @@ impl WorldCommand {
                 let rejection = result.err().map(Self::terraform_error);
                 if let Some(reason) = rejection {
                     self.reject(sim, reason);
+                } else {
+                    crate::map_dynamic::transit::platforms_edited(&sim.resources, [area]);
                 }
                 return rejection;
             }
@@ -1352,8 +1417,29 @@ impl WorldCommand {
         let rejection = result.err();
         if let Some(reason) = rejection {
             self.reject_unadmitted(sim, reason);
+        } else if let Terraform {
+            center,
+            radius,
+            slope,
+            ..
+        } = *self
+        {
+            crate::map_dynamic::transit::platforms_edited(
+                &sim.resources,
+                [Self::terraform_area(center, radius, slope)],
+            );
         }
         rejection
+    }
+
+    /// The ground a terraform command may reshape.
+    fn terraform_area(center: Vec2, radius: f32, slope: Option<(Vec3, Vec3)>) -> (Vec2, Vec2) {
+        let (mut low, mut high) = (center, center);
+        for point in std::iter::once(center).chain(slope.into_iter().flat_map(|(a, b)| [a.xy(), b.xy()])) {
+            (low, high) = (low.min(point), high.max(point));
+        }
+        let reach = Vec2::splat(radius.max(0.0));
+        (low - reach, high + reach)
     }
 
     fn terraform_error(error: WaterEditError) -> Rejection {
@@ -1389,6 +1475,9 @@ impl WorldCommand {
             | UpdateZone { zone, .. } => zone.poly.len(),
             SpawnTrain { wagons, .. } => wagons.len(),
             TransitCreateLine { stops } | TransitEditLine { stops, .. } => stops.len(),
+            TransitCreateRailLine { calls, consist, .. } => {
+                calls.len().saturating_add(consist.len())
+            }
             EditWater(WaterEdit::CarveRiver { polyline, .. }) => polyline.points().len(),
             EditWater(WaterEdit::FillLake { basin, .. }) => basin.points().len(),
             _ => 0,
@@ -1509,6 +1598,13 @@ impl WorldCommand {
             AddTrain { dist, .. } => dist.is_finite(),
             SpawnTrain { dist, wagons, .. } => dist.is_finite() && wagons.len() <= MAX_WAGONS,
             TransitAddStop { pos, dir } => pos.is_finite() && dir.is_finite(),
+            TransitAddRailPlatform { platform } => {
+                platform.offset.is_finite() && platform.length.is_finite()
+            }
+            TransitSetRailSchedule { .. } => true,
+            TransitCreateRailLine { calls, consist, .. } => {
+                calls.len() <= MAX_LINE_STOPS && consist.len() <= MAX_PASSENGER_STOCK
+            }
             TransitCreateLine { stops } | TransitEditLine { stops, .. } => {
                 stops.len() <= MAX_LINE_STOPS
             }
@@ -1699,6 +1795,9 @@ impl WorldCommand {
             ZonePaint { .. } => "ZonePaint",
             SetTaxRate { .. } => "SetTaxRate",
             TransitAddStop { .. } => "TransitAddStop",
+            TransitAddRailPlatform { .. } => "TransitAddRailPlatform",
+            TransitCreateRailLine { .. } => "TransitCreateRailLine",
+            TransitSetRailSchedule { .. } => "TransitSetRailSchedule",
             TransitRemoveStop { .. } => "TransitRemoveStop",
             TransitCreateLine { .. } => "TransitCreateLine",
             TransitEditLine { .. } => "TransitEditLine",
@@ -1732,8 +1831,18 @@ impl WorldCommand {
                 BuildCapability::Prototype(*id)
             }
             // Rail freight connectors are available at the start.
-            ZonePaint { kind: Some(_), density, .. } if *density != Density::Low => {
-                BuildCapability::ZoneDensity(*density)
+            ZonePaint {
+                kind: Some(_),
+                density,
+                ..
+            } if *density != Density::Low => BuildCapability::ZoneDensity(*density),
+            TransitSetVehicles { line, .. }
+                if sim
+                    .read::<crate::map_dynamic::transit::RailTransit>()
+                    .lines
+                    .contains_key(line) =>
+            {
+                return Ok(());
             }
             TransitCreateLine { .. } | TransitSetVehicles { n: 1.., .. } => {
                 BuildCapability::BusService
@@ -1909,9 +2018,21 @@ impl WorldCommand {
                         try_prototype(id).ok_or(Rejection::MissingReference)?;
                         false
                     }
+                    BuildingKind::TrainStation => {
+                        let road = connected_road
+                            .and_then(|id| map.get(id))
+                            .filter(|road| {
+                                road.lanes_iter().any(|(_, kind)| kind == LaneKind::Walking)
+                            })
+                            .ok_or(Rejection::InvalidBuilding)?;
+                        let door = Building::door_position(pos, *gen, map.environment());
+                        if road.points().project(door).distance(door) > 40.0 {
+                            return Err(Rejection::InvalidBuilding);
+                        }
+                        false
+                    }
                     BuildingKind::House
                     | BuildingKind::ExternalTrading
-                    | BuildingKind::TrainStation
                     | BuildingKind::ParkingGarage(_)
                     | BuildingKind::ParkingLot { .. } => {
                         return Err(Rejection::InvalidBuilding);
@@ -1975,6 +2096,9 @@ impl WorldCommand {
             | SetGameTime(_)
             | SetLotLayout(_)
             | TransitAddStop { .. }
+            | TransitAddRailPlatform { .. }
+            | TransitCreateRailLine { .. }
+            | TransitSetRailSchedule { .. }
             | TransitRemoveStop { .. }
             | TransitCreateLine { .. }
             | TransitEditLine { .. }
@@ -2101,7 +2225,8 @@ impl WorldCommand {
                     ..ActionPreview::priced(cost)
                 }),
                 PreparedAction::ParkingFacility { cost, .. }
-                | PreparedAction::Command(_, cost) => Ok(ActionPreview::priced(cost)),
+                | PreparedAction::Command(_, cost)
+                | PreparedAction::Transit(_, _, cost) => Ok(ActionPreview::priced(cost)),
             },
         }
     }
@@ -2321,6 +2446,24 @@ impl WorldCommand {
             }
         }
         self.validate_progression(sim)?;
+        let affected = match self {
+            MapRemoveRoad(road) | MapUpgradeRoad { road, .. } => [ProjectKind::Road(*road), ProjectKind::Ground],
+            MapRemoveIntersection(inter)
+            | MapUpdateIntersectionPolicy { inter, .. }
+            | MapSetJunctionRules {
+                junction: inter, ..
+            } => [ProjectKind::Intersection(*inter), ProjectKind::Ground],
+            _ => [ProjectKind::Ground; 2],
+        };
+        if affected.iter().any(|kind| !kind.is_ground()) {
+            sim.read::<crate::map_dynamic::transit::RailTransit>().check_occupied_egress(
+                &sim.read::<crate::map_dynamic::Transit>(),
+                sim.world(),
+                &sim.map(),
+                &affected,
+                budget,
+            )?;
+        }
         match self {
             Init(_) => return Err(Rejection::UnexpectedInit),
             MapUpgradeRoad {
@@ -2454,8 +2597,10 @@ impl WorldCommand {
                     return Err(Rejection::InvalidConnection);
                 }
                 let map = sim.map();
+                let rail = sim.read::<crate::map_dynamic::transit::RailTransit>();
                 let shared_topology = map.land_ownership().is_tiled()
                     || budget.shared_topology
+                    || rail.has_occupied_runs()
                     || map.checks_rail_sweeps(pat);
                 let mut work = (shared_topology || map.needs_topology_preparation())
                     .then(WaterTopologyWork::new);
@@ -2471,6 +2616,23 @@ impl WorldCommand {
                     }
                 }
                 let (from, to, topology) = prepared.map_err(Rejection::water_connection_error)?;
+                if rail.has_occupied_runs() {
+                    let transit = sim.read::<crate::map_dynamic::Transit>();
+                    rail.check_occupied_egress(
+                        &transit,
+                        sim.world(),
+                        &map,
+                        &[from.kind, to.kind],
+                        budget,
+                    )?;
+                    let topology = topology.as_ref().ok_or(Rejection::OccupiedTrack)?;
+                    rail.check_egress_crossing(
+                        &transit,
+                        &topology.preview.deck,
+                        pat.width(),
+                        budget,
+                    )?;
+                }
                 let cost =
                     Self::affordable_cost(sim, Government::connection_cost(from.pos, to.pos, pat))?;
                 return Ok(PreparedAction::Connection {
@@ -2530,6 +2692,14 @@ impl WorldCommand {
             }
             _ => {}
         }
+        if let MapRemoveBuilding(id) = self {
+            let rail = sim.read::<crate::map_dynamic::transit::RailTransit>();
+            if !rail.runs.is_empty()
+                && rail.protects_station(&sim.read::<crate::map_dynamic::Transit>(), *id)
+            {
+                return Err(Rejection::OccupiedTrack);
+            }
+        }
         if let MapBuildSpecialBuilding {
             pos,
             kind,
@@ -2566,7 +2736,11 @@ impl WorldCommand {
             MapUpdateIntersectionPolicy { inter, turn, light } => map
                 .prepare_intersection_policy(*inter, *turn, *light)
                 .map_err(Rejection::water_connection_error)?,
-            _ if transit::is_command(self) => transit::validate(sim, self)?,
+            _ if transit::is_command(self) => {
+                let prepared = transit::prepare_with_work(sim, self, budget.road_work_remaining())?;
+                let cost = Self::affordable_cost(sim, Government::checked_action_cost(self, sim))?;
+                return Ok(PreparedAction::Transit(self, prepared, cost));
+            }
             _ => {}
         }
         let cost = Self::affordable_cost(sim, Government::checked_action_cost(self, sim))?;
@@ -2642,8 +2816,12 @@ impl WorldCommand {
             return Err(Rejection::InvalidConnection);
         }
         let mut map = sim.map_mut();
+        let occupied_rail = sim
+            .read::<crate::map_dynamic::transit::RailTransit>()
+            .has_occupied_runs();
         let shared_topology = tiled
             || batch.shared_topology
+            || occupied_rail
             || links
                 .iter()
                 .any(|(_, _, _, pattern)| map.checks_rail_sweeps(pattern));
@@ -2719,6 +2897,34 @@ impl WorldCommand {
             } else {
                 (0, None)
             };
+            if occupied_rail {
+                let rail = sim.read::<crate::map_dynamic::transit::RailTransit>();
+                let transit = sim.read::<crate::map_dynamic::Transit>();
+                let work = water_work.as_mut().unwrap();
+                batch.remaining = work.remaining;
+                let result = rail
+                    .check_occupied_egress(
+                        &transit,
+                        sim.world(),
+                        &map,
+                        &[fromproj.kind, toproj.kind],
+                        batch,
+                    )
+                    .and_then(|()| {
+                        let topology = prepared.as_ref().ok_or(Rejection::OccupiedTrack)?;
+                        rail.check_egress_crossing(
+                            &transit,
+                            &topology.preview.deck,
+                            pat.width(),
+                            batch,
+                        )
+                    });
+                work.remaining = batch.remaining;
+                if let Err(reason) = result {
+                    record_link(index, Err(reason));
+                    continue;
+                }
+            }
             let cost = match Self::affordable_cost(
                 sim,
                 Government::connection_cost(fromproj.pos, toproj.pos, pat),
@@ -2830,6 +3036,7 @@ impl WorldCommand {
         sim: &mut Simulation,
         construction: BudgetCategory,
         cost: Money,
+        prepared: Option<transit::PreparedTransit>,
     ) -> Result<(), Rejection> {
         match *self {
             MapRemoveIntersection(id) => sim
@@ -2920,12 +3127,17 @@ impl WorldCommand {
                 rate_permille,
             } => sim.write::<Budget>().set_tax_rate(zone, rate_permille),
             TransitAddStop { .. }
+            | TransitAddRailPlatform { .. }
+            | TransitCreateRailLine { .. }
+            | TransitSetRailSchedule { .. }
             | TransitRemoveStop { .. }
             | TransitCreateLine { .. }
             | TransitEditLine { .. }
             | TransitRemoveLine { .. }
             | TransitSetVehicles { .. }
-            | TransitSetFare { .. } => transit::apply(sim, self)?,
+            | TransitSetFare { .. } => {
+                transit::apply(sim, self, prepared.ok_or(Rejection::MissingReference)?)?
+            }
             AddTrain {
                 dist: _,
                 n_wagons: _,

@@ -135,8 +135,12 @@ const PRE_P7_VERSION: &str = "0.11.1";
 #[cfg(test)]
 const PRE_FIRE_VERSION: &str = "0.12.0";
 const PRE_FLEET_VERSION: &str = "0.13.0";
+/// The stock v0.14.0 release, before passenger journeys and rail.
+const PRE_PASSENGER_VERSION: &str = "0.14.0";
 const STOCK_PRE_FIRE_REGISTRY: u64 = 0x3043_cb34_6553_1b7d;
 const STOCK_PRE_SCALE_REGISTRY: u64 = 0x72b8_f131_c320_71d4;
+/// The effective prototype registry of the stock v0.14.0 build (int-0140 62d3d866).
+const STOCK_PRE_PASSENGER_REGISTRY: u64 = 0xe7b8_f079_dac6_0762;
 const VERSION: &str = include_str!("../../VERSION");
 const PRE_PROPERTY_PARKING_VERSION: &str = "0.12.0+pathpark.1";
 const PROPERTY_PARKING_VERSION: &str = "0.12.0+pathpark.2";
@@ -146,7 +150,11 @@ const PATHPARK_SNAPSHOT_VERSION: &str = "0.12.0+pathpark.4";
 fn has_property_parking(version: &str) -> bool {
     matches!(
         version,
-        VERSION | PROPERTY_PARKING_VERSION | SURFACE_LOT_SNAPSHOT_VERSION | PATHPARK_SNAPSHOT_VERSION
+        VERSION
+            | PRE_PASSENGER_VERSION
+            | PROPERTY_PARKING_VERSION
+            | SURFACE_LOT_SNAPSHOT_VERSION
+            | PATHPARK_SNAPSHOT_VERSION
     )
 }
 
@@ -163,6 +171,8 @@ fn pathpark_preview_snapshot(version: &str) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SnapshotSchema {
     Current,
+    /// Current layout before passenger journeys, rail and their saved search work.
+    PrePassenger,
     P9Wave1,
     PathPark,
     P7P8,
@@ -175,6 +185,7 @@ impl SnapshotSchema {
     fn for_version(version: &str) -> Option<Self> {
         Some(match version {
             VERSION => Self::Current,
+            PRE_PASSENGER_VERSION => Self::PrePassenger,
             PRE_P7_VERSION => Self::P6,
             PRE_ORIGIN_VERSION => Self::PreOrigin,
             PRE_SCALE_VERSION => Self::PreScale,
@@ -204,11 +215,17 @@ impl SnapshotSchema {
         Ok(schema)
     }
 
+    /// Snapshots written with the current resource layout.
+    fn has_current_layout(self) -> bool {
+        matches!(self, Self::Current | Self::PrePassenger)
+    }
+
     fn registry(self) -> Result<u64, SaveLoadError> {
         let installed = prototypes::try_prototypes().ok_or(SaveLoadError::PrototypeRegistry)?;
         let projection = installed.pre_fire_fingerprint();
         match self {
             Self::Current => Ok(installed.fingerprint()),
+            Self::PrePassenger => Ok(installed.pre_passenger_fingerprint()),
             Self::P9Wave1 => Ok(installed.pre_parking_fingerprint()),
             Self::PathPark => Ok(installed.pathpark_fingerprint()),
             Self::PreScale if matches!(projection, STOCK_PRE_FIRE_REGISTRY | STOCK_PRE_SCALE_REGISTRY) => {
@@ -237,6 +254,7 @@ impl SnapshotSchema {
     fn accepts_legacy_replay(self, version: &str, snapshot_version: &str) -> bool {
         match self {
             Self::Current => false,
+            Self::PrePassenger => version.split_once('+') == Some((PRE_PASSENGER_VERSION, "commands.7")),
             Self::P9Wave1 => version == "0.13.0+commands.3",
             Self::PathPark => version == match snapshot_version {
                 PRE_PROPERTY_PARKING_VERSION => "0.12.0+commands.3",
@@ -1050,6 +1068,7 @@ impl Simulation {
         let mut water = PrepareBudget::new(admitted, self.map().environment());
         water.authored_connections = authored_connections;
         let topology_generation = self.map().walking_topology_generation;
+        let driving_generation = self.map().driving_policy_generation;
         let recording_start = self.read::<Replay>().command_count();
         let parent = self.write::<CommandOutcomes>().begin_batch();
         let record = parent.is_none() && {
@@ -1085,6 +1104,8 @@ impl Simulation {
         if self.map().walking_topology_generation != topology_generation {
             transit::on_topology_changed(self);
             economy::cargo::on_topology_changed(self);
+        } else if self.map().driving_policy_generation != driving_generation {
+            transit::on_driving_policy_changed(self);
         }
         if record {
             self.write::<Replay>().record_batch(
@@ -2219,11 +2240,17 @@ impl SimulationDeser {
             .map_err(|error| corrupt(error.to_string()))?;
         let version = self._header.version.as_str();
         let schema = SnapshotSchema::for_registry(version, registry)?;
-        let has_incidents = matches!(schema, SnapshotSchema::Current | SnapshotSchema::P9Wave1);
+        let has_incidents = schema.has_current_layout() || schema == SnapshotSchema::P9Wave1;
+        // Passenger journeys and rail postdate every other layout, which therefore
+        // never carries them: they load as empty.
+        let has_passengers = schema == SnapshotSchema::Current;
         for (resource, required) in [
             ("service_incidents", has_incidents),
             ("site_remnants", has_incidents),
-            ("fire_fleet", schema == SnapshotSchema::Current),
+            ("fire_fleet", schema.has_current_layout()),
+            ("passenger_journey_stats", has_passengers),
+            ("passenger_rail", has_passengers),
+            ("passenger_rail_refresh", has_passengers),
         ] {
             if self.res.contains_key(resource) != required {
                 return Err(corrupt(format!("Unexpected presence or absence of resource {resource}")));
@@ -2241,13 +2268,13 @@ impl SimulationDeser {
             }
         }
 
-        let requires_driveways = schema == SnapshotSchema::Current || pathpark_preview_snapshot(version);
+        let requires_driveways = schema.has_current_layout() || pathpark_preview_snapshot(version);
         unsafe {
             for l in &*addr_of!(SAVELOAD_FUNCS) {
                 if schema != SnapshotSchema::Current {
                     match l.name {
                         "service_incidents" | "site_remnants" if !has_incidents => continue,
-                        "fire_fleet" => continue,
+                        "fire_fleet" if !schema.has_current_layout() => continue,
                         "site_remnants" if schema == SnapshotSchema::P9Wave1 => {
                             let remnants = crate::souls::demolition::decode_wave1(&self.res[l.name])
                                 .map_err(|error| corrupt(format!("Could not decode Wave 1 clearance jobs: {error}")))?;
@@ -2265,19 +2292,28 @@ impl SimulationDeser {
                     }
                 }
                 let Some(data) = self.res.get(l.name) else {
-                    let required = (requires_driveways && l.name == "driveway_traffic")
+                    // Passenger journeys and rail postdate every other schema.
+                    let required = (has_passengers
+                        && matches!(
+                            l.name,
+                            "passenger_journey_stats" | "passenger_rail" | "passenger_rail_refresh"
+                        ))
+                        || (requires_driveways && l.name == "driveway_traffic")
                         || (has_property_parking(&self._header.version)
                             && l.name == "property_parking")
                         || (matches!(
                             self._header.version.as_str(),
-                            VERSION | PATHPARK_SNAPSHOT_VERSION | SURFACE_LOT_SNAPSHOT_VERSION
+                            VERSION
+                                | PRE_PASSENGER_VERSION
+                                | PATHPARK_SNAPSHOT_VERSION
+                                | SURFACE_LOT_SNAPSHOT_VERSION
                         ) && l.name == "surface_lots");
                     if l.optional && !required {
                         continue;
                     }
                     return Err(corrupt(format!("Missing resource {}", l.name)));
                 };
-                if schema == SnapshotSchema::Current && l.name == "map" {
+                if schema.has_current_layout() && l.name == "map" {
                     let map = Bincode::decode::<map::CurrentSnapshotMap>(data)
                         .map_err(|error| corrupt(format!("Could not decode resource map: {error}")))?;
                     sim.insert(map.0);
@@ -2402,6 +2438,8 @@ impl SimulationDeser {
                 elapsed,
             )
             .map_err(|reason| corrupt(reason.to_owned()))?;
+        transit::validate_rail_snapshot(&sim).map_err(|reason| corrupt(reason.into()))?;
+        transit::validate_journey_snapshot(&sim).map_err(|reason| corrupt(reason.into()))?;
         if sim
             .map()
             .lane_scoring_pilot()
@@ -2508,6 +2546,22 @@ const START_COMMANDS: &str = r#"
 #[cfg(test)]
 mod p4_fix_ac_tests {
     use super::*;
+
+    #[test]
+    fn p8_w2_current_snapshot_requires_passenger_resources() {
+        let ctx = crate::tests::TestCtx::new_fast();
+        for name in ["passenger_journey_stats", "passenger_rail", "passenger_rail_refresh"] {
+            let mut res = ctx.g.snapshot_resources(true, usize::MAX).unwrap();
+            assert!(res.remove(name).is_some());
+            let bytes = Bincode::encode(&SimulationSer {
+                header: SaveHeader::current(),
+                world: ctx.g.world(),
+                res,
+            }).unwrap();
+            let error = Bincode::decode::<Simulation>(&bytes).err().expect("missing resource accepted");
+            assert!(error.to_string().contains(name), "{error}");
+        }
+    }
 
     fn save_root() -> std::path::PathBuf {
         let root = std::env::temp_dir().join(format!(
