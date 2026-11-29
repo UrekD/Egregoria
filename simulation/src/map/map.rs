@@ -749,6 +749,28 @@ impl Map {
                 return Err(ConnectionError::Stale);
             }
         }
+        // A road that ends at a ring is one more arm round it: the ring must be
+        // big enough for it, as it had to be for the arms it has.
+        for endpoint in [from, to] {
+            let ProjectKind::Intersection(id) = endpoint.kind else {
+                continue;
+            };
+            let Some(inter) = self.get(id) else {
+                continue;
+            };
+            if let Some(policy) = inter
+                .turn_policy
+                .roundabout
+                .filter(|_| self.is_yield_roundabout(id))
+            {
+                let minimum = super::RoundaboutPolicy::min_radius(inter.roads.len() + 1);
+                if minimum.is_none_or(|minimum| policy.radius < minimum) {
+                    return Err(ConnectionError::RoundaboutTooSmall(
+                        minimum.map_or(0, |minimum| minimum.ceil() as u16),
+                    ));
+                }
+            }
+        }
         if !self.has_junction_rules() && self.active_service_frontages.is_empty() {
             return Ok(());
         }

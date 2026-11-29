@@ -180,6 +180,40 @@ pub(crate) fn stopped_vehicle_blockers(sim: &crate::Simulation) -> BTreeMap<Vehi
     blockers
 }
 
+#[cfg(test)]
+/// The vehicles rolling through their entry onto a ring right now: past the hold
+/// line, with their tail not yet clear of the circulating lane, and the road each
+/// came in on.
+pub(crate) fn roundabout_entries(sim: &crate::Simulation) -> Vec<(VehicleID, crate::map::RoadID)> {
+    let world = sim.world();
+    let map = sim.map();
+    let mut entries = Vec::new();
+    for (id, vehicle) in world.vehicles.iter() {
+        let Some(TraverseKind::Turn(turn)) = vehicle.it.get_travers().map(|step| step.kind) else {
+            continue;
+        };
+        let half = vehicle.vehicle.kind.width() * 0.5;
+        if vehicle.speed.0 < CLEAR_SPEED
+            || !map.is_yield_roundabout(turn.parent)
+            || RingEntry::approaching(
+                &map,
+                &vehicle.it,
+                &vehicle.trans,
+                half - VEHICLE_BODY_RADIUS,
+                f32::INFINITY,
+            )
+            .is_some()
+            || RingEntry::merging(&map, &vehicle.it, vehicle.trans.pos, half + MERGE_TAIL).is_none()
+        {
+            continue;
+        }
+        if let Some(lane) = map.get(turn.src) {
+            entries.push((id, lane.parent));
+        }
+    }
+    entries
+}
+
 /// Finds physical wait cycles among vehicles that are still stopped at the cutoff.
 /// Each cycle is ordered by its blocker links and starts at its lowest vehicle ID.
 pub fn movement_cycles_at_cutoff(sim: &crate::Simulation) -> Vec<Vec<VehicleID>> {

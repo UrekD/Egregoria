@@ -197,6 +197,26 @@ fn staged_vehicle(
     try_staged_vehicle(sim, kind, from, to, before_boundary).unwrap()
 }
 
+/// Whether no vehicle stands within `clearance` metres of the spot `before_boundary`
+/// metres before the end of lane `from`.
+fn staging_clear(sim: &Simulation, from: LaneID, before_boundary: f32, clearance: f32) -> bool {
+    let at = {
+        let map = sim.map();
+        let lane = map.get(from).unwrap();
+        lane.points
+            .point_along(lane.points.length() - before_boundary)
+    };
+    let grid = sim.read::<TransportGrid>();
+    let occupied = grid.query_around(at.xy(), clearance).any(|(id, pos)| {
+        grid.get(id).is_some_and(|(_, other)| {
+            other.group == crate::transportation::TransportationGroup::Vehicles
+                && (at.z - other.height).abs() <= 5.0
+                && at.xy().is_close(pos, clearance)
+        })
+    });
+    !occupied
+}
+
 fn try_staged_vehicle(
     sim: &mut Simulation,
     kind: VehicleKind,
@@ -2421,13 +2441,150 @@ fn roundabout_dense_sidewalk_allows_entry(count: u32) -> bool {
 
 #[test]
 fn roundabout_hotfix_four_arm_mixed_traffic_soak() {
+    let report = roundabout_mixed_traffic_soak(4, 20.0, 4_000, 8, 28, None, false);
+    assert_eq!(report.arrived_cars, 224);
+    report.assert_clean(40.0);
+}
+
+/// The ring saturated: every approach is fed from its far end faster than the
+/// ring can take cars, so the rate measured is the ring's capacity, not the rate
+/// cars were offered at (the 4,000-tick soak offers about 42 a game hour).
+#[test]
+fn roundabout_saturated_four_arm_ring_admits_arms_side_by_side() {
+    let report = roundabout_mixed_traffic_soak(4, 20.0, 300, 8, 0, Some(1), true);
+    eprintln!(
+        "saturated 4 arms: {:.1} veh/game-hour, longest stop {}, overlap {:.2}, entry ticks {} (simultaneous {}) problems {:?}",
+        report.cars_per_game_hour,
+        report.longest_vehicle_stop,
+        report.deepest_overlap,
+        report.entry_ticks,
+        report.simultaneous_entry_ticks,
+        report.problems,
+    );
+    assert!(report.problems.is_empty(), "{:#?}", report.problems);
+    assert_eq!(report.arrived_cars, 128);
+    // Entries on different arms overlap in time: the ring does not admit one by one.
+    assert!(report.simultaneous_entry_ticks > 0);
+    assert!(
+        report.simultaneous_entry_ticks * 2 > report.entry_ticks,
+        "arms entered side by side in only {} of {} entry ticks",
+        report.simultaneous_entry_ticks,
+        report.entry_ticks
+    );
+    assert!(report.cars_per_game_hour >= 120.0);
+}
+
+/// Soaks of 3 to 7 arms, original and saturated. A report to read, not a gate:
+/// the larger rings do not yet pass the original soak's pedestrian crowds clean.
+#[test]
+#[ignore = "measurement: prints the soak matrix"]
+fn roundabout_soak_matrix_report() {
+    use crate::map::RoundaboutPolicy;
+    for arms in [3, 4, 5, 7] {
+        let radius = RoundaboutPolicy::min_radius(arms).unwrap().max(20.0);
+        for (period, walkers, lanes, far) in [(4_000, 28, None, false), (300, 0, Some(1), true)] {
+            let report =
+                roundabout_mixed_traffic_soak(arms, radius, period, 8, walkers, lanes, far);
+            eprintln!(
+                "SOAK arms {arms} r {radius} period {period} walkers {walkers} lanes {lanes:?}: {:.1} veh/game-hour, longest stop {}, stuck {}, overlap {:.2}, entry ticks {} (simultaneous {}) problems {:?}",
+                report.cars_per_game_hour,
+                report.longest_vehicle_stop,
+                report.stuck_cars,
+                report.deepest_overlap,
+                report.entry_ticks,
+                report.simultaneous_entry_ticks,
+                report.problems,
+            );
+        }
+    }
+}
+
+/// Cars queued on one lane of an empty ring cross its entry as a platoon: the gaps
+/// between their entries are a car-following headway, not a stop at the hold line.
+#[test]
+fn roundabout_queued_cars_enter_an_empty_ring_as_a_platoon() {
+    let (mut ctx, junction, ends) =
+        roundabout_fixture_with_lanes(&ring_directions(4), 20.0, false, false, |_| 1);
+    let mut schedule = roundabout_hotfix_movement_only();
+    let (from, to) = {
+        let map = ctx.g.map();
+        let center = map.get(junction).unwrap().pos;
+        (
+            lane_at(&map, ends[0], center),
+            lane_at(&map, center, ends[1]),
+        )
+    };
+    let cars: Vec<_> = (0..8)
+        .map(|n| staged_vehicle(&mut ctx.g, VehicleKind::Car, from, to, 7.0 + 7.0 * n as f32))
+        .collect();
+    let mut entered = vec![None; cars.len()];
+    for tick in 0..3_000u64 {
+        ctx.g.tick(&mut schedule, &[]);
+        for (slot, &car) in entered.iter_mut().zip(&cars) {
+            if slot.is_none()
+                && ctx.g.world.vehicles[car]
+                    .it
+                    .get_travers()
+                    .is_some_and(|step| matches!(step.kind, TraverseKind::Turn(_)))
+            {
+                *slot = Some(tick);
+            }
+        }
+        if entered.iter().all(Option::is_some) {
+            break;
+        }
+    }
+    let entered: Vec<u64> = entered
+        .into_iter()
+        .map(|tick| tick.expect("a queued car never entered the ring"))
+        .collect();
+    let headways: Vec<u64> = entered.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    // A car-following headway is about 1.2 s (60 ticks); stopping at the hold
+    // line for every car would take several times that.
+    assert!(
+        headways.iter().all(|&headway| headway <= 90),
+        "queued cars entered {headways:?} ticks apart"
+    );
+}
+
+/// What a mixed-traffic soak measured.
+struct SoakReport {
+    arrived_cars: usize,
+    cars_per_game_hour: f64,
+    longest_vehicle_stop: u64,
+    stuck_cars: usize,
+    deepest_overlap: f32,
+    /// Ticks in which vehicles from two different arms were both rolling
+    /// through their entry onto the ring.
+    simultaneous_entry_ticks: u64,
+    entry_ticks: u64,
+    /// Everything that went wrong, empty for a clean run.
+    problems: Vec<String>,
+}
+
+/// `waves` waves of cars (four per approach lane) and `walkers_per_wave` walkers, one wave per
+/// `injection_period` ticks, across a ring of `arms` arms of `radius` metres.
+fn roundabout_mixed_traffic_soak(
+    arms: usize,
+    radius: f32,
+    injection_period: u64,
+    waves: u64,
+    walkers_per_wave: usize,
+    lanes: Option<u32>,
+    far_source: bool,
+) -> SoakReport {
     use crate::transportation::queue_diagnostics::{
         watch_queue, QueueDiagnostics, QueueHoldReason, QueueRevision,
     };
     use crate::utils::par_command_buffer::SimDrop;
     use std::collections::BTreeMap;
 
-    let (mut ctx, junction, ends) = roundabout_fixture(&[0.0, 90.0, 180.0, 270.0], 20.0, false);
+    let (mut ctx, junction, ends) = match lanes {
+        Some(lanes) => {
+            roundabout_fixture_with_lanes(&ring_directions(arms), radius, false, true, |_| lanes)
+        }
+        None => roundabout_fixture(&ring_directions(arms), radius, false),
+    };
     let mut schedule = roundabout_hotfix_movement_only();
     let house = ctx.build_house_near(ends[0].xy());
     ctx.g
@@ -2435,7 +2592,7 @@ fn roundabout_hotfix_four_arm_mixed_traffic_soak() {
         .by_building
         .get_mut(&house)
         .unwrap()
-        .capacity = 224;
+        .capacity = (walkers_per_wave as u32 * waves as u32).max(1);
     let (driving, walking) = {
         let map = ctx.g.map();
         let inter = map.get(junction).unwrap();
@@ -2461,9 +2618,9 @@ fn roundabout_hotfix_four_arm_mixed_traffic_soak() {
                     .map(move |&(lane, _)| (arm, lane))
             })
             .map(|(arm, from)| {
-                let exits = (1..4)
+                let exits = (1..arms)
                     .map(|delta| {
-                        roads[(arm + delta) % 4]
+                        roads[(arm + delta) % arms]
                             .outgoing_lanes_from(junction)
                             .iter()
                             .find(|(_, kind)| kind.vehicles())
@@ -2514,7 +2671,8 @@ fn roundabout_hotfix_four_arm_mixed_traffic_soak() {
         .map(|(from, _)| from)
         .chain(destinations.keys())
     {
-        assert!(watch_queue(&ctx.g, *lane));
+        // The diagnostics watch a bounded number of lanes; big rings exceed it.
+        assert!(watch_queue(&ctx.g, *lane) || arms > 5);
     }
     let revision = QueueRevision::current(&ctx.g.map());
     let zebras = ctx
@@ -2528,11 +2686,12 @@ fn roundabout_hotfix_four_arm_mixed_traffic_soak() {
     let mut stopped_by_reason = BTreeMap::new();
     let mut empty_zebra_holds = BTreeMap::new();
 
-    const INJECTION_PERIOD: u64 = 4_000;
-    const WAVES: u64 = 8;
+    let total_cars = driving.len() * 4 * waves as usize;
+    let total_walkers = walkers_per_wave * waves as usize;
     const OBSERVE_PERIOD: u64 = 25;
     const STOP_WINDOW: u64 = prototypes::TICKS_PER_MINUTE;
-    const SOAK_TICKS: u64 = 160_000;
+    const SOAK_TICKS: u64 = 400_000;
+    const STAGING_CLEARANCE: f32 = 14.0;
     // No vehicle may stand longer than five game minutes.
     const MAX_VEHICLE_STOP: u64 = 5 * STOP_WINDOW;
     let mut arrived_cars = 0;
@@ -2559,9 +2718,12 @@ fn roundabout_hotfix_four_arm_mixed_traffic_soak() {
             .collect::<Vec<_>>()
     );
     let mut stuck_cars = std::collections::BTreeSet::new();
+    let mut origins = BTreeMap::new();
+    let mut served = BTreeMap::<LaneID, (u32, u64)>::new();
+    let (mut entry_ticks, mut simultaneous_entry_ticks) = (0, 0);
     for tick in 0..SOAK_TICKS {
-        let wave = (tick / INJECTION_PERIOD) as usize;
-        if tick % INJECTION_PERIOD == 0 && wave < WAVES as usize {
+        let wave = (tick / injection_period) as usize;
+        if tick % injection_period == 0 && wave < waves as usize {
             for (i, (from, exits)) in driving.iter().enumerate() {
                 for row in 0..4 {
                     let to = exits[(i + row + wave) % exits.len()];
@@ -2570,15 +2732,17 @@ fn roundabout_hotfix_four_arm_mixed_traffic_soak() {
                         1 => VehicleKind::Truck,
                         _ => VehicleKind::Car,
                     };
-                    pending.push((
-                        kind,
-                        *from,
-                        to,
-                        7.0 + row as f32 * 23.0 + (i % 3) as f32 * 7.5,
-                    ));
+                    // Saturated runs feed each approach from its far end, so the
+                    // queue at the ring forms by itself and never starves for cars.
+                    let offset = if far_source {
+                        ctx.g.map().lanes()[*from].points.length() - 8.0
+                    } else {
+                        7.0 + row as f32 * 23.0 + (i % 3) as f32 * 7.5
+                    };
+                    pending.push((kind, *from, to, offset));
                 }
             }
-            for i in 0..28 {
+            for i in 0..walkers_per_wave {
                 let (start, end, route) = {
                     let map = ctx.g.map();
                     let from = map.get(walking[i % walking.len()]).unwrap();
@@ -2610,10 +2774,19 @@ fn roundabout_hotfix_four_arm_mixed_traffic_soak() {
         }
         if tick % OBSERVE_PERIOD == 0 {
             pending.retain(|&(kind, from, to, offset)| {
+                // A car is only put on the road where nothing is within its braking
+                // reach, and joins the traffic already moving.
+                if far_source && !staging_clear(&ctx.g, from, offset, STAGING_CLEARANCE) {
+                    return true;
+                }
                 let Some(id) = try_staged_vehicle(&mut ctx.g, kind, from, to, offset) else {
                     return true;
                 };
+                if far_source {
+                    ctx.g.world.vehicles[id].speed.0 = 8.0;
+                }
                 cars.insert(id, (to, ctx.g.world.vehicles[id].trans.pos, tick));
+                origins.insert(id, from);
                 false
             });
         }
@@ -2628,6 +2801,8 @@ fn roundabout_hotfix_four_arm_mixed_traffic_soak() {
             true
         });
         for id in dispatched.drain(..) {
+            let served = served.entry(origins[&id]).or_default();
+            *served = (served.0 + 1, tick);
             ctx.g
                 .world
                 .vehicles
@@ -2671,30 +2846,47 @@ fn roundabout_hotfix_four_arm_mixed_traffic_soak() {
                         TraverseKind::Lane(from)
                             if driving.iter().any(|&(lane, _)| lane == from) =>
                         {
-                            "entry"
+                            let end = ctx.g.map().lanes()[from].points.last();
+                            if end.is_close(car.trans.pos, 6.0) {
+                                "entry head"
+                            } else {
+                                "entry"
+                            }
                         }
                         TraverseKind::Lane(_) => "exit",
                         TraverseKind::Turn(_) => "ring",
                     };
                     *stopped_by_reason.entry((phase, category)).or_insert(0) += 1;
                 }
-                if matches!(
-                    reason,
-                    Some(QueueHoldReason::Pedestrian(_) | QueueHoldReason::Conflict(None))
-                ) && zebras.iter().zip(&mut empty).any(|(zebra, empty)| {
-                    zebra.project_dist2(car.trans.pos)
-                        <= (car.vehicle.kind.width() * 0.5 + 1.0).powi(2)
-                        && *empty.get_or_insert_with(|| {
-                            ctx.g.world.humans.iter().all(|(_, walker)| {
-                                walker.collider.is_none()
-                                    || zebra.project_dist2(walker.trans.pos) > 2.0f32.powi(2)
+                // Without walkers an admission hold can only be a vehicle's.
+                let walker_hold = match reason {
+                    Some(QueueHoldReason::Pedestrian(_)) => true,
+                    Some(QueueHoldReason::Conflict(None)) => walkers_per_wave > 0,
+                    _ => false,
+                };
+                if walker_hold
+                    && zebras.iter().zip(&mut empty).any(|(zebra, empty)| {
+                        zebra.project_dist2(car.trans.pos)
+                            <= (car.vehicle.kind.width() * 0.5 + 1.0).powi(2)
+                            && *empty.get_or_insert_with(|| {
+                                ctx.g.world.humans.iter().all(|(_, walker)| {
+                                    walker.collider.is_none()
+                                        || zebra.project_dist2(walker.trans.pos) > 2.0f32.powi(2)
+                                })
                             })
-                        })
-                }) {
+                    })
+                {
                     *empty_zebra_holds.entry(category).or_insert(0) += 1;
                 }
             }
         }
+        let entering = crate::transportation::road::roundabout_entries(&ctx.g);
+        entry_ticks += u64::from(!entering.is_empty());
+        simultaneous_entry_ticks += u64::from(
+            entering
+                .iter()
+                .any(|&(_, road)| entering.iter().any(|&(_, other)| other != road)),
+        );
         if let Some((sunk, a, b)) = deepest_vehicle_overlap(&ctx.g) {
             if sunk > deepest_overlap.0 {
                 deepest_overlap = (sunk, tick, Some((a, b)));
@@ -2774,7 +2966,9 @@ fn roundabout_hotfix_four_arm_mixed_traffic_soak() {
             active_clear_ticks + OBSERVE_PERIOD
         };
         longest_active_clear = longest_active_clear.max(active_clear_ticks);
-        if (arrived_cars, arrived_walkers) == (224, 224) && clear_ticks > 5 * STOP_WINDOW {
+        if (arrived_cars, arrived_walkers) == (total_cars, total_walkers)
+            && clear_ticks > 5 * STOP_WINDOW
+        {
             break;
         }
     }
@@ -2787,6 +2981,8 @@ fn roundabout_hotfix_four_arm_mixed_traffic_soak() {
         arrived_cars as f64 * prototypes::TICKS_PER_HOUR as f64 / last_car_arrival as f64;
     eprintln!("arrived_cars={arrived_cars} arrived_walkers={arrived_walkers} last_car_arrival_tick={last_car_arrival} cars_per_game_hour={cars_per_game_hour:.2} cars_stopped_over_five_minutes={}",
         stuck_cars.len());
+    eprintln!("SERVED per approach lane (count, last arrival): {served:?}");
+    eprintln!("entry_ticks={entry_ticks} simultaneous_entry_ticks={simultaneous_entry_ticks}");
     eprintln!("stopped_samples={stopped_by_reason:?} empty_zebra_hold_ticks={empty_zebra_holds:?} worst_stop={worst_stop:?}");
     if !cars.is_empty() {
         let cycles = crate::transportation::road::movement_cycles_at_cutoff(&ctx.g);
@@ -2803,45 +2999,68 @@ fn roundabout_hotfix_four_arm_mixed_traffic_soak() {
             }
         }
     }
-    assert!(
-        empty_zebra_holds.is_empty(),
-        "vehicles stopped at crosswalks nobody was on: {empty_zebra_holds:?}"
-    );
-    assert!(
-        deepest_overlap.0 <= BODY_OVERLAP_TOLERANCE,
-        "two vehicles sank {:.2} m into each other at tick {}: {:?}\n  {}\n  {}",
-        deepest_overlap.0,
-        deepest_overlap.1,
-        deepest_overlap.2,
-        overlap_pair[0],
-        overlap_pair[1],
-    );
-    assert!(
-        stuck_cars.is_empty(),
-        "{} vehicles stopped more than {MAX_VEHICLE_STOP} ticks, longest stop {longest_vehicle_stop} ticks",
-        stuck_cars.len(),
-    );
-    assert!(
-        cars_per_game_hour >= 40.0,
-        "only {cars_per_game_hour:.1} vehicles per game hour got through"
-    );
-    assert!(
-        longest_walker_stop < STOP_WINDOW,
-        "a walker stood on the carriageway for {longest_walker_stop} ticks"
-    );
-    assert_eq!(
-        (arrived_cars, arrived_walkers),
-        (224, 224),
-        "unfinished after {SOAK_TICKS} ticks: {} driving, {} pending, {} walking",
-        cars.len(),
-        pending.len(),
-        walkers.len()
-    );
-    assert!(clear_ticks > 5 * STOP_WINDOW);
-    assert!(
-        longest_active_clear > 5 * STOP_WINDOW,
-        "no five-minute clearance window with vehicles moving"
-    );
+    let mut problems = Vec::new();
+    if !empty_zebra_holds.is_empty() {
+        problems.push(format!(
+            "vehicles stopped at crosswalks nobody was on: {empty_zebra_holds:?}"
+        ));
+    }
+    if deepest_overlap.0 > BODY_OVERLAP_TOLERANCE {
+        problems.push(format!(
+            "two vehicles sank {:.2} m into each other at tick {}: {:?}\n  {}\n  {}",
+            deepest_overlap.0,
+            deepest_overlap.1,
+            deepest_overlap.2,
+            overlap_pair[0],
+            overlap_pair[1],
+        ));
+    }
+    if !stuck_cars.is_empty() {
+        problems.push(format!(
+            "{} vehicles stopped more than {MAX_VEHICLE_STOP} ticks, longest stop {longest_vehicle_stop} ticks",
+            stuck_cars.len(),
+        ));
+    }
+    if longest_walker_stop >= STOP_WINDOW {
+        problems.push(format!(
+            "a walker stood on the carriageway for {longest_walker_stop} ticks"
+        ));
+    }
+    if (arrived_cars, arrived_walkers) != (total_cars, total_walkers) {
+        problems.push(format!(
+            "unfinished after {SOAK_TICKS} ticks: {} driving, {} pending, {} walking",
+            cars.len(),
+            pending.len(),
+            walkers.len()
+        ));
+    }
+    if clear_ticks <= 5 * STOP_WINDOW {
+        problems.push(format!("only {clear_ticks} final clear ticks"));
+    }
+    if longest_active_clear <= 5 * STOP_WINDOW {
+        problems.push("no five-minute clearance window with vehicles moving".to_string());
+    }
+    SoakReport {
+        arrived_cars,
+        cars_per_game_hour,
+        longest_vehicle_stop,
+        stuck_cars: stuck_cars.len(),
+        deepest_overlap: deepest_overlap.0,
+        simultaneous_entry_ticks,
+        entry_ticks,
+        problems,
+    }
+}
+
+impl SoakReport {
+    fn assert_clean(&self, min_cars_per_game_hour: f64) {
+        assert!(self.problems.is_empty(), "{:#?}", self.problems);
+        assert!(
+            self.cars_per_game_hour >= min_cars_per_game_hour,
+            "only {:.1} vehicles per game hour got through",
+            self.cars_per_game_hour
+        );
+    }
 }
 
 fn describe_vehicle(sim: &Simulation, id: crate::VehicleID) -> String {
@@ -3485,6 +3704,68 @@ fn roundabout_policy_below_the_minimum_radius_is_refused_with_the_least_radius()
         }
         .preview(&ctx.g)
         .unwrap();
+    }
+}
+
+// The least radius also holds when roads are added to a ring that is there:
+// the arm that would make the ring too small for its roads is refused, and the
+// map is left as it was.
+#[test]
+fn roundabout_arm_that_outgrows_the_ring_is_refused_with_the_least_radius() {
+    use crate::map::{
+        ConnectionError, LanePatternBuilder, MapProject, ProjectFilter, RoundaboutPolicy,
+    };
+    use geom::Radians;
+
+    for arms in [3usize, 4, 5, 6, 11] {
+        let least = RoundaboutPolicy::min_radius(arms).unwrap();
+        let (ctx, junction, _) =
+            roundabout_fixture_with_lanes(&ring_directions(arms), least, false, false, |_| 1);
+        let center = ctx.g.map().get(junction).unwrap().pos;
+        let extra = |angle: f32| {
+            let end = center.xy() + Radians::from_deg(angle).vec2() * 155.0;
+            MapProject::ground(end.z(0.0))
+        };
+        let pattern = LanePatternBuilder::new().n_lanes(1).parking(false).build();
+        let between = 180.0 / arms as f32;
+        let roads = ctx.g.map().get(junction).unwrap().roads.len();
+        let needed = RoundaboutPolicy::min_radius(arms + 1);
+        let start = ctx.g.map().project(center, 0.0, ProjectFilter::INTER);
+        let outcome = ctx
+            .g
+            .map_mut()
+            .try_connect(start, extra(between), None, &pattern);
+        match needed {
+            Some(needed) if needed > least => assert_eq!(
+                outcome.err(),
+                Some(ConnectionError::RoundaboutTooSmall(needed.ceil() as u16)),
+                "{arms} arms at {least} m took a further arm"
+            ),
+            None => assert_eq!(
+                outcome.err(),
+                Some(ConnectionError::RoundaboutTooSmall(0)),
+                "{arms} arms at {least} m took a further arm"
+            ),
+            Some(_) => assert!(
+                outcome.is_ok(),
+                "{arms} arms at {least} m refused an arm that fits"
+            ),
+        }
+        if needed.is_none_or(|needed| needed > least) {
+            assert_eq!(ctx.g.map().get(junction).unwrap().roads.len(), roads);
+            // The same arm is fine once the ring is large enough for it.
+            if let Some(needed) = needed {
+                ctx.g.map_mut().update_intersection(junction, |inter| {
+                    inter.turn_policy.roundabout = Some(RoundaboutPolicy { radius: needed });
+                });
+                let start = ctx.g.map().project(center, 0.0, ProjectFilter::INTER);
+                ctx.g
+                    .map_mut()
+                    .try_connect(start, extra(between), None, &pattern)
+                    .unwrap();
+                assert_eq!(ctx.g.map().get(junction).unwrap().roads.len(), roads + 1);
+            }
+        }
     }
 }
 
