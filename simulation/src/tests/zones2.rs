@@ -861,3 +861,67 @@ fn towercap_every_growable_firm_fits_the_output_and_slot_bounds() {
     }
     assert!(sized >= 11, "{sized} sized growable firms");
 }
+
+/// A snapshot as the stock v0.14.0 build wrote it: no passenger resources and its own registry label.
+fn as_stock_v0140(sim: &Simulation) -> crate::SimulationDeser {
+    use common::saveload::JSON;
+
+    let mut older: crate::SimulationDeser = Bincode::decode(&Bincode::encode(sim).unwrap()).unwrap();
+    for name in ["passenger_rail", "passenger_journey_stats", "passenger_rail_refresh"] {
+        older.res.remove(name).unwrap();
+    }
+    older._header.version = crate::PRE_PASSENGER_VERSION.to_owned();
+    older.res.insert(
+        "prototype_registry".to_owned(),
+        Bincode::encode(&crate::SnapshotSchema::PrePassenger.registry().unwrap()).unwrap(),
+    );
+    let mut replay = Replay::default();
+    replay.version = format!("{}+commands.7", crate::PRE_PASSENGER_VERSION);
+    older
+        .res
+        .insert("replay".to_owned(), JSON::encode(&replay).unwrap());
+    older
+}
+
+#[test]
+fn towercap_v0140_city_keeps_saved_slots_and_sizes_only_new_growth() {
+    if !load_staged_prototypes("towercap_v0140_city_keeps_saved_slots_and_sizes_only_new_growth") {
+        return;
+    }
+    let mut sim = flat_city();
+    sim.apply_commands([&road(vec3(100.0, 180.0, 0.0), vec3(820.0, 180.0, 0.0))]);
+    let cell = zone(ZoneKind::Residential, Density::High);
+    let lots: Vec<_> = {
+        let map = sim.map();
+        map.lots()
+            .values()
+            .filter(|lot| check_growable_lot(&map, lot, cell).is_ok())
+            .map(|lot| lot.id)
+            .take(2)
+            .collect()
+    };
+    let first = sim.place_zoned_growable(lots[0], cell).unwrap().building;
+    // v0.14.0 sized the same tower by its nominal prototype capacity, one slot per floor.
+    let floors = sim.growable_summary(first).unwrap().floors;
+    let saved = u32::from(floors);
+    assert_ne!(sim.growable_summary(first).unwrap().housing_slots, saved);
+    sim.resources
+        .write::<Residences>()
+        .by_building
+        .get_mut(&first)
+        .unwrap()
+        .capacity = saved;
+
+    let mut loaded = as_stock_v0140(&sim).into_sim().unwrap();
+    assert!(loaded.read::<Replay>().migrated_city());
+    assert_eq!(loaded.growable_summary(first).unwrap().housing_slots, saved);
+    // The migrated city survives a resave and reload with the saved slots untouched.
+    let resaved: Simulation = Bincode::decode(&Bincode::encode(&loaded).unwrap()).unwrap();
+    assert_eq!(resaved.growable_summary(first).unwrap().housing_slots, saved);
+
+    // Growth after the load follows the new rule, at the migrated city's own ratio.
+    let second = loaded.place_zoned_growable(lots[1], cell).unwrap();
+    let floors = loaded.growable_summary(second.building).unwrap().floors;
+    assert_eq!(second.housing_slots, 8 * u32::from(floors));
+    assert_eq!(loaded.growable_summary(first).unwrap().housing_slots, saved);
+}
