@@ -24,6 +24,34 @@ use prototypes::{
     GrowableZoneKind, ResidencePrototype, Tick,
 };
 
+/// Agent slots a profiled home gets from growth at `level` and `floors`. The same rule placement
+/// and upgrades use, so sizing tools can predict capacity without placing a building.
+pub fn home_slots(
+    density: Density,
+    level: u8,
+    floors: u8,
+    mixed: bool,
+    scale: PopulationScale,
+) -> Option<u32> {
+    Some(housing_slots(
+        design_residents(density, level, floors, mixed)?,
+        scale,
+    ))
+}
+
+/// Agent slots a profiled firm gets from growth. `nominal_workers` is the company prototype's
+/// `n_workers` and `nominal_floors` its level 1 floor count.
+pub fn firm_slots(
+    zone: ZoneKind,
+    density: Density,
+    nominal_workers: u32,
+    floors: u8,
+    nominal_floors: u8,
+    scale: PopulationScale,
+) -> Option<u32> {
+    job_slots(zone, density, nominal_workers, floors, nominal_floors, scale)
+}
+
 pub(crate) const GROWTH_INTERVAL: u64 = CITY_UPDATE_INTERVAL_TICKS;
 const COHORTS: u8 = 14;
 
@@ -1137,6 +1165,28 @@ mod tests {
             assert!((shell.ray_depth(ray, 30.0).unwrap() - 20.0).abs() < 0.001);
             assert_eq!(shell.ray_depth(ray, 10.0), None);
         }
+    }
+
+    #[test]
+    fn towercap_public_slot_helpers_match_the_growth_rules() {
+        for n in PopulationScale::PRESETS {
+            let scale = PopulationScale::try_new(n).unwrap();
+            assert_eq!(
+                home_slots(Density::High, 3, 22, false, scale),
+                Some(housing_slots(176, scale))
+            );
+            assert_eq!(home_slots(Density::High, 3, 1, true, scale), None);
+            assert_eq!(
+                firm_slots(ZoneKind::Commercial, Density::High, 24, 12, 12, scale),
+                job_slots(ZoneKind::Commercial, Density::High, 24, 12, 12, scale)
+            );
+        }
+        let eight = PopulationScale::try_new(8).unwrap();
+        assert_eq!(home_slots(Density::High, 3, 22, false, eight), Some(22));
+        assert_eq!(
+            firm_slots(ZoneKind::Commercial, Density::High, 24, 12, 12, eight),
+            Some(24)
+        );
     }
 
     #[test]

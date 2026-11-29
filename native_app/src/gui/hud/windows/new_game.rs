@@ -217,6 +217,17 @@ fn population_options(selected: &mut PopulationScale) {
             }
         }
     });
+    textc(on_secondary_container(), population_scale_note(*selected));
+}
+
+/// The ratio sizes the simulation: homes and workplaces get capacity divided by it.
+fn population_scale_note(scale: PopulationScale) -> String {
+    let n = scale.persons_per_agent();
+    if scale == PopulationScale::REALISTIC {
+        "1 simulated person = 1 resident. Towers hold their full capacity.".into()
+    } else {
+        format!("1 simulated person = {n} residents. Tower and workplace capacity ÷ {n}.")
+    }
 }
 
 #[cfg(test)]
@@ -315,4 +326,13 @@ fn p7_create_city_keeps_stock_traffic_after_build_and_reload() {
     assert!(
         opening_stock && city.map().uses_stock_traffic() && reopened.map().uses_stock_traffic()
     );
+}
+
+#[cfg(test)]
+#[test]
+fn population_scale_note_says_capacity_is_divided_by_the_ratio() {
+    let note = |n| population_scale_note(PopulationScale::try_new(n).unwrap());
+    assert_eq!(note(1), "1 simulated person = 1 resident. Towers hold their full capacity.");
+    assert_eq!(note(8), "1 simulated person = 8 residents. Tower and workplace capacity ÷ 8.");
+    assert!(PopulationScale::PRESETS.iter().all(|&n| !note(n).contains("display")));
 }
