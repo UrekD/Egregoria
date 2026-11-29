@@ -677,11 +677,12 @@ fn routing_changed(
     };
     let has_public_parking = driveways.properties.has_public_parking();
     let mut passenger_work = passenger_work_per_tick();
-    if rail.as_ref().is_some_and(|rail| !rail.platforms.is_empty()) {
+    if !transit.lines.is_empty() {
+        // Rail's refresh and the riders boarding were paid for first.
         passenger_work = passenger_work.saturating_sub(
             resources
                 .read::<crate::map_dynamic::transit::RailRefresh>()
-                .spent,
+                .work_spent(),
         );
     }
     let mut new_requests = 24;
@@ -697,6 +698,8 @@ fn routing_changed(
             .read::<crate::map_dynamic::transit::JourneyStats>()
             .resume_allotments(RESUMED_REQUESTS_PER_TICK, resumed_work)
     };
+    // The share no waiting trip is allotted goes to the new requests.
+    passenger_work += resumed_work - resumed_allotments.values().sum::<usize>();
 
     world.humans.edit_active(HumanWork::RouteChanged, |id, h| {
         let h: &mut HumanEnt = h;

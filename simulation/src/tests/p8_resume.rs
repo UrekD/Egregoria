@@ -215,3 +215,30 @@ fn p8_resume_a_budget_for_one_search_serves_the_oldest_whatever_its_entity_order
     assert_ne!(fingerprint(&ctx, second), second_before, "the oldest search did not advance");
     assert_eq!(fingerprint(&ctx, first), first_before, "a younger search took the oldest one's work");
 }
+
+#[test]
+fn p8_resume_a_new_request_gets_the_share_no_waiting_trip_can_use() {
+    struct NoWork;
+    impl Drop for NoWork {
+        fn drop(&mut self) {
+            PASSENGER_WORK_OVERRIDE.with(|work| work.set(None));
+        }
+    }
+    let _reset = NoWork;
+    // The search a lone request leaves after the tick that first defers it.
+    let first_slice = |work: usize| {
+        PASSENGER_WORK_OVERRIDE.with(|knob| knob.set(Some(work)));
+        let (mut ctx, _, rider) = loop_with_eight_stops();
+        for _ in 0..2_000 {
+            ctx.tick_fast();
+            if let Some(search) = ctx.g.read::<JourneyStats>().search_fingerprint(rider) {
+                return search;
+            }
+        }
+        panic!("no passenger search was ever deferred");
+    };
+    // Nothing waits, so the share kept back for waiting trips has no taker.
+    // Four units must buy the new request more than the one unit it left a
+    // quarter for: the single unit of a budget of one.
+    assert_ne!(first_slice(4), first_slice(1), "the new request never got the unused share");
+}

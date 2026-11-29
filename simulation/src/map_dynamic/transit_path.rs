@@ -2169,6 +2169,108 @@ mod tests {
     }
 
     #[test]
+    fn p8_resume_a_junction_rule_edit_cannot_make_a_live_frontier_unloadable() {
+        use crate::map::road_edit::{
+            junction_edit_stamp, preview_road_edit, RoadEditPreview, RoadEditRequest,
+        };
+        use crate::map::{
+            JunctionRules, LightPolicy, Traversable, TraverseDirection, TraverseKind, TurnKind,
+        };
+        use crate::map_dynamic::transit::JourneyStats;
+        use crate::souls::human::spawn_human;
+        use crate::world_command::{PrepareBudget, WorldCommand};
+
+        let mut ctx = TestCtx::new_fast();
+        let position = vec3(270.0, 180.0, 0.0);
+        ctx.build_roads(&[vec3(70.0, 180.0, 0.0), position, vec3(470.0, 180.0, 0.0)]);
+        ctx.build_roads(&[position, vec3(270.0, 390.0, 0.0)]);
+        let home = ctx.build_house_near(Vec2::new(150.0, 180.0));
+        let human = spawn_human(&mut ctx.g, home).unwrap();
+        let (junction, turn, end) = {
+            let map = ctx.g.map();
+            let junction = map
+                .intersections()
+                .values()
+                .find(|intersection| intersection.pos.xy() == position.xy())
+                .unwrap();
+            let turn = junction
+                .turns()
+                .find(|turn| turn.kind == TurnKind::Driving)
+                .unwrap()
+                .id;
+            let end = map
+                .lanes()
+                .values()
+                .filter(|lane| lane.kind == crate::map::LaneKind::Driving && lane.id != turn.src)
+                .max_by_key(|lane| ordered_float::OrderedFloat(lane.points.last().distance(position)))
+                .unwrap()
+                .id;
+            (junction.id, turn, end)
+        };
+        ctx.g
+            .map_mut()
+            .update_intersection(junction, |inter| inter.light_policy = LightPolicy::NoLights);
+        let (origin, destination) = (vec3(150.0, 190.0, 0.0), vec3(450.0, 190.0, 0.0));
+        let mut pending = PendingSearch::new(Tick(0), (0, 0), origin, destination);
+        {
+            let map = ctx.g.map();
+            let mut search = RouteSearch::new(
+                &map,
+                Tick(0),
+                PathKind::Vehicle,
+                Traversable::new(TraverseKind::Lane(turn.src), TraverseDirection::Forward),
+                end,
+            )
+            .unwrap();
+            // Pops the start, then pays for part of its successors: every turn the
+            // lane can take is in the frontier.
+            let mut work = 2;
+            assert!(search.advance(&map, &mut work).is_pending());
+            pending.work.route = Some(((origin, destination, PathKind::Vehicle), Some(search)));
+        }
+        ctx.g.write::<JourneyStats>().defer_search(human, pending);
+        let snapshot = |sim: &crate::Simulation| {
+            sim.encode_slot(crate::SnapshotRevision::new(1))
+                .unwrap()
+                .into_snapshot_bytes()
+        };
+        assert!(crate::Simulation::load_compressed_snapshot(&snapshot(&ctx.g), 32 << 20).is_ok());
+
+        // The player bans a turn the frontier has already taken. The walking graph
+        // stays as it was, so the search is not otherwise invalidated.
+        let topology = ctx.g.map().walking_topology_generation;
+        let rules = JunctionRules::new(vec![], vec![turn]).unwrap();
+        let expected =
+            junction_edit_stamp(&ctx.g, junction, &mut PrepareBudget::for_preview(10_000)).unwrap();
+        let RoadEditPreview::JunctionRules(preview) = preview_road_edit(
+            &ctx.g,
+            &RoadEditRequest::JunctionRules {
+                junction,
+                expected,
+                rules: rules.clone(),
+            },
+            &mut PrepareBudget::for_preview(10_000),
+        )
+        .unwrap() else {
+            panic!("expected a junction preview");
+        };
+        ctx.g.apply_commands(&[WorldCommand::MapSetJunctionRules {
+            junction,
+            expected,
+            rules,
+            quote: preview.quote,
+        }]);
+        assert_eq!(ctx.g.read::<crate::world_command::CommandOutcomes>().accepted, [0]);
+        assert!(!ctx.g.map().allows_turn(turn));
+        assert_eq!(ctx.g.map().walking_topology_generation, topology);
+
+        // The live game wrote this state, so it loads. The frontier belonged to the old rules.
+        let loaded = crate::Simulation::load_compressed_snapshot(&snapshot(&ctx.g), 32 << 20);
+        assert!(loaded.is_ok(), "{:?}", loaded.err());
+        assert_eq!(ctx.g.hashes(), loaded.unwrap().hashes());
+    }
+
+    #[test]
     fn p8_resume_unreachable_car_does_not_veto_transit() {
         let ctx = TestCtx::new_fast();
         ctx.build_roads(&[vec3(100.0, 500.0, 0.0), vec3(1_600.0, 500.0, 0.0)]);

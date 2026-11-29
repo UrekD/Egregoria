@@ -1068,6 +1068,7 @@ impl Simulation {
         let mut water = PrepareBudget::new(admitted, self.map().environment());
         water.authored_connections = authored_connections;
         let topology_generation = self.map().walking_topology_generation;
+        let driving_generation = self.map().driving_policy_generation;
         let recording_start = self.read::<Replay>().command_count();
         let parent = self.write::<CommandOutcomes>().begin_batch();
         let record = parent.is_none() && {
@@ -1103,6 +1104,8 @@ impl Simulation {
         if self.map().walking_topology_generation != topology_generation {
             transit::on_topology_changed(self);
             economy::cargo::on_topology_changed(self);
+        } else if self.map().driving_policy_generation != driving_generation {
+            transit::on_driving_policy_changed(self);
         }
         if record {
             self.write::<Replay>().record_batch(

@@ -25,6 +25,8 @@ const MAX_RAIL_RUNS: usize = MAX_RAIL_LINES * 10;
 const MAX_HELD_RIDERS: usize = super::journey::MAX_SAVED_PASSENGERS;
 const MAX_LOOP_TRAVERSALS: usize = 4096;
 const MAX_CONNECTOR_M: f32 = 60.0;
+/// How far from the berth a platform's boarding point lies, across the track.
+const PLATFORM_SETBACK: f32 = 0.5 * LaneKind::Rail.width() + 1.0;
 const PLATFORM_HEIGHT_TOLERANCE: f32 = 2.5;
 const BERTH_TOLERANCE: f32 = 1.0;
 const STOPPED_SPEED: f32 = 0.25;
@@ -252,6 +254,23 @@ impl PlatformPose {
             .iter()
             .all(|point| point.is_finite())
     }
+
+    /// Whether `platform_pose` could have produced this pose on some earlier map:
+    /// the boarding point lies a rail setback from the berth, across the track
+    /// from the door, and neither connector leg is longer than a connector may be.
+    fn is_plausible(&self) -> bool {
+        let normal = self.direction.xy().normalize().perpendicular();
+        let side = normal.dot(self.door.xy() - self.berth.xy());
+        self.is_finite()
+            && normal.is_finite()
+            && side.abs() >= PLATFORM_SETBACK
+            && self.boarding.is_close(
+                self.berth + (normal * (PLATFORM_SETBACK * side.signum())).z0(),
+                0.01,
+            )
+            && self.door.distance(self.berth) <= MAX_CONNECTOR_M
+            && self.sidewalk.distance(self.door) <= MAX_CONNECTOR_M
+    }
 }
 
 pub(super) fn platform_pose(map: &Map, spec: RailPlatformSpec) -> Result<PlatformPose, Rejection> {
@@ -284,11 +303,10 @@ pub(super) fn platform_pose(map: &Map, spec: RailPlatformSpec) -> Result<Platfor
     let sidewalk = sidewalk.ok_or(Rejection::InvalidConnection)?;
     let normal = direction.xy().normalize().perpendicular();
     let side = normal.dot(door.xy() - berth.xy());
-    let setback = 0.5 * LaneKind::Rail.width() + 1.0;
-    let boarding = berth + (normal * (setback * side.signum())).z0();
+    let boarding = berth + (normal * (PLATFORM_SETBACK * side.signum())).z0();
     if door.distance(berth) > MAX_CONNECTOR_M
         || sidewalk.distance(door) > MAX_CONNECTOR_M
-        || side.abs() < setback
+        || side.abs() < PLATFORM_SETBACK
         || !dry_walk_connector(map, sidewalk, door)
         || !dry_walk_connector(map, door, boarding)
     {
@@ -694,6 +712,21 @@ pub fn rail_service_update(sim: &mut Simulation) {
                 continue;
             }
             let Some(pose) = poses.get(stop) else {
+                // The platform lost its pose while a train with riders aboard ran for
+                // its berth. The train stops at the berth, so that service can let the
+                // riders off there; it would roll on at the speed it arrived with.
+                if run.close_at.is_none()
+                    && !run.braking_at_berth
+                    && riders.contains_key(&id)
+                    && train.it.has_ended(0.0)
+                    && transit
+                        .stops
+                        .get(*stop)
+                        .is_some_and(|site| measured_berth(train, platform, site.berth))
+                {
+                    train.it = Itinerary::NONE;
+                    run.braking_at_berth = true;
+                }
                 suspend.insert(run.line);
                 continue;
             };
@@ -992,6 +1025,16 @@ pub(crate) struct RailRefresh {
     build: Option<(LineID, LoopRefresh)>,
     #[serde(skip)]
     pub(crate) spent: usize,
+    /// What boarding spent of this tick's passenger work.
+    #[serde(skip)]
+    pub(crate) boarding: usize,
+}
+
+impl RailRefresh {
+    /// The passenger work this tick has spent before routing takes its turn.
+    pub(crate) fn work_spent(&self) -> usize {
+        self.spent.saturating_add(self.boarding)
+    }
 }
 
 #[cfg(test)]
@@ -1157,6 +1200,9 @@ pub(super) fn revalidate_rail(resources: &crate::utils::resources::Resources) {
         return;
     }
     rail.topology_dirty = true;
+    // A frontier belongs to the network it was started on. Waiting for the next
+    // service pass would let a save in between keep it.
+    rail.departures.clear();
     let mut refresh = resources.write::<RailRefresh>();
     // Keep bindings already changed by an interrupted scan until the lines
     // which use those bindings have been checked.
@@ -1732,7 +1778,19 @@ pub(crate) fn validate_rail_snapshot(sim: &Simulation) -> Result<(), &'static st
     if !sim.read::<RailRefresh>().prove_work(&rail, &transit, &map) {
         return Err("Invalid saved passenger rail refresh work");
     }
-    rail.topology_dirty = sim.read::<RailRefresh>().dirty;
+    let refresh = sim.read::<RailRefresh>();
+    rail.topology_dirty = refresh.dirty;
+    // A pending scan has yet to look at the platforms after its cursor.
+    let unscanned = |stop: StopID| {
+        refresh.dirty
+            && !refresh.scan.platforms_done
+            && refresh.scan.platform.is_none_or(|checked| stop > checked)
+    };
+    if rail.topology_dirty {
+        // A frontier belongs to the network it was started on, and the next
+        // service pass drops it. The live run never saves one while a scan waits.
+        rail.departures.clear();
+    }
     let saved_poses = std::mem::take(&mut rail.poses);
     if saved_poses.keys().any(|stop| !rail.platforms.contains_key(stop)) {
         return Err("Orphaned saved passenger platform pose");
@@ -1762,13 +1820,24 @@ pub(crate) fn validate_rail_snapshot(sim: &Simulation) -> Result<(), &'static st
             }
             // A scan still to come replaces a pose the ground no longer fits. Until
             // then the live run uses it (waiters walk to it), so a resumed run keeps it.
+            // It was computed on an earlier map: its connector has to be one that
+            // could have been, and it has to leave from the station's own door.
             (Some(saved), _)
-                if rail.topology_dirty
-                    && saved.is_finite()
+                if unscanned(stop)
+                    && saved.is_plausible()
                     && (site.pos, site.berth, site.walk_pos, site.dir)
-                        == (saved.berth, saved.berth, saved.sidewalk, saved.direction.xy()) =>
+                        == (saved.berth, saved.berth, saved.sidewalk, saved.direction.xy())
+                    && map.get(platform.station).is_none_or(|station| {
+                        station.kind != BuildingKind::TrainStation
+                            || station.door_pos.xy().is_close(saved.door.xy(), 0.01)
+                    }) =>
             {
                 poses.insert(stop, *saved);
+            }
+            // The scan has checked this platform already, or the pose is no pose a
+            // platform ever had: the live run cannot have written it.
+            (Some(_), _) if rail.topology_dirty => {
+                return Err("Invalid saved passenger platform pose");
             }
             _ if !rail.topology_dirty && rail.lines.keys().any(|&id| {
                 transit.lines.get(id).is_some_and(|line| !line.suspended && line.stops.contains(&stop))
@@ -1891,19 +1960,20 @@ pub(crate) fn validate_rail_snapshot(sim: &Simulation) -> Result<(), &'static st
                 let stop = line.stops[run.next_call];
                 let platform = rail.platforms[&stop];
                 let train = &sim.world().trains[train];
-                let has_exit = poses.get(&stop).is_some_and(|pose| {
-                    if run.close_at.is_some() {
-                        at_platform(train, platform, pose.berth)
-                    } else if run.braking_at_berth {
-                        measured_berth(train, platform, pose.berth)
-                    } else {
-                        train.it.target()
-                            == Some(crate::map_dynamic::ItineraryTarget::DirectedLane(
-                                platform.lane,
-                                platform.offset,
-                            ))
-                    }
-                });
+                // A platform that lost its pose is still where the train is bound for:
+                // riders are let off at its berth, which the stop remembers.
+                let berth = poses.get(&stop).map_or(transit.stops[stop].berth, |pose| pose.berth);
+                let has_exit = if run.close_at.is_some() {
+                    at_platform(train, platform, berth)
+                } else if run.braking_at_berth {
+                    measured_berth(train, platform, berth)
+                } else {
+                    train.it.target()
+                        == Some(crate::map_dynamic::ItineraryTarget::DirectedLane(
+                            platform.lane,
+                            platform.offset,
+                        ))
+                };
                 if human.collider.is_some()
                     || aboard.len() > rail.lines[&run.line].capacity
                     || !has_exit
@@ -2320,11 +2390,10 @@ mod tests {
         let stop = sim.read::<Transit>().lines[line].stops[0];
         run_ticks(&mut sim, 3);
         let pose = sim.read::<RailTransit>().poses[&stop];
-        // The platform stops fitting its station; the scan has not looked yet.
-        let other = sim.read::<Transit>().lines[line].stops[1];
-        let other_station = sim.read::<RailTransit>().platforms[&other].station;
-        sim.write::<RailTransit>().platforms.get_mut(&stop).unwrap().station = other_station;
-        revalidate_rail(&sim.resources);
+        // The station burns down and the platform stops fitting it; the scan has not looked yet.
+        let station = sim.read::<RailTransit>().platforms[&stop].station;
+        crate::souls::demolition::ruin_site(&mut sim, station, crate::souls::demolition::SiteRemnantCause::Fire).unwrap();
+        assert!(sim.read::<RailRefresh>().dirty);
         let resumed = reloads(&sim).unwrap();
         assert!(
             resumed.read::<RailTransit>().poses.get(&stop) == Some(&pose),
@@ -2364,6 +2433,209 @@ mod tests {
         });
         assert_eq!(sim.get(rider).unwrap().location, Location::Outside);
         assert!(sim.read::<RailTransit>().riders(train).next().is_none());
+    }
+
+    /// A resident aboard `train`, booked on the ride from call `board` to call `alight`.
+    fn seat_rider(
+        sim: &mut Simulation, line: LineID, train: TrainID, board: usize, alight: usize, sequence: u64,
+    ) -> HumanID {
+        use crate::map_dynamic::{BuildingInfos, RoutingStep};
+        use crate::souls::human::spawn_human;
+        use crate::SoulID;
+
+        let house = {
+            let lot = sim.map().lots().values().next().unwrap().id;
+            let house = sim.map_mut().build_house(lot).unwrap();
+            sim.write::<BuildingInfos>().insert(house);
+            crate::souls::residence::on_house_built(sim, house);
+            house
+        };
+        let rider = spawn_human(sim, house).unwrap();
+        sim.write::<BuildingInfos>().get_out(house, SoulID::Human(rider));
+        let now = elapsed_ticks(&sim.resources);
+        let (from, to, walk_pos, slot) = {
+            let transit = sim.read::<Transit>();
+            let rail = sim.read::<RailTransit>();
+            let run = &rail.runs[&train];
+            let stops = &transit.lines[line].stops;
+            (stops[board], stops[alight], transit.stops[stops[alight]].walk_pos, run.slot)
+        };
+        let booked = [
+            RoutingStep::WaitAtStop { stop: from, line, since: now },
+            RoutingStep::RideTransit { line, alight: to },
+        ];
+        {
+            let transit = sim.read::<Transit>();
+            sim.write::<super::super::JourneyStats>()
+                .install_plan(rider, now, &booked, &transit, [Some((board as u8, alight as u8)), None]);
+        }
+        sim.world_res().0.edit_human(rider, |human| {
+            human.location = Location::RailTransit(train);
+            human.router = Router::new(None);
+            human.router.set_test_route(
+                crate::map_dynamic::Destination::Outside(walk_pos),
+                vec![RoutingStep::RideTransit { line, alight: to }, RoutingStep::WalkTo(walk_pos)],
+            );
+        });
+        super::super::journey::record_board(
+            &sim.resources,
+            rider,
+            &sim.get(rider).unwrap().router,
+            line,
+            Money::ZERO,
+            now,
+            now,
+            super::super::journey::ServiceOccurrence {
+                vehicle: super::super::service::ServiceVehicle::Rail(train),
+                sequence,
+                ordinal: board as u8,
+                scheduled_slot: slot,
+            },
+        );
+        sim.write::<RailTransit>().board(train, rider);
+        rider
+    }
+
+    /// A train with a booked rider aboard, on its way from the first call to the second.
+    fn occupied_train_under_way() -> (Simulation, LineID, TrainID, HumanID) {
+        let (mut sim, line) = passenger_rail_loop();
+        let train = start_train(&mut sim, line);
+        sim.write::<Transit>().lines[line].target_vehicles = 1;
+        let rider = seat_rider(&mut sim, line, train, 0, 1, 0);
+        tick_while(&mut sim, 3_000, |sim| sim.read::<RailTransit>().runs[&train].next_call == 0);
+        assert!(sim.read::<RailTransit>().runs[&train].close_at.is_none());
+        assert_eq!(sim.get(rider).unwrap().location, Location::RailTransit(train));
+        (sim, line, train, rider)
+    }
+
+    /// Fire takes the second call's station, and the scan drops its platform pose
+    /// while the train is still running to its berth.
+    fn burn_the_destination(sim: &mut Simulation, line: LineID, train: TrainID) -> StopID {
+        use crate::souls::demolition::{ruin_site, SiteRemnantCause};
+
+        let stop = sim.read::<Transit>().lines[line].stops[1];
+        let station = sim.read::<RailTransit>().platforms[&stop].station;
+        ruin_site(sim, station, SiteRemnantCause::Fire).unwrap();
+        tick_while(sim, 400, |sim| sim.read::<RailRefresh>().dirty);
+        assert!(!sim.read::<RailTransit>().poses.contains_key(&stop));
+        let rail = sim.read::<RailTransit>();
+        let run = &rail.runs[&train];
+        assert!(run.next_call == 1 && run.close_at.is_none(), "the train reached the closed platform already");
+        stop
+    }
+
+    #[test]
+    fn p8_rail_save_while_an_occupied_train_nears_a_closed_platform_loads() {
+        let (mut sim, _, train, rider) = occupied_train_under_way();
+        let line = sim.read::<RailTransit>().runs[&train].line;
+        burn_the_destination(&mut sim, line, train);
+        // The live game wrote this state, so it has to load, and resume alike.
+        let reloaded = reloads(&sim);
+        assert!(reloaded.is_ok(), "{:?}", reloaded.err());
+        assert_resumes_alike(&mut sim, 6_000, |sim| {
+            sim.get(rider).is_some_and(|human| human.location != Location::RailTransit(train))
+        });
+    }
+
+    #[test]
+    fn p8_rail_rider_booked_to_alight_at_a_closed_station_plans_again() {
+        use crate::souls::demolition::{ruin_site, SiteRemnantCause};
+
+        let (mut sim, line) = passenger_rail_loop();
+        let (stop, consist) = {
+            let transit = sim.read::<Transit>();
+            (transit.lines[line].stops[1], sim.read::<RailTransit>().lines[&line].consist.clone())
+        };
+        let platform = sim.read::<RailTransit>().platforms[&stop];
+        let train = spawn_train(&mut sim, &consist, RailWagonKind::Passenger, platform.lane, platform.offset).unwrap();
+        let now = elapsed_ticks(&sim.resources);
+        sim.write::<Transit>().lines[line].target_vehicles = 1;
+        sim.write::<RailTransit>().runs.insert(
+            train,
+            PassengerRailRun {
+                line,
+                next_call: 1,
+                close_at: Some(Tick(now.0 + 100)),
+                braking_at_berth: false,
+                leg_started: now,
+                call_sequence: 1,
+                slot: Some(now.0),
+            },
+        );
+        // Booked at the first call to get off here, at the closed station.
+        let rider = seat_rider(&mut sim, line, train, 0, 1, 0);
+        let station = sim.read::<RailTransit>().platforms[&stop].station;
+        ruin_site(&mut sim, station, SiteRemnantCause::Fire).unwrap();
+        tick_while(&mut sim, 600, |sim| {
+            sim.get(rider).is_some_and(|human| human.location == Location::RailTransit(train))
+        });
+        assert_eq!(sim.get(rider).unwrap().location, Location::Outside);
+        // The plan booked past the closed station does not hold: the trip is planned again.
+        assert!(
+            sim.read::<Transit>().trip_exclusions.contains_key(&rider),
+            "the rider kept the itinerary booked at the closed station"
+        );
+    }
+
+    #[test]
+    fn p8_resume_a_dirty_save_keeps_only_the_poses_the_scan_still_has_to_check() {
+        let (mut sim, line) = passenger_rail_loop();
+        run_ticks(&mut sim, 3);
+        let stops = sim.read::<Transit>().lines[line].stops.clone();
+        let _budget = RefreshBudget::limit(PLATFORM_REFRESH_WORK);
+        revalidate_rail(&sim.resources);
+        // A pose a pending scan will replace may be stale, but never inconsistent.
+        for tamper in [
+            (|pose: &mut PlatformPose| pose.boarding.y += 5.0) as fn(&mut PlatformPose),
+            |pose| pose.door.x += 3.0,
+        ] {
+            let pose = sim.read::<RailTransit>().poses[&stops[0]];
+            tamper(sim.write::<RailTransit>().poses.get_mut(&stops[0]).unwrap());
+            assert!(reloads(&sim).is_err(), "a pose with a moved connector point was accepted");
+            sim.write::<RailTransit>().poses.insert(stops[0], pose);
+        }
+        // One platform is checked per tick. A pose the scan has already checked
+        // must be the one the map gives, or the save is corrupt.
+        tick_while(&mut sim, 20, |sim| sim.read::<RailRefresh>().scan.platform.is_none());
+        let checked = sim.read::<RailRefresh>().scan.platform.unwrap();
+        assert!(sim.read::<RailRefresh>().dirty && !sim.read::<RailRefresh>().scan.platforms_done);
+        assert!(reloads(&sim).is_ok());
+        let pose = sim.read::<RailTransit>().poses[&checked];
+        sim.write::<RailTransit>().poses.get_mut(&checked).unwrap().door.x += 3.0;
+        assert!(reloads(&sim).is_err(), "a pose the scan already checked was kept stale");
+        sim.write::<RailTransit>().poses.insert(checked, pose);
+        assert!(reloads(&sim).is_ok());
+    }
+
+    #[test]
+    fn p8_rail_revalidation_discards_departure_frontiers_at_once() {
+        use crate::map::TerraformKind;
+
+        let (mut sim, line) = passenger_rail_loop();
+        start_train(&mut sim, line);
+        sim.write::<Transit>().lines[line].target_vehicles = 1;
+        let _budget = RefreshBudget::limit(4);
+        tick_while(&mut sim, 3_000, |sim| sim.read::<RailTransit>().searching_departures() == 0);
+        let stop = sim.read::<Transit>().lines[line].stops[0];
+        let door = sim.read::<RailTransit>().poses[&stop].door;
+        // A terrain edit beside the platform, then a save before the next tick.
+        sim.apply_commands([&WorldCommand::Terraform {
+            kind: TerraformKind::Elevation,
+            center: door.xy(),
+            radius: 10.0,
+            amount: 0.2,
+            level: 0.0,
+            slope: None,
+        }]);
+        assert_eq!(rejections(&sim), []);
+        assert!(sim.read::<RailTransit>().topology_dirty);
+        assert_eq!(
+            sim.read::<RailTransit>().searching_departures(),
+            0,
+            "a frontier started on the old network was kept"
+        );
+        let reloaded = reloads(&sim);
+        assert!(reloaded.is_ok(), "{:?}", reloaded.err());
     }
 
     #[test]

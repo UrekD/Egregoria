@@ -355,6 +355,8 @@ struct StopService {
     stop: StopID,
     retiring: bool,
     force_alight: bool,
+    /// The platform has no pose any more: nothing booked at this stop holds.
+    closed: bool,
     remaining: usize,
     capacity: usize,
     boarding: bool,
@@ -363,6 +365,9 @@ struct StopService {
 }
 
 pub fn transit_board_update(world: &mut World, resources: &mut Resources) {
+    // What boarding spends of this tick is charged below, after routing has no
+    // claim on it yet: a charge from an earlier tick is not saved.
+    resources.write::<super::RailRefresh>().boarding = 0;
     let mut transit = resources.write::<Transit>();
     if transit.runs.is_empty()
         && transit.trip_exclusions.is_empty()
@@ -410,6 +415,7 @@ pub fn transit_board_update(world: &mut World, resources: &mut Resources) {
                 stop: stop.id,
                 retiring,
                 force_alight,
+                closed: false,
                 remaining: 0,
                 capacity: BUS_CAPACITY,
                 boarding: !retiring,
@@ -461,6 +467,7 @@ pub fn transit_board_update(world: &mut World, resources: &mut Resources) {
                 stop: stop.id,
                 retiring,
                 force_alight: retiring || line.suspended || closed,
+                closed,
                 remaining: 0,
                 capacity: config.capacity,
                 boarding,
@@ -590,8 +597,11 @@ pub fn transit_board_update(world: &mut World, resources: &mut Resources) {
         }
     });
 
-    // Boarding takes the longest waiters first. Each stop's cohort is split by
-    // the call its riders board, so a vehicle only ever looks at riders it can take.
+    // Boarding takes the longest waiters first, and the riders it looks at are
+    // part of the tick's passenger work: routing gets what is left. Each stop's
+    // cohort is split by the call its riders board, so a vehicle only ever looks
+    // at riders it can take.
+    resources.write::<super::RailRefresh>().boarding = admit_boarders(&mut queues, BOARDING_WORK_PER_TICK);
     let mut queues: BTreeMap<_, BoardingQueue> = {
         let stats = resources.read::<super::JourneyStats>();
         queues
@@ -660,6 +670,30 @@ pub fn transit_board_update(world: &mut World, resources: &mut Resources) {
             });
         }
     }
+}
+
+/// The most waiting riders one tick of boarding looks at, over every stop.
+const BOARDING_WORK_PER_TICK: usize = 2_048;
+
+/// Admits the riders waiting at the stops, one unit of work each, and leaves
+/// the rest waiting for a later tick. Stops are served in key order; a stop
+/// with more riders than the work left keeps its longest-waiting ones.
+/// Returns the work spent.
+fn admit_boarders(
+    queues: &mut BTreeMap<(LineID, StopID), Vec<(Tick, HumanID)>>,
+    work: usize,
+) -> usize {
+    let mut remaining = work;
+    for waiting in queues.values_mut() {
+        if waiting.len() > remaining {
+            if remaining != 0 {
+                waiting.select_nth_unstable(remaining - 1);
+            }
+            waiting.truncate(remaining);
+        }
+        remaining -= waiting.len();
+    }
+    work - remaining
 }
 
 /// The riders waiting at one stop, longest waiting first.
@@ -732,7 +766,9 @@ fn alight_passenger(
     let matching_stop = *alight == at.stop;
     let planned = matching_stop
         && resources.read::<super::JourneyStats>().can_alight(id, at.occurrence, at.line, at.stop);
-    let completed = line_valid && !skipped && planned;
+    // A rider booked to get off at a closed station gets off there, but the plan
+    // booked past it (a walk from that stop, a transfer there) is void.
+    let completed = line_valid && !skipped && planned && !at.closed;
     let forced = at.force_alight || !line_valid || skipped || (matching_stop && !planned);
     if completed || forced {
         if let ServiceVehicle::Rail(train) = vehicle {
@@ -1208,6 +1244,35 @@ pub(in crate::map_dynamic) mod tests {
         }
         assert_eq!(ctx.g.hashes(), loaded.hashes());
     }
+    #[test]
+    fn p8_rail_boarding_work_is_capped_and_keeps_the_longest_waiting() {
+        let mut humans = slotmapd::SlotMap::<crate::HumanID, ()>::with_key();
+        let mut lines = slotmapd::SlotMap::<LineID, ()>::with_key();
+        let mut stops = slotmapd::SlotMap::<StopID, ()>::with_key();
+        let (line, first, second) = (lines.insert(()), stops.insert(()), stops.insert(()));
+        let mut cohort = |count: u64| -> Vec<(Tick, crate::HumanID)> {
+            // Youngest first, so that the oldest are the ones a cap could lose.
+            (0..count).rev().map(|since| (Tick(since), humans.insert(()))).collect()
+        };
+        let waiting = BTreeMap::from([((line, first), cohort(100)), ((line, second), cohort(50))]);
+
+        let mut queues = waiting.clone();
+        assert_eq!(admit_boarders(&mut queues, 60), 60, "boarding spent more than its work");
+        let mut kept: Vec<_> = queues[&(line, first)].iter().map(|&(since, _)| since.0).collect();
+        kept.sort_unstable();
+        assert_eq!(kept, (0..60).collect::<Vec<_>>(), "a cap kept riders who waited less");
+        assert!(queues[&(line, second)].is_empty(), "the work ran out, but another stop was served");
+
+        let mut queues = waiting.clone();
+        assert_eq!(admit_boarders(&mut queues, 0), 0);
+        assert!(queues.values().all(Vec::is_empty));
+
+        // Within the work, every waiter is admitted and charged for once.
+        let mut queues = waiting;
+        assert_eq!(admit_boarders(&mut queues, 1_000), 150);
+        assert_eq!(queues[&(line, first)].len() + queues[&(line, second)].len(), 150);
+    }
+
     #[test]
     fn p8_rail_boarding_queue_never_looks_at_riders_who_wait_for_another_call() {
         let mut ids = slotmapd::SlotMap::<crate::HumanID, ()>::with_key();

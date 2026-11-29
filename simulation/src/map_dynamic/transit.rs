@@ -1143,6 +1143,17 @@ pub fn on_topology_changed(sim: &mut Simulation) {
     crate::utils::scheduler::drain_commands(sim);
 }
 
+/// Junction rules or turn policy changed the driving graph. The walking graph and
+/// the stops stay as they were, but every saved search frontier was grown on the
+/// old turns: passenger searches start again, and rail work is checked again, so
+/// that nothing saved describes turns the map no longer allows.
+pub fn on_driving_policy_changed(sim: &mut Simulation) {
+    sim.resources
+        .write::<JourneyStats>()
+        .topology_changed();
+    rail::revalidate_rail(&sim.resources);
+}
+
 pub fn transit_stop_update(world: &mut World, resources: &mut Resources) {
     if !resources.read::<Transit>().stops.is_empty()
         && elapsed_ticks(resources).0 % STOP_RECHECK_TICKS == 0

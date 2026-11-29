@@ -480,7 +480,7 @@ pub(crate) struct RouteSearch {
     debt: usize,
 }
 
-/// More successors than any junction has.
+/// More turns than any junction has; a larger scan is charged this much.
 const MAX_SEARCH_DEBT: usize = 4_096;
 
 struct SearchCandidate {
@@ -584,12 +584,16 @@ impl RouteSearch {
             if cost.0 > self.visits[&walk_state(step)].0 {
                 continue;
             }
-            if self.kind == PathKind::Pedestrian {
+            let mut taken = 0;
+            let scanned = if self.kind == PathKind::Pedestrian {
                 for (next, length) in walk_successors(map, step) {
-                    self.debt += 1;
+                    taken += 1;
                     let estimate = walk_heuristic(walk_position(map, next), self.end_pos);
                     self.visit(step, next, cost.0 + length, estimate);
                 }
+                step.destination_intersection(&map.lanes)
+                    .and_then(|junction| map.intersections.get(junction))
+                    .map_or(0, |junction| junction.turns().len())
             } else {
                 let lane = step.destination_lane();
                 let lane = if lane.is_null() {
@@ -598,7 +602,7 @@ impl RouteSearch {
                     lane
                 };
                 for next in lane_turn_successors(map, lane).filter_map(|id| map.lanes.get(id)) {
-                    self.debt += 1;
+                    taken += 1;
                     let next_step =
                         Traversable::new(TraverseKind::Lane(next.id), TraverseDirection::Forward);
                     let pos = map.intersections.get(next.dst).map(|junction| junction.pos);
@@ -610,7 +614,14 @@ impl RouteSearch {
                         estimate,
                     );
                 }
-            }
+                map.lanes
+                    .get(lane)
+                    .and_then(|lane| map.intersections.get(lane.dst))
+                    .map_or(0, |junction| junction.turns().len())
+            };
+            // Finding the successors read the junction's whole turn list, not only
+            // the turns taken. Both are owed before the next node is expanded.
+            self.debt = scanned.max(taken).min(MAX_SEARCH_DEBT);
         }
     }
 
@@ -1671,6 +1682,26 @@ mod tests {
         assert!(found.is_none());
         assert_eq!(search.pending_debt(), 0, "the last expansion's successors were never paid");
         assert!(spent >= search.visited(), "{spent} units for {} steps", search.visited());
+    }
+
+    #[test]
+    fn p8_resume_a_search_pays_for_the_turns_it_scans_not_only_the_ones_it_takes() {
+        let (map, start, end) = tied_driving_map(false, LaneKind::Driving);
+        let junction = &map.intersections[map.lanes[start].dst];
+        let scanned = junction.turns().len();
+        let taken = lane_turn_successors(&map, start).count();
+        assert!(scanned > taken, "the junction has no turn the lane cannot take");
+        let mut search =
+            RouteSearch::new(&map, Tick(0), PathKind::Vehicle, forward_lane(start), end).unwrap();
+        // One unit pops the first node. The junction's whole turn list was read
+        // to find its successors, and that is owed before the next node.
+        let mut work = 1;
+        assert!(search.advance(&map, &mut work).is_pending());
+        assert_eq!(
+            search.pending_debt(),
+            scanned,
+            "the unrelated turns of the junction were scanned for free"
+        );
     }
 
     #[test]
