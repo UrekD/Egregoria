@@ -727,7 +727,15 @@ pub(crate) fn housing_slots(design_residents: u32, scale: PopulationScale) -> u3
     slots.clamp(1, MAX_PROFILED_SLOTS)
 }
 
-pub(crate) fn job_slots(
+/// Firm slots per reference slot at 1:1, as (numerator, denominator) for Low, Medium and High.
+/// Starting calibration: each density's housing ratio at level 1 nominal floors.
+const JOB_SCALE: [(u32, u32); 3] = [(3, 2), (16, 5), (8, 1)];
+
+/// Most output a firm gives per tick, in multiples of a stock-sized staff: the largest `JOB_SCALE` ratio.
+pub(crate) const OUTPUT_CAP: f64 = 8.0;
+
+/// Today's stock slot formula for a firm. Also the output reference (see `job_slots`).
+pub(crate) fn reference_job_slots(
     zone: ZoneKind,
     nominal: u32,
     floors: u8,
@@ -743,6 +751,27 @@ pub(crate) fn job_slots(
     };
     let slots = scale_slots(nominal, floors, nominal_floors)?;
     Some(slots.clamp(1, cap.min(MAX_PROFILED_SLOTS.into())) as u32)
+}
+
+/// Firm slots at a population ratio: `reference * num / (den * persons_per_agent)` rounded half
+/// up, then clamped to `1..=MAX_PROFILED_SLOTS`. The stock caps apply to the reference first, so
+/// High at 1:8 is exactly today's count. Mixed Use shops stay at twelve slots.
+pub(crate) fn job_slots(
+    zone: ZoneKind,
+    density: Density,
+    nominal: u32,
+    floors: u8,
+    nominal_floors: u8,
+    scale: PopulationScale,
+) -> Option<u32> {
+    let reference = reference_job_slots(zone, nominal, floors, nominal_floors)?;
+    if zone == ZoneKind::MixedUse {
+        return Some(reference);
+    }
+    let (num, den) = JOB_SCALE[usize::from(density.ordinal())];
+    let divisor = u64::from(den) * u64::from(scale.persons_per_agent());
+    let slots = (u64::from(reference) * u64::from(num) * 2 + divisor) / (divisor * 2);
+    Some(slots.clamp(1, MAX_PROFILED_SLOTS.into()) as u32)
 }
 
 /// The same world-space surfaces for rendering and picking, including entrances,
@@ -1057,9 +1086,62 @@ mod tests {
     }
 
     #[test]
-    fn zones2_z1_job_arithmetic_rounds_and_caps() {
-        assert_eq!(job_slots(ZoneKind::Commercial, 12, 28, 4), Some(24));
-        assert_eq!(job_slots(ZoneKind::Office, 9, 28, 4), Some(22));
-        assert_eq!(job_slots(ZoneKind::MixedUse, 12, 28, 4), Some(12));
+    fn zones2_z1_reference_job_arithmetic_rounds_and_caps() {
+        assert_eq!(reference_job_slots(ZoneKind::Commercial, 12, 28, 4), Some(24));
+        assert_eq!(reference_job_slots(ZoneKind::Office, 9, 28, 4), Some(22));
+        assert_eq!(reference_job_slots(ZoneKind::MixedUse, 12, 28, 4), Some(12));
+        assert_eq!(reference_job_slots(ZoneKind::MixedUse, 9, 28, 4), None);
+        assert_eq!(reference_job_slots(ZoneKind::Commercial, 0, 4, 4), None);
+    }
+
+    fn jobs_at(zone: ZoneKind, density: Density, nominal: u32, floors: u8) -> [Option<u32>; 5] {
+        [1, 2, 4, 8, 16].map(|n| job_slots(zone, density, nominal, floors, 4, scale(n)))
+    }
+
+    #[test]
+    fn towercap_job_slots_scale_by_density_and_persons_per_agent() {
+        // Reference is 24 slots here (12 workers, 28 of 4 floors, doubled cap).
+        let commercial = |density| jobs_at(ZoneKind::Commercial, density, 12, 28);
+        assert_eq!(commercial(Density::High), [Some(192), Some(96), Some(48), Some(24), Some(12)]);
+        // 24 * 16 / 5 = 76.8, 38.4, 19.2, 9.6, 4.8
+        assert_eq!(commercial(Density::Medium), [Some(77), Some(38), Some(19), Some(10), Some(5)]);
+        // 24 * 3 / 2 = 36, 18, 9, 4.5 (half up), 2.25
+        assert_eq!(commercial(Density::Low), [Some(36), Some(18), Some(9), Some(5), Some(2)]);
+        // High at 1:8 is today's slot count for every zone and size.
+        for (zone, nominal, floors, nominal_floors) in [
+            (ZoneKind::Commercial, 24, 12, 12),
+            (ZoneKind::Commercial, 24, 16, 12),
+            (ZoneKind::Industrial, 36, 28, 12),
+            (ZoneKind::Office, 12, 14, 12),
+            (ZoneKind::Office, 9, 28, 4),
+        ] {
+            assert_eq!(
+                job_slots(zone, Density::High, nominal, floors, nominal_floors, scale(8)),
+                reference_job_slots(zone, nominal, floors, nominal_floors),
+                "{zone:?} {nominal} {floors}/{nominal_floors}"
+            );
+        }
+        // Mixed Use shops stay at twelve slots everywhere.
+        for density in [Density::Medium, Density::High] {
+            for n in [1, 2, 4, 8, 16] {
+                assert_eq!(
+                    job_slots(ZoneKind::MixedUse, density, 12, 22, 12, scale(n)),
+                    Some(12)
+                );
+            }
+        }
+        // The one-slot floor and the profiled bound are exact.
+        assert_eq!(job_slots(ZoneKind::Commercial, Density::Low, 1, 1, 1, scale(16)), Some(1));
+        assert_eq!(
+            job_slots(ZoneKind::Commercial, Density::High, 300, 28, 4, scale(1)),
+            Some(MAX_PROFILED_SLOTS)
+        );
+        assert_eq!(job_slots(ZoneKind::Commercial, Density::High, 0, 4, 4, scale(1)), None);
+    }
+
+    #[test]
+    fn towercap_output_cap_is_the_largest_job_scale() {
+        let largest = JOB_SCALE.iter().map(|&(num, den)| f64::from(num) / f64::from(den));
+        assert_eq!(largest.fold(0.0, f64::max), OUTPUT_CAP);
     }
 }

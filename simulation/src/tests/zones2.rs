@@ -806,3 +806,58 @@ fn zones2_save_and_replay_check_inherited_prototype_fields() {
     Simulation::load_from_slot(&root.0, &id).unwrap();
     Simulation::load_replay_from_slot(&root.0, &id).unwrap();
 }
+
+#[test]
+fn towercap_every_growable_firm_fits_the_output_and_slot_bounds() {
+    if !load_staged_prototypes("towercap_every_growable_firm_fits_the_output_and_slot_bounds") {
+        return;
+    }
+    use crate::economy::population::PopulationScale;
+    use crate::map::import::growable_shell::{job_slots, reference_job_slots, OUTPUT_CAP};
+    use prototypes::{GrowableCompanyPrototype, GrowableZoneKind, Prototype, MAX_PROFILED_SLOTS};
+
+    let mut sized = 0;
+    for firm in GrowableCompanyPrototype::iter().filter(|firm| firm.growable) {
+        // One batch per tick must be enough for the largest staffing multiple.
+        if let Some(recipe) = &firm.recipe {
+            assert!(
+                OUTPUT_CAP / recipe.batch_ticks() <= 1.0,
+                "{}: batch of {} ticks",
+                firm.name,
+                recipe.batch_ticks()
+            );
+        }
+        let Some(massing) = firm.massing else {
+            continue;
+        };
+        let zone = match firm.chain_key().zone_kind {
+            GrowableZoneKind::MixedUse => ZoneKind::MixedUse,
+            GrowableZoneKind::Pure(kind) => kind,
+        };
+        let nominal_floors = massing.nominal_floors(1).unwrap();
+        for floors in nominal_floors..=massing.max_floors {
+            let reference =
+                reference_job_slots(zone, firm.n_workers, floors, nominal_floors).unwrap();
+            for n in PopulationScale::PRESETS {
+                let scale = PopulationScale::try_new(n).unwrap();
+                let slots =
+                    job_slots(zone, firm.density, firm.n_workers, floors, nominal_floors, scale)
+                        .unwrap();
+                // No stock firm reaches the profiled bound, so the clamp never changes one.
+                assert!(
+                    (1..MAX_PROFILED_SLOTS).contains(&slots),
+                    "{} {floors} floors 1:{n}: {slots}",
+                    firm.name
+                );
+                if zone == ZoneKind::MixedUse {
+                    assert_eq!(slots, 12, "{} 1:{n}", firm.name);
+                }
+                if firm.density == Density::High && n == 8 {
+                    assert_eq!(slots, reference, "{} {floors} floors", firm.name);
+                }
+            }
+        }
+        sized += 1;
+    }
+    assert!(sized >= 11, "{sized} sized growable firms");
+}

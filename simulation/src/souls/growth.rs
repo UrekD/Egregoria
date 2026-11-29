@@ -682,7 +682,7 @@ fn prepare_site(
             home.capacity = housing_slots(residents, scale);
         }
         if site.company.is_some() {
-            jobs = job_slots(site.zone.kind, jobs, floors, nominal)
+            jobs = job_slots(site.zone.kind, site.zone.density, jobs, floors, nominal, scale)
                 .ok_or(GrowableLotError::MissingPrototype)?;
         }
         let frozen_shell = fit
@@ -1160,7 +1160,8 @@ mod tests {
             .g
             .seed_imported_growable_with_slots(lot, shop, Density::Medium)
             .unwrap();
-        assert_eq!((placed.housing_slots, placed.job_slots), (0, 27));
+        // 27 reference slots (18 workers, 6 of 4 floors) scaled by Medium's 16/5 at 1:1.
+        assert_eq!((placed.housing_slots, placed.job_slots), (0, 86));
         add_souls_to_empty_buildings(&mut test.g);
         let Some(SoulID::GoodsCompany(company)) =
             test.g.read::<BuildingInfos>().owner(placed.building)

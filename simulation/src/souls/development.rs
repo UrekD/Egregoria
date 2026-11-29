@@ -378,9 +378,11 @@ fn prepare_upgrade(
         let role = business?;
         jobs = jobs.max(job_slots(
             site.zone.kind,
+            site.zone.density,
             role.prototype.n_workers,
             floors,
             profile.nominal_floors(1)?,
+            context.scale,
         )?);
         opening = Some((role.company, role.job_slot_increase(jobs)?));
         projected_business = Some(ActiveBusiness {
@@ -757,7 +759,9 @@ mod tests {
     use crate::tests::TestCtx;
     use crate::{CompanyID, Simulation, SoulID};
     use geom::{vec2, vec3, OBB};
-    use prototypes::{GameTime, GoodsCompanyID, ServiceKind, Tick, TICKS_PER_HOUR};
+    use prototypes::{
+        try_prototype, GameTime, GoodsCompanyID, GrowableCompanyID, ServiceKind, Tick, TICKS_PER_HOUR,
+    };
 
     // Staged prototype data must not replace the registry of other unit tests.
     fn with_profiles(name: &str, test: impl FnOnce()) {
@@ -845,6 +849,28 @@ mod tests {
                 .id
         };
         sim.place_zoned_growable(lot, cell).unwrap().building
+    }
+
+    /// Not every free lot can hold a tower, so take the nearest one that can.
+    fn place_fitting(sim: &mut Simulation, zone: ZoneKind, density: Density, x: f32) -> BuildingID {
+        let cell = ZoneCell {
+            kind: zone,
+            density,
+        };
+        let from = vec2(x, 125.0);
+        let mut lots: Vec<_> = {
+            let map = sim.map();
+            map.lots()
+                .values()
+                .filter(|lot| !Lot::footprint_obstructed(&map, lot.shape, false))
+                .map(|lot| (lot.shape.center().distance2(from) as i32, lot.id))
+                .collect()
+        };
+        lots.sort_unstable();
+        lots.into_iter()
+            .find_map(|(_, lot)| sim.place_zoned_growable(lot, cell).ok())
+            .expect("a lot that fits the zone")
+            .building
     }
 
     fn provider(sim: &mut Simulation, road: RoadID, name: &str, x: f32) -> CompanyID {
@@ -2045,26 +2071,12 @@ mod tests {
                 for (index, n) in PopulationScale::PRESETS.into_iter().enumerate() {
                     sim.resources.write::<SimulationOptions>().persons_per_agent = n;
                     let scale = sim.population_scale();
-                    // Not every free lot can hold a tower, so take the nearest one that can.
-                    let cell = ZoneCell {
-                        kind: ZoneKind::Residential,
-                        density: Density::High,
-                    };
-                    let from = vec2(150.0 + 120.0 * index as f32, 125.0);
-                    let mut lots: Vec<_> = {
-                        let map = sim.map();
-                        map.lots()
-                            .values()
-                            .filter(|lot| !Lot::footprint_obstructed(&map, lot.shape, false))
-                            .map(|lot| (lot.shape.center().distance2(from) as i32, lot.id))
-                            .collect()
-                    };
-                    lots.sort_unstable();
-                    let id = lots
-                        .into_iter()
-                        .find_map(|(_, lot)| sim.place_zoned_growable(lot, cell).ok())
-                        .expect("a lot that fits a tower")
-                        .building;
+                    let id = place_fitting(
+                        sim,
+                        ZoneKind::Residential,
+                        Density::High,
+                        150.0 + 120.0 * index as f32,
+                    );
                     let placed = sim.growable_summary(id).unwrap();
                     let formula = |level, floors| {
                         housing_slots(
@@ -2103,6 +2115,196 @@ mod tests {
                         reloaded.growable_summary(id).unwrap().housing_slots,
                         placed.housing_slots
                     );
+                }
+            },
+        );
+    }
+
+    /// Places a profiled firm and returns its building, company and the prototype's reference slots.
+    fn towercap_firm(
+        sim: &mut Simulation,
+        zone: ZoneKind,
+        density: Density,
+        x: f32,
+    ) -> (BuildingID, CompanyID, u32) {
+        use crate::map::import::growable_shell::reference_job_slots;
+
+        let site = place_fitting(sim, zone, density, x);
+        add_souls_to_empty_buildings(sim);
+        let Some(SoulID::GoodsCompany(firm)) = sim.read::<BuildingInfos>().owner(site) else {
+            panic!("expected an open firm at {site:?}");
+        };
+        let reference = {
+            let map = sim.map();
+            let building = map.get(site).unwrap();
+            let proto = building.kind.as_goods_company().unwrap();
+            let massing = try_prototype(GrowableCompanyID::from(proto)).unwrap().massing.unwrap();
+            reference_job_slots(
+                zone,
+                proto.prototype().n_workers,
+                building.development().unwrap().floors,
+                massing.nominal_floors(1).unwrap(),
+            )
+            .unwrap()
+        };
+        (site, firm, reference)
+    }
+
+    fn set_scale(sim: &Simulation, n: u16) {
+        sim.resources.write::<crate::SimulationOptions>().persons_per_agent = n;
+    }
+
+    #[test]
+    fn towercap_stock_ratio_firms_keep_the_reference_slots() {
+        with_profiles(
+            concat!(
+                module_path!(),
+                "::towercap_stock_ratio_firms_keep_the_reference_slots"
+            ),
+            || {
+                let (mut test, _) = street();
+                let sim = &mut test.g;
+                set_scale(sim, 8);
+                for (index, zone) in [ZoneKind::Commercial, ZoneKind::Industrial, ZoneKind::Office]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let (site, firm, reference) =
+                        towercap_firm(sim, zone, Density::High, 200.0 + 150.0 * index as f32);
+                    let planned = sim.growable_summary(site).unwrap().planned_jobs;
+                    assert_eq!(planned, reference, "{zone:?} at 1:8");
+                    assert_eq!(sim.world.companies[firm].comp.max_workers, planned);
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn towercap_output_follows_filled_over_reference() {
+        use crate::souls::goods_company::company_system;
+
+        with_profiles(
+            concat!(
+                module_path!(),
+                "::towercap_output_follows_filled_over_reference"
+            ),
+            || {
+                let (mut test, road) = street_with_prototypes(AMPLE_UTILITIES);
+                let sim = &mut test.g;
+                provider(sim, road, "solar-panel", 570.0);
+                let home = place(sim, ZoneKind::Residential, 350.0);
+                let worker = spawn_human(sim, home).unwrap();
+                let (_, old_firm, reference) =
+                    towercap_firm(sim, ZoneKind::Industrial, Density::Low, 280.0);
+                // A firm sized at 1:1 keeps its slots when the ratio is raised later.
+                let old_planned = sim.world.companies[old_firm].comp.max_workers;
+                assert_eq!((reference, old_planned), (18, 27));
+                set_scale(sim, 16);
+                let (_, new_firm, new_reference) =
+                    towercap_firm(sim, ZoneKind::Industrial, Density::Low, 440.0);
+                assert_eq!(new_reference, reference);
+                assert_eq!(sim.world.companies[new_firm].comp.max_workers, 2);
+
+                let batch = f64::from(
+                    sim.world.companies[old_firm]
+                        .comp
+                        .proto
+                        .prototype()
+                        .recipe
+                        .as_ref()
+                        .unwrap()
+                        .batch_ticks() as f32,
+                );
+                let produced = |sim: &mut Simulation, firm: CompanyID, workers: usize| {
+                    sim.world.companies[firm].workers.0.resize(workers, worker);
+                    sim.world.companies[firm].comp.progress = 0.0;
+                    sim.write::<GameTime>().tick.0 =
+                        TICKS_PER_HOUR - CITY_UPDATE_INTERVAL_TICKS + UtilityFlow::UPDATE_OFFSET;
+                    let (world, resources) = sim.world_res();
+                    electricity_flow_system(world, resources);
+                    utility_flow_update(sim);
+                    let (world, resources) = sim.world_res();
+                    company_system(world, resources);
+                    f64::from(sim.world.companies[firm].comp.progress) * batch
+                };
+                // Output per tick is filled / reference, capped, whatever the firm's own slots.
+                for (workers, expected) in [(27, 1.5), (18, 1.0), (9, 0.5), (2, 2.0 / 18.0)] {
+                    let got = produced(sim, old_firm, workers);
+                    assert!((got - expected).abs() < 1e-4, "{workers} workers: {got}");
+                }
+                for workers in 1..=2 {
+                    let new = produced(sim, new_firm, workers);
+                    let old = produced(sim, old_firm, workers);
+                    assert!((new - old).abs() < 1e-4, "{workers} workers: {new} vs {old}");
+                    assert!((new - workers as f64 / 18.0).abs() < 1e-4);
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn towercap_scaled_upgrade_keeps_every_slot_ledger_in_step() {
+        use crate::economy::Market;
+        use crate::map_dynamic::active_business;
+        use prototypes::ItemID;
+
+        with_profiles(
+            concat!(
+                module_path!(),
+                "::towercap_scaled_upgrade_keeps_every_slot_ledger_in_step"
+            ),
+            || {
+                let (mut test, _) = street();
+                let sim = &mut test.g;
+                let jobs = ItemID::new("job-opening");
+                for (index, n) in [1u16, 16].into_iter().enumerate() {
+                    set_scale(sim, n);
+                    let (id, firm, _) = towercap_firm(
+                        sim,
+                        ZoneKind::Commercial,
+                        Density::Low,
+                        200.0 + 200.0 * index as f32,
+                    );
+                    let seller = SoulID::GoodsCompany(firm);
+                    let mut before = 0;
+                    for level in 2..=3 {
+                        let upgrade = {
+                            let map = sim.map();
+                            let infos = sim.read::<BuildingInfos>();
+                            let homes = sim.read::<residence::Residences>();
+                            let building = map.get(id).unwrap();
+                            let assessment = super::Assessment {
+                                map: &map,
+                                infos: &infos,
+                                residences: &homes,
+                                world: sim.world(),
+                                coverage: &sim.read::<CoverageGrid>(),
+                                environment: &sim.read::<EnvGrid>(),
+                                scale: sim.population_scale(),
+                            };
+                            super::prepare_upgrade(
+                                &assessment,
+                                building,
+                                active_business(building, &infos, sim.world()),
+                                level,
+                            )
+                            .unwrap()
+                        };
+                        upgrade.commit(sim, id);
+                        let summary = sim.growable_summary(id).unwrap();
+                        let openings = sim.read::<Market>().inner()[&jobs]
+                            .sell_order(seller)
+                            .map_or(0, |order| order.qty);
+                        assert!(summary.planned_jobs >= before, "1:{n} L{level} never shrinks");
+                        before = summary.planned_jobs;
+                        assert_eq!(summary.active_job_slots, summary.planned_jobs, "1:{n} L{level}");
+                        assert_eq!(
+                            sim.world.companies[firm].comp.max_workers,
+                            summary.planned_jobs,
+                            "1:{n} L{level}"
+                        );
+                        assert_eq!(openings, summary.planned_jobs, "1:{n} L{level}");
+                    }
                 }
             },
         );

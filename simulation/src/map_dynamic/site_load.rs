@@ -25,7 +25,8 @@ impl ActiveBusiness {
     }
 
     /// Preserve the legacy nominal-worker ratio for demand. Profiled premises
-    /// derive staffing and cadence from the committed role.
+    /// derive staffing and cadence from the committed role, and supply from the
+    /// same output fraction that production uses.
     pub(crate) fn demand_rates(self, building: &Building) -> BusinessRates {
         let mut rates = self.rates();
         if building.development().is_none() {
@@ -34,6 +35,8 @@ impl ActiveBusiness {
             } else {
                 f64::from(self.filled as f32 / self.prototype.n_workers as f32)
             };
+        } else {
+            rates.staffed_fraction = self.output_fraction(building);
         }
         rates
     }

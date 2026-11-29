@@ -346,12 +346,12 @@ pub fn company_system(world: &mut World, res: &mut Resources) {
                     let rates = role.rates();
                     let powered = proto.power_consumption.unwrap_or(Power::ZERO) <= Power::ZERO
                         || site_power_status(map, elec_flow, b) == PowerStatus::Available;
-                    (
-                        rates.staffed_fraction as f32 * f32::from(powered),
-                        rates
-                            .full_speed_batch_ticks
-                            .unwrap_or_else(|| recipe.batch_ticks()),
-                    )
+                    let batch_ticks = rates
+                        .full_speed_batch_ticks
+                        .unwrap_or_else(|| recipe.batch_ticks());
+                    // A tick completes at most one batch, whatever the staffing multiple.
+                    let output = role.output_fraction(b).min(batch_ticks);
+                    (output as f32 * f32::from(powered), batch_ticks)
                 } else {
                     (
                         c.productivity(proto, b.zone.as_ref(), map, elec_flow),

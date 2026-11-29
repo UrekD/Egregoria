@@ -21,9 +21,10 @@ pub use router::*;
 pub use transit::{BusRun, LineID, StopID, Transit, TransitLine, TransitStop};
 pub use utilities::*;
 
+use crate::map::import::growable_shell::{reference_job_slots, OUTPUT_CAP};
 use crate::map::{Building, GrowableBusinessState};
 use crate::{CompanyID, SoulID, World};
-use prototypes::{try_prototype, GoodsCompanyPrototype};
+use prototypes::{try_prototype, GoodsCompanyPrototype, GrowableCompanyID};
 
 /// The company role attached to the live address and owned by the matching entity.
 #[derive(Clone, Copy, Debug)]
@@ -55,6 +56,29 @@ impl ActiveBusiness {
                 .as_ref()
                 .map(|recipe| recipe.batch_ticks()),
             operating_factor: 1.0,
+        }
+    }
+}
+
+impl ActiveBusiness {
+    /// Production per tick as a multiple of a stock-sized staff: `filled / reference slots`, capped
+    /// at `OUTPUT_CAP`. A profiled firm sized for a population ratio may hold more or fewer slots
+    /// than its prototype, but each worker adds the same output in every firm. When planned slots
+    /// equal the reference this is `rates().staffed_fraction`. Unprofiled firms keep that fraction.
+    pub(crate) fn output_fraction(self, building: &Building) -> f64 {
+        let rates = self.rates();
+        let reference = building.development().and_then(|site| {
+            let massing = try_prototype(GrowableCompanyID::from(self.prototype.id))?.massing?;
+            reference_job_slots(
+                site.zone.kind,
+                self.prototype.n_workers,
+                site.floors,
+                massing.nominal_floors(1)?,
+            )
+        });
+        match reference {
+            Some(reference) => (self.filled as f64 / f64::from(reference)).min(OUTPUT_CAP),
+            None => rates.staffed_fraction,
         }
     }
 }
