@@ -1,6 +1,9 @@
 use crate::economy::balance::{periodic_tick, CITY_UPDATE_INTERVAL_TICKS};
+use crate::economy::population::PopulationScale;
 use crate::economy::{Budget, ZoneDemand};
-use crate::map::import::growable_shell::{self, housing_slots, job_slots, realized_floors};
+use crate::map::import::growable_shell::{
+    self, design_residents, housing_slots, job_slots, realized_floors,
+};
 pub use crate::map::import::growable_shell::{
     FrozenGrowableShell, GrowableForm, GrowableFormFit, ShellGeometry,
 };
@@ -638,13 +641,14 @@ fn sample_and_prepare(
     let value = site
         .profile
         .map_or(0, |_| sim.read::<EnvGrid>().initial_lot_value(map, lot));
-    prepare_site(map, site, value)
+    prepare_site(map, site, value, sim.population_scale())
 }
 
 fn prepare_site(
     map: &Map,
     site: GrowableSite,
     value: u8,
+    scale: PopulationScale,
 ) -> Result<GrowablePlan, GrowableLotError> {
     let mut home = site.home.map(residence::Residence::from);
     let mut jobs = site.company.map_or(0, |company| company.n_workers);
@@ -668,13 +672,14 @@ fn prepare_site(
             .filter(|&floors| floors > 0)
             .ok_or(GrowableLotError::MissingPrototype)?;
         if let Some(home) = &mut home {
-            home.capacity = housing_slots(
-                home.capacity,
+            let residents = design_residents(
+                site.zone.density,
+                1,
                 floors,
-                nominal,
                 site.zone.kind == ZoneKind::MixedUse,
             )
             .ok_or(GrowableLotError::MissingPrototype)?;
+            home.capacity = housing_slots(residents, scale);
         }
         if site.company.is_some() {
             jobs = job_slots(site.zone.kind, jobs, floors, nominal)
@@ -1059,7 +1064,7 @@ mod tests {
             site.profile = Some(profile);
             site.initial_form = Some(initial_form(&map, site, profile, 0).unwrap());
             (
-                prepare_site(&map, site, 85).unwrap(),
+                prepare_site(&map, site, 85, PopulationScale::REALISTIC).unwrap(),
                 site.shape,
                 site.home.unwrap().capacity,
             )
@@ -1098,8 +1103,12 @@ mod tests {
         assert_eq!(summary.housing_slots, placed.housing_slots);
         assert_eq!(
             placed.housing_slots,
-            (nominal_capacity * u32::from(summary.floors) + 6) / 12
+            housing_slots(
+                design_residents(Density::High, 1, summary.floors, false).unwrap(),
+                PopulationScale::REALISTIC
+            )
         );
+        assert!(placed.housing_slots > nominal_capacity);
         assert!(test
             .g
             .read::<BuildingInfos>()

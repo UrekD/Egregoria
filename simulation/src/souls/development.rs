@@ -7,8 +7,11 @@ use prototypes::{
     TICKS_PER_HOUR,
 };
 
+use crate::economy::population::PopulationScale;
 use crate::economy::Market;
-use crate::map::import::growable_shell::{housing_slots, job_slots, realized_floors};
+use crate::map::import::growable_shell::{
+    design_residents, housing_slots, job_slots, realized_floors,
+};
 use crate::map::{
     Building, BuildingID, BuildingKind, ElectricityNetworkID, GrowableBusinessState, GrowableSiteState, Map,
     PreparedGrowableAppearance,
@@ -84,6 +87,7 @@ pub(crate) fn requirements_with_retail(
         world: sim.world(),
         coverage: &sim.read::<CoverageGrid>(),
         environment: &sim.read::<EnvGrid>(),
+        scale: sim.population_scale(),
     };
     let max_level = max_level(building, MAX_HOUSING_LEVEL, MAX_FIRM_LEVEL);
     let next_level =
@@ -171,6 +175,7 @@ struct Assessment<'a> {
     world: &'a World,
     coverage: &'a CoverageGrid,
     environment: &'a EnvGrid,
+    scale: PopulationScale,
 }
 
 fn member_ids<'a>(
@@ -353,10 +358,12 @@ fn prepare_upgrade(
         fit.form(),
         band,
     )?);
-    let nominal = profile.nominal_floors(level)?;
+    // A level outside the profile's floor table has no shell to grow into.
+    profile.nominal_floors(level)?;
     let home = if let Some(current) = context.residences.by_building.get(&building.id) {
         let prototype = home_prototype(building, level)?;
-        let capacity = housing_slots(prototype.capacity, floors, nominal, building.is_mixed_use())?;
+        let residents = design_residents(site.zone.density, level, floors, building.is_mixed_use())?;
+        let capacity = housing_slots(residents, context.scale);
         Some(Residence {
             capacity: capacity.max(current.capacity),
             ..Residence::from(prototype)
@@ -544,6 +551,7 @@ fn update_with_limits(
             world: sim.world(),
             coverage: &sim.read::<CoverageGrid>(),
             environment: &sim.read::<EnvGrid>(),
+            scale: sim.population_scale(),
         };
         let mut services = BTreeMap::new();
         let mut checks_by_id = Vec::new();
@@ -671,6 +679,7 @@ fn update_with_limits(
             world: sim.world(),
             coverage: &sim.read::<CoverageGrid>(),
             environment: &sim.read::<EnvGrid>(),
+            scale: sim.population_scale(),
         };
         let mut services = BTreeMap::new();
         let mut streaks = Vec::new();
@@ -735,6 +744,7 @@ fn update_with_limits(
 #[cfg(test)]
 mod tests {
     use crate::economy::balance::CITY_UPDATE_INTERVAL_TICKS;
+    use crate::economy::population::PopulationScale;
     use crate::map::{BuildingID, BuildingKind, Density, Lot, RoadID, ZoneCell, ZoneKind};
     use crate::map_dynamic::{
         electricity_flow_system, env_update, utility_flow_update, BuildingInfos, CoverageGrid,
@@ -768,6 +778,15 @@ mod tests {
             );
         }
     }
+
+    /// Realistic tower capacity is priced per resident, so the stock providers cannot carry it.
+    const AMPLE_UTILITIES: &str = r#"
+        for _, proto in ipairs(data) do
+            if proto.name == "solar-panel" then proto.power_production = "10MW" end
+            if proto.name == "water-pump" then proto.water_production = 200000 end
+            if proto.name == "sewage-outlet" then proto.sewage_capacity = 200000 end
+        end
+    "#;
 
     fn street() -> (TestCtx, RoadID) {
         street_with_prototypes("")
@@ -1363,17 +1382,14 @@ mod tests {
                 "::zones2_z2_staffing_loss_closes_only_the_shop_and_resume_reopens_it"
             ),
             || {
-                let (mut test, road) = street_with_prototypes(
-                    r#"
-                    for _, proto in ipairs(data) do
-                        if proto.name == "solar-panel" then proto.max_power = "100kW" end
-                    end
-                "#,
-                );
+                let (mut test, road) = street_with_prototypes(AMPLE_UTILITIES);
                 let sim = &mut test.g;
                 let site = place(sim, ZoneKind::MixedUse, 280.0);
                 let tenant = spawn_human(sim, site).unwrap();
-                spawn_human(sim, site).unwrap();
+                // Enough tenants to stay above the one-fifth occupancy floor of the sized tower.
+                for _ in 0..2 {
+                    spawn_human(sim, site).unwrap();
+                }
                 let pump = provider(sim, road, "water-pump", 450.0);
                 let sewage = provider(sim, road, "sewage-outlet", 510.0);
                 provider(sim, road, "solar-panel", 570.0);
@@ -1547,6 +1563,7 @@ mod tests {
                             world: sim.world(),
                             coverage: &sim.read::<CoverageGrid>(),
                             environment: &sim.read::<EnvGrid>(),
+                            scale: sim.population_scale(),
                         };
                         super::prepare_upgrade(
                             &assessment,
@@ -1606,7 +1623,7 @@ mod tests {
                 "::zones2_z2_progression_reaches_l3_with_a_matched_health_control"
             ),
             || {
-                let (mut test, road) = street();
+                let (mut test, road) = street_with_prototypes(AMPLE_UTILITIES);
                 let sim = &mut test.g;
                 let pure = place(sim, ZoneKind::Residential, 240.0);
                 let mixed = place(sim, ZoneKind::MixedUse, 285.0);
@@ -1928,6 +1945,7 @@ mod tests {
                         world: sim.world(),
                         coverage: &sim.read::<CoverageGrid>(),
                         environment: &sim.read::<EnvGrid>(),
+                        scale: sim.population_scale(),
                     };
                     super::prepare_upgrade(&context, map.get(id).unwrap(), None, 2).unwrap()
                 };
@@ -1995,6 +2013,7 @@ mod tests {
                         world: sim.world(),
                         coverage: &sim.read::<CoverageGrid>(),
                         environment: &sim.read::<EnvGrid>(),
+                        scale: sim.population_scale(),
                     };
                     super::prepare_upgrade(&context, map.get(id).unwrap(), None, 2)
                         .expect("existing fit survives a dry terrain edit")
@@ -2005,6 +2024,86 @@ mod tests {
                 assert_eq!(home.door_pos, door);
                 assert_eq!(home.development().unwrap().level, 2);
                 assert!(home.development().unwrap().roof_z > roof);
+            },
+        );
+    }
+
+    #[test]
+    fn towercap_upgrade_slots_follow_the_formula_at_every_scale() {
+        use crate::map::import::growable_shell::{design_residents, housing_slots};
+        use crate::SimulationOptions;
+        use common::saveload::{Bincode, Encoder};
+
+        with_profiles(
+            concat!(
+                module_path!(),
+                "::towercap_upgrade_slots_follow_the_formula_at_every_scale"
+            ),
+            || {
+                let (mut test, _) = street();
+                let sim = &mut test.g;
+                for (index, n) in PopulationScale::PRESETS.into_iter().enumerate() {
+                    sim.resources.write::<SimulationOptions>().persons_per_agent = n;
+                    let scale = sim.population_scale();
+                    // Not every free lot can hold a tower, so take the nearest one that can.
+                    let cell = ZoneCell {
+                        kind: ZoneKind::Residential,
+                        density: Density::High,
+                    };
+                    let from = vec2(150.0 + 120.0 * index as f32, 125.0);
+                    let mut lots: Vec<_> = {
+                        let map = sim.map();
+                        map.lots()
+                            .values()
+                            .filter(|lot| !Lot::footprint_obstructed(&map, lot.shape, false))
+                            .map(|lot| (lot.shape.center().distance2(from) as i32, lot.id))
+                            .collect()
+                    };
+                    lots.sort_unstable();
+                    let id = lots
+                        .into_iter()
+                        .find_map(|(_, lot)| sim.place_zoned_growable(lot, cell).ok())
+                        .expect("a lot that fits a tower")
+                        .building;
+                    let placed = sim.growable_summary(id).unwrap();
+                    let formula = |level, floors| {
+                        housing_slots(
+                            design_residents(Density::High, level, floors, false).unwrap(),
+                            scale,
+                        )
+                    };
+                    assert_eq!(placed.housing_slots, formula(1, placed.floors), "1:{n}");
+                    let mut current = placed.housing_slots;
+                    for level in 2..=5 {
+                        let upgrade = {
+                            let map = sim.map();
+                            let context = super::Assessment {
+                                map: &map,
+                                infos: &sim.read::<BuildingInfos>(),
+                                residences: &sim.read::<super::Residences>(),
+                                world: sim.world(),
+                                coverage: &sim.read::<CoverageGrid>(),
+                                environment: &sim.read::<EnvGrid>(),
+                                scale,
+                            };
+                            super::prepare_upgrade(&context, map.get(id).unwrap(), None, level)
+                                .unwrap()
+                        };
+                        let floors = upgrade.appearance.development.floors;
+                        let expected = formula(level, floors).max(current);
+                        let capacity = upgrade.home.as_ref().unwrap().capacity;
+                        assert_eq!(capacity, expected, "1:{n} L{level}");
+                        assert!(capacity >= current, "1:{n} L{level} never shrinks");
+                        current = capacity;
+                    }
+                    // Slots are saved as-is: a reload at the same ratio never recomputes them.
+                    let reloaded: Simulation =
+                        Bincode::decode(&Bincode::encode(sim).unwrap()).unwrap();
+                    assert_eq!(
+                        reloaded.growable_summary(id).unwrap().housing_slots,
+                        placed.housing_slots
+                    );
+                }
             },
         );
     }

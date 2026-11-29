@@ -1,4 +1,5 @@
 //! Frontage-aligned massing and construction grade for checked growables.
+use crate::economy::population::PopulationScale;
 use crate::map::procgen::ColoredMesh;
 use crate::map::terrain::CELL_SIZE;
 use crate::map::{Building, Density, Environment, Map, ZoneCell, ZoneKind};
@@ -696,19 +697,34 @@ fn scale_slots(nominal: u32, floors: u8, nominal_floors: u8) -> Option<u64> {
         .checked_div(divisor)
 }
 
-pub(crate) fn housing_slots(
-    nominal: u32,
+/// Realistic residents per residential floor, indexed by level - 1. Balance targets from TOWER-CAP.
+const PEOPLE_PER_FLOOR: [[u16; 5]; 3] = [
+    /* Low    */ [3, 3, 3, 6, 6],
+    /* Medium */ [4, 4, 6, 6, 8],
+    /* High   */ [8, 8, 8, 8, 8],
+];
+
+/// People a growable home houses at `floors`. Mixed Use gives its ground floor to the shop.
+/// `None` when the level is outside 1..=5 or no residential floor remains.
+pub(crate) fn design_residents(
+    density: Density,
+    level: u8,
     floors: u8,
-    nominal_floors: u8,
     mixed: bool,
 ) -> Option<u32> {
-    let retail = u8::from(mixed);
-    let slots = scale_slots(
-        nominal,
-        floors.checked_sub(retail)?,
-        nominal_floors.checked_sub(retail)?,
-    )?;
-    Some(slots.clamp(1, MAX_PROFILED_SLOTS.into()) as u32)
+    let residential = floors.checked_sub(u8::from(mixed)).filter(|&f| f > 0)?;
+    let per_floor = PEOPLE_PER_FLOOR
+        .get(usize::from(density.ordinal()))?
+        .get(usize::from(level.checked_sub(1)?))?;
+    Some(u32::from(residential) * u32::from(*per_floor))
+}
+
+/// Agent slots for a design capacity: `design / persons_per_agent` rounded half up, then clamped
+/// to `1..=MAX_PROFILED_SLOTS`. The floor of one slot is applied after rounding.
+pub(crate) fn housing_slots(design_residents: u32, scale: PopulationScale) -> u32 {
+    let ppa = u32::from(scale.persons_per_agent());
+    let slots = (design_residents + ppa / 2) / ppa;
+    slots.clamp(1, MAX_PROFILED_SLOTS)
 }
 
 pub(crate) fn job_slots(
@@ -966,15 +982,82 @@ mod tests {
         assert_eq!(count, 4);
     }
 
+    fn scale(n: u16) -> PopulationScale {
+        PopulationScale::try_new(n).unwrap()
+    }
+
+    fn slots_at(design: u32) -> [u32; 5] {
+        [1, 2, 4, 8, 16].map(|n| housing_slots(design, scale(n)))
+    }
+
     #[test]
-    fn zones2_z1_capacity_arithmetic_rounds_and_caps() {
-        assert_eq!(housing_slots(5, 6, 4, false), Some(8));
-        assert_eq!(housing_slots(4, 5, 4, true), Some(5));
-        assert_eq!(housing_slots(5, 1, 1, true), None);
-        assert_eq!(
-            housing_slots(MAX_PROFILED_SLOTS, 28, 12, false),
-            Some(MAX_PROFILED_SLOTS)
-        );
+    fn towercap_design_residents_follows_the_people_table() {
+        let expected: [(Density, [u32; 5]); 3] = [
+            (Density::Low, [3, 6, 6, 12, 12]),
+            (Density::Medium, [16, 20, 36, 42, 64]),
+            (Density::High, [96, 120, 144, 168, 192]),
+        ];
+        let nominal_floors = [
+            (Density::Low, [1u8, 2, 2, 2, 2]),
+            (Density::Medium, [4, 5, 6, 7, 8]),
+            (Density::High, [12, 15, 18, 21, 24]),
+        ];
+        for ((density, people), (_, floors)) in expected.into_iter().zip(nominal_floors) {
+            for level in 1..=5u8 {
+                let at = usize::from(level - 1);
+                assert_eq!(
+                    design_residents(density, level, floors[at], false),
+                    Some(people[at]),
+                    "{density:?} L{level}"
+                );
+                // Mixed Use gives one floor to the shop.
+                let per_floor = people[at] / u32::from(floors[at]);
+                assert_eq!(
+                    design_residents(density, level, floors[at] + 1, true),
+                    Some(people[at]),
+                    "{density:?} L{level} mixed"
+                );
+                assert_eq!(
+                    design_residents(density, level, floors[at], true),
+                    (floors[at] > 1).then(|| per_floor * (u32::from(floors[at]) - 1)),
+                );
+            }
+            assert_eq!(design_residents(density, 0, 4, false), None);
+            assert_eq!(design_residents(density, 6, 4, false), None);
+            assert_eq!(design_residents(density, 1, 0, false), None);
+        }
+        assert_eq!(design_residents(Density::High, 1, 1, true), None);
+        assert_eq!(design_residents(Density::High, 3, 22, false), Some(176));
+        assert_eq!(design_residents(Density::High, 3, 22, true), Some(168));
+    }
+
+    #[test]
+    fn towercap_housing_slots_divides_design_by_persons_per_agent() {
+        // Unclamped rows: slots * ppa stays within ppa / 2 of the design capacity.
+        assert_eq!(slots_at(176), [176, 88, 44, 22, 11]);
+        assert_eq!(slots_at(168), [168, 84, 42, 21, 11]);
+        assert_eq!(slots_at(224), [224, 112, 56, 28, 14]);
+        assert_eq!(slots_at(128), [128, 64, 32, 16, 8]);
+        assert_eq!(slots_at(96), [96, 48, 24, 12, 6]);
+        assert_eq!(slots_at(16), [16, 8, 4, 2, 1]);
+        for design in [96, 128, 168, 176, 224, 16] {
+            for n in [1u16, 2, 4, 8, 16] {
+                let slots = housing_slots(design, scale(n));
+                if design >= u32::from(n) / 2 {
+                    let error = (i64::from(slots) * i64::from(n) - i64::from(design)).abs();
+                    assert!(error <= i64::from(n) / 2, "{design} at 1:{n}");
+                }
+            }
+        }
+        // Exact values where a clamp applies.
+        assert_eq!(slots_at(3), [3, 2, 1, 1, 1]);
+        assert_eq!(housing_slots(3, scale(8)), 1);
+        assert_eq!(housing_slots(0, scale(1)), 1);
+        assert_eq!(housing_slots(MAX_PROFILED_SLOTS * 4, scale(1)), MAX_PROFILED_SLOTS);
+    }
+
+    #[test]
+    fn zones2_z1_job_arithmetic_rounds_and_caps() {
         assert_eq!(job_slots(ZoneKind::Commercial, 12, 28, 4), Some(24));
         assert_eq!(job_slots(ZoneKind::Office, 9, 28, 4), Some(22));
         assert_eq!(job_slots(ZoneKind::MixedUse, 12, 28, 4), Some(12));
