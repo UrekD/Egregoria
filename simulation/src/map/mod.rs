@@ -256,9 +256,13 @@ mod pathpark {
 
         /// Whether a driveway pad lies on land the city may build on. The
         /// land and spatial-cell work is charged to `work`; a pad that runs it
-        /// out is not authorized.
-        pub(crate) fn authorize_driveway_pad(&self, points: &[Vec2], work: &mut usize) -> bool {
-            self.authorize_surface_footprint(points, work).is_ok()
+        /// out is denied with `LandDenial::WorkLimit`.
+        pub(crate) fn authorize_driveway_pad(
+            &self,
+            points: &[Vec2],
+            work: &mut usize,
+        ) -> Result<(), super::LandDenial> {
+            self.authorize_surface_footprint(points, work)
         }
 
         pub fn pick_path_sidewalk(

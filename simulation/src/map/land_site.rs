@@ -584,7 +584,7 @@ mod tests {
         let mut map = Map::empty();
         let pad = OBB::new(vec2(125.0, 125.0), Vec2::X, 2.5, 2.5);
         let mut work = DRIVEWAY_PAD_WORK;
-        assert!(map.authorize_driveway_pad(&pad.corners, &mut work));
+        assert_eq!(map.authorize_driveway_pad(&pad.corners, &mut work), Ok(()));
         assert!(work < DRIVEWAY_PAD_WORK);
 
         // Every pad of a layout in a crowded cell pays for the cell's raw
@@ -594,9 +594,13 @@ mod tests {
         }
         let mut work = DRIVEWAY_PAD_WORK;
         let mut authorized = 0;
-        while map.authorize_driveway_pad(&pad.corners, &mut work) {
+        while map.authorize_driveway_pad(&pad.corners, &mut work).is_ok() {
             authorized += 1;
         }
+        assert_eq!(
+            map.authorize_driveway_pad(&pad.corners, &mut work),
+            Err(LandDenial::WorkLimit)
+        );
         assert_eq!(work, 0);
         assert!(authorized <= DRIVEWAY_PAD_WORK / 256);
     }

@@ -2201,10 +2201,10 @@ impl Map {
         Ok((prepared, parking))
     }
 
-    /// Prepares a surface lot. A saved city reloads each lot within the load
-    /// pool, so a lot may cost `MAX_SURFACE_LOT_WORK` to place and the city
-    /// may hold `MAX_SURFACE_LOTS` of them; beyond either the placement is
-    /// rejected with `WaterWorkLimit`.
+    /// Prepares a surface lot. One lot may cost `MAX_SURFACE_LOT_WORK` to
+    /// place; a load allows each lot more than that (`SURFACE_LOT_LOAD_WORK`),
+    /// so a city of any size reloads. A lot over its work is rejected with
+    /// `WaterWorkLimit`.
     pub(crate) fn prepare_surface_lot(
         &self,
         draft: super::building_parking::SurfaceLotDraft,
@@ -2217,11 +2217,7 @@ impl Map {
         ),
         crate::world_command::Rejection,
     > {
-        use super::building_parking::{MAX_SURFACE_LOTS, MAX_SURFACE_LOT_WORK};
-        if self.surface_lot_count >= MAX_SURFACE_LOTS {
-            return Err(crate::world_command::Rejection::WaterWorkLimit);
-        }
-        let mut lot_work = (*remaining).min(MAX_SURFACE_LOT_WORK);
+        let mut lot_work = (*remaining).min(super::building_parking::MAX_SURFACE_LOT_WORK);
         let allowance = lot_work;
         let prepared = self.prepare_surface_lot_within(draft, &mut lot_work);
         *remaining -= allowance - lot_work;

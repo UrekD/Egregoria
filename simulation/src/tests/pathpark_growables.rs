@@ -1769,6 +1769,40 @@ fn pathpark_fu_surface_lot_denies_neighbor_removal_that_reclips_frontage() {
 }
 
 #[test]
+fn pathpark_fu_surface_lot_denies_junction_removal_that_takes_or_reclips_its_frontage() {
+    use crate::map::SmallRoadPreset;
+    use crate::world_command::{CommandOutcomes, Rejection, WorldCommand};
+
+    let mut ctx = TestCtx::new();
+    let pat = SmallRoadPreset::LocalOneWay {
+        curb_parking: false,
+    }
+    .lane_pattern();
+    let (frontage, neighbor) = surface_lot_beside_neighbor(&mut ctx, &pat);
+    let (frontage_end, neighbor_end) = {
+        let map = ctx.g.map();
+        (map.get(frontage).unwrap().dst, map.get(neighbor).unwrap().dst)
+    };
+    let before = ctx.g.hashes();
+    // The junction that joins the lot's frontage to the neighbouring road
+    // removes the frontage with every other arm.
+    // The neighbour's far junction removes only the neighbouring road, which
+    // changes how the frontage is clipped at the shared junction.
+    for joint in [frontage_end, neighbor_end] {
+        ctx.g
+            .apply_commands([&WorldCommand::MapRemoveIntersection(joint)]);
+        assert_eq!(
+            ctx.g.read::<CommandOutcomes>().last,
+            [("MapRemoveIntersection", Rejection::ParkingLotAccess)]
+        );
+        assert!(ctx.g.map().get(joint).is_some());
+        assert!(ctx.g.map().get(frontage).is_some());
+        assert!(ctx.g.map().get(neighbor).is_some());
+        assert_eq!(ctx.g.hashes(), before);
+    }
+}
+
+#[test]
 fn pathpark_fu_surface_lot_denies_neighbor_replacement_that_reclips_frontage() {
     use crate::map::road_edit::{preview_road_upgrade, road_edit_stamp, RoadUpgrade};
     use crate::map::{LanePatternBuilder, SmallRoadPreset};
@@ -1822,7 +1856,28 @@ fn local_loop(ctx: &TestCtx, origin: geom::Vec3, size: geom::Vec2) -> [crate::ma
     [ab, bc, cd, da]
 }
 
-fn place_factory(ctx: &mut TestCtx, pos: geom::Vec2) -> crate::CompanyID {
+/// The road nearest `pos`, where a building there takes its road connection.
+fn road_near(ctx: &TestCtx, pos: geom::Vec2) -> Option<crate::map::RoadID> {
+    use crate::map::{ProjectFilter, ProjectKind};
+
+    let map = ctx.g.map();
+    map.spatial_map()
+        .query_around(pos, 80.0, ProjectFilter::ROAD)
+        .filter_map(|project| match project {
+            ProjectKind::Road(id) => Some((
+                ordered_float::OrderedFloat(
+                    map.get(id)?.points().project_2d(pos).distance2(pos.z0()),
+                ),
+                id,
+            )),
+            _ => None,
+        })
+        .min()
+        .map(|(_, id)| id)
+}
+
+/// A flour factory at `pos` connected to the road nearest it.
+fn try_place_factory(ctx: &mut TestCtx, pos: geom::Vec2) -> Option<crate::CompanyID> {
     use crate::map::BuildingKind;
     use crate::souls::goods_company::company_soul;
     use crate::world_command::{CommandOutcomes, WorldCommand};
@@ -1831,15 +1886,18 @@ fn place_factory(ctx: &mut TestCtx, pos: geom::Vec2) -> crate::CompanyID {
     use prototypes::GoodsCompanyID;
 
     let proto = GoodsCompanyID::new("flour-factory").prototype();
+    let connected_road = Some(road_near(ctx, pos)?);
     ctx.g
         .apply_commands([&WorldCommand::MapBuildSpecialBuilding {
             pos: OBB::new(pos, vec2(1.0, 0.0), 20.0, 20.0),
             kind: BuildingKind::GoodsCompany(proto.id),
             gen: proto.bgen,
             zone: None,
-            connected_road: None,
+            connected_road,
         }]);
-    assert_eq!(ctx.g.read::<CommandOutcomes>().accepted, [0]);
+    if ctx.g.read::<CommandOutcomes>().accepted != [0] {
+        return None;
+    }
     let building = ctx
         .g
         .map()
@@ -1852,7 +1910,44 @@ fn place_factory(ctx: &mut TestCtx, pos: geom::Vec2) -> crate::CompanyID {
     let Some(SoulID::GoodsCompany(company)) = company_soul(&mut ctx.g, building, proto.id) else {
         panic!("unable to create company");
     };
-    company
+    Some(company)
+}
+
+fn place_factory(ctx: &mut TestCtx, pos: geom::Vec2) -> crate::CompanyID {
+    try_place_factory(ctx, pos).expect("a connected factory")
+}
+
+/// A freight terminal at `pos` connected to the road nearest it.
+fn place_freight_terminal(ctx: &mut TestCtx, pos: geom::Vec2) -> crate::FreightStationID {
+    use crate::map::BuildingKind;
+    use crate::souls::freight_station::freight_station_soul;
+    use crate::world_command::{CommandOutcomes, WorldCommand};
+    use geom::{Vec2, OBB};
+    use prototypes::{BuildingGen, FreightStationPrototypeID};
+
+    let proto = FreightStationPrototypeID::new("freight-station");
+    let connected_road = Some(road_near(ctx, pos).expect("a road near the terminal"));
+    ctx.g
+        .apply_commands([&WorldCommand::MapBuildSpecialBuilding {
+            pos: OBB::new(pos, vec2(1.0, 0.0), 12.0, 12.0),
+            kind: BuildingKind::RailFreightStation(proto),
+            gen: BuildingGen::NoWalkway {
+                door_pos: Vec2::ZERO,
+            },
+            zone: None,
+            connected_road,
+        }]);
+    assert_eq!(ctx.g.read::<CommandOutcomes>().accepted, [0]);
+    let building = ctx
+        .g
+        .map()
+        .buildings()
+        .iter()
+        .filter(|(_, b)| b.obb.center() == pos)
+        .map(|(id, _)| id)
+        .next()
+        .unwrap();
+    freight_station_soul(&mut ctx.g, building, proto).expect("a freight station soul")
 }
 
 fn reverse_preview(
@@ -1984,6 +2079,223 @@ fn pathpark_fu_unrelated_transit_lines_do_not_spend_the_edit_budget() {
     assert_eq!(result, Ok(()));
 }
 
+/// The work a road edit command may spend.
+const EDIT_WORK: usize = crate::map::MAX_WATER_BATCH_WORK;
+
+/// A two-way street grid of `n` x `n` junctions 100 m apart from (100, 100),
+/// crossed in its first block by a one-way local road, with or without curb
+/// parking. Returns that road.
+fn grid_city(ctx: &TestCtx, n: usize, curb_parking: bool) -> crate::map::RoadID {
+    use crate::map::{LanePatternBuilder, ProjectFilter, SmallRoadPreset};
+
+    let at = |x: usize, y: usize| vec3(100. + 100. * x as f32, 100. + 100. * y as f32, 0.);
+    let mut map = ctx.g.map_mut();
+    let streets = LanePatternBuilder::default().build();
+    let mut link = |from: geom::Vec3, to: geom::Vec3, pattern: &crate::map::LanePattern| {
+        let from = map.project(from, 0.0, ProjectFilter::INTER);
+        let to = map.project(to, 0.0, ProjectFilter::INTER);
+        map.make_connection(from, to, None, pattern).unwrap().1
+    };
+    for y in 0..n {
+        for x in 0..n {
+            if x + 1 < n {
+                link(at(x, y), at(x + 1, y), &streets);
+            }
+            if y + 1 < n {
+                link(at(x, y), at(x, y + 1), &streets);
+            }
+        }
+    }
+    let pattern = SmallRoadPreset::LocalOneWay { curb_parking }.lane_pattern();
+    link(at(1, 1), at(2, 2), &pattern)
+}
+
+/// Sites for 20 m buildings on both sides of the grid's east-west streets,
+/// away from the one-way road across the first block.
+fn grid_building_sites(n: usize) -> Vec<geom::Vec2> {
+    let chord = geom::Segment::new(vec2(200., 200.), vec2(300., 300.));
+    let mut sites = Vec::new();
+    for y in 0..n {
+        for x in 0..n - 1 {
+            for along in [15., 38., 62., 85.] {
+                for side in [-30., 30.] {
+                    let site = vec2(100. + 100. * x as f32 + along, 100. + 100. * y as f32 + side);
+                    if chord.project(site).distance(site) > 110. {
+                        sites.push(site);
+                    }
+                }
+            }
+        }
+    }
+    sites
+}
+
+fn grid_city_with_companies(companies: usize) -> (TestCtx, crate::map::RoadID) {
+    let mut ctx = TestCtx::new();
+    ctx.g = crate::Simulation::new_authored_flat(2, 0).unwrap();
+    ctx.g.write::<crate::economy::Government>().money = prototypes::Money::new_bucks(1_000_000_000);
+    let reversible = grid_city(&ctx, 8, true);
+    let mut placed = 0;
+    for site in grid_building_sites(8) {
+        if placed == companies {
+            break;
+        }
+        placed += usize::from(try_place_factory(&mut ctx, site).is_some());
+    }
+    assert_eq!(placed, companies);
+    (ctx, reversible)
+}
+
+#[test]
+fn pathpark_fu_reversal_in_a_connected_city_is_not_charged_per_company() {
+    let (ctx, road) = grid_city_with_companies(0);
+    let (result, baseline) = reverse_preview(&ctx, road, EDIT_WORK);
+    assert_eq!(result, Ok(()), "spent {baseline}");
+    // The city stays connected without the road, so no company route is cut
+    // and no company needs a search of its own.
+    let (ctx, road) = grid_city_with_companies(220);
+    let (result, spent) = reverse_preview(&ctx, road, EDIT_WORK);
+    assert_eq!(
+        result,
+        Ok(()),
+        "spent {spent} against {baseline} with no companies"
+    );
+    assert!(spent <= baseline + 5_000, "spent {spent} against {baseline}");
+}
+
+#[test]
+fn pathpark_fu_company_beside_the_reversed_road_keeps_its_access() {
+    let mut ctx = TestCtx::new();
+    ctx.g = crate::Simulation::new_authored_flat(2, 0).unwrap();
+    // The one-way road has no curb bays, so the company beside it parks its
+    // trucks on a grid street and the reversal takes nothing from it, though
+    // the road is the one nearest its door.
+    let road = grid_city(&ctx, 8, false);
+    place_factory(&mut ctx, vec2(267., 233.));
+    place_factory(&mut ctx, vec2(675., 625.));
+    assert_eq!(
+        road_near(&ctx, vec2(267., 233.)),
+        Some(road),
+        "the road must be the one nearest the door"
+    );
+    assert_eq!(reverse_preview(&ctx, road, EDIT_WORK).0, Ok(()));
+}
+
+#[test]
+fn pathpark_fu_unaffected_transit_lines_in_a_connected_network_do_not_spend_the_edit_budget() {
+    use crate::map::LaneKind;
+    use crate::map_dynamic::Transit;
+    use crate::world_command::{CommandOutcomes, WorldCommand};
+
+    let build = |lines: bool| {
+        let mut ctx = TestCtx::new();
+        ctx.g = crate::Simulation::new_authored_flat(2, 0).unwrap();
+        let reversible = grid_city(&ctx, 8, true);
+        if lines {
+            // Twelve stops on streets far from the edited road, and a short
+            // line between every two of them: all inside one connected grid.
+            let stops: Vec<_> = {
+                let map = ctx.g.map();
+                (4..8)
+                    .flat_map(|y| (0..3).map(move |x| (x, y)))
+                    .map(|(x, y)| {
+                        let from = vec2(100. + 100. * x as f32, 100. + 100. * y as f32);
+                        let road = road_near(&ctx, from + vec2(50., 0.)).unwrap();
+                        let lane = map
+                            .get(road)
+                            .unwrap()
+                            .lanes_iter()
+                            .find_map(|(id, kind)| {
+                                (kind == LaneKind::Driving).then(|| map.get(id).unwrap())
+                            })
+                            .unwrap();
+                        let (pos, dir) = lane.points.point_dir_along(lane.points.length() * 0.5);
+                        WorldCommand::TransitAddStop { pos, dir: dir.xy() }
+                    })
+                    .collect()
+            };
+            ctx.g.apply_commands(&stops);
+            assert_eq!(ctx.g.read::<CommandOutcomes>().accepted.len(), stops.len());
+            let ids: Vec<_> = ctx.g.read::<Transit>().stops.keys().collect();
+            let mut creates = vec![];
+            for (i, &a) in ids.iter().enumerate() {
+                for &b in &ids[i + 1..] {
+                    creates.push(WorldCommand::TransitCreateLine { stops: vec![a, b] });
+                }
+            }
+            ctx.g.apply_commands(&creates);
+            assert_eq!(
+                ctx.g.read::<CommandOutcomes>().accepted.len(),
+                creates.len()
+            );
+        }
+        (ctx, reversible)
+    };
+    let (ctx, road) = build(false);
+    let (result, baseline) = reverse_preview(&ctx, road, EDIT_WORK);
+    assert_eq!(result, Ok(()), "spent {baseline}");
+    let (ctx, road) = build(true);
+    let (result, spent) = reverse_preview(&ctx, road, EDIT_WORK);
+    assert_eq!(
+        result,
+        Ok(()),
+        "spent {spent} against {baseline} with no lines"
+    );
+    assert!(spent <= baseline + 5_000, "spent {spent} against {baseline}");
+}
+
+#[test]
+fn pathpark_fu_local_reversal_keeps_routes_to_a_freight_terminal() {
+    use crate::world_command::Rejection;
+
+    let mut ctx = TestCtx::new();
+    ctx.g = crate::Simulation::new_authored_flat(1, 0).unwrap();
+    let [reversible, ..] = local_loop(&ctx, vec3(75., 100., 0.), vec2(350., 265.));
+    // A company beside one road and the terminal beside the road that
+    // follows only the reversible one in this direction.
+    place_factory(&mut ctx, vec2(380., 230.));
+    place_freight_terminal(&mut ctx, vec2(120., 230.));
+    let before = ctx.g.hashes();
+    assert_eq!(
+        reverse_preview(&ctx, reversible, 1_000_000).0,
+        Err(Rejection::BusyConflict)
+    );
+    assert_eq!(ctx.g.hashes(), before);
+}
+
+#[test]
+fn pathpark_fu_unrelated_companies_do_not_spend_a_real_cut_check() {
+    use crate::world_command::Rejection;
+
+    let build = |others: usize| {
+        let mut ctx = TestCtx::new();
+        ctx.g = crate::Simulation::new_authored_flat(2, 0).unwrap();
+        let [reversible, ..] = local_loop(&ctx, vec3(75., 100., 0.), vec2(350., 265.));
+        place_factory(&mut ctx, vec2(380., 230.));
+        place_factory(&mut ctx, vec2(120., 230.));
+        // A separate loop of streets with many companies of its own.
+        local_loop(&ctx, vec3(75., 600., 0.), vec2(350., 265.));
+        let mut placed = 0;
+        for i in 0..others * 3 {
+            let at = vec2(130. + 40. * (i % 8) as f32, 580. + 100. * (i / 8) as f32);
+            placed += usize::from(try_place_factory(&mut ctx, at).is_some());
+        }
+        assert!(placed >= others, "placed {placed}");
+        (ctx, reversible)
+    };
+    let (ctx, road) = build(0);
+    let (result, baseline) = reverse_preview(&ctx, road, EDIT_WORK);
+    assert_eq!(result, Err(Rejection::BusyConflict), "spent {baseline}");
+    let (ctx, road) = build(30);
+    let (result, spent) = reverse_preview(&ctx, road, EDIT_WORK);
+    assert_eq!(
+        result,
+        Err(Rejection::BusyConflict),
+        "spent {spent} against {baseline} without the unrelated companies"
+    );
+    assert!(spent <= baseline + 5_000, "spent {spent} against {baseline}");
+}
+
 fn surface_lot_draft(
     map: &crate::map::Map,
     cursor: geom::Vec3,
@@ -2008,12 +2320,88 @@ fn surface_lot_draft(
     }
 }
 
+/// Parallel streets with a surface lot on every frontage slot of both curbs,
+/// row by row, until `target` lots stand. Returns how many were placed.
+fn fill_surface_lot_city(ctx: &mut TestCtx, target: usize) -> usize {
+    use crate::economy::Government;
+    use crate::world_command::{CommandOutcomes, WorldCommand};
+
+    const FIRST_ROW: f32 = 100.0;
+    const ROW_PITCH: f32 = 60.0;
+    const SLOT_PITCH: f32 = 22.0;
+    const LEFT: f32 = 75.0;
+    const RIGHT: f32 = 1900.0;
+    ctx.g.write::<Government>().money = prototypes::Money::new_bucks(1_000_000_000);
+    // A 2 km street holds about 80 lots on each curb.
+    let rows = target / 150 + 2;
+    for row in 0..rows {
+        let y = FIRST_ROW + ROW_PITCH * row as f32;
+        ctx.build_roads(&[vec3(LEFT, y, 0.), vec3(RIGHT, y, 0.)]);
+    }
+    let mut placed = 0;
+    for row in 0..rows {
+        let y = FIRST_ROW + ROW_PITCH * row as f32;
+        for curb in [15.0, -15.0] {
+            let mut x = LEFT + 15.0;
+            while x < RIGHT - 20.0 && placed < target {
+                let cursor = vec3(x, y + curb, 0.);
+                x += SLOT_PITCH;
+                if crate::map::building_parking::parking_entrance_near(&ctx.g.map(), cursor)
+                    .is_none()
+                {
+                    continue;
+                }
+                let draft = surface_lot_draft(&ctx.g.map(), cursor, 2);
+                let Ok((quote, _)) = ctx.g.quote_surface_lot(draft) else {
+                    continue;
+                };
+                ctx.g
+                    .apply_commands([&WorldCommand::MapPlaceParkingLot { draft, quote }]);
+                if ctx
+                    .g
+                    .read::<CommandOutcomes>()
+                    .parking_lot(0)
+                    .is_some_and(|lot| lot.is_ok())
+                {
+                    placed += 1;
+                }
+            }
+        }
+    }
+    placed
+}
+
 #[test]
-fn pathpark_fu_surface_lot_placement_is_capped_to_the_load_pool() {
-    use crate::map::building_parking::{MAX_SURFACE_LOTS, MAX_SURFACE_LOT_WORK, SURFACE_LOAD_POOL};
+fn pathpark_fu_thousands_of_surface_lots_place_and_reload() {
+    use crate::map::MAX_WATER_BATCH_WORK;
+    use common::saveload::{Bincode, Encoder};
+
+    // More lots than the old 256-lot cap, and more reload work than the old
+    // fixed 16-batch load pool, in a city sized for 100k+ residents.
+    const LOTS: usize = 4_000;
+    let mut ctx = TestCtx::new();
+    ctx.g = crate::Simulation::new_authored_flat(4, 0).unwrap();
+    assert_eq!(fill_surface_lot_city(&mut ctx, LOTS), LOTS);
+    assert_eq!(ctx.g.map().surface_lot_count, LOTS);
+
+    let saved = Bincode::encode(&ctx.g).unwrap();
+    let loaded: crate::Simulation = Bincode::decode(&saved)
+        .unwrap_or_else(|error| panic!("a city of {LOTS} lots must reload: {error}"));
+    assert_eq!(loaded.map().surface_lot_count, LOTS);
+    assert_eq!(loaded.hashes(), ctx.g.hashes());
+
+    let reload = surface_load_work(&mut ctx.g, usize::MAX / 2).unwrap();
+    assert!(
+        reload > 16 * MAX_WATER_BATCH_WORK,
+        "the fixture must outgrow the old fixed pool, reload work {reload}"
+    );
+}
+
+#[test]
+fn pathpark_fu_surface_lot_placement_has_no_count_cap_but_keeps_its_work_limit() {
+    use crate::map::building_parking::MAX_SURFACE_LOT_WORK;
     use crate::world_command::Rejection;
 
-    assert!(MAX_SURFACE_LOTS * MAX_SURFACE_LOT_WORK <= SURFACE_LOAD_POOL);
     let ctx = TestCtx::new();
     ctx.build_roads(&[vec3(75., 100., 0.), vec3(450., 100., 0.)]);
     let draft = surface_lot_draft(&ctx.g.map(), vec3(245., 115., 0.), 3);
@@ -2024,14 +2412,14 @@ fn pathpark_fu_surface_lot_placement_is_capped_to_the_load_pool() {
         .map()
         .prepare_surface_lot(draft, &mut allowance)
         .is_ok());
-    let spent = crate::map::MAX_WATER_BATCH_WORK - allowance;
-    assert!(spent <= MAX_SURFACE_LOT_WORK);
-    // The cap rejects the lot that would not reload with the rest.
-    ctx.g.map_mut().surface_lot_count = MAX_SURFACE_LOTS - 1;
+    assert!(crate::map::MAX_WATER_BATCH_WORK - allowance <= MAX_SURFACE_LOT_WORK);
+    // However many lots the city already holds, another one can be placed.
+    ctx.g.map_mut().surface_lot_count = 1_000_000;
     assert!(ctx.g.quote_surface_lot(draft).is_ok());
-    ctx.g.map_mut().surface_lot_count = MAX_SURFACE_LOTS;
+    // A lot that runs out of its work is still rejected.
+    let mut short = 100;
     assert_eq!(
-        ctx.g.quote_surface_lot(draft).err(),
+        ctx.g.map().prepare_surface_lot(draft, &mut short).err(),
         Some(Rejection::WaterWorkLimit)
     );
 }
@@ -2063,18 +2451,17 @@ fn surface_load_work(sim: &mut crate::Simulation, pool: usize) -> Result<usize, 
 }
 
 #[test]
-fn pathpark_fu_surface_lot_reload_fits_the_work_placement_was_charged() {
-    use crate::map::building_parking::MAX_SURFACE_LOT_WORK;
+fn pathpark_fu_surface_load_pool_scales_with_the_lots_in_the_city() {
+    use crate::map::building_parking::SURFACE_LOT_LOAD_WORK;
+    use crate::transportation::DrivewayTraffic;
     use crate::world_command::{CommandOutcomes, WorldCommand};
 
     let mut ctx = TestCtx::new();
     ctx.build_roads(&[vec3(75., 100., 0.), vec3(450., 100., 0.)]);
-    let mut charged = 0;
     let mut placed = 0;
     for x in [130., 200., 270., 340., 410.] {
         let draft = surface_lot_draft(&ctx.g.map(), vec3(x, 115., 0.), 2);
-        let mut allowance = crate::map::MAX_WATER_BATCH_WORK;
-        let Ok((_, _, quote)) = ctx.g.map().prepare_surface_lot(draft, &mut allowance) else {
+        let Ok((quote, _)) = ctx.g.quote_surface_lot(draft) else {
             continue;
         };
         ctx.g
@@ -2085,18 +2472,56 @@ fn pathpark_fu_surface_lot_reload_fits_the_work_placement_was_charged() {
             .parking_lot(0)
             .is_some_and(|lot| lot.is_ok())
         {
-            charged += crate::map::MAX_WATER_BATCH_WORK - allowance;
             placed += 1;
         }
     }
     assert!(placed >= 3, "placed {placed}");
-    assert!(charged <= placed * MAX_SURFACE_LOT_WORK);
-    // A pool sized by the placement charges is enough to reload every lot,
-    // and one short of the reload work is not.
-    let reload = surface_load_work(&mut ctx.g, charged).unwrap();
-    assert!(reload <= charged);
+    let pool = ctx.g.read::<DrivewayTraffic>().properties.load_work_pool();
+    assert_eq!(pool, placed * SURFACE_LOT_LOAD_WORK);
+    // Each lot reloads for a fraction of its allowance, and the pool is a
+    // true limit: one unit short of the reload work is not enough.
+    let reload = surface_load_work(&mut ctx.g, pool).unwrap();
+    assert!(reload * 4 <= pool, "reload {reload}");
     assert_eq!(
         surface_load_work(&mut ctx.g, reload - 1),
         Err("surface parking load work limit exceeded")
     );
+}
+
+#[test]
+fn pathpark_fu_surface_lot_reload_has_headroom_for_crowding_added_after_placement() {
+    use crate::map::building_parking::SURFACE_LOT_LOAD_WORK;
+    use common::saveload::{Bincode, Encoder};
+
+    let mut ctx = TestCtx::new();
+    ctx.build_roads(&[vec3(75., 100., 0.), vec3(450., 100., 0.)]);
+    for x in [200., 270., 340.] {
+        let draft = surface_lot_draft(&ctx.g.map(), vec3(x, 115., 0.), 2);
+        let (quote, _) = ctx.g.quote_surface_lot(draft).unwrap();
+        ctx.g.apply_commands([&crate::world_command::WorldCommand::MapPlaceParkingLot {
+            draft,
+            quote,
+        }]);
+    }
+    let lots = ctx.g.map().surface_lot_count;
+    assert_eq!(lots, 3);
+    let before = surface_load_work(&mut ctx.g, usize::MAX / 2).unwrap();
+    // Development added beside the lots after they were placed: every
+    // object near a lot raises the cell memberships its reload must charge.
+    for i in 0..400 {
+        let at = vec3(190. + 3. * (i % 20) as f32, 135. + 3. * (i / 20) as f32, 0.);
+        ctx.g.map_mut().add_intersection(at);
+    }
+    let after = surface_load_work(&mut ctx.g, usize::MAX / 2).unwrap();
+    assert!(after > before, "crowding must raise reload work");
+    // The raised work still fits what the load allows these lots, and the
+    // save reloads.
+    assert!(
+        after <= lots * SURFACE_LOT_LOAD_WORK,
+        "{before} -> {after} against {}",
+        lots * SURFACE_LOT_LOAD_WORK
+    );
+    let saved = Bincode::encode(&ctx.g).unwrap();
+    let loaded: Result<crate::Simulation, _> = Bincode::decode(&saved);
+    assert!(loaded.is_ok(), "{:?}", loaded.err());
 }

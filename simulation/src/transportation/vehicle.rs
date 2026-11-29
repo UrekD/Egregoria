@@ -716,7 +716,7 @@ mod pathpark_driveway {
             );
             let env = map.environment();
             let mut pad_work = crate::map::building_parking::DRIVEWAY_PAD_WORK;
-            if !map.authorize_driveway_pad(&footprint.corners, &mut pad_work)
+            if map.authorize_driveway_pad(&footprint.corners, &mut pad_work).is_err()
                 || map
                     .spatial_map()
                     .query(

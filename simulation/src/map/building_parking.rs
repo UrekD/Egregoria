@@ -27,15 +27,18 @@ const MAX_SITES: usize = 65_536;
 const MAX_LIVE_CLAIMS: usize = 262_144;
 const MOUTH_SPACING_CM: u32 = 1_500;
 /// Land and spatial-cell work one property parking layout or proof driveway
-/// may spend authorizing its pads; a layout that needs more is not offered.
+/// may spend authorizing its pads when it is placed; a layout that needs more
+/// is not offered. A load pools this allowance across the city's sites.
 pub(crate) const DRIVEWAY_PAD_WORK: usize = crate::map::MAX_WATER_BATCH_WORK / 4;
-/// Work a load may spend rebuilding every surface lot's footprint, layout and
-/// geometry.
-pub(crate) const SURFACE_LOAD_POOL: usize = 16 * crate::map::MAX_WATER_BATCH_WORK;
-/// Work one lot may cost to place. Loading it again costs no more, so placing
-/// at most `MAX_SURFACE_LOTS` of them always fits the load pool.
+/// Work one surface lot may cost to place. A lot that needs more is not
+/// offered, however large the city.
 pub(crate) const MAX_SURFACE_LOT_WORK: usize = crate::map::MAX_WATER_BATCH_WORK / 16;
-pub(crate) const MAX_SURFACE_LOTS: usize = SURFACE_LOAD_POOL / MAX_SURFACE_LOT_WORK;
+/// Work a load allows for each surface lot's footprint, layout and geometry.
+/// A lot's cost counts the objects near it, so building beside a lot after it
+/// was placed raises what its reload costs; four times the placement ceiling
+/// leaves room for that.
+pub(crate) const SURFACE_LOT_LOAD_WORK: usize = 4 * MAX_SURFACE_LOT_WORK;
+const PAD_WORK_LIMIT: &str = "parking sweep authorization exceeded its work limit";
 
 pub(crate) fn bounded_parking_map<'de, D, K, V, const LIMIT: usize>(
     deserializer: D,
@@ -484,6 +487,16 @@ struct LayoutDraft {
 
 impl LayoutDraft {
     fn prepare(self, map: &Map) -> Result<ParkingLayout, &'static str> {
+        let mut pad_work = DRIVEWAY_PAD_WORK;
+        self.prepare_within(map, &mut pad_work)
+    }
+
+    /// Prepares the layout, charging its pad authorization to `pad_work`.
+    fn prepare_within(
+        self,
+        map: &Map,
+        pad_work: &mut usize,
+    ) -> Result<ParkingLayout, &'static str> {
         let (center, approach, release, from, to, direction) =
             prepare_driveway_mouth(map, self.anchor).map_err(|_| "invalid curb anchor")?;
         let road = map.get(self.anchor.road).ok_or("missing frontage road")?;
@@ -496,7 +509,6 @@ impl LayoutDraft {
         let mut bounds = self.parcel.bbox();
         let mut masks = BTreeSet::new();
         let environment = map.environment();
-        let mut pad_work = DRIVEWAY_PAD_WORK;
 
         for slot in 0..path_count {
             // A rear aisle can serve successive spaces farther into the parcel.
@@ -542,11 +554,13 @@ impl LayoutDraft {
                 {
                     return Err("parking sweep crosses water or uneven ground");
                 }
-                if !map.authorize_driveway_pad(
+                match map.authorize_driveway_pad(
                     &OBB::new(xy, direction, 2.5, 2.5).corners,
-                    &mut pad_work,
+                    pad_work,
                 ) {
-                    return Err("parking sweep lacks land access");
+                    Ok(()) => (),
+                    Err(crate::map::LandDenial::WorkLimit) => return Err(PAD_WORK_LIMIT),
+                    Err(_) => return Err("parking sweep lacks land access"),
                 }
                 if self
                     .solid
@@ -1549,6 +1563,20 @@ impl BuildingParking {
         Some(self.sites[site].layout.anchor.road)
     }
 
+    /// Work a load may spend rebuilding this city's property parking: each
+    /// surface lot gets its allowance and every other site one placement's
+    /// pad authorization. The pool grows with the city, so a save reloads
+    /// whatever its size as long as the sites cost what they were allowed.
+    pub(crate) fn load_work_pool(&self) -> usize {
+        self.sites.values().fold(0, |pool: usize, site| {
+            let work = match site.layout.kind {
+                BuildingParkingKind::SurfaceLot(_) => SURFACE_LOT_LOAD_WORK,
+                _ => DRIVEWAY_PAD_WORK,
+            };
+            pool.saturating_add(work)
+        })
+    }
+
     pub(crate) fn restore_surface_footprints(
         &self,
         map: &mut Map,
@@ -1601,7 +1629,7 @@ impl BuildingParking {
         world: &World,
         grid: &TransportGrid,
         parking: &mut ParkingManagement,
-        surface_work: &mut usize,
+        load_work: &mut usize,
     ) -> Result<(), std::borrow::Cow<'static, str>> {
         if self.parked.len() + self.arrivals.len() > MAX_LIVE_CLAIMS {
             return Err("too many live property parking claims".into());
@@ -1634,7 +1662,7 @@ impl BuildingParking {
                 if pad.shape.corners != building.obb.corners || building.door_pos != layout.door {
                     return Err("surface parking footprint or door changed".into());
                 }
-                let expected = prepare_surface_layout(map, draft, pad, Some(id), surface_work)
+                let expected = prepare_surface_layout(map, draft, pad, Some(id), load_work)
                     .map_err(|error| match error {
                         crate::world_command::Rejection::WaterWorkLimit => {
                             "surface parking load work limit exceeded"
@@ -1716,7 +1744,7 @@ impl BuildingParking {
                     depth: layout.depth,
                     capacity: layout.capacity,
                 }
-                .prepare(map)
+                .prepare_within(map, load_work)
                 .map_err(|reason| {
                     format!(
                         "could not rebuild {:?} parking for {id:?} on {:?}: {reason}",
@@ -2173,4 +2201,56 @@ pub(super) fn garage_mesh(
         }
     }
     mesh
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::TestCtx;
+    use crate::transportation::DrivewayTraffic;
+    use crate::world_command::{CommandOutcomes, WorldCommand};
+    use geom::vec3;
+
+    #[test]
+    fn property_parking_pad_work_is_pooled_and_its_exhaustion_is_reported() {
+        let mut ctx = TestCtx::new();
+        ctx.build_roads(&[vec3(75., 100., 0.), vec3(450., 100., 0.)]);
+        let entrance = parking_entrance_near(&ctx.g.map(), vec3(170., 115., 0.)).unwrap();
+        ctx.g.apply_commands([&WorldCommand::MapPlaceParkingGarage {
+            kind: GarageKind::MultiStorey,
+            entrance,
+        }]);
+        let id = ctx
+            .g
+            .read::<CommandOutcomes>()
+            .parking_garage(0)
+            .unwrap()
+            .unwrap();
+        let traffic = ctx.g.read::<DrivewayTraffic>();
+        let layout = &traffic.properties.sites[&id].layout;
+        let map = ctx.g.map();
+        let building = map.get(id).unwrap();
+        let draft = || LayoutDraft {
+            kind: layout.kind,
+            anchor: layout.anchor,
+            parcel: building.obb,
+            solid: None,
+            door: building.door_pos,
+            depth: layout.depth,
+            capacity: layout.capacity,
+        };
+
+        // The load rebuilds the layout from a pool shared by every site.
+        let mut work = 2 * DRIVEWAY_PAD_WORK;
+        assert_eq!(draft().prepare_within(&map, &mut work).as_ref(), Ok(layout));
+        let spent = 2 * DRIVEWAY_PAD_WORK - work;
+        assert!(spent > 0 && spent < DRIVEWAY_PAD_WORK, "spent {spent}");
+        assert_eq!(traffic.properties.load_work_pool(), DRIVEWAY_PAD_WORK);
+        // What a layout cannot pay for is a work limit, not missing land access.
+        let mut short = spent - 1;
+        assert_eq!(
+            draft().prepare_within(&map, &mut short).err(),
+            Some(PAD_WORK_LIMIT)
+        );
+    }
 }
