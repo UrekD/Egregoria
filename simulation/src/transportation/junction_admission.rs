@@ -23,7 +23,7 @@ const MAX_PATH_POINTS: usize = 256;
 const MAX_TURN_SEGMENT_PAIRS: usize = 16_384;
 const STOP_DWELL: u64 = game_secs_to_ticks(1);
 const AGE_PRIORITY: u64 = game_secs_to_ticks(60);
-pub(super) const GAP: f32 = 0.8;
+pub(crate) const GAP: f32 = 0.8;
 pub(crate) const VEHICLE_BODY_RADIUS: f32 = 1.0;
 pub(crate) fn roundabout_exit_storage() -> f32 {
     super::VehicleKind::Bus.width() + GAP
@@ -1324,7 +1324,7 @@ fn prefix(
     })
 }
 
-pub(super) fn roundabout_merge_index(
+pub(crate) fn roundabout_merge_index(
     turn: &crate::map::Turn,
     ring: crate::map::RoundaboutGeometry,
 ) -> usize {

@@ -20,6 +20,34 @@ impl Default for RoundaboutPolicy {
     }
 }
 
+impl RoundaboutPolicy {
+    /// The smallest and the largest radius, in metres, the road tool offers.
+    pub const MIN_RADIUS: f32 = 10.0;
+    pub const MAX_RADIUS: f32 = 50.0;
+
+    /// The smallest radius, in metres, at which a ring with `arms` arms can be
+    /// built, or `None` when no radius the tool offers is large enough. Round
+    /// a smaller ring the lanes of neighbouring arms come so close that a bus
+    /// entering by one cannot pass a vehicle leaving by the next: the paths a
+    /// lane takes into and out of the ring then lie closer together than two
+    /// vehicle bodies and a gap. The values are the least radius, to the next
+    /// metre, from which every larger one keeps entry and exit paths that far
+    /// apart for roads of up to three lanes each way (see the test of this).
+    pub fn min_radius(arms: usize) -> Option<f32> {
+        match arms {
+            0..=4 => Some(16.0),
+            5 => Some(21.0),
+            6 => Some(26.0),
+            7 => Some(30.0),
+            8 => Some(35.0),
+            9 => Some(40.0),
+            10 => Some(45.0),
+            11 => Some(49.0),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Copy, Clone, PartialEq, Serialize, Deserialize, Inspect)]
 pub struct TurnPolicy {
     pub back_turns: bool,

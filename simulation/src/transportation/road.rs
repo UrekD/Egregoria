@@ -73,6 +73,7 @@ pub fn vehicle_hold_reason(
         neighbours,
         |neighbour| neighbour,
         0.8,
+        &[],
     );
     if distance < STOPPED_BLOCK_DISTANCE && reason != QueueHoldReason::Unknown {
         return Some(reason);
@@ -94,9 +95,10 @@ pub fn vehicle_hold_reason(
     }
 }
 
-/// Finds physical wait cycles among vehicles that are still stopped at the cutoff.
-/// Each cycle is ordered by its blocker links and starts at its lowest vehicle ID.
-pub fn movement_cycles_at_cutoff(sim: &crate::Simulation) -> Vec<Vec<VehicleID>> {
+/// The vehicle each stopped vehicle is waiting for at the cutoff. A vehicle waits
+/// for its closest blocker within `STOPPED_BLOCK_DISTANCE`: the one the road
+/// rules put in front of it, or the ring traffic that holds its entry.
+pub(crate) fn stopped_vehicle_blockers(sim: &crate::Simulation) -> BTreeMap<VehicleID, VehicleID> {
     let world = sim.world();
     let map = sim.map();
     // The simulation grid was last synchronized before itinerary movement.
@@ -104,6 +106,7 @@ pub fn movement_cycles_at_cutoff(sim: &crate::Simulation) -> Vec<Vec<VehicleID>>
     grid.refresh_admission_colliders(world);
     let transit = sim.read::<Transit>();
     let cutoff = crate::diagnostics::elapsed_tick(sim);
+    let merge_limits = roundabout_merge_limits(world, &map, &grid);
     let mut blockers = BTreeMap::new();
     for (id, vehicle) in world.vehicles.iter() {
         if vehicle.speed.0.abs() >= STOPPED_SPEED
@@ -128,6 +131,7 @@ pub fn movement_cycles_at_cutoff(sim: &crate::Simulation) -> Vec<Vec<VehicleID>>
         let Some((position, state)) = grid.get(collider) else {
             continue;
         };
+        let area = RoundaboutArea::at(&map, &vehicle.it, vehicle.trans.pos);
         let stop_dist = state.speed.powi(2) / (2.0 * vehicle.vehicle.kind.deceleration());
         let neighbours = grid
             .query_around(position, 12.0 + stop_dist)
@@ -139,25 +143,47 @@ pub fn movement_cycles_at_cutoff(sim: &crate::Simulation) -> Vec<Vec<VehicleID>>
             &vehicle.trans,
             state,
             &vehicle.it,
-            RoundaboutArea::at(&map, &vehicle.it, vehicle.trans.pos),
+            area,
             neighbours,
             |neighbour| neighbour,
             (0.8 + stop_dist).min(STOPPED_BLOCK_DISTANCE),
+            merge_limits.released(id),
         );
-        if distance >= STOPPED_BLOCK_DISTANCE {
-            continue;
-        }
-        let handle = match reason {
-            QueueHoldReason::Leader(handle) | QueueHoldReason::Conflict(Some(handle)) => handle,
-            _ => continue,
+        let mut blocker = match reason {
+            QueueHoldReason::Leader(handle) | QueueHoldReason::Conflict(Some(handle))
+                if distance < STOPPED_BLOCK_DISTANCE =>
+            {
+                Some((distance, handle))
+            }
+            _ => None,
         };
-        if let ColliderOwnerLookup::Owned(TraversalOwner::Vehicle(blocker)) =
+        // The entry hold only applies to a vehicle that is already on its turn.
+        if let Some((distance, handle)) = matches!(area, RoundaboutArea::Ring(_))
+            .then(|| merge_limits.nearest(id))
+            .flatten()
+        {
+            if distance < STOPPED_BLOCK_DISTANCE
+                && blocker.is_none_or(|(front, _)| distance < front)
+            {
+                blocker = Some((distance, handle));
+            }
+        }
+        let Some((_, handle)) = blocker else {
+            continue;
+        };
+        if let ColliderOwnerLookup::Owned(TraversalOwner::Vehicle(other)) =
             grid.collider_owner(world, handle)
         {
-            blockers.insert(id, blocker);
+            blockers.insert(id, other);
         }
     }
+    blockers
+}
 
+/// Finds physical wait cycles among vehicles that are still stopped at the cutoff.
+/// Each cycle is ordered by its blocker links and starts at its lowest vehicle ID.
+pub fn movement_cycles_at_cutoff(sim: &crate::Simulation) -> Vec<Vec<VehicleID>> {
+    let mut blockers = stopped_vehicle_blockers(sim);
     let mut cycles = Vec::new();
     while let Some((&start, _)) = blockers.first_key_value() {
         let mut path = Vec::new();
@@ -310,11 +336,294 @@ fn path_crossing(
     None
 }
 
-fn roundabout_merge_limits(
+/// Which of the drivers converging on one port goes first: the ones waiting at
+/// their hold line, then the others by how close they are to the port, and the
+/// older vehicle when those tie.
+fn merge_order(
+    entry: &RingEntry,
+    id: VehicleID,
+) -> (bool, ordered_float::OrderedFloat<f32>, VehicleID) {
+    let waiting = entry.distance_to_hold <= MERGE_WAITING;
+    (
+        !waiting,
+        ordered_float::OrderedFloat(if waiting { 0.0 } else { entry.distance_to_port }),
+        id,
+    )
+}
+
+/// A driver's remaining route as a polyline that can be sampled by distance.
+struct PathSampler {
+    points: Vec<Vec2>,
+    /// Distance along the route to each point.
+    lengths: Vec<f32>,
+    heading: Vec2,
+    /// Distance along the route to the landmark it was asked to find.
+    landmark: Option<f32>,
+}
+
+impl PathSampler {
+    fn new(position: Vec3, heading: Vec2, path: &[Vec3], landmark: Option<Vec3>) -> Self {
+        const MAX_POINTS: usize = 256;
+        let mut sampler = Self {
+            points: vec![position.xy()],
+            lengths: vec![0.0],
+            heading,
+            landmark: None,
+        };
+        for &point in path.iter().rev().take(MAX_POINTS) {
+            let length = sampler.points[sampler.points.len() - 1].distance(point.xy());
+            if length > 1e-4 {
+                sampler.points.push(point.xy());
+                sampler
+                    .lengths
+                    .push(sampler.lengths[sampler.lengths.len() - 1] + length);
+            }
+            if landmark == Some(point) {
+                sampler.landmark = sampler.lengths.last().copied();
+            }
+        }
+        sampler
+    }
+
+    /// Where `point` lies along the route and how far it is off it, for the
+    /// closest piece of the route.
+    fn project(&self, point: Vec2) -> Option<(f32, f32)> {
+        let mut closest = None::<(f32, f32)>;
+        for index in 1..self.points.len() {
+            let (from, to) = (self.points[index - 1], self.points[index]);
+            let segment = geom::Segment::new(from, to);
+            let nearest = segment.project(point);
+            let across = nearest.distance(point);
+            if closest.is_none_or(|(_, best)| across < best) {
+                closest = Some((self.lengths[index - 1] + from.distance(nearest), across));
+            }
+        }
+        closest
+    }
+
+    /// The position and direction `distance` along the route; a driver that
+    /// runs out of route stands at its end.
+    fn at(&self, distance: f32) -> (Vec2, Vec2) {
+        let last = self.points.len() - 1;
+        if last == 0 {
+            return (self.points[0], self.heading);
+        }
+        let end = self.lengths[last];
+        let distance = distance.clamp(0.0, end);
+        let next = self
+            .lengths
+            .partition_point(|&length| length <= distance)
+            .clamp(1, last);
+        let (from, to) = (self.points[next - 1], self.points[next]);
+        let along =
+            (distance - self.lengths[next - 1]) / (self.lengths[next] - self.lengths[next - 1]);
+        let direction = (to - from).try_normalize().unwrap_or(self.heading);
+        (from + (to - from) * along, direction)
+    }
+}
+
+/// One driver of a merge: where it goes, how fast it is going and the half
+/// length of its body segment.
+struct Mover<'a> {
+    path: &'a PathSampler,
+    speed: f32,
+    /// How fast it speeds up, and the fastest it drives on the ring.
+    accel: f32,
+    top_speed: f32,
+    body: f32,
+    /// How far it can go before it is held up by the driver in front of it.
+    room: f32,
+}
+
+impl Mover<'_> {
+    /// How far the driver has gone after `time`, speeding up until it reaches
+    /// its top speed.
+    fn travelled(&self, time: f32) -> f32 {
+        let speed = self.speed.max(0.0);
+        let top_speed = self.top_speed.max(speed);
+        let speeding = ((top_speed - speed) / self.accel).min(time);
+        (speed * speeding + 0.5 * self.accel * speeding * speeding + top_speed * (time - speeding))
+            .min(self.room)
+    }
+
+    /// The body segment after `time`, and the direction it points in.
+    fn body_at(&self, time: f32) -> (geom::Segment, Vec2, Vec2) {
+        let (position, direction) = self.path.at(self.travelled(time));
+        let body = geom::Segment::new(
+            position - direction * self.body,
+            position + direction * self.body,
+        );
+        (body, position, direction)
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Merge {
+    /// The two drivers stay clear of each other.
+    Clear,
+    /// The ring driver would get in the entering driver's way after going this
+    /// far, in front of it when `ahead` is set.
+    Conflict { travel: f32, ahead: bool },
+}
+
+/// Rolls an entering driver in from where it is, and a ring driver on from where
+/// it is, each speeding up as far as it can, and finds out whether they get in
+/// each other's way before the entering body has settled in on the ring.
+fn merge_outcome(entering: &Mover, port: f32, ring: &Mover) -> Merge {
+    let horizon = port + entering.body + ring.body + MERGE_TAIL;
+    let gap = |time: f32| {
+        let (entering_body, position, direction) = entering.body_at(time);
+        let (ring_body, ring_position, _) = ring.body_at(time);
+        (
+            entering_body.distance(&ring_body),
+            (ring_position - position).dot(direction) > 0.0,
+        )
+    };
+    let mut time = 0.0;
+    while time <= MERGE_HORIZON && entering.travelled(time) <= horizon {
+        let (clearance, ahead) = gap(time);
+        if clearance < MERGE_CLEARANCE {
+            // Bisect for the moment the two bodies first come that close.
+            let (mut open, mut closed) = ((time - MERGE_STEP).max(0.0), time);
+            if open < closed {
+                for _ in 0..6 {
+                    let middle = (open + closed) * 0.5;
+                    if gap(middle).0 < MERGE_CLEARANCE {
+                        closed = middle;
+                    } else {
+                        open = middle;
+                    }
+                }
+            }
+            return Merge::Conflict {
+                travel: ring.travelled(closed),
+                ahead,
+            };
+        }
+        time += MERGE_STEP;
+    }
+    Merge::Clear
+}
+
+/// How far a ring driver can go before it is held up by the traffic on the ring
+/// in front of it (other than the entering driver `entering`).
+fn ring_room(
     world: &World,
-    map: &Map,
     grid: &TransportGrid,
-) -> BTreeMap<VehicleID, (f32, GridHandle)> {
+    route: &PathSampler,
+    ring: VehicleID,
+    entering: VehicleID,
+    actor: &VehicleEnt,
+    junction: IntersectionID,
+) -> f32 {
+    let body = actor.vehicle.kind.width() * 0.5 - VEHICLE_BODY_RADIUS;
+    let mut room = f32::INFINITY;
+    for (handle, _) in grid.query_around(actor.trans.pos.xy(), RING_LOOKAHEAD) {
+        let ColliderOwnerLookup::Owned(TraversalOwner::Vehicle(other)) =
+            grid.collider_owner(world, handle)
+        else {
+            continue;
+        };
+        if other == ring || other == entering {
+            continue;
+        }
+        let Some(leader) = world.vehicles.get(other) else {
+            continue;
+        };
+        // Only drivers that are standing hold the ring driver up for sure.
+        if leader.speed.0.abs() > RING_STANDING
+            || !matches!(
+                leader.it.get_travers().map(|step| step.kind),
+                Some(TraverseKind::Turn(turn)) if turn.parent == junction
+            )
+        {
+            continue;
+        }
+        // Where the leader's body lies along the route, if it lies on it at all.
+        let Some((along, across)) = route.project(leader.trans.pos.xy()) else {
+            continue;
+        };
+        if across <= 2.0 * VEHICLE_BODY_RADIUS && along > 0.0 {
+            let leader_body = leader.vehicle.kind.width() * 0.5 - VEHICLE_BODY_RADIUS;
+            room = room.min(along - leader_body - body - MERGE_CLEARANCE);
+        }
+    }
+    room.max(0.0)
+}
+
+/// The speed a driver builds up to on the ring.
+fn cruising_speed(vehicle: &Vehicle) -> f32 {
+    vehicle.kind.speed_factor() * vehicle.max_speed_multiplier * RING_SPEED
+}
+
+/// What the ring drivers and the entering drivers have to hold back for.
+#[derive(Default)]
+struct RoundaboutHolds {
+    /// Entering drivers, and how far they may still roll before the ring.
+    entries: BTreeMap<VehicleID, (f32, GridHandle)>,
+    /// Entering drivers past their hold line, and how far they may still roll
+    /// before they are in the way of the ring.
+    edges: BTreeMap<VehicleID, (f32, GridHandle)>,
+    /// Ring drivers that give way to an entry let in ahead of them, and how far
+    /// they may still go.
+    ring: BTreeMap<VehicleID, (f32, GridHandle)>,
+    /// For each driver pinched against others it has priority over, the bodies
+    /// it may drive through to get free.
+    released: BTreeMap<VehicleID, Vec<GridHandle>>,
+}
+
+impl RoundaboutHolds {
+    /// The bodies `id` may drive through, because it is pinched against them.
+    fn released(&self, id: VehicleID) -> &[GridHandle] {
+        self.released.get(&id).map_or(&[], Vec::as_slice)
+    }
+
+    /// The closest limit on `id`, as the distance it may still go.
+    fn nearest(&self, id: VehicleID) -> Option<(f32, GridHandle)> {
+        [
+            self.entries.get(&id),
+            self.edges.get(&id),
+            self.ring.get(&id),
+        ]
+        .into_iter()
+        .flatten()
+        .copied()
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+    }
+
+    /// The speed an entering driver must not exceed to stop at its hold line.
+    fn entry_cap(&self, id: VehicleID, deceleration: f32) -> Option<(f32, GridHandle)> {
+        self.entries
+            .get(&id)
+            .map(|&hold| stopping_speed(deceleration, hold))
+    }
+
+    /// The speed a driver on the ring or past its hold line must not exceed to
+    /// give way as asked.
+    fn ring_cap(&self, id: VehicleID, deceleration: f32) -> Option<(f32, GridHandle)> {
+        [
+            self.edges
+                .get(&id)
+                .map(|&hold| stopping_speed(deceleration, hold)),
+            self.ring
+                .get(&id)
+                .map(|&hold| stopping_speed(YIELD_CAP_BRAKING, hold)),
+        ]
+        .into_iter()
+        .flatten()
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+    }
+}
+
+/// The speed from which `braking` stops a driver in the distance that is left.
+fn stopping_speed(braking: f32, (distance, handle): (f32, GridHandle)) -> (f32, GridHandle) {
+    (
+        (2.0 * braking * distance).sqrt().min(distance / DELTA),
+        handle,
+    )
+}
+
+fn roundabout_merge_limits(world: &World, map: &Map, grid: &TransportGrid) -> RoundaboutHolds {
     let entering = map
         .configured_junctions()
         .filter_map(|junction| {
@@ -336,33 +645,112 @@ fn roundabout_merge_limits(
                     let TraverseKind::Turn(turn) = vehicle.it.get_travers()?.kind else {
                         return None;
                     };
-                    (turn.parent == junction).then_some((id, vehicle, turn))
+                    (turn.parent == junction).then_some((id, vehicle, turn, handle))
                 })
         });
-    let mut limits = BTreeMap::new();
-    for (id, vehicle, turn) in entering {
+    let mut holds = RoundaboutHolds::default();
+    // The routes of the drivers on the ring, sampled once however many entries meet them.
+    let mut routes = BTreeMap::<VehicleID, PathSampler>::new();
+    let on_turns = entering.collect::<Vec<_>>();
+    // Two drivers that stand with their bodies in each other's way, each facing
+    // the other, hold each other for ever. The one with the lower ID drives on
+    // through the other, as nothing but that frees them.
+    for &(id, vehicle, turn, _) in &on_turns {
+        if vehicle.speed.0.abs() > CLEAR_SPEED {
+            continue;
+        }
+        let half = vehicle.vehicle.kind.width() * 0.5 - VEHICLE_BODY_RADIUS;
+        let body = |position: Vec3, direction: Vec3, half: f32| {
+            let reach = direction.xy() * half;
+            geom::Segment::new(position.xy() - reach, position.xy() + reach)
+        };
+        let mine = body(vehicle.trans.pos, vehicle.trans.dir, half);
+        for (handle, position) in grid.query_around(vehicle.trans.pos.xy(), PINCH_REACH) {
+            let ColliderOwnerLookup::Owned(TraversalOwner::Vehicle(other)) =
+                grid.collider_owner(world, handle)
+            else {
+                continue;
+            };
+            let Some(actor) = world.vehicles.get(other) else {
+                continue;
+            };
+            let on_ring = matches!(
+                actor.it.get_travers().map(|step| step.kind),
+                Some(TraverseKind::Turn(other_turn)) if other_turn.parent == turn.parent
+            );
+            if other <= id
+                || !on_ring
+                || actor.speed.0.abs() > CLEAR_SPEED
+                || (actor.trans.pos.z - vehicle.trans.pos.z).abs() > 0.65
+            {
+                continue;
+            }
+            let theirs = body(
+                actor.trans.pos,
+                actor.trans.dir,
+                actor.vehicle.kind.width() * 0.5 - VEHICLE_BODY_RADIUS,
+            );
+            let apart = position - vehicle.trans.pos.xy();
+            if mine.distance(&theirs) < 2.0 * VEHICLE_BODY_RADIUS + PINCH_MARGIN
+                && apart.dot(vehicle.trans.dir.xy()) > 0.0
+                && (-apart).dot(actor.trans.dir.xy()) > 0.0
+            {
+                holds.released.entry(id).or_default().push(handle);
+            }
+        }
+    }
+    for &(id, vehicle, turn, my_handle) in &on_turns {
         let half = vehicle.vehicle.kind.width() * 0.5;
         let braking = vehicle.speed.0.powi(2) / (2.0 * vehicle.vehicle.kind.deceleration());
         let staging_space = 2.0 * half + GAP;
-        let Some(entry) = RingEntry::approaching(
+        let approaching = RingEntry::approaching(
             map,
             &vehicle.it,
             &vehicle.trans,
             half - VEHICLE_BODY_RADIUS,
             braking + staging_space + 1.0 + CROSSING_LOOKAHEAD,
-        ) else {
+        );
+        // An entering driver whose nose is on the ring can no longer be held
+        // back, but the ring traffic still gives way to it until it has merged.
+        let Some((merge, entry)) = (match &approaching {
+            Some(entry) => Some((entry.merge, Some(entry))),
+            None => RingEntry::merging(map, &vehicle.it, vehicle.trans.pos, half + MERGE_TAIL)
+                .map(|merge| (merge, None)),
+        }) else {
             continue;
         };
-        let at_merge = entry.distance_to_hold <= braking + staging_space + 1.0;
-        let port = entry.center.xy() + entry.port;
+        let at_merge =
+            entry.is_some_and(|entry| entry.distance_to_hold <= braking + staging_space + 1.0);
+        let port = merge.xy();
+        let own = PathSampler::new(
+            vehicle.trans.pos,
+            vehicle.trans.dir.xy(),
+            vehicle.it.local_path(),
+            Some(merge),
+        );
+        // How far the driver still is from the port, or how far past it.
+        let port_distance = own
+            .landmark
+            .unwrap_or_else(|| -merge.xy().distance(vehicle.trans.pos.xy()));
+        let accel = vehicle.vehicle.kind.acceleration();
         let mut closest = None;
+        let mut edge_hold = None;
+        let edge = entry.is_none().then(|| {
+            RingEntry::distance_to_edge(
+                map,
+                &vehicle.it,
+                &vehicle.trans,
+                half - VEHICLE_BODY_RADIUS,
+            )
+        });
+        let mut yields = Vec::new();
         for (handle, _) in grid.query_around(port, 35.0) {
             let ColliderOwnerLookup::Owned(TraversalOwner::Vehicle(other)) =
                 grid.collider_owner(world, handle)
             else {
                 continue;
             };
-            if other == id {
+            if other == id || holds.released(id).contains(&handle) {
                 continue;
             }
             let actor = &world.vehicles[other];
@@ -381,14 +769,14 @@ fn roundabout_merge_limits(
                 other_half - VEHICLE_BODY_RADIUS,
                 f32::INFINITY,
             ) {
+                let Some(entry) = entry else {
+                    continue;
+                };
                 // Only one driver from the converging entry lanes can use the port.
                 if !at_merge
                     || matches!(other_step.kind, TraverseKind::Turn(other_turn) if other_turn.src == turn.src)
                     || !other_entry.port.is_close(entry.port, 2.8)
-                    || (
-                        ordered_float::OrderedFloat(other_entry.distance_to_port),
-                        other,
-                    ) >= (ordered_float::OrderedFloat(entry.distance_to_port), id)
+                    || merge_order(&other_entry, other) >= merge_order(entry, id)
                 {
                     continue;
                 }
@@ -406,76 +794,98 @@ fn roundabout_merge_limits(
                 }
                 continue;
             }
-            // Ring traffic has priority over our entry, also where its exit
-            // runs head-on along the lane we would otherwise stop in.
-            if let Some((mine, theirs)) = path_crossing(
-                &vehicle.it,
-                &vehicle.trans,
-                half - VEHICLE_BODY_RADIUS,
-                &actor.it,
-                actor.trans.pos,
-                entry.distance_to_hold,
-                2.0 * VEHICLE_BODY_RADIUS + GAP,
-            ) {
-                // A nose already inside the clearance is committed to the crossing.
-                let hold = (mine - 0.15).max(0.0);
-                if mine > 0.0
-                    && theirs <= actor.speed.0.max(CROSSING_MIN_SPEED) * CROSSING_HORIZON
-                    && closest.is_none_or(|(previous, _)| hold < previous)
-                {
-                    closest = Some((hold, handle));
+            if let Some(entry) = entry {
+                // Ring traffic has priority over our entry, also where its exit
+                // runs head-on along the lane we would otherwise stop in.
+                if let Some((mine, theirs)) = path_crossing(
+                    &vehicle.it,
+                    &vehicle.trans,
+                    half - VEHICLE_BODY_RADIUS,
+                    &actor.it,
+                    actor.trans.pos,
+                    entry.distance_to_hold,
+                    2.0 * VEHICLE_BODY_RADIUS + GAP,
+                ) {
+                    // A nose already inside the clearance is committed to the crossing.
+                    let hold = (mine - 0.15).max(0.0);
+                    if mine > 0.0
+                        && theirs <= actor.speed.0.max(CROSSING_MIN_SPEED) * CROSSING_HORIZON
+                        && closest.is_none_or(|(previous, _)| hold < previous)
+                    {
+                        closest = Some((hold, handle));
+                    }
                 }
-            }
-            if !at_merge {
-                continue;
-            }
-            let mut from = actor.trans.pos;
-            let outward = from.xy() - entry.center.xy();
-            if actor.speed.0 > 2.0
-                && (outward.mag() - entry.port.mag()).abs() < 0.3
-                && actor.trans.dir.xy().dot(-outward.perpendicular()) > 0.7 * outward.mag()
-            {
-                let signed_distance = outward.angle(entry.port) * entry.port.mag();
-                let accel = vehicle.vehicle.kind.acceleration();
-                let speed = vehicle.speed.0;
-                let arrival = 2.0 * entry.distance_to_port
-                    / (speed + (speed * speed + 2.0 * accel * entry.distance_to_port).sqrt());
-                if signed_distance < 0.0
-                    && -signed_distance + actor.speed.0 * (arrival - 0.35).max(0.0)
-                        > half + other_half + GAP
-                {
+                if !at_merge {
                     continue;
                 }
             }
-            let mut reach = (actor.speed.0 * 1.05).max(4.0) + other_half;
-            let zone = half + 2.0;
-            let mut occupied = port.is_close(from.xy(), zone);
-            for &to in actor.it.local_path().iter().rev().take(256) {
-                let offset = to - from;
-                let end = from + offset.cap_magnitude(reach);
-                if Segment3::new(from, end)
-                    .flatten()
-                    .project(port)
-                    .is_close(port, zone)
-                {
-                    occupied = true;
-                    break;
+            let route = routes.entry(other).or_insert_with(|| {
+                PathSampler::new(
+                    actor.trans.pos,
+                    actor.trans.dir.xy(),
+                    actor.it.local_path(),
+                    None,
+                )
+            });
+            let outcome = merge_outcome(
+                &Mover {
+                    path: &own,
+                    speed: vehicle.speed.0,
+                    accel,
+                    top_speed: cruising_speed(&vehicle.vehicle),
+                    body: half - VEHICLE_BODY_RADIUS,
+                    room: f32::INFINITY,
+                },
+                port_distance,
+                &Mover {
+                    path: route,
+                    speed: actor.speed.0,
+                    accel: actor.vehicle.kind.acceleration(),
+                    top_speed: cruising_speed(&actor.vehicle),
+                    body: other_half - VEHICLE_BODY_RADIUS,
+                    room: ring_room(world, grid, route, other, id, actor, turn.parent),
+                },
+            );
+            let Merge::Conflict { travel, ahead } = outcome else {
+                continue;
+            };
+            let room = travel - YIELD_MARGIN;
+            let can_stop = room >= actor.speed.0.max(0.0).powi(2) / (2.0 * YIELD_BRAKING);
+            match entry {
+                // An entering driver that can still wait does, for a ring driver
+                // in its way or one that cannot be asked to hold back.
+                Some(entry) if ahead || !can_stop => {
+                    if closest.is_none_or(|(previous, _)| entry.distance_to_hold < previous) {
+                        closest = Some((entry.distance_to_hold, handle));
+                    }
                 }
-                reach -= offset.mag();
-                if reach <= 0.0 {
-                    break;
+                // One that is past its hold line waits at the edge of the ring if
+                // it can, rather than drive into the ring driver's way.
+                None if (ahead || !can_stop) && edge.flatten().is_some() => {
+                    let edge = edge.flatten().unwrap_or_default();
+                    if edge_hold.is_none_or(|(previous, _)| edge < previous) {
+                        edge_hold = Some((edge, handle));
+                    }
                 }
-                from = to;
+                _ if can_stop => yields.push((other, room)),
+                _ => {}
             }
-            if occupied && closest.is_none_or(|(previous, _)| entry.distance_to_hold < previous) {
-                closest = Some((entry.distance_to_hold, handle));
-            }
+        }
+        if let Some(limit) = edge_hold {
+            holds.edges.insert(id, limit);
         }
         if let Some(limit) = closest {
-            limits.insert(id, limit);
+            holds.entries.insert(id, limit);
+        } else if edge_hold.is_none() {
+            for (other, distance) in yields {
+                let hold = holds.ring.entry(other).or_insert((distance, my_handle));
+                if distance < hold.0 {
+                    *hold = (distance, my_handle);
+                }
+            }
         }
     }
-    limits
+    holds
 }
 
 pub fn vehicle_decision_system(world: &mut World, resources: &mut Resources) {
@@ -524,6 +934,7 @@ pub fn vehicle_decision_system(world: &mut World, resources: &mut Resources) {
                 &mut entity.vehicle,
                 &collider,
                 area,
+                merge_limits.released(id),
             )
         } else {
             vehicle_decision_traced::<false>(
@@ -537,18 +948,25 @@ pub fn vehicle_decision_system(world: &mut World, resources: &mut Resources) {
                 &mut entity.vehicle,
                 &collider,
                 area,
+                merge_limits.released(id),
             );
             None
         };
-        if let Some(&(distance, blocker)) = matches!(area, RoundaboutArea::Ring(_))
-            .then(|| merge_limits.get(&id))
-            .flatten()
-        {
-            let braking = (2.0 * entity.vehicle.kind.deceleration() * distance).sqrt();
-            let cap = braking.min(distance / DELTA);
-            if entity.speed.0 > cap {
-                entity.speed.0 = cap;
-                hold = Some(QueueHoldReason::Conflict(Some(blocker)));
+        if matches!(area, RoundaboutArea::Ring(_)) {
+            let deceleration = entity.vehicle.kind.deceleration();
+            if let Some((cap, blocker)) = merge_limits.entry_cap(id, deceleration) {
+                if entity.speed.0 > cap {
+                    entity.speed.0 = cap;
+                    hold = Some(QueueHoldReason::Conflict(Some(blocker)));
+                }
+            }
+            // Ring traffic asked to give way, and a driver kept off the ring after
+            // its hold line, stop as the hold line does.
+            if let Some((cap, blocker)) = merge_limits.ring_cap(id, deceleration) {
+                if entity.speed.0 > cap {
+                    entity.speed.0 = cap;
+                    hold = Some(QueueHoldReason::Conflict(Some(blocker)));
+                }
             }
         }
         if let Some(reason) = hold.filter(|_| watched) {
@@ -572,7 +990,19 @@ pub fn vehicle_decision(
     collider: &Transporter,
 ) {
     let area = RoundaboutArea::at(map, it, trans.pos);
-    vehicle_decision_traced::<false>(map, time, cow, me, it, trans, kin, vehicle, collider, area);
+    vehicle_decision_traced::<false>(
+        map,
+        time,
+        cow,
+        me,
+        it,
+        trans,
+        kin,
+        vehicle,
+        collider,
+        area,
+        &[],
+    );
 }
 
 fn vehicle_decision_traced<const OBSERVE: bool>(
@@ -586,6 +1016,7 @@ fn vehicle_decision_traced<const OBSERVE: bool>(
     vehicle: &mut Vehicle,
     collider: &Transporter,
     area: RoundaboutArea,
+    released: &[GridHandle],
 ) -> Option<QueueHoldReason> {
     let (_, own_state) = grid.get(collider.0).expect("Handle not in transport grid");
     let ((desired_speed, desired_dir), reason) = if matches!(
@@ -606,8 +1037,9 @@ fn vehicle_decision_traced<const OBSERVE: bool>(
             grid.query_around(trans.pos.xy(), 12.0 + danger_length),
             |handle| {
                 let state = grid.get(handle).expect("Handle not in transport grid").1;
-                (OBSERVE.then_some(handle), state)
+                ((OBSERVE || !released.is_empty()).then_some(handle), state)
             },
+            released,
         )
     } else {
         ((0.0, Vec3::ZERO), None)
@@ -853,6 +1285,7 @@ pub fn calc_decision<'a>(
         RoundaboutArea::at(map, it, trans.pos),
         neighs.map(|(pos, state)| (state, pos)),
         |state| (None, state),
+        &[],
     )
     .0
 }
@@ -868,6 +1301,7 @@ fn calc_decision_traced<'a, N>(
     area: RoundaboutArea,
     neighs: impl Iterator<Item = (N, Vec2)>,
     resolve: impl FnMut(N) -> (Option<GridHandle>, &'a TransportState),
+    released: &[GridHandle],
 ) -> ((f32, Vec3), Option<QueueHoldReason>) {
     let default_return = ((0.0, trans.dir), Some(QueueHoldReason::Unknown));
     if vehicle.wait_time > 0.0 {
@@ -909,6 +1343,7 @@ fn calc_decision_traced<'a, N>(
         neighs,
         resolve,
         stopping_threshold.min(stopped_gap),
+        released,
     );
 
     let position = trans.pos;
@@ -1017,11 +1452,40 @@ const CROSSING_LOOKAHEAD: f32 = 24.0;
 // An entering driver yields to ring traffic that reaches its path within this time.
 const CROSSING_HORIZON: f32 = 3.0;
 const CROSSING_MIN_SPEED: f32 = 2.0;
-// A driver heading this squarely at the ring, faster than this and within this
-// reach of it, is merging.
-const MERGING_COS: f32 = 0.6;
-const MERGING_SPEED: f32 = 0.5;
-const MERGING_REACH: f32 = 8.0;
+// How far from the circulating lane's centre an entering nose stays out of
+// the way of the traffic on it.
+const RING_EDGE: f32 = 2.0 * VEHICLE_BODY_RADIUS + GAP;
+// A driver this close to its hold line is waiting at it.
+const MERGE_WAITING: f32 = 0.5;
+// A ring driver this slow is standing.
+const RING_STANDING: f32 = 1.0;
+// How far ahead of a ring driver the traffic that can hold it up is looked for.
+const RING_LOOKAHEAD: f32 = 20.0;
+// How far ahead, in seconds, an entering driver looks for ring traffic.
+const MERGE_HORIZON: f32 = 6.0;
+const MERGE_STEP: f32 = 0.1;
+// Speed a driver aims for on the ring, before its kind and temper.
+const RING_SPEED: f32 = 9.0;
+// How close two bodies may come while one merges in front of the other.
+const MERGE_CLEARANCE: f32 = 2.0 * VEHICLE_BODY_RADIUS + GAP * 0.5;
+// How far past its port an entering body is looked after.
+const MERGE_TAIL: f32 = 3.0;
+// The braking an entering driver counts on from the ring traffic it merges in
+// front of, and what that traffic is asked to hold to.
+const YIELD_BRAKING: f32 = 5.0;
+const YIELD_MARGIN: f32 = 1.0;
+const YIELD_CAP_BRAKING: f32 = 4.0;
+// How much further than the bodies' reach a driver keeps from a vehicle that stands.
+const STOPPED_CLEARANCE: f32 = 0.2;
+// How far round a stopped driver the bodies pinched against it are looked for.
+const PINCH_REACH: f32 = 12.0;
+// Bodies this close beyond touching, facing each other, are pinched: their
+// swept paths block each other too.
+const PINCH_MARGIN: f32 = 1.0;
+// Fastest a vehicle may pull free of a body that already touches its own.
+const CLEAR_SPEED: f32 = 1.6;
+// How far ahead of itself it checks that it is not closing in.
+const CLEAR_LOOKAHEAD: f32 = 0.08;
 
 #[derive(Clone, Copy)]
 enum RoundaboutArea {
@@ -1180,11 +1644,29 @@ impl RoundaboutArea {
 struct RingEntry {
     center: Vec3,
     port: Vec2,
+    /// Where the entry joins the circulating lane.
+    merge: Vec3,
     distance_to_hold: f32,
     distance_to_port: f32,
 }
 
 impl RingEntry {
+    /// The point where this driver joins the circulating lane, for a driver that
+    /// is on its way in, or that has just merged and still has its tail across
+    /// the ring lane (within `tail` of the point).
+    fn merging(map: &Map, it: &Itinerary, position: Vec3, tail: f32) -> Option<Vec3> {
+        let TraverseKind::Turn(id) = it.get_travers()?.kind else {
+            return None;
+        };
+        let intersection = map.get(id.parent)?;
+        let ring = intersection.roundabout_geometry()?;
+        let turn = intersection.raw_turn(id)?;
+        let merge = turn.points.as_slice()[junction_admission::roundabout_merge_index(turn, ring)];
+        // The arc join disappears from the itinerary once the driver has merged.
+        (it.local_path().contains(&merge) || merge.xy().is_close(position.xy(), tail))
+            .then_some(merge)
+    }
+
     fn approaching(
         map: &Map,
         it: &Itinerary,
@@ -1209,68 +1691,132 @@ impl RingEntry {
         if !path.contains(&merge) {
             return None;
         }
-        let mut distance = 0.0;
-        let mut from = trans.pos;
-        for &to in path.iter().rev() {
-            let delta = to - from;
-            let length = delta.mag();
-            let Some(direction) = delta.try_normalize() else {
-                continue;
-            };
-            let body = from + direction * bumper;
-            let radial = body.xy() - ring.center.xy();
-            let tangent = direction.xy();
-            // Find where the oriented nose first reaches the circulating
-            // lane's clearance envelope along this straight piece.
-            let along = radial.dot(tangent);
-            let cross = along * along - tangent.mag2() * (radial.mag2() - keep_clear * keep_clear);
-            if cross >= 0.0 {
-                let entry = (-along - cross.sqrt()) / tangent.mag2();
-                if entry <= length && (entry >= 0.0 || radial.mag() <= keep_clear) {
-                    let distance_to_hold = (distance + entry.max(0.0) - 0.08).max(0.0);
-                    return (distance_to_hold <= reach).then_some(Self {
-                        center: ring.center,
-                        port: merge.xy() - ring.center.xy(),
-                        distance_to_hold,
-                        distance_to_port: merge.xy().distance(trans.pos.xy()),
-                    });
-                }
-            }
-            distance += length;
-            if distance > reach || to == merge {
-                break;
-            }
-            from = to;
+        let distance_to_hold = nose_distance_to_radius(
+            ring.center,
+            path,
+            trans.pos,
+            bumper,
+            keep_clear,
+            reach,
+            Some(merge),
+        )?;
+        Some(Self {
+            center: ring.center,
+            port: merge.xy() - ring.center.xy(),
+            merge,
+            distance_to_hold,
+            distance_to_port: merge.xy().distance(trans.pos.xy()),
+        })
+    }
+
+    /// How far a driver whose nose is inside the hold line but not yet on the
+    /// circulating lane still has to go before its nose reaches the lane's edge.
+    fn distance_to_edge(map: &Map, it: &Itinerary, trans: &Transform, bumper: f32) -> Option<f32> {
+        let TraverseKind::Turn(id) = it.get_travers()?.kind else {
+            return None;
+        };
+        let ring = map.get(id.parent)?.roundabout_geometry()?;
+        let edge = ring.radius + RING_EDGE;
+        let nose = trans.pos + trans.dir * bumper;
+        if nose.xy().distance(ring.center.xy()) < edge {
+            return None;
         }
-        None
+        nose_distance_to_radius(
+            ring.center,
+            it.local_path(),
+            trans.pos,
+            bumper,
+            edge,
+            f32::INFINITY,
+            None,
+        )
     }
 }
 
-/// How far ahead of a driver rolling in towards the ring its body is about to be.
-fn merging_reach(ring: RoundaboutGeometry, position: Vec2, other: &TransportState) -> f32 {
-    let from_ring = position - ring.center.xy();
-    let outward = from_ring.mag() - ring.radius;
-    let inbound = from_ring
-        .try_normalize()
-        .is_some_and(|radial| other.dir.dot(-radial) > MERGING_COS);
-    if inbound && other.speed > MERGING_SPEED && (0.0..MERGING_REACH).contains(&outward) {
-        outward
+/// How far along `path` the oriented nose first reaches the circle of `radius`
+/// round `center`, if that is within `reach`; zero when it is inside already.
+fn nose_distance_to_radius(
+    center: Vec3,
+    path: &[Vec3],
+    position: Vec3,
+    bumper: f32,
+    radius: f32,
+    reach: f32,
+    stop: Option<Vec3>,
+) -> Option<f32> {
+    let mut distance = 0.0;
+    let mut from = position;
+    for &to in path.iter().rev() {
+        let delta = to - from;
+        let length = delta.mag();
+        let Some(direction) = delta.try_normalize() else {
+            continue;
+        };
+        let body = from + direction * bumper;
+        let radial = body.xy() - center.xy();
+        let tangent = direction.xy();
+        // Find where the oriented nose first reaches the circulating
+        // lane's clearance envelope along this straight piece.
+        let along = radial.dot(tangent);
+        let cross = along * along - tangent.mag2() * (radial.mag2() - radius * radius);
+        if cross >= 0.0 {
+            let entry = (-along - cross.sqrt()) / tangent.mag2();
+            if entry <= length && (entry >= 0.0 || radial.mag() <= radius) {
+                let found = (distance + entry.max(0.0) - 0.08).max(0.0);
+                return (found <= reach).then_some(found);
+            }
+        }
+        distance += length;
+        if distance > reach || stop == Some(to) {
+            break;
+        }
+        from = to;
+    }
+    None
+}
+
+/// How much of its own stopping distance a vehicle ahead gives the driver
+/// behind it. Held back at the end of its turn, it can stop dead there, so a
+/// leader only covers the distance it still has to go.
+fn leader_credit(
+    it: &Itinerary,
+    vehicle: &Vehicle,
+    position: Vec2,
+    leader: &TransportState,
+    cos_direction_angle: f32,
+) -> f32 {
+    let rolling =
+        leader.speed.powi(2) * cos_direction_angle.max(0.0) / (2.0 * vehicle.kind.deceleration());
+    let Some(end) = it.local_path().first() else {
+        return rolling;
+    };
+    let to_end = end.xy() - position;
+    if to_end.dot(leader.dir) > 0.0 {
+        rolling.min((to_end.mag() - leader.radius).max(0.0))
     } else {
-        0.0
+        rolling
     }
 }
 
 /// Bodies already closer than the clearance hold each other for ever when every
-/// contact counts as a block. Let a vehicle move on, provided its next step does
-/// not push its body any closer to the footprint the other vehicle sweeps.
-fn can_clear_contact(it: &Itinerary, trans: &Transform, bumper: f32, footprint: Segment3) -> bool {
-    if (footprint.src.z - trans.pos.z).abs() > 0.65 {
+/// contact counts as a block. A vehicle creeping at walking pace may pull free of
+/// the body it already touches, provided its next step does not push its own
+/// body any closer to it. The other vehicle's predicted sweep never releases:
+/// only bodies in contact now do.
+fn can_clear_contact(
+    it: &Itinerary,
+    trans: &Transform,
+    bumper: f32,
+    speed: f32,
+    other: Segment3,
+) -> bool {
+    if speed > CLEAR_SPEED || (other.src.z - trans.pos.z).abs() > 0.65 {
         return false;
     }
     let body = trans.dir * bumper;
     let current = Segment3::new(trans.pos - body, trans.pos + body).flatten();
-    let footprint = footprint.flatten();
-    let gap = current.distance(&footprint);
+    let other = other.flatten();
+    let gap = current.distance(&other);
     if gap > 2.0 * VEHICLE_BODY_RADIUS {
         return false;
     }
@@ -1280,11 +1826,13 @@ fn can_clear_contact(it: &Itinerary, trans: &Transform, bumper: f32, footprint: 
     else {
         return false;
     };
+    // The step it is about to take, however slowly it creeps.
+    let step = step.xy() * (speed * DELTA).max(CLEAR_LOOKAHEAD);
     let next = geom::Segment {
-        src: current.src + step.xy() * 0.08,
-        dst: current.dst + step.xy() * 0.08,
+        src: current.src + step,
+        dst: current.dst + step,
     };
-    next.distance(&footprint) + 0.0001 >= gap
+    next.distance(&other) + 0.0001 >= gap
 }
 
 fn braking_path_conflicts(
@@ -1370,6 +1918,7 @@ fn calc_front_dist<'a, N>(
     neighs: impl Iterator<Item = (N, Vec2)>,
     mut resolve: impl FnMut(N) -> (Option<GridHandle>, &'a TransportState),
     cutoff: f32,
+    released: &[GridHandle],
 ) -> (f32, u64, QueueHoldReason) {
     if matches!(area, RoundaboutArea::Ordinary) {
         calc_front_dist_ordinary(vehicle, trans, self_obj, it, neighs, resolve, cutoff)
@@ -1386,6 +1935,7 @@ fn calc_front_dist<'a, N>(
                 (handle, pos, state)
             }),
             cutoff,
+            released,
         )
     }
 }
@@ -1491,6 +2041,7 @@ fn calc_front_dist_at_roundabout<'a>(
     area: RoundaboutArea,
     mut neighs: impl Iterator<Item = (Option<GridHandle>, Vec2, &'a TransportState)>,
     cutoff: f32,
+    released: &[GridHandle],
 ) -> (f32, u64, QueueHoldReason) {
     let position = trans.pos;
     let direction = trans.dir;
@@ -1520,7 +2071,9 @@ fn calc_front_dist_at_roundabout<'a>(
     let bumper = my_radius - VEHICLE_BODY_RADIUS;
     // Collision avoidance
     let early = neighs.try_for_each(|(handle, his_pos, nei_physics_obj)| {
-        if (nei_physics_obj.height - position.z).abs() > 5.0 {
+        if (nei_physics_obj.height - position.z).abs() > 5.0
+            || handle.is_some_and(|handle| released.contains(&handle))
+        {
             return ControlFlow::Continue(());
         }
         let towards_vec: Vec2 = his_pos - pos2;
@@ -1580,17 +2133,16 @@ fn calc_front_dist_at_roundabout<'a>(
             // along our route instead of intersecting the two heading rays.
             let body = (nei_physics_obj.dir * (nei_physics_obj.radius - VEHICLE_BODY_RADIUS)).z0();
             let opposed = cos_direction_angle < OPPOSED_HEADING;
-            // An oncoming vehicle keeps rolling until it stops, and a driver
-            // rolling in towards the ring reaches its lane next.
+            // An oncoming vehicle keeps rolling until it stops.
             let rolling = if opposed {
                 nei_physics_obj.speed.powi(2) / (2.0 * vehicle.kind.deceleration())
             } else {
                 0.0
             };
-            let merging = ring.map_or(0.0, |ring| merging_reach(ring, his_pos, nei_physics_obj));
+            let current = Segment3::new(pedestrian - body, pedestrian + body);
             let footprint = Segment3::new(
-                pedestrian - body,
-                pedestrian + body + (nei_physics_obj.dir * rolling.max(merging)).z0(),
+                current.src,
+                current.dst + (nei_physics_obj.dir * rolling).z0(),
             );
             (braking_path_conflicts(
                 map,
@@ -1598,19 +2150,36 @@ fn calc_front_dist_at_roundabout<'a>(
                 trans,
                 bumper,
                 (braking_distance
-                    - nei_physics_obj.speed.powi(2) * cos_direction_angle.max(0.0)
-                        / (2.0 * vehicle.kind.deceleration()))
+                    - leader_credit(it, vehicle, his_pos, nei_physics_obj, cos_direction_angle))
                 .max(0.0),
                 footprint,
                 // Oncoming vehicles pass in the neighbouring lane and may graze
                 // the swept clearance, never by more than the overlap tolerance.
-                2.0 * VEHICLE_BODY_RADIUS - if opposed { BODY_OVERLAP_TOLERANCE } else { 0.0 },
-            ) && !can_clear_contact(it, trans, bumper, footprint))
+                2.0 * VEHICLE_BODY_RADIUS - if opposed { BODY_OVERLAP_TOLERANCE } else { 0.0 }
+                    + if nei_physics_obj.speed < STOPPED_SPEED {
+                        STOPPED_CLEARANCE
+                    } else {
+                        0.0
+                    },
+            ) && !can_clear_contact(it, trans, bumper, speed, current))
             .then_some(0.0)
         } else if in_front_cone {
             let moving_leader = if local_arm && is_vehicle {
-                nei_physics_obj.speed.powi(2) * cos_direction_angle.max(0.0)
-                    / (2.0 * vehicle.kind.deceleration())
+                let rolling = nei_physics_obj.speed.powi(2) * cos_direction_angle.max(0.0)
+                    / (2.0 * vehicle.kind.deceleration());
+                // A leader rolling up to the ring can be held at the mouth at any
+                // moment, so it only covers the distance it still has to go.
+                match area {
+                    RoundaboutArea::Arm {
+                        end,
+                        near_end: true,
+                        ..
+                    } => rolling.min(
+                        ((end.xy() - his_pos).dot(nei_physics_obj.dir) - nei_physics_obj.radius)
+                            .max(0.0),
+                    ),
+                    _ => rolling,
+                }
             } else {
                 0.0
             };
@@ -1681,6 +2250,36 @@ fn p7_cutoff_detects_a_cycle_of_stationary_vehicle_blockers() {
 
     sim.world_mut_unchecked().vehicles[ids[0]].speed.0 = 2.0;
     assert!(movement_cycles_at_cutoff(sim).is_empty());
+}
+
+// A vehicle pulls free of a body only when the two are touching now, it is
+// creeping and its next step does not close in: a body that is merely about to
+// be reached by the other's swept path keeps it braking.
+#[cfg(test)]
+#[test]
+fn contact_is_released_only_between_touching_bodies_at_creeping_speed() {
+    use geom::vec3;
+
+    let bumper = 1.25;
+    let trans = Transform::new_dir(vec3(0.0, 0.0, 0.0), vec3(1.0, 0.0, 0.0));
+    let it = Itinerary::simple(vec![vec3(10.0, 0.0, 0.0)]);
+    // A body lying across the way, `along` metres ahead (behind when negative).
+    let across = |along: f32| Segment3::new(vec3(along, -bumper, 0.0), vec3(along, bumper, 0.0));
+    // Touching ahead: the next step would only sink deeper.
+    assert!(!can_clear_contact(&it, &trans, bumper, 0.5, across(2.5)));
+    // Touching behind: stepping on pulls free.
+    assert!(can_clear_contact(&it, &trans, bumper, 0.5, across(-2.5)));
+    // The same at more than a creep: not released.
+    assert!(!can_clear_contact(
+        &it,
+        &trans,
+        bumper,
+        CLEAR_SPEED + 0.3,
+        across(-2.5)
+    ));
+    // Apart: a body that is not touching is never released, whichever way it lies.
+    assert!(!can_clear_contact(&it, &trans, bumper, 0.5, across(-4.5)));
+    assert!(!can_clear_contact(&it, &trans, bumper, 0.5, across(4.5)));
 }
 
 #[cfg(test)]

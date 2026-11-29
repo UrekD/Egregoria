@@ -11,6 +11,12 @@ use std::collections::BTreeSet;
 
 use crate::transportation::junction_admission::roundabout_exit_storage;
 
+/// How far apart a lane's entry and exit paths must stay on a ring: two vehicle
+/// bodies and a gap.
+pub const ROUNDABOUT_PATH_CLEARANCE: f32 = 2.0
+    * crate::transportation::junction_admission::VEHICLE_BODY_RADIUS
+    + crate::transportation::junction_admission::GAP;
+
 new_key_type! {
     pub struct IntersectionID;
 }
@@ -400,6 +406,17 @@ impl Intersection {
 
     pub fn roundabout_geometry(&self) -> Option<RoundaboutGeometry> {
         self.roundabout_layout
+    }
+
+    /// The least distance between the path a lane takes into the ring and the
+    /// path a lane takes out of it, for the longest vehicle there is: those
+    /// paths cannot be used by two vehicles at once where they come closer than
+    /// two bodies and a gap. `None` when the junction is no ring.
+    pub fn roundabout_path_clearance(&self) -> Option<f32> {
+        self.roundabout_layout?;
+        let longest = crate::transportation::VehicleKind::Bus.width() * 0.5
+            - crate::transportation::junction_admission::VEHICLE_BODY_RADIUS;
+        Some(RoundaboutGeometry::path_clearance(self.turns(), longest))
     }
 
     pub(crate) fn has_rail_arm(&self, roads: &Roads) -> bool {

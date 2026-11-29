@@ -4,7 +4,8 @@ use yakui::{
 };
 
 use goryak::{on_secondary_container, padxy, primary_image_button, textc};
-use simulation::map::LightPolicy;
+use simulation::map::{LightPolicy, RoundaboutPolicy};
+use simulation::Simulation;
 
 use crate::gui::hud::toolbox;
 use crate::gui::hud::toolbox::select_triangle;
@@ -12,7 +13,7 @@ use crate::gui::roadeditor::RoadEditorResource;
 use crate::gui::textures::UiTextures;
 use crate::uiworld::UiWorld;
 
-pub fn roadedit_properties(uiw: &UiWorld) {
+pub fn roadedit_properties(uiw: &UiWorld, sim: &Simulation) {
     let state = &mut *uiw.write::<RoadEditorResource>();
     let Some(ref mut v) = state.inspect else {
         padxy(12.0, 8.0, || {
@@ -98,9 +99,19 @@ pub fn roadedit_properties(uiw: &UiWorld) {
                 });
             }
 
+            // A ring is only as small as the roads that meet at it allow.
+            let arms = sim
+                .map()
+                .get(v.id)
+                .map_or(0, |junction| junction.roads.len());
+            let minimum = RoundaboutPolicy::min_radius(arms);
             if has_roundabout != v.turn_policy.roundabout.is_some() {
                 v.turn_policy.roundabout = if has_roundabout {
-                    Some(Default::default())
+                    let default = RoundaboutPolicy::default();
+                    Some(RoundaboutPolicy {
+                        radius: minimum
+                            .map_or(default.radius, |minimum| default.radius.max(minimum)),
+                    })
                 } else {
                     None
                 };
@@ -109,6 +120,17 @@ pub fn roadedit_properties(uiw: &UiWorld) {
 
             if let Some(ref mut roundabout) = v.turn_policy.roundabout {
                 state.dirty |= toolbox::updown_value(&mut roundabout.radius, 2.0, "m");
+                roundabout.radius = roundabout.radius.clamp(
+                    minimum.unwrap_or(RoundaboutPolicy::MAX_RADIUS),
+                    RoundaboutPolicy::MAX_RADIUS,
+                );
+                textc(
+                    on_secondary_container(),
+                    match minimum {
+                        Some(minimum) => format!("At least {minimum:.0} m for {arms} roads"),
+                        None => format!("No radius fits {arms} roads"),
+                    },
+                );
             }
         });
     });

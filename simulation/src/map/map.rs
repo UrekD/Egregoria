@@ -955,6 +955,19 @@ impl Map {
             .clone();
         let changed_roundabout = next.turn_policy.roundabout != turn.roundabout;
         self.check_junction_edit(id, changed_roundabout)?;
+        // A ring that is already there stays as it is; one that is asked for
+        // must be big enough for the roads that meet at it.
+        if let Some(policy) = turn
+            .roundabout
+            .filter(|_| changed_roundabout && next.roads.len() > 1)
+        {
+            let minimum = super::RoundaboutPolicy::min_radius(next.roads.len());
+            if minimum.is_none_or(|minimum| policy.radius < minimum) {
+                return Err(ConnectionError::RoundaboutTooSmall(
+                    minimum.map_or(0, |minimum| minimum.ceil() as u16),
+                ));
+            }
+        }
         next.turn_policy = turn;
         next.light_policy = light;
         if changed_roundabout

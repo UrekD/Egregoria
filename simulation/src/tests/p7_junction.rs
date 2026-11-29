@@ -912,6 +912,19 @@ fn roundabout_fixture_with_parking(
     slope: bool,
     parking: bool,
 ) -> (TestCtx, IntersectionID, Vec<Vec3>) {
+    roundabout_fixture_with_lanes(directions, radius, slope, parking, |arm| {
+        1 + (arm % 3) as u32
+    })
+}
+
+/// A ring whose arm `i` carries `lanes(i)` lanes each way.
+fn roundabout_fixture_with_lanes(
+    directions: &[f32],
+    radius: f32,
+    slope: bool,
+    parking: bool,
+    lanes: impl Fn(usize) -> u32,
+) -> (TestCtx, IntersectionID, Vec<Vec3>) {
     use crate::map::{LanePatternBuilder, MapProject, ProjectFilter, RoundaboutPolicy};
     use geom::Radians;
 
@@ -928,7 +941,7 @@ fn roundabout_fixture_with_parking(
             MapProject::ground(end),
             None,
             &LanePatternBuilder::new()
-                .n_lanes(1 + (i % 3) as u32)
+                .n_lanes(lanes(i))
                 .parking(parking)
                 .build(),
         )
@@ -2520,6 +2533,7 @@ fn roundabout_hotfix_four_arm_mixed_traffic_soak() {
     const OBSERVE_PERIOD: u64 = 25;
     const STOP_WINDOW: u64 = prototypes::TICKS_PER_MINUTE;
     const SOAK_TICKS: u64 = 160_000;
+    // No vehicle may stand longer than five game minutes.
     const MAX_VEHICLE_STOP: u64 = 5 * STOP_WINDOW;
     let mut arrived_cars = 0;
     let mut arrived_walkers = 0;
@@ -2536,6 +2550,7 @@ fn roundabout_hotfix_four_arm_mixed_traffic_soak() {
     let mut last_car_arrival = 0;
     let mut worst_stop = None;
     let mut deepest_overlap = (f32::MIN, 0, None);
+    let mut overlap_pair = [String::new(), String::new()];
     eprintln!(
         "approaches={:?}",
         driving
@@ -2683,6 +2698,7 @@ fn roundabout_hotfix_four_arm_mixed_traffic_soak() {
         if let Some((sunk, a, b)) = deepest_vehicle_overlap(&ctx.g) {
             if sunk > deepest_overlap.0 {
                 deepest_overlap = (sunk, tick, Some((a, b)));
+                overlap_pair = [a, b].map(|id| describe_vehicle(&ctx.g, id));
             }
         }
         // Measure physical progress from the approach through the receiving
@@ -2722,6 +2738,10 @@ fn roundabout_hotfix_four_arm_mixed_traffic_soak() {
                 eprintln!("delay tick={tick} car={id:?} pose={position:?} traversal={:?} next={:?} hold={reason:?} other={other:?} speed={}", car.it.get_travers(), car.it.get_route().and_then(|route| route.reversed_route.last()), car.speed.0);
             }
         }
+        if current_vehicle_stop > 6 * MAX_VEHICLE_STOP {
+            // Locked: the rest of the run would only prove it again.
+            break;
+        }
         if tick % OBSERVE_PERIOD != 0 {
             continue;
         }
@@ -2758,10 +2778,15 @@ fn roundabout_hotfix_four_arm_mixed_traffic_soak() {
             break;
         }
     }
-    eprintln!("deepest body overlap {deepest_overlap:?}");
+    eprintln!(
+        "deepest body overlap {deepest_overlap:?}\n  {}\n  {}",
+        overlap_pair[0], overlap_pair[1]
+    );
     eprintln!("peak active {peak_traffic}, longest vehicle stop {longest_vehicle_stop}, longest carriageway walker stop {longest_walker_stop}, longest active clear ticks {longest_active_clear}, final clear ticks {clear_ticks}");
-    eprintln!("arrived_cars={arrived_cars} arrived_walkers={arrived_walkers} last_car_arrival_tick={last_car_arrival} cars_per_game_hour={:.2} cars_stopped_over_five_minutes={}",
-        arrived_cars as f64 * prototypes::TICKS_PER_HOUR as f64 / last_car_arrival as f64, stuck_cars.len());
+    let cars_per_game_hour =
+        arrived_cars as f64 * prototypes::TICKS_PER_HOUR as f64 / last_car_arrival as f64;
+    eprintln!("arrived_cars={arrived_cars} arrived_walkers={arrived_walkers} last_car_arrival_tick={last_car_arrival} cars_per_game_hour={cars_per_game_hour:.2} cars_stopped_over_five_minutes={}",
+        stuck_cars.len());
     eprintln!("stopped_samples={stopped_by_reason:?} empty_zebra_hold_ticks={empty_zebra_holds:?} worst_stop={worst_stop:?}");
     if !cars.is_empty() {
         let cycles = crate::transportation::road::movement_cycles_at_cutoff(&ctx.g);
@@ -2778,18 +2803,27 @@ fn roundabout_hotfix_four_arm_mixed_traffic_soak() {
             }
         }
     }
-    assert_eq!(empty_zebra_holds.get("pedestrian"), None);
     assert!(
-        deepest_overlap.0 <= CROWD_OVERLAP_LIMIT,
-        "two vehicles sank {:.2} m into each other at tick {}: {:?}",
+        empty_zebra_holds.is_empty(),
+        "vehicles stopped at crosswalks nobody was on: {empty_zebra_holds:?}"
+    );
+    assert!(
+        deepest_overlap.0 <= BODY_OVERLAP_TOLERANCE,
+        "two vehicles sank {:.2} m into each other at tick {}: {:?}\n  {}\n  {}",
         deepest_overlap.0,
         deepest_overlap.1,
         deepest_overlap.2,
+        overlap_pair[0],
+        overlap_pair[1],
     );
     assert!(
         stuck_cars.is_empty(),
-        "{} vehicles stopped more than five game minutes, longest stop {longest_vehicle_stop} ticks",
+        "{} vehicles stopped more than {MAX_VEHICLE_STOP} ticks, longest stop {longest_vehicle_stop} ticks",
         stuck_cars.len(),
+    );
+    assert!(
+        cars_per_game_hour >= 40.0,
+        "only {cars_per_game_hour:.1} vehicles per game hour got through"
     );
     assert!(
         longest_walker_stop < STOP_WINDOW,
@@ -2810,10 +2844,26 @@ fn roundabout_hotfix_four_arm_mixed_traffic_soak() {
     );
 }
 
+fn describe_vehicle(sim: &Simulation, id: crate::VehicleID) -> String {
+    let car = &sim.world().vehicles[id];
+    format!(
+        "{id:?} {:?} {:?} {:.2},{:.2} dir {:.2},{:.2} v {:.2} {:?}",
+        car.vehicle.kind,
+        car.vehicle.state,
+        car.trans.pos.x,
+        car.trans.pos.y,
+        car.trans.dir.x,
+        car.trans.dir.y,
+        car.speed.0,
+        car.it.get_travers().map(|step| step.kind)
+    )
+}
+
 /// How deep the two closest driving vehicle bodies sink into each other, in
 /// metres: the swept clearance two vehicles keep, less the distance between
 /// their bodies. Zero or less means every pair keeps its full clearance.
-/// Only vehicles crossing the junction from different lanes count.
+/// Every pair counts: cars crossing from different lanes, cars queueing behind
+/// each other on one lane or one turn, and cars on the exit lanes.
 fn deepest_vehicle_overlap(sim: &Simulation) -> Option<(f32, crate::VehicleID, crate::VehicleID)> {
     use crate::transportation::junction_admission::VEHICLE_BODY_RADIUS;
     use crate::transportation::VehicleState;
@@ -2825,21 +2875,17 @@ fn deepest_vehicle_overlap(sim: &Simulation) -> Option<(f32, crate::VehicleID, c
         .filter(|(_, car)| {
             matches!(car.vehicle.state, VehicleState::Driving) && car.it.get_point().is_some()
         })
-        .filter_map(|(id, car)| {
-            let TraverseKind::Turn(turn) = car.it.get_travers()?.kind else {
-                return None;
-            };
+        .map(|(id, car)| {
             let half = car.vehicle.kind.width() * 0.5 - VEHICLE_BODY_RADIUS;
             let body = car.trans.dir * half;
             let body = geom::Segment3::new(car.trans.pos - body, car.trans.pos + body);
-            Some((id, car.trans.pos.z, turn, body.flatten()))
+            (id, car.trans.pos.z, body.flatten())
         })
         .collect::<Vec<_>>();
     let mut deepest = None::<(f32, crate::VehicleID, crate::VehicleID)>;
-    for (i, (a, a_height, a_turn, a_body)) in bodies.iter().enumerate() {
-        for (b, b_height, b_turn, b_body) in &bodies[i + 1..] {
-            // Cars queueing out of one lane follow each other by the road rules.
-            if a_turn.src == b_turn.src || (a_height - b_height).abs() > 5.0 {
+    for (i, (a, a_height, a_body)) in bodies.iter().enumerate() {
+        for (b, b_height, b_body) in &bodies[i + 1..] {
+            if (a_height - b_height).abs() > 5.0 {
                 continue;
             }
             let sunk = 2.0 * VEHICLE_BODY_RADIUS - a_body.distance(b_body);
@@ -2850,10 +2896,6 @@ fn deepest_vehicle_overlap(sim: &Simulation) -> Option<(f32, crate::VehicleID, c
     }
     deepest
 }
-
-/// Two vehicles brushing past each other in a crowd may sink this far into
-/// each other (the unfixed ring sank 1.5 m, the opposed-lane skip 2 m).
-const CROWD_OVERLAP_LIMIT: f32 = 0.6;
 
 // One staged car: its arm and exit arm, the metres before the mouth where it
 // starts, and its initial speed.
@@ -2875,6 +2917,16 @@ impl SampleRng {
     }
 }
 
+/// The kind of the `index`th staged car: one in eight is a bus and one in eight
+/// a truck, as the longest vehicles are the hardest to merge and pass.
+fn staged_kind(arm: usize, exit: usize, index: usize) -> VehicleKind {
+    match (arm + exit + index) % 8 {
+        0 => VehicleKind::Bus,
+        1 => VehicleKind::Truck,
+        _ => VehicleKind::Car,
+    }
+}
+
 /// What a few cars and walkers did crossing a ring.
 struct RingRun {
     unfinished_cars: usize,
@@ -2884,13 +2936,14 @@ struct RingRun {
 }
 
 impl RingRun {
-    /// Everyone arrived, nobody waits on anybody, and no two bodies sank into
-    /// each other beyond `overlap`.
-    fn is_clean(&self, overlap: f32) -> bool {
+    /// Everyone arrived, nobody waits on anybody, and no two bodies of any
+    /// vehicles, on the ring or on the lanes either side, sank into each other
+    /// beyond the tolerance.
+    fn is_clean(&self) -> bool {
         self.unfinished_cars == 0
             && self.unfinished_walkers == 0
             && self.cycles.is_empty()
-            && self.deepest_overlap <= overlap
+            && self.deepest_overlap <= BODY_OVERLAP_TOLERANCE
     }
 }
 
@@ -2906,7 +2959,7 @@ impl std::fmt::Debug for RingRun {
 
 /// Runs a few cars and walkers through a ring until everyone arrives, or
 /// gives up and reports who is still stuck.
-fn run_tight_ring(
+fn run_ring(
     directions: &[f32],
     radius: f32,
     cars: &[StagedCar],
@@ -2915,9 +2968,11 @@ fn run_tight_ring(
 ) -> RingRun {
     use crate::utils::par_command_buffer::SimDrop;
 
-    const TICK_LIMIT: u64 = 4_000;
-    // A walker that has not moved this many ticks at the cutoff is stuck.
-    const WALKER_STALL: u64 = 600;
+    const TICK_LIMIT: u64 = 6_000;
+    // Nobody has moved for this many ticks: the rest will not arrive.
+    const STALL_LIMIT: u64 = 1_500;
+    // Longest walk, in metres, a staged pedestrian sets out on.
+    const MAX_WALK: f32 = 80.0;
     let (mut ctx, junction, ends) = roundabout_fixture(directions, radius, false);
     let mut schedule = roundabout_hotfix_movement_only();
     let (approaches, exits, sidewalks) = {
@@ -2964,31 +3019,36 @@ fn run_tight_ring(
             .collect::<Vec<_>>();
         (approaches, exits, sidewalks)
     };
-    let mut staged = std::collections::BTreeMap::<usize, Vec<f32>>::new();
+    // (distance before the mouth, speed, vehicle length) of the cars staged on each arm
+    let mut staged = std::collections::BTreeMap::<usize, Vec<(f32, f32, f32)>>::new();
     let mut driving = Vec::new();
     for (i, &(arm, exit, before_mouth, speed)) in cars.iter().enumerate() {
         let lane = approaches[arm][i % approaches[arm].len()];
-        // A car staged beside or inside another one would start overlapped, so
+        let kind = staged_kind(arm, exit, i);
+        // A car staged beside or inside another one would start overlapped, and
+        // one that starts too close behind a slower car cannot stop in time, so
         // stage it further back than the other cars of its arm.
         let starts = staged.entry(arm).or_default();
+        let stopping = |speed: f32| speed * speed / (2.0 * VehicleKind::Car.deceleration());
         let mut before_mouth = before_mouth;
-        while starts
-            .iter()
-            .any(|start| (start - before_mouth).abs() < STAGING_SPACING)
-        {
+        while starts.iter().any(|&(start, other_speed, other_length)| {
+            let behind = if before_mouth > start {
+                speed
+            } else {
+                other_speed
+            };
+            (start - before_mouth).abs()
+                < STAGING_SPACING
+                    + (kind.width() + other_length - 2.0 * VehicleKind::Car.width()).max(0.0) * 0.5
+                    + stopping(behind)
+        }) {
             before_mouth += STAGING_SPACING;
         }
-        starts.push(before_mouth);
-        let id = try_staged_vehicle(
-            &mut ctx.g,
-            VehicleKind::Car,
-            lane,
-            exits[exit],
-            before_mouth,
-        )
-        .unwrap_or_else(|| {
-            panic!("car {i} of {cars:?} cannot start {before_mouth} m before the mouth of {lane:?}")
-        });
+        starts.push((before_mouth, speed, kind.width()));
+        let id = try_staged_vehicle(&mut ctx.g, kind, lane, exits[exit], before_mouth)
+            .unwrap_or_else(|| {
+                panic!("car {i} of {cars:?} cannot start {before_mouth} m before the mouth of {lane:?}")
+            });
         ctx.g.world.vehicles[id].speed.0 = speed;
         let end = ctx
             .g
@@ -3009,7 +3069,7 @@ fn run_tight_ring(
             .unwrap()
             .capacity = walkers as _;
         for i in 0..walkers {
-            let (start, route) = {
+            let (start, end, route) = {
                 let map = ctx.g.map();
                 let near_mouth = |lane: &crate::map::Lane, distance| {
                     lane.points.point_along(if lane.dst == junction {
@@ -3018,31 +3078,51 @@ fn run_tight_ring(
                         distance
                     })
                 };
-                let from = map.get(sidewalks[(i + rng.below(12) as usize) % sidewalks.len()]);
-                let to = map.get(sidewalks[(i + 3 + rng.below(5) as usize) % sidewalks.len()]);
-                let start = near_mouth(from.unwrap(), 3.0 + rng.below(20) as f32);
-                let end = near_mouth(to.unwrap(), 12.0);
-                let route = Itinerary::route(
-                    Tick(ctx.g.get_tick()),
-                    start,
-                    end,
-                    &map,
-                    PathKind::Pedestrian,
-                )
-                .unwrap();
-                (start, route)
+                // A walk that the sidewalks only offer by way of the next
+                // junction is no ring traffic: pick walks that stay at this one.
+                loop {
+                    let from = map.get(sidewalks[(i + rng.below(12) as usize) % sidewalks.len()]);
+                    let to = map.get(sidewalks[(i + 3 + rng.below(5) as usize) % sidewalks.len()]);
+                    let start = near_mouth(from.unwrap(), 3.0 + rng.below(20) as f32);
+                    let end = near_mouth(to.unwrap(), 12.0);
+                    let route = Itinerary::route(
+                        Tick(ctx.g.get_tick()),
+                        start,
+                        end,
+                        &map,
+                        PathKind::Pedestrian,
+                    )
+                    .unwrap();
+                    let walk = route.remaining_path(&map, start).map_or(f32::MAX, |path| {
+                        path.windows(2).map(|pair| pair[0].distance(pair[1])).sum()
+                    });
+                    if walk <= MAX_WALK {
+                        break (start, end, route);
+                    }
+                }
             };
             let id = roundabout_hotfix_walker(&mut ctx.g, house, start, route);
-            walking.push((id, start, 0));
+            walking.push((id, end));
         }
     }
+    let mut stranded_walkers = 0;
     let mut deepest_overlap = f32::MIN;
-    for _ in 0..TICK_LIMIT {
-        if driving.is_empty() && walking.is_empty() {
+    let mut last_motion = 0;
+    for tick in 0..TICK_LIMIT {
+        if (driving.is_empty() && walking.is_empty()) || tick - last_motion > STALL_LIMIT {
             break;
         }
         ctx.g.tick(&mut schedule, &[]);
-        if let Some((sunk, ..)) = deepest_vehicle_overlap(&ctx.g) {
+        let moving = driving
+            .iter()
+            .any(|&(id, _)| ctx.g.world.vehicles[id].speed.0.abs() > 0.2)
+            || walking
+                .iter()
+                .any(|&(id, _)| ctx.g.world.humans[id].speed.0.abs() > 0.1);
+        if moving {
+            last_motion = tick;
+        }
+        if let Some((sunk, _, _)) = deepest_vehicle_overlap(&ctx.g) {
             deepest_overlap = deepest_overlap.max(sunk);
         }
         let arrived = driving
@@ -3062,68 +3142,40 @@ fn run_tight_ring(
                 .unwrap()
                 .sim_drop(id, &mut ctx.g);
         }
-        let tick = ctx.g.get_tick();
-        walking.retain_mut(|(id, anchor, moved)| {
-            let walker = &ctx.g.world.humans[*id];
-            if !walker.trans.pos.is_close(*anchor, 0.5) {
-                (*anchor, *moved) = (walker.trans.pos, tick);
+        walking.retain(|&(id, end)| {
+            let walker = &ctx.g.world.humans[id];
+            if walker.it.get_point().is_some() {
+                return true;
             }
-            walker.it.get_point().is_some()
+            // A walker whose itinerary ran out short of its destination never got there.
+            stranded_walkers += usize::from(!walker.trans.pos.is_close(end, 1.0));
+            false
         });
     }
-    let tick = ctx.g.get_tick();
     RingRun {
         unfinished_cars: driving.len(),
-        // A walker still on its way at the cutoff is slow, not stuck.
-        unfinished_walkers: walking
-            .iter()
-            .filter(|&&(_, _, moved)| tick - moved >= WALKER_STALL)
-            .count(),
+        unfinished_walkers: stranded_walkers + walking.len(),
         cycles: crate::transportation::road::movement_cycles_at_cutoff(&ctx.g),
         deepest_overlap,
     }
 }
 
-const SIX_ARMS: [f32; 6] = [0.0, 60.0, 120.0, 180.0, 240.0, 300.0];
-
-// A car leaving an arm and a car entering by the neighbouring lane head for
-// each other at the mouth. Neither may hold the other for ever, and neither
-// may drive through the other's body.
-#[test]
-fn roundabout_tight_ring_opposed_mouth_lanes_pass() {
-    let cars = [(3, 5, 4.0, 0.0), (5, 4, 22.0, 0.0)];
-    let run = run_tight_ring(&SIX_ARMS, 8.0, &cars, 0, &mut SampleRng(0));
-    assert!(run.is_clean(BODY_OVERLAP_TOLERANCE), "{run:?}");
+/// Arms spread evenly round the ring.
+fn ring_directions(arms: usize) -> Vec<f32> {
+    (0..arms)
+        .map(|arm| 360.0 * arm as f32 / arms as f32)
+        .collect()
 }
 
-// An entering car is pinched against a ring car that stopped behind it.
-// The car that is ahead on the ring must be free to move on.
-#[test]
-fn roundabout_tight_ring_pinched_merge_releases_the_leader() {
-    let cars = [
-        (0, 2, 17.5, 0.0),
-        (5, 4, 10.5, 4.0),
-        (5, 2, 16.5, 0.0),
-        (5, 4, 25.0, 4.0),
-    ];
-    let run = run_tight_ring(&SIX_ARMS, 8.0, &cars, 0, &mut SampleRng(0));
-    assert!(run.is_clean(BODY_OVERLAP_TOLERANCE), "{run:?}");
-}
-
-// A ring wide enough for the arms of one mouth not to cross: crowds of cars and
-// walkers get through it without locking or driving through each other.
-#[test]
-fn roundabout_tight_ring_random_traffic_never_locks() {
-    const SAMPLES: usize = 60;
-    let mut rng = SampleRng(12345);
-    let (mut run, mut unclean) = (0, Vec::new());
-    while run < SAMPLES {
+/// A random crowd of cars and walkers for a ring with `arms` arms.
+fn random_crowd(arms: usize, rng: &mut SampleRng) -> (Vec<StagedCar>, usize, u64) {
+    loop {
         let count = 4 + rng.below(5) as usize;
         let cars: Vec<StagedCar> = (0..count)
             .map(|_| {
                 (
-                    rng.below(6) as usize,
-                    rng.below(6) as usize,
+                    rng.below(arms as u64) as usize,
+                    rng.below(arms as u64) as usize,
                     1.0 + rng.below(90) as f32 * 0.5,
                     [0.0, 4.0, 7.0][rng.below(3) as usize],
                 )
@@ -3133,42 +3185,434 @@ fn roundabout_tight_ring_random_traffic_never_locks() {
             continue;
         }
         let walkers = 8 * rng.below(6) as usize;
-        let seed = rng.0;
-        let outcome = run_tight_ring(&SIX_ARMS, 16.0, &cars, walkers, &mut SampleRng(seed));
-        if !outcome.is_clean(CROWD_OVERLAP_LIMIT) {
-            unclean.push((cars, walkers, seed, format!("{outcome:?}")));
+        return (cars, walkers, rng.0);
+    }
+}
+
+/// Every radius the road tool offers for a ring with `arms` arms, from the least
+/// one up to the largest, a few metres apart.
+fn buildable_radii(arms: usize) -> Vec<f32> {
+    use crate::map::RoundaboutPolicy;
+
+    let least = RoundaboutPolicy::min_radius(arms).unwrap();
+    let mut radii = (0..)
+        .map(|step| least + 3.0 * step as f32)
+        .take_while(|&radius| radius < RoundaboutPolicy::MAX_RADIUS)
+        .collect::<Vec<_>>();
+    radii.push(RoundaboutPolicy::MAX_RADIUS);
+    radii
+}
+
+/// Random crowds of cars, buses, trucks and walkers cross rings of `arms` arms of
+/// every size the road tool offers: all of them arrive, nobody waits on anybody
+/// for ever, and no two vehicles sink into each other.
+fn assert_random_traffic_never_locks(arms: usize) {
+    random_traffic_never_locks(arms, 0x5eed_0000, 4);
+}
+
+fn random_traffic_never_locks(arms: usize, seed: u64, samples: usize) {
+    let directions = ring_directions(arms);
+    let mut rng = SampleRng(seed + arms as u64);
+    let (mut run, mut unclean) = (0, Vec::new());
+    for radius in buildable_radii(arms) {
+        for _ in 0..samples {
+            let (cars, walkers, seed) = random_crowd(arms, &mut rng);
+            let outcome = run_ring(&directions, radius, &cars, walkers, &mut SampleRng(seed));
+            if !outcome.is_clean() {
+                unclean.push((radius, cars, walkers, seed, format!("{outcome:?}")));
+            }
+            run += 1;
         }
-        run += 1;
     }
     assert!(
         unclean.is_empty(),
-        "{} of {SAMPLES} samples locked or overlapped: {unclean:?}",
+        "{} of {run} samples on rings of {arms} arms locked or overlapped: {unclean:?}",
         unclean.len()
     );
 }
 
-// Samples of the random sweep at the tight radii. The unfixed ring held each of
-// them for ever, and the opposed-lane skip drove cars through each other in
-// every one.
+#[test]
+fn roundabout_three_arm_random_traffic_never_locks_at_any_buildable_size() {
+    assert_random_traffic_never_locks(3);
+}
+
+#[test]
+fn roundabout_four_arm_random_traffic_never_locks_at_any_buildable_size() {
+    assert_random_traffic_never_locks(4);
+}
+
+#[test]
+fn roundabout_five_arm_random_traffic_never_locks_at_any_buildable_size() {
+    assert_random_traffic_never_locks(5);
+}
+
+#[test]
+fn roundabout_six_arm_random_traffic_never_locks_at_any_buildable_size() {
+    assert_random_traffic_never_locks(6);
+}
+
+#[test]
+fn roundabout_seven_arm_random_traffic_never_locks_at_any_buildable_size() {
+    assert_random_traffic_never_locks(7);
+}
+
+/// The driving turn from the arm that ends at `from` to the arm that ends at `to`,
+/// of the first of its lanes that has one.
+fn turn_between(map: &Map, junction: IntersectionID, from: Vec3, to: Vec3) -> TurnID {
+    let inter = map.get(junction).unwrap();
+    let arm = |end: Vec3| {
+        let other = junction_at(map, end);
+        *inter
+            .roads
+            .iter()
+            .find(|&&road| map.get(road).unwrap().other_end(junction) == Some(other))
+            .unwrap()
+    };
+    let (from, to) = (arm(from), arm(to));
+    inter
+        .turns()
+        .filter(|turn| turn.kind == TurnKind::Driving)
+        .map(|turn| turn.id)
+        .find(|id| map.lanes()[id.src].parent == from && map.lanes()[id.dst].parent == to)
+        .unwrap()
+}
+
+/// A vehicle standing `along` metres into `turn`, ready to drive on to its end.
+fn staged_on_turn(
+    sim: &mut Simulation,
+    kind: VehicleKind,
+    turn: TurnID,
+    along: f32,
+) -> crate::VehicleID {
+    let (start, dir, ahead, terminal) = {
+        let map = sim.map();
+        let points = map
+            .get(turn.parent)
+            .unwrap()
+            .raw_turn(turn)
+            .unwrap()
+            .points
+            .clone();
+        let start = points.point_along(along);
+        let mut passed = 0.0;
+        let mut ahead = Vec::new();
+        for pair in points.as_slice().windows(2) {
+            passed += pair[0].distance(pair[1]);
+            if passed > along + 0.001 {
+                ahead.push(pair[1]);
+            }
+        }
+        let dir = (ahead[0] - start).normalize();
+        let terminal = map.get(turn.dst).unwrap().points.point_along(50.0);
+        ahead.reverse();
+        (start, dir, ahead, terminal)
+    };
+    // Spawning refuses to put a vehicle on top of another one, as a vehicle
+    // that an old save left sunk into another is: spawn at the turn's start,
+    // wherever it is clear, and set it down where it is wanted.
+    let first = {
+        let map = sim.map();
+        let points = map
+            .get(turn.parent)
+            .unwrap()
+            .raw_turn(turn)
+            .unwrap()
+            .points
+            .clone();
+        let first = points.first();
+        (first, (points.as_slice()[1] - first).normalize())
+    };
+    let id = spawn_driving_vehicle(sim, kind, Transform::new_dir(start, dir))
+        .or_else(|| spawn_driving_vehicle(sim, kind, Transform::new_dir(first.0, first.1)))
+        .unwrap();
+    sim.world.vehicles[id].trans = Transform::new_dir(start, dir);
+    sim.world.vehicles[id].it = Itinerary {
+        kind: ItineraryKind::Route(
+            Route {
+                reversed_route: vec![forward_lane(turn.dst)],
+                end_pos: terminal,
+                cur: Traversable::new(TraverseKind::Turn(turn), TraverseDirection::Forward),
+                target: ItineraryTarget::DirectedLane(turn.dst, 50.0),
+            },
+            PathKind::Vehicle,
+        ),
+        reversed_local_path: ahead,
+        ..Itinerary::default()
+    };
+    id
+}
+
+/// The least radius the road tool offers for a ring of six arms.
+fn six_arm_radius() -> f32 {
+    crate::map::RoundaboutPolicy::min_radius(6).unwrap()
+}
+
+const SIX_ARMS: [f32; 6] = [0.0, 60.0, 120.0, 180.0, 240.0, 300.0];
+
+// A car leaving an arm and a car entering by the neighbouring lane head for
+// each other at the mouth, at rest and at speed. Neither may hold the other for
+// ever, and neither may drive through the other's body: the swept path of a car
+// that is still coming, 8 m off, must keep it braking while the bodies are apart.
+#[test]
+fn roundabout_opposed_mouth_lanes_pass() {
+    for speed in [0.0, 9.0] {
+        let cars = [(3, 5, 4.0, speed), (5, 4, 22.0, speed)];
+        let run = run_ring(&SIX_ARMS, six_arm_radius(), &cars, 0, &mut SampleRng(0));
+        assert!(run.is_clean(), "{speed} m/s: {run:?}");
+    }
+}
+
+// An entering car is pinched against a ring car that stopped behind it.
+// The car that is ahead on the ring must be free to move on.
+#[test]
+fn roundabout_pinched_merge_releases_the_leader() {
+    let cars = [
+        (0, 2, 17.5, 0.0),
+        (5, 4, 10.5, 4.0),
+        (5, 2, 16.5, 0.0),
+        (5, 4, 25.0, 4.0),
+    ];
+    let run = run_ring(&SIX_ARMS, six_arm_radius(), &cars, 0, &mut SampleRng(0));
+    assert!(run.is_clean(), "{run:?}");
+}
+
+/// The least distance between the entry and exit paths of a ring of `arms` arms
+/// of `radius`, where every arm has `lanes` lanes each way (the lanes of arm `i`
+/// are `1 + i % 3` when there is none).
+fn path_clearance_of_ring(arms: usize, radius: f32, lanes: Option<u32>) -> f32 {
+    let (ctx, junction, _) =
+        roundabout_fixture_with_lanes(&ring_directions(arms), radius, false, true, |arm| {
+            lanes.unwrap_or(1 + (arm % 3) as u32)
+        });
+    let clearance = ctx
+        .g
+        .map()
+        .get(junction)
+        .unwrap()
+        .roundabout_path_clearance();
+    clearance
+        .unwrap_or_else(|| panic!("no ring of {arms} arms and {radius} m with {lanes:?} lanes"))
+}
+
+// The least radius per arm count is what the roads allow: from it on, every
+// radius keeps the entry and exit paths a bus and a gap apart, even for roads of
+// three lanes each way; a metre and a half less does not.
+#[test]
+fn roundabout_minimum_radius_keeps_entry_and_exit_paths_apart() {
+    use crate::map::{RoundaboutPolicy, ROUNDABOUT_PATH_CLEARANCE};
+
+    for arms in 3..=11 {
+        let least = RoundaboutPolicy::min_radius(arms).unwrap();
+        for lanes in [Some(3), None] {
+            for radius in [
+                least,
+                least + 2.5,
+                least + 10.0,
+                RoundaboutPolicy::MAX_RADIUS,
+            ] {
+                let radius = radius.min(RoundaboutPolicy::MAX_RADIUS);
+                let clearance = path_clearance_of_ring(arms, radius, lanes);
+                assert!(
+                    clearance >= ROUNDABOUT_PATH_CLEARANCE,
+                    "{arms} arms of {lanes:?} lanes, radius {radius} m: paths {clearance:.2} m apart"
+                );
+            }
+        }
+        let clearance = path_clearance_of_ring(arms, least - 1.5, Some(3));
+        assert!(
+            clearance < ROUNDABOUT_PATH_CLEARANCE,
+            "{arms} arms: {least} m is more than the roads need, paths are {clearance:.2} m apart at {} m",
+            least - 1.5
+        );
+    }
+    // No radius the tool offers is big enough for a ring of twelve arms.
+    assert_eq!(RoundaboutPolicy::min_radius(12), None);
+}
+
+// The road tool refuses a ring below the least radius for its roads, and says
+// what the least radius is.
+#[test]
+fn roundabout_policy_below_the_minimum_radius_is_refused_with_the_least_radius() {
+    use crate::map::{ConnectionError, RoundaboutPolicy};
+    use crate::world_command::{Rejection, WorldCommand};
+
+    for arms in [3, 4, 5, 6, 7, 12] {
+        let (ctx, junction, _) =
+            roundabout_fixture_with_lanes(&ring_directions(arms), 50.0, false, false, |_| 1);
+        let policy = |radius: f32| {
+            let mut turn = ctx.g.map().get(junction).unwrap().turn_policy;
+            turn.roundabout = Some(RoundaboutPolicy { radius });
+            WorldCommand::MapUpdateIntersectionPolicy {
+                inter: junction,
+                turn,
+                light: LightPolicy::NoLights,
+            }
+        };
+        let Some(least) = RoundaboutPolicy::min_radius(arms) else {
+            assert_eq!(
+                policy(RoundaboutPolicy::MAX_RADIUS - 5.0)
+                    .preview(&ctx.g)
+                    .err(),
+                Some(Rejection::WaterConnection(
+                    ConnectionError::RoundaboutTooSmall(0)
+                ))
+            );
+            continue;
+        };
+        let refused = policy(least - 0.5).preview(&ctx.g).unwrap_err();
+        assert_eq!(
+            refused,
+            Rejection::WaterConnection(ConnectionError::RoundaboutTooSmall(least.ceil() as u16))
+        );
+        assert!(
+            ConnectionError::RoundaboutTooSmall(least.ceil() as u16)
+                .to_string()
+                .contains(&format!("{} m", least.ceil() as u16)),
+            "the refusal names no radius"
+        );
+        policy(least).preview(&ctx.g).unwrap();
+        // A ring that is there already is left alone by edits that keep its radius.
+        let mut turn = ctx.g.map().get(junction).unwrap().turn_policy;
+        turn.roundabout = Some(RoundaboutPolicy { radius: 10.0 });
+        ctx.g
+            .map_mut()
+            .update_intersection(junction, |inter| inter.turn_policy = turn);
+        turn.back_turns = !turn.back_turns;
+        WorldCommand::MapUpdateIntersectionPolicy {
+            inter: junction,
+            turn,
+            light: LightPolicy::NoLights,
+        }
+        .preview(&ctx.g)
+        .unwrap();
+    }
+}
+
+// The deadlock detector sees a driver held at its hold line by ring traffic, so a
+// lock that runs through the entry cannot hide from the tests.
+#[test]
+fn roundabout_cutoff_detector_sees_an_entry_held_by_ring_traffic() {
+    let (mut ctx, junction, ends) = roundabout_fixture(&[0.0, 90.0, 180.0, 270.0], 20.0, false);
+    let (entering, ring, hold, merge_at) = {
+        let map = ctx.g.map();
+        let entering = turn_between(&map, junction, ends[0], ends[2]);
+        let ring = turn_between(&map, junction, ends[3], ends[1]);
+        let inter = map.get(junction).unwrap();
+        let geometry = inter.roundabout_geometry().unwrap();
+        let entry = inter.raw_turn(entering).unwrap();
+        let merge = entry.points.as_slice()
+            [crate::transportation::junction_admission::roundabout_merge_index(entry, geometry)];
+        let along = |points: &geom::PolyLine3, wanted: &dyn Fn(Vec3) -> bool| {
+            (0..(points.length() * 20.0) as usize)
+                .map(|step| step as f32 * 0.05)
+                .find(|&along| wanted(points.point_along(along)))
+                .unwrap()
+        };
+        // The car stops its nose a hair before the hold line, 4.6 m off the ring.
+        let hold = along(&entry.points, &|point| {
+            point.xy().distance(geometry.center.xy()) <= geometry.radius + 4.6 + 1.25
+        });
+        let ring_turn = inter.raw_turn(ring).unwrap();
+        let merge_at = (0..(ring_turn.points.length() * 20.0) as usize)
+            .map(|step| step as f32 * 0.05)
+            .min_by(|a, b| {
+                let distance = |along: &f32| ring_turn.points.point_along(*along).distance(merge);
+                distance(a).total_cmp(&distance(b))
+            })
+            .unwrap();
+        (entering, ring, hold, merge_at)
+    };
+    let waiting = staged_on_turn(&mut ctx.g, VehicleKind::Car, entering, hold);
+    // A ring car stands at the port, held up by another in front of it.
+    let at_the_port = staged_on_turn(&mut ctx.g, VehicleKind::Car, ring, merge_at);
+    let ahead_of_it = staged_on_turn(&mut ctx.g, VehicleKind::Car, ring, merge_at + 5.0);
+    let tick = ctx.g.get_tick();
+    update_at(&mut ctx.g, tick + 1);
+    let blockers = crate::transportation::road::stopped_vehicle_blockers(&ctx.g);
+    assert!(
+        [at_the_port, ahead_of_it]
+            .iter()
+            .any(|ring| blockers.get(&waiting) == Some(ring)),
+        "{blockers:?}"
+    );
+}
+
+// A save from before the fixes can hold two cars sunk into each other, nose to
+// nose, that no step of either frees: they stood there for ever. After the load
+// one of them drives on through, and both leave the ring.
+#[test]
+fn roundabout_pair_sunk_into_each_other_in_an_old_save_drives_free_after_load() {
+    // A ring as tight as the old tool offered: its entry and exit paths cross.
+    for separation in [2.0, 3.5, 5.0] {
+        let (mut ctx, junction, ends) = roundabout_fixture(&SIX_ARMS, 8.0, false);
+        let (entering, leaving, exit_lanes) = {
+            let map = ctx.g.map();
+            let entering = turn_between(&map, junction, ends[0], ends[1]);
+            let leaving = turn_between(&map, junction, ends[1], ends[0]);
+            (entering, leaving, [entering.dst, leaving.dst])
+        };
+        // Where the two turns run head-on into each other.
+        let a = staged_on_turn(
+            &mut ctx.g,
+            VehicleKind::Car,
+            entering,
+            10.0 - separation * 0.5,
+        );
+        let b = staged_on_turn(
+            &mut ctx.g,
+            VehicleKind::Car,
+            leaving,
+            69.0 - separation * 0.5,
+        );
+        let (sunk, ..) = deepest_vehicle_overlap(&ctx.g).unwrap();
+        assert!(
+            sunk > -1.0,
+            "the cars are not pinched: {sunk:.2} m sunk at {separation} m apart"
+        );
+        let mut loaded = load_legacy_roundabout(&ctx);
+        let mut schedule = roundabout_hotfix_movement_only();
+        for _ in 0..3000 {
+            loaded.tick(&mut schedule, &[]);
+        }
+        for (car, lane) in [a, b].into_iter().zip(exit_lanes) {
+            let car = &loaded.world.vehicles[car];
+            assert_eq!(
+                car.it.get_travers().map(|step| step.kind),
+                Some(TraverseKind::Lane(lane)),
+                "a car did not leave the ring ({separation} m apart)"
+            );
+        }
+        assert!(
+            crate::transportation::road::movement_cycles_at_cutoff(&loaded).is_empty(),
+            "{separation} m apart"
+        );
+    }
+}
+
+// Samples of the random sweep at sizes the tool offers that the unfixed ring got
+// wrong: cars rear-ending each other on the approach lane, and a car clipping the
+// tail of another at the exit mouth. Arms, radius, walkers, seed and the cars.
 #[rustfmt::skip]
-const RING_REGRESSION_SAMPLES: &[(f32, &[StagedCar], usize, u64)] = &[
-    (8.0, &[(3, 4, 35.5, 0.0), (4, 2, 6.5, 7.0), (2, 0, 10.0, 4.0), (0, 1, 35.0, 0.0), (2, 0, 1.0, 7.0), (1, 0, 25.5, 7.0), (5, 1, 1.0, 4.0)], 0, 2640743945659143353),
-    (8.0, &[(4, 2, 8.0, 7.0), (0, 3, 14.5, 0.0), (1, 5, 17.0, 7.0), (3, 2, 20.5, 7.0), (2, 0, 31.0, 4.0)], 24, 17512363213672252807),
-    (8.0, &[(5, 4, 34.0, 7.0), (0, 3, 38.5, 0.0), (5, 0, 6.0, 0.0), (4, 1, 41.0, 4.0), (4, 5, 4.0, 7.0), (1, 5, 1.0, 4.0)], 0, 3720848527828336635),
-    (8.0, &[(0, 5, 20.0, 0.0), (1, 4, 15.5, 4.0), (5, 1, 12.0, 0.0), (4, 3, 35.0, 0.0)], 8, 16089806483828545477),
-    (8.0, &[(2, 3, 15.5, 7.0), (0, 3, 25.5, 7.0), (5, 0, 39.5, 4.0), (3, 4, 26.5, 4.0), (1, 5, 24.5, 0.0), (3, 5, 12.5, 4.0), (0, 4, 1.0, 0.0)], 32, 2290133483850681849),
-    (12.0, &[(5, 1, 23.0, 7.0), (0, 5, 13.5, 7.0), (4, 1, 36.0, 0.0), (1, 0, 12.5, 0.0), (0, 1, 9.0, 4.0), (0, 1, 30.0, 0.0), (5, 0, 29.5, 0.0)], 40, 17000203534894687939),
-    (12.0, &[(1, 3, 42.0, 0.0), (2, 5, 6.0, 0.0), (2, 5, 3.5, 4.0), (2, 1, 41.0, 7.0), (3, 0, 9.5, 7.0), (5, 2, 4.0, 0.0), (2, 3, 12.5, 7.0)], 40, 16171168687877159681),
-    (12.0, &[(2, 0, 20.0, 0.0), (0, 3, 33.0, 0.0), (4, 2, 40.5, 7.0), (0, 3, 29.5, 0.0), (5, 3, 23.0, 7.0), (3, 2, 6.5, 0.0), (2, 3, 16.0, 7.0), (1, 0, 19.5, 7.0)], 8, 6712089437264066797),
+const RING_REGRESSION_SAMPLES: &[(usize, f32, usize, u64, &[StagedCar])] = &[
+    (3, 16.0, 24, 2544322492958793202, &[(0, 1, 27.5, 0.0), (1, 2, 15.0, 7.0), (2, 0, 14.5, 4.0), (0, 1, 29.0, 0.0), (1, 2, 4.5, 7.0)]),
+    (4, 28.0, 32, 306878665905505853, &[(1, 2, 15.0, 0.0), (1, 3, 3.0, 0.0), (1, 3, 8.5, 7.0), (0, 1, 29.0, 0.0), (1, 2, 4.5, 7.0), (1, 3, 26.5, 4.0)]),
+    (4, 40.0, 24, 8751396066490962731, &[(3, 1, 6.0, 0.0), (3, 1, 29.0, 7.0), (3, 2, 10.0, 7.0), (3, 2, 4.0, 0.0), (1, 2, 20.0, 0.0), (3, 0, 6.5, 4.0), (2, 3, 43.5, 7.0)]),
+    (6, 50.0, 24, 11320129230611882683, &[(0, 4, 27.0, 7.0), (3, 0, 40.0, 7.0), (0, 4, 24.5, 4.0), (0, 1, 15.0, 0.0)]),
 ];
 
 #[test]
-fn roundabout_tight_ring_regression_samples_clear_without_contact() {
-    for &(radius, cars, walkers, seed) in RING_REGRESSION_SAMPLES {
-        let run = run_tight_ring(&SIX_ARMS, radius, cars, walkers, &mut SampleRng(seed));
+fn roundabout_regression_samples_clear_without_contact() {
+    for &(arms, radius, walkers, seed, cars) in RING_REGRESSION_SAMPLES {
+        let run = run_ring(
+            &ring_directions(arms),
+            radius,
+            cars,
+            walkers,
+            &mut SampleRng(seed),
+        );
         assert!(
-            run.is_clean(BODY_OVERLAP_TOLERANCE),
-            "{cars:?} with {walkers} walkers on a {radius} m ring: {run:?}"
+            run.is_clean(),
+            "{cars:?} with {walkers} walkers on a {radius} m ring of {arms} arms: {run:?}"
         );
     }
 }

@@ -163,7 +163,7 @@ fn tool_properties(uiw: &UiWorld, sim: &Simulation, yakui_width: f32) -> bool {
             });
         }
         Tool::RoadEditor => {
-            roadedit::roadedit_properties(uiw);
+            roadedit::roadedit_properties(uiw, sim);
         }
         Tool::SpecialBuilding => {
             building::special_building_properties(uiw, sim);
