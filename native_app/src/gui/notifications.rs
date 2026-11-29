@@ -762,6 +762,9 @@ pub(crate) fn command_message(command: &str, reason: Rejection) -> std::borrow::
             "The stops must form a drivable loop"
         }
         (_, MissingReference) => "Object no longer exists",
+        ("MapMakeWalkingPath", InvalidConnection) => {
+            "A footpath joins two different roads, paths or open ground. Keep clear of junctions and leave roads at a wide angle"
+        }
         (_, InvalidConnection) => "Invalid connection",
         (_, InvalidRoadPattern) => "Choose a supported road lane pattern",
         (_, RoadWorkLimit) => "The road edit exceeds the work limit",
@@ -769,7 +772,16 @@ pub(crate) fn command_message(command: &str, reason: Rejection) -> std::borrow::
             "The road or its quote changed. Preview the edit again."
         }
         (_, RoadTopologyUnavailable) => "This road topology change is unavailable in this session",
+        ("MapMakeWalkingPath" | "MapMakeConnection" | "MapMakeMultipleConnections", ParkingLotAccess) => {
+            "A surface parking lot uses this road. Join another road or an existing junction"
+        }
+        (_, ParkingEntranceTooClose) => {
+            "A driveway or parking entrance is in the way. Move the junction clear of it"
+        }
         (_, ParkingLotAccess) => "This edit would alter a surface parking lot's access",
+        ("MapMakeWalkingPath" | "MapMakeConnection" | "MapMakeMultipleConnections", BusyConflict) => {
+            "Cars are entering or leaving a driveway here. Try again in a moment"
+        }
         (_, BusyConflict) => "Traffic or a service route still needs this movement",
         (_, LegacyBuildingRemoval) => "Get a demolition quote for this site",
         (_, StaleDemolitionQuote) => "The demolition quote changed. Review the site again.",

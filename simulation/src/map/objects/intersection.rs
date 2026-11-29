@@ -379,6 +379,28 @@ impl Intersection {
         (width * 0.8).max(Self::MIN_INTERFACE)
     }
 
+    /// Longest trim a new junction at the middle of a road puts on each of its three arms.
+    /// `road_dir` is the direction of the road at the split, `new_dir` the new arm's.
+    pub(crate) fn split_interface(
+        road_width: f32,
+        road_dir: Vec2,
+        new_width: f32,
+        new_dir: Vec2,
+    ) -> f32 {
+        let arm = |w1: f32, d1: Vec2, w2: f32, d2: Vec2| {
+            if d1.angle(d2).abs() < 0.17453292 {
+                // The numeric solver is bounded by the same cap.
+                50.0
+            } else {
+                Self::interface_calc_formula(w1, w2, d1, d2)
+            }
+        };
+        arm(road_width, road_dir, road_width, -road_dir)
+            .max(arm(road_width, road_dir, new_width, new_dir))
+            .max(arm(road_width, -road_dir, new_width, new_dir))
+            .max(Self::empty_interface(road_width))
+    }
+
     pub fn interface_at(&self, roads: &Roads, width: f32, dir: Vec2) -> f32 {
         let mut max_inter = Self::empty_interface(width);
         let id = self.id;

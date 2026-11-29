@@ -425,6 +425,7 @@ pub enum Rejection {
     FireAccess(AccessError),
     StaleFireApronQuote,
     ParkingLotAccess,
+    ParkingEntranceTooClose,
 }
 
 impl From<LandDenial> for Rejection {
@@ -637,6 +638,20 @@ impl ActionPreview {
     }
 }
 
+/// Parking entrances follow the roads a new connection splits or retrims.
+fn reanchor_parking(sim: &Simulation, junctions: impl IntoIterator<Item = IntersectionID>) {
+    let mut traffic = sim.write::<crate::transportation::DrivewayTraffic>();
+    if traffic.properties.is_empty() {
+        return;
+    }
+    let junctions: BTreeSet<_> = junctions.into_iter().collect();
+    traffic.properties.reanchor(
+        &mut sim.map_mut(),
+        &junctions,
+        &mut sim.write::<ParkingManagement>(),
+    );
+}
+
 pub(crate) enum PreparedAction<'a> {
     Purchase(TilePurchased, crate::map::land_frontage::PreparedFrontage),
     Paint(crate::map::EligiblePaintCells),
@@ -681,17 +696,20 @@ impl PreparedAction<'_> {
                 mut work,
                 cost,
             } => {
-                sim.map_mut()
+                let outcome = sim
+                    .map_mut()
                     .make_resolved_connection(from, to, elbow, pattern, topology, work.as_mut())
                     .map_err(Rejection::water_connection_error)?;
+                reanchor_parking(sim, [outcome.src, outcome.dst].into_iter().flatten());
                 WorldCommand::charge_construction(sim, cost, construction);
             }
             Self::WalkingPath(prepared, cost) => {
-                let road = sim
+                let connected = sim
                     .map_mut()
                     .commit_walking_path(prepared)
-                    .map_err(Rejection::water_connection_error)?
-                    .road;
+                    .map_err(Rejection::water_connection_error)?;
+                let road = connected.road;
+                reanchor_parking(sim, [connected.src, connected.dst]);
                 WorldCommand::charge_construction(sim, cost, construction);
                 let mut outcomes = sim.write::<CommandOutcomes>();
                 let index = outcomes.command_ranges.len();
@@ -1994,6 +2012,13 @@ impl WorldCommand {
         Ok(self.preview(sim)?.cost)
     }
 
+    /// Whether parking entrances and the cars using them allow this edit. Much cheaper than a
+    /// full preview, so tools can show the reason as the pointer moves.
+    pub fn check_access(&self, sim: &Simulation) -> Result<(), Rejection> {
+        let mut budget = PrepareBudget::new(&[self], sim.map().environment());
+        self.guard_driveways(sim, &mut budget.remaining)
+    }
+
     pub fn preview(&self, sim: &Simulation) -> Result<ActionPreview, Rejection> {
         if let Some(error) = self.wire_error() {
             return Err(error.unwrap_or_else(|error| Rejection::water_error(&error)));
@@ -2106,6 +2131,156 @@ impl WorldCommand {
         }
     }
 
+    /// New roads and footpaths may split a road that has parking entrances, as long as the
+    /// entrances are clear of the new junction and nothing is driving into them.
+    fn guard_connection(
+        &self,
+        map: &Map,
+        traffic: &crate::transportation::DrivewayTraffic,
+        protected: &BTreeSet<RoadID>,
+    ) -> Result<(), Rejection> {
+        use crate::map::Intersection;
+        use geom::{vec2, AABB};
+
+        struct End {
+            kind: ProjectKind,
+            pos: Vec2,
+        }
+        let project = |project: &MapProject| End {
+            kind: project.kind,
+            pos: project.pos.xy(),
+        };
+        let mut links: Vec<(End, End, Option<Vec2>, f32)> = Vec::new();
+        match self {
+            MapMakeConnection {
+                from,
+                to,
+                inter,
+                pat,
+            } => links.push((project(from), project(to), *inter, pat.width())),
+            MapMakeMultipleConnections(projects, batch) => {
+                for (from, to, control, pattern) in batch {
+                    if let Some((from, to)) = projects.get(*from).zip(projects.get(*to)) {
+                        links.push((project(from), project(to), *control, pattern.width()));
+                    }
+                }
+            }
+            MapMakeWalkingPath { from, to, control } => {
+                let end = |endpoint: &PathEndpoint| {
+                    let pos = map.path_endpoint_position(*endpoint)?.xy();
+                    let kind = match *endpoint {
+                        PathEndpoint::Ground { .. } => ProjectKind::Ground,
+                        PathEndpoint::PathEnd { joint, .. } => ProjectKind::Intersection(joint),
+                        other => ProjectKind::Road(other.road()?),
+                    };
+                    Some(End { kind, pos })
+                };
+                // Stale endpoints are rejected by the preparation that follows.
+                if let Some((from, to)) = end(from).zip(end(to)) {
+                    let control = control.map(|[x, y]| vec2(x as f32 * 0.01, y as f32 * 0.01));
+                    let width = crate::map::SmallRoadPreset::WalkingPath
+                        .lane_pattern()
+                        .width();
+                    links.push((from, to, control, width));
+                }
+            }
+            _ => return Ok(()),
+        }
+        // Entrances sit this far from the road end; the lane approach is 5.5 m before and the
+        // release 8.5 m after, so a junction needs that much clear road beside it.
+        let margin = |width: f32| width.max(9.0) + 1.0;
+        let reason_for = |road: RoadID| {
+            if traffic.properties.protects_surface_road(road) {
+                Some(Rejection::ParkingLotAccess)
+            } else if protected.contains(&road) || traffic.properties.road_in_flight(road) {
+                Some(Rejection::BusyConflict)
+            } else {
+                None
+            }
+        };
+        let cm = |meters: f32| (meters * 100.0).ceil() as u32;
+        for (from, to, control, width) in &links {
+            let polyline: Vec<Vec2> = [Some(from.pos), *control, Some(to.pos)]
+                .into_iter()
+                .flatten()
+                .collect();
+            for window in polyline.windows(2) {
+                let (a, b) = (window[0], window[1]);
+                let pieces = ((a.distance(b) / 8.0).ceil() as usize).max(1);
+                for piece in 0..pieces {
+                    let t = |i: usize| a + (b - a) * (i as f32 / pieces as f32);
+                    let (p, q) = (t(piece), t(piece + 1));
+                    let bounds = AABB {
+                        ll: p.min(q),
+                        ur: p.max(q),
+                    }
+                    .expand(width * 0.5 + 0.5);
+                    if traffic.overlaps(&bounds) {
+                        return Err(Rejection::ParkingEntranceTooClose);
+                    }
+                }
+            }
+            for (end, other) in [
+                (from, control.unwrap_or(to.pos)),
+                (to, control.unwrap_or(from.pos)),
+            ] {
+                let Some(heading) = (other - end.pos).try_normalize() else {
+                    continue;
+                };
+                match end.kind {
+                    ProjectKind::Road(id) => {
+                        let Some(road) = map.get(id) else { continue };
+                        if let Some(reason) = reason_for(id) {
+                            return Err(reason);
+                        }
+                        let Some(station) = Map::road_station_cm(road, end.pos) else {
+                            continue;
+                        };
+                        let points = road.points();
+                        let (_, after) = points.project_segment_2d(end.pos);
+                        let Some(tangent) = after
+                            .checked_sub(1)
+                            .and_then(|segment| points.segment_vec(segment))
+                            .and_then(|vector| vector.xy().try_normalize())
+                        else {
+                            continue;
+                        };
+                        let reach =
+                            Intersection::split_interface(road.width, tangent, *width, heading)
+                                + margin(road.width);
+                        if traffic.properties.entrance_within(id, station, cm(reach)) {
+                            return Err(Rejection::ParkingEntranceTooClose);
+                        }
+                    }
+                    ProjectKind::Intersection(joint) => {
+                        let Some(junction) = map.get(joint) else {
+                            continue;
+                        };
+                        let new_interface = junction.interface_at(map.roads(), *width, heading);
+                        for &arm in &junction.roads {
+                            let Some(road) = map.get(arm) else { continue };
+                            if let Some(reason) = reason_for(arm) {
+                                return Err(reason);
+                            }
+                            let reach =
+                                road.interface_from(joint).max(new_interface) + margin(road.width);
+                            let station = if road.src == joint {
+                                0
+                            } else {
+                                cm(road.length())
+                            };
+                            if traffic.properties.entrance_within(arm, station, cm(reach)) {
+                                return Err(Rejection::ParkingEntranceTooClose);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn guard_driveways(&self, sim: &Simulation, remaining: &mut usize) -> Result<(), Rejection> {
         use crate::transportation::DrivewayTraffic;
         use geom::AABB;
@@ -2164,21 +2339,6 @@ impl WorldCommand {
                     touches_junction(road.src) || touches_junction(road.dst)
                 })
         };
-        let touches_project = |kind| match kind {
-            ProjectKind::Road(road) => touches_road(road),
-            ProjectKind::Intersection(joint) => touches_junction(joint),
-            _ => false,
-        };
-        let swept = |a: Vec2, b: Vec2, control: Option<Vec2>, width: f32| {
-            let c = control.unwrap_or(a);
-            traffic.overlaps(
-                &AABB {
-                    ll: a.min(b).min(c),
-                    ur: a.max(b).max(c),
-                }
-                .expand(width),
-            )
-        };
         if matches!(
             self,
             MapMakeConnection { .. }
@@ -2194,6 +2354,12 @@ impl WorldCommand {
             };
             crate::map::spend_water_work(remaining, traffic.site_count().saturating_mul(checks))
                 .map_err(|error| Rejection::water_error(&error))?;
+        }
+        if matches!(
+            self,
+            MapMakeConnection { .. } | MapMakeMultipleConnections(..) | MapMakeWalkingPath { .. }
+        ) {
+            return self.guard_connection(&map, &traffic, &protected);
         }
         let blocked = match self {
             MapRemoveRoad(road) => touches_road(*road),
@@ -2219,40 +2385,6 @@ impl WorldCommand {
                 junction: joint, ..
             }
             | MapUpdateIntersectionPolicy { inter: joint, .. } => touches_junction(*joint),
-            MapMakeConnection {
-                from,
-                to,
-                inter,
-                pat,
-            } => {
-                touches_project(from.kind)
-                    || touches_project(to.kind)
-                    || swept(from.pos.xy(), to.pos.xy(), *inter, pat.width())
-            }
-            MapMakeMultipleConnections(projects, links) => {
-                links.iter().any(|(from, to, control, pattern)| {
-                    let Some((a, b)) = projects.get(*from).zip(projects.get(*to)) else {
-                        return false;
-                    };
-                    touches_project(a.kind)
-                        || touches_project(b.kind)
-                        || swept(a.pos.xy(), b.pos.xy(), *control, pattern.width())
-                })
-            }
-            MapMakeWalkingPath { from, to, control } => {
-                let xy = |[x, y]: [i32; 2]| Vec2::new(x as f32 * 0.01, y as f32 * 0.01);
-                let position = |endpoint: &PathEndpoint| match *endpoint {
-                    PathEndpoint::Ground { point_cm, .. } => Some(xy(point_cm)),
-                    _ => map.path_endpoint_position(*endpoint).map(|p| p.xy()),
-                };
-                [from, to]
-                    .iter()
-                    .filter_map(|endpoint| endpoint.road())
-                    .any(touches_road)
-                    || position(from)
-                        .zip(position(to))
-                        .is_some_and(|(a, b)| swept(a, b, control.map(xy), 3.0))
-            }
             Terraform { center, radius, .. } => traffic.overlaps(&AABB {
                 ll: *center - Vec2::splat(*radius),
                 ur: *center + Vec2::splat(*radius),
@@ -2759,7 +2891,7 @@ impl WorldCommand {
         }
         // Keep junctions alive until every link naming them has been processed.
         let mut merged = BTreeMap::new();
-        for junction in junctions {
+        for &junction in &junctions {
             match map.merge_shallow_junction(junction, water_work.as_mut()) {
                 Ok(Some((old, new))) => merged.extend(old.into_iter().map(|id| (id, new))),
                 Err(_) if water_work.as_ref().is_some_and(|work| work.remaining == 0) => break,
@@ -2816,6 +2948,16 @@ impl WorldCommand {
         outcomes
             .connections
             .insert(index, ConnectionBatchOutcome { links, projects });
+        {
+            let mut traffic = sim.write::<crate::transportation::DrivewayTraffic>();
+            if !traffic.properties.is_empty() {
+                traffic.properties.reanchor(
+                    &mut map,
+                    &junctions,
+                    &mut sim.write::<ParkingManagement>(),
+                );
+            }
+        }
         map.check_invariants();
         if shared_topology {
             if let Some(work) = water_work {

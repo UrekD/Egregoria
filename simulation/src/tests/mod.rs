@@ -27,6 +27,7 @@ mod p7_road_edit;
 pub(crate) mod p9_fire;
 mod pathpark_growables;
 pub(crate) mod pathpark_lifecycle;
+mod pathpark_playfix;
 mod pathpark_walk;
 mod population_scale;
 mod test_iso;
