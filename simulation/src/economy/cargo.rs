@@ -5,7 +5,7 @@
 //! | Virtual local (including growables with road freight disabled) | Market match | Neither |
 //! | Virtual station export | Market match | Export credit + waiting units |
 //! | Station import | Ordered by rail, unloaded into station stock by a train call, carried by a station truck, buyer credited at unload | Import debit (value + freight) at unload, wanted units until the train call |
-//! | Producer export without a dispatchable truck or road route | Direct export at match, after local recipes keep one truckload | Export credit + waiting units |
+//! | Producer export without a dispatchable truck or road route | Direct export at match, after local recipes keep a truckload (less when the output shelf is smaller) | Export credit + waiting units |
 //! | Physical company → company | Source debited at reservation, destination credited at verified unload | Neither |
 //! | Physical company → station | Source debited at reservation, station receives at verified unload | Export credit + waiting units at unload |
 //!
@@ -19,6 +19,13 @@
 //! would leave over takes another lane. Open routes are served before stock is
 //! held for suspended ones. A loaded truck that stops moving releases its load,
 //! and a load past its due time no longer keeps the recipient from importing.
+//!
+//! A source books departures ahead of its drivers: two per driver for orders
+//! from recipes and one more for surplus bound for a warehouse or a station, so
+//! store reorders cannot keep a warehouse empty. A source that has cargo waiting
+//! for a truck and cannot book more gets another truck, up to three times its
+//! configured fleet, once a worker is free to drive it. A parked truck whose
+//! driver is late goes to a worker already at the depot.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -45,7 +52,7 @@ use crate::transportation::{
     spawn_truck_at_depot, unpark, Location, TransportGrid, VehicleKind, VehicleState,
 };
 use crate::utils::resources::Resources;
-use crate::world::{FreightStationEnt, TrainEnt};
+use crate::world::{CompanyEnt, FreightStationEnt, TrainEnt};
 use crate::{
     CompanyID, HumanEnt, HumanID, ParCommandBuffer, Simulation, SoulID, VehicleEnt, VehicleID,
     World,
@@ -72,6 +79,9 @@ const DELIVERY_EXPIRY: u64 = 6 * TICKS_PER_HOUR;
 const FREIGHT_PACE_METERS_PER_SECOND: f32 = 8.0;
 const HANDLING_TICKS: u64 = 30 * TICKS_PER_REALTIME_SECOND;
 const DEPARTURES_PER_DRIVER: u32 = 2;
+/// Departures a driver also keeps for surplus: stock bound for a warehouse or a
+/// freight station. Orders from recipes cannot take them.
+const SURPLUS_DEPARTURES_PER_DRIVER: u32 = 1;
 const DEPARTURE_CUTOFF_MINUTES: i32 = 5;
 const DEPARTURE_CUTOFF: u64 = DEPARTURE_CUTOFF_MINUTES as u64 * TICKS_PER_MINUTE;
 // Router errors such as a full car park clear on their own. Give up on a leg
@@ -85,6 +95,13 @@ const FREIGHT_DAYS_KEPT: u64 = 8;
 const LOAD_STALL_TICKS: u64 = 60 * TICKS_PER_MINUTE;
 const STALL_DISTANCE: f32 = 5.0;
 /// Import units one freight train call unloads at a station.
+/// A supplier whose cargo has waited this long for a truck and that cannot book
+/// another departure counts as starved.
+const FLEET_QUEUE_DELAY: u64 = TICKS_PER_HOUR;
+/// A supplier starved for this long gets another truck.
+const FLEET_STARVATION: u64 = 3 * TICKS_PER_HOUR;
+/// Fleets grow to this many times the trucks their prototype configures.
+const FLEET_GROWTH_FACTOR: usize = 3;
 pub const TRAIN_CAPACITY: u32 = 100;
 const STATION_TRUCKS: usize = 6;
 // Round trips take three times the game time on the faster clock, so a truck
@@ -399,8 +416,34 @@ pub enum WarehouseActivity {
     NoSupplierInReach,
     /// It is restocking, and the producers in reach have nothing to spare yet.
     WaitingForSupply,
+    /// It is restocking, and a producer in reach has stock to spare but no
+    /// truck free to bring it.
+    WaitingForTrucks,
     /// Stock is above the restock level and no reachable recipe needs it.
     NothingBelowWatermark,
+}
+
+/// How a company's surplus can leave through a freight station, as of the last freight match.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportAccess {
+    /// The map has no freight station.
+    NoStation,
+    /// No freight station accepts exports.
+    NotAccepted,
+    /// A freight station that accepts exports is reachable by road for its trucks.
+    ByTruck,
+    /// A freight station accepts exports, but not by truck from here: the
+    /// surplus is handed over at the station.
+    Handoff,
+}
+
+/// Export cargo of one company that has not reached a freight station yet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExportFlow {
+    /// Units booked for a truck that has not left.
+    pub booked: u32,
+    /// Units on a truck bound for a freight station.
+    pub on_the_road: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -434,6 +477,17 @@ pub struct CargoBook {
     // Derived at every match, so a loaded game shows it after the first one.
     #[serde(skip)]
     activity: BTreeMap<CompanyID, WarehouseActivity>,
+    // Destinations a supplier with stock to spare could not book a departure for in the last match.
+    #[serde(skip)]
+    truck_starved: BTreeSet<Endpoint>,
+    #[serde(skip)]
+    export_access: BTreeMap<CompanyID, ExportAccess>,
+    // Sources that had stock to ship but no free departure in the last match.
+    #[serde(skip)]
+    source_starved: BTreeSet<Endpoint>,
+    // Since when each source has been starved at every match.
+    #[serde(skip)]
+    starved_since: BTreeMap<Endpoint, u64>,
     // Saved as its own `cargo_progress` entry so the book's encoding is unchanged.
     #[serde(skip)]
     pub(crate) progress: BTreeMap<LoadId, LoadProgress>,
@@ -468,6 +522,10 @@ impl Default for CargoBook {
             station_trucks: BTreeMap::new(),
             import_customers: BTreeMap::new(),
             routes: RouteCache::default(),
+            truck_starved: BTreeSet::new(),
+            export_access: BTreeMap::new(),
+            source_starved: BTreeSet::new(),
+            starved_since: BTreeMap::new(),
             activity: BTreeMap::new(),
             progress: BTreeMap::new(),
             topology_edited: false,
@@ -1015,6 +1073,41 @@ impl CargoBook {
         self.activity.remove(&company);
     }
 
+    /// Drivers on a delivery or bringing an empty truck back to its depot.
+    pub(crate) fn hauling_drivers(&self) -> BTreeSet<HumanID> {
+        self.loads
+            .values()
+            .map(|load| load.driver)
+            .chain(self.returning.values().map(|trip| trip.driver))
+            .collect()
+    }
+
+    /// How the company's output can leave by freight station. `None` for a
+    /// company that exports nothing.
+    pub fn export_access(&self, company: CompanyID) -> Option<ExportAccess> {
+        self.export_access.get(&company).copied()
+    }
+
+    /// Units bound for a freight station from the building, booked or on the road.
+    pub fn export_flow(&self, building: BuildingID) -> ExportFlow {
+        let to_station =
+            |destination: Endpoint| matches!(destination.soul, SoulID::FreightStation(_));
+        ExportFlow {
+            booked: self
+                .shipments
+                .values()
+                .filter(|s| s.source.building == building && to_station(s.destination))
+                .map(|s| s.quantity.units)
+                .sum(),
+            on_the_road: self
+                .loads
+                .values()
+                .filter(|l| l.source.building == building && to_station(l.destination))
+                .map(TruckLoad::units)
+                .sum(),
+        }
+    }
+
     pub fn outgoing_loads(&self, building: BuildingID) -> impl Iterator<Item = &TruckLoad> {
         self.loads
             .values()
@@ -1439,7 +1532,7 @@ fn assigned_drivers(
 ) -> impl Iterator<Item = (HumanID, VehicleID)> + '_ {
     let entity = &world.companies[company];
     let proto = entity.comp.proto.prototype();
-    let drivers = if proto.storage.is_some() || proto.n_trucks > 1 {
+    let drivers = if proto.storage.is_some() || entity.comp.trucks.len() > 1 {
         entity.workers.0.as_slice()
     } else {
         entity.comp.driver.as_slice()
@@ -1496,7 +1589,9 @@ fn owns_assignment(
 ) -> bool {
     world.companies.get(company).is_some_and(|entity| {
         let proto = entity.comp.proto.prototype();
-        (entity.comp.driver == Some(driver) || proto.storage.is_some() || proto.n_trucks > 1)
+        (entity.comp.driver == Some(driver)
+            || proto.storage.is_some()
+            || entity.comp.trucks.len() > 1)
             && driver_truck(world, source, company, driver) == Some(truck)
     })
 }
@@ -1584,7 +1679,7 @@ impl DriverWindow {
         Self {
             ready_at: wait.max(busy_ticks),
             shift_end: wait + game_secs_to_ticks(fits as u64),
-            departures: DEPARTURES_PER_DRIVER,
+            departures: DEPARTURES_PER_DRIVER + SURPLUS_DEPARTURES_PER_DRIVER,
         }
     }
 }
@@ -1599,26 +1694,45 @@ struct QueuedRoute {
     order: DepartureOrder,
     units: u32,
     trip_ticks: u64,
+    /// Bound for a warehouse or a freight station.
+    surplus: bool,
 }
 
 struct DepartureQueue {
     capacity: u32,
     windows: Vec<DriverWindow>,
     queued: BTreeMap<Endpoint, QueuedRoute>,
+    /// Departures booked in total, including surplus ones.
     queued_departures: u32,
+    queued_surplus: u32,
 }
 
 impl DepartureQueue {
+    /// Departures the drivers keep for orders from recipes.
     fn departure_limit(&self) -> u32 {
         self.windows.len() as u32 * DEPARTURES_PER_DRIVER
     }
 
-    fn has_room(&self, destination: Endpoint, urgent: bool) -> bool {
+    fn surplus_limit(&self) -> u32 {
+        self.windows.len() as u32 * SURPLUS_DEPARTURES_PER_DRIVER
+    }
+
+    /// Departures free for a route of its kind.
+    fn free_departures(&self, surplus: bool) -> u32 {
+        if surplus {
+            self.surplus_limit().saturating_sub(self.queued_surplus)
+        } else {
+            self.departure_limit()
+                .saturating_sub(self.queued_departures - self.queued_surplus)
+        }
+    }
+
+    fn has_room(&self, destination: Endpoint, urgent: bool, surplus: bool) -> bool {
         let queued = self.queued.get(&destination).map_or(0, |route| route.units);
         if urgent && queued >= self.capacity {
             return false;
         }
-        (queued % self.capacity != 0 || self.queued_departures < self.departure_limit())
+        (queued % self.capacity != 0 || self.free_departures(surplus) > 0)
             && self.windows.iter().any(DriverWindow::can_depart)
     }
 
@@ -1645,6 +1759,7 @@ impl DepartureQueue {
         trip_ticks: u64,
         order: DepartureOrder,
         urgent: bool,
+        surplus: bool,
     ) -> u32 {
         let (queued, order) = self.queued.get(&destination).map_or((0, order), |route| {
             (
@@ -1656,9 +1771,7 @@ impl DepartureQueue {
             )
         });
         let old_departures = queued.div_ceil(self.capacity);
-        let extra_departures = self
-            .departure_limit()
-            .saturating_sub(self.queued_departures);
+        let extra_departures = self.free_departures(surplus);
         let max_units = self
             .capacity
             .saturating_mul(old_departures + extra_departures);
@@ -1693,13 +1806,18 @@ impl DepartureQueue {
         let total = target.min(planned.saturating_mul(self.capacity));
         let units = total.saturating_sub(queued);
         if units > 0 {
-            self.queued_departures += total.div_ceil(self.capacity) - old_departures;
+            let added = total.div_ceil(self.capacity) - old_departures;
+            self.queued_departures += added;
+            if surplus {
+                self.queued_surplus += added;
+            }
             self.queued.insert(
                 destination,
                 QueuedRoute {
                     order,
                     units: total,
                     trip_ticks,
+                    surplus,
                 },
             );
         }
@@ -1715,6 +1833,8 @@ struct Matching<'a> {
     in_transit: BTreeMap<StockKey, u32>,
     outbound: BTreeSet<StockKey>,
     departures: BTreeMap<Endpoint, DepartureQueue>,
+    /// Warehouses and freight stations: what goes there is surplus.
+    surplus_destinations: BTreeSet<Endpoint>,
     now: u64,
 }
 
@@ -1731,8 +1851,11 @@ impl Matching<'_> {
         if wanted == 0 {
             return 0;
         }
+        let surplus = self.surplus_destinations.contains(&destination);
         let queue = self.departures.get_mut(&source).unwrap();
-        if !queue.has_room(destination, urgent) {
+        if !queue.has_room(destination, urgent, surplus) {
+            self.book.truck_starved.insert(destination);
+            self.book.source_starved.insert(source);
             return 0;
         }
         let Some(ticks) = round_trip_ticks(&mut self.book.routes, self.map, source, destination)
@@ -1743,7 +1866,7 @@ impl Matching<'_> {
             routine: !stocked_out,
             oldest: ShipmentId(self.book.next_id),
         };
-        let units = queue.reserve(destination, wanted, ticks, order, urgent);
+        let units = queue.reserve(destination, wanted, ticks, order, urgent, surplus);
         if units == 0 {
             return 0;
         }
@@ -2154,12 +2277,21 @@ fn departure_queues(
             .sum();
         let trip_ticks =
             round_trip_ticks(&mut book.routes, map, source, destination).unwrap_or(DELIVERY_LEAD);
+        let surplus = match destination.soul {
+            SoulID::FreightStation(_) => true,
+            SoulID::GoodsCompany(id) => world
+                .companies
+                .get(id)
+                .is_some_and(|company| company.comp.proto.prototype().storage.is_some()),
+            _ => false,
+        };
         queued.entry(source).or_default().insert(
             destination,
             QueuedRoute {
                 order,
                 units,
                 trip_ticks,
+                surplus,
             },
         );
     }
@@ -2193,17 +2325,22 @@ fn departure_queues(
                 })
                 .collect();
             let queued = queued.remove(&source).unwrap_or_default();
-            let queued_departures = queued
-                .values()
-                .map(|route| route.units.div_ceil(policy.capacity))
-                .sum();
+            let departures = |surplus: bool| {
+                queued
+                    .values()
+                    .filter(|route| route.surplus == surplus)
+                    .map(|route| route.units.div_ceil(policy.capacity))
+                    .sum::<u32>()
+            };
+            let (queued_surplus, routine) = (departures(true), departures(false));
             (
                 source,
                 DepartureQueue {
                     capacity: policy.capacity,
                     windows,
                     queued,
-                    queued_departures,
+                    queued_departures: routine + queued_surplus,
+                    queued_surplus,
                 },
             )
         })
@@ -2219,6 +2356,8 @@ fn match_shipments(
     now: u64,
     released_sources: &BTreeSet<Endpoint>,
 ) {
+    book.truck_starved.clear();
+    book.source_starved.clear();
     let mut sources: Vec<_> = world
         .companies
         .iter()
@@ -2342,6 +2481,10 @@ fn match_shipments(
                     .map(|&(id, source, _, policy, _)| (id, source, policy)),
             ),
     );
+    let warehouse_sites_endpoints: Vec<_> = warehouse_sites
+        .iter()
+        .map(|&(_, endpoint, ..)| endpoint)
+        .collect();
     let mut matching = Matching {
         queued: book.queued(),
         in_transit: book.in_transit(),
@@ -2350,6 +2493,11 @@ fn match_shipments(
         map,
         outbound: BTreeSet::new(),
         departures,
+        surplus_destinations: stations
+            .iter()
+            .copied()
+            .chain(warehouse_sites_endpoints)
+            .collect(),
         now,
     };
     let mut warehouses = Vec::with_capacity(warehouse_sites.len());
@@ -2473,16 +2621,13 @@ fn match_shipments(
                     }
                 }
 
-                // Keep stock on hand for the next local reorder. Growable
-                // factories have small output shelves and need room to stage
-                // a dispatchable batch of surplus when their shelves are full.
+                // Keep stock on hand for the next local reorder.
                 if local && has_fleet {
-                    let mut keep = policy.capacity;
-                    if world.companies[id].comp.proto.is_growable() {
-                        let buffer =
-                            output.amount.saturating_mul(recipe.storage_multiplier + 1) as u32;
-                        keep = keep.min(buffer.saturating_sub(policy.minimum));
-                    }
+                    // The output shelf can hold less than a truckload. Keep a
+                    // dispatchable batch of it free to export once it is full.
+                    let buffer =
+                        output.amount.saturating_mul(recipe.storage_multiplier + 1) as u32;
+                    let keep = policy.capacity.min(buffer.saturating_sub(policy.minimum));
                     available = available.saturating_sub(keep);
                 }
                 if has_driver
@@ -3023,7 +3168,7 @@ pub(crate) fn cancel_removed(sim: &mut Simulation, removal: CargoRemoval) {
                     world.companies.get(company).is_some_and(|entity| {
                         let proto = entity.comp.proto.prototype();
                         proto.storage.is_none()
-                            && proto.n_trucks == 1
+                            && entity.comp.trucks.len() <= 1
                             && (matches!(removal, CargoRemoval::Driver(driver)
                                 if entity.comp.driver == Some(driver))
                                 || matches!(removal, CargoRemoval::Truck(truck)
@@ -3405,7 +3550,9 @@ pub fn cargo_update(world: &mut World, resources: &mut Resources) {
         if !book.shipments.is_empty() {
             dispatch(book, world, resources, &map, now, &released_sources);
         }
+        grow_starved_fleets(book, world, resources, &map, now);
         record_warehouse_activity(book, world, &map, &infos, now);
+        record_export_access(book, world, resources, &map, &infos, now);
         order_imports(book, world, resources, &map, &infos, now);
         dispatch_station_trucks(book, world, resources, &map, now);
     }
@@ -4070,7 +4217,9 @@ fn record_warehouse_activity(
                     .any(|output| items.contains(&output.id))
                     && book.physical_route(map, producer, warehouse, now)
             });
-            if in_reach {
+            if book.truck_starved.contains(&warehouse) {
+                WarehouseActivity::WaitingForTrucks
+            } else if in_reach {
                 WarehouseActivity::WaitingForSupply
             } else {
                 WarehouseActivity::NoSupplierInReach
@@ -4079,6 +4228,141 @@ fn record_warehouse_activity(
             WarehouseActivity::NothingBelowWatermark
         };
         book.activity.insert(id, activity);
+    }
+}
+
+/// Tracks how long each source has been unable to book a departure, and gives
+/// the ones starved for [`FLEET_STARVATION`] another truck while a worker is
+/// left to drive it. Fleets stop at [`FLEET_GROWTH_FACTOR`] times their
+/// configured size.
+fn grow_starved_fleets(
+    book: &mut CargoBook,
+    world: &World,
+    resources: &Resources,
+    map: &Map,
+    now: u64,
+) {
+    // Cargo that has waited for a truck shows the fleet is the bottleneck. A refusal alone
+    // can be a booking limit reached for a moment, or a driver at the end of a shift.
+    let mut waiting = BTreeMap::<Endpoint, u64>::new();
+    for shipment in book.shipments.values() {
+        let since = waiting
+            .entry(shipment.source)
+            .or_insert(shipment.reserved_at);
+        *since = (*since).min(shipment.reserved_at);
+    }
+    let starved: BTreeSet<_> = book
+        .source_starved
+        .iter()
+        .copied()
+        .filter(|source| {
+            waiting
+                .get(source)
+                .is_some_and(|&at| now >= at + FLEET_QUEUE_DELAY)
+        })
+        .collect();
+    book.starved_since
+        .retain(|source, _| starved.contains(source));
+    for &source in &starved {
+        book.starved_since.entry(source).or_insert(now);
+    }
+    let commands = resources.read::<ParCommandBuffer<CompanyEnt>>();
+    for (&source, since) in &mut book.starved_since {
+        let SoulID::GoodsCompany(company) = source.soul else {
+            continue;
+        };
+        let (Some(entity), Some(door)) = (
+            world.companies.get(company),
+            map.get(source.building).map(|b| b.door_pos),
+        ) else {
+            continue;
+        };
+        let proto = entity.comp.proto.prototype();
+        let fleet = entity
+            .comp
+            .trucks
+            .iter()
+            .filter(|&&truck| world.vehicles.contains_key(truck))
+            .count();
+        if now < *since + FLEET_STARVATION
+            || fleet == 0
+            || fleet >= proto.n_trucks as usize * FLEET_GROWTH_FACTOR
+            || fleet >= entity.workers.0.len()
+        {
+            continue;
+        }
+        *since = now;
+        commands.exec_ent(company, move |sim| {
+            if !sim.world.companies.contains_key(company) {
+                return;
+            }
+            let truck = crate::transportation::spawn_truck_at_depot(sim, door);
+            sim.world.companies[company].comp.trucks.push(truck);
+        });
+    }
+}
+
+/// Records how each company with a fleet can export, for the inspector.
+fn record_export_access(
+    book: &mut CargoBook,
+    world: &World,
+    resources: &Resources,
+    map: &Map,
+    infos: &BuildingInfos,
+    now: u64,
+) {
+    book.export_access.clear();
+    let trace = resources.read::<FreightTrace>();
+    let stations: Vec<_> = world
+        .freight_stations
+        .iter()
+        .filter_map(|(id, station)| {
+            let endpoint = Endpoint {
+                soul: SoulID::FreightStation(id),
+                building: station.f.building,
+            };
+            endpoint
+                .live(world, map, infos)
+                .then(|| (endpoint, trace.admit_export(endpoint)))
+        })
+        .collect();
+    drop(trace);
+    for (id, company) in &world.companies {
+        let proto = company.comp.proto.prototype();
+        if (proto.id.is_growable() && !book.growable_freight)
+            || DispatchPolicy::for_prototype(proto).is_none()
+        {
+            continue;
+        }
+        let exports = proto.storage.is_some()
+            || proto.recipe.as_ref().is_some_and(|recipe| {
+                recipe.production.iter().any(|output| {
+                    !output.id.prototype().optout_exttrade
+                        && !household_items().contains(&output.id)
+                })
+            });
+        let source = Endpoint {
+            soul: SoulID::GoodsCompany(id),
+            building: company.comp.building,
+        };
+        if !exports || !source.live(world, map, infos) {
+            continue;
+        }
+        let trucked = (proto.storage.is_some() || !proto.id.is_growable())
+            && assigned_driver(world, source, id).is_some()
+            && stations
+                .iter()
+                .any(|&(station, admits)| admits && book.physical_route(map, source, station, now));
+        let access = if stations.is_empty() {
+            ExportAccess::NoStation
+        } else if !stations.iter().any(|&(_, admits)| admits) {
+            ExportAccess::NotAccepted
+        } else if trucked {
+            ExportAccess::ByTruck
+        } else {
+            ExportAccess::Handoff
+        };
+        book.export_access.insert(id, access);
     }
 }
 
@@ -4516,7 +4800,8 @@ mod lifecycle_tests {
                 .stock_for(depot.building)
                 .get(&Fixture::coal())
                 .map_or(0, |stock| stock.incoming);
-            let staged = ((DEPARTURES_PER_DRIVER + step - 1) * policy.capacity).min(high);
+            // Warehouse stock is surplus, which has one departure of its own per driver.
+            let staged = ((SURPLUS_DEPARTURES_PER_DRIVER + step - 1) * policy.capacity).min(high);
             assert_eq!(f.hand(depot) as u32 + incoming, staged);
             if f.manifest_units() > 0 {
                 let (driver, truck) = (f.driver, f.truck);
@@ -5429,6 +5714,291 @@ mod lifecycle_tests {
         );
     }
 
+    /// A plain worker of the source company, inside its building or outside.
+    fn add_worker(f: &mut Fixture, house_at: Vec2, present: bool) -> HumanID {
+        let house = f.ctx.build_house_near(house_at);
+        let worker = spawn_human(&mut f.ctx.g, house).unwrap();
+        let SoulID::GoodsCompany(company) = f.source.soul else {
+            unreachable!()
+        };
+        let building = f.source.building;
+        let world = f.ctx.g.world_mut_unchecked();
+        world.companies[company].workers.0.push(worker);
+        world.edit_human(worker, |human| {
+            let mut work = Work::new(building, WorkKind::Worker, 0.0);
+            work.work_inter = RecTimeInterval::always();
+            human.work = Some(work);
+            human.location = if present {
+                Location::Building(building)
+            } else {
+                Location::Outside
+            };
+        });
+        worker
+    }
+
+    fn run_company_system(f: &mut Fixture) {
+        use crate::souls::goods_company::company_system;
+        use crate::world::CompanyEnt;
+        for _ in 0..2 {
+            let (world, resources) = f.ctx.g.world_res();
+            company_system(world, resources);
+            ParCommandBuffer::<CompanyEnt>::apply(&mut f.ctx.g);
+        }
+    }
+
+    fn truck_of(f: &Fixture, worker: HumanID) -> Option<VehicleID> {
+        match f.ctx.g.world().humans[worker].work.as_ref()?.kind {
+            WorkKind::Driver { truck, .. } => Some(truck),
+            WorkKind::Worker => None,
+        }
+    }
+
+    #[test]
+    fn freight3_an_absent_driver_hands_the_truck_to_a_worker_at_the_depot() {
+        let mut f = Fixture::new();
+        let SoulID::GoodsCompany(company) = f.source.soul else {
+            unreachable!()
+        };
+        let (driver, truck) = (f.driver, f.truck);
+        let present = add_worker(&mut f, vec2(100.0, 300.0), true);
+        // The driver is stuck on the way to work.
+        f.ctx
+            .g
+            .world_mut_unchecked()
+            .edit_human(driver, |human| human.location = Location::Outside);
+        run_company_system(&mut f);
+
+        assert_eq!(truck_of(&f, present), Some(truck));
+        assert_eq!(truck_of(&f, driver), None);
+        let world = f.ctx.g.world();
+        assert_eq!(world.companies[company].comp.driver, Some(present));
+        assert_eq!(
+            assigned_driver(world, f.source, company),
+            Some((present, truck))
+        );
+
+        // The freight match dispatches with the new driver at once.
+        f.seed(16, 0);
+        f.update(FREIGHT_MATCH_INTERVAL);
+        assert_eq!(f.manifest_units(), 16);
+    }
+
+    #[test]
+    fn freight3_a_driver_on_a_trip_or_still_commuting_keeps_the_truck() {
+        let mut f = Fixture::new();
+        let (driver, truck) = (f.driver, f.truck);
+        let present = add_worker(&mut f, vec2(100.0, 300.0), true);
+        // A driver on a delivery is away from the depot on purpose.
+        f.seed(16, 0);
+        f.update(FREIGHT_MATCH_INTERVAL);
+        assert_eq!(f.manifest_units(), 16);
+        f.ctx
+            .g
+            .world_mut_unchecked()
+            .edit_human(driver, |human| human.location = Location::Vehicle(truck));
+        run_company_system(&mut f);
+        assert_eq!(truck_of(&f, driver), Some(truck));
+        assert_eq!(truck_of(&f, present), None);
+
+        // Nor is a driver who is early in his shift replaced.
+        let mut f = Fixture::new();
+        let (driver, truck) = (f.driver, f.truck);
+        let present = add_worker(&mut f, vec2(100.0, 300.0), true);
+        f.ctx.g.world_mut_unchecked().edit_human(driver, |human| {
+            human.location = Location::Outside;
+            human.work.as_mut().unwrap().work_inter = RecTimeInterval::new((8, 0), (18, 0));
+        });
+        f.at_tick(5 * TICKS_PER_MINUTE);
+        run_company_system(&mut f);
+        assert_eq!(truck_of(&f, driver), Some(truck));
+        assert_eq!(truck_of(&f, present), None);
+        f.at_tick(45 * TICKS_PER_MINUTE);
+        run_company_system(&mut f);
+        assert_eq!(truck_of(&f, driver), None);
+        assert_eq!(truck_of(&f, present), Some(truck));
+    }
+
+    #[test]
+    fn freight3_new_drivers_are_the_workers_at_the_depot_then_the_nearest_homes() {
+        let near = vec2(100.0, 160.0);
+        let far = vec2(500.0, 400.0);
+        for (first_present, second_present, expected_near) in [
+            (false, true, false),
+            (true, true, true),
+            (false, false, true),
+        ] {
+            let mut f = Fixture::with_companies("flour-factory", "bakery");
+            let spare = f.ctx.g.world().companies[match f.source.soul {
+                SoulID::GoodsCompany(company) => company,
+                _ => unreachable!(),
+            }]
+            .comp
+            .trucks[1];
+            let (nearby, distant) = (
+                add_worker(&mut f, near, first_present),
+                add_worker(&mut f, far, second_present),
+            );
+            run_company_system(&mut f);
+            let (chosen, left) = if expected_near {
+                (nearby, distant)
+            } else {
+                (distant, nearby)
+            };
+            assert_eq!(
+                truck_of(&f, chosen),
+                Some(spare),
+                "near present: {first_present}, far present: {second_present}"
+            );
+            assert_eq!(truck_of(&f, left), None);
+        }
+    }
+
+    /// Runs the freight match, then the commands it queued.
+    fn match_and_apply(f: &mut Fixture, tick: u64) {
+        use crate::world::CompanyEnt;
+        f.update(tick);
+        ParCommandBuffer::<CompanyEnt>::apply(&mut f.ctx.g);
+    }
+
+    fn fleet(f: &Fixture) -> usize {
+        let SoulID::GoodsCompany(company) = f.source.soul else {
+            unreachable!()
+        };
+        f.ctx.g.world().companies[company].comp.trucks.len()
+    }
+
+    /// The mine's driver never reaches work, so the plant's bookings wait for
+    /// him and fill the mine's departures. More are refused.
+    fn starve_the_mine(f: &mut Fixture) {
+        f.seed(200, 0);
+        f.ctx
+            .g
+            .world_mut_unchecked()
+            .edit_human(f.driver, |human| human.location = Location::Outside);
+    }
+
+    #[test]
+    fn freight3_a_starved_supplier_gets_another_truck_and_driver() {
+        let mut f = Fixture::new();
+        // The spare worker is not at the depot yet, so he cannot take the truck of the late driver.
+        let spare = add_worker(&mut f, vec2(100.0, 300.0), false);
+        starve_the_mine(&mut f);
+        assert_eq!(fleet(&f), 1);
+        // The first match books the plant's order; the next ones are refused.
+        match_and_apply(&mut f, FREIGHT_MATCH_INTERVAL);
+        match_and_apply(&mut f, 2 * TICKS_PER_HOUR);
+        match_and_apply(&mut f, 4 * TICKS_PER_HOUR);
+        assert_eq!(fleet(&f), 1, "starved for under three hours");
+        match_and_apply(&mut f, 6 * TICKS_PER_HOUR);
+        assert_eq!(fleet(&f), 2);
+
+        // The spare worker drives it.
+        f.at_tick(6 * TICKS_PER_HOUR);
+        run_company_system(&mut f);
+        let new_truck = f.ctx.g.world().companies[match f.source.soul {
+            SoulID::GoodsCompany(company) => company,
+            _ => unreachable!(),
+        }]
+        .comp
+        .trucks[1];
+        assert_eq!(truck_of(&f, spare), Some(new_truck));
+
+        // Every worker has a truck now: no more growth.
+        match_and_apply(&mut f, 12 * TICKS_PER_HOUR);
+        assert_eq!(fleet(&f), 2);
+    }
+
+    #[test]
+    fn freight3_a_depot_keeps_a_departure_when_the_plants_orders_fill_the_queue() {
+        let mut f = Fixture::new();
+        let depot = warehouse(&mut f, "small-depot");
+        warehouse_driver(&mut f, depot);
+        let capacity = mine_policy().capacity;
+        // The empty plant orders more than the mine's routine departures carry.
+        f.seed(300, 0);
+        f.update(FREIGHT_MATCH_INTERVAL);
+        assert_eq!(
+            incoming(&f, f.destination.building, Fixture::coal()),
+            DEPARTURES_PER_DRIVER * capacity
+        );
+        // Surplus has a departure of its own, so the depot gets stock too.
+        assert_eq!(incoming(&f, depot.building, Fixture::coal()), capacity);
+    }
+
+    #[test]
+    fn freight3_a_refusal_without_waiting_cargo_does_not_grow_the_fleet() {
+        let mut f = Fixture::new();
+        add_worker(&mut f, vec2(100.0, 300.0), false);
+        // The driver's shift is too short to depart, so bookings are refused,
+        // but nothing is queued.
+        f.seed(100, 0);
+        f.ctx.g.world_mut_unchecked().edit_human(f.driver, |human| {
+            human.work.as_mut().unwrap().work_inter = RecTimeInterval::new((8, 0), (8, 2));
+        });
+        match_and_apply(&mut f, FREIGHT_MATCH_INTERVAL);
+        for hours in 1..=8 {
+            match_and_apply(&mut f, hours * TICKS_PER_HOUR);
+        }
+        assert!(f
+            .ctx
+            .g
+            .read::<CargoBook>()
+            .source_starved
+            .contains(&f.source));
+        assert_eq!(fleet(&f), 1);
+    }
+
+    #[test]
+    fn freight3_fleets_stop_growing_at_three_times_the_configured_trucks() {
+        let mut f = Fixture::new();
+        let short_shift = RecTimeInterval::new((8, 0), (8, 2));
+        for _ in 0..5 {
+            let spare = add_worker(&mut f, vec2(100.0, 300.0), false);
+            f.ctx.g.world_mut_unchecked().edit_human(spare, |human| {
+                human.work.as_mut().unwrap().work_inter = short_shift;
+            });
+        }
+        starve_the_mine(&mut f);
+        // The plant's bookings fill the mine's departures, then every driver goes off duty.
+        match_and_apply(&mut f, FREIGHT_MATCH_INTERVAL);
+        f.ctx.g.world_mut_unchecked().edit_human(f.driver, |human| {
+            human.work.as_mut().unwrap().work_inter = short_shift;
+        });
+        let configured = prototypes::try_prototype(GoodsCompanyID::new("coal-mine"))
+            .unwrap()
+            .n_trucks as usize;
+        for hours in 1..=20 {
+            f.at_tick(hours * TICKS_PER_HOUR);
+            run_company_system(&mut f);
+            match_and_apply(&mut f, hours * TICKS_PER_HOUR);
+        }
+        assert_eq!(fleet(&f), 3 * configured);
+    }
+
+    #[test]
+    fn freight3_a_full_mine_exports_what_its_plant_does_not_need() {
+        let mut f = Fixture::new();
+        let terminal = station(&mut f, true);
+        let proto = prototypes::try_prototype(GoodsCompanyID::new("coal-mine")).unwrap();
+        let shelf = proto.recipe.as_ref().unwrap().production[0].amount
+            * (proto.recipe.as_ref().unwrap().storage_multiplier + 1);
+        // The shelf holds less than a truckload, so keeping a truckload for the
+        // plant would keep all of it.
+        assert!(shelf < proto.cargo_capacity_units.unwrap() as i32);
+        // The plant already holds more than it will order.
+        f.seed(shelf, 1_000);
+        f.update(FREIGHT_MATCH_INTERVAL);
+        let book = f.ctx.g.read::<CargoBook>();
+        let exported: u32 = book
+            .outgoing_loads(f.source.building)
+            .filter(|load| load.destination() == terminal.building)
+            .map(TruckLoad::units)
+            .sum();
+        assert!(exported > 0, "nothing left a full mine");
+        assert_eq!(f.hand(f.source) + exported as i32, shelf);
+    }
+
     #[test]
     fn freight2_station_serves_an_empty_plant_before_an_older_restock() {
         let mut f = Fixture::new();
@@ -5736,6 +6306,16 @@ mod lifecycle_tests {
 
     fn mine_policy() -> DispatchPolicy {
         DispatchPolicy::for_prototype(GoodsCompanyID::new("coal-mine").prototype()).unwrap()
+    }
+
+    /// Stock a mine holds back for its plant: a truckload, or what its shelf
+    /// leaves after a dispatchable batch.
+    fn mine_keep() -> u32 {
+        let proto = GoodsCompanyID::new("coal-mine").prototype();
+        let recipe = proto.recipe.as_ref().unwrap();
+        let shelf = (recipe.production[0].amount * (recipe.storage_multiplier + 1)) as u32;
+        let policy = mine_policy();
+        policy.capacity.min(shelf - policy.minimum)
     }
 
     fn plant_target(f: &Fixture) -> i32 {
@@ -6135,8 +6715,8 @@ mod lifecycle_tests {
             policy: WarehousePolicy::ExportSurplus,
         }]);
         let target = plant_target(&f);
-        // One truckload stays for the plant; the rest is surplus for the depot.
-        f.seed(mine_policy().capacity as i32 + 24, target);
+        // The plant's share stays; the rest is surplus for the depot.
+        f.seed(mine_keep() as i32 + 24, target);
         f.update(FREIGHT_MATCH_INTERVAL);
         let resumed: Simulation = Bincode::decode(&Bincode::encode(&f.ctx.g).unwrap()).unwrap();
         assert_eq!(f.ctx.g.hashes(), resumed.hashes());
@@ -6488,6 +7068,90 @@ mod lifecycle_tests {
     }
 
     #[test]
+    fn freight3_depot_activity_tells_missing_trucks_from_missing_stock() {
+        let mut f = Fixture::new();
+        let depot = warehouse(&mut f, "small-depot");
+        let SoulID::GoodsCompany(id) = depot.soul else {
+            unreachable!()
+        };
+        warehouse_driver(&mut f, depot);
+        let target = plant_target(&f);
+        // The mine holds coal to spare, but its driver's shift is too short to depart.
+        f.seed(100, target);
+        f.ctx.g.world_mut_unchecked().edit_human(f.driver, |human| {
+            human.work.as_mut().unwrap().work_inter = RecTimeInterval::new((8, 0), (8, 2));
+        });
+        let activity = |f: &Fixture| f.ctx.g.read::<CargoBook>().warehouse_activity(id);
+        f.update(2 * FREIGHT_MATCH_INTERVAL);
+        assert_eq!(activity(&f), Some(WarehouseActivity::WaitingForTrucks));
+
+        // With a driver on shift the depot is served.
+        f.ctx.g.world_mut_unchecked().edit_human(f.driver, |human| {
+            human.work.as_mut().unwrap().work_inter = RecTimeInterval::always();
+        });
+        f.update(3 * FREIGHT_MATCH_INTERVAL);
+        assert_eq!(activity(&f), Some(WarehouseActivity::Moving));
+    }
+
+    #[test]
+    fn freight3_exports_are_reported_per_company() {
+        let mut f = Fixture::new();
+        let SoulID::GoodsCompany(mine) = f.source.soul else {
+            unreachable!()
+        };
+        let access = |f: &Fixture| f.ctx.g.read::<CargoBook>().export_access(mine);
+        f.update(FREIGHT_MATCH_INTERVAL);
+        assert_eq!(access(&f), Some(ExportAccess::NoStation));
+
+        station(&mut f, false);
+        f.update(2 * FREIGHT_MATCH_INTERVAL);
+        assert_eq!(
+            access(&f),
+            Some(ExportAccess::Handoff),
+            "no road to the station"
+        );
+
+        let mut f = Fixture::new();
+        let terminal = station(&mut f, true);
+        f.update(FREIGHT_MATCH_INTERVAL);
+        assert_eq!(access(&f), Some(ExportAccess::ByTruck));
+        // A full mine books and then sends an export truck.
+        let plant = plant_target(&f);
+        f.seed(32, plant);
+        f.update(2 * FREIGHT_MATCH_INTERVAL);
+        let flow = f.ctx.g.read::<CargoBook>().export_flow(f.source.building);
+        assert!(flow.on_the_road > 0 && flow.booked == 0, "{flow:?}");
+
+        let revision = f.ctx.g.read::<FreightTrace>().terminal_policy(terminal).revision;
+        f.ctx.apply(&[WorldCommand::SetFreightTerminalPolicy {
+            terminal,
+            expected_policy_revision: revision,
+            policy: FreightTerminalPolicy {
+                admit_exports: false,
+                ..FreightTerminalPolicy::default()
+            },
+        }]);
+        f.update(3 * FREIGHT_MATCH_INTERVAL);
+        assert_eq!(access(&f), Some(ExportAccess::NotAccepted));
+
+        // A depot reports its exports too; a store that exports nothing does not.
+        let depot = warehouse(&mut f, "small-depot");
+        let SoulID::GoodsCompany(depot_id) = depot.soul else {
+            unreachable!()
+        };
+        f.update(4 * FREIGHT_MATCH_INTERVAL);
+        assert_eq!(
+            f.ctx.g.read::<CargoBook>().export_access(depot_id),
+            Some(ExportAccess::NotAccepted)
+        );
+        let plant = match f.destination.soul {
+            SoulID::GoodsCompany(plant) => plant,
+            _ => unreachable!(),
+        };
+        assert_eq!(f.ctx.g.read::<CargoBook>().export_access(plant), None);
+    }
+
+    #[test]
     fn whfix_depot_activity_names_why_it_is_idle() {
         let mut f = Fixture::new();
         let depot = warehouse(&mut f, "small-depot");
@@ -6793,11 +7457,10 @@ mod lifecycle_tests {
         let SoulID::FreightStation(station_id) = terminal.soul else {
             unreachable!()
         };
-        let policy = mine_policy();
         // The plant could take this much if its route were open.
         let wanted = plant_target(&f) as u32 - 1;
         let surplus = 16;
-        f.seed((wanted + policy.capacity + surplus) as i32, 1);
+        f.seed((wanted + mine_keep() + surplus) as i32, 1);
         let (source, destination) = (f.source, f.destination);
         suspend(&mut f, source, destination, 0);
         f.update(FREIGHT_MATCH_INTERVAL);
@@ -6807,7 +7470,7 @@ mod lifecycle_tests {
             surplus,
             "only stock an open route would leave over is exported"
         );
-        assert_eq!(f.hand(f.source) as u32, wanted + policy.capacity);
+        assert_eq!(f.hand(f.source) as u32, wanted + mine_keep());
 
         // A depot keeps a locally used item below its high watermark.
         let mut f = Fixture::new();

@@ -1,9 +1,13 @@
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 use egui_inspect::Inspect;
 use geom::{Transform, Vec2};
+use ordered_float::OrderedFloat;
 use prototypes::{
-    try_prototype, CompanyKind, GoodsCompanyID, GoodsCompanyPrototype, ItemID, Power, Recipe,
+    try_prototype, CompanyKind, DayTime, GameTime, GoodsCompanyID, GoodsCompanyPrototype, ItemID,
+    Power, Recipe, SECONDS_PER_MINUTE,
 };
 
 use crate::economy::{
@@ -14,8 +18,9 @@ use crate::map::{
     Building, BuildingID, BuildingKind, GrowableBusinessState, Map, Zone, MAX_ZONE_AREA,
 };
 use crate::map_dynamic::transit::elapsed_ticks;
-use crate::map_dynamic::{site_power_status, BuildingInfos, ElectricityFlow};
+use crate::map_dynamic::{site_power_status, BuildingInfos, ElectricityFlow, NEAR_PARKING_RADIUS};
 use crate::souls::desire::WorkKind;
+use crate::transportation::Location;
 use crate::transportation::{spawn_parked_vehicle, spawn_truck_at_depot, VehicleKind};
 use crate::utils::resources::Resources;
 use crate::world::{CompanyEnt, HumanID, HumanStorage, VehicleID};
@@ -289,6 +294,13 @@ pub fn company_system(world: &mut World, res: &mut Resources) {
     let trucked_in = res
         .read::<CargoBook>()
         .inputs_in_transit(elapsed_ticks(res).0);
+    let hauling = res.read::<CargoBook>().hauling_drivers();
+    let time = res.read::<GameTime>();
+    let staffing = FleetStaffing {
+        map,
+        time: &time,
+        hauling: &hauling,
+    };
 
     world.companies.iter_mut().for_each(|(me, c)| {
         let soul = SoulID::GoodsCompany(me);
@@ -429,7 +441,7 @@ pub fn company_system(world: &mut World, res: &mut Resources) {
             }
         }
         if proto.storage.is_some() {
-            assign_fleet_drivers(c, &mut world.humans, &world.vehicles);
+            assign_fleet_drivers(c, &mut world.humans, &world.vehicles, &staffing);
             return;
         }
         if c.comp.driver.is_some_and(|driver| {
@@ -446,8 +458,14 @@ pub fn company_system(world: &mut World, res: &mut Resources) {
         }) {
             c.comp.driver = None;
         }
-        if proto.kind == CompanyKind::Factory && (c.comp.driver.is_none() || proto.n_trucks > 1) {
-            let driver = assign_fleet_drivers(c, &mut world.humans, &world.vehicles);
+        let late_driver = c
+            .comp
+            .driver
+            .is_some_and(|driver| staffing.is_absent(&world.humans, &world.vehicles, c, driver));
+        if proto.kind == CompanyKind::Factory
+            && (c.comp.driver.is_none() || c.comp.trucks.len() > 1 || late_driver)
+        {
+            let driver = assign_fleet_drivers(c, &mut world.humans, &world.vehicles, &staffing);
             c.comp.driver = c.comp.driver.or(driver);
         }
 
@@ -476,31 +494,112 @@ pub fn company_system(world: &mut World, res: &mut Resources) {
     });
 }
 
-/// Pairs idle staff with trucks that have no driver, both in ID order.
+/// A driver this far into the shift and still away from the depot hands the
+/// truck to a worker already there.
+const DRIVER_ARRIVAL_GRACE: i32 = 30 * SECONDS_PER_MINUTE;
+/// A replacement driver needs at least this much shift left.
+const DRIVER_MIN_SHIFT_LEFT_MINUTES: i32 = 30;
+
+struct FleetStaffing<'a> {
+    map: &'a Map,
+    time: &'a GameTime,
+    /// Drivers on a delivery or bringing an empty truck back.
+    hauling: &'a BTreeSet<HumanID>,
+}
+
+impl FleetStaffing<'_> {
+    /// Workers at the depot come first, then the nearest homes.
+    fn driver_rank(
+        &self,
+        humans: &HumanStorage,
+        building: BuildingID,
+        worker: HumanID,
+    ) -> (bool, OrderedFloat<f32>, HumanID) {
+        let human = &humans[worker];
+        let door = self.map.get(building).map(|b| b.door_pos);
+        let home = self.map.get(human.home.house).map(|b| b.door_pos);
+        let distance = door.zip(home).map_or(f32::MAX, |(a, b)| a.distance2(b));
+        (
+            human.location != Location::Building(building),
+            OrderedFloat(distance),
+            worker,
+        )
+    }
+
+    fn can_take_a_truck(&self, work: &Work) -> bool {
+        work.work_inter.is_active(&self.time.daytime)
+            && !work.shift_ending(self.time, DRIVER_MIN_SHIFT_LEFT_MINUTES)
+    }
+
+    /// The driver is late for a shift that began a while ago and no trip needs him.
+    fn is_absent(
+        &self,
+        humans: &HumanStorage,
+        vehicles: &slotmapd::HopSlotMap<VehicleID, VehicleEnt>,
+        company: &CompanyEnt,
+        driver: HumanID,
+    ) -> bool {
+        let building = company.comp.building;
+        let Some((human, work)) = humans
+            .get(driver)
+            .and_then(|human| Some((human, human.work.as_ref()?)))
+        else {
+            return false;
+        };
+        let WorkKind::Driver { truck, .. } = work.kind else {
+            return false;
+        };
+        let begun = DayTime::new(self.time.daytime.gamesec() - DRIVER_ARRIVAL_GRACE);
+        let door = self.map.get(building).map(|b| b.door_pos);
+        let parked_at_depot = vehicles.get(truck).is_some_and(|vehicle| {
+            vehicle.vehicle.state.is_parked()
+                && door.is_some_and(|door| vehicle.trans.pos.distance(door) <= NEAR_PARKING_RADIUS)
+        });
+        matches!(
+            work.kind,
+            WorkKind::Driver {
+                load: None,
+                deliver_order: None,
+                ..
+            }
+        ) && human.location != Location::Building(building)
+            && human.location != Location::Vehicle(truck)
+            && !self.hauling.contains(&driver)
+            && work.work_inter.is_active(&self.time.daytime)
+            && work.work_inter.is_active(&begun)
+            && parked_at_depot
+    }
+}
+
+/// Pairs idle staff with trucks that have no driver. Staff at the depot are
+/// served first, then the nearest homes, then ID order. A parked truck whose
+/// driver is late goes to a worker who is already there.
 fn assign_fleet_drivers(
-    company: &CompanyEnt,
+    company: &mut CompanyEnt,
     humans: &mut HumanStorage,
     vehicles: &slotmapd::HopSlotMap<VehicleID, VehicleEnt>,
+    staffing: &FleetStaffing,
 ) -> Option<HumanID> {
     let building = company.comp.building;
-    let work_at = |worker: HumanID| {
+    let work_at = |humans: &HumanStorage, worker: HumanID| {
         humans
             .get(worker)
             .and_then(|human| human.work.as_ref())
             .filter(|work| work.workplace == building)
+            .map(|work| work.kind)
     };
     let mut idle: Vec<_> = company
         .workers
         .0
         .iter()
         .copied()
-        .filter(|&worker| work_at(worker).is_some_and(|work| matches!(work.kind, WorkKind::Worker)))
+        .filter(|&worker| matches!(work_at(humans, worker), Some(WorkKind::Worker)))
         .collect();
-    let driven: Vec<_> = company
+    let mut driven: Vec<_> = company
         .workers
         .0
         .iter()
-        .filter_map(|&worker| match work_at(worker)?.kind {
+        .filter_map(|&worker| match work_at(humans, worker)? {
             WorkKind::Driver { truck, .. }
                 if company.comp.trucks.contains(&truck) && vehicles.contains_key(truck) =>
             {
@@ -517,8 +616,46 @@ fn assign_fleet_drivers(
         .copied()
         .filter(|&truck| vehicles.contains_key(truck) && !driven.iter().any(|&(id, _)| id == truck))
         .collect();
-    idle.sort_unstable();
+    let late: Vec<_> = driven
+        .iter()
+        .map(|&(_, driver)| staffing.is_absent(humans, vehicles, company, driver))
+        .collect();
+    if trucks.is_empty() && !late.contains(&true) {
+        return driven.iter().map(|&(_, driver)| driver).min();
+    }
+    idle.sort_unstable_by_key(|&worker| staffing.driver_rank(humans, building, worker));
     trucks.sort_unstable();
+
+    for ((truck, driver), late) in driven.iter_mut().zip(late) {
+        if !late {
+            continue;
+        }
+        let Some(position) = idle.iter().position(|&worker| {
+            humans[worker].location == Location::Building(building)
+                && humans[worker]
+                    .work
+                    .as_ref()
+                    .is_some_and(|work| staffing.can_take_a_truck(work))
+        }) else {
+            continue;
+        };
+        let (late, replacement, truck) = (*driver, idle.remove(position), *truck);
+        humans.edit(late, |human| {
+            human.work.as_mut().unwrap().kind = WorkKind::Worker;
+        });
+        humans.edit(replacement, |human| {
+            human.work.as_mut().unwrap().kind = WorkKind::Driver {
+                truck,
+                deliver_order: None,
+                load: None,
+            };
+        });
+        if company.comp.driver == Some(late) {
+            company.comp.driver = Some(replacement);
+        }
+        *driver = replacement;
+    }
+
     let mut first = driven.iter().map(|&(_, driver)| driver).min();
     for (worker, truck) in idle.into_iter().zip(trucks) {
         first = Some(first.map_or(worker, |driver| driver.min(worker)));

@@ -5,7 +5,7 @@ use goryak::{
 use prototypes::try_prototype;
 use simulation::economy::{
     cargo::{
-        stored_items, CargoBook, DepotRestock, Endpoint, FreightTrace, TruckLoad,
+        stored_items, CargoBook, DepotRestock, Endpoint, ExportAccess, FreightTrace, TruckLoad,
         WarehouseActivity, WarehousePolicy,
     },
     Market,
@@ -123,6 +123,9 @@ pub(crate) fn section(uiw: &UiWorld, sim: &Simulation, building: BuildingID) {
                         WarehouseActivity::WaitingForSupply => {
                             "Restocking · suppliers in reach have nothing to spare yet"
                         }
+                        WarehouseActivity::WaitingForTrucks => {
+                            "Restocking · suppliers in reach have stock but no free truck"
+                        }
                         WarehouseActivity::NothingBelowWatermark => {
                             "Idle · stock is above the restock level and nothing nearby is short"
                         }
@@ -170,6 +173,24 @@ pub(crate) fn section(uiw: &UiWorld, sim: &Simulation, building: BuildingID) {
                     stock.reserved, stock.incoming
                 ),
             );
+        }
+        if let Some(access) = book.export_access(company) {
+            let flow = book.export_flow(building);
+            let mut line = String::from(match access {
+                ExportAccess::NoStation => "Exports · no freight station on the map",
+                ExportAccess::NotAccepted => "Exports · no freight station accepts exports",
+                ExportAccess::ByTruck => "Exports · trucked to a freight station",
+                ExportAccess::Handoff => {
+                    "Exports · handed over at a freight station, no truck route from here"
+                }
+            });
+            if flow.booked > 0 || flow.on_the_road > 0 {
+                line.push_str(&format!(
+                    " · {} booked · {} on the road",
+                    flow.booked, flow.on_the_road
+                ));
+            }
+            textc(on_secondary_container(), line);
         }
         if storage.is_some() {
             textc(

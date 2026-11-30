@@ -720,11 +720,10 @@ fn deleted_active_truck_is_replaced_for_pending_deliveries() {
     for _ in 0..5 {
         test.tick_fast();
     }
-    assert_eq!(
-        test.g.get(company).unwrap().comp.driver,
-        Some(driver.min(worker))
-    );
-    let driver = driver.min(worker);
+    // Staff at the depot and the nearest homes drive first; either worker may be chosen.
+    let chosen = test.g.get(company).unwrap().comp.driver.unwrap();
+    assert!([driver, worker].contains(&chosen));
+    let driver = chosen;
     let human = test.g.world_mut_unchecked().humans.get_mut(driver).unwrap();
     assert!(matches!(human.work.as_ref().unwrap().kind,
         WorkKind::Driver { truck, deliver_order: Some(target), .. } if truck == replacement && target == station));
