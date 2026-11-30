@@ -234,10 +234,36 @@ fn assert_clip_refused(ctx: &mut TestCtx, command: WorldCommand) {
     assert_eq!(ctx.g.hashes(), before, "a refused footpath changes nothing");
 }
 
+/// A footpath that meets one carriageway builds a crossing there instead of being refused.
+fn assert_crossing_built(ctx: &mut TestCtx, command: WorldCommand) {
+    let roads = ctx.g.map().roads().len();
+    assert!(
+        command.preview(&ctx.g).is_ok(),
+        "{:?}",
+        command.preview(&ctx.g).err()
+    );
+    ctx.g.apply_commands([&command]);
+    assert!(ctx
+        .g
+        .read::<CommandOutcomes>()
+        .walking_path(0)
+        .unwrap()
+        .is_ok());
+    // The carriageway is split in two and the footpath is built in two halves.
+    assert_eq!(ctx.g.map().roads().len(), roads + 3);
+}
+
 #[test]
-fn footpath_across_a_road_is_refused() {
+fn footpath_across_a_road_builds_a_crossing() {
     let mut ctx = two_streets();
     let command = walk(ground(&ctx, 250., 80.), ground(&ctx, 250., 120.));
+    assert_crossing_built(&mut ctx, command);
+}
+
+#[test]
+fn footpath_across_two_roads_is_refused() {
+    let mut ctx = two_streets();
+    let command = walk(ground(&ctx, 250., 80.), ground(&ctx, 250., 245.));
     assert_clip_refused(&mut ctx, command);
 }
 
@@ -259,10 +285,25 @@ fn footpath_cannot_run_back_over_the_road_it_leaves() {
 }
 
 #[test]
-fn footpath_beyond_a_second_road_is_refused() {
+fn footpath_from_a_roadside_across_a_second_road_builds_a_crossing() {
     let mut ctx = two_streets();
+    // Attaching to the first road's sidewalk splits it, and the second road is crossed.
+    let roads = ctx.g.map().roads().len();
     let command = walk(attach(&ctx, 150., 103.), ground(&ctx, 150., 245.));
-    assert_clip_refused(&mut ctx, command);
+    assert!(
+        command.preview(&ctx.g).is_ok(),
+        "{:?}",
+        command.preview(&ctx.g).err()
+    );
+    ctx.g.apply_commands([&command]);
+    assert!(ctx
+        .g
+        .read::<CommandOutcomes>()
+        .walking_path(0)
+        .unwrap()
+        .is_ok());
+    // Both carriageways are split and the footpath is built in two halves.
+    assert_eq!(ctx.g.map().roads().len(), roads + 4);
 }
 
 #[test]

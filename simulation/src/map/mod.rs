@@ -97,7 +97,7 @@ pub(crate) use lane_scoring::lane_scoring_update;
 pub use lane_scoring::{LaneScoringError, LaneScoringPilot};
 pub use light_policy::*;
 pub use map::*;
-pub(crate) use pathpark::PreparedWalkingPath;
+pub(crate) use pathpark::{PreparedWalkingPath, WalkingConnection};
 pub use pathpark::{CurbAnchor, PathEndpoint, RoadSide};
 pub use spatial_map::*;
 pub use terrain::*;
@@ -154,11 +154,11 @@ pub(crate) fn validate_loaded_land(sim: &crate::Simulation) -> Result<(), String
 mod pathpark {
     use super::{
         road_edit::{stamp, RoadEditStamp},
-        ConnectedRoad, ConnectionEndpoint, ConnectionError, IntersectionID, JunctionRules, LaneID, Map,
+        ConnectionEndpoint, ConnectionError, IntersectionID, JunctionRules, LaneID, Map,
         PreparedTopologyEdit, ProjectFilter, ProjectKind, Road, RoadID, SmallRoadPreset, TurnID,
         WaterTopologyWork, ROAD_Z_OFFSET,
     };
-    use geom::{vec2, PolyLine3, Vec2, Vec3};
+    use geom::{vec2, PolyLine3, Segment, Vec2, Vec3};
     use serde::{Deserialize, Serialize};
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -206,13 +206,41 @@ mod pathpark {
         }
     }
 
+    /// A footpath, or the two halves of one that crosses a carriageway at `mid`.
     pub(crate) struct PreparedWalkingPath {
+        legs: Vec<PathLeg>,
+        mid: Option<ConnectionEndpoint>,
+        rules: Vec<SplitRules>,
+    }
+
+    struct PathLeg {
         from: ConnectionEndpoint,
         to: ConnectionEndpoint,
         elbow: Option<Vec2>,
         topology: PreparedTopologyEdit,
-        rules: Vec<SplitRules>,
     }
+
+    /// What a committed footpath built.
+    pub(crate) struct WalkingConnection {
+        pub(crate) road: RoadID,
+        pub(crate) junctions: Vec<IntersectionID>,
+    }
+
+    /// The road a footpath crosses, and the footpath cut into its two halves at the road.
+    struct PathCrossing {
+        mid: ConnectionEndpoint,
+        profiles: [PolyLine3; 2],
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PathConflict {
+        Clear,
+        Crosses(RoadID),
+        Overlap,
+    }
+
+    /// The least angle, as the sine of it, at which a footpath may cross a carriageway.
+    const MIN_CROSSING_SINE: f32 = 0.5;
 
     struct SplitRules {
         road: RoadID,
@@ -483,9 +511,13 @@ mod pathpark {
             if !Self::can_connect(from, to, elbow, &pattern) {
                 return Err(ConnectionError::InvalidEndpoint);
             }
+            let crossing = self.path_crossing(from, to, elbow)?;
 
             let mut rules = Vec::new();
-            for endpoint in [from, to] {
+            for endpoint in [Some(from), crossing.as_ref().map(|c| c.mid), Some(to)]
+                .into_iter()
+                .flatten()
+            {
                 if let ProjectKind::Road(id) = endpoint.kind {
                     let road = &self.roads()[id];
                     for (child, joint) in [road.src, road.dst].into_iter().enumerate() {
@@ -505,6 +537,40 @@ mod pathpark {
                 }
             }
 
+            if let Some(PathCrossing { mid, profiles }) = crossing {
+                let crossed = self.prepare_resolved_crossing(from, mid, to, profiles, work)?;
+                let (first, second) = (crossed.first, crossed.second);
+                if self.walking_path_overlaps_road(&first.preview.deck, from, mid)
+                    || self.walking_path_overlaps_road(&second.preview.deck, mid, to)
+                {
+                    return Err(ConnectionError::PathOverlapsRoad);
+                }
+                let walking = |edit: &PreparedTopologyEdit| edit.walking.as_ref().map(|w| w.sides);
+                if walking(&first) != Some([sides[0], None])
+                    || walking(&second) != Some([None, sides[1]])
+                {
+                    return Err(ConnectionError::InvalidEndpoint);
+                }
+                return Ok(PreparedWalkingPath {
+                    legs: vec![
+                        PathLeg {
+                            from,
+                            to: mid,
+                            elbow: None,
+                            topology: first,
+                        },
+                        PathLeg {
+                            from: mid,
+                            to,
+                            elbow: None,
+                            topology: second,
+                        },
+                    ],
+                    mid: Some(mid),
+                    rules,
+                });
+            }
+
             let (samples, topology) =
                 self.prepare_resolved_connection_inner(from, to, elbow, &pattern, false, work)?;
             work.spend_profile_samples(samples);
@@ -516,12 +582,106 @@ mod pathpark {
                 return Err(ConnectionError::InvalidEndpoint);
             }
             Ok(PreparedWalkingPath {
-                from,
-                to,
-                elbow,
-                topology,
+                legs: vec![PathLeg {
+                    from,
+                    to,
+                    elbow,
+                    topology,
+                }],
+                mid: None,
                 rules,
             })
+        }
+
+        /// The one carriageway the straight or curved footpath from `from` to `to` has to cross,
+        /// with the footpath cut where it meets the road's centreline. `None` for a footpath that
+        /// touches no road beyond the ones it attaches to.
+        fn path_crossing(
+            &self,
+            from: ConnectionEndpoint,
+            to: ConnectionEndpoint,
+            elbow: Option<Vec2>,
+        ) -> Result<Option<PathCrossing>, ConnectionError> {
+            let (profile, error) = Road::generate_points_with_span(
+                from.pos,
+                to.pos,
+                super::segment(from.pos, to.pos, elbow),
+                false,
+                self.environment(),
+                false,
+            );
+            if error.is_some() {
+                return Ok(None);
+            }
+            let crossed = match self.walking_path_conflict(&profile, from, to) {
+                PathConflict::Clear => return Ok(None),
+                PathConflict::Overlap => return Err(ConnectionError::PathOverlapsRoad),
+                PathConflict::Crosses(road) => road,
+            };
+            let road = self.get(crossed).ok_or(ConnectionError::Stale)?;
+            if road.elevated_span()
+                || !road.allows_motor_access()
+                || [RoadSide::Left, RoadSide::Right]
+                    .into_iter()
+                    .any(|side| road.sidewalk_on(side).is_none())
+            {
+                return Err(ConnectionError::PathOverlapsRoad);
+            }
+            // The footpath has to meet the centreline exactly once.
+            let mut meets = Vec::new();
+            for (index, pair) in profile.as_slice().windows(2).enumerate() {
+                let walk = Segment::new(pair[0].xy(), pair[1].xy());
+                for carriageway in road.points().as_slice().windows(2) {
+                    let line = Segment::new(carriageway[0].xy(), carriageway[1].xy());
+                    if let Some(point) = walk.intersection_point(&line) {
+                        if meets.iter().all(|&(_, other): &(usize, Vec2)| other.distance(point) > 0.5) {
+                            meets.push((index, point));
+                        }
+                    }
+                }
+            }
+            let [(index, meet)] = meets.as_slice() else {
+                return Err(ConnectionError::PathOverlapsRoad);
+            };
+            let walk = (profile[index + 1] - profile[*index]).xy().try_normalize();
+            let station = Self::road_station_cm(road, *meet).ok_or(ConnectionError::InvalidEndpoint)?;
+            let (mut point, segment) = self
+                .path_station(road, station)
+                .ok_or(ConnectionError::InvalidEndpoint)?;
+            let direction = (road.points()[segment] - road.points()[segment - 1])
+                .xy()
+                .try_normalize();
+            let sine = walk
+                .zip(direction)
+                .map_or(0.0, |(walk, road)| walk.perp_dot(road).abs());
+            if sine < MIN_CROSSING_SINE {
+                return Err(ConnectionError::InvalidEndpoint);
+            }
+            point.z = road.split_surface_height(point, self.environment());
+            let mid = ConnectionEndpoint {
+                pos: point - Vec3::z(ROAD_Z_OFFSET),
+                kind: ProjectKind::Road(crossed),
+                split_point: Some((point, segment)),
+            };
+            let cut = |keep: Vec<Vec3>, end: Vec3, first: bool| {
+                let mut points = keep;
+                if first {
+                    points.push(end);
+                } else {
+                    points.insert(0, end);
+                }
+                points.dedup_by(|a, b| a.xy().distance(b.xy()) < 0.05);
+                PolyLine3::new(points)
+            };
+            let all = profile.as_slice();
+            let profiles = [
+                cut(all[..=*index].to_vec(), point, true),
+                cut(all[*index + 1..].to_vec(), point, false),
+            ];
+            if profiles.iter().any(|half| half.len() < 2 || half.length() < 3.0) {
+                return Err(ConnectionError::InvalidEndpoint);
+            }
+            Ok(Some(PathCrossing { mid, profiles }))
         }
 
         /// A footpath may start or end on a road it attaches to and must leave that footprint
@@ -532,6 +692,17 @@ mod pathpark {
             from: ConnectionEndpoint,
             to: ConnectionEndpoint,
         ) -> bool {
+            self.walking_path_conflict(deck, from, to) != PathConflict::Clear
+        }
+
+        /// How a footpath deck meets the roads it does not attach to: not at all, across
+        /// one carriageway, or in any other way.
+        fn walking_path_conflict(
+            &self,
+            deck: &PolyLine3,
+            from: ConnectionEndpoint,
+            to: ConnectionEndpoint,
+        ) -> PathConflict {
             const STEP: f32 = 0.5;
             const HALF_WIDTH: f32 = 0.7;
             let length = deck.length();
@@ -594,42 +765,77 @@ mod pathpark {
             let (from_run, from_fits) = run(&from_kinds, from_reach, &mut (0..last));
             let (to_run, to_fits) = run(&to_kinds, to_reach, &mut (0..last).rev());
             if !from_fits || !to_fits {
-                return true;
+                return PathConflict::Overlap;
             }
-            hits.iter().enumerate().any(|(index, hit)| {
-                hit.iter().any(|hit| {
-                    !((index < from_run && from_kinds.contains(hit))
-                        || (index >= last - to_run && to_kinds.contains(hit)))
-                })
-            })
+            let mut foreign = Vec::new();
+            for (index, hit) in hits.iter().enumerate() {
+                for hit in hit {
+                    let explained = (index < from_run && from_kinds.contains(hit))
+                        || (index >= last - to_run && to_kinds.contains(hit));
+                    if !explained && !foreign.contains(hit) {
+                        foreign.push(*hit);
+                    }
+                }
+            }
+            match foreign.as_slice() {
+                [] => PathConflict::Clear,
+                &[ProjectKind::Road(road)] => PathConflict::Crosses(road),
+                _ => PathConflict::Overlap,
+            }
         }
 
         pub(crate) fn commit_walking_path(
             &mut self,
             path: PreparedWalkingPath,
-        ) -> Result<ConnectedRoad, ConnectionError> {
-            let PreparedWalkingPath {
-                from,
-                to,
-                elbow,
-                mut topology,
-                rules,
-            } = path;
-            let approaches = std::mem::take(
-                &mut topology
-                    .walking
-                    .as_mut()
-                    .expect("prepared walking topology")
-                    .approaches,
-            );
+        ) -> Result<WalkingConnection, ConnectionError> {
+            let PreparedWalkingPath { legs, mid, rules } = path;
             let pattern = SmallRoadPreset::WalkingPath.lane_pattern();
-            let connected =
-                self.commit_prepared_connection(from, to, elbow, &pattern, Some(topology))?;
+            let mut approaches = Vec::new();
+            let mut splits = Vec::new();
+            let mut roads = Vec::new();
+            let mut junctions = BTreeSet::new();
+            let mut crossing = None;
+            for (index, mut leg) in legs.into_iter().enumerate() {
+                approaches.extend(std::mem::take(
+                    &mut leg
+                        .topology
+                        .walking
+                        .as_mut()
+                        .expect("prepared walking topology")
+                        .approaches,
+                ));
+                let (from, to) = match (mid, crossing) {
+                    (Some(mid), None) => (leg.from, mid),
+                    (Some(_), Some(joint)) => {
+                        // The first half left the junction the second half starts at.
+                        leg.topology.rebase(self);
+                        let junction = &self.intersections[joint];
+                        let start = ConnectionEndpoint {
+                            pos: junction.pos,
+                            kind: ProjectKind::Intersection(joint),
+                            split_point: None,
+                        };
+                        (start, leg.to)
+                    }
+                    (None, _) => (leg.from, leg.to),
+                };
+                let connected = self.commit_prepared_connection(
+                    from,
+                    to,
+                    leg.elbow,
+                    &pattern,
+                    Some(leg.topology),
+                )?;
+                if mid.is_some() && index == 0 {
+                    crossing = Some(connected.dst);
+                }
+                roads.push(connected.road);
+                junctions.extend([connected.src, connected.dst]);
+                splits.extend(connected.splits.into_iter().flatten());
+            }
             let child_road = |road, child: usize| {
-                connected
-                    .splits
+                splits
                     .iter()
-                    .flatten()
                     .find(|s| s.original == road)
                     .expect("prepared split committed")
                     .roads[child]
@@ -686,14 +892,20 @@ mod pathpark {
                 self.install_junction_rules(joint, rules);
             }
             self.check_invariants();
-            Ok(connected)
+            Ok(WalkingConnection {
+                road: roads[0],
+                junctions: junctions.into_iter().collect(),
+            })
         }
     }
 
     impl PreparedWalkingPath {
         pub(crate) fn split_roads(&self) -> impl Iterator<Item = RoadID> {
-            [self.from.kind, self.to.kind]
-                .into_iter()
+            let roads: Vec<_> = self
+                .legs
+                .iter()
+                .flat_map(|leg| [leg.from.kind, leg.to.kind])
+                .chain(self.mid.map(|mid| mid.kind))
                 .filter_map(|kind| {
                     if let ProjectKind::Road(road) = kind {
                         Some(road)
@@ -701,14 +913,35 @@ mod pathpark {
                         None
                     }
                 })
+                .collect();
+            roads.into_iter()
         }
 
         pub(crate) fn positions(&self) -> (Vec3, Vec3) {
-            (self.from.pos, self.to.pos)
+            let (first, last) = (&self.legs[0], &self.legs[self.legs.len() - 1]);
+            (first.from.pos, last.to.pos)
+        }
+
+        /// The length construction is paid by: the straight run of each half.
+        pub(crate) fn priced_length(&self) -> f32 {
+            self.legs
+                .iter()
+                .map(|leg| leg.from.pos.distance(leg.to.pos))
+                .sum()
         }
 
         pub(crate) fn preview(self) -> super::RoadPreview {
-            self.topology.preview
+            let mut legs = self.legs.into_iter();
+            let mut preview = legs.next().expect("a footpath has a leg").topology.preview;
+            for leg in legs {
+                let next = leg.topology.preview;
+                let mut deck = preview.deck.into_vec();
+                deck.extend(next.deck.into_vec().into_iter().skip(1));
+                preview.deck = PolyLine3::new(deck);
+                preview.junctions.extend(next.junctions);
+                preview.crosses_water |= next.crosses_water;
+            }
+            preview
         }
     }
 

@@ -1659,6 +1659,93 @@ impl Map {
         Ok((profile_samples, Some(prepared)))
     }
 
+    /// Stages the two footpaths of a crossing: `from` to the carriageway at `mid`, and from there
+    /// to `to`. The road at `mid` is split once, for both of them.
+    pub(super) fn prepare_resolved_crossing(
+        &self,
+        from: ConnectionEndpoint,
+        mid: ConnectionEndpoint,
+        to: ConnectionEndpoint,
+        profiles: [PolyLine3; 2],
+        work: &mut WaterTopologyWork,
+    ) -> Result<super::PreparedCrossing, ConnectionError> {
+        let pattern = super::SmallRoadPreset::WalkingPath.lane_pattern();
+        let map_bounds = self.environment.bounds();
+        let length: f32 = profiles.iter().map(PolyLine3::length).sum();
+        if [from, mid, to]
+            .iter()
+            .any(|endpoint| !map_bounds.contains(endpoint.pos.xy()))
+        {
+            return Err(ConnectionError::OutOfBounds);
+        }
+        if length > 65_536.0 {
+            return Err(ConnectionError::WorkLimit);
+        }
+        let mut junctions = BTreeSet::new();
+        let mut splits = Vec::new();
+        for endpoint in [from, mid, to] {
+            match endpoint.kind {
+                ProjectKind::Intersection(id) => {
+                    junctions.insert(id);
+                }
+                ProjectKind::Road(id) => {
+                    let road = &self.roads[id];
+                    junctions.extend([road.src, road.dst]);
+                    splits.push(id);
+                }
+                _ => {}
+            }
+        }
+        let mut profile_samples = profile_sample_bound(length).saturating_mul(4);
+        let invalidations = 3 + 3 * splits.len();
+        for &id in &splits {
+            let road = &self.roads[id];
+            if !road.elevated_span() {
+                let samples = profile_sample_bound(road.length()).saturating_add(5);
+                profile_samples =
+                    profile_samples.saturating_add(samples.saturating_mul(1 + invalidations));
+            }
+        }
+        let profile_samples = self.reserve_water_topology(
+            junctions,
+            &splits,
+            2,
+            length,
+            profile_samples,
+            invalidations,
+            work,
+        )?;
+        let endpoint = |resolved: ConnectionEndpoint| CrossingEndpoint {
+            kind: resolved.kind,
+            pos: resolved.pos,
+            split: resolved.split_point,
+        };
+        // A road split is never proven dry, so strict maps check the footprint.
+        let check_geometry = self.environment.strict_water_siting();
+        if check_geometry {
+            spend_water_work(
+                &mut work.remaining,
+                super::generated_frontage_work(length, &pattern, check_geometry),
+            )?;
+        }
+        work.spend_profile_samples(profile_samples);
+        let prepared = super::prepare_crossing(
+            self,
+            endpoint(from),
+            endpoint(mid),
+            endpoint(to),
+            profiles,
+            check_geometry,
+            &mut work.geometry(),
+        );
+        work.profile_samples += profile_samples;
+        let prepared = prepared?;
+        for leg in [&prepared.first, &prepared.second] {
+            self.authorize_service_frontage(&leg.preview.deck, pattern.width(), &mut work.remaining)?;
+        }
+        Ok(prepared)
+    }
+
     fn authorize_service_frontage(
         &self,
         deck: &PolyLine3,

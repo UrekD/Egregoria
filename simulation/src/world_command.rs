@@ -721,7 +721,7 @@ impl PreparedAction<'_> {
                     .commit_walking_path(prepared)
                     .map_err(Rejection::water_connection_error)?;
                 let road = connected.road;
-                reanchor_parking(sim, [connected.src, connected.dst]);
+                reanchor_parking(sim, connected.junctions);
                 WorldCommand::charge_construction(sim, cost, construction);
                 let mut outcomes = sim.write::<CommandOutcomes>();
                 let index = outcomes.command_ranges.len();
@@ -2603,9 +2603,11 @@ impl WorldCommand {
                         }
                     }
                 }
-                let (a, b) = prepared.positions();
                 let pattern = crate::map::SmallRoadPreset::WalkingPath.lane_pattern();
-                let cost = Self::affordable_cost(sim, Government::connection_cost(a, b, &pattern))?;
+                let cost = Self::affordable_cost(
+                    sim,
+                    Government::connection_cost_at_length(prepared.priced_length(), &pattern),
+                )?;
                 return Ok(PreparedAction::WalkingPath(prepared, cost));
             }
             MapMakeConnection {

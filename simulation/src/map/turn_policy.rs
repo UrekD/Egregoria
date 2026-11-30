@@ -277,6 +277,16 @@ impl TurnPolicy {
         let arms = non_path_arms(&inter.roads, roads);
         let n_roads = arms.len();
 
+        // A mid-block junction with footpaths on both sides of its carriageway is a crossing.
+        let crossing = n_roads == 2 && {
+            let reference = roads.get(arms[0]);
+            let sides = inter.roads.iter().filter_map(|id| roads.get(*id)).filter(|road| road.is_walking_path()).filter_map(|path| {
+                facing_side(reference?, inter.id, path.dir_from(inter.id))
+            });
+            let sides: Vec<_> = sides.collect();
+            sides.contains(&RoadSide::Left) && sides.contains(&RoadSide::Right)
+        };
+
         for w in arms
             .iter()
             .chain(arms.iter().take(1))
@@ -292,7 +302,7 @@ impl TurnPolicy {
                     ));
                 }
 
-                if self.crosswalks && (n_roads > 2 || self.roundabout.is_some()) {
+                if self.crosswalks && (n_roads > 2 || self.roundabout.is_some() || crossing) {
                     if let (Some(incoming), Some(outgoing_in)) = (a.incoming, a.outgoing) {
                         turns.push((
                             TurnID::new(inter.id, incoming, outgoing_in, true),
@@ -306,7 +316,8 @@ impl TurnPolicy {
         if n_roads == inter.roads.len() {
             return;
         }
-        let mut paths = Vec::new();
+        // Footpaths meet each other directly only on the same side of a carriageway.
+        let mut paths: Vec<(LaneID, Option<RoadSide>)> = Vec::new();
         for road in inter.roads.iter().filter_map(|id| roads.get(*id)) {
             if !road.is_walking_path() {
                 continue;
@@ -318,8 +329,13 @@ impl TurnPolicy {
                     TurnKind::WalkingCorner,
                 ));
             };
-            for &other in &paths {
-                join(other);
+            let side = arms.first().and_then(|&arm| {
+                facing_side(&roads[arm], inter.id, road.dir_from(inter.id))
+            });
+            for &(other, other_side) in &paths {
+                if arms.is_empty() || other_side == side {
+                    join(other);
+                }
             }
             for &arm in arms.as_ref() {
                 if let Some(other) = facing_side(&roads[arm], inter.id, road.dir_from(inter.id))
@@ -328,7 +344,7 @@ impl TurnPolicy {
                     join(other);
                 }
             }
-            paths.push(lane);
+            paths.push((lane, side));
         }
     }
 

@@ -175,6 +175,93 @@ impl PreparedTopologyEdit {
     pub(crate) fn matches(&self, map: &Map) -> bool {
         self.revision == topology_revision(map)
     }
+
+    /// The second half of a staged edit is prepared against the map its first half leaves.
+    pub(crate) fn rebase(&mut self, map: &Map) {
+        self.revision = topology_revision(map);
+    }
+}
+
+/// The two footpaths of a crossing, staged together against the carriageway they meet on.
+pub(crate) struct PreparedCrossing {
+    pub(crate) first: PreparedTopologyEdit,
+    pub(crate) second: PreparedTopologyEdit,
+}
+
+/// Stages a footpath from `from` to `to` over the carriageway at `mid`: the road is split there
+/// and both halves of the footpath end at the new junction.
+pub(crate) fn prepare_crossing(
+    map: &Map,
+    from: CrossingEndpoint,
+    mid: CrossingEndpoint,
+    to: CrossingEndpoint,
+    profiles: [PolyLine3; 2],
+    check_water: bool,
+    work: &mut CrossingWork<'_>,
+) -> Result<PreparedCrossing, ConnectionError> {
+    let pattern = crate::map::SmallRoadPreset::WalkingPath.lane_pattern();
+    let mut graph = LocalTopology::new(map, work);
+    let a = graph.resolve(from)?;
+    let j = graph.resolve(mid)?;
+    let b = graph.resolve(to)?;
+    let [before, after] = profiles.clone();
+    let first = graph.add_road(a, j, before, &pattern, false, 0)?;
+    let second = graph.add_road(j, b, after, &pattern, false, 0)?;
+    for joint in [a, j, b] {
+        graph.invalidate(joint)?;
+    }
+    for path in [first, second] {
+        if graph.roads[path].interfaced_points().length() < 2.0 {
+            return Err(ConnectionError::InvalidEndpoint);
+        }
+    }
+    let (sides, approaches) = graph.verify_path_correspondence(&[a, j, b], &[first, second])?;
+    let land_outlines = graph.validate_land()?;
+    graph.check_ring_minimum()?;
+    let frontage_work = graph.frontage_work;
+    let (wet, junctions) = if check_water {
+        graph.validate()?
+    } else {
+        (BTreeSet::new(), land_outlines)
+    };
+    if wet.contains(&first) || wet.contains(&second) {
+        return Err(ConnectionError::Grade);
+    }
+    let tiled = map.land_ownership().is_tiled();
+    let decks = if check_water || tiled {
+        [first, second].map(|path| graph.roads[path].interfaced_points().clone())
+    } else {
+        profiles.clone()
+    };
+    let leg = |index: usize, approaches: Vec<PreparedApproach>| PreparedTopologyEdit {
+        revision: topology_revision(map),
+        profile: profiles[index].clone(),
+        elevated: false,
+        check_water,
+        profile_error: None,
+        merges: None,
+        frontage_work,
+        walking: Some(PreparedWalkingTopology {
+            sides: if index == 0 {
+                [sides[0], None]
+            } else {
+                [None, sides[2]]
+            },
+            approaches,
+        }),
+        merge_frontage_work: [0; 2],
+        #[cfg(test)]
+        merge_lot_allowances: [0; 2],
+        preview: RoadPreview {
+            deck: decks[index].clone(),
+            junctions: junctions.clone(),
+            crosses_water: false,
+        },
+    };
+    Ok(PreparedCrossing {
+        first: leg(0, approaches),
+        second: leg(1, Vec::new()),
+    })
 }
 
 fn topology_revision(map: &Map) -> (u64, u64, u64, u64, usize) {
@@ -488,7 +575,11 @@ fn stage_connection(
         if road.interfaced_points().length() < 2.0 {
             return Err(ConnectionError::InvalidEndpoint);
         }
-        Some(graph.verify_path_correspondence([src, dst], id)?)
+        let (sides, approaches) = graph.verify_path_correspondence(&[src, dst], &[id])?;
+        Some(PreparedWalkingTopology {
+            sides: [sides[0], sides[1]],
+            approaches,
+        })
     } else {
         None
     };
@@ -1086,14 +1177,14 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
     /// junction. Compare lane identities by cross-section order before commit.
     fn verify_path_correspondence(
         &mut self,
-        endpoints: [IntersectionID; 2],
-        path: RoadID,
-    ) -> Result<PreparedWalkingTopology, ConnectionError> {
+        endpoints: &[IntersectionID],
+        paths: &[RoadID],
+    ) -> Result<(Vec<Option<crate::map::RoadSide>>, Vec<PreparedApproach>), ConnectionError> {
         use crate::map::{LaneKind, TurnKind};
 
-        let mut sides = [None; 2];
+        let mut sides = vec![None; endpoints.len()];
         let mut approaches = BTreeMap::new();
-        let mut affected = BTreeSet::from(endpoints);
+        let mut affected: BTreeSet<_> = endpoints.iter().copied().collect();
         let splits: Vec<_> = self.splits.keys().copied().collect();
         for id in splits {
             let road = &self.map.roads[id];
@@ -1126,11 +1217,16 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
                 let Some(endpoint) = endpoints.iter().position(|&id| id == joint) else {
                     continue;
                 };
+                let attached: Vec<_> = paths
+                    .iter()
+                    .copied()
+                    .filter(|path| staged.roads.contains(path))
+                    .collect();
                 let other: Vec<_> = staged
                     .roads
                     .iter()
                     .copied()
-                    .filter(|&id| id != path)
+                    .filter(|id| !attached.contains(id))
                     .collect();
                 if other.iter().all(|id| self.roads[*id].is_walking_path()) {
                     continue;
@@ -1139,12 +1235,25 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
                     return Err(ConnectionError::InvalidEndpoint);
                 };
                 let turns = staged.turn_policy.generate_turns(staged, &lanes, &self.roads);
-                let dir = self.roads[path].dir_from(joint);
-                let side =
-                    |road| crate::map::turn_policy::facing_side(&self.roads[road], joint, dir);
-                sides[endpoint] = side(*before);
-                if sides[endpoint].is_none() || sides[endpoint] != side(*after) {
-                    return Err(ConnectionError::InvalidEndpoint);
+                let side = |road, path: RoadID| {
+                    crate::map::turn_policy::facing_side(
+                        &self.roads[road],
+                        joint,
+                        self.roads[path].dir_from(joint),
+                    )
+                };
+                // Each footpath leaves the carriageway on a side both of its halves face,
+                // and two footpaths at one junction take opposite sides.
+                let mut taken = Vec::new();
+                for &path in &attached {
+                    let facing = side(*before, path);
+                    if facing.is_none() || facing != side(*after, path) || taken.contains(&facing) {
+                        return Err(ConnectionError::InvalidEndpoint);
+                    }
+                    taken.push(facing);
+                }
+                if let [facing] = taken.as_slice() {
+                    sides[endpoint] = *facing;
                 }
                 let through = |src: RoadID, dst: RoadID| {
                     self.roads[src]
@@ -1169,22 +1278,31 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
                     .filter(|(_, kind)| *kind == TurnKind::Driving)
                     .map(|(turn, _)| (turn.src, turn.dst))
                     .collect();
-                let path_joins = turns
-                    .iter()
-                    .filter(|(turn, kind)| {
-                        *kind == TurnKind::WalkingCorner && lanes[turn.src].parent == path
-                    })
-                    .count();
+                let on_path = |lane: crate::map::LaneID| attached.contains(&lanes[lane].parent);
+                let path_joins = |path: RoadID| {
+                    turns
+                        .iter()
+                        .filter(|(turn, kind)| {
+                            *kind == TurnKind::WalkingCorner && lanes[turn.src].parent == path
+                        })
+                        .count()
+                };
                 let continuous = turns
                     .iter()
                     .filter(|(turn, kind)| {
-                        *kind == TurnKind::WalkingCorner && lanes[turn.src].parent != path
+                        *kind == TurnKind::WalkingCorner && !on_path(turn.src)
                     })
                     .count();
+                let crosswalks = turns
+                    .iter()
+                    .filter(|(_, kind)| *kind == TurnKind::Crosswalk)
+                    .count();
+                // A single footpath only joins the sidewalks on its side. Footpaths on both sides
+                // are linked by the crosswalks, never directly.
                 if expected != driving
-                    || path_joins != 2
+                    || attached.iter().any(|&path| path_joins(path) != 2)
                     || continuous != 2
-                    || turns.iter().any(|(_, kind)| *kind == TurnKind::Crosswalk)
+                    || crosswalks != if attached.len() == 2 { 2 } else { 0 }
                 {
                     return Err(ConnectionError::InvalidEndpoint);
                 }
@@ -1283,7 +1401,7 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
         let approaches = approaches.into_iter().map(|((road, child, ordinal), id)| {
             PreparedApproach { road, child, ordinal, points: lanes[id].points.clone() }
         }).collect();
-        Ok(PreparedWalkingTopology { sides, approaches })
+        Ok((sides, approaches))
     }
 
     fn reserve_lot_clearance(
