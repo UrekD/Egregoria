@@ -55,7 +55,8 @@ impl fmt::Display for ConnectionError {
         f.write_str(match self {
             Self::OccupiedServiceAccess => "The road supports an occupied fire service bay",
             Self::PathOverlapsRoad => {
-                "The footpath would overlap a road. End it at the roadside instead"
+                "A footpath may cross one road with sidewalks on both sides, away from junctions, \
+                 or end at the roadside"
             }
             Self::InvalidEndpoint => "Invalid road or rail endpoint",
             Self::RoundaboutRailConflict => "A same-level railway conflicts with this roundabout",
@@ -1392,8 +1393,34 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
                 log::debug!("Walking split changed the signal order at {live:?}");
                 return Err(ConnectionError::Stale);
             }
-            let turns = staged.turn_policy.generate_turns(staged, &lanes, &self.roads);
-            if expected != Some(turns.into_iter().collect()) {
+            let turns: BTreeSet<_> = staged
+                .turn_policy
+                .generate_turns(staged, &lanes, &self.roads)
+                .into_iter()
+                .collect();
+            // Footpaths attached to the junction itself add movements of their own.
+            let attached: Vec<_> = paths
+                .iter()
+                .copied()
+                .filter(|path| staged.roads.contains(path))
+                .collect();
+            let on_path = |lane: crate::map::LaneID| attached.contains(&lanes[lane].parent);
+            let unchanged = match &expected {
+                None => false,
+                Some(expected) if attached.is_empty() => *expected == turns,
+                Some(expected) => {
+                    expected.is_subset(&turns)
+                        && turns
+                            .difference(expected)
+                            .all(|(turn, _)| on_path(turn.src) || on_path(turn.dst))
+                        && attached.iter().all(|&path| {
+                            turns
+                                .iter()
+                                .any(|(turn, _)| lanes[turn.src].parent == path)
+                        })
+                }
+            };
+            if !unchanged {
                 log::debug!("Walking split changed the movement set at {live:?}");
                 return Err(ConnectionError::Stale);
             }

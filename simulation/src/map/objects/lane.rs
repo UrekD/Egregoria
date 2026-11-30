@@ -160,6 +160,56 @@ impl LanePattern {
             && self.lanes_backward.is_empty()
     }
 
+    /// The sides with curb parking and with sidewalks. Left and right face the direction of
+    /// travel from source to destination, like `RoadSide`.
+    pub fn curb_sides(&self) -> (RoadSides, RoadSides) {
+        let has = |side: &[(LaneKind, f32)], kind| side.iter().any(|&(k, _)| k == kind);
+        let sides = |kind| RoadSides::new(has(&self.lanes_backward, kind), has(&self.lanes_forward, kind));
+        (sides(LaneKind::Parking), sides(LaneKind::Walking))
+    }
+
+    /// This pattern with curb parking and sidewalks on the given sides. Traffic lanes, their
+    /// speeds and the speeds of curb lanes that stay are kept. `None` for a rail pattern, or
+    /// where parking is asked for beside a side without a driving lane.
+    pub fn with_curbs(&self, parking: RoadSides, sidewalks: RoadSides) -> Option<LanePattern> {
+        if self.lanes().any(|(kind, _, _)| kind.is_rail()) {
+            return None;
+        }
+        let rebuild = |side: &[(LaneKind, f32)], park: bool, walk: bool| {
+            let mut lanes: Vec<_> = side
+                .iter()
+                .copied()
+                .filter(|&(kind, _)| !matches!(kind, LaneKind::Parking | LaneKind::Walking))
+                .collect();
+            let traffic = lanes
+                .last()
+                .or(side.last())
+                .map_or(LanePatternBuilder::new().speed_limit, |&(_, speed)| speed);
+            let speed = |kind: LaneKind| {
+                side.iter()
+                    .find(|&&(k, _)| k == kind)
+                    .map_or(traffic, |&(_, speed)| speed)
+            };
+            if park {
+                if !lanes.iter().any(|&(kind, _)| kind == LaneKind::Driving) {
+                    return None;
+                }
+                let speed = speed(LaneKind::Parking);
+                lanes.push((LaneKind::Parking, speed));
+            }
+            if walk {
+                let speed = speed(LaneKind::Walking);
+                lanes.push((LaneKind::Walking, speed));
+            }
+            Some(lanes)
+        };
+        Some(LanePattern {
+            lanes_forward: rebuild(&self.lanes_forward, parking.right(), sidewalks.right())?,
+            lanes_backward: rebuild(&self.lanes_backward, parking.left(), sidewalks.left())?,
+            local_one_way: self.local_one_way,
+        })
+    }
+
     pub fn lanes(&self) -> impl Iterator<Item = (LaneKind, LaneDirection, f32)> + '_ {
         self.lanes_forward
             .iter()

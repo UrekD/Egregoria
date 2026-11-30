@@ -193,12 +193,18 @@ mod pathpark {
             joint: IntersectionID,
             expected: RoadEditStamp,
         },
+        /// A junction of carriageways: the footpath joins the sidewalks around it.
+        Junction {
+            joint: IntersectionID,
+            expected: u64,
+        },
     }
 
     impl PathEndpoint {
         pub fn road(self) -> Option<RoadID> {
             match self {
                 Self::Ground { .. } => None,
+                Self::Junction { .. } => None,
                 Self::Path { road, .. }
                 | Self::PathEnd { road, .. }
                 | Self::Sidewalk(CurbAnchor { road, .. }) => Some(road),
@@ -398,9 +404,48 @@ mod pathpark {
                 ProjectKind::Intersection(joint) => {
                     let id = self.get(joint)?.roads.first().copied()?;
                     self.pick_path_end(id, joint)
+                        .or_else(|| self.pick_path_junction(joint))
                 }
                 _ => None,
             }
+        }
+
+        /// A junction of carriageways a footpath may end at: an ordinary one, with a sidewalk
+        /// around it and no movement rules, ring or rail to disturb.
+        pub fn pick_path_junction(&self, joint: IntersectionID) -> Option<PathEndpoint> {
+            let junction = self.get(joint)?;
+            let motor = junction
+                .roads
+                .iter()
+                .filter(|&&id| !self.roads()[id].is_walking_path())
+                .count();
+            if motor < 2
+                || junction.roads.len() > 8
+                || junction.is_roundabout()
+                || junction.has_rail_arm(self.roads())
+                || self.junction_rules(joint).is_some()
+                || junction.roads.iter().any(|&id| {
+                    let road = &self.roads()[id];
+                    road.elevated_span() || (!road.is_walking_path() && !road.has_sidewalks())
+                })
+            {
+                return None;
+            }
+            Some(PathEndpoint::Junction {
+                joint,
+                expected: self.path_junction_stamp(joint)?,
+            })
+        }
+
+        fn path_junction_stamp(&self, joint: IntersectionID) -> Option<u64> {
+            let junction = self.get(joint)?;
+            Some(common::hash_u64((
+                joint,
+                junction.pos.x.to_bits(),
+                junction.pos.y.to_bits(),
+                junction.pos.z.to_bits(),
+                &junction.roads,
+            )))
         }
 
         fn pick_path_end(&self, road: RoadID, joint: IntersectionID) -> Option<PathEndpoint> {
@@ -454,6 +499,19 @@ mod pathpark {
                 PathEndpoint::PathEnd { road, joint, .. } => {
                     if self.pick_path_end(road, joint) != Some(endpoint) {
                         return Err(ConnectionError::Stale);
+                    }
+                    return Ok(ConnectionEndpoint {
+                        pos: self.get(joint).ok_or(ConnectionError::Stale)?.pos,
+                        kind: ProjectKind::Intersection(joint),
+                        split_point: None,
+                    });
+                }
+                PathEndpoint::Junction { joint, expected } => {
+                    if self.path_junction_stamp(joint) != Some(expected) {
+                        return Err(ConnectionError::Stale);
+                    }
+                    if self.pick_path_junction(joint) != Some(endpoint) {
+                        return Err(ConnectionError::InvalidEndpoint);
                     }
                     return Ok(ConnectionEndpoint {
                         pos: self.get(joint).ok_or(ConnectionError::Stale)?.pos,
@@ -518,6 +576,11 @@ mod pathpark {
                 .into_iter()
                 .flatten()
             {
+                if let ProjectKind::Intersection(joint) = endpoint.kind {
+                    if admission.crossing_junction(joint) {
+                        return Err(ConnectionError::Stale);
+                    }
+                }
                 if let ProjectKind::Road(id) = endpoint.kind {
                     let road = &self.roads()[id];
                     for (child, joint) in [road.src, road.dst].into_iter().enumerate() {
@@ -591,6 +654,22 @@ mod pathpark {
                 mid: None,
                 rules,
             })
+        }
+
+        /// The road a footpath between two endpoints crosses, and where on its centreline.
+        pub(crate) fn path_crossing_point(
+            &self,
+            from: PathEndpoint,
+            to: PathEndpoint,
+            control: Option<[i32; 2]>,
+        ) -> Option<(RoadID, Vec2)> {
+            let from = self.resolve_path_endpoint(from).ok()?;
+            let to = self.resolve_path_endpoint(to).ok()?;
+            let crossing = self.path_crossing(from, to, control.map(point_at)).ok()??;
+            match crossing.mid.kind {
+                ProjectKind::Road(road) => Some((road, crossing.mid.pos.xy())),
+                _ => None,
+            }
         }
 
         /// The one carriageway the straight or curved footpath from `from` to `to` has to cross,

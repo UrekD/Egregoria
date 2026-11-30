@@ -2188,18 +2188,32 @@ impl WorldCommand {
                     let pos = map.path_endpoint_position(*endpoint)?.xy();
                     let kind = match *endpoint {
                         PathEndpoint::Ground { .. } => ProjectKind::Ground,
-                        PathEndpoint::PathEnd { joint, .. } => ProjectKind::Intersection(joint),
+                        PathEndpoint::PathEnd { joint, .. }
+                        | PathEndpoint::Junction { joint, .. } => ProjectKind::Intersection(joint),
                         other => ProjectKind::Road(other.road()?),
                     };
                     Some(End { kind, pos })
                 };
                 // Stale endpoints are rejected by the preparation that follows.
-                if let Some((from, to)) = end(from).zip(end(to)) {
-                    let control = control.map(|[x, y]| vec2(x as f32 * 0.01, y as f32 * 0.01));
+                if let Some((from_end, to_end)) = end(from).zip(end(to)) {
                     let width = crate::map::SmallRoadPreset::WalkingPath
                         .lane_pattern()
                         .width();
-                    links.push((from, to, control, width));
+                    // A footpath over a carriageway joins it halfway, like two footpaths would.
+                    if let Some((road, pos)) = map.path_crossing_point(*from, *to, *control) {
+                        let mid = End {
+                            kind: ProjectKind::Road(road),
+                            pos,
+                        };
+                        let first = End { kind: from_end.kind, pos: from_end.pos };
+                        let second = End { kind: to_end.kind, pos: to_end.pos };
+                        links.push((first, End { kind: mid.kind, pos: mid.pos }, None, width));
+                        links.push((mid, second, None, width));
+                    } else {
+                        let control =
+                            control.map(|[x, y]| vec2(x as f32 * 0.01, y as f32 * 0.01));
+                        links.push((from_end, to_end, control, width));
+                    }
                 }
             }
             _ => return Ok(()),

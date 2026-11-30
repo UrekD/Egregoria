@@ -780,6 +780,7 @@ pub(crate) fn command_message(command: &str, reason: Rejection) -> std::borrow::
             "Close parking and wait for the remaining cars to leave"
         }
         (_, Rejection::BuildingOverlap) => "Another building already occupies this site.",
+        (_, Rejection::RoadOverlap) => "Another road is in the way of the wider road.",
         ("TransitAddStop", MissingReference | InvalidConnection) => {
             "Choose a driving lane beside a sidewalk and away from junctions"
         }
@@ -806,6 +807,9 @@ pub(crate) fn command_message(command: &str, reason: Rejection) -> std::borrow::
         (_, ParkingLotAccess) => "This edit would alter a surface parking lot's access",
         ("MapMakeWalkingPath" | "MapMakeConnection" | "MapMakeMultipleConnections", BusyConflict) => {
             "Cars are entering or leaving a driveway here. Try again in a moment"
+        }
+        ("MapUpgradeRoad", BusyConflict) => {
+            "Vehicles, parked-car trips or walkers are using this road. Try again in a moment"
         }
         (_, BusyConflict) => "Traffic or a service route still needs this movement",
         (_, LegacyBuildingRemoval) => "Get a demolition quote for this site",

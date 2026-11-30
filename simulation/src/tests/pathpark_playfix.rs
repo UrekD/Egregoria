@@ -1123,3 +1123,41 @@ fn a_long_road_command_pays_for_the_pieces_it_walks() {
     command.guard_driveways(&ctx.g, &mut budget).unwrap();
     assert!(budget < sites * 200 - sites * 48 + 1, "the pieces were not charged: {budget}");
 }
+
+#[test]
+fn a_crossing_at_a_driveway_names_the_driveway_as_the_reason() {
+    let (mut ctx, house, entrance) = street_with_house();
+    let before = ctx.g.hashes();
+    // The footpath itself clears the entrance, the junction it makes in the road does not.
+    let command = walk(
+        ground(&ctx, entrance.x - 32., 70.),
+        ground(&ctx, entrance.x - 32., 120.),
+    );
+    assert_eq!(
+        command.preview(&ctx.g).err(),
+        Some(Rejection::ParkingEntranceTooClose)
+    );
+    ctx.g.apply_commands([&command]);
+    assert_eq!(ctx.g.hashes(), before);
+    driveway_survives(&ctx, house);
+}
+
+#[test]
+fn a_crossing_away_from_a_driveway_keeps_the_driveway() {
+    let (mut ctx, house, entrance) = street_with_house();
+    let x = if entrance.x > 250. { 150. } else { 350. };
+    let command = walk(ground(&ctx, x, 70.), ground(&ctx, x, 128.));
+    assert!(
+        command.preview(&ctx.g).is_ok(),
+        "{:?}",
+        command.preview(&ctx.g).err()
+    );
+    ctx.g.apply_commands([&command]);
+    assert!(ctx
+        .g
+        .read::<CommandOutcomes>()
+        .walking_path(0)
+        .unwrap()
+        .is_ok());
+    driveway_survives(&ctx, house);
+}

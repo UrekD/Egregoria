@@ -695,3 +695,209 @@ mod crossing_on_owned_land {
         assert_eq!(loaded.hashes().get("map"), sim.hashes().get("map"));
     }
 }
+
+mod junction_attachment {
+    use super::road_options::fixture;
+    use crate::map::{
+        LaneKind, LanePatternBuilder, MapProject, PathEndpoint, PathKind, Pathfinder, ProjectKind,
+        Traversable, TraverseDirection, TraverseKind, TurnKind,
+    };
+    use crate::world_command::{CommandOutcomes, Rejection, WorldCommand};
+    use common::saveload::{Bincode, Encoder};
+    use geom::vec3;
+    use prototypes::Tick;
+
+    fn t_junction() -> (crate::Simulation, crate::map::IntersectionID) {
+        let (mut sim, _) = fixture();
+        let onto = sim
+            .map()
+            .project(vec3(300.0, 200.0, 0.0), 2.0, crate::map::ProjectFilter::ROAD);
+        sim.apply_commands([&WorldCommand::MapMakeConnection {
+            from: MapProject::ground(vec3(300.0, 20.0, 0.0)),
+            to: onto,
+            inter: None,
+            pat: LanePatternBuilder::new().build(),
+        }]);
+        assert_eq!(sim.read::<CommandOutcomes>().accepted, [0]);
+        let joint = sim
+            .map()
+            .intersections()
+            .values()
+            .find(|joint| joint.roads.len() == 3)
+            .expect("the T junction")
+            .id;
+        (sim, joint)
+    }
+
+    #[test]
+    fn a_footpath_may_end_at_a_road_junction() {
+        let (mut sim, joint) = t_junction();
+        let to = {
+            let map = sim.map();
+            let pos = map.get(joint).unwrap().pos;
+            let endpoint = map
+                .pick_path_attachment(ProjectKind::Intersection(joint), pos)
+                .expect("a junction takes footpaths");
+            assert!(matches!(endpoint, PathEndpoint::Junction { .. }));
+            endpoint
+        };
+        let from = sim.map().pick_path_ground(34_000, 26_000).unwrap();
+        let command = WorldCommand::MapMakeWalkingPath { from, to, control: None };
+        assert!(command.preview(&sim).is_ok(), "{:?}", command.preview(&sim).err());
+        let driving_before = {
+            let map = sim.map();
+            map.get(joint)
+                .unwrap()
+                .turns()
+                .filter(|turn| turn.kind == TurnKind::Driving)
+                .map(|turn| turn.id)
+                .collect::<Vec<_>>()
+        };
+        sim.apply_commands([&command]);
+        let path = {
+            let outcomes = sim.read::<CommandOutcomes>();
+            assert_eq!(outcomes.accepted, [0], "{:?}", outcomes.last);
+            outcomes.walking_path(0).unwrap().unwrap()
+        };
+        let map = sim.map();
+        let joint_ref = map.get(joint).expect("the junction survives");
+        assert_eq!(joint_ref.roads.len(), 4);
+        // Vehicles keep every movement they had.
+        let driving_after: Vec<_> = joint_ref
+            .turns()
+            .filter(|turn| turn.kind == TurnKind::Driving)
+            .map(|turn| turn.id)
+            .collect();
+        assert_eq!(driving_before, driving_after);
+        // Walkers get from the footpath to the sidewalks around the junction and back.
+        let lane = map.roads()[path].lanes_iter().next().unwrap().0;
+        let sidewalks: Vec<_> = joint_ref
+            .roads
+            .iter()
+            .filter_map(|&road| map.roads()[road].sidewalks(joint).incoming)
+            .collect();
+        assert!(!sidewalks.is_empty());
+        for sidewalk in sidewalks {
+            let walk = |from, to| {
+                PathKind::Pedestrian.path(
+                    &map,
+                    Tick(0),
+                    Traversable::new(TraverseKind::Lane(from), TraverseDirection::Backward),
+                    to,
+                )
+            };
+            assert!(walk(lane, sidewalk).is_some(), "{sidewalk:?}");
+            assert!(walk(sidewalk, lane).is_some(), "{sidewalk:?}");
+        }
+        assert!(map.roads()[path].lanes_iter().all(|(_, kind)| kind == LaneKind::Walking));
+        drop(map);
+        let loaded: crate::Simulation = Bincode::decode(&Bincode::encode(&sim).unwrap()).unwrap();
+        assert_eq!(loaded.map().get(joint).unwrap().roads.len(), 4);
+    }
+
+    #[test]
+    fn a_stale_junction_refuses_footpaths() {
+        let (sim, joint) = t_junction();
+        let map = sim.map();
+        let PathEndpoint::Junction { expected, .. } =
+            map.pick_path_junction(joint).expect("takes footpaths")
+        else {
+            unreachable!()
+        };
+        let from = map.pick_path_ground(34_000, 26_000).unwrap();
+        let stale = WorldCommand::MapMakeWalkingPath {
+            from,
+            to: PathEndpoint::Junction {
+                joint,
+                expected: expected ^ 1,
+            },
+            control: None,
+        };
+        drop(map);
+        assert_eq!(
+            stale.preview(&sim).err(),
+            Some(Rejection::WaterConnection(crate::map::ConnectionError::Stale))
+        );
+    }
+}
+
+mod curb_sides {
+    use crate::map::{LanePatternBuilder, RoadSides};
+
+    const ALL: [RoadSides; 4] = [
+        RoadSides::None,
+        RoadSides::Left,
+        RoadSides::Right,
+        RoadSides::Both,
+    ];
+
+    #[test]
+    fn patterns_report_and_accept_every_side_combination() {
+        for parking in ALL {
+            for sidewalks in ALL {
+                let built = LanePatternBuilder::new()
+                    .n_lanes(2)
+                    .parking_sides(parking)
+                    .sidewalk_sides(sidewalks)
+                    .build();
+                assert_eq!(built.curb_sides(), (parking, sidewalks));
+                let base = LanePatternBuilder::new().n_lanes(2).build();
+                assert_eq!(base.with_curbs(parking, sidewalks), Some(built));
+            }
+        }
+    }
+
+    #[test]
+    fn one_way_roads_park_only_beside_their_traffic() {
+        let one_way = LanePatternBuilder::new().one_way(true).build();
+        assert!(one_way.with_curbs(RoadSides::Left, RoadSides::Both).is_none());
+        assert_eq!(
+            one_way
+                .with_curbs(RoadSides::Right, RoadSides::Left)
+                .unwrap()
+                .curb_sides(),
+            (RoadSides::Right, RoadSides::Left)
+        );
+        assert!(LanePatternBuilder::new()
+            .rail(true)
+            .build()
+            .with_curbs(RoadSides::None, RoadSides::None)
+            .is_none());
+    }
+
+    #[test]
+    fn builder_width_matches_the_pattern_it_builds() {
+        for parking in ALL {
+            for sidewalks in ALL {
+                for one_way in [false, true] {
+                    let builder = LanePatternBuilder::new()
+                        .n_lanes(2)
+                        .one_way(one_way)
+                        .parking_sides(parking)
+                        .sidewalk_sides(sidewalks);
+                    assert_eq!(builder.width(), builder.build().width() + 0.5);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn width_follows_the_sides() {
+        let width = |parking, sidewalks| {
+            LanePatternBuilder::new()
+                .parking_sides(parking)
+                .sidewalk_sides(sidewalks)
+                .build()
+                .width()
+        };
+        assert_eq!(width(RoadSides::Both, RoadSides::Both), 8.0 + 5.0 + 6.0);
+        assert_eq!(
+            width(RoadSides::Both, RoadSides::Both) - width(RoadSides::Left, RoadSides::Both),
+            2.5
+        );
+        assert_eq!(
+            width(RoadSides::Both, RoadSides::Both) - width(RoadSides::Both, RoadSides::Right),
+            3.0
+        );
+    }
+}
