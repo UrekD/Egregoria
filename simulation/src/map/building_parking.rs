@@ -1,14 +1,16 @@
 //! Property parking is keyed by building identity. Garage capacity needs only a
 //! portal and the live cars and reservations using it.
 mod surface;
-use surface::SurfaceAccess;
 pub use surface::{
-    curb_edge, lot_footprint, lot_gate_position, lot_mouth_position, LotFootprint, LotFrame,
-    LotMouth, MouthUse, SurfaceLotDraft, BLOCK_SIZE, MAX_WIDTH_BLOCKS,
+    curb_edge, lot_footprint, lot_gate_position, lot_mouth_fault, lot_mouth_position, LotFault,
+    LotFootprint, LotFrame, LotMouth, MouthUse, SurfaceLotDraft, BLOCK_SIZE, MAX_WIDTH_BLOCKS,
 };
 pub(super) use surface::{gate_corridor, prepare_surface_layout, surface_mesh};
+use surface::{SurfaceAccess, RESTORE_TOLERANCE};
 
-use crate::map::{BuildingID, CurbAnchor, Map, ParkingSpotID, ProjectFilter, RoadID, RoadSide};
+use crate::map::{
+    BuildingID, CurbAnchor, Map, ParkingSpotID, PathEndpoint, ProjectFilter, RoadID, RoadSide,
+};
 use crate::map_dynamic::{DirectedEndpoint, DirectedPlan, Itinerary, ParkingManagement};
 use crate::transportation::{
     make_vehicle_entity, prepare_driveway_mouth, sync_actor, DrivewayPhase, Sweep, TransportGrid,
@@ -26,6 +28,9 @@ const CAR_RADIUS: f32 = 2.25;
 const MAX_SITES: usize = 65_536;
 const MAX_LIVE_CLAIMS: usize = 262_144;
 const MOUTH_SPACING_CM: u32 = 1_500;
+/// A public garage or lot this close to a destination is tried before curb bays, the same
+/// distance within which drivers look for a curb bay first.
+const PUBLIC_PARKING_PREFERENCE: f32 = crate::map_dynamic::NEAR_PARKING_RADIUS;
 
 pub(crate) fn bounded_parking_map<'de, D, K, V, const LIMIT: usize>(
     deserializer: D,
@@ -419,8 +424,7 @@ pub(crate) fn prepare_property_parking(
 
 /// The cursor selects the entrance. Both garage footprints build outward from it.
 pub fn garage_footprint(map: &Map, kind: GarageKind, anchor: CurbAnchor) -> Option<(OBB, Vec3)> {
-    let (center, _, _, _, _, direction) = prepare_driveway_mouth(map, anchor).ok()?;
-    let outward = direction.perpendicular();
+    let (center, _, _, _, _, _, outward) = prepare_driveway_mouth(map, anchor).ok()?;
     let entrance = center + outward.z0() * (map.get(anchor.road)?.width * 0.5);
     let (width, depth) = match kind {
         GarageKind::MultiStorey => (32.0, 30.0),
@@ -469,10 +473,9 @@ struct LayoutDraft {
 
 impl LayoutDraft {
     fn prepare(self, map: &Map) -> Result<ParkingLayout, &'static str> {
-        let (center, approach, release, from, to, direction) =
+        let (center, approach, release, from, to, direction, outward) =
             prepare_driveway_mouth(map, self.anchor).map_err(|_| "invalid curb anchor")?;
         let road = map.get(self.anchor.road).ok_or("missing frontage road")?;
-        let outward = direction.perpendicular();
         let edge = road.width * 0.5;
         let entrance = center + outward.z0() * edge;
         let stored_inside = self.kind.stores_inside();
@@ -542,8 +545,7 @@ impl LayoutDraft {
                 bounds.ll = bounds.ll.min(sweep.bounds().ll);
                 bounds.ur = bounds.ur.max(sweep.bounds().ur);
             }
-            let near_lane = map.get(approach.lane).ok_or("missing approach lane")?;
-            if let Some(curb) = road.parking_next_to(near_lane) {
+            if let Some(curb) = road.parking_on(self.anchor.side) {
                 let bays = map
                     .parking
                     .closest_spots(curb, entrance)
@@ -1078,6 +1080,17 @@ impl BuildingParking {
         garages.into_iter().take(4).map(|(_, id)| id).collect()
     }
 
+    /// The nearest public garage or lot with room that is within walking distance of
+    /// `destination`. Drivers try it before the curb, since it was built to serve the area.
+    pub(crate) fn preferred_public_parking(&self, destination: Vec3) -> Option<BuildingID> {
+        self.nearby_public_parking(destination, 16)
+            .into_iter()
+            .find(|id| {
+                self.sites[id].layout.door.distance2(destination)
+                    <= PUBLIC_PARKING_PREFERENCE.powi(2)
+            })
+    }
+
     pub(crate) fn surface_free_slots(&self, id: BuildingID) -> Option<Vec<u8>> {
         let site = self.sites.get(&id)?;
         site.layout.surface.as_ref()?;
@@ -1413,6 +1426,31 @@ impl BuildingParking {
         self.surface_roads.contains_key(&road)
     }
 
+    /// A car is entering, leaving or on its way to an entrance on `road`.
+    pub(crate) fn road_in_flight(&self, road: RoadID) -> bool {
+        self.mouths.get(&road).is_some_and(|mouths| {
+            mouths.iter().any(|&(_, id)| {
+                self.motions.contains_key(&id)
+                    || self
+                        .sites
+                        .get(&id)
+                        .is_some_and(|site| !site.held.is_empty())
+            })
+        })
+    }
+
+    /// Some entrance on `road` lies within `radius_cm` of `station_cm`.
+    pub(crate) fn entrance_within(&self, road: RoadID, station_cm: u32, radius_cm: u32) -> bool {
+        let first = station_cm.saturating_sub(radius_cm);
+        let last = station_cm.saturating_add(radius_cm);
+        self.mouths.get(&road).is_some_and(|mouths| {
+            mouths
+                .range((first, BuildingID::default())..)
+                .next()
+                .is_some_and(|&(station, _)| station <= last)
+        })
+    }
+
     pub(crate) fn protects_non_surface_road(&self, road: RoadID, retire_vacant: bool) -> bool {
         self.mouths.get(&road).is_some_and(|mouths| {
             mouths.iter().any(|&(_, id)| {
@@ -1496,6 +1534,322 @@ impl BuildingParking {
                 map.subscribers
                     .dispatch(crate::map::UpdateType::Building, building);
             }
+        }
+    }
+
+    /// Entrances follow the roads a topology edit replaced or retrimmed. One that cannot keep
+    /// its exact geometry is retired when vacant; the edit guards keep that from happening.
+    pub(crate) fn reanchor(
+        &mut self,
+        map: &mut Map,
+        junctions: &BTreeSet<crate::map::IntersectionID>,
+        parking: &mut ParkingManagement,
+    ) {
+        let mut stale = BTreeSet::new();
+        for (&road, mouths) in &self.mouths {
+            if map.get(road).is_none() {
+                stale.extend(mouths.iter().map(|&(_, id)| id));
+            }
+        }
+        for &junction in junctions {
+            let Some(junction) = map.get(junction) else {
+                continue;
+            };
+            for road in &junction.roads {
+                for &(_, id) in self.mouths.get(road).into_iter().flatten() {
+                    let anchor = self.sites[&id].layout.anchor;
+                    if map.pick_curb(anchor.road, anchor.side, anchor.station_cm) != Some(anchor) {
+                        stale.insert(id);
+                    }
+                }
+            }
+        }
+        for (&id, site) in &self.sites {
+            if let BuildingParkingKind::SurfaceLot(draft) = site.layout.kind {
+                if surface_anchors_stale(map, draft) {
+                    stale.insert(id);
+                }
+            }
+        }
+        let mut lost = BTreeSet::new();
+        for id in stale {
+            if matches!(
+                self.sites[&id].layout.kind,
+                BuildingParkingKind::SurfaceLot(_)
+            ) {
+                match self.rebased_surface(map, parking, id) {
+                    Some((pad, layout)) => self.replace_surface(map, id, pad, layout, parking),
+                    None => {
+                        lost.insert(self.sites[&id].layout.anchor.road);
+                    }
+                }
+                continue;
+            }
+            match self.rebased(map, parking, id) {
+                Some(layout) => self.replace_layout(id, layout, parking),
+                None => {
+                    lost.insert(self.sites[&id].layout.anchor.road);
+                }
+            }
+        }
+        if !lost.is_empty() {
+            self.retire_invalidated_vacant(map, &lost, parking);
+            for road in lost {
+                if self.mouths.contains_key(&road) {
+                    log::error!("parking entrances on {road:?} could not follow a road edit");
+                }
+            }
+        }
+    }
+
+    /// The surface lot `id` hung on the roads that now carry its frontage, entrances and gate,
+    /// if they offer the same paving, stalls and driving paths.
+    fn rebased_surface(
+        &self,
+        map: &Map,
+        parking: &ParkingManagement,
+        id: BuildingID,
+    ) -> Option<(LotFootprint, ParkingLayout)> {
+        let old = &self.sites.get(&id)?.layout;
+        let BuildingParkingKind::SurfaceLot(draft) = old.kind else {
+            return None;
+        };
+        let building = map.get(id)?;
+        let pad = map.surface_lot_footprint(id)?;
+        let access = old.surface.as_ref()?;
+        let mut fresh = draft;
+        if draft.frame.curb().is_some() {
+            fresh.frame = rebased_frame(map, draft.frame, pad, draft.width_blocks)?;
+        }
+        // The layout lists the entrances in draft order, or sorted by their curb for grids.
+        let mut slots: Vec<usize> = (0..2).filter(|&i| draft.mouths[i].is_some()).collect();
+        if pad.grid() {
+            slots.sort_unstable_by_key(|&i| {
+                let at = draft.mouths[i].map(|mouth| mouth.at);
+                at.map(|at| (at.road, at.side as u8, at.station_cm))
+            });
+        }
+        if slots.len() != access.apron.len() {
+            return None;
+        }
+        for (&slot, &[edge, apron]) in slots.iter().zip(&access.apron) {
+            let inward = (apron - edge).xy().try_normalize()?;
+            let at = curb_anchor_at(map, edge.xy(), inward)?;
+            fresh.mouths[slot] = Some(LotMouth {
+                at,
+                ..draft.mouths[slot]?
+            });
+        }
+        if let Some(PathEndpoint::Sidewalk(_)) = draft.foot_gate {
+            fresh.foot_gate = Some(PathEndpoint::Sidewalk(sidewalk_anchor_near(map, old.door)?));
+        }
+        let fresh_pad = lot_footprint(map, fresh.frame, fresh.width_blocks)?;
+        if !fresh_pad.matches(pad)
+            || building.connected_road
+                != fresh
+                    .mouths
+                    .iter()
+                    .flatten()
+                    .next()
+                    .map(|mouth| mouth.at.road)
+        {
+            return None;
+        }
+        let mut work = crate::map::MAX_WATER_BATCH_WORK;
+        let layout = prepare_surface_layout(map, fresh, fresh_pad, Some(id), &mut work).ok()?;
+        let same = |a: &Sweep, b: &Sweep| {
+            a.points
+                .iter()
+                .zip(&b.points)
+                .all(|(p, q)| p.distance2(*q) < RESTORE_TOLERANCE * RESTORE_TOLERANCE)
+        };
+        (layout.paths.len() == old.paths.len()
+            && layout.capacity == old.capacity
+            && layout.door.distance2(old.door) < RESTORE_TOLERANCE * RESTORE_TOLERANCE
+            && layout.masks.iter().all(|&spot| parking.is_unreserved(spot))
+            && layout
+                .paths
+                .iter()
+                .zip(&old.paths)
+                .all(|(a, b)| same(&a.into, &b.into) && same(&a.out, &b.out)))
+        .then_some((fresh_pad, layout))
+    }
+
+    fn replace_surface(
+        &mut self,
+        map: &mut Map,
+        id: BuildingID,
+        pad: LotFootprint,
+        layout: ParkingLayout,
+        parking: &mut ParkingManagement,
+    ) {
+        let before: Vec<_> = self.sites[&id].layout.protected_roads().collect();
+        let geometry = layout.surface_geometry(pad);
+        self.replace_layout(id, layout, parking);
+        for road in before {
+            if let Some(sites) = self.surface_roads.get_mut(&road) {
+                sites.remove(&id);
+                if sites.is_empty() {
+                    self.surface_roads.remove(&road);
+                }
+            }
+        }
+        for road in self.sites[&id].layout.protected_roads() {
+            self.surface_roads.entry(road).or_default().insert(id);
+        }
+        map.install_surface_geometry(id, geometry);
+    }
+
+    /// A new road or footpath may join the road at `station_cm` only if no surface lot has its
+    /// frontage or pedestrian gate within `reach_cm` of that point: the lots follow the split
+    /// roads, but only where the split leaves their geometry as it was.
+    pub(crate) fn surface_clear(
+        &self,
+        road: RoadID,
+        station_cm: u32,
+        reach_cm: u32,
+    ) -> Result<(), crate::world_command::Rejection> {
+        use crate::world_command::Rejection;
+        let near = |anchor: CurbAnchor, extra: u32| {
+            anchor.road == road
+                && anchor.station_cm.abs_diff(station_cm) <= reach_cm.saturating_add(extra)
+        };
+        for id in self.surface_roads.get(&road).into_iter().flatten() {
+            let BuildingParkingKind::SurfaceLot(draft) = self.sites[id].layout.kind else {
+                continue;
+            };
+            let half_width_cm = u32::from(draft.width_blocks) * 400;
+            if draft.frame.curb().is_some_and(|at| near(at, half_width_cm)) {
+                return Err(Rejection::ParkingEntranceTooClose);
+            }
+            match draft.foot_gate {
+                Some(PathEndpoint::Sidewalk(at)) if near(at, 0) => {
+                    return Err(Rejection::ParkingEntranceTooClose)
+                }
+                Some(PathEndpoint::Sidewalk(_)) | None => {}
+                Some(other) if other.road() == Some(road) => {
+                    return Err(Rejection::ParkingLotAccess)
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// The layout of site `id` on the road that now carries its entrance, if that road offers
+    /// exactly the same driveway.
+    fn rebased(
+        &self,
+        map: &Map,
+        parking: &ParkingManagement,
+        id: BuildingID,
+    ) -> Option<ParkingLayout> {
+        let old = &self.sites.get(&id)?.layout;
+        if matches!(old.kind, BuildingParkingKind::SurfaceLot(_)) {
+            return None;
+        }
+        let building = map.get(id)?;
+        let first = old.paths.first()?;
+        let outward = (*first.out.points.last()? - first.into.points[0])
+            .xy()
+            .try_normalize()?
+            .perpendicular();
+        let entrance = old.entrance.xy();
+        let anchor = map
+            .spatial_map()
+            .query_around(entrance, 16.0, ProjectFilter::ROAD)
+            .find_map(|kind| {
+                let crate::map::ProjectKind::Road(road_id) = kind else {
+                    return None;
+                };
+                let road = map.get(road_id)?;
+                let center = entrance - outward * road.width * 0.5;
+                let (projected, end) = road.points().project_segment_2d(center);
+                if projected.xy().distance(center) > 0.05 {
+                    return None;
+                }
+                let tangent = (road.points()[end] - road.points()[end.checked_sub(1)?])
+                    .xy()
+                    .try_normalize()?;
+                let side = if tangent.perpendicular().dot(entrance - projected.xy()) > 0.0 {
+                    RoadSide::Right
+                } else {
+                    RoadSide::Left
+                };
+                // A merge can reverse the road, which swaps what left and right mean.
+                map.pick_curb(road_id, side, Map::road_station_cm(road, center)?)
+            })?;
+        if building.connected_road != Some(anchor.road) {
+            return None;
+        }
+        let expected = LayoutDraft {
+            kind: old.kind,
+            anchor,
+            parcel: building.obb,
+            solid: parking_solid(map, building, old, anchor).ok()?,
+            door: building.door_pos,
+            depth: old.depth,
+            capacity: old.capacity,
+        }
+        .prepare(map)
+        .ok()?;
+        let same = |a: &Sweep, b: &Sweep| {
+            a.points
+                .iter()
+                .zip(&b.points)
+                .all(|(p, q)| p.distance2(*q) < 0.05_f32.powi(2))
+        };
+        (expected.paths.len() == old.paths.len()
+            // Curb bays are laid out again along the new roads; the bays the driveway
+            // masks follow, as long as no parked car sits on one of them.
+            && expected.masks.iter().all(|&spot| parking.is_unreserved(spot))
+            && expected.capacity == old.capacity
+            && expected
+                .paths
+                .iter()
+                .zip(&old.paths)
+                .all(|(a, b)| same(&a.into, &b.into) && same(&a.out, &b.out)))
+        .then_some(expected)
+    }
+
+    fn replace_layout(
+        &mut self,
+        id: BuildingID,
+        layout: ParkingLayout,
+        parking: &mut ParkingManagement,
+    ) {
+        let Some(site) = self.sites.get_mut(&id) else {
+            return;
+        };
+        let old = std::mem::replace(&mut site.layout, layout);
+        for &spot in &old.masks {
+            parking.unmask(spot);
+        }
+        for &spot in &site.layout.masks {
+            parking.mask(spot);
+        }
+        let (old_anchor, new_anchor) = (old.anchor, site.layout.anchor);
+        let (old_bounds, new_bounds) = (old.bounds(), site.layout.bounds());
+        if let Some(mouths) = self.mouths.get_mut(&old_anchor.road) {
+            mouths.remove(&(old_anchor.station_cm, id));
+            if mouths.is_empty() {
+                self.mouths.remove(&old_anchor.road);
+            }
+        }
+        self.mouths
+            .entry(new_anchor.road)
+            .or_default()
+            .insert((new_anchor.station_cm, id));
+        for cell in parking_bounds_cells(&old_bounds) {
+            if let Some(occupants) = self.swept_bounds.get_mut(&cell) {
+                occupants.remove(&id);
+                if occupants.is_empty() {
+                    self.swept_bounds.remove(&cell);
+                }
+            }
+        }
+        for cell in parking_bounds_cells(&new_bounds) {
+            self.swept_bounds.entry(cell).or_default().insert(id);
         }
     }
 
@@ -1615,7 +1969,18 @@ impl BuildingParking {
                 let pad = map
                     .surface_lot_footprint(id)
                     .ok_or("invalid surface parking footprint")?;
-                if pad.shape.corners != building.obb.corners || building.door_pos != layout.door {
+                // A road edit moves a lot's curb anchors along their roads by a rounding error.
+                let near =
+                    |a: Vec2, b: Vec2| a.distance2(b) < RESTORE_TOLERANCE * RESTORE_TOLERANCE;
+                if pad
+                    .shape
+                    .corners
+                    .iter()
+                    .zip(&building.obb.corners)
+                    .any(|(&a, &b)| !near(a, b))
+                    || !near(building.door_pos.xy(), layout.door.xy())
+                    || (building.door_pos.z - layout.door.z).abs() > RESTORE_TOLERANCE
+                {
                     return Err("surface parking footprint or door changed".into());
                 }
                 let expected = prepare_surface_layout(map, draft, pad, Some(id), surface_work)
@@ -1636,46 +2001,18 @@ impl BuildingParking {
         for (&id, site) in &self.sites {
             let layout = &site.layout;
             let building = map.get(id).ok_or("missing property parking building")?;
-            let solid = match (layout.kind, building.kind) {
-                (
-                    BuildingParkingKind::PublicGarage(kind),
-                    crate::map::BuildingKind::ParkingGarage(building_kind),
-                ) if kind == building_kind
-                    && kind.spaces() == layout.capacity
-                    && layout.depth == 4.5 =>
-                {
-                    if garage_footprint(map, kind, layout.anchor)
-                        .is_none_or(|(parcel, _)| parcel.corners != building.obb.corners)
-                    {
-                        return Err("invalid parking garage footprint".into());
-                    }
-                    None
-                }
-                (
-                    BuildingParkingKind::SurfaceLot(draft),
-                    crate::map::BuildingKind::ParkingLot { width_blocks },
-                ) if draft.width_blocks == width_blocks => None,
-                (BuildingParkingKind::PublicGarage(_) | BuildingParkingKind::SurfaceLot(_), _)
-                | (
-                    _,
-                    crate::map::BuildingKind::ParkingGarage(_)
-                    | crate::map::BuildingKind::ParkingLot { .. },
-                ) => {
-                    return Err("invalid property parking building kind".into());
-                }
-                _ => {
-                    let shell = building
-                        .development()
-                        .and_then(|site| site.frozen_shell.as_ref())
-                        .ok_or("parking facility has no growable shell")?;
-                    Some(shell.fit().footprint())
-                }
+            let solid = parking_solid(map, building, layout, layout.anchor)?;
+            // The lot tool offers surface lots up to eight blocks deep.
+            let max_depth = if layout.surface.is_some() {
+                BLOCK_SIZE * f32::from(MAX_WIDTH_BLOCKS)
+            } else {
+                40.0
             };
             if building.connected_road != Some(layout.anchor.road)
                 || layout.capacity == 0
                 || layout.capacity > 256
                 || (!layout.kind.stores_inside() && layout.surface.is_none() && layout.capacity > 8)
-                || !(1.0..=40.0).contains(&layout.depth)
+                || !(1.0..=max_depth).contains(&layout.depth)
                 || site.occupied.len() + site.held.len() > usize::from(layout.capacity)
                 || (!layout.kind.stores_inside() && {
                     let cars = site.occupied.len() + site.held.len();
@@ -2025,6 +2362,50 @@ impl Simulation {
     }
 }
 
+/// The built footprint a parking layout has to stay clear of.
+fn parking_solid(
+    map: &Map,
+    building: &crate::map::Building,
+    layout: &ParkingLayout,
+    anchor: CurbAnchor,
+) -> Result<Option<OBB>, &'static str> {
+    match (layout.kind, building.kind) {
+        (
+            BuildingParkingKind::PublicGarage(kind),
+            crate::map::BuildingKind::ParkingGarage(building_kind),
+        ) if kind == building_kind && kind.spaces() == layout.capacity && layout.depth == 4.5 => {
+            // A road split moves the curb anchor by float rounding only.
+            if garage_footprint(map, kind, anchor).is_none_or(|(parcel, _)| {
+                parcel
+                    .corners
+                    .iter()
+                    .zip(&building.obb.corners)
+                    .any(|(a, b)| a.distance2(*b) > 0.05_f32.powi(2))
+            }) {
+                return Err("invalid parking garage footprint");
+            }
+            Ok(None)
+        }
+        (
+            BuildingParkingKind::SurfaceLot(draft),
+            crate::map::BuildingKind::ParkingLot { width_blocks },
+        ) if draft.width_blocks == width_blocks => Ok(None),
+        (BuildingParkingKind::PublicGarage(_) | BuildingParkingKind::SurfaceLot(_), _)
+        | (
+            _,
+            crate::map::BuildingKind::ParkingGarage(_)
+            | crate::map::BuildingKind::ParkingLot { .. },
+        ) => Err("invalid property parking building kind"),
+        _ => {
+            let shell = building
+                .development()
+                .and_then(|site| site.frozen_shell.as_ref())
+                .ok_or("parking facility has no growable shell")?;
+            Ok(Some(shell.fit().footprint()))
+        }
+    }
+}
+
 pub(crate) fn prepare_property_upgrade(
     sim: &Simulation,
     id: BuildingID,
@@ -2157,4 +2538,111 @@ pub(super) fn garage_mesh(
         }
     }
     mesh
+}
+
+fn surface_anchors_stale(map: &Map, draft: SurfaceLotDraft) -> bool {
+    draft
+        .frame
+        .curb()
+        .into_iter()
+        .chain(draft.mouths.iter().flatten().map(|mouth| mouth.at))
+        .any(|at| map.pick_curb(at.road, at.side, at.station_cm) != Some(at))
+        || draft
+            .foot_gate
+            .is_some_and(|gate| map.path_endpoint_position(gate).is_none())
+}
+
+/// The curb anchor on whichever road now has its carriageway edge at `edge`, facing `outward`.
+fn curb_anchor_at(map: &Map, edge: Vec2, outward: Vec2) -> Option<CurbAnchor> {
+    map.spatial_map()
+        .query_around(edge, 16.0, ProjectFilter::ROAD)
+        .find_map(|kind| {
+            let crate::map::ProjectKind::Road(road_id) = kind else {
+                return None;
+            };
+            let road = map.get(road_id)?;
+            let center = edge - outward * road.width * 0.5;
+            let (projected, end) = road.points().project_segment_2d(center);
+            if projected.xy().distance(center) > RESTORE_TOLERANCE {
+                return None;
+            }
+            curb_anchor_toward(map, road, projected.xy(), end, outward)
+        })
+}
+
+/// The sidewalk anchor whose gate point, 1.5 m inside the carriageway edge, is `door`.
+fn sidewalk_anchor_near(map: &Map, door: Vec3) -> Option<CurbAnchor> {
+    map.spatial_map()
+        .query_around(door.xy(), 16.0, ProjectFilter::ROAD)
+        .find_map(|kind| {
+            let crate::map::ProjectKind::Road(road_id) = kind else {
+                return None;
+            };
+            let road = map.get(road_id)?;
+            let (projected, end) = road.points().project_segment_2d(door.xy());
+            let offset = door.xy() - projected.xy();
+            if (offset.mag() - (road.width * 0.5 - 1.5)).abs() > RESTORE_TOLERANCE {
+                return None;
+            }
+            curb_anchor_toward(map, road, projected.xy(), end, offset)
+        })
+}
+
+/// The anchor on `road` at the center point `projected` (on segment `end`) for the curb that
+/// lies toward `toward`.
+fn curb_anchor_toward(
+    map: &Map,
+    road: &crate::map::Road,
+    projected: Vec2,
+    end: usize,
+    toward: Vec2,
+) -> Option<CurbAnchor> {
+    let tangent = (road.points()[end] - road.points()[end.checked_sub(1)?])
+        .xy()
+        .try_normalize()?;
+    // A merge can reverse the road, which swaps what left and right mean.
+    let side = if tangent.perpendicular().dot(toward) > 0.0 {
+        RoadSide::Right
+    } else {
+        RoadSide::Left
+    };
+    map.pick_curb(road.id, side, Map::road_station_cm(road, projected)?)
+}
+
+/// The curb of the frame's road (or of the road that replaced it) at the same place: the anchor
+/// nearest the old front edge whose lot has the old paving.
+fn rebased_frame(
+    map: &Map,
+    frame: LotFrame,
+    pad: LotFootprint,
+    width_blocks: u8,
+) -> Option<LotFrame> {
+    map.spatial_map()
+        .query_around(pad.front.xy(), 16.0, ProjectFilter::ROAD)
+        .find_map(|kind| {
+            let crate::map::ProjectKind::Road(road_id) = kind else {
+                return None;
+            };
+            let road = map.get(road_id)?;
+            let (projected, end) = road.points().project_segment_2d(pad.front.xy());
+            let toward = pad.front.xy() - projected.xy();
+            let anchor = curb_anchor_toward(map, road, projected.xy(), end, toward)?;
+            // The front edge may stand back from the curb, so look around the nearest station.
+            (0..=80_i32)
+                .map(|step| {
+                    if step % 2 == 0 {
+                        step / 2
+                    } else {
+                        -(step + 1) / 2
+                    }
+                })
+                .find_map(|delta| {
+                    let station_cm = anchor.station_cm.checked_add_signed(delta)?;
+                    let at = map.pick_curb(anchor.road, anchor.side, station_cm)?;
+                    let frame = frame.with_curb(at);
+                    lot_footprint(map, frame, width_blocks)
+                        .is_some_and(|fresh| fresh.matches(pad))
+                        .then_some(frame)
+                })
+        })
 }

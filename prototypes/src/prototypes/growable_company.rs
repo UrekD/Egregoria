@@ -95,19 +95,28 @@ pub struct GrowableCompanyPrototype {
 
 impl GrowableCompanyPrototype {
     pub fn parking_at_level(&self, level: u8) -> Option<GrowableParking> {
-        if level == self.level {
-            return self.parking;
-        }
-        level
-            .checked_sub(2)
-            .and_then(|index| {
-                self.parking_by_level
-                    .as_ref()?
-                    .get(usize::from(index))
-                    .copied()
-                    .flatten()
-            })
-            .or(self.parking)
+        let declared = if level == self.level {
+            self.parking
+        } else {
+            level
+                .checked_sub(2)
+                .and_then(|index| {
+                    self.parking_by_level
+                        .as_ref()?
+                        .get(usize::from(index))
+                        .copied()
+                        .flatten()
+                })
+                .or(self.parking)
+        };
+        declared.or_else(|| {
+            (self.growable
+                && !self.mixed_use
+                && self.massing.is_some()
+                && self.density == Density::Medium)
+                .then(|| GrowableParking::medium_block(level))
+                .flatten()
+        })
     }
 
     pub fn chain_key(&self) -> GrowableChainKey {

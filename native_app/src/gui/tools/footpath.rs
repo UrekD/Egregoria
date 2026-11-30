@@ -101,15 +101,18 @@ pub(crate) fn update(sim: &Simulation, uiw: &UiWorld) {
         *uiw.write::<ErrorTooltip>() = ErrorTooltip::new("The selected footpath start changed");
     }
     let no_snapping = input.act.contains(&InputAction::NoSnapping);
-    let attachment = (!no_snapping && state.end.is_none())
+    let over_road = (!no_snapping && state.end.is_none())
         .then(|| {
-            let nearby = deck.or_else(|| {
+            deck.or_else(|| {
                 let hit = map.project(pointer, 2.0, ProjectFilter::ROAD | ProjectFilter::INTER);
                 (!hit.is_ground()).then_some(hit)
-            });
-            map.pick_path_attachment(nearby?.kind, pointer)
+            })
         })
         .flatten();
+    let attachment = over_road.and_then(|hit| map.pick_path_attachment(hit.kind, pointer));
+    // A road under the pointer that cannot take a footpath must not fall back to open
+    // ground: that would put the path on the carriageway.
+    let blocked = over_road.is_some() && attachment.is_none();
     if let Some((endpoint, anchor)) = start {
         if !no_snapping && attachment.is_none() && input.act.contains(&InputAction::PrecisionRoad) {
             let start = MapProject {
@@ -127,6 +130,9 @@ pub(crate) fn update(sim: &Simulation, uiw: &UiWorld) {
     }
     let [x, y] = centimeters(snapped.xy());
     let cursor = attachment.or_else(|| {
+        if blocked {
+            return None;
+        }
         if deck.is_some_and(|hit| {
             (hit.pos.z - map.environment().height(hit.pos.xy()).unwrap_or(hit.pos.z)).abs() > 0.8
         }) && !no_snapping
@@ -136,6 +142,11 @@ pub(crate) fn update(sim: &Simulation, uiw: &UiWorld) {
         }
         map.pick_path_ground(x, y)
     });
+    if blocked {
+        *uiw.write::<ErrorTooltip>() = ErrorTooltip::new(
+            "Footpaths join a roadside away from junctions, road ends and bridges",
+        );
+    }
     let cursor_pos = cursor.and_then(|endpoint| map.path_endpoint_position(endpoint));
     let success = simulation::colors().gui_success;
     let danger = simulation::colors().gui_danger;

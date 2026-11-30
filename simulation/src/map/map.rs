@@ -2248,7 +2248,10 @@ impl Map {
         ),
         crate::world_command::Rejection,
     > {
-        use super::building_parking::{lot_footprint, prepare_surface_layout, MAX_WIDTH_BLOCKS};
+        use super::building_parking::{
+            lot_footprint, prepare_surface_layout, LotFault, MAX_WIDTH_BLOCKS,
+        };
+        use super::special_placement::PlacementError;
         use crate::world_command::Rejection;
         use common::saveload::{Bincode, Encoder};
         use geom::{Intersect, Shape};
@@ -2263,7 +2266,7 @@ impl Map {
             .iter()
             .flatten()
             .next()
-            .ok_or(Rejection::InvalidBuilding)?
+            .ok_or(LotFault::Entrance)?
             .at;
         let road = self.get(primary.road).ok_or(Rejection::MissingReference)?;
         if let Some(at) = draft.frame.curb() {
@@ -2307,10 +2310,13 @@ impl Map {
             self.spatial_map
                 .reserve_construction_query(shape.bbox().expand(24.0), remaining)
                 .map_err(|_| Rejection::WaterWorkLimit)?;
-            if super::special_placement::placement_overlap(self, road, shape.expand(-0.025))
-                .is_some()
-            {
-                return Err(Rejection::BuildingOverlap);
+            match super::special_placement::placement_overlap(self, road, shape.expand(-0.025)) {
+                None => (),
+                Some(PlacementError::IntersectionOverlap) => return Err(LotFault::Junction.into()),
+                Some(_) if self.building_overlaps(shape.expand(-0.025)) => {
+                    return Err(Rejection::BuildingOverlap)
+                }
+                Some(_) => return Err(LotFault::Road.into()),
             }
             self.authorize_new_building(
                 &shape,
@@ -3896,9 +3902,12 @@ impl Map {
         Some(
             ids.len() == poses.len()
                 && ids.iter().zip(poses).all(|(&id, &pose)| {
-                    self.parking
-                        .get(id)
-                        .is_some_and(|spot| spot.parent.is_null() && spot.trans == pose)
+                    // A road edit moves a lot's curb anchors along their roads by a rounding error.
+                    self.parking.get(id).is_some_and(|spot| {
+                        spot.parent.is_null()
+                            && spot.trans.pos.distance2(pose.pos) < 0.05_f32.powi(2)
+                            && spot.trans.dir.distance2(pose.dir) < 0.05_f32.powi(2)
+                    })
                 }),
         )
     }

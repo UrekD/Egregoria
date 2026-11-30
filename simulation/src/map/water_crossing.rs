@@ -34,6 +34,7 @@ pub enum ConnectionError {
     Stale,
     LandDenied(crate::map::LandDenial),
     OccupiedServiceAccess,
+    PathOverlapsRoad,
 }
 
 impl fmt::Display for ConnectionError {
@@ -53,6 +54,9 @@ impl fmt::Display for ConnectionError {
         }
         f.write_str(match self {
             Self::OccupiedServiceAccess => "The road supports an occupied fire service bay",
+            Self::PathOverlapsRoad => {
+                "The footpath would overlap a road. End it at the roadside instead"
+            }
             Self::InvalidEndpoint => "Invalid road or rail endpoint",
             Self::RoundaboutRailConflict => "A same-level railway conflicts with this roundabout",
             Self::OutOfBounds => "The crossing leaves the map",
@@ -968,9 +972,9 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
                 .map(|&(id, kind)| (id, kind, Forward))
                 .chain(backward.iter().map(|&(id, kind)| (id, kind, Backward))),
         );
-        if live.is_walking_path() {
-            self.roads[id].mark_staged_path();
-        }
+        // The copied lane keys already make a path a path; a second marker would hide it
+        // from the interface rules and trim it differently from the live junction.
+        debug_assert_eq!(live.is_walking_path(), self.roads[id].is_walking_path());
         self.road_keys.insert(original, id);
         self.live_roads.insert(id, original);
         Ok(id)

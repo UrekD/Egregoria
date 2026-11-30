@@ -8,8 +8,9 @@ use goryak::{
     textc,
 };
 use simulation::map::building_parking::{
-    curb_edge, lot_footprint, lot_gate_position, lot_mouth_position, parking_entrance_near,
-    LotFootprint, LotFrame, LotMouth, MouthUse, SurfaceLotDraft, BLOCK_SIZE, MAX_WIDTH_BLOCKS,
+    curb_edge, lot_footprint, lot_gate_position, lot_mouth_fault, lot_mouth_position,
+    parking_entrance_near, LotFootprint, LotFrame, LotMouth, MouthUse, SurfaceLotDraft,
+    BLOCK_SIZE, MAX_WIDTH_BLOCKS,
 };
 use simulation::map::{Map, PathEndpoint, ProjectFilter};
 use simulation::world_command::WorldCommand;
@@ -306,6 +307,11 @@ pub(crate) fn update(sim: &Simulation, uiw: &UiWorld) {
             return;
         };
         let Some(frame) = state.frame.or_else(|| frame_at(&state, &map, pointer)) else {
+            if !state.use_ground_grid && parking_entrance_near(&map, pointer).is_some() {
+                *uiw.write::<ErrorTooltip>() = ErrorTooltip::new(
+                    "Point at the curb of a street with a sidewalk to set the front edge of the lot",
+                );
+            }
             return;
         };
         let Some(minimum) = lot_footprint(&map, frame, 2) else {
@@ -398,9 +404,22 @@ pub(crate) fn update(sim: &Simulation, uiw: &UiWorld) {
                     .and_then(|mouth| lot_mouth_position(&map, pad, mouth.at))
                     .is_some_and(|at| at.xy().distance2(pointer.xy()) < 2.5_f32.powi(2))
             });
-            let hovered = parking_entrance_near(&map, pointer)
+            let near = parking_entrance_near(&map, pointer);
+            let hovered = near
                 .and_then(|anchor| lot_mouth_position(&map, pad, anchor).map(|at| (anchor, at)))
                 .filter(|(_, at)| at.xy().distance2(pointer.xy()) < 4.0_f32.powi(2));
+            if hovered.is_none() {
+                let refused = near.and_then(|anchor| {
+                    let (at, _) = curb_edge(&map, anchor)?;
+                    (at.xy().distance2(pointer.xy()) < 4.0_f32.powi(2))
+                        .then(|| lot_mouth_fault(&map, pad, anchor))
+                        .flatten()
+                });
+                if let Some(fault) = refused {
+                    *uiw.write::<ErrorTooltip>() =
+                        ErrorTooltip::new(crate::gui::notifications::lot_fault_message(fault));
+                }
+            }
             if let Some((anchor, at)) = hovered {
                 if let Some((_, inward)) = curb_edge(&map, anchor) {
                     mouth_marker(&mut draw, inward, at, state.mouth_mode, blue);
@@ -469,9 +488,10 @@ pub(crate) fn update(sim: &Simulation, uiw: &UiWorld) {
 
     let preview = sim.quote_surface_lot(draft);
     state.quoted_cost = preview.as_ref().ok().map(|&(_, cost)| cost);
+    let chosen_entrance = draft.mouths.iter().any(Option::is_some);
     let color = if preview.is_ok() {
         success
-    } else if draft.mouths.iter().all(Option::is_none) {
+    } else if !chosen_entrance {
         blue
     } else {
         danger
@@ -493,7 +513,7 @@ pub(crate) fn update(sim: &Simulation, uiw: &UiWorld) {
                 potential.set(command);
             }
         }
-        Err(reason) if confirm => {
+        Err(reason) if confirm || chosen_entrance => {
             *uiw.write::<ErrorTooltip>() = ErrorTooltip::new(
                 crate::gui::notifications::command_message("MapPlaceParkingLot", reason),
             );

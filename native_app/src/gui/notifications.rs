@@ -727,6 +727,30 @@ fn command_label(command: &str) -> &'static str {
     }
 }
 
+/// What stops a surface parking lot, in the player's terms.
+pub(crate) fn lot_fault_message(fault: simulation::map::building_parking::LotFault) -> &'static str {
+    use simulation::map::building_parking::LotFault::*;
+    match fault {
+        Slope => "The ground is too steep or uneven here. Choose flatter land or a smaller lot",
+        Water => "Part of the lot or its entrance road is under water",
+        Frontage => {
+            "The lot's front must follow a straight stretch of road. Move away from the bend or junction"
+        }
+        Entrance => {
+            "Choose a vehicle entrance on the curb in front of the lot, on a straight stretch away from junctions"
+        }
+        EntrancesClose => "The two vehicle entrances are too close together",
+        EntranceBlocked => {
+            "This curb cannot take an entrance: it needs a straight lane with traffic on this side, away from junctions"
+        }
+        Gate => "The pedestrian gate must be a sidewalk or footpath beside the lot, with a clear way in",
+        Aisle => "The driving aisles do not fit inside the paving. Add an entrance or shrink the lot",
+        NoStalls => "No parking stall fits this layout",
+        Junction => "The lot would overlap a junction",
+        Road => "The lot would overlap a road",
+    }
+}
+
 pub(crate) fn command_message(command: &str, reason: Rejection) -> std::borrow::Cow<'static, str> {
     use Rejection::*;
     if let Locked { milestone } = reason {
@@ -737,8 +761,9 @@ pub(crate) fn command_message(command: &str, reason: Rejection) -> std::borrow::
             "This action contains invalid or oversized input."
         }
         ("MapPlaceParkingLot", InvalidBuilding) => {
-            "The lot needs flat ground and at least one legal entrance and exit"
+            "This lot layout is not valid. Check its footprint and entrances."
         }
+        (_, ParkingLotSite(fault)) => lot_fault_message(fault),
         ("MapPlaceParkingLot", BusyConflict) => {
             "A vehicle or another parking entrance blocks this lot"
         }
@@ -762,6 +787,9 @@ pub(crate) fn command_message(command: &str, reason: Rejection) -> std::borrow::
             "The stops must form a drivable loop"
         }
         (_, MissingReference) => "Object no longer exists",
+        ("MapMakeWalkingPath", InvalidConnection) => {
+            "A footpath joins two different roads, paths or open ground. Keep clear of junctions and leave roads at a wide angle"
+        }
         (_, InvalidConnection) => "Invalid connection",
         (_, InvalidRoadPattern) => "Choose a supported road lane pattern",
         (_, RoadWorkLimit) => "The road edit exceeds the work limit",
@@ -769,7 +797,16 @@ pub(crate) fn command_message(command: &str, reason: Rejection) -> std::borrow::
             "The road or its quote changed. Preview the edit again."
         }
         (_, RoadTopologyUnavailable) => "This road topology change is unavailable in this session",
+        ("MapMakeWalkingPath" | "MapMakeConnection" | "MapMakeMultipleConnections", ParkingLotAccess) => {
+            "A surface parking lot uses this road. Join another road or an existing junction"
+        }
+        (_, ParkingEntranceTooClose) => {
+            "A driveway or parking entrance is in the way. Move the junction clear of it"
+        }
         (_, ParkingLotAccess) => "This edit would alter a surface parking lot's access",
+        ("MapMakeWalkingPath" | "MapMakeConnection" | "MapMakeMultipleConnections", BusyConflict) => {
+            "Cars are entering or leaving a driveway here. Try again in a moment"
+        }
         (_, BusyConflict) => "Traffic or a service route still needs this movement",
         (_, LegacyBuildingRemoval) => "Get a demolition quote for this site",
         (_, StaleDemolitionQuote) => "The demolition quote changed. Review the site again.",

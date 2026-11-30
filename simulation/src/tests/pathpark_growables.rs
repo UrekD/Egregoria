@@ -199,7 +199,7 @@ fn pathpark_home_car_leaves_through_the_apron_and_uses_a_destination_garage() {
     assert!(ctx.g.map().get(garage).is_none());
 }
 
-fn property_trip() -> (
+pub(super) fn property_trip() -> (
     TestCtx,
     crate::map::BuildingID,
     crate::world::HumanID,
@@ -1199,8 +1199,8 @@ fn pathpark_wave3_ground_lot_apron_cannot_cross_a_footpath() {
         assert!(draft.foot_gate.is_some());
         (
             draft,
-            map.pick_path_ground(22_500, 12_500).unwrap(),
-            map.pick_path_ground(27_500, 12_500).unwrap(),
+            map.pick_path_ground(22_500, 12_750).unwrap(),
+            map.pick_path_ground(27_500, 12_750).unwrap(),
         )
     };
     assert!(

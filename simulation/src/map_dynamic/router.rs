@@ -20,7 +20,7 @@ use crate::utils::resources::Resources;
 use crate::world::{CompanyID, HumanEnt, HumanID, VehicleEnt, VehicleID};
 use crate::{HumanWork, ParCommandBuffer, SoulID, World};
 use egui_inspect::Inspect;
-use geom::{Transform, Vec3};
+use geom::{PolyLine3, Transform, Vec3};
 use prototypes::{Tick, TICKS_PER_MINUTE};
 use serde::{Deserialize, Serialize};
 use slotmapd::HopSlotMap;
@@ -183,6 +183,15 @@ enum ParkingSource {
     Garages,
     Street,
     Done,
+}
+
+/// Whether walking `path` from `gate` is not much longer than going straight to `destination`.
+/// The path may begin before `gate`, as lane waypoints do.
+fn is_direct_walk(path: Vec<Vec3>, gate: Vec3, destination: Vec3) -> bool {
+    let line = PolyLine3::new(path);
+    let (projected, _) = line.project_segment(gate);
+    let walk = line.length() - line.length_at_proj(projected);
+    walk <= 2.0 * gate.distance(destination) + 40.0
 }
 
 impl ParkingSearchStage {
@@ -692,6 +701,7 @@ fn routing_changed(
         }
         let dest = unwrap_ret!(router.target_dest);
         let mut checked_property = false;
+        let mut prefers_public = false;
         if has_properties {
             if router
                 .personal_car
@@ -703,15 +713,27 @@ fn routing_changed(
                 let destination_has_site = matches!(dest, Destination::Building(site)
                     if driveways.properties.has_site(site));
                 let pending = has_searches && driveways.properties.has_search(id);
+                let property_reason = pending
+                    || destination_has_site
+                    || driveways.properties.parked_at(car).is_some()
+                    || matches!(
+                        router.last_error,
+                        Some(RouterError::PropertyParkingUnavailable(_))
+                    );
+                // A public garage or lot beside the destination is tried before the curb.
+                let destination_pos = match dest {
+                    Destination::Outside(pos) => Some(pos),
+                    Destination::Building(site) => map.get(site).map(|site| site.door_pos),
+                };
+                prefers_public = !property_reason
+                    && has_public_parking
+                    && destination_pos.is_some_and(|pos| {
+                        driveways.properties.preferred_public_parking(pos).is_some()
+                    });
                 checked_property = router.vehicle == Some(car)
                     && !router.walk_only_pickup
-                    && (pending
-                        || destination_has_site
-                        || driveways.properties.parked_at(car).is_some()
-                        || matches!(
-                            router.last_error,
-                            Some(RouterError::PropertyParkingUnavailable(_))
-                        ));
+                    && (property_reason || prefers_public);
+                prefers_public &= checked_property;
                 if checked_property {
                     if pending {
                         pending_requests -= 1;
@@ -844,7 +866,7 @@ fn routing_changed(
             };
             if let Some(steps) = property_route {
                 Ok(steps)
-            } else if checked_property {
+            } else if checked_property && !prefers_public {
                 Err(RouterError::ReservingParkingSpot(
                     ParkingReserveError::NoSpotFoundAfterSearch,
                 ))
@@ -2157,8 +2179,16 @@ impl Router {
             return fallback();
         }
 
+        // A public site tried ahead of the curb must also be a short walk, not a trip around the
+        // block because a road lies between it and the destination.
+        let direct_walk = |gate: Vec3, egress: &Itinerary| {
+            egress
+                .remaining_path(map, gate)
+                .is_none_or(|path| is_direct_walk(path, gate, destination))
+        };
         let garage = |site,
                       resume_slot: Option<u8>,
+                      preferred: bool,
                       properties: &mut BuildingParking,
                       budget: &mut PropertyBudget| {
             if Some(site) == source
@@ -2173,6 +2203,9 @@ impl Router {
                 let (drive, egress) =
                     budget.candidate_route(map, origin, target, candidate, gate, destination)?;
                 let egress = egress.into_itinerary(map)?;
+                if preferred && !direct_walk(gate, &egress) {
+                    return None;
+                }
                 properties.hold(site, slot, driver, car).then_some((
                     drive,
                     RoutingStep::ParkProperty(car, site, Tick(0)),
@@ -2209,16 +2242,25 @@ impl Router {
                 RoutingStep::WalkProperty(destination, Box::new(egress)),
             ))
         };
+        let preferred_site = allow_shared
+            .then(|| properties.preferred_public_parking(destination))
+            .flatten();
         let mut selected = match budget.previous_candidate() {
             Some(ParkingCandidate::Facility(site))
                 if Some(site) == building || properties.is_public_parking(site) =>
             {
-                garage(site, None, properties, budget)
+                garage(site, None, Some(site) == preferred_site, properties, budget)
             }
             Some(ParkingCandidate::SurfaceStall(site, slot))
                 if properties.is_public_parking(site) =>
             {
-                garage(site, Some(slot), properties, budget)
+                garage(
+                    site,
+                    Some(slot),
+                    Some(site) == preferred_site,
+                    properties,
+                    budget,
+                )
             }
             Some(ParkingCandidate::Bay(spot)) if allow_shared => bay(spot, parking, budget),
             _ => None,
@@ -2238,7 +2280,12 @@ impl Router {
                     };
                     selected = building
                         .filter(|_| !retry)
-                        .and_then(|site| garage(site, None, properties, budget));
+                        .and_then(|site| garage(site, None, false, properties, budget));
+                    if selected.is_none() && allow_shared && !retry && budget.deferred.is_none() {
+                        selected = preferred_site
+                            .filter(|&site| Some(site) != building)
+                            .and_then(|site| garage(site, None, true, properties, budget));
+                    }
                 }
                 ParkingSource::DiscoverCurb => {
                     // The bounded curb scan uses up to 192 projection and 48
@@ -2264,7 +2311,7 @@ impl Router {
                         Some(ParkingCandidate::Bay(spot)) => selected = bay(spot, parking, budget),
                         Some(ParkingCandidate::Facility(site)) => {
                             if properties.is_public_parking(site) {
-                                selected = garage(site, None, properties, budget);
+                                selected = garage(site, None, false, properties, budget);
                             }
                         }
                         Some(ParkingCandidate::SurfaceStall(..)) => {
@@ -2490,6 +2537,34 @@ mod tests {
     use crate::world_command::WorldCommand;
     use common::saveload::{Bincode, Encoder};
     use geom::{vec2, vec3, Color};
+
+    #[test]
+    fn a_walk_around_a_road_is_not_direct() {
+        // A lane runs from x = 0 to x = 300 along the street; the gate is at x = 150 and the
+        // destination 40 m across the street.
+        let gate = vec3(150.0, 108.0, 0.0);
+        let destination = vec3(150.0, 68.0, 0.0);
+        let around = vec![
+            vec3(0.0, 108.0, 0.0),
+            vec3(300.0, 108.0, 0.0),
+            vec3(300.0, 68.0, 0.0),
+            vec3(150.0, 68.0, 0.0),
+        ];
+        assert!(!super::is_direct_walk(around, gate, destination));
+        let straight = vec![
+            vec3(0.0, 108.0, 0.0),
+            vec3(150.0, 108.0, 0.0),
+            vec3(150.0, 68.0, 0.0),
+        ];
+        assert!(super::is_direct_walk(straight, gate, destination));
+        let short_hop = vec![
+            gate,
+            vec3(170.0, 108.0, 0.0),
+            vec3(170.0, 68.0, 0.0),
+            destination,
+        ];
+        assert!(super::is_direct_walk(short_hop, gate, destination));
+    }
     use prototypes::{ItemID, Money};
 
     #[test]

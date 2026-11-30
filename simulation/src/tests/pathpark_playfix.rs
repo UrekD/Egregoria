@@ -1,0 +1,939 @@
+//! Owner playtest bugs in v0.14.0 PathPark, reproduced through the commands the GUI tools issue.
+use super::TestCtx;
+use crate::map::{
+    BuildingID, Density, LanePatternBuilder, Lot, MapProject, PathEndpoint, ProjectFilter,
+    ProjectKind, SmallRoadPreset, ZoneCell, ZoneKind,
+};
+use crate::world_command::{CommandOutcomes, Rejection, WorldCommand};
+use common::saveload::{Bincode, Encoder};
+use geom::{vec2, vec3, Vec3};
+
+/// Two parallel streets with one house (and its driveway) on the lower street.
+fn street_with_house() -> (TestCtx, BuildingID, Vec3) {
+    let mut ctx = TestCtx::new();
+    ctx.build_roads(&[vec3(50., 100., 0.), vec3(450., 100., 0.)]);
+    ctx.build_roads(&[vec3(50., 220., 0.), vec3(450., 220., 0.)]);
+    let lot = {
+        let map = ctx.g.map();
+        map.lots()
+            .values()
+            .filter(|lot| !Lot::footprint_obstructed(&map, lot.shape, false))
+            .min_by_key(|lot| lot.shape.center().distance2(vec2(380., 135.)) as i32)
+            .unwrap()
+            .id
+    };
+    let house = ctx
+        .g
+        .place_zoned_growable(
+            lot,
+            ZoneCell {
+                kind: ZoneKind::Residential,
+                density: Density::Low,
+            },
+        )
+        .unwrap()
+        .building;
+    let entrance = ctx
+        .g
+        .building_parking(house)
+        .expect("house has a driveway")
+        .entrance_pos;
+    (ctx, house, entrance)
+}
+
+fn attach(ctx: &TestCtx, x: f32, y: f32) -> PathEndpoint {
+    let map = ctx.g.map();
+    let at = vec3(x, y, 0.);
+    let hit = map.project(at, 2.0, ProjectFilter::ROAD | ProjectFilter::INTER);
+    map.pick_path_attachment(hit.kind, at)
+        .expect("sidewalk attachment")
+}
+
+fn ground(ctx: &TestCtx, x: f32, y: f32) -> PathEndpoint {
+    ctx.g
+        .map()
+        .pick_path_ground((x * 100.) as i32, (y * 100.) as i32)
+        .unwrap()
+}
+
+fn road_at(ctx: &TestCtx, x: f32, y: f32) -> MapProject {
+    ctx.g.map().project(
+        vec3(x, y, 0.),
+        2.0,
+        ProjectFilter::ROAD | ProjectFilter::INTER,
+    )
+}
+
+fn driveway_survives(ctx: &TestCtx, house: BuildingID) {
+    let summary = ctx.g.building_parking(house).expect("driveway kept");
+    let map = ctx.g.map();
+    let anchor = summary.entrance;
+    assert_eq!(
+        map.pick_curb(anchor.road, anchor.side, anchor.station_cm),
+        Some(anchor)
+    );
+    assert_eq!(map.get(house).unwrap().connected_road, Some(anchor.road));
+    let bytes = Bincode::encode(&ctx.g).unwrap();
+    assert!(
+        Bincode::decode::<crate::Simulation>(&bytes).is_ok(),
+        "save reloads"
+    );
+}
+
+#[test]
+fn footpath_beside_an_idle_driveway_is_accepted_and_keeps_the_driveway() {
+    let (mut ctx, house, _) = street_with_house();
+    let command = WorldCommand::MapMakeWalkingPath {
+        from: attach(&ctx, 150., 103.),
+        to: ground(&ctx, 150., 160.),
+        control: None,
+    };
+    assert!(
+        command.preview(&ctx.g).is_ok(),
+        "{:?}",
+        command.preview(&ctx.g).err()
+    );
+    ctx.g.apply_commands([&command]);
+    assert!(ctx
+        .g
+        .read::<CommandOutcomes>()
+        .walking_path(0)
+        .unwrap()
+        .is_ok());
+    driveway_survives(&ctx, house);
+}
+
+#[test]
+fn footpath_between_two_streets_is_accepted_with_a_driveway_on_one() {
+    let (mut ctx, house, _) = street_with_house();
+    let command = WorldCommand::MapMakeWalkingPath {
+        from: attach(&ctx, 150., 103.),
+        to: attach(&ctx, 150., 217.),
+        control: None,
+    };
+    assert!(
+        command.preview(&ctx.g).is_ok(),
+        "{:?}",
+        command.preview(&ctx.g).err()
+    );
+    ctx.g.apply_commands([&command]);
+    assert!(ctx
+        .g
+        .read::<CommandOutcomes>()
+        .walking_path(0)
+        .unwrap()
+        .is_ok());
+    driveway_survives(&ctx, house);
+}
+
+#[test]
+fn local_one_way_branch_beside_an_idle_driveway_is_accepted() {
+    let (mut ctx, house, _) = street_with_house();
+    for curb_parking in [false, true] {
+        let command = WorldCommand::MapMakeConnection {
+            from: road_at(&ctx, 150., 100.),
+            to: MapProject {
+                pos: vec3(150., 160., 0.),
+                kind: ProjectKind::Ground,
+            },
+            inter: None,
+            pat: SmallRoadPreset::LocalOneWay { curb_parking }.lane_pattern(),
+        };
+        assert!(
+            command.preview(&ctx.g).is_ok(),
+            "{:?}",
+            command.preview(&ctx.g).err()
+        );
+    }
+    let command = WorldCommand::MapMakeConnection {
+        from: road_at(&ctx, 150., 100.),
+        to: road_at(&ctx, 150., 220.),
+        inter: None,
+        pat: SmallRoadPreset::LocalOneWay {
+            curb_parking: false,
+        }
+        .lane_pattern(),
+    };
+    ctx.g.apply_commands([&command]);
+    assert!(
+        ctx.g.read::<CommandOutcomes>().last.is_empty(),
+        "{:?}",
+        ctx.g.read::<CommandOutcomes>().last
+    );
+    driveway_survives(&ctx, house);
+}
+
+#[test]
+fn ordinary_road_branch_beside_an_idle_driveway_is_accepted() {
+    let (ctx, _, _) = street_with_house();
+    let command = WorldCommand::MapMakeConnection {
+        from: road_at(&ctx, 150., 100.),
+        to: MapProject {
+            pos: vec3(150., 160., 0.),
+            kind: ProjectKind::Ground,
+        },
+        inter: None,
+        pat: LanePatternBuilder::default().build(),
+    };
+    assert!(
+        command.preview(&ctx.g).is_ok(),
+        "{:?}",
+        command.preview(&ctx.g).err()
+    );
+}
+
+#[test]
+fn footpath_next_to_a_driveway_names_the_driveway_as_the_reason() {
+    let (mut ctx, house, entrance) = street_with_house();
+    let before = ctx.g.hashes();
+    let command = WorldCommand::MapMakeWalkingPath {
+        from: attach(&ctx, entrance.x + 6., 103.),
+        to: ground(&ctx, entrance.x + 6., 160.),
+        control: None,
+    };
+    assert_eq!(
+        command.preview(&ctx.g).err(),
+        Some(Rejection::ParkingEntranceTooClose)
+    );
+    ctx.g.apply_commands([&command]);
+    assert_eq!(ctx.g.hashes(), before);
+    driveway_survives(&ctx, house);
+}
+
+fn walk(from: PathEndpoint, to: PathEndpoint) -> WorldCommand {
+    WorldCommand::MapMakeWalkingPath {
+        from,
+        to,
+        control: None,
+    }
+}
+
+fn two_streets() -> TestCtx {
+    let ctx = TestCtx::new();
+    ctx.build_roads(&[vec3(50., 100., 0.), vec3(450., 100., 0.)]);
+    ctx.build_roads(&[vec3(50., 220., 0.), vec3(450., 220., 0.)]);
+    ctx
+}
+
+fn assert_clip_refused(ctx: &mut TestCtx, command: WorldCommand) {
+    use crate::map::ConnectionError;
+    let before = ctx.g.hashes();
+    assert_eq!(
+        command.preview(&ctx.g).err(),
+        Some(Rejection::WaterConnection(
+            ConnectionError::PathOverlapsRoad
+        )),
+    );
+    ctx.g.apply_commands([&command]);
+    assert!(ctx
+        .g
+        .read::<CommandOutcomes>()
+        .walking_path(0)
+        .unwrap()
+        .is_err());
+    assert_eq!(ctx.g.hashes(), before, "a refused footpath changes nothing");
+}
+
+#[test]
+fn footpath_across_a_road_is_refused() {
+    let mut ctx = two_streets();
+    let command = walk(ground(&ctx, 250., 80.), ground(&ctx, 250., 120.));
+    assert_clip_refused(&mut ctx, command);
+}
+
+#[test]
+fn footpath_along_a_road_is_refused() {
+    let mut ctx = two_streets();
+    let command = walk(ground(&ctx, 150., 100.), ground(&ctx, 300., 100.));
+    assert_clip_refused(&mut ctx, command);
+}
+
+#[test]
+fn footpath_cannot_run_back_over_the_road_it_leaves() {
+    let mut ctx = two_streets();
+    let command = walk(attach(&ctx, 150., 103.), ground(&ctx, 300., 105.));
+    let before = ctx.g.hashes();
+    assert!(command.preview(&ctx.g).is_err());
+    ctx.g.apply_commands([&command]);
+    assert_eq!(ctx.g.hashes(), before);
+}
+
+#[test]
+fn footpath_beyond_a_second_road_is_refused() {
+    let mut ctx = two_streets();
+    let command = walk(attach(&ctx, 150., 103.), ground(&ctx, 150., 245.));
+    assert_clip_refused(&mut ctx, command);
+}
+
+#[test]
+fn footpath_crossing_another_footpath_is_refused() {
+    let mut ctx = two_streets();
+    let first = walk(ground(&ctx, 100., 150.), ground(&ctx, 300., 150.));
+    ctx.g.apply_commands([&first]);
+    assert!(ctx
+        .g
+        .read::<CommandOutcomes>()
+        .walking_path(0)
+        .unwrap()
+        .is_ok());
+    let command = walk(ground(&ctx, 200., 130.), ground(&ctx, 200., 170.));
+    assert_clip_refused(&mut ctx, command);
+}
+
+#[test]
+fn footpaths_that_stay_off_the_carriageway_still_build() {
+    let mut ctx = two_streets();
+    type Build = fn(&TestCtx) -> WorldCommand;
+    let builds: [Build; 4] = [
+        |ctx| walk(attach(ctx, 150., 103.), attach(ctx, 150., 217.)),
+        |ctx| walk(attach(ctx, 250., 217.), ground(ctx, 250., 160.)),
+        |ctx| walk(ground(ctx, 300., 140.), ground(ctx, 400., 180.)),
+        |ctx| walk(attach(ctx, 350., 97.), ground(ctx, 350., 60.)),
+    ];
+    for (index, build) in builds.into_iter().enumerate() {
+        let command = build(&ctx);
+        assert!(
+            command.preview(&ctx.g).is_ok(),
+            "{index}: {:?}",
+            command.preview(&ctx.g).err()
+        );
+        ctx.g.apply_commands([&command]);
+        assert!(ctx
+            .g
+            .read::<CommandOutcomes>()
+            .walking_path(0)
+            .unwrap()
+            .is_ok());
+    }
+}
+
+#[test]
+fn second_footpath_on_a_street_that_already_has_one_is_accepted() {
+    let mut ctx = two_streets();
+    type Build = fn(&TestCtx) -> WorldCommand;
+    let builds: [Build; 3] = [
+        |ctx| walk(attach(ctx, 150., 103.), attach(ctx, 150., 217.)),
+        |ctx| walk(attach(ctx, 250., 217.), ground(ctx, 250., 160.)),
+        |ctx| walk(attach(ctx, 100., 217.), attach(ctx, 100., 103.)),
+    ];
+    for (index, build) in builds.into_iter().enumerate() {
+        let command = build(&ctx);
+        assert!(
+            command.preview(&ctx.g).is_ok(),
+            "{index}: {:?}",
+            command.preview(&ctx.g).err()
+        );
+        ctx.g.apply_commands([&command]);
+        assert!(
+            ctx.g
+                .read::<CommandOutcomes>()
+                .walking_path(0)
+                .unwrap()
+                .is_ok(),
+            "{index}"
+        );
+    }
+}
+
+/// A resident drives to a public garage, parks, and drives home again. With `edit`, a
+/// footpath splits the street once the car is stored.
+fn garage_round_trip(edit: bool) {
+    use crate::economy::TripPurpose;
+    use crate::map_dynamic::Destination;
+    use crate::tests::pathpark_growables::property_trip;
+    use crate::transportation::{DrivewayPhase, Location};
+
+    let (mut ctx, home, human, car, garage) = property_trip();
+    let footpath = |ctx: &TestCtx| walk(attach(ctx, 400., 103.), ground(ctx, 400., 150.));
+    ctx.g.world.edit_human(human, |human| {
+        human
+            .router
+            .go_to_for(Destination::Building(garage), TripPurpose::Work);
+        human.decision.wait = u8::MAX;
+    });
+    let mut refused_in_flight = false;
+    let mut arrived = false;
+    for _ in 0..4_000 {
+        ctx.g
+            .world
+            .edit_human(human, |human| human.decision.wait = u8::MAX);
+        ctx.tick_fast();
+        if edit
+            && !refused_in_flight
+            && ctx.g.world.vehicles[car].it.driveway_phase() == Some(DrivewayPhase::Exiting)
+        {
+            assert_eq!(
+                footpath(&ctx).preview(&ctx.g).err(),
+                Some(Rejection::BusyConflict)
+            );
+            refused_in_flight = true;
+        }
+        if ctx.g.world.humans[human].location == Location::Building(garage) {
+            arrived = true;
+            break;
+        }
+    }
+    assert!(arrived && (refused_in_flight || !edit));
+    // Let the arrival settle: nothing is held or moving any more.
+    for _ in 0..200 {
+        ctx.g
+            .world
+            .edit_human(human, |human| human.decision.wait = u8::MAX);
+        ctx.tick_fast();
+    }
+    ctx.g.world.edit_human(human, |human| {
+        human.it = crate::map_dynamic::Itinerary::NONE
+    });
+    assert_eq!(
+        (
+            ctx.g.building_parking(garage).unwrap().occupied,
+            ctx.g.building_parking(home).unwrap().occupied,
+        ),
+        (1, 0)
+    );
+    if edit {
+        let command = footpath(&ctx);
+        assert!(
+            command.preview(&ctx.g).is_ok(),
+            "{:?}",
+            command.preview(&ctx.g).err()
+        );
+        ctx.g.apply_commands([&command]);
+        assert!(ctx
+            .g
+            .read::<CommandOutcomes>()
+            .walking_path(0)
+            .unwrap()
+            .is_ok());
+        driveway_survives(&ctx, garage);
+        driveway_survives(&ctx, home);
+        assert_eq!(ctx.g.building_parking(garage).unwrap().occupied, 1);
+        assert!(ctx.g.car_stored_inside_garage(car));
+    }
+    // Closing the garage sends an idle driver for the stored car through the new lanes.
+    ctx.g
+        .apply_commands([&WorldCommand::SetBuildingParkingOpen {
+            building: garage,
+            open: false,
+        }]);
+    let drained = (0..5_000).any(|_| {
+        ctx.g
+            .world
+            .edit_human(human, |human| human.decision.wait = u8::MAX);
+        ctx.tick_fast();
+        ctx.g.building_parking(garage).unwrap().occupied == 0
+    });
+    assert!(
+        drained,
+        "edit={edit}: the stored car should leave the closed garage"
+    );
+}
+
+#[test]
+fn garage_round_trip_without_an_edit_is_the_control() {
+    garage_round_trip(false);
+}
+
+#[test]
+fn footpath_waits_for_cars_in_flight_and_then_keeps_a_stored_car_and_its_garage() {
+    garage_round_trip(true);
+}
+
+#[test]
+fn extending_a_street_past_its_dead_end_keeps_the_driveways_on_the_merged_road() {
+    let (mut ctx, house, _) = street_with_house();
+    let end = road_at(&ctx, 50., 100.);
+    assert!(
+        matches!(end.kind, ProjectKind::Intersection(_)),
+        "{:?}",
+        end.kind
+    );
+    let command = WorldCommand::MapMakeConnection {
+        from: end,
+        to: MapProject {
+            pos: vec3(10., 100., 0.),
+            kind: ProjectKind::Ground,
+        },
+        inter: None,
+        pat: LanePatternBuilder::default().build(),
+    };
+    assert!(
+        command.preview(&ctx.g).is_ok(),
+        "{:?}",
+        command.preview(&ctx.g).err()
+    );
+    let before = ctx.g.building_parking(house).unwrap().entrance.road;
+    ctx.g.apply_commands([&command]);
+    assert!(ctx.g.read::<CommandOutcomes>().last.is_empty());
+    let after = ctx
+        .g
+        .building_parking(house)
+        .expect("driveway kept")
+        .entrance
+        .road;
+    println!("merged road ids {before:?} -> {after:?}");
+    driveway_survives(&ctx, house);
+}
+
+#[test]
+fn a_connection_batch_splitting_a_street_with_a_driveway_keeps_the_driveway() {
+    let (mut ctx, house, _) = street_with_house();
+    let projects = vec![
+        road_at(&ctx, 150., 100.),
+        MapProject {
+            pos: vec3(150., 160., 0.),
+            kind: ProjectKind::Ground,
+        },
+    ];
+    let links = vec![(
+        0,
+        1,
+        None,
+        SmallRoadPreset::LocalOneWay {
+            curb_parking: false,
+        }
+        .lane_pattern(),
+    )];
+    let command = WorldCommand::MapMakeMultipleConnections(projects, links);
+    ctx.g.apply_commands([&command]);
+    assert!(
+        ctx.g.read::<CommandOutcomes>().last.is_empty(),
+        "{:?}",
+        ctx.g.read::<CommandOutcomes>().last
+    );
+    driveway_survives(&ctx, house);
+    assert!(ctx.g.map().roads().len() > 3, "the street was split");
+}
+
+#[test]
+fn a_surface_lot_lets_its_street_be_split_away_from_its_frontage() {
+    use crate::map::building_parking::{
+        parking_entrance_near, LotFrame, LotMouth, MouthUse, SurfaceLotDraft,
+    };
+    let mut ctx = two_streets();
+    let at = parking_entrance_near(&ctx.g.map(), vec3(345., 115., 0.)).unwrap();
+    let draft = SurfaceLotDraft {
+        frame: LotFrame::Curb(at),
+        width_blocks: 2,
+        mouths: [
+            Some(LotMouth {
+                at,
+                mode: MouthUse::Both,
+            }),
+            None,
+        ],
+        foot_gate: None,
+    };
+    let (quote, _) = ctx.g.quote_surface_lot(draft).unwrap();
+    ctx.g
+        .apply_commands([&WorldCommand::MapPlaceParkingLot { draft, quote }]);
+    assert!(ctx
+        .g
+        .read::<CommandOutcomes>()
+        .parking_lot(0)
+        .unwrap()
+        .is_ok());
+    // A footpath that joins the lot's street away from its frontage splits the street, and the
+    // lot follows; one that joins beside the frontage is refused before the click.
+    let same_road = walk(attach(&ctx, 150., 103.), ground(&ctx, 150., 160.));
+    assert!(
+        same_road.preview(&ctx.g).is_ok(),
+        "{:?}",
+        same_road.preview(&ctx.g).err()
+    );
+    let beside = walk(attach(&ctx, 335., 103.), ground(&ctx, 335., 160.));
+    assert_eq!(
+        beside.preview(&ctx.g).err(),
+        Some(Rejection::ParkingEntranceTooClose)
+    );
+    let other_road = walk(attach(&ctx, 150., 217.), ground(&ctx, 150., 170.));
+    assert!(
+        other_road.preview(&ctx.g).is_ok(),
+        "{:?}",
+        other_road.preview(&ctx.g).err()
+    );
+    let local = WorldCommand::MapMakeConnection {
+        from: road_at(&ctx, 150., 220.),
+        to: MapProject {
+            pos: vec3(150., 180., 0.),
+            kind: ProjectKind::Ground,
+        },
+        inter: None,
+        pat: SmallRoadPreset::LocalOneWay {
+            curb_parking: false,
+        }
+        .lane_pattern(),
+    };
+    assert!(
+        local.preview(&ctx.g).is_ok(),
+        "{:?}",
+        local.preview(&ctx.g).err()
+    );
+}
+
+/// Measurement harness for the "nobody uses parking" report. Run by hand:
+/// `EGR_LESCE_ROOT=/path/with/lesce_osm.zip cargo test -p simulation --lib parking_census -- --ignored --nocapture`
+#[test]
+#[ignore = "needs a Lesce Town slot; prints a parking census"]
+fn parking_census() {
+    use crate::transportation::VehicleState;
+    use std::collections::BTreeMap;
+    let Some(root) = std::env::var_os("EGR_LESCE_ROOT") else {
+        return;
+    };
+    let ticks: usize = std::env::var("EGR_CENSUS_TICKS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    super::init_test_simulation();
+    let id = common::saveload::SlotId::new("lesce_osm").unwrap();
+    let mut sim =
+        crate::Simulation::load_from_slot(std::path::Path::new(&root), &id).expect("slot loads");
+    let mut sched = crate::Simulation::schedule();
+    let census = |sim: &crate::Simulation, label: &str| {
+        let mut kinds: BTreeMap<&'static str, (u32, u32, u32, u32)> = BTreeMap::new();
+        let buildings: Vec<_> = sim.map().buildings().keys().collect();
+        let mut without = 0;
+        for building in &buildings {
+            match sim.building_parking(*building) {
+                Some(p) => {
+                    let e = kinds.entry(p.kind.label()).or_default();
+                    e.0 += 1;
+                    e.1 += u32::from(p.capacity);
+                    e.2 += u32::from(p.occupied);
+                    e.3 += u32::from(p.held);
+                }
+                None => without += 1,
+            }
+        }
+        let mut states: BTreeMap<String, u32> = BTreeMap::new();
+        for vehicle in sim.world().vehicles.values() {
+            let name = match &vehicle.vehicle.state {
+                VehicleState::Parked(_) => "street-parked",
+                VehicleState::ParkedAtDepot => "parked-at-depot/property",
+                VehicleState::Driving => "driving",
+                _ => "other",
+            };
+            *states.entry(name.to_owned()).or_default() += 1;
+        }
+        let mut by_kind: BTreeMap<String, (u32, u32)> = BTreeMap::new();
+        for building in sim.map().buildings().values() {
+            let key = match building.kind {
+                crate::map::BuildingKind::GoodsCompany(id) => {
+                    format!("company:{}", id.prototype().name)
+                }
+                other => format!("{:?}", std::mem::discriminant(&other)),
+            };
+            let entry = by_kind.entry(key).or_default();
+            entry.0 += 1;
+            entry.1 += u32::from(building.development().is_some());
+        }
+        println!("CENSUS[{label}] kinds (count, growable) {by_kind:?}");
+        println!(
+            "CENSUS[{label}] tick {} buildings {} without-parking {without}",
+            sim.get_tick(),
+            buildings.len()
+        );
+        for (kind, (sites, capacity, occupied, held)) in &kinds {
+            println!("CENSUS[{label}]   {kind}: sites {sites} capacity {capacity} occupied {occupied} held {held}");
+        }
+        println!(
+            "CENSUS[{label}]   vehicles {states:?} humans {}",
+            sim.world().humans.len()
+        );
+    };
+    census(&sim, "loaded");
+    for step in 0..ticks {
+        sim.tick(&mut sched, &[]);
+        if (step + 1) % 1000 == 0 {
+            census(&sim, &format!("+{}", step + 1));
+        }
+    }
+}
+
+/// A resident drives from home to another house 25 m from the public garage while the
+/// street has plenty of free curb bays. Returns (garage users, street-parked) at arrival.
+fn visit_next_to_a_garage() -> (u16, bool) {
+    use crate::economy::TripPurpose;
+    use crate::map_dynamic::Destination;
+    use crate::tests::pathpark_growables::property_trip;
+    use crate::transportation::{Location, VehicleState};
+
+    let (mut ctx, _home, human, car, garage) = property_trip();
+    let lot = {
+        let map = ctx.g.map();
+        map.lots()
+            .values()
+            .filter(|lot| !Lot::footprint_obstructed(&map, lot.shape, false))
+            .min_by_key(|lot| lot.shape.center().distance2(vec2(190., 135.)) as i32)
+            .unwrap()
+            .id
+    };
+    let visited = ctx
+        .g
+        .place_zoned_growable(
+            lot,
+            ZoneCell {
+                kind: ZoneKind::Residential,
+                density: Density::Low,
+            },
+        )
+        .unwrap()
+        .building;
+    let door = ctx.g.map().get(visited).unwrap().door_pos;
+    let garage_door = ctx.g.map().get(garage).unwrap().door_pos;
+    assert!(door.distance(garage_door) < 80., "{door:?} {garage_door:?}");
+    ctx.g.world.edit_human(human, |human| {
+        human
+            .router
+            .go_to_for(Destination::Building(visited), TripPurpose::Leisure);
+        human.decision.wait = u8::MAX;
+    });
+    let mut arrived = false;
+    for _ in 0..12_000 {
+        ctx.g
+            .world
+            .edit_human(human, |human| human.decision.wait = u8::MAX);
+        ctx.tick_fast();
+        if ctx.g.world.humans[human].location == Location::Building(visited) {
+            arrived = true;
+            break;
+        }
+    }
+    assert!(arrived, "{:?}", ctx.g.world.humans[human].router.cur_step());
+    for _ in 0..300 {
+        ctx.g
+            .world
+            .edit_human(human, |human| human.decision.wait = u8::MAX);
+        ctx.tick_fast();
+    }
+    let street = matches!(
+        ctx.g.world.vehicles[car].vehicle.state,
+        VehicleState::Parked(_)
+    );
+    let summary = ctx.g.building_parking(garage).unwrap();
+    (summary.occupied + summary.held, street)
+}
+
+#[test]
+fn drivers_use_a_public_garage_next_to_their_destination_while_the_curb_is_free() {
+    let (users, street_parked) = visit_next_to_a_garage();
+    assert_eq!(
+        users, 1,
+        "the garage next to the destination should take the car"
+    );
+    assert!(!street_parked);
+}
+
+/// A resident with no driveway (the car waits on the street) drives to a house that has a
+/// public garage or surface lot beside it. Returns the facility's users and whether the car
+/// ended up on the street.
+fn street_car_visits(lot: bool, split_first: bool) -> (u16, bool) {
+    use crate::economy::TripPurpose;
+    use crate::map::building_parking::{
+        parking_entrance_near, GarageKind, LotFrame, LotMouth, MouthUse, SurfaceLotDraft,
+    };
+    use crate::map_dynamic::Destination;
+    use crate::transportation::{Location, VehicleState};
+
+    let mut ctx = TestCtx::new();
+    ctx.build_roads(&[
+        vec3(75., 100., 0.),
+        vec3(450., 100., 0.),
+        vec3(450., 280., 0.),
+        vec3(75., 280., 0.),
+        vec3(75., 100., 0.),
+    ]);
+    ctx.set_residential_demand(1.0);
+    let home = ctx.build_house_near(vec2(300., 120.));
+    let visited = ctx.build_house_near(vec2(190., 120.));
+    assert!(
+        ctx.g.building_parking(home).is_none(),
+        "legacy houses have no driveway"
+    );
+    let entrance = parking_entrance_near(&ctx.g.map(), vec3(150., 119., 0.)).unwrap();
+    let site = if lot {
+        let draft = SurfaceLotDraft {
+            frame: LotFrame::Curb(entrance),
+            width_blocks: 2,
+            mouths: [
+                Some(LotMouth {
+                    at: entrance,
+                    mode: MouthUse::Both,
+                }),
+                None,
+            ],
+            foot_gate: None,
+        };
+        let (quote, _) = ctx.g.quote_surface_lot(draft).unwrap();
+        ctx.g
+            .apply_commands([&WorldCommand::MapPlaceParkingLot { draft, quote }]);
+        let id = ctx
+            .g
+            .read::<CommandOutcomes>()
+            .parking_lot(0)
+            .unwrap()
+            .unwrap();
+        ctx.g.map().parking_lot_building(id).unwrap()
+    } else {
+        ctx.g.apply_commands([&WorldCommand::MapPlaceParkingGarage {
+            kind: GarageKind::MultiStorey,
+            entrance,
+        }]);
+        ctx.g
+            .read::<CommandOutcomes>()
+            .parking_garage(0)
+            .unwrap()
+            .unwrap()
+    };
+    if split_first {
+        // A footpath joins the street 100 m from the facility, which splits it in two.
+        let path = walk(attach(&ctx, 250., 103.), ground(&ctx, 250., 160.));
+        assert!(
+            path.preview(&ctx.g).is_ok(),
+            "{:?}",
+            path.preview(&ctx.g).err()
+        );
+        ctx.g.apply_commands([&path]);
+        assert!(
+            ctx.g
+                .read::<CommandOutcomes>()
+                .walking_path(0)
+                .is_some_and(|r| r.is_ok()),
+            "{:?}",
+            ctx.g.read::<CommandOutcomes>().rejections_for(0)
+        );
+        let bytes = Bincode::encode(&ctx.g).unwrap();
+        let reloaded: crate::Simulation = Bincode::decode(&bytes).expect("save reloads");
+        assert_eq!(
+            reloaded.hashes(),
+            ctx.g.hashes(),
+            "reload matches the live world"
+        );
+    }
+    let human = crate::souls::human::spawn_human(&mut ctx.g, home).unwrap();
+    let car = ctx.g.world.humans[human]
+        .router
+        .personal_car
+        .expect("resident car");
+    let door = ctx.g.map().get(visited).unwrap().door_pos;
+    assert!(door.distance(ctx.g.map().get(site).unwrap().door_pos) < 120.);
+    ctx.g.world.edit_human(human, |human| {
+        human
+            .router
+            .go_to_for(Destination::Building(visited), TripPurpose::Leisure);
+        human.decision.wait = u8::MAX;
+    });
+    let mut arrived = false;
+    for _ in 0..12_000 {
+        ctx.g
+            .world
+            .edit_human(human, |human| human.decision.wait = u8::MAX);
+        ctx.tick_fast();
+        if ctx.g.world.humans[human].location == Location::Building(visited) {
+            arrived = true;
+            break;
+        }
+    }
+    assert!(
+        arrived,
+        "human {:?} car {:?}",
+        ctx.g.world.humans.get(human).map(|h| format!(
+            "{:?} {:?}",
+            h.router.cur_step(),
+            h.location
+        )),
+        ctx.g
+            .world
+            .vehicles
+            .get(car)
+            .map(|v| format!("{:?}", v.vehicle.state))
+    );
+    for _ in 0..300 {
+        ctx.g
+            .world
+            .edit_human(human, |human| human.decision.wait = u8::MAX);
+        ctx.tick_fast();
+    }
+    let street = matches!(
+        ctx.g.world.vehicles[car].vehicle.state,
+        VehicleState::Parked(_)
+    );
+    let summary = ctx.g.building_parking(site).unwrap();
+    (summary.occupied + summary.held, street)
+}
+
+#[test]
+fn a_street_parked_car_uses_the_garage_beside_its_destination() {
+    assert_eq!(street_car_visits(false, false), (1, false));
+}
+
+#[test]
+fn a_street_parked_car_uses_the_surface_lot_beside_its_destination() {
+    assert_eq!(street_car_visits(true, false), (1, false));
+}
+
+#[test]
+fn a_street_parked_car_uses_the_surface_lot_after_a_footpath_splits_its_street() {
+    assert_eq!(street_car_visits(true, true), (1, false));
+}
+
+#[test]
+fn a_street_parked_car_uses_the_garage_after_a_footpath_splits_its_street() {
+    assert_eq!(street_car_visits(false, true), (1, false));
+}
+
+/// Prints how many growables of each density get property parking on ordinary streets.
+#[test]
+#[ignore = "measurement"]
+fn property_parking_coverage_census() {
+    for (density, kind) in [
+        (Density::Low, ZoneKind::Residential),
+        (Density::Medium, ZoneKind::Residential),
+        (Density::High, ZoneKind::Residential),
+        (Density::Low, ZoneKind::Commercial),
+        (Density::Medium, ZoneKind::Commercial),
+    ] {
+        let ctx = TestCtx::new();
+        ctx.build_roads(&[vec3(75., 100., 0.), vec3(450., 100., 0.)]);
+        ctx.build_roads(&[vec3(75., 100., 0.), vec3(75., 280., 0.)]);
+        let lots: Vec<_> = ctx.g.map().lots().values().map(|lot| lot.id).collect();
+        let (mut placed, mut with_parking, mut capacity) = (0, 0, 0);
+        let mut ctx = ctx;
+        for lot in lots {
+            let Ok(growable) = ctx.g.place_zoned_growable(lot, ZoneCell { kind, density }) else {
+                continue;
+            };
+            placed += 1;
+            if let Some(parking) = ctx.g.building_parking(growable.building) {
+                with_parking += 1;
+                capacity += u32::from(parking.capacity);
+            }
+        }
+        println!("COVERAGE {kind:?} {density:?}: placed {placed}, with parking {with_parking}, capacity {capacity}");
+    }
+}
+
+#[test]
+fn local_one_way_branch_next_to_a_driveway_names_the_driveway_before_the_click() {
+    let (ctx, _, entrance) = street_with_house();
+    let branch = |x: f32| WorldCommand::MapMakeConnection {
+        from: road_at(&ctx, x, 100.),
+        to: MapProject {
+            pos: vec3(x, 160., 0.),
+            kind: ProjectKind::Ground,
+        },
+        inter: None,
+        pat: SmallRoadPreset::LocalOneWay { curb_parking: true }.lane_pattern(),
+    };
+    let close = branch(entrance.x + 8.);
+    assert_eq!(
+        close.check_access(&ctx.g),
+        Err(Rejection::ParkingEntranceTooClose)
+    );
+    assert_eq!(
+        close.preview(&ctx.g).err(),
+        Some(Rejection::ParkingEntranceTooClose)
+    );
+    assert_eq!(branch(150.).check_access(&ctx.g), Ok(()));
+}
