@@ -3075,6 +3075,74 @@ impl Map {
         }
     }
 
+    /// Rewrites the parking and sidewalk lanes of `id` in place. The traffic lanes keep their keys,
+    /// so routes and junction rules that name them stay valid. The carriageway, both junctions and
+    /// the road's frontage are rebuilt for the new width.
+    pub(super) fn install_curb_lanes(&mut self, id: RoadID, edit: super::road_edit::CurbEdit) {
+        use super::road_edit::CurbLane;
+
+        let super::road_edit::CurbEdit {
+            width,
+            remove,
+            lanes,
+        } = edit;
+        for lane in remove {
+            if self.lanes[lane].kind == LaneKind::Parking {
+                self.parking.remove_spots(lane);
+            }
+            self.lanes.remove(lane);
+        }
+        let mut keys = Vec::with_capacity(lanes.len());
+        for (direction, placement) in lanes {
+            let (lane, kind) = match placement {
+                CurbLane::Retain {
+                    id,
+                    kind,
+                    offset,
+                    speed,
+                } => {
+                    let lane = &mut self.lanes[id];
+                    lane.dist_from_bottom = offset;
+                    lane.speed_limit = speed;
+                    (id, kind)
+                }
+                CurbLane::Add(mut lane) => {
+                    let kind = lane.kind;
+                    let id = self.lanes.insert_with_key(|id| {
+                        lane.id = id;
+                        lane
+                    });
+                    (id, kind)
+                }
+            };
+            keys.push((lane, kind, direction));
+        }
+        let road = &mut self.roads[id];
+        road.width = width;
+        road.install_lane_keys(keys);
+        let (src, dst) = (road.src, road.dst);
+        self.spatial_map.update(&self.roads[id]);
+        self.invalidate(src);
+        self.invalidate(dst);
+        self.spatial_map.update(&self.roads[id]);
+        self.refresh_driving_road(id);
+        Lot::remove_intersecting_lots(self, id);
+
+        // Lots sit a fixed distance from the road edge and only on sides with a sidewalk, so the
+        // empty ones are laid out again for the new width.
+        let lots = self.road_lot_ids(id);
+        self.clean_reassigned_lots(lots);
+        if self.land_ownership.is_tiled() {
+            let mut work = super::MAX_WATER_BATCH_WORK;
+            if let Err(error) = self.generate_land_frontage(id, &mut work) {
+                log::error!("could not regenerate the frontage of {id:?}: {error:?}");
+            }
+        } else {
+            Lot::generate_along_road(self, id);
+        }
+        self.check_invariants();
+    }
+
     pub(crate) fn add_intersection(&mut self, pos: Vec3) -> IntersectionID {
         let id = Intersection::make(&mut self.intersections, &mut self.spatial_map, pos);
         queue_construction_cut(

@@ -109,6 +109,19 @@ impl Government {
         )
     }
 
+    /// Adding `added` curb lanes along `dist` metres of an existing road.
+    pub(crate) fn lane_edit_cost(dist: f32, added: usize) -> Option<Money> {
+        let units = 0.03 * dist;
+        if !units.is_finite() || units >= i64::MAX as f32 {
+            return None;
+        }
+        Self::checked_bucks(
+            ((units as i64).max(1))
+                .checked_mul(i64::try_from(added).ok()?)?
+                .checked_add(50)?,
+        )
+    }
+
     fn zone_cost(price: Money, area: f32) -> Option<Money> {
         if !area.is_finite() {
             return None;

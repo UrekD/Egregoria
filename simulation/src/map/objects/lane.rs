@@ -98,6 +98,8 @@ fn decode_lane_pattern_side<'de, D: serde::Deserializer<'de>>(
 #[derive(Clone, Copy, Debug)]
 pub enum SmallRoadPreset {
     WalkingPath,
+    /// A footway wide enough for two directions: a walking lane on each side of the centreline.
+    PedestrianStreet,
     LocalOneWay { curb_parking: bool },
 }
 
@@ -107,6 +109,11 @@ impl SmallRoadPreset {
             Self::WalkingPath => LanePattern {
                 lanes_forward: vec![(LaneKind::Walking, 1.4)],
                 lanes_backward: Vec::new(),
+                local_one_way: false,
+            },
+            Self::PedestrianStreet => LanePattern {
+                lanes_forward: vec![(LaneKind::Walking, 1.4)],
+                lanes_backward: vec![(LaneKind::Walking, 1.4)],
                 local_one_way: false,
             },
             Self::LocalOneWay { curb_parking } => {
@@ -119,7 +126,7 @@ impl SmallRoadPreset {
 }
 
 impl LanePattern {
-    pub(super) fn has_local_one_way_layout(&self) -> bool {
+    pub(in crate::map) fn has_local_one_way_layout(&self) -> bool {
         let is_driving_side = |side: &[(LaneKind, f32)]| {
             matches!(
                 side,
@@ -139,6 +146,13 @@ impl LanePattern {
     pub(crate) fn is_walking_only(&self) -> bool {
         let mut lanes = self.lanes().peekable();
         lanes.peek().is_some() && lanes.all(|(kind, _, _)| kind == LaneKind::Walking)
+    }
+
+    /// Whether this is the pedestrian-street preset, ignoring lane speeds.
+    pub(crate) fn is_pedestrian_street(&self) -> bool {
+        !self.local_one_way
+            && matches!(self.lanes_forward.as_slice(), [(LaneKind::Walking, _)])
+            && matches!(self.lanes_backward.as_slice(), [(LaneKind::Walking, _)])
     }
 
     pub(crate) fn is_walking_path(&self) -> bool {
@@ -163,13 +177,58 @@ impl LanePattern {
     }
 }
 
+/// The sides of a road that carry a curb feature such as parking or a sidewalk.
+/// Left and right face the direction of travel from source to destination, like `RoadSide`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Inspect)]
+pub enum RoadSides {
+    None,
+    Left,
+    Right,
+    #[default]
+    Both,
+}
+
+impl RoadSides {
+    pub const fn new(left: bool, right: bool) -> Self {
+        match (left, right) {
+            (false, false) => Self::None,
+            (true, false) => Self::Left,
+            (false, true) => Self::Right,
+            (true, true) => Self::Both,
+        }
+    }
+
+    pub const fn left(self) -> bool {
+        matches!(self, Self::Left | Self::Both)
+    }
+
+    pub const fn right(self) -> bool {
+        matches!(self, Self::Right | Self::Both)
+    }
+
+    pub const fn count(self) -> usize {
+        self.left() as usize + self.right() as usize
+    }
+
+    pub fn has(self, side: crate::map::RoadSide) -> bool {
+        match side {
+            crate::map::RoadSide::Left => self.left(),
+            crate::map::RoadSide::Right => self.right(),
+        }
+    }
+
+    pub const fn mirrored(self) -> Self {
+        Self::new(self.right(), self.left())
+    }
+}
+
 #[derive(PartialEq, Copy, Clone, Inspect)]
 pub struct LanePatternBuilder {
     pub n_lanes: u32,
     #[inspect(name = "speed", step = 1.0, min_value = 4.0, max_value = 40.0)]
     pub speed_limit: f32,
-    pub sidewalks: bool,
-    pub parking: bool,
+    pub sidewalks: RoadSides,
+    pub parking: RoadSides,
     pub one_way: bool,
     pub rail: bool,
 }
@@ -186,8 +245,8 @@ impl LanePatternBuilder {
         LanePatternBuilder {
             n_lanes: 1,
             speed_limit: 9.0,
-            sidewalks: true,
-            parking: true,
+            sidewalks: RoadSides::Both,
+            parking: RoadSides::Both,
             one_way: false,
             rail: false,
         }
@@ -205,7 +264,11 @@ impl LanePatternBuilder {
         self
     }
 
-    pub const fn sidewalks(mut self, sidewalks: bool) -> Self {
+    pub const fn sidewalks(self, sidewalks: bool) -> Self {
+        self.sidewalk_sides(RoadSides::new(sidewalks, sidewalks))
+    }
+
+    pub const fn sidewalk_sides(mut self, sidewalks: RoadSides) -> Self {
         self.sidewalks = sidewalks;
         self
     }
@@ -215,7 +278,12 @@ impl LanePatternBuilder {
         self
     }
 
-    pub const fn parking(mut self, parking: bool) -> Self {
+    pub const fn parking(self, parking: bool) -> Self {
+        self.parking_sides(RoadSides::new(parking, parking))
+    }
+
+    /// A one-way road parks along the side its traffic drives on, so only `Right` and `Both` keep curb parking there.
+    pub const fn parking_sides(mut self, parking: RoadSides) -> Self {
         self.parking = parking;
         self
     }
@@ -236,23 +304,29 @@ impl LanePatternBuilder {
             return self.n_lanes as f32 * LaneKind::Rail.width() * wayf;
         }
 
-        let mut w = 0.0;
+        let (sidewalks, parking) = self.curb_sides();
         let wayf = if self.one_way { 1.0 } else { 2.0 };
-        if self.sidewalks {
-            w += LaneKind::Walking.width() * 2.0;
-        }
-        if self.parking {
-            w += LaneKind::Parking.width() * wayf;
-        }
+        let mut w = LaneKind::Walking.width() * sidewalks.count() as f32;
+        w += LaneKind::Parking.width() * parking.count() as f32;
         w += self.n_lanes as f32 * wayf * LaneKind::Driving.width();
         w + 0.5
     }
 
-    pub fn build(mut self) -> LanePattern {
+    /// The sidewalk and parking sides the built pattern has.
+    fn curb_sides(self) -> (RoadSides, RoadSides) {
         if self.n_lanes == 0 {
-            self.parking = false;
-            self.sidewalks = true;
+            return (RoadSides::Both, RoadSides::None);
         }
+        let parking = if self.one_way {
+            RoadSides::new(false, self.parking.right())
+        } else {
+            self.parking
+        };
+        (self.sidewalks, parking)
+    }
+
+    pub fn build(self) -> LanePattern {
+        let (sidewalks, parking) = self.curb_sides();
 
         let mut backward = if self.one_way {
             vec![]
@@ -262,15 +336,17 @@ impl LanePatternBuilder {
 
         let mut forward: Vec<_> = (0..self.n_lanes).map(|_| LaneKind::Driving).collect();
 
-        if self.parking {
-            if !self.one_way {
-                backward.push(LaneKind::Parking);
-            }
+        if parking.left() {
+            backward.push(LaneKind::Parking);
+        }
+        if parking.right() {
             forward.push(LaneKind::Parking);
         }
 
-        if self.sidewalks {
+        if sidewalks.left() {
             backward.push(LaneKind::Walking);
+        }
+        if sidewalks.right() {
             forward.push(LaneKind::Walking);
         }
 

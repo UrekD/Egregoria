@@ -421,6 +421,7 @@ pub enum Rejection {
     TileNotAdjacent,
     InvalidCommandEncoding,
     BuildingOverlap,
+    RoadOverlap,
     MixedUseUnavailable,
     InvalidRoadPattern,
     RoadWorkLimit,
@@ -650,7 +651,7 @@ impl ActionPreview {
 }
 
 /// Parking entrances follow the roads a new connection splits or retrims.
-fn reanchor_parking(sim: &Simulation, junctions: impl IntoIterator<Item = IntersectionID>) {
+pub(crate) fn reanchor_parking(sim: &Simulation, junctions: impl IntoIterator<Item = IntersectionID>) {
     let mut traffic = sim.write::<crate::transportation::DrivewayTraffic>();
     if traffic.properties.is_empty() {
         return;
@@ -2613,7 +2614,7 @@ impl WorldCommand {
                 inter,
                 pat,
             } => {
-                if pat.is_walking_only() {
+                if pat.is_walking_only() && !pat.is_pedestrian_street() {
                     return Err(Rejection::InvalidConnection);
                 }
                 let map = sim.map();
@@ -2791,17 +2792,10 @@ impl WorldCommand {
             return Err(Rejection::InvalidBatchIndex);
         }
 
-        if links.iter().any(|(_, _, _, pattern)| {
-            if !pattern.is_walking_only() {
-                return false;
-            }
-            // Authored junctions are assembled from scratch. Their legacy
-            // pedestrian links have a sidewalk on each side of the centreline.
-            !(batch.authored_connections
-                && !pattern.local_one_way
-                && matches!(pattern.lanes_forward.as_slice(), [(LaneKind::Walking, _)])
-                && matches!(pattern.lanes_backward.as_slice(), [(LaneKind::Walking, _)]))
-        }) {
+        if links
+            .iter()
+            .any(|(_, _, _, pattern)| pattern.is_walking_only() && !pattern.is_pedestrian_street())
+        {
             return Err(Rejection::InvalidConnection);
         }
         let mut map = sim.map_mut();

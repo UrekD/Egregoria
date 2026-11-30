@@ -1,7 +1,7 @@
 use crate::map::terrain::CELL_SIZE;
 use crate::map::{
     spend_water_work, Building, Environment, FrontageStations, LotOrigin, Map, ProjectFilter,
-    ProjectKind, Road, RoadID, UpdateType,
+    LaneKind, ProjectKind, Road, RoadID, UpdateType,
     WaterEditError, WaterFootprint, WaterTileCoord, MAX_WATER_BATCH_WORK,
 };
 use geom::{Intersect, Polygon, Segment, Shape, Vec2, Vec3, AABB, OBB};
@@ -202,6 +202,7 @@ impl Lot {
         !map.no_frontage.contains(&road.id)
             && !map.land_ownership().is_protected(road.id.into())
             && road.has_sidewalks()
+            && road.lanes_iter().any(|(_, kind)| kind == LaneKind::Driving)
     }
 
     /// Check the lot, its adjoining deck and ground-level access.

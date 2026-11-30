@@ -31,6 +31,7 @@ mod pathpark_playfix;
 mod pathpark_playfix2;
 mod pathpark_playfix3;
 mod pathpark_walk;
+mod roadtools2;
 mod population_scale;
 mod test_iso;
 mod vehicles;

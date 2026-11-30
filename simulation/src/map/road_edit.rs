@@ -2,12 +2,12 @@ use crate::economy::Government;
 use crate::map::{
     ConnectionError, IntersectionID, JunctionRules, Lane, LaneDirection, LaneID, LaneKind,
     LanePattern, LanePatternBuilder, Map, PreparedEffects, ProjectFilter, ProjectKind, Road,
-    RoadID, TraverseKind, TurnID, MAX_CONFIGURED_JUNCTIONS,
+    RoadID, RoadSides, TraverseKind, TurnID, MAX_CONFIGURED_JUNCTIONS,
 };
 use crate::transportation::junction_admission::JunctionAdmission;
 use crate::world_command::{PrepareBudget, Rejection};
 use crate::Simulation;
-use geom::{PolyLine3, AABB};
+use geom::{BoldLine, Intersect, PolyLine3, Shape, AABB};
 use prototypes::Money;
 use serde::{Deserialize, Serialize};
 use slotmapd::Key;
@@ -458,7 +458,25 @@ pub(crate) struct PreparedRoadEdit {
     topology_revision: (u64, u64, u64, u64, usize),
     lane_edits: Vec<(LaneID, f32)>,
     direction_edits: Option<DirectionEdits>,
+    curb_edit: Option<CurbEdit>,
     new_stamp: RoadEditStamp,
+}
+
+/// Parking and sidewalk lanes added to or dropped from a road whose traffic lanes stay as they are.
+pub(super) struct CurbEdit {
+    pub(super) width: f32,
+    pub(super) remove: Vec<LaneID>,
+    pub(super) lanes: Vec<(LaneDirection, CurbLane)>,
+}
+
+pub(super) enum CurbLane {
+    Retain {
+        id: LaneID,
+        kind: LaneKind,
+        offset: f32,
+        speed: f32,
+    },
+    Add(Lane),
 }
 
 struct DirectionEdits {
@@ -509,6 +527,7 @@ impl PreparedRoadEdit {
             topology_revision,
             lane_edits,
             direction_edits,
+            curb_edit,
             new_stamp,
         } = self;
         if preview.projected_topology.is_some() {
@@ -528,13 +547,26 @@ impl PreparedRoadEdit {
         for (id, speed) in lane_edits {
             map.lanes[id].speed_limit = speed;
         }
-        let status = if direction_edits.is_some() || preview.changed_lane_costs != 0 {
+        let status = if direction_edits.is_some()
+            || curb_edit.is_some()
+            || preview.changed_lane_costs != 0
+        {
             RoadEditStatus::Applied
         } else {
             RoadEditStatus::NoChange
         };
         let new_stamp = if let Some(edits) = direction_edits {
             edits.commit(&mut map, preview.road);
+            stamp(&map, &map.roads[preview.road], &[])
+                .expect("committed lane plan contains live lane keys")
+        } else if let Some(edit) = curb_edit {
+            let (src, dst) = (map.roads[preview.road].src, map.roads[preview.road].dst);
+            map.install_curb_lanes(preview.road, edit);
+            drop(map);
+            sim.write::<JunctionAdmission>().reset_junction(src);
+            sim.write::<JunctionAdmission>().reset_junction(dst);
+            crate::world_command::reanchor_parking(sim, [src, dst]);
+            let map = sim.map();
             stamp(&map, &map.roads[preview.road], &[])
                 .expect("committed lane plan contains live lane keys")
         } else {
@@ -623,6 +655,7 @@ pub(crate) fn prepare_upgrade(
         return Err(Rejection::StaleRoadEdit);
     }
     let mut direction_edits = None;
+    let mut curb_edit = None;
     let local_reversal = matches!(change, RoadUpgrade::ReverseOneWay) && road.is_local_one_way();
     let (deck, projected_topology, material, retained_lanes, lane_edits) = if same_geometry {
         let retained = road.lanes_iter().map(|(id, _)| id).collect::<Vec<_>>();
@@ -650,6 +683,15 @@ pub(crate) fn prepare_upgrade(
             material,
             retained,
             edits,
+        )
+    } else if let Some(curb) = prepare_curb_edit(sim, &map, road, pattern, budget)? {
+        curb_edit = Some(curb.edit);
+        (
+            curb.deck,
+            None,
+            curb.material,
+            curb.retained,
+            curb.speed_edits,
         )
     } else {
         if local_reversal {
@@ -696,7 +738,18 @@ pub(crate) fn prepare_upgrade(
             .segments()
             .map(|s| s.src.distance(s.dst))
             .sum();
-        Government::connection_cost_at_length(length, pattern).ok_or(Rejection::CostOverflow)?
+        match &curb_edit {
+            Some(edit) => {
+                let added = edit
+                    .lanes
+                    .iter()
+                    .filter(|(_, lane)| matches!(lane, CurbLane::Add(_)))
+                    .count();
+                Government::lane_edit_cost(length, added)
+            }
+            None => Government::connection_cost_at_length(length, pattern),
+        }
+        .ok_or(Rejection::CostOverflow)?
     };
     if cost > Money::ZERO && sim.read::<Government>().money < cost {
         return Err(Rejection::InsufficientFunds);
@@ -730,8 +783,259 @@ pub(crate) fn prepare_upgrade(
         topology_revision: map.road_preview_revision(),
         lane_edits,
         direction_edits,
+        curb_edit,
         new_stamp,
     })
+}
+
+fn is_curb(kind: LaneKind) -> bool {
+    matches!(kind, LaneKind::Parking | LaneKind::Walking)
+}
+
+struct PreparedCurbEdit {
+    edit: CurbEdit,
+    deck: PolyLine3,
+    material: u64,
+    retained: Vec<LaneID>,
+    speed_edits: Vec<(LaneID, f32)>,
+}
+
+/// Parking and sidewalks may be switched per side on a road that is in use: the traffic
+/// lanes keep their keys, the carriageway narrows or widens around them and the junctions at
+/// both ends are rebuilt. `None` when the request changes anything else.
+fn prepare_curb_edit(
+    sim: &Simulation,
+    map: &Map,
+    road: &Road,
+    pattern: &LanePattern,
+    budget: &mut PrepareBudget,
+) -> Result<Option<PreparedCurbEdit>, Rejection> {
+    let existing = road.pattern(map.lanes());
+    let traffic = |side: &[(LaneKind, f32)]| {
+        side.iter()
+            .map(|&(kind, _)| kind)
+            .filter(|&kind| !is_curb(kind))
+            .collect::<Vec<_>>()
+    };
+    if traffic(&existing.lanes_forward) != traffic(&pattern.lanes_forward)
+        || traffic(&existing.lanes_backward) != traffic(&pattern.lanes_backward)
+        || road.lanes_iter().any(|(_, kind)| kind.is_rail())
+    {
+        return Ok(None);
+    }
+    if road.elevated_span() {
+        return Err(Rejection::RoadTopologyUnavailable);
+    }
+    if road.is_local_one_way() && !pattern.has_local_one_way_layout() {
+        return Err(Rejection::InvalidRoadPattern);
+    }
+    for id in [road.src, road.dst] {
+        let joint = map.get(id).ok_or(Rejection::MissingReference)?;
+        if joint.is_roundabout() || joint.has_rail_arm(map.roads()) {
+            return Err(Rejection::RoadTopologyUnavailable);
+        }
+        map.authorize_land_effects(PreparedEffects::Junction(id))?;
+        reserve_junction(map, id, budget)?;
+    }
+
+    let mut retained = Vec::new();
+    let mut speed_edits = Vec::new();
+    let mut lanes = Vec::new();
+    let mut offset = 0.0;
+    for (kind, direction, speed) in pattern.lanes() {
+        let (src, dst) = match direction {
+            LaneDirection::Forward => (road.src, road.dst),
+            LaneDirection::Backward => (road.dst, road.src),
+        };
+        let keep = road.lanes_iter().find_map(|(id, _)| {
+            map.get(id).filter(|lane| {
+                lane.kind == kind
+                    && lane.src == src
+                    && lane.dst == dst
+                    && !retained.contains(&lane.id)
+            })
+        });
+        let placement = if let Some(lane) = keep {
+            retained.push(lane.id);
+            if lane.speed_limit != speed {
+                speed_edits.push((lane.id, speed));
+            }
+            CurbLane::Retain {
+                id: lane.id,
+                kind,
+                offset,
+                speed,
+            }
+        } else if is_curb(kind) {
+            budget.spend_road_work(road.interfaced_points().len() * 2)?;
+            CurbLane::Add(Lane {
+                id: LaneID::default(),
+                parent: road.id,
+                src,
+                dst,
+                kind,
+                control: super::TrafficControl::Always,
+                speed_limit: speed,
+                points: road.interfaced_points().clone(),
+                dist_from_bottom: offset,
+            })
+        } else {
+            return Ok(None);
+        };
+        offset += kind.width();
+        lanes.push((direction, placement));
+    }
+    let remove: Vec<_> = road
+        .lanes_iter()
+        .map(|(id, _)| id)
+        .filter(|id| !retained.contains(id))
+        .collect();
+    if remove.iter().any(|&id| !is_curb(map.lanes()[id].kind)) {
+        return Ok(None);
+    }
+    let width = pattern.width();
+
+    // The rebuilt carriageway has to be clear of buildings and other roads.
+    if width > road.width {
+        let deck = BoldLine::new(road.points().flatten(), width * 0.5);
+        let bounds = deck.bbox();
+        budget.spend_road_work(road.points().len())?;
+        map.spatial_map
+            .reserve_construction_query(bounds, budget.road_work_remaining())
+            .map_err(|_| Rejection::RoadWorkLimit)?;
+        for object in map
+            .spatial_map
+            .construction_candidates(bounds, ProjectFilter::ROAD | ProjectFilter::BUILDING)
+        {
+            budget.spend_road_work(1)?;
+            match object {
+                ProjectKind::Building(id) => {
+                    if map.buildings()[id].obb.intersects(&deck) {
+                        return Err(Rejection::BuildingOverlap);
+                    }
+                }
+                ProjectKind::Road(other) if other != road.id => {
+                    let other = &map.roads()[other];
+                    let shared = [road.src, road.dst]
+                        .iter()
+                        .any(|&joint| other.src == joint || other.dst == joint);
+                    if !shared
+                        && (other.points().first().z - road.points().first().z).abs() <= 1.0
+                        && other.boldline().intersects(&deck)
+                    {
+                        return Err(Rejection::RoadOverlap);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Junction rules name lanes: none of the removed ones may be forbidden by them.
+    for id in [road.src, road.dst] {
+        if let Some(rules) = map.junction_rules(id) {
+            if rules
+                .forbidden()
+                .iter()
+                .any(|turn| remove.contains(&turn.src) || remove.contains(&turn.dst))
+            {
+                return Err(Rejection::BusyConflict);
+            }
+        }
+    }
+    verify_curb_handoff(sim, map, road, &remove, budget)?;
+
+    let projection =
+        super::prepare_road_replacement(map, road.id, pattern, budget.road_work_remaining())
+            .map_err(|error| match error {
+                ConnectionError::WorkLimit => Rejection::RoadWorkLimit,
+                ConnectionError::LandDenied(reason) => Rejection::LandDenied(reason),
+                error => Rejection::WaterConnection(error),
+            })?;
+    let traffic = sim.read::<crate::transportation::DrivewayTraffic>();
+    if projection
+        .reclipped_roads
+        .iter()
+        .any(|&road| traffic.properties.protects_surface_road(road))
+    {
+        return Err(Rejection::ParkingLotAccess);
+    }
+    let pattern_key = common::hash_iter(
+        pattern
+            .lanes()
+            .map(|(kind, dir, speed)| (kind as u8, dir as u8, speed.to_bits())),
+    );
+    Ok(Some(PreparedCurbEdit {
+        edit: CurbEdit {
+            width,
+            remove,
+            lanes,
+        },
+        deck: projection.preview.deck,
+        material: common::hash_u64((projection.material, pattern_key)),
+        retained,
+        speed_edits,
+    }))
+}
+
+/// Nothing may be using the lanes a curb edit takes away or the junctions it rebuilds.
+fn verify_curb_handoff(
+    sim: &Simulation,
+    map: &Map,
+    road: &Road,
+    removed: &[LaneID],
+    budget: &mut PrepareBudget,
+) -> Result<(), Rejection> {
+    verify_direction_handoff(sim, road, removed, budget)?;
+    let world = sim.world();
+    let spots: Vec<_> = removed
+        .iter()
+        .flat_map(|&lane| {
+            map.parking
+                .lane_spots
+                .get(lane)
+                .into_iter()
+                .flatten()
+                .copied()
+        })
+        .collect();
+    if !spots.is_empty() {
+        // A parked car whose bay vanishes is re-anchored or released. A car still on its way
+        // to the bay, or a trip that has booked it, would arrive at nothing.
+        budget.spend_road_work(world.vehicles.len() + world.humans.len())?;
+        use crate::transportation::VehicleState;
+        if world.vehicles.values().any(|vehicle| {
+            matches!(
+                &vehicle.vehicle.state,
+                VehicleState::RoadToPark(_, _, spot) | VehicleState::ReturningToDepot { spot, .. }
+                    if spots.contains(&spot.id())
+            )
+        }) || world
+            .humans
+            .values()
+            .any(|human| human.router.has_reserved_spot(|spot| spots.contains(&spot)))
+        {
+            return Err(Rejection::BusyConflict);
+        }
+    }
+    budget.spend_road_work(world.humans.len())?;
+    let walking = |kind| match kind {
+        TraverseKind::Lane(id) => removed.contains(&id),
+        TraverseKind::Turn(turn) => turn.parent == road.src || turn.parent == road.dst,
+    };
+    for human in world.humans.values() {
+        if human.location != crate::transportation::Location::Outside {
+            continue;
+        }
+        if human.it.get_travers().is_some_and(|path| walking(path.kind))
+            || human.it.get_route().is_some_and(|route| {
+                walking(route.cur.kind) || route.reversed_route.iter().any(|path| walking(path.kind))
+            })
+        {
+            return Err(Rejection::BusyConflict);
+        }
+    }
+    Ok(())
 }
 
 fn prepare_same_width_directions(
@@ -1148,11 +1452,14 @@ fn validate_pattern_layout(pattern: &LanePattern) -> Result<(), Rejection> {
         if !(1..=3).contains(&driving) {
             continue;
         }
+        // The driving side is the builder's right side and its other side is the left one.
+        let has = |side: &[(LaneKind, f32)], kind| side.iter().any(|&(k, _)| k == kind);
+        let sides = |kind| RoadSides::new(has(backward, kind), has(forward, kind));
         let candidate = LanePatternBuilder::new()
             .n_lanes(driving as u32)
-            .one_way(!backward.iter().any(|&(kind, _)| kind == LaneKind::Driving))
-            .parking(forward.iter().any(|&(kind, _)| kind == LaneKind::Parking))
-            .sidewalks(forward.iter().any(|&(kind, _)| kind == LaneKind::Walking))
+            .one_way(!has(backward, LaneKind::Driving))
+            .parking_sides(sides(LaneKind::Parking))
+            .sidewalk_sides(sides(LaneKind::Walking))
             .build();
         if matches(forward, &candidate.lanes_forward)
             && matches(backward, &candidate.lanes_backward)
