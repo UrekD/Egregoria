@@ -97,7 +97,7 @@ pub(crate) use lane_scoring::lane_scoring_update;
 pub use lane_scoring::{LaneScoringError, LaneScoringPilot};
 pub use light_policy::*;
 pub use map::*;
-pub(crate) use pathpark::{PreparedWalkingPath, WalkingConnection};
+pub(crate) use pathpark::PreparedWalkingPath;
 pub use pathpark::{CurbAnchor, PathEndpoint, RoadSide};
 pub use spatial_map::*;
 pub use terrain::*;
@@ -657,7 +657,7 @@ mod pathpark {
         }
 
         /// The road a footpath between two endpoints crosses, and where on its centreline.
-        pub(crate) fn path_crossing_point(
+        pub fn path_crossing_point(
             &self,
             from: PathEndpoint,
             to: PathEndpoint,

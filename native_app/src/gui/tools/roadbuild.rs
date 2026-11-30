@@ -390,6 +390,7 @@ pub fn roadbuild(sim: &Simulation, uiworld: &UiWorld) {
         is_valid,
         points,
         interpolation_points,
+        build_args.as_ref().map(|(_, _, _, pattern)| pattern),
     );
 
     if let Some((anchor, snap)) = measurement {
@@ -829,6 +830,7 @@ impl RoadBuildResource {
         is_valid: bool,
         points: Option<PolyLine3>,
         interpolation_points: Vec<Vec3>,
+        pattern: Option<&LanePattern>,
     ) {
         let mut proj_pos = proj.pos;
         proj_pos.z += 0.4;
@@ -888,6 +890,10 @@ impl RoadBuildResource {
 
         immdraw.circle(p.first().up(0.1), patwidth * 0.5).color(col);
         immdraw.circle(p.last().up(0.1), patwidth * 0.5).color(col);
+        // The lanes it will have: sidewalks and parking bays show on the side they are on.
+        if let Some(pattern) = pattern.filter(|_| is_valid) {
+            crate::gui::road_options::draw_lane_stripes(immdraw, pattern, &p);
+        }
         immdraw
             .polyline(
                 p.into_vec()

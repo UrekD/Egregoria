@@ -453,6 +453,30 @@ mod crossings {
     }
 
     #[test]
+    fn the_roads_beside_a_crossing_keep_their_lanes_until_the_footpath_goes() {
+        let (mut sim, _) = fixture();
+        let command = path(&sim, (30_000, 17_000), (30_000, 23_000));
+        sim.apply_commands([&command]);
+        assert_eq!(sim.read::<CommandOutcomes>().accepted, [0]);
+        let half = sim
+            .map()
+            .roads()
+            .values()
+            .find(|road| !road.is_walking_path())
+            .unwrap()
+            .id;
+        assert_eq!(
+            super::road_options::preview(
+                &sim,
+                half,
+                crate::map::LanePatternBuilder::new().parking(false)
+            )
+            .err(),
+            Some(Rejection::FootpathAttached)
+        );
+    }
+
+    #[test]
     fn crossing_two_roads_at_once_is_still_refused() {
         let (mut sim, _) = fixture();
         sim.apply_commands([&WorldCommand::MapMakeConnection {

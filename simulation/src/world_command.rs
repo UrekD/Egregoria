@@ -422,6 +422,7 @@ pub enum Rejection {
     InvalidCommandEncoding,
     BuildingOverlap,
     RoadOverlap,
+    FootpathAttached,
     MixedUseUnavailable,
     InvalidRoadPattern,
     RoadWorkLimit,

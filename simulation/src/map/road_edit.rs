@@ -652,7 +652,7 @@ pub(crate) fn prepare_upgrade(
             })
         })
     {
-        return Err(Rejection::StaleRoadEdit);
+        return Err(Rejection::FootpathAttached);
     }
     let mut direction_edits = None;
     let mut curb_edit = None;

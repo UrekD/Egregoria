@@ -781,6 +781,9 @@ pub(crate) fn command_message(command: &str, reason: Rejection) -> std::borrow::
         }
         (_, Rejection::BuildingOverlap) => "Another building already occupies this site.",
         (_, Rejection::RoadOverlap) => "Another road is in the way of the wider road.",
+        (_, Rejection::FootpathAttached) => {
+            "A footpath joins this road. Remove the footpath before changing the road's lanes"
+        }
         ("TransitAddStop", MissingReference | InvalidConnection) => {
             "Choose a driving lane beside a sidewalk and away from junctions"
         }

@@ -17,7 +17,7 @@ use simulation::map::road_edit::{
 };
 use simulation::map::{
     ApproachRole, IntersectionID, JunctionRules, LaneID, LaneKind, LanePattern, Map, Road, RoadID,
-    TurnID, TurnKind,
+    RoadSides, TurnID, TurnKind,
 };
 use simulation::transportation::queue_diagnostics::{
     explain_queue, parking_pressure, BlockerChainEnd, ParkingAvailability, ParkingPressure,
@@ -29,6 +29,7 @@ use simulation::world_command::{
 use simulation::{Simulation, SlotCapture};
 use slotmapd::Key;
 
+use crate::gui::road_options::{curb_summary, draw_lane_stripes, sides_picker};
 use crate::gui::{notifications::command_message, InspectedRoad};
 use crate::rendering::immediate::ImmediateDraw;
 use crate::session::SessionState;
@@ -202,7 +203,10 @@ impl Quote {
                 } else {
                     format!("{:.0}–{:.0} km/h", min * 3.6, max * 3.6)
                 };
-                format!("Driving lanes {forward} forward · {backward} backward · {speed}")
+                format!(
+                    "Driving lanes {forward} forward · {backward} backward · {speed} · {}",
+                    curb_summary(pattern)
+                )
             }
             WorldCommand::MapSetJunctionRules {
                 junction, rules, ..
@@ -632,6 +636,30 @@ pub(crate) fn render_road(uiw: &UiWorld, sim: &Simulation, map: &Map, road: &Roa
                     );
                 }
             });
+            // Parking and sidewalks can be switched per side without touching the traffic lanes.
+            if road.allows_motor_access() && !pattern.lanes().any(|(kind, _, _)| kind.is_rail()) {
+                let (parking, sidewalks) = pattern.curb_sides();
+                let one_way = road.is_one_way();
+                let picked = (
+                    sides_picker("Parking", parking, |sides| {
+                        !one_way || matches!(sides, RoadSides::None | RoadSides::Right)
+                    }),
+                    sides_picker("Sidewalks", sidewalks, |_| true),
+                );
+                if picked.0.is_some() || picked.1.is_some() {
+                    let next = pattern.with_curbs(
+                        picked.0.unwrap_or(parking),
+                        picked.1.unwrap_or(sidewalks),
+                    );
+                    if let Some(next) = next {
+                        state.request(
+                            sim,
+                            target,
+                            road_request(sim, road.id, RoadUpgrade::Replace(next)),
+                        );
+                    }
+                }
+            }
             minrow(6.0, || {
                 for (widen, label) in [
                     (false, "Preview narrower road"),
@@ -1121,6 +1149,18 @@ pub(crate) fn draw_selected(sim: &Simulation, uiw: &UiWorld, draw: &mut Immediat
             2.0,
             simulation::colors().gui_success.into(),
         );
+    }
+    if let Some(Quote {
+        preview: RoadEditPreview::Upgrade(preview),
+        command:
+            WorldCommand::MapUpgradeRoad {
+                change: RoadUpgrade::Replace(pattern),
+                ..
+            },
+        ..
+    }) = &state.quote
+    {
+        draw_lane_stripes(draw, pattern, &preview.deck);
     }
 }
 
