@@ -149,6 +149,9 @@ fn build_district(
         ("fire-station", vec2(-40.0, 550.0)),
         ("coal-mine", vec2(540.0, 625.0)),
         ("bakery", vec2(570.0, 102.0)),
+        // Towers hold their full residents at 1:1, so the district needs a second water pair.
+        ("water-pump", vec2(-30.0, 150.0)),
+        ("sewage-outlet", vec2(-30.0, 450.0)),
     ];
     for (name, offset) in UTILITY_SITES
         .into_iter()
@@ -390,9 +393,9 @@ fn paint_core(ctx: &mut ScenarioCtx, mixed: bool) {
             ORIGIN,
             BLOCK,
             [
-                (3, 4, Commercial, Medium),
+                (3, 4, Commercial, Low),
                 (4, 2, Office, High),
-                (5, 3, Industrial, Medium),
+                (5, 3, Industrial, Low),
                 (0, 4, Residential, Low),
                 (3, 5, Commercial, Low),
             ],
@@ -455,6 +458,7 @@ fn add_pure_site(sim: &mut Simulation, kind: ZoneKind, missing: f64) -> Result<b
     } else {
         ORIGIN + vec2(2.5, 4.5) * BLOCK
     };
+    let scale = sim.population_scale();
     let candidate = {
         let map = sim.map();
         let zones = sim.read::<ZoneGrid>();
@@ -474,10 +478,7 @@ fn add_pure_site(sim: &mut Simulation, kind: ZoneKind, missing: f64) -> Result<b
                     .into_iter()
                     .filter_map(|density| {
                         let site = check_growable_lot(&map, lot, zone(kind, density)).ok()?;
-                        let slots = site.home.map_or_else(
-                            || site.company.map_or(0, |proto| proto.n_workers),
-                            |proto| proto.capacity,
-                        );
+                        let slots = site.planned_slots(scale);
                         let error = (missing - f64::from(slots)).abs();
                         (error < missing).then_some((site, error, distance))
                     })

@@ -1494,8 +1494,14 @@ fn commission_intake_frontage(
     paint(sim, housing.iter())?;
     advance(sim, &mut Simulation::schedule(), 4 * TICKS_PER_HOUR);
     record_development(&sim.map(), &mut housing);
-    verify_votes(sim, housing.iter())?;
-    Ok(housing)
+    // Profiled towers hold many residents, so the first few can fill the intake demand and leave
+    // the rest of the frontage vacant. Release those parcels to the ordinary plan: a painted
+    // vacant lot is displaced by the civic and food sites placed before the opening.
+    let (built, vacant): (Vec<_>, Vec<_>) =
+        housing.into_iter().partition(|parcel| parcel.building.is_some());
+    unpaint(sim, vacant.iter())?;
+    verify_votes(sim, built.iter())?;
+    Ok(built)
 }
 
 fn plan_parcels(
@@ -1881,6 +1887,23 @@ fn paint<'a>(
         .collect();
     for batch in commands.chunks(sim.command_batch_limit()) {
         apply(sim, "parcel paint", batch)?;
+    }
+    Ok(())
+}
+
+fn unpaint<'a>(
+    sim: &mut Simulation,
+    parcels: impl Iterator<Item = &'a Parcel>,
+) -> Result<(), String> {
+    let commands: Vec<_> = parcels
+        .map(|parcel| WorldCommand::ZonePaint {
+            area: parcel.footprint,
+            kind: None,
+            density: parcel.zoning.density,
+        })
+        .collect();
+    for batch in commands.chunks(sim.command_batch_limit()) {
+        apply(sim, "parcel unpaint", batch)?;
     }
     Ok(())
 }
@@ -4733,7 +4756,8 @@ mod tests {
             let west = super::super::layout::design_point(vec2(1114.0, 2186.0), plan.config);
             assert!(foundry.door_pos.xy().distance(west) <= 150.0,
                 "the rail foundry needs to be near its West workforce, door at {:?}", foundry.door_pos);
-            assert_eq!(opening.intake_homes.len(), 12);
+            // Towers fill the intake demand quickly, so only the intake parcels that developed stay planned.
+            assert!((1..=12).contains(&opening.intake_homes.len()), "{} intake homes", opening.intake_homes.len());
             assert!(opening.parcels.iter()
                 .filter(|parcel| opening.intake_homes.contains(&parcel.lot))
                 .all(|parcel| parcel.district == "west" && parcel.zoning.density == Density::High));
