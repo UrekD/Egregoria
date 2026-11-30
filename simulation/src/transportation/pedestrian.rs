@@ -152,3 +152,15 @@ pub fn calc_decision(
     let desired_dir = dir_to_pos.normalize();
     (pedestrian.walking_speed, desired_dir)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn p8perf_a_walker_whose_next_point_is_straight_overhead_keeps_a_heading() {
+        let mut trans = Transform::new_dir(Vec3::ZERO, Vec3::X);
+        physics(&mut Speed(0.0), &mut trans, 1.0, Vec3::Z);
+        assert!(trans.dir.is_finite() && trans.dir.xy().mag() > 0.5, "{:?}", trans.dir);
+    }
+}

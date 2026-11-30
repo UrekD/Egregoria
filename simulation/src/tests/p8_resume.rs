@@ -11,7 +11,7 @@ use crate::map_dynamic::{
     BuildingInfos, BusRun, Destination, LineID, Router, Transit, PASSENGER_WORK_OVERRIDE,
 };
 use crate::souls::human::{spawn_human, HumanDecisionKind};
-use crate::transportation::{spawn_driving_vehicle, VehicleKind};
+use crate::transportation::{spawn_driving_vehicle, Location, VehicleKind};
 use crate::world_command::WorldCommand;
 use crate::{HumanID, Simulation};
 
@@ -241,4 +241,34 @@ fn p8_resume_a_new_request_gets_the_share_no_waiting_trip_can_use() {
     // Four units must buy the new request more than the one unit it left a
     // quarter for: the single unit of a budget of one.
     assert_ne!(first_slice(4), first_slice(1), "the new request never got the unused share");
+}
+
+#[test]
+fn p8perf_a_trip_that_starts_nowhere_is_planned_without_a_passenger_search() {
+    struct NoWork;
+    impl Drop for NoWork {
+        fn drop(&mut self) {
+            PASSENGER_WORK_OVERRIDE.with(|work| work.set(None));
+        }
+    }
+    // Nothing is ever granted, so any search that began would stay pending.
+    PASSENGER_WORK_OVERRIDE.with(|work| work.set(Some(0)));
+    let _reset = NoWork;
+    let (mut ctx, _, home, destination) = eight_stop_loop();
+    let rider = resident(&mut ctx, home);
+    {
+        let human = &mut ctx.g.world.humans[rider];
+        human.location = Location::Outside;
+        human.trans.pos = Vec3::splat(f32::NAN);
+    }
+    set_out(&mut ctx, rider, destination);
+    for _ in 0..50 {
+        ctx.tick_fast();
+    }
+    assert_eq!(
+        ctx.g.read::<JourneyStats>().pending_searches(),
+        0,
+        "a search began at a position that is not a position"
+    );
+    let _: Simulation = Bincode::decode(&Bincode::encode(&ctx.g).unwrap()).unwrap();
 }

@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::{Arc, Mutex};
 
 use geom::{Color, Vec2, Vec3, AABB};
 use ordered_float::OrderedFloat;
@@ -211,10 +212,50 @@ pub struct Transit {
     trip_exclusions: BTreeMap<HumanID, TripExclusions>,
     suspensions: VecDeque<LineSuspension>,
     suspension_seq: u64,
+    #[serde(skip)]
+    links: LineLinks,
 }
+
+/// Which lines have stops within a transfer walk of one another, kept for the
+/// revision of the stops and lines it was worked out from.
+#[derive(Default)]
+struct LineLinks(Mutex<Option<(u64, Arc<BTreeSet<(LineID, LineID)>>)>>);
 
 impl Transit {
     pub(crate) const FARE_WINDOW_TICKS: u64 = 9_000;
+
+    /// The ordered pairs of lines (a line is linked to itself) with a stop of
+    /// each no farther apart than `radius` in a straight line. A passenger can
+    /// only change from one line to another where this holds.
+    pub(crate) fn line_links(&self, radius: f32) -> Arc<BTreeSet<(LineID, LineID)>> {
+        let mut cached = self.links.0.lock().unwrap();
+        if let Some((revision, links)) = &*cached {
+            if *revision == self.revision {
+                return Arc::clone(links);
+            }
+        }
+        let mut lines_at = BTreeMap::<StopID, Vec<LineID>>::new();
+        for (id, line) in &self.lines {
+            for &stop in &line.stops {
+                lines_at.entry(stop).or_default().push(id);
+            }
+        }
+        let stops: Vec<_> = lines_at
+            .iter()
+            .filter_map(|(&stop, lines)| Some((self.stops.get(stop)?.walk_pos, lines)))
+            .collect();
+        let mut links = BTreeSet::new();
+        for (index, &(pos, lines)) in stops.iter().enumerate() {
+            for &(other, other_lines) in &stops[index..] {
+                if pos.distance2(other) <= radius * radius {
+                    links.extend(lines.iter().flat_map(|&a| other_lines.iter().flat_map(move |&b| [(a, b), (b, a)])));
+                }
+            }
+        }
+        let links = Arc::new(links);
+        *cached = Some((self.revision, Arc::clone(&links)));
+        links
+    }
 
     pub fn bus_leg_origin(&self, vehicle: VehicleID) -> Option<StopID> {
         self.legs.get(&vehicle)?.from

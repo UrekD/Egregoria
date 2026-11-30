@@ -289,6 +289,8 @@ pub(super) struct SearchSlice<'a> {
     shared_work: &'a mut usize,
     route_work: usize,
     candidates: usize,
+    /// No ride that starts or ends with a longer walk than this is of any use.
+    walk_cutoff: f64,
     pub deferred: bool,
 }
 
@@ -299,6 +301,7 @@ impl<'a> SearchSlice<'a> {
             shared_work,
             route_work: ROUTE_EXPANSIONS_PER_SLICE,
             candidates: ROUTE_CANDIDATES_PER_SLICE,
+            walk_cutoff: f64::INFINITY,
             deferred: false,
         }
     }
@@ -420,6 +423,7 @@ fn fare_ticks(fare: Money) -> f64 {
 }
 
 pub(super) struct TransitPaths<'a> {
+    transit: &'a Transit,
     lines: BTreeMap<LineID, ServiceLine<'a>>,
     stop_lines: BTreeMap<StopID, Vec<(LineID, usize)>>,
     stops: BTreeMap<(i32, i32), BTreeMap<StopID, &'a TransitStop>>,
@@ -445,6 +449,7 @@ impl<'a> TransitPaths<'a> {
         headway: impl Fn(&Transit, LineID) -> Option<u64>,
     ) -> Self {
         let mut paths = Self {
+            transit,
             lines: BTreeMap::new(),
             stop_lines: BTreeMap::new(),
             stops: BTreeMap::new(),
@@ -616,6 +621,41 @@ impl<'a> TransitPaths<'a> {
             }
         }
         let credit = FareQuote::from_credit(now, credit);
+        let distance = |search: Option<&mut SearchSlice<'_>>, index, from, to, kind| {
+            if let Some(search) = search {
+                search.compare_distance(index, car_pos, from, to, map, kind)
+            } else {
+                Some(
+                    Itinerary::route(now, from, to, map, kind)
+                        .and_then(|it| itinerary_distance(&it, from, to, map, kind))
+                        .map_or(f64::INFINITY, f64::from),
+                )
+            }
+        };
+        let seconds = |metres: f64, speed: f64| metres / speed * TICKS_PER_REALTIME_SECOND as f64;
+        let walk_ticks_for = |walk_distance: f64| {
+            if walk_distance.is_infinite() && self.platform_walks.is_empty() && !self.has_interchanges() {
+                travel_ticks(origin.distance(destination), walk_speed)
+            } else {
+                seconds(walk_distance, walk_speed)
+            }
+        };
+        // A metered search learns what walking costs first. It is one route, and
+        // a ride that cannot beat it is not worth routing the stops for.
+        let early_walk = if search.is_some() {
+            Some(walk_ticks_for(distance(
+                search.as_deref_mut(),
+                0,
+                origin,
+                destination,
+                PathKind::Pedestrian,
+            )?))
+        } else {
+            None
+        };
+        if let (Some(slice), Some(walk)) = (search.as_deref_mut(), early_walk) {
+            slice.walk_cutoff = walk * (1.0 - MIN_WALK_SAVINGS);
+        }
         let (mut access, mut egress) = if search.is_none() && !self.needs_search_budget() {
             self.route_stop_walks(
                 self.nearest(origin, &allows_line),
@@ -654,9 +694,14 @@ impl<'a> TransitPaths<'a> {
             credit,
             &allows_line,
         );
+        // A change that cannot beat the ride or walking is of no use either.
+        let cap = direct
+            .as_ref()
+            .map_or(f64::INFINITY, |ride| ride.ticks - COST_EPSILON)
+            .min(early_walk.map_or(f64::INFINITY, |walk| walk * (1.0 - MIN_WALK_SAVINGS)));
         let transfer = (self.lines.len() > 1)
             .then(|| {
-                self.best_transfer(&access, &egress, map, now, walk_speed, credit, search.as_deref_mut(), &allows_line)
+                self.best_transfer(&access, &egress, map, now, walk_speed, credit, cap, search.as_deref_mut(), &allows_line)
             })
             .flatten()
             .filter(|trip| {
@@ -671,32 +716,15 @@ impl<'a> TransitPaths<'a> {
             .as_ref()
             .map(|trip| trip.ticks)
             .or_else(|| direct.as_ref().map(|ride| ride.ticks))?;
-        let distance = |search: Option<&mut SearchSlice<'_>>, index, from, to, kind| {
-            if let Some(search) = search {
-                search.compare_distance(index, car_pos, from, to, map, kind)
-            } else {
-                Some(
-                    Itinerary::route(now, from, to, map, kind)
-                        .and_then(|it| itinerary_distance(&it, from, to, map, kind))
-                        .map_or(f64::INFINITY, f64::from),
-                )
-            }
-        };
-        let walk_distance = distance(
-            search.as_deref_mut(),
-            0,
-            origin,
-            destination,
-            PathKind::Pedestrian,
-        )?;
-        let seconds = |metres: f64, speed: f64| metres / speed * TICKS_PER_REALTIME_SECOND as f64;
-        let walk_ticks = if walk_distance.is_infinite()
-            && self.platform_walks.is_empty()
-            && !self.has_interchanges()
-        {
-            travel_ticks(origin.distance(destination), walk_speed)
-        } else {
-            seconds(walk_distance, walk_speed)
+        let walk_ticks = match early_walk {
+            Some(walk_ticks) => walk_ticks,
+            None => walk_ticks_for(distance(
+                search.as_deref_mut(),
+                0,
+                origin,
+                destination,
+                PathKind::Pedestrian,
+            )?),
         };
         if ticks >= walk_ticks * (1.0 - MIN_WALK_SAVINGS) {
             return None;
@@ -762,6 +790,7 @@ impl<'a> TransitPaths<'a> {
         now: Tick,
         walk_speed: f64,
         credit: FareQuote,
+        cap: f64,
         mut search: Option<&mut SearchSlice<'_>>,
         allows_line: &impl Fn(LineID) -> bool,
     ) -> Option<Transfer<'a>> {
@@ -791,6 +820,33 @@ impl<'a> TransitPaths<'a> {
         if destination_lines.is_empty() {
             return None;
         }
+        // Changing lines takes a stop of the next one within walking range, so
+        // without one for any line that boards here there is nothing to search.
+        let links = self.transit.line_links(TRANSFER_RADIUS);
+        let can_change = access.iter().any(|&(_, board, _)| {
+            self.stop_lines[&board.id].iter().any(|&(first, _)| {
+                allows_line(first)
+                    && destination_lines
+                        .iter()
+                        .any(|&second| second != first && links.contains(&(first, second)))
+            })
+        });
+        if !can_change {
+            return None;
+        }
+        // No change ends faster than its first ride plus the last leg of a second.
+        let second_floor = egress
+            .iter()
+            .flat_map(|&(egress_ticks, stop, _)| {
+                self.stop_lines[&stop.id]
+                    .iter()
+                    .filter(|&&(id, _)| allows_line(id) && destination_lines.contains(&id))
+                    .map(move |&(id, index)| {
+                        let legs = &self.lines[&id].leg_ticks;
+                        egress_ticks + legs[(index + legs.len() - 1) % legs.len()]
+                    })
+            })
+            .fold(f64::INFINITY, f64::min);
         'search: for (access_index, &(access_ticks, board, _)) in
             access.iter().enumerate().skip(resume.access)
         {
@@ -804,6 +860,10 @@ impl<'a> TransitPaths<'a> {
                 let first = &self.lines[&first_id];
                 let first_board_ordinal = from;
                 let wait = first.wait_ticks(from, access_ticks);
+                // No label of a line nobody waits for would be scored, however far it goes.
+                if wait.is_none() {
+                    continue;
+                }
                 let first_board = (access_ticks + wait.unwrap_or(0.0) - first.dwell_ticks).max(access_ticks);
                 let (first_fare, credit) = credit.charge(first_board, first.fare_ticks);
                 for (alight_offset, &alight) in first
@@ -838,6 +898,9 @@ impl<'a> TransitPaths<'a> {
                         continue;
                     };
                     let first_arrival = access_ticks + wait.unwrap_or(0.0) + first_ride;
+                    if first_arrival + second_floor >= cap {
+                        continue;
+                    }
                     let filter = |stop: &TransitStop| {
                         self.stop_lines[&stop.id]
                             .iter()
@@ -1213,6 +1276,14 @@ impl<'a> TransitPaths<'a> {
                 break;
             };
             if reachable.len() == limit {
+                break;
+            }
+            // The candidates come nearest first, and a ride that opens or ends with
+            // a walk as long as the walk it would save is never taken.
+            let cutoff = search.as_ref().map_or(f64::INFINITY, |search| search.walk_cutoff);
+            if self.stops_by_id.get(&id).is_some_and(|stop| {
+                travel_ticks(pos.distance(stop.walk_pos), speed) >= cutoff
+            }) {
                 break;
             }
             if search
@@ -2786,5 +2857,167 @@ mod tests {
         assert!(index.nearest(destination, &|_| true).is_empty());
         let index = TransitPaths::new(&transit, Tick(0), |_, _| None);
         assert!(!index.has_service());
+    }
+
+    fn line_over(transit: &mut Transit, at: &[Vec3]) -> LineID {
+        let stops: Vec<_> = at
+            .iter()
+            .map(|&pos| {
+                transit.stops.insert_with_key(|id| TransitStop {
+                    id,
+                    pos,
+                    walk_pos: pos,
+                    berth: pos,
+                    dir: Vec2::X,
+                })
+            })
+            .collect();
+        transit.lines.insert_with_key(|id| TransitLine {
+            id,
+            stops,
+            target_vehicles: 2,
+            fare: Money::ZERO,
+            color: Color::WHITE,
+            suspended: false,
+        })
+    }
+
+    fn sidewalk_at(map: &Map, x: f32) -> Vec3 {
+        let pos = vec3(x, 520.0, 0.0);
+        let lane = map.nearest_lane(pos, crate::map::LaneKind::Walking, None).unwrap();
+        map.get(lane).unwrap().points.project_segment(pos).0
+    }
+
+    /// Plans the trip with a slice of `work` at a time until the search ends.
+    fn plan_to_the_end(
+        paths: &TransitPaths<'_>,
+        map: &Map,
+        origin: Vec3,
+        destination: Vec3,
+        work: usize,
+    ) -> (Option<(Vec<RoutingStep>, Vec<ValidatedWalk>, RideOrdinals)>, PendingSearch) {
+        let mut pending = PendingSearch::new(Tick(0), (0, 0), origin, destination);
+        for _ in 0..100_000 {
+            let mut allowance = work;
+            let mut slice = SearchSlice::new(&mut pending, &mut allowance);
+            let plan = paths.winning_steps(
+                origin,
+                destination,
+                &Location::Outside,
+                map,
+                Tick(0),
+                None,
+                1.25,
+                None,
+                Some(&mut slice),
+                |_| true,
+            );
+            if !slice.deferred {
+                return (plan, pending);
+            }
+        }
+        panic!("the search never ended");
+    }
+
+    #[test]
+    fn p8perf_lines_no_stop_of_which_is_in_walking_range_are_not_searched_for_a_change() {
+        let ctx = TestCtx::new_fast();
+        ctx.build_roads(&[vec3(100.0, 500.0, 0.0), vec3(1_900.0, 500.0, 0.0)]);
+        let map = ctx.g.map();
+        let mut transit = Transit::default();
+        line_over(&mut transit, &[sidewalk_at(&map, 200.0), sidewalk_at(&map, 400.0)]);
+        line_over(&mut transit, &[sidewalk_at(&map, 1_500.0), sidewalk_at(&map, 1_700.0)]);
+        let paths = TransitPaths::new(&transit, Tick(0), |_, _| Some(400));
+        let (plan, pending) = plan_to_the_end(
+            &paths,
+            &map,
+            sidewalk_at(&map, 250.0),
+            sidewalk_at(&map, 1_650.0),
+            512,
+        );
+        assert!(plan.is_none());
+        assert!(
+            pending.work.interchange.is_none(),
+            "the stops around an alighting stop were collected for a change that no line offers"
+        );
+    }
+
+    /// Two lines that meet, a trip from the first towards the second, and a
+    /// headway that sets what waiting costs.
+    fn change_trip(headway: u64, to: f32) -> (Option<Vec<RoutingStep>>, bool) {
+        let ctx = TestCtx::new_fast();
+        ctx.build_roads(&[vec3(100.0, 500.0, 0.0), vec3(1_900.0, 500.0, 0.0)]);
+        let map = ctx.g.map();
+        let mut transit = Transit::default();
+        line_over(&mut transit, &[sidewalk_at(&map, 200.0), sidewalk_at(&map, 600.0)]);
+        line_over(&mut transit, &[sidewalk_at(&map, 700.0), sidewalk_at(&map, 1_100.0)]);
+        let paths = TransitPaths::new(&transit, Tick(0), |_, _| Some(headway));
+        let (plan, pending) = plan_to_the_end(
+            &paths,
+            &map,
+            sidewalk_at(&map, 250.0),
+            sidewalk_at(&map, to),
+            512,
+        );
+        (plan.map(|(steps, ..)| steps), pending.work.interchange.is_some())
+    }
+
+    #[test]
+    fn p8perf_a_change_that_cannot_beat_walking_is_not_searched() {
+        // Waiting alone for the first bus takes longer than the walk.
+        let (plan, searched) = change_trip(2 * GIVE_UP_TICKS, 650.0);
+        assert!(plan.is_none());
+        assert!(!searched, "interchange stops were collected for a ride that walking beats");
+    }
+
+    #[test]
+    fn p8perf_a_change_that_beats_walking_is_still_found() {
+        let (plan, searched) = change_trip(400, 850.0);
+        assert!(searched);
+        let steps = plan.expect("two quick lines should beat a walk");
+        let rides = steps
+            .iter()
+            .filter(|step| matches!(step, RoutingStep::RideTransit { .. }))
+            .count();
+        assert_eq!(rides, 2);
+    }
+
+    #[test]
+    fn p8perf_lines_link_where_a_stop_of_each_is_within_walking_range() {
+        let mut transit = Transit::default();
+        let near = line_over(&mut transit, &[Vec3::ZERO, Vec3::X * 400.0]);
+        let meets = line_over(&mut transit, &[Vec3::X * 500.0, Vec3::X * 900.0]);
+        let far = line_over(&mut transit, &[Vec3::X * 2_000.0, Vec3::X * 2_400.0]);
+        let links = transit.line_links(TRANSFER_RADIUS);
+        assert!(links.contains(&(near, meets)) && links.contains(&(meets, near)));
+        assert!(links.contains(&(far, far)));
+        assert!(!links.contains(&(near, far)) && !links.contains(&(far, meets)));
+        // Moving a stop is a new revision, and the links follow it.
+        let stop = transit.lines[far].stops[0];
+        transit.stops[stop].walk_pos = Vec3::X * 1_000.0;
+        transit.revision += 1;
+        let links = transit.line_links(TRANSFER_RADIUS);
+        assert!(links.contains(&(far, meets)) && links.contains(&(meets, far)));
+    }
+
+    #[test]
+    fn p8perf_stops_beyond_the_walk_a_ride_would_save_are_not_routed_to() {
+        let ctx = TestCtx::new_fast();
+        ctx.build_roads(&[vec3(100.0, 500.0, 0.0), vec3(1_900.0, 500.0, 0.0)]);
+        let map = ctx.g.map();
+        let mut transit = Transit::default();
+        // The near stop is 50 m from either end of a 150 m walk, the far one at least 150 m.
+        line_over(&mut transit, &[sidewalk_at(&map, 300.0), sidewalk_at(&map, 500.0)]);
+        let paths = TransitPaths::new(&transit, Tick(0), |_, _| Some(400));
+        let (_, pending) = plan_to_the_end(
+            &paths,
+            &map,
+            sidewalk_at(&map, 450.0),
+            sidewalk_at(&map, 600.0),
+            512,
+        );
+        for end in 0..2 {
+            assert_eq!(pending.endpoints[end].walks.len(), 1, "the far stop was routed to at end {end}");
+        }
     }
 }
