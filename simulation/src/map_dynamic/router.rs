@@ -1746,6 +1746,21 @@ impl Router {
         self.cur_step.as_ref()
     }
 
+    /// Whether the vehicle has parked and only the walk to the destination is left.
+    pub(crate) fn parked_and_walking(&self) -> bool {
+        matches!(self.cur_step, Some(RoutingStep::WalkTo(_)))
+            && !self.steps.iter().any(|step| {
+                matches!(
+                    step,
+                    RoutingStep::Unpark(_)
+                        | RoutingStep::GetInVehicle(_)
+                        | RoutingStep::DriveTo(..)
+                        | RoutingStep::Park(..)
+                        | RoutingStep::GetOutVehicle(_)
+                )
+            })
+    }
+
     pub fn trip_origin(&self) -> Option<Destination> {
         self.trip_start.and(self.trip_origin)
     }
@@ -2954,6 +2969,36 @@ mod tests {
             Some(Destination::Outside(workplace))
         );
         assert_eq!(citizen.router.trip_origin(), Some(origin));
+    }
+
+    #[test]
+    fn freight4_a_trip_is_parked_and_walking_only_once_the_vehicle_has_parked() {
+        let car = VehicleID::default();
+        let door = Destination::Outside(vec3(10.0, 10.0, 0.0));
+        let walk = || RoutingStep::WalkTo(vec3(10.0, 10.0, 0.0));
+        let mut router = Router::new(None);
+        // The walk to the truck comes first, then the drive.
+        router.set_test_route(
+            door,
+            vec![
+                walk(),
+                RoutingStep::GetInVehicle(car),
+                RoutingStep::Unpark(car),
+                RoutingStep::DriveTo(car, vec3(10.0, 10.0, 0.0)),
+                RoutingStep::Park(car, None),
+                RoutingStep::GetOutVehicle(car),
+                walk(),
+            ],
+        );
+        assert!(!router.parked_and_walking());
+        // Walking to the door after parking, with nothing but the door left.
+        router.set_test_route(
+            door,
+            vec![walk(), RoutingStep::GetInBuilding(BuildingID::default())],
+        );
+        assert!(router.parked_and_walking());
+        router.set_test_route(door, vec![RoutingStep::GetOutVehicle(car), walk()]);
+        assert!(!router.parked_and_walking());
     }
 
     #[test]

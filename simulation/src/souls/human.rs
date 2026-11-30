@@ -1,4 +1,4 @@
-use crate::economy::cargo::{deliver_load, LoadId};
+use crate::economy::cargo::{deliver_load, CargoBook, LoadId};
 use crate::economy::{BasketFailure, Bought, DailyEconomyMetrics, Market, TripPurpose};
 use crate::map::BuildingID;
 use crate::map_dynamic::transit::elapsed_ticks;
@@ -58,6 +58,9 @@ pub enum HumanDecisionKind {
         workplace: BuildingID,
         employer: Option<CompanyID>,
     },
+    /// Drive the selected truck to a supplier and load where it parks: the
+    /// driver does not walk to the door.
+    Collect(BuildingID),
 }
 
 #[derive(Debug, Serialize, Deserialize, Inspect)]
@@ -120,6 +123,7 @@ impl HumanDecisionKind {
             | Self::DeliverLoad {
                 destination: id, ..
             }
+            | Self::Collect(id)
             | Self::VisitLeisure(id) => includes(*id),
             Self::MultiStack(steps) => steps
                 .iter()
@@ -170,6 +174,13 @@ impl HumanDecisionKind {
                 router.go_to_for(dest, purpose)
             }
             HumanDecisionKind::GoHome(home) => router.go_home(home),
+            HumanDecisionKind::Collect(site) => {
+                let arrived =
+                    router.go_to_for(Destination::Building(site), TripPurpose::FreightOutbound);
+                arrived
+                    || (router.target_dest == Some(Destination::Building(site))
+                        && router.parked_and_walking())
+            }
             HumanDecisionKind::GoWork {
                 workplace,
                 employer,
@@ -674,6 +685,17 @@ pub fn update_decision_system(world: &mut World, resources: &mut Resources) {
             let score = work.shift_score(time, &h.location, attended);
             work.last_score = score;
             if score > home_score {
+                // A depot's own truck collects the load before it delivers it.
+                let pickup = match work.kind {
+                    WorkKind::Driver {
+                        load: Some(load),
+                        deliver_order: Some(depot),
+                        ..
+                    } if depot == work.workplace => resources
+                        .read::<CargoBook>()
+                        .pickup_for(load, work.workplace),
+                    _ => None,
+                };
                 h.decision.kind = if h.location == Location::Building(work.workplace) {
                     if !matches!(
                         work.kind,
@@ -684,10 +706,10 @@ pub fn update_decision_system(world: &mut World, resources: &mut Resources) {
                     ) {
                         HumanDecisionKind::Yield
                     } else {
-                        work.apply(&h.location, &h.router)
+                        work.apply(&h.location, &h.router, pickup)
                     }
                 } else {
-                    work.apply(&h.location, &h.router)
+                    work.apply(&h.location, &h.router, pickup)
                 };
                 if let Location::Building(building) = h.location {
                     h.attend_work_for(time, building, infos);
@@ -922,4 +944,28 @@ pub fn spawn_human(sim: &mut Simulation, house: BuildingID) -> Option<HumanID> {
     infos.add_resident(house, soul);
 
     Some(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use common::saveload::{Bincode, Encoder};
+
+    /// Saves store the variant by position, so new ones go at the end.
+    #[test]
+    fn freight4_the_collect_decision_is_appended_after_the_saved_variants() {
+        let building = BuildingID::default();
+        let index = |kind: HumanDecisionKind| Bincode::encode(&kind).unwrap()[0];
+        let work = HumanDecisionKind::GoWork {
+            workplace: building,
+            employer: None,
+        };
+        assert_eq!(index(HumanDecisionKind::Yield), 0);
+        assert_eq!(index(work), 10);
+        assert_eq!(index(HumanDecisionKind::Collect(building)), 11);
+        let collect: HumanDecisionKind =
+            Bincode::decode(&Bincode::encode(&HumanDecisionKind::Collect(building)).unwrap())
+                .unwrap();
+        assert!(matches!(collect, HumanDecisionKind::Collect(site) if site == building));
+    }
 }

@@ -49,7 +49,14 @@ impl Work {
         }
     }
 
-    pub fn apply(&mut self, loc: &Location, router: &Router) -> HumanDecisionKind {
+    /// `pickup` is where the driver collects the load when the depot's own
+    /// truck goes to a supplier for it.
+    pub fn apply(
+        &mut self,
+        loc: &Location,
+        router: &Router,
+        pickup: Option<BuildingID>,
+    ) -> HumanDecisionKind {
         use HumanDecisionKind::*;
         let commute = GoWork {
             workplace: self.workplace,
@@ -64,6 +71,20 @@ impl Work {
             } => {
                 if &Location::Building(self.workplace) != loc {
                     MultiStack(vec![commute, SetVehicle(router.personal_car)])
+                } else if let Some((b, pickup)) =
+                    deliver_order.zip(pickup.filter(|_| load.is_some()))
+                {
+                    // The truck collects at the supplier and unloads at the depot.
+                    MultiStack(vec![
+                        SetVehicle(router.personal_car),
+                        DeliverLoad {
+                            destination: b,
+                            load: load.unwrap(),
+                        },
+                        GoTo(Destination::Building(b)),
+                        Collect(pickup),
+                        SetVehicle(Some(truck)),
+                    ])
                 } else if let Some(b) = deliver_order {
                     MultiStack(vec![
                         SetVehicle(router.personal_car),

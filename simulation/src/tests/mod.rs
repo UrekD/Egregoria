@@ -1582,7 +1582,7 @@ fn zones2_fix_hiring_does_not_reclassify_a_home_trip() {
             let work = human.work.as_mut().unwrap();
             assert_eq!(work.employer, Some(company));
             if id == commuter {
-                human.decision.kind = work.apply(&human.location, &human.router);
+                human.decision.kind = work.apply(&human.location, &human.router, None);
             }
             assert!(!human.decision.kind.update(
                 &mut human.router,
