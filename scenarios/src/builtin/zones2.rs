@@ -872,9 +872,7 @@ fn verify_mixed_frontage_replay(live: &mut ScenarioCtx, root: &Path) -> Result<(
     // The hourly residence update can settle orphans two ticks before the growth
     // pass on the hour. Any other growth pass settles them on its own tick, and
     // the replacement homes must not wait there long enough for newcomers.
-    let to_growth = DEMAND_INTERVAL_TICKS - (live.sim.get_tick() + 1) % DEMAND_INTERVAL_TICKS;
-    let hourly = (live.sim.get_tick() + 1 + to_growth) % TICKS_PER_HOUR == 0;
-    let before_rehousing = to_growth - if hourly { REHOUSING_LEAD_TICKS } else { 0 };
+    let before_rehousing = ticks_before_rehousing(live.sim.get_tick())?;
     for run in [&mut *live, &mut resumed] {
         run_teardown_batch(run, &cuts, 1)?;
         run.run_ticks(before_rehousing - 1);
@@ -1413,6 +1411,20 @@ fn removable_frontage_has_basket(sim: &Simulation) -> bool {
             .and_then(|site| site.connected_road)
             .is_some_and(|road| WorldCommand::MapRemoveRoad(road).validate_and_price(sim).is_ok())
     })
+}
+
+/// Ticks from the cut to the pass that rehouses the evicted tenants: the next
+/// growth pass, or the residence update two ticks before it on the hour. The
+/// cut needs a tick before the pass and one after itself.
+fn ticks_before_rehousing(tick: u64) -> Result<u64, String> {
+    let to_growth = DEMAND_INTERVAL_TICKS - (tick + 1) % DEMAND_INTERVAL_TICKS;
+    let hourly = (tick + 1 + to_growth) % TICKS_PER_HOUR == 0;
+    to_growth
+        .checked_sub(if hourly { REHOUSING_LEAD_TICKS } else { 0 })
+        .filter(|&ticks| ticks > 1)
+        .ok_or_else(|| {
+            format!("the cut at tick {tick} is within {to_growth} ticks of the pass that rehouses")
+        })
 }
 
 fn staffed_teardown_frontage(sim: &Simulation) -> Result<StaffedFrontage, String> {
@@ -2030,6 +2042,20 @@ fn zones2_shopping_gate_accepts_exact_reduction_with_unequal_population() {
 #[test]
 fn zones2_shopping_gate_floors_denominators_at_one_resident_day() {
     assert_shopping_gate_boundary(23, 10, 0, 9);
+}
+
+#[test]
+fn zones2_a_cut_too_close_to_the_rehousing_pass_is_refused_not_wrapped() {
+    assert_eq!(TICKS_PER_HOUR % DEMAND_INTERVAL_TICKS, 0);
+    // `lead` ticks before an hourly growth pass, whose residence update runs
+    // two ticks earlier.
+    let cut = |lead: u64| ticks_before_rehousing(TICKS_PER_HOUR - 1 - lead);
+    for lead in 1..=3 {
+        assert!(cut(lead).is_err(), "lead {lead}");
+    }
+    assert_eq!(cut(4), Ok(2));
+    // Off the hour the growth pass is the rehousing pass itself.
+    assert_eq!(ticks_before_rehousing(TICKS_PER_HOUR + 7), Ok(DEMAND_INTERVAL_TICKS - 8));
 }
 
 #[test]
