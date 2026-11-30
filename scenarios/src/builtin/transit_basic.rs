@@ -29,6 +29,12 @@ const COMMUTE_TIMEOUT: u64 = 12 * 60 * prototypes::TICKS_PER_REALTIME_SECOND;
 const FLEET_SIZE: u8 = 3;
 // Changes in jobs and fire losses can shift which departures have a match.
 const MAX_ALL_ATTEMPT_COMMUTE_RATIO: f64 = 1.05;
+// The first day's gap in car trips is about two of 310, inside the noise of two
+// otherwise identical days (starting the same comparison at other hours gave
+// gaps from -8 to +1). One day's strict comparison is a coin flip. The branches
+// go on, the gap widens (-2, -7, -6 trips on the first three days) and the days
+// together decide.
+const CAR_TRIP_DAYS: u64 = 3;
 
 fn run(ctx: &mut ScenarioCtx) -> Result<(), String> {
     compare_branches(ctx).map(|_| ())
@@ -106,7 +112,6 @@ fn compare_branches(ctx: &mut ScenarioCtx) -> Result<Simulation, String> {
     );
     if running_buses != usize::from(FLEET_SIZE)
         || transit.bus < 50
-        || transit.car >= control_totals.car
         || commute_b > commute_a * MAX_ALL_ATTEMPT_COMMUTE_RATIO
         || matched_b >= matched_a
         || boards == 0
@@ -135,12 +140,37 @@ fn compare_branches(ctx: &mut ScenarioCtx) -> Result<Simulation, String> {
         "transit_basic: {summary} resumed from tick {}",
         start_tick + resume_tick
     );
+    // Both branches go on from where the day ended.
+    let mut car_days = vec![(transit.car, control_totals.car)];
+    for _ in 1..CAR_TRIP_DAYS {
+        let before = (totals(&ctx.sim), totals(&control.sim));
+        ctx.run_ticks(TICKS_PER_BUDGET_DAY);
+        control.run_ticks(TICKS_PER_BUDGET_DAY);
+        car_days.push((
+            totals(&ctx.sim).since(before.0).car,
+            totals(&control.sim).since(before.1).car,
+        ));
+    }
+    println!("transit_basic: car trips per day with/without the line {car_days:?}");
+    if !line_cuts_car_trips(&car_days) {
+        return Err(format!(
+            "the line did not cut car trips over {CAR_TRIP_DAYS} days (with/without per day: {car_days:?})"
+        ));
+    }
     ctx.samples[transit_sample].extra.extend([
         ("bus_trips".into(), transit.bus as f64),
         ("car_trips".into(), transit.car as f64),
         (
             "car_trips_without_transit".into(),
             control_totals.car as f64,
+        ),
+        (
+            "pooled_car_trips".into(),
+            car_days.iter().map(|&(with, _)| with).sum::<u64>() as f64,
+        ),
+        (
+            "pooled_car_trips_without_transit".into(),
+            car_days.iter().map(|&(_, without)| without).sum::<u64>() as f64,
         ),
         ("matched_carless_commutes".into(), matched as f64),
         ("mean_matched_carless_commute_ticks".into(), matched_b),
@@ -175,6 +205,13 @@ fn compare_branches(ctx: &mut ScenarioCtx) -> Result<Simulation, String> {
         ("wait_attempts".into(), wait_attempts as f64),
     ]);
     Ok(control.sim)
+}
+
+/// Whether the days together hold fewer car trips with the line than without.
+fn line_cuts_car_trips(days: &[(u64, u64)]) -> bool {
+    let with: u64 = days.iter().map(|&(with, _)| with).sum();
+    let without: u64 = days.iter().map(|&(_, without)| without).sum();
+    with < without
 }
 
 fn elapsed_tick(sim: &mut Simulation) -> u64 {
@@ -529,6 +566,14 @@ mod tests {
             [(100 + COMMUTE_TIMEOUT) as f64 / 2.0, 140.0]
         );
         assert_eq!(pair.means[0], (100 + 2 * COMMUTE_TIMEOUT) as f64 / 3.0);
+    }
+
+    #[test]
+    fn p3c_car_trips_are_judged_over_the_days_together() {
+        // One day can fall either way; the days together decide.
+        assert!(line_cuts_car_trips(&[(305, 304), (309, 312), (302, 307)]));
+        assert!(!line_cuts_car_trips(&[(308, 310), (310, 305), (305, 305)]));
+        assert!(!line_cuts_car_trips(&[(300, 300)]));
     }
 
     #[test]
