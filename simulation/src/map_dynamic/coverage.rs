@@ -8,6 +8,7 @@ use prototypes::{try_prototype, ServiceID, ServiceKind};
 use serde::{Deserialize, Serialize};
 use slotmapd::SecondaryMap;
 
+use crate::economy::population::PopulationScale;
 use crate::map::{Building, BuildingID, IntersectionID, LaneKind, Map, Road, RoadID};
 use crate::{Simulation, SoulID};
 
@@ -272,7 +273,17 @@ pub fn coverage_update(sim: &mut Simulation) {
     *revision = revision.wrapping_add(1);
 }
 
+/// Prototype service capacities are written for one simulated agent per eight residents.
+const SERVICE_REFERENCE_PERSONS_PER_AGENT: f32 = 8.0;
+
+/// Prototype capacity as simulated agents served, so coverage per real resident does not depend
+/// on the population ratio: a provider serves the same number of people at every preset.
+fn service_capacity(capacity: u32, scale: PopulationScale) -> f32 {
+    capacity as f32 * SERVICE_REFERENCE_PERSONS_PER_AGENT / f32::from(scale.persons_per_agent())
+}
+
 fn active_providers(sim: &Simulation, kind: ServiceKind) -> Vec<Provider> {
+    let scale = sim.population_scale();
     let map = sim.map();
     let electricity = sim.read::<ElectricityFlow>();
     let infos = sim.read::<BuildingInfos>();
@@ -300,7 +311,7 @@ fn active_providers(sim: &Simulation, kind: ServiceKind) -> Vec<Provider> {
             } else {
                 company.raw_productivity(proto, building.zone.as_ref())
             };
-            let capacity = proto.capacity as f32 * productivity;
+            let capacity = service_capacity(proto.capacity, scale) * productivity;
             (capacity > 0.0).then_some(Provider {
                 building: building.id,
                 road,

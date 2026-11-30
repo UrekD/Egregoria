@@ -453,6 +453,11 @@ pub(crate) struct TestCtx {
 
 impl TestCtx {
     pub(crate) fn new() -> Self {
+        Self::at_persons_per_agent(SimulationOptions::LEGACY.persons_per_agent)
+    }
+
+    /// A context at one of the `PopulationScale` presets.
+    pub(crate) fn at_persons_per_agent(persons_per_agent: u16) -> Self {
         static INIT_LOGGER: Once = Once::new();
         INIT_LOGGER.call_once(MyLog::init);
         init_test_simulation();
@@ -460,6 +465,7 @@ impl TestCtx {
         let g = Simulation::new_with_options(SimulationOptions {
             terrain_size: 1,
             save_replay: false,
+            persons_per_agent,
             ..SimulationOptions::LEGACY
         });
         let sched = Simulation::schedule();

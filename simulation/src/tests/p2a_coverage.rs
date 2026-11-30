@@ -143,7 +143,8 @@ fn p2a_coverage_starts_promptly_after_staffing() {
 
 #[test]
 fn p2a_coverage_starts_promptly_for_an_additional_provider() {
-    let mut sim = TestCtx::new_fast().g;
+    // These fixtures count agents against stock capacities, which are written for 1:8.
+    let mut sim = TestCtx::at_persons_per_agent(8).g;
     let road = road(
         &sim,
         vec2(100.0, 400.0),
@@ -268,7 +269,8 @@ fn p2a_coverage_respects_one_way_lanes_and_missing_sidewalks() {
 
 #[test]
 fn p2a_overlapping_providers_allocate_capacity_deterministically() {
-    let mut sim = TestCtx::new_fast().g;
+    // These fixtures count agents against stock capacities, which are written for 1:8.
+    let mut sim = TestCtx::at_persons_per_agent(8).g;
     let road = road(
         &sim,
         vec2(100.0, 400.0),
@@ -594,4 +596,30 @@ fn measure_services(name: &str, mut sim: Simulation) {
         );
     }
     println!("Peak simulation tick {peak_tick_ms:.3} ms (hourly peak {hourly_peak_ms:.3} ms)");
+}
+
+#[test]
+fn towercap_service_capacity_serves_the_same_people_at_every_preset() {
+    // Prototype capacities are written for one agent per eight residents, so a provider serves
+    // the same number of real people at every ratio and 1:8 is the stock behaviour.
+    for (persons_per_agent, agents) in [(1, 3200.0), (2, 1600.0), (4, 800.0), (8, 400.0), (16, 200.0)] {
+        let mut sim = TestCtx::at_persons_per_agent(persons_per_agent).g;
+        let road = road(
+            &sim,
+            vec2(100.0, 400.0),
+            vec2(600.0, 400.0),
+            LanePatternBuilder::new(),
+        );
+        company(&mut sim, road, vec2(300.0, 440.0), "fire-station", 8);
+        company(&mut sim, road, vec2(420.0, 440.0), "solar-panel", 0);
+        refresh_power(&mut sim);
+        let providers = active_providers(&sim, ServiceKind::Fire);
+        assert_eq!(providers.len(), 1, "1:{persons_per_agent}");
+        assert_eq!(providers[0].capacity, agents, "1:{persons_per_agent}");
+        assert_eq!(
+            providers[0].capacity * f32::from(persons_per_agent),
+            3200.0,
+            "1:{persons_per_agent} serves the same real people"
+        );
+    }
 }
