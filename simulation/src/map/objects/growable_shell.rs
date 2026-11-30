@@ -728,10 +728,8 @@ pub(crate) fn housing_slots(design_residents: u32, scale: PopulationScale) -> u3
 }
 
 /// Firm slots per reference slot at 1:1, as (numerator, denominator) for Low, Medium and High.
-/// Medium and High follow each density's housing ratio at level 1 nominal floors. Low is set
-/// above its housing ratio (3/2) after measurement: in the zones2 district, Low jobs at 2 and 5/2
-/// left core towers under the 70% employment requirement, and 3 let them reach level 3.
-const JOB_SCALE: [(u32, u32); 3] = [(3, 1), (16, 5), (8, 1)];
+/// Starting calibration: each density's housing ratio at level 1 nominal floors.
+const JOB_SCALE: [(u32, u32); 3] = [(3, 2), (16, 5), (8, 1)];
 
 /// Most output a firm gives per tick, in multiples of a stock-sized staff: the largest `JOB_SCALE` ratio.
 pub(crate) const OUTPUT_CAP: f64 = 8.0;
@@ -1107,8 +1105,8 @@ mod tests {
         assert_eq!(commercial(Density::High), [Some(192), Some(96), Some(48), Some(24), Some(12)]);
         // 24 * 16 / 5 = 76.8, 38.4, 19.2, 9.6, 4.8
         assert_eq!(commercial(Density::Medium), [Some(77), Some(38), Some(19), Some(10), Some(5)]);
-        // 24 * 3 = 72, 36, 18, 9, 4.5 (half up)
-        assert_eq!(commercial(Density::Low), [Some(72), Some(36), Some(18), Some(9), Some(5)]);
+        // 24 * 3 / 2 = 36, 18, 9, 4.5 (half up), 2.25
+        assert_eq!(commercial(Density::Low), [Some(36), Some(18), Some(9), Some(5), Some(2)]);
         // High at 1:8 is today's slot count for every zone and size.
         for (zone, nominal, floors, nominal_floors) in [
             (ZoneKind::Commercial, 24, 12, 12),
