@@ -435,6 +435,37 @@ impl GrowableSite {
     pub fn initial_form(&self) -> Option<GrowableFormFit> {
         self.initial_form
     }
+
+    /// Agent slots, housing or jobs, this site gets when placed at its initial form. Placement can
+    /// realize more floors on a higher land value band, so this is the lower bound.
+    pub fn planned_slots(&self, scale: PopulationScale) -> u32 {
+        let legacy = self
+            .home
+            .map_or_else(|| self.company.map_or(0, |company| company.n_workers), |home| home.capacity);
+        let (Some(profile), Some(fit)) = (self.profile, self.initial_form) else {
+            return legacy;
+        };
+        let (Some(nominal), Some(floors)) = (
+            profile.nominal_floors(1),
+            realized_floors(profile, self.zone.density, 1, fit.form(), 0),
+        ) else {
+            return legacy;
+        };
+        if self.home.is_some() {
+            home_slots(
+                self.zone.density,
+                1,
+                floors,
+                self.zone.kind == ZoneKind::MixedUse,
+                scale,
+            )
+        } else {
+            self.company.and_then(|company| {
+                firm_slots(self.zone.kind, self.zone.density, company.n_workers, floors, nominal, scale)
+            })
+        }
+        .unwrap_or(legacy)
+    }
 }
 
 pub fn growable_for_lot(
@@ -1067,6 +1098,55 @@ mod tests {
         let map = test.g.map();
         assert!(map.get(old).is_some());
         assert!(map.get(live).is_none());
+    }
+
+    #[test]
+    fn towercap_planned_slots_are_the_placed_slots_at_the_base_value_band() {
+        let mut test = street();
+        test.g.map_mut().update();
+        let zone = ZoneCell {
+            kind: ZoneKind::Residential,
+            density: Density::High,
+        };
+        let (plan, site, legacy) = {
+            let map = test.g.map();
+            let mut site =
+                check_growable_lot(&map, map.get(front_lot(&test.g)).unwrap(), zone).unwrap();
+            let mut legacy = site;
+            legacy.profile = None;
+            legacy.initial_form = None;
+            let profile = GrowableMassing {
+                style: prototypes::GrowableMassingStyle::Tower,
+                floors_by_level: [12, 15, 18, 21, 24],
+                max_floors: 28,
+                min_plot_width_m: 20.0,
+                min_plot_depth_m: 20.0,
+            };
+            site.profile = Some(profile);
+            site.initial_form = Some(initial_form(&map, site, profile, 0).unwrap());
+            (
+                prepare_site(&map, site, 0, PopulationScale::REALISTIC).unwrap(),
+                site,
+                legacy,
+            )
+        };
+        let placed = test.g.commit_prepared_growable(plan).unwrap();
+        let floors = test.g.growable_summary(placed.building).unwrap().floors;
+        assert_eq!(site.planned_slots(PopulationScale::REALISTIC), placed.housing_slots);
+        for n in PopulationScale::PRESETS {
+            let scale = PopulationScale::try_new(n).unwrap();
+            assert_eq!(
+                site.planned_slots(scale),
+                housing_slots(design_residents(Density::High, 1, floors, false).unwrap(), scale),
+                "1:{n}"
+            );
+        }
+        // A site without a massing profile keeps its prototype capacity at every ratio.
+        let nominal = legacy.home.unwrap().capacity;
+        for n in PopulationScale::PRESETS {
+            let scale = PopulationScale::try_new(n).unwrap();
+            assert_eq!(legacy.planned_slots(scale), nominal, "legacy 1:{n}");
+        }
     }
 
     #[test]

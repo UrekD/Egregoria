@@ -2198,12 +2198,12 @@ mod tests {
                     towercap_firm(sim, ZoneKind::Industrial, Density::Low, 280.0);
                 // A firm sized at 1:1 keeps its slots when the ratio is raised later.
                 let old_planned = sim.world.companies[old_firm].comp.max_workers;
-                assert_eq!((reference, old_planned), (18, 27));
+                assert_eq!((reference, old_planned), (18, 54));
                 set_scale(sim, 16);
                 let (_, new_firm, new_reference) =
                     towercap_firm(sim, ZoneKind::Industrial, Density::Low, 440.0);
                 assert_eq!(new_reference, reference);
-                assert_eq!(sim.world.companies[new_firm].comp.max_workers, 2);
+                assert_eq!(sim.world.companies[new_firm].comp.max_workers, 3);
 
                 let batch = f64::from(
                     sim.world.companies[old_firm]
@@ -2228,11 +2228,11 @@ mod tests {
                     f64::from(sim.world.companies[firm].comp.progress) * batch
                 };
                 // Output per tick is filled / reference, capped, whatever the firm's own slots.
-                for (workers, expected) in [(27, 1.5), (18, 1.0), (9, 0.5), (2, 2.0 / 18.0)] {
+                for (workers, expected) in [(54, 3.0), (18, 1.0), (9, 0.5), (2, 2.0 / 18.0)] {
                     let got = produced(sim, old_firm, workers);
                     assert!((got - expected).abs() < 1e-4, "{workers} workers: {got}");
                 }
-                for workers in 1..=2 {
+                for workers in 1..=3 {
                     let new = produced(sim, new_firm, workers);
                     let old = produced(sim, old_firm, workers);
                     assert!((new - old).abs() < 1e-4, "{workers} workers: {new} vs {old}");
