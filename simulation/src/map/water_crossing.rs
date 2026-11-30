@@ -21,6 +21,9 @@ const RAMP_GRADE: f32 = MAX_SLOPE - 0.01;
 pub enum ConnectionError {
     InvalidEndpoint,
     RoundaboutRailConflict,
+    /// The ring is too small for the roads that meet at the junction: the least
+    /// radius in whole metres that is not, or zero when the tool offers none.
+    RoundaboutTooSmall(u16),
     OutOfBounds,
     Grade,
     WetAnchor(WaterTileCoord),
@@ -38,6 +41,16 @@ impl fmt::Display for ConnectionError {
         if let Self::LandDenied(reason) = self {
             return write!(f, "Land edit denied: {reason:?}");
         }
+        if let Self::RoundaboutTooSmall(radius) = self {
+            return if *radius == 0 {
+                f.write_str("No roundabout radius fits this many roads")
+            } else {
+                write!(
+                    f,
+                    "A roundabout with this many roads needs a radius of at least {radius} m"
+                )
+            };
+        }
         f.write_str(match self {
             Self::OccupiedServiceAccess => "The road supports an occupied fire service bay",
             Self::InvalidEndpoint => "Invalid road or rail endpoint",
@@ -50,7 +63,7 @@ impl fmt::Display for ConnectionError {
             Self::WetJunction(_) => "The junction extends over water without enough clearance",
             Self::WorkLimit => "The crossing exceeds the water work limit",
             Self::Stale => "The road network or water changed during placement",
-            Self::LandDenied(_) => unreachable!(),
+            Self::LandDenied(_) | Self::RoundaboutTooSmall(_) => unreachable!(),
         })
     }
 }

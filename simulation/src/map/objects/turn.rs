@@ -287,6 +287,50 @@ impl RoundaboutGeometry {
         true
     }
 
+    /// The least distance between a lane's entry path and a lane's exit path,
+    /// where the paths are the track of a body that reaches `body` metres to
+    /// either side of the point it is at. Vehicles that pass where two paths
+    /// come closer than their bodies are wide cannot do so.
+    pub(crate) fn path_clearance<'a>(turns: impl Iterator<Item = &'a Turn>, body: f32) -> f32 {
+        let mut entries = BTreeSet::new();
+        let mut exits = BTreeSet::new();
+        let mut entry_paths = Vec::new();
+        let mut exit_paths = Vec::new();
+        let track = |points: &[Vec3]| {
+            points
+                .windows(2)
+                .map(|pair| {
+                    let (from, to) = (pair[0].xy(), pair[1].xy());
+                    let reach = (to - from).try_normalize().unwrap_or(Vec2::X) * body;
+                    Segment::new(from - reach, from + reach)
+                })
+                .collect::<Vec<_>>()
+        };
+        for turn in turns.filter(|turn| turn.kind == TurnKind::Driving) {
+            let points = turn.points.as_slice();
+            if points.len() <= TRANSITION_STEPS {
+                continue;
+            }
+            if entries.insert(turn.id.src) {
+                entry_paths.push(track(&points[..=TRANSITION_STEPS]));
+            }
+            if exits.insert(turn.id.dst) {
+                exit_paths.push(track(&points[points.len() - TRANSITION_STEPS - 1..]));
+            }
+        }
+        let mut least = f32::MAX;
+        for entry in &entry_paths {
+            for exit in &exit_paths {
+                for a in entry {
+                    for b in exit {
+                        least = least.min(a.distance(b));
+                    }
+                }
+            }
+        }
+        least
+    }
+
     pub fn curb_radius(self) -> f32 {
         self.radius + 4.0
     }
