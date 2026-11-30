@@ -856,8 +856,9 @@ fn routing_changed(
                         )
                     };
                     let mut stats = resources.write::<crate::map_dynamic::transit::JourneyStats>();
-                    // A trip that waited out its deadline is planned without transit.
-                    if !stats.search_expired(id, now) {
+                    // A trip that waited out its deadline is planned without transit, and so
+                    // is one that starts or ends nowhere: no search can say where to board.
+                    if origin.is_finite() && pos.is_finite() && !stats.search_expired(id, now) {
                         let (mut pending, resuming) =
                             stats.take_search(id, now, transit.revision, origin, pos);
                         // A resumed search spends its own allotment only; what it

@@ -291,8 +291,17 @@ pub fn angle_lerp(src: Vec2, dst: Vec2, ang_amount: f32) -> Vec2 {
 
 #[inline]
 pub fn angle_lerpxy(src: Vec3, dst: Vec3, ang_amount: f32) -> Vec3 {
-    let m = dst.xy().mag();
-    let lerped = angle_lerp(src.xy() / m, dst.xy() / m, ang_amount);
+    let (src_xy, dst_xy) = (src.xy(), dst.xy());
+    let m = dst_xy.mag();
+    // Aimed straight up or down there is no direction to turn to: keep the heading.
+    if !(m > f32::EPSILON) {
+        return src_xy.z(dst.z);
+    }
+    let lerped = angle_lerp(src_xy / m, dst_xy / m, ang_amount);
+    // A heading with no horizontal part has none to turn from: take the new one.
+    if lerped.x.is_nan() {
+        return dst;
+    }
     (lerped * m).z(dst.z)
 }
 
@@ -372,5 +381,33 @@ impl flat_spatial::AABB for AABB3 {
     #[inline]
     fn intersects(&self, b: &Self) -> bool {
         <AABB3 as Intersect3<AABB3>>::intersects(self, b)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn angle_lerpxy_turns_towards_a_horizontal_heading() {
+        let turned = angle_lerpxy(Vec3::X, Vec3::Y, 0.1);
+        assert!(turned.is_finite() && turned.x > 0.0 && turned.y > 0.0);
+        assert_eq!(turned.z, 0.0);
+        let near = Vec3::new(0.96, 0.28, 0.5);
+        assert!(angle_lerpxy(Vec3::X, near, 0.5).is_close(near, 1e-5));
+    }
+
+    #[test]
+    fn angle_lerpxy_keeps_its_heading_when_aimed_straight_up_or_down() {
+        for aim in [Vec3::Z, -Vec3::Z] {
+            let held = angle_lerpxy(Vec3::X, aim, 0.1);
+            assert_eq!(held, Vec3::new(1.0, 0.0, aim.z));
+        }
+    }
+
+    #[test]
+    fn angle_lerpxy_takes_the_new_heading_from_one_with_no_horizontal_part() {
+        let dst = Vec3::new(0.6, 0.0, 0.8);
+        assert_eq!(angle_lerpxy(Vec3::Z, dst, 0.1), dst);
     }
 }
