@@ -463,7 +463,10 @@ pub fn company_system(world: &mut World, res: &mut Resources) {
             .driver
             .is_some_and(|driver| staffing.is_absent(&world.humans, &world.vehicles, c, driver));
         if proto.kind == CompanyKind::Factory
-            && (c.comp.driver.is_none() || c.comp.trucks.len() > 1 || late_driver)
+            && (c.comp.driver.is_none()
+                || proto.n_trucks > 1
+                || c.comp.trucks.len() > 1
+                || late_driver)
         {
             let driver = assign_fleet_drivers(c, &mut world.humans, &world.vehicles, &staffing);
             c.comp.driver = c.comp.driver.or(driver);

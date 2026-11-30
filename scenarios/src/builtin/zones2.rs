@@ -869,10 +869,12 @@ fn verify_mixed_frontage_replay(live: &mut ScenarioCtx, root: &Path) -> Result<(
     let mut resumed = ScenarioCtx::from_sim(loaded);
 
     let cuts: Vec<_> = roads.into_iter().map(WorldCommand::MapRemoveRoad).collect();
-    // The hourly residence update can settle orphans two ticks before growth.
-    let before_rehousing = DEMAND_INTERVAL_TICKS
-        - (live.sim.get_tick() + 1) % DEMAND_INTERVAL_TICKS
-        - REHOUSING_LEAD_TICKS;
+    // The hourly residence update can settle orphans two ticks before the growth
+    // pass on the hour. Any other growth pass settles them on its own tick, and
+    // the replacement homes must not wait there long enough for newcomers.
+    let to_growth = DEMAND_INTERVAL_TICKS - (live.sim.get_tick() + 1) % DEMAND_INTERVAL_TICKS;
+    let hourly = (live.sim.get_tick() + 1 + to_growth) % TICKS_PER_HOUR == 0;
+    let before_rehousing = to_growth - if hourly { REHOUSING_LEAD_TICKS } else { 0 };
     for run in [&mut *live, &mut resumed] {
         run_teardown_batch(run, &cuts, 1)?;
         run.run_ticks(before_rehousing - 1);

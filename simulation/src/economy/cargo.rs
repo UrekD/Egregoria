@@ -95,10 +95,8 @@ const FREIGHT_DAYS_KEPT: u64 = 8;
 const LOAD_STALL_TICKS: u64 = 60 * TICKS_PER_MINUTE;
 const STALL_DISTANCE: f32 = 5.0;
 /// Import units one freight train call unloads at a station.
-/// A supplier whose cargo has waited this long for a truck and that cannot book
-/// another departure counts as starved.
-const FLEET_QUEUE_DELAY: u64 = TICKS_PER_HOUR;
-/// A supplier starved for this long gets another truck.
+/// A supplier that cannot book another departure gets one more truck for every
+/// time this long its oldest cargo has waited for one.
 const FLEET_STARVATION: u64 = 3 * TICKS_PER_HOUR;
 /// Fleets grow to this many times the trucks their prototype configures.
 const FLEET_GROWTH_FACTOR: usize = 3;
@@ -485,9 +483,6 @@ pub struct CargoBook {
     // Sources that had stock to ship but no free departure in the last match.
     #[serde(skip)]
     source_starved: BTreeSet<Endpoint>,
-    // Since when each source has been starved at every match.
-    #[serde(skip)]
-    starved_since: BTreeMap<Endpoint, u64>,
     // Saved as its own `cargo_progress` entry so the book's encoding is unchanged.
     #[serde(skip)]
     pub(crate) progress: BTreeMap<LoadId, LoadProgress>,
@@ -525,7 +520,6 @@ impl Default for CargoBook {
             truck_starved: BTreeSet::new(),
             export_access: BTreeMap::new(),
             source_starved: BTreeSet::new(),
-            starved_since: BTreeMap::new(),
             activity: BTreeMap::new(),
             progress: BTreeMap::new(),
             topology_edited: false,
@@ -1532,7 +1526,10 @@ fn assigned_drivers(
 ) -> impl Iterator<Item = (HumanID, VehicleID)> + '_ {
     let entity = &world.companies[company];
     let proto = entity.comp.proto.prototype();
-    let drivers = if proto.storage.is_some() || entity.comp.trucks.len() > 1 {
+    let drivers = if proto.storage.is_some()
+        || proto.n_trucks > 1
+        || entity.comp.trucks.len() > 1
+    {
         entity.workers.0.as_slice()
     } else {
         entity.comp.driver.as_slice()
@@ -1591,6 +1588,7 @@ fn owns_assignment(
         let proto = entity.comp.proto.prototype();
         (entity.comp.driver == Some(driver)
             || proto.storage.is_some()
+            || proto.n_trucks > 1
             || entity.comp.trucks.len() > 1)
             && driver_truck(world, source, company, driver) == Some(truck)
     })
@@ -3168,6 +3166,7 @@ pub(crate) fn cancel_removed(sim: &mut Simulation, removal: CargoRemoval) {
                     world.companies.get(company).is_some_and(|entity| {
                         let proto = entity.comp.proto.prototype();
                         proto.storage.is_none()
+                            && proto.n_trucks == 1
                             && entity.comp.trucks.len() <= 1
                             && (matches!(removal, CargoRemoval::Driver(driver)
                                 if entity.comp.driver == Some(driver))
@@ -4231,43 +4230,54 @@ fn record_warehouse_activity(
     }
 }
 
-/// Tracks how long each source has been unable to book a departure, and gives
-/// the ones starved for [`FLEET_STARVATION`] another truck while a worker is
-/// left to drive it. Fleets stop at [`FLEET_GROWTH_FACTOR`] times their
-/// configured size.
+/// Gives a source that cannot book another departure one more truck for every
+/// [`FLEET_STARVATION`] its oldest cargo has waited for one while a driver was
+/// on shift, as long as a worker is left to drive it. Fleets stop at [`FLEET_GROWTH_FACTOR`] times their
+/// configured size. Only saved state decides: the cargo's age, not a timer.
+/// Trucks a source should have once its oldest cargo has waited `waited` ticks.
+fn fleet_target(configured: usize, waited: u64) -> usize {
+    (configured + (waited / FLEET_STARVATION) as usize).min(configured * FLEET_GROWTH_FACTOR)
+}
+
+/// Game seconds the driver's shift has run, if it is on now.
+fn shift_elapsed(work: &crate::souls::desire::Work, time: &GameTime) -> Option<i32> {
+    let now = time.daytime.gamesec();
+    if !work.work_inter.is_active(&time.daytime) {
+        return None;
+    }
+    let (mut ran, mut over) = (0, 12 * SECONDS_PER_HOUR + 1);
+    while over - ran > 1 {
+        let middle = (ran + over) / 2;
+        if work.work_inter.is_active(&DayTime::new(now - middle)) {
+            ran = middle;
+        } else {
+            over = middle;
+        }
+    }
+    Some(ran)
+}
+
 fn grow_starved_fleets(
-    book: &mut CargoBook,
+    book: &CargoBook,
     world: &World,
     resources: &Resources,
     map: &Map,
     now: u64,
 ) {
-    // Cargo that has waited for a truck shows the fleet is the bottleneck. A refusal alone
-    // can be a booking limit reached for a moment, or a driver at the end of a shift.
-    let mut waiting = BTreeMap::<Endpoint, u64>::new();
-    for shipment in book.shipments.values() {
-        let since = waiting
+    let time = resources.read::<GameTime>();
+    let mut oldest = BTreeMap::<Endpoint, u64>::new();
+    for shipment in book
+        .shipments
+        .values()
+        .filter(|shipment| book.source_starved.contains(&shipment.source))
+    {
+        let since = oldest
             .entry(shipment.source)
             .or_insert(shipment.reserved_at);
         *since = (*since).min(shipment.reserved_at);
     }
-    let starved: BTreeSet<_> = book
-        .source_starved
-        .iter()
-        .copied()
-        .filter(|source| {
-            waiting
-                .get(source)
-                .is_some_and(|&at| now >= at + FLEET_QUEUE_DELAY)
-        })
-        .collect();
-    book.starved_since
-        .retain(|source, _| starved.contains(source));
-    for &source in &starved {
-        book.starved_since.entry(source).or_insert(now);
-    }
     let commands = resources.read::<ParCommandBuffer<CompanyEnt>>();
-    for (&source, since) in &mut book.starved_since {
+    for (source, since) in oldest {
         let SoulID::GoodsCompany(company) = source.soul else {
             continue;
         };
@@ -4277,21 +4287,23 @@ fn grow_starved_fleets(
         ) else {
             continue;
         };
-        let proto = entity.comp.proto.prototype();
+        let configured = entity.comp.proto.prototype().n_trucks as usize;
         let fleet = entity
             .comp
             .trucks
             .iter()
             .filter(|&&truck| world.vehicles.contains_key(truck))
             .count();
-        if now < *since + FLEET_STARVATION
-            || fleet == 0
-            || fleet >= proto.n_trucks as usize * FLEET_GROWTH_FACTOR
-            || fleet >= entity.workers.0.len()
-        {
+        // Cargo booked at night waits for the morning shift, not for a truck. Only
+        // the time a driver has been on shift counts.
+        let on_shift = assigned_drivers(world, source, company)
+            .filter_map(|(driver, _)| shift_elapsed(world.humans[driver].work.as_ref()?, &time))
+            .max()
+            .map_or(0, |seconds| game_secs_to_ticks(seconds as u64));
+        let target = fleet_target(configured, now.saturating_sub(since).min(on_shift));
+        if fleet == 0 || fleet >= target || fleet >= entity.workers.0.len() {
             continue;
         }
-        *since = now;
         commands.exec_ent(company, move |sim| {
             if !sim.world.companies.contains_key(company) {
                 return;
@@ -5888,13 +5900,12 @@ mod lifecycle_tests {
         // The first match books the plant's order; the next ones are refused.
         match_and_apply(&mut f, FREIGHT_MATCH_INTERVAL);
         match_and_apply(&mut f, 2 * TICKS_PER_HOUR);
+        assert_eq!(fleet(&f), 1, "cargo has waited under three hours");
         match_and_apply(&mut f, 4 * TICKS_PER_HOUR);
-        assert_eq!(fleet(&f), 1, "starved for under three hours");
-        match_and_apply(&mut f, 6 * TICKS_PER_HOUR);
         assert_eq!(fleet(&f), 2);
 
         // The spare worker drives it.
-        f.at_tick(6 * TICKS_PER_HOUR);
+        f.at_tick(4 * TICKS_PER_HOUR);
         run_company_system(&mut f);
         let new_truck = f.ctx.g.world().companies[match f.source.soul {
             SoulID::GoodsCompany(company) => company,
@@ -5927,6 +5938,26 @@ mod lifecycle_tests {
     }
 
     #[test]
+    fn freight3_fleet_growth_does_not_depend_on_unsaved_state() {
+        use crate::world::CompanyEnt;
+        let mut f = Fixture::new();
+        add_worker(&mut f, vec2(100.0, 300.0), false);
+        starve_the_mine(&mut f);
+        match_and_apply(&mut f, FREIGHT_MATCH_INTERVAL);
+        match_and_apply(&mut f, 2 * TICKS_PER_HOUR);
+        // A save made while the mine is starved resumes to the same fleet.
+        let mut resumed: Simulation = Bincode::decode(&Bincode::encode(&f.ctx.g).unwrap()).unwrap();
+        match_and_apply(&mut f, 4 * TICKS_PER_HOUR);
+        update_sim(&mut resumed, 4 * TICKS_PER_HOUR);
+        ParCommandBuffer::<CompanyEnt>::apply(&mut resumed);
+        let SoulID::GoodsCompany(mine) = f.source.soul else {
+            unreachable!()
+        };
+        assert_eq!(fleet(&f), 2);
+        assert_eq!(resumed.world().companies[mine].comp.trucks.len(), fleet(&f));
+    }
+
+    #[test]
     fn freight3_a_refusal_without_waiting_cargo_does_not_grow_the_fleet() {
         let mut f = Fixture::new();
         add_worker(&mut f, vec2(100.0, 300.0), false);
@@ -5950,30 +5981,49 @@ mod lifecycle_tests {
     }
 
     #[test]
-    fn freight3_fleets_stop_growing_at_three_times_the_configured_trucks() {
+    fn freight3_the_fleet_target_follows_the_wait_and_stops_at_three_times() {
+        for (configured, waited, target) in [
+            (1, 0, 1),
+            (1, FLEET_STARVATION - 1, 1),
+            (1, FLEET_STARVATION, 2),
+            (1, 2 * FLEET_STARVATION, 3),
+            (1, 9 * FLEET_STARVATION, 3),
+            (2, FLEET_STARVATION, 3),
+            (2, 9 * FLEET_STARVATION, 6),
+        ] {
+            assert_eq!(
+                fleet_target(configured, waited),
+                target,
+                "{configured} {waited}"
+            );
+        }
+    }
+
+    #[test]
+    fn freight3_cargo_that_waited_through_the_night_does_not_grow_the_fleet() {
         let mut f = Fixture::new();
-        let short_shift = RecTimeInterval::new((8, 0), (8, 2));
-        for _ in 0..5 {
-            let spare = add_worker(&mut f, vec2(100.0, 300.0), false);
-            f.ctx.g.world_mut_unchecked().edit_human(spare, |human| {
-                human.work.as_mut().unwrap().work_inter = short_shift;
-            });
-        }
+        add_worker(&mut f, vec2(100.0, 300.0), false);
         starve_the_mine(&mut f);
-        // The plant's bookings fill the mine's departures, then every driver goes off duty.
-        match_and_apply(&mut f, FREIGHT_MATCH_INTERVAL);
         f.ctx.g.world_mut_unchecked().edit_human(f.driver, |human| {
-            human.work.as_mut().unwrap().work_inter = short_shift;
+            human.work.as_mut().unwrap().work_inter = RecTimeInterval::new((8, 0), (18, 0));
         });
-        let configured = prototypes::try_prototype(GoodsCompanyID::new("coal-mine"))
-            .unwrap()
-            .n_trucks as usize;
-        for hours in 1..=20 {
-            f.at_tick(hours * TICKS_PER_HOUR);
-            run_company_system(&mut f);
-            match_and_apply(&mut f, hours * TICKS_PER_HOUR);
-        }
-        assert_eq!(fleet(&f), 3 * configured);
+        // The plant's order is booked late in the shift and waits out the night.
+        match_and_apply(&mut f, 9 * TICKS_PER_HOUR);
+        match_and_apply(&mut f, 9 * TICKS_PER_HOUR + FREIGHT_MATCH_INTERVAL);
+        match_and_apply(&mut f, 21 * TICKS_PER_HOUR);
+        match_and_apply(&mut f, 21 * TICKS_PER_HOUR + FREIGHT_MATCH_INTERVAL);
+        assert!(f
+            .ctx
+            .g
+            .read::<CargoBook>()
+            .source_starved
+            .contains(&f.source));
+        // Ten minutes into the next shift the cargo has waited all night, but not for a truck.
+        match_and_apply(&mut f, 24 * TICKS_PER_HOUR + 10 * TICKS_PER_MINUTE);
+        assert_eq!(fleet(&f), 1);
+        // Three hours into the shift it has.
+        match_and_apply(&mut f, 27 * TICKS_PER_HOUR + 15 * TICKS_PER_MINUTE);
+        assert_eq!(fleet(&f), 2);
     }
 
     #[test]
