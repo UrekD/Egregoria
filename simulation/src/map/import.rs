@@ -308,6 +308,14 @@ fn import_network(map: &mut Map, city: &ImportedCity) -> Result<ImportedNetwork,
         &junctions.values().copied().collect::<Vec<_>>(),
         &roads.values().copied().collect::<Vec<_>>(),
     );
+    // A ring that the roads' mouths leave smaller than the road tool would build
+    // for its arms locks under traffic: it stays an ordinary junction.
+    for (&key, &id) in &junctions {
+        if map.intersections[id].has_undersized_ring(&map.roads) {
+            map.try_update_intersection(id, |junction| junction.turn_policy.roundabout = None)
+                .map_err(|error| format!("could not drop undersized ring {key}: {error:?}"))?;
+        }
+    }
     let short_lanes = validate_geometry(map, &roads, &junctions)?;
     for (&index, &road) in &roads {
         if city.links[index].frontage {

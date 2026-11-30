@@ -4364,3 +4364,50 @@ fn roadtools_roundabout_preserves_a_saved_claim_at_the_exit_mouth() {
     assert_eq!(prepare(&mut loaded).denial(conflict), None);
     assert!(!loaded.read::<JunctionAdmission>().crossing_turn(turn));
 }
+
+/// Loads `ctx` back from its encoded form.
+fn reloaded(ctx: &mut TestCtx) -> Simulation {
+    ctx.g.write::<crate::Replay>().registry = Some(prototypes::prototypes().fingerprint());
+    let bytes = Bincode::encode(&ctx.g).unwrap();
+    Bincode::decode::<Simulation>(&bytes).unwrap()
+}
+
+#[test]
+fn a_loaded_ring_below_the_policy_minimum_is_an_ordinary_junction() {
+    // The Lesce Town ring: 7.9 m round four arms, where the road tool asks 16 m.
+    let (mut small, junction, _) = roundabout_fixture(&[0.0, 90.0, 180.0, 270.0], 7.9, false);
+    {
+        let map = small.g.map();
+        assert!(map.get(junction).unwrap().roundabout_geometry().is_some());
+        assert!(map.is_yield_roundabout(junction));
+    }
+    let loaded = reloaded(&mut small);
+    let map = loaded.map();
+    let inter = map.get(junction).unwrap();
+    assert!(inter.roundabout_geometry().is_none(), "ring kept its geometry");
+    assert!(!inter.is_roundabout());
+    assert!(inter.turn_policy.roundabout.is_none());
+    assert!(!map.is_yield_roundabout(junction));
+    assert!(inter.turns().len() > 0);
+    assert!(
+        inter.turns().all(|turn| turn.points.iter().all(|p| p.is_finite())),
+        "the junction's turns were not rebuilt"
+    );
+}
+
+#[test]
+fn a_loaded_ring_at_the_policy_minimum_stays_a_ring() {
+    for (directions, radius) in [
+        (&[0.0, 90.0, 180.0, 270.0][..], 16.0),
+        (&[0.0, 72.0, 144.0, 216.0, 288.0][..], 21.0),
+    ] {
+        let (mut ctx, junction, _) = roundabout_fixture(directions, radius, false);
+        assert!(ctx.g.map().get(junction).unwrap().roundabout_geometry().is_some());
+        let loaded = reloaded(&mut ctx);
+        let map = loaded.map();
+        let inter = map.get(junction).unwrap();
+        assert!(inter.roundabout_geometry().is_some(), "{} arms r{radius}", directions.len());
+        assert!(map.is_yield_roundabout(junction));
+        assert_eq!(inter.turn_policy.roundabout.map(|policy| policy.radius), Some(radius));
+    }
+}

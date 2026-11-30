@@ -1,6 +1,6 @@
 use crate::map::{
     Intersections, LaneID, LaneKind, Lanes, LightPolicy, Road, RoadID, Roads, RoundaboutGeometry,
-    SpatialMap, TraverseDirection, Turn, TurnID, TurnPolicy,
+    RoundaboutPolicy, SpatialMap, TraverseDirection, Turn, TurnID, TurnPolicy,
 };
 use geom::{pseudo_angle, Circle, Ray};
 use geom::{Vec2, Vec3};
@@ -420,6 +420,16 @@ impl Intersection {
             ));
         }
         max_inter
+    }
+
+    /// Whether the ring asked for here, once the roads' mouths have clipped it,
+    /// is smaller than the road tool would build for the roads that meet.
+    pub(in crate::map) fn has_undersized_ring(&self, roads: &Roads) -> bool {
+        self.is_roundabout()
+            && RoundaboutGeometry::new(self, roads).is_some_and(|ring| {
+                RoundaboutPolicy::min_radius(self.roads.len())
+                    .is_none_or(|minimum| ring.radius < minimum)
+            })
     }
 
     pub fn is_roundabout(&self) -> bool {
