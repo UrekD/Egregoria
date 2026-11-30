@@ -285,12 +285,15 @@ impl TruckLoad {
         self.departed_at + legs * DELIVERY_EXPIRY + if on_foot { WALKING_GRACE } else { 0 }
     }
 
-    /// A collected load the truck has taken from the source: it heads for the
-    /// destination or is inside it. The source no longer matters to the trip.
+    /// A collected load the truck has taken from the source: its driver has
+    /// finished `Collect`, and so heads for the destination or is inside it.
+    /// The source no longer matters to the trip. The decision, not the route,
+    /// says so: the route still leads to the source until the next decision.
     fn picked_up_by(&self, human: &HumanEnt, collecting: bool) -> bool {
         collecting
             && self.used_truck
-            && (human.router.target_dest == Some(Destination::Building(self.destination()))
+            && (!human.decision.kind.collects_at(self.source())
+                || human.router.target_dest == Some(Destination::Building(self.destination()))
                 || human.location == Location::Building(self.destination()))
     }
 
@@ -1683,6 +1686,22 @@ fn assigned_driver(
     assigned_drivers(world, source, company).next()
 }
 
+/// Whether the booking's destination is a depot with a driver, other than the
+/// one being removed, to collect it from a source that cannot send it.
+fn depot_collects(world: &World, shipment: &Shipment, removed: Option<CargoRemoval>) -> bool {
+    let SoulID::GoodsCompany(depot) = shipment.destination.soul else {
+        return false;
+    };
+    let Some(entity) = world.companies.get(depot) else {
+        return false;
+    };
+    entity.comp.proto.prototype().storage.is_some()
+        && assigned_drivers(world, shipment.destination, depot).any(|(driver, truck)| {
+            !matches!(removed, Some(CargoRemoval::Driver(gone)) if gone == driver)
+                && !matches!(removed, Some(CargoRemoval::Truck(gone)) if gone == truck)
+        })
+}
+
 fn can_start_delivery(
     world: &World,
     time: &GameTime,
@@ -1957,14 +1976,32 @@ impl DepartureQueue {
             .collect();
         earlier.sort_unstable_by_key(|route| route.order);
         let mut windows = self.windows.clone();
+        let (mut earlier_departures, mut earlier_routine) = (0, 0);
         for route in earlier {
-            Self::plan(
+            let planned = Self::plan(
                 &mut windows,
                 route.trip_ticks,
                 route.units.div_ceil(self.capacity),
             );
+            earlier_departures += planned;
+            if !route.surplus {
+                earlier_routine += planned;
+            }
         }
-        let planned = Self::plan(&mut windows, trip_ticks, target.div_ceil(self.capacity));
+        let mut departures = target.div_ceil(self.capacity);
+        if !surplus {
+            // A short window counts as a full one in the quotas but can set out
+            // fewer times. Recipes get their share of the departures that exist.
+            let spare = Self::plan(&mut windows.clone(), trip_ticks, u32::MAX);
+            let share = ((earlier_departures + spare) * DEPARTURES_PER_DRIVER)
+                .div_ceil(DEPARTURES_PER_DRIVER + SURPLUS_DEPARTURES_PER_DRIVER);
+            departures = departures.min(
+                share
+                    .min(self.departure_limit())
+                    .saturating_sub(earlier_routine),
+            );
+        }
+        let planned = Self::plan(&mut windows, trip_ticks, departures);
         let total = target.min(planned.saturating_mul(self.capacity));
         let units = total.saturating_sub(queued);
         if units == 0 {
@@ -2021,6 +2058,10 @@ struct Pullers {
 /// A warehouse's own truck sent to load at a supplier.
 struct PullTrip {
     trip_ticks: u64,
+    /// The depot was refilling when the trip was planned. The match clears that
+    /// once the trip fills the shelf to its high watermark; a trip that does not
+    /// start gives the units back, and the depot must keep refilling.
+    restocking: bool,
     items: BTreeMap<ItemID, u32>,
     /// Observed bookings the load takes units from.
     portions: Vec<(ShipmentId, u32)>,
@@ -2132,6 +2173,8 @@ impl Matching<'_> {
                 key,
                 PullTrip {
                     trip_ticks,
+                    restocking: matches!(warehouse.soul, SoulID::GoodsCompany(depot)
+                        if self.book.restocking.contains(&depot)),
                     items: BTreeMap::new(),
                     portions: Vec::new(),
                 },
@@ -3117,6 +3160,7 @@ fn pull_waiting_shipments(
             source,
             trip: PullTrip {
                 trip_ticks,
+                restocking: false,
                 items,
                 portions,
             },
@@ -3185,14 +3229,61 @@ fn start_pulls(
             pull_drivers(&booked, world, &time, depot, company)
         });
         if drivers.is_empty() {
-            let mut market = resources.write::<Market>();
-            for (item, units) in trip.items {
-                market.produce(source.soul, item, units as i32);
+            {
+                let mut market = resources.write::<Market>();
+                for (&item, &units) in &trip.items {
+                    market.produce(source.soul, item, units as i32);
+                }
+            }
+            // Pulls from bookings are planned from the drivers that are left, so
+            // a driver is there for them. Were one to fail, the tracked
+            // bookings it took from could never finish: cancel them.
+            for (shipment, _) in &trip.portions {
+                if let Some(progress) = book.road_freight_tracking.shipments.get_mut(shipment) {
+                    progress.cancelled = true;
+                }
+            }
+            if trip.restocking {
+                keep_restocking(book, world, resources, depot);
             }
             continue;
         }
         let (driver, truck) = drivers.remove(0);
         launch_pull(book, world, now, depot, source, driver, truck, trip);
+    }
+}
+
+/// Puts a depot back to refilling when a pull that would have filled its shelf
+/// did not start and what it holds, with what is on its way, is still short of
+/// the high watermark.
+fn keep_restocking(book: &mut CargoBook, world: &World, resources: &Resources, depot: Endpoint) {
+    let SoulID::GoodsCompany(company) = depot.soul else {
+        return;
+    };
+    let Some(spec) = world
+        .companies
+        .get(company)
+        .and_then(|entity| entity.comp.proto.prototype().storage.as_ref())
+    else {
+        return;
+    };
+    let high = resources
+        .read::<FreightTrace>()
+        .depot_restock(company, spec)
+        .limits
+        .high;
+    let market = resources.read::<Market>();
+    let on_hand: u32 = stored_items(spec)
+        .into_iter()
+        .map(|item| self::on_hand(&market, depot, item))
+        .sum();
+    let incoming: u32 = book
+        .stock_for(depot.building)
+        .values()
+        .map(|stock| stock.incoming)
+        .sum();
+    if on_hand + incoming < high {
+        book.restocking.insert(company);
     }
 }
 
@@ -3211,6 +3302,7 @@ fn launch_pull(
         trip_ticks,
         items,
         portions,
+        ..
     } = trip;
     let load = LoadId(book.next_token());
     book.road_freight_tracking.loaded(load, truck, portions);
@@ -3707,7 +3799,9 @@ pub(crate) fn cancel_removed(sim: &mut Simulation, removal: CargoRemoval) {
                 SoulID::GoodsCompany(company) => {
                     world.companies.get(company).is_some_and(|entity| {
                         let proto = entity.comp.proto.prototype();
-                        proto.storage.is_none()
+                        // A depot's driver can still collect what the producer cannot send.
+                        !depot_collects(world, s, Some(removal))
+                            && proto.storage.is_none()
                             && proto.n_trucks == 1
                             && entity.comp.trucks.len() <= 1
                             && (matches!(removal, CargoRemoval::Driver(driver)
@@ -3991,16 +4085,22 @@ pub fn cargo_update(world: &mut World, resources: &mut Resources) {
     // check off-cycle where the uninterrupted one does not.
     let check_queued = match_due || topology_edited;
     // A source without a driver cannot send its booking, but a depot that has
-    // one collects stock booked for it.
+    // one collects stock booked for it, unless its trucks gave up on the road
+    // to the source and are cooling down.
+    let suspended = &book.suspended;
     let can_send = |shipment: &Shipment| {
         let SoulID::GoodsCompany(company) = shipment.source.soul else {
             return false;
         };
         assigned_driver(world, shipment.source, company).is_some()
-            || matches!(shipment.destination.soul, SoulID::GoodsCompany(depot)
-                if world.companies.get(depot).is_some_and(|entity| {
-                    entity.comp.proto.prototype().storage.is_some()
-                }) && assigned_driver(world, shipment.destination, depot).is_some())
+            || (depot_collects(world, shipment, None)
+                && !suspended
+                    .get(&(shipment.destination, shipment.source))
+                    .is_some_and(|route| {
+                        now < route.until
+                            && route.roads
+                                == connected_roads(&map, shipment.destination, shipment.source)
+                    }))
     };
     let mut shipments: BTreeSet<_> = book
         .shipments
@@ -5109,12 +5209,12 @@ mod lifecycle_tests {
     use super::*;
     use crate::economy::{DailyEconomyMetrics, FreightReceipt};
     use crate::map::{BuildingKind, Pathfinder};
-    use crate::map_dynamic::RouterError;
+    use crate::map_dynamic::{RouterError, RoutingStep};
     use crate::souls::desire::Work;
     use crate::souls::goods_company::company_soul;
     use crate::souls::human::spawn_human;
     use crate::tests::TestCtx;
-    use crate::{VehicleEnt, WorldCommand, INITIAL_TICK};
+    use crate::{HumanEnt, VehicleEnt, WorldCommand, INITIAL_TICK};
     use common::saveload::{Bincode, Encoder};
     use geom::{vec2, vec3, Vec2, OBB};
     use prototypes::{BuildingGen, GameTime, GoodsCompanyID, RecTimeInterval};
@@ -7068,6 +7168,50 @@ mod lifecycle_tests {
     }
 
     #[test]
+    fn freight6_a_pull_displaced_by_a_booking_leaves_the_depot_restocking() {
+        let mut f = Fixture::new();
+        let depot = warehouse(&mut f, "small-depot");
+        staff_depot(&mut f, depot);
+        let (plant, capacity) = (f.destination, depot_policy().capacity);
+        let SoulID::GoodsCompany(company) = depot.soul else {
+            unreachable!()
+        };
+        // The depot holds three truckloads and is refilling, one booked for a
+        // plant that does not need it yet. The booking keeps the depot's only
+        // driver at the dock, so the pull the shelf asks for never starts.
+        let input = fixture_input(&f.ctx.g, plant, Fixture::coal()).unwrap();
+        f.seed(200, input.target(mine_policy()) as i32 - capacity as i32);
+        f.ctx
+            .g
+            .write::<Market>()
+            .produce(depot.soul, Fixture::coal(), 3 * capacity as i32);
+        book_coal(&mut f, depot, plant, capacity);
+        f.ctx.g.write::<CargoBook>().restocking.insert(company);
+        mine_driver_is_late(&mut f);
+        f.update(FREIGHT_MATCH_INTERVAL);
+
+        let book = f.ctx.g.read::<CargoBook>();
+        assert!(book.loads.is_empty(), "no pull started");
+        assert_eq!(incoming(&f, depot.building, Fixture::coal()), 0);
+        assert_eq!(f.hand(f.source), 200, "the mine kept its stock");
+        let high = GoodsCompanyID::new("small-depot")
+            .prototype()
+            .storage
+            .as_ref()
+            .unwrap()
+            .high_water_units;
+        let held = f.hand(depot);
+        assert!(
+            (held as u32) < high,
+            "the shelf is below its high watermark ({held})"
+        );
+        assert!(
+            book.is_restocking(company),
+            "a pull that never started has not refilled the shelf"
+        );
+    }
+
+    #[test]
     fn freight5_a_pull_keeps_a_driver_for_the_depots_waiting_booking() {
         let (mut f, depot, puller, depot_truck) = pull_fixture();
         mine_driver_is_late(&mut f);
@@ -7196,6 +7340,150 @@ mod lifecycle_tests {
         assert_eq!(f.hand(mine), held, "the stock was debited once");
     }
 
+    /// Removes the mine's driver (or truck) the way the game does: through the
+    /// entity's drop hook, with the company still pointing at it.
+    fn remove_mine_worker(f: &mut Fixture, truck: bool) {
+        use crate::utils::par_command_buffer::ParCommandBuffer;
+        if truck {
+            f.ctx.g.read::<ParCommandBuffer<VehicleEnt>>().kill(f.truck);
+            ParCommandBuffer::<VehicleEnt>::apply(&mut f.ctx.g);
+        } else {
+            f.ctx.g.read::<ParCommandBuffer<HumanEnt>>().kill(f.driver);
+            ParCommandBuffer::<HumanEnt>::apply(&mut f.ctx.g);
+        }
+    }
+
+    fn booked_mine_loses_its_worker(truck: bool) {
+        let (mut f, depot, puller, depot_truck) = pull_fixture();
+        let capacity = depot_policy().capacity;
+        let mine = f.source;
+        // Above the low watermark: a fresh restock would not replace the booking.
+        f.ctx
+            .g
+            .write::<Market>()
+            .produce(depot.soul, Fixture::coal(), 40);
+        let booking = book_coal(&mut f, mine, depot, capacity);
+        depot_driver_is_away(&mut f, puller);
+        remove_mine_worker(&mut f, truck);
+        assert!(
+            f.ctx.g.read::<CargoBook>().shipments.contains_key(&booking),
+            "the removal keeps the booking a staffed depot can collect"
+        );
+        f.update(FREIGHT_MATCH_INTERVAL);
+        assert!(f.ctx.g.read::<CargoBook>().shipments.contains_key(&booking));
+
+        depot_driver_arrives(&mut f.ctx.g, puller, depot);
+        f.update(2 * FREIGHT_MATCH_INTERVAL);
+        assert_eq!(
+            f.ctx
+                .g
+                .read::<CargoBook>()
+                .manifest_for(depot_truck)
+                .map(TruckLoad::units),
+            Some(capacity)
+        );
+    }
+
+    #[test]
+    fn freight6_a_removed_mine_driver_keeps_the_booking_a_depot_collects() {
+        booked_mine_loses_its_worker(false);
+    }
+
+    #[test]
+    fn freight6_a_removed_mine_truck_keeps_the_booking_a_depot_collects() {
+        booked_mine_loses_its_worker(true);
+    }
+
+    #[test]
+    fn freight6_a_removed_mine_driver_still_cancels_what_only_it_could_send() {
+        let mut f = Fixture::new();
+        let plant = f.destination;
+        f.seed(300, 0);
+        f.update(FREIGHT_MATCH_INTERVAL);
+        assert!(!f.ctx.g.read::<CargoBook>().shipments.is_empty());
+        remove_mine_worker(&mut f, false);
+        let book = f.ctx.g.read::<CargoBook>();
+        assert!(
+            book.shipments.values().all(|s| s.destination != plant),
+            "a booking for a plant dies with the only driver that could send it"
+        );
+    }
+
+    #[test]
+    fn freight6_a_booking_waits_for_a_depot_only_while_its_pickup_leg_is_open() {
+        let (mut f, depot, puller, _) = pull_fixture();
+        let capacity = depot_policy().capacity;
+        let mine = f.source;
+        f.ctx
+            .g
+            .write::<Market>()
+            .produce(depot.soul, Fixture::coal(), 40);
+        let booking = book_coal(&mut f, mine, depot, capacity);
+        depot_driver_is_away(&mut f, puller);
+        remove_mine_driver(&mut f);
+        // The depot's trucks gave up on the road to the mine a while ago.
+        {
+            let map = f.ctx.g.map();
+            f.ctx
+                .g
+                .write::<CargoBook>()
+                .suspend_route(&map, depot, mine, 0);
+        }
+        f.update(FREIGHT_MATCH_INTERVAL);
+        let book = f.ctx.g.read::<CargoBook>();
+        assert!(
+            !book.shipments.contains_key(&booking),
+            "nobody can collect it while the leg cools down: the stock is released"
+        );
+    }
+
+    #[test]
+    fn freight6_a_pull_that_finds_no_driver_gives_back_the_stock_and_the_tracked_bookings() {
+        let (mut f, depot, puller, _) = pull_fixture();
+        depot_driver_is_away(&mut f, puller);
+        let mine = f.source;
+        let units = depot_policy().capacity;
+        let held = f.hand(mine);
+        // A booking the pull has already taken its units from.
+        let booking = ShipmentId(7);
+        {
+            let mut book = f.ctx.g.write::<CargoBook>();
+            book.road_freight_tracking
+                .shipments
+                .insert(booking, RoadShipmentProgress::default());
+            book.next_id = 8;
+        }
+        f.ctx
+            .g
+            .write::<Market>()
+            .produce(mine.soul, Fixture::coal(), -(units as i32));
+        let trip = PullTrip {
+            trip_ticks: 100,
+            restocking: false,
+            items: BTreeMap::from([(Fixture::coal(), units)]),
+            portions: vec![(booking, units)],
+        };
+        let (world, resources) = f.ctx.g.world_res();
+        let mut book = resources.write::<CargoBook>();
+        start_pulls(
+            &mut book,
+            world,
+            resources,
+            FREIGHT_MATCH_INTERVAL,
+            &BTreeSet::new(),
+            vec![PullOrder {
+                depot,
+                source: mine,
+                trip,
+            }],
+        );
+        let progress = book.road_shipment_progress(booking).unwrap();
+        assert!(progress.cancelled, "the booking is not left open for ever");
+        assert!(book.loads.is_empty());
+        drop(book);
+        assert_eq!(f.hand(mine), held, "the supplier has its stock back");
+    }
+
     #[test]
     fn freight5_routine_orders_leave_the_surplus_departure_when_a_driver_cannot_depart() {
         let mut f = Fixture::new();
@@ -7212,6 +7500,49 @@ mod lifecycle_tests {
             "one usable driver keeps two routine departures"
         );
         assert_eq!(incoming(&f, depot.building, Fixture::coal()), capacity);
+    }
+
+    #[test]
+    fn freight6_a_short_driver_window_still_leaves_the_surplus_departure() {
+        let mut f = Fixture::new();
+        let depot = warehouse(&mut f, "small-depot");
+        let capacity = 10;
+        let trip_ticks = 200;
+        let window = |shift_end, departures| DriverWindow {
+            ready_at: 0,
+            shift_end,
+            departures,
+        };
+        // One driver can set out three times. The other can set out once: a
+        // second trip would return after the cutoff. Four trips in all.
+        let mut queue = DepartureQueue {
+            capacity,
+            windows: vec![
+                window(100 * DEPARTURE_CUTOFF, 3),
+                window(DEPARTURE_CUTOFF + trip_ticks / 2, 3),
+            ],
+            queued: BTreeMap::new(),
+            queued_departures: 0,
+            queued_surplus: 0,
+        };
+        assert_eq!(queue.usable_windows(), 2);
+        let order = DepartureOrder {
+            routine: true,
+            oldest: ShipmentId(0),
+        };
+        // Two drivers keep four routine departures, but only three of the four
+        // that exist are theirs: the last one is the surplus departure.
+        let routine = queue.reserve(
+            f.destination,
+            10 * capacity,
+            trip_ticks,
+            order,
+            false,
+            false,
+        );
+        assert_eq!(routine, Some(3 * capacity), "recipes take three of four");
+        let surplus = queue.reserve(depot, capacity, trip_ticks, order, false, true);
+        assert_eq!(surplus, Some(capacity), "the fourth goes to the depot");
     }
 
     #[test]
@@ -7342,6 +7673,104 @@ mod lifecycle_tests {
             complete_delivery(&mut f.ctx.g, load, puller, depot_truck, depot.building).is_ok()
         );
         assert_eq!(f.hand(depot), depot_policy().capacity as i32);
+    }
+
+    /// The pull's truck is parked at the mine and its driver walks to the door:
+    /// `Collect` is done, and the decision that heads for the depot has not run.
+    fn truck_parked_at_the_supplier(f: &mut Fixture, puller: HumanID, truck: VehicleID) {
+        let mine = f.source.building;
+        f.ctx.g.world_mut_unchecked().edit_human(puller, |human| {
+            human.location = Location::Outside;
+            human.router.use_vehicle(Some(truck));
+            human.router.set_test_route(
+                Destination::Building(mine),
+                vec![
+                    RoutingStep::WalkTo(vec3(0.0, 0.0, 0.0)),
+                    RoutingStep::GetInBuilding(mine),
+                ],
+            );
+        });
+    }
+
+    #[test]
+    fn freight6_a_pulled_load_survives_its_supplier_between_collect_and_the_return() {
+        use crate::souls::human::{update_decision_system, HumanDecisionKind::*};
+        let (mut f, depot, puller, depot_truck) = pull_fixture();
+        mine_driver_is_late(&mut f);
+        f.update(FREIGHT_MATCH_INTERVAL);
+        let load = f.token();
+        f.ctx
+            .g
+            .write::<CargoBook>()
+            .loads
+            .get_mut(&load)
+            .unwrap()
+            .used_truck = true;
+        truck_parked_at_the_supplier(&mut f, puller, depot_truck);
+        let (mine, back) = (f.source.building, depot.building);
+        f.ctx.g.world_mut_unchecked().edit_human(puller, |human| {
+            human.decision.kind =
+                MultiStack(vec![GoTo(Destination::Building(back)), Collect(mine)]);
+            human.decision.wait = 0;
+        });
+        // `Collect` completes with the truck parked; the way back is the next
+        // decision, and the route still leads to the mine until then.
+        let (world, resources) = f.ctx.g.world_res();
+        update_decision_system(world, resources);
+        let human = &f.ctx.g.world().humans[puller];
+        assert!(matches!(&human.decision.kind, MultiStack(steps) if steps.len() == 1));
+        assert_eq!(human.router.target_dest, Some(Destination::Building(mine)));
+
+        f.ctx.remove_fixture_building(mine);
+        f.update(2 * FREIGHT_MATCH_INTERVAL);
+        assert!(
+            f.ctx.g.read::<CargoBook>().loads.contains_key(&load),
+            "the coal is aboard once the truck has parked at the mine"
+        );
+        f.ctx.g.world_mut_unchecked().edit_human(puller, |human| {
+            human.location = Location::Building(depot.building)
+        });
+        assert!(complete_delivery(&mut f.ctx.g, load, puller, depot_truck, depot.building).is_ok());
+    }
+
+    #[test]
+    fn freight6_a_pulled_load_is_lost_with_its_supplier_while_the_truck_is_still_driving() {
+        let (mut f, depot, puller, depot_truck) = pull_fixture();
+        mine_driver_is_late(&mut f);
+        f.update(FREIGHT_MATCH_INTERVAL);
+        let load = f.token();
+        f.ctx
+            .g
+            .write::<CargoBook>()
+            .loads
+            .get_mut(&load)
+            .unwrap()
+            .used_truck = true;
+        // Still on the road: `Collect` has a drive left before it completes.
+        let (mine, back) = (f.source.building, depot.building);
+        f.ctx.g.world_mut_unchecked().edit_human(puller, |human| {
+            human.decision.kind = crate::souls::human::HumanDecisionKind::MultiStack(vec![
+                crate::souls::human::HumanDecisionKind::GoTo(Destination::Building(back)),
+                crate::souls::human::HumanDecisionKind::Collect(mine),
+            ]);
+            human.location = Location::Outside;
+            human.router.use_vehicle(Some(depot_truck));
+            human.router.set_test_route(
+                Destination::Building(mine),
+                vec![
+                    RoutingStep::DriveTo(depot_truck, vec3(0.0, 0.0, 0.0)),
+                    RoutingStep::Park(depot_truck, None),
+                    RoutingStep::GetOutVehicle(depot_truck),
+                    RoutingStep::WalkTo(vec3(0.0, 0.0, 0.0)),
+                ],
+            );
+        });
+        f.ctx.remove_fixture_building(f.source.building);
+        f.update(2 * FREIGHT_MATCH_INTERVAL);
+        assert!(
+            !f.ctx.g.read::<CargoBook>().loads.contains_key(&load),
+            "nothing was collected yet"
+        );
     }
 
     #[test]

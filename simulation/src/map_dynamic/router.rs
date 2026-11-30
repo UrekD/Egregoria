@@ -1761,6 +1761,12 @@ impl Router {
             })
     }
 
+    /// Whether the vehicle has parked for `site` and only the walk to its door
+    /// is left: a truck sent to collect there has arrived.
+    pub(crate) fn parked_at(&self, site: BuildingID) -> bool {
+        self.target_dest == Some(Destination::Building(site)) && self.parked_and_walking()
+    }
+
     pub fn trip_origin(&self) -> Option<Destination> {
         self.trip_start.and(self.trip_origin)
     }

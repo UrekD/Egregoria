@@ -158,6 +158,16 @@ impl HumanDecisionKind {
         }
     }
 
+    /// Whether the decision still has a pickup at `site` to complete: the truck
+    /// has yet to collect the load there.
+    pub(crate) fn collects_at(&self, site: BuildingID) -> bool {
+        match self {
+            Self::Collect(pickup) => *pickup == site,
+            Self::MultiStack(steps) => steps.iter().any(|step| step.collects_at(site)),
+            _ => false,
+        }
+    }
+
     pub fn update(
         &mut self,
         router: &mut Router,
@@ -177,9 +187,7 @@ impl HumanDecisionKind {
             HumanDecisionKind::Collect(site) => {
                 let arrived =
                     router.go_to_for(Destination::Building(site), TripPurpose::FreightOutbound);
-                arrived
-                    || (router.target_dest == Some(Destination::Building(site))
-                        && router.parked_and_walking())
+                arrived || router.parked_at(site)
             }
             HumanDecisionKind::GoWork {
                 workplace,
