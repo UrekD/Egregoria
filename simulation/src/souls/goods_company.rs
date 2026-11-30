@@ -1,5 +1,3 @@
-use std::collections::BTreeSet;
-
 use serde::{Deserialize, Serialize};
 
 use egui_inspect::Inspect;
@@ -294,12 +292,12 @@ pub fn company_system(world: &mut World, res: &mut Resources) {
     let trucked_in = res
         .read::<CargoBook>()
         .inputs_in_transit(elapsed_ticks(res).0);
-    let hauling = res.read::<CargoBook>().hauling_drivers();
+    let cargo = res.read::<CargoBook>();
     let time = res.read::<GameTime>();
     let staffing = FleetStaffing {
         map,
         time: &time,
-        hauling: &hauling,
+        cargo: &cargo,
     };
 
     world.companies.iter_mut().for_each(|(me, c)| {
@@ -506,8 +504,8 @@ const DRIVER_MIN_SHIFT_LEFT_MINUTES: i32 = 30;
 struct FleetStaffing<'a> {
     map: &'a Map,
     time: &'a GameTime,
-    /// Drivers on a delivery or bringing an empty truck back.
-    hauling: &'a BTreeSet<HumanID>,
+    /// Tells drivers bringing an empty truck back.
+    cargo: &'a CargoBook,
 }
 
 impl FleetStaffing<'_> {
@@ -567,7 +565,7 @@ impl FleetStaffing<'_> {
             }
         ) && human.location != Location::Building(building)
             && human.location != Location::Vehicle(truck)
-            && !self.hauling.contains(&driver)
+            && !self.cargo.is_returning(driver, truck)
             && work.work_inter.is_active(&self.time.daytime)
             && work.work_inter.is_active(&begun)
             && parked_at_depot

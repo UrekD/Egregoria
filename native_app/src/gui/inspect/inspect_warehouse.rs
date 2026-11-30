@@ -5,8 +5,8 @@ use goryak::{
 use prototypes::try_prototype;
 use simulation::economy::{
     cargo::{
-        stored_items, CargoBook, DepotRestock, Endpoint, ExportAccess, FreightTrace, TruckLoad,
-        WarehouseActivity, WarehousePolicy,
+        stored_items, CargoBook, DepotRestock, Endpoint, ExportAccess, ExportBlocker, FreightTrace,
+        RailService, TruckLoad, WarehouseActivity, WarehousePolicy,
     },
     Market,
 };
@@ -183,6 +183,15 @@ pub(crate) fn section(uiw: &UiWorld, sim: &Simulation, building: BuildingID) {
                 ExportAccess::Handoff => {
                     "Exports · handed over at a freight station, no truck route from here"
                 }
+                ExportAccess::Blocked(ExportBlocker::NoDriver) => {
+                    "Exports · blocked, no worker is assigned to drive its trucks"
+                }
+                ExportAccess::Blocked(ExportBlocker::NoRoute) => {
+                    "Exports · blocked, no road leads to a freight station that accepts exports"
+                }
+                ExportAccess::Blocked(ExportBlocker::ReservedLocally) => {
+                    "Exports · blocked, the policy keeps all stock for local recipes"
+                }
             });
             if flow.booked > 0 || flow.on_the_road > 0 {
                 line.push_str(&format!(
@@ -191,6 +200,20 @@ pub(crate) fn section(uiw: &UiWorld, sim: &Simulation, building: BuildingID) {
                 ));
             }
             textc(on_secondary_container(), line);
+            if let Some(rail) = book.export_rail(company) {
+                textc(
+                    on_secondary_container(),
+                    match rail {
+                        RailService::Unchecked => "Rail · not checked yet",
+                        RailService::NoGate => {
+                            "Rail · no rail route from the stations accepting exports"
+                        }
+                        RailService::Connected => {
+                            "Rail · the stations accepting exports have a rail route"
+                        }
+                    },
+                );
+            }
         }
         if storage.is_some() {
             textc(
