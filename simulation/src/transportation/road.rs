@@ -10,7 +10,7 @@ use crate::transportation::{
     ColliderOwnerLookup, Speed, TransportGrid, TransportState, TransportationGroup, Transporter,
     TraversalOwner,
 };
-use crate::transportation::{Vehicle, VehicleState, TIME_TO_PARK};
+use crate::transportation::{Vehicle, VehicleKind, VehicleState, TIME_TO_PARK};
 use crate::utils::resources::Resources;
 use crate::world::{VehicleEnt, VehicleID};
 use crate::ParCommandBuffer;
@@ -690,7 +690,7 @@ fn roundabout_merge_limits(world: &World, map: &Map, grid: &TransportGrid) -> Ro
     // the other, hold each other for ever. The one with the lower ID drives on
     // through the other, as nothing but that frees them.
     for &(id, vehicle, turn, _) in &on_turns {
-        if vehicle.speed.0.abs() > CLEAR_SPEED {
+        if vehicle.speed.0.abs() > PINCH_SPEED {
             continue;
         }
         let half = vehicle.vehicle.kind.width() * 0.5 - VEHICLE_BODY_RADIUS;
@@ -714,7 +714,7 @@ fn roundabout_merge_limits(world: &World, map: &Map, grid: &TransportGrid) -> Ro
             );
             if other <= id
                 || !on_ring
-                || actor.speed.0.abs() > CLEAR_SPEED
+                || actor.speed.0.abs() > PINCH_SPEED
                 || (actor.trans.pos.z - vehicle.trans.pos.z).abs() > 0.65
             {
                 continue;
@@ -853,6 +853,36 @@ fn roundabout_merge_limits(world: &World, map: &Map, grid: &TransportGrid) -> Ro
                     continue;
                 }
             }
+            // Two drivers past their hold lines and not yet on the ring each take
+            // the other for ring traffic. The one in front of the other goes
+            // first, else the one nearer the ring.
+            let mut other_first = false;
+            if entry.is_none()
+                && RingEntry::merging(map, &actor.it, actor.trans.pos, other_half + MERGE_TAIL)
+                    .is_some()
+            {
+                let apart = actor.trans.pos.xy() - vehicle.trans.pos.xy();
+                let i_follow = apart.dot(vehicle.trans.dir.xy()) > 0.0;
+                let they_follow = (-apart).dot(actor.trans.dir.xy()) > 0.0;
+                let nearness = |edge: Option<f32>, id| {
+                    (ordered_float::OrderedFloat(edge.unwrap_or(0.0)), id)
+                };
+                let theirs = RingEntry::distance_to_edge(
+                    map,
+                    &actor.it,
+                    &actor.trans,
+                    other_half - VEHICLE_BODY_RADIUS,
+                );
+                let first = if i_follow == they_follow {
+                    nearness(edge.flatten(), id) < nearness(theirs, other)
+                } else {
+                    they_follow
+                };
+                if first {
+                    continue;
+                }
+                other_first = true;
+            }
             let route = routes.entry(other).or_insert_with(|| {
                 PathSampler::new(
                     actor.trans.pos,
@@ -883,19 +913,25 @@ fn roundabout_merge_limits(world: &World, map: &Map, grid: &TransportGrid) -> Ro
             let Merge::Conflict { travel, ahead } = outcome else {
                 continue;
             };
+            // A standing ring driver already touching the entrant from behind is
+            // held by the entrant as its leader. Holding the entrant for it as
+            // well would lock the pair for ever.
+            if !ahead && travel <= 0.0 && actor.speed.0.abs() <= RING_STANDING {
+                continue;
+            }
             let room = travel - YIELD_MARGIN;
             let can_stop = room >= actor.speed.0.max(0.0).powi(2) / (2.0 * YIELD_BRAKING);
             match entry {
                 // An entering driver that can still wait does, for a ring driver
                 // in its way or one that cannot be asked to hold back.
-                Some(entry) if ahead || !can_stop => {
+                Some(entry) if ahead || !can_stop || other_first => {
                     if closest.is_none_or(|(previous, _)| entry.distance_to_hold < previous) {
                         closest = Some((entry.distance_to_hold, handle));
                     }
                 }
                 // One that is past its hold line waits at the edge of the ring if
                 // it can, rather than drive into the ring driver's way.
-                None if (ahead || !can_stop) && edge.flatten().is_some() => {
+                None if (ahead || !can_stop || other_first) && edge.flatten().is_some() => {
                     let edge = edge.flatten().unwrap_or_default();
                     if edge_hold.is_none_or(|(previous, _)| edge < previous) {
                         edge_hold = Some((edge, handle));
@@ -1489,6 +1525,16 @@ const CROSSING_MIN_SPEED: f32 = 2.0;
 // How far from the circulating lane's centre an entering nose stays out of
 // the way of the traffic on it.
 const RING_EDGE: f32 = 2.0 * VEHICLE_BODY_RADIUS + GAP;
+
+/// The distance from the centre of a ring of `radius` at which an entering
+/// driver's nose waits: clear of the circulating lane's path, and of the ends of
+/// the longest bodies, which swing out of it round the curve.
+fn ring_edge(radius: f32) -> f32 {
+    let half = VehicleKind::Bus.width() * 0.5 - VEHICLE_BODY_RADIUS;
+    radius + RING_EDGE + half * half / (2.0 * radius)
+}
+// How far beyond the circulating lane's centre an entering driver's nose stops.
+const RING_HOLD_LINE: f32 = 4.6;
 // A driver this close to its hold line is waiting at it.
 const MERGE_WAITING: f32 = 0.5;
 // A ring driver this slow is standing.
@@ -1516,8 +1562,18 @@ const PINCH_REACH: f32 = 12.0;
 // Bodies this close beyond touching, facing each other, are pinched: their
 // swept paths block each other too.
 const PINCH_MARGIN: f32 = 1.0;
+// Two bodies are only locked against each other while both stand, rather than
+// creep, so only then may the one with the lower ID drive on through the other.
+const PINCH_SPEED: f32 = STOPPED_SPEED;
 // Fastest a vehicle may pull free of a body that already touches its own.
 const CLEAR_SPEED: f32 = 1.6;
+// Only a vehicle this close to the line of the heading is followed in its lane,
+// rather than passed alongside, so only it is given room for the swing of the
+// bodies round the ring.
+const SWING_LANE: f32 = 1.5;
+// A vehicle on an arm only counts as in the way of the path ahead when it lies
+// within this cosine of the heading, rather than alongside.
+const ARM_PATH_COS: f32 = 0.5;
 // How far ahead of itself it checks that it is not closing in.
 const CLEAR_LOOKAHEAD: f32 = 0.08;
 
@@ -1713,7 +1769,7 @@ impl RingEntry {
         };
         let intersection = map.get(id.parent)?;
         let ring = intersection.roundabout_geometry()?;
-        let keep_clear = ring.radius + 4.6;
+        let keep_clear = ring.radius + RING_HOLD_LINE;
         let nose = trans.pos + trans.dir * bumper;
         if nose.xy().distance(ring.center.xy()) < keep_clear - 0.03 {
             return None;
@@ -1750,7 +1806,7 @@ impl RingEntry {
             return None;
         };
         let ring = map.get(id.parent)?.roundabout_geometry()?;
-        let edge = ring.radius + RING_EDGE;
+        let edge = ring_edge(ring.radius);
         let nose = trans.pos + trans.dir * bumper;
         if nose.xy().distance(ring.center.xy()) < edge {
             return None;
@@ -1818,9 +1874,26 @@ fn leader_credit(
     position: Vec2,
     leader: &TransportState,
     cos_direction_angle: f32,
+    ring: Option<RoundaboutGeometry>,
 ) -> f32 {
-    let rolling =
+    let mut rolling =
         leader.speed.powi(2) * cos_direction_angle.max(0.0) / (2.0 * vehicle.kind.deceleration());
+    // A leader that has not reached the circulating lane can be held back at its
+    // edge at any moment, however fast it rolls: it only covers the way to it.
+    if let Some(ring) = ring {
+        let body = leader.radius - VEHICLE_BODY_RADIUS;
+        let to_ring = position.distance(ring.center.xy());
+        // Before its hold line the leader stops there, past it at the lane's edge.
+        let line = ring.radius + RING_HOLD_LINE;
+        let stop = if to_ring > line + body {
+            line
+        } else {
+            ring_edge(ring.radius)
+        };
+        if to_ring > stop {
+            rolling = rolling.min((to_ring - stop - body).max(0.0));
+        }
+    }
     let Some(end) = it.local_path().first() else {
         return rolling;
     };
@@ -1843,6 +1916,7 @@ fn can_clear_contact(
     bumper: f32,
     speed: f32,
     other: Segment3,
+    other_step: Vec2,
 ) -> bool {
     if speed > CLEAR_SPEED || (other.src.z - trans.pos.z).abs() > 0.65 {
         return false;
@@ -1866,7 +1940,12 @@ fn can_clear_contact(
         src: current.src + step,
         dst: current.dst + step,
     };
-    next.distance(&other) + 0.0001 >= gap
+    // Two bodies creeping towards each other must not both count as pulling free.
+    let other_next = geom::Segment {
+        src: other.src + other_step,
+        dst: other.dst + other_step,
+    };
+    next.distance(&other_next) + 0.0001 >= gap
 }
 
 fn braking_path_conflicts(
@@ -2143,6 +2222,65 @@ fn calc_front_dist_at_roundabout<'a>(
         let in_front_cone = cos_angle > 0.85 - 0.015 * speed.min(10.0)
             && (!is_vehicle || cos_direction_angle > 0.0)
             && (!on_lane || dist_to_side < lateral_limit);
+        // Whether our way, braking included, runs through the body of this vehicle.
+        let path_hold = || {
+            // An entry's tangent can point across the ring even while the
+            // driver is yielding at the mouth. Follow its physical body
+            // along our route instead of intersecting the two heading rays.
+            let body = (nei_physics_obj.dir * (nei_physics_obj.radius - VEHICLE_BODY_RADIUS)).z0();
+            let opposed = cos_direction_angle < OPPOSED_HEADING;
+            // An oncoming vehicle keeps rolling until it stops.
+            let rolling = if opposed {
+                nei_physics_obj.speed.powi(2) / (2.0 * vehicle.kind.deceleration())
+            } else {
+                0.0
+            };
+            let current = Segment3::new(pedestrian - body, pedestrian + body);
+            let footprint = Segment3::new(
+                current.src,
+                current.dst + (nei_physics_obj.dir * rolling).z0(),
+            );
+            // On the ring the nose of a long vehicle swings out of its path, and
+            // so does the tail of the one it follows, by the sagitta of the arc.
+            let swing = ring
+                .filter(|_| dist_to_side < SWING_LANE)
+                .map_or(0.0, |ring| {
+                    (bumper * bumper + body.mag2()) / (2.0 * ring.radius)
+                });
+            braking_path_conflicts(
+                map,
+                it,
+                trans,
+                bumper,
+                (braking_distance
+                    - leader_credit(
+                        it,
+                        vehicle,
+                        his_pos,
+                        nei_physics_obj,
+                        cos_direction_angle,
+                        ring,
+                    ))
+                .max(0.0),
+                footprint,
+                // Oncoming vehicles pass in the neighbouring lane and may graze
+                // the swept clearance, never by more than the overlap tolerance.
+                2.0 * VEHICLE_BODY_RADIUS - if opposed { BODY_OVERLAP_TOLERANCE } else { 0.0 }
+                    + if nei_physics_obj.speed < STOPPED_SPEED {
+                        STOPPED_CLEARANCE
+                    } else {
+                        0.0
+                    }
+                    + swing,
+            ) && !can_clear_contact(
+                it,
+                trans,
+                bumper,
+                speed,
+                current,
+                nei_physics_obj.dir * nei_physics_obj.speed.max(0.0) * DELTA,
+            )
+        };
         let front_distance = if nei_physics_obj.group == TransportationGroup::Pedestrians
             && (circulating || local_arm)
         {
@@ -2162,41 +2300,11 @@ fn calc_front_dist_at_roundabout<'a>(
             )
             .then_some(0.0)
         } else if circulating && is_vehicle {
-            // An entry's tangent can point across the ring even while the
-            // driver is yielding at the mouth. Follow its physical body
-            // along our route instead of intersecting the two heading rays.
-            let body = (nei_physics_obj.dir * (nei_physics_obj.radius - VEHICLE_BODY_RADIUS)).z0();
-            let opposed = cos_direction_angle < OPPOSED_HEADING;
-            // An oncoming vehicle keeps rolling until it stops.
-            let rolling = if opposed {
-                nei_physics_obj.speed.powi(2) / (2.0 * vehicle.kind.deceleration())
-            } else {
-                0.0
-            };
-            let current = Segment3::new(pedestrian - body, pedestrian + body);
-            let footprint = Segment3::new(
-                current.src,
-                current.dst + (nei_physics_obj.dir * rolling).z0(),
-            );
-            (braking_path_conflicts(
-                map,
-                it,
-                trans,
-                bumper,
-                (braking_distance
-                    - leader_credit(it, vehicle, his_pos, nei_physics_obj, cos_direction_angle))
-                .max(0.0),
-                footprint,
-                // Oncoming vehicles pass in the neighbouring lane and may graze
-                // the swept clearance, never by more than the overlap tolerance.
-                2.0 * VEHICLE_BODY_RADIUS - if opposed { BODY_OVERLAP_TOLERANCE } else { 0.0 }
-                    + if nei_physics_obj.speed < STOPPED_SPEED {
-                        STOPPED_CLEARANCE
-                    } else {
-                        0.0
-                    },
-            ) && !can_clear_contact(it, trans, bumper, speed, current))
-            .then_some(0.0)
+            path_hold().then_some(0.0)
+        } else if on_arm && is_vehicle && cos_angle > ARM_PATH_COS && path_hold() {
+            // The way on across the ring mouth can run through a body that the
+            // cone ahead does not reach, as paths that part ways do.
+            Some(0.0)
         } else if in_front_cone {
             let moving_leader = if local_arm && is_vehicle {
                 let rolling = nei_physics_obj.speed.powi(2) * cos_direction_angle.max(0.0)
@@ -2300,20 +2408,46 @@ fn contact_is_released_only_between_touching_bodies_at_creeping_speed() {
     // A body lying across the way, `along` metres ahead (behind when negative).
     let across = |along: f32| Segment3::new(vec3(along, -bumper, 0.0), vec3(along, bumper, 0.0));
     // Touching ahead: the next step would only sink deeper.
-    assert!(!can_clear_contact(&it, &trans, bumper, 0.5, across(2.5)));
+    assert!(!can_clear_contact(&it, &trans, bumper, 0.5, across(2.5), Vec2::ZERO));
     // Touching behind: stepping on pulls free.
-    assert!(can_clear_contact(&it, &trans, bumper, 0.5, across(-2.5)));
+    assert!(can_clear_contact(&it, &trans, bumper, 0.5, across(-2.5), Vec2::ZERO));
     // The same at more than a creep: not released.
     assert!(!can_clear_contact(
         &it,
         &trans,
         bumper,
         CLEAR_SPEED + 0.3,
-        across(-2.5)
+        across(-2.5),
+        Vec2::ZERO
     ));
     // Apart: a body that is not touching is never released, whichever way it lies.
-    assert!(!can_clear_contact(&it, &trans, bumper, 0.5, across(-4.5)));
-    assert!(!can_clear_contact(&it, &trans, bumper, 0.5, across(4.5)));
+    assert!(!can_clear_contact(&it, &trans, bumper, 0.5, across(-4.5), Vec2::ZERO));
+    assert!(!can_clear_contact(&it, &trans, bumper, 0.5, across(4.5), Vec2::ZERO));
+    // Two bodies creeping towards each other are not both pulling free: the one
+    // behind, closing in on the one that stepped away, is not released.
+    let closing = geom::vec2(0.3, 0.0);
+    assert!(!can_clear_contact(&it, &trans, bumper, 0.5, across(-2.5), closing));
+    // One moving away from the touching body is.
+    let leaving = geom::vec2(-0.3, 0.0);
+    assert!(can_clear_contact(&it, &trans, bumper, 0.5, across(-2.5), leaving));
+}
+
+#[cfg(test)]
+#[test]
+fn ring_edge_leaves_room_for_the_longest_bodies_to_swing() {
+    let half = VehicleKind::Bus.width() * 0.5 - VEHICLE_BODY_RADIUS;
+    for radius in [16.0f32, 20.0, 30.0, 49.0] {
+        // A bus following the ring's centre line has the ends of its body out of
+        // it by the sagitta: the nose of an entrant waiting at the edge clears that.
+        let swing = (radius * radius + half * half).sqrt() - radius;
+        let clear = ring_edge(radius) - radius - swing;
+        assert!(
+            clear >= 2.0 * VEHICLE_BODY_RADIUS + GAP - 0.01,
+            "{clear} m of room beside a bus on a ring of {radius} m"
+        );
+    }
+    // Tighter rings need more.
+    assert!(ring_edge(16.0) - 16.0 > ring_edge(49.0) - 49.0);
 }
 
 #[cfg(test)]

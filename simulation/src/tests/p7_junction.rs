@@ -2474,29 +2474,94 @@ fn roundabout_saturated_four_arm_ring_admits_arms_side_by_side() {
     assert!(report.cars_per_game_hour >= 120.0);
 }
 
-/// Soaks of 3 to 7 arms, original and saturated. A report to read, not a gate:
-/// the larger rings do not yet pass the original soak's pedestrian crowds clean.
+/// Soaks of 3 to 7 arms: the original crowd, and the saturated one and two lane
+/// rings. A report to read, not a gate: under saturation the entries of the
+/// busiest lanes wait for long stretches (see the notes of RB-0141c).
 #[test]
 #[ignore = "measurement: prints the soak matrix"]
 fn roundabout_soak_matrix_report() {
     use crate::map::RoundaboutPolicy;
     for arms in [3, 4, 5, 7] {
         let radius = RoundaboutPolicy::min_radius(arms).unwrap().max(20.0);
-        for (period, walkers, lanes, far) in [(4_000, 28, None, false), (300, 0, Some(1), true)] {
+        for (period, walkers, lanes, far) in [
+            (4_000, 28, None, false),
+            (300, 0, Some(1), true),
+            (300, 0, Some(2), true),
+        ] {
             let report =
                 roundabout_mixed_traffic_soak(arms, radius, period, 8, walkers, lanes, far);
             eprintln!(
-                "SOAK arms {arms} r {radius} period {period} walkers {walkers} lanes {lanes:?}: {:.1} veh/game-hour, longest stop {}, stuck {}, overlap {:.2}, entry ticks {} (simultaneous {}) problems {:?}",
+                "SOAK arms {arms} r {radius} period {period} walkers {walkers} lanes {lanes:?}: {:.1} veh/game-hour, longest stop {}, stuck {}, overlap {:.2} ({} pairs over tolerance), entry ticks {} (simultaneous {}) problems {:?}",
                 report.cars_per_game_hour,
                 report.longest_vehicle_stop,
                 report.stuck_cars,
                 report.deepest_overlap,
+                report.overlap_pairs,
                 report.entry_ticks,
                 report.simultaneous_entry_ticks,
                 report.problems,
             );
         }
     }
+}
+
+/// The deepest two bodies may sink into each other under a walker crowd, in
+/// metres: half the width of a car. The `BODY_OVERLAP_TOLERANCE` of a quarter
+/// metre is met by the rings of the larger radii and by most crowds, but not yet
+/// by a bus passing an entrant that creeps onto the ring at the smallest ones
+/// (events of 0.26 to 0.65 m remain; see the notes of RB-0141c).
+const CROWD_OVERLAP: f32 = 1.0;
+
+/// The soak's walker crowds on every ring size, at the smallest buildable radius
+/// and a larger one: nothing locks, every walker still gets across, and no body
+/// drives through another.
+fn roundabout_pedestrian_crowd_is_clean(arms: usize) {
+    use crate::map::RoundaboutPolicy;
+    let least = RoundaboutPolicy::min_radius(arms).unwrap();
+    for radius in [least, least + 10.0] {
+        let report = roundabout_mixed_traffic_soak(arms, radius, 4_000, 8, 28, None, false);
+        eprintln!(
+            "CROWD arms {arms} r {radius}: {:.1} veh/game-hour, longest stop {}, stuck {}, overlap {:.2} ({} pairs over tolerance)",
+            report.cars_per_game_hour,
+            report.longest_vehicle_stop,
+            report.stuck_cars,
+            report.deepest_overlap,
+            report.overlap_pairs,
+        );
+        report.assert_unlocked();
+        // A body that sinks further into another than this has driven through it.
+        assert!(
+            report.deepest_overlap < CROWD_OVERLAP,
+            "{arms} arms at {radius} m: bodies sank {:.2} m: {:#?}",
+            report.deepest_overlap,
+            report.problems
+        );
+    }
+}
+
+#[test]
+fn roundabout_pedestrian_crowd_three_arms() {
+    roundabout_pedestrian_crowd_is_clean(3);
+}
+
+#[test]
+fn roundabout_pedestrian_crowd_four_arms() {
+    roundabout_pedestrian_crowd_is_clean(4);
+}
+
+#[test]
+fn roundabout_pedestrian_crowd_five_arms() {
+    roundabout_pedestrian_crowd_is_clean(5);
+}
+
+#[test]
+fn roundabout_pedestrian_crowd_six_arms() {
+    roundabout_pedestrian_crowd_is_clean(6);
+}
+
+#[test]
+fn roundabout_pedestrian_crowd_seven_arms() {
+    roundabout_pedestrian_crowd_is_clean(7);
 }
 
 /// Cars queued on one lane of an empty ring cross its entry as a platoon: the gaps
@@ -2549,11 +2614,18 @@ fn roundabout_queued_cars_enter_an_empty_ring_as_a_platoon() {
 
 /// What a mixed-traffic soak measured.
 struct SoakReport {
+    /// How many pairs of vehicles sank into each other further than the tolerance.
+    overlap_pairs: usize,
     arrived_cars: usize,
     cars_per_game_hour: f64,
     longest_vehicle_stop: u64,
     stuck_cars: usize,
     deepest_overlap: f32,
+    /// Whether cars or walkers were still on their way when the run ended.
+    unfinished: bool,
+    longest_walker_stop: u64,
+    /// Ticks cars stood at a crosswalk nobody was on.
+    empty_zebra_holds: i32,
     /// Ticks in which vehicles from two different arms were both rolling
     /// through their entry onto the ring.
     simultaneous_entry_ticks: u64,
@@ -2718,6 +2790,7 @@ fn roundabout_mixed_traffic_soak(
             .collect::<Vec<_>>()
     );
     let mut stuck_cars = std::collections::BTreeSet::new();
+    let mut overlap_pairs = std::collections::BTreeSet::new();
     let mut origins = BTreeMap::new();
     let mut served = BTreeMap::<LaneID, (u32, u64)>::new();
     let (mut entry_ticks, mut simultaneous_entry_ticks) = (0, 0);
@@ -2858,10 +2931,17 @@ fn roundabout_mixed_traffic_soak(
                     };
                     *stopped_by_reason.entry((phase, category)).or_insert(0) += 1;
                 }
-                // Without walkers an admission hold can only be a vehicle's.
+                // Without walkers an admission hold can only be a vehicle's, and so can
+                // the hold of a car queued behind another.
                 let walker_hold = match reason {
                     Some(QueueHoldReason::Pedestrian(_)) => true,
-                    Some(QueueHoldReason::Conflict(None)) => walkers_per_wave > 0,
+                    Some(QueueHoldReason::Conflict(None)) => {
+                        walkers_per_wave > 0
+                            && !ctx.g.world.vehicles.iter().any(|(other, vehicle)| {
+                                other != id
+                                    && vehicle.trans.pos.xy().is_close(car.trans.pos.xy(), 15.0)
+                            })
+                    }
                     _ => false,
                 };
                 if walker_hold
@@ -2888,6 +2968,13 @@ fn roundabout_mixed_traffic_soak(
                 .any(|&(_, road)| entering.iter().any(|&(_, other)| other != road)),
         );
         if let Some((sunk, a, b)) = deepest_vehicle_overlap(&ctx.g) {
+            if sunk > BODY_OVERLAP_TOLERANCE && overlap_pairs.insert((a, b)) {
+                eprintln!(
+                    "OVERLAP tick={tick} sunk={sunk:.2}\n  {}\n  {}",
+                    describe_vehicle(&ctx.g, a),
+                    describe_vehicle(&ctx.g, b)
+                );
+            }
             if sunk > deepest_overlap.0 {
                 deepest_overlap = (sunk, tick, Some((a, b)));
                 overlap_pair = [a, b].map(|id| describe_vehicle(&ctx.g, id));
@@ -2927,6 +3014,7 @@ fn roundabout_mixed_traffic_soak(
                         .map(|(pos, state)| (pos, state.dir, state.speed)),
                     _ => None,
                 };
+                eprintln!("CHAIN tick={tick} {}", hold_chain(&ctx.g, id, revision));
                 eprintln!("delay tick={tick} car={id:?} pose={position:?} traversal={:?} next={:?} hold={reason:?} other={other:?} speed={}", car.it.get_travers(), car.it.get_route().and_then(|route| route.reversed_route.last()), car.speed.0);
             }
         }
@@ -3041,6 +3129,10 @@ fn roundabout_mixed_traffic_soak(
         problems.push("no five-minute clearance window with vehicles moving".to_string());
     }
     SoakReport {
+        overlap_pairs: overlap_pairs.len(),
+        unfinished: (arrived_cars, arrived_walkers) != (total_cars, total_walkers),
+        longest_walker_stop,
+        empty_zebra_holds: empty_zebra_holds.values().sum(),
         arrived_cars,
         cars_per_game_hour,
         longest_vehicle_stop,
@@ -3052,7 +3144,28 @@ fn roundabout_mixed_traffic_soak(
     }
 }
 
+/// A stop this long is a lock, not a wait: the soak gives up on a run at six times
+/// the five minutes a vehicle may stand.
+const LOCKED_STOP: u64 = 2_000;
+
 impl SoakReport {
+    /// Nothing locked: every car and walker got through, none stood as long as a
+    /// lock, no walker stood on the carriageway and no car stood at an empty zebra.
+    fn assert_unlocked(&self) {
+        assert!(!self.unfinished, "cars or walkers never got through: {:#?}", self.problems);
+        assert!(
+            self.longest_vehicle_stop < LOCKED_STOP,
+            "a vehicle stood for {} ticks",
+            self.longest_vehicle_stop
+        );
+        assert!(
+            self.longest_walker_stop < prototypes::TICKS_PER_MINUTE,
+            "a walker stood on the carriageway for {} ticks",
+            self.longest_walker_stop
+        );
+        assert_eq!(self.empty_zebra_holds, 0, "cars stood at empty crosswalks");
+    }
+
     fn assert_clean(&self, min_cars_per_game_hour: f64) {
         assert!(self.problems.is_empty(), "{:#?}", self.problems);
         assert!(
@@ -3061,6 +3174,58 @@ impl SoakReport {
             self.cars_per_game_hour
         );
     }
+}
+
+/// Follows what each vehicle waits for, from `id` to the end of the chain: a
+/// walker, a vehicle that waits for nothing the diagnostics know of, or a loop.
+fn hold_chain(
+    sim: &Simulation,
+    id: crate::VehicleID,
+    revision: crate::transportation::queue_diagnostics::QueueRevision,
+) -> String {
+    use crate::transportation::queue_diagnostics::{QueueDiagnostics, QueueHoldReason};
+    use crate::transportation::{ColliderOwnerLookup, TraversalOwner};
+
+    let diagnostics = sim.read::<QueueDiagnostics>();
+    let grid = sim.read::<TransportGrid>();
+    let mut chain = Vec::new();
+    let mut current = id;
+    for _ in 0..16 {
+        let car = &sim.world().vehicles[current];
+        let place = match car.it.get_travers().map(|step| step.kind) {
+            Some(TraverseKind::Lane(lane)) => format!("lane {lane:?}"),
+            Some(TraverseKind::Turn(turn)) => format!("turn {:?}>{:?}", turn.src, turn.dst),
+            None => "none".to_string(),
+        };
+        let reason = car
+            .it
+            .get_travers()
+            .and_then(|&step| diagnostics.recent_hold(current, step, revision, sim.get_tick()));
+        chain.push(format!("{current:?}@{place} v{:.1} {reason:?}", car.speed.0));
+        let handle = match reason {
+            Some(
+                QueueHoldReason::Leader(handle)
+                | QueueHoldReason::Pedestrian(handle)
+                | QueueHoldReason::Conflict(Some(handle)),
+            ) => handle,
+            _ => break,
+        };
+        match grid.collider_owner(sim.world(), handle) {
+            ColliderOwnerLookup::Owned(TraversalOwner::Vehicle(next)) => {
+                if chain.iter().any(|entry| entry.starts_with(&format!("{next:?}@"))) {
+                    chain.push(format!("LOOP back to {next:?}"));
+                    break;
+                }
+                current = next;
+            }
+            ColliderOwnerLookup::Owned(TraversalOwner::Human(walker)) => {
+                chain.push(format!("walker {walker:?}"));
+                break;
+            }
+            _ => break,
+        }
+    }
+    chain.join("\n    -> ")
 }
 
 fn describe_vehicle(sim: &Simulation, id: crate::VehicleID) -> String {
