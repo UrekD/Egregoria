@@ -992,7 +992,7 @@ pub(in crate::map) fn prepare_surface_layout(
         {
             return Err(LotFault::EntrancesClose.into());
         }
-        let (_, approach, release, from, to, _) =
+        let (_, approach, release, from, to, _, _) =
             prepare_driveway_mouth(map, spec.at).map_err(|_| LotFault::EntranceBlocked)?;
         mouths.push(Mouth {
             spec,
@@ -1067,10 +1067,7 @@ pub(in crate::map) fn prepare_surface_layout(
             let road = map
                 .get(mouth.spec.at.road)
                 .ok_or(Rejection::MissingReference)?;
-            let lane = map
-                .get(mouth.approach.lane)
-                .ok_or(Rejection::MissingReference)?;
-            if let Some(curb) = road.parking_next_to(lane) {
+            if let Some(curb) = road.parking_on(mouth.spec.at.side) {
                 let bays = map
                     .parking
                     .closest_spots(curb, mouth.edge)

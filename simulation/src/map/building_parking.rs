@@ -424,8 +424,7 @@ pub(crate) fn prepare_property_parking(
 
 /// The cursor selects the entrance. Both garage footprints build outward from it.
 pub fn garage_footprint(map: &Map, kind: GarageKind, anchor: CurbAnchor) -> Option<(OBB, Vec3)> {
-    let (center, _, _, _, _, direction) = prepare_driveway_mouth(map, anchor).ok()?;
-    let outward = direction.perpendicular();
+    let (center, _, _, _, _, _, outward) = prepare_driveway_mouth(map, anchor).ok()?;
     let entrance = center + outward.z0() * (map.get(anchor.road)?.width * 0.5);
     let (width, depth) = match kind {
         GarageKind::MultiStorey => (32.0, 30.0),
@@ -474,10 +473,9 @@ struct LayoutDraft {
 
 impl LayoutDraft {
     fn prepare(self, map: &Map) -> Result<ParkingLayout, &'static str> {
-        let (center, approach, release, from, to, direction) =
+        let (center, approach, release, from, to, direction, outward) =
             prepare_driveway_mouth(map, self.anchor).map_err(|_| "invalid curb anchor")?;
         let road = map.get(self.anchor.road).ok_or("missing frontage road")?;
-        let outward = direction.perpendicular();
         let edge = road.width * 0.5;
         let entrance = center + outward.z0() * edge;
         let stored_inside = self.kind.stores_inside();
@@ -547,8 +545,7 @@ impl LayoutDraft {
                 bounds.ll = bounds.ll.min(sweep.bounds().ll);
                 bounds.ur = bounds.ur.max(sweep.bounds().ur);
             }
-            let near_lane = map.get(approach.lane).ok_or("missing approach lane")?;
-            if let Some(curb) = road.parking_next_to(near_lane) {
+            if let Some(curb) = road.parking_on(self.anchor.side) {
                 let bays = map
                     .parking
                     .closest_spots(curb, entrance)

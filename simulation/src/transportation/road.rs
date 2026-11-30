@@ -432,7 +432,7 @@ pub fn vehicle_state_update(
                     *trans = p.trans;
                 }
             } else {
-                buf.kill(ent);
+                buf.exec_ent(ent, move |sim| crate::transportation::reanchor_parked(sim, ent));
             }
         }
         _ => {}

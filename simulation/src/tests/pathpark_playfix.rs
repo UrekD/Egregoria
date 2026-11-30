@@ -811,7 +811,6 @@ fn street_car_visits(lot: bool, split_first: bool) -> (u16, bool) {
             "reload matches the live world"
         );
     }
-    // Street-parked cars do not survive a road split, so the resident arrives afterwards.
     let human = crate::souls::human::spawn_human(&mut ctx.g, home).unwrap();
     let car = ctx.g.world.humans[human]
         .router
