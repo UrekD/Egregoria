@@ -87,6 +87,38 @@ pub(super) struct WalkingRoutes {
     searched: AtomicBool,
     graph: OnceLock<Option<WalkGraph>>,
     cache: Mutex<WalkRouteCache>,
+    solved: Mutex<SolvedSearches>,
+}
+
+/// A pedestrian search carried to its end: the units `advance` charged for it
+/// and the path it found. A walking search is a function of its endpoints and
+/// the walking graph, so whoever asks next for the same one is handed this.
+#[derive(Clone)]
+struct SolvedSearch {
+    units: usize,
+    path: Option<Box<[Traversable]>>,
+}
+
+/// A search that takes more units than this is not worth running to its end
+/// in one go, and stays incremental.
+const MAX_SOLVED_UNITS: usize = 32_768;
+/// What the solved searches may hold before they are dropped and found again.
+const MAX_SOLVED_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Default)]
+struct SolvedSearches {
+    searches: std::collections::BTreeMap<(WalkState, LaneID), Option<SolvedSearch>>,
+    bytes: usize,
+}
+
+impl SolvedSearches {
+    fn entry_bytes(solved: &Option<SolvedSearch>) -> usize {
+        std::mem::size_of::<((WalkState, LaneID), Option<SolvedSearch>)>()
+            + solved
+                .as_ref()
+                .and_then(|solved| solved.path.as_deref())
+                .map_or(0, std::mem::size_of_val)
+    }
 }
 
 impl WalkingRoutes {
@@ -108,7 +140,31 @@ impl WalkingRoutes {
         route
     }
 
+    /// What a pedestrian search from `start` to `end` ends with. `None` when it
+    /// is too long to run in one go; the answer is the same whoever asks and
+    /// whenever, so it only decides how the caller spends its work.
+    fn solved(
+        &self,
+        key: (WalkState, LaneID),
+        solve: impl FnOnce() -> Option<SolvedSearch>,
+    ) -> Option<SolvedSearch> {
+        if let Some(solved) = self.solved.lock().unwrap().searches.get(&key) {
+            return solved.clone();
+        }
+        let solved = solve();
+        let mut cache = self.solved.lock().unwrap();
+        let bytes = SolvedSearches::entry_bytes(&solved);
+        if cache.bytes + bytes > MAX_SOLVED_BYTES {
+            *cache = SolvedSearches::default();
+        }
+        if cache.searches.insert(key, solved.clone()).is_none() {
+            cache.bytes += bytes;
+        }
+        solved
+    }
+
     fn clear_costs(&mut self) {
+        *self.solved.get_mut().unwrap() = SolvedSearches::default();
         *self.cache.get_mut().unwrap() = WalkRouteCache::default();
         *self.searched.get_mut() = self.graph.get().is_some();
         if let Some(Some(graph)) = self.graph.get_mut() {
@@ -120,6 +176,7 @@ impl WalkingRoutes {
 #[cfg(test)]
 thread_local! {
     static WALK_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SOLVED_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl Pathfinder for PedestrianPath {
@@ -482,6 +539,8 @@ pub(crate) struct RouteSearch {
 
 /// More turns than any junction has; a larger scan is charged this much.
 const MAX_SEARCH_DEBT: usize = 4_096;
+/// What a saved search may still owe: a replayed one owes all its units at once.
+const MAX_SAVED_DEBT: usize = MAX_SOLVED_UNITS;
 
 struct SearchCandidate {
     step: Traversable,
@@ -552,6 +611,80 @@ impl RouteSearch {
             visits: std::collections::BTreeMap::from([(key, (0.0, None))]),
             debt: 0,
         })
+    }
+
+    /// A search for the caller to advance with metered work. A walking search
+    /// somebody has already carried to its end is not expanded again: it is
+    /// begun as the frontier that owes the same units and then finishes with
+    /// the same path, one unit at a time exactly like the expansion would.
+    /// What is saved is such an ordinary frontier, so it does not matter
+    /// whether the walk was known when the game was saved.
+    pub(crate) fn start(
+        map: &Map,
+        tick: Tick,
+        kind: PathKind,
+        start: Traversable,
+        end: LaneID,
+    ) -> Option<Self> {
+        let search = Self::new(map, tick, kind, start, end)?;
+        if kind != PathKind::Pedestrian {
+            return Some(search);
+        }
+        let routes = map.walking_routes.get_or_init(WalkingRoutes::default);
+        let solved = routes.solved((walk_state(start), end), || {
+            #[cfg(test)]
+            SOLVED_SEARCHES.with(|solved| solved.set(solved.get() + 1));
+            let mut run = Self::new(map, tick, kind, start, end)?;
+            let mut work = MAX_SOLVED_UNITS;
+            match run.advance(map, &mut work) {
+                std::task::Poll::Ready(path) => Some(SolvedSearch {
+                    units: MAX_SOLVED_UNITS - work,
+                    path: path.map(Vec::into_boxed_slice),
+                }),
+                std::task::Poll::Pending => None,
+            }
+        });
+        Some(match solved {
+            Some(solved) => search.replaying(&solved),
+            None => search,
+        })
+    }
+
+    /// The frontier that is one pop away from the goal once `solved.units - 1`
+    /// units are paid, or one away from an empty frontier when there is no path.
+    fn replaying(mut self, solved: &SolvedSearch) -> Self {
+        match solved.path.as_deref().and_then(|path| path.last().map(|&goal| (path, goal))) {
+            Some((path, goal)) => {
+                let mut parent = None;
+                for (index, &step) in path.iter().enumerate() {
+                    self.visits.insert(walk_state(step), (index as f32, parent));
+                    parent = Some(step);
+                }
+                let cost = OrderedFloat((path.len() - 1) as f32);
+                self.open = std::collections::BinaryHeap::from([SearchCandidate {
+                    step: goal,
+                    cost,
+                    estimate: cost,
+                }]);
+                self.debt = solved.units - 1;
+            }
+            None => {
+                self.open.clear();
+                self.debt = solved.units;
+            }
+        }
+        self
+    }
+
+    /// Spends all of `remaining` on what the search owes, if that is not paid
+    /// off by it. This is all that advancing the search would do.
+    pub(crate) fn pay_debt(&mut self, remaining: &mut usize) -> bool {
+        if self.debt <= *remaining {
+            return false;
+        }
+        self.debt -= *remaining;
+        *remaining = 0;
+        true
     }
 
     pub(crate) fn advance(
@@ -771,7 +904,7 @@ impl<'de> Deserialize<'de> for RouteSearch {
             && visits.values().all(|(_, parent)| {
                 parent.is_none_or(|parent| visits.contains_key(&walk_state(parent)))
             });
-        if !costs_are_sound || !linked || has_parent_cycle(&visits) || saved.debt > MAX_SEARCH_DEBT {
+        if !costs_are_sound || !linked || has_parent_cycle(&visits) || saved.debt > MAX_SAVED_DEBT {
             return Err(D::Error::custom("saved route search is inconsistent"));
         }
         Ok(Self {
@@ -1702,6 +1835,139 @@ mod tests {
             scanned,
             "the unrelated turns of the junction were scanned for free"
         );
+    }
+
+    fn walking_endpoints(map: &Map, from: f32, to: f32) -> (Traversable, LaneID) {
+        let walking = |x: f32| {
+            map.nearest_lane(vec3(x, 510.0, 0.3), LaneKind::Walking, None).unwrap()
+        };
+        let (start, end) = (walking(from), walking(to));
+        assert_ne!(start, end);
+        (Traversable::new(TraverseKind::Lane(start), TraverseDirection::Forward), end)
+    }
+
+    /// What a caller pays and gets for a search it advances `step` units at a time.
+    fn run_to_the_end(
+        map: &Map,
+        mut search: RouteSearch,
+        step: usize,
+    ) -> (usize, Option<Vec<Traversable>>) {
+        let mut spent = 0;
+        for _ in 0..1_000_000 {
+            let mut work = step;
+            let poll = search.advance(map, &mut work);
+            spent += step - work;
+            if let std::task::Poll::Ready(path) = poll {
+                return (spent, path);
+            }
+        }
+        panic!("the search never finished");
+    }
+
+    fn solved_searches() -> usize {
+        SOLVED_SEARCHES.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn p8perf_a_walk_somebody_found_is_not_expanded_again_and_costs_the_same() {
+        let map = three_road_map();
+        let (start, end) = walking_endpoints(&map, 250.0, 850.0);
+        let begin = || RouteSearch::start(&map, Tick(0), PathKind::Pedestrian, start, end).unwrap();
+        let expanded = |step| {
+            run_to_the_end(
+                &map,
+                RouteSearch::new(&map, Tick(0), PathKind::Pedestrian, start, end).unwrap(),
+                step,
+            )
+        };
+        let before = solved_searches();
+        for step in [1, 7, 64, 1_000_000] {
+            let (cost, path) = expanded(step);
+            assert!(path.is_some() && cost > 3, "the walk is too short to tell: {cost}");
+            // The first to ask finds it, the rest are handed it; all pay for it
+            // the way the expansion would, a slice at a time or in one go.
+            assert_eq!(run_to_the_end(&map, begin(), step), (cost, path.clone()), "step {step}");
+            assert_eq!(run_to_the_end(&map, begin(), step), (cost, path), "step {step}");
+        }
+        assert_eq!(solved_searches() - before, 1, "the walk was expanded more than once");
+    }
+
+    #[test]
+    fn p8perf_a_walk_nobody_can_make_is_replayed_as_a_dead_end() {
+        let mut map = Map::empty();
+        let pattern = LanePatternBuilder::new().build();
+        for (from, to) in [(100.0, 400.0), (700.0, 1_000.0)] {
+            let [a, b] = [from, to].map(|x| map.add_intersection(vec3(x, 500.0, 0.3)));
+            map.connect(a, b, &pattern, RoadSegmentKind::Straight).unwrap();
+            for id in [a, b] {
+                map.update_intersection(id, |_| {});
+            }
+        }
+        let (start, end) = walking_endpoints(&map, 250.0, 850.0);
+        let (cost, path) = run_to_the_end(
+            &map,
+            RouteSearch::new(&map, Tick(0), PathKind::Pedestrian, start, end).unwrap(),
+            3,
+        );
+        assert!(path.is_none() && cost > 0);
+        for _ in 0..2 {
+            let search = RouteSearch::start(&map, Tick(0), PathKind::Pedestrian, start, end).unwrap();
+            assert_eq!(run_to_the_end(&map, search, 3), (cost, None));
+        }
+    }
+
+    #[test]
+    fn p8perf_a_replayed_search_saves_and_resumes_like_the_one_it_replays() {
+        let map = three_road_map();
+        let (start, end) = walking_endpoints(&map, 250.0, 850.0);
+        let begin = || RouteSearch::start(&map, Tick(0), PathKind::Pedestrian, start, end).unwrap();
+        let (cost, path) = run_to_the_end(&map, begin(), 1_000_000);
+        let mut live = begin();
+        let mut work = 5;
+        assert!(live.advance(&map, &mut work).is_pending());
+        let mut resumed: RouteSearch = Bincode::decode(&Bincode::encode(&live).unwrap()).unwrap();
+        assert!(resumed.belongs_to(&map));
+        for _ in 0..=cost {
+            assert_eq!(Bincode::encode(&live).unwrap(), Bincode::encode(&resumed).unwrap());
+            let (mut a, mut b) = (1, 1);
+            let (live_poll, resumed_poll) = (live.advance(&map, &mut a), resumed.advance(&map, &mut b));
+            assert_eq!(live_poll.is_pending(), resumed_poll.is_pending());
+            if let (std::task::Poll::Ready(live), std::task::Poll::Ready(resumed)) = (live_poll, resumed_poll) {
+                assert_eq!(live, path);
+                assert_eq!(resumed, path);
+                return;
+            }
+        }
+        panic!("the search never finished");
+    }
+
+    #[test]
+    fn p8perf_a_search_that_owes_more_than_it_is_given_is_only_paid() {
+        let map = three_road_map();
+        let (start, end) = walking_endpoints(&map, 250.0, 850.0);
+        let mut search = RouteSearch::start(&map, Tick(0), PathKind::Pedestrian, start, end).unwrap();
+        let owed = search.pending_debt();
+        assert!(owed > 4);
+        let mut work = 3;
+        assert!(search.pay_debt(&mut work));
+        assert_eq!((work, search.pending_debt()), (0, owed - 3));
+        let mut work = owed;
+        assert!(!search.pay_debt(&mut work), "what is left is within the allowance");
+        assert_eq!((work, search.pending_debt()), (owed, owed - 3));
+    }
+
+    #[test]
+    fn p8perf_a_walk_found_before_a_road_was_removed_is_not_replayed_after() {
+        let mut map = three_road_map();
+        let (start, end) = walking_endpoints(&map, 250.0, 850.0);
+        let begin = |map: &Map| RouteSearch::start(map, Tick(0), PathKind::Pedestrian, start, end).unwrap();
+        assert!(run_to_the_end(&map, begin(&map), 1_000_000).1.is_some());
+        let middle = map.roads().keys().nth(1).unwrap();
+        map.remove_road(middle).unwrap();
+        let (start, end) = (start, end);
+        let after = RouteSearch::start(&map, Tick(0), PathKind::Pedestrian, start, end);
+        // The lanes it ran over are gone: no search begins, or none finds a way.
+        assert!(after.is_none_or(|search| run_to_the_end(&map, search, 1_000_000).1.is_none()));
     }
 
     #[test]

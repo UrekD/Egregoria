@@ -677,6 +677,9 @@ impl Itinerary {
                 return Poll::Pending;
             }
             *remaining -= 1;
+        } else if search.as_mut().is_some_and(|search| search.pay_debt(remaining)) {
+            // The allowance went on what the search owes, as advancing it would.
+            return Poll::Pending;
         }
         let Some(start_lane) = start_lane.or_else(|| kind.nearest_lane(map, start)) else {
             return Poll::Ready(None);
@@ -685,7 +688,7 @@ impl Itinerary {
         let route =
             Self::route_from_using(start, start_lane, target, map, kind, |cur, end_lane| {
                 if search.is_none() {
-                    *search = RouteSearch::new(map, tick, kind, cur, end_lane);
+                    *search = RouteSearch::start(map, tick, kind, cur, end_lane);
                 }
                 match search.as_mut()?.advance(map, remaining) {
                     Poll::Pending => {
