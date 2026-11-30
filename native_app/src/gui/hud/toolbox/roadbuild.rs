@@ -245,10 +245,9 @@ pub fn roadbuild_properties(uiw: &UiWorld) {
                     }
                 });
             }
-
-            curb_options(&mut state.pattern_builder);
         });
     });
+    curb_options(&mut state.pattern_builder);
 }
 
 /// Whether two builders are the same kind of road, whatever their parking and sidewalks.
@@ -265,21 +264,23 @@ fn curb_options(builder: &mut LanePatternBuilder) {
     if builder.rail || builder.n_lanes == 0 {
         return;
     }
-    mincolumn(4.0, || {
-        let one_way = builder.one_way;
-        // A one-way road parks along the side its traffic drives on.
-        if let Some(sides) = sides_picker("Parking", builder.parking, |sides| {
-            !one_way || matches!(sides, RoadSides::None | RoadSides::Right)
-        }) {
-            builder.parking = sides;
-        }
-        if let Some(sides) = sides_picker("Sidewalks", builder.sidewalks, |_| true) {
-            builder.sidewalks = sides;
-        }
-        textc(
-            on_secondary_container(),
-            "Left and right face the way you draw",
-        );
+    padxy(12.0, 4.0, || {
+        minrow(24.0, || {
+            let one_way = builder.one_way;
+            // A one-way road parks along the side its traffic drives on.
+            if let Some(sides) = sides_picker("Parking", builder.parking, |sides| {
+                !one_way || matches!(sides, RoadSides::None | RoadSides::Right)
+            }) {
+                builder.parking = sides;
+            }
+            if let Some(sides) = sides_picker("Sidewalks", builder.sidewalks, |_| true) {
+                builder.sidewalks = sides;
+            }
+            textc(
+                on_secondary_container(),
+                "Left and right face the way you draw",
+            );
+        });
     });
 }
 

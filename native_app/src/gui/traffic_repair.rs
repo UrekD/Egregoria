@@ -1522,6 +1522,31 @@ mod tests {
     }
 
     #[test]
+    fn road_options_quote_names_the_curb_change_and_is_committable() {
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let sim = Simulation::new_authored_flat(1, 6042).unwrap();
+        let (road, _) = test_road_upgrade(&sim);
+        let pattern = {
+            let map = sim.map();
+            map.get(road).unwrap().pattern(map.lanes())
+        };
+        let (_, sidewalks) = pattern.curb_sides();
+        let next = pattern
+            .with_curbs(RoadSides::Left, sidewalks)
+            .expect("a two-way road parks on one side");
+        let quote = Quote::new(&sim, road_request(&sim, road, RoadUpgrade::Replace(next)).unwrap())
+            .expect("a curb edit quotes");
+        assert!(quote.summary.contains("Parking Left"), "{}", quote.summary);
+        assert!(quote.committable());
+        let RoadEditPreview::Upgrade(preview) = &quote.preview else {
+            unreachable!()
+        };
+        assert!(preview.cost > prototypes::Money::ZERO);
+        assert!(preview.projected_topology.is_none());
+    }
+
+    #[test]
     fn p7_receipt_confirmation_queues_once_and_discards_old_generation() {
         scenarios::ensure_repo_root_cwd();
         crate::init::init();
