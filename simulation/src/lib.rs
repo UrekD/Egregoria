@@ -135,6 +135,8 @@ const PRE_P7_VERSION: &str = "0.11.1";
 #[cfg(test)]
 const PRE_FIRE_VERSION: &str = "0.12.0";
 const PRE_FLEET_VERSION: &str = "0.13.0";
+/// The release before v0.14.1: the same snapshot layout, its replays obsolete.
+const PRE_PATCH_VERSION: &str = "0.14.0";
 const STOCK_PRE_FIRE_REGISTRY: u64 = 0x3043_cb34_6553_1b7d;
 const STOCK_PRE_SCALE_REGISTRY: u64 = 0x72b8_f131_c320_71d4;
 const VERSION: &str = include_str!("../../VERSION");
@@ -146,7 +148,11 @@ const PATHPARK_SNAPSHOT_VERSION: &str = "0.12.0+pathpark.4";
 fn has_property_parking(version: &str) -> bool {
     matches!(
         version,
-        VERSION | PROPERTY_PARKING_VERSION | SURFACE_LOT_SNAPSHOT_VERSION | PATHPARK_SNAPSHOT_VERSION
+        VERSION
+            | PRE_PATCH_VERSION
+            | PROPERTY_PARKING_VERSION
+            | SURFACE_LOT_SNAPSHOT_VERSION
+            | PATHPARK_SNAPSHOT_VERSION
     )
 }
 
@@ -163,6 +169,9 @@ fn pathpark_preview_snapshot(version: &str) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SnapshotSchema {
     Current,
+    /// v0.14.0 snapshots: laid out as the current ones, with replays recorded
+    /// by a release whose simulation no longer matches.
+    PrePatch,
     P9Wave1,
     PathPark,
     P7P8,
@@ -175,6 +184,7 @@ impl SnapshotSchema {
     fn for_version(version: &str) -> Option<Self> {
         Some(match version {
             VERSION => Self::Current,
+            PRE_PATCH_VERSION => Self::PrePatch,
             PRE_P7_VERSION => Self::P6,
             PRE_ORIGIN_VERSION => Self::PreOrigin,
             PRE_SCALE_VERSION => Self::PreScale,
@@ -204,11 +214,16 @@ impl SnapshotSchema {
         Ok(schema)
     }
 
+    /// Whether the snapshot's resources are those of the current release.
+    fn current_layout(self) -> bool {
+        matches!(self, Self::Current | Self::PrePatch)
+    }
+
     fn registry(self) -> Result<u64, SaveLoadError> {
         let installed = prototypes::try_prototypes().ok_or(SaveLoadError::PrototypeRegistry)?;
         let projection = installed.pre_fire_fingerprint();
         match self {
-            Self::Current => Ok(installed.fingerprint()),
+            Self::Current | Self::PrePatch => Ok(installed.fingerprint()),
             Self::P9Wave1 => Ok(installed.pre_parking_fingerprint()),
             Self::PathPark => Ok(installed.pathpark_fingerprint()),
             Self::PreScale if matches!(projection, STOCK_PRE_FIRE_REGISTRY | STOCK_PRE_SCALE_REGISTRY) => {
@@ -237,6 +252,7 @@ impl SnapshotSchema {
     fn accepts_legacy_replay(self, version: &str, snapshot_version: &str) -> bool {
         match self {
             Self::Current => false,
+            Self::PrePatch => version == "0.14.0+commands.7",
             Self::P9Wave1 => version == "0.13.0+commands.3",
             Self::PathPark => version == match snapshot_version {
                 PRE_PROPERTY_PARKING_VERSION => "0.12.0+commands.3",
@@ -2219,11 +2235,11 @@ impl SimulationDeser {
             .map_err(|error| corrupt(error.to_string()))?;
         let version = self._header.version.as_str();
         let schema = SnapshotSchema::for_registry(version, registry)?;
-        let has_incidents = matches!(schema, SnapshotSchema::Current | SnapshotSchema::P9Wave1);
+        let has_incidents = schema.current_layout() || schema == SnapshotSchema::P9Wave1;
         for (resource, required) in [
             ("service_incidents", has_incidents),
             ("site_remnants", has_incidents),
-            ("fire_fleet", schema == SnapshotSchema::Current),
+            ("fire_fleet", schema.current_layout()),
         ] {
             if self.res.contains_key(resource) != required {
                 return Err(corrupt(format!("Unexpected presence or absence of resource {resource}")));
@@ -2241,13 +2257,13 @@ impl SimulationDeser {
             }
         }
 
-        let requires_driveways = schema == SnapshotSchema::Current || pathpark_preview_snapshot(version);
+        let requires_driveways = schema.current_layout() || pathpark_preview_snapshot(version);
         unsafe {
             for l in &*addr_of!(SAVELOAD_FUNCS) {
                 if schema != SnapshotSchema::Current {
                     match l.name {
                         "service_incidents" | "site_remnants" if !has_incidents => continue,
-                        "fire_fleet" => continue,
+                        "fire_fleet" if !schema.current_layout() => continue,
                         "site_remnants" if schema == SnapshotSchema::P9Wave1 => {
                             let remnants = crate::souls::demolition::decode_wave1(&self.res[l.name])
                                 .map_err(|error| corrupt(format!("Could not decode Wave 1 clearance jobs: {error}")))?;
@@ -2270,14 +2286,17 @@ impl SimulationDeser {
                             && l.name == "property_parking")
                         || (matches!(
                             self._header.version.as_str(),
-                            VERSION | PATHPARK_SNAPSHOT_VERSION | SURFACE_LOT_SNAPSHOT_VERSION
+                            VERSION
+                                | PRE_PATCH_VERSION
+                                | PATHPARK_SNAPSHOT_VERSION
+                                | SURFACE_LOT_SNAPSHOT_VERSION
                         ) && l.name == "surface_lots");
                     if l.optional && !required {
                         continue;
                     }
                     return Err(corrupt(format!("Missing resource {}", l.name)));
                 };
-                if schema == SnapshotSchema::Current && l.name == "map" {
+                if schema.current_layout() && l.name == "map" {
                     let map = Bincode::decode::<map::CurrentSnapshotMap>(data)
                         .map_err(|error| corrupt(format!("Could not decode resource map: {error}")))?;
                     sim.insert(map.0);

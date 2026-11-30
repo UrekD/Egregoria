@@ -129,7 +129,6 @@ On Linux, `make p5-shots` regenerates the P5 screenshots under Xvfb from freshly
 
 ### Coming next
 
-- **Roundabout overhaul** in v0.14.1.
 - **P8 passenger transit.** Transfers between services and passenger rail.
 - **Tower capacity** and **CS2-scale maps.**
 
