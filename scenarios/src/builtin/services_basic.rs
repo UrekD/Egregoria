@@ -265,6 +265,8 @@ pub(super) struct Metrics {
     pub(super) happiness: f32,
     l2: usize,
     l3: usize,
+    residents: usize,
+    l2_residents: usize,
 }
 
 fn assess(ctx: &ScenarioCtx) -> Result<Metrics, String> {
@@ -290,10 +292,14 @@ fn assess(ctx: &ScenarioCtx) -> Result<Metrics, String> {
             "final: buildings without water or sewage: {unserved:?}"
         ));
     }
-    let (mut l2, mut l3) = (0, 0);
-    for home in homes.by_building.values() {
+    let infos = ctx.sim.read::<BuildingInfos>();
+    let (mut l2, mut l3, mut residents, mut l2_residents) = (0, 0, 0, 0);
+    for (id, home) in &homes.by_building {
+        let living = infos.get(*id).map_or(0, |info| info.residents.len());
+        residents += living;
         l2 += usize::from(home.level >= 2);
         l3 += usize::from(home.level == 3);
+        l2_residents += if home.level >= 2 { living } else { 0 };
     }
     let demand = ctx.sim.read::<ZoneDemand>();
     let residential_demand = demand.values[&ZoneKind::Residential];
@@ -312,14 +318,19 @@ fn assess(ctx: &ScenarioCtx) -> Result<Metrics, String> {
         happiness,
         l2,
         l3,
+        residents,
+        l2_residents,
     })
 }
 
 impl Metrics {
     fn check_basic(&self) -> Result<(), String> {
-        if self.l2 < 10 || self.happiness < 60.0 {
+        // Towers hold many residents, so progression is read from where residents live. The
+        // district had 30 small homes before tower slots (10 at L2+ was a third of them) and has
+        // about ten towers now.
+        if self.l2_residents * 3 < self.residents || self.happiness < 60.0 {
             return Err(format!(
-                "expected at least 10 homes at L2 or higher and happiness of at least 60. Observed {}",
+                "expected at least a third of residents in L2 or higher homes and happiness of at least 60. Observed {}",
                 self.summary()
             ));
         }
@@ -328,9 +339,11 @@ impl Metrics {
 
     pub(super) fn summary(&self) -> String {
         format!(
-            "L2+={} L3={} happiness={:.2} unserved=0 R demand={:.2} (happiness contribution={:.2})",
+            "L2+={} L3={} residents in L2+={}/{} happiness={:.2} unserved=0 R demand={:.2} (happiness contribution={:.2})",
             self.l2,
             self.l3,
+            self.l2_residents,
+            self.residents,
             self.happiness,
             self.residential_demand,
             self.residential_happiness_driver,
