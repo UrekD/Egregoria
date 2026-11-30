@@ -412,7 +412,7 @@ impl Upgrade {
         let parking = self
             .home
             .as_ref()
-            .and_then(|home| try_prototype(home.prototype)?.parking)
+            .and_then(|home| try_prototype(home.prototype)?.parking_spec())
             .or_else(|| {
                 let map = sim.map();
                 let id = map.get(id)?.kind.as_goods_company()?;
@@ -423,7 +423,7 @@ impl Upgrade {
                     .growable_company_for_chain(chain)
                     .map_or_else(
                         || current.parking_at_level(level),
-                        |prototype| prototype.parking,
+                        |prototype| prototype.parking_at_level(level),
                     )
             });
         // The shell footprint stays fixed, so a busy layout can remain in use
@@ -1948,6 +1948,43 @@ mod tests {
                     reloaded.world().humans[resident].router.personal_car,
                     Some(car),
                 );
+            },
+        );
+    }
+
+    #[test]
+    fn pathpark_medium_housing_gets_a_garage_when_it_upgrades_to_level_two() {
+        use common::saveload::{Bincode, Encoder};
+
+        with_profiles(
+            concat!(
+                module_path!(),
+                "::pathpark_medium_housing_gets_a_garage_when_it_upgrades_to_level_two"
+            ),
+            || {
+                let (mut test, _) = street();
+                let sim = &mut test.g;
+                let id = place_at_density(sim, ZoneKind::Residential, Density::Medium, 240.0);
+                assert!(sim.building_parking(id).is_none(), "level 1 has no lot parking");
+                let upgrade = {
+                    let map = sim.map();
+                    let context = super::Assessment {
+                        map: &map,
+                        infos: &sim.read::<BuildingInfos>(),
+                        residences: &sim.read::<super::Residences>(),
+                        world: sim.world(),
+                        coverage: &sim.read::<CoverageGrid>(),
+                        environment: &sim.read::<EnvGrid>(),
+                    };
+                    super::prepare_upgrade(&context, map.get(id).unwrap(), None, 2).unwrap()
+                };
+                upgrade.commit(sim, id);
+                assert_eq!(sim.growable_summary(id).unwrap().level, 2);
+                let parking = sim.building_parking(id).expect("level 2 parks on its lot");
+                assert_eq!(parking.capacity, 4);
+                let reloaded: Simulation = Bincode::decode(&Bincode::encode(sim).unwrap()).unwrap();
+                assert_eq!(reloaded.hashes(), sim.hashes());
+                assert_eq!(reloaded.building_parking(id).unwrap().capacity, 4);
             },
         );
     }

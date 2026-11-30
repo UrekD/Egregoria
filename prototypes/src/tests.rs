@@ -815,3 +815,62 @@ fn pathpark_rejects_invalid_growable_parking() {
     }
     zones2_validation_result("").unwrap();
 }
+
+#[test]
+fn pathpark_medium_blocks_park_on_their_lot_from_level_two() {
+    use crate::{GrowableParking, GrowableZoneKind};
+
+    let garage = |spaces| Some(GrowableParking::Garage { spaces, fallback_surface_spaces: 0 });
+    let lua = zones2_lua();
+    let data: mlua::Table = lua.globals().get("data").unwrap();
+    let mut registry = crate::Prototypes::default();
+    for table in data.sequence_values::<mlua::Table>() {
+        registry.parse_prototype(table.unwrap()).unwrap();
+    }
+
+    let mut medium_homes = 0;
+    for home in registry.residence.values() {
+        if home.density == Density::Medium && home.massing.is_some() {
+            medium_homes += 1;
+            let expected = match home.level {
+                1 => None,
+                2 | 3 | 4 => garage(4),
+                _ => garage(8),
+            };
+            assert_eq!(home.parking_spec(), expected, "{}", home.name);
+            // The rule lives in code: the registry data, and its fingerprint, do not change.
+            assert_eq!(home.parking.is_some(), home.level >= 4, "{}", home.level);
+        } else {
+            assert_eq!(home.parking_spec(), home.parking, "{}", home.name);
+        }
+    }
+    assert!(medium_homes >= 5, "{medium_homes}");
+
+    let mut medium_shops = 0;
+    for shop in registry.growable_company.values() {
+        let mixed = shop.chain_key().zone_kind == GrowableZoneKind::MixedUse;
+        if shop.density == Density::Medium && shop.massing.is_some() && !mixed {
+            medium_shops += 1;
+            assert_eq!(shop.parking_at_level(1), None);
+            assert_eq!(shop.parking_at_level(2), garage(4));
+            assert_eq!(shop.parking_at_level(3), garage(4));
+            assert_eq!(shop.parking_at_level(4), garage(4));
+            assert_eq!(shop.parking_at_level(5), garage(8));
+        } else if shop.density != Density::Medium {
+            for level in 1..=5 {
+                let declared = if level == shop.level {
+                    shop.parking
+                } else {
+                    shop.parking_by_level
+                        .as_ref()
+                        .and_then(|by_level| by_level.get(usize::from(level).wrapping_sub(2)))
+                        .copied()
+                        .flatten()
+                        .or(shop.parking)
+                };
+                assert_eq!(shop.parking_at_level(level), declared);
+            }
+        }
+    }
+    assert!(medium_shops > 0);
+}
