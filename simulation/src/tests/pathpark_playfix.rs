@@ -571,6 +571,89 @@ fn a_surface_lot_lets_its_street_be_split_away_from_its_frontage() {
     );
 }
 
+// Every entrance of a surface lot stays in the entrance index when its street is split and
+// the lot follows: the road guards read that index, not the lot.
+#[test]
+fn a_surface_lot_keeps_all_its_entrances_indexed_when_its_street_is_split() {
+    use crate::map::building_parking::{
+        parking_entrance_near, BuildingParkingKind, LotFrame, LotMouth, MouthUse, SurfaceLotDraft,
+    };
+    use crate::transportation::DrivewayTraffic;
+
+    let mut ctx = two_streets();
+    let (left, right) = {
+        let map = ctx.g.map();
+        (
+            parking_entrance_near(&map, vec3(333., 115., 0.)).unwrap(),
+            parking_entrance_near(&map, vec3(357., 115., 0.)).unwrap(),
+        )
+    };
+    let mouth = |at| {
+        Some(LotMouth {
+            at,
+            mode: MouthUse::Both,
+        })
+    };
+    let frame = parking_entrance_near(&ctx.g.map(), vec3(345., 115., 0.)).unwrap();
+    let draft = SurfaceLotDraft {
+        frame: LotFrame::Curb(frame),
+        width_blocks: 4,
+        mouths: [mouth(left), mouth(right)],
+        foot_gate: None,
+    };
+    let (quote, _) = ctx.g.quote_surface_lot(draft).unwrap();
+    ctx.g
+        .apply_commands([&WorldCommand::MapPlaceParkingLot { draft, quote }]);
+    let lot = ctx
+        .g
+        .read::<CommandOutcomes>()
+        .parking_lot(0)
+        .unwrap()
+        .unwrap();
+    let building = ctx.g.map().parking_lot_building(lot).unwrap();
+    let anchors = |ctx: &TestCtx| {
+        let BuildingParkingKind::SurfaceLot(draft) =
+            ctx.g.building_parking(building).unwrap().kind
+        else {
+            unreachable!()
+        };
+        draft.mouths.iter().flatten().map(|m| m.at).collect::<Vec<_>>()
+    };
+    let before = anchors(&ctx);
+    assert_eq!(before.len(), 2);
+    let indexed = |ctx: &TestCtx, at: crate::map::CurbAnchor| {
+        ctx.g
+            .read::<DrivewayTraffic>()
+            .properties
+            .entrance_within(at.road, at.station_cm, 1)
+    };
+    assert!(before.iter().all(|&at| indexed(&ctx, at)));
+
+    let split = walk(attach(&ctx, 150., 103.), ground(&ctx, 150., 160.));
+    ctx.g.apply_commands([&split]);
+    assert!(ctx
+        .g
+        .read::<CommandOutcomes>()
+        .walking_path(0)
+        .unwrap()
+        .is_ok());
+    let after = anchors(&ctx);
+    assert_eq!(after.len(), 2);
+    assert!(
+        after.iter().zip(&before).any(|(new, old)| new.road != old.road),
+        "the split did not move the lot onto the new roads"
+    );
+    for at in &after {
+        assert!(indexed(&ctx, *at), "entrance {at:?} is not indexed after the split");
+    }
+    for at in &before {
+        assert!(
+            !indexed(&ctx, *at),
+            "entrance {at:?} is still indexed on the road it left"
+        );
+    }
+}
+
 /// Measurement harness for the "nobody uses parking" report. Run by hand:
 /// `EGR_LESCE_ROOT=/path/with/lesce_osm.zip cargo test -p simulation --lib parking_census -- --ignored --nocapture`
 #[test]
@@ -936,4 +1019,66 @@ fn local_one_way_branch_next_to_a_driveway_names_the_driveway_before_the_click()
         Some(Rejection::ParkingEntranceTooClose)
     );
     assert_eq!(branch(150.).check_access(&ctx.g), Ok(()));
+}
+
+// Road commands are bounded before they are walked: a link beyond the largest map is refused
+// by the wire check, one beyond this map by the guard, and a long link pays for its pieces.
+#[test]
+fn a_road_command_far_outside_the_map_is_refused_before_it_is_walked() {
+    let (ctx, _, _) = street_with_house();
+    let link = |from: Vec3, to: Vec3| WorldCommand::MapMakeConnection {
+        from: MapProject::ground(from),
+        to: MapProject::ground(to),
+        inter: None,
+        pat: LanePatternBuilder::new().build(),
+    };
+    let far = link(vec3(100., 300., 0.), vec3(3.0e5, 3.0e5, 0.));
+    assert_eq!(
+        far.wire_error(),
+        Some(Ok(Rejection::InvalidCommandEncoding)),
+        "a link beyond the largest map passed the wire check"
+    );
+    let off_map = link(vec3(100., 300., 0.), vec3(20_000., 300., 0.));
+    assert_eq!(off_map.wire_error(), None);
+    assert_eq!(
+        off_map.check_access(&ctx.g),
+        Err(Rejection::WaterConnection(crate::map::ConnectionError::OutOfBounds)),
+        "a link beyond this map was walked"
+    );
+    let elbow = WorldCommand::MapMakeConnection {
+        from: MapProject::ground(vec3(100., 300., 0.)),
+        to: MapProject::ground(vec3(200., 300., 0.)),
+        inter: Some(vec2(1.0e12, 5.0)),
+        pat: LanePatternBuilder::new().build(),
+    };
+    assert_eq!(elbow.wire_error(), Some(Ok(Rejection::InvalidCommandEncoding)));
+    let path = WorldCommand::MapMakeWalkingPath {
+        from: attach(&ctx, 150., 103.),
+        to: ground(&ctx, 150., 160.),
+        control: Some([i32::MAX, 0]),
+    };
+    assert_eq!(path.wire_error(), Some(Ok(Rejection::InvalidCommandEncoding)));
+}
+
+#[test]
+fn a_long_road_command_pays_for_the_pieces_it_walks() {
+    let (ctx, _, _) = street_with_house();
+    let command = WorldCommand::MapMakeConnection {
+        from: MapProject::ground(vec3(60., 300., 0.)),
+        to: MapProject::ground(vec3(440., 300., 0.)),
+        inter: None,
+        pat: LanePatternBuilder::new().build(),
+    };
+    let sites = ctx.g.read::<crate::transportation::DrivewayTraffic>().site_count();
+    assert!(sites > 0);
+    // 380 m is 48 pieces of 8 m, each one asking every site: the first charge is the
+    // per-command one, so a budget of two commands' worth is spent by the pieces.
+    let mut budget = sites * 2;
+    assert_eq!(
+        command.guard_driveways(&ctx.g, &mut budget),
+        Err(Rejection::WaterWorkLimit)
+    );
+    let mut budget = sites * 200;
+    command.guard_driveways(&ctx.g, &mut budget).unwrap();
+    assert!(budget < sites * 200 - sites * 48 + 1, "the pieces were not charged: {budget}");
 }

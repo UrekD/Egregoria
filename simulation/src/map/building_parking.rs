@@ -1722,6 +1722,9 @@ impl BuildingParking {
             if draft.frame.curb().is_some_and(|at| near(at, half_width_cm)) {
                 return Err(Rejection::ParkingEntranceTooClose);
             }
+            if draft.mouths.iter().flatten().any(|mouth| near(mouth.at, 0)) {
+                return Err(Rejection::ParkingEntranceTooClose);
+            }
             match draft.foot_gate {
                 Some(PathEndpoint::Sidewalk(at)) if near(at, 0) => {
                     return Err(Rejection::ParkingEntranceTooClose)
@@ -1755,13 +1758,17 @@ impl BuildingParking {
             .try_normalize()?
             .perpendicular();
         let entrance = old.entrance.xy();
-        let anchor = map
+        // Every road the entrance could now be on is tried, in road order, until one carries
+        // exactly the same driveway: which road a spatial query meets first decides nothing.
+        let mut candidates = BTreeMap::new();
+        for kind in map
             .spatial_map()
             .query_around(entrance, 16.0, ProjectFilter::ROAD)
-            .find_map(|kind| {
-                let crate::map::ProjectKind::Road(road_id) = kind else {
-                    return None;
-                };
+        {
+            let crate::map::ProjectKind::Road(road_id) = kind else {
+                continue;
+            };
+            let anchor = (|| {
                 let road = map.get(road_id)?;
                 let center = entrance - outward * road.width * 0.5;
                 let (projected, end) = road.points().project_segment_2d(center);
@@ -1778,38 +1785,44 @@ impl BuildingParking {
                 };
                 // A merge can reverse the road, which swaps what left and right mean.
                 map.pick_curb(road_id, side, Map::road_station_cm(road, center)?)
-            })?;
-        if building.connected_road != Some(anchor.road) {
-            return None;
+            })();
+            if let Some(anchor) = anchor {
+                candidates.insert(road_id, anchor);
+            }
         }
-        let expected = LayoutDraft {
-            kind: old.kind,
-            anchor,
-            parcel: building.obb,
-            solid: parking_solid(map, building, old, anchor).ok()?,
-            door: building.door_pos,
-            depth: old.depth,
-            capacity: old.capacity,
-        }
-        .prepare(map)
-        .ok()?;
         let same = |a: &Sweep, b: &Sweep| {
             a.points
                 .iter()
                 .zip(&b.points)
                 .all(|(p, q)| p.distance2(*q) < 0.05_f32.powi(2))
         };
-        (expected.paths.len() == old.paths.len()
-            // Curb bays are laid out again along the new roads; the bays the driveway
-            // masks follow, as long as no parked car sits on one of them.
-            && expected.masks.iter().all(|&spot| parking.is_unreserved(spot))
-            && expected.capacity == old.capacity
-            && expected
-                .paths
-                .iter()
-                .zip(&old.paths)
-                .all(|(a, b)| same(&a.into, &b.into) && same(&a.out, &b.out)))
-        .then_some(expected)
+        candidates.into_values().find_map(|anchor| {
+            if building.connected_road != Some(anchor.road) {
+                return None;
+            }
+            let expected = LayoutDraft {
+                kind: old.kind,
+                anchor,
+                parcel: building.obb,
+                solid: parking_solid(map, building, old, anchor).ok()?,
+                door: building.door_pos,
+                depth: old.depth,
+                capacity: old.capacity,
+            }
+            .prepare(map)
+            .ok()?;
+            (expected.paths.len() == old.paths.len()
+                // Curb bays are laid out again along the new roads; the bays the driveway
+                // masks follow, as long as no parked car sits on one of them.
+                && expected.masks.iter().all(|&spot| parking.is_unreserved(spot))
+                && expected.capacity == old.capacity
+                && expected
+                    .paths
+                    .iter()
+                    .zip(&old.paths)
+                    .all(|(a, b)| same(&a.into, &b.into) && same(&a.out, &b.out)))
+            .then_some(expected)
+        })
     }
 
     fn replace_layout(
@@ -1828,18 +1841,23 @@ impl BuildingParking {
         for &spot in &site.layout.masks {
             parking.mask(spot);
         }
-        let (old_anchor, new_anchor) = (old.anchor, site.layout.anchor);
         let (old_bounds, new_bounds) = (old.bounds(), site.layout.bounds());
-        if let Some(mouths) = self.mouths.get_mut(&old_anchor.road) {
-            mouths.remove(&(old_anchor.station_cm, id));
-            if mouths.is_empty() {
-                self.mouths.remove(&old_anchor.road);
+        // Every entrance of a lot is indexed, not only the first: the guards that keep roads
+        // clear of entrances read this index.
+        for anchor in old.anchors() {
+            if let Some(mouths) = self.mouths.get_mut(&anchor.road) {
+                mouths.remove(&(anchor.station_cm, id));
+                if mouths.is_empty() {
+                    self.mouths.remove(&anchor.road);
+                }
             }
         }
-        self.mouths
-            .entry(new_anchor.road)
-            .or_default()
-            .insert((new_anchor.station_cm, id));
+        for anchor in site.layout.anchors() {
+            self.mouths
+                .entry(anchor.road)
+                .or_default()
+                .insert((anchor.station_cm, id));
+        }
         for cell in parking_bounds_cells(&old_bounds) {
             if let Some(occupants) = self.swept_bounds.get_mut(&cell) {
                 occupants.remove(&id);

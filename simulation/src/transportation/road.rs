@@ -106,7 +106,8 @@ pub(crate) fn stopped_vehicle_blockers(sim: &crate::Simulation) -> BTreeMap<Vehi
     grid.refresh_admission_colliders(world);
     let transit = sim.read::<Transit>();
     let cutoff = crate::diagnostics::elapsed_tick(sim);
-    let merge_limits = roundabout_merge_limits(world, &map, &grid);
+    let admission = sim.read::<junction_admission::JunctionAdmission>();
+    let merge_limits = roundabout_merge_limits(world, &map, &grid, &admission, cutoff.0);
     let mut blockers = BTreeMap::new();
     for (id, vehicle) in world.vehicles.iter() {
         if vehicle.speed.0.abs() >= STOPPED_SPEED
@@ -371,16 +372,22 @@ fn path_crossing(
 }
 
 /// Which of the drivers converging on one port goes first: the ones waiting at
-/// their hold line, then the others by how close they are to the port, and the
-/// older vehicle when those tie.
+/// their hold line, the one that has waited longest among those, then the others by
+/// how close they are to the port, and the older vehicle when those tie.
 fn merge_order(
     entry: &RingEntry,
     id: VehicleID,
-) -> (bool, ordered_float::OrderedFloat<f32>, VehicleID) {
+) -> (
+    bool,
+    ordered_float::OrderedFloat<f32>,
+    std::cmp::Reverse<u64>,
+    VehicleID,
+) {
     let waiting = entry.distance_to_hold <= MERGE_WAITING;
     (
         !waiting,
         ordered_float::OrderedFloat(if waiting { 0.0 } else { entry.distance_to_port }),
+        std::cmp::Reverse(if waiting { entry.waited } else { 0 }),
         id,
     )
 }
@@ -657,7 +664,13 @@ fn stopping_speed(braking: f32, (distance, handle): (f32, GridHandle)) -> (f32, 
     )
 }
 
-fn roundabout_merge_limits(world: &World, map: &Map, grid: &TransportGrid) -> RoundaboutHolds {
+fn roundabout_merge_limits(
+    world: &World,
+    map: &Map,
+    grid: &TransportGrid,
+    admission: &junction_admission::JunctionAdmission,
+    tick: u64,
+) -> RoundaboutHolds {
     let entering = map
         .configured_junctions()
         .filter_map(|junction| {
@@ -743,7 +756,11 @@ fn roundabout_merge_limits(world: &World, map: &Map, grid: &TransportGrid) -> Ro
             &vehicle.trans,
             half - VEHICLE_BODY_RADIUS,
             braking + staging_space + 1.0 + CROSSING_LOOKAHEAD,
-        );
+        )
+        .map(|entry| RingEntry {
+            waited: admission.vehicle_wait(id, tick),
+            ..entry
+        });
         // An entering driver whose nose is on the ring can no longer be held
         // back, but the ring traffic still gives way to it until it has merged.
         let Some((merge, entry)) = (match &approaching {
@@ -802,7 +819,11 @@ fn roundabout_merge_limits(world: &World, map: &Map, grid: &TransportGrid) -> Ro
                 &actor.trans,
                 other_half - VEHICLE_BODY_RADIUS,
                 f32::INFINITY,
-            ) {
+            )
+            .map(|entry| RingEntry {
+                waited: admission.vehicle_wait(other, tick),
+                ..entry
+            }) {
                 let Some(entry) = entry else {
                     continue;
                 };
@@ -977,7 +998,15 @@ pub fn vehicle_decision_system(world: &mut World, resources: &mut Resources) {
         0
     };
 
-    let merge_limits = roundabout_merge_limits(world, map, grid);
+    let admission = resources.read::<junction_admission::JunctionAdmission>();
+    let merge_limits = roundabout_merge_limits(
+        world,
+        map,
+        grid,
+        &admission,
+        crate::map_dynamic::transit::elapsed_ticks(resources).0,
+    );
+    drop(admission);
     let roundabouts = RoundaboutAreas::new(map);
     for (id, entity) in world.vehicles.iter_mut() {
         let Some(collider) = entity.collider else {
@@ -1738,6 +1767,9 @@ struct RingEntry {
     merge: Vec3,
     distance_to_hold: f32,
     distance_to_port: f32,
+    /// Ticks the driver has been eligible to enter, by the wait clock the saved
+    /// junction admission carries; zero when it keeps none.
+    waited: u64,
 }
 
 impl RingEntry {
@@ -1796,6 +1828,7 @@ impl RingEntry {
             merge,
             distance_to_hold,
             distance_to_port: merge.xy().distance(trans.pos.xy()),
+            waited: 0,
         })
     }
 
@@ -2572,4 +2605,37 @@ mod vehicle_destination_tests {
             Some(QueueHoldReason::Unknown)
         );
     }
+}
+
+#[cfg(test)]
+fn waiting_entry(distance_to_hold: f32, distance_to_port: f32, waited: u64) -> RingEntry {
+    RingEntry {
+        center: Vec3::ZERO,
+        port: Vec2::ZERO,
+        merge: Vec3::ZERO,
+        distance_to_hold,
+        distance_to_port,
+        waited,
+    }
+}
+
+// Drivers stopped at their hold lines on converging entry lanes go in the order
+// they began to wait, not in the order of their ids; equal waits fall back to the id.
+#[cfg(test)]
+#[test]
+fn stopped_entrants_merge_in_the_order_they_began_to_wait() {
+    let id = |n: u64| VehicleID::from(slotmapd::KeyData::from_ffi((1 << 32) | n));
+    let (low, high) = (id(1), id(2));
+    let long = waiting_entry(0.0, 4.0, 900);
+    let short = waiting_entry(0.0, 4.0, 30);
+    assert!(
+        merge_order(&long, high) < merge_order(&short, low),
+        "the driver that waited longer goes second because its id is higher"
+    );
+    assert!(merge_order(&short, low) > merge_order(&long, high));
+    let same = waiting_entry(0.0, 4.0, 30);
+    assert!(merge_order(&short, low) < merge_order(&same, high));
+    // A driver still on its way in goes after every one that is waiting, however long.
+    let moving = waiting_entry(5.0, 9.0, 0);
+    assert!(merge_order(&short, high) < merge_order(&moving, low));
 }

@@ -139,6 +139,14 @@ impl JunctionAdmission {
         self.crossings.clear();
     }
 
+    /// How many ticks `vehicle` has been eligible to enter its junction at `tick`, by the
+    /// wait clock the world saves; zero for a vehicle that has none.
+    pub(crate) fn vehicle_wait(&self, vehicle: VehicleID, tick: u64) -> u64 {
+        self.waiting
+            .get(&EntryOwner::Vehicle(vehicle))
+            .map_or(0, |clock| tick.saturating_sub(clock.eligible_since))
+    }
+
     pub(crate) fn crossing_turn(&self, turn: TurnID) -> bool {
         self.crossings
             .values()

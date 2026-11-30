@@ -1,4 +1,5 @@
-//! A saturated replay of the roundabouts in the Lesce import: every approach lane
+//! A saturated replay of the roundabouts in the Lesce import (rings the road tool builds,
+//! when the import has none of its own to measure): every approach lane
 //! of a ring is fed from far up its road faster than the ring can take cars, and
 //! the entries onto the ring are timed. A measurement, not a gate: it needs the
 //! release extract unpacked, and builds the whole town. EGR_LESCE_PERIOD sets the
@@ -12,9 +13,10 @@
 use geom::{Transform, Vec2};
 use prototypes::{Tick, TICKS_PER_HOUR};
 use scenarios::osm_city::{normalize, read_overpass, LESCE_BOUNDS};
-use simulation::map::{IntersectionID, LaneID, LaneKind, LotLayout};
+use simulation::map::{IntersectionID, LaneID, LaneKind, LotLayout, RoundaboutPolicy};
 use simulation::map_dynamic::Itinerary;
 use simulation::transportation::{spawn_driving_vehicle, VehicleKind};
+use simulation::world_command::WorldCommand;
 use simulation::{MapPreset, NewGameOptions, Simulation, VehicleID};
 use std::collections::BTreeMap;
 
@@ -31,6 +33,60 @@ struct Arm {
     road: usize,
     inbound: LaneID,
     outbound: LaneID,
+}
+
+/// How many rings of the size the road tool builds the measurement runs on.
+const COMPLIANT_RINGS: usize = 2;
+
+/// The extract's own ring is 7.9 m round four arms, below the least radius the road
+/// tool builds for them, so it loads as an ordinary junction and there is nothing to
+/// time. Ask the road tool for rings at the junctions with the most arms, as a player
+/// would, and keep the ones it accepts and that come out as rings.
+fn build_compliant_rings(sim: &mut Simulation) -> usize {
+    let mut candidates: Vec<_> = {
+        let map = sim.map();
+        map.intersections()
+            .values()
+            .filter(|junction| junction.roads.len() >= 3 && !junction.is_roundabout())
+            .map(|junction| (std::cmp::Reverse(junction.roads.len()), junction.id))
+            .collect()
+    };
+    candidates.sort();
+    let mut built = 0;
+    for (_, id) in candidates {
+        let command = {
+            let map = sim.map();
+            let junction = map.get(id).unwrap();
+            let Some(least) = RoundaboutPolicy::min_radius(junction.roads.len()) else {
+                continue;
+            };
+            let mut turn = junction.turn_policy;
+            turn.roundabout = Some(RoundaboutPolicy {
+                radius: least.max(20.0),
+            });
+            WorldCommand::MapUpdateIntersectionPolicy {
+                inter: id,
+                turn,
+                light: junction.light_policy,
+            }
+        };
+        if command.preview(sim).is_err() {
+            continue;
+        }
+        sim.apply_commands([&command]);
+        if sim
+            .map()
+            .get(id)
+            .is_some_and(|junction| junction.roundabout_geometry().is_some())
+        {
+            eprintln!("BUILT a ring at {id:?}");
+            built += 1;
+            if built == COMPLIANT_RINGS {
+                break;
+            }
+        }
+    }
+    built
 }
 
 #[test]
@@ -52,6 +108,18 @@ fn lesce_roundabouts_admit_arms_side_by_side_when_saturated() {
         ..NewGameOptions::default()
     };
     let (mut sim, _) = Simulation::from_imported_city(&normalized.city, &options).unwrap();
+    let working_rings = sim
+        .map()
+        .intersections()
+        .values()
+        .filter(|junction| junction.roundabout_geometry().is_some())
+        .count();
+    if working_rings == 0 {
+        assert!(
+            build_compliant_rings(&mut sim) > 0,
+            "the road tool accepted no ring anywhere in the extract"
+        );
+    }
 
     let rings: Vec<(IntersectionID, Vec2, f32, Vec<Arm>)> = {
         let map = sim.map();

@@ -952,7 +952,7 @@ impl Map {
             || self.land_ownership.is_tiled()
             || changes_geometry
         {
-            super::prepare_junction_update(self, &next, &mut WaterTopologyWork::new().geometry())?;
+            super::prepare_junction_update(self, &next, false, &mut WaterTopologyWork::new().geometry())?;
         }
         queue_construction_cut(
             &mut self.pending_construction_cuts,
@@ -996,7 +996,13 @@ impl Map {
             || self.environment.strict_water_siting()
             || self.land_ownership.is_tiled()
         {
-            super::prepare_junction_update(self, &next, &mut WaterTopologyWork::new().geometry())?;
+            let ring_minimum = changed_roundabout && next.roads.len() > 1;
+            super::prepare_junction_update(
+                self,
+                &next,
+                ring_minimum,
+                &mut WaterTopologyWork::new().geometry(),
+            )?;
         }
         Ok(())
     }
@@ -1508,6 +1514,28 @@ impl Map {
             work.spend_profile_samples(samples);
             prepared
         } else {
+            // Nothing else is staged on an unrestricted map, but a ring that takes the
+            // edit must still be one afterwards: stage the edit to see what is left of it.
+            let at_ring = |endpoint: ConnectionEndpoint| match endpoint.kind {
+                ProjectKind::Intersection(id) => vec![id],
+                ProjectKind::Road(id) => self
+                    .get(id)
+                    .map_or_else(Vec::new, |road| vec![road.src, road.dst]),
+                _ => Vec::new(),
+            };
+            if [from, to].into_iter().flat_map(at_ring).any(|id| {
+                self.get(id)
+                    .is_some_and(|junction| junction.roundabout_geometry().is_some())
+            }) {
+                self.prepare_resolved_connection_inner(
+                    from,
+                    to,
+                    elbow,
+                    pattern,
+                    false,
+                    &mut WaterTopologyWork::new(),
+                )?;
+            }
             None
         };
         Ok((from, to, prepared))

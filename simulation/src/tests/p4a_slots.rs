@@ -412,6 +412,64 @@ fn p7_snapshot_loads_p6_slot_with_disabled_replay() {
     assert!(!paths.replay.exists());
 }
 
+/// A slot written by v0.14.0 itself: a four-arm ring of 12 m with a car halfway round it.
+/// v0.14.1 loads such a ring, below the least radius for four arms, as an ordinary junction
+/// and moves the car onto the junction's rebuilt turn.
+#[test]
+fn v0_14_0_slot_with_an_undersized_ring_and_a_car_on_it_loads_as_an_ordinary_junction() {
+    // The prototypes of the test world: v0.14.1 ships the registry v0.14.0 did.
+    crate::tests::init_test_simulation();
+    let root = TestRoot::new();
+    let id = SlotId::new("ring12").unwrap();
+    let paths = slot_paths(&root.0, &id).unwrap();
+    // Saved by v0.14.0 (65b92468) from a flat test map: four 155 m arms of 1 to 3 lanes,
+    // a ring policy of 12 m, and one car staged on the turn from the first to the second
+    // arm, 21.4 m along its 42.8 m.
+    fs::write(&paths.zip, include_bytes!("fixtures/v0140-ring12-slot.zip")).unwrap();
+
+    let mut city = Simulation::load_from_slot(&root.0, &id).unwrap();
+    assert_eq!(city.get_tick(), 1);
+    let (junction, turn) = {
+        let map = city.map();
+        let rings: Vec<_> = map
+            .intersections()
+            .values()
+            .filter(|junction| junction.roads.len() == 4)
+            .collect();
+        assert_eq!(rings.len(), 1);
+        let junction = rings[0];
+        assert!(junction.roundabout_geometry().is_none(), "the undersized ring kept its geometry");
+        assert!(!junction.is_roundabout());
+        assert!(junction.turn_policy.roundabout.is_none());
+        assert!(!map.is_yield_roundabout(junction.id));
+        let (_, car) = city.world.vehicles.iter().next().expect("the saved car");
+        let crate::map::TraverseKind::Turn(turn) = car.it.get_travers().unwrap().kind else {
+            panic!("the car left its turn");
+        };
+        assert_eq!(turn.parent, junction.id);
+        let points = &junction.raw_turn(turn).expect("the turn exists").points;
+        // The cached waypoints and the position are on the turn the load built.
+        let off = |point: geom::Vec3| points.project(point).distance(point);
+        assert!(off(car.trans.pos) < 0.1, "the car is {} m off its turn", off(car.trans.pos));
+        for &point in car.it.local_path() {
+            assert!(off(point) < 0.1, "a waypoint is {} m off its turn", off(point));
+        }
+        (junction.id, turn)
+    };
+    // And it drives on: off the junction within a minute, nothing left on its turns.
+    let mut schedule = Simulation::schedule();
+    for _ in 0..1_200 {
+        city.tick(&mut schedule, &[]);
+    }
+    let (_, car) = city.world.vehicles.iter().next().expect("the car");
+    assert!(car.trans.pos.is_finite());
+    let still = car
+        .it
+        .get_travers()
+        .is_some_and(|step| matches!(step.kind, crate::map::TraverseKind::Turn(t) if t == turn));
+    assert!(!still, "the car never left the turn at {junction:?}");
+}
+
 #[test]
 fn p7_snapshot_loads_p6_slot_with_recorded_replay() {
     if !crate::tests::in_prototype_fixture_process(

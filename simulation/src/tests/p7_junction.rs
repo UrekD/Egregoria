@@ -945,6 +945,18 @@ fn roundabout_fixture_with_lanes(
     parking: bool,
     lanes: impl Fn(usize) -> u32,
 ) -> (TestCtx, IntersectionID, Vec<Vec3>) {
+    roundabout_fixture_with_arms(directions, radius, slope, parking, 155.0, lanes)
+}
+
+/// A ring whose arms are `arm_length` metres long.
+fn roundabout_fixture_with_arms(
+    directions: &[f32],
+    radius: f32,
+    slope: bool,
+    parking: bool,
+    arm_length: f32,
+    lanes: impl Fn(usize) -> u32,
+) -> (TestCtx, IntersectionID, Vec<Vec3>) {
     use crate::map::{LanePatternBuilder, MapProject, ProjectFilter, RoundaboutPolicy};
     use geom::Radians;
 
@@ -954,7 +966,7 @@ fn roundabout_fixture_with_lanes(
     let mut map = ctx.g.map_mut();
     for (i, &angle) in directions.iter().enumerate() {
         let dir = Radians::from_deg(angle).vec2();
-        let end = (center.xy() + dir * 155.0).z(if slope { 12.0 + dir.x * 8.0 } else { 0.0 });
+        let end = (center.xy() + dir * arm_length).z(if slope { 12.0 + dir.x * 8.0 } else { 0.0 });
         let start = map.project(center, 0.0, ProjectFilter::INTER);
         map.make_connection(
             start,
@@ -2505,16 +2517,31 @@ fn roundabout_soak_matrix_report() {
     }
 }
 
-/// The deepest two bodies may sink into each other under a walker crowd, in
-/// metres: half the width of a car. The `BODY_OVERLAP_TOLERANCE` of a quarter
-/// metre is met by the rings of the larger radii and by most crowds, but not yet
-/// by a bus passing an entrant that creeps onto the ring at the smallest ones
-/// (events of 0.26 to 0.65 m remain; see the notes of RB-0141c).
-const CROWD_OVERLAP: f32 = 1.0;
+/// What the soak's walker crowds measure on every ring size, at the smallest buildable
+/// radius and 10 m above it: `(arms, radius, vehicles stopped over 500 ticks, deepest
+/// overlap in metres)`. The target of RB-0141c is none of the first and at most the
+/// `BODY_OVERLAP_TOLERANCE` of a quarter metre of the second; the rows that meet it assert
+/// it. The others are KNOWN ISSUES of v0.14.1 (the overlaps are the values measured, to the
+/// next hundredth): under the crowds a few vehicles queue behind
+/// walkers for more than 500 ticks (none for as long as a lock, which is 2,000) and a bus
+/// passing an entrant that creeps onto the ring at the smaller radii sinks 0.3 to 0.65 m
+/// into it. The rows hold the values measured, and fail if a ring gets worse.
+const CROWD_ROWS: [(usize, f32, usize, f32); 10] = [
+    (3, 16.0, 0, BODY_OVERLAP_TOLERANCE),
+    (3, 26.0, 2, BODY_OVERLAP_TOLERANCE),
+    (4, 16.0, 1, 0.66),
+    (4, 26.0, 0, BODY_OVERLAP_TOLERANCE),
+    (5, 21.0, 6, 0.42),
+    (5, 31.0, 0, BODY_OVERLAP_TOLERANCE),
+    (6, 26.0, 7, 0.37),
+    (6, 36.0, 11, BODY_OVERLAP_TOLERANCE),
+    (7, 30.0, 29, 0.59),
+    (7, 40.0, 16, BODY_OVERLAP_TOLERANCE),
+];
 
 /// The soak's walker crowds on every ring size, at the smallest buildable radius
-/// and a larger one: nothing locks, every walker still gets across, and no body
-/// drives through another.
+/// and a larger one: nothing locks, every walker still gets across, and no vehicle
+/// stands or sinks into another further than the row of `CROWD_ROWS` allows.
 fn roundabout_pedestrian_crowd_is_clean(arms: usize) {
     use crate::map::RoundaboutPolicy;
     let least = RoundaboutPolicy::min_radius(arms).unwrap();
@@ -2529,10 +2556,18 @@ fn roundabout_pedestrian_crowd_is_clean(arms: usize) {
             report.overlap_pairs,
         );
         report.assert_unlocked();
-        // A body that sinks further into another than this has driven through it.
+        let &(_, _, stuck, overlap) = CROWD_ROWS
+            .iter()
+            .find(|&&(rows_arms, rows_radius, ..)| rows_arms == arms && rows_radius == radius)
+            .unwrap_or_else(|| panic!("no crowd row for {arms} arms at {radius} m"));
         assert!(
-            report.deepest_overlap < CROWD_OVERLAP,
-            "{arms} arms at {radius} m: bodies sank {:.2} m: {:#?}",
+            report.stuck_cars <= stuck,
+            "{arms} arms at {radius} m: {} vehicles stopped over 500 ticks, the row allows {stuck}",
+            report.stuck_cars
+        );
+        assert!(
+            report.deepest_overlap <= overlap,
+            "{arms} arms at {radius} m: bodies sank {:.2} m, the row allows {overlap}: {:#?}",
             report.deepest_overlap,
             report.problems
         );
@@ -2610,6 +2645,73 @@ fn roundabout_queued_cars_enter_an_empty_ring_as_a_platoon() {
         headways.iter().all(|&headway| headway <= 90),
         "queued cars entered {headways:?} ticks apart"
     );
+}
+
+/// Stopped entrants on the two lanes of every arm of a saturated ring: the order they merge
+/// in follows the wait clocks the save carries, so a ring that is saved and loaded part of
+/// the way through goes on exactly as the one that was not.
+#[test]
+fn roundabout_saturated_two_lane_ring_resumes_from_a_save_as_it_would_have_run() {
+    use crate::transportation::junction_admission::JunctionAdmission;
+
+    let (mut ctx, junction, _) =
+        roundabout_fixture_with_lanes(&ring_directions(4), 20.0, false, false, |_| 2);
+    let cars = {
+        let map = ctx.g.map();
+        let inter = map.get(junction).unwrap();
+        let driving = |lanes: &[(LaneID, LaneKind)]| {
+            lanes
+                .iter()
+                .filter(|(_, kind)| kind.vehicles())
+                .map(|&(lane, _)| lane)
+                .collect::<Vec<_>>()
+        };
+        let roads: Vec<_> = inter.roads.iter().map(|&id| map.get(id).unwrap()).collect();
+        let mut cars = Vec::new();
+        for (arm, road) in roads.iter().enumerate() {
+            let exit = driving(roads[(arm + 2) % roads.len()].outgoing_lanes_from(junction))[0];
+            for (side, from) in driving(road.incoming_lanes_to(junction)).into_iter().enumerate() {
+                for queued in 0..2 {
+                    // Staggered between the lanes: a car is not put beside another.
+                    cars.push((from, exit, 4.0 + 8.0 * queued as f32 + 4.0 * side as f32));
+                }
+            }
+        }
+        cars
+    };
+    assert!(cars.len() >= 16);
+    let ids: Vec<_> = cars
+        .into_iter()
+        .filter_map(|(from, to, back)| {
+            try_staged_vehicle(&mut ctx.g, VehicleKind::Car, from, to, back)
+        })
+        .collect();
+    assert!(ids.len() >= 12, "only {} of the queued cars could be put on the ring's approaches", ids.len());
+    let mut schedule = roundabout_hotfix_movement_only();
+    // Run until entrants have waited a while, the moment the save is taken.
+    let waiting = |ctx: &TestCtx| {
+        let tick = crate::map_dynamic::transit::elapsed_ticks(&ctx.g.resources).0;
+        ids.iter()
+            .filter(|&&id| ctx.g.read::<JunctionAdmission>().vehicle_wait(id, tick) >= 20)
+            .count()
+    };
+    let mut ticks = 0;
+    while waiting(&ctx) < 2 && ticks < 600 {
+        ctx.g.tick(&mut schedule, &[]);
+        ticks += 1;
+    }
+    assert!(
+        waiting(&ctx) >= 2,
+        "no entrants had waited when the ring was saved, after {ticks} ticks"
+    );
+
+    let mut resumed = reloaded(&mut ctx);
+    let mut resumed_schedule = roundabout_hotfix_movement_only();
+    for _ in 0..600 {
+        ctx.g.tick(&mut schedule, &[]);
+        resumed.tick(&mut resumed_schedule, &[]);
+    }
+    assert_eq!(resumed.hashes(), ctx.g.hashes());
 }
 
 /// What a mixed-traffic soak measured.
@@ -4393,6 +4495,131 @@ fn a_loaded_ring_below_the_policy_minimum_is_an_ordinary_junction() {
         inter.turns().all(|turn| turn.points.iter().all(|p| p.is_finite())),
         "the junction's turns were not rebuilt"
     );
+}
+
+#[test]
+fn a_loaded_ring_downgrade_moves_vehicles_on_its_turns_onto_the_new_turns() {
+    let (mut small, junction, ends) = roundabout_fixture(&[0.0, 90.0, 180.0, 270.0], 7.9, false);
+    let turn = turn_between(&small.g.map(), junction, ends[0], ends[1]);
+    let old_length = small.g.map().get(turn.parent).unwrap().raw_turn(turn).unwrap().points.length();
+    let car = staged_on_turn(&mut small.g, VehicleKind::Car, turn, old_length * 0.5);
+    let old_path = small.g.world.vehicles[car].it.local_path().to_vec();
+
+    let loaded = reloaded(&mut small);
+    let map = loaded.map();
+    let new_turn = map.get(turn.parent).unwrap().raw_turn(turn).expect("turn kept its id");
+    assert!(new_turn.points.length() < old_length - 1.0, "the downgrade did not shorten the turn");
+    let vehicle = &loaded.world.vehicles[car];
+    assert_ne!(vehicle.it.local_path(), old_path.as_slice(), "kept the ring's cached waypoints");
+    let off = new_turn
+        .points
+        .project(vehicle.trans.pos)
+        .distance(vehicle.trans.pos);
+    assert!(off < 0.1, "vehicle is {off} m off the rebuilt turn");
+    for point in vehicle.it.local_path() {
+        assert!(
+            new_turn.points.project(*point).distance(*point) < 0.1,
+            "a cached waypoint is {} m off the rebuilt turn",
+            new_turn.points.project(*point).distance(*point)
+        );
+    }
+}
+
+// The road editor admits a ring on the radius the roads leave it, not on the one
+// it asks for: what is admitted is still a ring after a save and a load.
+#[test]
+fn an_admitted_ring_policy_survives_a_save_and_load() {
+    use crate::map::RoundaboutPolicy;
+
+    let mut refused = 0;
+    for arm_length in [14.0, 18.0, 24.0, 32.0, 60.0] {
+        for (directions, requested) in [
+            (&[0.0, 90.0, 180.0, 270.0][..], 16.0),
+            (&[0.0, 90.0, 180.0, 270.0][..], 20.0),
+            (&[0.0, 90.0, 180.0, 270.0][..], 50.0),
+            (&[0.0, 72.0, 144.0, 216.0, 288.0][..], 21.0),
+        ] {
+            let (mut ctx, junction, _) =
+                roundabout_fixture_with_arms(directions, 16.0, false, false, arm_length, |_| 1);
+            ctx.g
+                .map_mut()
+                .update_intersection(junction, |inter| inter.turn_policy.roundabout = None);
+            let mut turn = ctx.g.map().get(junction).unwrap().turn_policy;
+            turn.roundabout = Some(RoundaboutPolicy { radius: requested });
+            let light = ctx.g.map().get(junction).unwrap().light_policy;
+            let label = format!("{} arms of {arm_length} m asking {requested} m", directions.len());
+            if ctx
+                .g
+                .map()
+                .prepare_intersection_policy(junction, turn, light)
+                .is_err()
+            {
+                refused += 1;
+                continue;
+            }
+            ctx.g.map_mut().update_intersection(junction, |inter| inter.turn_policy = turn);
+            let was_ring = ctx.g.map().get(junction).unwrap().roundabout_geometry().is_some();
+            let loaded = reloaded(&mut ctx);
+            let now_ring = loaded.map().get(junction).unwrap().roundabout_geometry().is_some();
+            assert_eq!(was_ring, now_ring, "{label}: ring admitted ({was_ring}) is not the ring loaded");
+            assert!(was_ring, "{label}: admitted as an ordinary junction");
+        }
+    }
+    assert!(refused > 0, "no short arm was refused: the fixture proves nothing");
+}
+
+// An arm added to a ring is admitted on what the roads leave the ring once it is there.
+#[test]
+fn a_ring_that_took_an_arm_is_still_a_ring_after_a_save_and_load() {
+    use crate::map::{LanePatternBuilder, MapProject, ProjectFilter};
+    use geom::Radians;
+
+    let mut admitted = 0;
+    for arm_length in [20.0, 26.0, 34.0, 45.0, 80.0] {
+        for radius in [16.0, 24.0] {
+            let (mut ctx, junction, _) = roundabout_fixture_with_arms(
+                &[0.0, 120.0, 240.0],
+                radius,
+                false,
+                false,
+                arm_length,
+                |_| 1,
+            );
+            if ctx.g.map().get(junction).unwrap().roundabout_geometry().is_none() {
+                continue;
+            }
+            let center = ctx.g.map().get(junction).unwrap().pos;
+            let end = center.xy() + Radians::from_deg(60.0).vec2() * arm_length;
+            let start = ctx.g.map().project(center, 0.0, ProjectFilter::INTER);
+            let pattern = LanePatternBuilder::new().n_lanes(1).parking(false).build();
+            let outcome = ctx.g.map_mut().try_connect(
+                start,
+                MapProject::ground(end.z(0.0)),
+                None,
+                &pattern,
+            );
+            if outcome.is_err() {
+                continue;
+            }
+            admitted += 1;
+            let label = format!("{arm_length} m arms at {radius} m");
+            assert!(
+                ctx.g.map().get(junction).unwrap().roundabout_geometry().is_some(),
+                "{label}: the fourth arm took the ring"
+            );
+            let loaded = reloaded(&mut ctx);
+            let map = loaded.map();
+            assert!(
+                map.get(junction).unwrap().roundabout_geometry().is_some(),
+                "{label}: the ring is gone after a save and a load"
+            );
+            assert_eq!(
+                map.get(junction).unwrap().turn_policy.roundabout.map(|p| p.radius),
+                Some(radius)
+            );
+        }
+    }
+    assert!(admitted > 0, "no arm was admitted: the test proves nothing");
 }
 
 #[test]

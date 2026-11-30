@@ -970,7 +970,8 @@ fn overflow_in_connection_cost_rejects_before_building() {
     assert_eq!(test.g.hashes(), before);
     assert_eq!(
         test.g.read::<CommandOutcomes>().last,
-        [("MapMakeConnection", Rejection::CostOverflow)]
+        // A link beyond the largest map fails the wire check before it is priced.
+        [("MapMakeConnection", Rejection::InvalidCommandEncoding)]
     );
 }
 

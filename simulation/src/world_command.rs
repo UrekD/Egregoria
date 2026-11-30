@@ -50,6 +50,16 @@ pub(crate) const MAX_WIRE_COMMANDS: usize = 65_536;
 const MAX_WAGONS: usize = 256;
 const MAX_LINE_STOPS: usize = 30;
 const MAX_ZONE_VERTICES: usize = 256;
+/// How far from the origin a road command may reach: the largest map, and the margin the
+/// building index keeps beyond it. Anything further is refused before it is measured.
+const MAX_ROAD_COORD: f32 = 512.0 * crate::NewGameOptions::MAX_TERRAIN_CHUNKS as f32 + 1_500.0;
+const MIN_ROAD_COORD: f32 = -1_500.0;
+
+fn in_road_domain(point: Vec2) -> bool {
+    point.is_finite()
+        && (MIN_ROAD_COORD..=MAX_ROAD_COORD).contains(&point.x)
+        && (MIN_ROAD_COORD..=MAX_ROAD_COORD).contains(&point.y)
+}
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -1462,7 +1472,9 @@ impl WorldCommand {
             } => {
                 from.pos.is_finite()
                     && to.pos.is_finite()
-                    && inter.is_none_or(Vec2::is_finite)
+                    && in_road_domain(from.pos.xy())
+                    && in_road_domain(to.pos.xy())
+                    && inter.is_none_or(in_road_domain)
                     && finite_pattern(pat)
             }
             MapUpgradeRoad {
@@ -1481,11 +1493,15 @@ impl WorldCommand {
                 finite_pattern(pattern)
             }
             MapMakeMultipleConnections(projects, links) => {
-                projects.iter().all(|project| project.pos.is_finite())
+                projects
+                    .iter()
+                    .all(|project| project.pos.is_finite() && in_road_domain(project.pos.xy()))
                     && links.iter().all(|(_, _, elbow, pattern)| {
-                        elbow.is_none_or(Vec2::is_finite) && finite_pattern(pattern)
+                        elbow.is_none_or(in_road_domain) && finite_pattern(pattern)
                     })
             }
+            MapMakeWalkingPath { control, .. } => control
+                .is_none_or(|[x, y]| in_road_domain(Vec2::new(x as f32 * 0.01, y as f32 * 0.01))),
             MapUpdateIntersectionPolicy { turn, .. } => turn
                 .roundabout
                 .is_none_or(|policy| policy.radius.is_finite()),
@@ -1558,7 +1574,6 @@ impl WorldCommand {
                 change: RoadUpgrade::ReverseOneWay,
                 ..
             }
-            | MapMakeWalkingPath { .. }
             | MapPlaceParkingGarage { .. }
             | MapPlaceParkingLot { .. }
             | SetBuildingParkingOpen { .. }
@@ -2139,8 +2154,9 @@ impl WorldCommand {
         map: &Map,
         traffic: &crate::transportation::DrivewayTraffic,
         protected: &BTreeSet<RoadID>,
+        remaining: &mut usize,
     ) -> Result<(), Rejection> {
-        use crate::map::Intersection;
+        use crate::map::{ConnectionError, Intersection};
         use geom::{vec2, AABB};
 
         struct End {
@@ -2195,14 +2211,31 @@ impl WorldCommand {
                 .then_some(Rejection::BusyConflict)
         };
         let cm = |meters: f32| (meters * 100.0).ceil() as u32;
+        let bounds = map.environment().bounds();
         for (from, to, control, width) in &links {
             let polyline: Vec<Vec2> = [Some(from.pos), *control, Some(to.pos)]
                 .into_iter()
                 .flatten()
                 .collect();
+            // The edit planner refuses these as well, but only after this walk of the link.
+            if polyline.iter().any(|point| !bounds.contains(*point)) {
+                return Err(Rejection::water_connection_error(
+                    ConnectionError::OutOfBounds,
+                ));
+            }
+            let length: f32 = polyline.windows(2).map(|w| w[0].distance(w[1])).sum();
+            if length.is_nan() || length > 65_536.0 {
+                return Err(Rejection::water_connection_error(ConnectionError::WorkLimit));
+            }
             for window in polyline.windows(2) {
                 let (a, b) = (window[0], window[1]);
                 let pieces = ((a.distance(b) / 8.0).ceil() as usize).max(1);
+                // Each piece asks the driveway sites what they hold within its reach.
+                crate::map::spend_water_work(
+                    remaining,
+                    pieces.saturating_mul(traffic.site_count().max(1)),
+                )
+                .map_err(|error| Rejection::water_error(&error))?;
                 for piece in 0..pieces {
                     let t = |i: usize| a + (b - a) * (i as f32 / pieces as f32);
                     let (p, q) = (t(piece), t(piece + 1));
@@ -2279,7 +2312,7 @@ impl WorldCommand {
         Ok(())
     }
 
-    fn guard_driveways(&self, sim: &Simulation, remaining: &mut usize) -> Result<(), Rejection> {
+    pub(crate) fn guard_driveways(&self, sim: &Simulation, remaining: &mut usize) -> Result<(), Rejection> {
         use crate::transportation::DrivewayTraffic;
         use geom::AABB;
 
@@ -2357,7 +2390,7 @@ impl WorldCommand {
             self,
             MapMakeConnection { .. } | MapMakeMultipleConnections(..) | MapMakeWalkingPath { .. }
         ) {
-            return self.guard_connection(&map, &traffic, &protected);
+            return self.guard_connection(&map, &traffic, &protected, remaining);
         }
         let blocked = match self {
             MapRemoveRoad(road) => touches_road(*road),

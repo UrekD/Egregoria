@@ -471,7 +471,12 @@ fn stage_connection(
     let dst = graph.resolve(to)?;
     let mut id = graph.add_road(src, dst, profile.clone(), pattern, elevated, 0)?;
     let tiled = map.land_ownership().is_tiled();
-    if check_water || tiled || pattern.is_walking_path() {
+    if check_water
+        || tiled
+        || pattern.is_walking_path()
+        || graph.touches_ring(src)?
+        || graph.touches_ring(dst)?
+    {
         graph.invalidate(src)?;
         graph.invalidate(dst)?;
     }
@@ -488,6 +493,7 @@ fn stage_connection(
         None
     };
     let land_outlines = graph.validate_land()?;
+    graph.check_ring_minimum()?;
     let frontage_work = graph.frontage_work;
     let mut merge_frontage_work = [0; 2];
     #[cfg(test)]
@@ -1609,6 +1615,59 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
         Ok(())
     }
 
+    /// Whether the junction `id` or a road's far end is a ring that works on the live map.
+    fn touches_ring(&mut self, id: IntersectionID) -> Result<bool, ConnectionError> {
+        self.ensure_arms(id)?;
+        let works = |graph: &Self, id: IntersectionID| {
+            graph.junctions[id].is_roundabout()
+                && graph
+                    .live_junctions
+                    .get(&id)
+                    .and_then(|&live| graph.map.intersections.get(live))
+                    .is_some_and(|live| live.roundabout_geometry().is_some())
+        };
+        if works(self, id) {
+            return Ok(true);
+        }
+        let arms = self.junctions[id].roads.clone();
+        Ok(arms.into_iter().any(|road| {
+            self.roads[road]
+                .other_end(id)
+                .is_some_and(|other| works(self, other))
+        }))
+    }
+
+    /// A ring that works on the live map must still be a ring, of the radius the road tool
+    /// builds for its arms, once the roads the edit leaves it are clipped. A smaller one is an
+    /// ordinary junction after the next load.
+    fn check_ring_minimum(&self) -> Result<(), ConnectionError> {
+        for &id in &self.changed_junctions {
+            let staged = &self.junctions[id];
+            let works = self
+                .live_junctions
+                .get(&id)
+                .and_then(|&live| self.map.intersections.get(live))
+                .is_some_and(|live| live.roundabout_geometry().is_some());
+            if staged.is_roundabout() && works {
+                Self::ring_fits(staged)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn ring_fits(staged: &Intersection) -> Result<(), ConnectionError> {
+        let minimum = crate::map::RoundaboutPolicy::min_radius(staged.roads.len());
+        if staged
+            .roundabout_geometry()
+            .is_none_or(|ring| minimum.is_none_or(|minimum| ring.radius < minimum))
+        {
+            return Err(ConnectionError::RoundaboutTooSmall(
+                minimum.map_or(0, |minimum| minimum.ceil() as u16),
+            ));
+        }
+        Ok(())
+    }
+
     fn stage_roundabout_layouts(&mut self) -> Result<(), ConnectionError> {
         let junctions = self
             .changed_junctions
@@ -2464,9 +2523,12 @@ pub(in crate::map) fn check_roundabout_rail(
     Ok(())
 }
 
+/// `ring_minimum` holds a ring the edit asks for to the radius the road tool builds for its
+/// arms once the roads' mouths have clipped it, not only to the radius it asks for.
 pub(crate) fn prepare_junction_update(
     map: &Map,
     next: &Intersection,
+    ring_minimum: bool,
     work: &mut CrossingWork<'_>,
 ) -> Result<(), ConnectionError> {
     if next.turn_policy.roundabout.is_some_and(|policy| {
@@ -2487,6 +2549,9 @@ pub(crate) fn prepare_junction_update(
     graph.junctions[id].light_policy = next.light_policy;
     graph.invalidate(id)?;
     graph.validate_land()?;
+    if ring_minimum && next.is_roundabout() {
+        LocalTopology::ring_fits(&graph.junctions[id])?;
+    }
     if map.environment().strict_water_siting() {
         graph.validate()?;
     }
