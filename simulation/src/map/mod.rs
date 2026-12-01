@@ -206,6 +206,7 @@ mod pathpark {
         }
     }
 
+    #[derive(Clone)]
     pub(crate) struct PreparedWalkingPath {
         from: ConnectionEndpoint,
         to: ConnectionEndpoint,
@@ -214,6 +215,7 @@ mod pathpark {
         rules: Vec<SplitRules>,
     }
 
+    #[derive(Clone)]
     struct SplitRules {
         road: RoadID,
         joint: IntersectionID,
@@ -604,26 +606,6 @@ mod pathpark {
             })
         }
 
-        /// A copy of the map with the footpath made on it, and the junctions it touched.
-        pub(crate) fn staged_walking_path(
-            &self,
-            from: PathEndpoint,
-            to: PathEndpoint,
-            control: Option<[i32; 2]>,
-            admission: &crate::transportation::junction_admission::JunctionAdmission,
-        ) -> Result<(Map, Vec<IntersectionID>), ConnectionError> {
-            let mut staged = self.clone();
-            let prepared = staged.prepare_walking_path(
-                from,
-                to,
-                control,
-                admission,
-                &mut WaterTopologyWork::new(),
-            )?;
-            let connected = staged.commit_walking_path(prepared)?;
-            Ok((staged, vec![connected.src, connected.dst]))
-        }
-
         pub(crate) fn commit_walking_path(
             &mut self,
             path: PreparedWalkingPath,
@@ -726,6 +708,14 @@ mod pathpark {
         /// The roads the path can split or retrim.
         pub(crate) fn reach(&self, map: &Map) -> BTreeSet<RoadID> {
             map.retrim_reach([self.from, self.to])
+        }
+
+        /// This path prepared on `map`, a copy of the one it was prepared on.
+        pub(crate) fn staged_on(&self, map: &Map) -> Self {
+            Self {
+                topology: self.topology.staged_on(map),
+                ..self.clone()
+            }
         }
 
         pub(crate) fn positions(&self) -> (Vec3, Vec3) {

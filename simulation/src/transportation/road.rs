@@ -377,10 +377,7 @@ fn path_crossing(
 /// vehicle when those tie. A driver is ranked by its nose, not by the centre of its body: a
 /// bus that stands level with a car has not waited less for being longer, and a long vehicle
 /// held behind the cars of the other lane would never be reached.
-fn merge_order(
-    entry: &RingEntry,
-    id: VehicleID,
-) -> (bool, u32, std::cmp::Reverse<u64>, VehicleID) {
+fn merge_order(entry: &RingEntry, id: VehicleID) -> (bool, u32, std::cmp::Reverse<u64>, VehicleID) {
     let waiting = entry.distance_to_hold <= MERGE_WAITING;
     (
         !waiting,

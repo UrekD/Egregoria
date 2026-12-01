@@ -144,6 +144,7 @@ impl<'a> CrossingWork<'a> {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct PreparedTopologyEdit {
     revision: (u64, u64, u64, u64, usize),
     pub(crate) profile: PolyLine3,
@@ -159,11 +160,13 @@ pub(crate) struct PreparedTopologyEdit {
     merge_lot_allowances: [usize; 2],
 }
 
+#[derive(Clone)]
 pub(crate) struct PreparedWalkingTopology {
     pub(crate) sides: [Option<crate::map::RoadSide>; 2],
     pub(crate) approaches: Vec<PreparedApproach>,
 }
 
+#[derive(Clone)]
 pub(crate) struct PreparedApproach {
     pub(crate) road: RoadID,
     pub(crate) child: Option<usize>,
@@ -174,6 +177,15 @@ pub(crate) struct PreparedApproach {
 impl PreparedTopologyEdit {
     pub(crate) fn matches(&self, map: &Map) -> bool {
         self.revision == topology_revision(map)
+    }
+
+    /// This edit prepared on `map`, for the copy of it that stages the edit: the copy is the
+    /// same topology under an identity of its own.
+    pub(crate) fn staged_on(&self, map: &Map) -> Self {
+        Self {
+            revision: topology_revision(map),
+            ..self.clone()
+        }
     }
 }
 
@@ -1578,6 +1590,7 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
             )?;
             trial.lot_sources.insert(id, lot_sources);
             let outlines = trial.validate_land()?;
+            trial.check_ring_minimum()?;
             let validation = if trial.map.environment().strict_water_siting() {
                 trial.validate()?
             } else {
@@ -2226,10 +2239,12 @@ pub(crate) fn prepare_merge(
     graph.remove_road(first);
     graph.remove_road(second);
     let merged = graph.add_road(src, dst, profile.clone(), pattern, elevated, 0)?;
-    if check_water || map.land_ownership().is_tiled() {
+    let at_ring = graph.touches_ring(src)? || graph.touches_ring(dst)?;
+    if check_water || map.land_ownership().is_tiled() || at_ring {
         graph.invalidate(src)?;
         graph.invalidate(dst)?;
         graph.validate_land()?;
+        graph.check_ring_minimum()?;
         if check_water {
             graph.validate()?;
         }
@@ -2408,6 +2423,7 @@ pub(crate) fn prepare_road_removal(
         graph.validate_removed_junction(dst)?;
     }
     graph.validate_land()?;
+    graph.check_ring_minimum()?;
     if map.environment().strict_water_siting() {
         graph.validate()?;
     }
@@ -2437,6 +2453,7 @@ pub(crate) fn prepare_junction_removal(
     }
     graph.changed_junctions.remove(&junction);
     graph.validate_land()?;
+    graph.check_ring_minimum()?;
     if map.environment().strict_water_siting() {
         graph.validate()?;
     }

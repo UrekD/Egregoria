@@ -23,6 +23,7 @@ mod p5_core_loop;
 mod p5_placement;
 mod p5_spine_followups;
 mod p6_water;
+mod p7_parking_stage;
 mod p7_road_edit;
 pub(crate) mod p9_fire;
 mod pathpark_growables;

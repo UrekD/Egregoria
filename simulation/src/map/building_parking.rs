@@ -1548,14 +1548,14 @@ impl BuildingParking {
 
     /// Entrances follow the roads a topology edit replaced or retrimmed. One that cannot keep
     /// its exact geometry is retired when vacant; `rebase_holds` keeps the edit from leaving
-    /// any other one behind.
+    /// any other one behind. `reach` holds every road the edit can have removed or retrimmed.
     pub(crate) fn reanchor(
         &mut self,
         map: &mut Map,
-        junctions: &BTreeSet<crate::map::IntersectionID>,
+        reach: &BTreeSet<RoadID>,
         parking: &mut ParkingManagement,
     ) {
-        let rebase = self.plan_rebase(map, junctions, parking);
+        let rebase = self.plan_rebase(map, reach, parking);
         for (id, layout, surface) in rebase.layouts {
             if surface {
                 self.replace_surface(id, layout, parking);
@@ -1580,10 +1580,10 @@ impl BuildingParking {
     pub(crate) fn rebase_holds(
         &self,
         staged: &mut Map,
-        junctions: &BTreeSet<crate::map::IntersectionID>,
+        reach: &BTreeSet<RoadID>,
         parking: &ParkingManagement,
     ) -> bool {
-        self.plan_rebase(staged, junctions, parking)
+        self.plan_rebase(staged, reach, parking)
             .failed
             .iter()
             .all(|&(id, _)| {
@@ -1593,7 +1593,10 @@ impl BuildingParking {
                     && !layout.kind.is_public()
                     && (staged.pick_curb(anchor.road, anchor.side, anchor.station_cm)
                         != Some(anchor)
-                        || layout.masks.iter().any(|&mask| !staged.parking.contains(mask)))
+                        || layout
+                            .masks
+                            .iter()
+                            .any(|&mask| !staged.parking.contains(mask)))
             })
     }
 
@@ -1605,37 +1608,32 @@ impl BuildingParking {
     }
 
     /// The layouts the sites whose anchors went stale on `map` take, and those that cannot
-    /// follow, with the road they were on. The geometry of surface lots is installed on `map`
-    /// as they are found, so the next lot is matched on the roads the last one left.
+    /// follow, with the road they were on. Only the sites on `reach`, the roads the edit can
+    /// have removed or retrimmed, are looked at: the work is bounded by what the edit touched,
+    /// not by the number of sites. The geometry of surface lots is installed on `map` as they
+    /// are found, so the next lot is matched on the roads the last one left.
     fn plan_rebase(
         &self,
         map: &mut Map,
-        junctions: &BTreeSet<crate::map::IntersectionID>,
+        reach: &BTreeSet<RoadID>,
         parking: &ParkingManagement,
     ) -> Rebase {
         let mut stale = BTreeSet::new();
-        for (&road, mouths) in &self.mouths {
-            if map.get(road).is_none() {
-                stale.extend(mouths.iter().map(|&(_, id)| id));
-            }
-        }
-        for &junction in junctions {
-            let Some(junction) = map.get(junction) else {
-                continue;
-            };
-            for road in &junction.roads {
-                for &(_, id) in self.mouths.get(road).into_iter().flatten() {
-                    let anchor = self.sites[&id].layout.anchor;
-                    if map.pick_curb(anchor.road, anchor.side, anchor.station_cm) != Some(anchor) {
-                        stale.insert(id);
-                    }
+        for &road in reach {
+            let gone = map.get(road).is_none();
+            for &(_, id) in self.mouths.get(&road).into_iter().flatten() {
+                let anchor = self.sites[&id].layout.anchor;
+                if gone
+                    || map.pick_curb(anchor.road, anchor.side, anchor.station_cm) != Some(anchor)
+                {
+                    stale.insert(id);
                 }
             }
-        }
-        for (&id, site) in &self.sites {
-            if let BuildingParkingKind::SurfaceLot(draft) = site.layout.kind {
-                if surface_anchors_stale(map, draft) {
-                    stale.insert(id);
+            for &id in self.surface_roads.get(&road).into_iter().flatten() {
+                if let BuildingParkingKind::SurfaceLot(draft) = self.sites[&id].layout.kind {
+                    if surface_anchors_stale(map, draft) {
+                        stale.insert(id);
+                    }
                 }
             }
         }
