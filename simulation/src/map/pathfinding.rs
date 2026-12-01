@@ -1,7 +1,7 @@
 use super::indexed_astar;
 use crate::map::{
-    Lane, LaneID, LaneKind, LanePatternBuilder, Map, Traversable, TraverseDirection, TraverseKind,
-    TurnID,
+    IntersectionID, Lane, LaneID, LaneKind, LanePatternBuilder, Map, Traversable,
+    TraverseDirection, TraverseKind, TurnID,
 };
 use common::{hash_u64, FastMap};
 use geom::{PolyLine3, Vec3};
@@ -82,6 +82,7 @@ struct PedestrianPath;
 pub(super) struct WalkingRoutes {
     searched: AtomicBool,
     graph: OnceLock<Option<WalkGraph>>,
+    builder: Mutex<Option<WalkGraphBuilder>>,
     cache: Mutex<WalkRouteCache>,
     solved: Mutex<SolvedSearches>,
 }
@@ -125,9 +126,9 @@ impl WalkingRoutes {
         }
 
         // An isolated first request after edit/load can use the live search.
-        // Build the graph only when a later cache miss can use it.
+        // Later misses each advance the index by one slice.
         let graph = if self.searched.swap(true, Ordering::Relaxed) {
-            self.graph.get_or_init(|| WalkGraph::build(map)).as_ref()
+            self.advance_graph(map)
         } else {
             None
         };
@@ -136,6 +137,35 @@ impl WalkingRoutes {
         cache.fit(map.lanes.len());
         cache.insert(key, route.as_deref());
         route
+    }
+
+    fn advance_graph(&self, map: &Map) -> Option<&WalkGraph> {
+        if let Some(graph) = self.graph.get() {
+            return graph.as_ref();
+        }
+        let mut builder = self.builder.lock().unwrap();
+        if let Some(graph) = self.graph.get() {
+            return graph.as_ref();
+        }
+        // A driving edit can remove lanes or replace turn lists in a snapshot
+        // still being scanned. Walking topology edits replace WalkingRoutes.
+        if builder
+            .as_ref()
+            .is_some_and(|job| job.revision != map.directed_route_revision())
+        {
+            *builder = None;
+        }
+        let result = builder
+            .get_or_insert_with(|| WalkGraphBuilder::new(map))
+            .advance(map, WALK_INDEX_WORK_PER_MISS);
+        if result == Ok(false) {
+            return None;
+        }
+        let graph = builder
+            .take()
+            .filter(|_| result.is_ok())
+            .map(|job| job.graph);
+        self.graph.get_or_init(|| graph).as_ref()
     }
 
     /// What a pedestrian search from `start` to `end` ends with. `None` when it
@@ -164,16 +194,14 @@ impl WalkingRoutes {
     fn clear_costs(&mut self) {
         *self.solved.get_mut().unwrap() = SolvedSearches::default();
         *self.cache.get_mut().unwrap() = WalkRouteCache::default();
-        *self.searched.get_mut() = self.graph.get().is_some();
-        if let Some(Some(graph)) = self.graph.get_mut() {
-            graph.costs.take();
-        }
     }
 }
 
 #[cfg(test)]
 thread_local! {
     static WALK_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LIVE_WALK_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LIVE_DRIVING_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SOLVED_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -230,75 +258,152 @@ impl Pathfinder for PedestrianPath {
     }
 }
 
+/// Lane, intersection and turn records processed per miss while warming the
+/// index. The quantum limits work per miss without limiting map size.
+// TODO-M: Measure cold slices on a generated city with 130k+ lanes.
+const WALK_INDEX_WORK_PER_MISS: usize = 16 * 1024;
+
+#[derive(Default)]
 struct WalkGraph {
     indices: FastMap<WalkState, usize>,
     nodes: Vec<WalkNode>,
-    edges: Vec<usize>,
-    costs: OnceLock<Vec<WalkCost>>,
+    edges: Vec<WalkEdges>,
 }
 
 struct WalkNode {
     traversable: Traversable,
-    edges: std::ops::Range<usize>,
+    edges: Option<usize>,
 }
 
-struct WalkCost {
-    position: Option<Vec3>,
-    length: f32,
+/// Every state arriving at the same junction and lane shares these successors.
+struct WalkEdges {
+    turns: Vec<usize>,
+    exit: usize,
 }
 
-impl WalkGraph {
-    fn build(map: &Map) -> Option<Self> {
-        // No size limit: the graph holds one node per walking lane and turn
-        // direction, so it grows with the map it indexes. A cap here would send
-        // every search on a larger map to the unindexed fallback.
+struct WalkGraphBuilder {
+    revision: (u64, u64),
+    lanes: Vec<LaneID>,
+    junctions: Vec<IntersectionID>,
+    after: Option<TurnID>,
+    groups: FastMap<(IntersectionID, LaneID), usize>,
+    graph: WalkGraph,
+}
+
+impl WalkGraphBuilder {
+    fn new(map: &Map) -> Self {
+        // Own compact ID snapshots so slices never keep a borrow of the map.
+        Self {
+            revision: map.directed_route_revision(),
+            lanes: map.lanes.keys().collect(),
+            junctions: map.intersections.keys().collect(),
+            after: None,
+            groups: FastMap::default(),
+            graph: WalkGraph::default(),
+        }
+    }
+
+    /// `Ok(true)` when complete, or `Err(())` for maps requiring the live search.
+    fn advance(&mut self, map: &Map, budget: usize) -> Result<bool, ()> {
+        for _ in 0..budget {
+            if let Some(lane) = self.lanes.pop() {
+                if map.lanes[lane].kind == LaneKind::Walking {
+                    self.add_nodes(map, TraverseKind::Lane(lane))?;
+                }
+                continue;
+            }
+            let Some(&junction) = self.junctions.last() else {
+                return Ok(true);
+            };
+            if let Some(turn) = map.intersections[junction].next_turn(self.after) {
+                self.after = Some(turn.id);
+                self.add_turn(map, junction, turn.id)?;
+            } else {
+                self.junctions.pop();
+                self.after = None;
+            }
+        }
+        Ok(false)
+    }
+
+    fn add_turn(&mut self, map: &Map, junction: IntersectionID, turn: TurnID) -> Result<(), ()> {
         let walking = |lane| {
             map.lanes
                 .get(lane)
                 .is_some_and(|l| l.kind == LaneKind::Walking)
         };
-        let lanes = map
-            .lanes
-            .iter()
-            .filter(|(_, lane)| lane.kind == LaneKind::Walking)
-            .map(|(id, _)| TraverseKind::Lane(id));
-        let turns = map
-            .intersections
-            .values()
-            .flat_map(|intersection| intersection.turns())
-            .filter(|turn| walking(turn.id.src) || walking(turn.id.dst))
-            .map(|turn| TraverseKind::Turn(turn.id));
-        let mut nodes = Vec::new();
-        let mut indices = FastMap::default();
-        for kind in lanes.chain(turns) {
-            for dir in [TraverseDirection::Forward, TraverseDirection::Backward] {
-                let traversable = Traversable::new(kind, dir);
-                if indices
-                    .insert(walk_state(traversable), nodes.len())
-                    .is_some()
-                {
-                    return None;
-                }
-                nodes.push(WalkNode {
-                    traversable,
-                    edges: 0..0,
-                });
+        match (walking(turn.src), walking(turn.dst)) {
+            (false, false) => return Ok(()),
+            (true, true) => {}
+            // A mixed or dangling turn can lead outside the indexed states.
+            _ => return Err(()),
+        }
+        let forward = self.add_nodes(map, TraverseKind::Turn(turn))?;
+        // Match turns_from: a self-turn is emitted only in the forward direction.
+        let group = self.group(map, junction, turn.src);
+        self.graph.edges[group].turns.push(forward);
+        if turn.bidirectional && turn.src != turn.dst {
+            let group = self.group(map, junction, turn.dst);
+            self.graph.edges[group].turns.push(forward + 1);
+        }
+        Ok(())
+    }
+
+    fn add_nodes(&mut self, map: &Map, kind: TraverseKind) -> Result<usize, ()> {
+        let first = self.graph.nodes.len();
+        let dirs = [TraverseDirection::Forward, TraverseDirection::Backward];
+        for (i, dir) in dirs.into_iter().enumerate() {
+            if self
+                .graph
+                .indices
+                .insert(walk_state(Traversable::new(kind, dir)), first + i)
+                .is_some()
+            {
+                return Err(());
             }
         }
-        let mut edges = Vec::new();
-        for node in &mut nodes {
-            let first = edges.len();
-            for (successor, _) in walk_successors(map, node.traversable) {
-                // A mixed-lane turn can require states outside this graph.
-                edges.push(*indices.get(&walk_state(successor))?);
-            }
-            node.edges = first..edges.len();
+        for dir in dirs {
+            let traversable = Traversable::new(kind, dir);
+            let edges = traversable
+                .destination_intersection(&map.lanes)
+                .filter(|&junction| map.intersections.contains_key(junction))
+                .map(|junction| self.group(map, junction, traversable.destination_lane()));
+            self.graph.nodes.push(WalkNode { traversable, edges });
         }
-        Some(Self {
-            nodes,
-            edges,
-            indices,
-            costs: OnceLock::new(),
+        Ok(first)
+    }
+
+    fn group(&mut self, map: &Map, junction: IntersectionID, lane: LaneID) -> usize {
+        *self.groups.entry((junction, lane)).or_insert_with(|| {
+            let dir = map.lanes[lane].dir_from(map.intersections[junction].id);
+            let exit =
+                self.graph.indices[&walk_state(Traversable::new(TraverseKind::Lane(lane), dir))];
+            let group = self.graph.edges.len();
+            self.graph.edges.push(WalkEdges {
+                turns: Vec::new(),
+                exit,
+            });
+            group
+        })
+    }
+}
+
+impl WalkGraph {
+    #[cfg(test)]
+    fn build(map: &Map) -> Option<Self> {
+        let mut builder = WalkGraphBuilder::new(map);
+        while !builder.advance(map, WALK_INDEX_WORK_PER_MISS).ok()? {}
+        Some(builder.graph)
+    }
+
+    fn successors(&self, node: usize) -> impl Iterator<Item = usize> + '_ {
+        self.nodes[node].edges.into_iter().flat_map(|group| {
+            let edges = &self.edges[group];
+            edges
+                .turns
+                .iter()
+                .copied()
+                .chain(std::iter::once(edges.exit))
         })
     }
 
@@ -312,28 +417,20 @@ impl WalkGraph {
         let end = TraverseKind::Lane(end);
         let forward = *self.indices.get(&(end, true))?;
         let backward = *self.indices.get(&(end, false))?;
-        let costs = self.costs.get_or_init(|| {
-            self.nodes
-                .iter()
-                .map(|node| WalkCost {
-                    position: walk_position(map, node.traversable),
-                    length: match node.traversable.kind {
-                        TraverseKind::Lane(lane) => map.lanes[lane].points.length(),
-                        TraverseKind::Turn(_) => WALK_TURN_COST,
-                    },
-                })
-                .collect()
-        });
         let path = indexed_astar::astar(
             indexed_astar::Graph::Walking,
             self.nodes.len(),
             start,
             |node| {
-                self.edges[self.nodes[node].edges.clone()]
-                    .iter()
-                    .map(|&next| (next, costs[next].length))
+                self.successors(node).map(|next| {
+                    let length = match self.nodes[next].traversable.kind {
+                        TraverseKind::Lane(lane) => map.lanes[lane].points.length(),
+                        TraverseKind::Turn(_) => WALK_TURN_COST,
+                    };
+                    (next, length)
+                })
             },
-            |node| walk_heuristic(costs[node].position, end_pos),
+            |node| walk_heuristic(walk_position(map, self.nodes[node].traversable), end_pos),
             |node| node == forward || node == backward,
         )?;
         Some(
@@ -402,6 +499,8 @@ fn search_walk(
     {
         return graph.path(map, start, end, end_pos);
     }
+    #[cfg(test)]
+    LIVE_WALK_SEARCHES.with(|n| n.set(n.get() + 1));
     pathfinding::directed::astar::astar(
         &start,
         |&t| walk_successors(map, t).map(|(next, cost)| (next, OrderedFloat(cost))),
@@ -469,6 +568,8 @@ pub(super) fn search_driving(
     seed: u32,
 ) -> Option<Vec<LaneID>> {
     let end_pos = map.intersections.get(map.lanes.get(end)?.dst)?.pos;
+    #[cfg(test)]
+    LIVE_DRIVING_SEARCHES.with(|n| n.set(n.get() + 1));
     let root = LaneID::null();
     pathfinding::directed::astar::astar(
         &root,
@@ -1109,8 +1210,8 @@ impl Map {
 mod tests {
     use super::*;
     use crate::map::{
-        procgen, IntersectionID, LanePatternBuilder, MapProject, ProjectKind, RoadID,
-        RoadSegmentKind, Turn, TurnKind,
+        procgen, LanePatternBuilder, MapProject, ProjectKind, RoadID, RoadSegmentKind, Turn,
+        TurnKind,
     };
     use common::saveload::{Bincode, Encoder};
     use geom::vec3;
@@ -1335,6 +1436,11 @@ mod tests {
             .into_iter()
             .map(|(from, to)| Turn::new(TurnID::new(junction, from, to, false), TurnKind::Driving))
             .collect();
+        set_fixture_turns(&mut map, junction, turns);
+        (map, start, end)
+    }
+
+    fn set_fixture_turns(map: &mut Map, junction: IntersectionID, turns: BTreeSet<Turn>) {
         let intersection = &map.intersections[junction];
         let wire = Bincode::encode(&(
             intersection.id,
@@ -1347,7 +1453,6 @@ mod tests {
         ))
         .unwrap();
         map.intersections[junction] = Bincode::decode(&wire).unwrap();
-        (map, start, end)
     }
 
     fn assert_driving_route(
@@ -1443,7 +1548,6 @@ mod tests {
                 .unwrap()
         };
         let edges = graph().edges.as_ptr();
-        assert!(graph().costs.get().is_some());
 
         map.intersections[junction].pos.z += 8.0;
         map.lanes[end].points = PolyLine3::new(vec![Vec3::ZERO, Vec3::Z * 1000.0]);
@@ -1451,7 +1555,6 @@ mod tests {
         let routes = map.walking_routes.get().unwrap();
         let graph = routes.graph.get().unwrap().as_ref().unwrap();
         assert_eq!(graph.edges.as_ptr(), edges);
-        assert!(graph.costs.get().is_none());
         assert!(routes
             .cache
             .lock()
@@ -1462,10 +1565,6 @@ mod tests {
             PathKind::Pedestrian.path(&map, Tick(2), start, end),
             search_walk(&map, start, end, None),
         );
-        let end_index = graph.indices[&walk_state(forward_lane(end))];
-        let costs = graph.costs.get().unwrap();
-        assert_eq!(costs[end_index].length, 1000.0);
-        assert_eq!(costs[end_index].position.unwrap().z, 8.0);
     }
 
     #[test]
@@ -1482,22 +1581,134 @@ mod tests {
     fn scale_s5_walk_index_is_not_capped_by_lane_count() {
         // The index used to stop at 192 * 1024 lanes; past it every walking
         // route fell back to the unindexed search.
+        let (mut map, start, end) = tied_driving_map(false, LaneKind::Walking);
+        let template = map.lanes[start].clone();
+        let mut warm = Vec::new();
+        while map.lanes.len() <= 192 * 1024 {
+            warm.push(map.lanes.insert_with_key(|id| Lane {
+                id,
+                ..template.clone()
+            }));
+        }
+        let start = forward_lane(start);
+        let expected = search_walk(&map, start, end, None).unwrap();
+        for &lane in &warm[..2] {
+            assert!(PathKind::Pedestrian
+                .path(&map, Tick(0), forward_lane(lane), end)
+                .is_none());
+        }
+        let routes = map.walking_routes.get().unwrap();
+        assert!(
+            routes.graph.get().is_none(),
+            "a cold miss built the entire index"
+        );
+        for &lane in warm
+            .iter()
+            .skip(2)
+            .take_while(|_| routes.graph.get().is_none())
+        {
+            assert!(PathKind::Pedestrian
+                .path(&map, Tick(0), forward_lane(lane), end)
+                .is_none());
+        }
+        assert!(routes.graph.get().unwrap().is_some());
+        LIVE_WALK_SEARCHES.with(|n| n.set(0));
+        assert_eq!(
+            PathKind::Pedestrian.path(&map, Tick(0), start, end),
+            Some(expected)
+        );
+        assert_eq!(LIVE_WALK_SEARCHES.with(|n| n.get()), 0);
+    }
+
+    #[test]
+    fn scale_s5b_walk_dense_turns_share_ordered_successors() {
         let mut map = Map::empty();
         let junction = map.add_intersection(Vec3::ZERO);
-        for _ in 0..192 * 1024 + 1 {
-            map.lanes.insert_with_key(|id| crate::map::Lane {
-                id,
-                parent: RoadID::null(),
-                src: junction,
-                dst: junction,
-                kind: LaneKind::Walking,
-                control: crate::map::TrafficControl::Always,
-                speed_limit: 10.0,
-                points: PolyLine3::new(vec![Vec3::ZERO, Vec3::X * 10.0]),
-                dist_from_bottom: 0.0,
+        let pattern = crate::map::SmallRoadPreset::WalkingPath.lane_pattern();
+        let lanes: Vec<_> = (0..104)
+            .map(|arm| {
+                let angle = arm as f32 * std::f32::consts::TAU / 104.0;
+                let outer =
+                    map.add_intersection(vec3(800.0 * angle.cos(), 800.0 * angle.sin(), 0.0));
+                let road = map
+                    .connect(outer, junction, &pattern, RoadSegmentKind::Straight)
+                    .unwrap();
+                map.roads[road].lanes_iter().next().unwrap().0
+            })
+            .collect();
+        map.update_intersection(junction, |_| {});
+        let turn_count = map.intersections[junction].turns().len();
+        assert_eq!(turn_count, lanes.len() * (lanes.len() - 1) / 2);
+        let start = forward_lane(lanes[0]);
+        let end = lanes[1];
+        let expected = search_walk(&map, start, end, None).unwrap();
+        // Force the resumable cursor to stop inside the hub's turn set.
+        let mut builder = WalkGraphBuilder::new(&map);
+        assert_eq!(builder.advance(&map, 997), Ok(false));
+        assert!(builder.after.is_some());
+        while !builder.advance(&map, 997).unwrap() {}
+        let graph = builder.graph;
+        // The former per-state adjacency would duplicate more than 512k edges
+        // and make more than 4M turn checks at this junction.
+        assert_eq!(
+            graph
+                .edges
+                .iter()
+                .map(|group| group.turns.len())
+                .sum::<usize>(),
+            2 * turn_count
+        );
+        let start_index = graph.indices[&walk_state(start)];
+        assert!(graph
+            .successors(start_index)
+            .map(|next| graph.nodes[next].traversable)
+            .eq(walk_successors(&map, start).map(|(next, _)| next)));
+        PathKind::Pedestrian
+            .path(&map, Tick(0), forward_lane(lanes[2]), end)
+            .unwrap();
+        LIVE_WALK_SEARCHES.with(|n| n.set(0));
+        assert_eq!(
+            PathKind::Pedestrian.path(&map, Tick(0), start, end),
+            Some(expected)
+        );
+        assert_eq!(LIVE_WALK_SEARCHES.with(|n| n.get()), 0);
+    }
+
+    #[test]
+    fn scale_s5b_driving_routes_above_the_old_lane_and_turn_limits() {
+        let (mut map, start, end) = tied_driving_map(false, LaneKind::Driving);
+        let template = map.lanes[start].clone();
+        // Small junctions keep adjacency enumeration cheap even at this edge count.
+        let junctions = 128 * 1024 / 5 + 1;
+        for _ in 0..junctions {
+            let junction = map.add_intersection(Vec3::ZERO);
+            let lanes: [LaneID; 5] = std::array::from_fn(|_| {
+                map.lanes.insert_with_key(|id| Lane {
+                    id,
+                    src: junction,
+                    dst: junction,
+                    ..template.clone()
+                })
             });
+            let turns = lanes
+                .into_iter()
+                .flat_map(|from| {
+                    lanes
+                        .into_iter()
+                        .filter(move |&to| to != from)
+                        .map(move |to| {
+                            Turn::new(TurnID::new(junction, from, to, false), TurnKind::Driving)
+                        })
+                })
+                .collect();
+            set_fixture_turns(&mut map, junction, turns);
         }
-        assert!(WalkGraph::build(&map).is_some());
+        let start = forward_lane(start);
+        LIVE_DRIVING_SEARCHES.with(|n| n.set(0));
+        let actual = PathKind::Vehicle.path(&map, Tick(0), start, end).unwrap();
+        assert_eq!(LIVE_DRIVING_SEARCHES.with(|n| n.get()), 0);
+        assert_driving_route(&map, PathKind::Vehicle, Tick(0), start, end);
+        assert_eq!(actual.last().unwrap().destination_lane(), end);
     }
 
     #[test]

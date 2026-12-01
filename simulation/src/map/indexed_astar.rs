@@ -80,8 +80,8 @@ where
         // Visits left by a graph much larger than this one (the map shrank or
         // was replaced) are not needed again.
         let visit_bytes = std::mem::size_of::<Visit>();
-        if search.visited.len() * visit_bytes
-            > MIN_RETAINED_SCRATCH_BYTES.max(2 * node_count * visit_bytes)
+        if search.visited.capacity() * visit_bytes
+            > MIN_RETAINED_SCRATCH_BYTES.max(node_count.saturating_mul(2 * visit_bytes))
         {
             search.visited = Vec::new();
         }
@@ -162,8 +162,7 @@ mod tests {
 
     #[test]
     fn route_perf_releases_oversized_scratch() {
-        // The frontier of this search holds every node: 4.8 MiB, which a
-        // handful of searches on a graph this size never need again.
+        // The frontier holds about 4.69 MiB of entries in an 8 MiB allocation.
         let count = 300 * 1024;
         assert_eq!(
             astar(
@@ -221,5 +220,17 @@ mod tests {
         // A much smaller graph on the same scratch does not keep it.
         search(Graph::Walking, 16);
         assert!(visited_capacity(Graph::Walking) < 512 * 1024);
+    }
+
+    #[test]
+    fn scale_s5b_scratch_releases_capacity_left_by_gradual_growth() {
+        for count in [200_000, 225_000, 16] {
+            astar(Graph::Walking, count, 0, |_| None, |_| 0.0, |_| false);
+        }
+        let bytes = visited_capacity(Graph::Walking) * std::mem::size_of::<Visit>();
+        assert!(
+            bytes <= MIN_RETAINED_SCRATCH_BYTES,
+            "retained {bytes} visit bytes"
+        );
     }
 }

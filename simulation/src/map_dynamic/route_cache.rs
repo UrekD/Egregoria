@@ -45,15 +45,14 @@ impl Default for WalkRouteCache {
 impl WalkRouteCache {
     /// Sizes the cache for a map of `lanes` lanes: the distinct routes asked
     /// for grow with the map, so one route per lane is kept, never fewer than
-    /// the fixed minimum. Call before inserting; the lane count of a cache's
-    /// map does not change (an edit replaces the cache), so the bounded prefix
-    /// it keeps stays independent of the order routes arrive in.
+    /// the fixed minimum. Freeze the budget once a route is kept or discarded,
+    /// since driving-only edits can change the lane count mid-epoch. Keeping
+    /// one budget for the epoch makes the prefix independent of insertion order.
     pub(crate) fn fit(&mut self, lanes: usize) {
         let routes = lanes.max(MAX_WALK_ROUTES);
-        if routes > self.max_routes {
+        if routes > self.max_routes && self.routes.is_empty() && self.discard_from.is_none() {
             self.max_routes = routes;
             self.max_bytes = routes * BYTES_PER_WALK_ROUTE;
-            self.discard_from = None;
         }
     }
 
@@ -127,5 +126,37 @@ mod tests {
         let mut small = WalkRouteCache::default();
         small.fit(10);
         assert_eq!(small.max_routes, MAX_WALK_ROUTES);
+    }
+
+    #[test]
+    fn scale_s5b_walk_cache_keeps_its_scaled_byte_budget_once_used() {
+        let mut ids = slotmapd::HopSlotMap::<LaneID, ()>::with_key();
+        let target = ids.insert(());
+        let step = Traversable::new(TraverseKind::Lane(target), TraverseDirection::Forward);
+        let path = vec![step; MAX_CACHED_WALK_LENGTH];
+        let lanes = 2 * MAX_WALK_ROUTES;
+        let budget = lanes * BYTES_PER_WALK_ROUTE;
+        let retained = budget / entry_bytes(Some(&path));
+        let keys: Vec<_> = (0..=retained)
+            .map(|_| ((TraverseKind::Lane(ids.insert(())), true), target))
+            .collect();
+        let build = |order: &mut dyn Iterator<Item = usize>| {
+            let mut cache = WalkRouteCache::default();
+            cache.fit(lanes);
+            for i in order {
+                cache.insert(keys[i], Some(&path));
+                // A driving-only edit can add lanes during this cache epoch.
+                cache.fit(2 * lanes);
+            }
+            cache
+        };
+        let forward = build(&mut (0..keys.len()));
+        let reverse = build(&mut (0..keys.len()).rev());
+        assert_eq!(forward.max_bytes, budget);
+        assert_eq!(forward.routes.len(), retained);
+        assert_eq!(forward.bytes, retained * entry_bytes(Some(&path)));
+        assert_eq!(forward.discard_from, Some(keys[retained]));
+        assert_eq!(forward.routes, reverse.routes);
+        assert_eq!(forward.discard_from, reverse.discard_from);
     }
 }
