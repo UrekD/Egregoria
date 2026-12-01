@@ -1,0 +1,25 @@
+{
+  "p9_fire_scale": {
+    "commit": "1349f57d82bfb93f4bd7fb4c9dad9ec98f2f803b",
+    "host_class": "shared Linux x86_64, Intel Xeon Gold 6230, 16 logical CPUs",
+    "window": "burst_and_drain, 24000 ticks",
+    "fixture": "Eight additional unserved house fires, matching the closure fixture",
+    "runs": [
+      {
+        "p99_ms": 3.984,
+        "peak_ms": 152.476
+      },
+      {
+        "p99_ms": 3.12,
+        "peak_ms": 95.239
+      },
+      {
+        "p99_ms": 3.186,
+        "peak_ms": 243.736
+      }
+    ],
+    "median_p99_ms": 3.186,
+    "median_peak_ms": 152.476,
+    "ceiling_ratio": 1.25
+  }
+}
