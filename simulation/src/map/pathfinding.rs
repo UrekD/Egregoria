@@ -78,10 +78,6 @@ impl Pathfinder for PathKind {
 
 struct PedestrianPath;
 
-const MAX_WALK_NODES: usize = 192 * 1024;
-const MAX_WALK_EDGES: usize = 512 * 1024;
-const MAX_WALK_TURN_CHECKS: usize = 4 * 1024 * 1024;
-
 #[derive(Default)]
 pub(super) struct WalkingRoutes {
     searched: AtomicBool,
@@ -136,7 +132,9 @@ impl WalkingRoutes {
             None
         };
         let route = search_walk(map, start, end, graph);
-        self.cache.lock().unwrap().insert(key, route.as_deref());
+        let mut cache = self.cache.lock().unwrap();
+        cache.fit(map.lanes.len());
+        cache.insert(key, route.as_deref());
         route
     }
 
@@ -251,18 +249,9 @@ struct WalkCost {
 
 impl WalkGraph {
     fn build(map: &Map) -> Option<Self> {
-        if map.lanes.len() > MAX_WALK_NODES || map.intersections.len() > MAX_WALK_NODES {
-            return None;
-        }
-        if map
-            .intersections
-            .values()
-            .map(|junction| junction.turns().len())
-            .sum::<usize>()
-            > MAX_WALK_EDGES
-        {
-            return None;
-        }
+        // No size limit: the graph holds one node per walking lane and turn
+        // direction, so it grows with the map it indexes. A cap here would send
+        // every search on a larger map to the unindexed fallback.
         let walking = |lane| {
             map.lanes
                 .get(lane)
@@ -282,9 +271,6 @@ impl WalkGraph {
         let mut nodes = Vec::new();
         let mut indices = FastMap::default();
         for kind in lanes.chain(turns) {
-            if nodes.len() == MAX_WALK_NODES {
-                return None;
-            }
             for dir in [TraverseDirection::Forward, TraverseDirection::Backward] {
                 let traversable = Traversable::new(kind, dir);
                 if indices
@@ -300,23 +286,9 @@ impl WalkGraph {
             }
         }
         let mut edges = Vec::new();
-        let mut turn_checks = 0;
         for node in &mut nodes {
-            if let Some(junction) = node
-                .traversable
-                .destination_intersection(&map.lanes)
-                .and_then(|id| map.intersections.get(id))
-            {
-                turn_checks += junction.turns().len();
-                if turn_checks > MAX_WALK_TURN_CHECKS {
-                    return None;
-                }
-            }
             let first = edges.len();
             for (successor, _) in walk_successors(map, node.traversable) {
-                if edges.len() == MAX_WALK_EDGES {
-                    return None;
-                }
                 // A mixed-lane turn can require states outside this graph.
                 edges.push(*indices.get(&walk_state(successor))?);
             }
@@ -353,6 +325,7 @@ impl WalkGraph {
                 .collect()
         });
         let path = indexed_astar::astar(
+            indexed_astar::Graph::Walking,
             self.nodes.len(),
             start,
             |node| {
@@ -1503,6 +1476,28 @@ mod tests {
             None
         );
         assert!(map.walking_routes.get().is_none());
+    }
+
+    #[test]
+    fn scale_s5_walk_index_is_not_capped_by_lane_count() {
+        // The index used to stop at 192 * 1024 lanes; past it every walking
+        // route fell back to the unindexed search.
+        let mut map = Map::empty();
+        let junction = map.add_intersection(Vec3::ZERO);
+        for _ in 0..192 * 1024 + 1 {
+            map.lanes.insert_with_key(|id| crate::map::Lane {
+                id,
+                parent: RoadID::null(),
+                src: junction,
+                dst: junction,
+                kind: LaneKind::Walking,
+                control: crate::map::TrafficControl::Always,
+                speed_limit: 10.0,
+                points: PolyLine3::new(vec![Vec3::ZERO, Vec3::X * 10.0]),
+                dist_from_bottom: 0.0,
+            });
+        }
+        assert!(WalkGraph::build(&map).is_some());
     }
 
     #[test]

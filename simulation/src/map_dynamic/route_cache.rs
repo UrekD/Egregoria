@@ -5,6 +5,8 @@ use std::mem::size_of;
 const MAX_WALK_ROUTES: usize = 8192;
 const MAX_CACHED_WALK_LENGTH: usize = 256;
 const MAX_WALK_ROUTE_BYTES: usize = 4 * 1024 * 1024;
+/// What the limits above allow per route; larger maps keep this much per route.
+const BYTES_PER_WALK_ROUTE: usize = MAX_WALK_ROUTE_BYTES / MAX_WALK_ROUTES;
 
 pub(crate) type WalkState = (TraverseKind, bool);
 type WalkRouteKey = (WalkState, LaneID);
@@ -14,10 +16,11 @@ pub(crate) fn walk_state(t: Traversable) -> WalkState {
     (t.kind, t.dir == TraverseDirection::Forward)
 }
 
-#[derive(Default)]
 pub(crate) struct WalkRouteCache {
     routes: BTreeMap<WalkRouteKey, WalkRoute>,
     bytes: usize,
+    max_routes: usize,
+    max_bytes: usize,
     // Keep the lowest ordered prefix of all eligible keys seen this epoch.
     // Remember the first discarded key when unequal payload sizes leave slack.
     discard_from: Option<WalkRouteKey>,
@@ -27,7 +30,33 @@ fn entry_bytes(path: Option<&[Traversable]>) -> usize {
     size_of::<(WalkRouteKey, WalkRoute)>() + path.map_or(0, std::mem::size_of_val)
 }
 
+impl Default for WalkRouteCache {
+    fn default() -> Self {
+        Self {
+            routes: BTreeMap::new(),
+            bytes: 0,
+            max_routes: MAX_WALK_ROUTES,
+            max_bytes: MAX_WALK_ROUTE_BYTES,
+            discard_from: None,
+        }
+    }
+}
+
 impl WalkRouteCache {
+    /// Sizes the cache for a map of `lanes` lanes: the distinct routes asked
+    /// for grow with the map, so one route per lane is kept, never fewer than
+    /// the fixed minimum. Call before inserting; the lane count of a cache's
+    /// map does not change (an edit replaces the cache), so the bounded prefix
+    /// it keeps stays independent of the order routes arrive in.
+    pub(crate) fn fit(&mut self, lanes: usize) {
+        let routes = lanes.max(MAX_WALK_ROUTES);
+        if routes > self.max_routes {
+            self.max_routes = routes;
+            self.max_bytes = routes * BYTES_PER_WALK_ROUTE;
+            self.discard_from = None;
+        }
+    }
+
     pub(crate) fn get(&self, key: WalkRouteKey) -> Option<Option<Vec<Traversable>>> {
         self.routes
             .get(&key)
@@ -43,7 +72,7 @@ impl WalkRouteCache {
         }
         self.bytes += entry_bytes(path);
         self.routes.insert(key, path.map(Box::from));
-        while self.bytes > MAX_WALK_ROUTE_BYTES || self.routes.len() > MAX_WALK_ROUTES {
+        while self.bytes > self.max_bytes || self.routes.len() > self.max_routes {
             let (key, path) = self.routes.pop_last().unwrap();
             self.bytes -= entry_bytes(path.as_deref());
             self.discard_from = Some(key);
@@ -80,5 +109,23 @@ mod tests {
         assert_eq!(forward.get(keys[0]), Some(None));
         assert_eq!(forward.get(keys[1]), Some(path(1).map(<[_]>::to_vec)));
         assert_eq!(forward.get(*keys.last().unwrap()), None);
+    }
+
+    #[test]
+    fn scale_s5_walk_cache_limits_grow_with_the_map() {
+        let mut ids = slotmapd::HopSlotMap::<LaneID, ()>::with_key();
+        let target = ids.insert(());
+        let lanes = 3 * MAX_WALK_ROUTES;
+        let mut cache = WalkRouteCache::default();
+        cache.fit(lanes);
+        for _ in 0..lanes {
+            cache.insert(((TraverseKind::Lane(ids.insert(())), true), target), None);
+        }
+        assert_eq!(cache.routes.len(), lanes);
+        assert!(cache.discard_from.is_none());
+        // A small map keeps the minimum.
+        let mut small = WalkRouteCache::default();
+        small.fit(10);
+        assert_eq!(small.max_routes, MAX_WALK_ROUTES);
     }
 }
