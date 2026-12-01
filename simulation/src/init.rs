@@ -512,10 +512,10 @@ fn register_driveway_traffic() {
             name: "driveway_traffic",
             optional: true, // Required by the PathPark snapshot schema in SimulationDeser.
             save: Box::new(|sim, output| {
-                let traffic = sim.read::<DrivewayTraffic>();
-                let revision = (!traffic.proof_is_empty() || traffic.properties.has_searches())
-                    .then(|| sim.map().directed_route_revision());
-                traffic.save(revision, output)
+                // The revision counts lane-graph edits since the city was built and stamps
+                // later driveway state, so a resume continues it even from an idle save.
+                let revision = sim.map().directed_route_revision();
+                sim.read::<DrivewayTraffic>().save(Some(revision), output)
             }),
             load: Box::new(|sim, data| {
                 let (traffic, revision) = DrivewayTraffic::load(data)?;

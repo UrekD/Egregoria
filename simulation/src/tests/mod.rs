@@ -28,6 +28,7 @@ mod p8_resume;
 pub(crate) mod p9_fire;
 mod pathpark_growables;
 pub(crate) mod pathpark_lifecycle;
+mod pathpark_resume;
 mod pathpark_walk;
 mod population_scale;
 mod test_iso;

@@ -2334,10 +2334,12 @@ impl SimulationDeser {
                     use crate::transportation::DrivewayTraffic;
                     let empty_legacy =
                         Bincode::decode::<(u64, usize)>(data).is_ok_and(|(_, count)| count == 0);
+                    // The current writer always records the lane-graph revision, which
+                    // a legacy import has no use for.
                     let empty_current = Bincode::decode::<(DrivewayTraffic, Option<(u64, u64)>)>(
                         data,
                     )
-                    .is_ok_and(|(traffic, revision)| traffic.is_empty() && revision.is_none());
+                    .is_ok_and(|(traffic, _)| traffic.is_empty());
                     if !empty_legacy && !empty_current {
                         return Err(corrupt("unsupported legacy driveway records".into()));
                     }
