@@ -54,7 +54,8 @@ pub struct ParkingManagement {
     bay_stats: BayStats,
 }
 
-/// How freight trucks found their curb, since the game started.
+/// Where freight trucks looked for a spot since the game started or was loaded:
+/// parks reserved in a bay, and attempts on the curb, retries included.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BayStats {
     pub bay: u64,
@@ -545,36 +546,80 @@ impl ParkingManagement {
     }
 }
 
-/// How many curb bays a building keeps for freight trucks: two for trucks
-/// calling there, which stay a while as their drivers walk to the door, and one
-/// for each of its own trucks that is back, up to three for a depot and two for
-/// a producer. A freight station keeps two. A building that sends and takes no
-/// road freight keeps none.
-pub(crate) fn freight_bays_wanted(kind: BuildingKind) -> usize {
+/// How a building takes part in road freight, for its curb bays.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FreightRole {
+    /// Does not send or take road freight.
+    None,
+    /// Takes road freight but sends none, like a store or a plant.
+    Receiver,
+    /// Owns trucks: a depot, a warehouse or a producer.
+    Fleet {
+        trucks: usize,
+        depot: bool,
+    },
+    Station,
+}
+
+fn freight_role(kind: BuildingKind) -> FreightRole {
     match kind {
         BuildingKind::GoodsCompany(id) => {
             if prototypes::try_prototypes().is_none() {
-                return 0;
+                return FreightRole::None;
             }
             let Some(proto) = prototypes::try_prototype(id) else {
-                return 0;
+                return FreightRole::None;
             };
             let trucks = proto.n_trucks as usize;
             if proto.storage.is_some() {
-                return trucks.min(3) + 2;
+                return FreightRole::Fleet {
+                    trucks,
+                    depot: true,
+                };
+            }
+            if trucks > 0 {
+                return FreightRole::Fleet {
+                    trucks,
+                    depot: false,
+                };
             }
             let takes_freight = proto
                 .recipe
                 .as_ref()
                 .is_some_and(|recipe| !recipe.consumption.is_empty());
-            match (trucks, takes_freight) {
-                (0, false) => 0,
-                (trucks, _) => trucks.min(2) + 2,
+            if takes_freight {
+                FreightRole::Receiver
+            } else {
+                FreightRole::None
             }
         }
-        BuildingKind::RailFreightStation(_) => 2,
-        _ => 0,
+        BuildingKind::RailFreightStation(_) => FreightRole::Station,
+        _ => FreightRole::None,
     }
+}
+
+/// Whether a building keeps curb bays at all: it sends or takes road freight.
+pub(crate) fn freight_bays_eligible(kind: BuildingKind) -> bool {
+    freight_role(kind) != FreightRole::None
+}
+
+/// The curb bays a building claims as it opens: one for a truck calling and one
+/// for each of its own trucks that is back, up to three for a depot and two for
+/// a producer. A freight station keeps two. A building that only takes road
+/// freight claims none: the curb it has is enough until a truck finds no spot,
+/// and then it claims bays (see `reserve_freight_curb`).
+pub(crate) fn freight_bays_wanted(kind: BuildingKind) -> usize {
+    match freight_role(kind) {
+        FreightRole::None | FreightRole::Receiver => 0,
+        FreightRole::Fleet { trucks, depot } => trucks.min(if depot { 3 } else { 2 }) + 1,
+        FreightRole::Station => 2,
+    }
+}
+
+/// The most bays a building keeps: what it claims as it opens, or one, and a few
+/// more added on demand.
+fn freight_bays_ceiling(kind: BuildingKind) -> usize {
+    (freight_bays_wanted(kind).max(1) + BAY_EXTRA).min(BAY_LIMIT)
 }
 
 /// Whether a truck on the road network can drive to the curb bay and out of it
@@ -624,7 +669,7 @@ impl ParkingManagement {
         for spot in given_up {
             self.bay_owner.remove(&spot);
         }
-        while kept.len() > (wanted + BAY_EXTRA).min(BAY_LIMIT) {
+        while kept.len() > freight_bays_ceiling(site.kind) {
             if let Some(spot) = kept.pop() {
                 self.bay_owner.remove(&spot);
             }
@@ -685,21 +730,26 @@ impl ParkingManagement {
         }
     }
 
-    /// One more bay for `building`, a free spot near its door, when its trucks
-    /// found every bay busy: at most `BAY_EXTRA` above what it is meant to hold.
-    fn grow_bays(&mut self, map: &Map, building: BuildingID) -> bool {
+    /// One more bay for `building`, near its door, when its trucks found every
+    /// bay busy or no curb: at most `BAY_EXTRA` above what it is meant to hold.
+    /// `held` lets it claim a spot a car holds when no spot is free.
+    fn grow_bays(&mut self, map: &Map, building: BuildingID, held: bool) -> bool {
         let Some(site) = map.get(building) else {
             return false;
         };
-        let ceiling = (freight_bays_wanted(site.kind) + BAY_EXTRA).min(BAY_LIMIT);
+        if !freight_bays_eligible(site.kind) {
+            return false;
+        }
         let mut kept = self.bays.remove(&building).unwrap_or_default();
         let target = kept.len() + 1;
-        let grown = if kept.len() < ceiling {
+        let mut grown = false;
+        if kept.len() < freight_bays_ceiling(site.kind) {
             self.claim_bays(map, site, &mut kept, target, false);
-            kept.len() == target
-        } else {
-            false
-        };
+            if kept.len() < target && held {
+                self.claim_bays(map, site, &mut kept, target, true);
+            }
+            grown = kept.len() == target;
+        }
         if !kept.is_empty() {
             self.bays.insert(building, kept);
         }
@@ -720,7 +770,7 @@ impl ParkingManagement {
             .copied()
             .filter(|&building| {
                 map.get(building)
-                    .is_none_or(|site| freight_bays_wanted(site.kind) == 0)
+                    .is_none_or(|site| !freight_bays_eligible(site.kind))
             })
             .collect();
         for building in stale {
@@ -752,6 +802,10 @@ impl ParkingManagement {
     /// The curb for a freight truck that calls at `building`: one of its bays
     /// when one is free, otherwise the nearest curb to `near`. `own` marks a
     /// truck of the building itself.
+    ///
+    /// A building whose bays are all busy claims one more for a truck calling,
+    /// and a building that finds no curb for it claims a bay, even a spot a car
+    /// holds, which is the truck's once the car leaves.
     pub(crate) fn reserve_freight_curb(
         &mut self,
         map: &Map,
@@ -761,17 +815,20 @@ impl ParkingManagement {
     ) -> Result<SpotReservation, ParkingReserveError> {
         if let Some(building) = building {
             // A building that holds none yet (an older save, a curb that was
-            // full) claims what it can before its first truck looks.
+            // full) claims what it should before its first truck looks.
             if self.bays_of(building).is_empty() {
                 if let Some(site) = map.get(building) {
-                    self.sync_bays(map, building, freight_bays_wanted(site.kind));
+                    let wanted = freight_bays_wanted(site.kind);
+                    if wanted > 0 {
+                        self.sync_bays(map, building, wanted);
+                    }
                 }
             }
             let mut spot = self.reserve_bay(map, building, own);
-            // Every bay is busy: a truck calling there makes the building claim one
-            // more, while a truck of its own coming home goes to the curb.
-            if spot.is_none() && !own && self.grow_bays(map, building) {
-                spot = self.reserve_bay(map, building, own);
+            if spot.is_none() && !own && !self.bays_of(building).is_empty() {
+                if self.grow_bays(map, building, false) {
+                    spot = self.reserve_bay(map, building, own);
+                }
             }
             if let Some(spot) = spot {
                 self.bay_stats.bay += 1;
@@ -779,7 +836,11 @@ impl ParkingManagement {
             }
         }
         self.bay_stats.curb += 1;
-        self.reserve_near(near, map)
+        let reserved = self.reserve_near(near, map);
+        if let (Err(_), Some(building), false) = (&reserved, building, own) {
+            self.grow_bays(map, building, true);
+        }
+        reserved
     }
 }
 

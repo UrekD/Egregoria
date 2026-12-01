@@ -45,14 +45,16 @@
 //! driver at its dock. A pickup that fails in the router suspends the leg from
 //! the warehouse to its supplier, not the supplier's own route.
 //!
-//! A building that sends or takes road freight keeps curb bays near its door
-//! (see `ParkingManagement::sync_bays`): other vehicles cannot take them, and a
-//! truck calling there parks in one before it competes for the curb. A truck
-//! whose bays are all busy waits for one, in its depot, longer than for a full
-//! curb that may never clear. Without a free bay the truck parks where the curb
-//! has room, often hundreds of metres from the door. A driver on foot between
-//! a parked truck and a stop of the trip gets as long again as the usual expiry
-//! before the load is released.
+//! A building that owns trucks claims curb bays near its door as it opens (see
+//! `ParkingManagement::sync_bays`), and one that only takes road freight claims
+//! them when a truck calling there finds no spot. Other vehicles cannot take a
+//! bay, and a truck calling at the building parks in one before it competes for
+//! the curb. A building whose bays are all busy claims another for the next
+//! truck, a few at most. A truck whose stop keeps bays, all busy, waits for one,
+//! in its depot, longer than for a full curb that may never clear. Without a
+//! free bay the truck parks where the curb has room, often hundreds of metres
+//! from the door. A driver on foot between a parked truck and a stop of the trip
+//! gets as long again as the usual expiry before the load is released.
 //!
 //! A warehouse's driver is the worker who gets to the dock soonest, by car or
 //! on foot, and sets out ahead of the shift by that long, so that a truck is not
@@ -5329,7 +5331,7 @@ mod lifecycle_tests {
     use super::*;
     use crate::economy::{DailyEconomyMetrics, FreightReceipt};
     use crate::map::{BuildingKind, Pathfinder};
-    use crate::map_dynamic::{RouterError, RoutingStep, SpotReservation};
+    use crate::map_dynamic::{freight_bays_eligible, RouterError, RoutingStep, SpotReservation};
     use crate::souls::desire::Work;
     use crate::souls::goods_company::company_soul;
     use crate::souls::human::spawn_human;
@@ -7770,9 +7772,10 @@ mod lifecycle_tests {
     }
 
     #[test]
-    fn freight8_a_company_opens_with_curb_bays_that_cars_cannot_take() {
-        let f = Fixture::new();
-        for company in [f.source, f.destination] {
+    fn freight8_a_fleet_owner_opens_with_curb_bays_that_cars_cannot_take() {
+        let mut f = Fixture::new();
+        let depot = warehouse(&mut f, "small-depot");
+        for company in [f.source, depot] {
             let parking = f.ctx.g.read::<ParkingManagement>();
             let map = f.ctx.g.map();
             let bays = parking.bays_of(company.building).to_vec();
@@ -7787,57 +7790,56 @@ mod lifecycle_tests {
                 assert!(!parking.is_curb_open(bay), "a bay is not open to a car");
             }
         }
-        // However many cars come, none of them takes a bay.
-        let mut f = f;
+        // A building that only takes freight keeps the curb until a truck is refused.
         let plant = f.destination.building;
-        let bays = f.ctx.g.read::<ParkingManagement>().bays_of(plant).to_vec();
-        let held = fill_the_curb_around(&mut f, plant);
+        assert!(f
+            .ctx
+            .g
+            .read::<ParkingManagement>()
+            .bays_of(plant)
+            .is_empty());
+        // However many cars come, none of them takes a bay.
+        let bays = f
+            .ctx
+            .g
+            .read::<ParkingManagement>()
+            .bays_of(depot.building)
+            .to_vec();
+        let held = fill_the_curb_around(&mut f, depot.building);
         assert!(!held.is_empty());
         let parking = f.ctx.g.read::<ParkingManagement>();
         assert!(bays.iter().all(|&bay| parking.is_spot_free(bay)));
     }
 
+    /// What a bay is for: with the curb full the route to the plant cannot be
+    /// planned, the driver stays in the depot and the load is given up. The
+    /// plant claims a bay from the cars as the truck is refused, and has it as
+    /// the car on it leaves.
     #[test]
-    fn freight8_a_truck_parks_in_its_bay_when_the_curb_around_the_plant_is_full() {
+    fn freight8_a_plant_refusing_a_truck_claims_a_bay_that_the_next_truck_takes() {
         let mut f = Fixture::new();
         let plant = f.destination.building;
-        let bays = f.ctx.g.read::<ParkingManagement>().bays_of(plant).to_vec();
-        assert!(!bays.is_empty());
-        let before = f.ctx.g.read::<ParkingManagement>().bay_stats().bay;
-        fill_the_curb_around(&mut f, plant);
-        let (parked_at, refused) = plan_the_trip_to_the_plant(&mut f);
-        assert!(!refused, "the full curb does not stop the truck");
-        let [spot] = parked_at[..] else {
-            panic!("one parking spot is planned: {parked_at:?}");
-        };
-        assert!(
-            bays.contains(&spot),
-            "the truck takes one of the plant's bays"
-        );
-        assert_eq!(
-            f.ctx.g.read::<ParkingManagement>().bay_stats().bay,
-            before + 1
-        );
-    }
-
-    /// What the bays replace: with no bay free and a full curb the route cannot
-    /// be planned, the driver stays in the depot and the load is given up.
-    #[test]
-    fn freight8_without_bays_a_full_curb_refuses_the_truck() {
-        let mut f = Fixture::new();
-        let plant = f.destination.building;
-        f.ctx.g.write::<ParkingManagement>().release_bays(plant);
-        fill_the_curb_around(&mut f, plant);
+        let mut cars = fill_the_curb_around(&mut f, plant);
         let (parked_at, refused) = plan_the_trip_to_the_plant(&mut f);
         assert!(parked_at.is_empty());
         assert!(refused, "no spot is found after the search");
-        // The plant claimed bays as the truck looked, but cars still hold them.
-        let parking = f.ctx.g.read::<ParkingManagement>();
-        assert!(!parking.bays_of(plant).is_empty());
-        assert!(parking
-            .bays_of(plant)
-            .iter()
-            .all(|&bay| !parking.is_spot_free(bay)));
+        let bays = {
+            let parking = f.ctx.g.read::<ParkingManagement>();
+            let bays = parking.bays_of(plant).to_vec();
+            assert_eq!(
+                bays.len(),
+                1,
+                "the plant claimed a bay as the truck was refused"
+            );
+            assert!(!parking.is_spot_free(bays[0]), "a car is on it");
+            bays
+        };
+        let at = cars.iter().position(|spot| spot.id() == bays[0]).unwrap();
+        f.ctx.g.write::<ParkingManagement>().free(cars.remove(at));
+
+        let (parked_at, refused) = plan_the_trip_to_the_plant(&mut f);
+        assert!(!refused, "the full curb no longer stops the truck");
+        assert_eq!(parked_at, bays, "it parks in the plant's bay");
     }
 
     #[test]
@@ -7845,44 +7847,49 @@ mod lifecycle_tests {
         let wanted =
             |name: &str| freight_bays_wanted(BuildingKind::GoodsCompany(GoodsCompanyID::new(name)));
         let _loaded = Fixture::new();
-        // Two bays for trucks calling, one for each of its own that is back.
-        assert_eq!(wanted("small-depot"), 4);
-        assert_eq!(wanted("large-warehouse"), 5);
-        assert_eq!(wanted("coal-mine"), 3);
-        assert_eq!(wanted("flour-factory"), 4);
+        // One bay for a truck calling, one for each of its own that is back.
+        assert_eq!(wanted("small-depot"), 3);
+        assert_eq!(wanted("large-warehouse"), 4);
+        assert_eq!(wanted("coal-mine"), 2);
+        assert_eq!(wanted("flour-factory"), 3);
         assert_eq!(
             wanted("coal-power-plant"),
-            2,
+            0,
             "a plant only takes freight in"
         );
         assert_eq!(freight_bays_wanted(BuildingKind::House), 0);
+        let eligible = |name: &str| {
+            freight_bays_eligible(BuildingKind::GoodsCompany(GoodsCompanyID::new(name)))
+        };
+        assert!(eligible("coal-power-plant") && eligible("small-depot"));
+        assert!(!eligible("school") && !freight_bays_eligible(BuildingKind::House));
     }
 
     #[test]
     fn freight8_bays_are_given_up_with_their_building_and_replaced_when_covered() {
         let mut f = Fixture::new();
-        let plant = f.destination.building;
-        let wanted = freight_bays_wanted(f.ctx.g.map().get(plant).unwrap().kind);
-        let covered = f.ctx.g.read::<ParkingManagement>().bays_of(plant)[0];
+        let depot = warehouse(&mut f, "small-depot").building;
+        let wanted = freight_bays_wanted(f.ctx.g.map().get(depot).unwrap().kind);
+        let covered = f.ctx.g.read::<ParkingManagement>().bays_of(depot)[0];
         // A driveway covers one of the bays.
         f.ctx.g.write::<ParkingManagement>().mask(covered);
         {
             let map = f.ctx.g.map();
             let mut parking = f.ctx.g.write::<ParkingManagement>();
-            assert_eq!(parking.sync_bays(&map, plant, wanted), wanted);
-            assert!(!parking.bays_of(plant).contains(&covered), "it is replaced");
+            assert_eq!(parking.sync_bays(&map, depot, wanted), wanted);
+            assert!(!parking.bays_of(depot).contains(&covered), "it is replaced");
             assert_eq!(parking.bay_owner(covered), None);
             // And it is not offered again while covered.
             assert!(parking.reserve_exact(covered).is_none());
         }
-        f.ctx.remove_fixture_building(plant);
+        f.ctx.remove_fixture_building(depot);
         let map = f.ctx.g.map();
         let mut parking = f.ctx.g.write::<ParkingManagement>();
-        assert_eq!(parking.sync_bays(&map, plant, wanted), 0);
-        assert!(parking.bays_of(plant).is_empty());
+        assert_eq!(parking.sync_bays(&map, depot, wanted), 0);
+        assert!(parking.bays_of(depot).is_empty());
         parking.prune_bays(&map);
         assert!(
-            parking.bays_of(f.source.building).len() > 0,
+            !parking.bays_of(f.source.building).is_empty(),
             "the mine keeps its own"
         );
     }
@@ -7890,22 +7897,22 @@ mod lifecycle_tests {
     #[test]
     fn freight8_a_crowded_curb_is_claimed_and_opens_as_cars_leave() {
         let mut f = Fixture::new();
-        let plant = f.destination.building;
-        let wanted = freight_bays_wanted(f.ctx.g.map().get(plant).unwrap().kind);
-        f.ctx.g.write::<ParkingManagement>().release_bays(plant);
+        let depot = warehouse(&mut f, "small-depot").building;
+        let wanted = freight_bays_wanted(f.ctx.g.map().get(depot).unwrap().kind);
+        f.ctx.g.write::<ParkingManagement>().release_bays(depot);
         // Cars hold every spot a bay could be.
-        let mut held = fill_the_curb_around(&mut f, plant);
+        let mut held = fill_the_curb_around(&mut f, depot);
         let map = f.ctx.g.map();
-        let door = map.get(plant).unwrap().door_pos;
+        let door = map.get(depot).unwrap().door_pos;
         let mut parking = f.ctx.g.write::<ParkingManagement>();
         assert_eq!(
-            parking.sync_bays(&map, plant, wanted),
+            parking.sync_bays(&map, depot, wanted),
             wanted,
-            "the plant claims the spots nearest its door although cars are on them"
+            "the depot claims the spots nearest its door although cars are on them"
         );
-        let bays = parking.bays_of(plant).to_vec();
+        let bays = parking.bays_of(depot).to_vec();
         assert!(
-            parking.reserve_bay(&map, plant, false).is_none(),
+            parking.reserve_bay(&map, depot, false).is_none(),
             "none is free"
         );
         assert!(bays.iter().all(|&bay| !parking.is_curb_open(bay)));
@@ -7913,7 +7920,7 @@ mod lifecycle_tests {
         let at = held.iter().position(|spot| spot.id() == bays[0]).unwrap();
         parking.free(held.remove(at));
         assert!(!parking.is_curb_open(bays[0]));
-        let spot = parking.reserve_bay(&map, plant, false).expect("a free bay");
+        let spot = parking.reserve_bay(&map, depot, false).expect("a free bay");
         assert_eq!(spot.id(), bays[0]);
         let pos = |id| map.parking.get(id).unwrap().trans.pos;
         assert!(pos(bays[0]).distance(door) <= crate::map_dynamic::BAY_RADIUS);
@@ -7926,18 +7933,14 @@ mod lifecycle_tests {
         let map = f.ctx.g.map();
         let mut parking = f.ctx.g.write::<ParkingManagement>();
         let bays = parking.bays_of(mine).to_vec();
-        assert_eq!(bays.len(), 3);
-        // The mine's own truck is in one bay already: two are free.
+        assert_eq!(bays.len(), 2);
+        // The mine's own truck is in one bay already: one is free.
         assert_eq!(
             bays.iter()
                 .filter(|&&bay| parking.is_spot_free(bay))
                 .count(),
-            2
+            1
         );
-        let home = parking
-            .reserve_bay(&map, mine, true)
-            .expect("one of two free");
-        assert!(bays.contains(&home.id()));
         assert!(
             parking.reserve_bay(&map, mine, true).is_none(),
             "the last free bay is not for a truck coming home"
@@ -7945,70 +7948,71 @@ mod lifecycle_tests {
         let visitor = parking
             .reserve_bay(&map, mine, false)
             .expect("the last bay");
-        assert!(bays.contains(&visitor.id()) && visitor.id() != home.id());
+        assert!(bays.contains(&visitor.id()));
         assert!(parking.reserve_bay(&map, mine, false).is_none());
     }
 
     #[test]
     fn freight8_a_building_whose_bays_are_all_busy_claims_one_more_for_a_truck_calling() {
         let mut f = Fixture::new();
-        let plant = f.destination.building;
+        let depot = warehouse(&mut f, "small-depot").building;
         let map = f.ctx.g.map();
-        let door = map.get(plant).unwrap().door_pos;
-        let wanted = freight_bays_wanted(map.get(plant).unwrap().kind);
+        let door = map.get(depot).unwrap().door_pos;
+        let wanted = freight_bays_wanted(map.get(depot).unwrap().kind);
         let mut parking = f.ctx.g.write::<ParkingManagement>();
-        let base = parking.bays_of(plant).to_vec();
+        let base = parking.bays_of(depot).to_vec();
         assert_eq!(base.len(), wanted);
         // Trucks hold every bay.
         let mut trucks: Vec<_> = (0..wanted)
-            .map(|_| parking.reserve_bay(&map, plant, false).unwrap())
+            .map(|_| parking.reserve_bay(&map, depot, false).unwrap())
             .collect();
-        assert!(parking.reserve_bay(&map, plant, false).is_none());
+        assert!(parking.reserve_bay(&map, depot, false).is_none());
 
-        // A truck coming home goes to the curb instead of making the plant claim more.
+        // A truck coming home goes to the curb instead of making the depot claim more.
         let home = parking
-            .reserve_freight_curb(&map, Some(plant), door, true)
+            .reserve_freight_curb(&map, Some(depot), door, true)
             .unwrap();
-        assert_eq!(parking.bays_of(plant).len(), wanted);
+        assert_eq!(parking.bays_of(depot).len(), wanted);
         assert_eq!(parking.bay_owner(home.id()), None);
 
         // Trucks calling make it claim one more each, up to a few.
         for extra in 1..=2 {
             let spot = parking
-                .reserve_freight_curb(&map, Some(plant), door, false)
+                .reserve_freight_curb(&map, Some(depot), door, false)
                 .unwrap();
             assert_eq!(
                 parking.bay_owner(spot.id()),
-                Some(plant),
+                Some(depot),
                 "extra bay {extra}"
             );
             assert!(!base.contains(&spot.id()));
-            assert_eq!(parking.bays_of(plant).len(), wanted + extra);
+            assert_eq!(parking.bays_of(depot).len(), wanted + extra);
             trucks.push(spot);
         }
         let curb = parking
-            .reserve_freight_curb(&map, Some(plant), door, false)
+            .reserve_freight_curb(&map, Some(depot), door, false)
             .unwrap();
         assert_eq!(
             parking.bay_owner(curb.id()),
             None,
             "no more than a few extra"
         );
-        assert_eq!(parking.bays_of(plant).len(), wanted + 2);
+        assert_eq!(parking.bays_of(depot).len(), wanted + 2);
 
         // The audit keeps what was claimed, and a truck leaving frees its bay.
-        assert_eq!(parking.sync_bays(&map, plant, wanted), wanted + 2);
+        assert_eq!(parking.sync_bays(&map, depot, wanted), wanted + 2);
         let leaves = trucks.pop().unwrap();
         let spot = leaves.id();
         parking.free(leaves);
-        assert_eq!(parking.reserve_bay(&map, plant, false).unwrap().id(), spot);
+        assert_eq!(parking.reserve_bay(&map, depot, false).unwrap().id(), spot);
     }
 
     #[test]
     fn freight8_bays_are_saved_after_the_service_curb_and_old_saves_load() {
-        let f = Fixture::new();
+        let mut f = Fixture::new();
+        let depot = warehouse(&mut f, "small-depot").building;
         let parking = f.ctx.g.read::<ParkingManagement>();
-        let (mine, plant) = (f.source.building, f.destination.building);
+        let (mine, plant) = (f.source.building, depot);
         assert!(!parking.bays_of(mine).is_empty() && !parking.bays_of(plant).is_empty());
         let mut with_bays = Vec::new();
         parking.save(&mut with_bays).unwrap();
@@ -8050,17 +8054,20 @@ mod lifecycle_tests {
     #[test]
     fn freight8_a_building_without_bays_claims_them_in_its_hourly_audit() {
         let mut f = Fixture::new();
-        let (mine, plant) = (f.source.building, f.destination.building);
+        let depot = warehouse(&mut f, "small-depot").building;
+        let mine = f.source.building;
         let mut parking = f.ctx.g.write::<ParkingManagement>();
         parking.release_bays(mine);
-        parking.release_bays(plant);
+        parking.release_bays(depot);
         drop(parking);
         for round in 1..=BAY_AUDIT_INTERVAL / FREIGHT_MATCH_INTERVAL {
             f.update(round * FREIGHT_MATCH_INTERVAL);
         }
         let parking = f.ctx.g.read::<ParkingManagement>();
         assert!(!parking.bays_of(mine).is_empty());
-        assert!(!parking.bays_of(plant).is_empty());
+        assert!(!parking.bays_of(depot).is_empty());
+        // A plant that only takes freight keeps the curb until a truck is refused.
+        assert!(parking.bays_of(f.destination.building).is_empty());
     }
 
     #[test]
@@ -9251,8 +9258,13 @@ mod lifecycle_tests {
         for (bays, outcome) in [(true, 16), (false, 0)] {
             let mut f = Fixture::new();
             let (truck, plant) = busy_bay_trip(&mut f);
-            if !bays {
-                f.ctx.g.write::<ParkingManagement>().release_bays(plant);
+            if bays {
+                // Trucks have been refused here before: the plant claimed bays.
+                let map = f.ctx.g.map();
+                f.ctx
+                    .g
+                    .write::<ParkingManagement>()
+                    .sync_bays(&map, plant, 2);
             }
             let start = FREIGHT_MATCH_INTERVAL + 1;
             set_router(&mut f, truck, plant, no_curb_spot());
@@ -9303,11 +9315,7 @@ mod lifecycle_tests {
             16,
             "a cleared error restarts the window"
         );
-        // The plant keeps curb bays, so the full car park is a bay that is
-        // busy: the truck waits its turn for a good while longer.
         f.update(start + 30 * TICKS_PER_MINUTE);
-        assert_eq!(f.manifest_units(), 16);
-        f.update(start + 3 * TICKS_PER_MINUTE + BAY_WAIT_WINDOW + TICKS_PER_MINUTE);
         assert_eq!((f.manifest_units(), f.hand(f.source)), (0, 16));
 
         // The failing route is not reserved again. The plant still needs the

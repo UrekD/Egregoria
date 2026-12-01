@@ -2244,7 +2244,9 @@ impl Router {
         let bay = |spot, parking: &mut ParkingManagement, budget: &mut PropertyBudget| {
             let candidate = ParkingCandidate::Bay(spot);
             budget.check(candidate)?;
-            if !parking.is_spot_free(spot) {
+            // A spot kept as a freight bay is not open: reserving it would fail
+            // after the route to it was searched.
+            if !parking.is_curb_open(spot) {
                 return None;
             }
             let target = directed_at(
