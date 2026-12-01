@@ -48,6 +48,10 @@ impl Fixture {
         assert!(!self.ctx.g.map().is_open_site(self.site));
     }
 
+    fn close_home(&mut self) {
+        assert!(self.ctx.g.map_mut().close_building(self.home).is_some());
+    }
+
     /// The real closure path: map flip, remnant record and queued departures, with the
     /// settlement of references still pending. This is the state a save can contain.
     fn ruin(&mut self) {
@@ -97,6 +101,10 @@ impl Fixture {
             describe(router)
         );
         assert!(router.target_dest.is_none(), "target_dest survived");
+        assert!(
+            router.trip_start.is_none() && router.trip_purpose == TripPurpose::Other,
+            "the trip record outlived the trip"
+        );
         assert!(!router.has_route_step(), "steps survived");
         assert!(
             !router.has_reserved_spot(|_| true),
@@ -219,6 +227,12 @@ fn p9b_each_decision_refuses_a_closed_site() {
             "{name} set a target for a closed site"
         );
         fx.assert_clean();
+        // The loop does not stop at the decision: nothing downstream takes the site up again.
+        for _ in 0..3 {
+            fx.tick_routers();
+            assert_ne!(fx.human().location, Location::Building(site), "{name}");
+        }
+        fx.assert_clean();
     }
 }
 
@@ -270,7 +284,7 @@ fn p9b_planner_refusal_clears_target_and_cur_dest() {
             .go_to_for(Destination::Building(site), TripPurpose::Work);
     });
     fx.close();
-    fx.tick_routers();
+    // The contract is "empty after one pass": one tick, no slack.
     fx.tick_routers();
     fx.assert_clean();
     assert!(
@@ -297,7 +311,180 @@ fn p9b_direct_go_to_is_cleared_by_the_backstop_within_one_router_pass() {
         h.router.go_to(Destination::Building(site));
     });
     fx.tick_routers();
+    fx.assert_clean();
+}
+
+/// A human still inside a closed site asks for it again. The same-location shortcut used to
+/// mark the destination as planned before the planner looked at the map, so a repeat request
+/// was reported as an arrival.
+#[test]
+fn p9b_a_closed_site_is_not_reached_by_an_occupant_asking_again() {
+    let mut fx = fixture();
+    let (site, human) = (fx.site, fx.human);
+    let door = fx.ctx.g.map().get(site).unwrap().door_pos;
+    fx.ctx.g.world.edit_human(human, |h| {
+        h.location = Location::Building(site);
+        h.trans.pos = door;
+    });
+    fx.close();
+    let first = fx
+        .ctx
+        .g
+        .world
+        .edit_human(human, |h| h.router.go_to(Destination::Building(site)));
+    assert_eq!(first, Some(false));
     fx.tick_routers();
+    fx.assert_clean();
+    let again = fx
+        .ctx
+        .g
+        .world
+        .edit_human(human, |h| h.router.go_to(Destination::Building(site)));
+    assert_eq!(again, Some(false), "a closed site was reported as reached");
+    fx.tick_routers();
+    fx.assert_clean();
+    assert!(
+        fx.human().router.target_dest.is_none() && !fx.human().router.references_building(site)
+    );
+}
+
+#[test]
+fn p9b_refusal_ends_the_trip_record() {
+    let fx = fixture();
+    let site = fx.site;
+    let mut router = Router::new(None);
+    router.set_test_route(Destination::Building(site), vec![]);
+    router.trip_start = Some(prototypes::Tick(5));
+    router.trip_purpose = TripPurpose::Work;
+    router.refuse_site(site);
+    assert!(
+        router.trip_start.is_none(),
+        "the trip clock outlived the trip"
+    );
+    assert_eq!(router.trip_purpose, TripPurpose::Other);
+    assert!(router.trip_origin().is_none());
+    // A refusal for another site leaves a running trip alone.
+    let mut other = Router::new(None);
+    other.set_test_route(Destination::Building(fx.home), vec![]);
+    other.trip_start = Some(prototypes::Tick(5));
+    other.trip_purpose = TripPurpose::Work;
+    other.refuse_site(site);
+    assert_eq!(other.trip_start, Some(prototypes::Tick(5)));
+    assert_eq!(other.trip_purpose, TripPurpose::Work);
+}
+
+#[test]
+fn p9b_parking_is_not_offered_at_a_closed_site() {
+    use crate::map_dynamic::{parking_eligible, BuildingInfos};
+    use crate::SoulID;
+    let mut fx = fixture();
+    let (home, human) = (fx.home, fx.human);
+    let eligible = |fx: &Fixture| {
+        parking_eligible(
+            &fx.ctx.g.map(),
+            &fx.ctx.g.read::<BuildingInfos>(),
+            human,
+            home,
+            Some(Destination::Building(home)),
+            TripPurpose::Home,
+            None,
+            None,
+        )
+    };
+    assert_eq!(
+        fx.ctx
+            .g
+            .read::<BuildingInfos>()
+            .residence_of(SoulID::Human(human)),
+        Some(home)
+    );
+    assert!(eligible(&fx), "an open home takes its resident's car");
+    assert!(fx.ctx.g.map_mut().close_building(home).is_some());
+    assert!(!eligible(&fx), "a closed home offered parking");
+}
+
+#[test]
+fn p9b_the_closing_car_pass_sends_nobody_to_a_closed_home() {
+    use crate::map_dynamic::closing_car_goal;
+    let mut fx = fixture();
+    let (home, site) = (fx.home, fx.site);
+    let door = vec3(1., 2., 0.);
+    let goal = |fx: &Fixture, location: Location| {
+        closing_car_goal(&fx.ctx.g.map(), home, &location, site, door)
+    };
+    assert_eq!(
+        goal(&fx, Location::Outside),
+        Destination::Building(home),
+        "an open home elsewhere is the goal"
+    );
+    assert_eq!(
+        goal(&fx, Location::Building(home)),
+        Destination::Outside(door),
+        "someone already home only leaves the property"
+    );
+    assert!(fx.ctx.g.map_mut().close_building(home).is_some());
+    assert_eq!(
+        goal(&fx, Location::Outside),
+        Destination::Outside(door),
+        "a closed home is not a goal"
+    );
+}
+
+/// The reservation a refused trip holds is released by the router's next pass, and by nothing
+/// sooner or later.
+#[test]
+fn p9b_refusal_releases_a_real_parking_reservation_in_exactly_one_pass() {
+    use crate::map_dynamic::ParkingManagement;
+    let mut fx = fixture();
+    let (site, human) = (fx.site, fx.human);
+    let door = fx.ctx.g.map().get(site).unwrap().door_pos;
+    let car = crate::transportation::spawn_parked_vehicle(
+        &mut fx.ctx.g,
+        crate::transportation::VehicleKind::Car,
+        door,
+    )
+    .unwrap();
+    let reservation = {
+        let map = fx.ctx.g.map();
+        fx.ctx
+            .g
+            .write::<ParkingManagement>()
+            .reserve_near(door, &map)
+            .expect("a spot beside the site")
+    };
+    let spot = reservation.id();
+    fx.ctx.g.world.edit_human(human, |h| {
+        h.router = Router::new(Some(car));
+        h.router.set_test_route(
+            Destination::Building(site),
+            vec![
+                RoutingStep::Park(car, Some(reservation)),
+                RoutingStep::WalkTo(door),
+                RoutingStep::GetInBuilding(site),
+            ],
+        );
+        h.location = Location::Outside;
+    });
+    let parking = |fx: &Fixture| fx.ctx.g.read::<ParkingManagement>().is_spot_free(spot);
+    assert!(fx.human().router.has_reserved_spot(|_| true));
+    assert!(!parking(&fx), "the trip holds the spot");
+    fx.close();
+    // The refusal is recorded at once, the cleanup is the router pass.
+    fx.ctx
+        .g
+        .world
+        .edit_human(human, |h| h.router.refuse_site(site));
+    assert!(!parking(&fx), "the pass has not run yet");
+    {
+        let (world, resources) = fx.ctx.g.world_res();
+        world.invalidate_derived("test");
+        routing_changed_system(world, resources);
+    }
+    assert!(
+        !fx.human().router.has_reserved_spot(|_| true),
+        "the router pass left a reservation"
+    );
+    assert!(parking(&fx), "the spot was not freed");
     fx.assert_clean();
 }
 
@@ -401,6 +588,386 @@ fn p9b_refusal_during_transit_completes_at_alight() {
     }
     fx.assert_clean();
     assert_eq!(fx.human().location, Location::Outside);
+}
+
+/// A rider is on a real bus when the destination closes: boarding, riding and alighting go
+/// through the transit systems, and the refusal completes once the rider is on foot.
+mod transit {
+    use super::*;
+    use crate::map_dynamic::transit::{self as transit_sys, BusRun};
+    use crate::map_dynamic::{BuildingInfos, LineID, StopID, Transit};
+    use crate::souls::residence::Residences;
+    use crate::tests::p3_spine::loop_fixture;
+    use crate::transportation::{spawn_driving_vehicle, VehicleKind};
+    use crate::SoulID;
+    use geom::Transform;
+    use prototypes::{GameTime, Tick};
+
+    fn two_stops(sim: &Simulation, line: LineID) -> [StopID; 2] {
+        sim.read::<Transit>().lines[line]
+            .stops
+            .clone()
+            .try_into()
+            .unwrap()
+    }
+
+    fn bus_at(sim: &mut Simulation, line: LineID, index: usize, dwell: Tick) -> VehicleID {
+        let stops = two_stops(sim, line);
+        let stop = sim.read::<Transit>().stops[stops[index]].clone();
+        let bus = spawn_driving_vehicle(
+            sim,
+            VehicleKind::Bus,
+            Transform {
+                pos: stop.berth,
+                dir: stop.dir.z0(),
+            },
+        )
+        .unwrap();
+        let now = transit_sys::elapsed_ticks(sim.world_res().1);
+        let mut transit = sim.write::<Transit>();
+        transit.lines[line].target_vehicles += 1;
+        transit.runs.insert(
+            bus,
+            BusRun {
+                line,
+                next_stop_idx: index,
+                dwell_until: Some(dwell),
+                leg_started: now,
+                failures: 0,
+            },
+        );
+        bus
+    }
+
+    /// A human waiting at `stop` for a ride to `alight`, bound for the building `site`.
+    fn rider(
+        sim: &mut Simulation,
+        line: LineID,
+        stop: StopID,
+        alight: StopID,
+        site: BuildingID,
+    ) -> HumanID {
+        let home = *sim.read::<Residences>().by_building.keys().next().unwrap();
+        sim.write::<Residences>()
+            .by_building
+            .get_mut(&home)
+            .unwrap()
+            .capacity = 100;
+        let id = spawn_human(sim, home).unwrap();
+        sim.write::<BuildingInfos>()
+            .get_out(home, SoulID::Human(id));
+        let transit = sim.read::<Transit>();
+        let from = transit.stops[stop].walk_pos;
+        let to = transit.stops[alight].walk_pos;
+        drop(transit);
+        let door = sim.map().get(site).unwrap().door_pos;
+        let human = &mut sim.world.humans[id];
+        human.location = Location::Outside;
+        human.trans.pos = from;
+        human.router.set_test_route(
+            Destination::Building(site),
+            vec![
+                RoutingStep::WaitAtStop {
+                    stop,
+                    line,
+                    since: Tick(0),
+                },
+                RoutingStep::RideTransit { line, alight },
+                RoutingStep::WalkTo(to),
+                RoutingStep::WalkTo(door),
+                RoutingStep::GetInBuilding(site),
+            ],
+        );
+        human.decision.wait = u8::MAX;
+        id
+    }
+
+    #[test]
+    fn p9b_a_rider_is_refused_at_the_door_when_the_site_closes_during_the_ride() {
+        let (mut ctx, line) = loop_fixture();
+        let [first, second] = two_stops(&ctx.g, line);
+        // A short walk from the stop where the rider gets off.
+        let site = ctx.build_house_near(vec2(262., 100.));
+        *ctx.g.write::<GameTime>() = GameTime::new(Tick(crate::INITIAL_TICK + 5));
+        let bus = bus_at(&mut ctx.g, line, 0, Tick(crate::INITIAL_TICK + 150));
+        let id = rider(&mut ctx.g, line, second, first, site);
+        {
+            let (world, resources) = ctx.g.world_res();
+            assert!(
+                Router::board(&mut world.humans[id], bus, resources),
+                "the rider boards the bus"
+            );
+        }
+        assert!(matches!(
+            ctx.g.world.humans[id].location,
+            Location::Transit(_)
+        ));
+        // The site closes while the rider is on the bus.
+        assert!(ctx.g.map_mut().close_building(site).is_some());
+        {
+            let (world, resources) = ctx.g.world_res();
+            transit_sys::transit_board_update(world, resources);
+            crate::utils::scheduler::drain_commands(&mut ctx.g);
+        }
+        assert_eq!(
+            ctx.g.world.humans[id].location,
+            Location::Outside,
+            "the bus let the rider off"
+        );
+        let mut clean = false;
+        // The door is a walk of a couple of hundred metres.
+        for tick in 0..20_000 {
+            ctx.g.world.edit_human(id, |h| h.decision.wait = u8::MAX);
+            ctx.tick_fast();
+            let human = &ctx.g.world.humans[id];
+            assert_ne!(
+                human.location,
+                Location::Building(site),
+                "entered a closed site at tick {tick}"
+            );
+            if !human.router.references_building(site) {
+                clean = true;
+                break;
+            }
+        }
+        assert!(
+            clean,
+            "the reference survived the walk to the door: {} at {:?}, {:?}, error {:?}, it {:?}",
+            describe(&ctx.g.world.humans[id].router),
+            ctx.g.world.humans[id].location,
+            ctx.g.world.humans[id].trans.pos,
+            ctx.g.world.humans[id].router.last_error,
+            ctx.g.world.humans[id].it.is_wait_for_reroute(),
+        );
+        let router = &ctx.g.world.humans[id].router;
+        assert!(router.target_dest.is_none() && !router.has_route_step());
+        assert!(!router.has_reserved_spot(|_| true));
+    }
+}
+
+/// A closed park is neither chosen for a visit nor kept as one.
+mod leisure {
+    use super::*;
+    use crate::map::{Map, ProjectFilter, ProjectKind};
+    use crate::map_dynamic::{BuildingInfos, ElectricityFlow, WalkingReach};
+    use crate::souls::desire::ParkChoices;
+    use crate::souls::household::HouseholdClaims;
+    use crate::SoulID;
+    use geom::{Vec2, OBB};
+    use prototypes::GoodsCompanyID;
+
+    fn park(fx: &mut Fixture) -> BuildingID {
+        let at = vec2(233., 145.);
+        let ProjectKind::Road(road) = fx
+            .ctx
+            .g
+            .map()
+            .project(vec3(at.x, 100., 0.), 2., ProjectFilter::ROAD)
+            .kind
+        else {
+            panic!("no frontage on the fixture street");
+        };
+        let proto = GoodsCompanyID::new("park").prototype();
+        let kind = BuildingKind::GoodsCompany(proto.id);
+        let building = fx
+            .ctx
+            .g
+            .map_mut()
+            .build_special_building(
+                &OBB::new(at, Vec2::X, 20., 20.),
+                kind,
+                proto.bgen,
+                None,
+                Some(road),
+            )
+            .unwrap();
+        crate::souls::growth::on_growable_placed(&fx.ctx.g, building, kind);
+        crate::souls::add_souls_to_empty_buildings(&mut fx.ctx.g);
+        let Some(SoulID::GoodsCompany(company)) = fx.ctx.g.read::<BuildingInfos>().owner(building)
+        else {
+            panic!("the park has no company");
+        };
+        // A park runs on its staff: fill the roster.
+        let staff = fx.ctx.g.world.companies[company].comp.max_workers as usize;
+        fx.ctx.g.world.companies[company].workers.0 = vec![HumanID::default(); staff];
+        building
+    }
+
+    /// The park the human would claim now, if any.
+    fn claim(fx: &Fixture) -> Option<BuildingID> {
+        let (world, resources) = (fx.ctx.g.world(), &fx.ctx.g.resources);
+        let choices = ParkChoices {
+            companies: &world.companies,
+            map: &resources.read::<Map>(),
+            infos: &resources.read::<BuildingInfos>(),
+            electricity: &resources.read::<ElectricityFlow>(),
+            walk_distances: Default::default(),
+        };
+        let human = fx.human();
+        choices.claim(
+            &resources.read::<HouseholdClaims>(),
+            &mut resources.write::<WalkingReach>(),
+            human.trans.pos,
+            human.pedestrian.walking_speed,
+            &Location::Outside,
+        )
+    }
+
+    #[test]
+    fn p9b_a_closed_park_is_not_claimed_for_a_visit() {
+        let mut fx = fixture();
+        let park = park(&mut fx);
+        assert_eq!(claim(&fx), Some(park), "the fixture park is claimable");
+        // Closed but still owned and staffed: the state a settlement pass has yet to clear.
+        assert!(fx.ctx.g.map_mut().close_building(park).is_some());
+        assert_eq!(claim(&fx), None, "a closed park was claimed");
+    }
+
+    #[test]
+    fn p9b_a_visit_to_a_park_that_closes_is_cancelled() {
+        let mut fx = fixture();
+        let (park, human) = (park(&mut fx), fx.human);
+        fx.ctx.g.world.edit_human(human, |h| {
+            h.household.leisure_visit = Some(park);
+            h.household.leisure_started = 0;
+        });
+        {
+            let (world, resources) = fx.ctx.g.world_res();
+            let h = &mut world.humans[human];
+            resources
+                .write::<HouseholdClaims>()
+                .add_park_claim(park, human, &h.household);
+            h.router
+                .go_to_for(Destination::Building(park), TripPurpose::Leisure);
+            h.decision.kind = HumanDecisionKind::VisitLeisure(park);
+        }
+        assert!(fx.ctx.g.map_mut().close_building(park).is_some());
+        fx.decision_pass();
+        let h = fx.human();
+        assert!(h.household.leisure_visit.is_none(), "the visit survived");
+        assert!(!h.router.references_building(park));
+        assert!(h.router.target_dest.is_none());
+        assert!(fx
+            .ctx
+            .g
+            .read::<HouseholdClaims>()
+            .parks
+            .get(&park)
+            .is_none_or(|visitors| visitors.is_empty()));
+    }
+}
+
+/// A closed home takes no deposit, ends a trip toward it whatever deadline the trip had, and is
+/// not somewhere to go home to.
+mod homebound {
+    use super::*;
+    use crate::souls::household::HOMEBOUND_TRAVEL_LIMIT;
+    use prototypes::ItemID;
+
+    fn carry(fx: &mut Fixture) {
+        fx.ctx.g.world.edit_human(fx.human, |h| {
+            h.household
+                .carried
+                .insert(ItemID::new("groceries"), 3);
+        });
+    }
+
+    #[test]
+    fn p9b_nothing_is_deposited_in_a_closed_home() {
+        let mut fx = fixture();
+        let (home, human) = (fx.home, fx.human);
+        carry(&mut fx);
+        assert_eq!(fx.human().location, Location::Building(home));
+        fx.close_home();
+        fx.decide(HumanDecisionKind::DepositAtHome);
+        let h = fx.human();
+        assert_eq!(
+            h.household.carried.values().sum::<u32>(),
+            3,
+            "goods were put into a closed home"
+        );
+        assert!(h.household.on_hand.values().sum::<u32>() == 0);
+        assert!(h.household.homebound_until.is_none());
+        assert!(
+            !matches!(h.decision.kind, HumanDecisionKind::DepositAtHome),
+            "the deposit decision was kept"
+        );
+        let _ = human;
+    }
+
+    #[test]
+    fn p9b_a_homebound_trip_ends_when_the_home_closes() {
+        let mut fx = fixture();
+        let (home, human) = (fx.home, fx.human);
+        carry(&mut fx);
+        fx.ctx.g.world.edit_human(human, |h| {
+            h.location = Location::Outside;
+            h.household.homebound_until = Some(u64::MAX / 2);
+            h.router
+                .go_to_for(Destination::Building(home), TripPurpose::Home);
+        });
+        assert!(HOMEBOUND_TRAVEL_LIMIT > 0);
+        fx.close_home();
+        fx.decide(HumanDecisionKind::DepositAtHome);
+        let h = fx.human();
+        assert!(
+            h.household.homebound_until.is_none(),
+            "the trip kept its deadline"
+        );
+        assert!(h.router.target_dest.is_none(), "the trip toward a closed home went on");
+        assert!(h.household.next_deposit > 0, "a retry is scheduled, not an immediate one");
+    }
+
+    #[test]
+    fn p9b_a_closed_home_is_not_chosen_as_where_to_go() {
+        let mut fx = fixture();
+        let (home, human) = (fx.home, fx.human);
+        fx.ctx.g.world.edit_human(human, |h| {
+            h.location = Location::Outside;
+            h.decision.kind = HumanDecisionKind::Yield;
+        });
+        fx.close_home();
+        fx.decision_pass();
+        assert!(
+            !matches!(fx.human().decision.kind, HumanDecisionKind::GoHome(id) if id == home),
+            "a closed home was chosen again"
+        );
+    }
+
+    #[test]
+    fn p9b_a_driver_with_an_order_for_a_closed_site_decides_nothing_from_it() {
+        let mut fx = fixture();
+        let (home, site, human) = (fx.home, fx.site, fx.human);
+        fx.ctx.g.world.edit_human(human, |h| {
+            let mut work = Work::new(
+                home,
+                WorkKind::Driver {
+                    deliver_order: Some(site),
+                    truck: VehicleID::default(),
+                    load: None,
+                },
+                0.0,
+            );
+            work.work_inter = prototypes::RecTimeInterval::always();
+            h.work = Some(work);
+            h.decision.kind = HumanDecisionKind::Yield;
+        });
+        fx.close();
+        fx.decision_pass();
+        let h = fx.human();
+        assert!(
+            !h.decision.kind.references_any_building(|id| id == site),
+            "a decision was made from a stale order: {:?}",
+            h.decision.kind
+        );
+        assert!(matches!(
+            h.work.as_ref().unwrap().kind,
+            WorkKind::Driver {
+                deliver_order: None,
+                ..
+            }
+        ));
+    }
 }
 
 mod purchases {
@@ -581,12 +1148,17 @@ mod staged {
     impl Town {
         /// A street loop with `houses` houses and nobody living in them yet.
         fn new(houses: usize) -> Self {
+            Self::sized(houses, 750., 500.)
+        }
+
+        /// The same street, with its far corner at `(right, bottom)`.
+        fn sized(houses: usize, right: f32, bottom: f32) -> Self {
             let mut ctx = TestCtx::new();
             ctx.build_roads(&[
                 vec3(75., 100., 0.),
-                vec3(750., 100., 0.),
-                vec3(750., 500., 0.),
-                vec3(75., 500., 0.),
+                vec3(right, 100., 0.),
+                vec3(right, bottom, 0.),
+                vec3(75., bottom, 0.),
                 vec3(75., 100., 0.),
             ]);
             ctx.set_residential_demand(0.0);
@@ -599,16 +1171,22 @@ mod staged {
         }
 
         fn build_houses(&mut self, count: usize) {
-            let lots: Vec<_> = self.ctx.g.map().lots().values().map(|lot| lot.id).collect();
-            for lot in lots {
+            // Building splits the lots around it, so ask for the lots again until enough are built.
+            for _ in 0..8 {
+                let lots: Vec<_> = self.ctx.g.map().lots().values().map(|lot| lot.id).collect();
+                for lot in lots {
+                    if self.houses.len() == count {
+                        break;
+                    }
+                    let built = self.ctx.g.map_mut().build_house(lot);
+                    if let Some(house) = built {
+                        self.ctx.g.write::<BuildingInfos>().insert(house);
+                        crate::souls::residence::on_house_built(&self.ctx.g, house);
+                        self.houses.push(house);
+                    }
+                }
                 if self.houses.len() == count {
                     break;
-                }
-                let built = self.ctx.g.map_mut().build_house(lot);
-                if let Some(house) = built {
-                    self.ctx.g.write::<BuildingInfos>().insert(house);
-                    crate::souls::residence::on_house_built(&self.ctx.g, house);
-                    self.houses.push(house);
                 }
             }
             assert_eq!(self.houses.len(), count, "the street has too few lots");
@@ -671,6 +1249,10 @@ mod staged {
     }
 
     fn store(town: &mut Town, x: f32) -> (BuildingID, SoulID) {
+        company_at(town, x, "commercial-l1")
+    }
+
+    fn company_at(town: &mut Town, x: f32, name: &str) -> (BuildingID, SoulID) {
         let at = vec2(x, 145.);
         let ProjectKind::Road(road) = town
             .ctx
@@ -681,7 +1263,7 @@ mod staged {
         else {
             panic!("no frontage on the fixture street");
         };
-        let proto = GoodsCompanyID::new("commercial-l1").prototype();
+        let proto = GoodsCompanyID::new(name).prototype();
         let kind = BuildingKind::GoodsCompany(proto.id);
         let building = town
             .ctx
@@ -1219,6 +1801,327 @@ mod staged {
         assert!(
             world.humans[human].work.is_none(),
             "a worker was assigned to a closed workplace"
+        );
+    }
+
+    /// The staffing pass seats the first worker of a civic service, and not at a closed site.
+    #[test]
+    fn p9b_hiring_skips_a_closed_workplace() {
+        for closed in [false, true] {
+            let mut town = Town::new(2);
+            let house = town.houses[0];
+            let human = spawn_human(&mut town.ctx.g, house).unwrap();
+            let (building, owner) = company_at(&mut town, 433., "clinic");
+            let SoulID::GoodsCompany(company) = owner else {
+                panic!("the clinic has no company");
+            };
+            if closed {
+                assert!(town.ctx.g.map_mut().close_building(building).is_some());
+            }
+            let tick = town.ctx.g.read::<prototypes::GameTime>().tick;
+            let trades = {
+                let (world, resources) = town.ctx.g.world_res();
+                let mut market = resources.write::<Market>();
+                market.prepare_job_matches(world, resources, ItemID::new("job-opening"), tick)
+            };
+            let hired = trades
+                .iter()
+                .any(|trade| trade.seller.0 == owner && trade.buyer.0 == SoulID::Human(human));
+            assert_eq!(hired, !closed, "closed {closed}: {trades:?}");
+            let _ = company;
+        }
+    }
+
+    fn trade(buyer: SoulID, seller: SoulID) -> Trade {
+        Trade {
+            buyer: TradeTarget(buyer),
+            seller: TradeTarget(seller),
+            qty: 1,
+            kind: ItemID::new("bread"),
+            money_delta: Money::ZERO,
+        }
+    }
+
+    #[test]
+    fn p9b_a_closed_stores_cargo_is_released_by_the_sweep_not_on_the_loss_tick() {
+        let (mut town, _, humans) = census(4);
+        let (building, owner) = store(&mut town, 233.);
+        let from = Endpoint {
+            soul: owner,
+            building,
+        };
+        let to = Endpoint {
+            soul: SoulID::Human(humans[0]),
+            building: town.houses[1],
+        };
+        for _ in 0..24 {
+            town.ctx.g.write::<CargoBook>().add_test_shipment(from, to);
+        }
+        close(&mut town.ctx.g, building);
+        assert!(
+            town.ctx.g.read::<ClosureSweeps>().is_departed(owner),
+            "the store's company departed with the closure"
+        );
+        assert_eq!(
+            town.ctx.g.read::<CargoBook>().test_cargo_count(),
+            24,
+            "the loss tick released cargo that the sweep owns"
+        );
+        budget(&town.ctx.g, 8, 2);
+        let steps = settle(&mut town.ctx.g);
+        assert_eq!(town.ctx.g.read::<CargoBook>().test_cargo_count(), 0);
+        let mut total = 0;
+        for meter in &steps {
+            assert!(meter.settle_units <= 8, "{meter:?}");
+            assert!(meter.cargo_records_released <= 8, "{meter:?}");
+            total += meter.cargo_records_released;
+        }
+        assert_eq!(total, 24);
+        assert!(
+            steps
+                .iter()
+                .filter(|m| m.cargo_records_released > 0)
+                .count()
+                >= 3,
+            "the release was staged over several ticks"
+        );
+    }
+
+    /// Two classes that each overrun their floor, and a third with work, used to add up to more
+    /// than the shared budget plus any one entity.
+    #[test]
+    fn p9b_simultaneous_floor_overruns_never_exceed_the_shared_budget() {
+        let (mut town, site, residents, _, _, others) = tower();
+        let stores = [store(&mut town, 333.), store(&mut town, 433.)];
+        let gone = SoulID::Human(residents[0]);
+        for &holder in &others[..3] {
+            town.ctx.g.world.humans[holder].bought.0.insert(
+                ItemID::new("bread"),
+                (0..20)
+                    .map(|_| trade(SoulID::Human(holder), gone))
+                    .collect(),
+            );
+        }
+        for (_, owner) in stores {
+            let SoulID::GoodsCompany(id) = owner else {
+                unreachable!()
+            };
+            town.ctx.g.world.companies[id]
+                .sold
+                .0
+                .extend((0..20).map(|_| trade(gone, owner)));
+        }
+        let from = Endpoint {
+            soul: SoulID::Human(others[0]),
+            building: town.houses[1],
+        };
+        let to = Endpoint {
+            soul: SoulID::Human(others[0]),
+            building: site,
+        };
+        for _ in 0..12 {
+            town.ctx.g.write::<CargoBook>().add_test_shipment(from, to);
+        }
+        close(&mut town.ctx.g, site);
+        budget(&town.ctx.g, 10, 3);
+        let steps = settle(&mut town.ctx.g);
+        for meter in &steps {
+            assert!(
+                meter.settle_units <= 10,
+                "a tick spent {} of a shared budget of 10: {meter:?}",
+                meter.settle_units
+            );
+            assert!(meter.settle_units <= 10 + meter.max_entity_records);
+            for class in [HUMANS, COMPANIES, CARGO] {
+                assert!(
+                    !meter.class_had_work[class] || meter.class_units[class] > 0,
+                    "a class with work made no progress: {meter:?}"
+                );
+            }
+        }
+        let removed: u32 = steps.iter().map(|m| m.trade_records_removed).sum();
+        assert!(
+            removed >= 100,
+            "only {removed} records: the fixture is too light"
+        );
+        assert_eq!(town.ctx.g.read::<CargoBook>().test_cargo_count(), 0);
+        for &holder in &others[..3] {
+            let trades = &town.ctx.g.world.humans[holder].bought.0;
+            assert!(
+                trades
+                    .get(&ItemID::new("bread"))
+                    .is_none_or(|left| left.iter().all(|t| t.seller.0 != gone)),
+                "a trade with a departed soul survived"
+            );
+        }
+    }
+
+    #[test]
+    fn p9b_restore_rejects_an_exhausted_pass_sequence_and_a_live_departed_vehicle() {
+        use crate::transportation::{spawn_parked_vehicle, VehicleKind};
+        let (mut town, ..) = census(3);
+        let pos = town.ctx.g.world.humans.values().next().unwrap().trans.pos;
+        let car = spawn_parked_vehicle(&mut town.ctx.g, VehicleKind::Car, pos).unwrap();
+        for corrupt in 0..3 {
+            let mut sim: Simulation =
+                Bincode::decode(&Bincode::encode(&town.ctx.g).unwrap()).unwrap();
+            {
+                let mut sweeps = sim.write::<ClosureSweeps>();
+                match corrupt {
+                    0 => sweeps.next_pass_id = u64::MAX,
+                    1 => {
+                        sweeps.next.cars.insert(car);
+                    }
+                    // The last id that can still be handed out is valid.
+                    _ => sweeps.next_pass_id = u64::MAX - 1,
+                }
+            }
+            let loads = Bincode::decode::<Simulation>(&Bincode::encode(&sim).unwrap()).is_ok();
+            assert_eq!(loads, corrupt == 2, "case {corrupt}");
+        }
+    }
+
+    #[test]
+    fn p9b_a_hostile_declared_count_is_refused_before_it_is_read() {
+        // pass: None, then a batch whose maps and sets declare far more than the bytes hold.
+        for (name, bytes) in [
+            (
+                "one count past the input",
+                Bincode::encode(&(0u8, 1u64 << 40, 0u64, 0u64, 0u64)).unwrap(),
+            ),
+            ("counts that fit alone but not together", {
+                // One departed soul, then a car count that is below the length of the input
+                // but above what the soul left of it.
+                let mut honest = ClosureSweeps::default();
+                honest
+                    .next
+                    .departed
+                    .insert(SoulID::Human(HumanID::default()));
+                let mut bytes = Bincode::encode(&honest).unwrap();
+                let at = bytes.len() - 2;
+                assert_eq!(bytes[at], 0, "the car count");
+                bytes[at] = bytes.len() as u8;
+                bytes
+            }),
+        ] {
+            let error = ClosureSweeps::decode(&bytes).err().expect(name);
+            assert!(
+                error.to_string().contains("exceeds the bytes present"),
+                "{name}: {error}"
+            );
+        }
+        // An honest resource still decodes.
+        let honest = ClosureSweeps::default();
+        let bytes = Bincode::encode(&honest).unwrap();
+        assert!(ClosureSweeps::decode(&bytes).is_ok());
+    }
+
+    #[test]
+    fn p9b_a_loaded_sweep_repeats_the_cache_purge_of_its_departed_souls() {
+        let (mut town, site, ..) = tower();
+        close(&mut town.ctx.g, site);
+        let sim: Simulation = Bincode::decode(&Bincode::encode(&town.ctx.g).unwrap()).unwrap();
+        let sweeps = sim.read::<ClosureSweeps>();
+        assert!(!sweeps.next.departed.is_empty());
+        assert_eq!(sweeps.fresh_len(), sweeps.next.departed.len());
+    }
+
+    #[test]
+    fn p9b_a_cached_food_store_is_forgotten_after_a_reload() {
+        let (mut town, site, humans) = census(3);
+        let holder = humans[0];
+        town.ctx.g.world.humans[holder]
+            .food
+            .remember_store_for_test(site);
+        assert!(town.ctx.g.world.humans[holder]
+            .food
+            .references_store(|id| id == site));
+        close(&mut town.ctx.g, site);
+        let mut resumed: Simulation =
+            Bincode::decode(&Bincode::encode(&town.ctx.g).unwrap()).unwrap();
+        assert!(resumed.world.humans[holder]
+            .food
+            .references_store(|id| id == site));
+        settle(&mut resumed);
+        assert!(!resumed.world.humans[holder]
+            .food
+            .references_store(|id| id == site));
+    }
+
+    /// The vacant home nearest to `from`, as the placement should choose it.
+    fn nearest_vacant(sim: &Simulation, houses: &[BuildingID], from: BuildingID) -> BuildingID {
+        use ordered_float::OrderedFloat;
+        let map = sim.map();
+        let door = map.get(from).unwrap().door_pos;
+        *houses
+            .iter()
+            .filter(|&&house| house != from)
+            .min_by_key(|&&house| {
+                (
+                    OrderedFloat(map.get(house).unwrap().door_pos.distance2(door)),
+                    house,
+                )
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn p9b_evictees_move_to_the_nearest_vacant_home_not_the_lowest_id() {
+        // A window of two vacant homes stands for a city whose index holds thousands.
+        let _window = crate::souls::residence::tests_window::Narrowed::to(2);
+        let mut town = Town::new(12);
+        let houses = town.houses.clone();
+        // A source whose nearest neighbour is not among the two lowest ids: an index cut by
+        // building id cannot see it.
+        let source = houses
+            .iter()
+            .copied()
+            .rev()
+            .find(|&house| {
+                let near = nearest_vacant(&town.ctx.g, &houses, house);
+                houses.iter().position(|&h| h == near).unwrap() >= 3
+            })
+            .expect("a house whose nearest neighbour is built late");
+        let near = nearest_vacant(&town.ctx.g, &houses, source);
+        let human = spawn_human(&mut town.ctx.g, source).unwrap();
+        close(&mut town.ctx.g, source);
+        let home = town.ctx.g.world.humans[human].home.house;
+        assert_eq!(
+            home, near,
+            "the evictee did not take the nearest vacant home"
+        );
+        let meters = &town.ctx.g.read::<ClosureSweeps>().meters;
+        assert!(
+            meters.evictee_candidates_scanned <= 12,
+            "{} candidates for a window of 2",
+            meters.evictee_candidates_scanned
+        );
+    }
+
+    #[test]
+    fn p9b_a_window_of_skipped_homes_does_not_hide_a_valid_vacancy() {
+        let _window = crate::souls::residence::tests_window::Narrowed::to(2);
+        let mut town = Town::new(8);
+        let houses = town.houses.clone();
+        let source = houses[0];
+        let human = spawn_human(&mut town.ctx.g, source).unwrap();
+        {
+            // The three homes after the source are abandoned: vacant, and never a destination.
+            let mut residences = town.ctx.g.write::<crate::souls::residence::Residences>();
+            for &house in &houses[1..=3] {
+                residences.abandon_for_test(house);
+            }
+        }
+        close(&mut town.ctx.g, source);
+        assert!(
+            town.ctx.g.get(human).is_some(),
+            "the evictee departed although {} homes were free",
+            houses.len() - 4
+        );
+        let home = town.ctx.g.world.humans[human].home.house;
+        assert!(
+            houses[4..].contains(&home),
+            "the evictee was housed in a skipped home"
         );
     }
 }

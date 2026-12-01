@@ -661,10 +661,11 @@ fn register_closure_sweeps() {
                 Bincode::encode_writer(&*sim.read::<ClosureSweeps>(), output)
             }),
             load: Box::new(|sim, data| {
-                let sweeps = Bincode::decode::<ClosureSweeps>(data)?;
+                let mut sweeps = ClosureSweeps::decode(data)?;
                 sweeps.validate(sim).map_err(|reason| {
                     std::io::Error::new(std::io::ErrorKind::InvalidData, reason)
                 })?;
+                sweeps.restore_fresh();
                 sim.write::<CargoBook>().refresh_endpoints();
                 sim.insert(sweeps);
                 Ok(())

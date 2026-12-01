@@ -1,6 +1,8 @@
 use crate::map::{BuildingID, BuildingKind, Map};
 use crate::souls::residence::Residences;
 use crate::SoulID;
+use geom::Vec2;
+use ordered_float::OrderedFloat;
 use prototypes::{FreightStationPrototypeID, GoodsCompanyID};
 use serde::{Deserialize, Serialize};
 use slotmapd::SecondaryMap;
@@ -29,6 +31,50 @@ pub struct BuildingInfos {
 struct Vacancies {
     homes: BTreeSet<BuildingID>,
     unowned: BTreeSet<BuildingID>,
+    /// The vacant homes by the cell of their door, so a query can start at a position.
+    cells: BTreeMap<(i32, i32), BTreeMap<BuildingID, Vec2>>,
+    cell_of: BTreeMap<BuildingID, (i32, i32)>,
+}
+
+/// Side of a vacancy cell, in metres.
+const VACANCY_CELL: f32 = 128.0;
+/// Rings of cells a nearby-vacancy query visits at most (about 3 km).
+const VACANCY_RINGS: i32 = 24;
+
+fn vacancy_cell(position: Vec2) -> (i32, i32) {
+    (
+        (position.x / VACANCY_CELL).floor() as i32,
+        (position.y / VACANCY_CELL).floor() as i32,
+    )
+}
+
+impl Vacancies {
+    fn insert_home(&mut self, id: BuildingID, door: Vec2) {
+        self.homes.insert(id);
+        let cell = vacancy_cell(door);
+        self.cells.entry(cell).or_default().insert(id, door);
+        self.cell_of.insert(id, cell);
+    }
+
+    fn remove_home(&mut self, id: BuildingID) {
+        self.homes.remove(&id);
+        if let Some(cell) = self.cell_of.remove(&id) {
+            if let Some(homes) = self.cells.get_mut(&cell) {
+                homes.remove(&id);
+                if homes.is_empty() {
+                    self.cells.remove(&cell);
+                }
+            }
+        }
+    }
+}
+
+/// The vacant homes a query found nearest to a position.
+pub(crate) struct NearbyVacancies {
+    /// Nearest first, ties by building id.
+    pub homes: Vec<BuildingID>,
+    /// Vacant homes looked at, eligible or not.
+    pub examined: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,7 +254,7 @@ impl BuildingInfos {
                 self.mark_business_address(id);
             }
             let vacancies = self.vacancies.get_or_insert_with(Vacancies::default);
-            vacancies.homes.remove(&id);
+            vacancies.remove_home(id);
             vacancies.unowned.remove(&id);
             let Some((building, info)) = map.get(id).zip(self.assignment.get(id)) else {
                 continue;
@@ -219,7 +265,7 @@ impl BuildingInfos {
                     .get(&id)
                     .is_some_and(|home| info.residents.len() < home.capacity as usize)
             {
-                vacancies.homes.insert(id);
+                vacancies.insert_home(id, building.door_pos.xy());
             }
             if matches!(
                 building.kind,
@@ -231,9 +277,52 @@ impl BuildingInfos {
         }
     }
 
-    pub(crate) fn vacant_homes(&mut self, map: &Map, residences: &Residences) -> impl Iterator<Item = BuildingID> + '_ {
+    /// The vacant homes nearest `door` that `eligible` accepts, at most `window` of them.
+    ///
+    /// Cells are visited ring by ring around the door and the walk ends one ring after `window`
+    /// eligible homes were seen, so the work follows `window` and the local density, not the
+    /// size of the city. Homes `eligible` rejects do not count against the window.
+    pub(crate) fn vacant_homes_near(
+        &mut self,
+        map: &Map,
+        residences: &Residences,
+        door: Vec2,
+        window: usize,
+        mut eligible: impl FnMut(BuildingID) -> bool,
+    ) -> NearbyVacancies {
         self.refresh_vacancies(map, residences);
-        self.vacancies.iter().flat_map(|vacancies| vacancies.homes.iter().copied())
+        let mut found = Vec::new();
+        let mut examined = 0;
+        let Some(vacancies) = self.vacancies.as_ref().filter(|v| !v.homes.is_empty()) else {
+            return NearbyVacancies {
+                homes: Vec::new(),
+                examined,
+            };
+        };
+        let (cx, cy) = vacancy_cell(door);
+        let mut enough_at = None;
+        for ring in 0..=VACANCY_RINGS {
+            if enough_at.is_some_and(|at| ring > at + 1) {
+                break;
+            }
+            for (x, y) in ring_cells(cx, cy, ring) {
+                for (&id, &position) in vacancies.cells.get(&(x, y)).into_iter().flatten() {
+                    examined += 1;
+                    if eligible(id) {
+                        found.push((OrderedFloat(position.distance2(door)), id));
+                    }
+                }
+            }
+            if enough_at.is_none() && found.len() >= window {
+                enough_at = Some(ring);
+            }
+        }
+        found.sort_unstable();
+        found.truncate(window);
+        NearbyVacancies {
+            homes: found.into_iter().map(|(_, id)| id).collect(),
+            examined,
+        }
     }
 
     pub(crate) fn vacant_buildings(
@@ -313,4 +402,18 @@ impl BuildingInfos {
             );
         }
     }
+}
+
+/// The cells at Chebyshev distance `ring` from `(cx, cy)`, in a fixed order.
+fn ring_cells(cx: i32, cy: i32, ring: i32) -> impl Iterator<Item = (i32, i32)> {
+    let side = (-ring..=ring).map(move |dx| (cx + dx, cy - ring));
+    let top = (-ring..=ring).map(move |dx| (cx + dx, cy + ring));
+    let left = (-ring + 1..ring).map(move |dy| (cx - ring, cy + dy));
+    let right = (-ring + 1..ring).map(move |dy| (cx + ring, cy + dy));
+    let all: Vec<_> = if ring == 0 {
+        vec![(cx, cy)]
+    } else {
+        side.chain(top).chain(left).chain(right).collect()
+    };
+    all.into_iter()
 }

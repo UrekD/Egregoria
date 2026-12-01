@@ -447,6 +447,7 @@ fn start_pickup(sim: &mut Simulation, buyer: HumanID, store: BuildingID) {
     let decision = human.goods.apply(
         &resources.read::<ParCommandBuffer<HumanEnt>>(),
         &resources.read::<BuildingInfos>(),
+        &resources.read::<Map>(),
         &resources.read::<GameTime>(),
         buyer,
         &human.trans,

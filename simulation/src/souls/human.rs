@@ -442,14 +442,20 @@ impl HumanEnt {
             HumanDecisionKind::DepositAtHome => {
                 let home = self.home.house;
                 let dest = Destination::Building(home);
-                if self.location == Location::Building(home) {
+                // A closed home takes no deposit, and it aborts a trip toward it through the
+                // expiry branch below whatever deadline the trip still had.
+                let closed_home = !map.is_open_site(home);
+                if self.location == Location::Building(home) && !closed_home {
                     self.router.walk_only_pickup = false;
                     self.household.deposit(now, resources);
                     return true;
                 }
-                // A closed home aborts the trip through the expiry branch below.
-                let closed_home = (!map.is_open_site(home)).then_some(now);
-                if let Some(until) = self.household.homebound_until.or(closed_home) {
+                let homebound = if closed_home {
+                    Some(now)
+                } else {
+                    self.household.homebound_until
+                };
+                if let Some(until) = homebound {
                     let started = until.saturating_sub(HOMEBOUND_TRAVEL_LIMIT);
                     let waiting_for_route = match self.location {
                         Location::Vehicle(car) => vehicles
@@ -625,11 +631,15 @@ pub fn update_decision_system(world: &mut World, resources: &mut Resources) {
         ) {
             return;
         }
-        if !h.household.carried.is_empty() && h.location == Location::Building(h.home.house) {
+        let home_open = map.is_open_site(h.home.house);
+        if home_open
+            && !h.household.carried.is_empty()
+            && h.location == Location::Building(h.home.house)
+        {
             h.household.deposit(now, resources);
         }
         let carrying = !h.household.carried.is_empty();
-        if carrying && now >= h.household.next_deposit {
+        if carrying && home_open && now >= h.household.next_deposit {
             h.decision.kind = HumanDecisionKind::DepositAtHome;
             return;
         }
@@ -677,6 +687,12 @@ pub fn update_decision_system(world: &mut World, resources: &mut Resources) {
         }
 
         if let Some(work) = h.work.as_mut() {
+            // A delivery order for a closed site is stale: no decision is made from it.
+            if let WorkKind::Driver { deliver_order, .. } = &mut work.kind {
+                if deliver_order.is_some_and(|site| !map.is_open_site(site)) {
+                    *deliver_order = None;
+                }
+            }
             let attended = match (work.employer, infos.owner(work.workplace)) {
                 (None, _) => h.household.attended_shift,
                 (Some(_), Some(SoulID::GoodsCompany(employer))) => work
@@ -724,6 +740,7 @@ pub fn update_decision_system(world: &mut World, resources: &mut Resources) {
             h.decision.kind = h.goods.apply(
                 cbuf,
                 infos,
+                map,
                 time,
                 id,
                 &h.trans,
@@ -771,7 +788,9 @@ pub fn update_decision_system(world: &mut World, resources: &mut Resources) {
                 return;
             }
         }
-        h.decision.kind = if carrying {
+        // A closed home is not somewhere to go: the decision would finish at once and be
+        // chosen again on every pass.
+        h.decision.kind = if carrying || !home_open {
             HumanDecisionKind::Yield
         } else {
             h.go_home()

@@ -248,7 +248,10 @@ pub fn market_update(world: &mut World, resources: &mut Resources) {
                 return false;
             }
             let seller_lane = *seller_lanes.entry(seller).or_insert_with(|| {
-                let store = map.get(infos.building_owned_by(seller)?)?;
+                // A closed site sells nothing and hires nobody, however long it keeps its owner.
+                let store = map
+                    .get(infos.building_owned_by(seller)?)
+                    .filter(|store| map.is_open_site(store.id))?;
                 let road = map.get(store.connected_road?)?;
                 road.lanes_iter()
                     .filter(|&(_, kind)| kind == LaneKind::Walking)

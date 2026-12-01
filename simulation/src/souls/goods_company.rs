@@ -471,7 +471,8 @@ pub fn company_system(world: &mut World, res: &mut Resources) {
                         .is_some_and(|vehicle| vehicle.vehicle.state.is_parked())
                 {
                     let trade = c.sold.0.pop().unwrap();
-                    *deliver_order = find_trade_place(trade.buyer, &res.read::<BuildingInfos>());
+                    *deliver_order = find_trade_place(trade.buyer, &res.read::<BuildingInfos>())
+                        .filter(|&buyer| map.is_open_site(buyer));
                 }
             });
         }

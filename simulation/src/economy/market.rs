@@ -728,7 +728,7 @@ impl Market {
 
     /// Match minimum staffing before the ordinary job market. Workers with a job
     /// can transfer only on the hourly staffing pass, after unemployed applicants.
-    pub(super) fn prepare_job_matches(
+    pub(crate) fn prepare_job_matches(
         &mut self,
         world: &mut World,
         resources: &Resources,
@@ -806,6 +806,7 @@ impl Market {
             if !market
                 .capital(seller)
                 .is_some_and(|capital| capital >= order.qty as i32)
+                || !map.is_open_site(company.comp.building)
                 || !map
                     .get(company.comp.building)
                     .is_some_and(|building| !building.is_orphaned())
@@ -959,6 +960,7 @@ impl Market {
                     && market
                         .capital(seller)
                         .is_some_and(|capital| capital >= order.qty as i32)
+                    && map.is_open_site(workplace)
                     && map
                         .get(workplace)
                         .is_some_and(|building| !building.is_orphaned()))

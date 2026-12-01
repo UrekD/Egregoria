@@ -45,7 +45,7 @@ use crate::transportation::{
     spawn_truck_at_depot, unpark, Location, TransportGrid, VehicleKind, VehicleState,
 };
 use crate::utils::resources::Resources;
-use crate::world::{FreightStationEnt, TrainEnt};
+use crate::world::{CompanyEnt, FreightStationEnt, TrainEnt};
 use crate::{
     CompanyID, HumanEnt, HumanID, ParCommandBuffer, Simulation, SoulID, VehicleEnt, VehicleID,
     World,
@@ -168,6 +168,10 @@ pub struct Endpoint {
 
 impl Endpoint {
     fn live(self, world: &World, map: &Map, infos: &BuildingInfos) -> bool {
+        // A closed site keeps its map record until it is demolished, and may keep its owner.
+        if !map.is_open_site(self.building) {
+            return false;
+        }
         let Some(building) = map.get(self.building) else {
             return false;
         };
@@ -461,41 +465,94 @@ pub(crate) enum CargoKey {
     Load(LoadId),
 }
 
-/// Shipments and loads by endpoint building, so a closure locates its cargo without a scan.
+/// What a shipment or load is indexed under.
+struct Names {
+    buildings: [BuildingID; 2],
+    souls: [SoulID; 2],
+    driver: Option<HumanID>,
+    vehicle: Option<VehicleID>,
+}
+
+impl Names {
+    fn of_shipment(shipment: &Shipment) -> Self {
+        Self {
+            buildings: [shipment.source.building, shipment.destination.building],
+            souls: [shipment.source.soul, shipment.destination.soul],
+            driver: None,
+            vehicle: None,
+        }
+    }
+
+    fn of_load(load: &TruckLoad) -> Self {
+        Self {
+            buildings: [load.source.building, load.destination.building],
+            souls: [load.source.soul, load.destination.soul],
+            driver: Some(load.driver),
+            vehicle: Some(load.vehicle),
+        }
+    }
+}
+
+/// Shipments and loads by the things that can be removed (an endpoint building or soul, a
+/// driver, a truck), so a removal locates its cargo without a scan.
 #[derive(Default)]
 struct EndpointIndex {
     by_building: BTreeMap<BuildingID, BTreeSet<CargoKey>>,
+    by_soul: BTreeMap<SoulID, BTreeSet<CargoKey>>,
+    by_driver: BTreeMap<HumanID, BTreeSet<CargoKey>>,
+    by_vehicle: BTreeMap<VehicleID, BTreeSet<CargoKey>>,
     stale: bool,
 }
 
 impl EndpointIndex {
     fn stale() -> Self {
         Self {
-            by_building: BTreeMap::new(),
             stale: true,
+            ..Self::default()
         }
     }
 
-    fn add(&mut self, key: CargoKey, source: BuildingID, destination: BuildingID) {
+    fn add(&mut self, key: CargoKey, names: &Names) {
         if self.stale {
             return;
         }
-        for building in [source, destination] {
+        for building in names.buildings {
             self.by_building.entry(building).or_default().insert(key);
         }
+        for soul in names.souls {
+            self.by_soul.entry(soul).or_default().insert(key);
+        }
+        if let Some(driver) = names.driver {
+            self.by_driver.entry(driver).or_default().insert(key);
+        }
+        if let Some(vehicle) = names.vehicle {
+            self.by_vehicle.entry(vehicle).or_default().insert(key);
+        }
     }
 
-    fn remove(&mut self, key: CargoKey, source: BuildingID, destination: BuildingID) {
+    fn remove(&mut self, key: CargoKey, names: &Names) {
+        fn forget<K: Ord>(map: &mut BTreeMap<K, BTreeSet<CargoKey>>, name: K, key: CargoKey) {
+            if let Some(keys) = map.get_mut(&name) {
+                keys.remove(&key);
+                if keys.is_empty() {
+                    map.remove(&name);
+                }
+            }
+        }
         if self.stale {
             return;
         }
-        for building in [source, destination] {
-            if let Some(keys) = self.by_building.get_mut(&building) {
-                keys.remove(&key);
-                if keys.is_empty() {
-                    self.by_building.remove(&building);
-                }
-            }
+        for building in names.buildings {
+            forget(&mut self.by_building, building, key);
+        }
+        for soul in names.souls {
+            forget(&mut self.by_soul, soul, key);
+        }
+        if let Some(driver) = names.driver {
+            forget(&mut self.by_driver, driver, key);
+        }
+        if let Some(vehicle) = names.vehicle {
+            forget(&mut self.by_vehicle, vehicle, key);
         }
     }
 }
@@ -565,40 +622,28 @@ enum Release {
 
 impl CargoBook {
     fn insert_shipment(&mut self, id: ShipmentId, shipment: Shipment) {
-        self.endpoints.add(
-            CargoKey::Shipment(id),
-            shipment.source.building,
-            shipment.destination.building,
-        );
+        self.endpoints
+            .add(CargoKey::Shipment(id), &Names::of_shipment(&shipment));
         self.shipments.insert(id, shipment);
     }
 
     fn remove_shipment(&mut self, id: &ShipmentId) -> Option<Shipment> {
         let shipment = self.shipments.remove(id)?;
-        self.endpoints.remove(
-            CargoKey::Shipment(*id),
-            shipment.source.building,
-            shipment.destination.building,
-        );
+        self.endpoints
+            .remove(CargoKey::Shipment(*id), &Names::of_shipment(&shipment));
         Some(shipment)
     }
 
     fn insert_load(&mut self, id: LoadId, load: TruckLoad) {
-        self.endpoints.add(
-            CargoKey::Load(id),
-            load.source.building,
-            load.destination.building,
-        );
+        self.endpoints
+            .add(CargoKey::Load(id), &Names::of_load(&load));
         self.loads.insert(id, load);
     }
 
     fn remove_load(&mut self, id: &LoadId) -> Option<TruckLoad> {
         let load = self.loads.remove(id)?;
-        self.endpoints.remove(
-            CargoKey::Load(*id),
-            load.source.building,
-            load.destination.building,
-        );
+        self.endpoints
+            .remove(CargoKey::Load(*id), &Names::of_load(&load));
         Some(load)
     }
 
@@ -607,46 +652,60 @@ impl CargoBook {
         if !self.endpoints.stale {
             return;
         }
-        let shipments = self.shipments.iter().map(|(&id, s)| {
-            (
-                CargoKey::Shipment(id),
-                s.source.building,
-                s.destination.building,
-            )
-        });
-        let loads = self.loads.iter().map(|(&id, l)| {
-            (
-                CargoKey::Load(id),
-                l.source.building,
-                l.destination.building,
-            )
-        });
         let mut index = EndpointIndex::default();
-        for (key, source, destination) in shipments.chain(loads) {
-            index.add(key, source, destination);
+        for (&id, shipment) in &self.shipments {
+            index.add(CargoKey::Shipment(id), &Names::of_shipment(shipment));
+        }
+        for (&id, load) in &self.loads {
+            index.add(CargoKey::Load(id), &Names::of_load(load));
         }
         self.endpoints = index;
     }
 
-    /// Shipments and loads that name any of `sites`, in key order, at most `limit`.
+    /// Shipments and loads that name any of `sites`, in key order, at most `limit`. The per-site
+    /// sets are merged lazily, so the work is bounded by `limit` and the number of sites, not by
+    /// how many records the sites hold.
     pub(crate) fn located(
         &self,
         sites: impl Iterator<Item = BuildingID>,
         limit: usize,
     ) -> Vec<CargoKey> {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
         debug_assert!(!self.endpoints.stale);
-        let mut keys = BTreeSet::new();
-        for site in sites {
-            keys.extend(
-                self.endpoints
-                    .by_building
-                    .get(&site)
-                    .into_iter()
-                    .flatten()
-                    .copied(),
-            );
+        let mut sets: Vec<_> = sites
+            .filter_map(|site| self.endpoints.by_building.get(&site))
+            .map(|keys| keys.iter())
+            .collect();
+        let mut heads = BinaryHeap::new();
+        for (index, keys) in sets.iter_mut().enumerate() {
+            if let Some(&key) = keys.next() {
+                heads.push(Reverse((key, index)));
+            }
         }
-        keys.into_iter().take(limit).collect()
+        let mut located: Vec<CargoKey> = Vec::new();
+        while located.len() < limit {
+            let Some(Reverse((key, index))) = heads.pop() else {
+                break;
+            };
+            if located.last() != Some(&key) {
+                located.push(key);
+            }
+            if let Some(&next) = sets[index].next() {
+                heads.push(Reverse((next, index)));
+            }
+        }
+        located
+    }
+
+    /// Upper bound of what `located` can return for `sites`: a record that names two of them
+    /// is counted twice. One lookup per site.
+    pub(crate) fn located_bound(&self, sites: impl Iterator<Item = BuildingID>) -> usize {
+        debug_assert!(!self.endpoints.stale);
+        sites
+            .filter_map(|site| self.endpoints.by_building.get(&site))
+            .map(BTreeSet::len)
+            .sum()
     }
 
     /// A queued shipment between two endpoints, as matching would reserve it.
@@ -1200,6 +1259,11 @@ impl CargoBook {
             loads,
             Release::Withdrawn,
         );
+    }
+
+    /// Whether any shipment or load exists.
+    pub(crate) fn has_cargo(&self) -> bool {
+        !self.shipments.is_empty() || !self.loads.is_empty()
     }
 
     pub(crate) fn forget_company(&mut self, company: CompanyID) {
@@ -2773,7 +2837,12 @@ fn dispatch(
         ..
     } in routes
     {
-        if released_sources.contains(&source) {
+        // An endpoint that is closed or gone can still own records until the closure sweep
+        // releases them. They are not dispatched.
+        if released_sources.contains(&source)
+            || !source.live(world, map, &infos)
+            || !destination.live(world, map, &infos)
+        {
             continue;
         }
         let SoulID::GoodsCompany(company_id) = source.soul else {
@@ -3192,13 +3261,77 @@ pub(crate) fn deliver_load(
 pub(crate) enum CargoRemoval {
     Building(BuildingID),
     Soul(SoulID),
-    Driver(HumanID),
-    Truck(VehicleID),
+    /// A driver, and the company they drove for.
+    Driver(HumanID, Option<CompanyID>),
+    /// A truck, and the company that owned it.
+    Truck(VehicleID, Option<CompanyID>),
 }
 
+/// The shipments and loads a removal cancels, found through the endpoint index.
+fn removal_keys(book: &CargoBook, world: &World, removal: CargoRemoval) -> BTreeSet<CargoKey> {
+    debug_assert!(!book.endpoints.stale);
+    let index = &book.endpoints;
+    let named = |keys: Option<&BTreeSet<CargoKey>>| keys.cloned().unwrap_or_default();
+    // A company with one truck cannot dispatch its queued shipments without its driver or truck.
+    let stranded = |company: Option<CompanyID>, affected: &dyn Fn(&CompanyEnt) -> bool| {
+        let company = company?;
+        let entity = world.companies.get(company)?;
+        let proto = entity.comp.proto.prototype();
+        (proto.storage.is_none() && proto.n_trucks == 1 && affected(entity)).then(|| {
+            index
+                .by_soul
+                .get(&SoulID::GoodsCompany(company))
+                .into_iter()
+                .flatten()
+                .filter(|key| {
+                    matches!(key, CargoKey::Shipment(id)
+                        if book.shipments[id].source.soul == SoulID::GoodsCompany(company))
+                })
+                .copied()
+                .collect::<BTreeSet<_>>()
+        })
+    };
+    match removal {
+        CargoRemoval::Building(id) => named(index.by_building.get(&id)),
+        CargoRemoval::Soul(id) => named(index.by_soul.get(&id)),
+        CargoRemoval::Driver(driver, company) => {
+            let mut keys = named(index.by_driver.get(&driver));
+            keys.extend(
+                stranded(company, &|entity| entity.comp.driver == Some(driver))
+                    .into_iter()
+                    .flatten(),
+            );
+            keys
+        }
+        CargoRemoval::Truck(truck, company) => {
+            let mut keys = named(index.by_vehicle.get(&truck));
+            keys.extend(
+                stranded(company, &|entity| entity.comp.trucks.contains(&truck))
+                    .into_iter()
+                    .flatten(),
+            );
+            keys
+        }
+    }
+}
+
+fn split_keys(keys: impl IntoIterator<Item = CargoKey>) -> (Vec<ShipmentId>, Vec<LoadId>) {
+    let (mut shipments, mut loads) = (Vec::new(), Vec::new());
+    for key in keys {
+        match key {
+            CargoKey::Shipment(id) => shipments.push(id),
+            CargoKey::Load(id) => loads.push(id),
+        }
+    }
+    (shipments, loads)
+}
+
+/// Cancels the cargo a removal strands. Nothing is scanned: the records are found through the
+/// endpoint index, so the cost follows what the removed thing carried.
 pub(crate) fn cancel_removed(sim: &mut Simulation, removal: CargoRemoval) {
     let (world, resources) = sim.world_res();
     let mut book = resources.write::<CargoBook>();
+    book.refresh_endpoints();
     if let CargoRemoval::Building(building) = removal {
         book.routes.forget(building);
     }
@@ -3207,38 +3340,7 @@ pub(crate) fn cancel_removed(sim: &mut Simulation, removal: CargoRemoval) {
         CargoRemoval::Soul(id) => end.soul == id,
         _ => false,
     };
-    let shipments = book
-        .shipments
-        .iter()
-        .filter_map(|(&id, s)| {
-            let source_affected = match s.source.soul {
-                SoulID::GoodsCompany(company) => {
-                    world.companies.get(company).is_some_and(|entity| {
-                        let proto = entity.comp.proto.prototype();
-                        proto.storage.is_none()
-                            && proto.n_trucks == 1
-                            && (matches!(removal, CargoRemoval::Driver(driver)
-                                if entity.comp.driver == Some(driver))
-                                || matches!(removal, CargoRemoval::Truck(truck)
-                                if entity.comp.trucks.contains(&truck)))
-                    })
-                }
-                _ => false,
-            };
-            (source_affected || endpoint(s.source) || endpoint(s.destination)).then_some(id)
-        })
-        .collect();
-    let loads = book
-        .loads
-        .iter()
-        .filter_map(|(&id, load)| {
-            (endpoint(load.source)
-                || endpoint(load.destination)
-                || matches!(removal, CargoRemoval::Driver(driver) if load.driver == driver)
-                || matches!(removal, CargoRemoval::Truck(truck) if load.vehicle == truck))
-            .then_some(id)
-        })
-        .collect();
+    let (shipments, loads) = split_keys(removal_keys(&book, world, removal));
     cancel_removed_imports(&mut book, resources, removal, endpoint);
     release(
         &mut book,
@@ -3250,26 +3352,45 @@ pub(crate) fn cancel_removed(sim: &mut Simulation, removal: CargoRemoval) {
     );
 }
 
-/// The synchronous part of closing a site: routes cached for it are dropped and its
-/// import desk and station fleet settle now. Shipments and loads that name it are located
-/// through the endpoint index and released in the closure sweep (`release_located`).
-pub(crate) fn cancel_site_imports(sim: &mut Simulation, building: BuildingID) {
+/// The synchronous part of closing a site: routes cached for it are dropped and, if it is a
+/// freight station, its import desk and fleet settle now. Shipments and loads that name it are
+/// located through the endpoint index and released in the closure sweep (`release_located`). The
+/// import orders of a closed buyer are not touched: `order_imports` drops every order whose buyer
+/// is no longer live when it next runs.
+pub(crate) fn cancel_site_imports(
+    sim: &mut Simulation,
+    building: BuildingID,
+    owner: Option<SoulID>,
+) {
     let resources = &sim.resources;
     let mut book = resources.write::<CargoBook>();
     book.routes.forget(building);
-    cancel_removed_imports(
-        &mut book,
-        resources,
-        CargoRemoval::Building(building),
-        |end| end.building == building,
-    );
+    if let Some(station @ SoulID::FreightStation(_)) = owner {
+        let station = Endpoint {
+            soul: station,
+            building,
+        };
+        cancel_removed_imports(
+            &mut book,
+            resources,
+            CargoRemoval::Building(building),
+            |end| end == station,
+        );
+    }
 }
 
-/// Shipments and loads that still name any of `sites`.
+/// Shipments and loads that still name any of `sites`, at most `limit` of them.
 pub(crate) fn located_cargo(sim: &Simulation, sites: &[BuildingID], limit: usize) -> usize {
     let mut book = sim.write::<CargoBook>();
     book.refresh_endpoints();
     book.located(sites.iter().copied(), limit).len()
+}
+
+/// Upper bound of the shipments and loads that name any of `sites`.
+pub(crate) fn located_cargo_bound(sim: &Simulation, sites: &[BuildingID]) -> usize {
+    let mut book = sim.write::<CargoBook>();
+    book.refresh_endpoints();
+    book.located_bound(sites.iter().copied())
 }
 
 /// Releases up to `budget` shipments and loads that name any of `sites` and returns how many
@@ -3280,14 +3401,7 @@ pub(crate) fn release_located(sim: &mut Simulation, sites: &[BuildingID], budget
     book.refresh_endpoints();
     let keys = book.located(sites.iter().copied(), budget);
     let released = keys.len();
-    let mut shipments = Vec::new();
-    let mut loads = Vec::new();
-    for key in keys {
-        match key {
-            CargoKey::Shipment(id) => shipments.push(id),
-            CargoKey::Load(id) => loads.push(id),
-        }
-    }
+    let (shipments, loads) = split_keys(keys);
     release(
         &mut book,
         world,
@@ -3310,7 +3424,7 @@ fn cancel_removed_imports(
     let mut market = resources.write::<Market>();
     let mut trace = resources.write::<FreightTrace>();
     let now = elapsed_ticks(resources).0;
-    if let CargoRemoval::Truck(truck) = removal {
+    if let CargoRemoval::Truck(truck, _) = removal {
         if let Some(StationTruck {
             station,
             trip: Some(trip),
@@ -3536,6 +3650,14 @@ pub fn cargo_update(world: &mut World, resources: &mut Resources) {
     }
     let map = resources.read::<Map>();
     let infos = resources.read::<BuildingInfos>();
+    let sweeps = resources.read::<crate::souls::lifecycle::ClosureSweeps>();
+    // Cargo that names a closed site waits for the closure sweep, which releases it within its
+    // per-tick budget. Releasing it here would be a second, unmetered path.
+    let settling = |endpoint: &[Endpoint; 2]| {
+        endpoint
+            .iter()
+            .any(|endpoint| sweeps.pending_site(endpoint.building))
+    };
     let book = &mut *book;
 
     let valid = |routes: &mut RouteCache, source: Endpoint, dest: Endpoint| {
@@ -3551,6 +3673,9 @@ pub fn cargo_update(world: &mut World, resources: &mut Resources) {
         .iter()
         .filter(|_| check_queued)
         .filter_map(|(&id, shipment)| {
+            if settling(&[shipment.source, shipment.destination]) {
+                return None;
+            }
             (now >= shipment.reserved_at + TICKS_PER_BUDGET_DAY
                 || !valid(&mut book.routes, shipment.source, shipment.destination)
                 || !matches!(shipment.source.soul, SoulID::GoodsCompany(company)
@@ -3563,6 +3688,9 @@ pub fn cargo_update(world: &mut World, resources: &mut Resources) {
         .loads
         .iter_mut()
         .filter_map(|(&id, load)| {
+            if settling(&[load.source, load.destination]) {
+                return None;
+            }
             let Some(human) = world.humans.get(load.driver) else {
                 return Some(id);
             };
@@ -5301,6 +5429,167 @@ mod lifecycle_tests {
                 assert_eq!(f.ctx.g.get(station).unwrap().f.waiting_cargo, 16);
             }
         }
+    }
+
+    /// A terminal whose map record is closed but whose owner and station entity still exist is
+    /// not an endpoint, so a stale load is refused at the unload.
+    #[test]
+    fn p9b_a_closed_terminal_is_no_endpoint_and_refuses_a_stale_unload() {
+        let mut f = Fixture::new();
+        let terminal = station(&mut f, true);
+        f.ctx.remove_fixture_building(f.destination.building);
+        let SoulID::FreightStation(station) = terminal.soul else {
+            unreachable!()
+        };
+        f.seed(16, 0);
+        f.update(FREIGHT_MATCH_INTERVAL);
+        let token = f.token();
+        assert_eq!(f.manifest_units(), 16);
+        let live = |f: &Fixture| {
+            terminal.live(
+                f.ctx.g.world(),
+                &f.ctx.g.map(),
+                &f.ctx.g.read::<BuildingInfos>(),
+            )
+        };
+        assert!(live(&f));
+        assert!(f
+            .ctx
+            .g
+            .map_mut()
+            .close_building(terminal.building)
+            .is_some());
+        assert_eq!(
+            f.ctx.g.read::<BuildingInfos>().owner(terminal.building),
+            Some(terminal.soul),
+            "the owner is retained"
+        );
+        assert!(
+            f.ctx.g.get(station).is_some(),
+            "the station entity is retained"
+        );
+        assert!(!live(&f), "a closed terminal passed the endpoint check");
+        let (driver, truck, at) = (f.driver, f.truck, terminal.building);
+        f.ctx
+            .g
+            .write::<CargoBook>()
+            .loads
+            .get_mut(&token)
+            .unwrap()
+            .used_truck = true;
+        let human = &mut f.ctx.g.world_mut_unchecked().humans[driver];
+        human.location = Location::Building(at);
+        human.router.use_vehicle(Some(truck));
+        assert!(
+            complete_delivery(&mut f.ctx.g, token, driver, truck, at).is_err(),
+            "a closed terminal accepted a delivery"
+        );
+        assert_eq!(f.ctx.g.get(station).unwrap().f.waiting_cargo, 0);
+    }
+
+    /// Cargo that names a closed destination waits for the closure sweep through the normal
+    /// schedule, match ticks included, and is released in the sweep's budget. It is never
+    /// dispatched, and the demolition of the closed site before the sweep does not panic.
+    #[test]
+    fn p9b_cargo_at_a_closed_site_waits_for_the_sweep_through_the_normal_schedule() {
+        use crate::souls::demolition::{ruin_site, SiteRemnantCause};
+        use crate::souls::lifecycle::{ClosureSweeps, SettleBudget};
+        let mut f = Fixture::new();
+        f.seed(40, 0);
+        {
+            let (world, resources) = f.ctx.g.world_res();
+            let _ = world;
+            let mut market = resources.write::<Market>();
+            let mut book = resources.write::<CargoBook>();
+            for reserved_at in 0..20 {
+                book.reserve(
+                    &mut market,
+                    Shipment {
+                        source: f.source,
+                        destination: f.destination,
+                        quantity: ItemQuantity {
+                            item: Fixture::coal(),
+                            units: 1,
+                        },
+                        reserved_at: INITIAL_TICK + reserved_at,
+                    },
+                );
+            }
+        }
+        let stock_before = f.hand(f.source);
+        ruin_site(
+            &mut f.ctx.g,
+            f.destination.building,
+            SiteRemnantCause::Decline,
+        )
+        .unwrap();
+        crate::utils::scheduler::drain_commands(&mut f.ctx.g);
+        let count = |f: &Fixture| f.ctx.g.read::<CargoBook>().test_cargo_count();
+        assert_eq!(count(&f), 20, "the loss tick released cargo the sweep owns");
+        // The site is demolished before the sweep reaches it.
+        assert!(f
+            .ctx
+            .g
+            .map_mut()
+            .remove_building(f.destination.building)
+            .is_some());
+        f.ctx.g.write::<ClosureSweeps>().budget = SettleBudget { units: 4, floor: 1 };
+        // Run the real schedule across a match tick.
+        f.at_tick(FREIGHT_MATCH_INTERVAL - 2);
+        let mut last = count(&f);
+        let mut ticks = 0;
+        while last > 0 {
+            f.ctx.tick_fast();
+            ticks += 1;
+            assert!(ticks < 200, "the sweep never released the cargo");
+            let now = count(&f);
+            assert!(
+                last - now <= 4,
+                "{} records were released in one tick against a budget of 4",
+                last - now
+            );
+            assert!(
+                f.ctx.g.read::<CargoBook>().loads.is_empty(),
+                "closed cargo was dispatched"
+            );
+            last = now;
+        }
+        assert!(ticks >= 5, "the release was not staged: {ticks} ticks");
+        assert_eq!(
+            f.hand(f.source),
+            stock_before + 20,
+            "released stock goes back to its open source"
+        );
+    }
+
+    /// A company that closes while its truck is loaded: the truck, the load and the driver are
+    /// the sweep's to settle, not a scan's.
+    #[test]
+    fn p9b_a_closed_company_leaves_its_loaded_truck_to_the_sweep() {
+        use crate::souls::demolition::{ruin_site, SiteRemnantCause};
+        use crate::souls::lifecycle::{closure_update, ClosureSweeps};
+        let mut f = Fixture::new();
+        f.seed(16, 16);
+        f.update(FREIGHT_MATCH_INTERVAL);
+        assert_eq!(f.manifest_units(), 16, "a live manifest");
+        let (truck, building) = (f.truck, f.source.building);
+        ruin_site(&mut f.ctx.g, building, SiteRemnantCause::Decline).unwrap();
+        crate::utils::scheduler::drain_commands(&mut f.ctx.g);
+        assert_eq!(f.manifest_units(), 16, "the loss tick released the load");
+        assert!(f.ctx.g.read::<ClosureSweeps>().is_departed_car(truck));
+        // A match tick in between does not take the load from the sweep.
+        f.update(2 * FREIGHT_MATCH_INTERVAL);
+        assert_eq!(f.manifest_units(), 16);
+        for _ in 0..1_000 {
+            if f.ctx.g.read::<ClosureSweeps>().is_idle() {
+                break;
+            }
+            closure_update(&mut f.ctx.g);
+            crate::utils::scheduler::drain_commands(&mut f.ctx.g);
+        }
+        assert!(f.ctx.g.read::<ClosureSweeps>().is_idle());
+        assert_eq!(f.manifest_units(), 0, "the sweep released the load");
+        assert!(!f.ctx.g.read::<ClosureSweeps>().is_departed_car(truck));
     }
 
     #[test]
@@ -8198,8 +8487,44 @@ mod endpoint_index_tests {
                 .located(wanted.iter().copied(), usize::MAX)
                 .into_iter()
                 .collect();
-            assert_eq!(found, book.located_by_scan(&wanted), "probe {subset:?}");
+            let scanned = book.located_by_scan(&wanted);
+            assert_eq!(found, scanned, "probe {subset:?}");
+            // A limit takes the smallest keys, without building the rest.
+            for limit in [0, 1, 3, found.len(), found.len() + 5] {
+                let limited = book.located(wanted.iter().copied(), limit);
+                let expected: Vec<_> = scanned.iter().copied().take(limit).collect();
+                assert_eq!(limited, expected, "probe {subset:?} limit {limit}");
+            }
+            assert!(book.located_bound(wanted.iter().copied()) >= found.len());
         }
+        // Every secondary index names exactly what a scan of the book finds.
+        let mut by_soul: BTreeMap<SoulID, BTreeSet<CargoKey>> = BTreeMap::new();
+        let mut by_driver: BTreeMap<HumanID, BTreeSet<CargoKey>> = BTreeMap::new();
+        let mut by_vehicle: BTreeMap<VehicleID, BTreeSet<CargoKey>> = BTreeMap::new();
+        for (&id, shipment) in &book.shipments {
+            for soul in [shipment.source.soul, shipment.destination.soul] {
+                by_soul
+                    .entry(soul)
+                    .or_default()
+                    .insert(CargoKey::Shipment(id));
+            }
+        }
+        for (&id, load) in &book.loads {
+            for soul in [load.source.soul, load.destination.soul] {
+                by_soul.entry(soul).or_default().insert(CargoKey::Load(id));
+            }
+            by_driver
+                .entry(load.driver)
+                .or_default()
+                .insert(CargoKey::Load(id));
+            by_vehicle
+                .entry(load.vehicle)
+                .or_default()
+                .insert(CargoKey::Load(id));
+        }
+        assert_eq!(book.endpoints.by_soul, by_soul);
+        assert_eq!(book.endpoints.by_driver, by_driver);
+        assert_eq!(book.endpoints.by_vehicle, by_vehicle);
     }
 
     #[test]
@@ -8236,5 +8561,8 @@ mod endpoint_index_tests {
             decoded.remove_load(&id).unwrap();
         }
         assert!(decoded.endpoints.by_building.is_empty());
+        assert!(decoded.endpoints.by_soul.is_empty());
+        assert!(decoded.endpoints.by_driver.is_empty());
+        assert!(decoded.endpoints.by_vehicle.is_empty());
     }
 }
