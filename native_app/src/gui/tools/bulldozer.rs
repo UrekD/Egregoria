@@ -280,6 +280,10 @@ fn queue_target(sim: &Simulation, target: ProjectKind, commands: &mut WorldComma
 
 pub(crate) fn demolition_controls(uiworld: &UiWorld) {
     let mut state = uiworld.write::<BulldozerState>();
+    if !uiworld.read::<Settings>().confirm_before_bulldozing {
+        state.pending_demolitions.clear();
+        return;
+    }
     if state.pending_demolitions.is_empty() {
         return;
     }
@@ -326,7 +330,14 @@ pub fn bulldozer(sim: &Simulation, uiworld: &UiWorld) {
     let select_button = |&button: &MouseButton| is_select_button(&bindings, button);
     let held = selecting || pointer.held_buttons.iter().any(select_button);
     let mut state = uiworld.write::<BulldozerState>();
-    let drag_enabled = uiworld.read::<Settings>().bulldozer_drag;
+    let Settings {
+        bulldozer_drag: drag_enabled,
+        confirm_before_bulldozing,
+        ..
+    } = *uiworld.read::<Settings>();
+    if !confirm_before_bulldozing {
+        state.pending_demolitions.clear();
+    }
     let just_selected = input.just_act.contains(&InputAction::Select);
     let pressed = if drag_enabled {
         state.drag_pressed(
@@ -404,16 +415,17 @@ pub fn bulldozer(sim: &Simulation, uiworld: &UiWorld) {
         }
     } else {
         for command in candidates.iter().filter(|command| quote(command)) {
-            if let WorldCommand::MapStartDemolition { site, .. } = command {
-                if state.pending_demolitions.len() < 32
-                    && !state.pending_demolitions.iter().any(|pending| {
-                        matches!(pending, WorldCommand::MapStartDemolition { site: id, .. } if id == site)
-                    })
-                {
-                    state.pending_demolitions.push(command.clone());
+            match command {
+                WorldCommand::MapStartDemolition { site, .. } if confirm_before_bulldozing => {
+                    if state.pending_demolitions.len() < 32
+                        && !state.pending_demolitions.iter().any(|pending| {
+                            matches!(pending, WorldCommand::MapStartDemolition { site: id, .. } if id == site)
+                        })
+                    {
+                        state.pending_demolitions.push(command.clone());
+                    }
                 }
-            } else {
-                commands.push(command.clone());
+                _ => commands.push(command.clone()),
             }
         }
     }
@@ -658,8 +670,12 @@ impl BulldozerState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use common::saveload::{Encoder, JSON};
     use geom::{vec2, Vec2};
-    use scenarios::{builders::grid_city, ScenarioCtx};
+    use scenarios::{
+        builders::{fill_houses, grid_city},
+        ScenarioCtx,
+    };
     use simulation::world_command::WorldCommand;
     use simulation::SimulationOptions;
 
@@ -821,6 +837,52 @@ mod tests {
             (ProjectKind::Intersection(expected), [WorldCommand::MapRemoveIntersection(actual)])
                 if expected == *actual
         ));
+    }
+
+    #[test]
+    fn bulldoze_confirmation_controls_when_building_demolition_is_queued() {
+        let mut city = city();
+        let site = fill_houses(&mut city, 1)[0];
+        let center = city.sim.map().get(site).unwrap().obb.center();
+        let quote = demolition_quote(&city.sim, site).unwrap().quote;
+
+        crate::init::init();
+        let ui = UiWorld::with_defaults();
+        *ui.write::<Tool>() = Tool::Bulldozer;
+        engine::PointerFrame::default().publish();
+        let update = |pressed| {
+            {
+                let mut input = ui.write::<InputMap>();
+                input.screen = center;
+                input.unprojected = sample(center);
+                input.just_act.clear();
+                if pressed {
+                    input.just_act.insert(InputAction::Select);
+                }
+            }
+            bulldozer(&city.sim, &ui);
+        };
+        let matches_demolition = |commands: &[WorldCommand]| {
+            matches!(commands, [WorldCommand::MapStartDemolition { site: queued, quote: terms }]
+                if *queued == site && *terms == quote)
+        };
+
+        update(true);
+        assert!(ui.commands().as_ref().is_empty());
+        assert!(matches_demolition(
+            &ui.read::<BulldozerState>().pending_demolitions
+        ));
+
+        *ui.write::<Settings>() = JSON::decode(br#"{"confirm_before_bulldozing":false}"#).unwrap();
+        update(false);
+        assert!(ui.commands().as_ref().is_empty());
+
+        update(true);
+        assert!(
+            matches_demolition(ui.commands().as_ref()),
+            "disabled confirmation should queue the quoted demolition on click"
+        );
+        assert!(ui.read::<BulldozerState>().pending_demolitions.is_empty());
     }
 
     #[test]

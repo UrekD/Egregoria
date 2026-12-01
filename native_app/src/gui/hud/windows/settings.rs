@@ -33,6 +33,7 @@ pub struct Settings {
 
     pub gui_scale: f32,
     pub bulldozer_drag: bool,
+    pub confirm_before_bulldozing: bool,
 
     pub master_volume_percent: f32,
     pub music_volume_percent: f32,
@@ -59,6 +60,7 @@ impl Default for Settings {
             camera_fov: 60.0,
             gui_scale: 1.0,
             bulldozer_drag: false,
+            confirm_before_bulldozing: true,
             gfx: GfxSettings::default(),
         }
     }
@@ -163,6 +165,11 @@ pub fn settings(uiw: &UiWorld, opened: &mut bool) {
                         settings.auto_save_every = AutoSaveEvery::from(id as u8);
                     }
                 });
+                checkbox_value(
+                    &mut settings.confirm_before_bulldozing,
+                    on_secondary_container(),
+                    "Confirm before bulldozing",
+                );
 
                 divider(outline(), 10.0, 1.0);
                 textc(on_secondary_container(), "Input");
@@ -410,4 +417,33 @@ pub fn manage_settings(ctx: &mut engine::Context, settings: &Settings) {
         settings.music_volume_percent,
         settings.effects_volume_percent,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use common::saveload::{JSONPretty, JSON};
+
+    #[test]
+    fn bulldoze_confirmation_settings_round_trip() {
+        for enabled in [true, false] {
+            let input = format!(r#"{{"confirm_before_bulldozing":{enabled}}}"#);
+            let settings: Settings = JSON::decode(input.as_bytes()).unwrap();
+            let saved = JSONPretty::encode(&settings).unwrap();
+            let key = format!(r#""confirm_before_bulldozing": {enabled}"#);
+            assert!(std::str::from_utf8(&saved).unwrap().contains(&key));
+            assert!(settings == JSON::decode::<Settings>(&saved).unwrap());
+        }
+    }
+
+    #[test]
+    fn bulldoze_confirmation_defaults_on_for_legacy_settings() {
+        let settings: Settings = JSON::decode(br#"{"bulldozer_drag":true}"#).unwrap();
+        assert!(settings.bulldozer_drag);
+        let saved = JSONPretty::encode(&settings).unwrap();
+        assert!(std::str::from_utf8(&saved)
+            .unwrap()
+            .contains(r#""confirm_before_bulldozing": true"#));
+        assert!(settings == JSON::decode::<Settings>(&saved).unwrap());
+    }
 }
