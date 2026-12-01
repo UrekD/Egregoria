@@ -401,6 +401,11 @@ impl ScenarioCtx {
         self.queued.extend_from_slice(cmds);
     }
 
+    /// Each system's time in the latest tick, in milliseconds.
+    pub(crate) fn latest_system_samples(&self) -> impl Iterator<Item = (&'static str, f32)> + '_ {
+        self.sched.latest_samples()
+    }
+
     pub(crate) fn retain_systems(&mut self, keep: impl FnMut(&str) -> bool) {
         self.sched.retain_systems(keep);
     }

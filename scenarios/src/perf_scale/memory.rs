@@ -7,8 +7,9 @@ use serde::Serialize;
 use simulation::map::{Building, Intersection, Lane, Lot, Road, Traversable, Turn};
 use simulation::{HumanEnt, Simulation, TrainEnt, VehicleEnt};
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -34,11 +35,58 @@ fn add_live(bytes: i64) {
     STAGE_PEAK.fetch_max(live, Relaxed);
 }
 
+/// Allocations of at least this many bytes print their call stack; 0 is off.
+static TRACE_BYTES: AtomicUsize = AtomicUsize::new(0);
+static TRACES_LEFT: AtomicUsize = AtomicUsize::new(0);
+const MAX_TRACES: usize = 8;
+
+thread_local! {
+    static TRACING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Print the call stack of every allocation (or growth) of `mib` MiB or more, up to
+/// a few times, to find which code asks for a large block. Needs heap accounting.
+pub fn trace_large_allocations(mib: usize) {
+    TRACES_LEFT.store(MAX_TRACES, Relaxed);
+    TRACE_BYTES.store(mib << 20, Relaxed);
+}
+
+#[cold]
+fn trace_large(bytes: usize) {
+    let first = TRACING.with(|tracing| !tracing.replace(true));
+    if first
+        && TRACES_LEFT
+            .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+            .is_ok()
+    {
+        let phase = PHASE
+            .try_lock()
+            .map(|phase| phase.clone())
+            .unwrap_or_default();
+        eprintln!(
+            "large-alloc: {:.1} MiB requested during `{phase}`\n{}",
+            bytes as f64 / (1u64 << 20) as f64,
+            std::backtrace::Backtrace::force_capture()
+        );
+    }
+    if first {
+        TRACING.with(|tracing| tracing.set(false));
+    }
+}
+
+fn check_large(bytes: usize) {
+    let threshold = TRACE_BYTES.load(Relaxed);
+    if threshold != 0 && bytes >= threshold {
+        trace_large(bytes);
+    }
+}
+
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let ptr = System.alloc(layout);
         if !ptr.is_null() && COUNTING.load(Relaxed) {
             add_live(layout.size() as i64);
+            check_large(layout.size());
         }
         ptr
     }
@@ -47,6 +95,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
         let ptr = System.alloc_zeroed(layout);
         if !ptr.is_null() && COUNTING.load(Relaxed) {
             add_live(layout.size() as i64);
+            check_large(layout.size());
         }
         ptr
     }
@@ -62,6 +111,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
         let new = System.realloc(ptr, layout, new_size);
         if !new.is_null() && COUNTING.load(Relaxed) {
             add_live(new_size as i64 - layout.size() as i64);
+            check_large(new_size);
         }
         new
     }
@@ -224,6 +274,9 @@ pub struct StageRecord {
     pub rss_peak_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub heap: Option<HeapUse>,
+    /// Slowest systems of the tick that ended at this stage, in milliseconds.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub slowest_systems: Vec<(&'static str, f32)>,
 }
 
 /// Memory at named points of a run, so the setup RSS can be attributed to a step.
@@ -267,6 +320,7 @@ impl StageLog {
             rss_bytes: rss_bytes(),
             rss_peak_bytes: rss_peak_bytes(),
             heap: heap_use(true),
+            slowest_systems: Vec::new(),
         };
         if guard_limit_gib().is_some() {
             if let Ok(mut trail) = TRAIL.lock() {
@@ -282,6 +336,20 @@ impl StageLog {
         }
         self.records.push(record);
         Ok(())
+    }
+
+    /// Attach the slowest of `samples` to the stage recorded last.
+    pub fn annotate_slowest(
+        &mut self,
+        samples: impl IntoIterator<Item = (&'static str, f32)>,
+        keep: usize,
+    ) {
+        let mut slowest: Vec<_> = samples.into_iter().collect();
+        slowest.sort_by(|a, b| b.1.total_cmp(&a.1));
+        slowest.truncate(keep);
+        if let Some(record) = self.records.last_mut() {
+            record.slowest_systems = slowest;
+        }
     }
 
     pub fn into_records(self) -> Vec<StageRecord> {

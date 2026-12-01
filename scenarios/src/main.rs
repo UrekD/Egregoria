@@ -40,7 +40,7 @@ fn usage() -> String {
         ])
         .collect::<Vec<_>>()
         .join("|");
-    format!("Usage: scenarios <{names}> [--json out.json] [--hashes out.jsonl] [--check-projection baseline.json] [--twice | --gate (perf_10k only)] [--background-fire (perf_10k only)]\n       scenarios demo-cities --save-root <dir>\n       scenarios scaled-showcase --save-root <dir>\n       scenarios pathpark-fixture --save-root <dir>\n       scenarios water-fixtures --save-root <new-dir>\n       scenarios water-perf-fixtures --save-root <new-dir> [--allow-missing-bridge]\n       scenarios osm-city --input <overpass.json> --save-root <dir> [--replace] [--check]\n       scenarios citymap-schematic --out DIR [--input PATH] [--sava-input PATH]\n       scenarios citymap-spacing --json PATH [--jobs N] [--timing PATH]\n       scenarios citymap-build --out DIR [--input PATH] [--sava-input PATH] [--dry]\n       scenarios perf_scale --houses H --warmup W --ticks T [--sim-threads K]\n       scenarios perf-scale --agents N --layout compact|growing|zoned --warmup W --ticks T [--sim-threads K] [--persons-per-agent N] [--snapshot-size]\n       (perf_scale, perf-scale and bench-slot also take [--rss-limit-gib G] [--mem-accounting]; perf-scale above 40000 agents requires --rss-limit-gib)\n       scenarios traffic-repair compare --fixtures repair-cohort,repair-no-loss [--twice] [--resume] [--replay] [--json PATH]\n       scenarios traffic-repair compare --root DIR --fixtures ID --edit QUOTE.json [--twice] [--resume] [--replay] [--json PATH]\n       scenarios traffic-repair soak --root DIR --fixtures ID --days N [--twice] [--resume] [--replay] [--json PATH]\n       scenarios traffic-repair perf --agents N --layout compact|growing --warmup W --ticks T --pairs N --modes LIST [--manifest PATH] [--json PATH]\n       scenarios traffic-repair stage --manifest PATH --class release|diagnostic --out DIR [--bundle-root DIR] [--run-source SHA]\n       scenarios bench-slot --root DIR --slot ID --warmup W --ticks T [--sim-threads K] [--background-fire]")
+    format!("Usage: scenarios <{names}> [--json out.json] [--hashes out.jsonl] [--check-projection baseline.json] [--twice | --gate (perf_10k only)] [--background-fire (perf_10k only)]\n       scenarios demo-cities --save-root <dir>\n       scenarios scaled-showcase --save-root <dir>\n       scenarios pathpark-fixture --save-root <dir>\n       scenarios water-fixtures --save-root <new-dir>\n       scenarios water-perf-fixtures --save-root <new-dir> [--allow-missing-bridge]\n       scenarios osm-city --input <overpass.json> --save-root <dir> [--replace] [--check]\n       scenarios citymap-schematic --out DIR [--input PATH] [--sava-input PATH]\n       scenarios citymap-spacing --json PATH [--jobs N] [--timing PATH]\n       scenarios citymap-build --out DIR [--input PATH] [--sava-input PATH] [--dry]\n       scenarios perf_scale --houses H --warmup W --ticks T [--sim-threads K]\n       scenarios perf-scale --agents N --layout compact|growing|zoned --warmup W --ticks T [--sim-threads K] [--persons-per-agent N] [--snapshot-size]\n       (perf_scale, perf-scale and bench-slot also take [--rss-limit-gib G] [--mem-accounting] [--trace-large-alloc-mib M]; perf-scale above 40000 agents requires --rss-limit-gib)\n       scenarios traffic-repair compare --fixtures repair-cohort,repair-no-loss [--twice] [--resume] [--replay] [--json PATH]\n       scenarios traffic-repair compare --root DIR --fixtures ID --edit QUOTE.json [--twice] [--resume] [--replay] [--json PATH]\n       scenarios traffic-repair soak --root DIR --fixtures ID --days N [--twice] [--resume] [--replay] [--json PATH]\n       scenarios traffic-repair perf --agents N --layout compact|growing --warmup W --ticks T --pairs N --modes LIST [--manifest PATH] [--json PATH]\n       scenarios traffic-repair stage --manifest PATH --class release|diagnostic --out DIR [--bundle-root DIR] [--run-source SHA]\n       scenarios bench-slot --root DIR --slot ID --warmup W --ticks T [--sim-threads K] [--background-fire]")
 }
 
 fn main() -> ExitCode {
@@ -104,6 +104,7 @@ fn run_benchmark(name: &str, mut args: impl Iterator<Item = OsString>) -> Result
     let mut background_fire = false;
     let mut rss_limit_gib = None;
     let mut mem_accounting = false;
+    let mut trace_large_mib = None;
     let mut snapshot_size = false;
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -117,6 +118,9 @@ fn run_benchmark(name: &str, mut args: impl Iterator<Item = OsString>) -> Result
                 );
             }
             Some("--mem-accounting") if !mem_accounting => mem_accounting = true,
+            Some("--trace-large-alloc-mib") if trace_large_mib.is_none() => {
+                trace_large_mib = Some(number_arg::<usize>(&mut args, "--trace-large-alloc-mib")?);
+            }
             Some("--snapshot-size") if name == "perf-scale" && !snapshot_size => {
                 snapshot_size = true
             }
@@ -163,8 +167,11 @@ fn run_benchmark(name: &str, mut args: impl Iterator<Item = OsString>) -> Result
     let measured_ticks = ticks.ok_or_else(|| format!("{name} requires --ticks"))?;
     let workers = workers.unwrap_or(1);
     // Count heap bytes from before the first simulation allocation.
-    if mem_accounting {
+    if mem_accounting || trace_large_mib.is_some() {
         perf_scale::memory::enable_heap_accounting();
+    }
+    if let Some(mib) = trace_large_mib {
+        perf_scale::memory::trace_large_allocations(mib);
     }
     if let Some(limit) = rss_limit_gib {
         perf_scale::memory::arm_guard(limit)?;
@@ -581,6 +588,15 @@ mod tests {
             .chain(["--rss-limit-gib", "0"]);
         let err = run_benchmark("perf-scale", args.map(OsString::from)).unwrap_err();
         assert_eq!(err, "--rss-limit-gib requires a positive number");
+    }
+
+    #[test]
+    fn scale_s1_trace_flag_takes_a_size_in_mib() {
+        let args = ["--agents", "4", "--layout", "zoned", "--warmup", "0", "--ticks", "1"]
+            .into_iter()
+            .chain(["--trace-large-alloc-mib", "big"]);
+        let err = run_benchmark("perf-scale", args.map(OsString::from)).unwrap_err();
+        assert_eq!(err, "--trace-large-alloc-mib requires a non-negative integer");
     }
 
     #[test]

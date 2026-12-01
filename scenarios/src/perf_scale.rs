@@ -776,7 +776,14 @@ fn setup_grid(
     grant_money(ctx, Money::new_bucks(100 * agents as i64));
     let companies: Vec<_> = {
         let map = ctx.sim.map();
-        spread(&roads, employers)
+        // Keep employers off the roads that already carry the power plant and services.
+        let occupied: BTreeSet<_> = map
+            .buildings()
+            .values()
+            .filter_map(|building| building.connected_road)
+            .collect();
+        let sites: Vec<_> = roads.iter().copied().filter(|id| !occupied.contains(id)).collect();
+        spread(&sites, employers)
             .map(|id| {
                 let road = &map.roads()[id];
                 let points = road.points();
@@ -833,11 +840,15 @@ fn setup_grid(
         paint_zone_blocks(ctx, origin, GRID_SPACING_M, zone_blocks(side));
         stages.mark("zones_complete")?;
     }
+    stages.enter("first_tick_start")?;
     ctx.sim
         .apply_commands(&[WorldCommand::SetGameTime(GameTime::new(Tick(
             LAYOUT_START_TICK - 1,
         )))]);
     ctx.run_ticks(1);
+    // Report which systems made the first tick expensive; it builds the lazy indexes.
+    stages.mark("first_tick")?;
+    stages.annotate_slowest(ctx.latest_system_samples(), 6);
     // The zoned city also has the power plant and service sites.
     let spawned = ctx.sim.world().companies.len();
     let zoned = matches!(fixture.layout, PerfLayout::Zoned);
@@ -1324,7 +1335,7 @@ mod tests {
             .iter()
             .map(|stage| stage["label"].as_str().unwrap())
             .collect();
-        for pair in [("services", "employers"), ("households", "zones"), ("zones", "setup_complete")] {
+        for pair in [("services", "employers"), ("households", "zones"), ("zones", "first_tick")] {
             let at = |label| stages.iter().position(|&stage| stage == label).unwrap();
             assert!(at(pair.0) < at(pair.1), "{stages:?}");
         }
