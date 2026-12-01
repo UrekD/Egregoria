@@ -25,6 +25,8 @@ use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
+#[path = "construction_history.rs"]
+mod construction_history;
 #[path = "water_edit.rs"]
 mod water_edit;
 pub use water_edit::WaterEditPreview;
@@ -317,6 +319,12 @@ impl Clone for Map {
             spatial_map.insert(lot);
         }
 
+        self.clone_with_spatial(spatial_map.into())
+    }
+}
+
+impl Map {
+    fn clone_with_spatial(&self, spatial_map: SharedGeometry<SpatialMap>) -> Self {
         // Like a loaded map, the clone starts with its own subscriptions and identity.
         Self {
             land_ownership: self.land_ownership.clone(),
@@ -330,7 +338,7 @@ impl Clone for Map {
             ruins: self.ruins.clone(),
             ruin_land_value: self.ruin_land_value.clone(),
             lots: self.lots.clone(),
-            spatial_map: spatial_map.into(),
+            spatial_map,
             external_train_stations: self.external_train_stations.clone(),
             lot_origins: self.lot_origins.clone(),
             surface_lot_count: self.surface_lot_count,

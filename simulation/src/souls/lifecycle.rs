@@ -1110,6 +1110,21 @@ fn building_references(
         .then_some(BuildingReferences { door, seller_removed, route_affected, food_affected })
 }
 
+pub(crate) fn site_references_in_use(
+    sim: &Simulation,
+    includes: impl Fn(BuildingID) -> bool + Copy,
+) -> bool {
+    sim.world().humans.values().any(|human| {
+        building_references(
+            human,
+            includes,
+            |id| includes(id).then_some(Vec3::ZERO),
+            true,
+        )
+        .is_some()
+    })
+}
+
 fn clear_references(
     sim: &mut Simulation,
     buildings: &BTreeMap<BuildingID, Option<Vec3>>,

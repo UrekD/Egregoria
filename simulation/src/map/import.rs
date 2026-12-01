@@ -79,6 +79,7 @@ impl Simulation {
         let mut sim = Self {
             world: Default::default(),
             resources: Default::default(),
+            construction_history: Default::default(),
         };
         unsafe {
             for system in &*addr_of!(INIT_FUNCS) {
@@ -550,6 +551,7 @@ mod tests {
             let mut sim = Simulation {
                 world: Default::default(),
                 resources: Default::default(),
+                construction_history: Default::default(),
             };
             unsafe {
                 for system in &*addr_of!(INIT_FUNCS) {

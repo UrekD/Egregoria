@@ -3,6 +3,7 @@ pub mod bulldozer;
 pub(crate) mod footpath;
 pub mod inspected_aura;
 pub mod lotbrush;
+pub(crate) mod move_building;
 pub(crate) mod parkinglot;
 pub mod roadbuild;
 pub mod roadeditor;
@@ -44,6 +45,24 @@ pub fn tool_shortcuts(uiworld: &UiWorld) {
     }
 }
 
+pub(crate) fn queue_construction_step(uiw: &UiWorld, redo: bool) -> bool {
+    if !uiw.can_author()
+        || !crate::session::world_interaction(uiw)
+        || !crate::network::is_singleplayer(uiw)
+    {
+        return false;
+    }
+    use simulation::world_command::WorldCommand;
+    close_tool(uiw);
+    cancel_interaction(uiw);
+    uiw.commands().push(if redo {
+        WorldCommand::RedoConstruction
+    } else {
+        WorldCommand::UndoConstruction
+    });
+    true
+}
+
 /// Stop the current placement, then the tool, then clear the selection.
 /// Returns false when there was nothing to cancel.
 pub(crate) fn cancel_interaction(uiw: &UiWorld) -> bool {
@@ -54,6 +73,7 @@ pub(crate) fn cancel_interaction(uiw: &UiWorld) -> bool {
         let keep_road_tool = match tool {
             Tool::Footpath => uiw.write::<footpath::FootpathTool>().cancel(),
             Tool::ParkingLot => uiw.write::<surface_lot::SurfaceLotTool>().cancel(),
+            Tool::MoveBuilding => uiw.write::<move_building::MoveBuildingTool>().cancel(),
             _ => tool.is_roadbuild() && uiw.write::<RoadBuildResource>().cancel_placement(),
         };
         if !keep_road_tool {
@@ -81,6 +101,9 @@ pub(crate) fn close_tool(uiw: &UiWorld) {
         Tool::Terraforming => uiw.write::<TerraformingResource>().cancel_gesture(),
         Tool::Zoning => uiw.write::<ZoningState>().cancel_gesture(),
         Tool::ParkingGarage => uiw.write::<parkinglot::ParkingGarageTool>().clear(),
+        Tool::MoveBuilding => {
+            uiw.write::<move_building::MoveBuildingTool>().cancel();
+        }
         Tool::Footpath => {
             uiw.write::<footpath::FootpathTool>().cancel();
         }
@@ -261,7 +284,7 @@ impl ToolMode {
     /// The mode the toolbar shows for a tool. The hand and debug tools have none.
     pub fn from_tool(tool: Tool, tab: BuildingTab) -> Option<ToolMode> {
         Some(match tool {
-            Tool::Hand | Tool::LotBrush => return None,
+            Tool::Hand | Tool::LotBrush | Tool::MoveBuilding => return None,
             Tool::RoadbuildStraight => ToolMode::RoadStraight,
             Tool::RoadbuildCurved => ToolMode::RoadCurved,
             Tool::Footpath => ToolMode::Footpath,

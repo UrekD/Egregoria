@@ -146,6 +146,14 @@ fn bounded_frame_wire<'de, D: serde::Deserializer<'de>>(
                 let Some(command): Option<WorldCommand> = input.next_element()? else {
                     return Ok(commands);
                 };
+                if matches!(
+                    command,
+                    ConstructionCheckpoint { .. } | UndoConstruction | RedoConstruction
+                ) {
+                    return Err(A::Error::custom(
+                        "construction history is local to the player session",
+                    ));
+                }
                 remaining = remaining
                     .checked_sub(command.wire_descriptors())
                     .ok_or_else(|| {
@@ -362,6 +370,10 @@ macro_rules! define_world_command {
             MapPlaceParkingGarage { kind: GarageKind, entrance: crate::map::CurbAnchor },
             SetBuildingParkingOpen { building: BuildingID, open: bool },
             MapPlaceParkingLot { draft: SurfaceLotDraft, quote: u64 },
+            ConstructionCheckpoint { reset: bool },
+            UndoConstruction,
+            RedoConstruction,
+            MoveBuilding { building: BuildingID, destination: BuildingMove },
         }
     };
 }
@@ -437,6 +449,24 @@ pub enum Rejection {
     ParkingLotAccess,
     ParkingEntranceTooClose,
     ParkingLotSite(crate::map::building_parking::LotFault),
+    NoConstructionHistory,
+    ConstructionChanged,
+    ConstructionSiteInUse,
+    ConstructionTrafficInUse,
+    ConstructionHistoryLimit,
+    BuildingCannotMove,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub enum BuildingMove {
+    Site {
+        center: Vec2,
+        facing: Vec2,
+        frontage: Option<RoadID>,
+    },
+    Garage {
+        entrance: crate::map::CurbAnchor,
+    },
 }
 
 impl From<LandDenial> for Rejection {
@@ -686,6 +716,13 @@ pub(crate) enum PreparedAction<'a> {
     },
     RoadEdit(PreparedRoadEdit),
     JunctionEdit(PreparedJunctionEdit),
+    Move {
+        source: BuildingID,
+        target: crate::map::PreparedSpecialBuilding,
+        apron: Option<Box<FireApronPreview>>,
+        parking: Option<ParkingLayout>,
+        cost: Money,
+    },
     Command(&'a WorldCommand, Money),
 }
 
@@ -778,6 +815,28 @@ impl PreparedAction<'_> {
                 let mut outcomes = sim.write::<CommandOutcomes>();
                 let index = outcomes.command_ranges.len();
                 outcomes.junction_edits.insert(index, Ok(receipt));
+            }
+            Self::Move {
+                source,
+                target,
+                apron,
+                parking,
+                cost,
+            } => {
+                if !crate::souls::lifecycle::remove_site(sim, source) {
+                    return Err(Rejection::MutationFailed);
+                }
+                let id = sim.map_mut().commit_special_building(target);
+                sim.write::<BuildingInfos>().insert(id);
+                if let Some(apron) = apron {
+                    commission(sim, id, *apron);
+                }
+                if let Some(layout) = parking {
+                    sim.write::<crate::transportation::DrivewayTraffic>()
+                        .properties
+                        .install(id, layout, &mut sim.write::<ParkingManagement>());
+                }
+                WorldCommand::charge_construction(sim, cost, construction);
             }
             Self::Command(command, cost) => command.apply_one(sim, construction, cost)?,
         }
@@ -1118,6 +1177,20 @@ impl AsRef<[WorldCommand]> for WorldCommands {
 }
 
 impl WorldCommands {
+    /// Marks a native player batch for undo and records any save/load history boundary.
+    /// The marker goes last so existing command outcome indices remain stable.
+    pub fn track_construction(&mut self, sim: &Simulation) {
+        if !matches!(self.commands.last(), Some(ConstructionCheckpoint { .. }))
+            && self
+                .iter()
+                .any(|command| command.is_tracked_construction() || command.is_construction_step())
+        {
+            self.push(ConstructionCheckpoint {
+                reset: !sim.construction_history.session_started,
+            });
+        }
+    }
+
     pub fn push(&mut self, cmd: WorldCommand) {
         self.commands.push(cmd);
     }
@@ -1225,6 +1298,46 @@ impl WorldCommands {
 }
 
 impl WorldCommand {
+    pub(crate) fn is_tracked_construction(&self) -> bool {
+        matches!(
+            self,
+            MapRemoveIntersection(_)
+                | MapRemoveRoad(_)
+                | MapRemoveBuilding(_)
+                | MapBuildHouse(_)
+                | MapMakeConnection { .. }
+                | MapMakeMultipleConnections(..)
+                | MapUpdateIntersectionPolicy { .. }
+                | MapBuildSpecialBuilding { .. }
+                | UpdateZone { .. }
+                | ZonePaint { .. }
+                | MapUpgradeRoad { .. }
+                | MapSetJunctionRules { .. }
+                | MapStartDemolition { .. }
+                | MapMakeWalkingPath { .. }
+                | MapPlaceParkingGarage { .. }
+                | MapPlaceParkingLot { .. }
+                | MoveBuilding { .. }
+        )
+    }
+
+    pub(crate) fn is_construction_step(&self) -> bool {
+        matches!(self, UndoConstruction | RedoConstruction)
+    }
+
+    pub(crate) fn construction_barrier(&self) -> bool {
+        matches!(
+            self,
+            Terraform { .. }
+                | EditWater(_)
+                | BuyTile { .. }
+                | MapLoadParis
+                | MapLoadTestField { .. }
+                | SetLotLayout(_)
+                | MapRetrofitFireApron { .. }
+        )
+    }
+
     /// Returns true if the command can be applied without any systems needed to be run afterward
     pub fn is_instant(&self) -> bool {
         matches!(
@@ -1256,6 +1369,10 @@ impl WorldCommand {
                 | MapPlaceParkingGarage { .. }
                 | MapPlaceParkingLot { .. }
                 | SetBuildingParkingOpen { .. }
+                | ConstructionCheckpoint { .. }
+                | UndoConstruction
+                | RedoConstruction
+                | MoveBuilding { .. }
         )
     }
 
@@ -1269,6 +1386,20 @@ impl WorldCommand {
         construction: BudgetCategory,
         water: &mut PrepareBudget,
     ) -> Option<Rejection> {
+        if matches!(self, ConstructionCheckpoint { .. }) {
+            self.reject(sim, Rejection::InvalidCommandEncoding);
+            return Some(Rejection::InvalidCommandEncoding);
+        }
+        if self.is_construction_step() {
+            let result = crate::construction_history::ConstructionHistory::step(
+                sim,
+                matches!(self, RedoConstruction),
+            );
+            if let Err(reason) = result {
+                self.reject(sim, reason);
+            }
+            return result.err();
+        }
         if let Err(reason) = self.guard_driveways(sim, &mut water.remaining) {
             self.reject_unadmitted(sim, reason);
             return Some(reason);
@@ -1579,6 +1710,21 @@ impl WorldCommand {
             | SetBuildingParkingOpen { .. }
             | BuyTile { .. } => true,
             MapRemoveBuilding(_) => true,
+            MoveBuilding {
+                destination: BuildingMove::Site { center, facing, .. },
+                ..
+            } => {
+                in_road_domain(*center)
+                    && facing.is_finite()
+                    && (0.99..=1.01).contains(&facing.mag2())
+            }
+            MoveBuilding {
+                destination: BuildingMove::Garage { .. },
+                ..
+            }
+            | ConstructionCheckpoint { .. }
+            | UndoConstruction
+            | RedoConstruction => true,
             EditWater(_) => unreachable!(),
         };
         (!fits).then_some(Ok(Rejection::InvalidCommandEncoding))
@@ -1747,6 +1893,10 @@ impl WorldCommand {
             BuyTile { .. } => "BuyTile",
             MapUpgradeRoad { .. } => "MapUpgradeRoad",
             MapSetJunctionRules { .. } => "MapSetJunctionRules",
+            ConstructionCheckpoint { .. } => "ConstructionCheckpoint",
+            UndoConstruction => "UndoConstruction",
+            RedoConstruction => "RedoConstruction",
+            MoveBuilding { .. } => "MoveBuilding",
         }
     }
 
@@ -2014,7 +2164,11 @@ impl WorldCommand {
             | TransitEditLine { .. }
             | TransitRemoveLine { .. }
             | TransitSetVehicles { .. }
-            | TransitSetFare { .. } => true,
+            | TransitSetFare { .. }
+            | ConstructionCheckpoint { .. }
+            | UndoConstruction
+            | RedoConstruction
+            | MoveBuilding { .. } => true,
         };
         if exists {
             Ok(())
@@ -2045,6 +2199,9 @@ impl WorldCommand {
         self.admitted(map.land_ownership().is_tiled(), &budget)?;
         drop(map);
         match self {
+            ConstructionCheckpoint { .. } | UndoConstruction | RedoConstruction => {
+                Ok(ActionPreview::priced(Money::ZERO))
+            }
             MapStartDemolition { site, quote } => Ok(ActionPreview::priced(
                 prepare_demolition(sim, *site, *quote, &mut budget.remaining)?,
             )),
@@ -2142,9 +2299,122 @@ impl WorldCommand {
                     ..ActionPreview::priced(cost)
                 }),
                 PreparedAction::ParkingFacility { cost, .. }
+                | PreparedAction::Move { cost, .. }
                 | PreparedAction::Command(_, cost) => Ok(ActionPreview::priced(cost)),
             },
         }
+    }
+
+    /// Validate a source before the move tool starts a placement gesture.
+    pub fn movable_building(
+        sim: &Simulation,
+        building: BuildingID,
+    ) -> Result<BuildingKind, Rejection> {
+        let map = sim.map();
+        let site = map.get(building).ok_or(Rejection::MissingReference)?;
+        let kind = site.kind;
+        if !matches!(kind, BuildingKind::ParkingGarage(_))
+            && !kind.as_goods_company().is_some_and(|id| {
+                !id.is_growable() && try_prototype(prototypes::ServiceID::from(id)).is_some()
+            })
+        {
+            return Err(Rejection::BuildingCannotMove);
+        }
+        let occupied = sim.read::<BuildingInfos>().get(building).is_some_and(|info| {
+            !info.residents.is_empty() || !info.inside.is_empty()
+        });
+        if occupied
+            || sim.read::<crate::transportation::DrivewayTraffic>().properties.busy(building)
+            || crate::souls::service_dispatch::clearance_blocked(sim, building)
+            || crate::souls::events::fire_incident(sim, building).is_some()
+        {
+            return Err(Rejection::ConstructionSiteInUse);
+        }
+        map.authorize_building_removal(building)?;
+        Ok(kind)
+    }
+
+    fn prepare_move(
+        sim: &Simulation,
+        source: BuildingID,
+        destination: BuildingMove,
+        budget: &mut PrepareBudget,
+    ) -> Result<PreparedAction<'static>, Rejection> {
+        let kind = Self::movable_building(sim, source)?;
+        let map = sim.map();
+        map.authorize_building_removal_budgeted(source, &mut budget.remaining)?;
+        let site = map.get(source).ok_or(Rejection::MissingReference)?;
+        let mut apron = None;
+        let mut parking = None;
+        let (target, price, removal) = match (kind, destination) {
+            (BuildingKind::ParkingGarage(kind), BuildingMove::Garage { entrance }) => {
+                let (target, layout) =
+                    map.prepare_parking_garage(kind, entrance, &mut budget.remaining)?;
+                Self::check_parking_facility(sim, &layout, budget)?;
+                parking = Some(layout);
+                (target, kind.cost(), Money::ZERO)
+            }
+            (
+                BuildingKind::GoodsCompany(id),
+                BuildingMove::Site {
+                    center,
+                    facing,
+                    frontage,
+                },
+            ) => {
+                let old_center = site.obb.center();
+                let old_facing = site.obb.axis()[1].normalize();
+                let rotation =
+                    Vec2::new(old_facing.dot(facing), old_facing.cross(facing)).normalize();
+                let relocate = |point: Vec2| center + (point - old_center).rotated_by(rotation);
+                let footprint = OBB::new_corners(site.obb.corners.map(relocate));
+                let road = frontage.and_then(|id| map.get(id)).ok_or(Rejection::MissingReference)?;
+                if crate::map::special_placement::placement_overlap(&map, road, footprint).is_some() {
+                    return Err(Rejection::BuildingOverlap);
+                }
+                let zone = site.zone.clone().map(|mut zone| {
+                    for point in &mut zone.poly.0 {
+                        *point = relocate(*point);
+                    }
+                    zone.filldir = zone.filldir.rotated_by(rotation);
+                    zone
+                });
+                let proto = try_prototype(id).ok_or(Rejection::InvalidBuilding)?;
+                let placement = MapBuildSpecialBuilding {
+                    pos: footprint,
+                    kind,
+                    gen: proto.bgen,
+                    zone,
+                    connected_road: frontage,
+                };
+                placement.guard_driveways(sim, &mut budget.remaining)?;
+                let PreparedAction::SpecialBuilding(target, fire_apron, price) =
+                    placement.prepare_single(sim, budget)?
+                else {
+                    unreachable!("service placement always prepares a special building");
+                };
+                apron = fire_apron;
+                let removal = crate::souls::demolition::demolition_quote(sim, source)?
+                    .quote
+                    .price;
+                (target, price, removal)
+            }
+            _ => return Err(Rejection::BuildingCannotMove),
+        };
+        let cost = Self::affordable_cost(
+            sim,
+            price
+                .inner()
+                .checked_add(removal.inner())
+                .map(Money::new_inner),
+        )?;
+        Ok(PreparedAction::Move {
+            source,
+            target,
+            apron,
+            parking,
+            cost,
+        })
     }
 
     /// New roads and footpaths may split a road that has parking entrances, as long as the
@@ -2485,6 +2755,12 @@ impl WorldCommand {
         }
         self.validate_progression(sim)?;
         match self {
+            MoveBuilding {
+                building,
+                destination,
+            } => {
+                return Self::prepare_move(sim, *building, *destination, budget);
+            }
             Init(_) => return Err(Rejection::UnexpectedInit),
             MapUpgradeRoad {
                 road,
@@ -2736,7 +3012,10 @@ impl WorldCommand {
         Ok(PreparedAction::Command(self, cost))
     }
 
-    fn affordable_cost(sim: &Simulation, cost: Option<Money>) -> Result<Money, Rejection> {
+    pub(crate) fn affordable_cost(
+        sim: &Simulation,
+        cost: Option<Money>,
+    ) -> Result<Money, Rejection> {
         let cost = cost.ok_or(Rejection::CostOverflow)?;
         let money = sim.read::<Government>().money;
         if cost > Money::ZERO && money < cost {
@@ -2749,7 +3028,7 @@ impl WorldCommand {
             .ok_or(Rejection::CostOverflow)
     }
 
-    fn charge_construction(sim: &Simulation, cost: Money, category: BudgetCategory) {
+    pub(crate) fn charge_construction(sim: &Simulation, cost: Money, category: BudgetCategory) {
         if let Some(delta) = cost.inner().checked_neg() {
             Budget::apply(&sim.resources, category, Money::new_inner(delta));
         } else {
@@ -3041,6 +3320,12 @@ impl WorldCommand {
                 }
             }
             MapStartDemolition { .. } => unreachable!("handled by apply_in_batch"),
+            ConstructionCheckpoint { .. }
+            | UndoConstruction
+            | RedoConstruction
+            | MoveBuilding { .. } => {
+                unreachable!("handled by the construction command layer")
+            }
             MapRetrofitFireApron { .. } => unreachable!("prepared fire apron"),
             MapBuildHouse(id) => {
                 let building = sim

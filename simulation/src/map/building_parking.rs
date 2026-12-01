@@ -195,6 +195,10 @@ pub(super) struct SurfaceGeometry {
 }
 
 impl ParkingLayout {
+    pub(crate) fn masks(&self) -> &[ParkingSpotID] {
+        &self.masks
+    }
+
     pub(super) fn surface_geometry(&self, pad: LotFootprint) -> SurfaceGeometry {
         let apron = self
             .paths
@@ -730,6 +734,14 @@ const LEGACY_STAGED_SEARCH_RUNTIME: u8 = 0xff;
 const STAGED_SEARCH_RUNTIME: u8 = 0xfe;
 
 impl BuildingParking {
+    pub(crate) fn construction_layouts(
+        &self,
+    ) -> impl Iterator<Item = (BuildingID, (&ParkingLayout, bool))> {
+        self.sites
+            .iter()
+            .map(|(&id, site)| (id, (&site.layout, !site.closing)))
+    }
+
     pub(crate) fn save(&self, output: impl std::io::Write) -> std::io::Result<()> {
         if !self.searches.is_empty() {
             Bincode::encode_writer(

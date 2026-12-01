@@ -723,6 +723,9 @@ fn command_label(command: &str) -> &'static str {
         "SetLotLayout" => "Change plot layout",
         "MapMakeWalkingPath" => "Build footpath",
         "MapPlaceParkingLot" => "Build parking lot",
+        "UndoConstruction" => "Undo",
+        "RedoConstruction" => "Redo",
+        "MoveBuilding" => "Move building",
         _ => "City action",
     }
 }
@@ -757,6 +760,14 @@ pub(crate) fn command_message(command: &str, reason: Rejection) -> std::borrow::
         return format!("Unlocks at milestone {milestone}").into();
     }
     let message = match (command, reason) {
+        ("RedoConstruction", NoConstructionHistory) => "There is no construction to redo",
+        (_, NoConstructionHistory) => "There is no construction to undo",
+        (_, ConstructionChanged) => "The map or an affected site has changed since this edit",
+        (_, ConstructionSiteInUse) => "A building is occupied or is needed by a service",
+        (_, ConstructionTrafficInUse) => "Traffic, a parking reservation or a route uses the affected area",
+        (_, ConstructionHistoryLimit) => "This edit is too large to keep in construction history",
+        (_, BuildingCannotMove) => "Choose a ploppable service building or a parking garage",
+        ("MoveBuilding", BuildingOverlap) => "The destination overlaps a building, road, or junction",
         (_, Rejection::InvalidCommandEncoding) => {
             "This action contains invalid or oversized input."
         }

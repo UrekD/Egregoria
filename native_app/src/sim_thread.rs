@@ -1416,11 +1416,13 @@ impl Worker {
         let kind = match request {
             Request::Batch(commands) if !commands.is_empty() && self.replay.is_none() => {
                 let sim = sim.unwrap();
+                let mut tracked = commands.clone();
+                tracked.track_construction(sim);
                 let advanced = !commands.iter().all(WorldCommand::is_instant);
                 if advanced {
-                    self.tick(sim, &commands);
+                    self.tick(sim, &tracked);
                 } else {
-                    sim.apply_commands(commands.as_ref());
+                    sim.apply_commands(tracked.as_ref());
                     self.status.boundary.tick = sim.get_tick();
                 }
                 self.applied_batch(sim, id, commands, advanced)

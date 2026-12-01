@@ -738,6 +738,36 @@ pub(crate) fn clearance_blocked(sim: &Simulation, site: BuildingID) -> bool {
     })
 }
 
+impl FireFleet {
+    pub(crate) fn construction_route_in_use(
+        &self,
+        affected: impl Fn(crate::map::TraverseKind) -> bool,
+    ) -> bool {
+        self.active_stations.iter().any(|site| {
+            self.stations.get(site).and_then(|station| station.trip.as_ref()).is_some_and(|trip| {
+                trip.outbound.iter().chain(&trip.inbound).flatten().any(|path| affected(path.kind))
+            })
+        })
+    }
+
+    pub(crate) fn construction_aprons(
+        &self,
+    ) -> impl Iterator<Item = (BuildingID, &FireApronPreview)> {
+        self.stations
+            .iter()
+            .map(|(&id, station)| (id, &station.apron))
+    }
+
+    pub(crate) fn construction_busy(&self, site: BuildingID) -> bool {
+        self.stations.get(&site).is_some_and(|station| {
+            station.trip.is_some()
+                || station.returned != 0
+                || station.recovered != 0
+                || station.overtime_ticks != 0
+        })
+    }
+}
+
 pub(crate) fn release_station(sim: &mut Simulation, site: BuildingID) {
     let station = sim.resources.write::<FireFleet>().stations.remove(&site);
     if let Some(station) = station {

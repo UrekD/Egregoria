@@ -12,6 +12,7 @@ use geom::{Vec2, Vec3};
 use std::sync::{Mutex, Once};
 
 mod citymap_bootstrap;
+mod construction_history;
 mod lifecycle;
 mod p1_fix2;
 mod p2_services;
