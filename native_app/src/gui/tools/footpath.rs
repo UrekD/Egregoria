@@ -1,4 +1,4 @@
-use crate::gui::roadbuild::PrecisionSnap;
+use crate::gui::roadbuild::{draw_topology_preview, PrecisionSnap, ROAD_PREVIEW_WORK};
 use crate::gui::{ErrorTooltip, PotentialCommands, Tool};
 use crate::inputmap::{DeckPicker, InputAction, InputMap};
 use crate::rendering::immediate::ImmediateDraw;
@@ -15,7 +15,7 @@ pub(crate) struct FootpathTool {
     curved: bool,
     start: Option<PathEndpoint>,
     end: Option<PathEndpoint>,
-    quoted_cost: Option<prototypes::Money>,
+    quoted_cost: Option<simulation::economy::RoadConstructionCost>,
     crossing: bool,
 }
 
@@ -51,7 +51,15 @@ pub(crate) fn properties(uiw: &UiWorld) {
                 textc(color, "Crossing: each road is split and walkers cross at a crosswalk");
             }
             if let Some(cost) = state.quoted_cost {
-                textc(color, format!("Construction {cost}"));
+                textc(
+                    color,
+                    format!(
+                        "{} total · {} setup + {} lanes",
+                        cost.total(),
+                        cost.setup,
+                        cost.lanes
+                    ),
+                );
             }
         });
     });
@@ -177,24 +185,19 @@ pub(crate) fn update(sim: &Simulation, uiw: &UiWorld) {
     let control = state.end.map(|_| [x, y]);
     let command = WorldCommand::MapMakeWalkingPath { from, to, control };
     let markers = [marker_position(&map, from, a), marker_position(&map, to, b)];
-    // Where the footpath meets each carriageway it crosses, and which way the road runs there.
-    let mut budget = simulation::map::MAX_WATER_BATCH_WORK;
-    let crossings: Vec<_> = map
-        .path_crossings(from, to, control, &mut budget)
+    let preview = if click {
+        command.preview(sim)
+    } else {
+        command.preview_with_work_limit(sim, ROAD_PREVIEW_WORK)
+    };
+    state.crossing = preview
+        .as_ref()
         .ok()
-        .flatten()
-        .map_or_else(Vec::new, |crossings| crossings.roads)
-        .into_iter()
-        .filter_map(|(road, at)| {
-            let road = map.get(road)?;
-            let (point, _, tangent) = road.points().project_segment_dir(at.z(0.0));
-            Some((point, tangent.xy().try_normalize()?, road.width))
-        })
-        .collect();
-    state.crossing = !crossings.is_empty();
-    drop(map);
-    let preview = command.preview(sim);
-    state.quoted_cost = preview.as_ref().ok().map(|preview| preview.cost);
+        .and_then(|quote| quote.road.as_ref())
+        .is_some_and(|road| {
+            !road.topology.crosswalks.is_empty() && !road.topology.splits.is_empty()
+        });
+    state.quoted_cost = preview.as_ref().ok().and_then(|preview| preview.road_cost);
     let choosing_end = state.curved && state.end.is_none();
     let color = if preview.is_ok() || choosing_end {
         success
@@ -211,21 +214,9 @@ pub(crate) fn update(sim: &Simulation, uiw: &UiWorld) {
     {
         draw.polyline(road.deck.as_slice().to_vec(), 3.0, false)
             .color(color.a(0.55));
+        draw_topology_preview(&map, &mut draw, &road.topology);
     } else if a.distance2(b) > 0.01 {
         draw.line(a.up(0.25), b.up(0.25), 3.0).color(color.a(0.55));
-    }
-    for (at, tangent, width) in crossings {
-        // Zebra stripes across the carriageway, along the footpath.
-        let along = (b - a).xy().try_normalize().unwrap_or(Vec2::Y);
-        for stripe in -2..=2 {
-            let centre = at.xy() + tangent * (stripe as f32 * 1.0);
-            draw.line(
-                (centre - along * (width * 0.5)).z(at.z + 0.3),
-                (centre + along * (width * 0.5)).z(at.z + 0.3),
-                0.5,
-            )
-            .color(color.a(0.8));
-        }
     }
     if choosing_end {
         if click && from != to {
@@ -238,7 +229,7 @@ pub(crate) fn update(sim: &Simulation, uiw: &UiWorld) {
             uiw.commands().push(command);
             state.cancel();
         }
-        Ok(_) => potential.set(command),
+        Ok(_) => {}
         Err(reason) => {
             *uiw.write::<ErrorTooltip>() = ErrorTooltip::new(
                 crate::gui::notifications::command_message("MapMakeWalkingPath", reason),

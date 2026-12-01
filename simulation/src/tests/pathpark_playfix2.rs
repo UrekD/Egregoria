@@ -548,7 +548,10 @@ fn a_surface_lot_follows_its_street_when_a_footpath_splits_it() {
         to: ctx.g.map().pick_path_ground(15_000, 16_000).unwrap(),
         control: None,
     };
-    assert_eq!(split.preview(&ctx.g).map(|_| ()), Ok(()));
+    let quote = split.preview(&ctx.g).unwrap();
+    let entrances = quote.road.unwrap().topology.parking_entrances;
+    assert_eq!(entrances.len(), 2);
+    assert!(entrances.iter().all(|point| point.is_finite()));
     ctx.g.apply_commands([&split]);
     assert!(ctx.g.read::<CommandOutcomes>().walking_path(0).is_some());
     let lot = lot_is_anchored(&ctx, building);
@@ -584,7 +587,10 @@ fn a_surface_lot_follows_its_street_when_the_street_is_extended() {
         inter: None,
         pat: LanePatternBuilder::default().build(),
     };
-    assert_eq!(extend.preview(&ctx.g).map(|_| ()), Ok(()));
+    let quote = extend.preview(&ctx.g).unwrap();
+    let entrances = quote.road.unwrap().topology.parking_entrances;
+    assert_eq!(entrances.len(), 2);
+    assert!(entrances.iter().all(|point| point.is_finite()));
     ctx.g.apply_commands([&extend]);
     assert!(ctx.g.read::<CommandOutcomes>().last.is_empty());
     lot_is_anchored(&ctx, building);

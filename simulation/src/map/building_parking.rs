@@ -9,7 +9,8 @@ pub(super) use surface::{gate_corridor, prepare_surface_layout, surface_mesh};
 use surface::{SurfaceAccess, RESTORE_TOLERANCE};
 
 use crate::map::{
-    BuildingID, CurbAnchor, Map, ParkingSpotID, PathEndpoint, ProjectFilter, RoadID, RoadSide,
+    spend_water_work, BuildingID, CurbAnchor, Map, ParkingSpotID, PathEndpoint, ProjectFilter,
+    RoadID, RoadSide, WaterEditError,
 };
 use crate::map_dynamic::{DirectedEndpoint, DirectedPlan, Itinerary, ParkingManagement};
 use crate::transportation::{
@@ -815,6 +816,38 @@ impl BuildingParking {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.sites.is_empty()
+    }
+
+    pub(crate) fn affected_entrances(
+        &self,
+        map: &Map,
+        roads: &BTreeSet<RoadID>,
+        work: &mut usize,
+    ) -> Result<Vec<Vec3>, WaterEditError> {
+        let mut result = Vec::new();
+        let mut seen = BTreeSet::new();
+        for &id in roads {
+            for &(_, site) in self.mouths.get(&id).into_iter().flatten() {
+                spend_water_work(work, 1)?;
+                let layout = &self.sites[&site].layout;
+                for anchor in layout.anchors().filter(|anchor| anchor.road == id) {
+                    if !seen.insert((site, id, anchor.station_cm, anchor.side == RoadSide::Right)) {
+                        continue;
+                    }
+                    if anchor == layout.anchor {
+                        result.push(layout.entrance);
+                    } else if let Some(road) = map.get(id) {
+                        spend_water_work(work, road.points().len())?;
+                        let pad = map.surface_lot_footprint(site);
+                        let position = pad
+                            .and_then(|pad| lot_mouth_position(map, pad, anchor))
+                            .or_else(|| curb_edge(map, anchor).map(|(edge, _)| edge));
+                        result.extend(position);
+                    }
+                }
+            }
+        }
+        Ok(result)
     }
 
     pub(crate) fn site_count(&self) -> usize {

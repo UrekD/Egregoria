@@ -3,9 +3,9 @@ use crate::inputmap::{InputAction, InputMap};
 use crate::rendering::immediate::ImmediateDraw;
 use crate::uiworld::UiWorld;
 use geom::Color;
-use simulation::map::{IntersectionID, LightPolicy, TurnPolicy};
+use simulation::map::{IntersectionID, JunctionPlacementPreview, LightPolicy, TurnPolicy};
 use simulation::map::{ProjectFilter, ProjectKind, TurnKind};
-use simulation::world_command::WorldCommand;
+use simulation::world_command::{Rejection, WorldCommand};
 use simulation::Simulation;
 
 #[derive(Clone)]
@@ -19,6 +19,10 @@ pub struct IntersectionComponent {
 pub struct RoadEditorResource {
     pub inspect: Option<IntersectionComponent>,
     pub dirty: bool,
+    pub placement: Option<Result<JunctionPlacementPreview, Rejection>>,
+    pub confirm_placement: bool,
+    pub cancel_placement: bool,
+    placement_revision: Option<(u64, u64, u64, u64, usize)>,
 }
 
 /// RoadEditor tool
@@ -33,7 +37,7 @@ pub fn roadeditor(sim: &Simulation, uiworld: &UiWorld) {
     let commands = &mut *uiworld.commands();
 
     if !matches!(*tool, Tool::RoadEditor) {
-        state.inspect = None;
+        *state = RoadEditorResource::default();
         return;
     }
 
@@ -67,51 +71,95 @@ pub fn roadeditor(sim: &Simulation, uiworld: &UiWorld) {
         }
     }
 
-    let mut proj_pos = unwrap_ret!(inp.unprojected);
-    let cur_proj = map.project(proj_pos, 10.0, ProjectFilter::INTER);
-
-    let mut proj_col;
-
-    if let ProjectKind::Intersection(id) = cur_proj.kind {
-        if Some(id) != state.inspect.as_ref().map(|x| x.id) {
-            proj_pos = cur_proj.pos;
+    if let Some(pointer) = inp.unprojected {
+        let project = map.project(pointer, 10.0, ProjectFilter::INTER);
+        let mut position = pointer;
+        let mut color = simulation::colors().gui_disabled;
+        if let ProjectKind::Intersection(id) = project.kind {
+            position = project.pos;
+            color = simulation::colors().gui_primary;
+            let over_ui = goryak::pointer_over_ui(inp.screen.x, inp.screen.y)
+                || engine::pointer_over_egui(inp.screen);
+            if inp.just_act.contains(&InputAction::Select) && !over_ui {
+                color = simulation::colors().gui_success;
+                let inter = &map.intersections()[id];
+                *state = RoadEditorResource {
+                    inspect: Some(IntersectionComponent {
+                        id,
+                        turn_policy: inter.turn_policy,
+                        light_policy: inter.light_policy,
+                    }),
+                    ..RoadEditorResource::default()
+                };
+            }
         }
-        proj_col = simulation::colors().gui_primary;
-    } else {
-        proj_col = simulation::colors().gui_disabled;
+        imm_draw.circle(position.up(0.5), 10.0).color(color);
     }
 
-    if inp.just_act.contains(&InputAction::Select) {
-        if let ProjectKind::Intersection(id) = cur_proj.kind {
-            proj_col = simulation::colors().gui_success;
-            proj_pos = cur_proj.pos;
-            let inter = &map.intersections()[id];
-            state.inspect = Some(IntersectionComponent {
-                id,
-                turn_policy: inter.turn_policy,
-                light_policy: inter.light_policy,
-            });
-            state.dirty = false;
-        }
+    let Some(interc) = state.inspect.clone() else {
+        state.placement = None;
+        return;
+    };
+    let Some(inter) = map.get(interc.id) else {
+        return;
+    };
+    if std::mem::take(&mut state.cancel_placement) {
+        state.inspect = Some(IntersectionComponent {
+            id: inter.id,
+            turn_policy: inter.turn_policy,
+            light_policy: inter.light_policy,
+        });
+        state.placement = None;
+        state.dirty = false;
     }
-
-    imm_draw.circle(proj_pos.up(0.5), 10.0).color(proj_col);
-
-    if state.dirty {
-        if let Some(interc) = &mut state.inspect {
-            let command = WorldCommand::MapUpdateIntersectionPolicy {
-                inter: interc.id,
-                turn: interc.turn_policy,
-                light: interc.light_policy,
+    let confirm = std::mem::take(&mut state.confirm_placement);
+    let changing_ring = state
+        .inspect
+        .as_ref()
+        .is_some_and(|draft| draft.turn_policy.roundabout != inter.turn_policy.roundabout);
+    let revision = map.road_preview_revision();
+    if state.dirty || confirm || (changing_ring && state.placement_revision != Some(revision)) {
+        let command = WorldCommand::MapUpdateIntersectionPolicy {
+            inter: interc.id,
+            turn: interc.turn_policy,
+            light: interc.light_policy,
+        };
+        if changing_ring {
+            let staged = if confirm {
+                command.preview(sim)
+            } else {
+                command.preview_with_work_limit(sim, super::roadbuild::ROAD_PREVIEW_WORK)
             };
-            if preview_edit(sim, uiworld, &command) {
+            state.placement = Some(
+                staged.map(|quote| quote.junction_placement.expect("ring edit stages geometry")),
+            );
+            state.placement_revision = Some(revision);
+            if confirm && state.placement.as_ref().is_some_and(Result::is_ok) {
                 commands.push(command);
-            } else if let Some(inter) = map.get(interc.id) {
-                interc.turn_policy = inter.turn_policy;
-                interc.light_policy = inter.light_policy;
+                state.placement = None;
+            }
+        } else {
+            state.placement = None;
+            if state.dirty && preview_edit(sim, uiworld, &command) {
+                commands.push(command);
+            } else if let Some(draft) = &mut state.inspect {
+                draft.turn_policy = inter.turn_policy;
+                draft.light_policy = inter.light_policy;
             }
         }
         state.dirty = false;
+    }
+    if let Some(Ok(preview)) = &state.placement {
+        for outline in &preview.outlines {
+            let points = outline
+                .iter()
+                .map(|point| point.up(0.8))
+                .collect::<Vec<_>>();
+            imm_draw
+                .polyline(points, 1.0, true)
+                .color(simulation::colors().gui_primary);
+        }
+        super::roadbuild::draw_topology_preview(&map, &mut imm_draw, &preview.topology);
     }
 }
 

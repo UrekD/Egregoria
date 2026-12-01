@@ -1804,3 +1804,171 @@ mod round_2c {
         }
     }
 }
+
+#[test]
+fn road_preview_predicts_splits_and_lot_clearance() {
+    use crate::economy::Government;
+    use crate::map::LanePatternBuilder;
+    use geom::vec2;
+    use std::collections::BTreeSet;
+
+    for (curved, split_both, pedestrian) in [
+        (false, false, false),
+        (true, true, false),
+        (false, true, true),
+    ] {
+        super::init_test_simulation();
+        let mut sim = Simulation::new_authored_flat(2, 6042).unwrap();
+        let pattern = LanePatternBuilder::new().build();
+        let (first, second, before) = {
+            let mut map = sim.map_mut();
+            let first = map
+                .make_connection(ground(60., 170.), ground(510., 170.), None, &pattern)
+                .unwrap()
+                .1;
+            let second = map
+                .make_connection(ground(60., 390.), ground(510., 390.), None, &pattern)
+                .unwrap()
+                .1;
+            (first, second, map.lots().keys().collect::<BTreeSet<_>>())
+        };
+        let from = MapProject {
+            kind: ProjectKind::Road(first),
+            pos: vec3(245., 170., 0.),
+        };
+        let to = if split_both {
+            MapProject {
+                kind: ProjectKind::Road(second),
+                pos: vec3(295., 390., 0.),
+            }
+        } else {
+            ground(245., 320.)
+        };
+        let command = WorldCommand::MapMakeConnection {
+            from,
+            to,
+            inter: curved.then_some(vec2(275., 275.)),
+            pat: if pedestrian {
+                pedestrian_street()
+            } else {
+                pattern
+            },
+        };
+        assert_eq!(
+            command.preview_with_work_limit(&sim, 1).unwrap_err(),
+            Rejection::WaterWorkLimit
+        );
+        let quote = command.preview(&sim).unwrap();
+        assert_eq!(quote.road_cost.unwrap().total(), quote.cost);
+        let preview = quote.road.unwrap();
+        assert!(
+            !preview.junctions.is_empty(),
+            "the staged drag should show its junctions"
+        );
+        assert!(!preview.topology.removed_lots.is_empty());
+        assert!(!preview.topology.crosswalks.is_empty());
+        let money = sim.read::<Government>().money;
+        sim.apply_commands([&command]);
+        assert_eq!(sim.read::<CommandOutcomes>().accepted, [0]);
+        assert_eq!(money - sim.read::<Government>().money, quote.cost);
+        let map = sim.map();
+        let removed = before
+            .into_iter()
+            .filter(|&lot| map.get(lot).is_none())
+            .collect();
+        assert_eq!(preview.topology.removed_lots, removed);
+        let removed_roads = [first, second]
+            .into_iter()
+            .filter(|&id| map.get(id).is_none())
+            .collect();
+        assert_eq!(
+            preview
+                .topology
+                .splits
+                .iter()
+                .map(|split| split.road)
+                .collect::<BTreeSet<_>>(),
+            removed_roads
+        );
+        for split in &preview.topology.splits {
+            assert!(map
+                .intersections()
+                .values()
+                .any(|joint| joint.pos == split.position && joint.roads.len() == 3));
+        }
+        for crosswalk in &preview.topology.crosswalks {
+            assert!(map
+                .intersections()
+                .values()
+                .flat_map(|joint| joint.turns())
+                .any(|turn| {
+                    turn.kind.is_crosswalk()
+                        && (turn.points.as_slice() == crosswalk.as_slice()
+                            || turn.points.iter().eq(crosswalk.iter().rev()))
+                }));
+        }
+    }
+}
+
+#[test]
+fn road_preview_projects_roundabout_conversion_both_ways() {
+    use crate::map::{LanePatternBuilder, RoundaboutPolicy};
+
+    super::init_test_simulation();
+    let mut sim = Simulation::new_authored_flat(2, 6042).unwrap();
+    let pattern = LanePatternBuilder::new().build();
+    let junction = {
+        let mut map = sim.map_mut();
+        let road = map
+            .make_connection(ground(60., 260.), ground(510., 260.), None, &pattern)
+            .unwrap()
+            .1;
+        map.make_connection(
+            ground(260., 500.),
+            MapProject {
+                kind: ProjectKind::Road(road),
+                pos: vec3(260., 260., 0.),
+            },
+            None,
+            &pattern,
+        )
+        .unwrap()
+        .0
+    };
+    for roundabout in [Some(RoundaboutPolicy { radius: 32.0 }), None] {
+        let (mut turn, light, before) = {
+            let map = sim.map();
+            let joint = map.get(junction).unwrap();
+            (
+                joint.turn_policy,
+                joint.light_policy,
+                joint.roundabout_geometry().map(|ring| ring.radius),
+            )
+        };
+        turn.roundabout = roundabout;
+        let command = WorldCommand::MapUpdateIntersectionPolicy {
+            inter: junction,
+            turn,
+            light,
+        };
+        let preview = command.preview(&sim).unwrap().junction_placement.unwrap();
+        let outcome = preview
+            .topology
+            .junctions
+            .iter()
+            .find(|j| j.existing == Some(junction))
+            .unwrap();
+        assert_eq!(outcome.previous_roundabout_radius, before);
+        assert_eq!(outcome.roundabout_radius.is_some(), roundabout.is_some());
+        sim.apply_commands([&command]);
+        assert_eq!(sim.read::<CommandOutcomes>().accepted, [0]);
+        let map = sim.map();
+        assert_eq!(
+            map.get(junction)
+                .unwrap()
+                .roundabout_geometry()
+                .map(|ring| ring.radius),
+            outcome.roundabout_radius
+        );
+    }
+}

@@ -485,6 +485,7 @@ pub struct PrepareBudget {
     guard_terraform: bool,
     reject_surface: bool,
     shared_topology: bool,
+    preview_topology: bool,
     pub(crate) authored_connections: bool,
     demolition_preparations: u8,
     remaining: usize,
@@ -496,6 +497,7 @@ impl PrepareBudget {
             guard_terraform: false,
             reject_surface: false,
             shared_topology: false,
+            preview_topology: false,
             authored_connections: false,
             demolition_preparations: 32,
             remaining: work_units.min(MAX_WATER_BATCH_WORK),
@@ -532,6 +534,7 @@ impl PrepareBudget {
                     MapUpgradeRoad { .. } | MapSetJunctionRules { .. } | MapMakeWalkingPath { .. }
                 )
             }),
+            preview_topology: false,
             authored_connections: false,
             demolition_preparations: 32,
             remaining: MAX_WATER_BATCH_WORK,
@@ -634,6 +637,8 @@ fn dry_water_edit_reservation(edit: &WaterEdit) -> usize {
 pub struct ActionPreview {
     pub cost: Money,
     pub road: Option<crate::map::RoadPreview>,
+    pub road_cost: Option<crate::economy::RoadConstructionCost>,
+    pub junction_placement: Option<crate::map::JunctionPlacementPreview>,
     pub paint: Option<crate::map::EligiblePaintCells>,
     pub water: Option<crate::map::WaterEditPreview>,
     pub fire_apron: Option<Box<FireApronPreview>>,
@@ -644,6 +649,8 @@ impl ActionPreview {
         Self {
             cost,
             road: None,
+            road_cost: None,
+            junction_placement: None,
             paint: None,
             water: None,
             fire_apron: None,
@@ -673,11 +680,10 @@ pub(crate) enum PreparedAction<'a> {
         to: crate::map::ConnectionEndpoint,
         elbow: Option<Vec2>,
         pattern: &'a LanePattern,
-        topology: Option<crate::map::PreparedTopologyEdit>,
-        work: Option<WaterTopologyWork>,
-        cost: Money,
+        topology: Box<crate::map::PreparedTopologyEdit>,
+        cost: crate::economy::RoadConstructionCost,
     },
-    WalkingPath(crate::map::PreparedWalkingPath, Money),
+    WalkingPath(crate::map::PreparedWalkingPath, crate::economy::RoadConstructionCost),
     SpecialBuilding(crate::map::PreparedSpecialBuilding, Option<Box<FireApronPreview>>, Money),
     RetrofitFireApron(BuildingID, Box<FireApronPreview>, Money),
     ParkingFacility {
@@ -688,6 +694,10 @@ pub(crate) enum PreparedAction<'a> {
     },
     RoadEdit(PreparedRoadEdit),
     JunctionEdit(PreparedJunctionEdit),
+    IntersectionPolicy(
+        Box<crate::map::Intersection>,
+        Option<crate::map::JunctionPlacementPreview>,
+    ),
     Command(&'a WorldCommand, Money),
 }
 
@@ -706,16 +716,16 @@ impl PreparedAction<'_> {
                 elbow,
                 pattern,
                 topology,
-                mut work,
                 cost,
             } => {
                 let outcome = sim
                     .map_mut()
-                    .make_resolved_connection(from, to, elbow, pattern, topology, work.as_mut())
+                    .make_resolved_connection(from, to, elbow, pattern, Some(*topology), None)
                     .map_err(Rejection::water_connection_error)?;
                 reanchor_parking(sim, [outcome.src, outcome.dst].into_iter().flatten());
-                WorldCommand::charge_construction(sim, cost, construction);
+                WorldCommand::charge_construction(sim, cost.total(), construction);
             }
+            Self::IntersectionPolicy(next, _) => sim.map_mut().commit_intersection_policy(*next),
             Self::WalkingPath(prepared, cost) => {
                 let connected = sim
                     .map_mut()
@@ -723,7 +733,7 @@ impl PreparedAction<'_> {
                     .map_err(Rejection::water_connection_error)?;
                 let road = connected.road;
                 reanchor_parking(sim, connected.junctions);
-                WorldCommand::charge_construction(sim, cost, construction);
+                WorldCommand::charge_construction(sim, cost.total(), construction);
                 let mut outcomes = sim.write::<CommandOutcomes>();
                 let index = outcomes.command_ranges.len();
                 outcomes.walking_paths.insert(index, Ok(road));
@@ -2038,11 +2048,21 @@ impl WorldCommand {
     }
 
     pub fn preview(&self, sim: &Simulation) -> Result<ActionPreview, Rejection> {
+        self.preview_with_work_limit(sim, MAX_WATER_BATCH_WORK)
+    }
+
+    pub fn preview_with_work_limit(
+        &self,
+        sim: &Simulation,
+        work_limit: usize,
+    ) -> Result<ActionPreview, Rejection> {
         if let Some(error) = self.wire_error() {
             return Err(error.unwrap_or_else(|error| Rejection::water_error(&error)));
         }
         let map = sim.map();
         let mut budget = PrepareBudget::new(&[self], map.environment());
+        budget.remaining = budget.remaining.min(work_limit);
+        budget.preview_topology = true;
         self.guard_driveways(sim, &mut budget.remaining)?;
         self.admitted(map.land_ownership().is_tiled(), &budget)?;
         drop(map);
@@ -2098,37 +2118,45 @@ impl WorldCommand {
                     paint: Some(paint),
                     ..ActionPreview::priced(Money::ZERO)
                 }),
-                PreparedAction::Connection {
-                    topology: Some(topology),
-                    cost,
-                    ..
-                } => Ok(ActionPreview {
-                    road: Some(topology.preview),
-                    ..ActionPreview::priced(cost)
-                }),
-                PreparedAction::Connection { cost, .. } => {
-                    let MapMakeConnection {
-                        from,
-                        to,
-                        inter,
-                        pat,
-                    } = self
-                    else {
-                        unreachable!()
-                    };
-                    let road = sim
-                        .map()
-                        .preview_connection(*from, *to, *inter, pat)
-                        .map_err(Rejection::water_connection_error)?;
+                PreparedAction::Connection { topology, cost, .. } => {
+                    let mut road = topology.preview;
+                    Self::add_road_frontage_preview(
+                        sim,
+                        &mut road.topology,
+                        &mut budget.remaining,
+                    )?;
                     Ok(ActionPreview {
                         road: Some(road),
-                        ..ActionPreview::priced(cost)
+                        road_cost: Some(cost),
+                        ..ActionPreview::priced(cost.total())
                     })
                 }
-                PreparedAction::WalkingPath(prepared, cost) => Ok(ActionPreview {
-                    road: Some(prepared.preview()),
-                    ..ActionPreview::priced(cost)
-                }),
+                PreparedAction::IntersectionPolicy(_, mut junction_placement) => {
+                    if let Some(placement) = &mut junction_placement {
+                        Self::add_road_frontage_preview(
+                            sim,
+                            &mut placement.topology,
+                            &mut budget.remaining,
+                        )?;
+                    }
+                    Ok(ActionPreview {
+                        junction_placement,
+                        ..ActionPreview::priced(Money::ZERO)
+                    })
+                }
+                PreparedAction::WalkingPath(prepared, cost) => {
+                    let mut road = prepared.preview();
+                    Self::add_road_frontage_preview(
+                        sim,
+                        &mut road.topology,
+                        &mut budget.remaining,
+                    )?;
+                    Ok(ActionPreview {
+                        road: Some(road),
+                        road_cost: Some(cost),
+                        ..ActionPreview::priced(cost.total())
+                    })
+                }
                 PreparedAction::RoadEdit(prepared) => {
                     Ok(ActionPreview::priced(prepared.preview.cost))
                 }
@@ -2147,6 +2175,35 @@ impl WorldCommand {
                 | PreparedAction::Command(_, cost) => Ok(ActionPreview::priced(cost)),
             },
         }
+    }
+
+    fn add_road_frontage_preview(
+        sim: &Simulation,
+        preview: &mut crate::map::RoadTopologyPreview,
+        work: &mut usize,
+    ) -> Result<(), Rejection> {
+        use geom::Shape;
+
+        let map = sim.map();
+        let zone = sim.read::<ZoneGrid>();
+        if !zone.cells().is_empty() {
+            for &id in &preview.removed_lots {
+                let lot = &map.lots()[id];
+                let size = lot.shape.bbox().size() / crate::map::ZONE_CELL_SIZE;
+                let cells = (size.x.ceil() as usize + 1).saturating_mul(size.y.ceil() as usize + 1);
+                crate::map::spend_water_work(work, cells)
+                    .map_err(|error| Rejection::water_error(&error))?;
+                if zone.lot_zone(&lot.shape).is_some() {
+                    preview.zoned_lots.insert(id);
+                }
+            }
+        }
+        preview.parking_entrances = sim
+            .read::<crate::transportation::DrivewayTraffic>()
+            .properties
+            .affected_entrances(&map, &preview.changed_roads, work)
+            .map_err(|error| Rejection::water_error(&error))?;
+        Ok(())
     }
 
     /// New roads and footpaths may split a road that has parking entrances, as long as the
@@ -2690,10 +2747,10 @@ impl WorldCommand {
                     }
                 }
                 let pattern = crate::map::SmallRoadPreset::WalkingPath.lane_pattern();
-                let cost = Self::affordable_cost(
-                    sim,
-                    Government::connection_cost_at_length(prepared.priced_length(), &pattern),
-                )?;
+                let cost =
+                    Government::connection_cost_breakdown(prepared.priced_length(), &pattern)
+                        .ok_or(Rejection::CostOverflow)?;
+                Self::affordable_cost(sim, Some(cost.total()))?;
                 return Ok(PreparedAction::WalkingPath(prepared, cost));
             }
             MapMakeConnection {
@@ -2706,32 +2763,33 @@ impl WorldCommand {
                     return Err(Rejection::InvalidConnection);
                 }
                 let map = sim.map();
-                let shared_topology = map.land_ownership().is_tiled()
+                let use_shared_budget = budget.preview_topology
                     || budget.shared_topology
+                    || map.land_ownership().is_tiled()
                     || map.checks_rail_sweeps(pat);
-                let mut work = (shared_topology || map.needs_topology_preparation())
-                    .then(WaterTopologyWork::new);
-                if let Some(work) = &mut work {
-                    if shared_topology {
-                        work.remaining = budget.remaining;
-                    }
+                let mut work = WaterTopologyWork::new();
+                work.road_preview = true;
+                if use_shared_budget {
+                    work.remaining = budget.remaining;
                 }
-                let prepared = map.prepare_connection(*from, *to, *inter, pat, work.as_mut());
-                if let Some(work) = &work {
-                    if shared_topology {
-                        budget.remaining = work.remaining;
-                    }
+                let prepared = map.prepare_connection(*from, *to, *inter, pat, Some(&mut work));
+                if use_shared_budget {
+                    budget.remaining = work.remaining;
                 }
                 let (from, to, topology) = prepared.map_err(Rejection::water_connection_error)?;
-                let cost =
-                    Self::affordable_cost(sim, Government::connection_cost(from.pos, to.pos, pat))?;
+                let topology = topology.expect("player road placement stages topology");
+                topology
+                    .validate_profile()
+                    .map_err(Rejection::water_connection_error)?;
+                let cost = Government::connection_cost_breakdown(from.pos.distance(to.pos), pat)
+                    .ok_or(Rejection::CostOverflow)?;
+                Self::affordable_cost(sim, Some(cost.total()))?;
                 return Ok(PreparedAction::Connection {
                     from,
                     to,
                     elbow: *inter,
                     pattern: pat,
-                    topology,
-                    work,
+                    topology: Box::new(topology),
                     cost,
                 });
             }
@@ -2815,9 +2873,12 @@ impl WorldCommand {
             MapRemoveIntersection(id) => map
                 .prepare_remove_intersection(*id)
                 .map_err(Rejection::water_connection_error)?,
-            MapUpdateIntersectionPolicy { inter, turn, light } => map
-                .prepare_intersection_policy(*inter, *turn, *light)
-                .map_err(Rejection::water_connection_error)?,
+            MapUpdateIntersectionPolicy { inter, turn, light } => {
+                let (next, preview) = map
+                    .stage_intersection_policy(*inter, *turn, *light, &mut budget.remaining)
+                    .map_err(Rejection::water_connection_error)?;
+                return Ok(PreparedAction::IntersectionPolicy(Box::new(next), preview));
+            }
             _ if transit::is_command(self) => transit::validate(sim, self)?,
             _ => {}
         }
@@ -3142,17 +3203,7 @@ impl WorldCommand {
             | ZonePaint { .. } => {
                 unreachable!()
             }
-            MapUpdateIntersectionPolicy {
-                inter: id,
-                turn: tp,
-                light: lp,
-            } => sim
-                .map_mut()
-                .try_update_intersection(id, move |i| {
-                    i.light_policy = lp;
-                    i.turn_policy = tp;
-                })
-                .map_err(Rejection::water_connection_error)?,
+            MapUpdateIntersectionPolicy { .. } => unreachable!("prepared intersection policy"),
             MapBuildSpecialBuilding { .. }
             | MapPlaceParkingGarage { .. }
             | MapPlaceParkingLot { .. } => unreachable!(),

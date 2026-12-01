@@ -3,7 +3,10 @@ use yakui::{
     column, image, reflow, Alignment, CrossAxisAlignment, Dim2, MainAxisAlignment, Pivot, Vec2,
 };
 
-use goryak::{on_secondary_container, padxy, primary_image_button, textc};
+use goryak::{
+    button_primary, button_secondary, minrow, on_secondary_container, padxy, primary_image_button,
+    textc,
+};
 use simulation::map::{LightPolicy, RoundaboutPolicy};
 use simulation::Simulation;
 
@@ -134,4 +137,42 @@ pub fn roadedit_properties(uiw: &UiWorld, sim: &Simulation) {
             }
         });
     });
+    if let Some(placement) = &state.placement {
+        padxy(12.0, 6.0, || {
+            minrow(8.0, || {
+                let message = match placement {
+                    Ok(preview) => {
+                        let radius = preview
+                            .topology
+                            .junctions
+                            .iter()
+                            .find(|j| j.existing == Some(v.id))
+                            .and_then(|j| j.roundabout_radius);
+                        radius.map_or_else(
+                            || "Ordinary junction · No construction charge".into(),
+                            |r| format!("Roundabout · {r:.1} m radius · No construction charge"),
+                        )
+                    }
+                    Err(reason) => crate::gui::notifications::command_message(
+                        "MapUpdateIntersectionPolicy",
+                        *reason,
+                    )
+                    .into_owned(),
+                };
+                textc(on_secondary_container(), message);
+                if (placement.is_ok()
+                    || matches!(
+                        placement,
+                        Err(simulation::world_command::Rejection::WaterWorkLimit)
+                    ))
+                    && button_primary("Apply").show().clicked
+                {
+                    state.confirm_placement = true;
+                }
+                if button_secondary("Cancel").show().clicked {
+                    state.cancel_placement = true;
+                }
+            });
+        });
+    }
 }

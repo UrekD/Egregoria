@@ -6,11 +6,12 @@ use geom::{PolyLine3, Vec2, Vec3};
 use itertools::Itertools;
 use ordered_float::OrderedFloat;
 use simulation::map::{
-    ConnectionError, LanePattern, LanePatternBuilder, Map, MapProject, ProjectFilter, ProjectKind,
-    PylonPosition, RoadPreview, ROAD_Z_OFFSET, ZONE_CELL_SIZE,
+    LanePattern, LanePatternBuilder, Map, MapProject, ProjectFilter, ProjectKind, PylonPosition,
+    ROAD_Z_OFFSET, ZONE_CELL_SIZE,
 };
-use simulation::world_command::{Rejection, WorldCommand, WorldCommands};
+use simulation::world_command::{ActionPreview, Rejection, WorldCommand, WorldCommands};
 use simulation::Simulation;
+use std::time::{Duration, Instant};
 use BuildState::{Curved, CurvedConnection, Hover, Start, StartCurved};
 use ProjectKind::{Building, Ground, Intersection, Road};
 
@@ -52,6 +53,7 @@ pub fn roadbuild(sim: &Simulation, uiworld: &UiWorld) {
     if !tool.is_roadbuild() {
         state.build_state = Hover;
         state.height_offset = 0.0;
+        state.preview = None;
         return;
     }
 
@@ -202,6 +204,27 @@ pub fn roadbuild(sim: &Simulation, uiworld: &UiWorld) {
 
     let is_rail = builder.rail;
 
+    let mut overlap_limited = false;
+    let click = inp.just_act.contains(&InputAction::Select);
+    let mut clearance_work = if click {
+        simulation::map::MAX_WATER_BATCH_WORK
+    } else {
+        ROAD_PREVIEW_WORK
+    };
+    let mut intersects = |shape: &ShapeEnum, height, start, end| match check_intersect(
+        map,
+        shape,
+        height,
+        start,
+        end,
+        &mut clearance_work,
+    ) {
+        Ok(overlap) => overlap,
+        Err(_) => {
+            overlap_limited = true;
+            true
+        }
+    };
     let mut is_valid = match (state.build_state, cur_proj.kind) {
         (Hover, Building(_)) => false,
         (StartCurved(sel_proj), Ground) => {
@@ -218,8 +241,7 @@ pub fn roadbuild(sim: &Simulation, uiworld: &UiWorld) {
             compatible(map, cur_proj, selected_proj)
                 && check_angle(map, selected_proj, cur_proj.pos.xy(), is_rail)
                 && check_angle(map, cur_proj, selected_proj.pos.xy(), is_rail)
-                && !check_intersect(
-                    map,
+                && !intersects(
                     &ShapeEnum::BoldLine(sp),
                     (selected_proj.pos.z + cur_proj.pos.z) / 2.0,
                     cur_proj.kind,
@@ -239,8 +261,7 @@ pub fn roadbuild(sim: &Simulation, uiworld: &UiWorld) {
                 && check_angle(map, src, cur_proj.pos.xy(), is_rail)
                 && check_angle(map, dst, cur_proj.pos.xy(), is_rail)
                 && !sp.is_steep(builder.width())
-                && !check_intersect(
-                    map,
+                && !intersects(
                     &ShapeEnum::BoldSpline(BoldSpline::new(sp, patwidth * 0.5)),
                     (src.pos.z + dst.pos.z) / 2.0,
                     src.kind,
@@ -260,8 +281,7 @@ pub fn roadbuild(sim: &Simulation, uiworld: &UiWorld) {
                 && check_angle(map, selected_proj, interpoint, is_rail)
                 && check_angle(map, cur_proj, interpoint, is_rail)
                 && !sp.is_steep(builder.width())
-                && !check_intersect(
-                    map,
+                && !intersects(
                     &ShapeEnum::BoldSpline(BoldSpline::new(sp, patwidth * 0.5)),
                     (selected_proj.pos.z + cur_proj.pos.z) / 2.0,
                     selected_proj.kind,
@@ -297,10 +317,20 @@ pub fn roadbuild(sim: &Simulation, uiworld: &UiWorld) {
     potential_command.0.clear();
 
     let mut points = None;
+    let mut placement = None;
+    let mut detail = None;
 
     if let Some((src, dst, inter, ref pat)) = build_args {
-        match state.preview(map, src, dst, inter, pat) {
-            Ok(preview) => {
+        let command = WorldCommand::MapMakeConnection {
+            from: src,
+            to: dst,
+            inter,
+            pat: pat.clone(),
+        };
+        let selecting = is_valid && click;
+        match state.preview(sim, &command, selecting) {
+            Some(Ok(quote)) => {
+                let preview = quote.road.as_ref().expect("connection preview has a deck");
                 points = Some(preview.deck.clone());
                 let color = if is_valid {
                     simulation::colors().gui_primary
@@ -308,57 +338,49 @@ pub fn roadbuild(sim: &Simulation, uiworld: &UiWorld) {
                     simulation::colors().gui_danger
                 };
                 for outline in &preview.junctions {
-                    immdraw.polyline(outline.clone(), 1.0, true).color(color);
+                    immdraw
+                        .polyline(
+                            outline.iter().map(|p| p.up(0.65)).collect::<Vec<_>>(),
+                            1.0,
+                            true,
+                        )
+                        .color(color);
                 }
                 if is_valid {
-                    let command = WorldCommand::MapMakeConnection {
-                        from: src,
-                        to: dst,
-                        inter,
-                        pat: pat.clone(),
+                    draw_topology_preview(map, immdraw, &preview.topology);
+                    detail = Some(connection_readout(quote));
+                    placement = Some(command);
+                } else {
+                    let reason = if overlap_limited && !click {
+                        "Preview limit reached. Click to check placement."
+                    } else {
+                        "Leave room for the road and its junctions"
                     };
-                    match command.check_access(sim) {
-                        Ok(()) => {
-                            if preview.crosses_water {
-                                *uiworld.write::<ErrorTooltip>() = ErrorTooltip::new("Bridge");
-                            }
-                            potential_command.set(command);
-                        }
-                        Err(reason) => {
-                            is_valid = false;
-                            *uiworld.write::<ErrorTooltip>() =
-                                ErrorTooltip::new(crate::gui::notifications::command_message(
-                                    "MapMakeConnection",
-                                    reason,
-                                ));
-                        }
-                    }
+                    *uiworld.write::<ErrorTooltip>() = ErrorTooltip::new(reason);
                 }
             }
-            Err(error) => {
-                let message = match error {
-                    ConnectionError::LandDenied(reason) => {
-                        crate::gui::notifications::command_message(
-                            "MapMakeConnection",
-                            Rejection::LandDenied(*reason),
-                        )
-                    }
-                    _ => error.to_string().into(),
+            Some(Err(reason)) => {
+                let message = if !selecting
+                    && matches!(reason, Rejection::WaterWorkLimit | Rejection::RoadWorkLimit)
+                {
+                    "Preview limit reached. Click to check placement.".into()
+                } else {
+                    crate::gui::notifications::command_message("MapMakeConnection", *reason)
                 };
                 *uiworld.write::<ErrorTooltip>() = ErrorTooltip::new(message);
                 is_valid = false;
-                let (a, b) = match (
-                    src.road_connection_position(map),
-                    dst.road_connection_position(map),
-                ) {
-                    (Some(a), Some(b)) => (a, b),
-                    _ => (src.pos, dst.pos),
+            }
+            None => {}
+        }
+        if points.is_none() {
+            let (a, b) = (src.pos, dst.pos);
+            if a.is_finite() && b.is_finite() && a != b {
+                let color = if is_valid {
+                    simulation::colors().gui_primary
+                } else {
+                    simulation::colors().gui_danger
                 };
-                if a.is_finite() && b.is_finite() && a != b {
-                    immdraw
-                        .line(a.up(0.4), b.up(0.4), patwidth)
-                        .color(simulation::colors().gui_danger);
-                }
+                immdraw.line(a.up(0.4), b.up(0.4), patwidth).color(color);
             }
         }
     } else if cur_proj.kind == Ground
@@ -371,14 +393,16 @@ pub fn roadbuild(sim: &Simulation, uiworld: &UiWorld) {
     }
 
     if let Some((anchor, _)) = &measurement {
-        let tooltip = &mut *uiworld.write::<ErrorTooltip>();
-        tooltip.detail = Some(precision_readout(
-            map,
-            *anchor,
-            cur_proj,
-            build_args.as_ref(),
-            points.as_ref(),
+        let measurement =
+            precision_readout(map, *anchor, cur_proj, build_args.as_ref(), points.as_ref());
+        detail = Some(detail.map_or_else(
+            || measurement.clone(),
+            |quote| format!("{measurement}\n{quote}"),
         ));
+    }
+    if let Some(detail) = detail {
+        let mut tooltip = uiworld.write::<ErrorTooltip>();
+        tooltip.detail = Some(detail);
         tooltip.isworld = true;
     }
 
@@ -423,33 +447,159 @@ pub fn roadbuild(sim: &Simulation, uiworld: &UiWorld) {
                 state.build_state = CurvedConnection(p, cur_proj);
             }
 
-            (Start(_), _) => {
-                // Straight connection to something
-                immsound.play("road_lay", AudioKind::Ui);
-                if let Some(wc) = potential_command.0.drain(..).next() {
-                    commands.push(wc);
+            (Start(_) | CurvedConnection(_, _) | Curved(_, _), _) => {
+                if let Some(command) = placement {
+                    immsound.play("road_lay", AudioKind::Ui);
+                    commands.push(command);
+                    state.build_state = Hover;
                 }
-                state.build_state = Hover;
-            }
-            (CurvedConnection(_, _), _) => {
-                immsound.play("road_lay", AudioKind::Ui);
-                if let Some(wc) = potential_command.0.drain(..).next() {
-                    commands.push(wc);
-                }
-                state.build_state = Hover;
-            }
-            (Curved(_, _), _) => {
-                // Interpolated connection to something
-                immsound.play("road_lay", AudioKind::Ui);
-                if let Some(wc) = potential_command.0.drain(..).next() {
-                    commands.push(wc);
-                }
-                state.build_state = Hover;
             }
             _ => {}
         }
     }
 }
+
+/// Draw the affected features of the prepared construction on the live map.
+pub(super) fn draw_topology_preview(
+    map: &Map,
+    draw: &mut ImmediateDraw,
+    topology: &simulation::map::RoadTopologyPreview,
+) {
+    let junction_color = LinearColor::new(0.35, 0.92, 0.99, 1.0);
+    let split_color = LinearColor::new(1.0, 0.79, 0.2, 1.0);
+    let danger = LinearColor::new(1.0, 0.17, 0.14, 1.0);
+    for junction in &topology.junctions {
+        let at = junction.position.up(1.05);
+        if junction.existing.is_none() {
+            draw.stroke_circle(at, 3.2, 0.8).color(junction_color);
+        }
+        if let Some(radius) = junction.roundabout_radius {
+            draw.stroke_circle(at, radius, 1.2).color(junction_color);
+        } else if let Some(radius) = junction.previous_roundabout_radius {
+            draw.stroke_circle(at, radius, 1.2).color(danger);
+        }
+    }
+    for split in &topology.splits {
+        let at = split.position.up(1.2);
+        draw.stroke_circle(at, 5.5, 1.3).color(split_color);
+        for axis in [Vec2::X, Vec2::Y] {
+            let offset = (axis * 2.2).z0();
+            draw.line(at - offset, at + offset, 0.85).color(split_color);
+        }
+    }
+    for crosswalk in &topology.crosswalks {
+        for (point, heading) in crosswalk.equipoints_dir(2.0, false).take(128) {
+            let across =
+                (heading.xy().perpendicular() * simulation::map::CROSSWALK_WIDTH * 0.5).z0();
+            let at = point.up(0.9);
+            draw.line(at - across, at + across, 0.65)
+                .color(LinearColor::new(0.98, 1.0, 0.95, 1.0));
+        }
+    }
+    for &id in &topology.removed_lots {
+        if let Some(lot) = map.get(id) {
+            let z = lot.height + 0.38;
+            draw.obb(lot.shape, z)
+                .color(LinearColor::new(1.0, 0.15, 0.12, 0.34));
+            draw.polyline(
+                lot.shape.corners.map(|p| p.z(z + 0.08)).to_vec(),
+                0.65,
+                true,
+            )
+            .color(danger);
+        }
+    }
+    for &id in &topology.building_frontages {
+        if let Some(building) = map.get(id) {
+            let shape = map.lot_origin(id).map_or(building.obb, |lot| lot.shape);
+            let z = building.height + 0.55;
+            draw.polyline(shape.corners.map(|p| p.z(z)).to_vec(), 0.9, true)
+                .color(danger);
+        }
+    }
+    for &id in &topology.building_zones {
+        if let Some(building) = map.get(id) {
+            if let Some(zone) = &building.zone {
+                let z = building.height + 0.55;
+                draw.polyline(
+                    zone.poly.iter().map(|p| p.z(z)).collect::<Vec<_>>(),
+                    0.8,
+                    true,
+                )
+                .color(danger);
+            }
+        }
+    }
+    for &at in &topology.parking_entrances {
+        draw.circle(at.up(0.9), 2.0).color(split_color);
+        draw.stroke_circle(at.up(0.95), 3.4, 0.6).color(split_color);
+    }
+}
+
+fn connection_readout(quote: &ActionPreview) -> String {
+    let road = quote.road.as_ref().expect("connection preview has a deck");
+    let topology = &road.topology;
+    let cost = quote.road_cost.expect("connection preview is itemized");
+    let mut lines = vec![format!(
+        "{} total  ·  {} setup + {} lanes",
+        quote.cost, cost.setup, cost.lanes
+    )];
+    let added_junctions = topology
+        .junctions
+        .iter()
+        .filter(|joint| joint.existing.is_none())
+        .count();
+    let mut effects = Vec::new();
+    for (count, singular, plural) in [
+        (topology.splits.len(), "road split", "road splits"),
+        (added_junctions, "new junction", "new junctions"),
+        (topology.crosswalks.len(), "crosswalk", "crosswalks"),
+        (
+            topology.parking_entrances.len(),
+            "parking entrance affected",
+            "parking entrances affected",
+        ),
+    ] {
+        if count > 0 {
+            effects.push(format!(
+                "{count} {}",
+                if count == 1 { singular } else { plural }
+            ));
+        }
+    }
+    if road.crosses_water {
+        effects.push("Bridge".into());
+    }
+    if !effects.is_empty() {
+        lines.push(effects.join("  ·  "));
+    }
+    if !topology.removed_lots.is_empty() {
+        lines.push(format!(
+            "{} lots cleared · {} zoned",
+            topology.removed_lots.len(),
+            topology.zoned_lots.len()
+        ));
+    }
+    if !topology.building_frontages.is_empty() || !topology.building_zones.is_empty() {
+        lines.push(format!(
+            "{} building frontages and {} site zones touched",
+            topology.building_frontages.len(),
+            topology.building_zones.len()
+        ));
+    }
+    for joint in &topology.junctions {
+        match (joint.previous_roundabout_radius, joint.roundabout_radius) {
+            (None, Some(_)) => lines.push("Roundabout forms".into()),
+            (Some(_), None) => lines.push("Ordinary junction forms".into()),
+            _ => {}
+        }
+    }
+    lines.join("\n")
+}
+
+pub(super) const ROAD_PREVIEW_WORK: usize = 1_048_576;
+const PREVIEW_INTERVAL: Duration = Duration::from_millis(32);
+const PREVIEW_REFRESH: Duration = Duration::from_millis(150);
 
 const PRECISION_ANGLE: f32 = std::f32::consts::PI / 12.0;
 const ALIGNMENT_ANGLE: f32 = std::f32::consts::PI / 36.0;
@@ -605,37 +755,57 @@ struct CachedConnectionPreview {
     to: MapProject,
     elbow: Option<Vec2>,
     pattern: LanePattern,
-    result: Result<RoadPreview, ConnectionError>,
+    at: Instant,
+    result: Result<ActionPreview, Rejection>,
 }
 
 impl RoadBuildResource {
     fn preview(
         &mut self,
-        map: &Map,
-        from: MapProject,
-        to: MapProject,
-        elbow: Option<Vec2>,
-        pattern: &LanePattern,
-    ) -> &Result<RoadPreview, ConnectionError> {
-        let revision = map.road_preview_revision();
+        sim: &Simulation,
+        command: &WorldCommand,
+        selecting: bool,
+    ) -> Option<&Result<ActionPreview, Rejection>> {
+        let WorldCommand::MapMakeConnection {
+            from,
+            to,
+            inter,
+            pat,
+        } = command
+        else {
+            unreachable!("road tool previews a connection");
+        };
+        let revision = sim.map().road_preview_revision();
         let same_project = |a: MapProject, b: MapProject| a.kind == b.kind && a.pos == b.pos;
-        if !self.preview.as_ref().is_some_and(|preview| {
-            preview.revision == revision
-                && same_project(preview.from, from)
-                && same_project(preview.to, to)
-                && preview.elbow == elbow
-                && &preview.pattern == pattern
-        }) {
-            self.preview = Some(CachedConnectionPreview {
-                revision,
-                from,
-                to,
-                elbow,
-                pattern: pattern.clone(),
-                result: map.preview_connection(from, to, elbow, pattern),
-            });
+        if let Some(cached) = &self.preview {
+            let age = cached.at.elapsed();
+            let same = cached.revision == revision
+                && same_project(cached.from, *from)
+                && same_project(cached.to, *to)
+                && cached.elbow == *inter
+                && cached.pattern == *pat;
+            if same && age < PREVIEW_REFRESH && !selecting {
+                return self.preview.as_ref().map(|cached| &cached.result);
+            }
+            if !selecting && age < PREVIEW_INTERVAL {
+                return None;
+            }
         }
-        &self.preview.as_ref().unwrap().result
+        let result = if selecting {
+            command.preview(sim)
+        } else {
+            command.preview_with_work_limit(sim, ROAD_PREVIEW_WORK)
+        };
+        self.preview = Some(CachedConnectionPreview {
+            revision,
+            from: *from,
+            to: *to,
+            elbow: *inter,
+            pattern: pat.clone(),
+            at: Instant::now(),
+            result,
+        });
+        self.preview.as_ref().map(|cached| &cached.result)
     }
 
     fn grid_mouse_height(&self, map: &Map, unprojected: Vec3, grid_size: f32) -> Vec3 {
@@ -796,10 +966,11 @@ fn check_intersect(
     z: f32,
     start: ProjectKind,
     end: ProjectKind,
-) -> bool {
-    map.spatial_map()
-        .query(obj, ProjectFilter::ROAD | ProjectFilter::INTER)
-        .any(move |x| {
+    work: &mut usize,
+) -> Result<bool, simulation::map::WaterEditError> {
+    map.spatial_map().road_placement_intersects(
+        obj,
+        |x| {
             if let Road(rid) = x {
                 let r = &map.roads()[rid];
                 if (r.points.first().z - z).abs() > 1.0 || (r.points.last().z - z).abs() > 1.0 {
@@ -817,7 +988,9 @@ fn check_intersect(
                 }
             }
             x != start && x != end
-        })
+        },
+        work,
+    )
 }
 
 impl RoadBuildResource {

@@ -713,7 +713,10 @@ impl Map {
         Ok(())
     }
 
-    fn check_junction_topology_edit(&self, id: IntersectionID) -> Result<(), ConnectionError> {
+    pub(super) fn check_junction_topology_edit(
+        &self,
+        id: IntersectionID,
+    ) -> Result<(), ConnectionError> {
         self.check_junction_edit(id, true)
     }
 
@@ -940,37 +943,71 @@ impl Map {
         }
         let changes_geometry = next.turn_policy.roundabout != inter.turn_policy.roundabout;
         self.check_junction_edit(id, changes_geometry)?;
-        if !changes_geometry && inter.roads.iter().any(|road| self.service_frontages.contains_key(road)) {
+        if (self.environment.strict_water_siting()
+            || self.land_ownership.is_tiled()
+            || changes_geometry)
+            && (changes_geometry
+                || !inter
+                    .roads
+                    .iter()
+                    .any(|road| self.service_frontages.contains_key(road)))
+        {
+            super::prepare_junction_update(
+                self,
+                &next,
+                false,
+                false,
+                &mut WaterTopologyWork::new().geometry(),
+            )?;
+        }
+        self.commit_intersection_policy(next);
+        Ok(())
+    }
+
+    pub(crate) fn commit_intersection_policy(&mut self, next: Intersection) {
+        let id = next.id;
+        let inter = &self.intersections[id];
+        if next.turn_policy.roundabout == inter.turn_policy.roundabout
+            && inter
+                .roads
+                .iter()
+                .any(|road| self.service_frontages.contains_key(road))
+        {
             self.intersections[id] = next;
             self.refresh_junction_paths(id, true);
             self.driving_graph_changed();
             self.subscribers.dispatch(UpdateType::Road, &self.intersections[id]);
-            self.check_invariants();
-            return Ok(());
+        } else {
+            queue_construction_cut(
+                &mut self.pending_construction_cuts,
+                &self.environment,
+                inter,
+            );
+            self.intersections[id] = next;
+            self.invalidate(id);
         }
-        if self.environment.strict_water_siting()
-            || self.land_ownership.is_tiled()
-            || changes_geometry
-        {
-            super::prepare_junction_update(self, &next, false, &mut WaterTopologyWork::new().geometry())?;
-        }
-        queue_construction_cut(
-            &mut self.pending_construction_cuts,
-            &self.environment,
-            inter,
-        );
-        self.intersections[id] = next;
-        self.invalidate(id);
         self.check_invariants();
-        Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn prepare_intersection_policy(
         &self,
         id: IntersectionID,
         turn: super::TurnPolicy,
         light: super::LightPolicy,
     ) -> Result<(), ConnectionError> {
+        let mut work = super::MAX_WATER_BATCH_WORK;
+        self.stage_intersection_policy(id, turn, light, &mut work)
+            .map(|_| ())
+    }
+
+    pub(crate) fn stage_intersection_policy(
+        &self,
+        id: IntersectionID,
+        turn: super::TurnPolicy,
+        light: super::LightPolicy,
+        remaining: &mut usize,
+    ) -> Result<(Intersection, Option<super::JunctionPlacementPreview>), ConnectionError> {
         let mut next = self
             .get(id)
             .ok_or(ConnectionError::InvalidEndpoint)?
@@ -992,19 +1029,25 @@ impl Map {
         }
         next.turn_policy = turn;
         next.light_policy = light;
-        if changed_roundabout
+        let preview = if changed_roundabout
             || self.environment.strict_water_siting()
             || self.land_ownership.is_tiled()
         {
-            let ring_minimum = changed_roundabout && next.roads.len() > 1;
-            super::prepare_junction_update(
+            let mut work = WaterTopologyWork::new();
+            work.remaining = *remaining;
+            let preview = super::prepare_junction_update(
                 self,
                 &next,
-                ring_minimum,
-                &mut WaterTopologyWork::new().geometry(),
-            )?;
-        }
-        Ok(())
+                changed_roundabout && next.roads.len() > 1,
+                changed_roundabout,
+                &mut work.geometry(),
+            );
+            *remaining = work.remaining;
+            preview?
+        } else {
+            None
+        };
+        Ok((next, preview))
     }
 
     pub fn remove_intersection(&mut self, src: IntersectionID) {
@@ -1648,6 +1691,7 @@ impl Map {
             pattern,
             check_geometry,
             stage_merges,
+            work.road_preview,
             &mut work.geometry(),
         );
         work.profile_samples += profile_samples;
@@ -3552,22 +3596,13 @@ impl Map {
         let mut rejected_lots = Vec::new();
         for id in self.road_lot_ids(split_road_id) {
             let lot = &self.lots[id];
-            let p = lot.shape.corners[0].z(lot.height);
-            let d1 = self.roads[roads[0]].points.project(p).distance(p);
-            let d2 = self.roads[roads[1]].points.project(p).distance(p);
-            let (parent, distance) = if d1 < d2 {
-                (roads[0], d1)
-            } else {
-                (roads[1], d2)
-            };
-            let road = &self.roads[parent];
-            if frontage_blocked
-                || distance >= road.width * 0.5 + 1.5
-                || !Lot::has_dry_frontage(&self.environment, road, &lot.shape)
-            {
-                rejected_lots.push(id);
-            } else {
+            let parent = (!frontage_blocked)
+                .then(|| lot.split_frontage(&self.environment, roads.map(|id| &self.roads[id])))
+                .flatten();
+            if let Some(parent) = parent {
                 self.reparent_lot(id, parent);
+            } else {
+                rejected_lots.push(id);
             }
         }
         self.clean_reassigned_lots(rejected_lots);
@@ -4437,6 +4472,7 @@ const MAX_WATER_PROFILE_SAMPLES: usize = 65_536;
 
 pub(crate) struct WaterTopologyWork {
     pub(crate) remaining: usize,
+    pub(crate) road_preview: bool,
     profile_samples: usize,
     deck_tiles: usize,
 }
@@ -4445,6 +4481,7 @@ impl WaterTopologyWork {
     pub(crate) fn new() -> Self {
         Self {
             remaining: super::MAX_WATER_BATCH_WORK,
+            road_preview: false,
             profile_samples: MAX_WATER_PROFILE_SAMPLES,
             deck_tiles: MAX_DECK_TILE_TESTS,
         }
