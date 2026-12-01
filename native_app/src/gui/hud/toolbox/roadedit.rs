@@ -148,10 +148,16 @@ pub fn roadedit_properties(uiw: &UiWorld, sim: &Simulation) {
                             .iter()
                             .find(|j| j.existing == Some(v.id))
                             .and_then(|j| j.roundabout_radius);
-                        radius.map_or_else(
-                            || "Ordinary junction · No construction charge".into(),
-                            |r| format!("Roundabout · {r:.1} m radius · No construction charge"),
-                        )
+                        if preview.topology.limited {
+                            "Some construction effects could not be previewed".into()
+                        } else {
+                            radius.map_or_else(
+                                || "Ordinary junction · No construction charge".into(),
+                                |r| {
+                                    format!("Roundabout · {r:.1} m radius · No construction charge")
+                                },
+                            )
+                        }
                     }
                     Err(reason) => crate::gui::notifications::command_message(
                         "MapUpdateIntersectionPolicy",

@@ -997,7 +997,7 @@ impl Map {
         light: super::LightPolicy,
     ) -> Result<(), ConnectionError> {
         let mut work = super::MAX_WATER_BATCH_WORK;
-        self.stage_intersection_policy(id, turn, light, &mut work)
+        self.stage_intersection_policy(id, turn, light, false, &mut work)
             .map(|_| ())
     }
 
@@ -1006,6 +1006,7 @@ impl Map {
         id: IntersectionID,
         turn: super::TurnPolicy,
         light: super::LightPolicy,
+        preview_topology: bool,
         remaining: &mut usize,
     ) -> Result<(Intersection, Option<super::JunctionPlacementPreview>), ConnectionError> {
         let mut next = self
@@ -1039,7 +1040,7 @@ impl Map {
                 self,
                 &next,
                 changed_roundabout && next.roads.len() > 1,
-                changed_roundabout,
+                preview_topology && changed_roundabout,
                 &mut work.geometry(),
             );
             *remaining = work.remaining;
@@ -1692,6 +1693,7 @@ impl Map {
             check_geometry,
             stage_merges,
             work.road_preview,
+            work.check_road_clearance,
             &mut work.geometry(),
         );
         work.profile_samples += profile_samples;
@@ -1785,6 +1787,7 @@ impl Map {
             endpoint(to),
             profiles,
             check_geometry,
+            work.road_preview,
             &mut work.geometry(),
         );
         work.profile_samples += profile_samples;
@@ -4473,6 +4476,7 @@ const MAX_WATER_PROFILE_SAMPLES: usize = 65_536;
 pub(crate) struct WaterTopologyWork {
     pub(crate) remaining: usize,
     pub(crate) road_preview: bool,
+    pub(crate) check_road_clearance: bool,
     profile_samples: usize,
     deck_tiles: usize,
 }
@@ -4482,6 +4486,7 @@ impl WaterTopologyWork {
         Self {
             remaining: super::MAX_WATER_BATCH_WORK,
             road_preview: false,
+            check_road_clearance: false,
             profile_samples: MAX_WATER_PROFILE_SAMPLES,
             deck_tiles: MAX_DECK_TILE_TESTS,
         }

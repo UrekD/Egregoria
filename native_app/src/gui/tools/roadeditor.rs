@@ -7,6 +7,9 @@ use simulation::map::{IntersectionID, JunctionPlacementPreview, LightPolicy, Tur
 use simulation::map::{ProjectFilter, ProjectKind, TurnKind};
 use simulation::world_command::{Rejection, WorldCommand};
 use simulation::Simulation;
+use std::time::Instant;
+
+use super::roadbuild::{PREVIEW_REFRESH, ROAD_PREVIEW_WORK};
 
 #[derive(Clone)]
 pub struct IntersectionComponent {
@@ -23,6 +26,16 @@ pub struct RoadEditorResource {
     pub confirm_placement: bool,
     pub cancel_placement: bool,
     placement_revision: Option<(u64, u64, u64, u64, usize)>,
+    placement_checked_at: Option<Instant>,
+}
+
+impl RoadEditorResource {
+    fn placement_needs_retry(&self) -> bool {
+        matches!(self.placement, None | Some(Err(Rejection::BusyConflict)))
+            && self
+                .placement_checked_at
+                .is_none_or(|at| at.elapsed() >= PREVIEW_REFRESH)
+    }
 }
 
 /// RoadEditor tool
@@ -111,6 +124,8 @@ pub fn roadeditor(sim: &Simulation, uiworld: &UiWorld) {
         });
         state.placement = None;
         state.dirty = false;
+        state.confirm_placement = false;
+        return;
     }
     let confirm = std::mem::take(&mut state.confirm_placement);
     let changing_ring = state
@@ -118,7 +133,11 @@ pub fn roadeditor(sim: &Simulation, uiworld: &UiWorld) {
         .as_ref()
         .is_some_and(|draft| draft.turn_policy.roundabout != inter.turn_policy.roundabout);
     let revision = map.road_preview_revision();
-    if state.dirty || confirm || (changing_ring && state.placement_revision != Some(revision)) {
+    if state.dirty
+        || confirm
+        || (changing_ring
+            && (state.placement_revision != Some(revision) || state.placement_needs_retry()))
+    {
         let command = WorldCommand::MapUpdateIntersectionPolicy {
             inter: interc.id,
             turn: interc.turn_policy,
@@ -128,12 +147,13 @@ pub fn roadeditor(sim: &Simulation, uiworld: &UiWorld) {
             let staged = if confirm {
                 command.preview(sim)
             } else {
-                command.preview_with_work_limit(sim, super::roadbuild::ROAD_PREVIEW_WORK)
+                command.preview_with_work_limit(sim, ROAD_PREVIEW_WORK)
             };
             state.placement = Some(
                 staged.map(|quote| quote.junction_placement.expect("ring edit stages geometry")),
             );
             state.placement_revision = Some(revision);
+            state.placement_checked_at = Some(Instant::now());
             if confirm && state.placement.as_ref().is_some_and(Result::is_ok) {
                 commands.push(command);
                 state.placement = None;
@@ -171,6 +191,23 @@ mod tests {
     use scenarios::ScenarioCtx;
     use simulation::map::{LanePatternBuilder, MapProject};
     use simulation::SimulationOptions;
+
+    #[test]
+    fn roadtools_preview_retries_a_transient_or_unacknowledged_roundabout_placement() {
+        let mut state = RoadEditorResource {
+            placement: Some(Err(Rejection::BusyConflict)),
+            placement_checked_at: Some(Instant::now()),
+            ..Default::default()
+        };
+        assert!(!state.placement_needs_retry());
+        state.placement_checked_at = Some(Instant::now() - PREVIEW_REFRESH);
+        assert!(state.placement_needs_retry());
+
+        state.placement = None;
+        assert!(state.placement_needs_retry());
+        state.placement = Some(Err(Rejection::InvalidConnection));
+        assert!(!state.placement_needs_retry());
+    }
 
     #[test]
     fn p7_selected_junction_draws_directed_vehicle_arrowheads() {

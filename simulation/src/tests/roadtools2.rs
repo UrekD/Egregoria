@@ -1972,3 +1972,417 @@ fn road_preview_projects_roundabout_conversion_both_ways() {
         );
     }
 }
+
+#[test]
+fn road_preview_refuses_unconnected_same_level_crossing() {
+    use crate::map::LanePatternBuilder;
+
+    super::init_test_simulation();
+    let mut sim = Simulation::new_authored_flat(2, 6042).unwrap();
+    let pat = LanePatternBuilder::new().build();
+    sim.map_mut()
+        .make_connection(ground(60., 170.), ground(510., 170.), None, &pat)
+        .unwrap();
+    let command = WorldCommand::MapMakeConnection {
+        from: ground(245., 90.),
+        to: ground(245., 320.),
+        inter: None,
+        pat,
+    };
+    assert!(command.preview(&sim).is_err());
+    sim.apply_commands([&command]);
+    assert!(sim.read::<CommandOutcomes>().accepted.is_empty());
+    assert_eq!(sim.map().roads().len(), 1);
+}
+
+#[test]
+fn road_preview_includes_crosswalk_changes_at_the_far_end_of_a_split() {
+    use crate::map::{LanePatternBuilder, Map};
+    use geom::{PolyLine3, Vec3};
+
+    fn crosswalks(map: &Map) -> Vec<Vec<Vec3>> {
+        map.intersections()
+            .values()
+            .flat_map(|joint| joint.turns())
+            .filter(|turn| turn.kind.is_crosswalk())
+            .map(|turn| turn.points.as_slice().to_vec())
+            .collect()
+    }
+    fn contains(crosswalks: &[Vec<Vec3>], points: &[Vec3]) -> bool {
+        crosswalks
+            .iter()
+            .any(|other| other == points || other.iter().eq(points.iter().rev()))
+    }
+
+    super::init_test_simulation();
+    let mut sim = Simulation::new_authored_flat(2, 6042).unwrap();
+    let pat = LanePatternBuilder::new().build();
+    let (arm, before) = {
+        let mut map = sim.map_mut();
+        let (joint, arm) = map
+            .make_connection(ground(110., 260.), ground(510., 260.), None, &pat)
+            .unwrap();
+        let center = MapProject {
+            kind: ProjectKind::Intersection(joint),
+            pos: vec3(510., 260., 0.),
+        };
+        for y in [60., 460.] {
+            map.make_connection(ground(110., y), center, None, &pat)
+                .unwrap();
+        }
+        (arm, crosswalks(&map))
+    };
+    let command = WorldCommand::MapMakeConnection {
+        from: MapProject {
+            kind: ProjectKind::Road(arm),
+            pos: vec3(125., 260., 0.),
+        },
+        to: ground(125., 370.),
+        inter: None,
+        pat,
+    };
+    let quote = command.preview(&sim).unwrap().road.unwrap();
+    let shown: Vec<_> = quote
+        .topology
+        .crosswalks
+        .iter()
+        .map(PolyLine3::as_slice)
+        .map(<[_]>::to_vec)
+        .collect();
+    sim.apply_commands([&command]);
+    assert_eq!(sim.read::<CommandOutcomes>().accepted, [0]);
+    let changed: Vec<_> = crosswalks(&sim.map())
+        .into_iter()
+        .filter(|points| !contains(&before, points))
+        .collect();
+    assert!(shown.iter().all(|points| contains(&changed, points)));
+    assert!(
+        changed.iter().all(|points| contains(&shown, points)),
+        "preview omitted a changed crosswalk"
+    );
+}
+
+#[test]
+fn road_preview_high_degree_overlay_does_not_veto_construction() {
+    use crate::map::LanePatternBuilder;
+
+    super::init_test_simulation();
+    let mut sim = Simulation::new_authored_flat(4, 6042).unwrap();
+    let pat = LanePatternBuilder::new().build();
+    let center = ground(1000., 1000.);
+    let outer = |index: usize| {
+        let angle = index as f32 * std::f32::consts::TAU / 21.0;
+        ground(
+            center.pos.x + angle.cos() * 450.,
+            center.pos.y + angle.sin() * 450.,
+        )
+    };
+    let joint = {
+        let mut map = sim.map_mut();
+        let (id, _) = map.make_connection(outer(0), center, None, &pat).unwrap();
+        let joint = MapProject {
+            kind: ProjectKind::Intersection(id),
+            ..center
+        };
+        for index in 1..20 {
+            map.make_connection(outer(index), joint, None, &pat)
+                .unwrap();
+        }
+        joint
+    };
+    let command = WorldCommand::MapMakeConnection {
+        from: joint,
+        to: outer(20),
+        inter: None,
+        pat,
+    };
+    let quote = command.preview(&sim);
+    sim.apply_commands([&command]);
+    assert_eq!(sim.read::<CommandOutcomes>().accepted, [0]);
+    assert!(quote.unwrap().road.unwrap().topology.limited);
+}
+
+#[test]
+fn road_preview_reports_parcel_and_zone_encroachment_separately_from_cleared_lots() {
+    use crate::map::{BuildingKind, Density, LanePatternBuilder, Zone, ZoneKind};
+    use geom::{vec2, Polygon, Vec2, OBB};
+    use prototypes::BuildingGen;
+
+    super::init_test_simulation();
+    let mut sim = Simulation::new_authored_flat(2, 6042).unwrap();
+    let pat = LanePatternBuilder::new().build();
+    let (parent, site) = {
+        let mut map = sim.map_mut();
+        let (_, parent) = map
+            .make_connection(ground(60., 170.), ground(510., 170.), None, &pat)
+            .unwrap();
+        let site = map
+            .build_special_building(
+                &OBB::new(vec2(220., 214.), Vec2::X, 15., 15.),
+                BuildingKind::House,
+                BuildingGen::NoWalkway {
+                    door_pos: Vec2::ZERO,
+                },
+                Some(Zone::new(
+                    Polygon::centered_rect(vec2(220., 218.), 30., 25.),
+                    Vec2::X,
+                )),
+                Some(parent),
+            )
+            .unwrap();
+        (parent, site)
+    };
+    let command = WorldCommand::MapMakeConnection {
+        from: ground(90., 216.),
+        to: ground(465., 216.),
+        inter: None,
+        pat,
+    };
+    let first = command.preview(&sim).unwrap().road.unwrap();
+    let lot = *first
+        .topology
+        .removed_lots
+        .iter()
+        .next()
+        .expect("a vacant parcel is cleared");
+    let shape = sim.map().get(lot).unwrap().shape;
+    WorldCommand::apply_zone_paint(
+        &sim,
+        &shape.expand(8.0),
+        Some(ZoneKind::Residential),
+        Density::Low,
+        |_| true,
+    )
+    .unwrap();
+    let quote = command.preview(&sim).unwrap().road.unwrap();
+    assert!(quote.topology.building_frontages.contains(&site));
+    assert!(quote.topology.building_zones.contains(&site));
+    assert!(quote.topology.zoned_lots.contains(&lot));
+    sim.apply_commands([&command]);
+    assert_eq!(sim.read::<CommandOutcomes>().accepted, [0]);
+    let map = sim.map();
+    assert!(map.get(lot).is_none());
+    assert_eq!(map.get(site).unwrap().connected_road, Some(parent));
+    assert!(map.get(site).unwrap().zone.is_some());
+}
+
+#[test]
+fn road_preview_shallow_merge_predicts_clearance_and_preserves_surviving_frontage() {
+    use crate::map::LanePatternBuilder;
+    use std::collections::BTreeSet;
+
+    super::init_test_simulation();
+    let mut sim = Simulation::new_authored_flat(2, 6042).unwrap();
+    let pat = LanePatternBuilder::new().build();
+    let (joint, before) = {
+        let mut map = sim.map_mut();
+        let (joint, road) = map
+            .make_connection(ground(60., 170.), ground(330., 170.), None, &pat)
+            .unwrap();
+        (joint, map.road_lots(road).collect::<BTreeSet<_>>())
+    };
+    assert!(!before.is_empty());
+    let command = WorldCommand::MapMakeConnection {
+        from: MapProject {
+            kind: ProjectKind::Intersection(joint),
+            pos: vec3(330., 170., 0.),
+        },
+        to: ground(480., 170.),
+        inter: None,
+        pat,
+    };
+    let preview = command
+        .preview_with_work_limit(&sim, 1_048_576)
+        .unwrap()
+        .road
+        .unwrap();
+    assert!(!preview.topology.limited);
+    assert!((preview.drawn_span.unwrap().horizontal_length - 150.0).abs() < 0.1);
+    sim.apply_commands([&command]);
+    assert_eq!(sim.read::<CommandOutcomes>().accepted, [0]);
+    let map = sim.map();
+    assert!(map.get(joint).is_none());
+    assert_eq!(map.roads().len(), 1);
+    let merged = map.roads().keys().next().unwrap();
+    let removed: BTreeSet<_> = before
+        .iter()
+        .copied()
+        .filter(|&lot| map.get(lot).is_none())
+        .collect();
+    assert_eq!(preview.topology.removed_lots, removed);
+    let mut surviving = before.difference(&removed).peekable();
+    assert!(
+        surviving.peek().is_some(),
+        "the merge must exercise lot reparenting"
+    );
+    assert!(surviving.all(|&lot| map.get(lot).unwrap().parent == merged));
+}
+
+#[test]
+fn road_preview_tiled_hover_and_commit_agree_on_split_and_clearance() {
+    use crate::map::LanePatternBuilder;
+    use std::collections::BTreeSet;
+
+    let (mut sim, road) = road_options_in_play::tiled();
+    let before = sim.map().lots().keys().collect::<BTreeSet<_>>();
+    let command = WorldCommand::MapMakeConnection {
+        from: MapProject {
+            kind: ProjectKind::Road(road),
+            pos: vec3(4350., 3700., 0.),
+        },
+        to: ground(4350., 3780.),
+        inter: None,
+        pat: LanePatternBuilder::new().build(),
+    };
+    let hover = command.preview_with_work_limit(&sim, 1_048_576).unwrap();
+    let full = command.preview(&sim).unwrap();
+    assert_eq!(hover.cost, full.cost);
+    let hover = hover.road.unwrap().topology;
+    let full = full.road.unwrap().topology;
+    assert!(!hover.limited && !full.limited);
+    assert_eq!(hover.removed_lots, full.removed_lots);
+    assert_eq!(hover.splits.len(), 1);
+    assert_eq!(hover.splits[0].position, full.splits[0].position);
+    assert_eq!(hover.crosswalks.len(), full.crosswalks.len());
+    for (a, b) in hover.crosswalks.iter().zip(full.crosswalks.iter()) {
+        assert_eq!(a.as_slice(), b.as_slice());
+    }
+    sim.apply_commands([&command]);
+    assert_eq!(sim.read::<CommandOutcomes>().accepted, [0]);
+    let map = sim.map();
+    assert!(map.get(road).is_none());
+    assert_eq!(
+        hover.removed_lots,
+        before
+            .into_iter()
+            .filter(|&lot| map.get(lot).is_none())
+            .collect()
+    );
+}
+
+#[test]
+fn road_preview_lot_clearance_skips_a_missing_endpoint() {
+    use crate::map::{LanePatternBuilder, Lot};
+
+    super::init_test_simulation();
+    let sim = Simulation::new_authored_flat(2, 6042).unwrap();
+    let mut map = sim.map_mut();
+    let (joint, road) = map
+        .make_connection(
+            ground(60., 170.),
+            ground(510., 170.),
+            None,
+            &LanePatternBuilder::new().build(),
+        )
+        .unwrap();
+    map.intersections.remove(joint).unwrap();
+    Lot::remove_intersecting_lots(&mut map, road);
+    assert!(map.get(road).is_some());
+}
+
+#[test]
+fn road_preview_strict_water_deck_matches_the_applied_bridge() {
+    use crate::map::{Environment, LanePatternBuilder, Map};
+    use geom::vec2;
+
+    super::init_test_simulation();
+    let mut sim = Simulation::new_authored_flat(1, 6042).unwrap();
+    let mut env = Environment::new(1, 1);
+    env.terrain_apply(env.bounds(), |_| 4.);
+    env.carve_river(&[vec2(256., 16.), vec2(256., 496.)], 48., 6.)
+        .unwrap();
+    assert!(env.strict_water_siting());
+    let mut map = Map::empty();
+    assert!(map.install_environment(env));
+    *sim.write::<Map>() = map;
+    let command = WorldCommand::MapMakeConnection {
+        from: MapProject::ground(vec3(80., 256., 4.)),
+        to: MapProject::ground(vec3(432., 256., 4.)),
+        inter: None,
+        pat: LanePatternBuilder::new().build(),
+    };
+    let preview = command
+        .preview_with_work_limit(&sim, 1_048_576)
+        .unwrap()
+        .road
+        .unwrap();
+    assert!(preview.crosses_water && !preview.topology.limited);
+    sim.apply_commands([&command]);
+    assert_eq!(sim.read::<CommandOutcomes>().accepted, [0]);
+    let map = sim.map();
+    let road = map.roads().values().next().unwrap();
+    assert_eq!(preview.deck.as_slice(), road.interfaced_points().as_slice());
+}
+
+#[test]
+fn road_preview_commits_a_long_diagonal_across_a_built_up_bounding_box() {
+    use crate::map::{BuildingKind, LanePatternBuilder};
+    use geom::{vec2, Vec2, OBB};
+    use prototypes::BuildingGen;
+
+    super::init_test_simulation();
+    let mut sim = Simulation::new_authored_flat(4, 6042).unwrap();
+    let mut all_sites = Vec::new();
+    {
+        let mut map = sim.map_mut();
+        for x in (200..1000).step_by(100) {
+            for y in (200..1000).step_by(100) {
+                if x == y {
+                    continue;
+                }
+                all_sites.push(
+                    map.build_special_building(
+                        &OBB::new(vec2(x as f32, y as f32), Vec2::X, 15., 15.),
+                        BuildingKind::House,
+                        BuildingGen::NoWalkway {
+                            door_pos: Vec2::ZERO,
+                        },
+                        None,
+                        None,
+                    )
+                    .unwrap(),
+                );
+            }
+        }
+    }
+    let command = WorldCommand::MapMakeConnection {
+        from: ground(100., 100.),
+        to: ground(1100., 1100.),
+        inter: None,
+        pat: LanePatternBuilder::new().build(),
+    };
+    let quote = command
+        .preview_with_work_limit(&sim, 1_048_576)
+        .unwrap()
+        .road
+        .unwrap();
+    assert!(!quote.topology.limited);
+    assert!(quote.topology.building_frontages.is_empty());
+    sim.apply_commands([&command]);
+    assert_eq!(sim.read::<CommandOutcomes>().accepted, [0]);
+    assert!(all_sites
+        .into_iter()
+        .all(|site| sim.map().get(site).is_some()));
+}
+
+#[test]
+fn road_preview_distinguishes_same_level_conflict_from_a_grade_separated_crossing() {
+    use crate::map::LanePatternBuilder;
+
+    super::init_test_simulation();
+    let mut sim = Simulation::new_authored_flat(2, 6042).unwrap();
+    let pat = LanePatternBuilder::new().build();
+    sim.map_mut()
+        .make_connection(ground(60., 170.), ground(510., 170.), None, &pat)
+        .unwrap();
+    let command = WorldCommand::MapMakeConnection {
+        from: MapProject::ground(vec3(245., 90., 18.)),
+        to: MapProject::ground(vec3(245., 320., 18.)),
+        inter: None,
+        pat,
+    };
+    assert!(command.preview(&sim).is_ok());
+    sim.apply_commands([&command]);
+    assert_eq!(sim.read::<CommandOutcomes>().accepted, [0]);
+    assert_eq!(sim.map().roads().len(), 2);
+}
