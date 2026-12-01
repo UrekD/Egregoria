@@ -2,16 +2,58 @@
 
 use crate::{vec2, vec2d, Rayd, Segmentd, Vec2, Vec2d, Vec3};
 use ordered_float::OrderedFloat;
+use std::cell::Cell;
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
+
+/// The wavefront trace below is only wanted when debugging a single polygon
+/// (`SKELETON_TRACE=1`); captured test output would otherwise dwarf the skeleton's own heap.
+#[cfg(test)]
+macro_rules! println {
+    ($($arg:tt)*) => {
+        if std::env::var_os("SKELETON_TRACE").is_some() {
+            std::println!($($arg)*)
+        }
+    };
+}
 
 type FastMap<K, V> = fnv::FnvHashMap<K, V>;
 type FastSet<V> = fnv::FnvHashSet<V>;
 
 const EPSILON: f64 = 0.00001;
 
+/// Coordinates beyond this (or non-finite ones) are rejected up front.
+const MAX_COORD: f64 = 1e7;
+/// A straight skeleton of `n` vertices needs about `n` edge events and at most `n` split events
+/// (two new vertices each). The caps below are far above that, so they only fire when the
+/// wavefront is corrupt and would otherwise never finish.
+const EVENTS_PER_VERTEX: usize = 64;
+const VERTICES_PER_VERTEX: usize = 16;
+const BUDGET_SLACK: usize = 256;
+
+/// Why [`try_skeleton`] gave up on a polygon.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SkeletonError {
+    /// Fewer than three distinct corners, or a non-finite / absurdly large coordinate.
+    InvalidInput,
+    /// The event loop ran past its bound without emptying the wavefront.
+    EventBudget,
+    /// The wavefront grew past its vertex bound.
+    VertexBudget,
+    /// A wavefront ring stopped being a cycle.
+    CorruptWavefront,
+}
+
+/// Work done by one skeleton run, for tests.
+#[derive(Copy, Clone, Debug, Default)]
+#[allow(dead_code)]
+struct Stats {
+    events: usize,
+    vertices: usize,
+}
+
 pub fn window<T>(lst: &[T]) -> impl Iterator<Item = (&T, &T, &T)> {
-    let prevs = lst.iter().cycle().skip(lst.len() - 1);
+    let prevs = lst.iter().cycle().skip(lst.len().saturating_sub(1));
     let items = lst.iter();
     let nexts = lst.iter().cycle().skip(1);
     prevs.zip(items).zip(nexts).map(|((a, b), c)| (a, b, c))
@@ -524,7 +566,10 @@ impl SLAV {
 
         let norm = event.opposite_edge.vec().normalize();
 
-        for &l in &self.lavs {
+        // An edge cut by earlier splits can be held by vertices of several lavs: the first valid
+        // holder wins. Searching on after it would overwrite `x`/`y` with a vertex from another
+        // lav and splice the rings into one that never closes.
+        'search: for &l in &self.lavs {
             for v in lavs[l.0].iter_keys(vs) {
                 let v = &vs[v.0];
                 #[cfg(test)]
@@ -568,7 +613,7 @@ impl SLAV {
                     );
 
                     if left && right {
-                        break;
+                        break 'search;
                     } else {
                         x = None;
                         y = None;
@@ -715,15 +760,24 @@ struct LAV {
     id: LavID,
     head: Option<VertexID>,
     len: usize,
+    /// Set when a walk of the ring did not return to its head.
+    broken: Cell<bool>,
 }
 
 impl LAV {
     pub fn iter_keys(&self, vs: &Vertices) -> Vec<VertexID> {
         if let Some(head) = self.head {
-            std::iter::successors(Some(head), move |&cur| {
+            // A ring holds each vertex at most once, so a longer walk never closes.
+            let ring: Vec<_> = std::iter::successors(Some(head), move |&cur| {
                 vs[cur.0].next.filter(|&x| x != head)
             })
-            .collect()
+            .take(vs.len() + 1)
+            .collect();
+            if ring.len() > vs.len() {
+                self.broken.set(true);
+                return ring[..vs.len()].to_vec();
+            }
+            ring
         } else {
             vec![]
         }
@@ -760,6 +814,7 @@ impl LAV {
             id: lav_id,
             head,
             len,
+            broken: Cell::new(false),
         });
         lav_id
     }
@@ -771,6 +826,7 @@ impl LAV {
                 id: lav_id,
                 head,
                 len: 0,
+                broken: Cell::new(false),
             };
             for vertex in l.iter_keys(vs) {
                 l.len += 1;
@@ -856,9 +912,35 @@ fn merge_sources(skeleton: &mut Vec<Subtree>) {
 ///
 /// Returns the straight skeleton as a list of "subtrees", which are in the form of (source, height, sinks),
 /// where source is the highest points, height is its height, and sinks are the point connected to the source.
+///
+/// Returns an empty skeleton when [`try_skeleton`] gives up.
 pub fn skeleton(polygon: &[Vec2], holes: &[&[Vec2]]) -> Vec<Subtree> {
+    try_skeleton(polygon, holes).unwrap_or_default()
+}
+
+/// Like [`skeleton`], but reports failure instead of an empty skeleton.
+///
+/// Runs in bounded time and memory for any input: degenerate or self-intersecting polygons that
+/// would send the wavefront into a loop come back as an error.
+pub fn try_skeleton(polygon: &[Vec2], holes: &[&[Vec2]]) -> Result<Vec<Subtree>, SkeletonError> {
+    run(polygon, holes).map(|(output, _)| output)
+}
+
+fn run(polygon: &[Vec2], holes: &[&[Vec2]]) -> Result<(Vec<Subtree>, Stats), SkeletonError> {
     #[cfg(test)]
     println!("beginning skeleton {:?}", polygon);
+
+    let valid = |ring: &[Vec2]| {
+        ring.iter().all(|v| {
+            v.x.is_finite()
+                && v.y.is_finite()
+                && v.x.abs() < MAX_COORD as f32
+                && v.y.abs() < MAX_COORD as f32
+        })
+    };
+    if polygon.len() < 3 || !valid(polygon) || !holes.iter().all(|h| valid(h)) {
+        return Err(SkeletonError::InvalidInput);
+    }
 
     let mut vs = vec![];
     let mut lavs = vec![];
@@ -866,6 +948,12 @@ pub fn skeleton(polygon: &[Vec2], holes: &[&[Vec2]]) -> Vec<Subtree> {
     let mut queue = BinaryHeap::new();
 
     let mut slav = SLAV::new(&mut vs, &mut lavs, polygon, holes);
+    if lavs.iter().any(|l| l.len < 3) {
+        return Err(SkeletonError::InvalidInput);
+    }
+
+    let max_events = EVENTS_PER_VERTEX * vs.len() + BUDGET_SLACK;
+    let max_vertices = VERTICES_PER_VERTEX * vs.len() + BUDGET_SLACK;
 
     for &lav in &slav.lavs {
         for vertex in lavs[lav.0].iter_keys(&vs) {
@@ -875,9 +963,14 @@ pub fn skeleton(polygon: &[Vec2], holes: &[&[Vec2]]) -> Vec<Subtree> {
         }
     }
 
+    let mut popped = 0;
     #[cfg(test)]
     let mut counter = 0;
     while !queue.is_empty() && !slav.lavs.is_empty() {
+        popped += 1;
+        if popped > max_events {
+            return Err(SkeletonError::EventBudget);
+        }
         #[cfg(test)]
         {
             counter += 1;
@@ -923,13 +1016,34 @@ pub fn skeleton(polygon: &[Vec2], holes: &[&[Vec2]]) -> Vec<Subtree> {
             }
         };
 
+        if lavs.iter().any(|l| l.broken.get()) {
+            return Err(SkeletonError::CorruptWavefront);
+        }
+        if vs.len() > max_vertices {
+            return Err(SkeletonError::VertexBudget);
+        }
+
         queue.extend(events.into_iter().map(Reverse));
         output.extend(arc.into_iter());
     }
 
     merge_sources(&mut output);
 
-    output
+    let finite = |v: Vec2| v.x.is_finite() && v.y.is_finite();
+    if !output
+        .iter()
+        .all(|t| t.height.is_finite() && finite(t.source) && t.sinks.iter().all(|&v| finite(v)))
+    {
+        return Err(SkeletonError::CorruptWavefront);
+    }
+
+    Ok((
+        output,
+        Stats {
+            events: popped,
+            vertices: vs.len(),
+        },
+    ))
 }
 
 pub fn faces_from_skeleton(
@@ -1111,6 +1225,293 @@ fn canonicalize_ring(ring: &mut [Vec3], is_roof: bool) {
 mod tests {
     use super::*;
     use ordered_float::OrderedFloat;
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    /// Per-thread heap accounting for the skeleton tests. A runaway allocation hits `HEAP_CAP`
+    /// and fails fast instead of taking the host with it.
+    struct BoundedAlloc;
+
+    const HEAP_CAP: usize = 512 << 20;
+
+    thread_local! {
+        static LIVE: Cell<usize> = const { Cell::new(0) };
+        static PEAK: Cell<usize> = const { Cell::new(0) };
+    }
+
+    // SAFETY: forwards to `System`; the counters are only bookkeeping.
+    unsafe impl GlobalAlloc for BoundedAlloc {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let over = LIVE
+                .try_with(|live| {
+                    let now = live.get() + layout.size();
+                    if now > HEAP_CAP {
+                        return true;
+                    }
+                    live.set(now);
+                    let _ = PEAK.try_with(|peak| peak.set(peak.get().max(now)));
+                    false
+                })
+                .unwrap_or(false);
+            if over {
+                return std::ptr::null_mut();
+            }
+            System.alloc(layout)
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            let _ = LIVE.try_with(|live| live.set(live.get().saturating_sub(layout.size())));
+            System.dealloc(ptr, layout)
+        }
+    }
+
+    #[global_allocator]
+    static ALLOC: BoundedAlloc = BoundedAlloc;
+
+    /// Runs `f` and returns its result with the peak heap it held above its starting point.
+    fn peak_heap<R>(f: impl FnOnce() -> R) -> (R, usize) {
+        let start = LIVE.with(Cell::get);
+        PEAK.with(|peak| peak.set(start));
+        let out = f();
+        (out, PEAK.with(Cell::get) - start)
+    }
+
+    #[test]
+    fn split_event_matching_an_edge_held_by_two_lavs_keeps_the_ring_closed() {
+        // Footprint of the 30 m house at (15967, 6525.5), seed 1052063316. The split event
+        // finds its opposite edge in two lavs; taking the later match joined the vertices
+        // into a ring that never returned to its head, and `iter_keys` collected forever.
+        let poly = [
+            vec2(-8.900793, -11.708179),
+            vec2(3.702797, -11.708179),
+            vec2(3.702797, -6.458436),
+            vec2(6.379321, -6.458436),
+            vec2(6.379321, -4.4443297),
+            vec2(8.900793, -4.4443297),
+            vec2(8.900793, -1.2761087),
+            vec2(6.379321, -1.2761087),
+            vec2(6.379321, -0.14834404),
+            vec2(7.315447, -0.14834404),
+            vec2(7.315447, 7.957962),
+            vec2(6.379321, 7.957962),
+            vec2(6.379321, 11.708179),
+            vec2(-4.8427734, 11.708179),
+            vec2(-4.8427734, 6.374954),
+            vec2(-8.900793, 6.374954),
+        ];
+        let (subtrees, peak) = peak_heap(|| skeleton(&poly, &[]));
+        assert!(peak < 8 << 20, "skeleton held {peak} bytes");
+        assert!(!subtrees.is_empty());
+        assert!(faces_from_skeleton(&poly, &subtrees, false).is_some());
+    }
+
+    /// xorshift64*, enough for reproducible fuzz inputs without a dependency.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn unit(&mut self) -> f32 {
+            (self.next() >> 40) as f32 / (1u64 << 24) as f32
+        }
+
+        fn range(&mut self, a: f32, b: f32) -> f32 {
+            a + self.unit() * (b - a)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// Footprints built like the house generator: a rectangle with random bays pushed out of it.
+    fn house_footprint(rng: &mut Rng) -> Vec<Vec2> {
+        let mut p = crate::Polygon::rect(rng.range(15.0, 20.0), rng.range(20.0, 28.0));
+        for _ in 0..rng.below(5) + 1 {
+            let seg = rng.below(p.len());
+            let origlen = p.segment(seg).vec().mag();
+            if origlen < 8.0 {
+                continue;
+            }
+            let l = rng.range(-0.2, 0.5);
+            let r = rng.range(l + 0.4, l + 1.0);
+            if r <= 1.0 {
+                p.split_segment(seg, r);
+            }
+            let newlen = p.segment(seg).vec().mag();
+            if l >= 0.0 {
+                p.split_segment(seg, l * origlen / newlen);
+                p.extrude(seg + 1, rng.range(1.0, 8.0));
+            } else {
+                p.extrude(seg, rng.range(1.0, 8.0));
+            }
+            p.simplify();
+        }
+        let scale = rng.range(10.0, 40.0) / 40.0;
+        p.0.into_iter().map(|v| v * scale).collect()
+    }
+
+    /// Star-shaped polygon: simple, counter-clockwise, with plenty of reflex corners.
+    fn star(rng: &mut Rng) -> Vec<Vec2> {
+        let n = rng.below(14) + 3;
+        let mut angles: Vec<f32> = (0..n)
+            .map(|_| rng.range(0.0, std::f32::consts::TAU))
+            .collect();
+        angles.sort_by(f32::total_cmp);
+        angles
+            .into_iter()
+            .map(|a| vec2(a.cos(), a.sin()) * rng.range(1.0, 30.0))
+            .collect()
+    }
+
+    /// Rectilinear polygon from a random staircase, so many edges are parallel or collinear.
+    fn staircase(rng: &mut Rng) -> Vec<Vec2> {
+        let steps = rng.below(6) + 1;
+        let mut upper = vec![];
+        let (mut x, mut y) = (0.0, 0.0);
+        for _ in 0..steps {
+            upper.push(vec2(x, y));
+            x += rng.range(1.0, 6.0).round();
+            upper.push(vec2(x, y));
+            y += rng.range(-5.0, 5.0).round();
+        }
+        upper.push(vec2(x, y));
+        let floor = upper.iter().map(|v| v.y).fold(f32::MAX, f32::min) - 3.0;
+        let mut poly = vec![vec2(0.0, floor), vec2(x, floor)];
+        poly.extend(upper.iter().rev());
+        poly.dedup();
+        poly
+    }
+
+    /// Anything goes: random points in random order (self-intersecting), repeated points,
+    /// collinear runs, tiny or huge scales, non-finite coordinates, too few corners.
+    fn degenerate(rng: &mut Rng) -> Vec<Vec2> {
+        let n = rng.below(12);
+        let mut poly: Vec<Vec2> = (0..n)
+            .map(|_| vec2(rng.range(-20.0, 20.0), rng.range(-20.0, 20.0)).round())
+            .collect();
+        for _ in 0..rng.below(4) {
+            if poly.is_empty() {
+                break;
+            }
+            let i = rng.below(poly.len());
+            match rng.below(5) {
+                0 => poly.insert(i, poly[i]),
+                1 => {
+                    let next = poly[(i + 1) % poly.len()];
+                    poly.insert(i + 1, (poly[i] + next) * 0.5);
+                }
+                2 => poly[i] = vec2(f32::NAN, 0.0),
+                3 => poly[i] = vec2(f32::INFINITY, 1.0),
+                _ => poly[i] *= 1e6,
+            }
+        }
+        let scale = [1.0, 1e-6, 1e-3, 1e3, 1e5][rng.below(5)];
+        poly.into_iter().map(|v| v * scale).collect()
+    }
+
+    /// Heap an input may hold while being skeletonised: linear in the corner count.
+    /// A ring of `n` corners needs a few hundred bytes per wavefront vertex and the vertex
+    /// count is capped at `VERTICES_PER_VERTEX * n`; the bound leaves an order of magnitude on top.
+    fn heap_bound(n: usize) -> usize {
+        1 << 20 | (n.max(1) * (64 << 10))
+    }
+
+    fn assert_bounded(name: &str, poly: &[Vec2]) -> Option<Stats> {
+        let (result, peak) = peak_heap(|| std::panic::catch_unwind(|| run(poly, &[])));
+        assert!(
+            peak <= heap_bound(poly.len()),
+            "{name}: skeleton held {peak} bytes for {poly:?}"
+        );
+        let outcome = result.unwrap_or(Err(SkeletonError::CorruptWavefront));
+        let stats = outcome.ok()?.1;
+        let n = poly.len();
+        assert!(
+            stats.events <= EVENTS_PER_VERTEX * n + BUDGET_SLACK,
+            "{name}: {poly:?}"
+        );
+        assert!(
+            stats.vertices <= VERTICES_PER_VERTEX * n + BUDGET_SLACK,
+            "{name}: {poly:?}"
+        );
+        Some(stats)
+    }
+
+    fn fuzz(name: &str, seed: u64, cases: usize, gen: fn(&mut Rng) -> Vec<Vec2>) -> (usize, usize) {
+        let mut rng = Rng(seed);
+        let mut ok = 0;
+        let mut worst = 0;
+        for _ in 0..cases {
+            let poly = gen(&mut rng);
+            if let Some(stats) = assert_bounded(name, &poly) {
+                ok += 1;
+                worst = worst.max(stats.events * 100 / poly.len().max(1));
+            }
+        }
+        std::println!("{name}: {ok}/{cases} skeletons, worst {worst}% events per corner");
+        (ok, worst)
+    }
+
+    #[test]
+    fn house_footprints_finish_within_the_budget() {
+        let (ok, worst) = fuzz("house", 0x5eed_0001, 3000, house_footprint);
+        // Ordinary footprints are what the generator feeds in: nearly all must succeed, with
+        // far fewer events than the cap allows.
+        assert!(
+            ok >= 2900,
+            "only {ok}/3000 house footprints produced a skeleton"
+        );
+        assert!(
+            worst < EVENTS_PER_VERTEX * 100 / 4,
+            "worst {worst}% events per corner"
+        );
+    }
+
+    #[test]
+    fn star_and_staircase_polygons_finish_within_the_budget() {
+        fuzz("star", 0x5eed_0002, 3000, star);
+        fuzz("staircase", 0x5eed_0003, 3000, staircase);
+    }
+
+    #[test]
+    fn degenerate_polygons_finish_within_the_budget() {
+        fuzz("degenerate", 0x5eed_0004, 6000, degenerate);
+    }
+
+    #[test]
+    fn unusable_input_is_rejected_without_work() {
+        let nan = vec2(f32::NAN, 0.0);
+        let square = [
+            vec2(0.0, 0.0),
+            vec2(1.0, 0.0),
+            vec2(1.0, 1.0),
+            vec2(0.0, 1.0),
+        ];
+        assert_eq!(
+            try_skeleton(&[], &[]).unwrap_err(),
+            SkeletonError::InvalidInput
+        );
+        assert_eq!(
+            try_skeleton(&square[..2], &[]).unwrap_err(),
+            SkeletonError::InvalidInput
+        );
+        assert_eq!(
+            try_skeleton(&[square[0], square[1], nan], &[]).unwrap_err(),
+            SkeletonError::InvalidInput
+        );
+        let same = [vec2(3.0, 3.0); 5];
+        assert_eq!(
+            try_skeleton(&same, &[]).unwrap_err(),
+            SkeletonError::InvalidInput
+        );
+        assert!(skeleton(&same, &[]).is_empty());
+        assert!(try_skeleton(&square, &[&same]).is_err());
+    }
 
     #[test]
     fn test_weird() {

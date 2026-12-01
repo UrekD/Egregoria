@@ -1,4 +1,4 @@
-use geom::skeleton::{faces_from_skeleton, skeleton};
+use geom::skeleton::{faces_from_skeleton, try_skeleton};
 use geom::{minmax, vec2, Intersect, LinearColor, Polygon, Segment, Shape, Vec2, Vec3, AABB};
 use ordered_float::OrderedFloat;
 use serde::{Deserialize, Serialize};
@@ -27,9 +27,17 @@ impl ColoredMesh {
     }
 }
 
+/// Footprints tried per house before settling for the plain hip roof. A failed skeleton or a
+/// rejected roof just means another seed; sixty-four misses in a row means something is wrong
+/// with the input and the lot should still get a building.
+const MAX_ROOF_ATTEMPTS: u64 = 64;
+
 pub fn gen_exterior_house(size: f32, seed: u64) -> (ColoredMesh, Vec2) {
     let mut retry_cnt = 0;
     'retry: loop {
+        if retry_cnt >= MAX_ROOF_ATTEMPTS {
+            return gen_fallback_house(size);
+        }
         let mut ri = 0.0;
         let realseed = ((retry_cnt << 32) + seed) as f32;
         let mut gen_range = |a, b| -> f32 {
@@ -88,7 +96,7 @@ pub fn gen_exterior_house(size: f32, seed: u64) -> (ColoredMesh, Vec2) {
         // have to catch because the algorithm for skeleton might fail and is quite complicated
         let (skeleton, (faces, contour)) = unwrap_or!(
             catch_unwind(|| {
-                let skeleton = skeleton(p.as_slice(), &[]);
+                let skeleton = try_skeleton(p.as_slice(), &[]).ok()?;
                 let faces = faces_from_skeleton(p.as_slice(), &skeleton, merge_triangles)?;
                 Some((skeleton, faces))
             })
@@ -135,51 +143,77 @@ pub fn gen_exterior_house(size: f32, seed: u64) -> (ColoredMesh, Vec2) {
             continue 'retry
         );
 
-        let mut roofs = ColoredMesh::default();
-        let roof_col = LinearColor::from(crate::colors().roof_col);
-
         let height = 4.0 + gen_range(0.0, 2.0);
 
-        for mut face in faces {
-            if face.len() < 3 {
-                continue 'retry;
-            }
-            for v in &mut face {
-                v.z += height;
-            }
-            roofs.faces.push((face, roof_col));
-        }
-
-        if contour.len() < 4 {
-            continue 'retry;
-        }
-
-        let mut walls = Vec::with_capacity(contour.len());
-
-        for (a, b, c) in geom::skeleton::window(&contour) {
-            let ba = (a - b).normalize().xy();
-            let bc = (c - b).normalize().xy();
-
-            let mut d = (ba + bc).try_normalize().unwrap_or_default();
-
-            if ba.perp_dot(bc) > 0.0 {
-                d = -d;
-            }
-
-            if d.is_close(Vec2::ZERO, 0.1) {
-                d = ba.perpendicular();
-            }
-
-            walls.push(b + d.z0() * 0.8 + Vec3::z(height));
-        }
-
-        for (&a, &b, _) in geom::skeleton::window(&walls) {
-            let face = vec![a, b, b.xy().z0(), a.xy().z0()];
-            roofs.faces.push((face, crate::colors().house_col.into()));
-        }
+        let roofs = unwrap_or!(house_mesh(faces, &contour, height), continue 'retry);
 
         return (roofs, lowest_segment.middle());
     }
+}
+
+/// A plain hip roof over a rectangle, for when no generated footprint could be roofed.
+fn gen_fallback_house(size: f32) -> (ColoredMesh, Vec2) {
+    let (w, h) = (size * 0.45, size * 0.6);
+    let (hw, hh) = (w * 0.5, h * 0.5);
+    let rise = hw;
+    let c = |x: f32, y: f32| vec2(x, y).z0();
+    let ridge = |y: f32| Vec3::new(0.0, y, rise);
+    let faces = vec![
+        vec![c(-hw, -hh), c(hw, -hh), ridge(-hh + hw)],
+        vec![c(hw, -hh), c(hw, hh), ridge(hh - hw), ridge(-hh + hw)],
+        vec![c(hw, hh), c(-hw, hh), ridge(hh - hw)],
+        vec![c(-hw, hh), c(-hw, -hh), ridge(-hh + hw), ridge(hh - hw)],
+    ];
+    // Clockwise, like the contour of a skeleton roof.
+    let contour = [c(-hw, -hh), c(-hw, hh), c(hw, hh), c(hw, -hh)];
+    let mesh = house_mesh(faces, &contour, 4.0).unwrap_or_default();
+    (mesh, vec2(0.0, -hh))
+}
+
+/// Roof faces plus the walls under them. `None` if the roof is degenerate.
+fn house_mesh(faces: Vec<Vec<Vec3>>, contour: &[Vec3], height: f32) -> Option<ColoredMesh> {
+    let mut roofs = ColoredMesh::default();
+    let roof_col = LinearColor::from(crate::colors().roof_col);
+
+    for mut face in faces {
+        if face.len() < 3 {
+            return None;
+        }
+        for v in &mut face {
+            v.z += height;
+        }
+        roofs.faces.push((face, roof_col));
+    }
+
+    if contour.len() < 4 {
+        return None;
+    }
+
+    let mut walls = Vec::with_capacity(contour.len());
+
+    for (a, b, c) in geom::skeleton::window(contour) {
+        let ba = (a - b).normalize().xy();
+        let bc = (c - b).normalize().xy();
+
+        let mut d = (ba + bc).try_normalize().unwrap_or_default();
+
+        if ba.perp_dot(bc) > 0.0 {
+            d = -d;
+        }
+
+        if d.is_close(Vec2::ZERO, 0.1) {
+            d = ba.perpendicular();
+        }
+
+        walls.push(b + d.z0() * 0.8 + Vec3::z(height));
+    }
+
+    for (&a, &b, _) in geom::skeleton::window(&walls) {
+        let face = vec![a, b, b.xy().z0(), a.xy().z0()];
+        roofs.faces.push((face, crate::colors().house_col.into()));
+    }
+
+    Some(roofs)
 }
 
 ///  XXXXX   
@@ -247,3 +281,58 @@ impl HGrid {
 }
 */
 //fn gen_house
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_house(mesh: &ColoredMesh, door: Vec2) {
+        assert!(mesh.faces.len() >= 5, "roof and walls expected");
+        assert!(door.is_finite());
+        for (face, _) in &mesh.faces {
+            assert!(face.len() >= 3);
+            assert!(face
+                .iter()
+                .all(|v| v.x.is_finite() && v.y.is_finite() && v.z.is_finite()));
+        }
+    }
+
+    #[test]
+    fn lot_whose_footprint_broke_the_skeleton_gets_a_house() {
+        let _test = crate::tests::TestCtx::new_fast();
+        // The 30 m lot at (15967, 6525.5) asked the roof skeleton for gigabytes.
+        let seed = common::rand::rand2(15967.0, 6525.5).to_bits() as u64;
+        let (mesh, door) = gen_exterior_house(30.0, seed);
+        assert_house(&mesh, door);
+    }
+
+    #[test]
+    fn fallback_house_is_a_hip_roof_on_its_footprint() {
+        let _test = crate::tests::TestCtx::new_fast();
+        let (mesh, door) = gen_fallback_house(30.0);
+        assert_house(&mesh, door);
+        // Four roof faces, four walls.
+        assert_eq!(mesh.faces.len(), 8);
+        for (face, _) in &mesh.faces[..4] {
+            let area: f32 = geom::skeleton::window(face)
+                .map(|(_, a, b)| a.x * b.y - b.x * a.y)
+                .sum();
+            assert!(area > 0.0, "roof face is not counter-clockwise: {face:?}");
+        }
+        let bbox = mesh.bbox();
+        assert!(bbox.size().x < 30.0 && bbox.size().y < 30.0);
+        assert!(bbox.contains(door));
+    }
+
+    #[test]
+    fn house_generation_finishes_for_many_seeds_and_sizes() {
+        let _test = crate::tests::TestCtx::new_fast();
+        for size in [12.0, 20.0, 30.0, 40.0, 60.0] {
+            for i in 0..400u32 {
+                let seed = common::rand::rand2(size, i as f32).to_bits() as u64;
+                let (mesh, door) = gen_exterior_house(size, seed);
+                assert_house(&mesh, door);
+            }
+        }
+    }
+}
