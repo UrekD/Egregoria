@@ -1702,6 +1702,9 @@ fn movement_reaches_lane(lane: &Lane, from: Vec3, to: Vec3) -> bool {
     if from_dist2 <= half_width * half_width {
         return true;
     }
+    if from == to {
+        return false;
+    }
     // Every point of the movement is within its length of the start. A start
     // farther than that from the lane cannot reach it. The margin covers rounding.
     let reach = half_width + from.distance(to) + 1.0;
@@ -1710,9 +1713,6 @@ fn movement_reaches_lane(lane: &Lane, from: Vec3, to: Vec3) -> bool {
     }
     if within_lane(lane, to) {
         return true;
-    }
-    if from == to {
-        return false;
     }
     let movement = Segment3::new(from, to);
     let along_movement = movement.vec();
@@ -1790,7 +1790,8 @@ fn update_itineraries<const DRIVEWAYS: bool>(
     throughput.begin_tick(map, tick);
     let mut remaining_egress_checks = MAX_EGRESS_CHECKS_PER_TICK;
     let mut checked_clear = Vec::new();
-    if map.needs_junction_entry_checks() {
+    let checks_entries = map.needs_junction_entry_checks();
+    if checks_entries {
         world.humans.edit_active(HumanWork::Itinerary, |id, human| {
             if remaining_egress_checks != 0
                 && human.location == Location::Outside
@@ -1869,14 +1870,16 @@ fn update_itineraries<const DRIVEWAYS: bool>(
                 }
             }
         });
-        let mut admission = user.map(|user| MovementAdmission {
-            frame: &mut junction_frame,
-            state: &mut junction_state,
-            user,
-            hold: None,
-            observe_discharge: observing && matches!(user.owner, EntryOwner::Vehicle(_)),
-            discharged: None,
-        });
+        let mut admission = user
+            .filter(|_| checks_entries || observing)
+            .map(|user| MovementAdmission {
+                frame: &mut junction_frame,
+                state: &mut junction_state,
+                user,
+                hold: None,
+                observe_discharge: observing && matches!(user.owner, EntryOwner::Vehicle(_)),
+                discharged: None,
+            });
         let mut driveway_held = false;
         let driveway = user.filter(|_| DRIVEWAYS).map(|user| DrivewayMovement {
             traffic: driveways,

@@ -26,6 +26,7 @@ pub mod road_throughput;
 pub use road_throughput::{RoadThroughput, RoadUserKind};
 pub mod testing_vehicles;
 pub mod traffic_metrics;
+mod traffic_neighbours;
 pub mod train;
 mod vehicle;
 
