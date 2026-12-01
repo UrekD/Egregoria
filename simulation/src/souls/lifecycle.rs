@@ -2,7 +2,7 @@ use crate::economy::cargo::{
     cancel_removed, stored_items, CargoBook, CargoRemoval, Endpoint, FreightFailure, FreightTrace,
     LoadId,
 };
-use geom::Vec3;
+use geom::{Transform, Vec3};
 use itertools::Itertools;
 use prototypes::{GameTime, GoodsCompanyID, ItemID, TICKS_PER_HOUR};
 use serde::{Deserialize, Serialize};
@@ -202,6 +202,22 @@ fn remove_site_inner(sim: &mut Simulation, id: BuildingID) -> bool {
     let Some(building) = removed else {
         return false;
     };
+    finish_site_removal(sim, building, was_external_target);
+    true
+}
+
+/// Placement has authorized removal of every site and settled its parking claims.
+pub(crate) fn remove_prepared_site(sim: &mut Simulation, id: BuildingID) {
+    let was_external_target = sim.map().external_train_stations.first() == Some(&id);
+    let building = sim
+        .map_mut()
+        .clear_prepared_building(id)
+        .expect("prepared placement clearance contains a live site");
+    finish_site_removal(sim, building, was_external_target);
+}
+
+fn finish_site_removal(sim: &mut Simulation, building: Building, was_external_target: bool) {
+    let id = building.id;
     super::service_dispatch::release_station(sim, id);
     super::events::remove_incident(sim, id);
     super::demolition::forget_site(sim, id);
@@ -210,7 +226,6 @@ fn remove_site_inner(sim: &mut Simulation, id: BuildingID) -> bool {
         .remove_empty(id, &mut sim.write::<ParkingManagement>());
     residence::on_building_removed(sim, id);
     remove_building(sim, building, was_external_target, None);
-    true
 }
 
 fn remove_building(
@@ -1224,6 +1239,87 @@ fn truck_company(sim: &Simulation, truck: VehicleID) -> Option<CompanyID> {
         .find_map(|(id, company)| company.comp.trucks.contains(&truck).then_some(id))
 }
 
+/// Keep an edited return assigned to its fleet and settle it at the depot if
+/// the route or the depot's curb is gone.
+pub(crate) fn reanchor_truck_return(
+    sim: &mut Simulation,
+    truck: VehicleID,
+    try_route: bool,
+) -> bool {
+    let Some(company) = truck_company(sim, truck) else {
+        return false;
+    };
+    let site = sim.world.companies[company].comp.building;
+    let map = sim.map();
+    let Some(door) = map.get(site).map(|building| building.door_pos) else {
+        return false;
+    };
+    let vehicle = &sim.world.vehicles[truck];
+    let trans = vehicle.trans;
+    let spot = sim
+        .write::<ParkingManagement>()
+        .reserve_near(door, &map)
+        .ok();
+    let on_live_lane = try_route
+        && map
+            .nearest_lane(trans.pos, crate::map::LaneKind::Driving, Some(5.0))
+            .and_then(|lane| map.get(lane))
+            .is_some_and(|lane| lane.points.project_dist2(trans.pos) <= 4.0);
+    let route = on_live_lane
+        .then(|| {
+            let target = spot.as_ref()?.park_pos(&map)?;
+            Itinerary::route(
+                sim.read::<GameTime>().tick,
+                trans.pos,
+                target,
+                &map,
+                PathKind::Vehicle,
+            )
+        })
+        .flatten();
+    let pose = spot
+        .as_ref()
+        .and_then(|spot| spot.get(&map.parking))
+        .map(|bay| bay.trans);
+    drop(map);
+    match (spot, route, pose) {
+        (Some(spot), Some(route), _) => {
+            let actor = &mut sim.world.vehicles[truck];
+            let old = std::mem::replace(
+                &mut actor.vehicle.state,
+                VehicleState::ReturningToDepot {
+                    spot,
+                    stopped_ticks: 0,
+                },
+            );
+            if let VehicleState::ReturningToDepot { spot, .. } = old {
+                sim.resources.write::<ParkingManagement>().free(spot);
+            }
+            actor.it = route;
+        }
+        (Some(spot), None, Some(pose)) => {
+            crate::transportation::park_edited_vehicle(
+                sim,
+                truck,
+                pose,
+                VehicleState::Parked(spot),
+            );
+        }
+        (spot, _, _) => {
+            if let Some(spot) = spot {
+                sim.write::<ParkingManagement>().free(spot);
+            }
+            crate::transportation::park_edited_vehicle(
+                sim,
+                truck,
+                Transform::new_dir(door, trans.dir),
+                VehicleState::ParkedAtDepot,
+            );
+        }
+    }
+    true
+}
+
 pub(crate) fn abort_freight_trip(
     sim: &mut Simulation,
     driver: HumanID,
@@ -1454,6 +1550,49 @@ fn cancel_trip(
     human.router.cancel_route(parking);
     human.it = Itinerary::NONE;
     human.decision = Default::default();
+}
+
+/// End transport interrupted by demolition and restore the person's occupancy.
+pub(crate) fn settle_transport_edit(sim: &mut Simulation, id: HumanID, fallback: Vec3) {
+    let (world, resources) = sim.world_res();
+    let home = world.humans.get(id).and_then(|human| {
+        let house = human.home.house;
+        resources
+            .read::<Map>()
+            .get(house)
+            .map(|building| (house, building.door_pos))
+    });
+    world.edit_human(id, |human| {
+        cancel_trip(
+            id,
+            human,
+            resources,
+            &mut resources.write::<ParkingManagement>(),
+        );
+        if let Location::Building(previous) = human.location {
+            if home.is_some_and(|(house, _)| house == previous) {
+                return;
+            }
+            resources
+                .write::<BuildingInfos>()
+                .get_out(previous, SoulID::Human(id));
+        }
+        if let Some((house, door)) = home {
+            if let Some(collider) = human.collider.take() {
+                resources
+                    .write::<TransportGrid>()
+                    .remove_maintain(collider.0);
+            }
+            human.location = Location::Building(house);
+            human.trans.pos = door;
+            human.speed.0 = 0.0;
+            resources
+                .write::<BuildingInfos>()
+                .get_in(house, SoulID::Human(id));
+        } else {
+            move_outside(human, fallback, resources);
+        }
+    });
 }
 
 fn detach_transit_vehicle(sim: &mut Simulation, id: VehicleID, position: Vec3) {

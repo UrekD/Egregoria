@@ -1489,19 +1489,6 @@ impl BuildingParking {
         self.surface_roads.contains_key(&road)
     }
 
-    /// A car is entering, leaving or on its way to an entrance on `road`.
-    pub(crate) fn road_in_flight(&self, road: RoadID) -> bool {
-        self.mouths.get(&road).is_some_and(|mouths| {
-            mouths.iter().any(|&(_, id)| {
-                self.motions.contains_key(&id)
-                    || self
-                        .sites
-                        .get(&id)
-                        .is_some_and(|site| !site.held.is_empty())
-            })
-        })
-    }
-
     /// Some entrance on `road` lies within `radius_cm` of `station_cm`.
     pub(crate) fn entrance_within(&self, road: RoadID, station_cm: u32, radius_cm: u32) -> bool {
         let first = station_cm.saturating_sub(radius_cm);
@@ -1636,6 +1623,55 @@ impl BuildingParking {
         Ok(())
     }
 
+    /// Cancel an egress whose saved route can no longer be loaded. The car
+    /// still owns its original stall until the maneuver finishes.
+    pub(crate) fn unwind_invalid_departures(
+        &mut self,
+        map: &Map,
+        world: &mut World,
+        grid: &mut TransportGrid,
+    ) -> Vec<(HumanID, Vec3)> {
+        let invalid: Vec<_> = self
+            .motions
+            .iter()
+            .filter_map(|(&id, motion)| {
+                let route = motion.departure.as_ref()?;
+                let site = &self.sites[&id];
+                let slot = site.occupied[&motion.car];
+                (!route.valid(map) || route.origin() != site.layout.access(slot).1).then_some(id)
+            })
+            .collect();
+        let mut interrupted = Vec::with_capacity(invalid.len());
+        for id in invalid {
+            let motion = self.motions.remove(&id).unwrap();
+            let site = &self.sites[&id];
+            let slot = site.occupied[&motion.car];
+            let actor = &mut world.vehicles[motion.car];
+            if let Some(collider) = actor.collider.take() {
+                grid.remove_maintain(collider.0);
+            }
+            actor.trans = site.layout.path(slot).into.pose(MOTION_TICKS);
+            actor.it = Itinerary::at_driveway(DrivewayPhase::Stored);
+            actor.vehicle.state = VehicleState::ParkedAtDepot;
+            actor.speed.0 = 0.0;
+            let driver = self.parked[&motion.car].driver;
+            interrupted.push((driver, site.layout.door));
+            self.release_arrival(motion.car);
+            self.searches.remove(&driver);
+        }
+        interrupted
+    }
+
+    pub(crate) fn held_access(&self, car: VehicleID) -> Option<DirectedEndpoint> {
+        let site = self.sites.get(&self.arrivals.get(&car)?.site)?;
+        Some(site.layout.access(*site.held.get(&car)?).0)
+    }
+
+    pub(crate) fn stored_access(&self, car: VehicleID) -> Option<DirectedEndpoint> {
+        let site = self.sites.get(&self.parked_at(car)?)?;
+        Some(site.layout.access(*site.occupied.get(&car)?).1)
+    }
+
     pub(crate) fn retire_invalidated_vacant(
         &mut self,
         map: &mut Map,
@@ -1672,6 +1708,8 @@ impl BuildingParking {
         map: &mut Map,
         junctions: &BTreeSet<crate::map::IntersectionID>,
         parking: &mut ParkingManagement,
+        world: &mut World,
+        grid: &mut TransportGrid,
     ) {
         let mut stale = BTreeSet::new();
         for (&road, mouths) in &self.mouths {
@@ -1700,13 +1738,17 @@ impl BuildingParking {
             }
         }
         let mut lost = BTreeSet::new();
+        let mut moved = false;
         for id in stale {
             if matches!(
                 self.sites[&id].layout.kind,
                 BuildingParkingKind::SurfaceLot(_)
             ) {
                 match self.rebased_surface(map, parking, id) {
-                    Some((pad, layout)) => self.replace_surface(map, id, pad, layout, parking),
+                    Some((pad, layout)) => {
+                        self.replace_surface(map, id, pad, layout, parking);
+                        moved |= self.align_layout_actors(id, world, grid);
+                    }
                     None => {
                         lost.insert(self.sites[&id].layout.anchor.road);
                     }
@@ -1714,7 +1756,10 @@ impl BuildingParking {
                 continue;
             }
             match self.rebased(map, parking, id) {
-                Some(layout) => self.replace_layout(id, layout, parking),
+                Some(layout) => {
+                    self.replace_layout(id, layout, parking);
+                    moved |= self.align_layout_actors(id, world, grid);
+                }
                 None => {
                     lost.insert(self.sites[&id].layout.anchor.road);
                 }
@@ -1728,6 +1773,46 @@ impl BuildingParking {
                 }
             }
         }
+        if moved {
+            grid.maintain_deterministic();
+        }
+    }
+
+    fn align_layout_actors(
+        &self,
+        id: BuildingID,
+        world: &mut World,
+        grid: &mut TransportGrid,
+    ) -> bool {
+        let site = &self.sites[&id];
+        let motion = self.motions.get(&id);
+        let occupants = site.occupied.iter().map(|(&car, &slot)| {
+            let path = site.layout.path(slot);
+            let at = motion.filter(|motion| motion.car == car).map_or_else(
+                || path.into.pose(MOTION_TICKS),
+                |motion| path.out.pose(motion.tick),
+            );
+            (car, at)
+        });
+        let entering = motion
+            .filter(|motion| motion.departure.is_none())
+            .map(|motion| {
+                let path = site.layout.path(site.held[&motion.car]);
+                (motion.car, path.into.pose(motion.tick))
+            });
+        let mut moved = false;
+        for (car, at) in occupants.chain(entering) {
+            if let Some(actor) = world
+                .vehicles
+                .get_mut(car)
+                .filter(|actor| actor.trans != at)
+            {
+                actor.trans = at;
+                sync_actor(grid, actor);
+                moved |= actor.collider.is_some();
+            }
+        }
+        moved
     }
 
     /// The surface lot `id` hung on the roads that now carry its frontage, entrances and gate,

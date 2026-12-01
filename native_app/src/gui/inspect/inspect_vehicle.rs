@@ -723,7 +723,9 @@ fn rail_trip(sim: &Simulation, map: &Map, id: TrainID, details: bool) -> Option<
 fn road_state(sim: &Simulation, map: &Map, id: VehicleID) -> String {
     let vehicle = sim.get(id).unwrap();
     match vehicle.vehicle.state {
-        VehicleState::Parked(_) | VehicleState::ParkedAtDepot => return "Parked".into(),
+        VehicleState::Parked(_) | VehicleState::ParkedAtDepot | VehicleState::ParkedOffRoad => {
+            return "Parked".into()
+        }
         VehicleState::Panicking(_) => return "Stuck · Gridlock recovery".into(),
         VehicleState::RoadToPark(_, _, _) => return "Parking".into(),
         VehicleState::Driving | VehicleState::ReturningToDepot { .. } => {}

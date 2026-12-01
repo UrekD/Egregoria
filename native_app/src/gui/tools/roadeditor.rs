@@ -3,6 +3,8 @@ use crate::inputmap::{InputAction, InputMap};
 use crate::rendering::immediate::ImmediateDraw;
 use crate::uiworld::UiWorld;
 use geom::Color;
+use prototypes::Money;
+use simulation::economy::Government;
 use simulation::map::{IntersectionID, LightPolicy, TurnPolicy};
 use simulation::map::{ProjectFilter, ProjectKind, TurnKind};
 use simulation::world_command::{ActionPreview, Rejection, WorldCommand};
@@ -24,7 +26,31 @@ pub struct RoadEditorResource {
     pub confirm_placement: bool,
     pub cancel_placement: bool,
     placement_revision: Option<(u64, u64, u64, u64, usize)>,
-    awaiting_ring: Option<(IntersectionID, Option<simulation::map::RoundaboutPolicy>)>,
+    placement_balance: Money,
+    awaiting_ring: Option<(usize, WorldCommand)>,
+}
+
+fn roundabout_request(
+    command: &WorldCommand,
+) -> Option<(
+    IntersectionID,
+    TurnPolicy,
+    LightPolicy,
+    Option<(bool, Option<u64>)>,
+)> {
+    match *command {
+        WorldCommand::MapConvertRoundabout {
+            inter,
+            turn,
+            light,
+            force,
+            quote,
+        } => Some((inter, turn, light, Some((force, quote)))),
+        WorldCommand::MapUpdateIntersectionPolicy { inter, turn, light } => {
+            Some((inter, turn, light, None))
+        }
+        _ => None,
+    }
 }
 
 /// RoadEditor tool
@@ -106,9 +132,17 @@ pub fn roadeditor(sim: &Simulation, uiworld: &UiWorld) {
     let Some(inter) = map.get(interc.id) else {
         return;
     };
-    let applied = state.awaiting_ring.is_some_and(|(id, previous)| {
-        id == inter.id && previous != inter.turn_policy.roundabout
+    let outcome = state.awaiting_ring.as_ref().and_then(|(index, command)| {
+        let expected = roundabout_request(command);
+        uiworld
+            .received_commands()
+            .placement(*index, |command| roundabout_request(command) == expected)
     });
+    let applied = outcome.is_some_and(|outcome| outcome.is_ok());
+    if let Some(Err(_)) = outcome {
+        state.awaiting_ring = None;
+        state.dirty = true;
+    }
     if std::mem::take(&mut state.cancel_placement) || applied {
         interc.turn_policy = inter.turn_policy;
         interc.light_policy = inter.light_policy;
@@ -117,15 +151,22 @@ pub fn roadeditor(sim: &Simulation, uiworld: &UiWorld) {
         state.awaiting_ring = None;
         state.dirty = false;
     }
+    if state.awaiting_ring.is_some() {
+        return;
+    }
     let confirm = std::mem::take(&mut state.confirm_placement);
     let changing_ring = state
         .inspect
         .as_ref()
         .is_some_and(|draft| draft.turn_policy.roundabout != inter.turn_policy.roundabout);
     let revision = map.road_preview_revision();
+    let balance = sim.read::<Government>().money;
     let force = inp.act.contains(&InputAction::PrecisionRoad);
-    let refresh =
-        state.dirty || state.placement_revision != Some(revision) || state.force_placement != force;
+    let refresh = state.dirty
+        || state.placement_revision != Some(revision)
+        || state.force_placement != force
+        || (matches!(state.placement, Some(Err(Rejection::InsufficientFunds)))
+            && state.placement_balance != balance);
     if changing_ring && (refresh || confirm) {
         let mut command = if interc.turn_policy.roundabout.is_some() {
             WorldCommand::MapConvertRoundabout {
@@ -154,9 +195,9 @@ pub fn roadeditor(sim: &Simulation, uiworld: &UiWorld) {
             if let WorldCommand::MapConvertRoundabout { quote, .. } = &mut command {
                 *quote = approved.roundabout_quote;
             }
+            state.awaiting_ring = Some((commands.as_ref().len(), command.clone()));
             commands.push(command);
             state.placement = None;
-            state.awaiting_ring = Some((inter.id, inter.turn_policy.roundabout));
         } else {
             state.placement = Some(if confirm {
                 command.preview(sim)
@@ -165,6 +206,7 @@ pub fn roadeditor(sim: &Simulation, uiworld: &UiWorld) {
             });
         }
         state.placement_revision = Some(revision);
+        state.placement_balance = balance;
         state.force_placement = force;
         state.dirty = false;
     } else if !changing_ring && state.dirty {
@@ -186,12 +228,8 @@ pub fn roadeditor(sim: &Simulation, uiworld: &UiWorld) {
         let Some(preview) = &action.junction_placement else {
             return;
         };
+        crate::gui::notifications::draw_placement_clearance(sim, &mut imm_draw, &action.clearance);
         let color = if state.force_placement {
-            crate::gui::notifications::draw_placement_clearance(
-                sim,
-                &mut imm_draw,
-                &action.clearance,
-            );
             simulation::colors().gui_danger
         } else {
             simulation::colors().gui_primary
@@ -217,6 +255,139 @@ mod tests {
     use scenarios::ScenarioCtx;
     use simulation::map::{LanePatternBuilder, MapProject};
     use simulation::SimulationOptions;
+
+    #[test]
+    fn edits_ux_roundabout_retries_a_refused_apply_when_funds_change() {
+        use crate::sim_thread::{AppliedBatch, BatchId, Boundary};
+        use crate::uiworld::ReceivedCommands;
+        use geom::{vec2, Vec2, OBB};
+        use prototypes::{BuildingGen, Money};
+        use simulation::economy::Government;
+        use simulation::map::{BuildingKind, RoundaboutPolicy};
+        use simulation::world_command::CommandOutcomes;
+
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let mut ctx = ScenarioCtx::new(SimulationOptions {
+            terrain_size: 4,
+            preset: simulation::MapPreset::Flat,
+            ..SimulationOptions::LEGACY
+        });
+        let (selection, house) = {
+            let mut map = ctx.sim.write::<simulation::map::Map>();
+            let ground = |point: Vec2, map: &simulation::map::Map| {
+                MapProject::ground(point.z(map.environment().height(point).unwrap()))
+            };
+            let center = vec2(1500.0, 1500.0);
+            let pattern = LanePatternBuilder::default().build();
+            let east = ground(center + Vec2::X * 150.0, &map);
+            let center_ground = ground(center, &map);
+            let (id, _) = map
+                .make_connection(east, center_ground, None, &pattern)
+                .unwrap();
+            let center_project = MapProject {
+                pos: map.get(id).unwrap().pos,
+                kind: ProjectKind::Intersection(id),
+            };
+            for dir in [Vec2::Y, -Vec2::X, -Vec2::Y] {
+                let end = ground(center + dir * 150.0, &map);
+                map.make_connection(center_project, end, None, &pattern)
+                    .unwrap();
+            }
+            let house = map
+                .build_special_building(
+                    &OBB::new(center + vec2(12., 12.), Vec2::X, 4., 4.),
+                    BuildingKind::House,
+                    BuildingGen::NoWalkway {
+                        door_pos: Vec2::ZERO,
+                    },
+                    None,
+                    None,
+                )
+                .unwrap();
+            let joint = map.get(id).unwrap();
+            let mut turn_policy = joint.turn_policy;
+            turn_policy.roundabout = Some(RoundaboutPolicy {
+                radius: RoundaboutPolicy::min_radius(4).unwrap(),
+            });
+            (
+                IntersectionComponent {
+                    id,
+                    turn_policy,
+                    light_policy: joint.light_policy,
+                },
+                house,
+            )
+        };
+        ctx.sim
+            .write::<simulation::map_dynamic::BuildingInfos>()
+            .insert(house);
+        let uiw = UiWorld::with_defaults();
+        *uiw.write::<Tool>() = Tool::RoadEditor;
+        uiw.write::<InputMap>()
+            .act
+            .insert(InputAction::PrecisionRoad);
+        {
+            let mut state = uiw.write::<RoadEditorResource>();
+            state.inspect = Some(selection);
+            state.dirty = true;
+        }
+        let funds = ctx.sim.read::<Government>().money;
+        roadeditor(&ctx.sim, &uiw);
+        assert!(matches!(
+            uiw.read::<RoadEditorResource>().placement,
+            Some(Ok(_))
+        ));
+        uiw.write::<RoadEditorResource>().confirm_placement = true;
+        roadeditor(&ctx.sim, &uiw);
+        let commands = std::mem::take(&mut *uiw.commands());
+        assert_eq!(commands.as_ref().len(), 1);
+        let revision = ctx.sim.map().road_preview_revision();
+        ctx.sim.write::<Government>().money = Money::ZERO;
+        ctx.sim.apply_commands(commands.iter());
+        let outcomes = ctx.sim.read::<CommandOutcomes>();
+        let rejections = outcomes.rejections_for(0);
+        assert!(matches!(rejections, [(_, Rejection::InsufficientFunds)]));
+        let id = BatchId {
+            generation: 1,
+            sequence: 1,
+        };
+        uiw.write::<ReceivedCommands>().receive(&AppliedBatch {
+            id,
+            boundary: Boundary {
+                generation: 1,
+                completed_step: 0,
+                last_batch: Some(id),
+                tick: ctx.sim.get_tick(),
+            },
+            advanced: false,
+            outcome_sequence: outcomes.batch_seq(),
+            accepted_indices: outcomes.accepted.clone(),
+            rejections: rejections
+                .iter()
+                .map(|&(command, reason)| (0, command, reason))
+                .collect(),
+            link_outcomes: Vec::new(),
+            water_edits: Vec::new(),
+            tile_purchases: Vec::new(),
+            traffic_edits: Vec::new(),
+            commands,
+        });
+        drop(outcomes);
+        roadeditor(&ctx.sim, &uiw);
+        assert!(matches!(
+            uiw.read::<RoadEditorResource>().placement,
+            Some(Err(Rejection::InsufficientFunds))
+        ));
+        *uiw.write::<ReceivedCommands>() = ReceivedCommands::default();
+        ctx.sim.write::<Government>().money = funds;
+        roadeditor(&ctx.sim, &uiw);
+        assert!(matches!(
+            uiw.read::<RoadEditorResource>().placement,
+            Some(Ok(_))
+        ));
+        assert_eq!(ctx.sim.map().road_preview_revision(), revision);
+    }
 
     #[test]
     fn p7_selected_junction_draws_directed_vehicle_arrowheads() {

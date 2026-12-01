@@ -564,6 +564,11 @@ impl PreparedRoadEdit {
             RoadEditStatus::NoChange
         };
         let new_stamp = if direction_edits.is_some() || curb_edit.is_some() {
+            let traffic = crate::map_dynamic::RoadEditTraffic::capture(
+                sim,
+                &map,
+                [ProjectKind::Road(preview.road)],
+            );
             let (src, dst) = (map.roads[preview.road].src, map.roads[preview.road].dst);
             if let Some(edits) = direction_edits {
                 edits.commit(&mut map, preview.road);
@@ -573,7 +578,7 @@ impl PreparedRoadEdit {
             }
             drop(map);
             crate::world_command::reanchor_parking(sim, [src, dst]);
-            crate::map_dynamic::reconcile_player_road_edit(sim, &[src, dst].into_iter().collect());
+            traffic.reconcile(sim, &[src, dst].into_iter().collect(), false);
             let map = sim.map();
             stamp(&map, &map.roads[preview.road], &[])
                 .expect("committed lane plan contains live lane keys")

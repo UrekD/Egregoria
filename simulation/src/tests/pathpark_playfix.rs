@@ -495,6 +495,90 @@ fn footpath_waits_for_cars_in_flight_and_then_keeps_a_stored_car_and_its_garage(
 }
 
 #[test]
+fn lots_ux_distant_split_keeps_a_booked_stall() {
+    use crate::economy::TripPurpose;
+    use crate::map::LaneKind;
+    use crate::map_dynamic::{Destination, Itinerary};
+    use crate::tests::pathpark_growables::property_trip;
+    use crate::transportation::{DrivewayTraffic, Location, TransportGrid};
+    use common::saveload::{Bincode, Encoder};
+    use geom::Transform;
+    use prototypes::Tick;
+
+    let (mut ctx, home, human, car, garage) = property_trip();
+    ctx.g.world.edit_human(human, |human| {
+        human
+            .router
+            .go_to_for(Destination::Building(garage), TripPurpose::Work);
+    });
+    assert!((0..4_000).any(|_| {
+        ctx.g
+            .world
+            .edit_human(human, |human| human.decision.wait = u8::MAX);
+        ctx.tick_fast();
+        ctx.g.building_parking(home).unwrap().occupied == 0
+            && ctx.g.building_parking(garage).unwrap().held == 1
+            && ctx.g.world.vehicles[car].it.driveway_phase().is_none()
+    }));
+    // Keep the real booking and start the final driving leg on another road.
+    let (pose, route) = {
+        let map = ctx.g.map();
+        let target = ctx
+            .g
+            .read::<DrivewayTraffic>()
+            .properties
+            .held_access(car)
+            .unwrap();
+        let dest_road = map.lanes()[target.lane].parent;
+        map.lanes()
+            .values()
+            .filter(|lane| lane.kind == LaneKind::Driving && lane.parent != dest_road)
+            .find_map(|lane| {
+                let offset = lane.points.length() * 0.6;
+                let route = Itinerary::route_between_lanes(
+                    Tick(ctx.g.get_tick()),
+                    &map,
+                    (lane.id, offset),
+                    (target.lane, target.offset()),
+                )?;
+                let (pos, dir) = lane.points.point_dir_along(offset);
+                Some((Transform::new_dir(pos, dir), route))
+            })
+            .unwrap()
+    };
+    let actor = &mut ctx.g.world.vehicles[car];
+    actor.trans = pose;
+    actor.speed.0 = 0.0;
+    actor.it = route;
+    let collider = actor.collider.unwrap();
+    {
+        let mut grid = ctx.g.write::<TransportGrid>();
+        grid.set_position(collider.0, pose.pos.xy());
+        let (_, state) = grid.get_mut(collider.0).unwrap();
+        state.dir = pose.dir.xy();
+        state.height = pose.pos.z;
+        state.speed = 0.0;
+        grid.maintain_deterministic();
+    }
+    let command = walk(attach(&ctx, 400., 103.), ground(&ctx, 400., 150.));
+    ctx.g.apply_commands([&command]);
+    {
+        let outcomes = ctx.g.read::<CommandOutcomes>();
+        assert_eq!(outcomes.accepted, [0], "{:?}", outcomes.rejections_for(0));
+    }
+    assert_eq!(ctx.g.building_parking(garage).unwrap().held, 1);
+    ctx.g = Bincode::decode(&Bincode::encode(&ctx.g).unwrap()).unwrap();
+    assert!((0..4_000).any(|_| {
+        ctx.g
+            .world
+            .edit_human(human, |human| human.decision.wait = u8::MAX);
+        ctx.tick_fast();
+        ctx.g.world.humans[human].location == Location::Building(garage)
+            && ctx.g.building_parking(garage).unwrap().occupied == 1
+    }));
+}
+
+#[test]
 fn extending_a_street_past_its_dead_end_keeps_the_driveways_on_the_merged_road() {
     let (mut ctx, house, _) = street_with_house();
     let end = road_at(&ctx, 50., 100.);
@@ -749,6 +833,7 @@ fn parking_census() {
             let name = match &vehicle.vehicle.state {
                 VehicleState::Parked(_) => "street-parked",
                 VehicleState::ParkedAtDepot => "parked-at-depot/property",
+                VehicleState::ParkedOffRoad => "parked-off-road",
                 VehicleState::Driving => "driving",
                 _ => "other",
             };

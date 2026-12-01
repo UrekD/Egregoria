@@ -117,6 +117,12 @@ pub(crate) struct ConnectionEndpoint {
     pub(super) split_point: Option<(Vec3, usize)>,
 }
 
+impl ConnectionEndpoint {
+    pub(crate) fn project_kind(self) -> ProjectKind {
+        self.kind
+    }
+}
+
 pub(crate) struct RoadSplit {
     pub original: RoadID,
     pub junction: IntersectionID,

@@ -6,7 +6,8 @@ use crate::map::building_parking::BuildingParking;
 use crate::map::{BuildingID, Map, ParkingSpotID, PathKind, Pathfinder, TraverseDirection};
 use crate::map_dynamic::transit::{elapsed_ticks, WAIT_NOT_STARTED};
 use crate::map_dynamic::{
-    BuildingInfos, DirectedEndpoint, DirectedPlan, DirectedSearch, DirectedSearchResult, Itinerary, LineID, ParkingManagement, ParkingReserveError, SpotReservation,
+    BuildingInfos, DirectedEndpoint, DirectedPlan, DirectedSearch, DirectedSearchResult, Itinerary,
+    ItineraryTarget, LineID, ParkingManagement, ParkingReserveError, SpotReservation,
     StopID, Transit, NEAR_PARKING_RADIUS, OBJECTIVE_OK_DIST,
 };
 use crate::souls::desire::WorkKind;
@@ -1073,6 +1074,7 @@ pub fn routing_update_system(world: &mut World, resources: &mut Resources) {
                     };
                     let mut traffic = resources.write::<DrivewayTraffic>();
                     let properties = &mut traffic.properties;
+                    let held = properties.held_access(car);
                     if plan.is_some() {
                         let now = elapsed_ticks(resources);
                         if now.0.saturating_sub(started.0) > 240 {
@@ -1085,11 +1087,29 @@ pub fn routing_update_system(world: &mut World, resources: &mut Resources) {
                             unreachable!()
                         };
                         let route = plan.as_ref().unwrap();
-                        if !route.valid(map) {
-                            h.router.last_error = Some(RouterError::PropertyParkingBlocked);
-                            h.router.reset_dest();
-                            return;
+                        if !route.valid(map)
+                            || held.is_some_and(|target| route.destination() != target)
+                        {
+                            let origin = properties.stored_access(car).or_else(|| {
+                                let lane = PathKind::Vehicle.nearest_lane(map, actor.trans.pos)?;
+                                directed_at(map, actor.trans.pos, lane)
+                            });
+                            let refreshed = origin.zip(held).and_then(|(origin, target)| {
+                                let mut work = PROPERTY_WORK_PER_INTENT;
+                                match DirectedSearch::new(origin, target).advance(map, &mut work) {
+                                    DirectedSearchResult::Feasible(plan) => Some(Box::new(plan)),
+                                    _ => None,
+                                }
+                            });
+                            if let Some(refreshed) = refreshed {
+                                *plan = Some(refreshed);
+                            } else {
+                                h.router.last_error = Some(RouterError::PropertyParkingBlocked);
+                                h.router.reset_dest();
+                                return;
+                            }
                         }
+                        let route = plan.as_ref().unwrap();
                         if properties.parked_at(car).is_some() {
                             if !properties.start_departure(
                                 &mut resources.write::<TransportGrid>(),
@@ -1106,7 +1126,18 @@ pub fn routing_update_system(world: &mut World, resources: &mut Resources) {
                         h.router.trip_mode.drove();
                         return;
                     }
-                    !properties.is_moving(car) && actor.it.has_ended(0.0)
+                    if properties.is_moving(car) {
+                        return;
+                    }
+                    if let Some(target) = held.filter(|target| {
+                        actor.it.target()
+                            != Some(ItineraryTarget::DirectedLane(target.lane, target.offset()))
+                    }) {
+                        actor.it =
+                            Itinerary::wait_for_reroute_to_lane(target.lane, target.offset());
+                        return;
+                    }
+                    actor.it.has_ended(0.0)
                 }
                 RoutingStep::ParkProperty(car, site, deadline) => {
                     let Some(actor) = world.vehicles.get_mut(car) else {
@@ -1989,7 +2020,7 @@ impl Router {
     }
 
     /// Whether a planned or current step uses the vehicle.
-    fn plans_with(&self, id: VehicleID) -> bool {
+    pub(crate) fn plans_with(&self, id: VehicleID) -> bool {
         self.step_vehicles().any(|vehicle| vehicle == id)
     }
 

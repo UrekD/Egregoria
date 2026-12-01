@@ -202,6 +202,86 @@ fn pathpark_home_car_leaves_through_the_apron_and_uses_a_destination_garage() {
     assert!(ctx.g.map().get(garage).is_none());
 }
 
+#[test]
+fn lots_ux_remote_road_deletion_during_property_egress_loads_immediately() {
+    use crate::map::building_parking::{parking_entrance_near, GarageKind};
+    use crate::map_dynamic::Destination;
+    use crate::transportation::{DrivewayPhase, Location};
+    use crate::world_command::{CommandOutcomes, WorldCommand};
+    use common::saveload::{Bincode, Encoder};
+
+    let (mut ctx, home, human, car, _) = property_trip();
+    for (x, spur) in [(75., 25.), (450., 500.)] {
+        for y in [155., 225.] {
+            let from = ctx
+                .g
+                .map()
+                .project(vec3(x, y, 0.), 2., crate::map::ProjectFilter::ROAD);
+            assert!(matches!(from.kind, crate::map::ProjectKind::Road(_)));
+            let command = WorldCommand::MapMakeConnection {
+                from,
+                to: crate::map::MapProject::ground(vec3(spur, y, 0.)),
+                inter: None,
+                pat: crate::map::LanePatternBuilder::default().build(),
+            };
+            ctx.g.apply_commands([&command]);
+            assert_eq!(ctx.g.read::<CommandOutcomes>().accepted, [0]);
+        }
+    }
+    let entrance = parking_entrance_near(&ctx.g.map(), vec3(300., 295., 0.)).unwrap();
+    ctx.g.apply_commands([&WorldCommand::MapPlaceParkingGarage {
+        kind: GarageKind::MultiStorey,
+        entrance,
+    }]);
+    let destination = ctx
+        .g
+        .read::<CommandOutcomes>()
+        .parking_garage(0)
+        .unwrap()
+        .unwrap();
+    ctx.g.world.edit_human(human, |human| {
+        human.router.go_to(Destination::Building(destination));
+    });
+    assert!((0..4_000).any(|_| {
+        ctx.g
+            .world
+            .edit_human(human, |human| human.decision.wait = u8::MAX);
+        ctx.tick_fast();
+        ctx.g.world.vehicles[car].it.driveway_phase() == Some(DrivewayPhase::Exiting)
+    }));
+    let checkpoint = Bincode::encode(&ctx.g).unwrap();
+    let links: Vec<_> = ctx
+        .g
+        .map()
+        .roads()
+        .values()
+        .filter(|road| {
+            let points = road.points();
+            (points.first().x - points.last().x).abs() < 1.0
+                && points.first().y.min(points.last().y) > 140.0
+                && points.first().y.max(points.last().y) < 240.0
+        })
+        .map(|road| road.id)
+        .collect();
+    assert_eq!(links.len(), 2);
+    for link in links {
+        let mut sim: crate::Simulation = Bincode::decode(&checkpoint).unwrap();
+        sim.apply_commands([&WorldCommand::MapRemoveRoad(link)]);
+        assert_eq!(sim.read::<CommandOutcomes>().accepted, [0]);
+        let restored: crate::Simulation = Bincode::decode(&Bincode::encode(&sim).unwrap())
+            .expect("deleting a downstream link must keep saved egress loadable");
+        assert_eq!(sim.hashes(), restored.hashes());
+        assert!(restored.building_parking(home).is_some());
+        assert!(restored.building_parking(destination).is_some());
+        if restored.world.vehicles[car].it.driveway_phase() == Some(DrivewayPhase::Stored) {
+            assert_ne!(
+                restored.world.humans[human].location,
+                Location::Vehicle(car)
+            );
+        }
+    }
+}
+
 pub(super) fn property_trip() -> (
     TestCtx,
     crate::map::BuildingID,

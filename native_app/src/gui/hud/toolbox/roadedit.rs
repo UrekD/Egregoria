@@ -155,14 +155,10 @@ pub fn roadedit_properties(uiw: &UiWorld, sim: &Simulation) {
                             |r| {
                                 format!(
                                     "Roundabout · {r:.1} m radius · {}",
-                                    if state.force_placement {
-                                        crate::gui::notifications::placement_clearance_message(
-                                            &preview.clearance,
-                                            preview.cost,
-                                        )
-                                    } else {
-                                        format!("Total {}", preview.cost)
-                                    }
+                                    crate::gui::notifications::placement_clearance_message(
+                                        &preview.clearance,
+                                        preview.cost,
+                                    )
                                 )
                             },
                         )

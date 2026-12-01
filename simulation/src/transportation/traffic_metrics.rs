@@ -243,7 +243,7 @@ fn vehicle_lane<'a>(
                 && within_lane(lane, pos))
             .then_some(lane)
         }
-        VehicleState::Parked(_) | VehicleState::ParkedAtDepot => None,
+        VehicleState::Parked(_) | VehicleState::ParkedAtDepot | VehicleState::ParkedOffRoad => None,
     }
 }
 

@@ -1089,11 +1089,15 @@ mod pathpark {
     }
 
     impl PreparedWalkingPath {
-        pub(crate) fn split_roads(&self) -> impl Iterator<Item = RoadID> {
-            let roads: Vec<_> = self
-                .legs
+        pub(crate) fn affected_projects(&self) -> impl Iterator<Item = ProjectKind> + '_ {
+            self.legs
                 .iter()
                 .flat_map(|leg| [leg.from.kind, leg.to.kind])
+        }
+
+        pub(crate) fn split_roads(&self) -> impl Iterator<Item = RoadID> {
+            let roads: Vec<_> = self
+                .affected_projects()
                 .filter_map(|kind| {
                     if let ProjectKind::Road(road) = kind {
                         Some(road)

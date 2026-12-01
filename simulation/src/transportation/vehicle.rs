@@ -26,11 +26,16 @@ pub enum VehicleState {
         stopped_ticks: u16,
     },
     ParkedAtDepot,
+    /// Stored off the street after an edit leaves no driving lane or bay.
+    ParkedOffRoad,
 }
 
 impl VehicleState {
     pub fn is_parked(&self) -> bool {
-        matches!(self, Self::Parked(_) | Self::ParkedAtDepot)
+        matches!(
+            self,
+            Self::Parked(_) | Self::ParkedAtDepot | Self::ParkedOffRoad
+        )
     }
 }
 
@@ -140,7 +145,7 @@ pub fn unpark(sim: &mut Simulation, vehicle: VehicleID) {
 
     match std::mem::replace(&mut v.vehicle.state, VehicleState::Driving) {
         VehicleState::Parked(spot) => sim.write::<ParkingManagement>().free(spot),
-        VehicleState::ParkedAtDepot => {}
+        VehicleState::ParkedAtDepot | VehicleState::ParkedOffRoad => {}
         state => {
             v.vehicle.state = state;
             log::warn!("Trying to unpark {:?} that wasn't parked", vehicle);
@@ -161,14 +166,20 @@ const REANCHOR_RADIUS: f32 = 14.0;
 /// the nearest free bay along the same curb. When there is none it is released onto the road, so
 /// its owner can drive it away; it is never deleted.
 pub(crate) fn reanchor_parked(sim: &mut Simulation, vehicle: VehicleID) {
+    if !try_reanchor_parked(sim, vehicle, true) {
+        recover_edit_vehicles(sim, &[vehicle]);
+    }
+}
+
+fn try_reanchor_parked(sim: &mut Simulation, vehicle: VehicleID, keep_curb_pose: bool) -> bool {
     if sim.read::<DrivewayTraffic>().owns(vehicle) {
-        return;
+        return true;
     }
     let Some(v) = sim.world.vehicles.get(vehicle) else {
-        return;
+        return true;
     };
     let VehicleState::Parked(old) = &v.vehicle.state else {
-        return;
+        return true;
     };
     let unchanged = sim
         .map()
@@ -178,7 +189,7 @@ pub(crate) fn reanchor_parked(sim: &mut Simulation, vehicle: VehicleID) {
         .filter(|_| !sim.read::<ParkingManagement>().is_masked(old.id()));
     if let Some(at) = unchanged {
         sim.world.vehicles[vehicle].trans = at;
-        return;
+        return true;
     }
     let (trans, width) = (v.trans, v.vehicle.kind.width());
     let masked = sim.read::<ParkingManagement>().is_masked(old.id());
@@ -186,15 +197,38 @@ pub(crate) fn reanchor_parked(sim: &mut Simulation, vehicle: VehicleID) {
         let map = sim.map();
         reserve_replacement_bay(&map, &mut sim.write::<ParkingManagement>(), trans, !masked)
     };
-    let release_pose = if new_spot.is_none() && masked {
-        edit_release_pose(sim, trans, width, None)
+    let release_pose = if new_spot.is_none() {
+        let at_live_curb = keep_curb_pose && !masked && {
+            let map = sim.map();
+            map.nearest_lane(
+                trans.pos,
+                crate::map::LaneKind::Parking,
+                Some(REANCHOR_RADIUS),
+            )
+            .and_then(|lane| map.get(lane))
+            .is_some_and(|lane| {
+                let (at, _, dir) = lane.points.project_segment_dir(trans.pos);
+                let delta = at - trans.pos;
+                dir.dot(trans.dir) > 0.9
+                    && delta.z.abs() <= 2.0
+                    && delta.xy().perp_dot(dir.xy()).abs() <= 1.5
+                    && delta.mag2() <= REANCHOR_RADIUS.powi(2)
+            })
+        };
+        let pose = if at_live_curb {
+            Some(trans)
+        } else {
+            edit_release_pose(sim, trans, width, None)
+        };
+        let Some(pose) = pose else {
+            return false;
+        };
+        Some(pose)
     } else {
-        trans
+        None
     };
-    let released = new_spot
-        .is_none()
-        .then(|| put_vehicle_in_transport_grid(sim, width, release_pose));
-    let v = unwrap_ret!(sim.world.vehicles.get_mut(vehicle));
+    let released = release_pose.map(|pose| put_vehicle_in_transport_grid(sim, width, pose));
+    let v = &mut sim.world.vehicles[vehicle];
     let previous = std::mem::replace(&mut v.vehicle.state, VehicleState::Driving);
     if let VehicleState::Parked(old) = previous {
         sim.resources.write::<ParkingManagement>().free(old);
@@ -204,9 +238,10 @@ pub(crate) fn reanchor_parked(sim: &mut Simulation, vehicle: VehicleID) {
         v.trans = at;
     }
     v.collider = released;
-    if released.is_some() {
-        v.trans = release_pose;
+    if let Some(pose) = release_pose {
+        v.trans = pose;
     }
+    true
 }
 
 fn reserve_replacement_bay(
@@ -254,34 +289,80 @@ pub(crate) fn edit_lane_pose(
     kind: crate::map::LaneKind,
     radius: f32,
     own: Option<Transporter>,
+    reserved: &[(Vec3, f32)],
+    fits: impl Fn(Transform) -> bool,
 ) -> Option<Transform> {
-    let lane = &map.lanes()[map.nearest_lane(trans.pos, kind, None)?];
-    let (near, segment) = lane.points.project_segment(trans.pos);
-    let at = segment.checked_sub(1).map_or(0.0, |before| {
-        lane.points
-            .segments()
-            .take(before)
-            .map(|part| part.src.distance(part.dst))
-            .sum::<f32>()
-            + lane.points[before].distance(near)
-    });
-    let end = lane.points.length();
+    use crate::map::{ProjectFilter, ProjectKind};
+    use ordered_float::OrderedFloat;
+
+    // Search a local block on the same deck. At a dead end several evacuees
+    // may share a projection, so try both directions and the other nearby lanes.
+    const RELOCATION_RADIUS: f32 = 32.0;
+    const LEVEL_TOLERANCE: f32 = 2.0;
+    let mut lanes: Vec<_> = map
+        .spatial_map()
+        .query_around(trans.pos.xy(), RELOCATION_RADIUS, ProjectFilter::ROAD)
+        .filter_map(|project| match project {
+            ProjectKind::Road(id) => map.get(id),
+            _ => None,
+        })
+        .flat_map(|road| road.lanes_iter())
+        .filter(|&(_, lane_kind)| lane_kind == kind)
+        .map(|(id, _)| {
+            let lane = &map.lanes()[id];
+            let (near, segment) = lane.points.project_segment(trans.pos);
+            (OrderedFloat(near.distance2(trans.pos)), id, near, segment)
+        })
+        .filter(|&(distance, ..)| distance.0 <= RELOCATION_RADIUS.powi(2))
+        .collect();
+    lanes.sort_unstable_by_key(|&(distance, id, ..)| (distance, id));
     let spacing = 2.0 * radius + 0.5;
-    for offset in [0.0, 1.0, -1.0, 2.0, -2.0, 3.0, -3.0, 4.0, -4.0] {
-        let (pos, dir) = lane
-            .points
-            .point_dir_along((at + offset * spacing).clamp(0.0, end));
-        let occupied = grid
-            .query_around(pos.xy(), radius + 5.0)
-            .any(|(handle, point)| {
-                own.is_none_or(|own| own.0 != handle)
-                    && grid.get(handle).is_some_and(|(_, state)| {
-                        (pos.z - state.height).abs() <= 2.0
-                            && point.distance2(pos.xy()) < (radius + state.radius).powi(2)
+    let steps = (RELOCATION_RADIUS / spacing).ceil() as i32;
+    let offsets = std::iter::once(0).chain((1..=steps).flat_map(|step| [step, -step]));
+    for (_, id, near, segment) in lanes {
+        let points = &map.lanes()[id].points;
+        let at = segment.checked_sub(1).map_or(0.0, |before| {
+            points
+                .segments()
+                .take(before)
+                .map(|part| part.src.distance(part.dst))
+                .sum::<f32>()
+                + points[before].distance(near)
+        });
+        let end = points.length();
+        let mut previous = [None, None];
+        for offset in offsets.clone() {
+            let station = (at + offset as f32 * spacing).clamp(0.0, end);
+            let side = usize::from(offset < 0);
+            if previous[side].replace(station) == Some(station) {
+                continue;
+            }
+            let (pos, dir) = points.point_dir_along(station);
+            if (pos.z - trans.pos.z).abs() > LEVEL_TOLERANCE
+                || pos.distance2(trans.pos) > RELOCATION_RADIUS.powi(2)
+            {
+                continue;
+            }
+            let overlaps = |other: Vec3, other_radius: f32| {
+                (pos.z - other.z).abs() <= LEVEL_TOLERANCE
+                    && pos.xy().distance2(other.xy()) < (radius + other_radius).powi(2)
+            };
+            if reserved.iter().any(|&(other, size)| overlaps(other, size))
+                || grid
+                    .query_around(pos.xy(), radius + 5.0)
+                    .any(|(handle, point)| {
+                        own.is_none_or(|own| own.0 != handle)
+                            && grid.get(handle).is_some_and(|(_, state)| {
+                                overlaps(point.z(state.height), state.radius)
+                            })
                     })
-            });
-        if !occupied {
-            return Some(Transform::new_dir(pos, dir));
+            {
+                continue;
+            }
+            let pose = Transform::new_dir(pos, dir);
+            if fits(pose) {
+                return Some(pose);
+            }
         }
     }
     None
@@ -292,7 +373,7 @@ fn edit_release_pose(
     trans: Transform,
     width: f32,
     own: Option<Transporter>,
-) -> Transform {
+) -> Option<Transform> {
     edit_lane_pose(
         &sim.map(),
         &sim.read::<TransportGrid>(),
@@ -300,23 +381,12 @@ fn edit_release_pose(
         crate::map::LaneKind::Driving,
         width * 0.5,
         own,
+        &[],
+        |_| true,
     )
-    .unwrap_or(trans)
 }
 
-pub(crate) fn move_vehicle_to_lane(sim: &mut Simulation, car: VehicleID) {
-    let Some(vehicle) = sim.world.vehicles.get(car) else {
-        return;
-    };
-    if vehicle.vehicle.state.is_parked() {
-        return;
-    }
-    let at = edit_release_pose(
-        sim,
-        vehicle.trans,
-        vehicle.vehicle.kind.width(),
-        vehicle.collider,
-    );
+pub(crate) fn move_vehicle_to_lane(sim: &mut Simulation, car: VehicleID, at: Transform) {
     let vehicle = &mut sim.world.vehicles[car];
     cancel_curb_manoeuvre(vehicle, &mut sim.resources.write::<ParkingManagement>());
     vehicle.trans = at;
@@ -330,16 +400,123 @@ pub(crate) fn move_vehicle_to_lane(sim: &mut Simulation, car: VehicleID) {
             state.height = at.pos.z;
             state.speed = 0.0;
         }
-        grid.maintain_deterministic();
     }
 }
 
 fn cancel_curb_manoeuvre(vehicle: &mut VehicleEnt, parking: &mut ParkingManagement) {
     match std::mem::replace(&mut vehicle.vehicle.state, VehicleState::Driving) {
-        VehicleState::RoadToPark(_, _, spot) | VehicleState::ReturningToDepot { spot, .. } => {
+        VehicleState::RoadToPark(_, _, spot) => {
             parking.free(spot);
         }
         state => vehicle.vehicle.state = state,
+    }
+}
+
+pub(crate) fn park_edited_vehicle(
+    sim: &mut Simulation,
+    id: VehicleID,
+    at: Transform,
+    parked: VehicleState,
+) {
+    let actor = &mut sim.world.vehicles[id];
+    let previous = std::mem::replace(&mut actor.vehicle.state, parked);
+    if let VehicleState::Parked(spot)
+    | VehicleState::RoadToPark(_, _, spot)
+    | VehicleState::ReturningToDepot { spot, .. } = previous
+    {
+        sim.resources.write::<ParkingManagement>().free(spot);
+    }
+    if let Some(collider) = actor.collider.take() {
+        sim.resources
+            .write::<TransportGrid>()
+            .remove_maintain(collider.0);
+    }
+    actor.trans = at;
+    actor.speed.0 = 0.0;
+    actor.it = Itinerary::NONE;
+}
+
+/// Recover vehicles for which a topology change left no usable local lane.
+pub(crate) fn recover_edit_vehicles(sim: &mut Simulation, cars: &[VehicleID]) {
+    use crate::transportation::Location;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    if cars.is_empty() {
+        return;
+    }
+    let cars: BTreeSet<_> = cars.iter().copied().collect();
+    let mut owners = BTreeMap::new();
+    let mut riders = BTreeMap::<_, Vec<_>>::new();
+    for (id, human) in sim.world.humans.iter() {
+        if let Some(car) = human.router.personal_car.filter(|car| cars.contains(car)) {
+            owners.entry(car).or_insert((id, human.home.house));
+        }
+        if let Location::Vehicle(car) = human.location {
+            if cars.contains(&car) {
+                riders.entry(car).or_default().push(id);
+            }
+        }
+    }
+    for car in cars {
+        if crate::souls::service_dispatch::recover_edited_truck(sim, car) {
+            continue;
+        }
+        if matches!(
+            sim.world.vehicles[car].vehicle.state,
+            VehicleState::ReturningToDepot { .. }
+        ) && crate::souls::lifecycle::reanchor_truck_return(sim, car, false)
+        {
+            continue;
+        }
+        let vehicle = &sim.world.vehicles[car];
+        let trans = vehicle.trans;
+        if matches!(vehicle.vehicle.kind, VehicleKind::Bus) {
+            crate::map_dynamic::transit::on_vehicle_dropped(sim, car, trans.pos);
+        }
+        let owner = owners.get(&car).copied();
+        let (fallback, bay) = {
+            let map = sim.map();
+            let home = owner
+                .and_then(|(_, house)| map.get(house))
+                .map(|home| home.door_pos);
+            let side = trans
+                .dir
+                .xy()
+                .try_normalize()
+                .unwrap_or(Vec2::X)
+                .perpendicular();
+            let bounds = map.environment().bounds();
+            let pos = (trans.pos.xy() + side * 9.0).max(bounds.ll).min(bounds.ur);
+            let fallback =
+                home.unwrap_or_else(|| pos.z(map.environment().height(pos).unwrap_or(trans.pos.z)));
+            let bay = reserve_replacement_bay(
+                &map,
+                &mut sim.write::<ParkingManagement>(),
+                Transform::new_dir(fallback, trans.dir),
+                false,
+            );
+            (fallback, bay)
+        };
+        sim.write::<DrivewayTraffic>()
+            .properties
+            .release_arrival(car);
+        let (at, parked) = bay.map_or(
+            (
+                Transform::new_dir(fallback, trans.dir),
+                VehicleState::ParkedOffRoad,
+            ),
+            |(spot, at)| (at, VehicleState::Parked(spot)),
+        );
+        park_edited_vehicle(sim, car, at, parked);
+        let mut people = riders.remove(&car).unwrap_or_default();
+        if let Some((driver, _)) = owner {
+            if !people.contains(&driver) && sim.world.humans[driver].router.plans_with(car) {
+                people.push(driver);
+            }
+        }
+        for person in people {
+            crate::souls::lifecycle::settle_transport_edit(sim, person, fallback);
+        }
     }
 }
 
@@ -349,6 +526,7 @@ pub(crate) fn evacuate_site_parking(sim: &mut Simulation, site: crate::map::Buil
         .write::<DrivewayTraffic>()
         .properties
         .evacuate_site(site);
+    let mut destinations = Vec::new();
     for (id, driver, was_stored) in actors {
         if let Some(car) = sim.world.vehicles.get(id) {
             let at_driveway = car.it.driveway_phase().is_some();
@@ -358,6 +536,20 @@ pub(crate) fn evacuate_site_parking(sim: &mut Simulation, site: crate::map::Buil
                     let map = sim.map();
                     reserve_replacement_bay(&map, &mut sim.write::<ParkingManagement>(), trans, false)
                 };
+                let release = if bay.is_none() {
+                    edit_lane_pose(
+                        &sim.map(),
+                        &sim.read::<TransportGrid>(),
+                        trans,
+                        crate::map::LaneKind::Driving,
+                        width * 0.5,
+                        collider,
+                        &destinations,
+                        |_| true,
+                    )
+                } else {
+                    None
+                };
                 if let Some((spot, at)) = bay {
                     if let Some(collider) = collider {
                         sim.write::<TransportGrid>().remove_maintain(collider.0);
@@ -366,8 +558,7 @@ pub(crate) fn evacuate_site_parking(sim: &mut Simulation, site: crate::map::Buil
                     actor.vehicle.state = VehicleState::Parked(spot);
                     actor.trans = at;
                     actor.collider = None;
-                } else {
-                    let at = edit_release_pose(sim, trans, width, collider);
+                } else if let Some(at) = release {
                     let collider = match collider {
                         Some(collider) => {
                             let mut grid = sim.write::<TransportGrid>();
@@ -385,6 +576,9 @@ pub(crate) fn evacuate_site_parking(sim: &mut Simulation, site: crate::map::Buil
                     actor.vehicle.state = VehicleState::Driving;
                     actor.trans = at;
                     actor.collider = Some(collider);
+                    destinations.push((at.pos, width * 0.5));
+                } else {
+                    recover_edit_vehicles(sim, &[id]);
                 }
                 sim.world.vehicles[id].speed.0 = 0.0;
             }
@@ -394,10 +588,13 @@ pub(crate) fn evacuate_site_parking(sim: &mut Simulation, site: crate::map::Buil
         sim.world
             .edit_human(driver, |human| human.router.cancel_route(parking));
     }
+    if !destinations.is_empty() {
+        sim.write::<TransportGrid>().maintain_deterministic();
+    }
 }
 
 /// Reconcile curb reservations before a player edit can be saved or another edit can quote them.
-pub(crate) fn reanchor_curb_parking(sim: &mut Simulation) {
+pub(crate) fn reanchor_curb_parking(sim: &mut Simulation, keep_curb_pose: bool) {
     let (parked, approaching, reserved) = {
         let map = sim.map();
         let parking = sim.read::<ParkingManagement>();
@@ -431,10 +628,21 @@ pub(crate) fn reanchor_curb_parking(sim: &mut Simulation) {
     };
     let mut parked = parked;
     parked.sort_unstable();
-    for id in parked {
-        reanchor_parked(sim, id);
-    }
+    let displaced: Vec<_> = parked
+        .into_iter()
+        .filter(|&id| !try_reanchor_parked(sim, id, keep_curb_pose))
+        .collect();
+    recover_edit_vehicles(sim, &displaced);
     for id in approaching {
+        if matches!(
+            sim.world.vehicles[id].vehicle.state,
+            VehicleState::ReturningToDepot { .. }
+        ) {
+            if !crate::souls::lifecycle::reanchor_truck_return(sim, id, true) {
+                recover_edit_vehicles(sim, &[id]);
+            }
+            continue;
+        }
         let actor = &mut sim.world.vehicles[id];
         cancel_curb_manoeuvre(actor, &mut sim.resources.write::<ParkingManagement>());
         actor.it = Itinerary::NONE;
@@ -1761,6 +1969,10 @@ mod pathpark_driveway {
                 if actor.it.driveway_phase().is_some()
                     || (matches!(actor.vehicle.kind, VehicleKind::Car)
                         && matches!(actor.vehicle.state, VehicleState::ParkedAtDepot))
+                    || (matches!(actor.vehicle.state, VehicleState::ParkedOffRoad)
+                        && (actor.collider.is_some()
+                            || !actor.it.is_missing()
+                            || actor.speed.0 != 0.0))
                     || actor
                         .collider
                         .is_some_and(|handle| claim_colliders.contains(&handle.0))

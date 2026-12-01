@@ -296,6 +296,54 @@ fn factory(test: &mut TestCtx) -> BuildingID {
 }
 
 #[test]
+fn lots_ux_deleting_a_depot_bay_completes_the_truck_return() {
+    use crate::map_dynamic::{Itinerary, ParkingManagement};
+    use crate::transportation::{unpark, VehicleState};
+    use crate::world_command::CommandOutcomes;
+    use common::saveload::{Bincode, Encoder};
+
+    let mut test = TestCtx::new();
+    street(&test);
+    let building = factory(&mut test);
+    run_systems(&mut test);
+    let Some(SoulID::GoodsCompany(company)) = test.g.read::<BuildingInfos>().owner(building) else {
+        panic!("factory has no company");
+    };
+    let truck = test.g.get(company).unwrap().comp.trucks[0];
+    unpark(&mut test.g, truck);
+    let (road, spot) = {
+        let map = test.g.map();
+        let spot = test
+            .g
+            .write::<ParkingManagement>()
+            .reserve_near(vec3(200., 100., 0.), &map)
+            .unwrap();
+        let lane = map.get(spot.get(&map.parking).unwrap().parent).unwrap();
+        (lane.parent, spot)
+    };
+    let actor = &mut test.g.world.vehicles[truck];
+    actor.vehicle.state = VehicleState::ReturningToDepot {
+        spot,
+        stopped_ticks: 0,
+    };
+    actor.it = Itinerary::NONE;
+    test.g.apply_commands([&WorldCommand::MapRemoveRoad(road)]);
+    assert_eq!(test.g.read::<CommandOutcomes>().accepted, [0]);
+    test.g = Bincode::decode(&Bincode::encode(&test.g).unwrap()).unwrap();
+    for _ in 0..1_200 {
+        let current = test.g.get(company).unwrap().comp.trucks[0];
+        if test.g.get(current).unwrap().vehicle.state.is_parked() {
+            break;
+        }
+        test.tick_fast();
+    }
+    let current = test.g.get(company).unwrap().comp.trucks[0];
+    let actor = test.g.get(current).unwrap();
+    assert!(actor.vehicle.state.is_parked());
+    assert!(actor.collider.is_none());
+}
+
+#[test]
 fn removing_a_company_frees_trucks_and_workers_and_discards_pending_trades() {
     let mut test = TestCtx::new();
     street(&test);
