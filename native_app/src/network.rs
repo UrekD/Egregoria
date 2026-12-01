@@ -159,11 +159,7 @@ fn edits_ux_network_roundabout_receipts_use_the_local_command_index() {
 
     scenarios::ensure_repo_root_cwd();
     crate::init::init();
-    let mut sim = simulation::Simulation::new_with_options(simulation::SimulationOptions {
-        terrain_size: 1,
-        preset: simulation::MapPreset::Flat,
-        ..simulation::SimulationOptions::LEGACY
-    });
+    let mut sim = simulation::Simulation::new_authored_flat(1, 0).unwrap();
     let ring = WorldCommand::MapUpdateIntersectionPolicy {
         inter: IntersectionID::default(),
         turn: TurnPolicy::default(),

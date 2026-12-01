@@ -268,13 +268,9 @@ mod tests {
 
         scenarios::ensure_repo_root_cwd();
         crate::init::init();
-        let mut ctx = ScenarioCtx::new(SimulationOptions {
-            terrain_size: 4,
-            preset: simulation::MapPreset::Flat,
-            ..SimulationOptions::LEGACY
-        });
+        let mut sim = Simulation::new_authored_flat(4, 0).unwrap();
         let (selection, house) = {
-            let mut map = ctx.sim.write::<simulation::map::Map>();
+            let mut map = sim.write::<simulation::map::Map>();
             let ground = |point: Vec2, map: &simulation::map::Map| {
                 MapProject::ground(point.z(map.environment().height(point).unwrap()))
             };
@@ -319,8 +315,7 @@ mod tests {
                 house,
             )
         };
-        ctx.sim
-            .write::<simulation::map_dynamic::BuildingInfos>()
+        sim.write::<simulation::map_dynamic::BuildingInfos>()
             .insert(house);
         let uiw = UiWorld::with_defaults();
         *uiw.write::<Tool>() = Tool::RoadEditor;
@@ -332,20 +327,20 @@ mod tests {
             state.inspect = Some(selection);
             state.dirty = true;
         }
-        let funds = ctx.sim.read::<Government>().money;
-        roadeditor(&ctx.sim, &uiw);
+        let funds = sim.read::<Government>().money;
+        roadeditor(&sim, &uiw);
         assert!(matches!(
             uiw.read::<RoadEditorResource>().placement,
             Some(Ok(_))
         ));
         uiw.write::<RoadEditorResource>().confirm_placement = true;
-        roadeditor(&ctx.sim, &uiw);
+        roadeditor(&sim, &uiw);
         let commands = std::mem::take(&mut *uiw.commands());
         assert_eq!(commands.as_ref().len(), 1);
-        let revision = ctx.sim.map().road_preview_revision();
-        ctx.sim.write::<Government>().money = Money::ZERO;
-        ctx.sim.apply_commands(commands.iter());
-        let outcomes = ctx.sim.read::<CommandOutcomes>();
+        let revision = sim.map().road_preview_revision();
+        sim.write::<Government>().money = Money::ZERO;
+        sim.apply_commands(commands.iter());
+        let outcomes = sim.read::<CommandOutcomes>();
         let rejections = outcomes.rejections_for(0);
         assert!(matches!(rejections, [(_, Rejection::InsufficientFunds)]));
         let id = BatchId {
@@ -358,7 +353,7 @@ mod tests {
                 generation: 1,
                 completed_step: 0,
                 last_batch: Some(id),
-                tick: ctx.sim.get_tick(),
+                tick: sim.get_tick(),
             },
             advanced: false,
             outcome_sequence: outcomes.batch_seq(),
@@ -374,19 +369,19 @@ mod tests {
             commands,
         });
         drop(outcomes);
-        roadeditor(&ctx.sim, &uiw);
+        roadeditor(&sim, &uiw);
         assert!(matches!(
             uiw.read::<RoadEditorResource>().placement,
             Some(Err(Rejection::InsufficientFunds))
         ));
         *uiw.write::<ReceivedCommands>() = ReceivedCommands::default();
-        ctx.sim.write::<Government>().money = funds;
-        roadeditor(&ctx.sim, &uiw);
+        sim.write::<Government>().money = funds;
+        roadeditor(&sim, &uiw);
         assert!(matches!(
             uiw.read::<RoadEditorResource>().placement,
             Some(Ok(_))
         ));
-        assert_eq!(ctx.sim.map().road_preview_revision(), revision);
+        assert_eq!(sim.map().road_preview_revision(), revision);
     }
 
     #[test]
