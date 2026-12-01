@@ -187,9 +187,94 @@ impl<T: Clone> DerefMut for SharedGeometry<T> {
     }
 }
 
+type ServiceFrontage = (RoadID, BuildingID);
+
+#[derive(Clone, Default)]
+pub(super) struct ServiceFrontageIndex {
+    rows: BTreeMap<i32, BTreeMap<i32, BTreeSet<ServiceFrontage>>>,
+    shapes: BTreeMap<ServiceFrontage, [OBB; 2]>,
+}
+
+fn frontage_cell(point: Vec2) -> (i32, i32) {
+    (
+        (point.x / 64.0).floor() as i32,
+        (point.y / 64.0).floor() as i32,
+    )
+}
+
+fn frontage_bounds(shapes: &[OBB; 2]) -> AABB {
+    shapes[0].bbox().union(shapes[1].bbox())
+}
+
+impl ServiceFrontageIndex {
+    fn insert(&mut self, key: ServiceFrontage, shapes: [OBB; 2]) {
+        debug_assert!(!self.shapes.contains_key(&key));
+        let bounds = frontage_bounds(&shapes);
+        let (left, bottom) = frontage_cell(bounds.ll);
+        let (right, top) = frontage_cell(bounds.ur);
+        for y in bottom..=top {
+            let row = self.rows.entry(y).or_default();
+            for x in left..=right {
+                row.entry(x).or_default().insert(key);
+            }
+        }
+        self.shapes.insert(key, shapes);
+    }
+
+    fn remove(&mut self, key: ServiceFrontage) {
+        let Some(shapes) = self.shapes.remove(&key) else {
+            return;
+        };
+        let bounds = frontage_bounds(&shapes);
+        let (left, bottom) = frontage_cell(bounds.ll);
+        let (right, top) = frontage_cell(bounds.ur);
+        for y in bottom..=top {
+            let row = self.rows.get_mut(&y).expect("indexed frontage row");
+            for x in left..=right {
+                let cell = row.get_mut(&x).expect("indexed frontage cell");
+                cell.remove(&key);
+                if cell.is_empty() {
+                    row.remove(&x);
+                }
+            }
+            if row.is_empty() {
+                self.rows.remove(&y);
+            }
+        }
+    }
+
+    fn visit(
+        &self,
+        bounds: AABB,
+        remaining: &mut usize,
+        mut callback: impl FnMut(ServiceFrontage, &[OBB; 2]) -> bool,
+    ) -> Result<bool, ()> {
+        let (left, bottom) = frontage_cell(bounds.ll);
+        let (right, top) = frontage_cell(bounds.ur);
+        for (&y, row) in self.rows.range(bottom..=top) {
+            for (&x, cell) in row.range(left..=right) {
+                *remaining = remaining.checked_sub(1).ok_or(())?;
+                for &key in cell {
+                    *remaining = remaining.checked_sub(1).ok_or(())?;
+                    let shapes = &self.shapes[&key];
+                    let (shape_left, shape_bottom) = frontage_cell(frontage_bounds(shapes).ll);
+                    if (x, y) == (left.max(shape_left), bottom.max(shape_bottom))
+                        && callback(key, shapes)
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
 pub struct Map {
     pub(crate) service_frontages: BTreeMap<RoadID, Vec<(BuildingID, OBB)>>,
     pub(crate) active_service_frontages: BTreeSet<(RoadID, BuildingID)>,
+    pub(super) service_frontage_index: ServiceFrontageIndex,
+    pub(super) changed_service_roads: BTreeSet<RoadID>,
     pub(super) land_ownership: super::LandOwnership,
     pub(super) land_frontage: super::land_frontage::LandFrontage,
     pub(crate) roads: SharedGeometry<Roads>,
@@ -337,6 +422,7 @@ impl Clone for Map {
             surface_lots: self.surface_lots.clone(),
             walking_topology_generation: self.walking_topology_generation,
             service_frontages: self.service_frontages.clone(),
+            service_frontage_index: self.service_frontage_index.clone(),
             active_service_frontages: self.active_service_frontages.clone(),
             driving_policy_generation: self.driving_policy_generation,
             junction_policy_revision: self.junction_policy_revision,
@@ -384,6 +470,8 @@ impl Map {
                 .expect("map identities exhausted"),
             walking_topology_generation: 0,
             service_frontages: BTreeMap::new(),
+            service_frontage_index: Default::default(),
+            changed_service_roads: BTreeSet::new(),
             active_service_frontages: BTreeSet::new(),
             driving_policy_generation: 0,
             junction_policy_revision: 0,
@@ -3126,6 +3214,13 @@ impl Map {
             return;
         }
         self.lane_topology_changed();
+        self.changed_service_roads.extend(
+            self.intersections[id]
+                .roads
+                .iter()
+                .copied()
+                .filter(|road| self.service_frontages.contains_key(road)),
+        );
         let inter = &mut self.intersections[id];
         queue_construction_cut(
             &mut self.pending_construction_cuts,
@@ -3295,6 +3390,9 @@ impl Map {
     fn remove_raw_road(&mut self, road_id: RoadID) -> Option<Road> {
         let road = self.roads.remove(road_id)?;
         self.retire_land_frontage(road_id);
+        if self.service_frontages.contains_key(&road_id) {
+            self.changed_service_roads.insert(road_id);
+        }
         self.lane_topology_changed();
 
         self.spatial_map.remove(road_id);
@@ -3724,6 +3822,13 @@ impl Map {
             inherited_span,
         );
         self.lane_topology_changed();
+        self.flag_service_frontages_near(
+            self.roads[rid]
+                .points()
+                .bbox()
+                .flatten()
+                .expand(self.roads[rid].width * 0.5),
+        );
 
         self.electricity.add_object(rid);
         if !pattern.is_walking_path() {
@@ -4013,7 +4118,58 @@ impl Map {
     }
 
     pub(crate) fn service_apron_overlaps(&self, shape: &OBB) -> bool {
-        self.service_frontages.values().flatten().any(|(_, apron)| apron.intersects(shape))
+        let mut remaining = usize::MAX;
+        self.service_apron_overlaps_metered(shape, &mut remaining)
+            .unwrap_or(true)
+    }
+
+    pub(crate) fn service_apron_overlaps_metered(
+        &self,
+        shape: &OBB,
+        remaining: &mut usize,
+    ) -> Result<bool, ()> {
+        self.service_frontage_index
+            .visit(shape.bbox(), remaining, |_, aprons| {
+                aprons.iter().any(|apron| apron.intersects(shape))
+            })
+    }
+
+    pub(crate) fn guard_service_frontage(
+        &mut self,
+        road: RoadID,
+        site: BuildingID,
+        shapes: [OBB; 2],
+    ) {
+        self.service_frontage_index.insert((road, site), shapes);
+        self.service_frontages
+            .entry(road)
+            .or_default()
+            .extend(shapes.map(|shape| (site, shape)));
+    }
+
+    pub(crate) fn release_service_frontage(&mut self, road: RoadID, site: BuildingID) {
+        self.active_service_frontages.remove(&(road, site));
+        self.service_frontage_index.remove((road, site));
+        if let Some(frontages) = self.service_frontages.get_mut(&road) {
+            frontages.retain(|(id, _)| *id != site);
+            if frontages.is_empty() {
+                self.service_frontages.remove(&road);
+            }
+        }
+    }
+
+    pub(crate) fn take_changed_service_roads(&mut self) -> BTreeSet<RoadID> {
+        std::mem::take(&mut self.changed_service_roads)
+    }
+
+    fn flag_service_frontages_near(&mut self, bounds: AABB) {
+        let mut remaining = usize::MAX;
+        let _ = self
+            .service_frontage_index
+            .visit(bounds, &mut remaining, |(road, _), _| {
+                self.changed_service_roads.insert(road);
+                false
+            });
     }
 
     pub fn find_road(&self, src: IntersectionID, dst: IntersectionID) -> Option<RoadID> {

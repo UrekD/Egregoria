@@ -212,23 +212,29 @@ fn check_apron_with_return(
     let mut failure = AccessError::NoTruckFit;
     for shift in [0.0, -16.0, 16.0, -32.0, 32.0, -43.0, 43.0] {
         match frontage.preview(&map, &parking, &traffic, offset + shift, work, prove_return) {
-            Ok(apron)
-                if proposed_building.is_none_or(|shape| !shape.intersects(&apron.envelope))
-                    && !map.service_apron_overlaps(&apron.envelope) =>
-            {
+            Ok(apron) => {
+                if proposed_building.is_some_and(|shape| shape.intersects(&apron.envelope))
+                    || map
+                        .service_apron_overlaps_metered(&apron.envelope, &mut work.0)
+                        .map_err(|_| AccessError::WorkLimit)?
+                {
+                    failure = AccessError::OccupiedCurb;
+                    continue;
+                }
                 let corridor = walking_corridor(apron.bay, apron.pocket, apron.door);
                 map.spatial_map()
                     .reserve_apron_query(corridor.bbox(), &mut work.0)
                     .map_err(|_| AccessError::WorkLimit)?;
                 if corridor_clear(&map, accessed_site, corridor)
-                    && !map.service_apron_overlaps(&corridor)
+                    && !map
+                        .service_apron_overlaps_metered(&corridor, &mut work.0)
+                        .map_err(|_| AccessError::WorkLimit)?
                     && map.authorize_land_effects(PreparedEffects::Footprint(&corridor.corners)).is_ok()
                 {
                     return Ok(apron);
                 }
                 failure = AccessError::MissingSidewalk;
             }
-            Ok(_) => failure = AccessError::OccupiedCurb,
             Err(AccessError::WorkLimit) => return Err(AccessError::WorkLimit),
             Err(reason) => failure = reason,
         }
@@ -464,12 +470,58 @@ impl DriveSearch {
         }
     }
 
+    pub(crate) fn discard_one(&mut self) -> bool {
+        self.frontier.pop().is_some()
+            || self.costs.pop_first().is_some()
+            || self
+                .route
+                .as_mut()
+                .is_some_and(|(_, _, legs)| legs.pop().is_some())
+    }
+
     pub(crate) fn departure(&self) -> DirectedLaneAnchor {
         self.from
     }
 
     pub(crate) fn matches(&self, from: DirectedLaneAnchor, to: DirectedLaneAnchor) -> bool {
         self.from == from && self.to == to
+    }
+
+    pub(crate) fn valid_on(&self, map: &Map) -> bool {
+        let driving = |id| {
+            map.get(id)
+                .is_some_and(|lane: &Lane| lane.kind == LaneKind::Driving)
+        };
+        let anchor_valid = |anchor: DirectedLaneAnchor| {
+            map.get(anchor.lane).is_some_and(|lane| {
+                lane.kind == LaneKind::Driving
+                    && anchor.offset_cm as f32 / 100.0 <= lane.points.length()
+            })
+        };
+        anchor_valid(self.from)
+            && anchor_valid(self.to)
+            && self.costs.len() <= map.lanes().len()
+            && self.frontier.iter().all(|entry| driving(entry.0 .1 .0))
+            && self.costs.iter().all(|(&dst, &(_, (src, _), turn))| {
+                driving(src)
+                    && driving(dst)
+                    && turn.src == src
+                    && turn.dst == dst
+                    && map
+                        .get(turn.parent)
+                        .and_then(|junction| junction.find_turn(turn))
+                        .is_some()
+            })
+            && self.scan.is_none_or(|(_, (lane, _), index)| {
+                map.get(lane)
+                    .and_then(|lane| map.get(lane.dst))
+                    .is_some_and(|junction| index <= junction.turns().len())
+            })
+            && self.route.as_ref().is_none_or(|(_, lane, route)| {
+                driving(*lane)
+                    && route.len() <= MAX_FIRE_ROUTE
+                    && route.iter().all(|leg| leg.raw_points(map).is_some())
+            })
     }
 
     pub(crate) fn advance(

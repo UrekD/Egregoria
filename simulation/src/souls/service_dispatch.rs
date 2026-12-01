@@ -1,7 +1,11 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
+use std::ops::Bound::{Excluded, Unbounded};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use common::saveload::{Bincode, Encoder};
-use geom::{Intersect, Segment, Segment3, Shape, Transform, Vec3, AABB};
+use common::saveload::{Bincode, DecodeLimits, Encoder};
+use geom::{vec2, Intersect, Segment, Segment3, Shape, Transform, Vec2, Vec3, AABB};
+use ordered_float::OrderedFloat;
 use prototypes::{GameTime, Money, RecTimeInterval, ServiceID, Tick, TICKS_PER_MINUTE};
 use serde::{Deserialize, Serialize};
 
@@ -22,11 +26,22 @@ use crate::transportation::{
 use crate::world_command::Rejection;
 use crate::{HumanID, Simulation, VehicleID};
 
-const STATION_LIMIT: usize = 128;
 const DISPATCH_ROUTE_WORK: usize = 768;
+const DISPATCH_SHARES: [usize; 3] = [2, 4, 2];
+const DISPATCH_ATTEMPTS: usize = 8;
+const STATION_CELL_METRES: f32 = 512.0;
+const STATION_CELL_WORK: usize = 64;
+const STATION_SCAN_WORK: usize = 256;
+const STATION_CANDIDATES: usize = 16;
 const RECOVERY_ROUTE_WORK: usize = 768;
 const CANDIDATE_ROUTE_WORK: usize = 192;
 const SWEEP_CHECKS_PER_TICK: usize = 4;
+const TRIP_STEPS_PER_TICK: usize = 128;
+const ROSTER_STEPS_PER_TICK: usize = 32;
+const APRON_STEPS_PER_TICK: usize = 64;
+const INDEX_WORK_PER_TICK: usize = 256;
+const CLEANUP_WORK_PER_TICK: usize = 256;
+const WAKE_COOLDOWN: u64 = 10;
 const WATCHDOG: u64 = 15 * TICKS_PER_MINUTE;
 const HOLD_DEADLINE: u64 = 30 * TICKS_PER_MINUTE;
 const RETRY_TICKS: u64 = TICKS_PER_MINUTE;
@@ -193,6 +208,93 @@ pub struct FireWorkTiming {
     pub access_edits: std::time::Duration,
 }
 
+const SWEEP_CELL_METRES: f32 = 64.0;
+
+#[derive(Default)]
+struct SweepIndex {
+    rows: BTreeMap<i32, BTreeMap<i32, BTreeSet<VehicleID>>>,
+}
+
+fn sweep_cell(position: geom::Vec2) -> (i32, i32) {
+    (
+        (position.x / SWEEP_CELL_METRES).floor() as i32,
+        (position.y / SWEEP_CELL_METRES).floor() as i32,
+    )
+}
+
+impl SweepIndex {
+    fn insert(&mut self, truck: VehicleID, bounds: AABB) {
+        let (left, bottom) = sweep_cell(bounds.ll);
+        let (right, top) = sweep_cell(bounds.ur);
+        for y in bottom..=top {
+            let row = self.rows.entry(y).or_default();
+            for x in left..=right {
+                row.entry(x).or_default().insert(truck);
+            }
+        }
+    }
+
+    fn remove(&mut self, truck: VehicleID, bounds: AABB) {
+        let (left, bottom) = sweep_cell(bounds.ll);
+        let (right, top) = sweep_cell(bounds.ur);
+        for y in bottom..=top {
+            let row = self.rows.get_mut(&y).expect("indexed sweep row");
+            for x in left..=right {
+                let cell = row.get_mut(&x).expect("indexed sweep cell");
+                cell.remove(&truck);
+                if cell.is_empty() {
+                    row.remove(&x);
+                }
+            }
+            if row.is_empty() {
+                self.rows.remove(&y);
+            }
+        }
+    }
+
+    fn any(
+        &self,
+        bounds: AABB,
+        sweeps: &BTreeMap<VehicleID, SweepClaim>,
+        work: &mut SweepQueryWork,
+        mut test: impl FnMut(VehicleID, &SweepClaim) -> bool,
+    ) -> bool {
+        let (left, bottom) = sweep_cell(bounds.ll);
+        let (right, top) = sweep_cell(bounds.ur);
+        for (&y, row) in self.rows.range(bottom..=top) {
+            for (&x, cell) in row.range(left..=right) {
+                work.sweep_cells_probed += 1;
+                for &truck in cell {
+                    let claim = &sweeps[&truck];
+                    let (claim_left, claim_bottom) = sweep_cell(claim.bounds.ll);
+                    // The first shared cell owns the query, so multi-cell claims are tested once.
+                    if (x, y) != (claim_left.max(left), claim_bottom.max(bottom)) {
+                        continue;
+                    }
+                    work.sweeps_tested += 1;
+                    if test(truck, claim) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+#[derive(Default)]
+struct SweepQueryWork {
+    sweep_cells_probed: usize,
+    sweeps_tested: usize,
+}
+
+#[derive(Default)]
+struct SweepWork {
+    enabled: bool,
+    cells: AtomicU64,
+    tested: AtomicU64,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub struct FireFleet {
     #[serde(deserialize_with = "decode_stations")]
@@ -204,6 +306,10 @@ pub struct FireFleet {
     #[serde(skip)]
     active_stations: BTreeSet<BuildingID>,
     #[serde(skip)]
+    trip_wakes: BTreeSet<(Tick, BuildingID)>,
+    #[serde(skip)]
+    station_wake: BTreeMap<BuildingID, Tick>,
+    #[serde(skip)]
     trucks: BTreeSet<VehicleID>,
     #[serde(skip)]
     assignments: BTreeMap<u64, BuildingID>,
@@ -211,20 +317,218 @@ pub struct FireFleet {
     history: VecDeque<FireResponseEvent>,
     #[serde(deserialize_with = "decode_alarms")]
     alarms: BTreeMap<(Tick, BuildingID, u64), Alarm>,
+    #[serde(skip)]
+    due_alarms: [BTreeSet<(Tick, AlarmKey)>; 3],
+    #[serde(skip)]
+    alarm_wake_cursor: Option<Option<AlarmKey>>,
+    #[serde(skip)]
+    alarm_wakes: BTreeMap<AlarmKey, Tick>,
+    #[serde(skip)]
+    retired_route_work: VecDeque<RouteWork>,
+    #[serde(skip)]
+    dispatch_work: DispatchWork,
+    #[serde(skip)]
+    station_grid: StationGrid,
+    #[serde(skip)]
+    idle_ready: BTreeSet<BuildingID>,
+    #[serde(skip)]
+    station_ranges: BTreeMap<BuildingID, u16>,
     dispatch_at: Tick,
     roster_at: Tick,
+    #[serde(skip)]
+    roster_dirty: BTreeSet<BuildingID>,
+    #[serde(skip)]
+    roster_cursor: Option<BuildingID>,
+    #[serde(skip)]
+    station_power: BTreeMap<BuildingID, bool>,
+    #[serde(skip)]
+    road_stations: BTreeMap<RoadID, BTreeSet<BuildingID>>,
+    #[serde(skip)]
+    changed_aprons: BTreeMap<RoadID, Option<BuildingID>>,
+    #[serde(skip)]
+    apron_meter: (Tick, usize),
     #[serde(skip)]
     routes: RouteWork,
     #[serde(skip)]
     sweeps: BTreeMap<VehicleID, SweepClaim>,
+    #[serde(skip)]
+    sweep_index: SweepIndex,
+    #[serde(skip)]
+    sweep_work: SweepWork,
 }
 
 type AlarmKey = (Tick, BuildingID, u64);
+
+#[derive(Clone, Copy, Default, Debug)]
+pub struct DispatchWork {
+    pub attempts: usize,
+    pub exhausted_geometry: usize,
+    pub units: usize,
+    pub dispatch_tick_units_max: usize,
+    pub index_units: usize,
+    pub cleanup_units: usize,
+}
+
+#[derive(Default)]
+struct StationGrid {
+    cells: BTreeMap<(i32, i32), BTreeSet<BuildingID>>,
+    radii: BTreeMap<u16, usize>,
+}
+
+fn station_cell(position: Vec2) -> (i32, i32) {
+    (
+        (position.x / STATION_CELL_METRES).floor() as i32,
+        (position.y / STATION_CELL_METRES).floor() as i32,
+    )
+}
+
+fn station_range(map: &Map, site: BuildingID) -> Option<u16> {
+    let kind = map.get(site)?.kind.as_goods_company()?;
+    Some(
+        prototypes::try_prototype(ServiceID::from(kind))?
+            .fire?
+            .max_response_m,
+    )
+}
+
+impl StationGrid {
+    fn insert(&mut self, site: BuildingID, door: Vec3, radius: u16) {
+        self.cells
+            .entry(station_cell(door.xy()))
+            .or_default()
+            .insert(site);
+        *self.radii.entry(radius).or_default() += 1;
+    }
+
+    fn remove(&mut self, site: BuildingID, door: Vec3, radius: u16) {
+        let cell = station_cell(door.xy());
+        if let Some(ids) = self.cells.get_mut(&cell) {
+            ids.remove(&site);
+            if ids.is_empty() {
+                self.cells.remove(&cell);
+            }
+        }
+        if let Some(count) = self.radii.get_mut(&radius) {
+            *count -= 1;
+            if *count == 0 {
+                self.radii.remove(&radius);
+            }
+        }
+    }
+
+    fn scan(
+        &self,
+        fleet: &FireFleet,
+        sim: &Simulation,
+        map: &Map,
+        target: Vec3,
+        budget: &mut DispatchBudget,
+    ) -> Result<Vec<BuildingID>, FireResponseBlocker> {
+        let Some((&radius, _)) = self.radii.last_key_value() else {
+            return Err(FireResponseBlocker::Staffing);
+        };
+        let radius_sq = f32::from(radius).powi(2);
+        let origin = target.xy();
+        let lower_bound = |(x, y): (i32, i32)| {
+            let ll = STATION_CELL_METRES * vec2(x as f32, y as f32);
+            let ur = ll + Vec2::splat(STATION_CELL_METRES);
+            OrderedFloat(origin.max(ll).min(ur).distance2(origin))
+        };
+        let start = station_cell(origin);
+        let mut cells = BinaryHeap::from([Reverse((lower_bound(start), start))]);
+        let mut queued = BTreeSet::from([start]);
+        let mut best = BTreeSet::new();
+        let mut blocker = FireResponseBlocker::Staffing;
+
+        while let Some(Reverse((distance, (x, y)))) = cells.pop() {
+            if distance.0 > radius_sq
+                || budget.cells_probed == STATION_CELL_WORK
+                || (best.len() == STATION_CANDIDATES
+                    && best.last().is_some_and(|&(worst, _)| distance > worst))
+            {
+                break;
+            }
+            budget.cells_probed += 1;
+            if let Some(ids) = self.cells.get(&(x, y)) {
+                for &site in ids {
+                    if budget.station_checks == STATION_SCAN_WORK {
+                        break;
+                    }
+                    budget.station_checks += 1;
+                    if !fleet.idle_ready.contains(&site) {
+                        continue;
+                    }
+                    let station = &fleet.stations[&site];
+                    let Some(radius) = station_range(map, site) else {
+                        continue;
+                    };
+                    let distance_sq = station.apron.door.distance2(target);
+                    if distance_sq > f32::from(radius).powi(2) {
+                        continue;
+                    }
+                    match dispatch_crew(sim, fleet, site, station) {
+                        Ok(_) => {
+                            best.insert((OrderedFloat(distance_sq), site));
+                            if best.len() > STATION_CANDIDATES {
+                                best.pop_last();
+                            }
+                        }
+                        Err(FireResponseBlocker::Power) => blocker = FireResponseBlocker::Power,
+                        Err(_) => {}
+                    }
+                }
+            }
+            if budget.station_checks == STATION_SCAN_WORK {
+                break;
+            }
+            for neighbor in [
+                (x.saturating_sub(1), y),
+                (x.saturating_add(1), y),
+                (x, y.saturating_sub(1)),
+                (x, y.saturating_add(1)),
+            ] {
+                if queued.insert(neighbor) {
+                    cells.push(Reverse((lower_bound(neighbor), neighbor)));
+                }
+            }
+        }
+
+        if best.is_empty() {
+            return Err(blocker);
+        }
+        Ok(best.into_iter().rev().map(|(_, site)| site).collect())
+    }
+}
+
+struct DispatchBudget {
+    geometry: AccessBudget,
+    route: AccessBudget,
+    station_checks: usize,
+    cells_probed: usize,
+}
+
+impl DispatchBudget {
+    fn new() -> Self {
+        Self {
+            geometry: AccessBudget(APRON_WORK),
+            route: AccessBudget(DISPATCH_ROUTE_WORK),
+            station_checks: 0,
+            cells_probed: 0,
+        }
+    }
+
+    fn units(&self) -> usize {
+        1 + self.station_checks + self.cells_probed + APRON_WORK - self.geometry.0
+            + DISPATCH_ROUTE_WORK
+            - self.route.0
+    }
+}
 
 #[derive(Default, Serialize, Deserialize)]
 struct RouteWork {
     #[serde(skip)]
     graph: Option<(u64, u64)>,
+    #[serde(deserialize_with = "decode_current_routes")]
     current: BTreeSet<BuildingID>,
     #[serde(deserialize_with = "decode_dispatch_searches")]
     dispatch: BTreeMap<AlarmKey, DispatchSearch>,
@@ -235,9 +539,10 @@ struct RouteWork {
 #[derive(Serialize, Deserialize)]
 struct DispatchSearch {
     scene: FireApronPreview,
-    #[serde(deserialize_with = "crate::world_command::bounded_command_vec::<_, _, STATION_LIMIT>")]
+    #[serde(deserialize_with = "decode_station_candidates")]
     stations: Vec<BuildingID>,
     search: Option<DriveSearch>,
+    #[serde(deserialize_with = "decode_outgoing")]
     outgoing: Option<(u64, Vec<Traversable>)>,
     best: Option<RouteOffer>,
 }
@@ -245,7 +550,13 @@ struct DispatchSearch {
 #[derive(Serialize, Deserialize)]
 struct RouteOffer {
     rank: (u64, BuildingID),
+    #[serde(
+        deserialize_with = "crate::world_command::bounded_command_vec::<_, _, MAX_FIRE_ROUTE>"
+    )]
     outbound: Vec<Traversable>,
+    #[serde(
+        deserialize_with = "crate::world_command::bounded_command_vec::<_, _, MAX_FIRE_ROUTE>"
+    )]
     inbound: Vec<Traversable>,
 }
 
@@ -258,25 +569,25 @@ struct Alarm {
 fn decode_stations<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<BTreeMap<BuildingID, Station>, D::Error> {
-    decode_map(d, STATION_LIMIT)
+    decode_map(d, DecodeLimits::current().buildings)
 }
 
 fn decode_alarms<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<BTreeMap<(Tick, BuildingID, u64), Alarm>, D::Error> {
-    decode_map(d, 4096)
+    decode_map(d, DecodeLimits::current().incidents)
 }
 
 fn decode_dispatch_searches<'de, D: serde::Deserializer<'de>>(d: D)
     -> Result<BTreeMap<AlarmKey, DispatchSearch>, D::Error>
 {
-    decode_map(d, 4096)
+    decode_map(d, DecodeLimits::current().incidents)
 }
 
 fn decode_recovery_searches<'de, D: serde::Deserializer<'de>>(d: D)
     -> Result<BTreeMap<VehicleID, DriveSearch>, D::Error>
 {
-    decode_map(d, STATION_LIMIT)
+    decode_map(d, DecodeLimits::current().buildings)
 }
 
 fn decode_map<'de, D, K, V>(d: D, limit: usize) -> Result<BTreeMap<K, V>, D::Error>
@@ -301,6 +612,9 @@ where
             self,
             mut map: A,
         ) -> Result<Self::Value, A::Error> {
+            if map.size_hint().is_some_and(|count| count > self.0) {
+                return Err(serde::de::Error::custom("fire fleet entry limit exceeded"));
+            }
             let mut out = BTreeMap::new();
             while let Some(key) = map.next_key()? {
                 if out.len() == self.0 || out.contains_key(&key) {
@@ -312,6 +626,62 @@ where
         }
     }
     d.deserialize_map(Visitor(limit, std::marker::PhantomData))
+}
+
+fn decode_station_candidates<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<BuildingID>, D::Error> {
+    decode_station_sites(d)
+}
+
+fn decode_current_routes<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeSet<BuildingID>, D::Error> {
+    Ok(decode_station_sites(d)?.into_iter().collect())
+}
+
+fn decode_station_sites<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<BuildingID>, D::Error> {
+    struct Sites(usize);
+    impl<'de> serde::de::Visitor<'de> for Sites {
+        type Value = Vec<BuildingID>;
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(formatter, "at most {} unique fire station sites", self.0)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            if seq.size_hint().is_some_and(|count| count > self.0) {
+                return Err(serde::de::Error::custom("fire route site limit exceeded"));
+            }
+            let mut sites = Vec::new();
+            let mut unique = BTreeSet::new();
+            while let Some(site) = seq.next_element()? {
+                if sites.len() == self.0 || !unique.insert(site) {
+                    return Err(serde::de::Error::custom("invalid current fire route sites"));
+                }
+                sites.push(site);
+            }
+            Ok(sites)
+        }
+    }
+    d.deserialize_seq(Sites(DecodeLimits::current().buildings))
+}
+
+fn decode_outgoing<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<(u64, Vec<Traversable>)>, D::Error> {
+    #[derive(Deserialize)]
+    struct Outgoing(
+        u64,
+        #[serde(
+            deserialize_with = "crate::world_command::bounded_command_vec::<_, _, MAX_FIRE_ROUTE>"
+        )]
+        Vec<Traversable>,
+    );
+    Ok(Option::<Outgoing>::deserialize(d)?.map(|path| (path.0, path.1)))
 }
 
 fn decode_route<'de, D: serde::Deserializer<'de>>(
@@ -369,19 +739,186 @@ impl FireFleet {
     }
 
     pub(crate) fn load(mut input: &[u8]) -> std::io::Result<Self> {
-        let mut fleet: Self = Bincode::decode_reader(&mut input)?;
+        let mut fleet: Self = Bincode::decode_bounded_prefix(&mut input)?;
         if !input.is_empty() {
-            fleet.routes = Bincode::decode(input)?;
+            fleet.routes = Bincode::decode_bounded(input)?;
         }
         Ok(fleet)
     }
 
+    pub fn dispatch_work(&self) -> DispatchWork {
+        self.dispatch_work
+    }
+
+    fn alarm_class(&self, key: AlarmKey, alarm: Alarm) -> usize {
+        if self.routes.dispatch.contains_key(&key) {
+            0
+        } else if alarm.blocker.is_none() {
+            1
+        } else {
+            2
+        }
+    }
+
+    fn enqueue(&mut self, key: AlarmKey, alarm: Alarm) {
+        if let Some(previous) = self.alarms.insert(key, alarm) {
+            for queue in &mut self.due_alarms {
+                queue.remove(&(previous.due, key));
+            }
+        }
+        let class = self.alarm_class(key, alarm);
+        self.due_alarms[class].insert((alarm.due, key));
+    }
+
+    fn dequeue(&mut self, key: AlarmKey) {
+        if let Some(alarm) = self.alarms.remove(&key) {
+            for queue in &mut self.due_alarms {
+                queue.remove(&(alarm.due, key));
+            }
+        } else {
+            self.due_alarms[1].remove(&(key.0, key));
+        }
+        self.alarm_wakes.remove(&key);
+        if let Some(search) = self.routes.dispatch.remove(&key) {
+            let mut work = RouteWork::default();
+            work.dispatch.insert(key, search);
+            self.retired_route_work.push_back(work);
+        }
+    }
+
+    fn pop_due(&mut self, class: usize, now: Tick) -> Option<AlarmKey> {
+        let queue = &mut self.due_alarms[class];
+        (queue.first()?.0 <= now).then(|| queue.pop_first().unwrap().1)
+    }
+
+    fn take_due_attempts(&mut self, now: Tick) -> Vec<AlarmKey> {
+        if self
+            .due_alarms
+            .iter()
+            .all(|queue| queue.first().is_none_or(|(due, _)| *due > now))
+        {
+            return Vec::new();
+        }
+        let mut keys = Vec::with_capacity(DISPATCH_ATTEMPTS);
+        for (class, share) in DISPATCH_SHARES.into_iter().enumerate() {
+            for _ in 0..share {
+                let Some(key) = self.pop_due(class, now) else {
+                    break;
+                };
+                keys.push(key);
+            }
+        }
+        for class in 0..DISPATCH_SHARES.len() {
+            while keys.len() < DISPATCH_ATTEMPTS {
+                let Some(key) = self.pop_due(class, now) else {
+                    break;
+                };
+                keys.push(key);
+            }
+        }
+        keys
+    }
+
+    pub(crate) fn incident_started(&mut self, fire: &super::events::FireIncidentView, now: Tick) {
+        let key = (fire.alarm_tick, fire.site, fire.id);
+        if !self.assignments.contains_key(&fire.id) && !self.alarms.contains_key(&key) {
+            self.enqueue(
+                key,
+                Alarm {
+                    due: now,
+                    blocker: None,
+                },
+            );
+        }
+    }
+
+    pub(crate) fn incident_ended(&mut self, fire: &super::events::FireIncidentView, now: Tick) {
+        self.dequeue((fire.alarm_tick, fire.site, fire.id));
+        if let Some(&station) = self.assignments.get(&fire.id) {
+            self.wake_trip(station, now);
+        }
+    }
+
+    fn wake_trip(&mut self, station: BuildingID, due: Tick) {
+        if let Some(old) = self.station_wake.insert(station, due) {
+            self.trip_wakes.remove(&(old, station));
+        }
+        self.trip_wakes.insert((due, station));
+    }
+
+    fn request_alarm_wakes(&mut self) {
+        if self.alarm_wake_cursor.is_none() {
+            self.alarm_wake_cursor = Some(None);
+        }
+    }
+
+    fn refresh_alarm_wakes(&mut self, now: Tick) {
+        while let Some(after) = self.alarm_wake_cursor {
+            if self.dispatch_work.index_units == INDEX_WORK_PER_TICK {
+                break;
+            }
+            let next = self
+                .alarms
+                .range((after.map_or(Unbounded, Excluded), Unbounded))
+                .next()
+                .map(|(&key, &alarm)| (key, alarm));
+            let Some((key, mut alarm)) = next else {
+                self.alarm_wake_cursor = None;
+                break;
+            };
+            self.dispatch_work.index_units += 1;
+            self.alarm_wake_cursor = Some(Some(key));
+            if alarm.blocker.is_none()
+                || alarm.due <= now
+                || self
+                    .alarm_wakes
+                    .get(&key)
+                    .is_some_and(|last| now.0.saturating_sub(last.0) < WAKE_COOLDOWN)
+            {
+                continue;
+            }
+            let earliest = Tick(alarm.due.0.saturating_sub(RETRY_TICKS - WAKE_COOLDOWN));
+            let due = now.max(earliest);
+            if due < alarm.due {
+                alarm.due = due;
+                self.alarm_wakes.insert(key, now);
+                self.enqueue(key, alarm);
+            }
+        }
+    }
+
+    fn invalidate_routes(&mut self) {
+        let previous = std::mem::take(&mut self.routes);
+        if !previous.dispatch.is_empty() || !previous.recoveries.is_empty() {
+            self.retired_route_work.push_back(previous);
+        }
+        self.request_alarm_wakes();
+    }
+
     fn sync_routes(&mut self, revision: (u64, u64)) {
         if self.routes.graph != Some(revision) {
-            self.routes = RouteWork {
-                graph: Some(revision),
-                ..RouteWork::default()
+            self.invalidate_routes();
+            self.routes.graph = Some(revision);
+        }
+    }
+
+    fn cleanup_routes(&mut self) {
+        for _ in 0..CLEANUP_WORK_PER_TICK {
+            let Some(work) = self.retired_route_work.front_mut() else {
+                break;
             };
+            if let Some(mut entry) = work.dispatch.first_entry() {
+                if !entry.get_mut().discard_one() {
+                    entry.remove_entry();
+                }
+            } else if let Some(mut entry) = work.recoveries.first_entry() {
+                if !entry.get_mut().discard_one() {
+                    entry.remove_entry();
+                }
+            } else {
+                self.retired_route_work.pop_front();
+            }
+            self.dispatch_work.cleanup_units += 1;
         }
     }
 
@@ -396,10 +933,55 @@ impl FireFleet {
         to: Vec3,
         radius: f32,
     ) -> bool {
-        self.sweeps.iter().all(|(&truck, claim)| {
-            owner == crate::transportation::junction_admission::EntryOwner::Vehicle(truck)
-                || !claim.blocks(from, to, radius)
+        let mut work = SweepQueryWork::default();
+        let allowed = self.sweep_allows_counted(owner, from, to, radius, &mut work);
+        if self.sweep_work.enabled {
+            self.sweep_work
+                .cells
+                .fetch_add(work.sweep_cells_probed as u64, Ordering::Relaxed);
+            self.sweep_work
+                .tested
+                .fetch_add(work.sweeps_tested as u64, Ordering::Relaxed);
+        }
+        allowed
+    }
+
+    pub fn enable_sweep_work_samples(&mut self, enabled: bool) {
+        self.sweep_work.enabled = enabled;
+    }
+
+    pub fn take_sweep_work_counts(&self) -> (u64, u64) {
+        (
+            self.sweep_work.cells.swap(0, Ordering::Relaxed),
+            self.sweep_work.tested.swap(0, Ordering::Relaxed),
+        )
+    }
+
+    fn sweep_allows_counted(
+        &self,
+        owner: crate::transportation::junction_admission::EntryOwner,
+        from: Vec3,
+        to: Vec3,
+        radius: f32,
+        work: &mut SweepQueryWork,
+    ) -> bool {
+        let bounds = Segment::new(from.xy(), to.xy()).bbox().expand(radius);
+        !self.sweep_index.any(bounds, &self.sweeps, work, |truck, claim| {
+            owner != crate::transportation::junction_admission::EntryOwner::Vehicle(truck)
+                && claim.blocks(from, to, radius)
         })
+    }
+
+    fn insert_sweep(&mut self, truck: VehicleID, claim: SweepClaim) {
+        self.remove_sweep(truck);
+        self.sweep_index.insert(truck, claim.bounds);
+        self.sweeps.insert(truck, claim);
+    }
+
+    fn remove_sweep(&mut self, truck: VehicleID) {
+        if let Some(claim) = self.sweeps.remove(&truck) {
+            self.sweep_index.remove(truck, claim.bounds);
+        }
     }
 
     pub fn events(&self) -> impl Iterator<Item = &FireResponseEvent> {
@@ -457,6 +1039,19 @@ impl FireFleet {
             && !trip.failed
             && crew_at_scene(sim, trip))
             .then_some(trip.phase_since)
+    }
+
+    pub(crate) fn wake_working_response(&mut self, incident: u64, now: Tick) {
+        let Some(&station) = self.assignments.get(&incident) else {
+            return;
+        };
+        if self.stations[&station]
+            .trip
+            .as_ref()
+            .is_some_and(|trip| trip.phase == ServiceTripPhase::Working)
+        {
+            self.wake_trip(station, now);
+        }
     }
 
     fn record(&mut self, station: BuildingID, trip: &Trip, now: Tick, kind: FireResponseEventKind) {
@@ -621,9 +1216,6 @@ fn prepare_apron(
     footprint: Option<geom::OBB>,
     remaining: &mut usize,
 ) -> Result<FireApronPreview, Rejection> {
-    if sim.resources.read::<FireFleet>().stations.len() >= STATION_LIMIT {
-        return Err(Rejection::FireAccess(AccessError::WorkLimit));
-    }
     let allowance = (*remaining).min(APRON_WORK);
     let mut work = AccessBudget(allowance);
     let apron = check_apron(sim, road, door, footprint, &mut work);
@@ -633,76 +1225,128 @@ fn prepare_apron(
 
 fn guard_frontage(sim: &Simulation, site: BuildingID, apron: &FireApronPreview) {
     sim.map_mut()
-        .service_frontages
-        .entry(apron.road)
-        .or_default()
-        .extend(apron.protected_footprints().map(|shape| (site, shape)));
+        .guard_service_frontage(apron.road, site, apron.protected_footprints());
 }
 
 fn release_frontage(sim: &Simulation, site: BuildingID, apron: &FireApronPreview) {
-    let mut map = sim.map_mut();
-    map.active_service_frontages.remove(&(apron.road, site));
-    let Some(frontages) = map.service_frontages.get_mut(&apron.road) else {
-        return;
-    };
-    frontages.retain(|(id, _)| *id != site);
-    if frontages.is_empty() {
-        map.service_frontages.remove(&apron.road);
-    }
+    sim.map_mut().release_service_frontage(apron.road, site);
 }
 
-/// Reanchor unaffected bays after an admitted edit and decommission idle bays whose physical
-/// access was removed. The station building can commission again through the retrofit command.
+/// Reanchor changed idle bays and release idle bays whose access was removed.
 pub(crate) fn reconcile_idle_aprons(sim: &mut Simulation) {
-    if sim.read::<FireFleet>().stations.is_empty() {
-        return;
-    }
+    let now = elapsed_tick(sim);
+    let changed = sim.map_mut().take_changed_service_roads();
     let timer = sim.read::<FireWorkTiming>().enabled.then(std::time::Instant::now);
-    let retire = {
-        let map = sim.map();
+    {
         let mut fleet = sim.write::<FireFleet>();
-        fleet.stations.iter_mut().filter_map(|(&site, station)| {
-            if station.trip.is_some() {
-                return None;
+        for road in changed {
+            if fleet.road_stations.contains_key(&road) {
+                fleet.changed_aprons.insert(road, None);
             }
-            let apron = &mut station.apron;
-            let valid = map.get(site).is_some_and(|site| site.connected_road == Some(apron.road))
-                && apron.parking_displacements.iter().all(|&spot| map.parking.get(spot).is_some())
-                && !map.spatial_map().query(apron.envelope, crate::map::ProjectFilter::ALL)
-                    .any(|object| matches!(object,
-                        crate::map::ProjectKind::Road(id) if id != apron.road)
-                        || matches!(object, crate::map::ProjectKind::Intersection(_)
-                            | crate::map::ProjectKind::Building(_)))
-                && corridor_clear(&map, Some(site), walking_corridor(apron.bay, apron.pocket, apron.door));
-            let reanchor = |lane, point| {
-                let anchor = current_anchor(&map, lane, point)?;
-                let lane = map.get(lane)?;
-                (lane.kind == crate::map::LaneKind::Driving && lane.parent == apron.road
-                    && lane.points.point_along(anchor.offset_cm as f32 / 100.0).is_close(point, 0.04))
-                    .then_some(anchor)
+        }
+        if fleet.apron_meter.0 != now {
+            fleet.apron_meter = (now, 0);
+        }
+    }
+    loop {
+        let (site, mut apron) = {
+            let mut fleet = sim.write::<FireFleet>();
+            if fleet.apron_meter.1 == APRON_STEPS_PER_TICK {
+                break;
+            }
+            let Some((&road, &after)) = fleet.changed_aprons.first_key_value() else {
+                break;
             };
-            if valid {
-                if let (Some(arrival), Some(departure)) = (
-                    reanchor(apron.arrival.lane, apron.arrival_sweep[0]),
-                    reanchor(apron.departure.lane, *apron.departure_sweep.last().unwrap()),
-                ) {
-                    if arrival.offset_cm < departure.offset_cm {
-                        apron.arrival = arrival;
-                        apron.departure = departure;
-                        return None;
-                    }
-                }
+            let site = fleet
+                .road_stations
+                .get(&road)
+                .and_then(|sites| next_site(sites, after));
+            fleet.apron_meter.1 += 1;
+            let Some(site) = site else {
+                fleet.changed_aprons.remove(&road);
+                continue;
+            };
+            fleet.changed_aprons.insert(road, Some(site));
+            let station = &fleet.stations[&site];
+            if station.trip.is_some() {
+                continue;
             }
-            Some(site)
-        }).collect::<Vec<_>>()
-    };
-    for site in retire {
-        release_station(sim, site);
+            (site, station.apron.clone())
+        };
+        if reanchor_idle_apron(&sim.map(), site, &mut apron) {
+            sim.write::<FireFleet>()
+                .stations
+                .get_mut(&site)
+                .unwrap()
+                .apron = apron;
+        } else {
+            release_station(sim, site);
+        }
     }
     if let Some(start) = timer {
         sim.write::<FireWorkTiming>().access_edits += start.elapsed();
     }
 }
+
+fn next_site(sites: &BTreeSet<BuildingID>, after: Option<BuildingID>) -> Option<BuildingID> {
+    sites
+        .range((after.map_or(Unbounded, Excluded), Unbounded))
+        .next()
+        .copied()
+}
+
+fn reanchor_idle_apron(map: &Map, site: BuildingID, apron: &mut FireApronPreview) -> bool {
+    if map
+        .get(site)
+        .is_none_or(|site| site.connected_road != Some(apron.road))
+        || apron
+            .parking_displacements
+            .iter()
+            .any(|&spot| map.parking.get(spot).is_none())
+        || map
+            .spatial_map()
+            .query(apron.envelope, crate::map::ProjectFilter::ALL)
+            .any(|object| {
+                matches!(object, crate::map::ProjectKind::Road(id) if id != apron.road)
+                    || matches!(
+                        object,
+                        crate::map::ProjectKind::Intersection(_)
+                            | crate::map::ProjectKind::Building(_)
+                    )
+            })
+        || !corridor_clear(
+            map,
+            Some(site),
+            walking_corridor(apron.bay, apron.pocket, apron.door),
+        )
+    {
+        return false;
+    }
+    let reanchor = |lane, point| {
+        let anchor = current_anchor(map, lane, point)?;
+        let lane = map.get(lane)?;
+        (lane.kind == crate::map::LaneKind::Driving
+            && lane.parent == apron.road
+            && lane
+                .points
+                .point_along(anchor.offset_cm as f32 / 100.0)
+                .is_close(point, 0.04))
+        .then_some(anchor)
+    };
+    let (Some(arrival), Some(departure)) = (
+        reanchor(apron.arrival.lane, apron.arrival_sweep[0]),
+        reanchor(apron.departure.lane, *apron.departure_sweep.last().unwrap()),
+    ) else {
+        return false;
+    };
+    if arrival.offset_cm >= departure.offset_cm {
+        return false;
+    }
+    apron.arrival = arrival;
+    apron.departure = departure;
+    true
+}
+
 pub(crate) fn commission(sim: &mut Simulation, site: BuildingID, apron: FireApronPreview) {
     assert!(sim
         .resources
@@ -711,6 +1355,17 @@ pub(crate) fn commission(sim: &mut Simulation, site: BuildingID, apron: FireApro
     guard_frontage(sim, site, &apron);
     let truck = crate::transportation::spawn_fire_truck(sim, apron.bay);
     let mut fleet = sim.resources.write::<FireFleet>();
+    let range = station_range(&sim.map(), site).expect("commissioned fire prototype");
+    fleet.station_grid.insert(site, apron.door, range);
+    fleet.station_ranges.insert(site, range);
+    fleet
+        .road_stations
+        .entry(apron.road)
+        .or_default()
+        .insert(site);
+    fleet.roster_dirty.insert(site);
+    fleet.invalidate_routes();
+    fleet.idle_ready.insert(site);
     assert!(fleet
         .stations
         .insert(
@@ -742,10 +1397,23 @@ pub(crate) fn release_station(sim: &mut Simulation, site: BuildingID) {
     let station = sim.resources.write::<FireFleet>().stations.remove(&site);
     if let Some(station) = station {
         assert!(station.trip.is_none(), "occupied station clearance");
-        sim.resources
-            .write::<FireFleet>()
-            .trucks
-            .remove(&station.truck);
+        {
+            let mut fleet = sim.write::<FireFleet>();
+            fleet.trucks.remove(&station.truck);
+            fleet.idle_ready.remove(&site);
+            fleet.roster_dirty.remove(&site);
+            fleet.station_power.remove(&site);
+            fleet.invalidate_routes();
+            if let Some(sites) = fleet.road_stations.get_mut(&station.apron.road) {
+                sites.remove(&site);
+                if sites.is_empty() {
+                    fleet.road_stations.remove(&station.apron.road);
+                }
+            }
+            if let Some(range) = fleet.station_ranges.remove(&site) {
+                fleet.station_grid.remove(site, station.apron.door, range);
+            }
+        }
         release_frontage(sim, site, &station.apron);
         sim.resources
             .write::<ParkingManagement>()
@@ -778,13 +1446,41 @@ fn shift(seat: usize, daytime: &prototypes::DayTime) -> RecTimeInterval {
 fn update_rosters(sim: &mut Simulation, now: Tick) {
     let daytime = sim.resources.read::<GameTime>().daytime;
     let mut fleet = sim.resources.write::<FireFleet>();
-    if now < fleet.roster_at {
-        return;
-    }
-    fleet.roster_at = Tick(now.0 + TICKS_PER_MINUTE);
     let map = sim.resources.read::<Map>();
     let infos = sim.resources.read::<BuildingInfos>();
-    for (&site, station) in &mut fleet.stations {
+    let power = sim.resources.read::<ElectricityFlow>();
+    for _ in 0..ROSTER_STEPS_PER_TICK {
+        let site = if let Some(site) = fleet.roster_dirty.pop_first() {
+            site
+        } else if now >= fleet.roster_at || fleet.roster_cursor.is_some() {
+            let next = fleet
+                .stations
+                .range((fleet.roster_cursor.map_or(Unbounded, Excluded), Unbounded))
+                .next()
+                .map(|(&site, _)| site);
+            let Some(site) = next else {
+                fleet.roster_cursor = None;
+                fleet.roster_at = Tick(now.0 + TICKS_PER_MINUTE);
+                break;
+            };
+            fleet.roster_cursor = Some(site);
+            site
+        } else {
+            break;
+        };
+        let powered = map
+            .electricity
+            .net_id(site)
+            .is_some_and(|net| !power.blackout(net));
+        if fleet
+            .station_power
+            .insert(site, powered)
+            .is_some_and(|old| old != powered)
+        {
+            fleet.request_alarm_wakes();
+        }
+        let station = fleet.stations.get_mut(&site).expect("roster station");
+        let previous = station.roster;
         let Some(company) = map
             .get(site)
             .and_then(|building| active_business(building, &infos, &sim.world))
@@ -822,6 +1518,9 @@ fn update_rosters(sim: &mut Simulation, now: Tick) {
                     }
                 });
             }
+        }
+        if previous != station.roster {
+            fleet.request_alarm_wakes();
         }
     }
 }
@@ -869,79 +1568,53 @@ fn access_revision(map: &Map) -> (u64, u64) {
 }
 
 pub(crate) fn dispatch_fire(sim: &mut Simulation) {
-    let (now, roster_due, has_alarms) = {
-        let fleet = sim.read::<FireFleet>();
-        if fleet.stations.is_empty() {
-            return;
-        }
-        let now = elapsed_tick(sim);
-        if now < fleet.dispatch_at {
-            return;
-        }
-        (now, fleet.roster_at <= now, !fleet.alarms.is_empty())
-    };
-    if roster_due {
-        update_rosters(sim, now);
-    }
-    let incidents = sim.read::<ServiceIncidents>();
-    if !has_alarms && !incidents.has_active() {
-        sim.write::<FireFleet>().dispatch_at = Tick(now.0 + 10);
-        return;
-    }
+    let now = elapsed_tick(sim);
     let revision = access_revision(&sim.map());
-    let next = {
-        let mut fleet = sim.resources.write::<FireFleet>();
-        fleet.sync_routes(revision);
-        fleet.alarms.retain(|&(_, site, id), _| {
-            incidents
-                .incident(site)
-                .is_some_and(|active| active.id == id)
-        });
-        for fire in incidents.active() {
-            if !fleet.assignments.contains_key(&fire.id) {
-                fleet
-                    .alarms
-                    .entry((fire.alarm_tick, fire.site, fire.id))
-                    .or_insert(Alarm {
-                        due: now,
-                        blocker: None,
-                    });
-            } else {
-                fleet.alarms.remove(&(fire.alarm_tick, fire.site, fire.id));
-            }
+    {
+        let mut fleet = sim.write::<FireFleet>();
+        fleet.dispatch_work.attempts = 0;
+        fleet.dispatch_work.exhausted_geometry = 0;
+        fleet.dispatch_work.units = 0;
+        fleet.dispatch_work.index_units = 0;
+        fleet.dispatch_work.cleanup_units = 0;
+        fleet.cleanup_routes();
+        if fleet.stations.is_empty() || now < fleet.dispatch_at {
+            return;
         }
-        let FireFleet { alarms, routes, .. } = &mut *fleet;
-        routes.dispatch.retain(|key, _| alarms.contains_key(key));
-        let next = alarms.iter()
-            .filter(|(_, alarm)| alarm.due <= now)
-            .min_by_key(|(&key, alarm)| (alarm.due, key))
-            .map(|(&key, _)| key);
-        fleet.dispatch_at = if next.is_some() {
-            Tick(now.0 + 1)
-        } else {
-            Tick(now.0 + 10)
-        };
-        next
-    };
-    drop(incidents);
-    let Some(key @ (_, site, incident)) = next else {
-        return;
-    };
-    let result = prepare_trip(sim, key);
+        fleet.dispatch_at = Tick(now.0 + 1);
+        fleet.sync_routes(revision);
+    }
+    reconcile_idle_aprons(sim);
+    update_rosters(sim, now);
+    sim.write::<FireFleet>().refresh_alarm_wakes(now);
+
+    let keys = sim.write::<FireFleet>().take_due_attempts(now);
+    for key in keys {
+        dispatch_one(sim, now, revision, key);
+    }
+}
+
+fn dispatch_one(sim: &mut Simulation, now: Tick, revision: (u64, u64), key: AlarmKey) {
+    let (_, site, incident) = key;
+    let mut budget = DispatchBudget::new();
+    let result = prepare_trip(sim, key, &mut budget);
+    {
+        let mut fleet = sim.write::<FireFleet>();
+        let work = &mut fleet.dispatch_work;
+        work.attempts += 1;
+        work.units += budget.units();
+        work.dispatch_tick_units_max = work.dispatch_tick_units_max.max(work.units);
+        if matches!(
+            result,
+            Err(FireResponseBlocker::SceneAccess(AccessError::WorkLimit))
+        ) {
+            work.exhausted_geometry += 1;
+        }
+    }
     let (station_id, crew, scene, outbound, inbound) = match result {
         Ok(result) => result,
         Err(reason) => {
-            sim.resources.write::<FireFleet>().alarms.insert(
-                key,
-                Alarm {
-                    due: Tick(now.0 + if reason == FireResponseBlocker::Route(AccessError::WorkLimit) {
-                        1
-                    } else {
-                        RETRY_TICKS
-                    }),
-                    blocker: Some(reason),
-                },
-            );
+            retry_alarm(sim, key, now, reason);
             return;
         }
     };
@@ -950,6 +1623,12 @@ pub(crate) fn dispatch_fire(sim: &mut Simulation) {
         .write::<ParkingManagement>()
         .reserve_service_curb(ServiceCurbOwner::Scene(site), &scene.parking_displacements)
     {
+        retry_alarm(
+            sim,
+            key,
+            now,
+            FireResponseBlocker::SceneAccess(AccessError::OccupiedCurb),
+        );
         return;
     }
     guard_frontage(sim, site, &scene);
@@ -985,9 +1664,26 @@ pub(crate) fn dispatch_fire(sim: &mut Simulation) {
     fleet.record(station_id, &trip, now, FireResponseEventKind::Assigned);
     fleet.deployed.extend(crew);
     fleet.active_stations.insert(station_id);
+    fleet.wake_trip(station_id, Tick(now.0 + 1));
     fleet.assignments.insert(incident, station_id);
     fleet.stations.get_mut(&station_id).unwrap().trip = Some(trip);
-    fleet.alarms.remove(&key);
+    fleet.idle_ready.remove(&station_id);
+    fleet.dequeue(key);
+}
+
+fn retry_alarm(sim: &Simulation, key: AlarmKey, now: Tick, reason: FireResponseBlocker) {
+    let delay = if reason == FireResponseBlocker::Route(AccessError::WorkLimit) {
+        1
+    } else {
+        RETRY_TICKS
+    };
+    sim.write::<FireFleet>().enqueue(
+        key,
+        Alarm {
+            due: Tick(now.0 + delay),
+            blocker: Some(reason),
+        },
+    );
 }
 
 type Assignment = (
@@ -998,7 +1694,11 @@ type Assignment = (
     Vec<Traversable>,
 );
 
-fn prepare_trip(sim: &Simulation, key: AlarmKey) -> Result<Assignment, FireResponseBlocker> {
+fn prepare_trip(
+    sim: &Simulation,
+    key: AlarmKey,
+    budget: &mut DispatchBudget,
+) -> Result<Assignment, FireResponseBlocker> {
     let (_, site, _) = key;
     let map = sim.map();
     let target = map.get(site).ok_or(FireResponseBlocker::SceneAccess(
@@ -1010,43 +1710,28 @@ fn prepare_trip(sim: &Simulation, key: AlarmKey) -> Result<Assignment, FireRespo
         Some(search) => search,
         None => {
             let fleet = sim.read::<FireFleet>();
-            let mut stations = Vec::new();
-            let mut blocker = FireResponseBlocker::Staffing;
-            for (&id, station) in &fleet.stations {
-                let Some(spec) = map
-                    .get(id)
-                    .and_then(|building| building.kind.as_goods_company())
-                    .and_then(|id| prototypes::try_prototype(ServiceID::from(id)))
-                    .and_then(|proto| proto.fire)
-                else {
-                    continue;
-                };
-                if !station.apron.door.is_close(target.door_pos, f32::from(spec.max_response_m)) {
-                    continue;
-                }
-                match dispatch_crew(sim, &fleet, id, station) {
-                    Ok(_) => stations.push(id),
-                    Err(FireResponseBlocker::Power) => blocker = FireResponseBlocker::Power,
-                    Err(_) => {}
-                }
-            }
-            if stations.is_empty() {
-                return Err(blocker);
-            }
+            let stations = fleet
+                .station_grid
+                .scan(&fleet, sim, &map, target.door_pos, budget)?;
             drop(fleet);
             let scene = check_scene_apron(
                 sim,
                 target.connected_road,
                 target.door_pos,
-                &mut AccessBudget(APRON_WORK),
-            ).map_err(FireResponseBlocker::SceneAccess)?;
-            stations.reverse();
+                &mut budget.geometry,
+            )
+            .map_err(|reason| {
+                if reason == AccessError::WorkLimit {
+                    budget.geometry.0 = 0;
+                }
+                FireResponseBlocker::SceneAccess(reason)
+            })?;
             DispatchSearch { scene, stations, best: None, search: None, outgoing: None }
         }
     };
 
     let fleet = sim.read::<FireFleet>();
-    let result = search.advance(sim, &map, &fleet, &mut AccessBudget(DISPATCH_ROUTE_WORK));
+    let result = search.advance(sim, &map, &fleet, &mut budget.route);
     drop(fleet);
     if result == Err(AccessError::WorkLimit) {
         sim.write::<FireFleet>().routes.dispatch.insert(key, search);
@@ -1060,9 +1745,9 @@ fn prepare_trip(sim: &Simulation, key: AlarmKey) -> Result<Assignment, FireRespo
     let crew = dispatch_crew(sim, &fleet, id, station)?;
     let corridor = walking_corridor(search.scene.bay, search.scene.pocket, search.scene.door);
     // Buildings and competing aprons can appear while the route search yields.
-    let mut geometry_work = AccessBudget(APRON_WORK);
+    let geometry_work = &mut budget.geometry;
     if resumed {
-        check_truck_envelope(&map, search.scene.road, search.scene.envelope, &mut geometry_work)
+        check_truck_envelope(&map, search.scene.road, search.scene.envelope, geometry_work)
             .map_err(FireResponseBlocker::SceneAccess)?;
     }
     map.spatial_map()
@@ -1071,7 +1756,11 @@ fn prepare_trip(sim: &Simulation, key: AlarmKey) -> Result<Assignment, FireRespo
     if !corridor_clear(&map, Some(site), corridor) {
         return Err(FireResponseBlocker::SceneAccess(AccessError::MissingSidewalk));
     }
-    if map.service_apron_overlaps(&search.scene.envelope) || map.service_apron_overlaps(&corridor) {
+    let overlaps = |shape, work: &mut AccessBudget| {
+        map.service_apron_overlaps_metered(shape, &mut work.0)
+            .map_err(|_| FireResponseBlocker::SceneAccess(AccessError::WorkLimit))
+    };
+    if overlaps(&search.scene.envelope, geometry_work)? || overlaps(&corridor, geometry_work)? {
         return Err(FireResponseBlocker::SceneAccess(AccessError::OccupiedCurb));
     }
     Ok((id, crew, search.scene, best.outbound, best.inbound))
@@ -1086,6 +1775,13 @@ fn dispatch_crew(
     if station.trip.is_some() || sim.get(station.truck).is_none() {
         return Err(FireResponseBlocker::Staffing);
     }
+    if fleet
+        .changed_aprons
+        .get(&station.apron.road)
+        .is_some_and(|after| after.is_none_or(|after| id > after))
+    {
+        return Err(FireResponseBlocker::Route(AccessError::MissingFrontage));
+    }
     let crew = available_crew(sim, id, station)?;
     if crew.iter().any(|id| fleet.deployed.contains(id)) {
         return Err(FireResponseBlocker::Staffing);
@@ -1094,6 +1790,18 @@ fn dispatch_crew(
 }
 
 impl DispatchSearch {
+    fn discard_one(&mut self) -> bool {
+        self.stations.pop().is_some()
+            || self.search.as_mut().is_some_and(DriveSearch::discard_one)
+            || self
+                .outgoing
+                .as_mut()
+                .is_some_and(|(_, legs)| legs.pop().is_some())
+            || self.best.as_mut().is_some_and(|route| {
+                route.outbound.pop().is_some() || route.inbound.pop().is_some()
+            })
+    }
+
     fn advance(
         &mut self,
         sim: &Simulation,
@@ -1257,7 +1965,7 @@ fn claim_sweep(
     *checks_left -= 1;
     let claim = SweepClaim::new(path, pocket);
     if sweep_clear(sim, truck, &claim, trip.crew) {
-        sim.write::<FireFleet>().sweeps.insert(truck, claim);
+        sim.write::<FireFleet>().insert_sweep(truck, claim);
         true
     } else {
         trip.retry_at = Tick(now.0 + 10);
@@ -1269,10 +1977,18 @@ fn sweep_clear(sim: &Simulation, truck: VehicleID, claim: &SweepClaim, crew: [Op
     let own = sim.get(truck).and_then(|vehicle| vehicle.collider).map(|c| c.0);
     let responders = crew.map(|id| id.and_then(|id| sim.get(id)?.collider).map(|c| c.0));
     let fleet = sim.read::<FireFleet>();
-    if fleet.sweeps.values().any(|active| {
-        claim.bounds.intersects(&active.bounds)
-            && claim.path.windows(2).any(|pair| active.blocks(pair[0], pair[1], SWEEP_RADIUS))
-    }) {
+    if fleet.sweep_index.any(
+        claim.bounds,
+        &fleet.sweeps,
+        &mut SweepQueryWork::default(),
+        |_, active| {
+            claim.bounds.intersects(&active.bounds)
+                && claim
+                    .path
+                    .windows(2)
+                    .any(|pair| active.blocks(pair[0], pair[1], SWEEP_RADIUS))
+        },
+    ) {
         return false;
     }
     let grid = sim.read::<TransportGrid>();
@@ -1321,78 +2037,125 @@ fn event(
         .record(station, trip, now, kind);
 }
 
+fn trip_wake_time(trip: &Trip, incident_active: bool) -> Tick {
+    if trip.phase == ServiceTripPhase::Working && incident_active && !trip.failed {
+        Tick(
+            trip.phase_since
+                .0
+                .saturating_add(SUPPRESSION_MINUTES * TICKS_PER_MINUTE),
+        )
+        .max(trip.retry_at)
+    } else {
+        trip.retry_at
+    }
+}
+
 pub(crate) fn advance_fire_trips(sim: &mut Simulation) {
-    if sim.resources.read::<FireFleet>().active_stations.is_empty() {
+    if sim.read::<FireFleet>().trip_wakes.is_empty() {
         return;
     }
     let now = elapsed_tick(sim);
-    let daytime = sim.resources.read::<GameTime>().daytime;
+    let game_tick = sim.read::<GameTime>().tick;
     let revision = access_revision(&sim.map());
-    let (mut stations, mut recoveries) = {
-        let mut fleet = sim.write::<FireFleet>();
-        fleet.sync_routes(revision);
-        (fleet.active_stations.iter().copied().collect::<Vec<_>>(),
-            std::mem::take(&mut fleet.routes.recoveries))
-    };
-    let offset = (now.0 % stations.len() as u64) as usize;
-    stations.rotate_left(offset);
+    sim.write::<FireFleet>().sync_routes(revision);
     let mut recovery_work = RECOVERY_ROUTE_WORK;
     let mut sweep_checks = SWEEP_CHECKS_PER_TICK;
-    for site in stations {
-        let mut station = sim.write::<FireFleet>().stations.remove(&site).expect("active station");
-        let mut trip = station.trip.take().expect("active response");
-        let mut recovery = recoveries.remove(&station.truck);
+    for _ in 0..TRIP_STEPS_PER_TICK {
+        let (site, truck, apron, mut trip, mut recovery) = {
+            let mut fleet = sim.write::<FireFleet>();
+            let Some(&(due, site)) = fleet.trip_wakes.first() else {
+                break;
+            };
+            if due > now {
+                break;
+            }
+            fleet.trip_wakes.pop_first();
+            fleet.station_wake.remove(&site);
+            let record = fleet.stations.get_mut(&site).expect("active station");
+            let truck = record.truck;
+            let apron = record.apron.clone();
+            let trip = record.trip.take().expect("active response");
+            let recovery = fleet.routes.recoveries.remove(&truck);
+            (site, truck, apron, trip, recovery)
+        };
+        let old_phase = trip.phase;
+        // Working trucks can sleep until suppression, crew loss, or incident removal.
+        let worked_ticks = if old_phase == ServiceTripPhase::Working {
+            now.0
+                .saturating_sub(trip.retry_at.0.saturating_sub(1))
+                .clamp(1, SUPPRESSION_MINUTES * TICKS_PER_MINUTE)
+        } else {
+            1
+        };
         let allowance = recovery_work.min(CANDIDATE_ROUTE_WORK);
         let mut work = TripWork { route: AccessBudget(allowance), sweep_checks: &mut sweep_checks };
-        let finished = step_trip(sim, site, station.truck, &station.apron, &mut trip, now,
-            &mut recovery, &mut work);
+        let finished = step_trip(sim, site, truck, &apron, &mut trip, now, &mut recovery, &mut work);
         recovery_work -= allowance - work.route.0;
-        if !finished {
-            if let Some(recovery) = recovery {
-                recoveries.insert(station.truck, recovery);
-            }
-        }
-        let mut fleet = sim.resources.write::<FireFleet>();
+        let active = fire_incident(sim, trip.site).filter(|fire| fire.id == trip.incident);
+        let mut fleet = sim.write::<FireFleet>();
         if (finished || trip.failed) && fleet.assignments.get(&trip.incident) == Some(&site) {
             fleet.assignments.remove(&trip.incident);
+            if let Some(fire) = active {
+                fleet.incident_started(&fire, now);
+            }
         }
         if finished {
-            sim.map_mut().active_service_frontages.remove(&(station.apron.road, site));
+            sim.map_mut()
+                .active_service_frontages
+                .remove(&(apron.road, site));
             fleet.active_stations.remove(&site);
-            fleet.outbound.remove(&station.truck);
+            fleet.idle_ready.insert(site);
+            fleet.outbound.remove(&truck);
             for id in trip.crew.into_iter().flatten() {
                 fleet.deployed.remove(&id);
             }
-            if trip.failed {
+            let station = fleet.stations.get_mut(&site).unwrap();
+            let kind = if trip.failed {
                 station.recovered += 1;
+                FireResponseEventKind::Recovered
             } else {
                 station.returned += 1;
-            }
-            fleet.record(
-                site,
-                &trip,
-                now,
-                if trip.failed {
-                    FireResponseEventKind::Recovered
-                } else {
-                    FireResponseEventKind::Returned
-                },
-            );
+                FireResponseEventKind::Returned
+            };
+            fleet.record(site, &trip, now, kind);
         } else {
-            if trip.crew.iter().flatten().any(|id| {
-                station
-                    .roster
-                    .iter()
-                    .position(|seat| *seat == Some(*id))
-                    .is_some_and(|seat| !shift(seat, &daytime).is_active(&daytime))
-            }) {
-                station.overtime_ticks += 1;
+            if let Some(recovery) = recovery {
+                fleet.routes.recoveries.insert(truck, recovery);
             }
+            trip.retry_at = trip.retry_at.max(Tick(now.0 + 1));
+            fleet.wake_trip(site, trip_wake_time(&trip, active.is_some()));
+            let station = fleet.stations.get_mut(&site).unwrap();
+            station.overtime_ticks += overtime_after_wake(station, &trip, game_tick, worked_ticks);
             station.trip = Some(trip);
         }
-        fleet.stations.insert(site, station);
     }
-    sim.write::<FireFleet>().routes.recoveries = recoveries;
+}
+
+fn overtime_after_wake(station: &Station, trip: &Trip, game_tick: Tick, ticks: u64) -> u64 {
+    let seats = trip
+        .crew
+        .map(|id| id.and_then(|id| station.roster.iter().position(|seat| *seat == Some(id))));
+    if seats.iter().all(Option::is_none) {
+        return 0;
+    }
+    // A seat shift changes only at game-minute boundaries.
+    let mut tick = game_tick.0.saturating_sub(ticks - 1);
+    let mut overtime = 0;
+    while tick <= game_tick.0 {
+        let last = game_tick
+            .0
+            .min(tick - tick % TICKS_PER_MINUTE + TICKS_PER_MINUTE - 1);
+        let daytime = GameTime::new(Tick(tick)).daytime;
+        if seats
+            .iter()
+            .flatten()
+            .any(|&seat| !shift(seat, &daytime).is_active(&daytime))
+        {
+            overtime += last - tick + 1;
+        }
+        tick = last + 1;
+    }
+    overtime
 }
 
 struct TripWork<'a> {
@@ -1502,7 +2265,7 @@ fn step_trip(
                 release_scene(sim, trip);
             }
             if route_from(sim, truck, trip, from, to, outbound, now, recovery, &mut work.route) {
-                sim.write::<FireFleet>().sweeps.remove(&truck);
+                sim.write::<FireFleet>().remove_sweep(truck);
                 if !outbound {
                     release_scene(sim, trip);
                 }
@@ -1592,7 +2355,7 @@ fn step_trip(
                 return false;
             }
             park_at(sim, truck, target.bay);
-            sim.write::<FireFleet>().sweeps.remove(&truck);
+            sim.write::<FireFleet>().remove_sweep(truck);
             for (seat, id) in crew.into_iter().enumerate() {
                 if let Some(id) = id {
                     exit_truck(sim, id, target, seat);
@@ -1770,7 +2533,7 @@ fn valid_saved_route(
 
 /// Rebuild transient movement indexes from the saved claims and verify their live counterparts.
 pub(crate) fn restore_fire_fleet(sim: &Simulation) -> Result<(), &'static str> {
-    let mut frontages = BTreeMap::new();
+    let mut frontages = Vec::new();
     let mut active_frontages = BTreeSet::new();
     let now = elapsed_tick(sim);
     let map = sim.map();
@@ -1820,10 +2583,14 @@ pub(crate) fn restore_fire_fleet(sim: &Simulation) -> Result<(), &'static str> {
         {
             return Err("invalid persisted fire apron");
         }
-        frontages
-            .entry(apron.road)
-            .or_insert_with(Vec::new)
-            .extend(apron.protected_footprints().map(|shape| (site, shape)));
+        let shapes = apron.protected_footprints();
+        let max_edge = map.get(apron.road).unwrap().width + 128.0;
+        let bounds = shapes[0].bbox().union(shapes[1].bbox());
+        let size = bounds.ur - bounds.ll;
+        if !size.is_finite() || size.x > max_edge || size.y > max_edge {
+            return Err("fire apron exceeds its road geometry");
+        }
+        frontages.push((apron.road, site, shapes));
         Ok(())
     };
     for (&site, station) in &mut fleet.stations {
@@ -1862,6 +2629,7 @@ pub(crate) fn restore_fire_fleet(sim: &Simulation) -> Result<(), &'static str> {
         if trip.incident == 0
             || trip.phase_since > now
             || trip.last_progress > now
+            || trip.retry_at.0 > now.0.saturating_add(HOLD_DEADLINE)
             || !trip.position.is_finite()
             || trip.last_positions.iter().any(|pos| !pos.is_finite())
             || trip.scene_reserved && map.get(trip.site).is_none_or(|scene| {
@@ -1927,6 +2695,20 @@ pub(crate) fn restore_fire_fleet(sim: &Simulation) -> Result<(), &'static str> {
             _ => None,
         };
         if let Some(sweep) = sweep {
+            let road = if matches!(
+                trip.phase,
+                ServiceTripPhase::Merging | ServiceTripPhase::Docking
+            ) {
+                station.apron.road
+            } else {
+                trip.scene.road
+            };
+            let size = sweep.bounds.ur - sweep.bounds.ll;
+            if map.get(road).is_none_or(|road| {
+                !size.is_finite() || size.x > road.width + 128.0 || size.y > road.width + 128.0
+            }) {
+                return Err("fire sweep exceeds its road geometry");
+            }
             sweeps.insert(station.truck, sweep);
         }
         trip.graph = current.contains(&site).then_some(revision);
@@ -1944,15 +2726,117 @@ pub(crate) fn restore_fire_fleet(sim: &Simulation) -> Result<(), &'static str> {
         return Err("fire truck has an unassigned occupant");
     }
     sim.write::<ParkingManagement>().restore_service_curb(parking_claims, sim.world())?;
-    fleet.sweeps = sweeps;
+    for (truck, sweep) in sweeps {
+        fleet.insert_sweep(truck, sweep);
+    }
     fleet.deployed = crew;
     fleet.outbound = outbound;
     fleet.active_stations = active;
+    let wakes: Vec<_> = fleet
+        .stations
+        .iter()
+        .filter_map(|(&site, station)| {
+            let trip = station.trip.as_ref()?;
+            let active = fire_incident(sim, trip.site).is_some_and(|fire| fire.id == trip.incident);
+            Some((site, trip_wake_time(trip, active)))
+        })
+        .collect();
+    for (site, due) in wakes {
+        fleet.wake_trip(site, due);
+    }
     fleet.trucks = trucks;
     fleet.assignments = assignments;
+    let mut grid = StationGrid::default();
+    let mut ranges = BTreeMap::new();
+    let mut idle = BTreeSet::new();
+    let mut road_stations = BTreeMap::<_, BTreeSet<_>>::new();
+    for (&site, station) in &fleet.stations {
+        road_stations
+            .entry(station.apron.road)
+            .or_default()
+            .insert(site);
+        if let Some(range) = station_range(&map, site) {
+            grid.insert(site, station.apron.door, range);
+            ranges.insert(site, range);
+        }
+        if station.trip.is_none() {
+            idle.insert(site);
+        }
+    }
+    fleet.road_stations = road_stations;
+    fleet.station_grid = grid;
+    fleet.station_ranges = ranges;
+    fleet.idle_ready = idle;
+    let horizon = now.0.saturating_add(HOLD_DEADLINE);
+    for (&(alarm_tick, site, id), alarm) in &fleet.alarms {
+        if alarm.due.0 > horizon
+            || alarm.due < alarm_tick
+            || fire_incident(sim, site)
+                .is_none_or(|fire| fire.id != id || fire.alarm_tick != alarm_tick)
+            || fleet.assignments.contains_key(&id)
+        {
+            return Err("invalid persisted fire alarm");
+        }
+    }
+    if fleet.routes.dispatch.values().any(|search| {
+        map.get(search.scene.road).is_none()
+            || [search.scene.arrival, search.scene.departure]
+                .iter()
+                .any(|anchor| {
+                    map.get(anchor.lane)
+                        .is_none_or(|lane| lane.parent != search.scene.road)
+                })
+            || search
+                .scene
+                .parking_displacements
+                .iter()
+                .any(|&spot| map.parking.get(spot).is_none())
+            || search
+                .stations
+                .iter()
+                .any(|site| !fleet.stations.contains_key(site))
+            || search
+                .search
+                .as_ref()
+                .is_some_and(|search| !search.valid_on(&map))
+            || search
+                .outgoing
+                .as_ref()
+                .is_some_and(|(_, legs)| legs.iter().any(|leg| leg.raw_points(&map).is_none()))
+            || search.best.as_ref().is_some_and(|best| {
+                !fleet.stations.contains_key(&best.rank.1)
+                    || best
+                        .outbound
+                        .iter()
+                        .chain(&best.inbound)
+                        .any(|leg| leg.raw_points(&map).is_none())
+            })
+    }) || fleet
+        .routes
+        .recoveries
+        .values()
+        .any(|search| !search.valid_on(&map))
+    {
+        return Err("invalid dispatch candidate ownership");
+    }
+    let mut due_alarms: [BTreeSet<_>; 3] = Default::default();
+    for (&key, &alarm) in &fleet.alarms {
+        let class = fleet.alarm_class(key, alarm);
+        due_alarms[class].insert((alarm.due, key));
+    }
+    fleet.due_alarms = due_alarms;
+    for fire in sim.read::<ServiceIncidents>().active() {
+        let key = (fire.alarm_tick, fire.site, fire.id);
+        if !fleet.assignments.contains_key(&fire.id) && !fleet.alarms.contains_key(&key) {
+            // Older snapshots can be taken between the incident start and the old dispatch poll.
+            fleet.due_alarms[1].insert((fire.alarm_tick, key));
+        }
+    }
     drop(map);
     let mut map = sim.map_mut();
-    map.service_frontages = frontages;
+    for (road, site, shapes) in frontages {
+        map.guard_service_frontage(road, site, shapes);
+    }
     map.active_service_frontages = active_frontages;
     Ok(())
 }
@@ -1965,6 +2849,454 @@ mod tests {
     use crate::transportation::road::{vehicle_decision_system, vehicle_state_update_system};
     use geom::{vec2, vec3, Vec2, OBB};
     use prototypes::{BuildingGen, DELTA};
+
+    #[test]
+    fn p9b_dispatch_commissions_beyond_128_stations() {
+        let (mut test, station) = fire_station_on_parking_loop();
+        let apron = commissioned_apron(&test.g, station).unwrap();
+        // Isolate the admission cap here. Each synthetic record has its own identity.
+        use slotmapd::Key;
+        {
+            let mut fleet = test.g.write::<FireFleet>();
+            for index in 1000..1127 {
+                let id = BuildingID::from(slotmapd::KeyData::from_ffi(index));
+                fleet.stations.insert(
+                    id,
+                    Station {
+                        apron: apron.clone(),
+                        truck: VehicleID::null(),
+                        roster: [None; 8],
+                        trip: None,
+                        overtime_ticks: 0,
+                        returned: 0,
+                        recovered: 0,
+                    },
+                );
+            }
+        }
+        test.g.apply_commands([
+            &crate::world_command::WorldCommand::MapBuildSpecialBuilding {
+                pos: OBB::new(vec2(331.0, 127.0), Vec2::Y, 20.0, 20.0),
+                kind: crate::map::BuildingKind::GoodsCompany(prototypes::GoodsCompanyID::new(
+                    "fire-station",
+                )),
+                gen: BuildingGen::NoWalkway {
+                    door_pos: vec2(0.0, -9.0),
+                },
+                zone: None,
+                connected_road: Some(apron.road),
+            },
+        ]);
+        assert_eq!(
+            test.g.read::<FireFleet>().stations.len(),
+            129,
+            "{:?}",
+            test.g.read::<crate::world_command::CommandOutcomes>().last,
+        );
+    }
+
+    /// Keep a full sample window independent of how fast the scheduler drains the burst.
+    fn dense_sweep_samples() -> Vec<(usize, u128)> {
+        let mut fleet = FireFleet::default();
+        for index in 0..40 {
+            let truck = VehicleID::from(slotmapd::KeyData::from_ffi(index + 1));
+            let x = index as f32 * 128.0;
+            let path = std::array::from_fn(|point| vec3(x + point as f32, 0.0, 0.0));
+            fleet.insert_sweep(truck, SweepClaim::new(path, None));
+        }
+        (0..256)
+            .map(|tick| {
+                let mut tests = 0;
+                let start = std::time::Instant::now();
+                for query in 0..1024 {
+                    let x = ((tick + query) % 40) as f32 * 128.0;
+                    let from = vec3(x + 24.0, -9.0, 0.0);
+                    let to = vec3(x + 25.0, -9.0, 0.0);
+                    let mut work = SweepQueryWork::default();
+                    let allowed = fleet.sweep_allows_counted(
+                        EntryOwner::Vehicle(VehicleID::default()),
+                        from,
+                        to,
+                        1.0,
+                        &mut work,
+                    );
+                    assert!(std::hint::black_box(allowed));
+                    tests += work.sweeps_tested;
+                }
+                (tests, start.elapsed().as_nanos())
+            })
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "opt-in wall-time measurement"]
+    fn p9b_dispatch_sweep_gate_measurement() {
+        let samples = dense_sweep_samples();
+        let mut ns: Vec<_> = samples.iter().map(|sample| sample.1).collect();
+        ns.sort_unstable();
+        let tested_max = samples.iter().map(|sample| sample.0 / 1024).max().unwrap();
+        eprintln!(
+            "G-sweep candidate: tested/call {tested_max}, ns/tick p99 {}, peak {}",
+            ns[(ns.len() * 99).div_ceil(100) - 1],
+            ns.last().unwrap()
+        );
+    }
+
+    fn geometry_burst(dense: bool) -> crate::tests::TestCtx {
+        let chunks = if dense { 4 } else { 1 };
+        let (mut test, station, _, _) = crate::tests::p9_fire::staffed_fire_at_alarm_in(chunks);
+        if dense {
+            add_station_circuits(&mut test, 10, 4);
+        }
+        let road = test.g.map().get(station).unwrap().connected_road.unwrap();
+        let sites = {
+            let mut map = test.g.map_mut();
+            let sites: Vec<_> = (0..63)
+                .map(|index| {
+                    let center = vec2(
+                        100.0 + (index % 16) as f32 * 18.0,
+                        190.0 + (index / 16) as f32 * 18.0,
+                    );
+                    map.build_special_building(
+                        &OBB::new(center, Vec2::Y, 12.0, 12.0),
+                        crate::map::BuildingKind::House,
+                        BuildingGen::NoWalkway {
+                            door_pos: Vec2::ZERO,
+                        },
+                        None,
+                        Some(road),
+                    )
+                    .unwrap()
+                })
+                .collect();
+            let road = &mut map.roads[road];
+            let from = road.points.first();
+            let to = road.points.last();
+            road.points = geom::PolyLine3::new(
+                (0..2016)
+                    .map(|i| from.lerp(to, i as f32 / 2015.0))
+                    .collect(),
+            );
+            sites
+        };
+        for site in sites {
+            assert!(crate::souls::events::offer_fixture_fire(&test.g, site));
+        }
+        crate::souls::events::events_update(&mut test.g);
+        crate::souls::events::events_update(&mut test.g);
+        assert_eq!(test.g.read::<ServiceIncidents>().active().count(), 64);
+        test
+    }
+
+    fn add_station_circuits(test: &mut crate::tests::TestCtx, count: usize, columns: usize) {
+        if count > 10 {
+            test.g.write::<crate::economy::Government>().money = Money::new_bucks(1_000_000);
+        }
+        for index in 1..=count {
+            let origin = vec2(
+                (index % columns) as f32 * 420.0,
+                (index / columns) as f32 * 430.0,
+            );
+            let corners = [
+                origin + vec2(70.0, 95.0),
+                origin + vec2(420.0, 95.0),
+                origin + vec2(420.0, 410.0),
+                origin + vec2(70.0, 410.0),
+                origin + vec2(70.0, 95.0),
+            ];
+            test.build_roads(&corners.map(|point| point.z0()));
+            for edge in corners.windows(2) {
+                let center = edge[0].lerp(edge[1], 0.5);
+                let along = (edge[1] - edge[0]).normalize();
+                let inside = -along.perpendicular();
+                let road = test
+                    .g
+                    .map()
+                    .roads()
+                    .values()
+                    .find(|road| {
+                        road.points().first().xy().is_close(edge[0], 1.0)
+                            && road.points().last().xy().is_close(edge[1], 1.0)
+                    })
+                    .unwrap()
+                    .id;
+                let station_count = test.g.read::<FireFleet>().stations.len();
+                test.g.apply_commands([
+                    &crate::world_command::WorldCommand::MapBuildSpecialBuilding {
+                        pos: OBB::new(center + 32.0 * inside, inside, 20.0, 20.0),
+                        kind: crate::map::BuildingKind::GoodsCompany(
+                            prototypes::GoodsCompanyID::new("fire-station"),
+                        ),
+                        gen: BuildingGen::NoWalkway {
+                            door_pos: vec2(0.0, -9.0),
+                        },
+                        zone: None,
+                        connected_road: Some(road),
+                    },
+                ]);
+                assert_eq!(
+                    test.g.read::<FireFleet>().stations.len(),
+                    station_count + 1,
+                    "{:?}",
+                    test.g.read::<crate::world_command::CommandOutcomes>().last,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn p9b_dispatch_commissioned_station_counts_round_trip_at_three_scales() {
+        for (circuits, chunks, columns) in [(0, 1, 1), (10, 4, 4), (32, 8, 7)] {
+            let (mut test, _, _, _) = crate::tests::p9_fire::staffed_fire_at_alarm_in(chunks);
+            add_station_circuits(&mut test, circuits, columns);
+            let expected = 1 + circuits * 4;
+            assert_eq!(test.g.read::<FireFleet>().station_ids().count(), expected);
+            let bytes = Bincode::encode(&test.g).unwrap();
+            let restored = Simulation::decode_snapshot(&bytes).unwrap();
+            let fleet = restored.read::<FireFleet>();
+            assert_eq!(fleet.station_ids().count(), expected);
+            assert_eq!(fleet.idle_ready.len(), expected);
+            assert_eq!(
+                fleet
+                    .station_grid
+                    .cells
+                    .values()
+                    .map(BTreeSet::len)
+                    .sum::<usize>(),
+                expected
+            );
+            assert!(fleet
+                .station_ids()
+                .all(|site| restored.map().get(site).is_some()));
+        }
+    }
+
+    #[test]
+    fn p9b_dispatch_sweep_index_matches_the_reference_query() {
+        let mut fleet = FireFleet::default();
+        let trucks = (1..=40).map(|id| VehicleID::from(slotmapd::KeyData::from_ffi(id)));
+        for (index, truck) in trucks.enumerate() {
+            let x = 68.0 * (index % 8) as f32 - 200.0;
+            let y = 40.0 * (index / 8) as f32 - 86.0;
+            let z = 2.0 * (index % 3) as f32;
+            let path = std::array::from_fn(|p| vec3(x + p as f32 * 2.0, y + p as f32, z));
+            fleet.insert_sweep(
+                truck,
+                SweepClaim::new(path, Some(vec3(x + 37.0, y + 18.0, z))),
+            );
+        }
+        for index in 0..2048 {
+            let from = vec3(
+                ((index * 71) % 521) as f32 - 210.0,
+                ((index * 29) % 225) as f32 - 101.0,
+                (index % 9) as f32,
+            );
+            let to = from + vec3(24.0 - (index % 61) as f32, (index % 17) as f32, 0.0);
+            let radius = (index % 8) as f32 * 0.5;
+            let owner =
+                EntryOwner::Vehicle(VehicleID::from(slotmapd::KeyData::from_ffi(index % 40 + 1)));
+            let brute = fleet.sweeps.iter().all(|(&truck, claim)| {
+                owner == EntryOwner::Vehicle(truck) || !claim.blocks(from, to, radius)
+            });
+            let mut work = SweepQueryWork::default();
+            assert_eq!(
+                fleet.sweep_allows_counted(owner, from, to, radius, &mut work),
+                brute
+            );
+            assert!(work.sweeps_tested <= fleet.sweeps.len());
+        }
+    }
+
+    #[test]
+    fn p9b_dispatch_reserved_shares_hold_with_all_classes_due() {
+        let mut fleet = FireFleet::default();
+        let first = Tick(10);
+        for (class, queue) in fleet.due_alarms.iter_mut().enumerate() {
+            for id in (1..=64).rev() {
+                let site = BuildingID::from(slotmapd::KeyData::from_ffi(id));
+                queue.insert((first, (first, site, class as u64)));
+            }
+        }
+        for tick in first.0..first.0 + 16 {
+            let keys = fleet.take_due_attempts(Tick(tick));
+            let mut attempted = [0; 3];
+            for (_, _, class) in keys {
+                attempted[class as usize] += 1;
+            }
+            assert_eq!(attempted, DISPATCH_SHARES);
+        }
+        assert!(fleet.due_alarms[1].is_empty());
+        let remaining = fleet.take_due_attempts(Tick(first.0 + 16));
+        assert_eq!(remaining.iter().filter(|key| key.2 == 0).count(), 6);
+        assert_eq!(remaining.iter().filter(|key| key.2 == 2).count(), 2);
+    }
+
+    #[test]
+    fn p9b_dispatch_preserves_fire_fleet_wire_and_rebuilds_moving_wakes() {
+        let (mut test, station, original, _) = staffed_fire_at_alarm();
+        let mut schedule = Simulation::schedule();
+        for _ in 0..4000 {
+            if service_station(&test.g, station).unwrap().phase == Some(ServiceTripPhase::Outbound)
+            {
+                break;
+            }
+            test.g.tick(&mut schedule, []);
+        }
+        assert_eq!(
+            service_station(&test.g, station).unwrap().phase,
+            Some(ServiceTripPhase::Outbound)
+        );
+        let apron = commissioned_apron(&test.g, station).unwrap();
+        let scene_road = test
+            .g
+            .map()
+            .roads()
+            .values()
+            .find(|road| road.points().first().y == 410.0 && road.points().last().y == 410.0)
+            .unwrap()
+            .id;
+        let target = test
+            .g
+            .map_mut()
+            .build_special_building(
+                &OBB::new(vec2(320.0, 378.0), -Vec2::Y, 20.0, 20.0),
+                crate::map::BuildingKind::House,
+                BuildingGen::NoWalkway {
+                    door_pos: vec2(0.0, -9.0),
+                },
+                None,
+                Some(scene_road),
+            )
+            .unwrap();
+        crate::souls::events::force_ignite(&mut test.g, target);
+        let now = elapsed_tick(&test.g);
+        let fire = fire_incident(&test.g, target).unwrap();
+        let key = (fire.alarm_tick, target, fire.id);
+        let map = test.g.map();
+        let scene = check_scene_apron(
+            &test.g,
+            Some(scene_road),
+            map.get(target).unwrap().door_pos,
+            &mut AccessBudget(APRON_WORK),
+        )
+        .unwrap();
+        let mut search = DriveSearch::new(apron.departure, scene.arrival);
+        assert_eq!(
+            search.advance(&map, &mut AccessBudget(1)),
+            Err(AccessError::WorkLimit)
+        );
+        let mut fleet = test.g.write::<FireFleet>();
+        let moving = &fleet.stations[&station];
+        let truck = moving.truck;
+        let trip = moving.trip.as_ref().unwrap();
+        assert_eq!(trip.site, original);
+        let mut recovery = DriveSearch::new(apron.departure, apron.arrival);
+        assert_eq!(
+            recovery.advance(&map, &mut AccessBudget(1)),
+            Err(AccessError::WorkLimit)
+        );
+        fleet.routes.dispatch.insert(
+            key,
+            DispatchSearch {
+                scene,
+                stations: vec![station],
+                search: Some(search),
+                outgoing: None,
+                best: None,
+            },
+        );
+        fleet.routes.recoveries.insert(truck, recovery);
+        fleet.enqueue(
+            key,
+            Alarm {
+                due: Tick(now.0 + 1),
+                blocker: Some(FireResponseBlocker::Route(AccessError::WorkLimit)),
+            },
+        );
+        let current = BTreeSet::from([station]);
+        let mut expected = Bincode::encode(&(
+            &fleet.stations,
+            &fleet.history,
+            &fleet.alarms,
+            fleet.dispatch_at,
+            fleet.roster_at,
+        ))
+        .unwrap();
+        Bincode::encode_writer(
+            &(&current, &fleet.routes.dispatch, &fleet.routes.recoveries),
+            &mut expected,
+        )
+        .unwrap();
+        let wakes = fleet.trip_wakes.clone();
+        drop(fleet);
+        drop(map);
+
+        let bytes = Bincode::encode(&test.g).unwrap();
+        let restored = Simulation::decode_snapshot(&bytes).unwrap();
+        let fleet = restored.read::<FireFleet>();
+        assert!(fleet.routes.dispatch.contains_key(&key));
+        assert!(fleet.routes.recoveries.contains_key(&truck));
+        assert_eq!(fleet.trip_wakes, wakes);
+        assert!(fleet.due_alarms[0].contains(&(Tick(now.0 + 1), key)));
+        drop(fleet);
+        let mut actual = Vec::new();
+        FireFleet::save(&restored, &mut actual).unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    fn run_geometry_burst(ticks: usize, dense: bool) -> (usize, Vec<(u128, DispatchWork)>) {
+        let mut test = geometry_burst(dense);
+        let mut schedule = Simulation::schedule();
+        let samples = (0..ticks)
+            .map(|_| {
+                let ns = test.g.tick(&mut schedule, []).as_nanos();
+                (ns, test.g.read::<FireFleet>().dispatch_work())
+            })
+            .collect();
+        let attempted = test
+            .g
+            .read::<FireFleet>()
+            .alarms
+            .values()
+            .filter(|alarm| {
+                alarm.blocker == Some(FireResponseBlocker::SceneAccess(AccessError::WorkLimit))
+            })
+            .count();
+        (attempted, samples)
+    }
+
+    #[test]
+    fn p9b_dispatch_geometry_exhaustion_cannot_starve_first_attempts() {
+        let (attempted, _) = run_geometry_burst(17, false);
+        assert_eq!(
+            attempted, 64,
+            "alarms that exhausted a scene-geometry allowance by tick 17"
+        );
+    }
+
+    #[test]
+    #[ignore = "opt-in wall-time measurement"]
+    fn p9b_dispatch_attempt_gate_measurement() {
+        let mut ns = Vec::new();
+        let mut attempted = 0;
+        let mut units_max = 0;
+        let ceiling = DISPATCH_ATTEMPTS
+            * (1 + APRON_WORK + DISPATCH_ROUTE_WORK + STATION_CELL_WORK + STATION_SCAN_WORK);
+        for _ in 0..16 {
+            let (count, samples) = run_geometry_burst(8, true);
+            attempted += count;
+            for (elapsed, work) in samples {
+                ns.push(elapsed);
+                assert_eq!(work.attempts, DISPATCH_ATTEMPTS, "{work:?}");
+                assert_eq!(work.exhausted_geometry, DISPATCH_ATTEMPTS, "{work:?}");
+                assert!(work.units <= ceiling, "{work:?}");
+                units_max = units_max.max(work.dispatch_tick_units_max);
+            }
+        }
+        ns.sort_unstable();
+        eprintln!("G-attempt candidate: attempted {attempted}, ns/tick p99 {}, peak {}, dispatch_tick_units_max {units_max} / {ceiling}",
+            ns[(ns.len() * 99).div_ceil(100) - 1], ns.last().unwrap());
+    }
 
     #[test]
     fn p9_round2_stock_parking_yields_to_an_active_sweep() {
@@ -1988,7 +3320,7 @@ mod tests {
         let perpendicular = destination.dir.xy().perpendicular().z0();
         let path = std::array::from_fn(|i| crossing + (i as f32 - 8.0) * perpendicular);
         let mut fleet = test.g.write::<FireFleet>();
-        fleet.sweeps.insert(owner, SweepClaim::new(path, None));
+        fleet.insert_sweep(owner, SweepClaim::new(path, None));
         let VehicleState::RoadToPark(spline, _, _) = test.g.get(car).unwrap().vehicle.state else {
             unreachable!();
         };
@@ -2009,7 +3341,7 @@ mod tests {
         *progress = next_progress;
         vehicle_decision_system(world, resources);
         assert_eq!(world.vehicles[car].trans.pos, start);
-        resources.write::<FireFleet>().sweeps.remove(&owner);
+        resources.write::<FireFleet>().remove_sweep(owner);
         vehicle_decision_system(world, resources);
         assert_eq!(world.vehicles[car].trans.pos, spline.get(next_progress));
     }

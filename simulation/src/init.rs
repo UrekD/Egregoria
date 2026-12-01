@@ -288,7 +288,20 @@ fn register_systems_and_resources() {
     register_resource_default::<EnvGrid, Bincode>("env_grid");
     register_resource_default::<Happiness, Bincode>("happiness");
     register_resource_default::<Fires, Bincode>("fires");
-    register_resource_default::<ServiceIncidents, Bincode>("service_incidents");
+    register_resource_noserialize::<ServiceIncidents>();
+    unsafe {
+        (*std::ptr::addr_of_mut!(SAVELOAD_FUNCS)).push(SaveLoadFunc {
+            name: "service_incidents",
+            optional: false,
+            save: Box::new(|sim, output| {
+                Bincode::encode_writer(&*sim.read::<ServiceIncidents>(), output)
+            }),
+            load: Box::new(|sim, data| {
+                sim.insert(Bincode::decode_bounded::<ServiceIncidents>(data)?);
+                Ok(())
+            }),
+        });
+    }
     use crate::souls::events::FireScenarioRules;
     register_resource_noserialize::<FireScenarioRules>();
     unsafe {
@@ -313,7 +326,11 @@ fn register_systems_and_resources() {
             optional: false,
             save: Box::new(|sim, output| FireFleet::save(sim, output)),
             load: Box::new(|sim, data| {
-                sim.insert(FireFleet::load(data)?);
+                let limits = common::saveload::DecodeLimits {
+                    incidents: sim.read::<ServiceIncidents>().active().count(),
+                    ..common::saveload::DecodeLimits::current()
+                };
+                sim.insert(limits.scope(|| FireFleet::load(data))?);
                 Ok(())
             }),
         });

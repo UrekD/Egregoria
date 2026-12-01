@@ -428,12 +428,39 @@ impl ScenarioCtx {
     }
 
     pub(crate) fn measure_fire_window(&mut self, label: &str, ticks: u64) -> (f64, f64) {
-        use simulation::souls::service_dispatch::FireWorkTiming;
+        use simulation::souls::service_dispatch::{FireFleet, FireWorkTiming};
         self.sim.write::<FireWorkTiming>().enabled = true;
+        self.sim
+            .write::<FireFleet>()
+            .enable_sweep_work_samples(true);
         let mut samples = Vec::new();
         let mut phases = BTreeMap::new();
+        let mut full_ticks = Vec::new();
+        let mut max_dispatch_units = 0;
+        let mut max_dispatch_attempts = 0;
+        let mut geometry_exhaustions = 0;
+        let mut index_work_max = 0;
+        let mut cleanup_work_max = 0;
         for _ in 0..ticks {
             self.run_ticks(1);
+            let dispatch = self.sim.read::<FireFleet>().dispatch_work();
+            max_dispatch_units = max_dispatch_units.max(dispatch.units);
+            max_dispatch_attempts = max_dispatch_attempts.max(dispatch.attempts);
+            geometry_exhaustions += dispatch.exhausted_geometry;
+            index_work_max = index_work_max.max(dispatch.index_units);
+            cleanup_work_max = cleanup_work_max.max(dispatch.cleanup_units);
+            let tick_ms = self
+                .tick_times
+                .last()
+                .expect("timed fire tick")
+                .as_secs_f64()
+                * 1000.0;
+            let coverage_ms = self
+                .sched
+                .latest_samples()
+                .find_map(|(name, ms)| (name == "coverage_update").then_some(f64::from(ms)))
+                .unwrap_or(0.0);
+            full_ticks.push((tick_ms, coverage_ms));
             let mut total = 0.0;
             for (name, ms) in self.sched.latest_samples().filter(|(name, _)| {
                 matches!(
@@ -468,8 +495,34 @@ impl ScenarioCtx {
         let p99 = samples[(samples.len() * 99).div_ceil(100) - 1];
         eprintln!("P9 {label}: summed p99 {p99:.3} ms, peak {peak:.3} ms over {ticks} ticks");
         self.sample(label);
+        let (sweep_cells, sweeps_tested) = {
+            let mut fleet = self.sim.write::<FireFleet>();
+            fleet.enable_sweep_work_samples(false);
+            fleet.take_sweep_work_counts()
+        };
         let extra = &mut self.samples.last_mut().unwrap().extra;
-        extra.extend([("p9_p99_ms".into(), p99), ("p9_peak_ms".into(), peak)]);
+        full_ticks.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (p99_tick, p99_coverage) = full_ticks[(full_ticks.len() * 99).div_ceil(100) - 1];
+        extra.extend([
+            ("p9_p99_ms".into(), p99),
+            ("p9_peak_ms".into(), peak),
+            ("dispatch_tick_units_max".into(), max_dispatch_units as f64),
+            ("dispatch_attempts_max".into(), max_dispatch_attempts as f64),
+            (
+                "dispatch_geometry_exhaustions".into(),
+                geometry_exhaustions as f64,
+            ),
+            ("dispatch_index_work_max".into(), index_work_max as f64),
+            ("dispatch_cleanup_work_max".into(), cleanup_work_max as f64),
+            ("sweep_cells_probed".into(), sweep_cells as f64),
+            ("sweeps_tested".into(), sweeps_tested as f64),
+            ("full_tick_p99_ms".into(), p99_tick),
+            ("coverage_at_full_tick_p99_ms".into(), p99_coverage),
+            (
+                "coverage_share_at_full_tick_p99".into(),
+                p99_coverage / p99_tick,
+            ),
+        ]);
         for (phase, (sum, max)) in phases {
             extra.extend([(format!("{phase}_elapsed_ms"), sum), (format!("{phase}_peak_ms"), max)]);
         }

@@ -9,6 +9,112 @@ use crate::{
     STOCK_PRE_FIRE_REGISTRY,
 };
 
+struct TestAllocator;
+
+#[derive(Clone, Copy, Default)]
+struct AllocationSample {
+    live: usize,
+    peak: usize,
+}
+
+thread_local! {
+    static ALLOCATIONS: std::cell::Cell<Option<AllocationSample>> =
+        const { std::cell::Cell::new(None) };
+}
+
+impl TestAllocator {
+    fn record(add: usize, remove: usize) {
+        let _ = ALLOCATIONS.try_with(|current| {
+            if let Some(mut sample) = current.get() {
+                sample.live = sample.live.saturating_sub(remove).saturating_add(add);
+                sample.peak = sample.peak.max(sample.live);
+                current.set(Some(sample));
+            }
+        });
+    }
+}
+
+unsafe impl std::alloc::GlobalAlloc for TestAllocator {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        let ptr = std::alloc::System.alloc(layout);
+        if !ptr.is_null() {
+            Self::record(layout.size(), 0);
+        }
+        ptr
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        Self::record(0, layout.size());
+        std::alloc::System.dealloc(ptr, layout);
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+        let ptr = std::alloc::System.realloc(ptr, layout, size);
+        if !ptr.is_null() {
+            Self::record(size, layout.size());
+        }
+        ptr
+    }
+}
+
+#[global_allocator]
+static TEST_ALLOCATOR: TestAllocator = TestAllocator;
+
+#[test]
+fn p9b_dispatch_decode_is_bounded_against_the_parent_allocation_ceiling() {
+    use crate::{SaveHeader, World};
+
+    let test = TestCtx::new_fast();
+    let world = World::default();
+    let valid = Bincode::encode(&test.g).unwrap();
+    let missing_resource = Bincode::encode(&(SaveHeader::current(), &world, 32u64)).unwrap();
+    let incomplete_resource =
+        Bincode::encode(&(SaveHeader::current(), &world, 1u64, "map", 64u64, 0u8)).unwrap();
+    let missing_vehicle_record = Bincode::encode(&(SaveHeader::current(), 64u64)).unwrap();
+    let missing_human_record =
+        Bincode::encode(&(SaveHeader::current(), &world.vehicles, 64u64)).unwrap();
+    #[derive(serde::Deserialize)]
+    struct DecodeGate {
+        decode_allocation_ratio_ceiling: usize,
+    }
+    #[derive(serde::Deserialize)]
+    struct Baselines {
+        p9b_dispatch_dense: DecodeGate,
+    }
+    let baselines: Baselines =
+        common::saveload::JSON::decode(include_bytes!("../../../scripts/perf/p9_baselines.json"))
+            .unwrap();
+    let ceiling = baselines.p9b_dispatch_dense.decode_allocation_ratio_ceiling;
+    for (name, bytes, valid) in [
+        ("valid", valid.as_slice(), true),
+        ("resource_count", missing_resource.as_slice(), false),
+        ("resource_bytes", incomplete_resource.as_slice(), false),
+        ("vehicle_slots", missing_vehicle_record.as_slice(), false),
+        ("human_slots", missing_human_record.as_slice(), false),
+    ] {
+        ALLOCATIONS.set(Some(AllocationSample::default()));
+        let result = Bincode::decode_bounded::<SimulationDeser>(bytes);
+        let peak = ALLOCATIONS.replace(None).unwrap().peak;
+        assert_eq!(result.is_ok(), valid);
+        if !valid {
+            assert!(matches!(
+                Simulation::decode_snapshot(bytes),
+                Err(SaveLoadError::Corrupt { .. })
+            ));
+        }
+        assert!(
+            peak <= ceiling * bytes.len(),
+            "{name}: {peak} bytes for {} input bytes",
+            bytes.len()
+        );
+        eprintln!(
+            "G-decode candidate: {name}, {} input bytes, {peak} peak bytes, ratio {:.3}",
+            bytes.len(),
+            peak as f64 / bytes.len() as f64
+        );
+    }
+}
+
 pub(crate) fn pre_fire_snapshot(test: &TestCtx, replay: &str) -> SimulationDeser {
     let mut snapshot: SimulationDeser =
         Bincode::decode(&Bincode::encode(&test.g).unwrap()).unwrap();
@@ -24,6 +130,36 @@ pub(crate) fn pre_fire_snapshot(test: &TestCtx, replay: &str) -> SimulationDeser
         .res
         .insert("replay".into(), replay.as_bytes().to_vec());
     snapshot
+}
+
+#[test]
+fn p9b_dispatch_rejects_duplicate_outer_resources() {
+    use serde::ser::SerializeMap;
+
+    struct DuplicateResources<'a>(&'a common::FastMap<String, Vec<u8>>);
+    impl serde::Serialize for DuplicateResources<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut map = serializer.serialize_map(Some(self.0.len() + 1))?;
+            for (name, bytes) in self.0 {
+                map.serialize_entry(name, bytes)?;
+            }
+            map.serialize_entry("fire_fleet", &self.0["fire_fleet"])?;
+            map.end()
+        }
+    }
+
+    let test = TestCtx::new_fast();
+    let snapshot: SimulationDeser = Bincode::decode(&Bincode::encode(&test.g).unwrap()).unwrap();
+    let bytes = Bincode::encode(&(
+        snapshot._header,
+        snapshot.world,
+        DuplicateResources(&snapshot.res),
+    ))
+    .unwrap();
+    assert!(matches!(
+        Simulation::decode_snapshot(&bytes),
+        Err(SaveLoadError::Corrupt { reason, .. }) if reason.contains("duplicate")
+    ));
 }
 
 #[test]
@@ -213,13 +349,17 @@ fn p9_placement_commissions_a_physical_stock_truck() {
 }
 
 pub(crate) fn fire_station_on_parking_loop() -> (TestCtx, crate::map::BuildingID) {
+    fire_station_on_parking_loop_in(1)
+}
+
+fn fire_station_on_parking_loop_in(terrain_chunks: u16) -> (TestCtx, crate::map::BuildingID) {
     use crate::map::{BuildingKind, LaneKind};
     use crate::souls::service_access::preview_fire_apron;
     use geom::{vec3, Vec2, OBB};
     use prototypes::{BuildingGen, GoodsCompanyID};
 
     let mut test = TestCtx::new_fast();
-    test.g = Simulation::new_authored_flat(1, 0).unwrap();
+    test.g = Simulation::new_authored_flat(terrain_chunks, 0).unwrap();
     test.build_roads(&[
         vec3(70.0, 95.0, 0.0),
         vec3(420.0, 95.0, 0.0),
@@ -277,6 +417,17 @@ pub(crate) fn fire_station_on_parking_loop() -> (TestCtx, crate::map::BuildingID
 }
 
 pub(crate) fn staffed_fire_at_alarm() -> (TestCtx, crate::map::BuildingID, crate::map::BuildingID, Vec<crate::HumanID>) {
+    staffed_fire_at_alarm_in(1)
+}
+
+pub(crate) fn staffed_fire_at_alarm_in(
+    terrain_chunks: u16,
+) -> (
+    TestCtx,
+    crate::map::BuildingID,
+    crate::map::BuildingID,
+    Vec<crate::HumanID>,
+) {
     use crate::souls::desire::{Work, WorkKind};
     use crate::souls::events::offer_fixture_fire;
     use crate::souls::goods_company::company_soul;
@@ -286,7 +437,7 @@ pub(crate) fn staffed_fire_at_alarm() -> (TestCtx, crate::map::BuildingID, crate
     use geom::{Vec2, OBB};
     use prototypes::{BuildingGen, GoodsCompanyID};
 
-    let (mut test, station) = fire_station_on_parking_loop();
+    let (mut test, station) = fire_station_on_parking_loop_in(terrain_chunks);
     let road = test.g.map().get(station).unwrap().connected_road.unwrap();
     let workshop = GoodsCompanyID::new("fire-station");
     let Some(SoulID::GoodsCompany(company)) = company_soul(&mut test.g, station, workshop) else {

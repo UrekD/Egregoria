@@ -13,7 +13,7 @@ use crate::utils::resources::{Ref, RefMut, Resources};
 use crate::utils::scheduler::RunnableSystem;
 use crate::world_command::{CommandOutcomes, PrepareBudget, Rejection, WorldCommand};
 use common::saveload::{
-    self, AtomicWriteError, Bincode, CompressedBincode, Encoder, SlotEntry,
+    self, AtomicWriteError, Bincode, CompressedBincode, DecodeLimits, Encoder, SlotEntry,
 };
 use common::FastMap;
 use derive_more::{From, TryInto};
@@ -1277,7 +1277,7 @@ impl Simulation {
         let version = header.version;
         let enveloped = header.revision.is_some();
         let data: SimulationDeser =
-            Bincode::decode(payload).map_err(|error| SaveLoadError::Corrupt {
+            Bincode::decode_bounded(payload).map_err(|error| SaveLoadError::Corrupt {
                 version: Some(version.clone()),
                 reason: error.to_string(),
             })?;
@@ -2204,7 +2204,44 @@ struct SimulationDeser {
     #[serde(rename = "header", deserialize_with = "deserialize_save_header")]
     _header: SaveHeader,
     world: World,
+    #[serde(deserialize_with = "decode_snapshot_resources")]
     res: FastMap<String, Vec<u8>>,
+}
+
+fn decode_snapshot_resources<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<FastMap<String, Vec<u8>>, D::Error> {
+    struct ResourcesVisitor;
+    impl<'de> serde::de::Visitor<'de> for ResourcesVisitor {
+        type Value = FastMap<String, Vec<u8>>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("unique snapshot resource names and their bytes")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut input: A,
+        ) -> Result<Self::Value, A::Error> {
+            use serde::de::Error;
+            use std::collections::hash_map::Entry;
+
+            let mut resources = FastMap::default();
+            while let Some(key) = input.next_key::<String>()? {
+                match resources.entry(key) {
+                    Entry::Vacant(slot) => {
+                        slot.insert(input.next_value()?);
+                    }
+                    Entry::Occupied(_) => {
+                        return Err(A::Error::custom("duplicate snapshot resource"))
+                    }
+                }
+            }
+            Ok(resources)
+        }
+    }
+
+    deserializer.deserialize_map(ResourcesVisitor)
 }
 
 impl<'de> Deserialize<'de> for Simulation {
@@ -2257,79 +2294,110 @@ impl SimulationDeser {
             }
         }
 
-        let requires_driveways = schema.current_layout() || pathpark_preview_snapshot(version);
-        unsafe {
-            for l in &*addr_of!(SAVELOAD_FUNCS) {
-                if schema != SnapshotSchema::Current {
-                    match l.name {
-                        "service_incidents" | "site_remnants" if !has_incidents => continue,
-                        "fire_fleet" if !schema.current_layout() => continue,
-                        "site_remnants" if schema == SnapshotSchema::P9Wave1 => {
-                            let remnants = crate::souls::demolition::decode_wave1(&self.res[l.name])
-                                .map_err(|error| corrupt(format!("Could not decode Wave 1 clearance jobs: {error}")))?;
-                            sim.insert(remnants);
-                            continue;
-                        }
-                        ReplayJson::RESOURCE_NAME => {
-                            let data = self.res.get(l.name)
-                                .ok_or_else(|| corrupt("Missing resource replay".into()))?;
-                            let replay = ReplayJson::decode_legacy_snapshot(data, schema, version)?;
-                            sim.insert(replay);
-                            continue;
-                        }
-                        _ => {}
-                    }
-                }
-                let Some(data) = self.res.get(l.name) else {
-                    let required = (requires_driveways && l.name == "driveway_traffic")
-                        || (has_property_parking(&self._header.version)
-                            && l.name == "property_parking")
-                        || (matches!(
-                            self._header.version.as_str(),
-                            VERSION
-                                | PRE_PATCH_VERSION
-                                | PATHPARK_SNAPSHOT_VERSION
-                                | SURFACE_LOT_SNAPSHOT_VERSION
-                        ) && l.name == "surface_lots");
-                    if l.optional && !required {
+        let map_bytes = self
+            .res
+            .get("map")
+            .ok_or_else(|| corrupt("Missing resource map".into()))?;
+        let map = if schema.current_layout() {
+            Bincode::decode_bounded::<map::CurrentSnapshotMap>(map_bytes).map(|map| map.0)
+        } else {
+            Bincode::decode_bounded::<Map>(map_bytes)
+        }
+        .map_err(|error| corrupt(format!("Could not decode resource map: {error}")))?;
+        let limits = DecodeLimits {
+            buildings: map.buildings().len(),
+            roads: map.roads().len(),
+            lanes: map.lanes().len(),
+            parking_spots: map.parking.spots.len(),
+            ..DecodeLimits::default()
+        };
+        sim.insert(map);
+
+        limits.scope(|| -> Result<(), SaveLoadError> {
+            let requires_driveways = schema.current_layout() || pathpark_preview_snapshot(version);
+            unsafe {
+                for l in &*addr_of!(SAVELOAD_FUNCS) {
+                    if l.name == "map" {
                         continue;
                     }
-                    return Err(corrupt(format!("Missing resource {}", l.name)));
-                };
-                if schema.current_layout() && l.name == "map" {
-                    let map = Bincode::decode::<map::CurrentSnapshotMap>(data)
-                        .map_err(|error| corrupt(format!("Could not decode resource map: {error}")))?;
-                    sim.insert(map.0);
-                    continue;
-                }
-                if l.name == "property_parking" && !has_property_parking(&self._header.version) {
-                    use crate::map::building_parking::BuildingParking;
-                    let empty = Bincode::encode(&BuildingParking::default())
-                        .map_err(|error| corrupt(error.to_string()))?;
-                    if data != &empty {
-                        return Err(corrupt("unexpected property parking resource".into()));
+                    if schema != SnapshotSchema::Current {
+                        match l.name {
+                            "service_incidents" | "site_remnants" if !has_incidents => continue,
+                            "fire_fleet" if !schema.current_layout() => continue,
+                            "site_remnants" if schema == SnapshotSchema::P9Wave1 => {
+                                let remnants =
+                                    crate::souls::demolition::decode_wave1(&self.res[l.name])
+                                        .map_err(|error| {
+                                            corrupt(format!(
+                                                "Could not decode Wave 1 clearance jobs: {error}"
+                                            ))
+                                        })?;
+                                sim.insert(remnants);
+                                continue;
+                            }
+                            ReplayJson::RESOURCE_NAME => {
+                                let data = self
+                                    .res
+                                    .get(l.name)
+                                    .ok_or_else(|| corrupt("Missing resource replay".into()))?;
+                                let replay =
+                                    ReplayJson::decode_legacy_snapshot(data, schema, version)?;
+                                sim.insert(replay);
+                                continue;
+                            }
+                            _ => {}
+                        }
                     }
-                    continue;
-                }
-                if l.name == "driveway_traffic" && !requires_driveways {
-                    // Pre-PathPark snapshots omit this entry. The experimental
-                    // proof also wrote an empty u64/count pair on stock maps.
-                    use crate::transportation::DrivewayTraffic;
-                    let empty_legacy =
-                        Bincode::decode::<(u64, usize)>(data).is_ok_and(|(_, count)| count == 0);
-                    let empty_current = Bincode::decode::<(DrivewayTraffic, Option<(u64, u64)>)>(
-                        data,
-                    )
-                    .is_ok_and(|(traffic, revision)| traffic.is_empty() && revision.is_none());
-                    if !empty_legacy && !empty_current {
-                        return Err(corrupt("unsupported legacy driveway records".into()));
+                    let Some(data) = self.res.get(l.name) else {
+                        let required = (requires_driveways && l.name == "driveway_traffic")
+                            || (has_property_parking(&self._header.version)
+                                && l.name == "property_parking")
+                            || (matches!(
+                                self._header.version.as_str(),
+                                VERSION
+                                    | PRE_PATCH_VERSION
+                                    | PATHPARK_SNAPSHOT_VERSION
+                                    | SURFACE_LOT_SNAPSHOT_VERSION
+                            ) && l.name == "surface_lots");
+                        if l.optional && !required {
+                            continue;
+                        }
+                        return Err(corrupt(format!("Missing resource {}", l.name)));
+                    };
+                    if l.name == "property_parking" && !has_property_parking(&self._header.version)
+                    {
+                        use crate::map::building_parking::BuildingParking;
+                        let empty = Bincode::encode(&BuildingParking::default())
+                            .map_err(|error| corrupt(error.to_string()))?;
+                        if data != &empty {
+                            return Err(corrupt("unexpected property parking resource".into()));
+                        }
+                        continue;
                     }
-                    continue;
+                    if l.name == "driveway_traffic" && !requires_driveways {
+                        // Pre-PathPark snapshots omit this entry. The experimental
+                        // proof also wrote an empty u64/count pair on stock maps.
+                        use crate::transportation::DrivewayTraffic;
+                        let empty_legacy = Bincode::decode::<(u64, usize)>(data)
+                            .is_ok_and(|(_, count)| count == 0);
+                        let empty_current =
+                            Bincode::decode::<(DrivewayTraffic, Option<(u64, u64)>)>(data)
+                                .is_ok_and(|(traffic, revision)| {
+                                    traffic.is_empty() && revision.is_none()
+                                });
+                        if !empty_legacy && !empty_current {
+                            return Err(corrupt("unsupported legacy driveway records".into()));
+                        }
+                        continue;
+                    }
+                    (l.load)(&mut sim, data).map_err(|error| {
+                        corrupt(format!("Could not decode resource {}: {error}", l.name))
+                    })?;
                 }
-                (l.load)(&mut sim, data)
-                    .map_err(|error| corrupt(format!("Could not decode resource {}: {error}", l.name)))?;
             }
-        }
+
+            Ok(())
+        })?;
 
         if !self.res.contains_key("surface_lots") {
             sim.map_mut().restore_legacy_parking_lot_ids();

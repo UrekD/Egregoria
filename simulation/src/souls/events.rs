@@ -15,9 +15,12 @@ use crate::{Simulation, SimulationOptions};
 const FIRE_IGNITION: u64 = 0x4649_5245_5f49_474e;
 const LOSS_MINUTES: u64 = 85;
 const MIGRATION_GRACE_MINUTES: u64 = 15;
-const ACTIVE_LIMIT: usize = 96;
 const LEGACY_LIMIT: usize = 4096;
-const PENDING_LIMIT: usize = 512;
+const MIN_PENDING_CAPACITY: usize = 512;
+
+fn pending_capacity(eligible_sites: usize) -> usize {
+    MIN_PENDING_CAPACITY.max(eligible_sites / 32)
+}
 const PENDING_TTL: u64 = TICKS_PER_HOUR;
 const RISK_BUDGET: usize = 256;
 const EVENT_BUDGET: usize = 32;
@@ -182,10 +185,6 @@ impl Default for ServiceIncidents {
 }
 
 impl ServiceIncidents {
-    pub(crate) fn has_active(&self) -> bool {
-        !self.active.is_empty()
-    }
-
     pub fn active(&self) -> impl Iterator<Item = &FireIncidentView> {
         self.active.values()
     }
@@ -198,7 +197,7 @@ impl ServiceIncidents {
         self.pending.len()
     }
 
-    fn offer(&mut self, offer: Offer) {
+    fn offer(&mut self, offer: Offer, capacity: usize) {
         if self.active.contains_key(&offer.site) {
             self.counters.duplicate += 1;
             return;
@@ -209,7 +208,7 @@ impl ServiceIncidents {
                 return;
             }
             self.offers.remove(&old);
-        } else if self.pending.len() == PENDING_LIMIT {
+        } else if self.pending.len() >= capacity {
             self.counters.overflow += 1;
             let last = *self.offers.last().expect("pending queue and index agree");
             if last <= offer {
@@ -219,9 +218,6 @@ impl ServiceIncidents {
         }
         self.offers.insert(offer);
         self.pending.insert(offer.site, offer);
-        if self.active.len() >= ACTIVE_LIMIT {
-            self.counters.deferred += 1;
-        }
     }
 
     fn remove_offer(&mut self, offer: Offer) {
@@ -250,9 +246,11 @@ impl ServiceIncidents {
         self.counters.admitted += 1;
     }
 
-    fn remove_active(&mut self, site: BuildingID) {
+    fn remove_active(&mut self, sim: &Simulation, site: BuildingID) {
         if let Some(incident) = self.active.remove(&site) {
             self.scheduled.remove(&(incident.next_update, site));
+            sim.write::<super::service_dispatch::FireFleet>()
+                .incident_ended(&incident, elapsed_tick(sim));
         }
     }
 }
@@ -263,7 +261,7 @@ pub fn fire_incident(sim: &Simulation, site: BuildingID) -> Option<FireIncidentV
 
 pub(crate) fn remove_incident(sim: &Simulation, site: BuildingID) {
     let mut incidents = sim.write::<ServiceIncidents>();
-    incidents.remove_active(site);
+    incidents.remove_active(sim, site);
     if let Some(offer) = incidents.pending.get(&site).copied() {
         incidents.remove_offer(offer);
         incidents.counters.ineligible += 1;
@@ -286,10 +284,7 @@ pub fn events_update(sim: &mut Simulation) {
             .is_some_and(|(due, _)| *due <= tick);
         if !risk_due
             && !incident_due
-            && incidents.offers.first().is_none_or(|offer| {
-                incidents.active.len() >= ACTIVE_LIMIT
-                    && tick.0.saturating_sub(offer.due.0) < PENDING_TTL
-            })
+            && incidents.offers.is_empty()
         {
             return;
         }
@@ -311,16 +306,20 @@ pub fn events_update(sim: &mut Simulation) {
             }
             incidents.scheduled.pop_first();
             let Some(building) = map.get(id) else {
-                incidents.active.remove(&id);
+                incidents.remove_active(sim, id);
                 continue;
             };
             let incident = incidents.active.get_mut(&id).expect("scheduled incident");
             let minutes = tick.0.saturating_sub(incident.last_update.0) / TICKS_PER_MINUTE;
             let working = sim.read::<super::service_dispatch::FireFleet>()
                 .suppression_started(sim, id, incident.id);
+            if working.is_none() {
+                sim.write::<super::service_dispatch::FireFleet>()
+                    .wake_working_response(incident.id, tick);
+            }
             let working_minutes = working.map_or(0, |start| tick.0.saturating_sub(start.0) / TICKS_PER_MINUTE);
             if working_minutes >= super::service_dispatch::SUPPRESSION_MINUTES {
-                incidents.active.remove(&id);
+                incidents.remove_active(sim, id);
                 history.record(tick, id, FireEventKind::Extinguished);
                 continue;
             }
@@ -335,7 +334,7 @@ pub fn events_update(sim: &mut Simulation) {
                 incident.damage -= 1;
             }
             if incident.damage == LOSS_MINUTES as u8 {
-                incidents.active.remove(&id);
+                incidents.remove_active(sim, id);
                 history.record(tick, id, FireEventKind::Collapsed);
                 // The closure's synchronous part is local to the site. Its settlement is
                 // staged in the closure sweep, so every due loss of this tick is closed now.
@@ -351,7 +350,7 @@ pub fn events_update(sim: &mut Simulation) {
             incidents.scheduled.insert((next_update, id));
         }
         if losses.is_empty() {
-            process_offers(&map, &mut incidents, &mut history, tick);
+            process_offers(sim, &map, &mut incidents, &mut history, tick);
         }
     }
     for id in losses {
@@ -361,6 +360,7 @@ pub fn events_update(sim: &mut Simulation) {
 }
 
 fn process_offers(
+    sim: &Simulation,
     map: &crate::map::Map,
     incidents: &mut ServiceIncidents,
     history: &mut Fires,
@@ -375,15 +375,14 @@ fn process_offers(
             incidents.counters.expired += 1;
             continue;
         }
-        if incidents.active.len() >= ACTIVE_LIMIT {
-            break;
-        }
         incidents.remove_offer(offer);
         let Some(site) = map.get(offer.site).filter(|building| eligible(building)) else {
             incidents.counters.ineligible += 1;
             continue;
         };
         incidents.start(offer, tick, site.obb.center().z(site.height));
+        sim.write::<super::service_dispatch::FireFleet>()
+            .incident_started(&incidents.active[&offer.site], tick);
         history.record(tick, offer.site, FireEventKind::Ignited);
     }
 }
@@ -437,7 +436,7 @@ fn sample_risk(sim: &Simulation, map: &crate::map::Map, incidents: &mut ServiceI
             incidents.offer(Offer {
                 due: Tick(minute * TICKS_PER_MINUTE),
                 site,
-            });
+            }, pending_capacity(map.fire_cohorts.len()));
         }
     }
     if candidates.next().is_none() {
@@ -471,13 +470,17 @@ fn splitmix64(value: u64) -> u64 {
 
 /// Trusted scenario input. Player and network commands cannot offer fires.
 pub fn offer_fixture_fire(sim: &Simulation, site: BuildingID) -> bool {
-    if sim.map().get(site).is_none_or(|b| !eligible(b)) {
+    let map = sim.map();
+    if map.get(site).is_none_or(|b| !eligible(b)) {
         return false;
     }
-    sim.write::<ServiceIncidents>().offer(Offer {
-        due: elapsed_tick(sim),
-        site,
-    });
+    sim.write::<ServiceIncidents>().offer(
+        Offer {
+            due: elapsed_tick(sim),
+            site,
+        },
+        pending_capacity(map.fire_cohorts.len()),
+    );
     true
 }
 
@@ -565,7 +568,11 @@ pub(crate) fn restore_incidents(sim: &Simulation, legacy: bool) -> Result<(), &'
         scheduled.insert((incident.next_update, site));
     }
     for (&site, offer) in &incidents.pending {
-        if offer.site != site || offer.due > now || incidents.active.contains_key(&site) {
+        if offer.site != site
+            || map.get(site).is_none()
+            || offer.due > now
+            || incidents.active.contains_key(&site)
+        {
             return Err("invalid pending fire authority");
         }
     }
@@ -583,13 +590,13 @@ fn deserialize_legacy_fires<'de, D: serde::Deserializer<'de>>(
 fn deserialize_active<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<BTreeMap<BuildingID, FireIncidentView>, D::Error> {
-    deserialize_map::<_, _, LEGACY_LIMIT>(d)
+    deserialize_map::<_, _, { usize::MAX }>(d)
 }
 
 fn deserialize_pending<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<BTreeMap<BuildingID, Offer>, D::Error> {
-    deserialize_map::<_, _, PENDING_LIMIT>(d)
+    deserialize_map::<_, _, { usize::MAX }>(d)
 }
 
 pub(super) fn deserialize_map<'de, D, V, const LIMIT: usize>(
@@ -599,21 +606,21 @@ where
     D: serde::Deserializer<'de>,
     V: Deserialize<'de>,
 {
-    struct BoundedMap<V, const N: usize>(std::marker::PhantomData<V>);
-    impl<'de, V: Deserialize<'de>, const N: usize> Visitor<'de> for BoundedMap<V, N> {
+    struct BoundedMap<V>(usize, std::marker::PhantomData<V>);
+    impl<'de, V: Deserialize<'de>> Visitor<'de> for BoundedMap<V> {
         type Value = BTreeMap<BuildingID, V>;
         fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(f, "at most {N} unique site entries")
+            write!(f, "at most {} unique site entries", self.0)
         }
 
         fn visit_map<A: MapAccess<'de>>(self, mut input: A) -> Result<Self::Value, A::Error> {
             use serde::de::Error;
-            if input.size_hint().is_some_and(|len| len > N) {
+            if input.size_hint().is_some_and(|len| len > self.0) {
                 return Err(A::Error::custom("site entry limit exceeded"));
             }
             let mut entries = BTreeMap::new();
             while let Some(key) = input.next_key()? {
-                if entries.len() == N || entries.contains_key(&key) {
+                if entries.len() == self.0 || entries.contains_key(&key) {
                     return Err(A::Error::custom("too many or duplicate site entries"));
                 }
                 entries.insert(key, input.next_value()?);
@@ -621,7 +628,8 @@ where
             Ok(entries)
         }
     }
-    d.deserialize_map(BoundedMap::<V, LIMIT>(std::marker::PhantomData))
+    let limit = LIMIT.min(common::saveload::DecodeLimits::current().buildings);
+    d.deserialize_map(BoundedMap::<V>(limit, std::marker::PhantomData))
 }
 
 #[cfg(test)]
@@ -639,7 +647,7 @@ mod tests {
                 incidents.offer(Offer {
                     due: now,
                     site: BuildingID::from(slotmapd::KeyData::from_ffi((1 << 32) | i)),
-                });
+                }, MIN_PENDING_CAPACITY);
             }
             incidents.next_risk_minute = u64::MAX;
         }
@@ -682,21 +690,21 @@ mod tests {
     fn p9_pending_offers_keep_the_earliest_keys_without_renewing_duplicates() {
         let mut incidents = ServiceIncidents::default();
         let site = |index| BuildingID::from(slotmapd::KeyData::from_ffi((1u64 << 32) | index));
-        for i in (1..=PENDING_LIMIT as u64 + 1).rev() {
+        for i in (1..=MIN_PENDING_CAPACITY as u64 + 1).rev() {
             incidents.offer(Offer {
                 due: Tick(i),
                 site: site(i),
-            });
+            }, MIN_PENDING_CAPACITY);
         }
         let first = *incidents.offers.first().unwrap();
         incidents.offer(Offer {
             due: Tick(700),
             site: first.site,
-        });
-        assert_eq!(incidents.pending_count(), PENDING_LIMIT);
+        }, MIN_PENDING_CAPACITY);
+        assert_eq!(incidents.pending_count(), MIN_PENDING_CAPACITY);
         assert_eq!(
             incidents.offers.last().unwrap().due,
-            Tick(PENDING_LIMIT as u64)
+            Tick(MIN_PENDING_CAPACITY as u64)
         );
         assert_eq!(incidents.pending[&first.site].due, first.due);
         assert_eq!(incidents.counters.overflow, 1);
