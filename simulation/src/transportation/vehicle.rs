@@ -1,5 +1,9 @@
 pub use pathpark_driveway::*;
 
+use crate::map::{
+    spend_water_work, Lane, LaneID, LaneKind, Map, ParkingSpotID, ProjectFilter, ProjectKind,
+    MAX_WATER_BATCH_WORK,
+};
 use crate::map_dynamic::{Itinerary, ParkingManagement, SpotReservation};
 use crate::transportation::{TransportGrid, TransportState, TransportationGroup, Transporter};
 use crate::utils::rand_provider::RandProvider;
@@ -8,8 +12,10 @@ use crate::Simulation;
 use egui_inspect::Inspect;
 use geom::Transform;
 use geom::{Color, Spline3, Vec2, Vec3};
+use ordered_float::OrderedFloat;
 use prototypes::GameInstant;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 /// The duration for the parking animation.
 pub const TIME_TO_PARK: f32 = 4.0;
@@ -31,6 +37,15 @@ pub enum VehicleState {
 }
 
 impl VehicleState {
+    pub(crate) fn curb_reservation(&self) -> Option<&SpotReservation> {
+        match self {
+            Self::Parked(spot)
+            | Self::RoadToPark(_, _, spot)
+            | Self::ReturningToDepot { spot, .. } => Some(spot),
+            _ => None,
+        }
+    }
+
     pub fn is_parked(&self) -> bool {
         matches!(
             self,
@@ -69,6 +84,7 @@ pub fn put_vehicle_in_transport_grid(sim: &Simulation, w: f32, trans: Transform)
         TransportState {
             dir: trans.dir.xy(),
             radius: w * 0.5,
+            height: trans.pos.z,
             group: TransportationGroup::Vehicles,
             ..Default::default()
         },
@@ -123,7 +139,14 @@ impl VehicleKind {
 }
 
 impl VehicleEnt {
-    pub(crate) fn begin_parking(&mut self, trans: Transform, spot: SpotReservation) {
+    pub(crate) fn begin_parking(
+        &mut self,
+        id: VehicleID,
+        trans: Transform,
+        spot: SpotReservation,
+        parking: &mut ParkingManagement,
+    ) {
+        parking.claim_vehicle(&spot, id);
         let spline = Spline3 {
             from: self.trans.pos,
             to: trans.pos,
@@ -166,12 +189,18 @@ const REANCHOR_RADIUS: f32 = 14.0;
 /// the nearest free bay along the same curb. When there is none it is released onto the road, so
 /// its owner can drive it away; it is never deleted.
 pub(crate) fn reanchor_parked(sim: &mut Simulation, vehicle: VehicleID) {
-    if !try_reanchor_parked(sim, vehicle, true) {
-        recover_edit_vehicles(sim, &[vehicle]);
+    let mut remaining = MAX_WATER_BATCH_WORK;
+    if !try_reanchor_parked(sim, vehicle, true, &mut remaining) {
+        recover_edit_vehicles(sim, &[vehicle], &mut remaining);
     }
 }
 
-fn try_reanchor_parked(sim: &mut Simulation, vehicle: VehicleID, keep_curb_pose: bool) -> bool {
+fn try_reanchor_parked(
+    sim: &mut Simulation,
+    vehicle: VehicleID,
+    keep_curb_pose: bool,
+    remaining: &mut usize,
+) -> bool {
     if sim.read::<DrivewayTraffic>().owns(vehicle) {
         return true;
     }
@@ -195,30 +224,33 @@ fn try_reanchor_parked(sim: &mut Simulation, vehicle: VehicleID, keep_curb_pose:
     let masked = sim.read::<ParkingManagement>().is_masked(old.id());
     let new_spot = {
         let map = sim.map();
-        reserve_replacement_bay(&map, &mut sim.write::<ParkingManagement>(), trans, !masked)
+        reserve_replacement_bay(
+            &map,
+            &mut sim.write::<ParkingManagement>(),
+            trans,
+            !masked,
+            remaining,
+        )
     };
     let release_pose = if new_spot.is_none() {
         let at_live_curb = keep_curb_pose && !masked && {
             let map = sim.map();
-            map.nearest_lane(
-                trans.pos,
-                crate::map::LaneKind::Parking,
-                Some(REANCHOR_RADIUS),
-            )
-            .and_then(|lane| map.get(lane))
-            .is_some_and(|lane| {
-                let (at, _, dir) = lane.points.project_segment_dir(trans.pos);
-                let delta = at - trans.pos;
-                dir.dot(trans.dir) > 0.9
-                    && delta.z.abs() <= 2.0
-                    && delta.xy().perp_dot(dir.xy()).abs() <= 1.5
-                    && delta.mag2() <= REANCHOR_RADIUS.powi(2)
-            })
+            live_curb_pose(&map, trans, remaining).unwrap_or(false)
         };
         let pose = if at_live_curb {
             Some(trans)
         } else {
-            edit_release_pose(sim, trans, width, None)
+            edit_lane_pose(
+                &sim.map(),
+                &sim.read::<TransportGrid>(),
+                trans,
+                LaneKind::Driving,
+                width * 0.5,
+                None,
+                &[],
+                remaining,
+                |_, _| Some(true),
+            )
         };
         let Some(pose) = pose else {
             return false;
@@ -234,6 +266,9 @@ fn try_reanchor_parked(sim: &mut Simulation, vehicle: VehicleID, keep_curb_pose:
         sim.resources.write::<ParkingManagement>().free(old);
     }
     if let Some((spot, at)) = new_spot {
+        sim.resources
+            .write::<ParkingManagement>()
+            .claim_vehicle(&spot, vehicle);
         v.vehicle.state = VehicleState::Parked(spot);
         v.trans = at;
     }
@@ -244,83 +279,165 @@ fn try_reanchor_parked(sim: &mut Simulation, vehicle: VehicleID, keep_curb_pose:
     true
 }
 
-fn reserve_replacement_bay(
-    map: &crate::map::Map,
+/// Charge the spatial query before walking local roads and their lane lists.
+fn nearby_edit_lanes<'a>(
+    map: &'a Map,
+    center: Vec2,
+    radius: f32,
+    kind: LaneKind,
+    remaining: &mut usize,
+) -> Option<Vec<&'a Lane>> {
+    map.spatial_map()
+        .reserve_circle_query(center, radius, remaining)
+        .ok()?;
+    let mut lanes = Vec::new();
+    for project in map
+        .spatial_map()
+        .query_around(center, radius, ProjectFilter::ROAD)
+    {
+        let ProjectKind::Road(road) = project else {
+            continue;
+        };
+        let Some(road) = map.get(road) else { continue };
+        for (lane, lane_kind) in road.lanes_iter() {
+            spend_water_work(remaining, 1).ok()?;
+            if lane_kind == kind {
+                lanes.push(&map.lanes()[lane]);
+            }
+        }
+    }
+    Some(lanes)
+}
+
+pub(crate) fn edit_return_route(
+    map: &Map,
+    from: Vec3,
+    bay: ParkingSpotID,
+    remaining: &mut usize,
+) -> Option<Itinerary> {
+    use crate::map_dynamic::{directed_at, DirectedSearch, DirectedSearchResult};
+
+    let mut origin = None;
+    for lane in nearby_edit_lanes(map, from.xy(), 5.0, LaneKind::Driving, remaining)? {
+        spend_water_work(remaining, lane.points.len()).ok()?;
+        let distance = lane.points.project_dist2(from);
+        if distance <= 4.0 {
+            let key = (OrderedFloat(distance), lane.id);
+            origin = Some(origin.map_or(key, |best| key.min(best)));
+        }
+    }
+    let (_, origin) = origin?;
+    let target = map.parking_to_drive(bay)?;
+    spend_water_work(
+        remaining,
+        map.lanes()[origin].points.len().saturating_mul(2)
+            + map.lanes()[target].points.len().saturating_mul(3),
+    )
+    .ok()?;
+    let from = directed_at(map, from, origin)?;
+    let to = directed_at(map, map.parking_to_drive_pos(bay)?, target)?;
+    match DirectedSearch::new(from, to).advance(map, remaining) {
+        DirectedSearchResult::Feasible(plan) => Some(plan.into_itinerary()),
+        _ => None,
+    }
+}
+
+fn live_curb_pose(map: &Map, trans: Transform, remaining: &mut usize) -> Option<bool> {
+    let mut closest: Option<((OrderedFloat<f32>, LaneID), Vec3, Vec3)> = None;
+    for lane in nearby_edit_lanes(
+        map,
+        trans.pos.xy(),
+        REANCHOR_RADIUS,
+        LaneKind::Parking,
+        remaining,
+    )? {
+        spend_water_work(remaining, lane.points.len()).ok()?;
+        let (at, _, dir) = lane.points.project_segment_dir(trans.pos);
+        let key = (OrderedFloat(at.distance2(trans.pos)), lane.id);
+        if closest.is_none_or(|(best, ..)| key < best) {
+            closest = Some((key, at, dir));
+        }
+    }
+    let (_, at, dir) = closest?;
+    let delta = at - trans.pos;
+    Some(
+        dir.dot(trans.dir) > 0.9
+            && delta.z.abs() <= 2.0
+            && delta.xy().perp_dot(dir.xy()).abs() <= 1.5
+            && delta.mag2() <= REANCHOR_RADIUS.powi(2),
+    )
+}
+
+pub(crate) fn reserve_replacement_bay(
+    map: &Map,
     parking: &mut ParkingManagement,
     trans: Transform,
     same_curb: bool,
+    remaining: &mut usize,
 ) -> Option<(SpotReservation, Transform)> {
-    use crate::map::{LaneKind, ProjectFilter, ProjectKind};
-    use ordered_float::OrderedFloat;
-
     let near = trans.pos;
-    let bay = map
-        .spatial_map()
-        .query_around(near.xy(), REANCHOR_RADIUS, ProjectFilter::ROAD)
-        .filter_map(|project| match project {
-            ProjectKind::Road(id) => map.get(id),
-            _ => None,
-        })
-        .flat_map(|road| road.lanes_iter())
-        .filter(|&(_, kind)| kind == LaneKind::Parking)
-        .filter_map(|(lane, _)| map.parking.closest_spots(lane, near))
-        .flatten()
-        .filter_map(|id| {
+    let dir = trans.dir.xy().normalize();
+    let mut best = None;
+    for lane in nearby_edit_lanes(
+        map,
+        near.xy(),
+        REANCHOR_RADIUS,
+        LaneKind::Parking,
+        remaining,
+    )? {
+        for id in map.apron_spots(lane.id) {
+            spend_water_work(remaining, 1).ok()?;
             let at = map.parking.get(id)?.trans;
             let delta = at.pos.xy() - near.xy();
-            let dir = trans.dir.xy().normalize();
             let aligned = (delta.x * dir.y - delta.y * dir.x).abs() <= 1.5
                 && at.dir.xy().normalize().dot(dir) >= 0.9;
             let distance = at.pos.distance2(near);
-            ((!same_curb || aligned) && distance <= REANCHOR_RADIUS.powi(2)
+            let key = (OrderedFloat(distance), id);
+            if (!same_curb || aligned)
+                && distance <= REANCHOR_RADIUS.powi(2)
                 && (at.pos.z - near.z).abs() <= 2.0
-                && parking.is_spot_free(id))
-            .then_some((OrderedFloat(distance), id, at))
-        })
-        .min_by_key(|&(distance, id, _)| (distance, id));
-    let (_, id, at) = bay?;
+                && parking.is_spot_free(id)
+                && best.is_none_or(|(previous, _)| key < previous)
+            {
+                best = Some((key, at));
+            }
+        }
+    }
+    let ((_, id), at) = best?;
     Some((parking.reserve_exact(id)?, at))
 }
 
 pub(crate) fn edit_lane_pose(
-    map: &crate::map::Map,
+    map: &Map,
     grid: &TransportGrid,
     trans: Transform,
-    kind: crate::map::LaneKind,
+    kind: LaneKind,
     radius: f32,
     own: Option<Transporter>,
     reserved: &[(Vec3, f32)],
-    fits: impl Fn(Transform) -> bool,
+    remaining: &mut usize,
+    fits: impl Fn(Transform, &mut usize) -> Option<bool>,
 ) -> Option<Transform> {
-    use crate::map::{ProjectFilter, ProjectKind};
-    use ordered_float::OrderedFloat;
-
-    // Search a local block on the same deck. At a dead end several evacuees
-    // may share a projection, so try both directions and the other nearby lanes.
+    // At a dead end several evacuees may share a projection. Search both directions
+    // and the other nearby lanes on the same deck.
     const RELOCATION_RADIUS: f32 = 32.0;
     const LEVEL_TOLERANCE: f32 = 2.0;
-    let mut lanes: Vec<_> = map
-        .spatial_map()
-        .query_around(trans.pos.xy(), RELOCATION_RADIUS, ProjectFilter::ROAD)
-        .filter_map(|project| match project {
-            ProjectKind::Road(id) => map.get(id),
-            _ => None,
-        })
-        .flat_map(|road| road.lanes_iter())
-        .filter(|&(_, lane_kind)| lane_kind == kind)
-        .map(|(id, _)| {
-            let lane = &map.lanes()[id];
-            let (near, segment) = lane.points.project_segment(trans.pos);
-            (OrderedFloat(near.distance2(trans.pos)), id, near, segment)
-        })
-        .filter(|&(distance, ..)| distance.0 <= RELOCATION_RADIUS.powi(2))
-        .collect();
-    lanes.sort_unstable_by_key(|&(distance, id, ..)| (distance, id));
+    let mut lanes = Vec::new();
+    for lane in nearby_edit_lanes(map, trans.pos.xy(), RELOCATION_RADIUS, kind, remaining)? {
+        spend_water_work(remaining, lane.points.len()).ok()?;
+        let (near, segment) = lane.points.project_segment(trans.pos);
+        let distance = near.distance2(trans.pos);
+        if distance <= RELOCATION_RADIUS.powi(2) {
+            lanes.push((OrderedFloat(distance), lane, near, segment));
+        }
+    }
+    lanes.sort_unstable_by_key(|&(distance, lane, ..)| (distance, lane.id));
     let spacing = 2.0 * radius + 0.5;
     let steps = (RELOCATION_RADIUS / spacing).ceil() as i32;
     let offsets = std::iter::once(0).chain((1..=steps).flat_map(|step| [step, -step]));
-    for (_, id, near, segment) in lanes {
-        let points = &map.lanes()[id].points;
+    for (_, lane, near, segment) in lanes {
+        let points = &lane.points;
+        spend_water_work(remaining, segment).ok()?;
         let at = segment.checked_sub(1).map_or(0.0, |before| {
             points
                 .segments()
@@ -337,6 +454,7 @@ pub(crate) fn edit_lane_pose(
             if previous[side].replace(station) == Some(station) {
                 continue;
             }
+            spend_water_work(remaining, points.len()).ok()?;
             let (pos, dir) = points.point_dir_along(station);
             if (pos.z - trans.pos.z).abs() > LEVEL_TOLERANCE
                 || pos.distance2(trans.pos) > RELOCATION_RADIUS.powi(2)
@@ -347,43 +465,27 @@ pub(crate) fn edit_lane_pose(
                 (pos.z - other.z).abs() <= LEVEL_TOLERANCE
                     && pos.xy().distance2(other.xy()) < (radius + other_radius).powi(2)
             };
-            if reserved.iter().any(|&(other, size)| overlaps(other, size))
-                || grid
-                    .query_around(pos.xy(), radius + 5.0)
-                    .any(|(handle, point)| {
-                        own.is_none_or(|own| own.0 != handle)
-                            && grid.get(handle).is_some_and(|(_, state)| {
-                                overlaps(point.z(state.height), state.radius)
-                            })
-                    })
-            {
+            spend_water_work(remaining, reserved.len()).ok()?;
+            if reserved.iter().any(|&(other, size)| overlaps(other, size)) {
                 continue;
             }
+            let extent = Vec2::splat(radius + VehicleKind::Bus.width() * 0.5);
+            let mut occupied = false;
+            for (handle, point) in grid.query(pos.xy() - extent, pos.xy() + extent) {
+                spend_water_work(remaining, 1).ok()?;
+                if own.is_none_or(|own| own.0 != handle) {
+                    occupied |= grid
+                        .get(handle)
+                        .is_some_and(|(_, state)| overlaps(point.z(state.height), state.radius));
+                }
+            }
             let pose = Transform::new_dir(pos, dir);
-            if fits(pose) {
+            if !occupied && fits(pose, remaining)? {
                 return Some(pose);
             }
         }
     }
     None
-}
-
-fn edit_release_pose(
-    sim: &Simulation,
-    trans: Transform,
-    width: f32,
-    own: Option<Transporter>,
-) -> Option<Transform> {
-    edit_lane_pose(
-        &sim.map(),
-        &sim.read::<TransportGrid>(),
-        trans,
-        crate::map::LaneKind::Driving,
-        width * 0.5,
-        own,
-        &[],
-        |_| true,
-    )
 }
 
 pub(crate) fn move_vehicle_to_lane(sim: &mut Simulation, car: VehicleID, at: Transform) {
@@ -426,6 +528,11 @@ pub(crate) fn park_edited_vehicle(
     {
         sim.resources.write::<ParkingManagement>().free(spot);
     }
+    if let Some(spot) = actor.vehicle.state.curb_reservation() {
+        sim.resources
+            .write::<ParkingManagement>()
+            .claim_vehicle(spot, id);
+    }
     if let Some(collider) = actor.collider.take() {
         sim.resources
             .write::<TransportGrid>()
@@ -437,43 +544,31 @@ pub(crate) fn park_edited_vehicle(
 }
 
 /// Recover vehicles for which a topology change left no usable local lane.
-pub(crate) fn recover_edit_vehicles(sim: &mut Simulation, cars: &[VehicleID]) {
-    use crate::transportation::Location;
-    use std::collections::{BTreeMap, BTreeSet};
-
-    if cars.is_empty() {
-        return;
-    }
-    let cars: BTreeSet<_> = cars.iter().copied().collect();
-    let mut owners = BTreeMap::new();
-    let mut riders = BTreeMap::<_, Vec<_>>::new();
-    for (id, human) in sim.world.humans.iter() {
-        if let Some(car) = human.router.personal_car.filter(|car| cars.contains(car)) {
-            owners.entry(car).or_insert((id, human.home.house));
-        }
-        if let Location::Vehicle(car) = human.location {
-            if cars.contains(&car) {
-                riders.entry(car).or_default().push(id);
-            }
-        }
-    }
-    for car in cars {
+pub(crate) fn recover_edit_vehicles(
+    sim: &mut Simulation,
+    cars: &[VehicleID],
+    remaining: &mut usize,
+) {
+    for car in cars.iter().copied().collect::<BTreeSet<_>>() {
         if crate::souls::service_dispatch::recover_edited_truck(sim, car) {
             continue;
         }
         if matches!(
             sim.world.vehicles[car].vehicle.state,
             VehicleState::ReturningToDepot { .. }
-        ) && crate::souls::lifecycle::reanchor_truck_return(sim, car, false)
+        ) && crate::souls::lifecycle::reanchor_truck_return(sim, car, false, remaining)
         {
             continue;
         }
         let vehicle = &sim.world.vehicles[car];
         let trans = vehicle.trans;
         if matches!(vehicle.vehicle.kind, VehicleKind::Bus) {
-            crate::map_dynamic::transit::on_vehicle_dropped(sim, car, trans.pos);
+            sim.read::<crate::utils::par_command_buffer::ParCommandBuffer<VehicleEnt>>()
+                .kill(car);
+            continue;
         }
-        let owner = owners.get(&car).copied();
+        let (driver, mut people) = sim.world.humans.vehicle_claimants(car);
+        let owner = driver.map(|id| (id, sim.world.humans[id].home.house));
         let (fallback, bay) = {
             let map = sim.map();
             let home = owner
@@ -494,6 +589,7 @@ pub(crate) fn recover_edit_vehicles(sim: &mut Simulation, cars: &[VehicleID]) {
                 &mut sim.write::<ParkingManagement>(),
                 Transform::new_dir(fallback, trans.dir),
                 false,
+                remaining,
             );
             (fallback, bay)
         };
@@ -508,7 +604,6 @@ pub(crate) fn recover_edit_vehicles(sim: &mut Simulation, cars: &[VehicleID]) {
             |(spot, at)| (at, VehicleState::Parked(spot)),
         );
         park_edited_vehicle(sim, car, at, parked);
-        let mut people = riders.remove(&car).unwrap_or_default();
         if let Some((driver, _)) = owner {
             if !people.contains(&driver) && sim.world.humans[driver].router.plans_with(car) {
                 people.push(driver);
@@ -527,6 +622,7 @@ pub(crate) fn evacuate_site_parking(sim: &mut Simulation, site: crate::map::Buil
         .properties
         .evacuate_site(site);
     let mut destinations = Vec::new();
+    let mut remaining = MAX_WATER_BATCH_WORK;
     for (id, driver, was_stored) in actors {
         if let Some(car) = sim.world.vehicles.get(id) {
             let at_driveway = car.it.driveway_phase().is_some();
@@ -534,7 +630,13 @@ pub(crate) fn evacuate_site_parking(sim: &mut Simulation, site: crate::map::Buil
                 let (trans, width, collider) = (car.trans, car.vehicle.kind.width(), car.collider);
                 let bay = {
                     let map = sim.map();
-                    reserve_replacement_bay(&map, &mut sim.write::<ParkingManagement>(), trans, false)
+                    reserve_replacement_bay(
+                        &map,
+                        &mut sim.write::<ParkingManagement>(),
+                        trans,
+                        false,
+                        &mut remaining,
+                    )
                 };
                 let release = if bay.is_none() {
                     edit_lane_pose(
@@ -545,7 +647,8 @@ pub(crate) fn evacuate_site_parking(sim: &mut Simulation, site: crate::map::Buil
                         width * 0.5,
                         collider,
                         &destinations,
-                        |_| true,
+                        &mut remaining,
+                        |_, _| Some(true),
                     )
                 } else {
                     None
@@ -554,6 +657,7 @@ pub(crate) fn evacuate_site_parking(sim: &mut Simulation, site: crate::map::Buil
                     if let Some(collider) = collider {
                         sim.write::<TransportGrid>().remove_maintain(collider.0);
                     }
+                    sim.write::<ParkingManagement>().claim_vehicle(&spot, id);
                     let actor = &mut sim.world.vehicles[id];
                     actor.vehicle.state = VehicleState::Parked(spot);
                     actor.trans = at;
@@ -578,7 +682,7 @@ pub(crate) fn evacuate_site_parking(sim: &mut Simulation, site: crate::map::Buil
                     actor.collider = Some(collider);
                     destinations.push((at.pos, width * 0.5));
                 } else {
-                    recover_edit_vehicles(sim, &[id]);
+                    recover_edit_vehicles(sim, &[id], &mut remaining);
                 }
                 sim.world.vehicles[id].speed.0 = 0.0;
             }
@@ -593,53 +697,78 @@ pub(crate) fn evacuate_site_parking(sim: &mut Simulation, site: crate::map::Buil
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static CURB_CLAIM_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Reconcile curb reservations before a player edit can be saved or another edit can quote them.
-pub(crate) fn reanchor_curb_parking(sim: &mut Simulation, keep_curb_pose: bool) {
-    let (parked, approaching, reserved) = {
+pub(crate) fn reanchor_curb_parking(
+    sim: &mut Simulation,
+    bays: &BTreeSet<ParkingSpotID>,
+    keep_curb_pose: bool,
+    remaining: &mut usize,
+) {
+    if bays.is_empty() {
+        return;
+    }
+    let (parked, approaching, invalid) = {
         let map = sim.map();
         let parking = sim.read::<ParkingManagement>();
-        let unavailable = |id| !map.parking.contains(id) || parking.is_masked(id);
-        let mut parked = Vec::new();
-        let mut approaching = Vec::new();
-        for (id, car) in sim.world.vehicles.iter() {
+        let mut parked = BTreeSet::new();
+        let mut approaching = BTreeSet::new();
+        let mut invalid = Vec::new();
+        for &bay in bays {
+            #[cfg(test)]
+            CURB_CLAIM_LOOKUPS.with(|count| count.set(count.get() + 1));
+            let unavailable = !map.parking.contains(bay) || parking.is_masked(bay);
+            if unavailable {
+                invalid.push(bay);
+            }
+            let Some(actor) = parking
+                .vehicle_claimant(bay)
+                .and_then(|id| sim.get(id).map(|actor| (id, actor)))
+            else {
+                continue;
+            };
+            let (id, car) = actor;
             match &car.vehicle.state {
                 VehicleState::Parked(spot)
-                    if unavailable(spot.id())
-                        || spot
-                            .get(&map.parking)
-                            .is_some_and(|bay| bay.trans != car.trans) =>
+                    if spot.id() == bay
+                        && (unavailable
+                            || spot
+                                .get(&map.parking)
+                                .is_some_and(|bay| bay.trans != car.trans)) =>
                 {
-                    parked.push(id)
+                    parked.insert(id);
                 }
                 VehicleState::RoadToPark(_, _, spot) | VehicleState::ReturningToDepot { spot, .. }
-                    if unavailable(spot.id()) => {
-                    approaching.push(id)
+                    if spot.id() == bay && unavailable =>
+                {
+                    approaching.insert(id);
                 }
                 _ => {}
             }
         }
-        let reserved = sim
-            .world
-            .humans
-            .iter()
-            .filter_map(|(id, human)| human.router.has_reserved_spot(unavailable).then_some(id))
-            .collect::<Vec<_>>();
-        (parked, approaching, reserved)
+        (parked, approaching, invalid)
     };
-    let mut parked = parked;
-    parked.sort_unstable();
+    let reserved = if invalid.is_empty() {
+        BTreeSet::new()
+    } else {
+        sim.world.humans.curb_claimants(invalid)
+    };
     let displaced: Vec<_> = parked
         .into_iter()
-        .filter(|&id| !try_reanchor_parked(sim, id, keep_curb_pose))
+        .filter(|&id| !try_reanchor_parked(sim, id, keep_curb_pose, remaining))
         .collect();
-    recover_edit_vehicles(sim, &displaced);
+    recover_edit_vehicles(sim, &displaced, remaining);
     for id in approaching {
         if matches!(
             sim.world.vehicles[id].vehicle.state,
             VehicleState::ReturningToDepot { .. }
         ) {
-            if !crate::souls::lifecycle::reanchor_truck_return(sim, id, true) {
-                recover_edit_vehicles(sim, &[id]);
+            if !crate::souls::lifecycle::reanchor_truck_return(sim, id, true, remaining) {
+                recover_edit_vehicles(sim, &[id], remaining);
             }
             continue;
         }
@@ -771,13 +900,17 @@ pub fn make_vehicle_entity(
     if mk_collider {
         collider = Some(put_vehicle_in_transport_grid(sim, w, trans));
     }
-    sim.world.insert(VehicleEnt {
+    let id = sim.world.insert(VehicleEnt {
         trans,
         speed: Default::default(),
         vehicle,
         it,
         collider,
-    })
+    });
+    if let Some(spot) = sim.world.vehicles[id].vehicle.state.curb_reservation() {
+        sim.write::<ParkingManagement>().claim_vehicle(spot, id);
+    }
+    id
 }
 
 pub fn get_random_car_color(r: &mut RandProvider) -> Color {

@@ -2435,6 +2435,8 @@ impl SimulationDeser {
             .rebuild_land_frontage()
             .map_err(|reason| corrupt(format!("Invalid land frontage: {reason:?}")))?;
         crate::souls::lifecycle::restore_company_departures(&mut sim);
+        sim.write::<ParkingManagement>()
+            .restore_vehicle_claims(&sim.world);
         sim.world.reconcile_derived("after resource decode");
 
         log::info!(

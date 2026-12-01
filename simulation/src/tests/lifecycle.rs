@@ -321,6 +321,9 @@ fn lots_ux_deleting_a_depot_bay_completes_the_truck_return() {
         let lane = map.get(spot.get(&map.parking).unwrap().parent).unwrap();
         (lane.parent, spot)
     };
+    test.g
+        .write::<ParkingManagement>()
+        .claim_truck_return(&spot, truck, company);
     let actor = &mut test.g.world.vehicles[truck];
     actor.vehicle.state = VehicleState::ReturningToDepot {
         spot,

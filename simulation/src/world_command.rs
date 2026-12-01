@@ -870,6 +870,7 @@ impl PreparedAction<'_> {
                     map.commit_special_building(building)
                 };
                 sim.write::<BuildingInfos>().insert(id);
+                let masked_bays = layout.masked_bays().iter().copied().collect();
                 sim.write::<crate::transportation::DrivewayTraffic>()
                     .properties
                     .install(
@@ -877,7 +878,13 @@ impl PreparedAction<'_> {
                         layout,
                         &mut sim.write::<crate::map_dynamic::ParkingManagement>(),
                     );
-                crate::transportation::reanchor_curb_parking(sim, false);
+                let mut remaining = MAX_WATER_BATCH_WORK;
+                crate::transportation::reanchor_curb_parking(
+                    sim,
+                    &masked_bays,
+                    false,
+                    &mut remaining,
+                );
                 WorldCommand::charge_construction(sim, cost, construction);
                 let mut outcomes = sim.write::<CommandOutcomes>();
                 let index = outcomes.command_ranges.len();
@@ -2911,15 +2918,21 @@ impl WorldCommand {
                             body.radius,
                             car.collider,
                             &destinations,
-                            |pose| {
+                            &mut budget.remaining,
+                            |pose, remaining| {
+                                crate::map::spend_water_work(remaining, blocks.len()).ok()?;
                                 let body = Circle {
                                     center: pose.pos.xy(),
                                     ..body
                                 };
-                                blocks.iter().all(|block| !block.intersects(&body))
+                                Some(blocks.iter().all(|block| !block.intersects(&body)))
                             },
                         )
-                        .ok_or(Rejection::BusyConflict)?;
+                        .ok_or(if budget.remaining == 0 {
+                            Rejection::RoadWorkLimit
+                        } else {
+                            Rejection::BusyConflict
+                        })?;
                         destinations.push((destination.pos, body.radius));
                         moves.insert(id, destination);
                         clearance.moving_cars.insert(id);
@@ -3027,19 +3040,35 @@ impl WorldCommand {
             .extend(traffic.properties.stored_cars_at(&clearance.buildings));
         if force {
             use geom::{Circle, Intersect};
-            budget.spend_road_work(sim.world().vehicles.len())?;
-            clearance.parked_cars.extend(sim.world().vehicles.iter().filter_map(|(id, vehicle)| {
-                let crate::transportation::VehicleState::Parked(spot) = &vehicle.vehicle.state else {
-                    return None;
-                };
-                let bay = spot.get(&map.parking)?;
-                let lane = map.get(bay.parent)?;
-                (preview.topology.changed_roads.contains(&lane.parent)
-                    && polygon.intersects(&Circle {
-                        center: bay.trans.pos.xy(),
-                        radius: vehicle.vehicle.kind.width() * 0.5,
-                    })).then_some(id)
-            }));
+            let parking = sim.read::<crate::map_dynamic::ParkingManagement>();
+            for &road in &preview.topology.changed_roads {
+                for (lane, _) in map.roads()[road]
+                    .lanes_iter()
+                    .filter(|&(_, kind)| kind == LaneKind::Parking)
+                {
+                    for spot in map.apron_spots(lane) {
+                        budget.spend_road_work(1)?;
+                        let Some(id) = parking.vehicle_claimant(spot) else {
+                            continue;
+                        };
+                        let Some(actor) = sim.get(id) else { continue };
+                        if !matches!(
+                            &actor.vehicle.state,
+                            crate::transportation::VehicleState::Parked(claim) if claim.id() == spot
+                        ) {
+                            continue;
+                        }
+                        let bay = &map.parking.get(spot).expect("live curb bay").trans;
+                        budget.spend_road_work(polygon.len())?;
+                        if polygon.intersects(&Circle {
+                            center: bay.pos.xy(),
+                            radius: actor.vehicle.kind.width() * 0.5,
+                        }) {
+                            clearance.parked_cars.insert(id);
+                        }
+                    }
+                }
+            }
         }
         drop(traffic);
         clearance.cost = Self::placement_clearance_cost(sim, &clearance.buildings, true, budget)?;

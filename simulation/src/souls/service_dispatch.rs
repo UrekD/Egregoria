@@ -2023,7 +2023,12 @@ mod tests {
         let start = destination.pos - 18.0 * destination.dir;
         let car = spawn_driving_vehicle(&mut test.g, VehicleKind::Car,
             Transform::new_dir(start, destination.dir)).unwrap();
-        test.g.world.vehicles[car].begin_parking(destination, spot);
+        test.g.world.vehicles[car].begin_parking(
+            car,
+            destination,
+            spot,
+            &mut test.g.resources.write::<ParkingManagement>(),
+        );
         let crossing = start + (SWEEP_RADIUS + VehicleKind::Car.width() * 0.5 + 0.01) * destination.dir;
         let perpendicular = destination.dir.xy().perpendicular().z0();
         let path = std::array::from_fn(|i| crossing + (i as f32 - 8.0) * perpendicular);

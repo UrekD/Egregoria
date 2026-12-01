@@ -13,6 +13,9 @@ use std::time::Instant;
 
 use super::roadbuild::{PREVIEW_REFRESH, ROAD_PREVIEW_WORK};
 
+// A late receipt can still resolve the request after Apply becomes available again.
+const ROUNDABOUT_RECEIPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 #[derive(Clone)]
 pub struct IntersectionComponent {
     pub id: IntersectionID,
@@ -31,7 +34,7 @@ pub struct RoadEditorResource {
     placement_revision: Option<(u64, u64, u64, u64, usize)>,
     placement_balance: Money,
     placement_checked_at: Option<Instant>,
-    awaiting_ring: Option<(usize, WorldCommand)>,
+    awaiting_ring: Option<(usize, WorldCommand, Instant)>,
 }
 
 impl RoadEditorResource {
@@ -145,7 +148,7 @@ pub fn roadeditor(sim: &Simulation, uiworld: &UiWorld) {
     let Some(inter) = map.get(interc.id) else {
         return;
     };
-    let outcome = state.awaiting_ring.as_ref().and_then(|(index, command)| {
+    let outcome = state.awaiting_ring.as_ref().and_then(|(index, command, _)| {
         let expected = roundabout_request(command);
         uiworld
             .received_commands()
@@ -164,7 +167,11 @@ pub fn roadeditor(sim: &Simulation, uiworld: &UiWorld) {
         state.awaiting_ring = None;
         state.dirty = false;
     }
-    if state.awaiting_ring.is_some() {
+    if state
+        .awaiting_ring
+        .as_ref()
+        .is_some_and(|(_, _, sent)| sent.elapsed() < ROUNDABOUT_RECEIPT_TIMEOUT)
+    {
         return;
     }
     let confirm = std::mem::take(&mut state.confirm_placement);
@@ -209,7 +216,7 @@ pub fn roadeditor(sim: &Simulation, uiworld: &UiWorld) {
             if let WorldCommand::MapConvertRoundabout { quote, .. } = &mut command {
                 *quote = approved.roundabout_quote;
             }
-            state.awaiting_ring = Some((commands.as_ref().len(), command.clone()));
+            state.awaiting_ring = Some((commands.as_ref().len(), command.clone(), Instant::now()));
             commands.push(command);
             state.placement = None;
         } else {
@@ -224,13 +231,16 @@ pub fn roadeditor(sim: &Simulation, uiworld: &UiWorld) {
         state.placement_checked_at = Some(Instant::now());
         state.force_placement = force;
         state.dirty = false;
-    } else if !changing_ring && state.dirty {
+    } else if !changing_ring {
+        state.placement = None;
+        if !state.dirty {
+            return;
+        }
         let command = WorldCommand::MapUpdateIntersectionPolicy {
             inter: interc.id,
             turn: interc.turn_policy,
             light: interc.light_policy,
         };
-        state.placement = None;
         if preview_edit(sim, uiworld, &command) {
             commands.push(command);
         } else if let Some(draft) = &mut state.inspect {
@@ -273,6 +283,15 @@ mod tests {
 
     #[test]
     fn edits_ux_roundabout_retries_a_refused_apply_when_funds_change() {
+        refused_roundabout(false);
+    }
+
+    #[test]
+    fn edits_ux_roundabout_recovers_when_no_receipt_arrives() {
+        refused_roundabout(true);
+    }
+
+    fn refused_roundabout(drop_receipt: bool) {
         use crate::sim_thread::{AppliedBatch, BatchId, Boundary};
         use crate::uiworld::ReceivedCommands;
         use geom::{vec2, Vec2, OBB};
@@ -353,6 +372,19 @@ mod tests {
         let commands = std::mem::take(&mut *uiw.commands());
         assert_eq!(commands.as_ref().len(), 1);
         let revision = sim.map().road_preview_revision();
+        if drop_receipt {
+            let sent = Instant::now() - ROUNDABOUT_RECEIPT_TIMEOUT;
+            {
+                let mut state = uiw.write::<RoadEditorResource>();
+                state.awaiting_ring.as_mut().unwrap().2 = sent;
+                state.placement_checked_at = Some(sent);
+            }
+            roadeditor(&sim, &uiw);
+            let state = uiw.read::<RoadEditorResource>();
+            assert!(matches!(state.placement, Some(Ok(_))));
+            assert!(uiw.commands().as_ref().is_empty());
+            return;
+        }
         sim.write::<Government>().money = Money::ZERO;
         sim.apply_commands(commands.iter());
         let outcomes = sim.read::<CommandOutcomes>();
@@ -391,6 +423,25 @@ mod tests {
         ));
         *uiw.write::<ReceivedCommands>() = ReceivedCommands::default();
         sim.write::<Government>().money = funds;
+        roadeditor(&sim, &uiw);
+        assert!(matches!(
+            uiw.read::<RoadEditorResource>().placement,
+            Some(Ok(_))
+        ));
+        assert_eq!(sim.map().road_preview_revision(), revision);
+
+        let now = Instant::now();
+        {
+            let mut state = uiw.write::<RoadEditorResource>();
+            state.placement = Some(Err(Rejection::BusyConflict));
+            state.placement_checked_at = Some(now);
+        }
+        roadeditor(&sim, &uiw);
+        assert!(matches!(
+            uiw.read::<RoadEditorResource>().placement,
+            Some(Err(Rejection::BusyConflict))
+        ));
+        uiw.write::<RoadEditorResource>().placement_checked_at = Some(now - PREVIEW_REFRESH);
         roadeditor(&sim, &uiw);
         assert!(matches!(
             uiw.read::<RoadEditorResource>().placement,

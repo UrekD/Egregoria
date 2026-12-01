@@ -448,7 +448,12 @@ mod road_options_in_play {
             Transform::new_dir(vec3(150.0, 120.0, 0.0), vec3(1.0, 0.0, 0.0)),
         )
         .unwrap();
-        sim.world.vehicles[car].begin_parking(bay, spot);
+        sim.world.vehicles[car].begin_parking(
+            car,
+            bay,
+            spot,
+            &mut sim.resources.write::<ParkingManagement>(),
+        );
         let (command, _) = preview(&sim, road, to_left).unwrap();
         sim.apply_commands([&command]);
         assert_eq!(sim.read::<CommandOutcomes>().accepted, [0]);

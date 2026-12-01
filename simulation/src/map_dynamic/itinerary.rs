@@ -1456,7 +1456,7 @@ impl Itinerary {
 pub(crate) struct RoadEditTraffic {
     vehicles: BTreeMap<crate::VehicleID, Option<LaneID>>,
     walkers: BTreeSet<crate::HumanID>,
-    check_curb: bool,
+    curb_claims: BTreeSet<crate::map::ParkingSpotID>,
 }
 
 impl RoadEditTraffic {
@@ -1498,14 +1498,16 @@ impl RoadEditTraffic {
         }
 
         let parking = sim.read::<ParkingManagement>();
-        let check_curb = roads.iter().filter_map(|&id| map.get(id)).any(|road| {
-            road.lanes_iter()
-                .filter(|&(_, kind)| kind == LaneKind::Parking)
-                .flat_map(|(id, _)| map.apron_spots(id))
-                .any(|spot| !parking.is_unreserved(spot))
-        });
+        let curb_claims = roads
+            .iter()
+            .filter_map(|&id| map.get(id))
+            .flat_map(|road| road.lanes_iter())
+            .filter(|&(_, kind)| kind == LaneKind::Parking)
+            .flat_map(|(id, _)| map.apron_spots(id))
+            .filter(|&spot| !parking.is_unreserved(spot))
+            .collect();
         let mut captured = Self {
-            check_curb,
+            curb_claims,
             ..Self::default()
         };
         let world = sim.world();
@@ -1584,9 +1586,13 @@ impl RoadEditTraffic {
         for (driver, gate) in interrupted {
             crate::souls::lifecycle::settle_transport_edit(sim, driver, gate);
         }
-        if self.check_curb {
-            crate::transportation::reanchor_curb_parking(sim, !demolition);
-        }
+        let mut remaining = crate::map::MAX_WATER_BATCH_WORK;
+        crate::transportation::reanchor_curb_parking(
+            sim,
+            &self.curb_claims,
+            !demolition,
+            &mut remaining,
+        );
 
         let (world, resources) = sim.world_res();
         let map = resources.read::<Map>();
@@ -1607,7 +1613,8 @@ impl RoadEditTraffic {
                       idle_lane: Option<LaneID>,
                       lane_kind: LaneKind,
                       radius,
-                      collider| {
+                      collider,
+                      remaining: &mut usize| {
             let relocate = match it.get_travers().copied().map(|step| step.kind) {
                 Some(TraverseKind::Turn(id)) => {
                     !map.allows_turn(id) || rebuilt.contains(&id.parent)
@@ -1638,7 +1645,8 @@ impl RoadEditTraffic {
                 radius,
                 collider,
                 destinations,
-                |_| true,
+                remaining,
+                |_, _| Some(true),
             ) else {
                 return Some(false);
             };
@@ -1667,6 +1675,7 @@ impl RoadEditTraffic {
                 LaneKind::Driving,
                 radius,
                 actor.collider,
+                &mut remaining,
             ) {
                 actor.speed.0 = 0.0;
                 if !relocated {
@@ -1688,6 +1697,7 @@ impl RoadEditTraffic {
                     LaneKind::Walking,
                     0.3,
                     walker.collider,
+                    &mut remaining,
                 ) {
                     walker.speed.0 = 0.0;
                     if !relocated {
@@ -1700,7 +1710,7 @@ impl RoadEditTraffic {
             grid.maintain_deterministic();
         }
         drop((map, grid, driveways));
-        crate::transportation::recover_edit_vehicles(sim, &displaced_vehicles);
+        crate::transportation::recover_edit_vehicles(sim, &displaced_vehicles, &mut remaining);
         for (walker, pos) in displaced_walkers {
             crate::souls::lifecycle::settle_transport_edit(sim, walker, pos);
         }

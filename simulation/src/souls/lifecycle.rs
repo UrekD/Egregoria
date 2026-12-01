@@ -1245,45 +1245,43 @@ pub(crate) fn reanchor_truck_return(
     sim: &mut Simulation,
     truck: VehicleID,
     try_route: bool,
+    remaining: &mut usize,
 ) -> bool {
-    let Some(company) = truck_company(sim, truck) else {
+    let vehicle = &sim.world.vehicles[truck];
+    let VehicleState::ReturningToDepot { spot, .. } = &vehicle.vehicle.state else {
         return false;
     };
-    let site = sim.world.companies[company].comp.building;
+    let Some(company) = sim.read::<ParkingManagement>().return_depot(spot.id()) else {
+        return false;
+    };
+    let Some(company_ent) = sim.world.companies.get(company) else {
+        return false;
+    };
+    let site = company_ent.comp.building;
     let map = sim.map();
     let Some(door) = map.get(site).map(|building| building.door_pos) else {
         return false;
     };
-    let vehicle = &sim.world.vehicles[truck];
     let trans = vehicle.trans;
-    let spot = sim
-        .write::<ParkingManagement>()
-        .reserve_near(door, &map)
-        .ok();
-    let on_live_lane = try_route
-        && map
-            .nearest_lane(trans.pos, crate::map::LaneKind::Driving, Some(5.0))
-            .and_then(|lane| map.get(lane))
-            .is_some_and(|lane| lane.points.project_dist2(trans.pos) <= 4.0);
-    let route = on_live_lane
-        .then(|| {
-            let target = spot.as_ref()?.park_pos(&map)?;
-            Itinerary::route(
-                sim.read::<GameTime>().tick,
-                trans.pos,
-                target,
-                &map,
-                PathKind::Vehicle,
-            )
-        })
-        .flatten();
-    let pose = spot
-        .as_ref()
-        .and_then(|spot| spot.get(&map.parking))
-        .map(|bay| bay.trans);
+    let spot = crate::transportation::reserve_replacement_bay(
+        &map,
+        &mut sim.write::<ParkingManagement>(),
+        Transform::new_dir(door, trans.dir),
+        false,
+        remaining,
+    );
+    let route = spot.as_ref().and_then(|(spot, _)| {
+        if try_route {
+            crate::transportation::edit_return_route(&map, trans.pos, spot.id(), remaining)
+        } else {
+            None
+        }
+    });
     drop(map);
-    match (spot, route, pose) {
-        (Some(spot), Some(route), _) => {
+    match (spot, route) {
+        (Some((spot, _)), Some(route)) => {
+            let mut parking = sim.resources.write::<ParkingManagement>();
+            parking.claim_truck_return(&spot, truck, company);
             let actor = &mut sim.world.vehicles[truck];
             let old = std::mem::replace(
                 &mut actor.vehicle.state,
@@ -1293,11 +1291,11 @@ pub(crate) fn reanchor_truck_return(
                 },
             );
             if let VehicleState::ReturningToDepot { spot, .. } = old {
-                sim.resources.write::<ParkingManagement>().free(spot);
+                parking.free(spot);
             }
             actor.it = route;
         }
-        (Some(spot), None, Some(pose)) => {
+        (Some((spot, pose)), None) => {
             crate::transportation::park_edited_vehicle(
                 sim,
                 truck,
@@ -1305,10 +1303,7 @@ pub(crate) fn reanchor_truck_return(
                 VehicleState::Parked(spot),
             );
         }
-        (spot, _, _) => {
-            if let Some(spot) = spot {
-                sim.write::<ParkingManagement>().free(spot);
-            }
+        (None, _) => {
             crate::transportation::park_edited_vehicle(
                 sim,
                 truck,
@@ -1444,6 +1439,8 @@ fn return_truck_to_depot(sim: &mut Simulation, truck: VehicleID) {
     });
     drop(map);
     if let Some(route) = route {
+        sim.write::<ParkingManagement>()
+            .claim_truck_return(&spot, truck, company);
         let vehicle = sim.world.vehicles.get_mut(truck).unwrap();
         vehicle.it = route;
         vehicle.vehicle.state = VehicleState::ReturningToDepot {
@@ -1478,7 +1475,12 @@ pub(crate) fn finish_truck_return(sim: &mut Simulation, truck: VehicleID) {
             .is_some_and(|pos| pos.distance(vehicle.trans.pos) <= 2.0 * OBJECTIVE_OK_DIST);
     if arrived {
         vehicle.it = Itinerary::NONE;
-        vehicle.begin_parking(parking.trans, spot);
+        vehicle.begin_parking(
+            truck,
+            parking.trans,
+            spot,
+            &mut sim.resources.write::<ParkingManagement>(),
+        );
     } else {
         drop(map);
         respawn_truck_at_depot(sim, truck, spot);

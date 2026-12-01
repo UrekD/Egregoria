@@ -404,8 +404,12 @@ mod tests {
                 .reserve_near(pos, &sim.map())
                 .unwrap()
         };
+        let spot = reserve(&ctx.g);
+        ctx.g
+            .write::<ParkingManagement>()
+            .claim_vehicle(&spot, truck);
         ctx.g.world.vehicles[truck].vehicle.state = VehicleState::ReturningToDepot {
-            spot: reserve(&ctx.g),
+            spot,
             stopped_ticks: 0,
         };
         ctx.g.world.vehicles[truck].speed.0 = 3.0;
@@ -419,7 +423,12 @@ mod tests {
 
         let spot = reserve(&ctx.g);
         let target = spot.get(&ctx.g.map().parking).unwrap().trans;
-        ctx.g.world.vehicles[truck].begin_parking(target, spot);
+        ctx.g.world.vehicles[truck].begin_parking(
+            truck,
+            target,
+            spot,
+            &mut ctx.g.resources.write::<ParkingManagement>(),
+        );
         assert_eq!(sample_road_users(&ctx.g, road).trucks, 1);
         assert_eq!(
             sample(&ctx.g, [road].into_iter())
