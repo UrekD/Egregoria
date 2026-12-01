@@ -577,9 +577,10 @@ pub(crate) fn prepare_new_apron(
     road: Option<RoadID>,
     door: Vec3,
     footprint: geom::OBB,
+    replacing: Option<BuildingID>,
     remaining: &mut usize,
 ) -> Result<(FireApronPreview, Money), Rejection> {
-    let apron = prepare_apron(sim, road, door, Some(footprint), remaining)?;
+    let apron = prepare_apron(sim, road, door, Some(footprint), replacing, remaining)?;
     let quote = apron_quote(&apron);
     Ok((apron, quote.price))
 }
@@ -608,6 +609,7 @@ pub(crate) fn prepare_retrofit(
         building.connected_road,
         building.door_pos,
         None,
+        None,
         remaining,
     )?;
     if apron_quote(&apron) != quote {
@@ -621,10 +623,16 @@ fn prepare_apron(
     road: Option<RoadID>,
     door: Vec3,
     footprint: Option<geom::OBB>,
+    replacing: Option<BuildingID>,
     remaining: &mut usize,
 ) -> Result<FireApronPreview, Rejection> {
-    if sim.resources.read::<FireFleet>().stations.len() >= STATION_LIMIT {
-        return Err(Rejection::FireAccess(AccessError::WorkLimit));
+    {
+        let fleet = sim.read::<FireFleet>();
+        if fleet.stations.len() >= STATION_LIMIT
+            && !replacing.is_some_and(|id| fleet.stations.contains_key(&id))
+        {
+            return Err(Rejection::FireAccess(AccessError::WorkLimit));
+        }
     }
     let allowance = (*remaining).min(APRON_WORK);
     let mut work = AccessBudget(allowance);
@@ -743,6 +751,39 @@ pub(crate) fn commission(sim: &mut Simulation, site: BuildingID, apron: FireApro
     fleet.roster_at = Tick(0);
 }
 
+pub(crate) fn release_apron_claims(sim: &Simulation, site: BuildingID, apron: &FireApronPreview) {
+    release_frontage(sim, site, apron);
+    sim.write::<ParkingManagement>().release_service_curb(
+        ServiceCurbOwner::Station(site),
+        &apron.parking_displacements,
+    );
+}
+
+pub(crate) fn relocate_station(sim: &mut Simulation, site: BuildingID, apron: FireApronPreview) {
+    let previous = {
+        let mut fleet = sim.write::<FireFleet>();
+        fleet.track_construction_apron(site);
+        fleet.stations.get_mut(&site).map(|station| {
+            debug_assert!(station.trip.is_none());
+            (
+                std::mem::replace(&mut station.apron, apron.clone()),
+                station.truck,
+            )
+        })
+    };
+    let Some((previous, truck)) = previous else {
+        commission(sim, site, apron);
+        return;
+    };
+    release_apron_claims(sim, site, &previous);
+    guard_frontage(sim, site, &apron);
+    assert!(sim.write::<ParkingManagement>().reserve_service_curb(
+        ServiceCurbOwner::Station(site),
+        &apron.parking_displacements,
+    ));
+    sim.world.vehicles[truck].trans = apron.bay;
+}
+
 pub(crate) fn clearance_blocked(sim: &Simulation, site: BuildingID) -> bool {
     let fleet = sim.read::<FireFleet>();
     fleet.active_stations.iter().any(|station| {
@@ -817,10 +858,7 @@ pub(crate) fn release_station(sim: &mut Simulation, site: BuildingID) {
             .write::<FireFleet>()
             .trucks
             .remove(&station.truck);
-        release_frontage(sim, site, &station.apron);
-        sim.resources
-            .write::<ParkingManagement>()
-            .release_service_curb(ServiceCurbOwner::Station(site), &station.apron.parking_displacements);
+        release_apron_claims(sim, site, &station.apron);
         sim.world.vehicles.remove(station.truck);
     }
 }

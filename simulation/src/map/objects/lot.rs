@@ -509,7 +509,8 @@ impl Lot {
         // their new bounds both to clear old lots and to place the new ones.
         for id in [r.src, r.dst] {
             let junction = unwrap_cont!(map.intersections.get_mut(id));
-            junction.update_interface_radius(&mut map.roads);
+            let roads = map.roads.edit(junction.roads.iter().copied());
+            junction.update_interface_radius(roads);
             map.spatial_map.update(junction);
             to_remove.extend(
                 map.spatial_map

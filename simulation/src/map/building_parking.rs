@@ -1870,6 +1870,47 @@ impl BuildingParking {
         })
     }
 
+    pub(crate) fn is_moving_at(&self, id: BuildingID) -> bool {
+        self.motions.contains_key(&id)
+    }
+
+    pub(crate) fn relocate_garage(
+        &mut self,
+        id: BuildingID,
+        layout: ParkingLayout,
+        parking: &mut ParkingManagement,
+    ) -> Vec<(VehicleID, HumanID, geom::Transform)> {
+        let Some(site) = self.sites.get(&id) else {
+            self.install(id, layout, parking);
+            return Vec::new();
+        };
+        debug_assert!(!self.is_moving_at(id));
+        let old_cell = garage_cell(site.layout.door);
+        let new_cell = garage_cell(layout.door);
+        let approaching: Vec<_> = site.held.keys().copied().collect();
+        for car in approaching {
+            // The old approach ends at the old curb. Its driver can plan again.
+            self.release_arrival(car);
+        }
+        if old_cell != new_cell {
+            let old = self.public_garages.get_mut(&old_cell).unwrap();
+            old.remove(&id);
+            if old.is_empty() {
+                self.public_garages.remove(&old_cell);
+            }
+            self.public_garages.entry(new_cell).or_default().insert(id);
+        }
+        self.replace_layout(id, layout, parking);
+        let site = &self.sites[&id];
+        site.occupied
+            .iter()
+            .map(|(&car, &slot)| {
+                let pose = site.layout.path(slot).into.pose(MOTION_TICKS);
+                (car, self.parked[&car].driver, pose)
+            })
+            .collect()
+    }
+
     fn replace_layout(
         &mut self,
         id: BuildingID,

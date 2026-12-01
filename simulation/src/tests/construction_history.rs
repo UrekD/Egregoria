@@ -141,6 +141,9 @@ fn construction_history_restores_zones_and_drops_redo_on_a_new_edit() {
 #[test]
 fn construction_history_moves_garage_atomically_and_can_undo_it() {
     use crate::map::building_parking::{parking_entrance_near, GarageKind};
+    use crate::transportation::{
+        spawn_driving_vehicle, DrivewayTraffic, TransportGrid, VehicleKind,
+    };
     use crate::world_command::BuildingMove;
 
     let mut sim = flat_city();
@@ -164,6 +167,39 @@ fn construction_history_moves_garage_atomically_and_can_undo_it() {
         building: original,
         destination: BuildingMove::Garage { entrance },
     };
+    let (slot, approach) = {
+        let traffic = sim.read::<DrivewayTraffic>();
+        let (slot, from, _) = traffic
+            .properties
+            .arrival_target(original, crate::VehicleID::default(), None)
+            .unwrap();
+        (slot, from.transform(&sim.map()).unwrap())
+    };
+    let car = spawn_driving_vehicle(&mut sim, VehicleKind::Car, approach).unwrap();
+    {
+        let mut traffic = sim.resources.write::<DrivewayTraffic>();
+        let mut grid = sim.resources.write::<TransportGrid>();
+        let map = sim.resources.read::<crate::map::Map>();
+        assert!(traffic
+            .properties
+            .hold(original, slot, crate::HumanID::default(), car));
+        assert!(traffic.properties.start_arrival(
+            &map,
+            &mut grid,
+            car,
+            &mut sim.world.vehicles[car]
+        ));
+        for _ in 0..400 {
+            if traffic.properties.parked_at(car).is_some() {
+                break;
+            }
+            traffic
+                .properties
+                .update(&mut sim.world, &mut grid, |_, _| {});
+        }
+    }
+    let old_position = sim.world.vehicles[car].trans.pos;
+    assert_eq!(sim.building_parking(original).unwrap().occupied, 1);
     let balance = sim.read::<Government>().money;
     apply(&mut sim, &[relocate(original_entrance)]);
     assert!(!sim.read::<CommandOutcomes>().rejections_for(0).is_empty());
@@ -176,14 +212,19 @@ fn construction_history_moves_garage_atomically_and_can_undo_it() {
         "{:?}",
         sim.read::<CommandOutcomes>().rejections_for(0)
     );
-    let relocated = sim.map().buildings().keys().next().unwrap();
-    assert_ne!(original, relocated);
-    assert!(sim.building_parking(relocated).is_some());
+    let check = |sim: &Simulation, entrance, position| {
+        let parking = sim.building_parking(original).unwrap();
+        assert_eq!(parking.entrance, entrance);
+        assert_eq!(parking.occupied, 1);
+        assert_eq!(sim.world.vehicles[car].trans.pos, position);
+    };
+    let new_position = sim.world.vehicles[car].trans.pos;
+    assert_ne!(new_position, old_position);
+    check(&sim, new_entrance, new_position);
     apply(&mut sim, &[WorldCommand::UndoConstruction]);
-    assert!(sim.building_parking(relocated).is_none());
-    assert!(sim.building_parking(original).is_some());
+    check(&sim, original_entrance, old_position);
     apply(&mut sim, &[WorldCommand::RedoConstruction]);
-    assert!(sim.building_parking(relocated).is_some());
+    check(&sim, new_entrance, new_position);
 }
 
 #[test]
@@ -413,6 +454,65 @@ fn construction_history_refuses_stationary_train() {
 }
 
 #[test]
+fn construction_history_redo_checks_stationary_trains_and_junction_claims() {
+    use crate::transportation::train::TrainReservations;
+    use prototypes::RollingStockID;
+
+    let mut sim = flat_city();
+    let WorldCommand::MapMakeConnection { from, to, .. } = road(100.0, 480.0) else {
+        unreachable!();
+    };
+    apply(
+        &mut sim,
+        &[WorldCommand::MapMakeConnection {
+            from,
+            to,
+            inter: None,
+            pat: LanePatternBuilder::new().rail(true).build(),
+        }],
+    );
+    let (road, lane, junction) = {
+        let map = sim.map();
+        let lane = map
+            .lanes()
+            .values()
+            .find(|lane| lane.kind.is_rail())
+            .unwrap();
+        (lane.parent, lane.id, lane.src)
+    };
+    apply(&mut sim, &[WorldCommand::MapRemoveRoad(road)]);
+    assert!(sim.map().get(lane).is_none());
+    apply(&mut sim, &[WorldCommand::UndoConstruction]);
+    assert!(sim.map().get(lane).is_some());
+    sim.apply_commands([&WorldCommand::SpawnTrain {
+        wagons: vec![RollingStockID::new("locomotive")],
+        lane,
+        dist: 90.0,
+    }]);
+    let train = sim.world().trains.keys().next().unwrap();
+    assert_redo_traffic_blocked(&mut sim);
+
+    // Isolate the junction guard from physical lane occupancy.
+    {
+        let mut reservations = sim.write::<TrainReservations>();
+        reservations.localisations.clear();
+        reservations.reservations.insert(junction, train);
+    }
+    assert!(sim.world().trains[train].it.get_travers().is_none());
+    assert_redo_traffic_blocked(&mut sim);
+    assert!(sim.map().get(junction).is_some());
+    assert!(sim.map().get(lane).is_some());
+}
+
+fn assert_redo_traffic_blocked(sim: &mut Simulation) {
+    apply(sim, &[WorldCommand::RedoConstruction]);
+    assert_eq!(
+        sim.read::<CommandOutcomes>().rejections_for(0),
+        &[("RedoConstruction", Rejection::ConstructionTrafficInUse)]
+    );
+}
+
+#[test]
 fn construction_history_mixed_batch_redo_charges_only_the_road() {
     use prototypes::RollingStockID;
 
@@ -588,24 +688,119 @@ fn move_park(sim: &Simulation, building: crate::map::BuildingID) -> WorldCommand
 }
 
 #[test]
-fn construction_history_owned_move_cannot_erase_prior_history() {
+fn construction_history_moves_an_owned_park() {
     use crate::map_dynamic::BuildingInfos;
 
     let mut sim = flat_city();
     apply(&mut sim, &[road(75.0, 400.0)]);
-    let original = park(&mut sim);
+    let site = park(&mut sim);
     sim.tick(&mut Simulation::schedule(), []);
-    assert!(sim.read::<BuildingInfos>().owner(original).is_some());
-    apply(&mut sim, &[road(500.0, 750.0)]);
-    let relocate = move_park(&sim, original);
+    let owner = sim.read::<BuildingInfos>().owner(site).unwrap();
+    let original = sim.map().get(site).unwrap().obb.center();
+
+    let relocate = move_park(&sim, site);
     apply(&mut sim, &[relocate]);
-    assert_eq!(
-        sim.read::<CommandOutcomes>().rejections_for(0),
-        &[("MoveBuilding", Rejection::ConstructionSiteInUse)]
-    );
-    assert!(sim.map().get(original).is_some());
+    assert!(sim.read::<CommandOutcomes>().rejections_for(0).is_empty());
+    assert_eq!(sim.read::<BuildingInfos>().owner(site), Some(owner));
+    assert_ne!(sim.map().get(site).unwrap().obb.center(), original);
+
     apply(&mut sim, &[WorldCommand::UndoConstruction]);
-    assert_eq!(sim.map().roads().len(), 1);
+    assert_eq!(sim.map().get(site).unwrap().obb.center(), original);
+    assert_eq!(sim.read::<BuildingInfos>().owner(site), Some(owner));
+
+    apply(&mut sim, &[WorldCommand::RedoConstruction]);
+    assert_ne!(sim.map().get(site).unwrap().obb.center(), original);
+    assert_eq!(sim.read::<BuildingInfos>().owner(site), Some(owner));
+}
+
+#[test]
+fn construction_history_moves_a_staffed_fire_station_with_its_truck() {
+    use crate::map_dynamic::BuildingInfos;
+    use crate::souls::desire::{Work, WorkKind};
+    use crate::souls::goods_company::company_soul;
+    use crate::souls::human::spawn_human;
+    use crate::souls::service_dispatch::service_station;
+    use crate::transportation::Location;
+    use crate::world_command::BuildingMove;
+    use crate::SoulID;
+
+    let (mut test, site) = super::p9_fire::fire_station_on_parking_loop();
+    let frontage = test.g.map().get(site).unwrap().connected_road;
+    let owner = company_soul(
+        &mut test.g,
+        site,
+        prototypes::GoodsCompanyID::new("fire-station"),
+    )
+    .unwrap();
+    let SoulID::GoodsCompany(company) = owner else {
+        unreachable!()
+    };
+    let home = test.build_house_near(geom::vec2(185.0, 435.0));
+    let employee = spawn_human(&mut test.g, home).unwrap();
+    test.g.world.edit_human(employee, |human| {
+        human.work = Some(Work::new(site, WorkKind::Worker, 0.0));
+        human.location = Location::Building(site);
+    });
+    test.g.world.companies[company].workers.0.push(employee);
+    {
+        let mut infos = test.g.write::<BuildingInfos>();
+        infos.get_out(home, SoulID::Human(employee));
+        infos.get_in(site, SoulID::Human(employee));
+    }
+    let truck = service_station(&test.g, site).unwrap().truck;
+    let old_bay = test.g.world.vehicles[truck].trans.pos;
+    let old_door = test.g.map().get(site).unwrap().door_pos;
+    let command = WorldCommand::MoveBuilding {
+        building: site,
+        destination: BuildingMove::Site {
+            center: geom::vec2(338.0, 127.0),
+            facing: geom::Vec2::Y,
+            frontage,
+        },
+    };
+    apply(&mut test.g, &[command]);
+    assert_eq!(test.g.read::<CommandOutcomes>().rejections_for(0), []);
+    let new_bay = test.g.world.vehicles[truck].trans.pos;
+    let new_door = test.g.map().get(site).unwrap().door_pos;
+    assert_ne!(old_bay, new_bay);
+    assert_ne!(old_door, new_door);
+    let check = |sim: &Simulation, bay, door| {
+        assert_eq!(service_station(sim, site).unwrap().truck, truck);
+        assert_eq!(sim.world.vehicles[truck].trans.pos, bay);
+        assert_eq!(sim.read::<BuildingInfos>().owner(site), Some(owner));
+        assert!(sim
+            .read::<BuildingInfos>()
+            .get(site)
+            .unwrap()
+            .inside
+            .contains(&SoulID::Human(employee)));
+        assert_eq!(sim.world.companies[company].workers.0, [employee]);
+        let worker = &sim.world.humans[employee];
+        assert_eq!(worker.location, Location::Building(site));
+        assert_eq!(worker.trans.pos, door);
+        assert_eq!(worker.work.as_ref().unwrap().workplace, site);
+    };
+    check(&test.g, new_bay, new_door);
+    apply(&mut test.g, &[WorldCommand::UndoConstruction]);
+    check(&test.g, old_bay, old_door);
+    apply(&mut test.g, &[WorldCommand::RedoConstruction]);
+    check(&test.g, new_bay, new_door);
+}
+
+#[test]
+fn construction_history_recording_does_not_detach_the_road_store() {
+    let mut sim = flat_city();
+    apply(&mut sim, &[road(75.0, 400.0), road(500.0, 750.0)]);
+    let (edited, other) = {
+        let map = sim.map();
+        let mut roads = map.roads().keys();
+        (roads.next().unwrap(), roads.next().unwrap())
+    };
+    let address = |sim: &Simulation| std::ptr::from_ref(sim.map().get(other).unwrap()) as usize;
+    let before = address(&sim);
+    apply(&mut sim, &[WorldCommand::MapRemoveRoad(edited)]);
+    assert!(sim.map().get(edited).is_none());
+    assert_eq!(address(&sim), before);
 }
 
 #[test]
@@ -619,14 +814,12 @@ fn construction_history_moves_and_rotates_a_vacant_park() {
     let relocate = move_park(&sim, original);
     apply(&mut sim, &[relocate]);
     assert!(sim.read::<CommandOutcomes>().rejections_for(0).is_empty());
-    let moved = sim.map().buildings().keys().next().unwrap();
-    assert_ne!(original, moved);
-    let at = sim.map().get(moved).unwrap().obb;
+    let at = sim.map().get(original).unwrap().obb;
     assert!(at.center().is_close(geom::vec2(270.0, 120.0), 0.01));
     assert!(at.axis()[1].normalize().is_close(geom::Vec2::X, 0.01));
 
     let paid = sim.read::<Government>().money;
-    let quote = demolition_quote(&sim, moved).unwrap().quote.price;
+    let quote = demolition_quote(&sim, original).unwrap().quote.price;
     assert!(quote > prototypes::Money::ZERO);
     apply(&mut sim, &[WorldCommand::UndoConstruction]);
     assert_eq!(

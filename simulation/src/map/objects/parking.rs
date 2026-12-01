@@ -4,6 +4,7 @@ use geom::{Transform, Vec2, Vec3};
 use ordered_float::OrderedFloat;
 use serde::{Deserialize, Serialize};
 use slotmapd::{new_key_type, Key, SecondaryMap, SlotMap};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 new_key_type! {
@@ -32,6 +33,14 @@ pub struct ParkingSpots {
     revision: u64,
     #[serde(skip)]
     surface_count: usize,
+    #[serde(skip)]
+    construction_before: Option<ParkingJournal>,
+}
+
+#[derive(Clone, Default)]
+struct ParkingJournal {
+    spots: BTreeMap<ParkingSpotID, Option<ParkingSpot>>,
+    lanes: BTreeMap<LaneID, Option<Vec<ParkingSpotID>>>,
 }
 
 fn next_revision() -> u64 {
@@ -47,11 +56,47 @@ impl Default for ParkingSpots {
             reuse_spot: Grid::new(10),
             revision: next_revision(),
             surface_count: 0,
+            construction_before: None,
         }
     }
 }
 
 impl ParkingSpots {
+    pub(crate) fn begin_construction_recording(&mut self) {
+        self.construction_before = Some(ParkingJournal::default());
+    }
+
+    pub(crate) fn finish_construction_recording(
+        &mut self,
+    ) -> (
+        crate::map::RecordPatch<ParkingSpotID, ParkingSpot>,
+        crate::map::RecordPatch<LaneID, Vec<ParkingSpotID>>,
+    ) {
+        let before = self.construction_before.take().unwrap();
+        (
+            crate::map::RecordPatch::from_before(before.spots, |id| self.spots.get(id)),
+            crate::map::RecordPatch::from_before(before.lanes, |id| self.lane_spots.get(id)),
+        )
+    }
+
+    fn record_lane(&mut self, lane: LaneID) {
+        if let Some(before) = &mut self.construction_before {
+            before
+                .lanes
+                .entry(lane)
+                .or_insert_with(|| self.lane_spots.get(lane).cloned());
+        }
+    }
+
+    fn record_spot(&mut self, spot: ParkingSpotID) {
+        if let Some(before) = &mut self.construction_before {
+            before
+                .spots
+                .entry(spot)
+                .or_insert_with(|| self.spots.get(spot).copied());
+        }
+    }
+
     pub(crate) fn revision(&self) -> u64 {
         self.revision
     }
@@ -65,11 +110,13 @@ impl ParkingSpots {
     }
 
     pub fn remove_spots(&mut self, lane: LaneID) {
+        self.record_lane(lane);
         if let Some(spots) = self.lane_spots.remove(lane) {
             if !spots.is_empty() {
                 self.revision = next_revision();
             }
             for spot in spots {
+                self.record_spot(spot);
                 self.spots.remove(spot);
             }
         }
@@ -91,13 +138,18 @@ impl ParkingSpots {
 
     pub(in crate::map) fn insert_surface(&mut self, trans: Transform) -> ParkingSpotID {
         self.surface_count += 1;
-        self.spots.insert(ParkingSpot {
+        let id = self.spots.insert(ParkingSpot {
             parent: LaneID::null(),
             trans,
-        })
+        });
+        if let Some(before) = &mut self.construction_before {
+            before.spots.entry(id).or_insert(None);
+        }
+        id
     }
 
     pub(in crate::map) fn remove_surface(&mut self, id: ParkingSpotID) {
+        self.record_spot(id);
         if self.spots.remove(id).is_some() {
             self.surface_count -= 1;
         }
@@ -115,6 +167,12 @@ impl ParkingSpots {
     pub fn clean_reuse(&mut self) -> u32 {
         let mut has_reused = 0;
         for (_, spot) in self.reuse_spot.clear() {
+            if let Some(before) = &mut self.construction_before {
+                before
+                    .spots
+                    .entry(spot)
+                    .or_insert_with(|| self.spots.get(spot).copied());
+            }
             self.spots.remove(spot);
             has_reused += 1;
         }
@@ -125,6 +183,7 @@ impl ParkingSpots {
     }
 
     pub fn remove_to_reuse(&mut self, lane: LaneID) {
+        self.record_lane(lane);
         if let Some(spots) = self.lane_spots.remove(lane) {
             for spot_id in spots {
                 let spot = unwrap_cont!(self.spots.get(spot_id));
@@ -135,6 +194,7 @@ impl ParkingSpots {
 
     pub fn generate_spots(&mut self, lane: &Lane) {
         debug_assert!(matches!(lane.kind, LaneKind::Parking));
+        self.record_lane(lane.id);
         if self.lane_spots.contains_key(lane.id) {
             self.remove_to_reuse(lane.id);
         }
@@ -151,6 +211,7 @@ impl ParkingSpots {
         let parent = lane.id;
         let spots = &mut self.spots;
         let reuse = &mut self.reuse_spot;
+        let before = &mut self.construction_before;
         let mut moved = false;
         let spots = lane
             .points
@@ -164,6 +225,9 @@ impl ParkingSpots {
 
                         reuse.remove_maintain(h);
                         if let Some(p) = spots.get_mut(spot_id) {
+                            if let Some(before) = before {
+                                before.spots.entry(spot_id).or_insert(Some(*p));
+                            }
                             let trans = Transform::new_dir(pos, dir);
                             moved |= p.trans != trans;
                             *p = ParkingSpot { parent, trans };
@@ -174,10 +238,14 @@ impl ParkingSpots {
                     }
                 }
 
-                spots.insert(ParkingSpot {
+                let id = spots.insert(ParkingSpot {
                     parent,
                     trans: Transform::new_dir(pos, dir),
-                })
+                });
+                if let Some(before) = before {
+                    before.spots.entry(id).or_insert(None);
+                }
+                id
             })
             .collect();
 

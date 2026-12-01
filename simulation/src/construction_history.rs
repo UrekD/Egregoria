@@ -121,7 +121,7 @@ impl SiteFrame {
 }
 
 pub(crate) struct Frame {
-    geometry: Option<(Map, Option<ProjectKind>, SiteFrame, bool)>,
+    geometry: Option<SiteFrame>,
     zones: Vec<(ZoneCellCoord, Option<ZoneCell>)>,
     money: Money,
 }
@@ -139,40 +139,19 @@ impl Frame {
         } else {
             Vec::new()
         };
-        let (seed, removed) = match *command {
+        let removed = match *command {
             WorldCommand::MapRemoveBuilding(id)
-            | WorldCommand::MapStartDemolition { site: id, .. }
-            | WorldCommand::MoveBuilding { building: id, .. } => (Some(id.into()), Some(id)),
-            WorldCommand::MapUpgradeRoad { road: id, .. } | WorldCommand::MapRemoveRoad(id) => {
-                (Some(id.into()), None)
-            }
-            WorldCommand::MapSetJunctionRules { junction: id, .. }
-            | WorldCommand::MapUpdateIntersectionPolicy { inter: id, .. }
-            | WorldCommand::MapRemoveIntersection(id) => (Some(id.into()), None),
-            WorldCommand::MapBuildHouse(id) => (Some(id.into()), None),
-            WorldCommand::UpdateZone { building: id, .. } => (Some(id.into()), None),
-            _ => (None, None),
+            | WorldCommand::MapStartDemolition { site: id, .. } => Some(id),
+            _ => None,
         };
-        let capture_parking = matches!(
-            command,
-            WorldCommand::MapRemoveIntersection(_)
-                | WorldCommand::MapRemoveRoad(_)
-                | WorldCommand::MapRemoveBuilding(_)
-                | WorldCommand::MapMakeConnection { .. }
-                | WorldCommand::MapMakeMultipleConnections(..)
-                | WorldCommand::MapUpdateIntersectionPolicy { .. }
-                | WorldCommand::MapUpgradeRoad { .. }
-                | WorldCommand::MapMakeWalkingPath { .. }
-                | WorldCommand::MapPlaceParkingLot { .. }
-        );
         Self {
             geometry: (!matches!(command, WorldCommand::ZonePaint { .. })).then(|| {
-                let map = sim.map_mut().construction_snapshot(capture_parking);
+                sim.map_mut().begin_construction_recording();
                 sim.write::<DrivewayTraffic>()
                     .properties
                     .begin_construction_history();
                 sim.write::<FireFleet>().begin_construction_history();
-                (map, seed, SiteFrame::capture(sim, removed), capture_parking)
+                SiteFrame::capture(sim, removed)
             }),
             zones,
             money: sim.read::<Government>().money,
@@ -197,14 +176,18 @@ impl Frame {
                 }
             }
         }
-        if let Some((before, seed, sites, capture_parking)) = self.geometry {
-            let trees = sim.map_mut().take_construction_trees();
-            next.map = MapPatch::capture(&before, &sim.map(), seed, capture_parking, trees);
+        if let Some(sites) = self.geometry {
+            next.map = sim.map_mut().finish_construction_recording();
             next.parking = sim
                 .write::<DrivewayTraffic>()
                 .properties
                 .finish_construction_history();
             next.aprons = sim.write::<FireFleet>().finish_construction_history();
+            if let WorldCommand::MoveBuilding { building, .. } = *command {
+                if next.map.buildings.0.contains_key(&building) {
+                    next.moved_sites.insert(building);
+                }
+            }
             if let Some(id) = sites.removed {
                 let remnant = sim
                     .read::<SiteRemnants>()
@@ -390,6 +373,7 @@ pub(crate) struct Entry {
     aprons: RecordPatch<BuildingID, FireApronPreview>,
     remnants: RecordPatch<BuildingID, SiteRemnant>,
     residences: RecordPatch<BuildingID, Residence>,
+    moved_sites: BTreeSet<BuildingID>,
     spent: i128,
     zone_debit: i128,
     bytes: usize,
@@ -466,6 +450,7 @@ impl Entry {
         self.aprons.merge(next.aprons)?;
         self.remnants.merge(next.remnants)?;
         self.residences.merge(next.residences)?;
+        self.moved_sites.extend(next.moved_sites);
         self.spent += next.spent;
         self.zone_debit += next.zone_debit;
         Ok(())
@@ -475,6 +460,31 @@ impl Entry {
         let (from, to) = if redo { (0, 1) } else { (1, 0) };
         let mut debit = if redo { self.spent } else { -self.zone_debit };
         let lifecycle_sites = self.lifecycle_sites();
+        let moved: BTreeSet<_> = self
+            .moved_sites
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.map.buildings.0.get(id).is_some_and(|sides| {
+                    sides[0]
+                        .as_ref()
+                        .zip(sides[1].as_ref())
+                        .is_some_and(|(old, new)| old.kind == new.kind)
+                })
+            })
+            .collect();
+        for &id in &moved {
+            crate::souls::lifecycle::check_site_move(sim, id)?;
+            if self
+                .parking
+                .0
+                .get(&id)
+                .is_some_and(|sides| sides[to].is_none())
+                && sim.read::<DrivewayTraffic>().properties.busy(id)
+            {
+                return Err(Rejection::ConstructionSiteInUse);
+            }
+        }
         let site_ids: BTreeSet<_> = lifecycle_sites
             .iter()
             .chain(self.parking.0.keys())
@@ -483,8 +493,8 @@ impl Entry {
             .chain(self.residences.0.keys())
             .copied()
             .collect();
-        for id in site_ids {
-            check_vacant_site(sim, id)?;
+        for id in site_ids.difference(&moved) {
+            check_vacant_site(sim, *id)?;
         }
         if !lifecycle_sites.is_empty()
             && crate::souls::lifecycle::site_references_in_use(sim, |id| {
@@ -495,6 +505,17 @@ impl Entry {
         }
         AffectedTraffic::new(&self.map).check(sim)?;
         if !redo {
+            for &id in &moved {
+                if self.map.buildings.0[&id][from]
+                    .as_ref()
+                    .unwrap()
+                    .kind
+                    .as_goods_company()
+                    .is_some()
+                {
+                    debit += i128::from(demolition_quote(sim, id)?.quote.price.inner());
+                }
+            }
             for id in &lifecycle_sites {
                 let sides = &self.map.buildings.0[id];
                 if sides[to].is_none()
@@ -541,13 +562,19 @@ impl Entry {
         {
             let mut traffic = sim.write::<DrivewayTraffic>();
             let mut parking = sim.write::<ParkingManagement>();
-            for &id in self.parking.0.keys() {
-                traffic.properties.remove_empty(id, &mut parking);
+            for (&id, sides) in &self.parking.0 {
+                if !moved.contains(&id) || sides[to].is_none() {
+                    traffic.properties.remove_empty(id, &mut parking);
+                }
             }
         }
         for (&id, sides) in &self.aprons.0 {
-            if sides[from].is_some() {
-                service_dispatch::release_station(sim, id);
+            if let Some(apron) = &sides[from] {
+                if moved.contains(&id) && sides[to].is_some() {
+                    service_dispatch::release_apron_claims(sim, id, apron);
+                } else {
+                    service_dispatch::release_station(sim, id);
+                }
             }
         }
 
@@ -589,7 +616,7 @@ impl Entry {
         {
             let mut traffic = sim.write::<DrivewayTraffic>();
             let mut parking = sim.write::<ParkingManagement>();
-            for (&id, sides) in &self.parking.0 {
+            for (&id, sides) in self.parking.0.iter().filter(|(id, _)| !moved.contains(id)) {
                 if let Some((layout, open)) = &sides[to] {
                     traffic.properties.install(id, layout.clone(), &mut parking);
                     traffic
@@ -598,9 +625,20 @@ impl Entry {
                 }
             }
         }
+        for &id in &moved {
+            if let Some((layout, _)) = self.parking.0.get(&id).and_then(|sides| sides[to].as_ref())
+            {
+                crate::souls::lifecycle::relocate_garage(sim, id, layout.clone());
+            }
+            crate::souls::lifecycle::reanchor_moved_site(sim, id);
+        }
         for (&id, sides) in &self.aprons.0 {
             if let Some(apron) = &sides[to] {
-                service_dispatch::commission(sim, id, apron.clone());
+                if moved.contains(&id) {
+                    service_dispatch::relocate_station(sim, id, apron.clone());
+                } else {
+                    service_dispatch::commission(sim, id, apron.clone());
+                }
             }
         }
         WorldCommand::charge_construction(sim, cost, BudgetCategory::Construction);

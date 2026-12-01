@@ -202,13 +202,79 @@ fn remove_site_inner(sim: &mut Simulation, id: BuildingID) -> bool {
     finish_site_removal(sim, removed, was_external_target)
 }
 
-pub(crate) fn remove_prepared_site(
+pub(crate) fn check_site_move(
+    sim: &Simulation,
+    id: BuildingID,
+) -> Result<(), crate::world_command::Rejection> {
+    if super::service_dispatch::clearance_blocked(sim, id)
+        || super::events::fire_incident(sim, id).is_some()
+        || sim
+            .read::<crate::transportation::DrivewayTraffic>()
+            .properties
+            .is_moving_at(id)
+    {
+        return Err(crate::world_command::Rejection::ConstructionSiteInUse);
+    }
+    Ok(())
+}
+
+pub(crate) fn relocate_garage(
     sim: &mut Simulation,
-    removal: crate::map::PreparedBuildingRemoval,
-) -> bool {
-    let removed = sim.map_mut().commit_building_removal(removal);
-    // Moves only prepare garages and ploppable services.
-    finish_site_removal(sim, removed, false)
+    id: BuildingID,
+    layout: crate::map::building_parking::ParkingLayout,
+) {
+    let positions = sim
+        .resources
+        .write::<crate::transportation::DrivewayTraffic>()
+        .properties
+        .relocate_garage(id, layout, &mut sim.resources.write::<ParkingManagement>());
+    for (car, driver, pose) in positions {
+        if let Some(actor) = sim.world.vehicles.get_mut(car) {
+            actor.trans = pose;
+        }
+        sim.world.edit_human(driver, |human| {
+            if human.location == Location::Vehicle(car) {
+                human.trans.pos = pose.pos;
+            }
+        });
+    }
+}
+
+pub(crate) fn reanchor_moved_site(sim: &mut Simulation, id: BuildingID) {
+    use crate::map_dynamic::Destination;
+
+    let (door, center) = {
+        let map = sim.resources.read::<Map>();
+        let site = map.get(id).expect("relocated site is live");
+        (site.door_pos, site.obb.center().z(site.height))
+    };
+    if let Some(SoulID::GoodsCompany(owner)) = sim.resources.read::<BuildingInfos>().owner(id) {
+        if let Some(company) = sim.world.companies.get_mut(owner) {
+            company.trans.pos = center;
+            sim.resources
+                .write::<Market>()
+                .relocate_orders(SoulID::GoodsCompany(owner), door.xy());
+            for &truck in &company.comp.trucks {
+                if let Some(vehicle) = sim.world.vehicles.get_mut(truck) {
+                    if matches!(vehicle.vehicle.state, VehicleState::ParkedAtDepot) {
+                        vehicle.trans.pos = door;
+                    }
+                }
+            }
+        }
+    }
+    // Plans can contain a walking endpoint at the former door even though their
+    // building destination is still valid. Keep the destination and replan it.
+    sim.world.humans.edit_each_split(|_, human| {
+        if human.location == Location::Building(id) {
+            human.trans.pos = door;
+        }
+        if human.router.target_dest == Some(Destination::Building(id))
+            && human.location != Location::Building(id)
+        {
+            human.router.defer_replan();
+        }
+    });
 }
 
 fn finish_site_removal(

@@ -824,19 +824,14 @@ impl PreparedAction<'_> {
                 parking,
                 cost,
             } => {
-                if !crate::souls::lifecycle::remove_prepared_site(sim, source) {
-                    return Err(Rejection::MutationFailed);
-                }
-                let id = sim.map_mut().commit_special_building(target);
-                sim.write::<BuildingInfos>().insert(id);
+                let id = sim.map_mut().commit_building_move(source, target);
                 if let Some(apron) = apron {
-                    commission(sim, id, *apron);
+                    crate::souls::service_dispatch::relocate_station(sim, id, *apron);
                 }
                 if let Some(layout) = parking {
-                    sim.write::<crate::transportation::DrivewayTraffic>()
-                        .properties
-                        .install(id, layout, &mut sim.write::<ParkingManagement>());
+                    crate::souls::lifecycle::relocate_garage(sim, id, layout);
                 }
+                crate::souls::lifecycle::reanchor_moved_site(sim, id);
                 WorldCommand::charge_construction(sim, cost, construction);
             }
             Self::Command(command, cost) => command.apply_one(sim, construction, cost)?,
@@ -2330,7 +2325,7 @@ impl WorldCommand {
         {
             return Err(Rejection::BuildingCannotMove);
         }
-        crate::construction_history::check_vacant_site(sim, building)?;
+        crate::souls::lifecycle::check_site_move(sim, building)?;
         Ok(kind)
     }
 
@@ -2350,7 +2345,7 @@ impl WorldCommand {
             (BuildingKind::ParkingGarage(kind), BuildingMove::Garage { entrance }) => {
                 let (target, layout) =
                     map.prepare_parking_garage(kind, entrance, &mut budget.remaining)?;
-                Self::check_parking_facility(sim, &layout, budget)?;
+                Self::check_parking_facility(sim, &layout, Some(source), budget)?;
                 parking = Some(layout);
                 (target, kind.cost(), Money::ZERO)
             }
@@ -2389,7 +2384,7 @@ impl WorldCommand {
                 };
                 placement.guard_driveways(sim, &mut budget.remaining)?;
                 let PreparedAction::SpecialBuilding(target, fire_apron, price) =
-                    placement.prepare_single(sim, budget)?
+                    placement.prepare_single_replacing(sim, budget, Some(source))?
                 else {
                     unreachable!("service placement always prepares a special building");
                 };
@@ -2724,6 +2719,7 @@ impl WorldCommand {
     fn check_parking_facility(
         sim: &Simulation,
         layout: &ParkingLayout,
+        replacing: Option<BuildingID>,
         budget: &mut PrepareBudget,
     ) -> Result<(), Rejection> {
         let traffic = sim.read::<crate::transportation::DrivewayTraffic>();
@@ -2731,7 +2727,7 @@ impl WorldCommand {
             .map_err(|error| Rejection::water_error(&error))?;
         let parking = sim.read::<ParkingManagement>();
         if traffic.overlaps_proof_pad(&layout.bounds())
-            || !traffic.properties.fits(&parking, layout, None)
+            || !traffic.properties.fits(&parking, layout, replacing)
         {
             return Err(Rejection::BusyConflict);
         }
@@ -2742,6 +2738,15 @@ impl WorldCommand {
         &'a self,
         sim: &Simulation,
         budget: &mut PrepareBudget,
+    ) -> Result<PreparedAction<'a>, Rejection> {
+        self.prepare_single_replacing(sim, budget, None)
+    }
+
+    fn prepare_single_replacing<'a>(
+        &'a self,
+        sim: &Simulation,
+        budget: &mut PrepareBudget,
+        replacing: Option<BuildingID>,
     ) -> Result<PreparedAction<'a>, Rejection> {
         if let ZonePaint {
             kind: Some(ZoneKind::MixedUse),
@@ -2805,7 +2810,7 @@ impl WorldCommand {
                 let map = sim.map();
                 let (building, layout) =
                     map.prepare_parking_garage(*kind, *entrance, &mut budget.remaining)?;
-                Self::check_parking_facility(sim, &layout, budget)?;
+                Self::check_parking_facility(sim, &layout, None, budget)?;
                 let cost = Self::affordable_cost(sim, Some(kind.cost()))?;
                 return Ok(PreparedAction::ParkingFacility {
                     building,
@@ -2821,7 +2826,7 @@ impl WorldCommand {
                 if expected != *quote {
                     return Err(Rejection::StaleRoadQuote);
                 }
-                Self::check_parking_facility(sim, &layout, budget)?;
+                Self::check_parking_facility(sim, &layout, None, budget)?;
                 let cost = Self::affordable_cost(sim, Some(draft.cost()))?;
                 return Ok(PreparedAction::ParkingFacility {
                     building,
@@ -2981,7 +2986,14 @@ impl WorldCommand {
                 map.prepare_special_building(*pos, *kind, *gen, zone.clone(), *connected_road)?;
             let (apron, extra) = if is_fire_station(*kind) {
                 let (road, door, footprint) = building.fire_frontage();
-                let (apron, price) = prepare_new_apron(sim, road, door, footprint, &mut budget.remaining)?;
+                let (apron, price) = prepare_new_apron(
+                    sim,
+                    road,
+                    door,
+                    footprint,
+                    replacing,
+                    &mut budget.remaining,
+                )?;
                 (Some(Box::new(apron)), price)
             } else {
                 (None, Money::ZERO)
@@ -3694,7 +3706,7 @@ impl Simulation {
         let (_, layout, quote) = self
             .map()
             .prepare_surface_lot(draft, &mut budget.remaining)?;
-        WorldCommand::check_parking_facility(self, &layout, &mut budget)?;
+        WorldCommand::check_parking_facility(self, &layout, None, &mut budget)?;
         Ok((
             quote,
             WorldCommand::affordable_cost(self, Some(draft.cost()))?,

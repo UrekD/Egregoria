@@ -28,18 +28,19 @@ impl<K, V> Default for RecordPatch<K, V> {
 }
 
 impl<K: Ord + Copy, V: Clone + Serialize> RecordPatch<K, V> {
-    pub(crate) fn capture<'a>(
-        keys: impl IntoIterator<Item = K>,
-        read: impl Fn(K) -> [Option<&'a V>; 2],
+    pub(crate) fn from_before<'a>(
+        before: BTreeMap<K, Option<V>>,
+        read: impl Fn(K) -> Option<&'a V>,
     ) -> Self
     where
         V: 'a,
     {
         Self(
-            keys.into_iter()
-                .filter_map(|id| {
-                    let [before, after] = read(id);
-                    (!same_record(before, after)).then(|| (id, [before.cloned(), after.cloned()]))
+            before
+                .into_iter()
+                .filter_map(|(id, before)| {
+                    let after = read(id);
+                    (!same_record(before.as_ref(), after)).then(|| (id, [before, after.cloned()]))
                 })
                 .collect(),
         )
@@ -118,7 +119,7 @@ impl Map {
             .construction_subscriber
             .get_or_insert_with(|| self.subscribers.subscribe(UpdateType::all()));
         subscriber.take_cleared();
-        subscriber.take_updated_chunks();
+        let _ = subscriber.take_updated_chunks();
     }
 
     pub(crate) fn construction_updates(&self) -> impl Iterator<Item = SubscriberChunkID> {
@@ -142,34 +143,244 @@ impl Map {
         }
     }
 
-    pub(crate) fn take_construction_trees(&mut self) -> Vec<Tree> {
-        self.construction_removed_trees.take().unwrap()
+    // Each store records the first write to a key. The live spatial index stays
+    // unpinned and supplies overlap checks once the command has committed.
+    pub(crate) fn begin_construction_recording(&mut self) {
+        self.construction_journal = Some(MapJournal::default());
+        self.roads.begin();
+        self.lanes.begin();
+        self.intersections.begin();
+        self.buildings.begin();
+        self.lots.begin();
+        self.parking.begin_construction_recording();
     }
 
-    // The pinned stores are released at the command boundary. History retains only changed records.
-    pub(crate) fn construction_snapshot(&mut self, capture_parking: bool) -> Self {
-        self.begin_construction_observation();
-        self.construction_removed_trees = Some(Vec::new());
-        Self {
-            roads: self.roads.clone(),
-            lanes: self.lanes.clone(),
-            intersections: self.intersections.clone(),
-            buildings: self.buildings.clone(),
-            lots: self.lots.clone(),
-            spatial_map: self.spatial_map.clone(),
-            parking: if capture_parking {
-                self.parking.clone()
-            } else {
-                ParkingSpots::default()
-            },
-            lot_origins: self.lot_origins.clone(),
-            surface_lots: self.surface_lots.clone(),
-            junction_rules: self.junction_rules.clone(),
-            no_frontage: self.no_frontage.clone(),
-            ruins: self.ruins.clone(),
-            external_train_stations: self.external_train_stations.clone(),
-            ..Self::empty()
+    pub(crate) fn finish_construction_recording(&mut self) -> MapPatch {
+        let journal = self.construction_journal.take().unwrap();
+        let mut surface_ids = RecordPatch::default();
+        let mut surface_sites = RecordPatch::default();
+        for (id, before) in journal.surface_sites {
+            let after = SurfaceSite::get(self, id);
+            if same_record(before.as_ref(), after.as_ref()) {
+                continue;
+            }
+            let old = before.as_ref().map(|site| site.lot);
+            let new = after.as_ref().map(|site| site.lot);
+            if old != new {
+                if let Some(old) = old {
+                    surface_ids.0.insert(old, [Some(id), None]);
+                }
+                if let Some(new) = new {
+                    surface_ids.0.insert(new, [None, Some(id)]);
+                }
+            }
+            surface_sites.0.insert(id, [before, after]);
         }
+        let (spots, lane_spots) = self.parking.finish_construction_recording();
+        let trees = RecordPatch(
+            journal
+                .trees
+                .into_iter()
+                .map(|tree| (tree_position(tree.pos), [Some(tree), None]))
+                .collect(),
+        );
+        let mut patch = MapPatch {
+            roads: self.roads.finish(),
+            lanes: self.lanes.finish(),
+            junctions: self.intersections.finish(),
+            buildings: self.buildings.finish(),
+            lots: self.lots.finish(),
+            spots,
+            lane_spots,
+            origins: RecordPatch::from_before(journal.origins, |id| self.lot_origins.get(&id)),
+            rules: RecordPatch::from_before(journal.rules, |id| self.junction_rules.get(&id)),
+            no_frontage: RecordPatch::from_before(journal.no_frontage, |id| {
+                self.no_frontage.get(&id).map(|_| &())
+            }),
+            ruins: RecordPatch::from_before(journal.ruins, |id| self.ruins.get(&id).map(|_| &())),
+            train_stations: RecordPatch(
+                journal
+                    .train_stations
+                    .into_iter()
+                    .filter_map(|(id, before)| {
+                        let after = self
+                            .external_train_stations
+                            .iter()
+                            .position(|&site| site == id);
+                        (before != after).then_some((id, [before, after]))
+                    })
+                    .collect(),
+            ),
+            surface_ids,
+            surface_sites,
+            trees,
+            overlaps: BTreeMap::new(),
+        };
+        patch.capture_overlaps(self);
+        patch
+    }
+
+    pub(super) fn record_surface_site(&mut self, id: BuildingID) {
+        if self
+            .construction_journal
+            .as_ref()
+            .is_some_and(|journal| !journal.surface_sites.contains_key(&id))
+        {
+            let before = SurfaceSite::get(self, id);
+            self.construction_journal
+                .as_mut()
+                .unwrap()
+                .surface_sites
+                .insert(id, before);
+        }
+    }
+
+    pub(super) fn record_train_station(&mut self, id: BuildingID) {
+        if let Some(journal) = &mut self.construction_journal {
+            journal.train_stations.entry(id).or_insert_with(|| {
+                self.external_train_stations
+                    .iter()
+                    .position(|&site| site == id)
+            });
+        }
+    }
+}
+
+#[derive(Default)]
+pub(in crate::map) struct MapJournal {
+    pub(super) origins: BTreeMap<BuildingID, Option<LotOrigin>>,
+    pub(super) rules: BTreeMap<IntersectionID, Option<JunctionRules>>,
+    pub(super) no_frontage: BTreeMap<RoadID, Option<()>>,
+    pub(super) ruins: BTreeMap<BuildingID, Option<()>>,
+    pub(super) trees: Vec<Tree>,
+    surface_sites: BTreeMap<BuildingID, Option<SurfaceSite>>,
+    train_stations: BTreeMap<BuildingID, Option<usize>>,
+}
+
+/// Shared with renderer snapshots. A construction journal stores records by ID
+/// and never takes another reference to the shared slot map.
+pub(crate) struct ConstructionStore<K: Key, V> {
+    live: SharedGeometry<HopSlotMap<K, V>>,
+    before: Option<BTreeMap<K, Option<V>>>,
+}
+
+impl<K: Key, V> Default for ConstructionStore<K, V> {
+    fn default() -> Self {
+        HopSlotMap::with_key().into()
+    }
+}
+
+impl<K: Key, V> From<HopSlotMap<K, V>> for ConstructionStore<K, V> {
+    fn from(live: HopSlotMap<K, V>) -> Self {
+        Self {
+            live: live.into(),
+            before: None,
+        }
+    }
+}
+
+impl<K: Key, V: Serialize> Serialize for ConstructionStore<K, V> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.live.serialize(serializer)
+    }
+}
+
+impl<K: Key, V: Clone> Clone for ConstructionStore<K, V> {
+    fn clone(&self) -> Self {
+        Self {
+            live: self.live.clone(),
+            before: None,
+        }
+    }
+}
+
+impl<K: Key, V> Deref for ConstructionStore<K, V> {
+    type Target = HopSlotMap<K, V>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.live
+    }
+}
+
+impl<K: Key, V: Clone> DerefMut for ConstructionStore<K, V> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        debug_assert!(
+            self.before.is_none(),
+            "bulk mutation requires recording its keys"
+        );
+        &mut self.live
+    }
+}
+
+impl<K: Key, V: Clone> std::ops::Index<K> for ConstructionStore<K, V> {
+    type Output = V;
+
+    fn index(&self, id: K) -> &V {
+        &self.live[id]
+    }
+}
+
+impl<K: Key, V: Clone> std::ops::IndexMut<K> for ConstructionStore<K, V> {
+    fn index_mut(&mut self, id: K) -> &mut V {
+        self.record(id);
+        &mut self.live[id]
+    }
+}
+
+impl<K: Key, V: Clone> ConstructionStore<K, V> {
+    fn begin(&mut self) {
+        self.before = Some(BTreeMap::new());
+    }
+
+    fn finish(&mut self) -> RecordPatch<K, V>
+    where
+        V: Serialize,
+    {
+        RecordPatch::from_before(self.before.take().unwrap(), |id| self.live.get(id))
+    }
+
+    fn record(&mut self, id: K) {
+        if let Some(before) = &mut self.before {
+            before
+                .entry(id)
+                .or_insert_with(|| self.live.get(id).cloned());
+        }
+    }
+
+    pub(crate) fn get_mut(&mut self, id: K) -> Option<&mut V> {
+        self.record(id);
+        self.live.get_mut(id)
+    }
+
+    pub(crate) fn remove(&mut self, id: K) -> Option<V> {
+        self.record(id);
+        self.live.remove(id)
+    }
+
+    pub(crate) fn insert_with_key(&mut self, create: impl FnOnce(K) -> V) -> K {
+        let id = self.live.insert_with_key(create);
+        self.record_inserted(id);
+        id
+    }
+
+    pub(super) fn record_inserted(&mut self, id: K) {
+        if let Some(before) = &mut self.before {
+            before.entry(id).or_insert(None);
+        }
+    }
+
+    // Existing geometry helpers operate on raw slot maps. The caller supplies
+    // the existing records they may write and records newly allocated IDs.
+    pub(in crate::map) fn edit(
+        &mut self,
+        ids: impl IntoIterator<Item = K>,
+    ) -> &mut HopSlotMap<K, V> {
+        if self.before.is_some() {
+            for id in ids {
+                self.record(id);
+            }
+        }
+        &mut self.live
     }
 }
 
@@ -234,198 +445,11 @@ pub(crate) struct MapPatch {
 }
 
 impl MapPatch {
-    pub(crate) fn capture(
-        before: &Map,
-        after: &Map,
-        seed: Option<ProjectKind>,
-        capture_parking: bool,
-        removed_trees: Vec<Tree>,
-    ) -> Self {
-        let buckets: Vec<_> = after.construction_updates().collect();
-        let mut objects: BTreeSet<_> = seed.into_iter().collect();
-        let maps = [before, after];
-        for map in maps {
-            for bucket in &buckets {
-                objects.extend(map.spatial_map.query(bucket.bbox(), ProjectFilter::ALL));
-            }
-        }
-
-        let mut roads = BTreeSet::new();
-        let mut junctions = BTreeSet::new();
-        let mut buildings = BTreeSet::new();
-        let mut lots = BTreeSet::new();
-        for object in objects {
-            match object {
-                ProjectKind::Road(id) => {
-                    roads.insert(id);
-                }
-                ProjectKind::Intersection(id) => {
-                    junctions.insert(id);
-                }
-                ProjectKind::Building(id) => {
-                    buildings.insert(id);
-                    roads.extend(
-                        maps.into_iter()
-                            .filter_map(|map| map.get(id)?.connected_road),
-                    );
-                }
-                ProjectKind::Lot(id) => {
-                    lots.insert(id);
-                    roads.extend(maps.into_iter().filter_map(|map| Some(map.get(id)?.parent)));
-                }
-                ProjectKind::Ground => {}
-            }
-        }
-        for &id in &junctions {
-            for map in maps {
-                roads.extend(
-                    map.get(id)
-                        .into_iter()
-                        .flat_map(|junction| junction.roads.iter().copied()),
-                );
-            }
-        }
-        // Invalidating an endpoint can also change the clips and traffic controls of its arms.
-        for &id in &roads {
-            for map in maps {
-                if let Some(road) = map.get(id) {
-                    junctions.extend([road.src, road.dst]);
-                }
-            }
-        }
-        for &id in &junctions {
-            for map in maps {
-                roads.extend(
-                    map.get(id)
-                        .into_iter()
-                        .flat_map(|junction| junction.roads.iter().copied()),
-                );
-            }
-        }
-        let mut lanes = BTreeSet::new();
-        for &id in &roads {
-            for map in maps {
-                if let Some(road) = map.get(id) {
-                    lanes.extend(road.lanes_iter().map(|(lane, _)| lane));
-                    buildings.extend(road.connected_buildings.iter().copied());
-                    if !same_record(before.get(id), after.get(id)) {
-                        let frontage = road.shape().bbox().expand(crate::map::MAX_LOT_SIZE * 2.0);
-                        lots.extend(
-                            map.spatial_map
-                                .query(frontage, ProjectFilter::LOT)
-                                .filter_map(ProjectKind::to_lot)
-                                .filter(|&lot| map.get(lot).is_some_and(|lot| lot.parent == id)),
-                        );
-                    }
-                }
-            }
-        }
-        let mut spots = BTreeSet::new();
-        if capture_parking {
-            for &id in &lanes {
-                for map in maps {
-                    spots.extend(
-                        map.parking
-                            .lane_spots
-                            .get(id)
-                            .into_iter()
-                            .flatten()
-                            .copied(),
-                    );
-                }
-            }
-        }
-
-        let mut surface_sites = RecordPatch::default();
-        let mut surface_ids = BTreeSet::new();
-        let mut train_stations = RecordPatch::default();
-        for &id in &buildings {
-            let surface = maps.map(|map| SurfaceSite::get(map, id));
-            if !same_record(surface[0].as_ref(), surface[1].as_ref()) {
-                for site in surface.iter().flatten() {
-                    surface_ids.insert(site.lot);
-                    spots.extend(
-                        site.stalls
-                            .iter()
-                            .flat_map(|stalls| stalls.0.iter().copied()),
-                    );
-                }
-                surface_sites.0.insert(id, surface);
-            }
-            if maps.into_iter().any(|map| {
-                map.get(id)
-                    .is_some_and(|building| building.kind == BuildingKind::ExternalTrading)
-            }) {
-                let position = maps.map(|map| {
-                    map.external_train_stations
-                        .iter()
-                        .position(|&site| site == id)
-                });
-                if position[0] != position[1] {
-                    train_stations.0.insert(id, position);
-                }
-            }
-        }
-
-        let trees = RecordPatch(
-            removed_trees
-                .into_iter()
-                .map(|tree| (tree_position(tree.pos), [Some(tree), None]))
-                .collect(),
-        );
-
-        let mut patch = Self {
-            roads: RecordPatch::capture(roads.iter().copied(), |id| maps.map(|map| map.get(id))),
-            lanes: RecordPatch::capture(lanes.iter().copied(), |id| maps.map(|map| map.get(id))),
-            junctions: RecordPatch::capture(junctions.iter().copied(), |id| {
-                maps.map(|map| map.get(id))
-            }),
-            buildings: RecordPatch::capture(buildings.iter().copied(), |id| {
-                maps.map(|map| map.get(id))
-            }),
-            lots: RecordPatch::capture(lots, |id| maps.map(|map| map.get(id))),
-            spots: if capture_parking {
-                RecordPatch::capture(spots, |id| maps.map(|map| map.parking.get(id)))
-            } else {
-                RecordPatch::default()
-            },
-            lane_spots: if capture_parking {
-                RecordPatch::capture(lanes, |id| maps.map(|map| map.parking.lane_spots.get(id)))
-            } else {
-                RecordPatch::default()
-            },
-            origins: RecordPatch::capture(buildings.iter().copied(), |id| {
-                maps.map(|map| map.lot_origins.get(&id))
-            }),
-            rules: RecordPatch::capture(junctions, |id| {
-                maps.map(|map| map.junction_rules.get(&id))
-            }),
-            no_frontage: RecordPatch::capture(roads, |id| {
-                maps.map(|map| map.no_frontage.get(&id).map(|_| &()))
-            }),
-            ruins: RecordPatch::capture(buildings, |id| {
-                maps.map(|map| map.ruins.get(&id).map(|_| &()))
-            }),
-            surface_ids: RecordPatch::capture(surface_ids, |id| {
-                maps.map(|map| map.surface_lots.ids.get(id))
-            }),
-            surface_sites,
-            train_stations,
-            trees,
-            overlaps: BTreeMap::new(),
-        };
-        patch.capture_overlaps(maps);
-        patch
-    }
-
-    fn capture_overlaps(&mut self, maps: [&Map; 2]) {
+    fn capture_overlaps(&mut self, map: &Map) {
         self.overlaps = self
             .footprints()
             .map(|(id, side, shape)| {
-                let allowed = maps
-                    .into_iter()
-                    .flat_map(|map| map.spatial_map.query(&shape, ProjectFilter::ALL))
-                    .collect();
+                let allowed = map.spatial_map.query(&shape, ProjectFilter::ALL).collect();
                 ((id, side), allowed)
             })
             .collect();
@@ -1084,7 +1108,7 @@ fn stage_hop<K: Key, V: Clone + Serialize + DeserializeOwned>(
 }
 
 fn apply_hop<K: Key, V: Clone>(
-    live: &mut SharedGeometry<HopSlotMap<K, V>>,
+    live: &mut ConstructionStore<K, V>,
     staged: Option<HopSlotMap<K, V>>,
     patch: &RecordPatch<K, V>,
     to: usize,
