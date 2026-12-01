@@ -1598,3 +1598,191 @@ mod curb_sides {
         );
     }
 }
+
+/// Fix round 2c.
+mod round_2c {
+    use super::road_options::{fixture, preview};
+    use crate::map::{ConnectionError, LaneKind, LanePatternBuilder, MapProject, RoadID};
+    use crate::transportation::{spawn_driving_vehicle, VehicleKind};
+    use crate::world_command::{CommandOutcomes, Rejection, WorldCommand};
+    use crate::Simulation;
+    use geom::{vec2, vec3, Transform};
+    use prototypes::Tick;
+
+    /// What the spatial queries scan is what crossing detection pays for: the same footpath
+    /// costs more beside a crowd of unrelated roads, and the sparse price cannot buy it.
+    #[test]
+    fn crossing_detection_is_paid_for_by_the_work_its_queries_do() {
+        let (mut sim, _) = fixture();
+        let price = |sim: &Simulation, remaining: usize| {
+            let map = sim.map();
+            let from = map.pick_path_ground(30_000, 17_000).unwrap();
+            let to = map.pick_path_ground(30_000, 23_000).unwrap();
+            let mut left = remaining;
+            let result = map.path_crossings(from, to, None, &mut left);
+            (result.map(|crossings| crossings.is_some()), remaining - left)
+        };
+        let (sparse_result, sparse) = price(&sim, 1_000_000);
+        assert_eq!(sparse_result, Ok(true));
+        let narrow = LanePatternBuilder::new().parking(false).sidewalks(false);
+        for x in (310..=370).step_by(10) {
+            sim.apply_commands([&WorldCommand::MapMakeConnection {
+                from: MapProject::ground(vec3(x as f32, 215.0, 0.0)),
+                to: MapProject::ground(vec3(x as f32, 250.0, 0.0)),
+                inter: None,
+                pat: narrow.clone().build(),
+            }]);
+            assert_eq!(sim.read::<CommandOutcomes>().accepted, [0]);
+        }
+        let (dense_result, dense) = price(&sim, 1_000_000);
+        assert_eq!(dense_result, Ok(true));
+        assert!(dense > sparse, "{dense} <= {sparse}");
+        let (starved, _) = price(&sim, sparse);
+        assert_eq!(starved, Err(ConnectionError::WorkLimit));
+    }
+
+    /// Two carriageways meeting at a bend, and nothing else.
+    fn bend() -> (super::TestCtx, RoadID, RoadID) {
+        let ctx = super::TestCtx::new();
+        ctx.build_roads(&[
+            vec3(100.0, 200.0, 0.0),
+            vec3(500.0, 200.0, 0.0),
+            vec3(700.0, 400.0, 0.0),
+        ]);
+        let (first, second) = {
+            let map = ctx.g.map();
+            let first = map
+                .roads()
+                .values()
+                .find(|road| road.points().first().xy().distance(vec2(100.0, 200.0)) < 1.0)
+                .expect("the first road")
+                .id;
+            let second = map.roads().keys().find(|&id| id != first).unwrap();
+            (first, second)
+        };
+        (ctx, first, second)
+    }
+
+    fn driving_lane(sim: &Simulation, road: RoadID) -> crate::map::LaneID {
+        sim.map().roads()[road]
+            .lanes_iter()
+            .find(|&(_, kind)| kind == LaneKind::Driving)
+            .unwrap()
+            .0
+    }
+
+    /// Narrowing a road lets the junction clip its neighbour closer: the neighbour's lanes move,
+    /// and a car already bound for one of them would keep a waypoint that no longer exists.
+    #[test]
+    fn a_car_bound_for_a_neighbouring_lane_the_edit_moves_blocks_the_edit() {
+        let (mut ctx, first, second) = bend();
+        let sim = &mut ctx.g;
+        let lane = driving_lane(sim, second);
+        let end = |sim: &Simulation| *sim.map().lanes()[lane].points.first();
+        // The neighbour is reclipped by the edit.
+        let before = end(sim);
+        let (command, _) = preview(sim, first, LanePatternBuilder::new().parking(false)).unwrap();
+        sim.apply_commands([&command]);
+        assert_eq!(sim.read::<CommandOutcomes>().accepted, [0]);
+        assert!(end(sim).distance(before) > 0.05, "{before:?} {:?}", end(sim));
+
+        let (mut ctx, first, second) = bend();
+        let sim = &mut ctx.g;
+        let lane = driving_lane(sim, second);
+        let (pos, dir) = sim.map().lanes()[lane].points.point_dir_along(150.0);
+        let car = spawn_driving_vehicle(sim, VehicleKind::Car, Transform::new_dir(pos, dir)).unwrap();
+        let it = crate::map_dynamic::Itinerary::route_to_lane(Tick(0), pos, &sim.map(), lane, 200.0)
+            .expect("a route along the neighbour");
+        sim.world.vehicles[car].it = it;
+        assert_eq!(
+            preview(sim, first, LanePatternBuilder::new().parking(false)).err(),
+            Some(Rejection::BusyConflict)
+        );
+    }
+
+    /// A car on a lane the edit leaves exactly where it is does not stop it.
+    #[test]
+    fn a_car_on_a_lane_the_edit_leaves_alone_does_not_block_it() {
+        let (mut sim, road) = fixture();
+        let lane = driving_lane(&sim, road);
+        let (pos, dir) = sim.map().lanes()[lane].points.point_dir_along(150.0);
+        spawn_driving_vehicle(&mut sim, VehicleKind::Car, Transform::new_dir(pos, dir)).unwrap();
+        // Parking off on both sides takes the sidewalks inward and leaves the driving lanes.
+        assert!(preview(&sim, road, LanePatternBuilder::new().parking(false)).is_ok());
+    }
+
+    /// A footpath in the sector between arms that are less than half a turn apart joins the
+    /// curbs that face it, not those of the arms on the far side.
+    #[test]
+    fn a_footpath_in_a_wide_sector_never_cuts_across_traffic() {
+        use crate::map::{PathEndpoint, ProjectKind, TurnKind};
+        use geom::Segment;
+
+        let ctx = super::TestCtx::new();
+        let centre = vec3(300.0, 300.0, 0.0);
+        for degrees in [0.0_f32, 20.0, 40.0] {
+            let (sin, cos) = degrees.to_radians().sin_cos();
+            ctx.build_roads(&[centre, centre + vec3(cos, sin, 0.0) * 200.0]);
+        }
+        let mut sim = ctx.g;
+        let joint = sim
+            .map()
+            .intersections()
+            .values()
+            .find(|joint| joint.roads.len() == 3)
+            .expect("the three-arm junction")
+            .id;
+        let to: PathEndpoint = {
+            let map = sim.map();
+            let pos = map.get(joint).unwrap().pos;
+            map.pick_path_attachment(ProjectKind::Intersection(joint), pos)
+                .expect("a junction takes footpaths")
+        };
+        let (sin, cos) = 245.0_f32.to_radians().sin_cos();
+        let start = centre + vec3(cos, sin, 0.0) * 60.0;
+        let command = WorldCommand::MapMakeWalkingPath {
+            from: sim
+                .map()
+                .pick_path_ground((start.x * 100.0) as i32, (start.y * 100.0) as i32)
+                .unwrap(),
+            to,
+            control: None,
+        };
+        sim.apply_commands([&command]);
+        if sim.read::<CommandOutcomes>().accepted != [0] {
+            // Refusing the footpath is as safe as joining it right.
+            return;
+        }
+        let map = sim.map();
+        let junction = map.get(joint).unwrap();
+        let driving: Vec<_> = junction
+            .turns()
+            .filter(|turn| turn.kind == TurnKind::Driving)
+            .collect();
+        assert!(!driving.is_empty());
+        let corners = junction.turns().filter(|turn| {
+            turn.kind == TurnKind::WalkingCorner
+                && [turn.id.src, turn.id.dst]
+                    .iter()
+                    .any(|&lane| map.roads()[map.lanes()[lane].parent].is_walking_path())
+        });
+        for corner in corners {
+            for turn in &driving {
+                for walk in corner.points.segments() {
+                    for drive in turn.points.segments() {
+                        let (walk, drive) = (
+                            Segment::new(walk.src.xy(), walk.dst.xy()),
+                            Segment::new(drive.src.xy(), drive.dst.xy()),
+                        );
+                        assert!(
+                            walk.intersection_point(&drive).is_none(),
+                            "{:?} crosses {:?}",
+                            corner.id,
+                            turn.id
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

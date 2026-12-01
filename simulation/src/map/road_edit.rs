@@ -1556,3 +1556,41 @@ fn validate_pattern_layout(pattern: &LanePattern) -> Result<(), Rejection> {
     }
     Err(Rejection::InvalidRoadPattern)
 }
+
+#[cfg(test)]
+mod clearance_tests {
+    use super::overlaps_beyond_junctions;
+    use geom::{vec3, PolyLine3};
+
+    fn line(points: &[[f32; 3]]) -> PolyLine3 {
+        PolyLine3::new(points.iter().map(|&[x, y, z]| vec3(x, y, z)).collect())
+    }
+
+    /// A road that touches a shared junction and then runs on beside the widened one for 400 m
+    /// overlaps it there: only the junction itself is exempt.
+    #[test]
+    fn a_long_overlap_that_starts_at_a_shared_junction_is_an_overlap() {
+        let ours = line(&[[0.0, 0.0, 0.0], [400.0, 0.0, 0.0]]);
+        let other = line(&[[0.0, 11.0, 0.0], [400.0, 11.0, 0.0]]);
+        assert!(overlaps_beyond_junctions(&ours, 9.5, &other, 4.0, [true, false]));
+    }
+
+    /// Heights are compared where the decks are close, not only at the nearest pair: a flat and
+    /// a sloped deck that start 6 m apart in height meet on one level at the far end.
+    #[test]
+    fn decks_that_meet_on_one_level_further_along_overlap() {
+        let flat = line(&[[0.0, 0.0, 0.0], [100.0, 0.0, 0.0]]);
+        let sloped = line(&[[0.0, 1.0, 6.0], [100.0, 10.0, 0.0]]);
+        assert!(overlaps_beyond_junctions(&flat, 9.5, &sloped, 4.0, [false, false]));
+        assert!(overlaps_beyond_junctions(&sloped, 4.0, &flat, 9.5, [false, false]));
+    }
+
+    #[test]
+    fn decks_that_stay_clear_or_on_other_levels_do_not_overlap() {
+        let flat = line(&[[0.0, 0.0, 0.0], [100.0, 0.0, 0.0]]);
+        let apart = line(&[[0.0, 14.0, 0.0], [100.0, 14.0, 0.0]]);
+        let bridge = line(&[[0.0, 5.0, 6.0], [100.0, 5.0, 6.0]]);
+        assert!(!overlaps_beyond_junctions(&flat, 9.5, &apart, 4.0, [false, false]));
+        assert!(!overlaps_beyond_junctions(&flat, 9.5, &bridge, 4.0, [false, false]));
+    }
+}
