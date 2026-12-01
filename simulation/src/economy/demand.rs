@@ -649,7 +649,7 @@ fn company_rates(
 mod tests {
     use super::*;
     use crate::economy::market_update;
-    use crate::map::{BuildingID, BuildingKind, ProjectFilter, ProjectKind, RoadID};
+    use crate::map::{BuildingID, BuildingKind, LaneKind, ProjectFilter, ProjectKind, RoadID};
     use crate::souls::goods_company::GoodsCompanyState;
     use crate::souls::human::spawn_human;
     use crate::souls::residence::Residence;
@@ -1245,9 +1245,11 @@ mod tests {
         ctx.build_roads(&[vec3(300.0, 100.0, 0.0), vec3(300.0, 260.0, 0.0)]);
         let (home_side, shop_side) = components(&mut walking, &ctx);
         assert_eq!(home_side, shop_side, "the streets are joined");
-        assert_eq!(walking.door_scans, 4);
+        // A door's lane is looked up again only when the edit can have changed it.
+        assert!((2..=4).contains(&walking.door_scans));
+        let scans = walking.door_scans;
         assert_eq!(components(&mut walking, &ctx), (home_side, shop_side));
-        assert_eq!(walking.door_scans, 4);
+        assert_eq!(walking.door_scans, scans);
     }
 
     #[test]
@@ -1266,15 +1268,18 @@ mod tests {
         assert_eq!(walking.door_scans, 2);
     }
 
-    #[test]
-    fn scale_s2_demand_sample_finds_every_home_door_already_resolved() {
+    /// Four streets of 200 m roads, joined at one end, with a house on every lot
+    /// but the last `spare`.
+    fn walking_city(spare: usize) -> (TestCtx, Vec<BuildingID>, Vec<crate::map::LotID>) {
         let mut ctx = TestCtx::new_fast();
         for y in [100.0, 300.0, 500.0, 700.0] {
-            ctx.build_roads(&[vec3(100.0, y, 0.0), vec3(900.0, y, 0.0)]);
+            let street: Vec<_> = (0..=4).map(|i| vec3(100.0 + 200.0 * i as f32, y, 0.0)).collect();
+            ctx.build_roads(&street);
         }
-        ctx.build_roads(&[vec3(900.0, 100.0, 0.0), vec3(900.0, 700.0, 0.0)]);
+        let side: Vec<_> = (0..=3).map(|i| vec3(900.0, 100.0 + 200.0 * i as f32, 0.0)).collect();
+        ctx.build_roads(&side);
         let mut lots: Vec<_> = ctx.g.map().lots().keys().collect();
-        let spare_lot = lots.pop().expect("lots");
+        let spare_lots = lots.split_off(lots.len() - spare);
         let mut homes = Vec::new();
         for lot in lots {
             let Some(house) = ctx.g.map_mut().build_house(lot) else {
@@ -1294,6 +1299,20 @@ mod tests {
             spawn_human(&mut ctx.g, house).unwrap();
             homes.push(house);
         }
+        (ctx, homes, spare_lots)
+    }
+
+    fn warm_up(ctx: &mut TestCtx, ticks: usize) {
+        for _ in 0..ticks {
+            let (world, resources) = ctx.g.world_res();
+            market_update(world, resources);
+        }
+    }
+
+    #[test]
+    fn scale_s2_demand_sample_finds_every_home_door_already_resolved() {
+        let (mut ctx, homes, spare_lots) = walking_city(1);
+        let spare_lot = spare_lots[0];
         let warm = WalkingComponents::WARM_HOMES_PER_TICK;
         assert!(
             homes.len() > warm && homes.len() <= 2 * warm,
@@ -1325,8 +1344,8 @@ mod tests {
         assert_eq!(scans(&ctx), resolved);
         assert!(ctx.g.read::<WalkingComponents>().warm_done.is_some());
 
-        // A new residence restarts the pass; it reaches that home in its second
-        // batch and resolves only that door.
+        // A new residence restarts the pass; cached homes cost no budget, so the
+        // pass reaches that home at once and resolves only that door.
         let newest = ctx
             .g
             .map_mut()
@@ -1342,7 +1361,7 @@ mod tests {
                 capacity: 1,
             },
         );
-        for expected in [resolved, resolved + 1, resolved + 1] {
+        for expected in [resolved + 1; 3] {
             let (world, resources) = ctx.g.world_res();
             market_update(world, resources);
             assert_eq!(scans(&ctx), expected);
@@ -1350,10 +1369,199 @@ mod tests {
         assert!(ctx.g.read::<WalkingComponents>().warm_done.is_some());
         let resolved = resolved + 1;
 
-        // An edit drops the cache and the warm-up starts over from the first home.
+        // An edit far from most homes re-resolves only the homes it can reach.
         ctx.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(100.0, 700.0, 0.0)]);
-        let (world, resources) = ctx.g.world_res();
+        warm_up(&mut ctx, 4);
+        let rescanned = scans(&ctx) - resolved;
+        let reachable = {
+            let map = ctx.g.map();
+            homes
+                .iter()
+                .filter(|&&home| map.get(home).unwrap().door_pos.x < 400.0)
+                .count() as u64
+        };
+        assert!(
+            (1..=reachable).contains(&rescanned),
+            "{rescanned} of {} homes, {reachable} within reach",
+            homes.len()
+        );
+        assert!(ctx.g.read::<WalkingComponents>().warm_done.is_some());
+    }
+
+    /// What a walking lookup says about every home, from nothing cached.
+    fn fresh_doors(ctx: &TestCtx, homes: &[BuildingID]) -> Vec<(Option<LaneID>, Option<LaneID>)> {
+        let map = ctx.g.map();
+        let mut walking = WalkingComponents::default();
+        homes
+            .iter()
+            .map(|&home| {
+                let building = map.get(home).unwrap();
+                (
+                    map.nearest_lane(building.door_pos, LaneKind::Walking, None),
+                    walking.door_component(&map, building),
+                )
+            })
+            .collect()
+    }
+
+    /// Asserts that the doors the running caches hold are the ones a fresh lookup finds.
+    fn assert_doors_match_fresh(ctx: &mut TestCtx, homes: &[BuildingID], what: &str) {
+        let fresh = fresh_doors(ctx, homes);
+        let map = ctx.g.map();
+        let mut walking = ctx.g.write::<WalkingComponents>();
+        let cached: Vec<_> = homes
+            .iter()
+            .map(|&home| {
+                let building = map.get(home).unwrap();
+                let component = walking.door_component(&map, building);
+                (walking.doors[&home].lane, component)
+            })
+            .collect();
+        for (index, (cached, fresh)) in cached.iter().zip(&fresh).enumerate() {
+            assert_eq!(cached.0, fresh.0, "{what}: the lane of home {index}");
+        }
+        // Components are named by the lane found first, so compare the partition.
+        for (a, ca) in cached.iter().enumerate() {
+            for (b, cb) in cached.iter().enumerate() {
+                assert_eq!(
+                    ca.1 == cb.1,
+                    fresh[a].1 == fresh[b].1,
+                    "{what}: homes {a} and {b} share a component"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scale_s2b_cached_door_lanes_match_a_fresh_lookup_through_every_kind_of_edit() {
+        let (mut ctx, homes, _) = walking_city(1);
+        warm_up(&mut ctx, 4);
+        assert_doors_match_fresh(&mut ctx, &homes, "warm");
+
+        // Roads far from, beside, across and joining the city; whichever the map
+        // accepts splits streets, reshapes junctions or leaves lanes alone.
+        let candidates = [
+            ([1300.0, 100.0], [1500.0, 100.0]),
+            ([900.0, 100.0], [1300.0, 100.0]),
+            ([100.0, 200.0], [500.0, 200.0]),
+            ([300.0, 100.0], [300.0, 300.0]),
+            ([500.0, 300.0], [500.0, 500.0]),
+            ([100.0, 400.0], [900.0, 400.0]),
+            ([100.0, 100.0], [100.0, 700.0]),
+            ([700.0, 500.0], [700.0, 700.0]),
+            ([100.0, 600.0], [700.0, 600.0]),
+            ([100.0, 100.0], [900.0, 700.0]),
+            ([500.0, 100.0], [900.0, 300.0]),
+            ([300.0, 700.0], [300.0, 900.0]),
+        ];
+        let mut built = Vec::new();
+        for (from, to) in candidates {
+            let before = ctx.g.map().roads().len();
+            ctx.build_roads(&[vec3(from[0], from[1], 0.0), vec3(to[0], to[1], 0.0)]);
+            if ctx.g.map().roads().len() == before {
+                continue;
+            }
+            built.push(vec3((from[0] + to[0]) * 0.5, (from[1] + to[1]) * 0.5, 0.0));
+            warm_up(&mut ctx, 4);
+            assert_doors_match_fresh(&mut ctx, &homes, &format!("road {from:?} to {to:?}"));
+        }
+        assert!(built.len() >= 4, "only {} roads were accepted", built.len());
+        for middle in built.into_iter().rev() {
+            let ProjectKind::Road(road) = ctx.g.map().project(middle, 2.0, ProjectFilter::ROAD).kind
+            else {
+                continue;
+            };
+            if ctx.g.map_mut().remove_road(road).is_some() {
+                warm_up(&mut ctx, 4);
+                assert_doors_match_fresh(&mut ctx, &homes, &format!("road at {middle:?} removed"));
+            }
+        }
+    }
+
+    #[test]
+    fn scale_s2b_door_cache_does_not_grow_with_building_churn() {
+        let (mut ctx, _, spare_lots) = walking_city(41);
+        warm_up(&mut ctx, 4);
+        for lot in spare_lots {
+            let house = ctx.g.map_mut().build_house(lot).expect("a spare lot");
+            ctx.g.write::<BuildingInfos>().insert(house);
+            ctx.g.write::<Residences>().by_building.insert(
+                house,
+                Residence {
+                    prototype: ResidencePrototypeID::new("residence-low-l1"),
+                    density: Density::Low,
+                    level: 1,
+                    capacity: 1,
+                },
+            );
+            warm_up(&mut ctx, 1);
+            ctx.g.write::<Residences>().by_building.remove(&house);
+            ctx.g.map_mut().remove_building(house).expect("the new house");
+            warm_up(&mut ctx, 1);
+            let cached = ctx.g.read::<WalkingComponents>().doors.len();
+            let buildings = ctx.g.map().buildings().len();
+            assert!(
+                cached <= buildings,
+                "{cached} doors for {buildings} buildings, on fixed streets"
+            );
+        }
+    }
+
+    fn drivers_of(sim: &Simulation) -> Vec<DemandDrivers> {
+        let demand = sim.read::<ZoneDemand>();
+        [
+            ZoneKind::Residential,
+            ZoneKind::Commercial,
+            ZoneKind::Industrial,
+            ZoneKind::Office,
+        ]
+        .map(|zone| *demand.drivers(zone).unwrap())
+        .to_vec()
+    }
+
+    #[test]
+    fn scale_s2b_a_sample_right_after_an_edit_is_exact_and_resolves_only_what_the_edit_reaches() {
+        let (mut ctx, homes, _) = walking_city(1);
+        warm_up(&mut ctx, 4);
+        let scans = |ctx: &TestCtx| ctx.g.read::<WalkingComponents>().door_scans;
+        let warmed = scans(&ctx);
+        assert_eq!(warmed, homes.len() as u64);
+
+        // The edit lands in the tick of the sample: nothing warms in between.
+        ctx.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(100.0, 700.0, 0.0)]);
+        sample(&mut ctx.g, 1);
+        let resolved = scans(&ctx) - warmed;
+        assert!(
+            resolved < homes.len() as u64,
+            "the sample resolved {resolved} of {} homes",
+            homes.len()
+        );
+        let sampled = drivers_of(&ctx.g);
+
+        // The same sample from nothing cached gives the same numbers.
+        *ctx.g.write::<WalkingComponents>() = WalkingComponents::default();
+        sample(&mut ctx.g, 1);
+        assert_eq!(drivers_of(&ctx.g), sampled);
+    }
+
+    #[test]
+    fn scale_s2b_a_sample_right_after_a_load_resolves_nothing_and_matches_the_uninterrupted_run() {
+        let (mut ctx, homes, _) = walking_city(1);
+        warm_up(&mut ctx, 4);
+        let mut loaded: Simulation = Bincode::decode(&Bincode::encode(&ctx.g).unwrap()).unwrap();
+        let scans = |sim: &Simulation| sim.read::<WalkingComponents>().door_scans;
+        // The load resolved every home; the first tick and the sample find them cached.
+        assert_eq!(scans(&loaded), homes.len() as u64);
+        let loaded_scans = scans(&loaded);
+        let flooded = loaded.read::<WalkingComponents>().flooded_lanes;
+        let (world, resources) = loaded.world_res();
         market_update(world, resources);
-        assert_eq!(scans(&ctx), resolved + warm as u64);
+        sample(&mut loaded, 1);
+        assert_eq!(scans(&loaded), loaded_scans);
+        assert_eq!(loaded.read::<WalkingComponents>().flooded_lanes, flooded);
+
+        warm_up(&mut ctx, 1);
+        sample(&mut ctx.g, 1);
+        assert_eq!(drivers_of(&loaded), drivers_of(&ctx.g));
     }
 }

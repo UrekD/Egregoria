@@ -416,9 +416,10 @@ pub fn company_system(world: &mut World, res: &mut Resources) {
             }
         }
 
-        // Work is only cleared together with a roster change or the company, so
-        // a roster that was fully staffed stays staffed until it changes.
-        if rosters.is_staffed(me, &c.workers.0) {
+        // A roster that was fully staffed stays staffed until it changes or some
+        // human loses `Work`.
+        let released = world.humans.work_released();
+        if rosters.is_staffed(me, &c.workers.0, released) {
             debug_assert!(
                 c.workers
                     .0
@@ -444,7 +445,7 @@ pub fn company_system(world: &mut World, res: &mut Resources) {
                     });
                 }
             }
-            rosters.mark_staffed(me, &c.workers.0);
+            rosters.mark_staffed(me, &c.workers.0, world.humans.work_released());
         }
         if proto.storage.is_some() {
             assign_fleet_drivers(c, &mut world.humans, &world.vehicles);
@@ -654,10 +655,21 @@ mod tests {
         }
 
         fn is_staffed(&self, company: CompanyID) -> bool {
-            self.ctx
-                .g
-                .read::<JobRosters>()
-                .is_staffed(company, &self.ctx.g.world().companies[company].workers.0)
+            let world = self.ctx.g.world();
+            self.ctx.g.read::<JobRosters>().is_staffed(
+                company,
+                &world.companies[company].workers.0,
+                world.humans.work_released(),
+            )
+        }
+
+        /// Runs the company system until the humans are indexed and `company` is
+        /// cached as staffed, so the next edit goes through the edit API.
+        fn settle(&mut self, company: CompanyID) {
+            self.run_company_system();
+            self.ctx.g.world.reconcile_derived("test");
+            self.run_company_system();
+            assert!(self.is_staffed(company), "the roster should be cached");
         }
     }
 
@@ -694,6 +706,9 @@ mod tests {
         f.ctx.g.world.companies[other].workers.0.push(r[0]);
         f.run_company_system();
         assert_eq!(f.workplace(r[0]), Some(f.building(other)));
+        // Storage edited outside the edit API is not trusted until it is indexed again.
+        f.ctx.g.world.reconcile_derived("test");
+        f.run_company_system();
         assert!(f.is_staffed(shop) && f.is_staffed(other));
         // Nothing changed, nothing to assign.
         f.run_company_system();
@@ -707,13 +722,66 @@ mod tests {
         let r = f.residents.clone();
         f.ctx.g.world.companies[shop].workers.0 = vec![r[0]];
         f.ctx.g.world.companies[other].workers.0 = vec![r[1]];
+        f.ctx.g.world.reconcile_derived("test");
+        f.run_company_system();
         f.run_company_system();
         assert!(f.is_staffed(shop) && f.is_staffed(other));
 
         let roster = f.ctx.g.world.companies[shop].workers.0.clone();
         f.ctx.g.world_mut_unchecked().companies.remove(shop);
         f.run_company_system();
-        assert!(!f.ctx.g.read::<JobRosters>().is_staffed(shop, &roster));
+        assert!(!f
+            .ctx
+            .g
+            .read::<JobRosters>()
+            .is_staffed(shop, &roster, f.ctx.g.world().humans.work_released()));
         assert!(f.is_staffed(other));
+    }
+
+    #[test]
+    fn scale_s2b_staffing_cache_sees_work_cleared_by_an_edit() {
+        let mut f = fixture();
+        let [shop, _] = f.companies;
+        let r = f.residents.clone();
+        f.ctx.g.world.companies[shop].workers.0 = vec![r[0], r[1]];
+        f.settle(shop);
+
+        // The roster is untouched, the worker lost Work: the base repairs it on
+        // the next pass, and so must a cached roster.
+        f.ctx.g.world.edit_human(r[1], |human| human.work = None);
+        assert!(!f.is_staffed(shop));
+        f.run_company_system();
+        assert_eq!(f.workplace(r[1]), Some(f.building(shop)));
+        assert!(f.is_staffed(shop));
+    }
+
+    #[test]
+    fn scale_s2b_staffing_cache_sees_a_worker_who_left_and_came_back() {
+        let mut f = fixture();
+        let [shop, _] = f.companies;
+        let r = f.residents.clone();
+        f.ctx.g.world.companies[shop].workers.0 = vec![r[0], r[1]];
+        f.settle(shop);
+
+        // [a, w] -> [a] with w released -> [a, w]: the roster is the cached one again.
+        f.ctx.g.world.companies[shop].workers.0.pop();
+        f.ctx.g.world.edit_human(r[1], |human| human.work = None);
+        f.ctx.g.world.companies[shop].workers.0.push(r[1]);
+        f.run_company_system();
+        assert_eq!(f.workplace(r[1]), Some(f.building(shop)));
+    }
+
+    #[test]
+    fn scale_s2b_staffing_cache_survives_unrelated_hiring() {
+        let mut f = fixture();
+        let [shop, other] = f.companies;
+        let r = f.residents.clone();
+        f.ctx.g.world.companies[shop].workers.0 = vec![r[0]];
+        f.settle(shop);
+        // Gaining Work elsewhere releases nobody, so the cached roster stays valid.
+        f.ctx.g.world.companies[other].workers.0 = vec![r[1]];
+        f.run_company_system();
+        assert_eq!(f.workplace(r[1]), Some(f.building(other)));
+        assert!(f.is_staffed(shop));
     }
 }

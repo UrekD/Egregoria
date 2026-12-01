@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use ordered_float::OrderedFloat;
 use serde::{Deserialize, Serialize};
 
+use common::FastMap;
 use geom::{Vec2, Vec3};
 use prototypes::{
     prototypes_iter, try_prototype, GoodsCompanyID, GoodsCompanyPrototype, ItemPrototype, Money,
@@ -95,55 +96,154 @@ impl ShelfIndex {
     }
 }
 
+/// The walking lanes' points, to tell which parts of them an edit touched.
+type WalkingShapes = FastMap<LaneID, Box<[Vec3]>>;
+
+fn walking_shapes(map: &Map) -> WalkingShapes {
+    map.lanes()
+        .iter()
+        .filter(|(_, lane)| lane.kind == LaneKind::Walking)
+        .map(|(id, lane)| (id, lane.points.as_slice().into()))
+        .collect()
+}
+
+/// The points of `new` that are not in the prefix and suffix it shares with
+/// `old`, with the points next to them: every segment that is not in `old`.
+fn changed_span(old: &[Vec3], new: &[Vec3]) -> std::ops::Range<usize> {
+    let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let suffix = old
+        .iter()
+        .rev()
+        .zip(new.iter().rev())
+        .take(old.len().min(new.len()) - prefix)
+        .take_while(|(a, b)| a == b)
+        .count();
+    prefix.saturating_sub(1)..(new.len() - suffix + 1).min(new.len())
+}
+
 impl WalkingComponents {
-    /// Drops the labels and door lanes of a walking topology that is no longer
-    /// current. Every lookup calls this first, so a stale entry is never served.
+    /// Walking lanes are looked up in rings of 20 m and 100 m around a door, then
+    /// anywhere. A lane that is farther from the door than the lane it found, and
+    /// than this, cannot be what that search returns instead.
+    const SEARCH_REACH: f32 = 100.0;
+    /// Slack on top of the reach, for how roads are matched to a ring.
+    const SEARCH_SLACK: f32 = 50.0;
+
+    /// Drops what a walking topology that is no longer current made of the lane
+    /// labels, and keeps the door lanes no edit can have changed. Every lookup
+    /// calls this first, so a stale entry is never served.
     pub(crate) fn sync(&mut self, map: &Map) {
         let key = (map.identity(), map.walking_topology_generation);
-        if self.key != Some(key) {
-            self.labels.clear();
-            self.doors.clear();
-            self.warm_cursor = None;
-            self.warm_pass = None;
-            self.warm_done = None;
-            self.key = Some(key);
+        if self.key == Some(key) {
+            return;
+        }
+        let same_map = self.key.is_some_and(|(identity, _)| identity == key.0);
+        self.key = Some(key);
+        self.labels.clear();
+        self.warm_cursor = None;
+        self.warm_pass = None;
+        self.warm_done = None;
+        match self.lanes.take() {
+            Some(before) if same_map && !self.doors.is_empty() => {
+                self.keep_unaffected_doors(map, before);
+            }
+            _ => self.doors.clear(),
         }
     }
 
-    /// Residences whose doors are resolved per tick. A city of 50,000 homes is
-    /// covered well within one demand interval.
+    /// Keeps the doors whose nearest walking lane is as near as it was and which
+    /// no part of a lane that is new or reshaped since `before` is near enough
+    /// to have overtaken.
+    fn keep_unaffected_doors(&mut self, map: &Map, mut before: WalkingShapes) {
+        let mut now = WalkingShapes::default();
+        // The box around every segment that is new.
+        let mut touched: Option<(Vec2, Vec2)> = None;
+        let mut touch = |points: &[Vec3]| {
+            for point in points {
+                let (low, high) = touched.get_or_insert((point.xy(), point.xy()));
+                *low = low.min(point.xy());
+                *high = high.max(point.xy());
+            }
+        };
+        for (id, lane) in map.lanes().iter() {
+            if lane.kind != LaneKind::Walking {
+                continue;
+            }
+            let points = lane.points.as_slice();
+            match before.remove(&id) {
+                Some(old) if *old == *points => {
+                    now.insert(id, old);
+                    continue;
+                }
+                Some(old) => touch(&points[changed_span(&old, points)]),
+                None => touch(points),
+            }
+            now.insert(id, points.into());
+        }
+        self.doors.retain(|_, door| {
+            let Some(lane) = door.lane.filter(|lane| now.contains_key(lane)) else {
+                return false;
+            };
+            // The lane keeps its nearest point only if the part of it near the door stands.
+            if map.lanes()[lane].points.project_dist2(door.pos) != door.distance2 {
+                return false;
+            }
+            let Some((low, high)) = touched else {
+                return true;
+            };
+            let reach = door.distance2.sqrt().max(Self::SEARCH_REACH) + Self::SEARCH_SLACK;
+            let door = door.pos.xy();
+            door.x < low.x - reach
+                || door.x > high.x + reach
+                || door.y < low.y - reach
+                || door.y > high.y + reach
+        });
+        self.lanes = Some(now);
+    }
+
+    /// Residences whose doors are resolved per tick when none is cached. A city
+    /// of 50,000 homes is covered well within one demand interval.
     pub(crate) const WARM_HOMES_PER_TICK: usize = 64;
+    /// Residences looked at per tick, cached or not.
+    const WARM_VISITS_PER_TICK: usize = 4096;
 
     /// Resolves the doors of the next few residences, in building order and
-    /// wrapping around, so that after a topology change or a load the demand
-    /// sample finds them cached instead of resolving every home in one tick.
-    /// A pass that saw an unchanged set of residences leaves nothing to do
-    /// until the residences or the walking topology change.
+    /// wrapping around, so that after a topology change the demand sample finds
+    /// them cached instead of resolving every home in one tick. A pass that saw
+    /// an unchanged set of residences leaves nothing to do until the residences
+    /// or the walking topology change.
     /// Lookups only fill the caches; components are compared for equality, so
     /// the order they are first resolved in is not observable.
     pub(crate) fn warm_homes(&mut self, map: &Map, residences: &Residences) {
         use std::ops::Bound::{Excluded, Unbounded};
         self.sync(map);
+        // Doors of removed buildings are never asked for again.
+        if self.doors.len() > map.buildings().len() {
+            self.doors.retain(|&id, _| map.buildings().contains_key(id));
+        }
         let generation = residences.generation();
         if self.warm_done == Some(generation) {
             return;
         }
         let pass = *self.warm_pass.get_or_insert(generation);
         let start = self.warm_cursor.map_or(Unbounded, Excluded);
-        let mut last = None;
-        let mut visited = 0;
-        for (&id, _) in residences
-            .by_building
-            .range((start, Unbounded))
-            .take(Self::WARM_HOMES_PER_TICK)
-        {
+        let mut homes = residences.by_building.range((start, Unbounded));
+        let (mut last, mut resolved, mut visited) = (None, 0, 0);
+        let exhausted = loop {
+            if resolved >= Self::WARM_HOMES_PER_TICK || visited >= Self::WARM_VISITS_PER_TICK {
+                break false;
+            }
+            let Some((&id, _)) = homes.next() else {
+                break true;
+            };
             last = Some(id);
             visited += 1;
             if let Some(home) = map.get(id) {
+                resolved += usize::from(!self.has_door(home));
                 self.door_component(map, home);
             }
-        }
-        if visited < Self::WARM_HOMES_PER_TICK {
+        };
+        if exhausted {
             // The pass reached the last residence. Residences added or removed
             // meanwhile may have been skipped, so only an unchanged set counts.
             self.warm_cursor = None;
@@ -154,9 +254,50 @@ impl WalkingComponents {
         }
     }
 
+    /// Resolves every door the demand sample asks for and the components they
+    /// are in. A loaded game starts with nothing cached, and a load is already
+    /// the one place a pause is expected.
+    pub(crate) fn warm_all(&mut self, world: &World, map: &Map, residences: &Residences) {
+        self.sync(map);
+        for &id in residences.by_building.keys() {
+            if let Some(home) = map.get(id) {
+                self.door_component(map, home);
+            }
+        }
+        for company in world.companies.values() {
+            let Some(building) = map.get(company.comp.building) else {
+                continue;
+            };
+            self.door_component(map, building);
+            if let Some(road) = building.connected_road.and_then(|road| map.get(road)) {
+                for (lane, kind) in road.lanes_iter() {
+                    if kind == LaneKind::Walking {
+                        self.lane_component(map, lane);
+                    }
+                }
+            }
+        }
+        self.warm_cursor = None;
+        self.warm_pass = None;
+        self.warm_done = Some(residences.generation());
+    }
+
+    fn has_door(&self, building: &Building) -> bool {
+        self.doors
+            .get(&building.id)
+            .is_some_and(|door| door.pos == building.door_pos)
+    }
+
     fn lane_component(&mut self, map: &Map, lane: LaneID) -> LaneID {
         self.sync(map);
-        walking_component(map, &mut self.labels, lane)
+        #[cfg(test)]
+        let before = self.labels.len();
+        let component = walking_component(map, &mut self.labels, lane);
+        #[cfg(test)]
+        {
+            self.flooded_lanes += (self.labels.len() - before) as u64;
+        }
+        component
     }
 
     pub(crate) fn component_at(&mut self, map: &Map, pos: Vec3) -> Option<LaneID> {
@@ -165,35 +306,39 @@ impl WalkingComponents {
     }
 
     /// The component at a building's door. The nearest walking lane of a door
-    /// only changes with the walking topology, so it is looked up once per
-    /// topology and door position.
+    /// only changes with the walking lanes near it, so it is looked up once and
+    /// again only after an edit near the door.
     pub(crate) fn door_component(&mut self, map: &Map, building: &Building) -> Option<LaneID> {
         self.sync(map);
         let pos = building.door_pos;
         if let Some(door) = self.doors.get(&building.id).filter(|door| door.pos == pos) {
+            let lane = door.lane;
             debug_assert_eq!(
-                door.lane,
+                lane,
                 map.nearest_lane(pos, LaneKind::Walking, None),
                 "stale door lane for {:?}",
                 building.id
             );
-            return door.component;
+            return lane.map(|lane| self.lane_component(map, lane));
         }
         #[cfg(test)]
         {
             self.door_scans += 1;
         }
+        if self.lanes.is_none() {
+            self.lanes = Some(walking_shapes(map));
+        }
         let lane = map.nearest_lane(pos, LaneKind::Walking, None);
-        let component = lane.map(|lane| self.lane_component(map, lane));
+        let distance2 = lane.map_or(f32::INFINITY, |lane| map.lanes()[lane].points.project_dist2(pos));
         self.doors.insert(
             building.id,
             DoorComponent {
                 pos,
                 lane,
-                component,
+                distance2,
             },
         );
-        component
+        lane.map(|lane| self.lane_component(map, lane))
     }
 
     pub(crate) fn reaches_building(
@@ -825,6 +970,7 @@ impl Market {
         let Some(market) = self.markets.get_mut(&job) else {
             return Vec::new();
         };
+        debug_assert_eq!(job, ItemID::new("job-opening"), "applicants apply for jobs");
         if !market.buy_orders.is_empty() {
             // A roster can already contain an applicant before Work is assigned.
             let mut rosters = resources.write::<JobRosters>();
@@ -834,10 +980,14 @@ impl Market {
                 orders,
                 applicants,
                 stale,
+                probed,
+                #[cfg(test)]
+                probes,
                 ..
             } = &mut *rosters;
             // Unchanged orders and rosters give the same applicants.
-            if rebuilt || *orders != Some(market.buy_orders.stamp()) {
+            let collected = rebuilt || *orders != Some(market.buy_orders.stamp());
+            if collected {
                 *orders = Some(market.buy_orders.stamp());
                 applicants.clear();
                 stale.clear();
@@ -856,19 +1006,29 @@ impl Market {
                     }
                 }
             }
-            let ineligible = applicants.iter().filter(|&&id| {
-                !world.humans.get(id).is_some_and(|human| {
-                    human.work.is_none() && human.bought.0.get(&job).is_none_or(Vec::is_empty)
-                })
-            });
-            let stale: Vec<_> = stale
-                .iter()
-                .copied()
-                .chain(ineligible.map(|&id| SoulID::Human(id)))
-                .collect();
-            // Removing an order renews the stamp, so the next tick collects again.
-            for buyer in stale {
-                market.buy_orders.remove(&buyer);
+            // Applicants who were all able to apply stay so until one of them
+            // gains Work or a pending hire, or leaves the world.
+            let seen = (market.buy_orders.stamp(), world.humans.work_engaged());
+            if collected || *probed != Some(seen) {
+                #[cfg(test)]
+                {
+                    *probes += 1;
+                }
+                let ineligible = applicants.iter().filter(|&&id| {
+                    !world.humans.get(id).is_some_and(|human| {
+                        human.work.is_none() && human.bought.0.get(&job).is_none_or(Vec::is_empty)
+                    })
+                });
+                let stale: Vec<_> = stale
+                    .iter()
+                    .copied()
+                    .chain(ineligible.map(|&id| SoulID::Human(id)))
+                    .collect();
+                *probed = stale.is_empty().then_some(seen);
+                // Removing an order renews the stamp, so the next tick collects again.
+                for buyer in stale {
+                    market.buy_orders.remove(&buyer);
+                }
             }
         }
         let phase = periodic_tick(&resources.read::<Budget>(), tick);
@@ -1783,6 +1943,102 @@ mod tests {
 
     fn mk_ent(id: u64) -> CompanyID {
         CompanyID::from(slotmapd::KeyData::from_ffi(id))
+    }
+
+    fn applicants() -> (crate::tests::TestCtx, Vec<crate::world::HumanID>) {
+        use crate::map::Density;
+        use crate::souls::human::spawn_human;
+        use crate::souls::residence::{Residence, Residences};
+        use geom::vec3;
+        use prototypes::ResidencePrototypeID;
+
+        let mut ctx = crate::tests::TestCtx::new_fast();
+        ctx.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(500.0, 100.0, 0.0)]);
+        let house = ctx.build_house_near(vec2(150.0, 125.0));
+        ctx.g.write::<Residences>().by_building.insert(
+            house,
+            Residence {
+                prototype: ResidencePrototypeID::new("residence-low-l1"),
+                density: Density::Low,
+                level: 1,
+                capacity: 6,
+            },
+        );
+        let humans = (0..4)
+            .map(|_| spawn_human(&mut ctx.g, house).unwrap())
+            .collect();
+        ctx.g.world.reconcile_derived("test");
+        (ctx, humans)
+    }
+
+    fn prepare_jobs(ctx: &mut crate::tests::TestCtx) {
+        let job = ItemID::new("job-opening");
+        let (world, resources) = ctx.g.world_res();
+        let mut market = resources.write::<Market>();
+        market.prepare_job_matches(world, resources, job, prototypes::Tick(1));
+    }
+
+    fn applies(ctx: &crate::tests::TestCtx, human: crate::world::HumanID) -> bool {
+        ctx.g.read::<Market>().inner()[&ItemID::new("job-opening")]
+            .buy_order(SoulID::Human(human))
+            .is_some()
+    }
+
+    #[test]
+    fn scale_s2b_applicants_are_probed_only_when_one_could_have_changed() {
+        use crate::economy::{JobRosters, Trade, TradeTarget};
+        use crate::souls::desire::{Work, WorkKind};
+
+        let (mut ctx, h) = applicants();
+        let job = ItemID::new("job-opening");
+        let probes = |ctx: &crate::tests::TestCtx| ctx.g.read::<JobRosters>().probes;
+        assert!(h.iter().all(|&id| applies(&ctx, id)));
+        prepare_jobs(&mut ctx);
+        let first = probes(&ctx);
+        assert!(first > 0);
+
+        // Nothing about the applicants changed: nothing is probed.
+        prepare_jobs(&mut ctx);
+        ctx.g.world.edit_human(h[3], |human| human.trans.pos.x += 1.0);
+        prepare_jobs(&mut ctx);
+        assert_eq!(probes(&ctx), first);
+
+        // One gains Work: it leaves the applicants on that very pass.
+        let building = ctx.g.world.humans[h[0]].home.house;
+        ctx.g.world.edit_human(h[0], |human| {
+            human.work = Some(Work::new(building, WorkKind::Worker, 0.0))
+        });
+        prepare_jobs(&mut ctx);
+        assert!(!applies(&ctx, h[0]));
+        assert!(h[1..].iter().all(|&id| applies(&ctx, id)));
+
+        // One gets a pending hire.
+        let trade = Trade {
+            buyer: TradeTarget(SoulID::Human(h[1])),
+            seller: TradeTarget(SoulID::Human(h[2])),
+            qty: 1,
+            kind: job,
+            money_delta: prototypes::Money::ZERO,
+        };
+        ctx.g.world.edit_human(h[1], |human| {
+            human.bought.0.entry(job).or_default().push(trade)
+        });
+        prepare_jobs(&mut ctx);
+        assert!(!applies(&ctx, h[1]));
+        assert!(applies(&ctx, h[2]) && applies(&ctx, h[3]));
+
+        // One leaves the world.
+        <crate::world::HumanEnt as crate::world::Entity>::remove(&mut ctx.g.world, h[2]).unwrap();
+        prepare_jobs(&mut ctx);
+        assert!(!applies(&ctx, h[2]));
+        assert!(applies(&ctx, h[3]));
+
+        // And with nothing left to change, nothing is probed again.
+        prepare_jobs(&mut ctx);
+        let settled = probes(&ctx);
+        prepare_jobs(&mut ctx);
+        prepare_jobs(&mut ctx);
+        assert_eq!(probes(&ctx), settled);
     }
 
     #[test]

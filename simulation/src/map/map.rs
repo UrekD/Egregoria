@@ -158,12 +158,20 @@ impl PreparedSpecialBuilding {
 
 // Geometry is shared with the native renderer. A write detaches only the
 // affected store, so a published source can outlive the simulation boundary.
+// Every mutable access advances the revision, whether or not it changes anything,
+// so an unchanged revision proves the store is unchanged.
 #[derive(Clone, Default)]
-pub(crate) struct SharedGeometry<T>(Arc<T>);
+pub(crate) struct SharedGeometry<T>(Arc<T>, u64);
+
+impl<T> SharedGeometry<T> {
+    pub(crate) fn revision(&self) -> u64 {
+        self.1
+    }
+}
 
 impl<T> From<T> for SharedGeometry<T> {
     fn from(value: T) -> Self {
-        Self(Arc::new(value))
+        Self(Arc::new(value), 0)
     }
 }
 
@@ -183,6 +191,7 @@ impl<T> Deref for SharedGeometry<T> {
 
 impl<T: Clone> DerefMut for SharedGeometry<T> {
     fn deref_mut(&mut self) -> &mut T {
+        self.1 += 1;
         Arc::make_mut(&mut self.0)
     }
 }
@@ -420,6 +429,12 @@ impl Map {
             ruins: self.ruins.clone(),
             ..Self::empty()
         }, BTreeMap::new())
+    }
+
+    /// Advances whenever the buildings are borrowed mutably; unchanged means the
+    /// buildings are unchanged. Meaningful only together with `identity`.
+    pub(crate) fn buildings_revision(&self) -> u64 {
+        self.buildings.revision()
     }
 
     pub(crate) fn identity(&self) -> u64 {

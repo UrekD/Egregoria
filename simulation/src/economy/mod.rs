@@ -60,15 +60,19 @@ pub struct Bought(pub BTreeMap<ItemID, Vec<Trade>>);
 #[derive(Inspect, Debug, Default, Serialize, Deserialize)]
 pub struct Workers(pub Vec<HumanID>);
 
-/// Walking components of the current walking topology and the component each
-/// building door belongs to. Both are derived from the map and dropped together
-/// when its walking topology changes.
+/// Walking components of the current walking topology and the walking lane
+/// nearest to each building door. Both are derived from the map. The components
+/// are dropped when the walking topology changes; a door's lane is kept for as
+/// long as no edit can have given it a nearer lane.
 #[derive(Default)]
 pub(crate) struct WalkingComponents {
     /// `(map identity, walking topology generation)` of the cached values.
     key: Option<(u64, u64)>,
     labels: FastMap<LaneID, LaneID>,
     doors: FastMap<BuildingID, DoorComponent>,
+    /// The walking lanes at `key`, kept while `doors` holds entries that were
+    /// resolved against them.
+    lanes: Option<FastMap<LaneID, Box<[Vec3]>>>,
     /// Last residence whose door was resolved ahead of the demand sample.
     warm_cursor: Option<BuildingID>,
     /// Residence generation the running warm-up pass started at.
@@ -78,15 +82,18 @@ pub(crate) struct WalkingComponents {
     /// Door lookups that ran `Map::nearest_lane`.
     #[cfg(test)]
     pub(crate) door_scans: u64,
+    /// Lanes labelled by flood fills.
+    #[cfg(test)]
+    pub(crate) flooded_lanes: u64,
 }
 
-/// The walking lane nearest to a door, and that lane's component, for the door
-/// position the lookup ran at.
+/// The walking lane nearest to a door, and how near, for the door position the
+/// lookup ran at.
 #[derive(Clone, Copy)]
 pub(super) struct DoorComponent {
     pub(super) pos: Vec3,
     pub(super) lane: Option<LaneID>,
-    pub(super) component: Option<LaneID>,
+    pub(super) distance2: f32,
 }
 
 static NEXT_STAMP: AtomicU64 = AtomicU64::new(1);
@@ -167,8 +174,15 @@ pub(crate) struct JobRosters {
     orders: Option<u64>,
     applicants: Vec<HumanID>,
     stale: Vec<SoulID>,
-    /// Rosters whose every worker was seen holding `Work`, by company.
-    staffed: FastMap<CompanyID, Vec<HumanID>>,
+    /// Rosters whose every worker was seen holding `Work`, by company, with the
+    /// `HumanStorage::work_released` value they were seen at.
+    staffed: FastMap<CompanyID, (u64, Vec<HumanID>)>,
+    /// The job orders and `HumanStorage::work_engaged` value at which every
+    /// applicant was last seen able to apply.
+    probed: Option<(u64, u64)>,
+    /// Eligibility passes over the applicants.
+    #[cfg(test)]
+    pub(crate) probes: usize,
 }
 
 /// Whether two rosters hold the same workers in the same order. Rosters are
@@ -183,16 +197,19 @@ fn same_roster(a: &[HumanID], b: &[HumanID]) -> bool {
 }
 
 impl JobRosters {
-    /// Whether `roster` is exactly the roster whose workers were all seen holding `Work`.
-    pub(crate) fn is_staffed(&self, company: CompanyID, roster: &[HumanID]) -> bool {
-        self.staffed
-            .get(&company)
-            .is_some_and(|staffed| same_roster(staffed, roster))
+    /// Whether `roster` is exactly the roster whose workers were all seen holding
+    /// `Work`, and nobody has lost `Work` since (`released` is the current
+    /// `HumanStorage::work_released`).
+    pub(crate) fn is_staffed(&self, company: CompanyID, roster: &[HumanID], released: u64) -> bool {
+        self.staffed.get(&company).is_some_and(|(seen, staffed)| {
+            *seen == released && same_roster(staffed, roster)
+        })
     }
 
     /// Records that every worker on `roster` holds `Work`.
-    pub(crate) fn mark_staffed(&mut self, company: CompanyID, roster: &[HumanID]) {
-        let staffed = self.staffed.entry(company).or_default();
+    pub(crate) fn mark_staffed(&mut self, company: CompanyID, roster: &[HumanID], released: u64) {
+        let (seen, staffed) = self.staffed.entry(company).or_default();
+        *seen = released;
         staffed.clear();
         staffed.extend_from_slice(roster);
     }
@@ -245,6 +262,20 @@ impl EcoStats {
             .find(|(id, _)| *id == retail)
             .map_or(0, |(_, history)| history.past_ring_items.iter().sum())
     }
+}
+
+/// Resolves what the demand sample and the shoppers ask of the walking
+/// components, for a game that was just loaded.
+pub(crate) fn warm_walking_components(world: &World, resources: &Resources) {
+    let (Ok(residences), Ok(map)) = (
+        resources.try_read::<crate::souls::residence::Residences>(),
+        resources.try_read::<Map>(),
+    ) else {
+        return;
+    };
+    resources
+        .write::<WalkingComponents>()
+        .warm_all(world, &map, &residences);
 }
 
 pub fn market_update(world: &mut World, resources: &mut Resources) {

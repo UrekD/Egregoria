@@ -2456,6 +2456,10 @@ impl SimulationDeser {
             .map_err(|reason| corrupt(format!("Invalid land frontage: {reason:?}")))?;
         crate::souls::lifecycle::restore_company_departures(&mut sim);
         sim.world.reconcile_derived("after resource decode");
+        {
+            let (world, resources) = sim.world_res();
+            crate::economy::warm_walking_components(world, resources);
+        }
 
         log::info!(
             "took {}s to deserialize in total",
