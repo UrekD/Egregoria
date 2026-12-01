@@ -39,7 +39,7 @@ use simulation::transportation::{
 use simulation::utils::scheduler::SeqSchedule;
 use simulation::world_command::WorldCommand;
 use simulation::{FreightStationID, HumanID, TrainID, VehicleEnt, VehicleID};
-use simulation::{PopulationScale, SavePhase, Simulation, SlotId, SnapshotRevision, SoulID};
+use simulation::{SavePhase, Simulation, SlotId, SnapshotRevision, SoulID};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
@@ -62,13 +62,6 @@ const MIN_OPENING_POPULATION: u64 = 2500;
 const MIN_BASKETS_FILLED_PERCENT: u128 = 94;
 const MIN_EMPLOYED_PERCENT: u128 = 75;
 const MAX_SCHOOLS: usize = 22;
-/// Residents the opening cohorts are sized for, counted in planned housing slots. A tower holds its
-/// full residents at 1:1, so cohorts are bounded by slots and not by how many parcels they paint.
-const OPENING_RESIDENTS: u32 = 3_000;
-/// Planned housing slots for the intake frontage that staffs the first hiring.
-const INTAKE_RESIDENTS: u32 = 250;
-/// Planned housing slots of the infill reserves, which the infill trial builds on top of the town.
-const INFILL_RESIDENTS: u32 = 600;
 const MAX_STANDING_MINUTES: u64 = 120;
 
 #[derive(Serialize)]
@@ -1298,8 +1291,7 @@ fn place_civic_sites(
                         })
                         .map(|home| home.capacity)
                         .max()
-                        .unwrap_or(0)
-                        .max(parcel.capacity)
+                        .unwrap_or(parcel.capacity)
                 } else {
                     0
                 };
@@ -1497,8 +1489,6 @@ fn commission_intake_frontage(
         });
         let mut housing = Vec::new();
         take_parcels(&map, "west", &mut candidates, downtown_cells().0, 12, &mut housing)?;
-        size_parcels(&map, sim.population_scale(), &mut housing);
-        trim_housing(&mut housing, 0, 0, INTAKE_RESIDENTS);
         housing
     };
     paint(sim, housing.iter())?;
@@ -1524,11 +1514,8 @@ fn plan_parcels(
     use Density::{High, Low, Medium};
     use ZoneKind::{Commercial, Industrial, Residential};
     let map = sim.map();
-    let scale = sim.population_scale();
     let wet = map.environment().has_water_configuration();
     let profiled_housing = wet && ResidencePrototype::iter().any(|home| home.massing.is_some());
-    let planned_houses: usize = cohorts.iter().map(|cohort| cohort.houses).sum();
-    let planned_infill: usize = cohorts.iter().filter(|cohort| cohort.houses > 0).map(|cohort| cohort.infill).sum();
     let rings = blocks(&plan.graph);
     let (high_house, high_shop) = downtown_cells();
     let medium_house = ZoneCell {
@@ -1576,7 +1563,6 @@ fn plan_parcels(
                 .total_cmp(&b.shape.center().distance2(reserve_anchor))
                 .then_with(|| a.id.cmp(&b.id))
         });
-        let reserves_base = reserves.len();
         let reserve_count = cohort.infill;
         let reserve_cell = if cohort.houses > 0 {
             neighbourhood_house
@@ -1778,11 +1764,6 @@ fn plan_parcels(
             &mut painted,
         )?;
         if cohort.houses > 0 {
-            // Cap the cohort's housing by the slots it plans. Drop the farthest parcels first and
-            // never one that was already open.
-            size_parcels(&map, scale, &mut painted[base..]);
-            let budget = (u64::from(OPENING_RESIDENTS) * cohort.houses as u64 / planned_houses as u64) as u32;
-            trim_housing(&mut painted, base, base + already_open, budget);
             let workshop = ZoneCell {
                 kind: Industrial,
                 density: Medium,
@@ -1839,10 +1820,6 @@ fn plan_parcels(
                 )?;
             }
         }
-        // The infill trial builds the reserves on top of the town: bound their homes by slots too.
-        size_parcels(&map, scale, &mut reserves[reserves_base..]);
-        let infill_budget = (u64::from(INFILL_RESIDENTS) * cohort.infill as u64 / planned_infill as u64) as u32;
-        trim_housing(&mut reserves, reserves_base, reserves_base, infill_budget);
         let mut counts = BTreeMap::new();
         for parcel in &painted[base..] {
             if let Some(block) = parcel.block {
@@ -1856,46 +1833,7 @@ fn plan_parcels(
             ));
         }
     }
-    size_parcels(&map, scale, &mut painted);
-    size_parcels(&map, scale, &mut reserves);
     Ok((painted, reserves))
-}
-
-/// Replace each parcel's prototype capacity and workers with the slots its site plans at `scale`.
-fn size_parcels(map: &Map, scale: PopulationScale, parcels: &mut [Parcel]) {
-    for parcel in parcels {
-        let Some(lot) = map.get(parcel.lot) else {
-            continue;
-        };
-        let Ok(site) = check_growable_lot(map, lot, parcel.zoning) else {
-            continue;
-        };
-        let slots = site.planned_slots(scale);
-        if site.home.is_some() {
-            parcel.capacity = slots;
-        } else if site.company.is_some() {
-            parcel.workers = slots;
-        }
-    }
-}
-
-/// Remove residential parcels from the back, after the first `keep`, until those from `first` on
-/// plan at most `budget` housing slots.
-fn trim_housing(parcels: &mut Vec<Parcel>, first: usize, keep: usize, budget: u32) {
-    let mut slots: u32 = parcels[first..]
-        .iter()
-        .filter(|parcel| parcel.zoning.kind == ZoneKind::Residential)
-        .map(|parcel| parcel.capacity)
-        .sum();
-    while slots > budget {
-        let Some(last) = parcels[keep..]
-            .iter()
-            .rposition(|parcel| parcel.zoning.kind == ZoneKind::Residential)
-        else {
-            break;
-        };
-        slots -= parcels.remove(keep + last).capacity;
-    }
 }
 
 fn take_parcels(
@@ -2877,11 +2815,9 @@ fn verify_infill(
             let site = check_growable_lot(&map, lot, parcel.zoning)
                 .map_err(|error| format!("infill {:?}: {error:?}", parcel.lot))?;
             let (power, water) = if let Some(home) = site.home {
-                // Home loads follow planned slots, not the prototype's capacity.
-                let slots = f64::from(parcel.capacity.max(home.capacity)) / f64::from(home.capacity.max(1));
                 (
-                    (home.power_consumption.map_or(100, |power| power.0) as f64 * slots) as i64,
-                    home.water_consumption.map(|water| (f64::from(water) * slots) as f32),
+                    home.power_consumption.map_or(100, |power| power.0),
+                    home.water_consumption,
                 )
             } else {
                 let company = site.company.ok_or("missing infill prototype")?;
@@ -5056,97 +4992,6 @@ mod tests {
         assert_eq!(restored.parent, road);
         assert_eq!(restored.shape.corners, parcel.footprint.corners);
         assert!(parcel.building.is_none());
-    }
-
-    fn parcel(zoning: ZoneCell, capacity: u32, workers: u32) -> Parcel {
-        Parcel {
-            lot: LotID::default(),
-            road: RoadID::default(),
-            district: "south",
-            block: None,
-            footprint: OBB::new(Vec2::ZERO, Vec2::X, 1.0, 1.0),
-            zoning,
-            capacity,
-            workers,
-            building: None,
-        }
-    }
-
-    #[test]
-    fn towercap_trim_housing_drops_the_farthest_homes_and_keeps_the_opened_ones() {
-        let home = ZoneCell { kind: ZoneKind::Residential, density: Density::High };
-        let shop = ZoneCell { kind: ZoneKind::Commercial, density: Density::Medium };
-        let list = || vec![
-            parcel(home, 100, 0),
-            parcel(shop, 0, 40),
-            parcel(home, 120, 0),
-            parcel(home, 90, 0),
-            parcel(home, 50, 0),
-        ];
-        let slots = |parcels: &[Parcel]| parcels.iter().map(|p| p.capacity).sum::<u32>();
-        // 360 planned slots against 250: the last two homes go and the shop stays.
-        let mut parcels = list();
-        trim_housing(&mut parcels, 0, 1, 250);
-        assert_eq!(slots(&parcels), 220);
-        assert_eq!(parcels.len(), 3);
-        assert_eq!(parcels[1].workers, 40);
-        // Parcels before `keep` stay however large they are.
-        let mut parcels = list();
-        trim_housing(&mut parcels, 0, 2, 0);
-        assert_eq!(parcels.len(), 2);
-        assert_eq!(slots(&parcels), 100);
-        // Within the budget nothing is dropped.
-        let mut parcels = list();
-        trim_housing(&mut parcels, 0, 0, 360);
-        assert_eq!(parcels.len(), 5);
-    }
-
-    #[test]
-    fn towercap_trim_housing_counts_only_the_parcels_from_first() {
-        let home = ZoneCell { kind: ZoneKind::Residential, density: Density::High };
-        // An earlier cohort's 300 slots do not count against this cohort's budget of 150.
-        let mut parcels = vec![parcel(home, 300, 0), parcel(home, 100, 0), parcel(home, 100, 0)];
-        trim_housing(&mut parcels, 1, 1, 150);
-        assert_eq!(parcels.iter().map(|p| p.capacity).collect::<Vec<_>>(), [300, 100]);
-    }
-
-    #[test]
-    fn towercap_parcels_are_sized_by_planned_slots_not_prototype_capacity() {
-        use simulation::PopulationScale;
-        crate::ensure_repo_root_cwd();
-        simulation::init::init();
-        let sim = Simulation::new_authored_flat(1, 1).unwrap();
-        let mut map = sim.write::<Map>();
-        let (_, road) = map
-            .make_connection(
-                MapProject::ground(Vec3::new(40.0, 80.0, 0.0)),
-                MapProject::ground(Vec3::new(340.0, 80.0, 0.0)),
-                None,
-                &LanePatternBuilder::new().build(),
-            )
-            .unwrap();
-        let zoning = ZoneCell { kind: ZoneKind::Residential, density: Density::High };
-        let lot = map
-            .lots()
-            .values()
-            .find(|lot| lot.parent == road && check_growable_lot(&map, lot, zoning).is_ok())
-            .unwrap();
-        let site = check_growable_lot(&map, lot, zoning).unwrap();
-        let nominal = site.home.unwrap().capacity;
-        for ppa in [1, 8] {
-            let scale = PopulationScale::try_new(ppa).unwrap();
-            let mut parcels = vec![Parcel { capacity: nominal, ..parcel(zoning, nominal, 0) }];
-            parcels[0].lot = lot.id;
-            parcels[0].road = road;
-            size_parcels(&map, scale, &mut parcels);
-            assert_eq!(parcels[0].capacity, site.planned_slots(scale), "1:{ppa}");
-        }
-        // At 1:1 a tower plans many times its prototype capacity.
-        let mut parcels = vec![parcel(zoning, nominal, 0)];
-        parcels[0].lot = lot.id;
-        parcels[0].road = road;
-        size_parcels(&map, PopulationScale::REALISTIC, &mut parcels);
-        assert!(parcels[0].capacity >= 4 * nominal, "{} against {nominal}", parcels[0].capacity);
     }
 
     #[test]
