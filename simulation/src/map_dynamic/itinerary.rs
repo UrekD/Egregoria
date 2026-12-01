@@ -15,7 +15,7 @@ use crate::transportation::{
     VehicleKind,
 };
 use crate::utils::resources::Resources;
-use crate::world::TrainID;
+use crate::world::{TrainID, VehicleWork};
 use crate::{HumanWork, World};
 use egui_inspect::egui::Ui;
 use egui_inspect::{Inspect, InspectArgs};
@@ -1818,6 +1818,7 @@ fn update_itineraries<const DRIVEWAYS: bool>(
     let timing = sweeps && resources.read::<FireWorkTiming>().enabled;
     let mut sweep_elapsed = std::time::Duration::ZERO;
     let mut junction_frame = if map.has_junction_controller() {
+        world.reconcile_derived("junction admission");
         let mut grid = resources.write::<TransportGrid>();
         grid.refresh_admission_colliders(world);
         let incidents = (fleet.has_outbound()
@@ -2003,12 +2004,14 @@ fn update_itineraries<const DRIVEWAYS: bool>(
             _ => {}
         }
     });
-    for (id, vehicle) in world.vehicles.iter_mut() {
+    // Inert itineraries only matter to the traversal index, which sees every vehicle.
+    let visit_inert = observed.is_some();
+    let mut step = |id: crate::VehicleID, vehicle: &mut crate::VehicleEnt| {
         if vehicle.it.is_inert() {
             if let Some(index) = &mut observed {
                 index.record(map, TraversalOwner::Vehicle(id), &vehicle.it);
             }
-            continue;
+            return;
         }
         let kind = match vehicle.vehicle.kind {
             VehicleKind::Car => RoadUserKind::Car,
@@ -2046,6 +2049,11 @@ fn update_itineraries<const DRIVEWAYS: bool>(
         if let Some(index) = &mut observed {
             index.record(map, TraversalOwner::Vehicle(id), &vehicle.it);
         }
+    };
+    if visit_inert {
+        world.vehicles.edit_each(|id, vehicle| step(id, vehicle));
+    } else {
+        world.vehicles.edit_active(VehicleWork::Moving, |id, vehicle| step(id, vehicle));
     }
 
     let reservations = resources.read::<TrainReservations>();

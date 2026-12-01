@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Debug, Formatter};
 use std::ops::Deref;
+use std::sync::OnceLock;
 
 use flat_spatial::grid::GridHandle;
 use serde::{Deserialize, Serialize};
@@ -13,7 +14,7 @@ pub use vehicle::*;
 use crate::map::{BuildingID, Map, Traversable, TraverseDirection, TraverseKind};
 use crate::map_dynamic::Itinerary;
 use crate::utils::resources::Resources;
-use crate::world::{HumanID, TrainID, VehicleID};
+use crate::world::{HumanID, HumanWork, TrainID, VehicleID, VehicleWork};
 use crate::{Simulation, World};
 use common::FastMap;
 
@@ -113,10 +114,12 @@ fn positions_may_be_pending() -> bool {
     true
 }
 
+/// The colliders owned by one kind of entity, as of the last synchronization.
 struct ActiveColliders<I> {
+    /// A collider was inserted since the last synchronization.
     refresh: bool,
     entries: Vec<(I, Transporter)>,
-    by_handle: FastMap<GridHandle, I>,
+    by_handle: OnceLock<FastMap<GridHandle, I>>,
 }
 
 impl<I> Default for ActiveColliders<I> {
@@ -124,23 +127,41 @@ impl<I> Default for ActiveColliders<I> {
         Self {
             refresh: true,
             entries: Vec::new(),
-            by_handle: FastMap::default(),
+            by_handle: OnceLock::new(),
         }
     }
 }
 
 impl<I: Copy> ActiveColliders<I> {
-    fn refresh_from(&mut self, entries: impl Iterator<Item = (I, Transporter)>) {
-        if std::mem::take(&mut self.refresh) {
-            self.entries.clear();
-            self.entries.extend(entries);
-            self.by_handle.clear();
-            self.by_handle.extend(
+    fn replace_entries(&mut self, entries: impl Iterator<Item = (I, Transporter)>) {
+        self.entries.clear();
+        self.entries.extend(entries);
+        self.by_handle = OnceLock::new();
+        self.refresh = false;
+    }
+
+    fn owner(&self, handle: GridHandle) -> Option<I> {
+        self.by_handle
+            .get_or_init(|| {
                 self.entries
                     .iter()
-                    .map(|&(owner, collider)| (collider.0, owner)),
-            );
+                    .map(|&(owner, collider)| (collider.0, owner))
+                    .collect()
+            })
+            .get(&handle)
+            .copied()
+    }
+
+    fn forget(&mut self, handle: GridHandle) {
+        if let Some(by_handle) = self.by_handle.get_mut() {
+            by_handle.remove(&handle);
         }
+    }
+
+    fn clear(&mut self) {
+        self.refresh = true;
+        self.entries.clear();
+        self.by_handle = OnceLock::new();
     }
 }
 
@@ -212,10 +233,8 @@ impl TransportGrid {
     }
 
     pub fn clear(&mut self) -> impl Iterator<Item = (Vec2, TransportState)> {
-        self.humans.refresh = true;
-        self.vehicles.refresh = true;
-        self.humans.by_handle.clear();
-        self.vehicles.by_handle.clear();
+        self.humans.clear();
+        self.vehicles.clear();
         self.traversal_users = self
             .traversal_users
             .as_ref()
@@ -235,8 +254,8 @@ impl TransportGrid {
     }
 
     fn forget_collider(&mut self, handle: GridHandle) {
-        self.humans.by_handle.remove(&handle);
-        self.vehicles.by_handle.remove(&handle);
+        self.humans.forget(handle);
+        self.vehicles.forget(handle);
     }
 
     /// Looks up a generation-bearing handle at the last collider synchronization.
@@ -250,9 +269,7 @@ impl TransportGrid {
                     return ColliderOwnerLookup::Deferred;
                 }
                 self.vehicles
-                    .by_handle
-                    .get(&collider)
-                    .copied()
+                    .owner(collider)
                     .filter(|&id| {
                         world
                             .vehicles
@@ -266,9 +283,7 @@ impl TransportGrid {
                     return ColliderOwnerLookup::Deferred;
                 }
                 self.humans
-                    .by_handle
-                    .get(&collider)
-                    .copied()
+                    .owner(collider)
                     .filter(|&id| {
                         world
                             .humans
@@ -347,6 +362,8 @@ impl TransportGrid {
         }
     }
 
+    /// Rebuilds the owner lists from the world and copies each owner's state
+    /// into its collider. Only entities that own a collider are visited.
     fn synchronize_owners(&mut self, world: &World) {
         let Self {
             grid,
@@ -355,25 +372,32 @@ impl TransportGrid {
             pending_positions,
             ..
         } = self;
-        vehicles.refresh_from(
-            world
-                .vehicles
-                .iter()
-                .filter_map(|(id, v)| Some((id, v.collider?))),
-        );
-        humans.refresh_from(
-            world
-                .humans
-                .iter()
-                .filter_map(|(id, h)| Some((id, h.collider?))),
-        );
+        match world.vehicles.settled_active(VehicleWork::Collider) {
+            Some(ids) => vehicles.replace_entries(
+                ids.filter_map(|id| Some((id, world.vehicles.get(id)?.collider?))),
+            ),
+            None => vehicles.replace_entries(
+                world
+                    .vehicles
+                    .iter()
+                    .filter_map(|(id, v)| Some((id, v.collider?))),
+            ),
+        }
+        match world.humans.settled_active(HumanWork::Collider) {
+            Some(ids) => humans.replace_entries(
+                ids.filter_map(|id| Some((id, world.humans.get(id)?.collider?))),
+            ),
+            None => humans.replace_entries(
+                world
+                    .humans
+                    .iter()
+                    .filter_map(|(id, h)| Some((id, h.collider?))),
+            ),
+        }
 
-        // Cell maintenance sorts relocations by handle independently of the owner index.
-        vehicles.entries.retain(|&(id, coll)| {
-            let Some(v) = world.vehicles.get(id).filter(|v| v.collider == Some(coll)) else {
-                vehicles.by_handle.remove(&coll.0);
-                return false;
-            };
+        // Cell maintenance sorts relocations by handle independently of the owner order.
+        for &(id, coll) in &vehicles.entries {
+            let v = &world.vehicles[id];
             synchronize_collider(
                 grid,
                 coll,
@@ -382,16 +406,11 @@ impl TransportGrid {
                 Some(v.vehicle.flag),
                 *pending_positions,
             );
-            true
-        });
-        humans.entries.retain(|&(id, coll)| {
-            let Some(h) = world.humans.get(id).filter(|h| h.collider == Some(coll)) else {
-                humans.by_handle.remove(&coll.0);
-                return false;
-            };
+        }
+        for &(id, coll) in &humans.entries {
+            let h = &world.humans[id];
             synchronize_collider(grid, coll, &h.trans, &h.speed, None, *pending_positions);
-            true
-        });
+        }
     }
 }
 
@@ -510,21 +529,9 @@ impl Transporter {
 
 pub fn transport_grid_synchronize(world: &mut World, resources: &mut Resources) {
     profiling::scope!("physics::transport_grid_synchronize");
+    world.reconcile_derived("transport grid synchronize");
     let mut transport_grid = resources.write::<TransportGrid>();
-
-    let freshly_indexed = transport_grid.humans.refresh && transport_grid.vehicles.refresh;
     transport_grid.synchronize_owners(world);
-    // Replacing a world can reassign existing handles without an insert. After
-    // pruning, every unaccounted handle may have an owner in the new world.
-    if !freshly_indexed
-        && transport_grid.humans.entries.len() + transport_grid.vehicles.entries.len()
-            != transport_grid.len()
-    {
-        transport_grid.humans.refresh = true;
-        transport_grid.vehicles.refresh = true;
-        transport_grid.synchronize_owners(world);
-    }
-
     transport_grid.maintain_deterministic();
 }
 
@@ -554,5 +561,153 @@ fn synchronize_collider(
     }
     if pending_positions || !same(pos.x, trans.pos.x) || !same(pos.y, trans.pos.y) {
         grid.set_position(collider.0, trans.pos.xy());
+    }
+}
+
+#[cfg(test)]
+mod owner_sync_tests {
+    use super::*;
+    use crate::souls::human::spawn_human;
+    use crate::tests::TestCtx;
+    use geom::{vec2, vec3, Vec3};
+
+    fn scanned_vehicles(world: &World) -> Vec<(VehicleID, Transporter)> {
+        world
+            .vehicles
+            .iter()
+            .filter_map(|(id, v)| Some((id, v.collider?)))
+            .collect()
+    }
+
+    fn scanned_humans(world: &World) -> Vec<(HumanID, Transporter)> {
+        world
+            .humans
+            .iter()
+            .filter_map(|(id, h)| Some((id, h.collider?)))
+            .collect()
+    }
+
+    fn assert_owners_match_a_scan(sim: &Simulation, step: &str) {
+        let grid = sim.read::<TransportGrid>();
+        assert_eq!(grid.vehicles.entries, scanned_vehicles(sim.world()), "{step}");
+        assert_eq!(grid.humans.entries, scanned_humans(sim.world()), "{step}");
+    }
+
+    fn synchronize(sim: &mut Simulation) {
+        let (world, resources) = sim.world_res();
+        transport_grid_synchronize(world, resources);
+    }
+
+    fn give_collider(sim: &mut Simulation, human: HumanID, pos: Vec3) -> Transporter {
+        let collider = put_pedestrian_in_transport_grid(&mut sim.write::<TransportGrid>(), pos);
+        sim.world.edit_human(human, |human| {
+            human.trans.pos = pos;
+            human.location = Location::Outside;
+            human.collider = Some(collider);
+        });
+        collider
+    }
+
+    #[test]
+    fn s4_owner_lists_follow_the_world_without_a_rescan() {
+        let mut ctx = TestCtx::new();
+        ctx.build_roads(&[vec3(70.0, 180.0, 0.0), vec3(470.0, 180.0, 0.0)]);
+        let house = ctx.build_house_near(vec2(270.0, 200.0));
+        let sim = &mut ctx.g;
+        let walker = spawn_human(sim, house).unwrap();
+        let sitter = spawn_human(sim, house).unwrap();
+        let car = spawn_driving_vehicle(
+            sim,
+            VehicleKind::Car,
+            Transform::new_dir(vec3(150.0, 180.0, 0.0), Vec3::X),
+        )
+        .unwrap();
+        let first = give_collider(sim, walker, vec3(200.0, 190.0, 0.0));
+        synchronize(sim);
+        assert_owners_match_a_scan(sim, "initial");
+        assert_eq!(sim.read::<TransportGrid>().humans.entries, [(walker, first)]);
+
+        // Colliders inserted after a synchronization have no owner until the next one.
+        let second = give_collider(sim, sitter, vec3(210.0, 190.0, 0.0));
+        let other = spawn_driving_vehicle(
+            sim,
+            VehicleKind::Car,
+            Transform::new_dir(vec3(250.0, 180.0, 0.0), Vec3::X),
+        )
+        .unwrap();
+        let other_collider = sim.world.vehicles[other].collider.unwrap();
+        {
+            let (world, grid) = (sim.world(), sim.read::<TransportGrid>());
+            assert_eq!(
+                grid.collider_owner(world, second.0),
+                ColliderOwnerLookup::Deferred
+            );
+            assert_eq!(
+                grid.collider_owner(world, other_collider.0),
+                ColliderOwnerLookup::Deferred
+            );
+        }
+        synchronize(sim);
+        assert_owners_match_a_scan(sim, "after inserts");
+        {
+            let (world, grid) = (sim.world(), sim.read::<TransportGrid>());
+            assert_eq!(
+                grid.collider_owner(world, second.0),
+                ColliderOwnerLookup::Owned(TraversalOwner::Human(sitter))
+            );
+            assert_eq!(
+                grid.collider_owner(world, other_collider.0),
+                ColliderOwnerLookup::Owned(TraversalOwner::Vehicle(other))
+            );
+        }
+
+        // State and position reach the collider on the next synchronization.
+        sim.world.vehicles[car].trans.pos = vec3(160.0, 181.0, 0.0);
+        sim.world.vehicles[car].speed.0 = 3.0;
+        let car_collider = sim.world.vehicles[car].collider.unwrap();
+        synchronize(sim);
+        {
+            let grid = sim.read::<TransportGrid>();
+            let (pos, state) = grid.get(car_collider.0).unwrap();
+            assert_eq!((pos, state.speed), (vec2(160.0, 181.0), 3.0));
+        }
+
+        // A collider the world no longer claims leaves the owner lists.
+        sim.world.edit_human(sitter, |human| human.collider = None);
+        sim.write::<TransportGrid>().remove_maintain(second.0);
+        sim.world.vehicles.remove(other);
+        sim.write::<TransportGrid>().remove_maintain(other_collider.0);
+        synchronize(sim);
+        assert_owners_match_a_scan(sim, "after removals");
+        assert_eq!(sim.read::<TransportGrid>().humans.entries, [(walker, first)]);
+    }
+
+    #[test]
+    fn s4_owner_lists_fall_back_to_a_scan_when_the_index_is_stale() {
+        let mut ctx = TestCtx::new();
+        ctx.build_roads(&[vec3(70.0, 180.0, 0.0), vec3(470.0, 180.0, 0.0)]);
+        let house = ctx.build_house_near(vec2(270.0, 200.0));
+        let sim = &mut ctx.g;
+        let walker = spawn_human(sim, house).unwrap();
+        give_collider(sim, walker, vec3(200.0, 190.0, 0.0));
+        let cars: Vec<_> = [100.0, 150.0, 200.0]
+            .into_iter()
+            .map(|x| {
+                spawn_driving_vehicle(
+                    sim,
+                    VehicleKind::Car,
+                    Transform::new_dir(vec3(x, 180.0, 0.0), Vec3::X),
+                )
+                .unwrap()
+            })
+            .collect();
+        // Untracked mutable access leaves the sets stale until they are rebuilt.
+        sim.world.vehicles.values_mut().for_each(|v| v.speed.0 = 1.0);
+        sim.world.vehicles.get_mut(cars[1]).unwrap().collider = None;
+        assert!(sim.world().vehicles.settled_active(VehicleWork::Collider).is_none());
+        let (world, resources) = sim.world_res();
+        resources.write::<TransportGrid>().synchronize_owners(world);
+        assert_owners_match_a_scan(sim, "stale index");
+        assert_eq!(sim.read::<TransportGrid>().vehicles.entries.len(), 2);
     }
 }

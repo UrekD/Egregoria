@@ -9,7 +9,7 @@ use crate::transportation::{
 };
 use crate::transportation::{Vehicle, VehicleState, TIME_TO_PARK};
 use crate::utils::resources::Resources;
-use crate::world::{VehicleEnt, VehicleID};
+use crate::world::{VehicleEnt, VehicleID, VehicleWork};
 use crate::ParCommandBuffer;
 use crate::World;
 use flat_spatial::grid::GridHandle;
@@ -179,13 +179,14 @@ pub fn vehicle_decision_system(world: &mut World, resources: &mut Resources) {
         0
     };
 
-    for (id, entity) in world.vehicles.iter_mut() {
+    world.vehicles.edit_active(VehicleWork::Collider, |id, entity| {
+        let entity = &mut **entity;
         let Some(collider) = entity.collider else {
-            continue;
+            return;
         };
         if sweeps && !parking_step_clear(&fleet, map, id, entity, 0.0, timing.then_some(&mut elapsed)) {
             entity.speed.0 = 0.0;
-            continue;
+            return;
         }
         let traversal = observing
             .then(|| entity.it.get_travers().copied())
@@ -217,7 +218,7 @@ pub fn vehicle_decision_system(world: &mut World, resources: &mut Resources) {
                 &collider,
             );
         }
-    }
+    });
     if timing {
         resources.write::<FireWorkTiming>().movement += elapsed;
     }
@@ -312,7 +313,7 @@ pub fn vehicle_state_update_system(world: &mut World, resources: &mut Resources)
     }
     recently_parked.clear();
 
-    world.vehicles.iter_mut().for_each(|(ent, v)| {
+    let mut step = |ent: VehicleID, v: &mut VehicleEnt| {
         if !changed && matches!(v.vehicle.state, VehicleState::Parked(_)) {
             return;
         }
@@ -356,7 +357,13 @@ pub fn vehicle_state_update_system(world: &mut World, resources: &mut Resources)
         if was_parking && matches!(v.vehicle.state, VehicleState::Parked(_)) {
             recently_parked.push(ent);
         }
-    });
+    };
+    if changed {
+        world.vehicles.edit_each(|ent, v| step(ent, v));
+    } else {
+        // Parked vehicles have nothing to update until the map changes.
+        world.vehicles.edit_active(VehicleWork::Unparked, |ent, v| step(ent, v));
+    }
     if timing {
         resources.write::<FireWorkTiming>().movement += elapsed;
     }
