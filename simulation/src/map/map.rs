@@ -2,7 +2,6 @@ use super::height_override::{ConstructionCut, CutHeights};
 use super::terrain::TERRAIN_CHUNK_RESOLUTION;
 use crate::map::electricity_cache::ElectricityCache;
 use crate::map::pathfinding::WalkingRoutes;
-use crate::map::procgen::gen_exterior_house;
 use crate::map::reachability::DrivingReachability;
 use crate::map::{
     Building, BuildingID, BuildingKind, ConnectionError, ConnectionOutcome, CrossingEndpoint,
@@ -3191,25 +3190,17 @@ impl Map {
             .filter(|origin| origin.growable)
     }
 
-    pub(crate) fn regenerate_house_mesh(&mut self, id: BuildingID, level: u8) {
+    pub(crate) fn scale_house_mesh(&mut self, id: BuildingID, previous_level: u8, level: u8) {
         let building = &mut self.buildings[id];
-        let center = building.obb.center();
-        let edge = building.obb.corners[1] - building.obb.corners[0];
-        let seed = common::rand::rand2(center.x, center.y).to_bits();
-        let (mut mesh, _) = gen_exterior_house(edge.mag(), u64::from(seed));
-        let axis = edge.normalize();
-        let height_scale = 1.25_f32.powi(i32::from(level) - 1);
-        for (face, _) in &mut mesh.faces {
+        let base = building.height;
+        let height_scale = 1.25_f32.powi(i32::from(level) - i32::from(previous_level));
+        // The last face is the saved walkway to the road-facing edge.
+        let exterior_len = building.mesh.faces.len().saturating_sub(1);
+        for (face, _) in &mut building.mesh.faces[..exterior_len] {
             for vertex in face {
-                vertex.z *= height_scale;
-                *vertex = vertex.rotate_z(axis) + center.z(building.height);
+                vertex.z = base + (vertex.z - base) * height_scale;
             }
         }
-        // The last face is the existing walkway to the road-facing edge.
-        if let Some(walkway) = building.mesh.faces.pop() {
-            mesh.faces.push(walkway);
-        }
-        building.mesh = mesh;
         queue_construction_cut(
             &mut self.pending_construction_cuts,
             &self.environment,

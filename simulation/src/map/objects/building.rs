@@ -1,5 +1,5 @@
 use crate::map::import::growable_shell::FrozenGrowableShell;
-use crate::map::procgen::{gen_exterior_farm, gen_exterior_house, ColoredMesh};
+use crate::map::procgen::{gen_exterior_farm, gen_exterior_house, valid_house_size, ColoredMesh};
 use crate::map::{
     Buildings, ElectricityCache, Environment, LanePattern, RoadID, Roads, SpatialMap, ZoneCell,
     ZoneKind,
@@ -358,7 +358,8 @@ impl Building {
             && match gen {
                 BuildingGen::CenteredDoor { vertical_factor } => vertical_factor.is_finite(),
                 BuildingGen::NoWalkway { door_pos } => door_pos.is_finite(),
-                BuildingGen::House | BuildingGen::Farm => true,
+                BuildingGen::House => valid_house_size(obb.axis()[0].mag()),
+                BuildingGen::Farm => true,
             }
     }
 
@@ -517,6 +518,13 @@ impl Building {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scalemem_rejects_a_collapsing_house_footprint() {
+        let obb = OBB::new(Vec2::ZERO, Vec2::X, 20.0, 1e-8);
+        assert!(!Building::valid_footprint(&obb, BuildingGen::House));
+        assert!(Building::valid_footprint(&obb, BuildingGen::Farm));
+    }
 
     #[test]
     fn rectangular_farm_exteriors_follow_the_front_edge_and_fit_the_lot() {

@@ -13,6 +13,7 @@ use std::sync::Arc;
 // Captures share the old blocks. Recording after a capture copies at most
 // one partial block. Playback flattens once to keep its borrowed batch API.
 const REPLAY_BLOCK_LEN: usize = 256;
+const PRE_ROOF_REPLAY_VERSION: &str = "0.15.0+commands.8";
 
 #[derive(Debug, Clone)]
 struct ReplayLog<T> {
@@ -207,7 +208,7 @@ impl Default for Replay {
 }
 
 impl Replay {
-    /// Whether loading the city discarded an embedded recording from P6.
+    /// Whether loading the city discarded an incompatible embedded recording.
     pub fn obsolete_recording_discarded(&self) -> bool {
         self.obsolete_recording_discarded
     }
@@ -481,15 +482,19 @@ impl ReplayHeader {
     fn decode(bytes: &[u8]) -> Result<Self, SaveLoadError> {
         // Read the header before decoding commands, regardless of JSON field order.
         let header: Self = JSON::decode(bytes).map_err(replay_corrupt)?;
-        if header.version != replay_version() {
-            let version = header.version;
+        header.check_version()
+    }
+
+    fn check_version(self) -> Result<Self, SaveLoadError> {
+        if self.version != replay_version() {
+            let version = self.version;
             return Err(if crate::compatible_save_version(replay_release(&version)) {
                 SaveLoadError::IncompatibleReplay { version }
             } else {
                 SaveLoadError::Incompatible { version }
             });
         }
-        Ok(header)
+        Ok(self)
     }
 }
 
@@ -497,7 +502,20 @@ impl ReplayJson {
     pub(crate) const RESOURCE_NAME: &'static str = "replay";
 
     pub(crate) fn decode_snapshot(bytes: &[u8]) -> io::Result<Replay> {
-        let header = ReplayHeader::decode(bytes).map_err(replay_decode_error)?;
+        let header: ReplayHeader = JSON::decode(bytes)?;
+        if header.version == PRE_ROOF_REPLAY_VERSION {
+            let legacy: LegacySnapshotReplay = JSON::decode(bytes)?;
+            let discarded = legacy.enabled || legacy.commands || legacy.timeline.is_some();
+            if discarded || header.registry.is_some() {
+                crate::check_prototype_registry(header.registry).map_err(replay_decode_error)?;
+            }
+            return Ok(Replay {
+                obsolete_recording_discarded: discarded,
+                migrated_city: discarded,
+                ..Replay::default()
+            });
+        }
+        let header = header.check_version().map_err(replay_decode_error)?;
         if header.enabled || header.registry.is_some() {
             crate::check_prototype_registry(header.registry).map_err(replay_decode_error)?;
         }
@@ -1016,7 +1034,7 @@ fn p7_snapshot_discards_active_or_nonempty_p6_replay() {
 fn hotfix_release_rejects_old_replays_and_loads_their_snapshots() {
     let sim = crate::tests::TestCtx::new().g;
     let registry = crate::STOCK_PRE_FIRE_REGISTRY;
-    assert_eq!(replay_version(), "0.15.0+commands.8");
+    assert_eq!(replay_version(), "0.15.0+commands.9");
     for release in ["0.12.0", "0.12.9", "0.13.0", "0.13.1"] {
         let mut prior = Replay {
             version: format!("{release}+commands.2"),
@@ -1178,4 +1196,153 @@ fn p7_replay_rejects_floor_identity_before_decoding_commands() {
         old_header.version, floor,
         "a floor reader must reject the header"
     );
+}
+
+#[cfg(test)]
+fn recorded_house_for_roof_compatibility() -> (Simulation, crate::map::BuildingID) {
+    use crate::map::{LandMode, LanePatternBuilder, LotLayout, MapProject};
+    use crate::{MapPreset, NewGameOptions};
+    use geom::{vec2, vec3};
+
+    crate::tests::init_test_simulation();
+    let mut sim = Simulation::new_game_with_replay(&NewGameOptions {
+        preset: MapPreset::Flat,
+        terrain_chunks: NewGameOptions::MIN_TERRAIN_CHUNKS,
+        lot_layout: LotLayout::Uniform,
+        land_mode: LandMode::Unrestricted,
+        ..NewGameOptions::default()
+    })
+    .unwrap();
+    let center = vec2(402.0, 150.0);
+    let pat = LanePatternBuilder::default().build();
+    let y = center.y - 16.0 - pat.width() * 0.5;
+    // These endpoints put a generated 30 m lot at the exact reviewed center.
+    sim.apply_commands([&WorldCommand::MapMakeConnection {
+        from: MapProject::ground(vec3(396.03464, y, 0.0)),
+        to: MapProject::ground(vec3(596.03467, y, 0.0)),
+        inter: None,
+        pat,
+    }]);
+    let lot = sim
+        .map()
+        .lots()
+        .values()
+        .find(|lot| lot.shape.center() == center)
+        .expect("30 m lot at the reviewed coordinates")
+        .id;
+    sim.apply_commands([&WorldCommand::MapBuildHouse(lot)]);
+    let id = sim
+        .map()
+        .buildings()
+        .values()
+        .find(|building| building.obb.center() == center)
+        .unwrap()
+        .id;
+    let replay = sim.read::<Replay>();
+    assert!(replay
+        .commands(0..replay.command_count())
+        .any(|command| { matches!(command, WorldCommand::MapBuildHouse(id) if *id == lot) }));
+    drop(replay);
+    (sim, id)
+}
+
+#[cfg(test)]
+#[test]
+fn scalemem_parent_save_upgrade_keeps_the_entrance() {
+    use common::saveload::Bincode;
+    use geom::{vec2, vec3, Color};
+
+    let (sim, id) = recorded_house_for_roof_compatibility();
+    // The local exterior from bd7c684b at (402, 150), generated with seed 1058386164.
+    let faces: Vec<Vec<[f32; 3]>> =
+        JSON::decode(include_bytes!("fixtures/pre_roof_house.json")).unwrap();
+    let (door, exterior, walkway, height) = {
+        let mut map = sim.map_mut();
+        let building = &mut map.buildings[id];
+        let axis = building.obb.axis()[0].normalize();
+        let origin = building.obb.center().z(building.height);
+        let door = vec2(0.0, -11.883598).rotated_by(axis).z0() + origin + vec3(0.0, 0.0, 0.1);
+        assert!(door.xy().distance(building.door_pos.xy()) > 1.0);
+        building.door_pos = door;
+        let roof_faces = faces.len() / 2;
+        building.mesh.faces = faces
+            .into_iter()
+            .enumerate()
+            .map(|(i, face)| {
+                let vertices = face
+                    .into_iter()
+                    .map(|[x, y, z]| vec3(x, y, z).rotate_z(axis) + origin)
+                    .collect();
+                let color = if i < roof_faces {
+                    crate::colors().roof_col
+                } else {
+                    crate::colors().house_col
+                };
+                (vertices, color.into())
+            })
+            .collect();
+        let road = building.obb.segments()[0].project(door.xy()).z(door.z);
+        let side = axis.z0() * 1.5;
+        let walkway = (
+            vec![road + side, road - side, door - side, door + side],
+            Color::gray(0.4).into(),
+        );
+        let exterior = building.mesh.faces.clone();
+        let height = building.height;
+        building.mesh.faces.push(walkway.clone());
+        (door, exterior, walkway, height)
+    };
+    sim.write::<Replay>().version = PRE_ROOF_REPLAY_VERSION.to_owned();
+    let bytes = sim
+        .encode_slot(SnapshotRevision::new(1))
+        .unwrap()
+        .into_snapshot_bytes();
+    let loaded = Simulation::load_compressed_snapshot(&bytes, crate::MAX_SNAPSHOT_BYTES).unwrap();
+    let replay = loaded.read::<Replay>();
+    assert!(replay.obsolete_recording_discarded() && replay.migrated_city() && !replay.enabled);
+    assert_eq!(replay.command_count(), 0);
+    drop(replay);
+    let mut map = loaded.map_mut();
+    for level in 2..=3 {
+        map.scale_house_mesh(id, level - 1, level);
+        let building = &map.buildings()[id];
+        assert_eq!(building.door_pos, door);
+        let (actual_walkway, actual_exterior) = building.mesh.faces.split_last().unwrap();
+        assert_eq!(
+            Bincode::encode(actual_walkway).unwrap(),
+            Bincode::encode(&walkway).unwrap()
+        );
+        assert_eq!(
+            actual_exterior.len(),
+            exterior.len(),
+            "the saved exterior was replaced"
+        );
+        for ((face, color), (original, original_color)) in actual_exterior.iter().zip(&exterior) {
+            assert_eq!(
+                Bincode::encode(color).unwrap(),
+                Bincode::encode(original_color).unwrap()
+            );
+            assert_eq!(face.len(), original.len());
+            for (p, q) in face.iter().zip(original) {
+                assert_eq!(p.xy(), q.xy());
+                let expected = height + (q.z - height) * 1.25_f32.powi(i32::from(level) - 1);
+                assert!((p.z - expected).abs() < 1e-4);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn scalemem_rejects_parent_house_replay() {
+    let (sim, _) = recorded_house_for_roof_compatibility();
+    let mut parent = sim.read::<Replay>().clone();
+    parent.version = PRE_ROOF_REPLAY_VERSION.to_owned();
+    let revision = SnapshotRevision::new(1);
+    let bytes = ReplayJson::encode_sidecar(&parent, revision).unwrap();
+    assert!(matches!(
+        ReplayJson::decode_sidecar(&bytes, Some(revision)),
+        Err(SaveLoadError::IncompatibleReplay { version }) if version == parent.version
+    ));
+    assert!(Simulation::try_from_replay(parent).is_err());
 }

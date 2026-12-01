@@ -701,17 +701,18 @@ pub fn residence_update(sim: &mut Simulation) {
             };
             if checks.upgrade_streak >= UPGRADE_CHECKS {
                 checks.upgrade_streak = 0;
+                let previous_level = residences.by_building[&id].level;
                 residences.upgrade(id, next);
-                upgrades.push((id, next));
+                upgrades.push((id, previous_level, next.level));
             }
         }
     }
     if !upgrades.is_empty() {
         let mut map = sim.map_mut();
         let mut infos = sim.write::<BuildingInfos>();
-        for (id, proto) in upgrades {
+        for (id, previous_level, level) in upgrades {
             infos.mark_vacancy_changed(id);
-            map.regenerate_house_mesh(id, proto.level);
+            map.scale_house_mesh(id, previous_level, level);
         }
     }
 }
