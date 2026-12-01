@@ -5,6 +5,7 @@ mod economy_loop;
 mod fire;
 pub mod growth_basic;
 pub mod pathpark;
+mod pathpark_resume;
 pub mod perf;
 pub mod services_basic;
 pub mod services_neglect;

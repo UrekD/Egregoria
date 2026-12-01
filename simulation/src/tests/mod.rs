@@ -32,6 +32,7 @@ pub(crate) mod pathpark_lifecycle;
 mod pathpark_playfix;
 mod pathpark_playfix2;
 mod pathpark_playfix3;
+mod pathpark_resume;
 mod pathpark_walk;
 mod roadtools2;
 mod population_scale;

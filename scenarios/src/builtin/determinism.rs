@@ -1,4 +1,7 @@
-use crate::{builtin::smoke, ScenarioCtx};
+use crate::{
+    builtin::{pathpark_resume, smoke},
+    ScenarioCtx,
+};
 
 const RESUMED_TICKS: u64 = 20_000;
 
@@ -9,6 +12,8 @@ pub fn run(ctx: &mut ScenarioCtx) -> Result<(), String> {
         "determinism: resumed and uninterrupted runs matched after {RESUMED_TICKS} ticks (save after {} ticks)",
         RESUMED_TICKS / 2
     );
+    pathpark_resume::verify_resumed()?;
+    println!("determinism: the PathPark city (driveways, property parking) resumed identically tick by tick");
     Ok(())
 }
 
