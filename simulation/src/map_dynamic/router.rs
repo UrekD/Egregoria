@@ -511,6 +511,10 @@ pub enum RouterError {
 
 debug_inspect_impl!(RouterError);
 
+/// The destination building is gone or a closed remnant.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) struct DestinationClosed;
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Destination {
     Outside(Vec3),
@@ -676,7 +680,7 @@ fn routing_changed(
             }
             router.reset_dest();
             match router.target_dest {
-                Some(Destination::Building(build)) if map.get(build).is_none_or(|building| building.kind == crate::map::BuildingKind::SiteRemnant) => {
+                Some(Destination::Building(build)) if !map.is_open_site(build) => {
                     router.cancel_route(parking);
                     h.decision = Default::default();
                 }
@@ -763,10 +767,11 @@ fn routing_changed(
                     return;
                 }
 
-                let Some(building) = map.get(build).filter(|b| b.kind != crate::map::BuildingKind::SiteRemnant) else {
-                    router.cur_dest = router.target_dest;
+                if !map.is_open_site(build) {
+                    router.refuse_site(build);
                     return;
-                };
+                }
+                let building = &map.buildings()[build];
                 (building.door_pos, Some(build))
             }
         };
@@ -1365,8 +1370,8 @@ pub fn routing_update_system(world: &mut World, resources: &mut Resources) {
                     walk_outside(body, pos, cbuf_human, &mut h.location);
                 }
                 RoutingStep::GetInBuilding(build) => {
-                    if map.get(build).is_none_or(|b| b.kind == crate::map::BuildingKind::SiteRemnant) {
-                        h.router.reset_dest();
+                    if !map.is_open_site(build) {
+                        h.router.refuse_site(build);
                         return;
                     }
                     h.location = Location::Building(build);
@@ -2046,6 +2051,35 @@ impl Router {
 
     pub fn reset_dest(&mut self) {
         self.cur_dest = None;
+    }
+
+    /// Backstop for every refusal of a closed site. Needs neither a map nor parking access:
+    /// step and parking-reservation cleanup is left to the router's own pass, which takes
+    /// `replan_at_alight` once the human is on foot (a rider or an egress waits for alighting).
+    pub(crate) fn refuse_site(&mut self, site: BuildingID) {
+        let refused = Some(Destination::Building(site));
+        if self.target_dest == refused {
+            self.target_dest = None;
+        }
+        if self.cur_dest == refused {
+            self.cur_dest = None;
+        }
+        self.trip_employer = None;
+        self.last_error = None;
+        self.replan_at_alight = true;
+    }
+
+    /// Producer entry for destinations. `Err` leaves the router untouched.
+    pub(crate) fn go_to_open(
+        &mut self,
+        map: &Map,
+        dest: Destination,
+        purpose: TripPurpose,
+    ) -> Result<bool, DestinationClosed> {
+        if matches!(dest, Destination::Building(site) if !map.is_open_site(site)) {
+            return Err(DestinationClosed);
+        }
+        Ok(self.go_to_for(dest, purpose))
     }
 
     /// Returns wheter or not the destination was already attained

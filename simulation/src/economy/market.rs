@@ -1056,7 +1056,7 @@ impl Market {
                 if human.router.target_dest == Some(old_dest)
                     && human.router.trip_purpose == TripPurpose::Work
                 {
-                    human.router.go_to_for(new_dest, TripPurpose::Work);
+                    let _ = human.router.go_to_open(map, new_dest, TripPurpose::Work);
                 }
             }
         });

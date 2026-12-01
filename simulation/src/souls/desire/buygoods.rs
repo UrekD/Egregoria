@@ -101,6 +101,7 @@ impl BuyGoods {
         if trade.is_some()
             && !arrived
             && store.is_some_and(|store| !store.is_orphaned())
+            && map.is_open_site(pickup.store)
             && human.router.last_error.is_none()
             && !stalled
         {

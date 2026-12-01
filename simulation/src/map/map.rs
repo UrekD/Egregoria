@@ -3825,6 +3825,13 @@ impl Map {
         MapObj::get(id, self)
     }
 
+    /// Whether the site can still be a destination: present and not a closed remnant.
+    pub(crate) fn is_open_site(&self, id: BuildingID) -> bool {
+        self.buildings
+            .get(id)
+            .is_some_and(|building| building.kind != BuildingKind::SiteRemnant)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.roads.is_empty() && self.lanes.is_empty() && self.intersections.is_empty()
     }

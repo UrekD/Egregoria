@@ -40,7 +40,9 @@ fn operating_park(
     infos: &BuildingInfos,
     electricity: &ElectricityFlow,
 ) -> Option<(Vec3, usize, f32)> {
-    let building = map.get(id).filter(|building| !building.is_orphaned())?;
+    let building = map
+        .get(id)
+        .filter(|building| map.is_open_site(id) && !building.is_orphaned())?;
     building.connected_road?;
     let proto = try_prototype(ServiceID::from(building.kind.as_goods_company()?))?;
     if proto.service_kind != ServiceKind::Park

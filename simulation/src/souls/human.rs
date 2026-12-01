@@ -167,14 +167,16 @@ impl HumanDecisionKind {
         match *self {
             HumanDecisionKind::GoTo(dest) => {
                 let purpose = trip_purpose(dest, work.as_deref(), router);
-                router.go_to_for(dest, purpose)
+                // A closed destination ends the decision instead of retrying the trip.
+                router.go_to_open(map, dest, purpose).unwrap_or(true)
             }
-            HumanDecisionKind::GoHome(home) => router.go_home(home),
+            HumanDecisionKind::GoHome(home) => !map.is_open_site(home) || router.go_home(home),
             HumanDecisionKind::GoWork {
                 workplace,
                 employer,
             } => {
                 if work.is_some_and(|work| work.workplace == workplace && work.employer == employer)
+                    && map.is_open_site(workplace)
                 {
                     router.go_to_work(workplace, employer)
                 } else {
@@ -214,7 +216,7 @@ impl HumanDecisionKind {
                         *deliver_order = None;
                     }
                 }
-                let Some(b) = map.buildings().get(bid) else {
+                let Some(b) = map.buildings().get(bid).filter(|_| map.is_open_site(bid)) else {
                     return true;
                 };
                 if matches!(b.kind, BuildingKind::RailFreightStation(_)) {
@@ -336,12 +338,20 @@ impl HumanEnt {
         }
     }
 
-    fn start_walk(&mut self, destination: BuildingID, purpose: TripPurpose, resources: &Resources) {
+    fn start_walk(
+        &mut self,
+        map: &Map,
+        destination: BuildingID,
+        purpose: TripPurpose,
+        resources: &Resources,
+    ) {
         // At the end of a commute there may still be a finished building-entry step.
         self.stop_route(resources);
         self.router.walk_only_pickup = true;
-        self.router
-            .go_to_for(Destination::Building(destination), purpose);
+        // Callers choose an open site; a site closed since then is refused at the router.
+        let _ = self
+            .router
+            .go_to_open(map, Destination::Building(destination), purpose);
     }
 
     fn stop_route(&mut self, resources: &Resources) {
@@ -370,6 +380,7 @@ impl HumanEnt {
                 };
                 let arrived = self.location == Location::Building(basket.building);
                 let failure = if parks.infos.owner(basket.building) != Some(basket.seller)
+                    || !map.is_open_site(basket.building)
                     || map.get(basket.building).is_none_or(|store| {
                         store.development().is_some_and(|site| {
                             site.business != Some(crate::map::GrowableBusinessState::Open)
@@ -436,7 +447,9 @@ impl HumanEnt {
                     self.household.deposit(now, resources);
                     return true;
                 }
-                if let Some(until) = self.household.homebound_until {
+                // A closed home aborts the trip through the expiry branch below.
+                let closed_home = (!map.is_open_site(home)).then_some(now);
+                if let Some(until) = self.household.homebound_until.or(closed_home) {
                     let started = until.saturating_sub(HOMEBOUND_TRAVEL_LIMIT);
                     let waiting_for_route = match self.location {
                         Location::Vehicle(car) => vehicles
@@ -487,11 +500,11 @@ impl HumanEnt {
                 });
                 self.household.homebound_until = Some(now + HOMEBOUND_TRAVEL_LIMIT);
                 if walk_home {
-                    self.start_walk(home, TripPurpose::Home, resources);
+                    self.start_walk(map, home, TripPurpose::Home, resources);
                 } else {
                     self.stop_route(resources);
                     self.router.walk_only_pickup = false;
-                    self.router.go_to_for(dest, TripPurpose::Home);
+                    let _ = self.router.go_to_open(map, dest, TripPurpose::Home);
                 }
                 false
             }
@@ -671,7 +684,12 @@ pub fn update_decision_system(world: &mut World, resources: &mut Resources) {
                     .then_some((work.workplace, time.daytime.day)),
                 _ => None,
             };
-            let score = work.shift_score(time, &h.location, attended);
+            // A closed workplace is neither a commute target nor a depot to deliver from.
+            let score = if map.is_open_site(work.workplace) {
+                work.shift_score(time, &h.location, attended)
+            } else {
+                0.0
+            };
             work.last_score = score;
             if score > home_score {
                 h.decision.kind = if h.location == Location::Building(work.workplace) {
@@ -748,7 +766,7 @@ pub fn update_decision_system(world: &mut World, resources: &mut Resources) {
                 resources
                     .write::<HouseholdClaims>()
                     .add_park_claim(park, id, &h.household);
-                h.start_walk(park, TripPurpose::Leisure, resources);
+                h.start_walk(parks.map, park, TripPurpose::Leisure, resources);
                 h.decision.kind = HumanDecisionKind::VisitLeisure(park);
                 return;
             }
@@ -797,7 +815,8 @@ fn start_basket(
     let mut market = resources.write::<Market>();
     let reachable = |seller| {
         let store = map.get(parks.infos.building_owned_by(seller)?)?;
-        if store.is_orphaned()
+        if !map.is_open_site(store.id)
+            || store.is_orphaned()
             || store.development().is_some_and(|site| {
                 site.business != Some(crate::map::GrowableBusinessState::Open)
                     || store.is_abandoned_growable()
@@ -847,7 +866,7 @@ fn start_basket(
     }
     h.household.note_shelf_shortfall(now, missing);
     if h.location != Location::Building(store) {
-        h.start_walk(store, TripPurpose::Shopping, resources);
+        h.start_walk(parks.map, store, TripPurpose::Shopping, resources);
     }
     h.decision.kind = HumanDecisionKind::PickupBasket(id);
     // A resident may already be inside the selected store.
