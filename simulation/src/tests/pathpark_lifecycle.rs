@@ -547,5 +547,8 @@ fn pathpark_stock_snapshot_imports_without_driveway_resource() {
     let mut actual = imported.hashes();
     expected.remove("replay");
     actual.remove("replay");
+    // A stock snapshot carries no lane-graph revision, so only the revision differs.
+    assert!(expected.remove("driveway_traffic").is_some());
+    assert!(actual.remove("driveway_traffic").is_some());
     assert_eq!(expected, actual);
 }
