@@ -201,9 +201,11 @@ impl WalkingComponents {
         self.lanes = Some(now);
     }
 
-    /// Residences whose doors are resolved per tick when none is cached. A city
-    /// of 50,000 homes is covered well within one demand interval.
+    /// Residences whose doors are resolved per tick when none is cached, for a
+    /// small city; a larger one resolves a 512th of its residences per tick, so
+    /// a pass always ends well within one demand interval.
     pub(crate) const WARM_HOMES_PER_TICK: usize = 64;
+    const WARM_PASS_TICKS: usize = 512;
     /// Residences looked at per tick, cached or not.
     const WARM_VISITS_PER_TICK: usize = 4096;
 
@@ -228,9 +230,11 @@ impl WalkingComponents {
         let pass = *self.warm_pass.get_or_insert(generation);
         let start = self.warm_cursor.map_or(Unbounded, Excluded);
         let mut homes = residences.by_building.range((start, Unbounded));
+        let budget = Self::WARM_HOMES_PER_TICK
+            .max(residences.by_building.len().div_ceil(Self::WARM_PASS_TICKS));
         let (mut last, mut resolved, mut visited) = (None, 0, 0);
         let exhausted = loop {
-            if resolved >= Self::WARM_HOMES_PER_TICK || visited >= Self::WARM_VISITS_PER_TICK {
+            if resolved >= budget || visited >= Self::WARM_VISITS_PER_TICK {
                 break false;
             }
             let Some((&id, _)) = homes.next() else {

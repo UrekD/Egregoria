@@ -437,6 +437,11 @@ impl Map {
         self.buildings.revision()
     }
 
+    /// Like `buildings_revision`, for the lots.
+    pub(crate) fn lots_revision(&self) -> u64 {
+        self.lots.revision()
+    }
+
     pub(crate) fn identity(&self) -> u64 {
         self.identity
     }
@@ -2995,6 +3000,10 @@ impl Map {
         )
     }
 
+    /// Must follow every change to the set of lanes or to a lane's shape. The
+    /// walking caches (`WalkingComponents`: component labels and each door's
+    /// nearest walking lane) are rebuilt or revalidated against the lanes when
+    /// this generation moves, and trust it for nothing else.
     pub(super) fn lane_topology_changed(&mut self) {
         self.walking_topology_generation += 1;
         self.driving_reachability.take();
