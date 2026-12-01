@@ -686,7 +686,17 @@ fn routing_changed(
     world.humans.edit_active(HumanWork::RouteChanged, |id, h| {
         let h: &mut HumanEnt = h;
         let router = &mut h.router;
-        if matches!(h.location, Location::Transit(_)) || h.it.is_pedestrian_egress() {
+        let moving_in_driveway = router
+            .personal_car
+            .is_some_and(|car| driveways.properties.is_moving(car));
+        if router.refuse_closed_destinations(map) {
+            // Let the decision release any reservation or claim it owns.
+            h.decision.wait = 0;
+        }
+        if matches!(h.location, Location::Transit(_))
+            || h.it.is_pedestrian_egress()
+            || moving_in_driveway
+        {
             return;
         }
         if std::mem::take(&mut router.replan_at_alight) {
@@ -722,12 +732,6 @@ fn routing_changed(
         let mut checked_property = false;
         let mut prefers_public = false;
         if has_properties {
-            if router
-                .personal_car
-                .is_some_and(|car| driveways.properties.is_moving(car))
-            {
-                return;
-            }
             if let Some(car) = router.personal_car {
                 let destination_has_site = matches!(dest, Destination::Building(site)
                     if driveways.properties.has_site(site));
@@ -774,11 +778,6 @@ fn routing_changed(
         let (pos, building) = match dest {
             Destination::Outside(pos) => (pos, None),
             Destination::Building(build) => {
-                // A closed site is refused before any shortcut can report it as reached.
-                if !map.is_open_site(build) {
-                    router.refuse_site(build);
-                    return;
-                }
                 if h.location == Location::Building(build) {
                     router.cur_dest = router.target_dest;
                     router.last_error = None;
@@ -1042,6 +1041,22 @@ pub fn routing_update_system(world: &mut World, resources: &mut Resources) {
 
     world.humans.edit_active(HumanWork::RouteStep, |body, h| {
         if !h.router.has_route_step() || h.it.is_pedestrian_egress() {
+            return;
+        }
+
+        if h.router.refuse_closed_destinations(map) {
+            h.decision.wait = 0;
+        }
+        if h.router.replan_at_alight
+            && h.router.target_dest.is_none()
+            && !matches!(h.location, Location::Transit(_))
+            && !h.router.personal_car.is_some_and(|car| {
+                resources
+                    .read::<DrivewayTraffic>()
+                    .properties
+                    .is_moving(car)
+            })
+        {
             return;
         }
 
@@ -2086,6 +2101,17 @@ impl Router {
         self.trip_employer = None;
         self.last_error = None;
         self.replan_at_alight = true;
+    }
+
+    fn refuse_closed_destinations(&mut self, map: &Map) -> bool {
+        let closed = [self.target_dest, self.cur_dest].map(|dest| match dest {
+            Some(Destination::Building(site)) if !map.is_open_site(site) => Some(site),
+            _ => None,
+        });
+        for site in closed.into_iter().flatten() {
+            self.refuse_site(site);
+        }
+        closed.iter().any(Option::is_some)
     }
 
     /// Producer entry for destinations. `Err` leaves the router untouched.

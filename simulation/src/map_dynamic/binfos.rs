@@ -277,11 +277,9 @@ impl BuildingInfos {
         }
     }
 
-    /// The vacant homes nearest `door` that `eligible` accepts, at most `window` of them.
-    ///
-    /// Cells are visited ring by ring around the door and the walk ends one ring after `window`
-    /// eligible homes were seen, so the work follows `window` and the local density, not the
-    /// size of the city. Homes `eligible` rejects do not count against the window.
+    /// Scans at most `window` homes in nearby cells, including rejected candidates.
+    /// Cells are ordered by their minimum distance to the source door. The best
+    /// homes among the scanned candidates are returned in distance and ID order.
     pub(crate) fn vacant_homes_near(
         &mut self,
         map: &Map,
@@ -290,6 +288,9 @@ impl BuildingInfos {
         window: usize,
         mut eligible: impl FnMut(BuildingID) -> bool,
     ) -> NearbyVacancies {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+
         self.refresh_vacancies(map, residences);
         let mut found = Vec::new();
         let mut examined = 0;
@@ -300,25 +301,41 @@ impl BuildingInfos {
             };
         };
         let (cx, cy) = vacancy_cell(door);
-        let mut enough_at = None;
-        for ring in 0..=VACANCY_RINGS {
-            if enough_at.is_some_and(|at| ring > at + 1) {
+        let lower_bound = |(x, y): (i32, i32)| {
+            let lower = Vec2::new(x as f32 * VACANCY_CELL, y as f32 * VACANCY_CELL);
+            let upper = lower + Vec2::new(VACANCY_CELL, VACANCY_CELL);
+            let nearest = Vec2::new(
+                door.x.clamp(lower.x, upper.x),
+                door.y.clamp(lower.y, upper.y),
+            );
+            OrderedFloat(nearest.distance2(door))
+        };
+        let mut open = BinaryHeap::from([Reverse((lower_bound((cx, cy)), (cx, cy)))]);
+        let mut seen = BTreeSet::from([(cx, cy)]);
+        while examined < window {
+            let Some(Reverse((_, cell @ (x, y)))) = open.pop() else {
                 break;
-            }
-            for (x, y) in ring_cells(cx, cy, ring) {
-                for (&id, &position) in vacancies.cells.get(&(x, y)).into_iter().flatten() {
-                    examined += 1;
-                    if eligible(id) {
-                        found.push((OrderedFloat(position.distance2(door)), id));
-                    }
+            };
+            for (&id, &position) in vacancies
+                .cells
+                .get(&cell)
+                .into_iter()
+                .flatten()
+                .take(window - examined)
+            {
+                examined += 1;
+                if eligible(id) {
+                    found.push((OrderedFloat(position.distance2(door)), id));
                 }
             }
-            if enough_at.is_none() && found.len() >= window {
-                enough_at = Some(ring);
+            for next @ (nx, ny) in [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)] {
+                if nx.abs_diff(cx).max(ny.abs_diff(cy)) <= VACANCY_RINGS as u32 && seen.insert(next)
+                {
+                    open.push(Reverse((lower_bound(next), next)));
+                }
             }
         }
         found.sort_unstable();
-        found.truncate(window);
         NearbyVacancies {
             homes: found.into_iter().map(|(_, id)| id).collect(),
             examined,
@@ -402,18 +419,4 @@ impl BuildingInfos {
             );
         }
     }
-}
-
-/// The cells at Chebyshev distance `ring` from `(cx, cy)`, in a fixed order.
-fn ring_cells(cx: i32, cy: i32, ring: i32) -> impl Iterator<Item = (i32, i32)> {
-    let side = (-ring..=ring).map(move |dx| (cx + dx, cy - ring));
-    let top = (-ring..=ring).map(move |dx| (cx + dx, cy + ring));
-    let left = (-ring + 1..ring).map(move |dy| (cx - ring, cy + dy));
-    let right = (-ring + 1..ring).map(move |dy| (cx + ring, cy + dy));
-    let all: Vec<_> = if ring == 0 {
-        vec![(cx, cy)]
-    } else {
-        side.chain(top).chain(left).chain(right).collect()
-    };
-    all.into_iter()
 }

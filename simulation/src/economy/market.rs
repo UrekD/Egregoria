@@ -723,7 +723,11 @@ impl Market {
     /// Writes off freight stock whose owner is gone: a cancelled load or queued
     /// batch of a removed source, or the on-hand stock of a removed company.
     pub(crate) fn record_freight_loss(&mut self, item: ItemID, units: u32) {
-        *self.seller_losses.entry(item).or_default() += u64::from(units);
+        self.record_wide_freight_loss(item, u64::from(units));
+    }
+
+    pub(crate) fn record_wide_freight_loss(&mut self, item: ItemID, units: u64) {
+        *self.seller_losses.entry(item).or_default() += units;
     }
 
     /// Match minimum staffing before the ordinary job market. Workers with a job

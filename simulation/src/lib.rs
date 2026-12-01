@@ -2370,10 +2370,18 @@ impl SimulationDeser {
         crate::souls::service_dispatch::restore_fire_fleet(&sim)
             .map_err(|reason| corrupt(reason.into()))?;
         sim.read::<economy::cargo::FreightTrace>()
-            .validate_ownership(&sim.read::<economy::cargo::CargoBook>(), &sim.world)
+            .validate_ownership(
+                &sim.read::<economy::cargo::CargoBook>(),
+                &sim.world,
+                &sim.read::<souls::lifecycle::ClosureSweeps>(),
+            )
             .map_err(|message| corrupt(message.into()))?;
         sim.write::<economy::cargo::FreightTrace>()
-            .restore_export_space(&sim.read::<economy::cargo::CargoBook>(), &sim.world)
+            .restore_export_space(
+                &sim.read::<economy::cargo::CargoBook>(),
+                &sim.world,
+                &sim.read::<souls::lifecycle::ClosureSweeps>(),
+            )
             .map_err(|message| corrupt(message.into()))?;
         let measured_rail = sim.read::<economy::cargo::FreightTrace>().measured_rail;
         transportation::train::restore_train_occupancy(&mut sim, measured_rail)

@@ -12,8 +12,8 @@ use crate::economy::{BasketFailure, Market, Trade};
 use crate::map::{Building, BuildingID, BuildingKind, GrowableBusinessState, Map, PathKind};
 use crate::map_dynamic::transit::elapsed_ticks;
 use crate::map_dynamic::{
-    BuildingInfos, DispatchID, Dispatcher, Itinerary, ParkingManagement, SpotReservation,
-    NEAR_PARKING_RADIUS, OBJECTIVE_OK_DIST,
+    BuildingInfos, Destination, DispatchID, Dispatcher, Itinerary, ParkingManagement,
+    SpotReservation, NEAR_PARKING_RADIUS, OBJECTIVE_OK_DIST,
 };
 use crate::souls::desire::WorkKind;
 use crate::souls::freight_station::FreightTrainState;
@@ -67,7 +67,14 @@ pub(crate) fn restore_company_departures(sim: &mut Simulation) {
             buffer.kill(company);
         }
     }
-    if !pending.removed_sites.is_empty() {
+    let eager = {
+        let sweeps = sim.read::<ClosureSweeps>();
+        pending
+            .removed_sites
+            .keys()
+            .any(|&site| !sweeps.pending_site(site))
+    };
+    if eager {
         schedule_company_cleanup(sim);
     }
 }
@@ -83,7 +90,12 @@ fn schedule_company_cleanup(sim: &mut Simulation) {
 fn finish_company_departures(sim: &mut Simulation) {
     let batch = &mut sim.world.company_departures;
     batch.flush_scheduled = false;
-    let removed_sites = std::mem::take(&mut batch.removed_sites);
+    let sweeps = sim.resources.read::<ClosureSweeps>();
+    let removed_sites = batch
+        .removed_sites
+        .extract_if(.., |site, _| !sweeps.pending_site(*site))
+        .collect::<BTreeMap<_, _>>();
+    drop(sweeps);
     let vacated_sites = std::mem::take(&mut batch.vacated_sites);
     let indexed_site = batch.indexed_site.take();
     let dropped = std::mem::take(&mut batch.dropped);
@@ -198,7 +210,9 @@ fn remove_site_inner(sim: &mut Simulation, id: BuildingID) -> bool {
         .properties
         .remove_empty(id, &mut sim.write::<ParkingManagement>());
     residence::on_building_removed(sim, id);
-    remove_building(sim, building, was_external_target, None);
+    if !sim.read::<ClosureSweeps>().pending_site(id) {
+        remove_building(sim, building, was_external_target, None);
+    }
     true
 }
 
@@ -217,16 +231,18 @@ fn remove_building(
         None
     };
     if staged {
-        crate::economy::cargo::cancel_site_imports(sim, id, owner);
+        crate::economy::cargo::forget_site_routes(sim, id);
     } else {
         cancel_removed(sim, CargoRemoval::Building(id));
     }
     let mut local_units = 0u32;
+    let mut local_bound = 0u32;
     let departing = if building.has_residential_use() {
         let (world, resources) = sim.world_res();
         let infos = resources.read::<BuildingInfos>();
         if let Some(info) = infos.get(id) {
             local_units += info.residents.len() as u32;
+            local_bound += 2 * info.residents.len() as u32;
             let mut market = resources.write::<Market>();
             for &resident in &info.residents {
                 if let SoulID::Human(human) = resident {
@@ -242,9 +258,24 @@ fn remove_building(
     } else {
         Vec::new()
     };
-    sim.write::<BuildingInfos>().remove(id);
+    let removed_info = sim.write::<BuildingInfos>().remove(id);
     if staged {
-        stage_closure(sim, &building, &departing, owner, local_units);
+        // A completed route is idle and the routing pass would not visit it. Invalidate the
+        // site's occupants before a repeat request can reuse the recorded arrival.
+        if let Some(info) = removed_info {
+            local_bound += info.inside.len() as u32;
+            for occupant in info.inside {
+                local_units += 1;
+                if let SoulID::Human(human) = occupant {
+                    sim.world.edit_human(human, |human| {
+                        if human.router.target_dest == Some(Destination::Building(id)) {
+                            human.router.refuse_site(id);
+                        }
+                    });
+                }
+            }
+        }
+        stage_closure(sim, &building, &departing, owner, local_units, local_bound);
     } else if matches!(building.kind, BuildingKind::GoodsCompany(_)) {
         sim.world
             .company_departures
@@ -256,9 +287,15 @@ fn remove_building(
     match building.kind {
         BuildingKind::RailFreightStation(_) => {
             let buffer = sim.read::<ParCommandBuffer<FreightStationEnt>>();
-            for (station, entity) in sim.world.freight_stations.iter() {
-                if entity.f.building == id {
+            if staged {
+                if let Some(SoulID::FreightStation(station)) = owner {
                     buffer.kill(station);
+                }
+            } else {
+                for (station, entity) in sim.world.freight_stations.iter() {
+                    if entity.f.building == id {
+                        buffer.kill(station);
+                    }
                 }
             }
         }
@@ -313,9 +350,17 @@ fn stage_closure(
     departing: &[HumanID],
     owner: Option<SoulID>,
     local_units: u32,
+    local_bound: u32,
 ) {
+    sim.world
+        .company_departures
+        .removed_sites
+        .insert(building.id, building.door_pos);
     let mut sweeps = sim.write::<ClosureSweeps>();
     sweeps.next.sites.insert(building.id, building.door_pos);
+    if let Some(SoulID::FreightStation(station)) = owner {
+        sweeps.next.terminals.insert(building.id, station);
+    }
     let souls =
         departing
             .iter()
@@ -331,6 +376,9 @@ fn stage_closure(
     let meters = &mut sweeps.meters;
     meters.closure_local_units += u64::from(local_units);
     meters.max_closure_local_units = meters.max_closure_local_units.max(local_units);
+    meters.max_local_overrun = meters
+        .max_local_overrun
+        .max(local_units.saturating_sub(local_bound));
     drop(sweeps);
     if let Some(SoulID::GoodsCompany(company)) = owner {
         despawn_company(sim, company);
@@ -347,7 +395,24 @@ pub(crate) fn human_dropped(sim: &mut Simulation, id: HumanID, human: &mut Human
                 _ => None,
             })
     });
-    cancel_removed(sim, CargoRemoval::Driver(id, employer));
+    let staged = sim.read::<ClosureSweeps>().is_departed(SoulID::Human(id));
+    let truck = human.work.as_ref().and_then(|work| match work.kind {
+        WorkKind::Driver { truck, .. } => Some(truck),
+        WorkKind::Worker => None,
+    });
+    if staged {
+        let (recall, stranded) =
+            crate::economy::cargo::closure_driver_work(sim, id, truck, employer);
+        if recall.truck.is_some() || stranded.is_some() {
+            let mut sweeps = sim.write::<ClosureSweeps>();
+            if recall.truck.is_some() {
+                sweeps.next.driver_recalls.insert(id, recall);
+            }
+            sweeps.next.stranded_sources.extend(stranded);
+        }
+    } else {
+        cancel_removed(sim, CargoRemoval::Driver(id, employer));
+    }
     let resources = &sim.resources;
     human
         .household
@@ -388,17 +453,11 @@ pub(crate) fn human_dropped(sim: &mut Simulation, id: HumanID, human: &mut Human
             market.cancel_retail_purchase(trade, seller_pos);
         }
     }
-    let mut employers = clear_soul_references(sim, SoulID::Human(id));
-    if sim.read::<ClosureSweeps>().is_departed(SoulID::Human(id)) {
-        // Rosters that name this human without a work record are settled in the sweep.
-        if let Some(employer) = human.work.as_ref().and_then(|work| work.employer) {
-            employers.get_or_insert_with(Vec::new).push(employer);
-        }
-    }
+    let employers = clear_soul_references(sim, SoulID::Human(id));
     if let (Some(_), Some(car), Some(batch)) = (&employers, removed_car, &mut sim.world.departing) {
         batch.removed_cars.insert(car);
     }
-    if sim.read::<ClosureSweeps>().is_departed(SoulID::Human(id)) {
+    if staged {
         if let Some(car) = removed_car {
             sim.write::<ClosureSweeps>().next.cars.insert(car);
         }
@@ -409,9 +468,10 @@ pub(crate) fn human_dropped(sim: &mut Simulation, id: HumanID, human: &mut Human
                     .retain(|&occupant| occupant != SoulID::Human(id));
             }
         }
+        return;
     }
 
-    if let Some(WorkKind::Driver { truck, .. }) = human.work.as_ref().map(|work| work.kind) {
+    if let Some(truck) = truck {
         sim.write::<Dispatcher>()
             .free(DispatchID::SmallTruck(truck));
         return_truck_to_depot(sim, truck);
@@ -512,10 +572,10 @@ pub(crate) fn company_dropped(sim: &mut Simulation, id: CompanyID, company: Comp
     if profiled {
         mark_business_closed(sim, id, building);
     }
-    if sim
+    let staged = sim
         .read::<ClosureSweeps>()
-        .is_departed(SoulID::GoodsCompany(id))
-    {
+        .is_departed(SoulID::GoodsCompany(id));
+    if staged {
         // The closure sweep releases this company's cargo through the site index, in stages, and
         // scrubs what still names its trucks. Nothing is released or scanned here.
         sim.write::<ClosureSweeps>()
@@ -532,7 +592,7 @@ pub(crate) fn company_dropped(sim: &mut Simulation, id: CompanyID, company: Comp
         .kill_all(&company.comp.trucks);
     // A hire can be matched before the company's update assigns the workplace.
     // Its worker roster already contains these residents.
-    {
+    if !staged {
         let (world, resources) = sim.world_res();
         let mut market = resources.write::<Market>();
         let job = ItemID::new("job-opening");
@@ -553,7 +613,7 @@ pub(crate) fn company_dropped(sim: &mut Simulation, id: CompanyID, company: Comp
         }
     }
     clear_soul_references(sim, SoulID::GoodsCompany(id));
-    if shared_address {
+    if shared_address && !staged {
         clear_company_workers(sim, id, &company);
     } else if needs_address_cleanup && !sim.read::<ClosureSweeps>().pending_site(building) {
         sim.world.company_departures.vacated_sites.insert(building);
@@ -625,10 +685,15 @@ pub(crate) fn freight_station_dropped(
     id: crate::FreightStationID,
     station: FreightStationEnt,
 ) {
-    if !sim
+    let staged = sim
         .read::<ClosureSweeps>()
-        .is_departed(SoulID::FreightStation(id))
-    {
+        .is_departed(SoulID::FreightStation(id));
+    if staged {
+        sim.write::<ClosureSweeps>()
+            .next
+            .terminal_trains
+            .extend(station.f.trains.iter().map(|&(train, _)| train));
+    } else {
         cancel_removed(sim, CargoRemoval::Soul(SoulID::FreightStation(id)));
     }
     clear_soul_references(sim, SoulID::FreightStation(id));
@@ -641,6 +706,9 @@ pub(crate) fn freight_station_dropped(
     let mut book = resources.write::<CargoBook>();
     let mut trace = resources.write::<FreightTrace>();
     let now = elapsed_ticks(resources).0;
+    if staged {
+        return;
+    }
     trace.remove_terminal(
         Endpoint {
             soul: SoulID::FreightStation(id),
@@ -666,9 +734,12 @@ pub(crate) fn freight_station_dropped(
 }
 
 pub(crate) fn vehicle_dropped(sim: &mut Simulation, id: VehicleID, position: Vec3) {
-    if sim.read::<ClosureSweeps>().is_departed_car(id) {
-        // A personal car carries no cargo and no company names it. Whatever else names it is
-        // found by the sweep, so the drop does not scan every human and company.
+    let import_truck = sim
+        .write::<ClosureSweeps>()
+        .dropping_import_trucks
+        .remove(&id);
+    if import_truck || sim.read::<ClosureSweeps>().is_departed_car(id) {
+        // Closure cargo and vehicle references are owned by the sweep.
         detach_transit_vehicle(sim, id, position);
         sim.write::<RandomVehicles>().vehicles.remove(&id);
         return;
@@ -779,15 +850,22 @@ pub(crate) fn train_dropped(sim: &mut Simulation, id: TrainID) {
         !trains.is_empty()
     });
     let mut trace = resources.write::<FreightTrace>();
-    if let Some(call) = trace.calls.remove(&id) {
-        let now = elapsed_ticks(resources).0;
-        resources.write::<CargoBook>().close_call(
-            &mut trace,
-            call,
-            true,
-            Some(FreightFailure::TrainRemoved),
-            now,
-        );
+    let settling = trace.calls.get(&id).is_some_and(|call| {
+        resources
+            .read::<ClosureSweeps>()
+            .pending_site(call.key.terminal.building)
+    });
+    if !settling {
+        if let Some(call) = trace.calls.remove(&id) {
+            let now = elapsed_ticks(resources).0;
+            resources.write::<CargoBook>().close_call(
+                &mut trace,
+                call,
+                true,
+                Some(FreightFailure::TrainRemoved),
+                now,
+            );
+        }
     }
     let wagons = resources.read::<ParCommandBuffer<WagonEnt>>();
     for (wagon, entity) in world.wagons.iter() {
@@ -962,7 +1040,7 @@ fn clear_soul_references(sim: &mut Simulation, soul: SoulID) -> Option<Vec<Compa
     // A soul that left with a closure settles its trades and rosters in the sweep.
     let staged = resources.read::<ClosureSweeps>().is_departed(soul);
     let mut market = resources.write::<Market>();
-    let legacy_buyers = if seller {
+    let legacy_buyers = if seller && !staged {
         market.index_human_buyers(world);
         market.take_human_buyers(soul)
     } else {
@@ -1431,6 +1509,41 @@ fn recall_truck(sim: &mut Simulation, truck: VehicleID, away: bool) {
 }
 
 fn return_truck_to_depot(sim: &mut Simulation, truck: VehicleID) {
+    if let Some(company) = truck_company(sim, truck) {
+        return_truck_to_company(sim, truck, company);
+    }
+}
+
+pub(crate) fn recall_departed_driver(sim: &mut Simulation, driver: HumanID, recall: DriverRecall) {
+    let Some(truck) = recall.truck else { return };
+    crate::economy::cargo::forget_driver_return(sim, driver, truck);
+    sim.write::<Dispatcher>()
+        .free(DispatchID::SmallTruck(truck));
+    if let Some(company) = recall.employer.filter(|&company| {
+        sim.get(company)
+            .is_some_and(|entity| entity.comp.trucks.contains(&truck))
+    }) {
+        let replace = recall.away
+            && sim.get(truck).is_some_and(|vehicle| {
+                matches!(
+                    vehicle.vehicle.state,
+                    VehicleState::Parked(_) | VehicleState::RoadToPark(..)
+                )
+            });
+        if replace {
+            let depot = sim.get(company).unwrap().comp.building;
+            let door = sim.map().get(depot).map(|building| building.door_pos);
+            if let Some(door) = door {
+                let replacement = spawn_truck_at_depot(sim, door);
+                replace_truck(sim, company, truck, replacement);
+            }
+        } else {
+            return_truck_to_company(sim, truck, company);
+        }
+    }
+}
+
+fn return_truck_to_company(sim: &mut Simulation, truck: VehicleID, company: CompanyID) {
     let Some(vehicle) = sim.get(truck) else {
         return;
     };
@@ -1440,9 +1553,6 @@ fn return_truck_to_depot(sim: &mut Simulation, truck: VehicleID) {
     ) {
         return;
     }
-    let Some(company) = truck_company(sim, truck) else {
-        return;
-    };
     let map = sim.map();
     let building = sim.get(company).unwrap().comp.building;
     let Some(depot) = map.get(building) else {
@@ -1469,7 +1579,9 @@ fn return_truck_to_depot(sim: &mut Simulation, truck: VehicleID) {
             stopped_ticks: 0,
         };
     } else {
-        respawn_truck_at_depot(sim, truck, spot);
+        let replacement = spawn_parked_vehicle_with_spot(sim, VehicleKind::Truck, spot)
+            .expect("reserved depot parking spot");
+        replace_truck(sim, company, truck, replacement);
     }
 }
 
@@ -1575,12 +1687,29 @@ fn detach_transit_vehicle(sim: &mut Simulation, id: VehicleID, position: Vec3) {
 }
 
 /// Settlement units per tick, shared by every class of staged closure work. One unit is a
-/// human slot visited, a company slot visited, a trade record removed or a cargo record released.
+/// human slot visited, a company slot visited, a ledger record inspected or a cargo record released.
 pub const SETTLE_UNITS: u32 = 512;
 /// Units each class is guaranteed per tick while it has work.
 pub const SETTLE_FLOOR: u32 = SETTLE_UNITS / 4;
 /// Finished passes kept for the scenario runner and tests.
 const PASS_HISTORY: usize = 64;
+const LAST_PASS_ID: u64 = u64::MAX - 2;
+
+fn next_pass_id(id: u64) -> u64 {
+    if id == LAST_PASS_ID {
+        0
+    } else {
+        id + 1
+    }
+}
+
+/// Whether a remnant still owes company-side settlement.
+pub fn site_settling(sim: &Simulation, site: BuildingID) -> bool {
+    sim.world
+        .company_departures
+        .removed_sites
+        .contains_key(&site)
+}
 
 /// Sites closed together and the souls that left with them.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1595,11 +1724,32 @@ pub struct Batch {
     /// gone; what still names them is scrubbed in the sweep.
     #[serde(deserialize_with = "bounded::set")]
     pub cars: BTreeSet<VehicleID>,
+    #[serde(deserialize_with = "bounded::map")]
+    pub(crate) driver_recalls: BTreeMap<HumanID, DriverRecall>,
+    #[serde(deserialize_with = "bounded::set")]
+    pub(crate) stranded_sources: BTreeSet<CompanyID>,
+    #[serde(deserialize_with = "bounded::map")]
+    pub(crate) terminals: BTreeMap<BuildingID, crate::FreightStationID>,
+    #[serde(deserialize_with = "bounded::set")]
+    pub(crate) terminal_trains: BTreeSet<TrainID>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct DriverRecall {
+    pub truck: Option<VehicleID>,
+    pub employer: Option<CompanyID>,
+    pub away: bool,
 }
 
 impl Batch {
     fn is_empty(&self) -> bool {
-        self.sites.is_empty() && self.departed.is_empty() && self.cars.is_empty()
+        self.sites.is_empty()
+            && self.departed.is_empty()
+            && self.cars.is_empty()
+            && self.driver_recalls.is_empty()
+            && self.stranded_sources.is_empty()
+            && self.terminals.is_empty()
+            && self.terminal_trains.is_empty()
     }
 }
 
@@ -1618,16 +1768,30 @@ pub struct Pass {
     pub human_cursor: u32,
     pub company_end: u32,
     pub company_cursor: u32,
-    /// Upper bound of the cargo records the batch's sites owned when the pass started.
+    /// Upper bound of the cargo work owned by the batch when the pass started.
     pub cargo_at_start: u32,
-    /// The human at `human_cursor` was visited and some of its records are still to go. Records
-    /// are released in order, so this is the whole record cursor: the rest stay on the entity.
     pub human_partial: bool,
     pub company_partial: bool,
+    human_record: LedgerCursor,
+    company_record: LedgerCursor,
+    record_work: [u64; 2],
     #[serde(deserialize_with = "bounded::list")]
     humans: Vec<HumanID>,
     #[serde(deserialize_with = "bounded::list")]
     companies: Vec<CompanyID>,
+}
+
+/// A position in the current entity's ledger. Vectors are read from the back so an
+/// ordinary update that shortens a list cannot invalidate the unexamined prefix.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+enum LedgerCursor {
+    #[default]
+    Start,
+    Sold(usize),
+    Bought(ItemID, usize),
+    Workers(usize),
+    Driver,
+    Done,
 }
 
 /// Progress and departure data of the staged closure sweep. Persisted in `closure_sweeps`.
@@ -1639,6 +1803,8 @@ pub struct ClosureSweeps {
     /// Departed souls whose cached trades and occupancy are not purged yet.
     #[serde(skip)]
     fresh: BTreeSet<SoulID>,
+    #[serde(skip)]
+    dropping_import_trucks: BTreeSet<VehicleID>,
     #[serde(skip)]
     pub budget: SettleBudget,
     #[serde(skip)]
@@ -1676,8 +1842,10 @@ pub struct SettleMeter {
     pub human_slots_visited: u32,
     pub company_slots_visited: u32,
     pub trade_records_removed: u32,
+    /// Records tested, including surviving trades and roster entries.
+    pub entity_records_examined: [u32; 2],
     pub cargo_records_released: u32,
-    /// Most records released while visiting one entity.
+    /// Most records inspected in one entity's settlement slice.
     pub max_entity_records: u32,
     /// Units spent per class (humans, companies, cargo).
     pub class_units: [u32; 3],
@@ -1700,7 +1868,8 @@ pub struct PassRecord {
     pub company_end: u32,
     pub cargo_at_start: u32,
     pub floor: u32,
-    /// `max(⌈human_end/F⌉, ⌈company_end/F⌉, ⌈cargo_at_start/F⌉)`.
+    pub entity_records_examined: [u64; 2],
+    /// Maximum of the three class workloads divided by the floor, rounded up.
     pub t_pass: u64,
     pub trade_records_removed: u64,
     pub cargo_records_released: u64,
@@ -1716,6 +1885,7 @@ pub struct ClosureMeters {
     pub closure_local_units: u64,
     pub closure_index_units: u64,
     pub max_closure_local_units: u32,
+    pub max_local_overrun: u32,
     pub evictee_candidates_scanned: u64,
     pub passes: Vec<PassRecord>,
     pass_trades: u64,
@@ -1744,6 +1914,37 @@ impl ClosureSweeps {
                 .pass
                 .as_ref()
                 .is_some_and(|pass| pass.batch.cars.contains(&car))
+    }
+
+    pub(crate) fn stranded_source(&self, company: CompanyID) -> bool {
+        self.next.stranded_sources.contains(&company)
+            || self
+                .pass
+                .as_ref()
+                .is_some_and(|pass| pass.batch.stranded_sources.contains(&company))
+    }
+
+    pub(crate) fn pending_terminal(&self, endpoint: Endpoint) -> bool {
+        let SoulID::FreightStation(station) = endpoint.soul else {
+            return false;
+        };
+        self.next.terminals.get(&endpoint.building) == Some(&station)
+            || self
+                .pass
+                .as_ref()
+                .is_some_and(|pass| pass.batch.terminals.get(&endpoint.building) == Some(&station))
+    }
+
+    pub(crate) fn pending_terminal_train(&self, train: TrainID) -> bool {
+        self.next.terminal_trains.contains(&train)
+            || self
+                .pass
+                .as_ref()
+                .is_some_and(|pass| pass.batch.terminal_trains.contains(&train))
+    }
+
+    pub(crate) fn drop_import_truck(&mut self, truck: VehicleID) {
+        self.dropping_import_trucks.insert(truck);
     }
 
     /// The soul left with a closure whose settlement is not finished.
@@ -1792,7 +1993,42 @@ impl ClosureSweeps {
         let map = sim.map();
         let batches = self.pass.iter().map(|pass| &pass.batch).chain([&self.next]);
         for batch in batches {
-            for &site in batch.sites.keys() {
+            for (&site, &station) in &batch.terminals {
+                if !batch.sites.contains_key(&site)
+                    || !batch.departed.contains(&SoulID::FreightStation(station))
+                {
+                    return Err("terminal settlement has no departed station or closed site".into());
+                }
+            }
+            if batch
+                .driver_recalls
+                .keys()
+                .any(|&driver| !batch.departed.contains(&SoulID::Human(driver)))
+            {
+                return Err("driver recall has no departed driver".into());
+            }
+            if !batch.terminal_trains.is_empty()
+                && (batch.terminals.is_empty()
+                    || sim.world.freight_stations.values().any(|station| {
+                        station
+                            .f
+                            .trains
+                            .iter()
+                            .any(|(train, _)| batch.terminal_trains.contains(train))
+                    }))
+            {
+                return Err(
+                    "train settlement has no closed terminal or still has a live assignment".into(),
+                );
+            }
+            for (&site, &door) in &batch.sites {
+                if !door.is_finite()
+                    || sim.world.company_departures.removed_sites.get(&site) != Some(&door)
+                {
+                    return Err(format!(
+                        "pending site {site:?} has no matching company settlement"
+                    ));
+                }
                 // A site demolished mid-sweep is legitimately absent.
                 if map
                     .get(site)
@@ -1819,11 +2055,27 @@ impl ClosureSweeps {
             }
         }
         // Pass ids count up one by one: the next id must exist and the running pass precede it.
-        if self.next_pass_id.checked_add(1).is_none() {
+        if self.next_pass_id > LAST_PASS_ID {
             return Err("pass sequence is exhausted".into());
         }
         if let Some(pass) = &self.pass {
-            if pass.id >= self.next_pass_id
+            if self
+                .next
+                .sites
+                .keys()
+                .any(|site| pass.batch.sites.contains_key(site))
+                || !self.next.departed.is_disjoint(&pass.batch.departed)
+                || !self.next.cars.is_disjoint(&pass.batch.cars)
+                || !self
+                    .next
+                    .terminal_trains
+                    .is_disjoint(&pass.batch.terminal_trains)
+            {
+                return Err("closure batches name the same pending site or departure".into());
+            }
+            if pass.id > LAST_PASS_ID
+                || next_pass_id(pass.id) != self.next_pass_id
+                || pass.batch.is_empty()
                 || pass.human_cursor as usize > pass.humans.len()
                 || pass.company_cursor as usize > pass.companies.len()
             {
@@ -1837,17 +2089,48 @@ impl ClosureSweeps {
             {
                 return Err("partial entity past the end of its class".into());
             }
-            let ascending = |slots: Vec<u32>, end: u32| {
-                slots.windows(2).all(|pair| pair[0] < pair[1])
-                    && slots
-                        .last()
-                        .map_or(end == 0, |&last| last.checked_add(1) == Some(end))
+            if pass.human_partial != matches!(pass.human_record, LedgerCursor::Bought(_, 1..))
+                || pass.company_partial
+                    != matches!(
+                        pass.company_record,
+                        LedgerCursor::Sold(1..)
+                            | LedgerCursor::Bought(_, 1..)
+                            | LedgerCursor::Workers(1..)
+                            | LedgerCursor::Driver
+                    )
+                || (!pass.human_partial && pass.human_record != LedgerCursor::Start)
+                || (!pass.company_partial && pass.company_record != LedgerCursor::Start)
+                || pass.record_work.iter().any(|&count| {
+                    count
+                        > super::events::elapsed_tick(sim)
+                            .0
+                            .saturating_sub(pass.started.0)
+                            .saturating_add(1)
+                            .saturating_mul(u64::from(u32::MAX))
+                            .min(u64::MAX / 2)
+                })
+            {
+                return Err("invalid ledger cursor or work count".into());
+            }
+            let ascending = |slots: &mut dyn Iterator<Item = u32>, end: u32| {
+                let mut last = 0u32;
+                for slot in slots {
+                    if slot <= last {
+                        return false;
+                    }
+                    last = slot;
+                }
+                if last == 0 {
+                    end == 0
+                } else {
+                    last.checked_add(1) == Some(end)
+                }
             };
             if !ascending(
-                pass.humans.iter().map(|&id| slot_of(id)).collect(),
+                &mut pass.humans.iter().map(|&id| slot_of(id)),
                 pass.human_end,
             ) || !ascending(
-                pass.companies.iter().map(|&id| slot_of(id)).collect(),
+                &mut pass.companies.iter().map(|&id| slot_of(id)),
                 pass.company_end,
             ) {
                 return Err("pass slots are not ascending up to their end".into());
@@ -1929,12 +2212,33 @@ mod bounded {
     pub fn set<'de, D: Deserializer<'de>, T: Deserialize<'de> + Ord>(
         d: D,
     ) -> Result<BTreeSet<T>, D::Error> {
-        Ok(list::<D, T>(d)?.into_iter().collect())
+        struct Set<T>(PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de> + Ord> Visitor<'de> for Set<T> {
+            type Value = BTreeSet<T>;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a bounded set without duplicate entries")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                claim(seq.size_hint().unwrap_or(0), MIN_ID)?;
+                let mut items = BTreeSet::new();
+                while let Some(item) = seq.next_element()? {
+                    if !items.insert(item) {
+                        return Err(A::Error::custom("duplicate set entry"));
+                    }
+                }
+                Ok(items)
+            }
+        }
+
+        d.deserialize_seq(Set(PhantomData))
     }
 
-    struct Sites<K, V>(PhantomData<(K, V)>);
+    struct Map<K, V>(PhantomData<(K, V)>, usize);
 
-    impl<'de, K: Deserialize<'de> + Ord, V: Deserialize<'de>> Visitor<'de> for Sites<K, V> {
+    impl<'de, K: Deserialize<'de> + Ord, V: Deserialize<'de>> Visitor<'de> for Map<K, V> {
         type Value = BTreeMap<K, V>;
 
         fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -1942,10 +2246,17 @@ mod bounded {
         }
 
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-            claim(map.size_hint().unwrap_or(0), MIN_SITE)?;
+            claim(map.size_hint().unwrap_or(0), self.1)?;
             let mut entries = BTreeMap::new();
-            while let Some((key, value)) = map.next_entry()? {
-                entries.insert(key, value);
+            while let Some(key) = map.next_key()? {
+                match entries.entry(key) {
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(map.next_value()?);
+                    }
+                    std::collections::btree_map::Entry::Occupied(_) => {
+                        return Err(A::Error::custom("duplicate map key"));
+                    }
+                }
             }
             Ok(entries)
         }
@@ -1954,7 +2265,12 @@ mod bounded {
     pub fn sites<'de, D: Deserializer<'de>, K: Deserialize<'de> + Ord, V: Deserialize<'de>>(
         d: D,
     ) -> Result<BTreeMap<K, V>, D::Error> {
-        d.deserialize_map(Sites(PhantomData))
+        d.deserialize_map(Map(PhantomData, MIN_SITE))
+    }
+    pub fn map<'de, D: Deserializer<'de>, K: Deserialize<'de> + Ord, V: Deserialize<'de>>(
+        d: D,
+    ) -> Result<BTreeMap<K, V>, D::Error> {
+        d.deserialize_map(Map(PhantomData, 2 * MIN_ID))
     }
 }
 
@@ -1981,8 +2297,7 @@ pub fn closure_update(sim: &mut Simulation) {
         pass: pass.id,
         ..SettleMeter::default()
     };
-    let sites: Vec<BuildingID> = pass.batch.sites.keys().copied().collect();
-    let mut cargo_left = crate::economy::cargo::located_cargo(sim, &sites, 1) > 0;
+    let mut cargo_left = crate::economy::cargo::has_located_cargo(sim, &pass.batch);
     let has_work = |pass: &Pass, cargo_left: bool, class: usize| match class {
         HUMANS => (pass.human_cursor as usize) < pass.humans.len(),
         COMPANIES => (pass.company_cursor as usize) < pass.companies.len(),
@@ -2017,6 +2332,11 @@ pub fn closure_update(sim: &mut Simulation) {
     let done = ![HUMANS, COMPANIES, CARGO]
         .into_iter()
         .any(|class| has_work(&pass, cargo_left, class));
+    if done {
+        for site in pass.batch.sites.keys() {
+            sim.world.company_departures.removed_sites.remove(site);
+        }
+    }
     let mut sweeps = sim.write::<ClosureSweeps>();
     let meters = &mut sweeps.meters;
     meters.peak_settle_units = meters.peak_settle_units.max(meter.settle_units);
@@ -2024,13 +2344,20 @@ pub fn closure_update(sim: &mut Simulation) {
     meters.pass_trades += u64::from(meter.trade_records_removed);
     meters.pass_cargo += u64::from(meter.cargo_records_released);
     meters.last = meter;
+    for class in [HUMANS, COMPANIES] {
+        pass.record_work[class] += u64::from(meter.entity_records_examined[class]);
+    }
     if done {
         let f = u64::from(budget.floor.max(1));
-        let t_pass = [pass.human_end, pass.company_end, pass.cargo_at_start]
-            .into_iter()
-            .map(|count| u64::from(count).div_ceil(f))
-            .max()
-            .unwrap_or(0);
+        let t_pass = [
+            u64::from(pass.human_end) + pass.record_work[HUMANS],
+            u64::from(pass.company_end) + pass.record_work[COMPANIES],
+            u64::from(pass.cargo_at_start),
+        ]
+        .into_iter()
+        .map(|count| count.div_ceil(f))
+        .max()
+        .unwrap_or(0);
         let record = PassRecord {
             id: pass.id,
             started: pass.started.0,
@@ -2041,6 +2368,7 @@ pub fn closure_update(sim: &mut Simulation) {
             company_end: pass.company_end,
             cargo_at_start: pass.cargo_at_start,
             floor: budget.floor,
+            entity_records_examined: pass.record_work,
             t_pass,
             trade_records_removed: sweeps.meters.pass_trades,
             cargo_records_released: sweeps.meters.pass_cargo,
@@ -2074,11 +2402,11 @@ fn start_pass(sim: &mut Simulation, tick: u64) -> Pass {
     let companies: Vec<CompanyID> = sim.world.companies.keys().collect();
     let end = |last: Option<u32>| last.map_or(0, |slot| slot + 1);
     let sites: Vec<BuildingID> = batch.sites.keys().copied().collect();
-    let cargo_at_start = crate::economy::cargo::located_cargo_bound(sim, &sites);
+    let cargo_at_start = crate::economy::cargo::located_cargo_bound(sim, &batch);
     let mut sweeps = sim.write::<ClosureSweeps>();
     let id = sweeps.next_pass_id;
-    // Restore refuses a sequence with no id left; a running city cannot reach it.
-    sweeps.next_pass_id = sweeps.next_pass_id.saturating_add(1);
+    // Only one pass is active. Reuse an ID after the full sequence has rolled over.
+    sweeps.next_pass_id = next_pass_id(id);
     sweeps.meters.closure_index_units += sites.len() as u64;
     Pass {
         id,
@@ -2091,6 +2419,9 @@ fn start_pass(sim: &mut Simulation, tick: u64) -> Pass {
         cargo_at_start: cargo_at_start as u32,
         human_partial: false,
         company_partial: false,
+        human_record: LedgerCursor::Start,
+        company_record: LedgerCursor::Start,
+        record_work: [0; 2],
         humans,
         companies,
     }
@@ -2118,13 +2449,13 @@ fn settle_class(
         HUMANS => settle_humans(sim, pass, budget, meter),
         COMPANIES => settle_companies(sim, pass, budget, meter),
         _ => {
-            let sites: Vec<BuildingID> = pass.batch.sites.keys().copied().collect();
             let released =
-                crate::economy::cargo::release_located(sim, &sites, budget as usize) as u32;
+                crate::economy::cargo::release_located(sim, &mut pass.batch, budget as usize)
+                    as u32;
             meter.cargo_records_released += released;
             // A short release means the sites ran dry; only a full one needs another look.
             if released >= budget {
-                *cargo_left = crate::economy::cargo::located_cargo(sim, &sites, 1) > 0;
+                *cargo_left = crate::economy::cargo::has_located_cargo(sim, &pass.batch);
             } else {
                 *cargo_left = false;
             }
@@ -2134,7 +2465,7 @@ fn settle_class(
 }
 
 /// Scrubs each visited human of the pass's sites and of trades with departed souls. Visiting a
-/// human costs one unit and each trade record removed costs one more. A human with more records
+/// human costs one unit and every inspected trade costs one more. A human with more records
 /// than the budget has left stays at the cursor, so the budget is never exceeded.
 fn settle_humans(
     sim: &mut Simulation,
@@ -2163,18 +2494,24 @@ fn settle_humans(
                 scrub_departed_cars(sim, id, &pass.batch.cars);
             }
         }
-        let (removed, more) = if sim.world.humans.contains_key(id) {
-            remove_departed_trades(sim, id, &pass.batch.departed, budget - used)
-        } else {
-            (0, false)
-        };
-        used += removed;
-        meter.trade_records_removed += removed;
-        meter.max_entity_records = meter.max_entity_records.max(removed);
-        if more {
-            pass.human_partial = true;
-            break;
+        if !pass.batch.departed.is_empty() && sim.world.humans.contains_key(id) {
+            let removed = settle_human_trades(
+                sim,
+                id,
+                &pass.batch.departed,
+                &mut pass.human_record,
+                budget - used,
+            );
+            used += removed.examined;
+            meter.entity_records_examined[HUMANS] += removed.examined;
+            meter.trade_records_removed += removed.removed;
+            meter.max_entity_records = meter.max_entity_records.max(removed.examined);
+            if pass.human_record != LedgerCursor::Done {
+                pass.human_partial = true;
+                break;
+            }
         }
+        pass.human_record = LedgerCursor::Start;
         pass.human_cursor += 1;
     }
     used
@@ -2223,93 +2560,131 @@ fn scrub_departed_cars(sim: &mut Simulation, id: HumanID, cars: &BTreeSet<Vehicl
     });
 }
 
-/// Removes up to `limit` of the trades a human has with departed souls, refunding retail
-/// purchases. Returns how many it removed and whether more remain.
-fn remove_departed_trades(
+#[derive(Default)]
+struct LedgerWork {
+    examined: u32,
+    removed: u32,
+}
+
+fn involves_departed(trade: &Trade, departed: &BTreeSet<SoulID>) -> bool {
+    departed.contains(&trade.buyer.0) || departed.contains(&trade.seller.0)
+}
+
+/// Tests the unexamined prefix from the back. A removal takes constant time, and
+/// a record already tested stays outside the prefix even when swapped into it.
+fn scrub_records<T>(
+    records: &mut Vec<T>,
+    remaining: &mut usize,
+    limit: u32,
+    work: &mut LedgerWork,
+    mut remove: impl FnMut(&T) -> bool,
+) {
+    *remaining = (*remaining).min(records.len());
+    while *remaining != 0 && work.examined < limit {
+        *remaining -= 1;
+        work.examined += 1;
+        if remove(&records[*remaining]) {
+            records.swap_remove(*remaining);
+            work.removed += 1;
+        }
+    }
+}
+
+fn first_purchase(ledger: &BTreeMap<ItemID, Vec<Trade>>) -> LedgerCursor {
+    ledger
+        .first_key_value()
+        .map_or(LedgerCursor::Done, |(&item, trades)| {
+            LedgerCursor::Bought(item, trades.len())
+        })
+}
+
+fn scrub_purchases(
+    ledger: &mut BTreeMap<ItemID, Vec<Trade>>,
+    cursor: &mut LedgerCursor,
+    limit: u32,
+    work: &mut LedgerWork,
+    mut remove: impl FnMut(ItemID, &Trade) -> bool,
+    mut emptied: impl FnMut(ItemID),
+) {
+    use std::ops::Bound::{Excluded, Unbounded};
+    while let LedgerCursor::Bought(item, mut remaining) = *cursor {
+        if let Some(trades) = ledger.get_mut(&item) {
+            let count = trades.len();
+            scrub_records(trades, &mut remaining, limit, work, |trade| {
+                remove(item, trade)
+            });
+            if remaining != 0 {
+                *cursor = LedgerCursor::Bought(item, remaining);
+                return;
+            }
+            if count > 0 && trades.is_empty() {
+                ledger.remove(&item);
+                emptied(item);
+            }
+        }
+        *cursor = ledger
+            .range((Excluded(item), Unbounded))
+            .next()
+            .map_or(LedgerCursor::Done, |(&next, trades)| {
+                LedgerCursor::Bought(next, trades.len())
+            });
+    }
+}
+
+fn settle_human_trades(
     sim: &mut Simulation,
     id: HumanID,
     departed: &BTreeSet<SoulID>,
+    cursor: &mut LedgerCursor,
     limit: u32,
-) -> (u32, bool) {
-    let involves =
-        |trade: &Trade| departed.contains(&trade.buyer.0) || departed.contains(&trade.seller.0);
-    if departed.is_empty()
-        || !sim
-            .world
-            .humans
-            .get(id)
-            .is_some_and(|human| human.bought.0.values().flatten().any(involves))
-    {
-        return (0, false);
-    }
+) -> LedgerWork {
     let (world, resources) = sim.world_res();
     let mut market = resources.write::<Market>();
     let bread = ItemID::new("bread");
     let retail = ItemID::new("retail-goods");
-    let mut left = limit;
-    let mut more = false;
+    let job = ItemID::new("job-opening");
+    let mut work = LedgerWork::default();
     world.humans.edit(id, |human| {
-        human.bought.0.retain(|&item, trades| {
-            let count = trades.len();
-            trades.retain(|trade| {
-                if !involves(trade) {
-                    return true;
+        if *cursor == LedgerCursor::Start {
+            *cursor = first_purchase(&human.bought.0);
+        }
+        let mut job_removed = false;
+        scrub_purchases(
+            &mut human.bought.0,
+            cursor,
+            limit,
+            &mut work,
+            |item, trade| {
+                if !involves_departed(trade, departed) {
+                    return false;
                 }
-                if left == 0 {
-                    more = true;
-                    return true;
-                }
-                left -= 1;
                 if item == retail {
                     market.cancel_retail_purchase(*trade, None);
                 }
-                false
-            });
-            if item == bread && count != 0 && trades.is_empty() {
-                human.food.cancel_purchase();
-            }
-            !trades.is_empty() || count == 0
-        });
+                true
+            },
+            |item| {
+                if item == bread {
+                    human.food.cancel_purchase();
+                } else if item == job {
+                    job_removed = true;
+                }
+            },
+        );
+        if job_removed && human.work.is_none() {
+            market.buy(SoulID::Human(id), human.trans.pos.xy(), job, 1);
+        }
     });
-    (limit - left, more)
+    work
 }
 
-/// Removes up to `limit` of the items `gone` selects, in order, and counts a leftover as `more`.
-fn retain_limited<T>(
-    items: &mut Vec<T>,
-    left: &mut u32,
-    more: &mut bool,
-    gone: impl Fn(&T) -> bool,
-) -> u32 {
-    let mut removed = 0;
-    items.retain(|item| {
-        if !gone(item) {
-            return true;
-        }
-        if *left == 0 {
-            *more = true;
-            return true;
-        }
-        *left -= 1;
-        removed += 1;
-        false
-    });
-    removed
-}
-
-/// Settles each visited company: despawns one still attached to a closed site, removes its
-/// trades with departed souls and its departed workers, and reposts their openings. Like the
-/// humans, a company costs one unit plus one per record, and continues next tick when its
-/// records do not fit.
+/// Settles each visited company's ledgers and roster using the same shared budget as humans.
 fn settle_companies(
     sim: &mut Simulation,
     pass: &mut Pass,
     budget: u32,
     meter: &mut SettleMeter,
 ) -> u32 {
-    let involves = |trade: &Trade, departed: &BTreeSet<SoulID>| {
-        departed.contains(&trade.buyer.0) || departed.contains(&trade.seller.0)
-    };
     let job = ItemID::new("job-opening");
     let mut used = 0;
     while used < budget && (pass.company_cursor as usize) < pass.companies.len() {
@@ -2320,63 +2695,107 @@ fn settle_companies(
             meter.company_slots_visited += 1;
             meter.max_company_slot = meter.max_company_slot.max(Some(slot_of(id)));
         }
+        let mut work = LedgerWork::default();
         let departed = &pass.batch.departed;
-        let mut records = 0;
-        let mut more = false;
         let mut attached = false;
+        let cursor = &mut pass.company_record;
         {
             let (world, resources) = sim.world_res();
             if let Some(entity) = world.companies.get_mut(id) {
                 attached = first_visit && pass.batch.sites.contains_key(&entity.comp.building);
-                if !departed.is_empty() {
-                    let mut left = budget - used;
-                    records += retain_limited(&mut entity.sold.0, &mut left, &mut more, |trade| {
-                        involves(trade, departed)
-                    });
-                    for trades in entity.bought.0.values_mut() {
-                        records += retain_limited(trades, &mut left, &mut more, |trade| {
-                            involves(trade, departed)
-                        });
+                if !departed.is_empty() && !attached {
+                    let limit = budget - used;
+                    if *cursor == LedgerCursor::Start {
+                        *cursor = LedgerCursor::Sold(entity.sold.0.len());
                     }
-                    let workers =
-                        retain_limited(&mut entity.workers.0, &mut left, &mut more, |&worker| {
-                            departed.contains(&SoulID::Human(worker))
-                        });
-                    records += workers;
-                    if entity
-                        .comp
-                        .driver
-                        .is_some_and(|driver| departed.contains(&SoulID::Human(driver)))
-                    {
-                        if left > 0 {
-                            entity.comp.driver = None;
-                            records += 1;
+                    if let LedgerCursor::Sold(mut remaining) = *cursor {
+                        scrub_records(
+                            &mut entity.sold.0,
+                            &mut remaining,
+                            limit,
+                            &mut work,
+                            |trade| involves_departed(trade, departed),
+                        );
+                        *cursor = if remaining == 0 {
+                            first_purchase(&entity.bought.0)
                         } else {
-                            more = true;
+                            LedgerCursor::Sold(remaining)
+                        };
+                        if *cursor == LedgerCursor::Done {
+                            *cursor = LedgerCursor::Workers(entity.workers.0.len());
                         }
                     }
-                    if workers > 0 {
-                        let map = resources.read::<Map>();
-                        if let Some(building) = map.get(entity.comp.building) {
-                            let mut market = resources.write::<Market>();
-                            let soul = SoulID::GoodsCompany(id);
-                            market.produce(soul, job, workers as i32);
-                            market.sell_all(soul, building.door_pos.xy(), job, 0);
+                    if matches!(cursor, LedgerCursor::Bought(..)) {
+                        scrub_purchases(
+                            &mut entity.bought.0,
+                            cursor,
+                            limit,
+                            &mut work,
+                            |_, trade| involves_departed(trade, departed),
+                            |_| (),
+                        );
+                        if *cursor == LedgerCursor::Done {
+                            *cursor = LedgerCursor::Workers(entity.workers.0.len());
                         }
                     }
+                    if let LedgerCursor::Workers(mut remaining) = *cursor {
+                        let before = work.removed;
+                        scrub_records(
+                            &mut entity.workers.0,
+                            &mut remaining,
+                            limit,
+                            &mut work,
+                            |&worker| departed.contains(&SoulID::Human(worker)),
+                        );
+                        let workers = work.removed - before;
+                        if workers > 0 {
+                            let map = resources.read::<Map>();
+                            if let Some(building) = map.get(entity.comp.building) {
+                                let mut market = resources.write::<Market>();
+                                let soul = SoulID::GoodsCompany(id);
+                                market.produce(soul, job, workers as i32);
+                                market.sell_all(soul, building.door_pos.xy(), job, 0);
+                            }
+                        }
+                        *cursor = if remaining == 0 {
+                            LedgerCursor::Driver
+                        } else {
+                            LedgerCursor::Workers(remaining)
+                        };
+                    }
+                    if *cursor == LedgerCursor::Driver {
+                        if let Some(driver) = entity.comp.driver {
+                            if work.examined < limit {
+                                work.examined += 1;
+                                if departed.contains(&SoulID::Human(driver)) {
+                                    entity.comp.driver = None;
+                                    work.removed += 1;
+                                }
+                                *cursor = LedgerCursor::Done;
+                            }
+                        } else {
+                            *cursor = LedgerCursor::Done;
+                        }
+                    }
+                } else {
+                    *cursor = LedgerCursor::Done;
                 }
+            } else {
+                *cursor = LedgerCursor::Done;
             }
         }
         if attached {
             despawn_company(sim, id);
         }
-        used += records;
-        meter.trade_records_removed += records;
-        meter.max_entity_records = meter.max_entity_records.max(records);
-        if more {
+        used += work.examined;
+        meter.entity_records_examined[COMPANIES] += work.examined;
+        meter.trade_records_removed += work.removed;
+        meter.max_entity_records = meter.max_entity_records.max(work.examined);
+        if *cursor != LedgerCursor::Done {
             pass.company_partial = true;
             break;
         }
+        *cursor = LedgerCursor::Start;
         pass.company_cursor += 1;
     }
     used

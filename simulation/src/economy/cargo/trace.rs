@@ -17,6 +17,7 @@ use crate::map::{
     Building, BuildingID, Lane, LaneID, LaneKind, Map, ProjectFilter, ProjectKind, TraverseKind,
 };
 use crate::map_dynamic::Itinerary;
+use crate::souls::lifecycle::ClosureSweeps;
 use crate::{CompanyID, TrainID, VehicleID};
 
 const POSITION_TOLERANCE: f32 = 0.04;
@@ -686,6 +687,87 @@ impl FreightTrace {
         }
     }
 
+    pub(super) fn clear_terminal_policy(&mut self, terminal: Endpoint) {
+        self.policies.remove(&terminal);
+        self.dispatch_retries.remove(&terminal);
+    }
+
+    pub(super) fn terminal_export_count(&self, terminal: Endpoint) -> usize {
+        self.exports.get(&terminal).map_or(0, VecDeque::len)
+    }
+
+    pub(super) fn terminal_stock_count(&self, terminal: Endpoint, item: ItemID) -> usize {
+        self.stock.get(&(terminal, item)).map_or(0, VecDeque::len)
+    }
+
+    pub(super) fn write_off_terminal_export(&mut self, terminal: Endpoint, now: u64) -> bool {
+        let Some(queue) = self.exports.get_mut(&terminal) else {
+            return false;
+        };
+        let line = queue.pop_front();
+        if queue.is_empty() {
+            self.exports.remove(&terminal);
+        }
+        self.write_off_terminal_fragment(terminal, line, now)
+    }
+
+    pub(super) fn write_off_terminal_stock(
+        &mut self,
+        terminal: Endpoint,
+        item: ItemID,
+        now: u64,
+    ) -> bool {
+        let key = (terminal, item);
+        let Some(queue) = self.stock.get_mut(&key) else {
+            return false;
+        };
+        let line = queue.pop_front();
+        if queue.is_empty() {
+            self.stock.remove(&key);
+        }
+        self.write_off_terminal_fragment(terminal, line, now)
+    }
+
+    fn write_off_terminal_fragment(
+        &mut self,
+        terminal: Endpoint,
+        line: Option<FreightFragment>,
+        now: u64,
+    ) -> bool {
+        let Some(line) = line else { return false };
+        self.active_records -= 1;
+        self.record(terminal, &line, FreightStage::WrittenOff, None, now);
+        true
+    }
+
+    pub(super) fn closed_call_work(&self, trains: &BTreeSet<TrainID>) -> usize {
+        trains
+            .iter()
+            .map(|train| {
+                1 + self
+                    .calls
+                    .get(train)
+                    .map_or(0, |call| call.imports.len() + call.exports.len())
+            })
+            .sum()
+    }
+
+    /// Writes off one fragment. The caller frees the train after the final fragment.
+    pub(super) fn write_off_closed_call(&mut self, train: TrainID, now: u64) -> bool {
+        let Some(call) = self.calls.get_mut(&train) else {
+            return false;
+        };
+        let terminal = call.key.terminal;
+        if let Some(line) = call.imports.pop().or_else(|| call.exports.pop()) {
+            self.write_off_terminal_fragment(terminal, Some(line), now);
+            self.history.back_mut().unwrap().failure = Some(FreightFailure::TerminalRemoved);
+            true
+        } else {
+            self.calls.remove(&train);
+            false
+        }
+    }
+
     pub(crate) fn dispatch_retry_due(&self, terminal: Endpoint, now: u64) -> bool {
         self.dispatch_retries
             .get(&terminal)
@@ -915,6 +997,7 @@ impl FreightTrace {
         &self,
         book: &CargoBook,
         world: &crate::World,
+        sweeps: &ClosureSweeps,
     ) -> Result<(), &'static str> {
         use crate::souls::freight_station::FreightTrainState;
 
@@ -925,6 +1008,7 @@ impl FreightTrace {
             let station = &world.freight_stations.get(id)?.f;
             (station.building == terminal.building).then_some(station)
         };
+        let settling = |terminal: Endpoint| sweeps.pending_terminal(terminal);
         let mut assigned = BTreeMap::new();
         for (id, station) in world.freight_stations.iter() {
             if station.f.trains.len() > 2 {
@@ -994,7 +1078,7 @@ impl FreightTrace {
             }
         };
         for (&terminal, queue) in &self.exports {
-            if owner(terminal).is_none()
+            if (owner(terminal).is_none() && !settling(terminal))
                 || queue
                     .iter()
                     .any(|line| line.call.is_some() || !valid_export(terminal, line))
@@ -1009,7 +1093,9 @@ impl FreightTrace {
             }
         }
         for (&terminal, &units) in &exported {
-            if owner(terminal).is_none_or(|station| units > u64::from(station.waiting_cargo)) {
+            if !settling(terminal)
+                && owner(terminal).is_none_or(|station| units > u64::from(station.waiting_cargo))
+            {
                 return Err("traced exports exceed the station balance");
             }
         }
@@ -1034,11 +1120,14 @@ impl FreightTrace {
                 RailLeg::Loading { .. } => matches!(state, FreightTrainState::Loading),
                 RailLeg::Outbound => matches!(state, FreightTrainState::Moving),
             };
-            if !assigned
-                .get(&call.key.train)
-                .is_some_and(|&(terminal, state)| {
+            let assignment = assigned.get(&call.key.train);
+            let staged_call = assignment.is_none()
+                && settling(call.key.terminal)
+                && sweeps.pending_terminal_train(call.key.train);
+            if !(staged_call
+                || assignment.is_some_and(|&(terminal, state)| {
                     terminal == call.key.terminal && matches_state(state)
-                })
+                }))
                 || call.key.epoch == 0
                 || call.key.epoch > self.next_id
                 || call.exports_loaded
@@ -1073,7 +1162,7 @@ impl FreightTrace {
             }
         }
         for (&(terminal, item), fragments) in &self.stock {
-            if owner(terminal).is_none()
+            if (owner(terminal).is_none() && !settling(terminal))
                 || fragments.iter().any(|line| {
                     line.item != Some(item)
                         || line.call.is_some_and(|call| call.terminal != terminal)
@@ -1109,7 +1198,7 @@ impl FreightTrace {
                 *traced.entry(item).or_default() += u64::from(line.units);
             }
             if trip.returning
-                || owner(terminal).is_none()
+                || (owner(terminal).is_none() && !settling(terminal))
                 || manifest.load.0 == 0
                 || manifest.load.0 > self.next_id
                 || manifest
@@ -1117,7 +1206,9 @@ impl FreightTrace {
                     .iter()
                     .any(|line| line.call.is_some_and(|call| call.terminal != terminal))
                 || !manifest.position.is_finite()
-                || world.vehicles.get(truck).is_none()
+                || (world.vehicles.get(truck).is_none()
+                    && !settling(terminal)
+                    && !sweeps.pending_site(trip.buyer.building))
                 || traced.len() != trip.items.len()
                 || trip
                     .items
@@ -1191,25 +1282,27 @@ impl FreightTrace {
         &mut self,
         book: &CargoBook,
         world: &crate::World,
+        sweeps: &ClosureSweeps,
     ) -> Result<(), &'static str> {
         for load in book.loads.values() {
             let terminal = load.destination;
             let crate::SoulID::FreightStation(id) = terminal.soul else {
                 continue;
             };
-            let Some(station) = world
+            let station = world
                 .freight_stations
                 .get(id)
-                .filter(|entity| entity.f.building == terminal.building)
-            else {
+                .filter(|entity| entity.f.building == terminal.building);
+            if station.is_none() && !sweeps.pending_site(terminal.building) {
                 return Err("road export has no terminal owner");
-            };
+            }
+            let waiting = station.map_or(0, |station| station.f.waiting_cargo);
             let units = load.items.iter().map(|line| u64::from(line.units)).sum();
             let records = load.items.len();
             if units == 0
                 || load.items.iter().any(|line| line.units == 0)
                 || records > self.free_records()
-                || !self.export_units_fit(terminal, station.f.waiting_cargo, units)
+                || !self.export_units_fit(terminal, waiting, units)
             {
                 return Err("road export settlement exceeds freight capacity");
             }
@@ -1392,7 +1485,12 @@ impl FreightTrace {
     }
 
     pub(super) fn detach_closed_orders(&mut self, terminal: Endpoint, desk: &ImportDesk) {
-        let open: BTreeSet<_> = desk.orders.iter().map(|order| order.key()).collect();
+        let open: BTreeSet<_> = desk
+            .orders
+            .iter()
+            .filter(|order| order.quantity.units > 0)
+            .map(|order| order.key())
+            .collect();
         let lines = self
             .calls
             .values_mut()

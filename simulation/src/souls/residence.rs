@@ -325,7 +325,7 @@ fn evict_from_homes(
             let Some(residence) = residences.by_building.get(&id) else {
                 continue;
             };
-            if !eligible(id) {
+            if !use_vacancy_index && !eligible(id) {
                 continue;
             }
             let Some(home) = map.get(id) else {

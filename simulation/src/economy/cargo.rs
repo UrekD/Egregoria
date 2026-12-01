@@ -40,6 +40,7 @@ use crate::map_dynamic::{
 use crate::souls::desire::WorkKind;
 use crate::souls::freight_station::{train_lane, train_stop};
 use crate::souls::household::household_items;
+use crate::souls::lifecycle::{Batch, ClosureSweeps, DriverRecall};
 use crate::transportation::train::rear_clear_of_turns;
 use crate::transportation::{
     spawn_truck_at_depot, unpark, Location, TransportGrid, VehicleKind, VehicleState,
@@ -456,6 +457,8 @@ pub struct CargoBook {
     // Derived from the shipments and loads. A decoded book starts stale and rebuilds on first use.
     #[serde(skip, default = "EndpointIndex::stale")]
     endpoints: EndpointIndex,
+    #[serde(skip)]
+    import_index: Option<ImportIndex>,
 }
 
 /// A shipment or load that names a building as an endpoint.
@@ -471,6 +474,7 @@ struct Names {
     souls: [SoulID; 2],
     driver: Option<HumanID>,
     vehicle: Option<VehicleID>,
+    shipment_source: Option<CompanyID>,
 }
 
 impl Names {
@@ -480,6 +484,10 @@ impl Names {
             souls: [shipment.source.soul, shipment.destination.soul],
             driver: None,
             vehicle: None,
+            shipment_source: match shipment.source.soul {
+                SoulID::GoodsCompany(source) => Some(source),
+                _ => None,
+            },
         }
     }
 
@@ -489,6 +497,7 @@ impl Names {
             souls: [load.source.soul, load.destination.soul],
             driver: Some(load.driver),
             vehicle: Some(load.vehicle),
+            shipment_source: None,
         }
     }
 }
@@ -500,6 +509,7 @@ struct EndpointIndex {
     by_building: BTreeMap<BuildingID, BTreeSet<CargoKey>>,
     by_soul: BTreeMap<SoulID, BTreeSet<CargoKey>>,
     by_driver: BTreeMap<HumanID, BTreeSet<CargoKey>>,
+    by_source: BTreeMap<CompanyID, BTreeSet<CargoKey>>,
     by_vehicle: BTreeMap<VehicleID, BTreeSet<CargoKey>>,
     stale: bool,
 }
@@ -528,6 +538,9 @@ impl EndpointIndex {
         if let Some(vehicle) = names.vehicle {
             self.by_vehicle.entry(vehicle).or_default().insert(key);
         }
+        if let Some(source) = names.shipment_source {
+            self.by_source.entry(source).or_default().insert(key);
+        }
     }
 
     fn remove(&mut self, key: CargoKey, names: &Names) {
@@ -553,6 +566,77 @@ impl EndpointIndex {
         }
         if let Some(vehicle) = names.vehicle {
             forget(&mut self.by_vehicle, vehicle, key);
+        }
+        if let Some(source) = names.shipment_source {
+            forget(&mut self.by_source, source, key);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ImportKey {
+    Order(Endpoint, usize, BuildingID),
+    Truck(VehicleID),
+}
+
+#[derive(Default)]
+struct ImportIndex {
+    by_site: BTreeMap<BuildingID, BTreeSet<ImportKey>>,
+    orders: BTreeMap<Endpoint, BTreeSet<(usize, BuildingID)>>,
+}
+
+impl ImportIndex {
+    fn insert(&mut self, site: BuildingID, key: ImportKey) {
+        self.by_site.entry(site).or_default().insert(key);
+    }
+
+    fn remove(&mut self, site: BuildingID, key: ImportKey) {
+        if let Some(keys) = self.by_site.get_mut(&site) {
+            keys.remove(&key);
+            if keys.is_empty() {
+                self.by_site.remove(&site);
+            }
+        }
+    }
+
+    fn reindex_orders(&mut self, station: Endpoint, desk: &ImportDesk) {
+        for (position, buyer) in self.orders.remove(&station).into_iter().flatten() {
+            let key = ImportKey::Order(station, position, buyer);
+            self.remove(station.building, key);
+            self.remove(buyer, key);
+        }
+        for (position, order) in desk
+            .orders
+            .iter()
+            .enumerate()
+            .filter(|(_, order)| order.quantity.units > 0)
+        {
+            let buyer = order.buyer.building;
+            self.orders
+                .entry(station)
+                .or_default()
+                .insert((position, buyer));
+            let key = ImportKey::Order(station, position, buyer);
+            self.insert(station.building, key);
+            self.insert(buyer, key);
+        }
+    }
+
+    fn remove_order(&mut self, station: Endpoint, position: usize, buyer: BuildingID) {
+        let positions = self.orders.get_mut(&station).unwrap();
+        positions.remove(&(position, buyer));
+        if positions.is_empty() {
+            self.orders.remove(&station);
+        }
+        let key = ImportKey::Order(station, position, buyer);
+        self.remove(station.building, key);
+        self.remove(buyer, key);
+    }
+
+    fn add_truck(&mut self, truck: VehicleID, fleet: &StationTruck) {
+        self.insert(fleet.station.building, ImportKey::Truck(truck));
+        if let Some(trip) = fleet.trip.as_ref().filter(|trip| !trip.returning) {
+            self.insert(trip.buyer.building, ImportKey::Truck(truck));
         }
     }
 }
@@ -582,6 +666,7 @@ impl Default for CargoBook {
             road_deadlines: None,
             road_freight_tracking: RoadFreightTracking::default(),
             endpoints: EndpointIndex::default(),
+            import_index: None,
         }
     }
 }
@@ -616,6 +701,7 @@ pub enum DeliveryRejection {
 enum Release {
     /// A missed delivery: removal, route failure, expiry or a refused unload.
     Cancelled,
+    Closure,
     /// A player policy change recalled the stock.
     Withdrawn,
 }
@@ -649,6 +735,16 @@ impl CargoBook {
 
     /// Rebuilds the endpoint index after a decode. Done once; mutations keep it current.
     pub(crate) fn refresh_endpoints(&mut self) {
+        if self.import_index.is_none() {
+            let mut imports = ImportIndex::default();
+            for (&station, desk) in &self.imports {
+                imports.reindex_orders(station, desk);
+            }
+            for (&truck, fleet) in &self.station_trucks {
+                imports.add_truck(truck, fleet);
+            }
+            self.import_index = Some(imports);
+        }
         if !self.endpoints.stale {
             return;
         }
@@ -662,6 +758,48 @@ impl CargoBook {
         self.endpoints = index;
     }
 
+    fn closure_import_keys<'a>(
+        &'a self,
+        batch: &'a Batch,
+    ) -> impl Iterator<Item = &'a BTreeSet<ImportKey>> {
+        let index = self.import_index.as_ref().unwrap();
+        batch
+            .sites
+            .keys()
+            .filter_map(|site| index.by_site.get(site))
+    }
+
+    fn closure_import_bound(&self, batch: &Batch, trace: &FreightTrace) -> usize {
+        let indexed = self
+            .closure_import_keys(batch)
+            .map(BTreeSet::len)
+            .sum::<usize>();
+        indexed
+            + batch
+                .terminals
+                .iter()
+                .map(|(&building, &station)| {
+                    let terminal = Endpoint {
+                        building,
+                        soul: SoulID::FreightStation(station),
+                    };
+                    let desk = self.imports.get(&terminal);
+                    // Stock lines and their trace fragments stay in the desk until individually written off.
+                    let desk_work = desk.map_or(0, |desk| {
+                        desk.on_rail.len()
+                            + desk.stock.len()
+                            + 1
+                            + desk
+                                .stock
+                                .keys()
+                                .map(|&item| trace.terminal_stock_count(terminal, item))
+                                .sum::<usize>()
+                    });
+                    desk_work + trace.terminal_export_count(terminal) + 1
+                })
+                .sum::<usize>()
+    }
+
     /// Shipments and loads that name any of `sites`, in key order, at most `limit`. The per-site
     /// sets are merged lazily, so the work is bounded by `limit` and the number of sites, not by
     /// how many records the sites hold.
@@ -670,20 +808,53 @@ impl CargoBook {
         sites: impl Iterator<Item = BuildingID>,
         limit: usize,
     ) -> Vec<CargoKey> {
+        debug_assert!(!self.endpoints.stale);
+        Self::merge_cargo_keys(
+            sites.filter_map(|site| self.endpoints.by_building.get(&site)),
+            limit,
+        )
+    }
+
+    fn closure_keys<'a>(
+        &'a self,
+        batch: &'a Batch,
+    ) -> impl Iterator<Item = &'a BTreeSet<CargoKey>> {
+        let index = &self.endpoints;
+        batch
+            .sites
+            .keys()
+            .filter_map(|site| index.by_building.get(site))
+            .chain(
+                batch
+                    .driver_recalls
+                    .keys()
+                    .filter_map(|driver| index.by_driver.get(driver)),
+            )
+            .chain(
+                batch
+                    .stranded_sources
+                    .iter()
+                    .filter_map(|source| index.by_source.get(source)),
+            )
+    }
+
+    fn merge_cargo_keys<'a, K: Copy + Ord>(
+        sets: impl Iterator<Item = &'a BTreeSet<K>>,
+        limit: usize,
+    ) -> Vec<K>
+    where
+        K: 'a,
+    {
         use std::cmp::Reverse;
         use std::collections::BinaryHeap;
-        debug_assert!(!self.endpoints.stale);
-        let mut sets: Vec<_> = sites
-            .filter_map(|site| self.endpoints.by_building.get(&site))
-            .map(|keys| keys.iter())
-            .collect();
+        let mut sets: Vec<_> = sets.map(BTreeSet::iter).collect();
         let mut heads = BinaryHeap::new();
         for (index, keys) in sets.iter_mut().enumerate() {
             if let Some(&key) = keys.next() {
                 heads.push(Reverse((key, index)));
             }
         }
-        let mut located: Vec<CargoKey> = Vec::new();
+        let mut located = Vec::new();
         while located.len() < limit {
             let Some(Reverse((key, index))) = heads.pop() else {
                 break;
@@ -963,6 +1134,7 @@ impl CargoBook {
         let orders = self.imports.values().flat_map(|desk| {
             desk.orders
                 .iter()
+                .filter(|order| order.quantity.units > 0)
                 .map(|order| (order.buyer.soul, order.quantity.item))
         });
         let trips = self
@@ -1040,8 +1212,12 @@ impl CargoBook {
         failure: Option<FreightFailure>,
         now: u64,
     ) {
-        let desk = self.imports.get_mut(&call.key.terminal);
+        let terminal = call.key.terminal;
+        let desk = self.imports.get_mut(&terminal);
         trace.close_call(call, desk, terminal_live, failure, now);
+        if let (Some(index), Some(desk)) = (&mut self.import_index, self.imports.get(&terminal)) {
+            index.reindex_orders(terminal, desk);
+        }
     }
 
     #[cfg(test)]
@@ -1096,7 +1272,7 @@ impl CargoBook {
             .imports
             .values()
             .flat_map(|desk| &desk.orders)
-            .filter(|order| order.buyer.soul == company)
+            .filter(|order| order.quantity.units > 0 && order.buyer.soul == company)
             .map(|order| order.ordered_at);
         let carried = self
             .station_trucks
@@ -1186,7 +1362,7 @@ impl CargoBook {
     pub fn import_problems(&self, now: u64) -> ImportProblems {
         let mut slow = BTreeSet::new();
         for order in self.imports.values().flat_map(|desk| &desk.orders) {
-            if now >= order.ordered_at + IMPORT_WAIT_WARNING {
+            if order.quantity.units > 0 && now >= order.ordered_at + IMPORT_WAIT_WARNING {
                 slow.insert(order.buyer.building);
             }
         }
@@ -2476,12 +2652,16 @@ fn match_shipments(
     now: u64,
     released_sources: &BTreeSet<Endpoint>,
 ) {
+    let sweeps = resources.read::<ClosureSweeps>();
     let mut sources: Vec<_> = world
         .companies
         .iter()
         .filter_map(|(id, company)| {
             let proto = company.comp.proto.prototype();
-            if proto.storage.is_some() || (proto.id.is_growable() && !book.growable_freight) {
+            if proto.storage.is_some()
+                || sweeps.stranded_source(id)
+                || (proto.id.is_growable() && !book.growable_freight)
+            {
                 return None;
             }
             let policy = DispatchPolicy::for_prototype(proto)?;
@@ -2825,6 +3005,7 @@ fn dispatch(
     now: u64,
     released_sources: &BTreeSet<Endpoint>,
 ) {
+    let sweeps = resources.read::<ClosureSweeps>();
     let market = resources.read::<Market>();
     let time = resources.read::<prototypes::GameTime>();
     let infos = resources.read::<BuildingInfos>();
@@ -2848,6 +3029,9 @@ fn dispatch(
         let SoulID::GoodsCompany(company_id) = source.soul else {
             continue;
         };
+        if sweeps.stranded_source(company_id) {
+            continue;
+        }
         let mut drivers: Vec<_> = assigned_drivers(world, source, company_id)
             .filter(|&(driver, truck)| can_start_delivery(world, &time, source, driver, truck))
             .collect();
@@ -3048,6 +3232,9 @@ pub fn reserve_road_freight(
     let SoulID::GoodsCompany(company) = source.soul else {
         return None;
     };
+    if resources.read::<ClosureSweeps>().stranded_source(company) {
+        return None;
+    }
     let mut book = resources.write::<CargoBook>();
     let mut market = resources.write::<Market>();
     if !source.live(world, &map, &infos)
@@ -3238,6 +3425,21 @@ pub(crate) fn deliver_load(
     truck: VehicleID,
     at: BuildingID,
 ) {
+    {
+        let sweeps = sim.read::<ClosureSweeps>();
+        if sim
+            .read::<CargoBook>()
+            .loads
+            .get(&load)
+            .is_some_and(|manifest| {
+                sweeps.pending_site(manifest.source.building)
+                    || sweeps.pending_site(manifest.destination.building)
+                    || sweeps.is_departed(SoulID::Human(manifest.driver))
+            })
+        {
+            return;
+        }
+    }
     let reason = match complete_delivery(sim, load, driver, truck, at) {
         Ok(()) | Err(DeliveryRejection::UnknownLoad) => return,
         Err(reason) => reason,
@@ -3340,7 +3542,23 @@ pub(crate) fn cancel_removed(sim: &mut Simulation, removal: CargoRemoval) {
         CargoRemoval::Soul(id) => end.soul == id,
         _ => false,
     };
-    let (shipments, loads) = split_keys(removal_keys(&book, world, removal));
+    let sweeps = resources.read::<ClosureSweeps>();
+    let pending = |source: Endpoint, destination: Endpoint| {
+        sweeps.pending_site(source.building) || sweeps.pending_site(destination.building)
+    };
+    let (shipments, loads) = split_keys(removal_keys(&book, world, removal).into_iter().filter(|key| {
+        match key {
+            CargoKey::Shipment(id) => {
+                let shipment = &book.shipments[id];
+                !pending(shipment.source, shipment.destination)
+                    && !matches!(shipment.source.soul, SoulID::GoodsCompany(company) if sweeps.stranded_source(company))
+            }
+            CargoKey::Load(id) => {
+                let load = &book.loads[id];
+                !pending(load.source, load.destination) && !sweeps.is_departed(SoulID::Human(load.driver))
+            }
+        }
+    }));
     // A driver owns no import desk, fleet or order, so the import side has nothing to settle.
     if !matches!(removal, CargoRemoval::Driver(..)) {
         cancel_removed_imports(&mut book, resources, removal, endpoint);
@@ -3355,65 +3573,246 @@ pub(crate) fn cancel_removed(sim: &mut Simulation, removal: CargoRemoval) {
     );
 }
 
-/// The synchronous part of closing a site: routes cached for it are dropped and, if it is a
-/// freight station, its import desk and fleet settle now. Shipments and loads that name it are
-/// located through the endpoint index and released in the closure sweep (`release_located`). The
-/// import orders of a closed buyer are not touched: `order_imports` drops every order whose buyer
-/// is no longer live when it next runs.
-pub(crate) fn cancel_site_imports(
-    sim: &mut Simulation,
-    building: BuildingID,
-    owner: Option<SoulID>,
-) {
-    let resources = &sim.resources;
-    let mut book = resources.write::<CargoBook>();
-    book.routes.forget(building);
-    if let Some(station @ SoulID::FreightStation(_)) = owner {
-        let station = Endpoint {
-            soul: station,
-            building,
-        };
-        cancel_removed_imports(
-            &mut book,
-            resources,
-            CargoRemoval::Building(building),
-            |end| end == station,
-        );
+pub(crate) fn forget_site_routes(sim: &Simulation, building: BuildingID) {
+    // Unevaluated routes cannot be used to closed endpoints. Access for this
+    // building is still invalidated, while cached distances age with topology.
+    let mut book = sim.write::<CargoBook>();
+    book.routes.access.remove(&building);
+    book.routes.rail.remove(&building);
+}
+
+/// Finds a departed driver's employer through the manifest if the work record omitted it.
+pub(crate) fn closure_driver_work(
+    sim: &Simulation,
+    driver: HumanID,
+    truck: Option<VehicleID>,
+    employer: Option<CompanyID>,
+) -> (DriverRecall, Option<CompanyID>) {
+    let mut book = sim.write::<CargoBook>();
+    book.refresh_endpoints();
+    let load = book
+        .endpoints
+        .by_driver
+        .get(&driver)
+        .and_then(|keys| match keys.first()? {
+            CargoKey::Load(id) => book.loads.get(id),
+            CargoKey::Shipment(_) => None,
+        });
+    let employer = employer.or_else(|| match load?.source.soul {
+        SoulID::GoodsCompany(company) => Some(company),
+        _ => None,
+    });
+    let truck = truck.or_else(|| load.map(|load| load.vehicle));
+    let stranded = employer.filter(|&company| {
+        sim.get(company).is_some_and(|entity| {
+            let proto = entity.comp.proto.prototype();
+            proto.storage.is_none() && proto.n_trucks == 1 && entity.comp.driver == Some(driver)
+        })
+    });
+    let away = load.is_some_and(|load| load.used_truck)
+        || truck.is_some_and(|truck| {
+            book.returning.get(&truck).is_some_and(|trip| {
+                trip.driver == driver
+                    && sim.get(truck).is_some_and(|vehicle| {
+                        sim.map().get(trip.depot.building).is_some_and(|depot| {
+                            depot.door_pos.distance(vehicle.trans.pos)
+                                > crate::map_dynamic::NEAR_PARKING_RADIUS
+                        })
+                    })
+            })
+        });
+    (
+        DriverRecall {
+            truck,
+            employer,
+            away,
+        },
+        stranded,
+    )
+}
+
+pub(crate) fn forget_driver_return(sim: &Simulation, driver: HumanID, truck: VehicleID) {
+    let mut book = sim.write::<CargoBook>();
+    if book
+        .returning
+        .get(&truck)
+        .is_some_and(|trip| trip.driver == driver)
+    {
+        book.returning.remove(&truck);
     }
 }
 
-/// Shipments and loads that still name any of `sites`, at most `limit` of them.
-pub(crate) fn located_cargo(sim: &Simulation, sites: &[BuildingID], limit: usize) -> usize {
+/// Upper bound of pending cargo work, obtained from indexed set sizes.
+pub(crate) fn located_cargo_bound(sim: &Simulation, batch: &Batch) -> usize {
     let mut book = sim.write::<CargoBook>();
     book.refresh_endpoints();
-    book.located(sites.iter().copied(), limit).len()
+    let trace = sim.read::<FreightTrace>();
+    book.closure_keys(batch).map(BTreeSet::len).sum::<usize>()
+        + batch.driver_recalls.len()
+        + trace.closed_call_work(&batch.terminal_trains)
+        + book.closure_import_bound(batch, &trace)
 }
 
-/// Upper bound of the shipments and loads that name any of `sites`.
-pub(crate) fn located_cargo_bound(sim: &Simulation, sites: &[BuildingID]) -> usize {
+pub(crate) fn has_located_cargo(sim: &Simulation, batch: &Batch) -> bool {
+    if !batch.driver_recalls.is_empty()
+        || !batch.terminal_trains.is_empty()
+        || !batch.terminals.is_empty()
+    {
+        return true;
+    }
     let mut book = sim.write::<CargoBook>();
     book.refresh_endpoints();
-    book.located_bound(sites.iter().copied())
+    let pending = book.closure_keys(batch).next().is_some()
+        || book.closure_import_keys(batch).next().is_some();
+    pending
 }
 
-/// Releases up to `budget` shipments and loads that name any of `sites` and returns how many
-/// it released. Each is cancelled exactly as `cancel_removed` cancels it.
-pub(crate) fn release_located(sim: &mut Simulation, sites: &[BuildingID], budget: usize) -> usize {
+/// Releases only the selected slice of road freight, import freight and driver recalls.
+pub(crate) fn release_located(sim: &mut Simulation, batch: &mut Batch, budget: usize) -> usize {
+    if budget == 0 {
+        return 0;
+    }
+    let released = {
+        let (world, resources) = sim.world_res();
+        let mut book = resources.write::<CargoBook>();
+        book.refresh_endpoints();
+        let keys = CargoBook::merge_cargo_keys(book.closure_keys(batch), budget);
+        let released = keys.len();
+        let (shipments, loads) = split_keys(keys);
+        release(
+            &mut book,
+            world,
+            resources,
+            shipments,
+            loads,
+            Release::Closure,
+        );
+        released
+    };
+    let mut used = released;
+    if used < budget {
+        used += release_closure_imports(sim, batch, budget - used);
+    }
+    if used < budget {
+        while used < budget {
+            let Some((driver, recall)) = batch.driver_recalls.pop_first() else {
+                break;
+            };
+            crate::souls::lifecycle::recall_departed_driver(sim, driver, recall);
+            used += 1;
+        }
+    }
+    used
+}
+
+/// Releases staged import orders and truck trips, then the closed terminals' remaining stock.
+fn release_closure_imports(sim: &mut Simulation, batch: &mut Batch, budget: usize) -> usize {
+    use crate::map_dynamic::{DispatchID, Dispatcher};
+    use crate::transportation::train::{cancel_train_route, TrainReservations};
+
     let (world, resources) = sim.world_res();
     let mut book = resources.write::<CargoBook>();
-    book.refresh_endpoints();
-    let keys = book.located(sites.iter().copied(), budget);
-    let released = keys.len();
-    let (shipments, loads) = split_keys(keys);
-    release(
-        &mut book,
-        world,
-        resources,
-        shipments,
-        loads,
-        Release::Cancelled,
-    );
-    released
+    let map = resources.read::<Map>();
+    let infos = resources.read::<BuildingInfos>();
+    let mut trace = resources.write::<FreightTrace>();
+    let mut market = resources.write::<Market>();
+    let now = elapsed_ticks(resources).0;
+    let mut used = 0;
+    // A terminal's rail commitments can still name its on-rail stock.
+    while used < budget {
+        let Some(train) = batch.terminal_trains.first().copied() else {
+            break;
+        };
+        if !trace.write_off_closed_call(train, now) {
+            batch.terminal_trains.remove(&train);
+            resources
+                .write::<Dispatcher>()
+                .free(DispatchID::FreightTrain(train));
+            if let Some(entity) = world.trains.get_mut(train) {
+                cancel_train_route(train, entity, &mut resources.write::<TrainReservations>());
+            }
+        }
+        used += 1;
+    }
+    let keys = CargoBook::merge_cargo_keys(book.closure_import_keys(batch), budget - used);
+    for key in keys {
+        match key {
+            ImportKey::Order(station, position, buyer) => {
+                book.import_index
+                    .as_mut()
+                    .unwrap()
+                    .remove_order(station, position, buyer);
+                // Preserve the position of other indexed orders until normal matching compacts
+                // the vector. A zero-unit order owns no units and is never dispatched.
+                book.imports.get_mut(&station).unwrap().orders[position]
+                    .quantity
+                    .units = 0;
+            }
+            ImportKey::Truck(truck) => {
+                let mut fleet = book.station_trucks.remove(&truck).unwrap();
+                let station = fleet.station;
+                let live = station.live(world, &map, &infos);
+                let index = book.import_index.as_mut().unwrap();
+                if let Some(trip) = fleet.trip.take() {
+                    index.remove(trip.buyer.building, key);
+                    let stage = if live {
+                        FreightStage::Returned
+                    } else {
+                        FreightStage::WrittenOff
+                    };
+                    trace.settle_truck(truck, station, trip.buyer, stage, &BTreeMap::new(), now);
+                    if let Some(desk) = book.imports.get_mut(&station).filter(|_| live) {
+                        desk.restock(&trip.items);
+                    } else {
+                        for line in trip.items {
+                            market.record_freight_loss(line.item, line.units);
+                        }
+                    }
+                }
+                if live && world.vehicles.contains_key(truck) {
+                    book.import_index.as_mut().unwrap().add_truck(truck, &fleet);
+                    book.station_trucks.insert(truck, fleet);
+                    park_station_truck(world, resources, &map, truck, station);
+                } else {
+                    book.import_index
+                        .as_mut()
+                        .unwrap()
+                        .remove(station.building, key);
+                    resources.write::<ClosureSweeps>().drop_import_truck(truck);
+                    resources.read::<ParCommandBuffer<VehicleEnt>>().kill(truck);
+                }
+            }
+        }
+        used += 1;
+    }
+    while used < budget {
+        let Some((&building, &station)) = batch.terminals.first_key_value() else {
+            break;
+        };
+        let terminal = Endpoint {
+            building,
+            soul: SoulID::FreightStation(station),
+        };
+        if trace.write_off_terminal_export(terminal, now) {
+            used += 1;
+            continue;
+        }
+        if let Some(desk) = book.imports.get_mut(&terminal) {
+            if let Some((&item, _)) = desk.stock.first_key_value() {
+                if !trace.write_off_terminal_stock(terminal, item, now) {
+                    let units = desk.stock.pop_first().unwrap().1;
+                    market.record_wide_freight_loss(item, units);
+                }
+            } else if desk.on_rail.pop_first().is_none() {
+                book.imports.remove(&terminal);
+            }
+        } else {
+            trace.clear_terminal_policy(terminal);
+            batch.terminals.remove(&building);
+        }
+        used += 1;
+    }
+    used
 }
 
 /// A removed station loses its import stock and fleet. A removed buyer's open
@@ -3427,12 +3826,30 @@ fn cancel_removed_imports(
     let mut market = resources.write::<Market>();
     let mut trace = resources.write::<FreightTrace>();
     let now = elapsed_ticks(resources).0;
+    let sweeps = resources.read::<ClosureSweeps>();
     if let CargoRemoval::Truck(truck, _) = removal {
-        if let Some(StationTruck {
-            station,
-            trip: Some(trip),
-        }) = book.station_trucks.remove(&truck)
+        let Some(fleet) = book.station_trucks.remove(&truck) else {
+            return;
+        };
+        // A vehicle can disappear from an ordinary road edit before its cargo settles.
+        // Leave the indexed trip for the sweep and let it find the missing truck on release.
+        if sweeps.pending_site(fleet.station.building)
+            || fleet
+                .trip
+                .as_ref()
+                .is_some_and(|trip| !trip.returning && sweeps.pending_site(trip.buyer.building))
         {
+            book.station_trucks.insert(truck, fleet);
+            return;
+        }
+        let station = fleet.station;
+        if let Some(index) = &mut book.import_index {
+            index.remove(station.building, ImportKey::Truck(truck));
+            if let Some(trip) = &fleet.trip {
+                index.remove(trip.buyer.building, ImportKey::Truck(truck));
+            }
+        }
+        if let Some(trip) = fleet.trip {
             let stage = if book.imports.contains_key(&station) {
                 FreightStage::Returned
             } else {
@@ -3449,25 +3866,22 @@ fn cancel_removed_imports(
         }
         return;
     }
+    book.import_index = None;
     let removed: Vec<_> = book
         .imports
         .keys()
         .copied()
-        .filter(|&station| endpoint(station))
+        .filter(|&station| endpoint(station) && !sweeps.pending_site(station.building))
         .collect();
     for station in removed {
         let desk = book.imports.remove(&station).unwrap();
-        for (item, mut units) in desk.stock {
-            while units > 0 {
-                let loss = bounded_transfer(units, u32::MAX);
-                market.record_freight_loss(item, loss);
-                units -= u64::from(loss);
-            }
+        for (item, units) in desk.stock {
+            market.record_wide_freight_loss(item, units);
         }
     }
     let commands = resources.read::<ParCommandBuffer<VehicleEnt>>();
     book.station_trucks.retain(|&truck, fleet| {
-        if !endpoint(fleet.station) {
+        if !endpoint(fleet.station) || sweeps.pending_site(fleet.station.building) {
             return true;
         }
         if let Some(trip) = &fleet.trip {
@@ -3487,9 +3901,14 @@ fn cancel_removed_imports(
         false
     });
     for (&terminal, desk) in &mut book.imports {
-        desk.orders.retain(|order| !endpoint(order.buyer));
-        trace.detach_closed_orders(terminal, desk);
+        if !sweeps.pending_site(terminal.building) {
+            desk.orders.retain(|order| {
+                !endpoint(order.buyer) || sweeps.pending_site(order.buyer.building)
+            });
+            trace.detach_closed_orders(terminal, desk);
+        }
     }
+    book.refresh_endpoints();
 }
 
 fn clear_assignment(world: &mut World, manifest: &TruckLoad, token: LoadId) {
@@ -3553,18 +3972,20 @@ fn release(
         }
         clear_assignment(world, &load, id);
         let (driver, truck, used_truck) = (load.driver, load.vehicle, load.used_truck);
-        resources
-            .read::<ParCommandBuffer<HumanEnt>>()
-            .exec_ent(driver, move |sim| {
-                crate::souls::lifecycle::abort_freight_trip(sim, driver, truck, id, used_truck);
-            });
+        if reason != Release::Closure || world.humans.contains_key(driver) {
+            resources
+                .read::<ParCommandBuffer<HumanEnt>>()
+                .exec_ent(driver, move |sim| {
+                    crate::souls::lifecycle::abort_freight_trip(sim, driver, truck, id, used_truck);
+                });
+        }
         // A voluntary recall only excuses a load that has yet to miss its deadline.
-        if matches!(reason, Release::Cancelled) || now > load.due_at {
+        if reason != Release::Withdrawn || now > load.due_at {
             book.record_road_deadline(load.due_at, false);
         }
         let day = book.day_mut(now);
         match reason {
-            Release::Cancelled => day.record_cancellation(load.units()),
+            Release::Cancelled | Release::Closure => day.record_cancellation(load.units()),
             Release::Withdrawn => day.withdrawn_loads += 1,
         }
     }
@@ -3584,8 +4005,14 @@ fn routing_failed(human: &HumanEnt, vehicle: &crate::VehicleEnt, truck: VehicleI
 /// delivery window or loses its driver gives the truck back to its depot and
 /// frees the driver.
 fn track_returns(book: &mut CargoBook, world: &World, resources: &Resources, now: u64) {
+    let sweeps = resources.read::<ClosureSweeps>();
     let mut stranded = Vec::new();
     book.returning.retain(|&truck, trip| {
+        if sweeps.is_departed(SoulID::Human(trip.driver))
+            || sweeps.pending_site(trip.depot.building)
+        {
+            return true;
+        }
         let Some(vehicle) = world.vehicles.get(truck) else {
             return false;
         };
@@ -3637,6 +4064,7 @@ pub fn cargo_update(world: &mut World, resources: &mut Resources) {
     profiling::scope!("economy::cargo_update");
     let now = elapsed_ticks(resources).0;
     let mut book = resources.write::<CargoBook>();
+    book.refresh_endpoints();
     let match_due = now % FREIGHT_MATCH_INTERVAL == 0;
     // Taken before any early return: the flag is not saved, so it must not outlive the tick.
     let topology_edited = std::mem::take(&mut book.topology_edited);
@@ -3676,7 +4104,9 @@ pub fn cargo_update(world: &mut World, resources: &mut Resources) {
         .iter()
         .filter(|_| check_queued)
         .filter_map(|(&id, shipment)| {
-            if settling(&[shipment.source, shipment.destination]) {
+            if settling(&[shipment.source, shipment.destination])
+                || matches!(shipment.source.soul, SoulID::GoodsCompany(company) if sweeps.stranded_source(company))
+            {
                 return None;
             }
             (now >= shipment.reserved_at + TICKS_PER_BUDGET_DAY
@@ -3691,7 +4121,9 @@ pub fn cargo_update(world: &mut World, resources: &mut Resources) {
         .loads
         .iter_mut()
         .filter_map(|(&id, load)| {
-            if settling(&[load.source, load.destination]) {
+            if settling(&[load.source, load.destination])
+                || sweeps.is_departed(SoulID::Human(load.driver))
+            {
                 return None;
             }
             let Some(human) = world.humans.get(load.driver) else {
@@ -3753,7 +4185,10 @@ pub fn cargo_update(world: &mut World, resources: &mut Resources) {
         log::warn!("freight route {source:?} -> {destination:?} kept failing; suspending it");
         book.suspend_route(&map, source, destination, now);
         shipments.extend(book.shipments.iter().filter_map(|(&id, shipment)| {
-            (shipment.source == source && shipment.destination == destination).then_some(id)
+            (shipment.source == source && shipment.destination == destination
+                && !settling(&[shipment.source, shipment.destination])
+                && !matches!(source.soul, SoulID::GoodsCompany(company) if sweeps.stranded_source(company)))
+                .then_some(id)
         }));
     }
     let released_sources = shipments
@@ -3875,13 +4310,17 @@ fn order_imports(
     infos: &BuildingInfos,
     now: u64,
 ) {
+    let sweeps = resources.read::<ClosureSweeps>();
     let market = resources.read::<Market>();
     for (station, desk) in &mut book.imports {
         if !station.live(world, map, infos) {
             continue;
         }
-        desk.orders
-            .retain(|order| order.buyer.live(world, map, infos));
+        desk.orders.retain(|order| {
+            order.quantity.units > 0
+                && (order.buyer.live(world, map, infos)
+                    || sweeps.pending_site(order.buyer.building))
+        });
     }
     // Only a truck on its way, and not overdue, defers an import. Stock queued
     // at a producer can wait hours for a driver or a full load.
@@ -3889,9 +4328,15 @@ fn order_imports(
     let local = |key| local.get(&key).copied().unwrap_or(0);
 
     // Close open orders that local stock already covers.
-    for desk in book.imports.values_mut() {
+    for (terminal, desk) in &mut book.imports {
+        if sweeps.pending_site(terminal.building) {
+            continue;
+        }
         desk.orders.retain(|order| {
             let (buyer, item) = (order.buyer, order.quantity.item);
+            if sweeps.pending_site(buyer.building) {
+                return true;
+            }
             destination_input(world, map, infos, buyer, item).is_none_or(|input| {
                 u64::from(on_hand(&market, buyer, item)) + u64::from(local((buyer, item)))
                     < u64::from(import_target(input))
@@ -3901,7 +4346,9 @@ fn order_imports(
     {
         let mut trace = resources.write::<FreightTrace>();
         for (&terminal, desk) in &book.imports {
-            trace.detach_closed_orders(terminal, desk);
+            if !sweeps.pending_site(terminal.building) {
+                trace.detach_closed_orders(terminal, desk);
+            }
         }
     }
     let mut pending = book.imports_pending();
@@ -3989,6 +4436,13 @@ fn order_imports(
         *pending.entry(key).or_default() += u64::from(units);
     }
     drop(market);
+    if let Some(index) = &mut book.import_index {
+        for (&terminal, desk) in &book.imports {
+            if !sweeps.pending_site(terminal.building) {
+                index.reindex_orders(terminal, desk);
+            }
+        }
+    }
     let spawn = resources.read::<ParCommandBuffer<FreightStationEnt>>();
     for (station, desk) in &book.imports {
         let SoulID::FreightStation(id) = station.soul else {
@@ -4012,13 +4466,15 @@ fn order_imports(
             };
             for _ in fleet..STATION_TRUCKS {
                 let truck = spawn_truck_at_depot(sim, door);
-                sim.write::<CargoBook>().station_trucks.insert(
-                    truck,
-                    StationTruck {
-                        station,
-                        trip: None,
-                    },
-                );
+                let mut book = sim.write::<CargoBook>();
+                let fleet = StationTruck {
+                    station,
+                    trip: None,
+                };
+                if let Some(index) = &mut book.import_index {
+                    index.add_truck(truck, &fleet);
+                }
+                book.station_trucks.insert(truck, fleet);
             }
         });
     }
@@ -4041,6 +4497,7 @@ fn dispatch_station_trucks(
         imports,
         station_trucks,
         routes,
+        import_index,
         ..
     } = book;
     let mut trace = resources.write::<FreightTrace>();
@@ -4049,6 +4506,9 @@ fn dispatch_station_trucks(
         *active.entry(fleet.station).or_default() += 1;
     }
     for (&truck, fleet) in station_trucks.iter_mut() {
+        if !fleet.station.live(world, map, &infos) {
+            continue;
+        }
         let Some(vehicle) = world.vehicles.get(truck) else {
             continue;
         };
@@ -4068,11 +4528,14 @@ fn dispatch_station_trucks(
             .enumerate()
             .filter_map(|(index, order)| {
                 let item = order.quantity.item;
-                (stock.get(&item).copied().unwrap_or(0) > 0).then(|| {
-                    let routine =
-                        !input_stocked_out(world, map, &infos, &market, order.buyer, item);
-                    (routine, order.ordered_at, index)
-                })
+                (order.quantity.units > 0
+                    && order.buyer.live(world, map, &infos)
+                    && stock.get(&item).copied().unwrap_or(0) > 0)
+                    .then(|| {
+                        let routine =
+                            !input_stocked_out(world, map, &infos, &market, order.buyer, item);
+                        (routine, order.ordered_at, index)
+                    })
             })
             .collect();
         ranked.sort_unstable();
@@ -4172,6 +4635,10 @@ fn dispatch_station_trucks(
             routing_error_since: None,
             progress: None,
         });
+        if let Some(index) = import_index {
+            index.reindex_orders(fleet.station, desk);
+            index.add_truck(truck, fleet);
+        }
         commands.exec_ent(truck, move |sim| {
             unpark(sim, truck);
             if let Some(vehicle) = sim.world.vehicles.get_mut(truck) {
@@ -4198,6 +4665,7 @@ fn track_station_trucks(
     infos: &BuildingInfos,
     now: u64,
 ) {
+    let sweeps = resources.read::<ClosureSweeps>();
     let routes = &mut book.routes;
     let trace = resources.read::<FreightTrace>();
     let legs: Vec<_> = book
@@ -4205,6 +4673,11 @@ fn track_station_trucks(
         .iter_mut()
         .filter_map(|(&truck, fleet)| {
             let trip = fleet.trip.as_mut()?;
+            if sweeps.pending_site(fleet.station.building)
+                || (!trip.returning && sweeps.pending_site(trip.buyer.building))
+            {
+                return None;
+            }
             let vehicle = world.vehicles.get(truck)?;
             let moving = matches!(
                 vehicle.vehicle.state,
@@ -4265,6 +4738,13 @@ fn track_station_trucks(
         let trip = fleet.trip.as_mut().unwrap();
         let items = std::mem::take(&mut trip.items);
         let buyer = trip.buyer;
+        if !trip.returning {
+            if let Some(index) = &mut book.import_index {
+                if buyer.building != station.building {
+                    index.remove(buyer.building, ImportKey::Truck(truck));
+                }
+            }
+        }
         let restock = match leg {
             StationLeg::Unload if buyer.live(world, map, infos) => {
                 let booked = unload_import(book, resources, station, buyer, &items, now);
@@ -5593,6 +6073,117 @@ mod lifecycle_tests {
         assert!(f.ctx.g.read::<ClosureSweeps>().is_idle());
         assert_eq!(f.manifest_units(), 0, "the sweep released the load");
         assert!(!f.ctx.g.read::<ClosureSweeps>().is_departed_car(truck));
+    }
+
+    #[test]
+    fn p9b_a_departing_residential_driver_leaves_cargo_to_the_sweep() {
+        use crate::souls::demolition::{ruin_site, SiteRemnantCause};
+        use crate::souls::lifecycle::{ClosureSweeps, SettleBudget};
+        let mut f = Fixture::new();
+        f.seed(16, 16);
+        f.update(FREIGHT_MATCH_INTERVAL);
+        assert_eq!(f.manifest_units(), 16);
+        for _ in 0..12 {
+            f.ctx
+                .g
+                .write::<CargoBook>()
+                .add_test_shipment(f.source, f.destination);
+        }
+        let home = f.ctx.g.world.humans[f.driver].home.house;
+        ruin_site(&mut f.ctx.g, home, SiteRemnantCause::Decline).unwrap();
+        crate::utils::scheduler::drain_commands(&mut f.ctx.g);
+        assert!(f.ctx.g.get(f.driver).is_none());
+        assert_eq!(f.manifest_units(), 16, "the loss tick cancelled the load");
+        assert_eq!(
+            f.ctx.g.read::<CargoBook>().shipments.len(),
+            12,
+            "the loss tick cancelled queued shipments"
+        );
+        f.at_tick(FREIGHT_MATCH_INTERVAL - 1);
+        f.ctx.g.write::<ClosureSweeps>().budget = SettleBudget { units: 1, floor: 1 };
+        for _ in 0..100 {
+            if f.ctx.g.read::<ClosureSweeps>().is_idle() {
+                break;
+            }
+            f.ctx.tick_fast();
+        }
+        let sweeps = f.ctx.g.read::<ClosureSweeps>();
+        assert!(sweeps.is_idle());
+        assert_eq!(f.manifest_units(), 0);
+        assert_eq!(
+            sweeps.meters.passes.last().unwrap().cargo_records_released,
+            14
+        );
+    }
+
+    #[test]
+    fn p9b_a_stocked_terminal_and_its_import_fleet_wait_for_the_sweep() {
+        use crate::souls::demolition::{ruin_site, SiteRemnantCause};
+        use crate::souls::lifecycle::{ClosureSweeps, SettleBudget};
+        let mut f = Fixture::new();
+        let terminal = station(&mut f, true);
+        let door = f.ctx.g.map().get(terminal.building).unwrap().door_pos;
+        let truck = spawn_truck_at_depot(&mut f.ctx.g, door);
+        let item = Fixture::coal();
+        {
+            let mut book = f.ctx.g.write::<CargoBook>();
+            let desk = book.imports.entry(terminal).or_default();
+            desk.stock.insert(item, 16);
+            desk.place(ImportOrder {
+                buyer: f.destination,
+                quantity: ItemQuantity { item, units: 32 },
+                ordered_at: 0,
+            });
+            book.station_trucks.insert(
+                truck,
+                StationTruck {
+                    station: terminal,
+                    trip: Some(ImportTrip {
+                        buyer: f.destination,
+                        items: vec![ItemQuantity { item, units: 4 }],
+                        ordered_at: 0,
+                        departed_at: 0,
+                        returning: false,
+                        routing_error_since: None,
+                        progress: None,
+                    }),
+                },
+            );
+        }
+        let lane = f.ctx.g.map().lanes().keys().next().unwrap();
+        f.ctx.g.write::<FreightTrace>().load_truck(
+            truck,
+            terminal,
+            f.destination,
+            &BTreeMap::from([(item, 4)]),
+            &BTreeMap::from([(item, 16)]),
+            lane,
+            door,
+            0,
+        );
+        ruin_site(&mut f.ctx.g, terminal.building, SiteRemnantCause::Decline).unwrap();
+        crate::utils::scheduler::drain_commands(&mut f.ctx.g);
+        assert_eq!(
+            f.ctx.g.read::<CargoBook>().import_stock(terminal.building)[&item],
+            16
+        );
+        assert!(f.ctx.g.get(truck).is_some());
+        let hash = f.ctx.g.hashes();
+        f.ctx.g = Bincode::decode(&Bincode::encode(&f.ctx.g).unwrap()).unwrap();
+        assert_eq!(f.ctx.g.hashes(), hash);
+        f.ctx.g.write::<ClosureSweeps>().budget = SettleBudget { units: 1, floor: 1 };
+        f.at_tick(FREIGHT_MATCH_INTERVAL - 1);
+        for _ in 0..100 {
+            if f.ctx.g.read::<ClosureSweeps>().is_idle() {
+                break;
+            }
+            f.ctx.tick_fast();
+        }
+        let sweeps = f.ctx.g.read::<ClosureSweeps>();
+        assert!(sweeps.is_idle());
+        assert!(sweeps.meters.passes.last().unwrap().cargo_records_released >= 3);
+        assert!(f.ctx.g.get(truck).is_none());
+        assert!(!f.ctx.g.read::<CargoBook>().imports.contains_key(&terminal));
     }
 
     #[test]

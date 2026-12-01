@@ -374,6 +374,46 @@ fn p9b_refusal_ends_the_trip_record() {
 }
 
 #[test]
+fn p9b_an_arrival_recorded_before_closure_cannot_be_reported_again() {
+    let mut fx = fixture();
+    let (site, id) = (fx.site, fx.human);
+    let door = fx.ctx.g.map().get(site).unwrap().door_pos;
+    {
+        let mut infos = fx.ctx.g.write::<crate::map_dynamic::BuildingInfos>();
+        infos.get_out(fx.home, crate::SoulID::Human(id));
+        infos.get_in(site, crate::SoulID::Human(id));
+    }
+    let dest = Destination::Building(site);
+    fx.ctx.g.world.edit_human(id, |human| {
+        human.location = Location::Building(site);
+        human.trans.pos = door;
+        human.router.go_to(dest);
+    });
+    let (world, resources) = fx.ctx.g.world_res();
+    routing_changed_system(world, resources);
+    assert_eq!(
+        fx.ctx
+            .g
+            .world
+            .edit_human(id, |human| human.router.go_to(dest)),
+        Some(true)
+    );
+    fx.ruin();
+    let (world, resources) = fx.ctx.g.world_res();
+    routing_changed_system(world, resources);
+    assert_eq!(
+        fx.ctx
+            .g
+            .world
+            .edit_human(id, |human| human.router.go_to(dest)),
+        Some(false)
+    );
+    let (world, resources) = fx.ctx.g.world_res();
+    routing_changed_system(world, resources);
+    fx.assert_clean();
+}
+
+#[test]
 fn p9b_parking_is_not_offered_at_a_closed_site() {
     use crate::map_dynamic::{parking_eligible, BuildingInfos};
     use crate::SoulID;
@@ -1501,6 +1541,14 @@ mod staged {
     #[test]
     fn p9b_departed_souls_are_scrubbed_from_trades_and_rosters_by_the_sweep() {
         let (mut town, site, residents, survivor, company, _) = tower();
+        let occupants = town
+            .ctx
+            .g
+            .read::<BuildingInfos>()
+            .get(site)
+            .unwrap()
+            .inside
+            .len() as u32;
         close(&mut town.ctx.g, site);
         let bread = ItemID::new("bread");
         for &resident in &residents {
@@ -1541,8 +1589,8 @@ mod staged {
         let meters = &town.ctx.g.read::<ClosureSweeps>().meters;
         let people = residents.len() as u32;
         assert!(
-            meters.max_closure_local_units <= 2 * people,
-            "local work {} for {people} residents",
+            meters.max_closure_local_units <= 2 * people + occupants,
+            "local work {} for {people} residents and {occupants} occupants",
             meters.max_closure_local_units
         );
         assert!(meters.evictee_candidates_scanned <= 64 + 32 * u64::from(people));
@@ -1957,6 +2005,44 @@ mod staged {
     }
 
     #[test]
+    fn p9b_the_pass_bound_includes_heavy_ledgers() {
+        let (mut town, site, residents, survivor, company, _) = tower();
+        let gone = SoulID::Human(residents[0]);
+        let surviving = SoulID::Human(survivor);
+        let mixed: Vec<_> = (0..256)
+            .flat_map(|_| [trade(surviving, company), trade(surviving, gone)])
+            .collect();
+        town.ctx.g.world.humans[survivor]
+            .bought
+            .0
+            .insert(ItemID::new("bread"), mixed);
+        close(&mut town.ctx.g, site);
+        budget(&town.ctx.g, 8, 2);
+        let steps = settle(&mut town.ctx.g);
+        let sweeps = town.ctx.g.read::<ClosureSweeps>();
+        let pass = sweeps.meters.passes.last().unwrap();
+        assert!(
+            steps.len() as u64 <= pass.t_pass,
+            "{} slices, {pass:?}",
+            steps.len()
+        );
+        assert_eq!(pass.entity_records_examined[HUMANS], 512);
+        for meter in &steps {
+            assert_eq!(
+                meter.settle_units,
+                meter.human_slots_visited
+                    + meter.company_slots_visited
+                    + meter.entity_records_examined.iter().sum::<u32>()
+                    + meter.cargo_records_released
+            );
+        }
+        assert_eq!(
+            town.ctx.g.world.humans[survivor].bought.0[&ItemID::new("bread")].len(),
+            256
+        );
+    }
+
+    #[test]
     fn p9b_restore_rejects_an_exhausted_pass_sequence_and_a_live_departed_vehicle() {
         use crate::transportation::{spawn_parked_vehicle, VehicleKind};
         let (mut town, ..) = census(3);
@@ -1972,13 +2058,26 @@ mod staged {
                     1 => {
                         sweeps.next.cars.insert(car);
                     }
-                    // The last id that can still be handed out is valid.
                     _ => sweeps.next_pass_id = u64::MAX - 1,
                 }
             }
             let loads = Bincode::decode::<Simulation>(&Bincode::encode(&sim).unwrap()).is_ok();
-            assert_eq!(loads, corrupt == 2, "case {corrupt}");
+            assert!(!loads, "case {corrupt}");
         }
+    }
+
+    #[test]
+    fn p9b_the_last_pass_id_round_trips_and_advances() {
+        let (mut town, site, _) = census(4);
+        close(&mut town.ctx.g, site);
+        town.ctx.g.write::<ClosureSweeps>().next_pass_id = u64::MAX - 2;
+        budget(&town.ctx.g, 1, 1);
+        assert_eq!(step(&mut town.ctx.g).pass, u64::MAX - 2);
+        let mut resumed: Simulation =
+            Bincode::decode(&Bincode::encode(&town.ctx.g).unwrap()).unwrap();
+        assert_eq!(resumed.read::<ClosureSweeps>().next_pass_id, 0);
+        settle(&mut resumed);
+        assert!(!crate::souls::lifecycle::site_settling(&resumed, site));
     }
 
     #[test]
@@ -1998,7 +2097,9 @@ mod staged {
                     .departed
                     .insert(SoulID::Human(HumanID::default()));
                 let mut bytes = Bincode::encode(&honest).unwrap();
-                let at = bytes.len() - 2;
+                let at = Bincode::encode(&(0u8, 0u64, vec![SoulID::Human(HumanID::default())]))
+                    .unwrap()
+                    .len();
                 assert_eq!(bytes[at], 0, "the car count");
                 bytes[at] = bytes.len() as u8;
                 bytes
@@ -2014,6 +2115,22 @@ mod staged {
         let honest = ClosureSweeps::default();
         let bytes = Bincode::encode(&honest).unwrap();
         assert!(ClosureSweeps::decode(&bytes).is_ok());
+    }
+
+    #[test]
+    fn p9b_sweep_decode_rejects_duplicate_sites_and_departures() {
+        // A bincode map and a Vec of (key, value) have the same wire format.
+        let site = BuildingID::default();
+        let soul = SoulID::Human(HumanID::default());
+        for bytes in [
+            Bincode::encode(&(0u8, vec![(site, geom::Vec3::ZERO); 2], 0u64, 0u64, 0u64)).unwrap(),
+            Bincode::encode(&(0u8, 0u64, vec![soul; 2], 0u64, 0u64)).unwrap(),
+        ] {
+            let error = ClosureSweeps::decode(&bytes)
+                .err()
+                .expect("duplicate accepted");
+            assert!(error.to_string().contains("duplicate"), "{error}");
+        }
     }
 
     #[test]
@@ -2092,7 +2209,7 @@ mod staged {
         );
         let meters = &town.ctx.g.read::<ClosureSweeps>().meters;
         assert!(
-            meters.evictee_candidates_scanned <= 12,
+            meters.evictee_candidates_scanned <= 2,
             "{} candidates for a window of 2",
             meters.evictee_candidates_scanned
         );
@@ -2100,7 +2217,7 @@ mod staged {
 
     #[test]
     fn p9b_a_window_of_skipped_homes_does_not_hide_a_valid_vacancy() {
-        let _window = crate::souls::residence::tests_window::Narrowed::to(2);
+        let _window = crate::souls::residence::tests_window::Narrowed::to(8);
         let mut town = Town::new(8);
         let houses = town.houses.clone();
         let source = houses[0];

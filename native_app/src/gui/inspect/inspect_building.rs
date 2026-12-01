@@ -242,6 +242,9 @@ fn render_remnant(uiworld: &UiWorld, sim: &Simulation, site: BuildingID) {
         SiteRemnantCause::Decline => "Decline ruins",
         SiteRemnantCause::PlayerDemolition => "Closed for demolition",
     });
+    if simulation::souls::lifecycle::site_settling(sim, site) {
+        label("Settling occupants, jobs and freight");
+    }
     match status.phase {
         Some(DemolitionPhase::WaitingForFire) => label("Clearance paid · Waiting for fire to resolve"),
         Some(DemolitionPhase::DrainingResponders) => label("Clearance paid · Waiting for responders to return"),
