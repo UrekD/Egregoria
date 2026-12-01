@@ -7950,6 +7950,61 @@ mod lifecycle_tests {
     }
 
     #[test]
+    fn freight8_a_building_whose_bays_are_all_busy_claims_one_more_for_a_truck_calling() {
+        let mut f = Fixture::new();
+        let plant = f.destination.building;
+        let map = f.ctx.g.map();
+        let door = map.get(plant).unwrap().door_pos;
+        let wanted = freight_bays_wanted(map.get(plant).unwrap().kind);
+        let mut parking = f.ctx.g.write::<ParkingManagement>();
+        let base = parking.bays_of(plant).to_vec();
+        assert_eq!(base.len(), wanted);
+        // Trucks hold every bay.
+        let mut trucks: Vec<_> = (0..wanted)
+            .map(|_| parking.reserve_bay(&map, plant, false).unwrap())
+            .collect();
+        assert!(parking.reserve_bay(&map, plant, false).is_none());
+
+        // A truck coming home goes to the curb instead of making the plant claim more.
+        let home = parking
+            .reserve_freight_curb(&map, Some(plant), door, true)
+            .unwrap();
+        assert_eq!(parking.bays_of(plant).len(), wanted);
+        assert_eq!(parking.bay_owner(home.id()), None);
+
+        // Trucks calling make it claim one more each, up to a few.
+        for extra in 1..=2 {
+            let spot = parking
+                .reserve_freight_curb(&map, Some(plant), door, false)
+                .unwrap();
+            assert_eq!(
+                parking.bay_owner(spot.id()),
+                Some(plant),
+                "extra bay {extra}"
+            );
+            assert!(!base.contains(&spot.id()));
+            assert_eq!(parking.bays_of(plant).len(), wanted + extra);
+            trucks.push(spot);
+        }
+        let curb = parking
+            .reserve_freight_curb(&map, Some(plant), door, false)
+            .unwrap();
+        assert_eq!(
+            parking.bay_owner(curb.id()),
+            None,
+            "no more than a few extra"
+        );
+        assert_eq!(parking.bays_of(plant).len(), wanted + 2);
+
+        // The audit keeps what was claimed, and a truck leaving frees its bay.
+        assert_eq!(parking.sync_bays(&map, plant, wanted), wanted + 2);
+        let leaves = trucks.pop().unwrap();
+        let spot = leaves.id();
+        parking.free(leaves);
+        assert_eq!(parking.reserve_bay(&map, plant, false).unwrap().id(), spot);
+    }
+
+    #[test]
     fn freight8_bays_are_saved_after_the_service_curb_and_old_saves_load() {
         let f = Fixture::new();
         let parking = f.ctx.g.read::<ParkingManagement>();
