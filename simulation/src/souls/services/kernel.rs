@@ -100,6 +100,22 @@ fn cell(position: Vec2) -> (i32, i32) {
     )
 }
 
+pub(super) fn valid_claim_bounds(bounds: AABB) -> bool {
+    const MAX_CELLS: i64 = 64;
+    if !bounds.ll.is_finite()
+        || !bounds.ur.is_finite()
+        || bounds.ll.x > bounds.ur.x
+        || bounds.ll.y > bounds.ur.y
+    {
+        return false;
+    }
+    let (left, bottom) = cell(bounds.ll);
+    let (right, top) = cell(bounds.ur);
+    let columns = i64::from(right) - i64::from(left) + 1;
+    let rows = i64::from(top) - i64::from(bottom) + 1;
+    columns <= MAX_CELLS && rows <= MAX_CELLS && columns * rows <= MAX_CELLS
+}
+
 impl<Key: Copy + Ord> ClaimGrid<Key> {
     pub fn insert(&mut self, key: Key, bounds: AABB) {
         let (left, bottom) = cell(bounds.ll);
@@ -142,8 +158,14 @@ impl<Key: Copy + Ord> ClaimGrid<Key> {
         let (right, top) = cell(bounds.ur);
         for (&y, row) in self.rows.range(bottom..=top) {
             for (&x, cell_keys) in row.range(left..=right) {
+                if !work.charge() {
+                    return false;
+                }
                 work.cells += 1;
                 for &key in cell_keys {
+                    if !work.charge() {
+                        return false;
+                    }
                     let record = records(key);
                     let (record_left, record_bottom) = cell(record_bounds(record).ll);
                     // The first shared cell owns the query.
@@ -165,6 +187,21 @@ impl<Key: Copy + Ord> ClaimGrid<Key> {
 pub(super) struct QueryWork {
     pub cells: usize,
     pub tested: usize,
+    pub remaining: Option<usize>,
+    pub exhausted: bool,
+}
+
+impl QueryWork {
+    fn charge(&mut self) -> bool {
+        if let Some(remaining) = &mut self.remaining {
+            if *remaining == 0 {
+                self.exhausted = true;
+                return false;
+            }
+            *remaining -= 1;
+        }
+        true
+    }
 }
 
 pub(super) fn start_sweep(sim: &mut Simulation, truck: VehicleID, path: &[Vec3]) {

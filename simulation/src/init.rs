@@ -326,11 +326,7 @@ fn register_systems_and_resources() {
             optional: false,
             save: Box::new(|sim, output| FireFleet::save(sim, output)),
             load: Box::new(|sim, data| {
-                let limits = common::saveload::DecodeLimits {
-                    incidents: sim.read::<ServiceIncidents>().active().count(),
-                    ..common::saveload::DecodeLimits::current()
-                };
-                sim.insert(limits.scope(|| FireFleet::load(data))?);
+                sim.insert(FireFleet::load(data)?);
                 Ok(())
             }),
         });
@@ -368,6 +364,14 @@ fn register_systems_and_resources() {
     }
     register_resource_default::<BuildingInfos, Bincode>("binfos");
     register_resource::<GameTime, Bincode>("game_time", || GameTime::new(Tick(INITIAL_TICK)));
+    unsafe {
+        (*std::ptr::addr_of_mut!(SAVELOAD_FUNCS)).push(SaveLoadFunc {
+            name: "fire_maintenance",
+            optional: true,
+            save: Box::new(|sim, output| FireFleet::save_maintenance(sim, output)),
+            load: Box::new(|sim, input| FireFleet::load_maintenance(sim, input)),
+        });
+    }
     register_transport_grid();
     register_resource_noinit::<RandProvider, Bincode>("randprovider");
     register_resource_default::<Dispatcher, Bincode>("dispatcher");

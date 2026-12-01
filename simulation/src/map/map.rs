@@ -187,7 +187,7 @@ impl<T: Clone> DerefMut for SharedGeometry<T> {
     }
 }
 
-type ServiceFrontage = (RoadID, BuildingID);
+pub(crate) type ServiceFrontage = (RoadID, BuildingID, u8);
 
 #[derive(Clone, Default)]
 pub(super) struct ServiceFrontageIndex {
@@ -272,7 +272,7 @@ impl ServiceFrontageIndex {
 
 pub struct Map {
     pub(crate) service_frontages: BTreeMap<RoadID, Vec<(BuildingID, OBB)>>,
-    pub(crate) active_service_frontages: BTreeSet<(RoadID, BuildingID)>,
+    pub(crate) active_service_frontages: BTreeSet<ServiceFrontage>,
     pub(super) service_frontage_index: ServiceFrontageIndex,
     pub(super) changed_service_roads: BTreeSet<RoadID>,
     pub(super) land_ownership: super::LandOwnership,
@@ -424,6 +424,7 @@ impl Clone for Map {
             service_frontages: self.service_frontages.clone(),
             service_frontage_index: self.service_frontage_index.clone(),
             active_service_frontages: self.active_service_frontages.clone(),
+            changed_service_roads: self.changed_service_roads.clone(),
             driving_policy_generation: self.driving_policy_generation,
             junction_policy_revision: self.junction_policy_revision,
             roundabouts: self.roundabouts.clone(),
@@ -807,9 +808,9 @@ impl Map {
 
     pub(crate) fn active_service_road(&self, road: RoadID) -> bool {
         self.active_service_frontages
-            .range((road, BuildingID::from(slotmapd::KeyData::from_ffi(0)))..)
+            .range((road, BuildingID::from(slotmapd::KeyData::from_ffi(0)), 0)..)
             .next()
-            .is_some_and(|&(found, _)| found == road)
+            .is_some_and(|&(found, _, _)| found == road)
     }
 
     fn check_connection_junctions(
@@ -1753,13 +1754,10 @@ impl Map {
         width: f32,
         work: &mut usize,
     ) -> Result<(), ConnectionError> {
-        for &(road, site) in &self.active_service_frontages {
+        for &key @ (_, site, _) in &self.active_service_frontages {
             let Some(building) = self.get(site) else { continue };
-            let Some(frontages) = self.service_frontages.get(&road) else { continue };
-            for &(owner, shape) in frontages {
-                if site != owner {
-                    continue;
-                }
+            let Some(frontages) = self.service_frontage_index.shapes.get(&key) else { continue };
+            for &shape in frontages {
                 spend_water_work(work, 1)?;
                 let envelope = shape.expand(width * 0.5);
                 if !envelope.bbox().intersects(&deck.bbox().flatten()) {
@@ -4136,26 +4134,43 @@ impl Map {
 
     pub(crate) fn guard_service_frontage(
         &mut self,
-        road: RoadID,
-        site: BuildingID,
+        key: ServiceFrontage,
         shapes: [OBB; 2],
     ) {
-        self.service_frontage_index.insert((road, site), shapes);
+        let (road, site, _) = key;
+        self.service_frontage_index.insert(key, shapes);
         self.service_frontages
             .entry(road)
             .or_default()
             .extend(shapes.map(|shape| (site, shape)));
     }
 
-    pub(crate) fn release_service_frontage(&mut self, road: RoadID, site: BuildingID) {
-        self.active_service_frontages.remove(&(road, site));
-        self.service_frontage_index.remove((road, site));
+    pub(crate) fn service_frontage_keys(&self) -> impl Iterator<Item = ServiceFrontage> + '_ {
+        self.service_frontage_index.shapes.keys().copied()
+    }
+
+    pub(crate) fn release_service_frontage(&mut self, key: ServiceFrontage) {
+        self.active_service_frontages.remove(&key);
+        let Some(shapes) = self.service_frontage_index.shapes.get(&key).copied() else {
+            return;
+        };
+        self.service_frontage_index.remove(key);
+        let (road, site, _) = key;
         if let Some(frontages) = self.service_frontages.get_mut(&road) {
-            frontages.retain(|(id, _)| *id != site);
+            frontages.retain(|(id, shape)| {
+                *id != site
+                    || !shapes
+                        .iter()
+                        .any(|existing| existing.corners == shape.corners)
+            });
             if frontages.is_empty() {
                 self.service_frontages.remove(&road);
             }
         }
+    }
+
+    pub(crate) fn changed_service_roads(&self) -> impl Iterator<Item = RoadID> + '_ {
+        self.changed_service_roads.iter().copied()
     }
 
     pub(crate) fn take_changed_service_roads(&mut self) -> BTreeSet<RoadID> {
@@ -4166,7 +4181,7 @@ impl Map {
         let mut remaining = usize::MAX;
         let _ = self
             .service_frontage_index
-            .visit(bounds, &mut remaining, |(road, _), _| {
+            .visit(bounds, &mut remaining, |(road, _, _), _| {
                 self.changed_service_roads.insert(road);
                 false
             });

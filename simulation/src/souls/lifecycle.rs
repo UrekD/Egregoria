@@ -386,6 +386,7 @@ fn stage_closure(
 }
 
 pub(crate) fn human_dropped(sim: &mut Simulation, id: HumanID, human: &mut HumanEnt) {
+    crate::services::fire::human_dropped(sim, id, human.work.as_ref().map(|work| work.workplace));
     // Found through the cargo index: what a departing driver carried, and the shipments of the
     // single-truck company they drove for.
     let employer = human.work.as_ref().and_then(|work| {
@@ -734,6 +735,7 @@ pub(crate) fn freight_station_dropped(
 }
 
 pub(crate) fn vehicle_dropped(sim: &mut Simulation, id: VehicleID, position: Vec3) {
+    crate::services::fire::vehicle_dropped(sim, id);
     let import_truck = sim
         .write::<ClosureSweeps>()
         .dropping_import_trucks

@@ -1,0 +1,127 @@
+use std::collections::BTreeMap;
+
+use common::saveload::{Bincode, Encoder};
+use simulation::{SaveLoadError, Simulation, SlotId, World};
+use std::fs;
+
+struct TestAllocator;
+
+#[derive(Clone, Copy, Default)]
+struct AllocationSample {
+    live: usize,
+    peak: usize,
+}
+
+thread_local! {
+    static ALLOCATIONS: std::cell::Cell<Option<AllocationSample>> =
+        const { std::cell::Cell::new(None) };
+}
+
+impl TestAllocator {
+    fn record(add: usize, remove: usize) {
+        let _ = ALLOCATIONS.try_with(|current| {
+            if let Some(mut sample) = current.get() {
+                sample.live = sample.live.saturating_sub(remove).saturating_add(add);
+                sample.peak = sample.peak.max(sample.live);
+                current.set(Some(sample));
+            }
+        });
+    }
+}
+
+unsafe impl std::alloc::GlobalAlloc for TestAllocator {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        let ptr = std::alloc::System.alloc(layout);
+        if !ptr.is_null() {
+            Self::record(layout.size(), 0);
+        }
+        ptr
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        Self::record(0, layout.size());
+        std::alloc::System.dealloc(ptr, layout);
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+        let ptr = std::alloc::System.realloc(ptr, layout, size);
+        if !ptr.is_null() {
+            Self::record(size, layout.size());
+        }
+        ptr
+    }
+}
+
+#[global_allocator]
+static TEST_ALLOCATOR: TestAllocator = TestAllocator;
+
+#[test]
+fn p9b_dispatch_decode_is_bounded_against_the_parent_allocation_ceiling() {
+    std::env::set_current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/..")).unwrap();
+    simulation::init::init();
+
+    const HUGE: u64 = 1 << 40;
+    let valid = include_bytes!("../src/tests/fixtures/p9b-v0141-moving.bc");
+    let (version, world, mut resources): (String, World, BTreeMap<String, Vec<u8>>) =
+        Bincode::decode(valid).unwrap();
+    let empty = World::default();
+    let missing_resource = Bincode::encode(&(&version, &empty, HUGE)).unwrap();
+    let incomplete_resource = Bincode::encode(&(&version, &empty, 1u64, "map", HUGE, 0u8)).unwrap();
+    let missing_vehicle_record = Bincode::encode(&(&version, HUGE)).unwrap();
+    let missing_human_record = Bincode::encode(&(&version, &empty.vehicles, HUGE)).unwrap();
+    let nested_station = Bincode::encode(&HUGE).unwrap();
+    let nested_alarms = Bincode::encode(&(0u64, 0u64, HUGE)).unwrap();
+    let nested_trailer = Bincode::encode(&(0u64, 0u64, 0u64, 0u64, 0u64, 0u64, HUGE)).unwrap();
+    let malformed = [nested_station, nested_alarms, nested_trailer].map(|fleet| {
+        resources.insert("fire_fleet".to_owned(), fleet);
+        Bincode::encode(&(&version, &world, &resources)).unwrap()
+    });
+
+    #[derive(serde::Deserialize)]
+    struct DecodeGate {
+        decode_allocation_ratio_ceiling: usize,
+    }
+    #[derive(serde::Deserialize)]
+    struct Baselines {
+        p9b_dispatch_dense: DecodeGate,
+    }
+    let baselines: Baselines =
+        common::saveload::JSON::decode(include_bytes!("../../scripts/perf/p9_baselines.json"))
+            .unwrap();
+    let ceiling = baselines.p9b_dispatch_dense.decode_allocation_ratio_ceiling;
+    let root = std::env::temp_dir().join(format!("egregoria-p9b-decode-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let id = SlotId::new("decode").unwrap();
+    let path = root.join("decode.bc");
+    fs::write(&path, valid).unwrap();
+    assert!(Simulation::load_from_slot(&root, &id).is_ok());
+    for (name, bytes) in [
+        ("resource_count", missing_resource.as_slice()),
+        ("resource_bytes", incomplete_resource.as_slice()),
+        ("vehicle_slots", missing_vehicle_record.as_slice()),
+        ("human_slots", missing_human_record.as_slice()),
+        ("fleet_stations", malformed[0].as_slice()),
+        ("fleet_alarms", malformed[1].as_slice()),
+        ("fleet_dispatch", malformed[2].as_slice()),
+    ] {
+        fs::write(&path, bytes).unwrap();
+        ALLOCATIONS.set(Some(AllocationSample::default()));
+        let result = Simulation::load_from_slot(&root, &id);
+        let peak = ALLOCATIONS.replace(None).unwrap().peak;
+        assert!(
+            matches!(result, Err(SaveLoadError::Corrupt { .. })),
+            "{name}"
+        );
+        assert!(
+            peak <= ceiling * bytes.len(),
+            "{name}: {peak} bytes for {} input bytes",
+            bytes.len()
+        );
+        eprintln!(
+            "G-decode candidate: {name}, {} input bytes, {peak} peak bytes, ratio {:.3}",
+            bytes.len(),
+            peak as f64 / bytes.len() as f64
+        );
+    }
+    fs::remove_dir_all(&root).unwrap();
+}

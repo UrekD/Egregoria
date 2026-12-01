@@ -454,6 +454,10 @@ impl DriveSearch {
         }
     }
 
+    pub(super) fn has_cleanup(&self) -> bool {
+        !self.costs.is_empty() || !self.frontier.is_empty()
+    }
+
     pub(crate) fn discard_one(&mut self) -> bool {
         self.frontier.pop().is_some()
             || self.costs.pop_first().is_some()
