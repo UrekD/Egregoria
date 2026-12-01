@@ -5,7 +5,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use geom::vec2;
 use prototypes::{Money, Tick, TICKS_PER_HOUR};
-use simulation::economy::{Budget, BudgetCategory, TransitStats, TripStats, TICKS_PER_BUDGET_DAY};
+use simulation::economy::{
+    Budget, BudgetCategory, DailyEconomyMetrics, TransitStats, TripPurpose, TripStats,
+    TICKS_PER_BUDGET_DAY,
+};
 use simulation::map::{BuildingID, LaneKind};
 use simulation::map_dynamic::transit::GIVE_UP_TICKS;
 use simulation::map_dynamic::{Destination, LineID, RoutingStep, Transit};
@@ -29,6 +32,17 @@ const COMMUTE_TIMEOUT: u64 = 12 * 60 * prototypes::TICKS_PER_REALTIME_SECOND;
 const FLEET_SIZE: u8 = 3;
 // Changes in jobs and fire losses can shift which departures have a match.
 const MAX_ALL_ATTEMPT_COMMUTE_RATIO: f64 = 1.05;
+// Residents' car trips are about 270 a day. The line cuts them by 3 to 14 a day
+// (at seven start times: -3 to -9 on the first day, -14 to -2 after), and two
+// otherwise identical days differ by a few trips, so the first day alone can
+// land close to the noise. The first two days together decide. Seven starts
+// give pooled gaps of -14 to -20 trips of 550, and a margin of 1% (5 trips).
+const CAR_TRIP_DAYS: u64 = 2;
+/// Fewer car trips than this share of the control's, over the days together.
+const CAR_TRIP_MAX_SHARE_PERCENT: u64 = 99;
+/// Residents' trips by all modes must stay this close to the control's: the
+/// comparison is between branches with the same passenger demand.
+const PASSENGER_DEMAND_TOLERANCE_PERCENT: u64 = 3;
 
 fn run(ctx: &mut ScenarioCtx) -> Result<(), String> {
     compare_branches(ctx).map(|_| ())
@@ -38,6 +52,7 @@ fn compare_branches(ctx: &mut ScenarioCtx) -> Result<Simulation, String> {
     (super::growth_basic::SCENARIO.0.run)(ctx)?;
     let start_tick = ctx.sim.get_tick();
     let start = elapsed_tick(&mut ctx.sim);
+    let from_day = start / TICKS_PER_BUDGET_DAY;
     let mut branches = fork(&ctx.sim, 2)?;
     ctx.sim = branches.pop().unwrap();
     let mut with_line = Commutes::new(&ctx.sim);
@@ -46,17 +61,17 @@ fn compare_branches(ctx: &mut ScenarioCtx) -> Result<Simulation, String> {
 
     let mut control = ScenarioCtx::new(SCENARIO.1);
     control.sim = branches.pop().unwrap();
-    let control_start = totals(&control.sim);
+    let control_start = totals(&control.sim, from_day);
     for now in start + 1..=start + TICKS_PER_BUDGET_DAY {
         control.run_ticks(1);
         without_line.observe(&control.sim, now, true);
     }
-    let control_totals = totals(&control.sim).since(control_start);
+    let control_totals = totals(&control.sim, from_day).since(control_start);
     let control_sample = control.sample("without_transit");
     ctx.samples.push(control_sample);
     without_line.finish(&mut control, start + TICKS_PER_BUDGET_DAY);
 
-    let transit_start = totals(&ctx.sim);
+    let transit_start = totals(&ctx.sim, from_day);
     let mut resume = None;
     let mut running_buses = 0;
     let mut bus_ticks = 0;
@@ -78,7 +93,7 @@ fn compare_branches(ctx: &mut ScenarioCtx) -> Result<Simulation, String> {
             resume = Some((day_tick, fork(&ctx.sim, 1)?.pop().unwrap()));
         }
     }
-    let transit = totals(&ctx.sim).since(transit_start);
+    let transit = totals(&ctx.sim, from_day).since(transit_start);
     let (boards, max_wait) = {
         let stats = ctx.sim.read::<TransitStats>();
         (
@@ -106,7 +121,6 @@ fn compare_branches(ctx: &mut ScenarioCtx) -> Result<Simulation, String> {
     );
     if running_buses != usize::from(FLEET_SIZE)
         || transit.bus < 50
-        || transit.car >= control_totals.car
         || commute_b > commute_a * MAX_ALL_ATTEMPT_COMMUTE_RATIO
         || matched_b >= matched_a
         || boards == 0
@@ -135,12 +149,42 @@ fn compare_branches(ctx: &mut ScenarioCtx) -> Result<Simulation, String> {
         "transit_basic: {summary} resumed from tick {}",
         start_tick + resume_tick
     );
+    // Both branches go on from where the day ended.
+    let mut days = vec![(transit, control_totals)];
+    for _ in 1..CAR_TRIP_DAYS {
+        let before = (totals(&ctx.sim, from_day), totals(&control.sim, from_day));
+        ctx.run_ticks(TICKS_PER_BUDGET_DAY);
+        control.run_ticks(TICKS_PER_BUDGET_DAY);
+        days.push((
+            totals(&ctx.sim, from_day).since(before.0),
+            totals(&control.sim, from_day).since(before.1),
+        ));
+    }
+    let trips: Vec<_> = days
+        .iter()
+        .map(|(with, without)| (with.trips(), without.trips()))
+        .collect();
+    println!("transit_basic: car trips and passenger trips per day with/without the line {trips:?}");
+    judge_car_trips(&trips)?;
     ctx.samples[transit_sample].extra.extend([
         ("bus_trips".into(), transit.bus as f64),
         ("car_trips".into(), transit.car as f64),
         (
             "car_trips_without_transit".into(),
             control_totals.car as f64,
+        ),
+        (
+            "pooled_car_trips".into(),
+            days.iter().map(|(with, _)| with.car).sum::<u64>() as f64,
+        ),
+        (
+            "pooled_car_trips_without_transit".into(),
+            days.iter().map(|(_, without)| without.car).sum::<u64>() as f64,
+        ),
+        ("truck_trips".into(), transit.trucks as f64),
+        (
+            "truck_trips_without_transit".into(),
+            control_totals.trucks as f64,
         ),
         ("matched_carless_commutes".into(), matched as f64),
         ("mean_matched_carless_commute_ticks".into(), matched_b),
@@ -175,6 +219,43 @@ fn compare_branches(ctx: &mut ScenarioCtx) -> Result<Simulation, String> {
         ("wait_attempts".into(), wait_attempts as f64),
     ]);
     Ok(control.sim)
+}
+
+/// Residents' completed trips on one day of one branch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Trips {
+    /// By car, trucks left out.
+    car: u64,
+    /// By every mode.
+    passengers: u64,
+}
+
+/// The line must take cars off the road: over the days together, at least a
+/// hundredth fewer car trips of residents than without it, for passenger
+/// demand within [`PASSENGER_DEMAND_TOLERANCE_PERCENT`] of the control's.
+fn judge_car_trips(days: &[(Trips, Trips)]) -> Result<(), String> {
+    let pooled = |pick: fn(&Trips) -> u64| -> (u64, u64) {
+        days.iter().fold((0, 0), |(with, without), (a, b)| {
+            (with + pick(a), without + pick(b))
+        })
+    };
+    let ((car, control_car), (passengers, control_passengers)) =
+        (pooled(|trips| trips.car), pooled(|trips| trips.passengers));
+    let tolerance = PASSENGER_DEMAND_TOLERANCE_PERCENT;
+    if passengers * 100 < control_passengers * (100 - tolerance)
+        || passengers * 100 > control_passengers * (100 + tolerance)
+    {
+        return Err(format!(
+            "the branches did not see the same passenger demand: {passengers} trips with the line, {control_passengers} without (days: {days:?})"
+        ));
+    }
+    if car * 100 > control_car * CAR_TRIP_MAX_SHARE_PERCENT {
+        return Err(format!(
+            "the line did not cut car trips by 1% over {} days: {car} with, {control_car} without (days: {days:?})",
+            days.len()
+        ));
+    }
+    Ok(())
 }
 
 fn elapsed_tick(sim: &mut Simulation) -> u64 {
@@ -310,16 +391,44 @@ fn fork(sim: &Simulation, count: usize) -> Result<Vec<Simulation>, String> {
 
 #[derive(Clone, Copy)]
 struct Totals {
+    /// Completed car trips of residents. Trucks on freight runs drive through
+    /// the same router and are counted apart: freight and employment differ
+    /// between the branches, and the line is only about passengers.
     car: u64,
+    trucks: u64,
+    /// Completed trips of residents by every mode.
+    passenger_trips: u64,
     bus: u64,
     give_ups: u64,
     upkeep: i128,
 }
 
-fn totals(sim: &Simulation) -> Totals {
+/// Completed truck trips of freight drivers on `from_day` or later. Older
+/// days are dropped from the metrics as time passes, so a total over all kept
+/// days would shrink between two readings.
+fn freight_trips(sim: &Simulation, from_day: u64) -> u64 {
+    sim.read::<DailyEconomyMetrics>()
+        .days
+        .range(from_day..)
+        .flat_map(|(_, day)| {
+            [TripPurpose::FreightOutbound, TripPurpose::FreightReturn]
+                .into_iter()
+                .filter_map(|purpose| day.trips_by_purpose.get(&purpose))
+        })
+        .map(|stats| stats.completed)
+        .sum()
+}
+
+/// Readings since `from_day`: the day the branches forked, whose earlier trips
+/// are the same in both.
+fn totals(sim: &Simulation, from_day: u64) -> Totals {
     let stats = sim.read::<TripStats>();
+    let trucks = freight_trips(sim, from_day);
+    let car = stats.car.completed.saturating_sub(trucks);
     Totals {
-        car: stats.car.completed,
+        car,
+        trucks,
+        passenger_trips: car + stats.walk.completed + stats.transit.completed,
         bus: stats.transit.completed,
         give_ups: stats.give_ups,
         upkeep: sim.read::<Budget>().total(BudgetCategory::TransitUpkeep),
@@ -327,9 +436,18 @@ fn totals(sim: &Simulation) -> Totals {
 }
 
 impl Totals {
+    fn trips(self) -> Trips {
+        Trips {
+            car: self.car,
+            passengers: self.passenger_trips,
+        }
+    }
+
     fn since(self, before: Self) -> Self {
         Self {
             car: self.car - before.car,
+            trucks: self.trucks - before.trucks,
+            passenger_trips: self.passenger_trips - before.passenger_trips,
             bus: self.bus - before.bus,
             give_ups: self.give_ups - before.give_ups,
             upkeep: self.upkeep - before.upkeep,
@@ -529,6 +647,58 @@ mod tests {
             [(100 + COMMUTE_TIMEOUT) as f64 / 2.0, 140.0]
         );
         assert_eq!(pair.means[0], (100 + 2 * COMMUTE_TIMEOUT) as f64 / 3.0);
+    }
+
+    fn day(car: u64, passengers: u64) -> Trips {
+        Trips { car, passengers }
+    }
+
+    #[test]
+    fn p3c_car_trips_are_judged_over_the_days_together() {
+        // Measured: with and without the line on the first two days.
+        let measured = [
+            (day(270, 1426), day(273, 1412)),
+            (day(270, 1408), day(281, 1410)),
+        ];
+        assert_eq!(judge_car_trips(&measured), Ok(()));
+        // The first day alone is close; a worse second day does not rescue it.
+        let flat = [
+            (day(272, 1426), day(273, 1412)),
+            (day(280, 1408), day(281, 1410)),
+        ];
+        assert!(judge_car_trips(&flat).unwrap_err().contains("did not cut"));
+        // Equal is not fewer.
+        assert!(judge_car_trips(&[(day(300, 1400), day(300, 1400))]).is_err());
+        // Fewer cars because fewer people travelled is not the line's doing.
+        let fewer_people = [(day(250, 1000), day(300, 1400))];
+        assert!(judge_car_trips(&fewer_people)
+            .unwrap_err()
+            .contains("passenger demand"));
+    }
+
+    #[test]
+    fn p3c_trucks_are_not_residents_car_trips() {
+        use simulation::economy::DailyEconomyMetrics;
+        let ctx = ScenarioCtx::new(SCENARIO.1);
+        ctx.sim.write::<TripStats>().car.completed = 10;
+        {
+            let mut metrics = ctx.sim.write::<DailyEconomyMetrics>();
+            // Two truck trips before the comparison starts, five after.
+            metrics.record_arrival(2, TripPurpose::FreightOutbound, 5);
+            metrics.record_arrival(2, TripPurpose::FreightReturn, 5);
+            metrics.record_arrival(5, TripPurpose::FreightOutbound, 5);
+            metrics.record_arrival(5, TripPurpose::FreightOutbound, 5);
+            metrics.record_arrival(6, TripPurpose::FreightReturn, 5);
+            metrics.record_arrival(6, TripPurpose::FreightReturn, 5);
+            metrics.record_arrival(6, TripPurpose::FreightReturn, 5);
+            // A resident's trip to work is a car trip of residents.
+            metrics.record_arrival(6, TripPurpose::Work, 5);
+        }
+        let at_start = totals(&ctx.sim, 5);
+        assert_eq!((at_start.car, at_start.trucks), (5, 5));
+        // Old days dropping out of the metrics does not move the count.
+        ctx.sim.write::<DailyEconomyMetrics>().days.remove(&2);
+        assert_eq!(totals(&ctx.sim, 5).car, 5);
     }
 
     #[test]
