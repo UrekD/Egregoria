@@ -3181,7 +3181,9 @@ impl WorldCommand {
                     || map.land_ownership().is_tiled()
                     || map.checks_rail_sweeps(pat);
                 let mut work = WaterTopologyWork::new();
-                work.road_preview = true;
+                // Commit still stages the deck and topology. Display-only details have
+                // their own preview budget.
+                work.road_preview = budget.preview_topology;
                 if use_shared_budget {
                     work.remaining = budget.remaining;
                 }

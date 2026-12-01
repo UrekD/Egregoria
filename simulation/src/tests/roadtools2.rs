@@ -1972,3 +1972,28 @@ fn road_preview_projects_roundabout_conversion_both_ways() {
         );
     }
 }
+
+#[test]
+fn road_preview_high_degree_overlay_does_not_veto_construction() {
+    super::init_test_simulation();
+    let mut sim = Simulation::new_authored_flat(4, 6042).unwrap();
+    let pat = crate::map::LanePatternBuilder::new().build();
+    let center = ground(1000., 1000.);
+    let outer = |index: usize| {
+        let angle = index as f32 * std::f32::consts::TAU / 21.0;
+        ground(center.pos.x + angle.cos() * 450., center.pos.y + angle.sin() * 450.)
+    };
+    let joint = {
+        let mut map = sim.map_mut();
+        let (id, _) = map.make_connection(outer(0), center, None, &pat).unwrap();
+        let joint = MapProject { kind: ProjectKind::Intersection(id), ..center };
+        for index in 1..20 {
+            map.make_connection(outer(index), joint, None, &pat).unwrap();
+        }
+        joint
+    };
+    let command = WorldCommand::MapMakeConnection { from: joint, to: outer(20), inter: None, pat };
+    sim.apply_commands([&command]);
+    let outcomes = sim.read::<CommandOutcomes>();
+    assert_eq!(outcomes.accepted, [0], "{:?}", outcomes.last);
+}
