@@ -1657,7 +1657,12 @@ mod round_2c {
                 .find(|road| road.points().first().xy().distance(vec2(100.0, 200.0)) < 1.0)
                 .expect("the first road")
                 .id;
-            let second = map.roads().keys().find(|&id| id != first).unwrap();
+            let second = map
+                .roads()
+                .values()
+                .find(|road| road.points().first().xy().distance(vec2(500.0, 200.0)) < 1.0)
+                .expect("the second road")
+                .id;
             (first, second)
         };
         (ctx, first, second)
@@ -1678,7 +1683,7 @@ mod round_2c {
         let (mut ctx, first, second) = bend();
         let sim = &mut ctx.g;
         let lane = driving_lane(sim, second);
-        let end = |sim: &Simulation| *sim.map().lanes()[lane].points.first();
+        let end = |sim: &Simulation| sim.map().lanes()[lane].points.first();
         // The neighbour is reclipped by the edit.
         let before = end(sim);
         let (command, _) = preview(sim, first, LanePatternBuilder::new().parking(false)).unwrap();
@@ -1700,14 +1705,27 @@ mod round_2c {
         );
     }
 
-    /// A car on a lane the edit leaves exactly where it is does not stop it.
+    /// Only what the edit moves is handed off: a car on a road the edit does not reach, and so
+    /// does not reclip, keeps driving and does not stop it.
     #[test]
-    fn a_car_on_a_lane_the_edit_leaves_alone_does_not_block_it() {
+    fn a_car_on_a_lane_the_edit_does_not_reach_does_not_block_it() {
         let (mut sim, road) = fixture();
-        let lane = driving_lane(&sim, road);
+        sim.apply_commands([&WorldCommand::MapMakeConnection {
+            from: MapProject::ground(vec3(100.0, 800.0, 0.0)),
+            to: MapProject::ground(vec3(500.0, 800.0, 0.0)),
+            inter: None,
+            pat: LanePatternBuilder::new().build(),
+        }]);
+        assert_eq!(sim.read::<CommandOutcomes>().accepted, [0]);
+        let other = sim
+            .map()
+            .roads()
+            .keys()
+            .find(|&id| id != road && sim.map().roads()[id].points().first().y > 700.0)
+            .unwrap();
+        let lane = driving_lane(&sim, other);
         let (pos, dir) = sim.map().lanes()[lane].points.point_dir_along(150.0);
         spawn_driving_vehicle(&mut sim, VehicleKind::Car, Transform::new_dir(pos, dir)).unwrap();
-        // Parking off on both sides takes the sidewalks inward and leaves the driving lanes.
         assert!(preview(&sim, road, LanePatternBuilder::new().parking(false)).is_ok());
     }
 

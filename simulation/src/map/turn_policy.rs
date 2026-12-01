@@ -359,10 +359,24 @@ impl TurnPolicy {
                 }
             }
             for &arm in arms.as_ref() {
-                if bounds.is_some_and(|bounds| !bounds.contains(&arm)) {
-                    continue;
-                }
-                if let Some(other) = facing_side(&roads[arm], inter.id, road.dir_from(inter.id))
+                // Within a sector, the curb of each bounding arm is the one on the side of the
+                // sector. That follows from the order of the arms: the sector may span more than
+                // half a turn, where the side the footpath is on is not the side it joins.
+                let toward = match bounds {
+                    None => road.dir_from(inter.id),
+                    Some([first, last]) => {
+                        let outward = roads[arm].dir_from(inter.id);
+                        let counter_clockwise = vec2(-outward.y, outward.x);
+                        if arm == first {
+                            counter_clockwise
+                        } else if arm == last {
+                            -counter_clockwise
+                        } else {
+                            continue;
+                        }
+                    }
+                };
+                if let Some(other) = facing_side(&roads[arm], inter.id, toward)
                     .and_then(|side| roads[arm].sidewalk_on(side))
                 {
                     join(other);

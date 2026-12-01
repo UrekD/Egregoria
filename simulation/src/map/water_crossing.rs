@@ -1433,11 +1433,13 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
                 Some(expected) => {
                     expected.is_subset(&turns)
                         // A second footpath opposite the first makes the junction a crossing,
-                        // which adds the crosswalks between the sidewalks.
+                        // which adds a crosswalk over each carriageway: between the two
+                        // sidewalks of one arm.
                         && turns.difference(expected).all(|(turn, kind)| {
                             on_path(turn.src)
                                 || on_path(turn.dst)
-                                || *kind == crate::map::TurnKind::Crosswalk
+                                || (*kind == crate::map::TurnKind::Crosswalk
+                                    && lanes[turn.src].parent == lanes[turn.dst].parent)
                         })
                         && attached.iter().all(|&path| {
                             turns
@@ -2076,8 +2078,6 @@ pub(crate) struct RoadReplacementProjection {
     pub(crate) material: u64,
     /// The work to lay out the road's frontage again on owned land, reserved from the budget.
     pub(crate) frontage_work: usize,
-    /// The carriageway of every road the edit changes, as it will be clipped by the junctions.
-    pub(crate) decks: Vec<(RoadID, PolyLine3)>,
 }
 
 /// Projects the replacement through the same junction interfaces and land/cut
@@ -2123,16 +2123,6 @@ pub(crate) fn prepare_road_replacement(
     }));
     let deck = graph.roads[local].interfaced_points();
     graph.work.charge(deck.len())?;
-    let decks = graph
-        .changed_roads
-        .iter()
-        .map(|local| {
-            (
-                graph.live_roads[local],
-                graph.roads[*local].interfaced_points().clone(),
-            )
-        })
-        .collect();
     let mut affected_roads = graph
         .changed_roads
         .iter()
@@ -2162,7 +2152,6 @@ pub(crate) fn prepare_road_replacement(
         reclipped_roads,
         material,
         frontage_work: graph.frontage_work,
-        decks,
     })
 }
 

@@ -770,6 +770,9 @@ mod pathpark {
                         if let Some(point) = walk.intersection_point(&line) {
                             if found.iter().all(|&(_, other)| other.distance(point) > 0.5) {
                                 found.push((index, point));
+                                if found.len() > 1 {
+                                    return Err(ConnectionError::PathOverlapsRoad);
+                                }
                             }
                         }
                     }
@@ -872,15 +875,17 @@ mod pathpark {
                 return Err(ConnectionError::WorkLimit);
             }
             let count = (length / STEP).ceil() as usize;
-            // Each sample is a spatial query of its own.
-            super::spend_water_work(work, count.saturating_add(1).saturating_mul(8))?;
+            // Each sample is a spatial query of its own, paid for by what it scans before it
+            // runs: the work follows the map's density, not the sample count.
             let samples: Vec<Vec3> = deck
                 .points_dirs_along((0..=count).map(|i| (i as f32 * STEP).min(length)))
                 .map(|(point, _)| point)
                 .collect();
-            let hits: Vec<Vec<ProjectKind>> = samples
-                .iter()
-                .map(|point| {
+            let mut hits: Vec<Vec<ProjectKind>> = Vec::with_capacity(samples.len());
+            for point in &samples {
+                self.spatial_map()
+                    .reserve_circle_query(point.xy(), HALF_WIDTH, work)?;
+                hits.push(
                     self.spatial_map()
                         .query_around(
                             point.xy(),
@@ -893,9 +898,9 @@ mod pathpark {
                             }
                             _ => true,
                         })
-                        .collect()
-                })
-                .collect();
+                        .collect(),
+                );
+            }
             let attached = |end: ConnectionEndpoint| -> (Vec<ProjectKind>, f32) {
                 let roads = match end.kind {
                     ProjectKind::Road(id) => vec![id],

@@ -1,8 +1,8 @@
 use crate::economy::Government;
 use crate::map::{
-    ConnectionError, IntersectionID, JunctionRules, Lane, LaneDirection, LaneID, LaneKind,
-    LanePattern, LanePatternBuilder, Map, PreparedEffects, ProjectFilter, ProjectKind, Road,
-    RoadID, RoadSides, TraverseKind, TurnID, MAX_CONFIGURED_JUNCTIONS,
+    lane_centre_offset, ConnectionError, IntersectionID, JunctionRules, Lane, LaneDirection, LaneID,
+    LaneKind, LanePattern, LanePatternBuilder, Map, PreparedEffects, ProjectFilter, ProjectKind,
+    Road, RoadID, RoadSides, TraverseKind, TurnID, MAX_CONFIGURED_JUNCTIONS,
 };
 use crate::transportation::junction_admission::JunctionAdmission;
 use crate::world_command::{PrepareBudget, Rejection};
@@ -941,8 +941,6 @@ fn prepare_curb_edit(
             }
         }
     }
-    verify_curb_handoff(sim, map, road, &remove, budget)?;
-
     let projection =
         super::prepare_road_replacement(map, road.id, pattern, budget.road_work_remaining())
             .map_err(|error| match error {
@@ -950,12 +948,22 @@ fn prepare_curb_edit(
                 ConnectionError::LandDenied(reason) => Rejection::LandDenied(reason),
                 error => Rejection::WaterConnection(error),
             })?;
+    verify_curb_handoff(
+        sim,
+        map,
+        road,
+        &remove,
+        &lanes,
+        width,
+        &projection.reclipped_roads,
+        budget,
+    )?;
     // Roads that meet this one at a junction overlap it there, in the junction; anywhere else,
     // on the same level, they may not.
     for other in neighbours {
         let other = &map.roads()[other];
         let meets = |joint| road.src == joint || road.dst == joint;
-        budget.spend_road_work(road.points().len().saturating_mul(other.points().len()))?;
+        budget.spend_road_work(road.points().len().saturating_mul(clearance_samples(other.points())))?;
         if overlaps_beyond_junctions(
             road.points(),
             width * 0.5,
@@ -993,42 +1001,25 @@ fn prepare_curb_edit(
     }))
 }
 
-/// Whether two stretches of carriageway, at `reach` or less from each other in plan, are on the
-/// same level there: their heights at the nearest points differ by less than a deck's thickness.
-fn touch_on_one_level(a: geom::Segment3, b: geom::Segment3, reach: f32) -> bool {
-    const LEVEL: f32 = 1.0;
-    let height = |segment: geom::Segment3, at: geom::Vec2| {
-        let t = segment.flatten().project_t(at).clamp(0.0, 1.0);
-        segment.src.z + (segment.dst.z - segment.src.z) * t
-    };
-    let (a2, b2) = (a.flatten(), b.flatten());
-    if a2.distance(&b2) >= reach {
-        return false;
-    }
-    let gap = if let Some(point) = a2.intersection_point(&b2) {
-        (height(a, point) - height(b, point)).abs()
+/// Metres between the samples along a carriageway that are tested for overlap.
+const CLEARANCE_STEP: f32 = 1.0;
+
+/// How many samples `overlaps_beyond_junctions` takes along `other`.
+fn clearance_samples(other: &PolyLine3) -> usize {
+    let length = other.length();
+    if length.is_finite() {
+        (length / CLEARANCE_STEP).ceil() as usize + 1
     } else {
-        [a.src, a.dst]
-            .into_iter()
-            .map(|p| {
-                let q = b2.project(p.xy());
-                (p.xy().distance(q), (p.z - height(b, q)).abs())
-            })
-            .chain([b.src, b.dst].into_iter().map(|p| {
-                let q = a2.project(p.xy());
-                (p.xy().distance(q), (p.z - height(a, q)).abs())
-            }))
-            .min_by(|x, y| x.0.total_cmp(&y.0))
-            .map_or(f32::INFINITY, |(_, gap)| gap)
-    };
-    gap <= LEVEL
+        usize::MAX
+    }
 }
 
-/// Whether carriageway `other` overlaps `ours` anywhere but at a junction the two share. Their
-/// centrelines meet at such a junction and the stretch of `other` that overlaps there, up to the
-/// point where the two have drawn clear of each other, belongs to it. `shared` says whether the
-/// start and the end of `other` are such junctions. An overlap that starts further along, where
-/// the roads come back together, is real.
+/// Whether carriageway `other` overlaps `ours` anywhere but at a junction the two share. A point
+/// of `other` overlaps when, in plan, it is within the two half-widths of `ours` and is on the
+/// same level there: its height at the nearest point of `ours` differs by less than a deck's
+/// thickness. `shared` says whether the start and the end of `other` are such junctions. The
+/// overlap there belongs to the junction for as long as the two roads are drawing apart from
+/// each other; where they stop doing so, still within reach, they run side by side and it is real.
 fn overlaps_beyond_junctions(
     ours: &PolyLine3,
     half_ours: f32,
@@ -1036,42 +1027,90 @@ fn overlaps_beyond_junctions(
     half_other: f32,
     shared: [bool; 2],
 ) -> bool {
+    /// The least growth of the distance per metre that still counts as drawing apart.
+    const DIVERGENCE: f32 = 0.01;
+    const LEVEL: f32 = 1.0;
     let reach = half_ours + half_other;
-    let overlapped: Vec<bool> = other
-        .segments()
-        .map(|segment| ours.segments().any(|ours| touch_on_one_level(ours, segment, reach)))
-        .collect();
-    let mut start = 0;
-    while start < overlapped.len() {
-        if !overlapped[start] {
-            start += 1;
-            continue;
-        }
-        let end = overlapped[start..]
-            .iter()
-            .position(|&overlap| !overlap)
-            .map_or(overlapped.len(), |len| start + len);
-        let at_junction = (start == 0 && shared[0]) || (end == overlapped.len() && shared[1]);
-        if !at_junction {
-            return true;
-        }
-        start = end;
+    let length = other.length();
+    if !length.is_finite() {
+        return true;
     }
-    false
+    let count = clearance_samples(other) - 1;
+    let samples: Vec<(bool, f32)> = other
+        .points_dirs_along((0..=count).map(|i| (i as f32 * CLEARANCE_STEP).min(length)))
+        .map(|(point, _)| {
+            let near = ours.project_2d(point.xy());
+            let distance = near.xy().distance(point.xy());
+            (distance < reach && (point.z - near.z).abs() <= LEVEL, distance)
+        })
+        .collect();
+    let mut owned = vec![false; samples.len()];
+    let mut claim = |order: &mut dyn Iterator<Item = usize>| {
+        let mut previous = None;
+        for index in order {
+            let (overlap, distance) = samples[index];
+            let apart = previous.map_or(true, |before: f32| {
+                distance - before > DIVERGENCE * CLEARANCE_STEP
+            });
+            if !overlap || !apart {
+                break;
+            }
+            owned[index] = true;
+            previous = Some(distance);
+        }
+    };
+    if shared[0] {
+        claim(&mut (0..samples.len()));
+    }
+    if shared[1] {
+        claim(&mut (0..samples.len()).rev());
+    }
+    samples
+        .iter()
+        .zip(&owned)
+        .any(|(&(overlap, _), &owned)| overlap && !owned)
 }
 
-/// Nothing may be using the lanes of a road a curb edit rebuilds, whether the edit drops them or
-/// moves them, or the junctions it rebuilds. Every lane is laid out again against the new width
-/// and the new junction clips, so every parking bay may be replaced as well.
+/// Nothing may be using what a curb edit moves: the lanes it drops, the lanes of the road that
+/// end up elsewhere against the new width, every lane of a road the junction clips differently
+/// (`reclipped`, as projected) and the junctions it rebuilds. A lane the edit leaves exactly where
+/// it is keeps its traffic. Every parking bay of those roads may be replaced as well.
+#[allow(clippy::too_many_arguments)]
 fn verify_curb_handoff(
     sim: &Simulation,
     map: &Map,
     road: &Road,
     removed: &[LaneID],
+    placements: &[(LaneDirection, CurbLane)],
+    width: f32,
+    reclipped: &[RoadID],
     budget: &mut PrepareBudget,
 ) -> Result<(), Rejection> {
-    let lanes: Vec<LaneID> = road.lanes_iter().map(|(id, _)| id).collect();
-    verify_direction_handoff(sim, road, removed, &lanes, budget)?;
+    let neighbours: Vec<LaneID> = reclipped
+        .iter()
+        .filter(|&&id| id != road.id)
+        .filter_map(|&id| map.get(id))
+        .flat_map(|other| other.lanes_iter().map(|(id, _)| id))
+        .collect();
+    let own: Vec<LaneID> = road.lanes_iter().map(|(id, _)| id).collect();
+    let mut moved = neighbours.clone();
+    if reclipped.contains(&road.id) {
+        moved.extend(own.iter().copied());
+    } else {
+        moved.extend(removed.iter().copied());
+        for (_, placement) in placements {
+            let CurbLane::Retain { id, kind, offset, .. } = *placement else {
+                continue;
+            };
+            let lane = &map.lanes()[id];
+            let before = lane_centre_offset(lane.kind, lane.dist_from_bottom, road.width);
+            if (lane_centre_offset(kind, offset, width) - before).abs() > 1e-3 {
+                moved.push(id);
+            }
+        }
+    }
+    let lanes: Vec<LaneID> = own.iter().chain(&neighbours).copied().collect();
+    verify_direction_handoff(sim, road, removed, &moved, budget)?;
     let world = sim.world();
     let spots: Vec<_> = lanes
         .iter()
@@ -1105,7 +1144,7 @@ fn verify_curb_handoff(
     }
     budget.spend_road_work(world.humans.len())?;
     let walking = |kind| match kind {
-        TraverseKind::Lane(id) => lanes.contains(&id),
+        TraverseKind::Lane(id) => moved.contains(&id),
         TraverseKind::Turn(turn) => turn.parent == road.src || turn.parent == road.dst,
     };
     for human in world.humans.values() {
