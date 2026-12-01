@@ -802,6 +802,7 @@ mod tests {
                 time,
                 &Location::Building(home),
                 h.household.attended_shift,
+                0,
             )
         };
         assert!(shift_score(h, &time) > 0.0);

@@ -1,4 +1,4 @@
-use crate::economy::cargo::{deliver_load, LoadId};
+use crate::economy::cargo::{deliver_load, CargoBook, LoadId};
 use crate::economy::{BasketFailure, Bought, DailyEconomyMetrics, Market, TripPurpose};
 use crate::map::BuildingID;
 use crate::map_dynamic::transit::elapsed_ticks;
@@ -7,8 +7,8 @@ use crate::map_dynamic::{
     WalkingReach, NEAR_PARKING_RADIUS,
 };
 use crate::souls::desire::{
-    leisure_score, BuyFood, BuyGoods, Home, ParkChoices, Work, WorkKind, AFTER_WORK_RADIUS,
-    PARK_DWELL, PARK_TRAVEL_LIMIT,
+    commute_lead, commute_seconds, leisure_score, BuyFood, BuyGoods, Home, ParkChoices, Work,
+    WorkKind, AFTER_WORK_RADIUS, PARK_DWELL, PARK_TRAVEL_LIMIT, USUAL_WALKING_PACE,
 };
 use crate::souls::household::{
     cancel_visit, household_items, BasketId, HouseholdClaims, BASKET_TRAVEL_LIMIT, HOMEBOUND_RETRY,
@@ -58,6 +58,9 @@ pub enum HumanDecisionKind {
         workplace: BuildingID,
         employer: Option<CompanyID>,
     },
+    /// Drive the selected truck to a supplier and load where it parks: the
+    /// driver does not walk to the door.
+    Collect(BuildingID),
 }
 
 #[derive(Debug, Serialize, Deserialize, Inspect)]
@@ -120,6 +123,7 @@ impl HumanDecisionKind {
             | Self::DeliverLoad {
                 destination: id, ..
             }
+            | Self::Collect(id)
             | Self::VisitLeisure(id) => includes(*id),
             Self::MultiStack(steps) => steps
                 .iter()
@@ -170,6 +174,11 @@ impl HumanDecisionKind {
                 router.go_to_for(dest, purpose)
             }
             HumanDecisionKind::GoHome(home) => router.go_home(home),
+            HumanDecisionKind::Collect(site) => {
+                let arrived =
+                    router.go_to_for(Destination::Building(site), TripPurpose::FreightOutbound);
+                arrived || router.parked_at(site)
+            }
             HumanDecisionKind::GoWork {
                 workplace,
                 employer,
@@ -284,6 +293,20 @@ fn trip_purpose(dest: Destination, work: Option<&Work>, router: &Router) -> Trip
 }
 
 impl HumanEnt {
+    /// Real seconds this person needs from home to `door`, at the usual pace
+    /// of walkers so that who is nearer, and who has a car, decides.
+    pub(crate) fn commute_seconds(&self, map: &Map, door: geom::Vec2) -> f32 {
+        let Some(home) = map.get(self.home.house) else {
+            return f32::MAX;
+        };
+        commute_seconds(
+            home.door_pos.xy(),
+            door,
+            self.router.personal_car.is_some(),
+            USUAL_WALKING_PACE,
+        )
+    }
+
     pub(crate) fn attend_work(&mut self, time: &GameTime, building: BuildingID) {
         if self.work.as_ref().is_some_and(|work| {
             work.workplace == building && work.work_inter.dist_start(&time.daytime) == 0
@@ -665,6 +688,12 @@ pub fn update_decision_system(world: &mut World, resources: &mut Resources) {
             return;
         }
 
+        // A depot's driver sets out early enough to be at the dock when the shift
+        // begins: a truck cannot leave without one.
+        let lead = h
+            .work
+            .as_ref()
+            .map_or(0, |work| depot_driver_lead(h, work, map, origin, vehicles));
         if let Some(work) = h.work.as_mut() {
             let attended = match (work.employer, infos.owner(work.workplace)) {
                 (None, _) => h.household.attended_shift,
@@ -673,9 +702,20 @@ pub fn update_decision_system(world: &mut World, resources: &mut Resources) {
                     .then_some((work.workplace, time.daytime.day)),
                 _ => None,
             };
-            let score = work.shift_score(time, &h.location, attended);
+            let score = work.shift_score(time, &h.location, attended, lead);
             work.last_score = score;
             if score > home_score {
+                // A depot's own truck collects the load before it delivers it.
+                let pickup = match work.kind {
+                    WorkKind::Driver {
+                        load: Some(load),
+                        deliver_order: Some(depot),
+                        ..
+                    } if depot == work.workplace => resources
+                        .read::<CargoBook>()
+                        .pickup_for(load, work.workplace),
+                    _ => None,
+                };
                 h.decision.kind = if h.location == Location::Building(work.workplace) {
                     if !matches!(
                         work.kind,
@@ -686,10 +726,10 @@ pub fn update_decision_system(world: &mut World, resources: &mut Resources) {
                     ) {
                         HumanDecisionKind::Yield
                     } else {
-                        work.apply(&h.location, &h.router)
+                        work.apply(&h.location, &h.router, pickup)
                     }
                 } else {
-                    work.apply(&h.location, &h.router)
+                    work.apply(&h.location, &h.router, pickup)
                 };
                 if let Location::Building(building) = h.location {
                     h.attend_work_for(time, building, infos);
@@ -761,6 +801,41 @@ pub fn update_decision_system(world: &mut World, resources: &mut Resources) {
             h.go_home()
         };
     });
+}
+
+/// How early, in game seconds, `h` sets out for work if they drive a truck for a
+/// depot; nobody else sets out ahead of their shift.
+fn depot_driver_lead(
+    h: &HumanEnt,
+    work: &Work,
+    map: &Map,
+    origin: Vec3,
+    vehicles: &HopSlotMap<VehicleID, VehicleEnt>,
+) -> i32 {
+    if !matches!(work.kind, WorkKind::Driver { .. }) {
+        return 0;
+    }
+    let Some(workplace) = map.get(work.workplace) else {
+        return 0;
+    };
+    let BuildingKind::GoodsCompany(proto) = workplace.kind else {
+        return 0;
+    };
+    if !prototypes::try_prototype(proto).is_some_and(|proto| proto.storage.is_some()) {
+        return 0;
+    }
+    let door = workplace.door_pos.xy();
+    let speed = h.pedestrian.walking_speed;
+    let walk = commute_seconds(origin.xy(), door, false, speed);
+    let journey = h
+        .router
+        .personal_car
+        .and_then(|car| vehicles.get(car))
+        .map_or(walk, |car| {
+            let pickup = commute_seconds(origin.xy(), car.trans.pos.xy(), false, speed);
+            walk.min(pickup + commute_seconds(car.trans.pos.xy(), door, true, speed))
+        });
+    commute_lead(journey)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -924,4 +999,28 @@ pub fn spawn_human(sim: &mut Simulation, house: BuildingID) -> Option<HumanID> {
     infos.add_resident(house, soul);
 
     Some(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use common::saveload::{Bincode, Encoder};
+
+    /// Saves store the variant by position, so new ones go at the end.
+    #[test]
+    fn freight4_the_collect_decision_is_appended_after_the_saved_variants() {
+        let building = BuildingID::default();
+        let index = |kind: HumanDecisionKind| Bincode::encode(&kind).unwrap()[0];
+        let work = HumanDecisionKind::GoWork {
+            workplace: building,
+            employer: None,
+        };
+        assert_eq!(index(HumanDecisionKind::Yield), 0);
+        assert_eq!(index(work), 10);
+        assert_eq!(index(HumanDecisionKind::Collect(building)), 11);
+        let collect: HumanDecisionKind =
+            Bincode::decode(&Bincode::encode(&HumanDecisionKind::Collect(building)).unwrap())
+                .unwrap();
+        assert!(matches!(collect, HumanDecisionKind::Collect(site) if site == building));
+    }
 }

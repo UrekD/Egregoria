@@ -5,13 +5,13 @@ use goryak::{
 use prototypes::try_prototype;
 use simulation::economy::{
     cargo::{
-        stored_items, CargoBook, DepotRestock, Endpoint, FreightTrace, TruckLoad,
-        WarehouseActivity, WarehousePolicy,
+        stored_items, CargoBook, DepotRestock, Endpoint, ExportAccess, ExportBlocker, FreightTrace,
+        RailService, TruckLoad, WarehouseActivity, WarehousePolicy,
     },
     Market,
 };
 use simulation::map::{BuildingID, BuildingKind, Map};
-use simulation::map_dynamic::BuildingInfos;
+use simulation::map_dynamic::{BuildingInfos, ParkingManagement};
 use simulation::world_command::WorldCommand;
 use simulation::{Simulation, SoulID};
 use yakui::Vec2;
@@ -55,6 +55,15 @@ pub(crate) fn section(uiw: &UiWorld, sim: &Simulation, building: BuildingID) {
                 "Warehouse"
             } else {
                 "Stock and freight"
+            },
+        );
+        let (bays, free_bays) = sim.read::<ParkingManagement>().bay_summary(building);
+        textc(
+            on_secondary_container(),
+            if bays == 0 {
+                "No truck bay · trucks use the curb".to_string()
+            } else {
+                format!("{bays} truck bays · {free_bays} free")
             },
         );
         if let Some(storage) = storage {
@@ -123,6 +132,9 @@ pub(crate) fn section(uiw: &UiWorld, sim: &Simulation, building: BuildingID) {
                         WarehouseActivity::WaitingForSupply => {
                             "Restocking · suppliers in reach have nothing to spare yet"
                         }
+                        WarehouseActivity::WaitingForTrucks => {
+                            "Restocking · suppliers in reach have stock but no free truck"
+                        }
                         WarehouseActivity::NothingBelowWatermark => {
                             "Idle · stock is above the restock level and nothing nearby is short"
                         }
@@ -170,6 +182,47 @@ pub(crate) fn section(uiw: &UiWorld, sim: &Simulation, building: BuildingID) {
                     stock.reserved, stock.incoming
                 ),
             );
+        }
+        if let Some(access) = book.export_access(company) {
+            let flow = book.export_flow(building);
+            let mut line = String::from(match access {
+                ExportAccess::NoStation => "Exports · no freight station on the map",
+                ExportAccess::NotAccepted => "Exports · no freight station accepts exports",
+                ExportAccess::ByTruck => "Exports · trucked to a freight station",
+                ExportAccess::Handoff => {
+                    "Exports · handed over at a freight station, no truck route from here"
+                }
+                ExportAccess::Blocked(ExportBlocker::NoDriver) => {
+                    "Exports · blocked, no worker is assigned to drive its trucks"
+                }
+                ExportAccess::Blocked(ExportBlocker::NoRoute) => {
+                    "Exports · blocked, no road leads to a freight station that accepts exports"
+                }
+                ExportAccess::Blocked(ExportBlocker::ReservedLocally) => {
+                    "Exports · blocked, the policy keeps all stock for local recipes"
+                }
+            });
+            if flow.booked > 0 || flow.on_the_road > 0 {
+                line.push_str(&format!(
+                    " · {} booked · {} on the road",
+                    flow.booked, flow.on_the_road
+                ));
+            }
+            textc(on_secondary_container(), line);
+            if let Some(rail) = book.export_rail(company) {
+                textc(
+                    on_secondary_container(),
+                    match rail {
+                        RailService::Unchecked => "Rail · not checked yet",
+                        RailService::NoGate => {
+                            "Rail · no rail route from the stations accepting exports"
+                        }
+                        RailService::Connected => {
+                            "Rail · the stations accepting exports have a rail route"
+                        }
+                    },
+                );
+            }
         }
         if storage.is_some() {
             textc(

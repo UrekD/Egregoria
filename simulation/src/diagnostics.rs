@@ -263,6 +263,7 @@ pub fn citizen_diagnostics(sim: &Simulation, id: HumanID) -> Option<CitizenDiagn
     }
     let intent_destination = match decision {
         HumanDecisionKind::GoTo(destination) => Some(*destination),
+        HumanDecisionKind::Collect(building) => Some(Destination::Building(*building)),
         HumanDecisionKind::DeliverAtBuilding(building)
         | HumanDecisionKind::DeliverLoad { destination: building, .. } => {
             Some(Destination::Building(*building))

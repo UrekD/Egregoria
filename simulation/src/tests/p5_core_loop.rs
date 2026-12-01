@@ -675,6 +675,11 @@ fn p5_core_loop_priority_prefers_nearer_workplaces_and_keeps_drivers() {
         let door = test.g.map().get(building).unwrap().door_pos.xy();
         for _ in 0..10 {
             let applicant = spawn_human(&mut test.g, home).unwrap();
+            // Everyone walks to work, so the factories' distance alone decides
+            // whose worker is transferred.
+            test.g.world_mut_unchecked().edit_human(applicant, |human| {
+                human.router = crate::map_dynamic::Router::new(None)
+            });
             test.g
                 .write::<Market>()
                 .buy(SoulID::Human(applicant), door, job, 1);
@@ -871,6 +876,67 @@ fn p5_core_loop_priority_hires_unemployed_before_crossing_donor_floor() {
     assert_eq!(
         test.g.world().companies[school].workers.0,
         [*applicants.iter().min().unwrap()]
+    );
+}
+
+#[test]
+fn freight9_a_new_depot_takes_the_donor_worker_who_lives_closest() {
+    use crate::souls::desire::WorkKind;
+
+    let mut test = TestCtx::new_fast();
+    test.build_roads(&[vec3(60.0, 250.0, 0.0), vec3(490.0, 250.0, 0.0)]);
+    let road = test
+        .g
+        .map()
+        .roads()
+        .iter()
+        .find(|(_, road)| road.points().first().y == 250.0)
+        .unwrap()
+        .0;
+    // Six workers live next to the shop, the first on its roster, and six
+    // live at the far end of the road, where the depot will open.
+    let (west, east) = (
+        test.build_house_near(vec2(120.0, 275.0)),
+        test.build_house_near(vec2(440.0, 275.0)),
+    );
+    for house in [west, east] {
+        test.g
+            .write::<residence::Residences>()
+            .by_building
+            .get_mut(&house)
+            .unwrap()
+            .capacity = 6;
+    }
+    let (_, donor) = place_company(&mut test, "commercial-l1", vec2(90.0, 225.0), road);
+    for house in [west, east] {
+        for _ in 0..6 {
+            spawn_human(&mut test.g, house).unwrap();
+        }
+    }
+    hire(&mut test.g);
+    let roster = test.g.world().companies[donor].workers.0.clone();
+    assert_eq!(roster.len(), 12);
+    let lives_at = |test: &TestCtx, worker| test.g.world().humans[worker].home.house;
+    assert_eq!(
+        lives_at(&test, roster[0]),
+        west,
+        "the first worker on the roster lives by the shop"
+    );
+
+    let (_, depot) = place_company(&mut test, "small-depot", vec2(455.0, 225.0), road);
+    test.g.write::<GameTime>().tick.0 = INITIAL_TICK + TICKS_PER_HOUR + 1;
+    hire(&mut test.g);
+    let workers = &test.g.world().companies[depot].workers.0;
+    assert_eq!(workers.len(), 1, "the depot's first driver");
+    let driver = workers[0];
+    assert!(matches!(
+        test.g.world().humans[driver].work.as_ref().unwrap().kind,
+        WorkKind::Driver { .. }
+    ));
+    assert_eq!(
+        lives_at(&test, driver),
+        east,
+        "the driver comes from the houses beside the depot, not the shop's roster order"
     );
 }
 

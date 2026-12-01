@@ -741,6 +741,14 @@ fn verify_mixed_frontage_replay(live: &mut ScenarioCtx, root: &Path) -> Result<(
         }
     }
     advance_to(live, STAFFED_TEARDOWN_SETUP_STEP)?;
+    run_teardown_batch(
+        live,
+        &[WorldCommand::SetTaxRate {
+            zone: Residential,
+            rate_permille: 0,
+        }],
+        1,
+    )?;
     let mut next_stage = elapsed(&live.sim);
     let staging_deadline = next_stage + TICKS_PER_DAY;
     let mut staged = 0;
@@ -808,13 +816,12 @@ fn verify_mixed_frontage_replay(live: &mut ScenarioCtx, root: &Path) -> Result<(
                 continue;
             }
         }
-        if staged < 4 && now >= next_stage && removable_frontage_has_basket(&live.sim) {
-            // A match can appear on the same tick as demolition or after the
-            // replacement house submits its first applications.
+        if staged < 4 && now >= next_stage && removable_frontage_has_claims(&live.sim) {
+            // Create the hire while both other claims are present. A trade is
+            // pending for one tick before the company assigns the worker.
             let changed = stage_teardown_hires(live)?;
             staged += usize::from(changed);
-            next_stage =
-                elapsed(&live.sim) + if changed { TICKS_PER_HOUR } else { TICKS_PER_HOUR / 12 };
+            next_stage = elapsed(&live.sim) + TICKS_PER_HOUR / 12;
             if changed {
                 continue;
             }
@@ -869,10 +876,10 @@ fn verify_mixed_frontage_replay(live: &mut ScenarioCtx, root: &Path) -> Result<(
     let mut resumed = ScenarioCtx::from_sim(loaded);
 
     let cuts: Vec<_> = roads.into_iter().map(WorldCommand::MapRemoveRoad).collect();
-    // The hourly residence update can settle orphans two ticks before growth.
-    let before_rehousing = DEMAND_INTERVAL_TICKS
-        - (live.sim.get_tick() + 1) % DEMAND_INTERVAL_TICKS
-        - REHOUSING_LEAD_TICKS;
+    // The hourly residence update can settle orphans two ticks before the growth
+    // pass on the hour. Any other growth pass settles them on its own tick, and
+    // the replacement homes must not wait there long enough for newcomers.
+    let before_rehousing = ticks_before_rehousing(live.sim.get_tick())?;
     for run in [&mut *live, &mut resumed] {
         run_teardown_batch(run, &cuts, 1)?;
         run.run_ticks(before_rehousing - 1);
@@ -1227,13 +1234,17 @@ fn prepare_draining_parking(ctx: &mut ScenarioCtx) -> Result<(), String> {
 }
 
 fn stage_teardown_hires(ctx: &mut ScenarioCtx) -> Result<bool, String> {
-    // The district's housing is full. Record a demolition that frees storefront
-    // jobs while baskets and deliveries are in flight. The next market pass can
-    // then match replacement workers before the frontage cut.
+    let vacancies = removable_frontage_jobs(&ctx.sim);
+    if !vacancies.is_empty() {
+        return place_teardown_homes(ctx, &vacancies);
+    }
+
+    // Evicted workers keep their jobs if the city can rehouse them. Use
+    // occupied homes whose workers can open vacancies on removable frontage.
     let home = {
         let infos = ctx.sim.read::<BuildingInfos>();
         let map = ctx.sim.map();
-        let mut workers_by_home = BTreeMap::<_, (usize, usize, BTreeSet<CompanyID>)>::new();
+        let mut workers_by_home = BTreeMap::<_, usize>::new();
         let mut removable = BTreeMap::new();
         for seller in mixed_sellers(&ctx.sim) {
             let SoulID::GoodsCompany(company) = seller else {
@@ -1246,91 +1257,133 @@ fn stage_teardown_hires(ctx: &mut ScenarioCtx) -> Result<bool, String> {
             else {
                 continue;
             };
-            let removable_frontage = *removable.entry(road).or_insert_with(|| {
+            if !*removable.entry(road).or_insert_with(|| {
                 WorldCommand::MapRemoveRoad(road)
                     .validate_and_price(&ctx.sim)
                     .is_ok()
-            });
+            }) {
+                continue;
+            }
             for &worker in &employer.workers.0 {
                 let home = infos
                     .residence_of(SoulID::Human(worker))
                     .filter(|&home| map.get(home).is_some_and(|site| !site.is_mixed_use()));
                 if let Some(home) = home {
-                    let (frontage, total, employers) = workers_by_home.entry(home).or_default();
-                    if removable_frontage {
-                        *frontage += 1;
-                        employers.insert(company);
-                    }
-                    *total += 1;
+                    *workers_by_home.entry(home).or_default() += 1;
                 }
             }
         }
         workers_by_home
             .into_iter()
-            .filter(|(home, (frontage, _, _))| {
-                *frontage != 0
-                    && map.lot_origin(*home).is_some()
-                    && simulation::souls::demolition::demolition_quote(&ctx.sim, *home)
-                        .is_ok_and(|preview| WorldCommand::MapStartDemolition {
-                            site: *home,
-                            quote: preview.quote,
-                        }
-                        .validate_and_price(&ctx.sim)
-                        .is_ok())
+            .filter_map(|(site, workers)| {
+                let quote = simulation::souls::demolition::demolition_quote(&ctx.sim, site)
+                    .ok()?
+                    .quote;
+                let command = WorldCommand::MapStartDemolition { site, quote };
+                command.validate_and_price(&ctx.sim).ok()?;
+                Some((std::cmp::Reverse(workers), site, command))
             })
-            .min_by_key(|&(home, (frontage, workers, _))| {
-                (std::cmp::Reverse((frontage, workers)), home)
-            })
+            .min_by_key(|&(workers, site, _)| (workers, site))
     };
-    let Some((home, (frontage, workers, employers))) = home else {
+    let Some((std::cmp::Reverse(workers), _, command)) = home else {
         return Ok(false);
     };
-    let parcel = *ctx
-        .sim
-        .map()
-        .lot_origin(home)
-        .ok_or("hire staging house has no parcel")?;
-    let quote = simulation::souls::demolition::demolition_quote(&ctx.sim, home)
-        .map_err(|error| format!("worker housing demolition quote failed: {error:?}"))?
-        .quote;
-    run_teardown_batch(ctx, &[WorldCommand::MapStartDemolition { site: home, quote }], 1)?;
-    if staffed_teardown_frontage(&ctx.sim).is_ok() {
-        return Ok(true);
+    run_teardown_batch(ctx, &[command], 1)?;
+    println!("cleared a home of {workers} workers on removable Mixed Use frontage");
+    if staffed_teardown_frontage(&ctx.sim).is_err() && removable_frontage_has_claims(&ctx.sim) {
+        let vacancies = removable_frontage_jobs(&ctx.sim);
+        place_teardown_homes(ctx, &vacancies)?;
     }
+    Ok(true)
+}
 
-    // Build a legal house near a vacancy so its residents can apply through
-    // the ordinary employment market.
-    let lot = {
+fn removable_frontage_jobs(sim: &Simulation) -> BTreeSet<CompanyID> {
+    let map = sim.map();
+    let market = sim.read::<Market>();
+    let openings = &market.inner()[&ItemID::new("job-opening")];
+    mixed_sellers(sim)
+        .filter_map(|seller| {
+            let SoulID::GoodsCompany(company) = seller else {
+                return None;
+            };
+            openings.sell_order(seller).filter(|order| order.qty > 0)?;
+            let road = map
+                .get(sim.world().companies[company].comp.building)?
+                .connected_road?;
+            WorldCommand::MapRemoveRoad(road)
+                .validate_and_price(sim)
+                .is_ok()
+                .then_some(company)
+        })
+        .collect()
+}
+
+fn place_teardown_homes(
+    ctx: &mut ScenarioCtx,
+    employers: &BTreeSet<CompanyID>,
+) -> Result<bool, String> {
+    if employers.is_empty() {
+        return Ok(false);
+    }
+    let replacements = {
         let map = ctx.sim.map();
-        let near = employers
+        let market = ctx.sim.read::<Market>();
+        let openings = &market.inner()[&ItemID::new("job-opening")];
+        let jobs: Vec<_> = ctx
+            .sim
+            .world()
+            .companies
             .iter()
-            .filter_map(|&employer| {
-                let company = ctx.sim.world().companies.get(employer)?;
-                let vacancies =
-                    (company.comp.max_workers as usize).saturating_sub(company.workers.0.len());
-                (vacancies != 0).then_some((std::cmp::Reverse(vacancies), company.comp.building))
+            .filter_map(|(company, entity)| {
+                let soul = SoulID::GoodsCompany(company);
+                let order = openings.sell_order(soul)?;
+                let building = map.get(entity.comp.building)?;
+                (order.qty > 0 && !building.is_orphaned())
+                    .then_some((company, order.pos, order.qty))
             })
-            .min()
-            .and_then(|(_, id)| map.get(id))
-            .map_or(parcel.shape.center(), |site| site.door_pos.xy());
-        let mut lots: Vec<_> = map.lots().values().collect();
-        lots.sort_unstable_by(|a, b| {
-            let distance = |lot: &simulation::map::Lot| lot.shape.center().distance2(near);
-            distance(a).total_cmp(&distance(b)).then(a.id.cmp(&b.id))
-        });
+            .collect();
+        let vacant: usize = jobs
+            .iter()
+            .filter(|(company, _, _)| employers.contains(company))
+            .map(|&(_, _, qty)| qty as usize)
+            .sum();
+        let capacity = prototypes::prototypes()
+            .legacy_residence(Low, 1)
+            .map_or(1, |home| home.capacity.max(1)) as usize;
+        let mut lots = Vec::new();
+        for lot in map.lots().values() {
+            let pos = lot.shape.center();
+            let nearest = jobs.iter().min_by(|a, b| {
+                pos.distance2(a.1)
+                    .total_cmp(&pos.distance2(b.1))
+                    .then(a.0.cmp(&b.0))
+            });
+            if let Some(&(company, door, _)) = nearest {
+                if employers.contains(&company) {
+                    lots.push((pos.distance2(door), lot.id));
+                }
+            }
+        }
+        lots.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         lots.into_iter()
-            .find(|lot| {
-                WorldCommand::MapBuildHouse(lot.id)
-                    .validate_and_price(&ctx.sim)
-                    .is_ok()
-            })
-            .ok_or("no legal replacement lot near the demolished worker home")?
-            .id
+            .map(|(_, lot)| WorldCommand::MapBuildHouse(lot))
+            .filter(|command| command.validate_and_price(&ctx.sim).is_ok())
+            .take(vacant.div_ceil(capacity))
+            .collect::<Vec<_>>()
     };
+    if replacements.is_empty() {
+        return Ok(false);
+    }
     println!(
-        "staged replacement home from {workers} Mixed Use workers ({frontage} on removable frontage)"
+        "staged {} homes near jobs on removable Mixed Use frontage",
+        replacements.len()
     );
-    run_teardown_batch(ctx, &[WorldCommand::MapBuildHouse(lot)], 1)?;
+    for command in replacements {
+        run_teardown_batch(ctx, &[command], 1)?;
+        if staffed_teardown_frontage(&ctx.sim).is_ok() {
+            break;
+        }
+    }
     Ok(true)
 }
 
@@ -1397,20 +1450,58 @@ fn run_teardown_batch(
 
 type StaffedFrontage = (BTreeSet<RoadID>, Vec<(BuildingID, CompanyID)>);
 
-fn removable_frontage_has_basket(sim: &Simulation) -> bool {
+fn removable_frontage_has_claims(sim: &Simulation) -> bool {
     let map = sim.map();
-    sim.world().humans.values().any(|human| {
-        let Some(SoulID::GoodsCompany(seller)) = human.household.basket_seller() else {
-            return false;
+    let cargo = sim.read::<CargoBook>();
+    let baskets: BTreeSet<_> = sim
+        .world()
+        .humans
+        .values()
+        .filter_map(|human| human.household.basket_seller())
+        .collect();
+    if baskets.is_empty() {
+        return false;
+    }
+    let mut basket = false;
+    let mut incoming = false;
+    for seller in mixed_sellers(sim) {
+        let SoulID::GoodsCompany(company) = seller else {
+            continue;
         };
-        let Some(company) = sim.world().companies.get(seller) else {
-            return false;
+        let site = sim.world().companies[company].comp.building;
+        let Some(road) = map.get(site).and_then(|site| site.connected_road) else {
+            continue;
         };
-        map.get(company.comp.building)
-            .filter(|site| site.is_mixed_use())
-            .and_then(|site| site.connected_road)
-            .is_some_and(|road| WorldCommand::MapRemoveRoad(road).validate_and_price(sim).is_ok())
-    })
+        if WorldCommand::MapRemoveRoad(road)
+            .validate_and_price(sim)
+            .is_err()
+        {
+            continue;
+        }
+        basket |= baskets.contains(&seller);
+        incoming |= cargo
+            .stock_for(site)
+            .values()
+            .any(|stock| stock.incoming > 0);
+        if basket && incoming {
+            return true;
+        }
+    }
+    false
+}
+
+/// Ticks from the cut to the pass that rehouses the evicted tenants: the next
+/// growth pass, or the residence update two ticks before it on the hour. The
+/// cut needs a tick before the pass and one after itself.
+fn ticks_before_rehousing(tick: u64) -> Result<u64, String> {
+    let to_growth = DEMAND_INTERVAL_TICKS - (tick + 1) % DEMAND_INTERVAL_TICKS;
+    let hourly = (tick + 1 + to_growth) % TICKS_PER_HOUR == 0;
+    to_growth
+        .checked_sub(if hourly { REHOUSING_LEAD_TICKS } else { 0 })
+        .filter(|&ticks| ticks > 1)
+        .ok_or_else(|| {
+            format!("the cut at tick {tick} is within {to_growth} ticks of the pass that rehouses")
+        })
 }
 
 fn staffed_teardown_frontage(sim: &Simulation) -> Result<StaffedFrontage, String> {
@@ -2028,6 +2119,20 @@ fn zones2_shopping_gate_accepts_exact_reduction_with_unequal_population() {
 #[test]
 fn zones2_shopping_gate_floors_denominators_at_one_resident_day() {
     assert_shopping_gate_boundary(23, 10, 0, 9);
+}
+
+#[test]
+fn zones2_a_cut_too_close_to_the_rehousing_pass_is_refused_not_wrapped() {
+    assert_eq!(TICKS_PER_HOUR % DEMAND_INTERVAL_TICKS, 0);
+    // `lead` ticks before an hourly growth pass, whose residence update runs
+    // two ticks earlier.
+    let cut = |lead: u64| ticks_before_rehousing(TICKS_PER_HOUR - 1 - lead);
+    for lead in 1..=3 {
+        assert!(cut(lead).is_err(), "lead {lead}");
+    }
+    assert_eq!(cut(4), Ok(2));
+    // Off the hour the growth pass is the rehousing pass itself.
+    assert_eq!(ticks_before_rehousing(TICKS_PER_HOUR + 7), Ok(DEMAND_INTERVAL_TICKS - 8));
 }
 
 #[test]

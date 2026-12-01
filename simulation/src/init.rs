@@ -670,7 +670,8 @@ fn register_cargo_progress() {
                 Bincode::encode_writer(&sim.read::<CargoBook>().progress, &mut *output)?;
                 let trace = sim.read::<FreightTrace>();
                 let has_trains = !sim.world().trains.is_empty();
-                if !trace.is_pristine() || has_trains {
+                let book = sim.read::<CargoBook>();
+                if !trace.is_pristine() || has_trains || book.has_progress_tail() {
                     Bincode::encode_writer(&*trace, &mut *output)?;
                     Bincode::encode_writer(
                         &FreightSnapshotTail {
@@ -678,8 +679,11 @@ fn register_cargo_progress() {
                             legacy_exports: trace.legacy_export_balances(sim.world()),
                             dispatch_retries: trace.dispatch_retries.clone(),
                         },
-                        output,
+                        &mut *output,
                     )?;
+                    if book.has_progress_tail() {
+                        book.save_progress_tail(output)?;
+                    }
                 }
                 Ok(())
             }),
@@ -693,7 +697,7 @@ fn register_cargo_progress() {
                             version,
                             legacy_exports,
                             dispatch_retries,
-                        } = Bincode::decode(input)?;
+                        } = Bincode::decode_reader(&mut input)?;
                         if version != 1u8 {
                             return Err(std::io::Error::new(
                                 std::io::ErrorKind::InvalidData,
@@ -703,6 +707,9 @@ fn register_cargo_progress() {
                         trace.measured_rail = true;
                         trace.saved_legacy_exports = Some(legacy_exports);
                         trace.dispatch_retries = dispatch_retries;
+                        if !input.is_empty() {
+                            sim.write::<CargoBook>().restore_progress_tail(input)?;
+                        }
                     }
                     trace.rebuild_indexes().map_err(|message| {
                         std::io::Error::new(std::io::ErrorKind::InvalidData, message)

@@ -2511,7 +2511,7 @@ impl BuildingParking {
                 if !map.parking.contains(mask) || !parking.is_unreserved(mask) {
                     return Err("invalid property parking curb mask".into());
                 }
-                parking.mask(mask);
+                parking.restore_mask(mask);
             }
             for (&car, &slot) in &site.occupied {
                 if site.closing {

@@ -1362,7 +1362,17 @@ fn zones2_profiled_business_slots_and_closure_are_authoritative() {
     assert!(tax_level_two > tax_level_one);
     assert!((tax_level_two - tax_level_one * 2).abs() <= 2);
 
+    let bay = {
+        use crate::map_dynamic::ParkingManagement;
+        let mut parking = test.g.write::<ParkingManagement>();
+        assert_eq!(parking.sync_bays(&test.g.map(), building, 1), 1);
+        parking.bays_of(building)[0]
+    };
     assert!(lifecycle::close_business(&mut test.g, company));
+    assert_eq!(
+        test.g.read::<crate::map_dynamic::ParkingManagement>().bay_owner(bay),
+        None,
+    );
     assert!(!lifecycle::close_business(&mut test.g, company));
     let map = test.g.map();
     let site = map.get(building).unwrap();
@@ -1585,7 +1595,7 @@ fn zones2_fix_hiring_does_not_reclassify_a_home_trip() {
             let work = human.work.as_mut().unwrap();
             assert_eq!(work.employer, Some(company));
             if id == commuter {
-                human.decision.kind = work.apply(&human.location, &human.router);
+                human.decision.kind = work.apply(&human.location, &human.router, None);
             }
             assert!(!human.decision.kind.update(
                 &mut human.router,

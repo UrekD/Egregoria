@@ -363,6 +363,15 @@ impl PropertyBudget {
         Some(())
     }
 
+    fn check_curb(
+        &mut self,
+        parking: &ParkingManagement,
+        spot: crate::map::ParkingSpotID,
+    ) -> Option<()> {
+        parking.is_curb_open(spot).then_some(())?;
+        self.check(ParkingCandidate::Bay(spot))
+    }
+
     fn previous_candidate(&self) -> Option<ParkingCandidate> {
         self.previous.as_ref().and_then(ParkingSearchStage::candidate)
     }
@@ -984,7 +993,14 @@ fn routing_changed(
                     ParkingReserveError::NoSpotFoundAfterSearch,
                 ))
             } else {
-                router.steps_to(pos, parking, map, &h.location, &world.vehicles)
+                router.steps_to(
+                    pos,
+                    parking,
+                    map,
+                    &h.location,
+                    &world.vehicles,
+                    h.work.as_ref(),
+                )
             }
         };
         if matches!(route, Err(RouterError::ReservingParkingSpot(_)))
@@ -1050,7 +1066,14 @@ fn routing_changed(
                         }
                     }
                     let vehicle = router.vehicle.take();
-                    route = router.steps_to(pos, parking, map, &h.location, &world.vehicles);
+                    route = router.steps_to(
+                        pos,
+                        parking,
+                        map,
+                        &h.location,
+                        &world.vehicles,
+                        h.work.as_ref(),
+                    );
                     router.vehicle = vehicle;
                 }
             }
@@ -1313,6 +1336,41 @@ pub fn routing_update_system(world: &mut World, resources: &mut Resources) {
         }
         if !cur_step_over {
             return;
+        }
+        if let (
+            Some(RoutingStep::Park(truck, None)),
+            Some(Destination::Building(site)),
+            Some(work),
+        ) = (&h.router.cur_step, h.router.cur_dest, &h.work)
+        {
+            if let crate::souls::desire::WorkKind::Driver {
+                truck: assigned,
+                load: Some(load),
+                ..
+            } = work.kind
+            {
+                if assigned == *truck
+                    && h.location == Location::Vehicle(*truck)
+                    && h.router.cur_dest == h.router.target_dest
+                {
+                    if let Some(actor) = world.vehicles.get(*truck) {
+                        if let VehicleState::Parked(spot) = &actor.vehicle.state {
+                            if spot.exists(&map.parking) {
+                                resources
+                                    .write::<crate::economy::cargo::CargoBook>()
+                                    .record_truck_parking(
+                                        load,
+                                        body,
+                                        *truck,
+                                        work.workplace,
+                                        site,
+                                        spot.id(),
+                                    );
+                            }
+                        }
+                    }
+                }
+            }
         }
         let trans: &Transform = &h.trans;
 
@@ -1823,9 +1881,17 @@ fn can_drive(map: &Map, from: Vec3, to: Vec3) -> bool {
     let nearest = |pos| PathKind::Vehicle.nearest_lane(map, pos);
     match (nearest(from), nearest(to)) {
         // Same-lane trips may only need a local path.
-        (Some(start), Some(end)) => start == end || map.can_drive_between(start, end),
+        (Some(start), Some(end)) => can_drive_to_lane(map, start, end),
         _ => false,
     }
+}
+
+pub(super) fn can_drive_to_lane(
+    map: &Map,
+    start: crate::map::LaneID,
+    end: crate::map::LaneID,
+) -> bool {
+    start == end || map.can_drive_between(start, end)
 }
 
 pub(crate) fn directed_at(
@@ -1900,6 +1966,27 @@ impl Router {
 
     pub fn cur_step(&self) -> Option<&RoutingStep> {
         self.cur_step.as_ref()
+    }
+
+    /// Whether the vehicle has parked and only the walk to the destination is left.
+    pub(crate) fn parked_and_walking(&self) -> bool {
+        matches!(self.cur_step, Some(RoutingStep::WalkTo(_)))
+            && !self.steps.iter().any(|step| {
+                matches!(
+                    step,
+                    RoutingStep::Unpark(_)
+                        | RoutingStep::GetInVehicle(_)
+                        | RoutingStep::DriveTo(..)
+                        | RoutingStep::Park(..)
+                        | RoutingStep::GetOutVehicle(_)
+                )
+            })
+    }
+
+    /// Whether the vehicle has parked for `site` and only the walk to its door
+    /// is left: a truck sent to collect there has arrived.
+    pub(crate) fn parked_at(&self, site: BuildingID) -> bool {
+        self.target_dest == Some(Destination::Building(site)) && self.parked_and_walking()
     }
 
     pub fn trip_origin(&self) -> Option<Destination> {
@@ -2227,15 +2314,27 @@ impl Router {
         selected || self.plans_with(id)
     }
 
-    pub(crate) fn has_reserved_spot(&self, mut matches: impl FnMut(crate::map::ParkingSpotID) -> bool) -> bool {
-        self.reserved_spots().any(&mut matches)
+    pub(crate) fn reserved_parking(
+        &self,
+    ) -> impl Iterator<Item = (VehicleID, crate::map::ParkingSpotID)> + '_ {
+        self.cur_step
+            .iter()
+            .chain(&self.steps)
+            .filter_map(|step| match step {
+                RoutingStep::Park(vehicle, Some(spot)) => Some((*vehicle, spot.id())),
+                _ => None,
+            })
+    }
+
+    pub(crate) fn has_reserved_spot(
+        &self,
+        mut matches: impl FnMut(crate::map::ParkingSpotID) -> bool,
+    ) -> bool {
+        self.reserved_parking().any(|(_, spot)| matches(spot))
     }
 
     pub(crate) fn reserved_spots(&self) -> impl Iterator<Item = crate::map::ParkingSpotID> + '_ {
-        self.cur_step.iter().chain(&self.steps).filter_map(|step| match step {
-            RoutingStep::Park(_, Some(spot)) => Some(spot.id()),
-            _ => None,
-        })
+        self.reserved_parking().map(|(_, spot)| spot)
     }
 
     pub fn cancel_route(&mut self, parking: &mut ParkingManagement) {
@@ -2430,10 +2529,7 @@ impl Router {
         };
         let bay = |spot, parking: &mut ParkingManagement, budget: &mut PropertyBudget| {
             let candidate = ParkingCandidate::Bay(spot);
-            budget.check(candidate)?;
-            if !parking.is_spot_free(spot) {
-                return None;
-            }
+            budget.check_curb(parking, spot)?;
             let target = directed_at(
                 map,
                 map.parking_to_drive_pos(spot)?,
@@ -2596,6 +2692,24 @@ impl Router {
         Some(steps)
     }
 
+    /// The building a truck is on its way to.
+    fn freight_stop(
+        &self,
+        vehicle: VehicleID,
+        cars: &HopSlotMap<VehicleID, VehicleEnt>,
+    ) -> Option<BuildingID> {
+        match self.target_dest {
+            Some(Destination::Building(site))
+                if cars
+                    .get(vehicle)
+                    .is_some_and(|car| matches!(car.vehicle.kind, VehicleKind::Truck)) =>
+            {
+                Some(site)
+            }
+            _ => None,
+        }
+    }
+
     fn steps_to(
         &mut self,
         obj: Vec3,
@@ -2603,9 +2717,10 @@ impl Router {
         map: &Map,
         loc: &Location,
         cars: &HopSlotMap<VehicleID, VehicleEnt>,
+        work: Option<&crate::souls::desire::Work>,
     ) -> Result<Vec<RoutingStep>, RouterError> {
         let mut steps = vec![];
-        let planned = self.push_steps_to(&mut steps, obj, parking, map, loc, cars);
+        let planned = self.push_steps_to(&mut steps, obj, parking, map, loc, cars, work);
         match planned {
             Ok(()) => Ok(steps),
             Err(error) => {
@@ -2619,6 +2734,7 @@ impl Router {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_steps_to(
         &mut self,
         steps: &mut Vec<RoutingStep>,
@@ -2627,6 +2743,7 @@ impl Router {
         map: &Map,
         loc: &Location,
         cars: &HopSlotMap<VehicleID, VehicleEnt>,
+        work: Option<&crate::souls::desire::Work>,
     ) -> Result<(), RouterError> {
         if let Location::Building(cur_build) = loc {
             steps.push(RoutingStep::GetOutBuilding(*cur_build));
@@ -2657,10 +2774,31 @@ impl Router {
                 parking
                     .reserve_near_radius(obj, map, NEAR_PARKING_RADIUS)
                     .or_else(|_| parking.reserve_near_radius(obj, map, PERSONAL_CAR_ACCESS_RADIUS))
+            } else if let Some(site) = self.freight_stop(car, cars) {
+                // A freight truck calling at a building uses one of the bays
+                // kept for it before it competes for the curb.
+                use super::FreightParking;
+                let purpose = if self.trip_purpose != TripPurpose::FreightReturn {
+                    FreightParking::Visitor
+                } else if work.is_some_and(|work| matches!(work.kind,
+                    crate::souls::desire::WorkKind::Driver { truck, load: Some(_), .. } if truck == car))
+                {
+                    FreightParking::PriorityReturn
+                } else {
+                    FreightParking::EmptyReturn
+                };
+                let from = cars[car].trans.pos;
+                parking.reserve_freight_curb(map, site, obj, Some(from), purpose)
             } else {
                 parking.reserve_near(obj, map)
             }
             .map_err(RouterError::ReservingParkingSpot)?;
+            if cars
+                .get(car)
+                .is_some_and(|actor| matches!(actor.vehicle.kind, VehicleKind::Truck))
+            {
+                parking.track_truck_reservation(&spot_resa);
+            }
             let parking_pos = match spot_resa.park_pos(map) {
                 Some(x) => x,
                 None => {
@@ -3165,6 +3303,36 @@ mod tests {
     }
 
     #[test]
+    fn freight4_a_trip_is_parked_and_walking_only_once_the_vehicle_has_parked() {
+        let car = VehicleID::default();
+        let door = Destination::Outside(vec3(10.0, 10.0, 0.0));
+        let walk = || RoutingStep::WalkTo(vec3(10.0, 10.0, 0.0));
+        let mut router = Router::new(None);
+        // The walk to the truck comes first, then the drive.
+        router.set_test_route(
+            door,
+            vec![
+                walk(),
+                RoutingStep::GetInVehicle(car),
+                RoutingStep::Unpark(car),
+                RoutingStep::DriveTo(car, vec3(10.0, 10.0, 0.0)),
+                RoutingStep::Park(car, None),
+                RoutingStep::GetOutVehicle(car),
+                walk(),
+            ],
+        );
+        assert!(!router.parked_and_walking());
+        // Walking to the door after parking, with nothing but the door left.
+        router.set_test_route(
+            door,
+            vec![walk(), RoutingStep::GetInBuilding(BuildingID::default())],
+        );
+        assert!(router.parked_and_walking());
+        router.set_test_route(door, vec![RoutingStep::GetOutVehicle(car), walk()]);
+        assert!(!router.parked_and_walking());
+    }
+
+    #[test]
     fn e1_fix_replacing_a_pending_destination_resets_trip_purpose() {
         let mut router = Router::new(None);
         let first = Destination::Outside(vec3(10.0, 10.0, 0.0));
@@ -3306,6 +3474,21 @@ mod tests {
     }
 
     #[test]
+    fn bays2_a_freight_bay_costs_no_property_parking_budget() {
+        let f = RouteFixture::new(500.0);
+        let building = f.ctx.g.world.humans[f.human].home.house;
+        let mut parking = f.ctx.g.write::<ParkingManagement>();
+        assert_eq!(parking.sync_bays(&f.ctx.g.map(), building, 1), 1);
+        let spot = parking.bays_of(building)[0];
+        assert!(parking.is_spot_free(spot));
+        let mut budget = PropertyBudget::new(Tick(0), None);
+        let before = budget.work;
+        assert!(budget.check_curb(&parking, spot).is_none());
+        assert_eq!(budget.work, before);
+        assert!(budget.checked.is_empty());
+    }
+
+    #[test]
     fn p3b_zero_running_buses_preserve_legacy_steps() {
         let mut f = RouteFixture::new(500.0);
         let car = f.assign_car(f.origin + Vec3::X * 350.0);
@@ -3320,6 +3503,7 @@ mod tests {
                     &map,
                     &Location::Outside,
                     &f.ctx.g.world.vehicles,
+                    None,
                 )
                 .unwrap()
         };
