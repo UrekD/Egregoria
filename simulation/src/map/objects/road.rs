@@ -365,6 +365,18 @@ impl Road {
                 .any(|(_, kind)| matches!(kind, LaneKind::Walking))
     }
 
+    /// The parking lane along the curb on `side`.
+    pub fn parking_on(&self, side: crate::map::RoadSide) -> Option<LaneID> {
+        let lanes = match side {
+            crate::map::RoadSide::Left => &self.lanes_backward,
+            crate::map::RoadSide::Right => &self.lanes_forward,
+        };
+        lanes
+            .iter()
+            .find(|(_, kind)| matches!(kind, LaneKind::Parking))
+            .map(|&(id, _)| id)
+    }
+
     pub fn parking_next_to(&self, lane: &Lane) -> Option<LaneID> {
         let lanes = if lane.src == self.src {
             &self.lanes_forward

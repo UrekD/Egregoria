@@ -11,6 +11,21 @@ pub enum GrowableParking {
     },
 }
 
+impl GrowableParking {
+    /// Medium blocks park on their lot from level 2, like their level-4 garage: four bays up to
+    /// level 4, then four more for each further level.
+    ///
+    /// This is a code rule so the registry fingerprint, and with it every v0.14 save and replay,
+    /// stays valid. The numbers move into `base_mod` (`parking_by_level` for companies, `parking`
+    /// for residences) at the next registry bump, and this function goes away.
+    pub(crate) fn medium_block(level: u8) -> Option<Self> {
+        (level >= 2).then(|| Self::Garage {
+            spaces: 4 * u16::from(level.saturating_sub(3).max(1)),
+            fallback_surface_spaces: 0,
+        })
+    }
+}
+
 impl<'lua> FromLua<'lua> for GrowableParking {
     fn from_lua(value: Value<'lua>, lua: &'lua Lua) -> mlua::Result<Self> {
         let table = Table::from_lua(value, lua)?;

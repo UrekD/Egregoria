@@ -435,7 +435,18 @@ impl SerializedMap {
             }
         }
         for id in requested_roundabouts {
+            // Current-layout loads skip the clip migration above, so record the
+            // ring's turns here: vehicles and walkers on them are reconciled with
+            // whatever the junction ends up with.
+            remember_turns(&m.intersections[id], &mut previous_paths);
             m.refresh_junction_paths(id, true);
+            // A ring that the roads' mouths leave smaller than the road tool would
+            // build for its arms (the imported Lesce Town ring is 7.9 m round four
+            // arms) locks under traffic: it is an ordinary junction from here on.
+            if m.intersections[id].has_undersized_ring(&m.roads) {
+                m.intersections[id].turn_policy.roundabout = None;
+                m.refresh_junction_paths(id, true);
+            }
         }
         previous_paths.retain(|&traversal, old| {
             let current = match traversal {

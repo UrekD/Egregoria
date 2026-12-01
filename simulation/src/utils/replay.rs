@@ -1065,12 +1065,19 @@ fn hotfix_release_rejects_old_replays_and_loads_their_snapshots() {
 
 #[cfg(test)]
 #[test]
-fn pre_passenger_snapshot_of_the_stock_release_discards_its_recording() {
+fn pre_passenger_snapshot_of_the_stock_releases_discards_their_recording() {
+    for release in [crate::PRE_PASSENGER_VERSION, crate::PRE_PASSENGER_PATCH_VERSION] {
+        pre_passenger_snapshot_discards_its_recording(release);
+    }
+}
+
+#[cfg(test)]
+fn pre_passenger_snapshot_discards_its_recording(release: &str) {
     let sim = crate::tests::TestCtx::new().g;
     let registry = crate::STOCK_PRE_PASSENGER_REGISTRY;
     assert_ne!(registry, prototypes::prototypes().fingerprint());
     let mut prior = Replay {
-        version: format!("{}+commands.7", crate::PRE_PASSENGER_VERSION),
+        version: format!("{release}+commands.7"),
         enabled: true,
         registry: Some(registry),
         ..Replay::default()
@@ -1085,7 +1092,7 @@ fn pre_passenger_snapshot_of_the_stock_release_discards_its_recording() {
     let header = crate::RegistrySlotSnapshotHeader {
         slot: crate::SlotSnapshotHeader {
             magic: crate::REGISTRY_SLOT_MAGIC,
-            version: crate::PRE_PASSENGER_VERSION.to_owned(),
+            version: release.to_owned(),
             revision,
         },
         registry,
@@ -1098,7 +1105,7 @@ fn pre_passenger_snapshot_of_the_stock_release_discards_its_recording() {
     resources.insert("replay".to_owned(), bytes);
     let payload = crate::SimulationSer {
         header: crate::SaveHeader {
-            version: crate::PRE_PASSENGER_VERSION.to_owned(),
+            version: release.to_owned(),
         },
         world: &sim.world,
         res: resources,

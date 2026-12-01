@@ -994,6 +994,7 @@ fn run_scale(ctx: &mut ScenarioCtx) -> Result<(), String> {
     let mut curb = 0;
     let mut garage = 0;
     let mut public_lot = 0;
+    let mut outside_public = 0;
     let mut curb_miss = None;
     for trip in &offers {
         let human = &ctx.sim.world().humans[trip.driver];
@@ -1015,6 +1016,20 @@ fn run_scale(ctx: &mut ScenarioCtx) -> Result<(), String> {
                     && matches!(vehicle.vehicle.state, VehicleState::Parked(_)) =>
             {
                 curb += 1
+            }
+            // Garage-first routing (PATHPARK-PLAYFIX) stores the car in a
+            // public garage or lot beside the door; the driver walks the
+            // last stretch. That is a served arrival, not a curb miss.
+            Destination::Outside(door)
+                if human.location == Location::Outside
+                    && human.trans.pos.distance2(door) < 4.0
+                    && ctx
+                        .sim
+                        .car_property_parking(trip.car)
+                        .1
+                        .is_some_and(|site| public_facilities.contains(&site)) =>
+            {
+                outside_public += 1
             }
             Destination::Outside(destination) => {
                 curb_miss.get_or_insert_with(|| {
@@ -1039,20 +1054,27 @@ fn run_scale(ctx: &mut ScenarioCtx) -> Result<(), String> {
             "tagged_public_lot_arrivals".to_owned(),
             f64::from(public_lot),
         ),
+        (
+            "tagged_outside_public_arrivals".to_owned(),
+            f64::from(outside_public),
+        ),
         ("simultaneous_public_holds".to_owned(), holds as f64),
     ]));
     println!(
-        "PathPark scale outbound: {curb} curb, {garage} garage and {public_lot} public-lot arrivals among {} offers",
+        "PathPark scale outbound: {curb} curb, {garage} garage, {public_lot} public-lot and {outside_public} walk-from-public-site arrivals among {} offers",
         offers.len()
     );
     ctx.sample_perf_with_extra("measured", POPULATION, extra, true);
     if curb == 0
         || garage == 0
         || public_lot == 0
-        || (curb + garage + public_lot) * 100 < offers.len() as i32 * 90
+        // Garage-first routing is intended, so Outside trips must be seen
+        // reaching their door from a public site.
+        || outside_public == 0
+        || (curb + garage + public_lot + outside_public) * 100 < offers.len() as i32 * 90
     {
         return Err(format!(
-            "mixed-supply departures reached {curb} curb, {garage} garage and {public_lot} public-lot destinations from {} tagged offers; first curb miss {curb_miss:?}",
+            "mixed-supply departures reached {curb} curb, {garage} garage, {public_lot} public-lot and {outside_public} walk-from-public-site destinations from {} tagged offers; first miss {curb_miss:?}",
             offers.len(),
         ));
     }
@@ -1199,6 +1221,13 @@ fn run_scale(ctx: &mut ScenarioCtx) -> Result<(), String> {
         ] {
             drain.insert(format!("tagged_{}_{metric}", source.label()), value as f64);
         }
+        // Measured on the 128-district run (261 tagged drivers, garage-first
+        // routing): curb 109 holds / 109 occupancies / 63 departures, public
+        // lot 67/67/67, building surface 147/147/147, garage 217/217/217.
+        // Garage-first cut curb arrivals from 120 to 31 (90 Outside trips now
+        // end in a public garage), yet the curb departure count stayed at 63,
+        // about 2x the floor of 30. The floors stay uniform rather than tuned
+        // to one run, so no change was needed.
         if holds < 50 || occupied < 40 || departed < 30 {
             misses.push(format!(
                 "{} has {holds} holds, {occupied} occupancies, {departed} rear-clear departures",

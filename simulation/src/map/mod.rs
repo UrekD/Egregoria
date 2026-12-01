@@ -155,10 +155,10 @@ mod pathpark {
     use super::{
         road_edit::{stamp, RoadEditStamp},
         ConnectedRoad, ConnectionEndpoint, ConnectionError, IntersectionID, JunctionRules, LaneID, Map,
-        PreparedTopologyEdit, ProjectKind, Road, RoadID, SmallRoadPreset, TurnID, WaterTopologyWork,
-        ROAD_Z_OFFSET,
+        PreparedTopologyEdit, ProjectFilter, ProjectKind, Road, RoadID, SmallRoadPreset, TurnID,
+        WaterTopologyWork, ROAD_Z_OFFSET,
     };
-    use geom::{vec2, Vec2, Vec3};
+    use geom::{vec2, PolyLine3, Vec2, Vec3};
     use serde::{Deserialize, Serialize};
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -286,6 +286,20 @@ mod pathpark {
                 station_cm,
                 expected: stamp(self, r, &[]).ok()?,
             })
+        }
+
+        /// Station of the point of `road` nearest to `near`, in the units of `CurbAnchor`.
+        pub(crate) fn road_station_cm(road: &Road, near: Vec2) -> Option<u32> {
+            let points = road.points();
+            let (center, end) = points.project_segment_2d(near);
+            let start = end.checked_sub(1)?;
+            let station = points
+                .segments()
+                .take(start)
+                .map(|s| s.src.distance(s.dst))
+                .sum::<f32>()
+                + points[start].distance(center);
+            Some((station * 100.0).round() as u32)
         }
 
         // Stations are measured on the full canonical profile. Keep the join clear
@@ -502,6 +516,9 @@ mod pathpark {
                 self.prepare_resolved_connection_inner(from, to, elbow, &pattern, false, work)?;
             work.spend_profile_samples(samples);
             let topology = topology.expect("WATER stages a walking path");
+            if self.walking_path_overlaps_road(&topology.preview.deck, from, to) {
+                return Err(ConnectionError::PathOverlapsRoad);
+            }
             if topology.walking.as_ref().map(|edit| edit.sides) != Some(sides) {
                 return Err(ConnectionError::InvalidEndpoint);
             }
@@ -511,6 +528,86 @@ mod pathpark {
                 elbow,
                 topology,
                 rules,
+            })
+        }
+
+        /// A footpath may start or end on a road it attaches to and must leave that footprint
+        /// at once; anywhere else it may not touch a carriageway, junction or other path.
+        fn walking_path_overlaps_road(
+            &self,
+            deck: &PolyLine3,
+            from: ConnectionEndpoint,
+            to: ConnectionEndpoint,
+        ) -> bool {
+            const STEP: f32 = 0.5;
+            const HALF_WIDTH: f32 = 0.7;
+            let length = deck.length();
+            let count = (length / STEP).ceil() as usize;
+            let samples: Vec<Vec3> = deck
+                .points_dirs_along((0..=count).map(|i| (i as f32 * STEP).min(length)))
+                .map(|(point, _)| point)
+                .collect();
+            let hits: Vec<Vec<ProjectKind>> = samples
+                .iter()
+                .map(|point| {
+                    self.spatial_map()
+                        .query_around(
+                            point.xy(),
+                            HALF_WIDTH,
+                            ProjectFilter::ROAD | ProjectFilter::INTER,
+                        )
+                        .filter(|&hit| match hit {
+                            ProjectKind::Road(id) => {
+                                self.get(id).is_some_and(|road| !road.elevated_span())
+                            }
+                            _ => true,
+                        })
+                        .collect()
+                })
+                .collect();
+            let attached = |end: ConnectionEndpoint| -> (Vec<ProjectKind>, f32) {
+                let roads = match end.kind {
+                    ProjectKind::Road(id) => vec![id],
+                    ProjectKind::Intersection(id) => self
+                        .get(id)
+                        .map_or_else(Vec::new, |junction| junction.roads.to_vec()),
+                    _ => Vec::new(),
+                };
+                let width = roads
+                    .iter()
+                    .filter_map(|&id| self.get(id))
+                    .fold(0.0_f32, |width, road| width.max(road.width));
+                let mut kinds: Vec<_> = roads.into_iter().map(ProjectKind::Road).collect();
+                if let ProjectKind::Intersection(_) = end.kind {
+                    kinds.push(end.kind);
+                }
+                (kinds, width + 3.0)
+            };
+            // The number of leading samples that stay on what the end attaches to.
+            let run =
+                |kinds: &[ProjectKind], reach: f32, order: &mut dyn Iterator<Item = usize>| {
+                    let mut run = 0;
+                    for index in order {
+                        if !hits[index].iter().any(|hit| kinds.contains(hit)) {
+                            break;
+                        }
+                        run += 1;
+                    }
+                    (run, run as f32 * STEP <= reach)
+                };
+            let (from_kinds, from_reach) = attached(from);
+            let (to_kinds, to_reach) = attached(to);
+            let last = samples.len();
+            let (from_run, from_fits) = run(&from_kinds, from_reach, &mut (0..last));
+            let (to_run, to_fits) = run(&to_kinds, to_reach, &mut (0..last).rev());
+            if !from_fits || !to_fits {
+                return true;
+            }
+            hits.iter().enumerate().any(|(index, hit)| {
+                hit.iter().any(|hit| {
+                    !((index < from_run && from_kinds.contains(hit))
+                        || (index >= last - to_run && to_kinds.contains(hit)))
+                })
             })
         }
 

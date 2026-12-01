@@ -1,6 +1,6 @@
 use crate::map::{
     Intersections, LaneID, LaneKind, Lanes, LightPolicy, Road, RoadID, Roads, RoundaboutGeometry,
-    SpatialMap, TraverseDirection, Turn, TurnID, TurnPolicy,
+    RoundaboutPolicy, SpatialMap, TraverseDirection, Turn, TurnID, TurnPolicy,
 };
 use geom::{pseudo_angle, Circle, Ray};
 use geom::{Vec2, Vec3};
@@ -10,6 +10,12 @@ use slotmapd::new_key_type;
 use std::collections::BTreeSet;
 
 use crate::transportation::junction_admission::roundabout_exit_storage;
+
+/// How far apart a lane's entry and exit paths must stay on a ring: two vehicle
+/// bodies and a gap.
+pub const ROUNDABOUT_PATH_CLEARANCE: f32 = 2.0
+    * crate::transportation::junction_admission::VEHICLE_BODY_RADIUS
+    + crate::transportation::junction_admission::GAP;
 
 new_key_type! {
     pub struct IntersectionID;
@@ -379,6 +385,28 @@ impl Intersection {
         (width * 0.8).max(Self::MIN_INTERFACE)
     }
 
+    /// Longest trim a new junction at the middle of a road puts on each of its three arms.
+    /// `road_dir` is the direction of the road at the split, `new_dir` the new arm's.
+    pub(crate) fn split_interface(
+        road_width: f32,
+        road_dir: Vec2,
+        new_width: f32,
+        new_dir: Vec2,
+    ) -> f32 {
+        let arm = |w1: f32, d1: Vec2, w2: f32, d2: Vec2| {
+            if d1.angle(d2).abs() < 0.17453292 {
+                // The numeric solver is bounded by the same cap.
+                50.0
+            } else {
+                Self::interface_calc_formula(w1, w2, d1, d2)
+            }
+        };
+        arm(road_width, road_dir, road_width, -road_dir)
+            .max(arm(road_width, road_dir, new_width, new_dir))
+            .max(arm(road_width, -road_dir, new_width, new_dir))
+            .max(Self::empty_interface(road_width))
+    }
+
     pub fn interface_at(&self, roads: &Roads, width: f32, dir: Vec2) -> f32 {
         let mut max_inter = Self::empty_interface(width);
         let id = self.id;
@@ -394,12 +422,33 @@ impl Intersection {
         max_inter
     }
 
+    /// Whether the ring asked for here, once the roads' mouths have clipped it,
+    /// is smaller than the road tool would build for the roads that meet.
+    pub(in crate::map) fn has_undersized_ring(&self, roads: &Roads) -> bool {
+        self.is_roundabout()
+            && RoundaboutGeometry::new(self, roads).is_some_and(|ring| {
+                RoundaboutPolicy::min_radius(self.roads.len())
+                    .is_none_or(|minimum| ring.radius < minimum)
+            })
+    }
+
     pub fn is_roundabout(&self) -> bool {
         self.turn_policy.roundabout.is_some() && self.roads.len() > 1
     }
 
     pub fn roundabout_geometry(&self) -> Option<RoundaboutGeometry> {
         self.roundabout_layout
+    }
+
+    /// The least distance between the path a lane takes into the ring and the
+    /// path a lane takes out of it, for the longest vehicle there is: those
+    /// paths cannot be used by two vehicles at once where they come closer than
+    /// two bodies and a gap. `None` when the junction is no ring.
+    pub fn roundabout_path_clearance(&self) -> Option<f32> {
+        self.roundabout_layout?;
+        let longest = crate::transportation::VehicleKind::Bus.width() * 0.5
+            - crate::transportation::junction_admission::VEHICLE_BODY_RADIUS;
+        Some(RoundaboutGeometry::path_clearance(self.turns(), longest))
     }
 
     pub(crate) fn has_rail_arm(&self, roads: &Roads) -> bool {

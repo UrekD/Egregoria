@@ -206,5 +206,8 @@ fn pf_d_parked_vehicle_revalidates_reused_spot_and_after_load() {
     assert_eq!(restored.get(car).unwrap().trans, moved.trans);
     restored.map_mut().parking.remove_spots(moved.parent);
     validate(&mut restored);
-    assert!(restored.get(car).is_none());
+    // The only bay on the lane is gone: the car is released onto the road, not deleted.
+    let released = restored.get(car).expect("a car whose bay vanished is kept");
+    assert!(matches!(released.vehicle.state, VehicleState::Driving));
+    assert!(released.collider.is_some());
 }

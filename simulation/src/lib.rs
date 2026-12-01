@@ -137,6 +137,8 @@ const PRE_FIRE_VERSION: &str = "0.12.0";
 const PRE_FLEET_VERSION: &str = "0.13.0";
 /// The stock v0.14.0 release, before passenger journeys and rail.
 const PRE_PASSENGER_VERSION: &str = "0.14.0";
+/// The v0.14.1 patch release: the v0.14.0 snapshot layout and registry, its replays obsolete.
+const PRE_PASSENGER_PATCH_VERSION: &str = "0.14.1";
 const STOCK_PRE_FIRE_REGISTRY: u64 = 0x3043_cb34_6553_1b7d;
 const STOCK_PRE_SCALE_REGISTRY: u64 = 0x72b8_f131_c320_71d4;
 /// The effective prototype registry of the released v0.14.0 build (tag v0.14.0, 65b92468).
@@ -152,6 +154,7 @@ fn has_property_parking(version: &str) -> bool {
         version,
         VERSION
             | PRE_PASSENGER_VERSION
+            | PRE_PASSENGER_PATCH_VERSION
             | PROPERTY_PARKING_VERSION
             | SURFACE_LOT_SNAPSHOT_VERSION
             | PATHPARK_SNAPSHOT_VERSION
@@ -185,7 +188,7 @@ impl SnapshotSchema {
     fn for_version(version: &str) -> Option<Self> {
         Some(match version {
             VERSION => Self::Current,
-            PRE_PASSENGER_VERSION => Self::PrePassenger,
+            PRE_PASSENGER_VERSION | PRE_PASSENGER_PATCH_VERSION => Self::PrePassenger,
             PRE_P7_VERSION => Self::P6,
             PRE_ORIGIN_VERSION => Self::PreOrigin,
             PRE_SCALE_VERSION => Self::PreScale,
@@ -254,7 +257,10 @@ impl SnapshotSchema {
     fn accepts_legacy_replay(self, version: &str, snapshot_version: &str) -> bool {
         match self {
             Self::Current => false,
-            Self::PrePassenger => version.split_once('+') == Some((PRE_PASSENGER_VERSION, "commands.7")),
+            Self::PrePassenger => matches!(
+                version.split_once('+'),
+                Some((PRE_PASSENGER_VERSION | PRE_PASSENGER_PATCH_VERSION, "commands.7"))
+            ),
             Self::P9Wave1 => version == "0.13.0+commands.3",
             Self::PathPark => version == match snapshot_version {
                 PRE_PROPERTY_PARKING_VERSION => "0.12.0+commands.3",
@@ -2305,6 +2311,7 @@ impl SimulationDeser {
                             self._header.version.as_str(),
                             VERSION
                                 | PRE_PASSENGER_VERSION
+                                | PRE_PASSENGER_PATCH_VERSION
                                 | PATHPARK_SNAPSHOT_VERSION
                                 | SURFACE_LOT_SNAPSHOT_VERSION
                         ) && l.name == "surface_lots");

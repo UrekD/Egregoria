@@ -749,6 +749,28 @@ impl Map {
                 return Err(ConnectionError::Stale);
             }
         }
+        // A road that ends at a ring is one more arm round it: the ring must be
+        // big enough for it, as it had to be for the arms it has.
+        for endpoint in [from, to] {
+            let ProjectKind::Intersection(id) = endpoint.kind else {
+                continue;
+            };
+            let Some(inter) = self.get(id) else {
+                continue;
+            };
+            if let Some(policy) = inter
+                .turn_policy
+                .roundabout
+                .filter(|_| self.is_yield_roundabout(id))
+            {
+                let minimum = super::RoundaboutPolicy::min_radius(inter.roads.len() + 1);
+                if minimum.is_none_or(|minimum| policy.radius < minimum) {
+                    return Err(ConnectionError::RoundaboutTooSmall(
+                        minimum.map_or(0, |minimum| minimum.ceil() as u16),
+                    ));
+                }
+            }
+        }
         if !self.has_junction_rules() && self.active_service_frontages.is_empty() {
             return Ok(());
         }
@@ -930,7 +952,7 @@ impl Map {
             || self.land_ownership.is_tiled()
             || changes_geometry
         {
-            super::prepare_junction_update(self, &next, &mut WaterTopologyWork::new().geometry())?;
+            super::prepare_junction_update(self, &next, false, &mut WaterTopologyWork::new().geometry())?;
         }
         queue_construction_cut(
             &mut self.pending_construction_cuts,
@@ -955,13 +977,32 @@ impl Map {
             .clone();
         let changed_roundabout = next.turn_policy.roundabout != turn.roundabout;
         self.check_junction_edit(id, changed_roundabout)?;
+        // A ring that is already there stays as it is; one that is asked for
+        // must be big enough for the roads that meet at it.
+        if let Some(policy) = turn
+            .roundabout
+            .filter(|_| changed_roundabout && next.roads.len() > 1)
+        {
+            let minimum = super::RoundaboutPolicy::min_radius(next.roads.len());
+            if minimum.is_none_or(|minimum| policy.radius < minimum) {
+                return Err(ConnectionError::RoundaboutTooSmall(
+                    minimum.map_or(0, |minimum| minimum.ceil() as u16),
+                ));
+            }
+        }
         next.turn_policy = turn;
         next.light_policy = light;
         if changed_roundabout
             || self.environment.strict_water_siting()
             || self.land_ownership.is_tiled()
         {
-            super::prepare_junction_update(self, &next, &mut WaterTopologyWork::new().geometry())?;
+            let ring_minimum = changed_roundabout && next.roads.len() > 1;
+            super::prepare_junction_update(
+                self,
+                &next,
+                ring_minimum,
+                &mut WaterTopologyWork::new().geometry(),
+            )?;
         }
         Ok(())
     }
@@ -1473,6 +1514,28 @@ impl Map {
             work.spend_profile_samples(samples);
             prepared
         } else {
+            // Nothing else is staged on an unrestricted map, but a ring that takes the
+            // edit must still be one afterwards: stage the edit to see what is left of it.
+            let at_ring = |endpoint: ConnectionEndpoint| match endpoint.kind {
+                ProjectKind::Intersection(id) => vec![id],
+                ProjectKind::Road(id) => self
+                    .get(id)
+                    .map_or_else(Vec::new, |road| vec![road.src, road.dst]),
+                _ => Vec::new(),
+            };
+            if [from, to].into_iter().flat_map(at_ring).any(|id| {
+                self.get(id)
+                    .is_some_and(|junction| junction.roundabout_geometry().is_some())
+            }) {
+                self.prepare_resolved_connection_inner(
+                    from,
+                    to,
+                    elbow,
+                    pattern,
+                    false,
+                    &mut WaterTopologyWork::new(),
+                )?;
+            }
             None
         };
         Ok((from, to, prepared))
@@ -2237,7 +2300,10 @@ impl Map {
         ),
         crate::world_command::Rejection,
     > {
-        use super::building_parking::{lot_footprint, prepare_surface_layout, MAX_WIDTH_BLOCKS};
+        use super::building_parking::{
+            lot_footprint, prepare_surface_layout, LotFault, MAX_WIDTH_BLOCKS,
+        };
+        use super::special_placement::PlacementError;
         use crate::world_command::Rejection;
         use common::saveload::{Bincode, Encoder};
         use geom::{Intersect, Shape};
@@ -2252,7 +2318,7 @@ impl Map {
             .iter()
             .flatten()
             .next()
-            .ok_or(Rejection::InvalidBuilding)?
+            .ok_or(LotFault::Entrance)?
             .at;
         let road = self.get(primary.road).ok_or(Rejection::MissingReference)?;
         if let Some(at) = draft.frame.curb() {
@@ -2296,10 +2362,13 @@ impl Map {
             self.spatial_map
                 .reserve_construction_query(shape.bbox().expand(24.0), remaining)
                 .map_err(|_| Rejection::WaterWorkLimit)?;
-            if super::special_placement::placement_overlap(self, road, shape.expand(-0.025))
-                .is_some()
-            {
-                return Err(Rejection::BuildingOverlap);
+            match super::special_placement::placement_overlap(self, road, shape.expand(-0.025)) {
+                None => (),
+                Some(PlacementError::IntersectionOverlap) => return Err(LotFault::Junction.into()),
+                Some(_) if self.building_overlaps(shape.expand(-0.025)) => {
+                    return Err(Rejection::BuildingOverlap)
+                }
+                Some(_) => return Err(LotFault::Road.into()),
             }
             self.authorize_new_building(
                 &shape,
@@ -3886,9 +3955,12 @@ impl Map {
         Some(
             ids.len() == poses.len()
                 && ids.iter().zip(poses).all(|(&id, &pose)| {
-                    self.parking
-                        .get(id)
-                        .is_some_and(|spot| spot.parent.is_null() && spot.trans == pose)
+                    // A road edit moves a lot's curb anchors along their roads by a rounding error.
+                    self.parking.get(id).is_some_and(|spot| {
+                        spot.parent.is_null()
+                            && spot.trans.pos.distance2(pose.pos) < 0.05_f32.powi(2)
+                            && spot.trans.dir.distance2(pose.dir) < 0.05_f32.powi(2)
+                    })
                 }),
         )
     }

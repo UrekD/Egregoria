@@ -154,6 +154,61 @@ pub fn unpark(sim: &mut Simulation, vehicle: VehicleID) {
     v.collider = Some(coll);
 }
 
+/// How far from its old bay a parked car looks for a new one after a map edit removed its spot.
+const REANCHOR_RADIUS: f32 = 14.0;
+
+/// A parked car whose spot was removed by a map edit (a road split, merge or lane change) moves to
+/// the nearest free bay along the same curb. When there is none it is released onto the road, so
+/// its owner can drive it away; it is never deleted.
+pub(crate) fn reanchor_parked(sim: &mut Simulation, vehicle: VehicleID) {
+    if sim.read::<DrivewayTraffic>().owns(vehicle) {
+        return;
+    }
+    let Some(v) = sim.world.vehicles.get(vehicle) else {
+        return;
+    };
+    let VehicleState::Parked(old) = &v.vehicle.state else {
+        return;
+    };
+    if old.exists(&sim.map().parking) {
+        return;
+    }
+    let (trans, width) = (v.trans, v.vehicle.kind.width());
+    let new_spot = {
+        let map = sim.map();
+        let mut parking = sim.write::<ParkingManagement>();
+        parking
+            .reserve_near_radius(trans.pos, &map, REANCHOR_RADIUS)
+            .ok()
+            .and_then(|spot| {
+                let at = spot.get(&map.parking).map(|data| data.trans)?;
+                // Stay on the same curb: facing the same way, in the same line of bays.
+                let dir = trans.dir.xy().normalize();
+                let delta = at.pos.xy() - trans.pos.xy();
+                let lateral = (delta.x * dir.y - delta.y * dir.x).abs();
+                if at.dir.xy().normalize().dot(dir) >= 0.9 && lateral <= 1.5 {
+                    Some((spot, at))
+                } else {
+                    parking.free(spot);
+                    None
+                }
+            })
+    };
+    let released = new_spot
+        .is_none()
+        .then(|| put_vehicle_in_transport_grid(sim, width, trans));
+    let v = unwrap_ret!(sim.world.vehicles.get_mut(vehicle));
+    let previous = std::mem::replace(&mut v.vehicle.state, VehicleState::Driving);
+    if let VehicleState::Parked(old) = previous {
+        sim.resources.write::<ParkingManagement>().free(old);
+    }
+    if let Some((spot, at)) = new_spot {
+        v.vehicle.state = VehicleState::Parked(spot);
+        v.trans = at;
+    }
+    v.collider = released;
+}
+
 pub fn spawn_parked_vehicle(
     sim: &mut Simulation,
     kind: VehicleKind,
@@ -628,6 +683,7 @@ mod pathpark_driveway {
             Transform,
             Transform,
             Vec2,
+            Vec2,
         ),
         DrivewayError,
     > {
@@ -645,11 +701,20 @@ mod pathpark_driveway {
             RoadSide::Right => road.dst,
             RoadSide::Left => road.src,
         };
-        let lane = road
+        // A one-way street has no lane arriving on its second curb's side: the car then turns
+        // across from the nearest lane, which is the first one of the other direction.
+        let own = road
             .incoming_lanes_to(endpoint)
             .iter()
             .rev()
-            .find(|(_, kind)| *kind == LaneKind::Driving)
+            .find(|(_, kind)| *kind == LaneKind::Driving);
+        let across = own.is_none();
+        let lane = own
+            .or_else(|| {
+                road.outgoing_lanes_from(endpoint)
+                    .iter()
+                    .find(|(_, kind)| *kind == LaneKind::Driving)
+            })
             .and_then(|(lane, _)| map.get(*lane))
             .ok_or(InvalidGeometry)?;
         let (projection, index) = lane.points.project_segment_2d(center.xy());
@@ -684,7 +749,13 @@ mod pathpark_driveway {
         {
             return Err(InvalidGeometry);
         }
-        Ok((center, approach, release, a, b, direction))
+        // Toward the curb: to the right of the travel direction, unless the car crosses over.
+        let outward = if across {
+            -direction.perpendicular()
+        } else {
+            direction.perpendicular()
+        };
+        Ok((center, approach, release, a, b, direction, outward))
     }
 
     impl Geometry {
@@ -701,8 +772,8 @@ mod pathpark_driveway {
             {
                 return Err(InvalidGeometry);
             }
-            let (center, approach, release, a, b, direction) = prepare_driveway_mouth(map, anchor)?;
-            let outward = direction.perpendicular();
+            let (center, approach, release, a, b, direction, outward) =
+                prepare_driveway_mouth(map, anchor)?;
             let storage = center + (outward * (road.width * 0.5 + 8.0)).z0();
             let park = Transform::new_dir(storage, direction.z0());
             let into = Sweep::between(a, park);

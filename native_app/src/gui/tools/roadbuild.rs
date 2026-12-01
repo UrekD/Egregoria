@@ -311,15 +311,28 @@ pub fn roadbuild(sim: &Simulation, uiworld: &UiWorld) {
                     immdraw.polyline(outline.clone(), 1.0, true).color(color);
                 }
                 if is_valid {
-                    if preview.crosses_water {
-                        *uiworld.write::<ErrorTooltip>() = ErrorTooltip::new("Bridge");
-                    }
-                    potential_command.set(WorldCommand::MapMakeConnection {
+                    let command = WorldCommand::MapMakeConnection {
                         from: src,
                         to: dst,
                         inter,
                         pat: pat.clone(),
-                    });
+                    };
+                    match command.check_access(sim) {
+                        Ok(()) => {
+                            if preview.crosses_water {
+                                *uiworld.write::<ErrorTooltip>() = ErrorTooltip::new("Bridge");
+                            }
+                            potential_command.set(command);
+                        }
+                        Err(reason) => {
+                            is_valid = false;
+                            *uiworld.write::<ErrorTooltip>() =
+                                ErrorTooltip::new(crate::gui::notifications::command_message(
+                                    "MapMakeConnection",
+                                    reason,
+                                ));
+                        }
+                    }
                 }
             }
             Err(error) => {
