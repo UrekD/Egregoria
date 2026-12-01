@@ -27,6 +27,7 @@ use std::sync::{Arc, OnceLock};
 
 #[path = "construction_history.rs"]
 mod construction_history;
+pub(crate) use construction_history::{same_record, MapPatch, RecordPatch};
 #[path = "water_edit.rs"]
 mod water_edit;
 pub use water_edit::WaterEditPreview;
@@ -132,6 +133,8 @@ pub(crate) struct ConnectedRoad {
     pub splits: [Option<RoadSplit>; 2],
 }
 
+pub(crate) struct PreparedBuildingRemoval(pub(super) BuildingID);
+
 pub(crate) struct PreparedSpecialBuilding {
     building: super::PreparedBuilding,
     shape: OBB,
@@ -233,6 +236,8 @@ pub struct Map {
     pub(super) environment: SharedGeometry<Environment>,
     pub parking: ParkingSpots,
     pub subscribers: MapSubscribers,
+    pub(super) construction_subscriber: Option<MapSubscriber>,
+    pub(super) construction_removed_trees: Option<Vec<super::Tree>>,
     pub(crate) pending_construction_cuts: BTreeSet<TerrainChunkID>,
     pub(super) construction_cut_revision: u64,
     pub(super) water_services: super::WaterServiceCache,
@@ -409,6 +414,8 @@ impl Map {
             construction_cut_revision: 0,
             water_services: super::WaterServiceCache::default(),
             subscribers: MapSubscribers::default(),
+            construction_subscriber: None,
+            construction_removed_trees: None,
         }
     }
 
@@ -809,6 +816,8 @@ impl Map {
             self.junction_rules.insert(id, rules);
         }
         self.junction_policy_revision += 1;
+        self.subscribers
+            .dispatch(UpdateType::Road, &self.intersections[id]);
     }
 
     pub(crate) fn save_junction_policies(&self) -> SavedJunctionPolicies {
@@ -1103,6 +1112,22 @@ impl Map {
             WaterEditError::LandDenied(reason) => reason,
             _ => super::LandDenial::WorkLimit,
         })
+    }
+
+    pub(crate) fn prepare_building_removal(
+        &self,
+        id: BuildingID,
+        remaining: &mut usize,
+    ) -> Result<PreparedBuildingRemoval, super::LandDenial> {
+        self.authorize_building_removal_budgeted(id, remaining)?;
+        Ok(PreparedBuildingRemoval(id))
+    }
+
+    pub(crate) fn commit_building_removal(
+        &mut self,
+        removal: PreparedBuildingRemoval,
+    ) -> Option<Building> {
+        self.clear_prepared_building(removal.0)
     }
 
     pub(crate) fn prepare_demolition_clearance(
@@ -3765,22 +3790,35 @@ impl Map {
     fn clear_construction_trees(&mut self, shape: impl geom::Intersect<Vec2>) {
         let land = &self.land_ownership;
         let spatial = &self.spatial_map;
-        self.environment.remove_trees_near_filtered(
-            shape,
-            |point| {
-                land.check_point(point).is_ok()
-                    && (!land.is_tiled()
-                        || !spatial
-                            .query(
-                                point,
-                                ProjectFilter::ROAD
-                                    | ProjectFilter::INTER
-                                    | ProjectFilter::BUILDING,
-                            )
-                            .any(|object| land.is_protected(object)))
-            },
-            |chunk| self.subscribers.dispatch_chunk(UpdateType::Terrain, chunk),
-        );
+        let removable = |point| {
+            land.check_point(point).is_ok()
+                && (!land.is_tiled()
+                    || !spatial
+                        .query(
+                            point,
+                            ProjectFilter::ROAD | ProjectFilter::INTER | ProjectFilter::BUILDING,
+                        )
+                        .any(|object| land.is_protected(object)))
+        };
+        if let Some(removed) = &mut self.construction_removed_trees {
+            let bounds = shape.bbox();
+            removed.extend(
+                self.environment
+                    .trees
+                    .query_aabb(bounds.ll, bounds.ur)
+                    .filter_map(|(handle, point)| {
+                        if shape.intersects(&point) && removable(point) {
+                            self.environment.trees.get(handle).map(|(_, tree)| *tree)
+                        } else {
+                            None
+                        }
+                    }),
+            );
+        }
+        self.environment
+            .remove_trees_near_filtered(shape, removable, |chunk| {
+                self.subscribers.dispatch_chunk(UpdateType::Terrain, chunk)
+            });
     }
 
     // Public helpers

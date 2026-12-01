@@ -454,6 +454,7 @@ pub enum Rejection {
     ConstructionSiteInUse,
     ConstructionTrafficInUse,
     ConstructionHistoryLimit,
+    ConstructionStepRequiresSeparateBatch,
     BuildingCannotMove,
 }
 
@@ -717,7 +718,7 @@ pub(crate) enum PreparedAction<'a> {
     RoadEdit(PreparedRoadEdit),
     JunctionEdit(PreparedJunctionEdit),
     Move {
-        source: BuildingID,
+        source: crate::map::PreparedBuildingRemoval,
         target: crate::map::PreparedSpecialBuilding,
         apron: Option<Box<FireApronPreview>>,
         parking: Option<ParkingLayout>,
@@ -823,7 +824,7 @@ impl PreparedAction<'_> {
                 parking,
                 cost,
             } => {
-                if !crate::souls::lifecycle::remove_site(sim, source) {
+                if !crate::souls::lifecycle::remove_prepared_site(sim, source) {
                     return Err(Rejection::MutationFailed);
                 }
                 let id = sim.map_mut().commit_special_building(target);
@@ -1325,16 +1326,14 @@ impl WorldCommand {
         matches!(self, UndoConstruction | RedoConstruction)
     }
 
-    pub(crate) fn construction_barrier(&self) -> bool {
+    pub(crate) fn replaces_construction_world(&self) -> bool {
+        matches!(self, MapLoadParis | MapLoadTestField { .. })
+    }
+
+    pub(crate) fn changes_construction_environment(&self) -> bool {
         matches!(
             self,
-            Terraform { .. }
-                | EditWater(_)
-                | BuyTile { .. }
-                | MapLoadParis
-                | MapLoadTestField { .. }
-                | SetLotLayout(_)
-                | MapRetrofitFireApron { .. }
+            Terraform { .. } | EditWater(_) | BuyTile { .. } | SetLotLayout(_)
         )
     }
 
@@ -2310,6 +2309,17 @@ impl WorldCommand {
         sim: &Simulation,
         building: BuildingID,
     ) -> Result<BuildingKind, Rejection> {
+        let kind = Self::check_move_source(sim, building)?;
+        let mut remaining = MAX_WATER_BATCH_WORK;
+        sim.map()
+            .prepare_building_removal(building, &mut remaining)?;
+        Ok(kind)
+    }
+
+    fn check_move_source(
+        sim: &Simulation,
+        building: BuildingID,
+    ) -> Result<BuildingKind, Rejection> {
         let map = sim.map();
         let site = map.get(building).ok_or(Rejection::MissingReference)?;
         let kind = site.kind;
@@ -2320,17 +2330,7 @@ impl WorldCommand {
         {
             return Err(Rejection::BuildingCannotMove);
         }
-        let occupied = sim.read::<BuildingInfos>().get(building).is_some_and(|info| {
-            !info.residents.is_empty() || !info.inside.is_empty()
-        });
-        if occupied
-            || sim.read::<crate::transportation::DrivewayTraffic>().properties.busy(building)
-            || crate::souls::service_dispatch::clearance_blocked(sim, building)
-            || crate::souls::events::fire_incident(sim, building).is_some()
-        {
-            return Err(Rejection::ConstructionSiteInUse);
-        }
-        map.authorize_building_removal(building)?;
+        crate::construction_history::check_vacant_site(sim, building)?;
         Ok(kind)
     }
 
@@ -2340,13 +2340,13 @@ impl WorldCommand {
         destination: BuildingMove,
         budget: &mut PrepareBudget,
     ) -> Result<PreparedAction<'static>, Rejection> {
-        let kind = Self::movable_building(sim, source)?;
+        let kind = Self::check_move_source(sim, source)?;
         let map = sim.map();
-        map.authorize_building_removal_budgeted(source, &mut budget.remaining)?;
+        let removal = map.prepare_building_removal(source, &mut budget.remaining)?;
         let site = map.get(source).ok_or(Rejection::MissingReference)?;
         let mut apron = None;
         let mut parking = None;
-        let (target, price, removal) = match (kind, destination) {
+        let (target, price, removal_cost) = match (kind, destination) {
             (BuildingKind::ParkingGarage(kind), BuildingMove::Garage { entrance }) => {
                 let (target, layout) =
                     map.prepare_parking_garage(kind, entrance, &mut budget.remaining)?;
@@ -2405,11 +2405,11 @@ impl WorldCommand {
             sim,
             price
                 .inner()
-                .checked_add(removal.inner())
+                .checked_add(removal_cost.inner())
                 .map(Money::new_inner),
         )?;
         Ok(PreparedAction::Move {
-            source,
+            source: removal,
             target,
             apron,
             parking,

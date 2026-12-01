@@ -198,6 +198,8 @@ pub struct FireFleet {
     #[serde(deserialize_with = "decode_stations")]
     stations: BTreeMap<BuildingID, Station>,
     #[serde(skip)]
+    construction_before: Option<BTreeMap<BuildingID, Option<FireApronPreview>>>,
+    #[serde(skip)]
     deployed: BTreeSet<HumanID>,
     #[serde(skip)]
     outbound: BTreeMap<VehicleID, (BuildingID, u64, [HumanID; 2])>,
@@ -661,7 +663,12 @@ pub(crate) fn reconcile_idle_aprons(sim: &mut Simulation) {
     let retire = {
         let map = sim.map();
         let mut fleet = sim.write::<FireFleet>();
-        fleet.stations.iter_mut().filter_map(|(&site, station)| {
+        let FireFleet {
+            stations,
+            construction_before,
+            ..
+        } = &mut *fleet;
+        stations.iter_mut().filter_map(|(&site, station)| {
             if station.trip.is_some() {
                 return None;
             }
@@ -687,6 +694,11 @@ pub(crate) fn reconcile_idle_aprons(sim: &mut Simulation) {
                     reanchor(apron.departure.lane, *apron.departure_sweep.last().unwrap()),
                 ) {
                     if arrival.offset_cm < departure.offset_cm {
+                        if arrival != apron.arrival || departure != apron.departure {
+                            if let Some(history) = construction_before {
+                                history.entry(site).or_insert_with(|| Some(apron.clone()));
+                            }
+                        }
                         apron.arrival = arrival;
                         apron.departure = departure;
                         return None;
@@ -711,6 +723,7 @@ pub(crate) fn commission(sim: &mut Simulation, site: BuildingID, apron: FireApro
     guard_frontage(sim, site, &apron);
     let truck = crate::transportation::spawn_fire_truck(sim, apron.bay);
     let mut fleet = sim.resources.write::<FireFleet>();
+    fleet.track_construction_apron(site);
     assert!(fleet
         .stations
         .insert(
@@ -750,12 +763,36 @@ impl FireFleet {
         })
     }
 
-    pub(crate) fn construction_aprons(
-        &self,
-    ) -> impl Iterator<Item = (BuildingID, &FireApronPreview)> {
-        self.stations
-            .iter()
-            .map(|(&id, station)| (id, &station.apron))
+    pub(crate) fn construction_apron(&self, id: BuildingID) -> Option<&FireApronPreview> {
+        self.stations.get(&id).map(|station| &station.apron)
+    }
+
+    pub(crate) fn begin_construction_history(&mut self) {
+        self.construction_before = Some(BTreeMap::new());
+    }
+
+    pub(crate) fn finish_construction_history(
+        &mut self,
+    ) -> crate::map::RecordPatch<BuildingID, FireApronPreview> {
+        let changes = self.construction_before.take().unwrap();
+        crate::map::RecordPatch(
+            changes
+                .into_iter()
+                .filter_map(|(id, before)| {
+                    let after = self.construction_apron(id);
+                    (!crate::map::same_record(before.as_ref(), after))
+                        .then(|| (id, [before, after.cloned()]))
+                })
+                .collect(),
+        )
+    }
+
+    fn track_construction_apron(&mut self, id: BuildingID) {
+        if let Some(history) = &mut self.construction_before {
+            history
+                .entry(id)
+                .or_insert_with(|| self.stations.get(&id).map(|site| site.apron.clone()));
+        }
     }
 
     pub(crate) fn construction_busy(&self, site: BuildingID) -> bool {
@@ -769,7 +806,11 @@ impl FireFleet {
 }
 
 pub(crate) fn release_station(sim: &mut Simulation, site: BuildingID) {
-    let station = sim.resources.write::<FireFleet>().stations.remove(&site);
+    let station = {
+        let mut fleet = sim.resources.write::<FireFleet>();
+        fleet.track_construction_apron(site);
+        fleet.stations.remove(&site)
+    };
     if let Some(station) = station {
         assert!(station.trip.is_none(), "occupied station clearance");
         sim.resources

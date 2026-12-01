@@ -199,9 +199,27 @@ fn remove_site_inner(sim: &mut Simulation, id: BuildingID) -> bool {
     }
     let was_external_target = sim.map().external_train_stations.first() == Some(&id);
     let removed = sim.map_mut().remove_building(id);
+    finish_site_removal(sim, removed, was_external_target)
+}
+
+pub(crate) fn remove_prepared_site(
+    sim: &mut Simulation,
+    removal: crate::map::PreparedBuildingRemoval,
+) -> bool {
+    let removed = sim.map_mut().commit_building_removal(removal);
+    // Moves only prepare garages and ploppable services.
+    finish_site_removal(sim, removed, false)
+}
+
+fn finish_site_removal(
+    sim: &mut Simulation,
+    removed: Option<Building>,
+    was_external_target: bool,
+) -> bool {
     let Some(building) = removed else {
         return false;
     };
+    let id = building.id;
     super::service_dispatch::release_station(sim, id);
     super::events::remove_incident(sim, id);
     super::demolition::forget_site(sim, id);

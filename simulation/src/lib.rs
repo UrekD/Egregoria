@@ -18,7 +18,7 @@ use common::saveload::{
 use common::FastMap;
 use derive_more::{From, TryInto};
 use economy::progression::ProgressionMode;
-use economy::{BudgetCategory, Government};
+use economy::BudgetCategory;
 use geom::{Polygon, Vec2, Vec3};
 use prototypes::{prototype, ColorsPrototype, ColorsPrototypeID, GameTime, Tick};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -1099,20 +1099,14 @@ impl Simulation {
             .iter()
             .any(|command| command.is_tracked_construction());
         let track = history_marker.is_some() && has_construction;
-        let before = track.then(|| {
-            let zones = admitted
-                .iter()
-                .any(|command| matches!(command, WorldCommand::ZonePaint { .. }));
-            let geometry = admitted.iter().any(|command| {
-                command.is_tracked_construction()
-                    && !matches!(command, WorldCommand::ZonePaint { .. })
-            });
-            construction_history::Frame::capture(self, zones, geometry)
-        });
-        let mut zone_debit = 0i128;
-        let mut history_barrier = false;
+        let mut history_entry = construction_history::Entry::default();
+        let mut entry_rejection = None;
+        let mut world_replaced = false;
+        let mut changed_chunks = std::collections::BTreeSet::new();
         for (index, (command, wire_error)) in commands.iter().zip(wire_errors).enumerate() {
             let start = self.read::<CommandOutcomes>().command_start();
+            let mut history_frame = None;
+            let mut observe_chunks = false;
             if let Some(error) = wire_error {
                 command.reject_wire(self, error);
             } else {
@@ -1125,18 +1119,24 @@ impl Simulation {
                     Ok(()) => {
                         if command.is_construction_step() && (has_construction || parent.is_some())
                         {
-                            command.reject(self, Rejection::ConstructionChanged);
+                            command.reject(self, Rejection::ConstructionStepRequiresSeparateBatch);
                         } else {
-                            let zone_money = (track
-                                && matches!(command, WorldCommand::UpdateZone { .. }))
-                            .then(|| self.read::<Government>().money.inner());
-                            let rejection = command.apply_in_batch(self, construction, &mut water);
-                            if let Some(balance) = zone_money {
-                                zone_debit += i128::from(balance)
-                                    - i128::from(self.read::<Government>().money.inner());
+                            if track
+                                && entry_rejection.is_none()
+                                && command.is_tracked_construction()
+                            {
+                                history_frame =
+                                    Some(construction_history::Frame::capture(self, command));
                             }
-                            history_barrier |=
-                                rejection.is_none() && command.construction_barrier();
+                            observe_chunks = parent.is_none()
+                                && self.construction_history.session_started
+                                && command.changes_construction_environment();
+                            if observe_chunks {
+                                self.map_mut().begin_construction_observation();
+                            }
+                            let rejection = command.apply_in_batch(self, construction, &mut water);
+                            world_replaced |=
+                                rejection.is_none() && command.replaces_construction_world();
                         }
                     }
                     Err(reason) => command.reject_unadmitted(self, reason),
@@ -1148,18 +1148,25 @@ impl Simulation {
                 apron_revision = generation;
             }
             utils::scheduler::drain_commands(self);
+            if observe_chunks {
+                let chunks = self.map().construction_updates().collect();
+                self.construction_history.invalidate_chunks(&chunks);
+                changed_chunks.extend(chunks);
+            }
+            if let Some(frame) = history_frame {
+                entry_rejection = frame.finish(self, command, &mut history_entry).err();
+            }
             self.write::<CommandOutcomes>().record_command(index, start);
         }
         if parent.is_none() {
-            if history_barrier {
-                self.construction_history
-                    .invalidate(Rejection::ConstructionChanged);
-            } else if let Some(before) = before {
-                match before.finish(self, zone_debit) {
-                    Ok(Some(entry)) => self.construction_history.record(entry),
-                    Ok(None) => {}
-                    Err(reason) => self.construction_history.invalidate(reason),
-                }
+            if world_replaced {
+                self.construction_history.reset();
+            } else if let Some(reason) = entry_rejection {
+                self.construction_history.record(Err(reason));
+            } else if !history_entry.is_empty() {
+                history_entry.measure_retained_bytes();
+                self.construction_history.record(Ok(history_entry));
+                self.construction_history.invalidate_chunks(&changed_chunks);
             }
         }
         if self.map().walking_topology_generation != topology_generation {

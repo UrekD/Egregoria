@@ -307,7 +307,11 @@ fn construction_history_undoes_upgrade_removal_and_footpath_in_order() {
     apply(&mut sim, &[WorldCommand::UndoConstruction]);
     assert!(sim.map().get(path).is_none());
     apply(&mut sim, &[WorldCommand::UndoConstruction]);
-    assert!(sim.map().get(id).is_some());
+    assert!(
+        sim.map().get(id).is_some(),
+        "{:?}",
+        sim.read::<CommandOutcomes>().rejections_for(0)
+    );
     assert_eq!(sim.map().get(lane).unwrap().speed_limit, upgraded);
     apply(&mut sim, &[WorldCommand::UndoConstruction]);
     assert_eq!(sim.map().get(lane).unwrap().speed_limit, initial_speed);
@@ -359,4 +363,361 @@ fn construction_history_restores_roundabout_geometry() {
     assert_eq!(roundabout(&sim), None);
     apply(&mut sim, &[WorldCommand::RedoConstruction]);
     assert_eq!(roundabout(&sim), Some(policy));
+}
+
+#[test]
+fn construction_history_refuses_stationary_train() {
+    use crate::transportation::train::TrainReservations;
+    use prototypes::RollingStockID;
+
+    let mut sim = flat_city();
+    let WorldCommand::MapMakeConnection { from, to, .. } = road(100.0, 480.0) else {
+        unreachable!();
+    };
+    apply(
+        &mut sim,
+        &[WorldCommand::MapMakeConnection {
+            from,
+            to,
+            inter: None,
+            pat: LanePatternBuilder::new().rail(true).build(),
+        }],
+    );
+    let lane = sim
+        .map()
+        .lanes()
+        .values()
+        .find(|lane| lane.kind.is_rail())
+        .unwrap()
+        .id;
+    let spawn = WorldCommand::SpawnTrain {
+        wagons: vec![RollingStockID::new("locomotive")],
+        lane,
+        dist: 90.0,
+    };
+    sim.apply_commands([&spawn]);
+    assert_eq!(sim.world().trains.len(), 1);
+    let traverse = crate::map::TraverseKind::Lane(lane);
+    for advance in [false, true] {
+        if advance {
+            sim.tick(&mut Simulation::schedule(), []);
+        }
+        assert!(!sim.read::<TrainReservations>().localisations[&traverse].is_empty());
+        apply(&mut sim, &[WorldCommand::UndoConstruction]);
+        assert_eq!(
+            sim.read::<CommandOutcomes>().rejections_for(0),
+            &[("UndoConstruction", Rejection::ConstructionTrafficInUse)]
+        );
+        assert!(sim.map().get(lane).is_some());
+    }
+}
+
+#[test]
+fn construction_history_mixed_batch_redo_charges_only_the_road() {
+    use prototypes::RollingStockID;
+
+    let mut sim = flat_city();
+    let WorldCommand::MapMakeConnection { from, to, .. } = road(100.0, 480.0) else {
+        unreachable!();
+    };
+    sim.apply_commands([&WorldCommand::MapMakeConnection {
+        from,
+        to,
+        inter: None,
+        pat: LanePatternBuilder::new().rail(true).build(),
+    }]);
+    let lane = sim
+        .map()
+        .lanes()
+        .values()
+        .find(|lane| lane.kind.is_rail())
+        .unwrap()
+        .id;
+    let start = sim.read::<Government>().money;
+    let road_edit = road(550.0, 750.0);
+    let road_cost = road_edit.validate_and_price(&sim).unwrap();
+    apply(
+        &mut sim,
+        &[
+            road_edit,
+            WorldCommand::SpawnTrain {
+                wagons: vec![RollingStockID::new("locomotive")],
+                lane,
+                dist: 90.0,
+            },
+        ],
+    );
+    let paid = sim.read::<Government>().money;
+    assert!(start - paid > road_cost);
+    assert_eq!(sim.world().trains.len(), 1);
+    apply(&mut sim, &[WorldCommand::UndoConstruction]);
+    assert_eq!(sim.map().roads().len(), 1);
+    assert_eq!(sim.read::<Government>().money, paid);
+    apply(&mut sim, &[WorldCommand::RedoConstruction]);
+    assert_eq!(sim.map().roads().len(), 2);
+    assert_eq!(sim.world().trains.len(), 1);
+    assert_eq!(sim.read::<Government>().money, paid - road_cost);
+}
+
+#[test]
+fn construction_history_mixed_batch_preserves_parking_policy() {
+    use crate::map::building_parking::{parking_entrance_near, GarageKind};
+
+    let mut sim = flat_city();
+    apply(&mut sim, &[road(75.0, 400.0)]);
+    let entrance = parking_entrance_near(&sim.map(), vec3(150.0, 119.0, 0.0)).unwrap();
+    apply(
+        &mut sim,
+        &[WorldCommand::MapPlaceParkingGarage {
+            kind: GarageKind::MultiStorey,
+            entrance,
+        }],
+    );
+    let garage = sim
+        .read::<CommandOutcomes>()
+        .parking_garage(0)
+        .unwrap()
+        .unwrap();
+    apply(
+        &mut sim,
+        &[
+            road(500.0, 740.0),
+            WorldCommand::SetBuildingParkingOpen {
+                building: garage,
+                open: false,
+            },
+        ],
+    );
+    assert!(!sim.building_parking(garage).unwrap().open);
+    apply(&mut sim, &[WorldCommand::UndoConstruction]);
+    assert_eq!(sim.map().roads().len(), 1);
+    assert!(!sim.building_parking(garage).unwrap().open);
+    apply(&mut sim, &[WorldCommand::RedoConstruction]);
+    assert_eq!(sim.map().roads().len(), 2);
+    assert!(!sim.building_parking(garage).unwrap().open);
+}
+
+#[test]
+fn construction_history_preserves_unrelated_growth_and_renders_locally() {
+    use crate::map::{SubscriberChunkID, UpdateType};
+
+    super::init_test_simulation();
+    let mut sim = Simulation::new_authored_flat(8, 6042).unwrap();
+    let mut city_roads = Vec::new();
+    for row in 0..14 {
+        for col in 0..16 {
+            let at = |x| MapProject::ground(vec3(x, 100.0 + row as f32 * 255.0, 0.0));
+            let x = 70.0 + col as f32 * 240.0;
+            city_roads.push(WorldCommand::MapMakeConnection {
+                from: at(x),
+                to: at(x + 150.0),
+                inter: None,
+                pat: LanePatternBuilder::default().build(),
+            });
+        }
+    }
+    for batch in city_roads.chunks(32) {
+        sim.apply_commands(batch);
+    }
+    let baseline = sim.map().roads().len();
+    assert_eq!(baseline, city_roads.len());
+    let lot = sim.map().lots().keys().next().unwrap();
+    let local_edit = WorldCommand::MapMakeConnection {
+        from: MapProject::ground(vec3(3160.0, 3800.0, 0.0)),
+        to: MapProject::ground(vec3(3450.0, 3800.0, 0.0)),
+        inter: None,
+        pat: LanePatternBuilder::default().build(),
+    };
+    apply(&mut sim, std::slice::from_ref(&local_edit));
+    assert_eq!(sim.map().roads().len(), baseline + 1);
+    let mut isolated = Simulation::new_authored_flat(8, 6042).unwrap();
+    apply(&mut isolated, &[local_edit]);
+    let city_bytes = sim.construction_history.retained_bytes();
+    let isolated_bytes = isolated.construction_history.retained_bytes();
+    assert!(isolated_bytes > 0);
+    // Generational IDs can differ in encoded size. The same geometry retains comparable bytes.
+    assert!(
+        city_bytes <= isolated_bytes * 2,
+        "{city_bytes} vs {isolated_bytes}"
+    );
+    sim.apply_commands([&WorldCommand::MapBuildHouse(lot)]);
+    let house = sim.map().buildings().keys().next().unwrap();
+    sim.tick(&mut Simulation::schedule(), []);
+    let mut sub = sim.map().subscribers.subscribe(UpdateType::all());
+
+    apply(&mut sim, &[WorldCommand::UndoConstruction]);
+    assert_eq!(sim.map().roads().len(), baseline);
+    assert!(sim.map().get(house).is_some());
+    assert!(!sub.take_cleared());
+    let chunks: Vec<_> = sub.take_updated_chunks().collect();
+    assert_eq!(chunks, [SubscriberChunkID::new(geom::vec2(3300.0, 3800.0))]);
+    apply(&mut sim, &[WorldCommand::RedoConstruction]);
+    assert_eq!(sim.map().roads().len(), baseline + 1);
+    assert!(sim.map().get(house).is_some());
+}
+
+fn park(sim: &mut Simulation) -> crate::map::BuildingID {
+    use crate::map::BuildingKind;
+    use geom::{vec2, Vec2, OBB};
+    use prototypes::GoodsCompanyID;
+
+    let road = sim.map().roads().keys().next().unwrap();
+    let proto = GoodsCompanyID::new("park");
+    apply(
+        sim,
+        &[WorldCommand::MapBuildSpecialBuilding {
+            pos: OBB::new(vec2(150.0, 125.0), Vec2::Y, 15.0, 15.0),
+            kind: BuildingKind::GoodsCompany(proto),
+            gen: proto.prototype().bgen,
+            zone: None,
+            connected_road: Some(road),
+        }],
+    );
+    sim.map().buildings().keys().next().unwrap()
+}
+
+fn move_park(sim: &Simulation, building: crate::map::BuildingID) -> WorldCommand {
+    WorldCommand::MoveBuilding {
+        building,
+        destination: crate::world_command::BuildingMove::Site {
+            center: geom::vec2(270.0, 120.0),
+            facing: geom::Vec2::X,
+            frontage: sim.map().roads().keys().next(),
+        },
+    }
+}
+
+#[test]
+fn construction_history_owned_move_cannot_erase_prior_history() {
+    use crate::map_dynamic::BuildingInfos;
+
+    let mut sim = flat_city();
+    apply(&mut sim, &[road(75.0, 400.0)]);
+    let original = park(&mut sim);
+    sim.tick(&mut Simulation::schedule(), []);
+    assert!(sim.read::<BuildingInfos>().owner(original).is_some());
+    apply(&mut sim, &[road(500.0, 750.0)]);
+    let relocate = move_park(&sim, original);
+    apply(&mut sim, &[relocate]);
+    assert_eq!(
+        sim.read::<CommandOutcomes>().rejections_for(0),
+        &[("MoveBuilding", Rejection::ConstructionSiteInUse)]
+    );
+    assert!(sim.map().get(original).is_some());
+    apply(&mut sim, &[WorldCommand::UndoConstruction]);
+    assert_eq!(sim.map().roads().len(), 1);
+}
+
+#[test]
+fn construction_history_moves_and_rotates_a_vacant_park() {
+    use crate::souls::demolition::demolition_quote;
+
+    let mut sim = flat_city();
+    apply(&mut sim, &[road(75.0, 400.0)]);
+    let original = park(&mut sim);
+    let footprint = sim.map().get(original).unwrap().obb;
+    let relocate = move_park(&sim, original);
+    apply(&mut sim, &[relocate]);
+    assert!(sim.read::<CommandOutcomes>().rejections_for(0).is_empty());
+    let moved = sim.map().buildings().keys().next().unwrap();
+    assert_ne!(original, moved);
+    let at = sim.map().get(moved).unwrap().obb;
+    assert!(at.center().is_close(geom::vec2(270.0, 120.0), 0.01));
+    assert!(at.axis()[1].normalize().is_close(geom::Vec2::X, 0.01));
+
+    let paid = sim.read::<Government>().money;
+    let quote = demolition_quote(&sim, moved).unwrap().quote.price;
+    assert!(quote > prototypes::Money::ZERO);
+    apply(&mut sim, &[WorldCommand::UndoConstruction]);
+    assert_eq!(
+        sim.map().get(original).unwrap().obb.corners,
+        footprint.corners
+    );
+    assert_eq!(sim.read::<Government>().money, paid - quote);
+    let paid = sim.read::<Government>().money;
+    let quote = demolition_quote(&sim, original).unwrap().quote.price;
+    apply(&mut sim, &[WorldCommand::UndoConstruction]);
+    assert!(sim.map().get(original).is_none());
+    assert_eq!(sim.read::<Government>().money, paid - quote);
+}
+
+#[test]
+fn construction_history_occupied_demolition_leaves_earlier_entries() {
+    use crate::map_dynamic::BuildingInfos;
+    use crate::souls::demolition::{demolition_quote, demolition_status};
+
+    let mut sim = flat_city();
+    apply(&mut sim, &[road(100.0, 340.0)]);
+    let lot = sim.map().lots().keys().next().unwrap();
+    apply(&mut sim, &[WorldCommand::MapBuildHouse(lot)]);
+    let site = sim.map().buildings().keys().next().unwrap();
+    apply(&mut sim, &[road(500.0, 740.0)]);
+    sim.write::<BuildingInfos>()
+        .add_resident(site, crate::SoulID::Human(crate::HumanID::default()));
+    let quote = demolition_quote(&sim, site).unwrap().quote;
+    apply(
+        &mut sim,
+        &[WorldCommand::MapStartDemolition { site, quote }],
+    );
+    assert!(demolition_status(&sim, site).is_some());
+    apply(&mut sim, &[WorldCommand::UndoConstruction]);
+    assert_eq!(
+        sim.read::<CommandOutcomes>().rejections_for(0),
+        &[("UndoConstruction", Rejection::ConstructionSiteInUse)]
+    );
+    apply(&mut sim, &[WorldCommand::UndoConstruction]);
+    assert_eq!(sim.map().roads().len(), 1);
+    assert!(demolition_status(&sim, site).is_some());
+}
+
+#[test]
+fn construction_history_reports_an_undo_queued_with_a_new_edit() {
+    let mut sim = flat_city();
+    apply(&mut sim, &[road(100.0, 340.0)]);
+    apply(
+        &mut sim,
+        &[WorldCommand::UndoConstruction, road(500.0, 740.0)],
+    );
+    assert_eq!(
+        format!("{:?}", sim.read::<CommandOutcomes>().rejections_for(0)),
+        "[(\"UndoConstruction\", ConstructionStepRequiresSeparateBatch)]"
+    );
+    assert_eq!(sim.map().roads().len(), 2);
+}
+
+#[test]
+fn construction_history_move_uses_shared_work_before_authorizing_source() {
+    use crate::map::{
+        GatewayRole, LandDenial, LandOwnership, OwnedTileRect, ProtectedRoot,
+        TileExtent,
+    };
+    use crate::world_command::PrepareBudget;
+
+    let mut sim = flat_city();
+    apply(&mut sim, &[road(75.0, 400.0)]);
+    let site = park(&mut sim);
+    let extent = TileExtent {
+        width: 4,
+        height: 4,
+    };
+    let owned = OwnedTileRect::centered(extent);
+    let protected = [ProtectedRoot::Building(GatewayRole::Freight, site)]
+        .into_iter()
+        .collect();
+    sim.map_mut()
+        .install_land_ownership(LandOwnership::tiled(extent, owned, protected).unwrap());
+
+    let command = move_park(&sim, site);
+    let result = command.prepare_single(&sim, &mut PrepareBudget::for_preview(0));
+    assert!(
+        matches!(result, Err(Rejection::LandDenied(LandDenial::WorkLimit))),
+        "depleted batch must stop before checking land authority, got {:?}",
+        result.err()
+    );
+    let result = command.prepare_single(&sim, &mut PrepareBudget::for_preview(64));
+    assert!(matches!(
+        result,
+        Err(Rejection::LandDenied(LandDenial::ProtectedGateway))
+    ));
+    assert!(sim.map().get(site).is_some());
 }

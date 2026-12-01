@@ -762,6 +762,7 @@ pub(crate) fn command_message(command: &str, reason: Rejection) -> std::borrow::
     let message = match (command, reason) {
         ("RedoConstruction", NoConstructionHistory) => "There is no construction to redo",
         (_, NoConstructionHistory) => "There is no construction to undo",
+        (_, ConstructionStepRequiresSeparateBatch) => "Undo or redo must be submitted separately from a new edit",
         (_, ConstructionChanged) => "The map or an affected site has changed since this edit",
         (_, ConstructionSiteInUse) => "A building is occupied or is needed by a service",
         (_, ConstructionTrafficInUse) => "Traffic, a parking reservation or a route uses the affected area",
