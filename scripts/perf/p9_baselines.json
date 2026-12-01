@@ -21,5 +21,55 @@
     "median_p99_ms": 3.186,
     "median_peak_ms": 152.476,
     "ceiling_ratio": 1.25
+  },
+  "p9b_dispatch_dense": {
+    "commit": "e49d05da82d9de676e8df299914680a555c8e50a",
+    "host_class": "shared Linux x86_64, Intel Xeon Gold 6230, 16 logical CPUs",
+    "profile": "Cargo dev, simulation opt-level 1, CARGO_PROFILE_DEV_DEBUG=0",
+    "attempt_fixture": "41 commissioned stations, 16 bursts of 64 exhausted-scene alarms; first eight full ticks per burst",
+    "attempt_runs_ns": [
+      {
+        "p99": 16659862,
+        "peak": 17443532
+      },
+      {
+        "p99": 18023357,
+        "peak": 21290465
+      },
+      {
+        "p99": 17230805,
+        "peak": 24815173
+      }
+    ],
+    "attempt_median_p99_ns": 17230805,
+    "attempt_median_peak_ns": 21290465,
+    "sweep_fixture": "40 concurrent sweeps, 256 ticks with 1024 segment queries per tick",
+    "sweep_runs_ns": [
+      {
+        "p99": 6522627,
+        "peak": 6967205
+      },
+      {
+        "p99": 5135957,
+        "peak": 10740528
+      },
+      {
+        "p99": 4754226,
+        "peak": 5741307
+      }
+    ],
+    "sweep_median_p99_ns": 5135957,
+    "sweep_median_peak_ns": 6967205,
+    "sweeps_tested_per_call_p99": 40,
+    "ceiling_ratio": 1.25,
+    "decode_fixture": "Outer snapshot decode with a valid control and incomplete resource and world records",
+    "decode_largest_parent_peak": {
+      "record": "human slots",
+      "input_bytes": 14,
+      "peak_bytes": 44870,
+      "declared_records": 64
+    },
+    "decode_allocation_ratio_ceiling": 1404,
+    "decode_allocation_ratio_rule": "2 times the rounded-up measured bytes per human slot for allocation growth, using one byte as the conservative minimum encoded element size"
   }
 }
