@@ -186,22 +186,35 @@ pub fn company_soul(
     let height = b.height;
     drop(map);
 
-    {
-        // The curb is as free as it will ever be when a building opens.
+    let depot_fleet = proto.storage.is_some()
+        || (proto.id.is_growable() && sim.read::<CargoBook>().growable_freight);
+    let parked_fleet = proto.kind == CompanyKind::Factory && !proto.id.is_growable();
+    let fleet = if depot_fleet || parked_fleet {
+        proto.n_trucks
+    } else {
+        0
+    };
+    if fleet > 0 {
         let map = sim.map();
-        let wanted = crate::map_dynamic::freight_bays_wanted(BuildingKind::GoodsCompany(proto.id));
+        let wanted = crate::map_dynamic::freight_bays_wanted(
+            BuildingKind::GoodsCompany(proto.id),
+            fleet as usize,
+        );
         sim.write::<crate::map_dynamic::ParkingManagement>()
             .sync_bays(&map, build_id, wanted);
     }
 
     let mut trucks = vec![];
-    if proto.storage.is_some()
-        || (proto.id.is_growable() && sim.read::<CargoBook>().growable_freight)
-    {
-        trucks.extend((0..proto.n_trucks).map(|_| spawn_truck_at_depot(sim, door_pos)));
-    } else if proto.kind == CompanyKind::Factory && !proto.id.is_growable() && proto.n_trucks > 0 {
-        trucks.push(spawn_parked_truck(sim, build_id, door_pos)?);
-        trucks.extend((1..proto.n_trucks).map(|_| spawn_truck_at_depot(sim, door_pos)));
+    if depot_fleet {
+        trucks.extend((0..fleet).map(|_| spawn_truck_at_depot(sim, door_pos)));
+    } else if fleet > 0 {
+        let Some(truck) = spawn_parked_truck(sim, build_id, door_pos) else {
+            sim.write::<crate::map_dynamic::ParkingManagement>()
+                .release_bays(build_id);
+            return None;
+        };
+        trucks.push(truck);
+        trucks.extend((1..fleet).map(|_| spawn_truck_at_depot(sim, door_pos)));
     }
 
     let comp = GoodsCompanyState {
@@ -306,6 +319,7 @@ pub fn company_system(world: &mut World, res: &mut Resources) {
         map,
         time: &time,
         cargo: &cargo,
+        parking: &res.read(),
     };
 
     world.companies.iter_mut().for_each(|(me, c)| {
@@ -514,6 +528,7 @@ struct FleetStaffing<'a> {
     time: &'a GameTime,
     /// Tells drivers bringing an empty truck back.
     cargo: &'a CargoBook,
+    parking: &'a crate::map_dynamic::ParkingManagement,
 }
 
 impl FleetStaffing<'_> {
@@ -524,12 +539,17 @@ impl FleetStaffing<'_> {
         humans: &HumanStorage,
         building: BuildingID,
         worker: HumanID,
-    ) -> (bool, OrderedFloat<f32>, HumanID) {
+    ) -> (bool, bool, OrderedFloat<f32>, HumanID) {
         let human = &humans[worker];
+        let covers_shift = human
+            .work
+            .as_ref()
+            .is_some_and(|work| self.can_take_a_truck(work));
         let commute = self.map.get(building).map_or(f32::MAX, |b| {
             human.commute_seconds(self.map, b.door_pos.xy())
         });
         (
+            !covers_shift,
             human.location != Location::Building(building),
             OrderedFloat(commute),
             worker,
@@ -560,11 +580,12 @@ impl FleetStaffing<'_> {
             return false;
         };
         let begun = DayTime::new(self.time.daytime.gamesec() - DRIVER_ARRIVAL_GRACE);
-        let door = self.map.get(building).map(|b| b.door_pos);
         let parked_at_depot = vehicles.get(truck).is_some_and(|vehicle| {
-            vehicle.vehicle.state.is_parked()
-                && door.is_some_and(|door| vehicle.trans.pos.distance(door) <= NEAR_PARKING_RADIUS)
+            self.parking
+                .truck_parked_at(self.map, vehicle, building, NEAR_PARKING_RADIUS)
         });
+        let on_shift = work.work_inter.is_active(&self.time.daytime);
+        let covered_now = on_shift && !work.shift_ending(self.time, DRIVER_MIN_SHIFT_LEFT_MINUTES);
         matches!(
             work.kind,
             WorkKind::Driver {
@@ -572,12 +593,12 @@ impl FleetStaffing<'_> {
                 deliver_order: None,
                 ..
             }
-        ) && human.location != Location::Building(building)
-            && human.location != Location::Vehicle(truck)
+        ) && human.location != Location::Vehicle(truck)
             && !self.cargo.is_returning(driver, truck)
-            && work.work_inter.is_active(&self.time.daytime)
-            && work.work_inter.is_active(&begun)
             && parked_at_depot
+            && (!covered_now
+                || (human.location != Location::Building(building)
+                    && work.work_inter.is_active(&begun)))
     }
 }
 

@@ -2421,6 +2421,16 @@ impl SimulationDeser {
                 elapsed,
             )
             .map_err(|reason| corrupt(reason.to_owned()))?;
+        sim.write::<ParkingManagement>()
+            .validate_bays(
+                &sim.map(),
+                sim.world(),
+                &sim.read::<map_dynamic::BuildingInfos>(),
+                elapsed,
+            )
+            .map_err(|reason| corrupt(reason.to_owned()))?;
+        sim.write::<economy::cargo::CargoBook>()
+            .restore_legacy_parking(sim.world(), &sim.map(), &sim.read::<ParkingManagement>());
         if sim
             .map()
             .lane_scoring_pilot()

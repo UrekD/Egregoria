@@ -231,8 +231,8 @@ struct Trips {
 }
 
 /// The line must take cars off the road: over the days together, at least a
-/// hundredth fewer car trips of residents than without it, for passenger
-/// demand within [`PASSENGER_DEMAND_TOLERANCE_PERCENT`] of the control's.
+/// hundredth fewer car trips of residents than without it and a lower car
+/// share, for passenger demand within [`PASSENGER_DEMAND_TOLERANCE_PERCENT`] of the control's.
 fn judge_car_trips(days: &[(Trips, Trips)]) -> Result<(), String> {
     let pooled = |pick: fn(&Trips) -> u64| -> (u64, u64) {
         days.iter().fold((0, 0), |(with, without), (a, b)| {
@@ -253,6 +253,13 @@ fn judge_car_trips(days: &[(Trips, Trips)]) -> Result<(), String> {
         return Err(format!(
             "the line did not cut car trips by 1% over {} days: {car} with, {control_car} without (days: {days:?})",
             days.len()
+        ));
+    }
+    if u128::from(car) * u128::from(control_passengers)
+        >= u128::from(control_car) * u128::from(passengers)
+    {
+        return Err(format!(
+            "the line did not lower car share: {car}/{passengers} trips with the line, {control_car}/{control_passengers} without"
         ));
     }
     Ok(())
@@ -674,6 +681,12 @@ mod tests {
         assert!(judge_car_trips(&fewer_people)
             .unwrap_err()
             .contains("passenger demand"));
+    }
+
+    #[test]
+    fn bays2_fewer_car_trips_with_a_higher_car_share_fails() {
+        let trips = [(day(297, 1358), day(300, 1400))];
+        assert!(judge_car_trips(&trips).is_err());
     }
 
     #[test]

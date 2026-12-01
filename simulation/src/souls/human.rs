@@ -158,16 +158,6 @@ impl HumanDecisionKind {
         }
     }
 
-    /// Whether the decision still has a pickup at `site` to complete: the truck
-    /// has yet to collect the load there.
-    pub(crate) fn collects_at(&self, site: BuildingID) -> bool {
-        match self {
-            Self::Collect(pickup) => *pickup == site,
-            Self::MultiStack(steps) => steps.iter().any(|step| step.collects_at(site)),
-            _ => false,
-        }
-    }
-
     pub fn update(
         &mut self,
         router: &mut Router,
@@ -701,7 +691,7 @@ pub fn update_decision_system(world: &mut World, resources: &mut Resources) {
         let lead = h
             .work
             .as_ref()
-            .map_or(0, |work| depot_driver_lead(h, work, map));
+            .map_or(0, |work| depot_driver_lead(h, work, map, origin, vehicles));
         if let Some(work) = h.work.as_mut() {
             let attended = match (work.employer, infos.owner(work.workplace)) {
                 (None, _) => h.household.attended_shift,
@@ -813,7 +803,13 @@ pub fn update_decision_system(world: &mut World, resources: &mut Resources) {
 
 /// How early, in game seconds, `h` sets out for work if they drive a truck for a
 /// depot; nobody else sets out ahead of their shift.
-fn depot_driver_lead(h: &HumanEnt, work: &Work, map: &Map) -> i32 {
+fn depot_driver_lead(
+    h: &HumanEnt,
+    work: &Work,
+    map: &Map,
+    origin: Vec3,
+    vehicles: &HopSlotMap<VehicleID, VehicleEnt>,
+) -> i32 {
     if !matches!(work.kind, WorkKind::Driver { .. }) {
         return 0;
     }
@@ -826,7 +822,18 @@ fn depot_driver_lead(h: &HumanEnt, work: &Work, map: &Map) -> i32 {
     if !prototypes::try_prototype(proto).is_some_and(|proto| proto.storage.is_some()) {
         return 0;
     }
-    commute_lead(h.commute_seconds(map, workplace.door_pos.xy()))
+    let door = workplace.door_pos.xy();
+    let speed = h.pedestrian.walking_speed;
+    let walk = commute_seconds(origin.xy(), door, false, speed);
+    let journey = h
+        .router
+        .personal_car
+        .and_then(|car| vehicles.get(car))
+        .map_or(walk, |car| {
+            let pickup = commute_seconds(origin.xy(), car.trans.pos.xy(), false, speed);
+            walk.min(pickup + commute_seconds(car.trans.pos.xy(), door, true, speed))
+        });
+    commute_lead(journey)
 }
 
 #[allow(clippy::too_many_arguments)]

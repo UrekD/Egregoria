@@ -174,7 +174,7 @@ pub(crate) fn reanchor_parked(sim: &mut Simulation, vehicle: VehicleID) {
     if old.exists(&sim.map().parking) {
         return;
     }
-    let (trans, width) = (v.trans, v.vehicle.kind.width());
+    let trans = v.trans;
     let new_spot = {
         let map = sim.map();
         let mut parking = sim.write::<ParkingManagement>();
@@ -195,19 +195,85 @@ pub(crate) fn reanchor_parked(sim: &mut Simulation, vehicle: VehicleID) {
                 }
             })
     };
-    let released = new_spot
-        .is_none()
-        .then(|| put_vehicle_in_transport_grid(sim, width, trans));
-    let v = unwrap_ret!(sim.world.vehicles.get_mut(vehicle));
+    apply_parking_relocation(sim, vehicle, new_spot, None);
+}
+
+/// A topology edit detached this bay from the building it serves. Use the same
+/// relocation as a removed curb spot, with the site's reanchored bays as targets.
+pub(crate) fn reanchor_freight_truck(sim: &mut Simulation, vehicle: VehicleID, site: BuildingID) {
+    let (new_spot, dock) = {
+        let map = sim.map();
+        let Some(building) = map.get(site) else {
+            return;
+        };
+        let near = building.door_pos;
+        let mut parking = sim.write::<ParkingManagement>();
+        let spot = building.connected_road.and_then(|_| {
+            parking.reserve_freight_curb(
+                &map, site, near, None, crate::map_dynamic::FreightParking::PriorityReturn,
+            ).ok()
+        });
+        let parked = spot.map(|spot| {
+            let transform = spot.get(&map.parking).unwrap().trans;
+            (spot, transform)
+        });
+        let dock = sim
+            .read::<crate::map_dynamic::BuildingInfos>()
+            .owner(site)
+            .and_then(|owner| match owner {
+                crate::SoulID::GoodsCompany(id) => sim.world.companies.get(id),
+                _ => None,
+            })
+            .filter(|company| company.comp.trucks.contains(&vehicle))
+            .map(|_| near);
+        (parked, dock)
+    };
+    apply_parking_relocation(sim, vehicle, new_spot, dock);
+}
+
+fn apply_parking_relocation(
+    sim: &mut Simulation,
+    vehicle: VehicleID,
+    new_spot: Option<(SpotReservation, Transform)>,
+    depot_door: Option<Vec3>,
+) {
+    let v = &sim.world.vehicles[vehicle];
+    let old = match &v.vehicle.state {
+        VehicleState::Parked(spot) | VehicleState::RoadToPark(_, _, spot) => spot.id(),
+        _ => return,
+    };
+    if matches!(v.vehicle.kind, VehicleKind::Truck) {
+        if let Some((spot, _)) = &new_spot {
+            sim.write::<ParkingManagement>()
+                .track_truck_reservation(spot);
+        }
+        sim.write::<crate::economy::cargo::CargoBook>()
+            .relocate_truck_parking(vehicle, old, new_spot.as_ref().map(|(spot, _)| spot.id()));
+    }
+    let (width, trans) = (v.vehicle.kind.width(), v.trans);
+    let current_collider = sim.world.vehicles[vehicle].collider.take();
+    let collider = if new_spot.is_none() && depot_door.is_none() {
+        current_collider.or_else(|| Some(put_vehicle_in_transport_grid(sim, width, trans)))
+    } else {
+        if let Some(collider) = current_collider {
+            sim.write::<TransportGrid>().remove_maintain(collider.0);
+        }
+        None
+    };
+    let v = &mut sim.world.vehicles[vehicle];
     let previous = std::mem::replace(&mut v.vehicle.state, VehicleState::Driving);
-    if let VehicleState::Parked(old) = previous {
+    if let VehicleState::Parked(old) | VehicleState::RoadToPark(_, _, old) = previous {
         sim.resources.write::<ParkingManagement>().free(old);
     }
+    v.speed.0 = 0.0;
     if let Some((spot, at)) = new_spot {
         v.vehicle.state = VehicleState::Parked(spot);
         v.trans = at;
+    } else if let Some(door) = depot_door {
+        v.vehicle.state = VehicleState::ParkedAtDepot;
+        v.trans.pos = door;
     }
-    v.collider = released;
+    v.collider = collider;
 }
 
 pub fn spawn_parked_vehicle(
@@ -232,7 +298,13 @@ pub(crate) fn spawn_parked_truck(
     let spot = {
         let map = sim.map();
         sim.write::<ParkingManagement>()
-            .reserve_freight_curb(&map, Some(building), near, true)
+            .reserve_freight_curb(
+                &map,
+                building,
+                near,
+                None,
+                crate::map_dynamic::FreightParking::PriorityReturn,
+            )
             .ok()?
     };
     spawn_parked_vehicle_with_spot(sim, VehicleKind::Truck, spot)
@@ -243,6 +315,10 @@ pub fn spawn_parked_vehicle_with_spot(
     kind: VehicleKind,
     spot_id: SpotReservation,
 ) -> Option<VehicleID> {
+    if matches!(kind, VehicleKind::Truck) {
+        sim.write::<ParkingManagement>()
+            .track_truck_reservation(&spot_id);
+    }
     let map = sim.map();
     let it = Itinerary::NONE;
     let pos = spot_id.get(&map.parking).unwrap().trans; // Unwrap ok: Gotten using reserve_near

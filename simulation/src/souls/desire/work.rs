@@ -166,12 +166,15 @@ impl Work {
         lead: i32,
     ) -> f32 {
         let ahead = DayTime::new(time.daytime.gamesec().saturating_add(lead.max(0)));
-        if self.work_inter.dist_start(&time.daytime) != 0 && self.work_inter.dist_start(&ahead) != 0
-        {
+        let shift_day = if self.work_inter.is_active(&time.daytime) {
+            time.daytime.day
+        } else if self.work_inter.is_active(&ahead) {
+            ahead.day
+        } else {
             return 0.0;
-        }
+        };
         let at_work = *loc == Location::Building(self.workplace);
-        if at_work || attended != Some((self.workplace, time.daytime.day)) {
+        if at_work || attended != Some((self.workplace, shift_day)) {
             1.0
         } else {
             0.0
@@ -208,6 +211,23 @@ mod tests {
     }
 
     #[test]
+    fn bays2_a_night_driver_sets_out_before_midnight() {
+        let building = BuildingID::default();
+        let mut work = driver(building);
+        work.work_inter = RecTimeInterval::new((1, 0), (9, 0));
+        let time = at(23, 30);
+        assert_eq!(
+            work.shift_score(
+                &time,
+                &Location::Outside,
+                Some((building, time.daytime.day)),
+                2 * SECONDS_PER_HOUR
+            ),
+            1.0,
+        );
+    }
+
+    #[test]
     fn freight9_a_commute_lead_opens_the_shift_early_and_leaves_its_end_alone() {
         let building = BuildingID::default();
         let work = driver(building);
@@ -223,8 +243,7 @@ mod tests {
         assert_eq!(score(at(17, 30), &at_work, two_hours), 1.0);
         assert_eq!(score(at(18, 30), &at_work, two_hours), 0.0);
         assert_eq!(score(at(23, 0), &home, two_hours), 0.0);
-        // Having worked today, a driver who left does not come back early
-        // for the next day's shift either.
+        // A driver who already attended this shift need not return.
         let day = at(17, 0).daytime.day;
         let attended = Some((building, day));
         assert_eq!(

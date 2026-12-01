@@ -72,7 +72,9 @@ use serde::{Deserialize, Serialize};
 use super::{
     Budget, BudgetCategory, EcoStats, FreightDay, Market, Trade, TradeTarget, TICKS_PER_BUDGET_DAY,
 };
-use crate::map::{BuildingID, LaneID, LaneKind, Map, PathKind, RoadID, TraverseKind};
+use crate::map::{
+    BuildingID, LaneID, LaneKind, Map, ParkingSpotID, PathKind, RoadID, TraverseKind,
+};
 use crate::map_dynamic::transit::elapsed_ticks;
 use crate::map_dynamic::{
     active_business, freight_bays_wanted, ActiveBusiness, BuildingInfos, Destination, Itinerary,
@@ -177,7 +179,8 @@ pub struct RoadFreightTracking {
 }
 
 impl RoadFreightTracking {
-    fn loaded(&mut self, load: LoadId, vehicle: VehicleID, portions: Vec<(ShipmentId, u32)>) {
+    fn loaded(&mut self, load: LoadId, vehicle: VehicleID, mut portions: Vec<(ShipmentId, u32)>) {
+        portions.retain(|(id, _)| self.shipments.contains_key(id));
         if !portions.is_empty() {
             for &(shipment, _) in &portions {
                 self.shipments.get_mut(&shipment).unwrap().active_loads.insert(load, vehicle);
@@ -262,6 +265,14 @@ pub struct TruckLoad {
     due_at: u64,
     used_truck: bool,
     routing_error_since: Option<u64>,
+    #[serde(skip)]
+    parking: LoadParking,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct LoadParking {
+    picked_up: bool,
+    destination: Option<ParkingSpotID>,
 }
 
 impl TruckLoad {
@@ -300,24 +311,8 @@ impl TruckLoad {
         self.departed_at + legs * DELIVERY_EXPIRY + if on_foot { WALKING_GRACE } else { 0 }
     }
 
-    /// A collected load the truck has taken from the source: its driver has
-    /// finished `Collect`, and so heads for the destination or is inside it.
-    /// The source no longer matters to the trip. The decision, not the route,
-    /// says so: the route still leads to the source until the next decision.
-    fn picked_up_by(&self, human: &HumanEnt, collecting: bool) -> bool {
-        collecting
-            && self.used_truck
-            && (!human.decision.kind.collects_at(self.source())
-                || human.router.target_dest == Some(Destination::Building(self.destination()))
-                || human.location == Location::Building(self.destination()))
-    }
-
-    fn picked_up(&self, world: &World) -> bool {
-        let collecting = self.collected_by_destination(world);
-        world
-            .humans
-            .get(self.driver)
-            .is_some_and(|human| self.picked_up_by(human, collecting))
+    fn picked_up(&self) -> bool {
+        self.parking.picked_up
     }
 
     /// A load the destination collects with its own truck: its driver works at
@@ -597,10 +592,18 @@ struct RoadDeadlineWindow {
 #[derive(Serialize, Deserialize)]
 pub struct CargoBook {
     next_id: u64,
+    #[serde(skip)]
+    depot_departures: BTreeMap<CompanyID, DepotDepartures>,
+    #[serde(skip)]
+    has_parking_history: bool,
     shipments: BTreeMap<ShipmentId, Shipment>,
     loads: BTreeMap<LoadId, TruckLoad>,
     policies: BTreeMap<CompanyID, WarehousePolicy>,
     restocking: BTreeSet<CompanyID>,
+    #[serde(skip)]
+    restock_cutoffs: BTreeMap<CompanyID, u64>,
+    #[serde(skip)]
+    restock_loads: BTreeSet<LoadId>,
     pub(crate) growable_freight: bool,
     returning: BTreeMap<VehicleID, EmptyReturn>,
     suspended: BTreeMap<(Endpoint, Endpoint), SuspendedRoute>,
@@ -645,10 +648,14 @@ impl Default for CargoBook {
     fn default() -> Self {
         Self {
             next_id: 0,
+            depot_departures: BTreeMap::new(),
+            has_parking_history: true,
             shipments: BTreeMap::new(),
             loads: BTreeMap::new(),
             policies: BTreeMap::new(),
             restocking: BTreeSet::new(),
+            restock_cutoffs: BTreeMap::new(),
+            restock_loads: BTreeSet::new(),
             // New games truck zoned industry's output. Saves keep their setting.
             growable_freight: true,
             returning: BTreeMap::new(),
@@ -679,6 +686,99 @@ pub struct Stock {
     pub incoming: u32,
 }
 
+#[derive(Default, Serialize, Deserialize)]
+struct FreightProgressTail {
+    parking: BTreeMap<LoadId, LoadParking>,
+    restock_cutoffs: BTreeMap<CompanyID, u64>,
+    restock_loads: BTreeSet<LoadId>,
+}
+
+impl CargoBook {
+    pub(crate) fn save_progress_tail(
+        &self,
+        output: &mut dyn std::io::Write,
+    ) -> std::io::Result<()> {
+        use common::saveload::{Bincode, Encoder};
+        let tail = FreightProgressTail {
+            parking: self
+                .loads
+                .iter()
+                .filter(|(_, load)| load.parking != LoadParking::default())
+                .map(|(&id, load)| (id, load.parking))
+                .collect(),
+            restock_cutoffs: self.restock_cutoffs.clone(),
+            restock_loads: self.restock_loads.clone(),
+        };
+        Bincode::encode_writer(&tail, output)
+    }
+
+    pub(crate) fn has_progress_tail(&self) -> bool {
+        !self.restock_cutoffs.is_empty() || !self.restock_loads.is_empty() || !self.loads.is_empty()
+    }
+
+    pub(crate) fn restore_progress_tail(&mut self, input: &[u8]) -> std::io::Result<()> {
+        use common::saveload::{Bincode, Encoder};
+        let tail: FreightProgressTail = Bincode::decode(input)?;
+        for (id, parking) in tail.parking {
+            let Some(load) = self.loads.get_mut(&id) else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "freight parking has no load",
+                ));
+            };
+            load.parking = parking;
+        }
+        self.restock_cutoffs = tail.restock_cutoffs;
+        self.restock_loads = tail.restock_loads;
+        self.has_parking_history = true;
+        Ok(())
+    }
+
+    pub(crate) fn restore_legacy_parking(
+        &mut self,
+        world: &World,
+        map: &Map,
+        parking: &ParkingManagement,
+    ) {
+        if self.has_parking_history {
+            return;
+        }
+        self.has_parking_history = true;
+        for load in self.loads.values_mut().filter(|load| load.used_truck) {
+            let Some(human) = world.humans.get(load.driver) else {
+                continue;
+            };
+            let Some(actor) = world.vehicles.get(load.vehicle) else {
+                continue;
+            };
+            let VehicleState::Parked(spot) = &actor.vehicle.state else {
+                continue;
+            };
+            if human.router.selected_vehicle() != Some(load.vehicle) {
+                continue;
+            }
+            let at = |site| {
+                (human.router.parked_at(site)
+                    || (human.location == Location::Building(site)
+                        && human.router.target_dest == Some(Destination::Building(site))))
+                    && parking.truck_parked_at(map, actor, site, crate::map_dynamic::BAY_RADIUS)
+            };
+            if load.collected_by_destination(world) {
+                load.parking.picked_up = at(load.source());
+            } else if at(load.destination()) {
+                load.parking.destination = Some(spot.id());
+            }
+        }
+    }
+}
+
+/// Outbound departure opportunities observed since the simulation started or loaded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DepotDepartures {
+    pub dispatched: u64,
+    pub missed_with_idle_truck: u64,
+}
+
 type StockKey = (Endpoint, ItemID);
 
 /// Why an unload was refused. The load is then cancelled with this reason.
@@ -696,6 +796,7 @@ pub enum DeliveryRejection {
     DriverNotAtDestination,
     /// The driver no longer holds this load for the source company.
     AssignmentChanged,
+    CargoNotPickedUp,
     TruckNotParked,
 }
 
@@ -708,12 +809,40 @@ enum Release {
 }
 
 impl CargoBook {
+    pub fn depot_departures(&self, company: CompanyID) -> DepotDepartures {
+        self.depot_departures
+            .get(&company)
+            .copied()
+            .unwrap_or_default()
+    }
+
     pub fn road_shipment_progress(&self, id: ShipmentId) -> Option<&RoadShipmentProgress> {
         self.road_freight_tracking.shipments.get(&id)
     }
 
     pub fn swap_road_freight_tracking(&mut self, tracking: &mut RoadFreightTracking) {
         std::mem::swap(&mut self.road_freight_tracking, tracking);
+    }
+
+    fn stop_restocking(&mut self, warehouse: &Warehouse) {
+        let was_refilling = self.restocking.remove(&warehouse.id);
+        if warehouse.on_hand >= warehouse.restock.high {
+            self.restock_cutoffs.remove(&warehouse.id);
+        } else if was_refilling {
+            // Every incoming booking and load counted at this point has an earlier token.
+            self.restock_cutoffs.insert(warehouse.id, self.next_id);
+        }
+    }
+
+    fn restock_booking(&self, depot: Endpoint, token: ShipmentId) -> bool {
+        matches!(depot.soul, SoulID::GoodsCompany(id)
+            if self.restock_cutoffs.get(&id).is_some_and(|&cutoff| token.0 < cutoff))
+    }
+
+    fn restock_load(&self, depot: Endpoint, token: LoadId) -> bool {
+        matches!(depot.soul, SoulID::GoodsCompany(id)
+            if self.restock_cutoffs.get(&id).is_some_and(|&cutoff|
+                token.0 < cutoff || self.restock_loads.contains(&token)))
     }
 
     fn next_token(&mut self) -> u64 {
@@ -731,6 +860,44 @@ impl CargoBook {
     pub(crate) fn pickup_for(&self, load: LoadId, depot: BuildingID) -> Option<BuildingID> {
         let manifest = self.loads.get(&load)?;
         (manifest.destination.building == depot).then_some(manifest.source.building)
+    }
+
+    pub(crate) fn record_truck_parking(
+        &mut self,
+        id: LoadId,
+        driver: HumanID,
+        truck: VehicleID,
+        workplace: BuildingID,
+        site: BuildingID,
+        spot: ParkingSpotID,
+    ) {
+        let Some(load) = self.loads.get_mut(&id) else {
+            return;
+        };
+        if (load.driver, load.vehicle) != (driver, truck) {
+            return;
+        }
+        let pull = load.destination() == workplace;
+        if pull && site == load.source() {
+            load.used_truck = true;
+            load.parking.picked_up = true;
+        } else if site == load.destination() && (!pull || load.parking.picked_up) {
+            load.used_truck = true;
+            load.parking.destination = Some(spot);
+        }
+    }
+
+    pub(crate) fn relocate_truck_parking(
+        &mut self,
+        truck: VehicleID,
+        old: ParkingSpotID,
+        new: Option<ParkingSpotID>,
+    ) {
+        if let Some(load) = self.loads.values_mut().find(|load| load.vehicle == truck) {
+            if load.parking.destination == Some(old) {
+                load.parking.destination = new;
+            }
+        }
     }
 
     pub fn truck_leg(&self, vehicle: VehicleID) -> Option<TruckLeg<'_>> {
@@ -1213,6 +1380,8 @@ impl CargoBook {
     pub(crate) fn forget_company(&mut self, company: CompanyID) {
         self.policies.remove(&company);
         self.restocking.remove(&company);
+        self.restock_cutoffs.remove(&company);
+        self.depot_departures.remove(&company);
         self.activity.remove(&company);
     }
 
@@ -1330,10 +1499,52 @@ impl CargoBook {
 
 /// A road edit may reopen any route. Suspended routes are matched again, and
 /// queued shipments are checked on this tick's update instead of the next match.
-pub(crate) fn on_topology_changed(sim: &Simulation) {
-    let mut book = sim.write::<CargoBook>();
-    book.suspended.clear();
-    book.topology_edited = true;
+pub(crate) fn on_topology_changed(sim: &mut Simulation) {
+    {
+        let mut book = sim.write::<CargoBook>();
+        book.suspended.clear();
+        book.topology_edited = true;
+    }
+    let lost = sim.write::<ParkingManagement>().reanchor_bays(
+        &sim.map(),
+        sim.world(),
+        &sim.read::<BuildingInfos>(),
+    );
+    if lost.is_empty() {
+        return;
+    }
+    sim.world.humans.edit_each(|_, human| {
+        if human
+            .router
+            .has_reserved_spot(|spot| lost.contains_key(&spot))
+        {
+            human.router.reset_dest();
+        }
+    });
+    let affected: Vec<_> = sim
+        .world
+        .vehicles
+        .iter()
+        .filter_map(|(id, vehicle)| {
+            if !matches!(vehicle.vehicle.kind, VehicleKind::Truck) {
+                return None;
+            }
+            let (spot, returning) = match &vehicle.vehicle.state {
+                VehicleState::Parked(spot) | VehicleState::RoadToPark(_, _, spot) => (spot, false),
+                VehicleState::ReturningToDepot { spot, .. } => (spot, true),
+                _ => return None,
+            };
+            Some((id, *lost.get(&spot.id())?, returning))
+        })
+        .collect();
+    for (truck, site, returning) in affected {
+        if returning {
+            crate::souls::lifecycle::reroute_truck_return(sim, truck);
+        } else {
+            crate::transportation::reanchor_freight_truck(sim, truck, site);
+        }
+    }
+    crate::utils::scheduler::drain_commands(sim);
 }
 
 /// Whether the leg `from -> to` gave up and is cooling down on its current roads.
@@ -2531,7 +2742,7 @@ impl Matching<'_> {
             warehouse.committed += units;
             available -= units;
             if warehouse.staged >= warehouse.restock.high {
-                self.book.restocking.remove(&warehouse.id);
+                self.book.stop_restocking(warehouse);
             }
             if available == 0 {
                 break;
@@ -2939,8 +3150,9 @@ fn match_shipments(
                 // A zero low watermark restocks once the warehouse is empty.
                 if warehouse.staged < warehouse.restock.low.max(1) {
                     matching.book.restocking.insert(warehouse.id);
+                    matching.book.restock_cutoffs.remove(&warehouse.id);
                 } else if warehouse.staged >= warehouse.restock.high {
-                    matching.book.restocking.remove(&warehouse.id);
+                    matching.book.stop_restocking(warehouse);
                 }
             }
         }
@@ -3183,9 +3395,7 @@ fn pull_waiting_shipments(
             let shipment = book.shipments.get_mut(&id).unwrap();
             let units = shipment.quantity.units.min(take);
             *items.entry(shipment.quantity.item).or_default() += units;
-            if book.road_freight_tracking.shipments.contains_key(&id) {
-                portions.push((id, units));
-            }
+            portions.push((id, units));
             shipment.quantity.units -= units;
             take -= units;
             if shipment.quantity.units == 0 {
@@ -3283,7 +3493,12 @@ fn start_pulls(
                     progress.cancelled = true;
                 }
             }
-            if trip.restocking {
+            if trip.restocking
+                || trip
+                    .portions
+                    .iter()
+                    .any(|&(id, _)| book.restock_booking(depot, id))
+            {
                 keep_restocking(book, world, resources, depot);
             }
             continue;
@@ -3355,11 +3570,19 @@ fn launch_pull(
 ) {
     let PullTrip {
         trip_ticks,
+        restocking,
         items,
         portions,
-        ..
     } = trip;
     let load = LoadId(book.next_token());
+    if (restocking
+        && matches!(depot.soul, SoulID::GoodsCompany(id) if book.restock_cutoffs.contains_key(&id)))
+        || portions
+            .iter()
+            .any(|&(id, _)| book.restock_booking(depot, id))
+    {
+        book.restock_loads.insert(load);
+    }
     book.road_freight_tracking.loaded(load, truck, portions);
     book.returning.remove(&truck);
     book.loads.insert(
@@ -3377,6 +3600,7 @@ fn launch_pull(
             due_at: now + (DELIVERY_LEAD + trip_ticks).min(2 * DELIVERY_EXPIRY),
             used_truck: false,
             routing_error_since: None,
+            parking: LoadParking::default(),
         },
     );
     world.edit_human(driver, |human| {
@@ -3416,17 +3640,45 @@ fn dispatch(
         let SoulID::GoodsCompany(company_id) = source.soul else {
             continue;
         };
-        let drivers = ready_drivers(world, &time, source, company_id);
-        if drivers.is_empty() {
-            continue;
-        }
-        let proto = world.companies[company_id].comp.proto.prototype();
+        let company = &world.companies[company_id];
+        let proto = company.comp.proto.prototype();
         let Some(policy) = DispatchPolicy::for_prototype(proto) else {
             continue;
         };
+        let depot = proto.storage.is_some();
+        let drivers = ready_drivers(world, &time, source, company_id);
+        let should_measure_missed = drivers.is_empty()
+            && depot
+            && company.workers.0.iter().any(|&worker| {
+                world
+                    .humans
+                    .get(worker)
+                    .and_then(|human| human.work.as_ref())
+                    .is_some_and(|work| {
+                        work.workplace == source.building
+                            && work.work_inter.is_active(&time.daytime)
+                            && !work.shift_ending(&time, DEPARTURE_CUTOFF_MINUTES)
+                    })
+            })
+            && company.comp.trucks.iter().any(|&truck| {
+                !book.returning.contains_key(&truck)
+                    && book.manifest_for(truck).is_none()
+                    && world.vehicles.get(truck).is_some_and(|vehicle| {
+                        resources.read::<ParkingManagement>().truck_parked_at(
+                            map,
+                            vehicle,
+                            source.building,
+                            crate::map_dynamic::NEAR_PARKING_RADIUS,
+                        )
+                    })
+            });
 
         let mut remaining = shipments.clone();
-        for (driver, truck) in drivers {
+        let candidates = drivers
+            .into_iter()
+            .map(Some)
+            .chain(should_measure_missed.then_some(None));
+        for candidate in candidates {
             if remaining.is_empty() {
                 break;
             }
@@ -3464,6 +3716,14 @@ fn dispatch(
                 break;
             }
 
+            let Some((driver, truck)) = candidate else {
+                book.depot_departures
+                    .entry(company_id)
+                    .or_default()
+                    .missed_with_idle_truck += 1;
+                break;
+            };
+
             let mut items = BTreeMap::<_, u32>::new();
             let mut planned = Vec::new();
             for id in ids {
@@ -3492,11 +3752,10 @@ fn dispatch(
                     break;
                 }
             }
-            let mut observed_portions = Vec::new();
-            for (id, loaded) in planned {
-                if book.road_freight_tracking.shipments.contains_key(&id) {
-                    observed_portions.push((id, loaded));
-                }
+            let covers_restock = planned
+                .iter()
+                .any(|&(id, _)| book.restock_booking(destination, id));
+            for &(id, loaded) in &planned {
                 let shipment = book.shipments.get_mut(&id).unwrap();
                 *in_transit
                     .entry((destination, shipment.quantity.item))
@@ -3506,13 +3765,22 @@ fn dispatch(
                     book.shipments.remove(&id);
                 }
             }
+            if depot {
+                book.depot_departures
+                    .entry(company_id)
+                    .or_default()
+                    .dispatched += 1;
+            }
             let from = map.buildings()[source.building].door_pos;
             let to = map.buildings()[destination.building].door_pos;
             let nominal_travel = driving_ticks(from.distance(to));
             // Allow for loading, parking and delays in addition to travel.
             let due_after = (DELIVERY_LEAD + nominal_travel).min(DELIVERY_EXPIRY);
             let load = LoadId(book.next_token());
-            book.road_freight_tracking.loaded(load, truck, observed_portions);
+            if covers_restock {
+                book.restock_loads.insert(load);
+            }
+            book.road_freight_tracking.loaded(load, truck, planned);
             book.returning.remove(&truck);
             book.loads.insert(
                 load,
@@ -3529,6 +3797,7 @@ fn dispatch(
                     due_at: now + due_after,
                     used_truck: false,
                     routing_error_since: None,
+                    parking: LoadParking::default(),
                 },
             );
             world.edit_human(driver, |human| {
@@ -3695,7 +3964,7 @@ fn check_unload(
     let human = world.humans.get(driver);
     let collecting = manifest.collected_by_destination(world);
     // Stock a truck has collected no longer depends on its source.
-    let picked_up = human.is_some_and(|human| manifest.picked_up_by(human, collecting));
+    let picked_up = manifest.picked_up();
     let ends_live = manifest.destination.live(world, &map, &infos)
         && (picked_up || manifest.source.live(world, &map, &infos));
     let driver_inside = human.is_some_and(|human| {
@@ -3714,10 +3983,10 @@ fn check_unload(
         })
         && matches!(depot.soul, SoulID::GoodsCompany(id)
             if owns_assignment(world, depot, id, driver, truck));
-    let truck_parked = world
-        .vehicles
-        .get(truck)
-        .is_some_and(|entity| entity.vehicle.state.is_parked());
+    let truck_parked = world.vehicles.get(truck).is_some_and(|entity| {
+        matches!(&entity.vehicle.state, VehicleState::Parked(spot)
+            if manifest.parking.destination == Some(spot.id()) && spot.exists(&map.parking))
+    });
 
     if !same_trip {
         Err(WrongTrip)
@@ -3731,6 +4000,8 @@ fn check_unload(
         Err(DriverNotAtDestination)
     } else if !holds_load {
         Err(AssignmentChanged)
+    } else if collecting && !picked_up {
+        Err(CargoNotPickedUp)
     } else if !truck_parked {
         Err(TruckNotParked)
     } else {
@@ -3756,6 +4027,7 @@ pub fn complete_delivery(
     check_unload(world, resources, manifest, load, driver, truck, at, now)?;
 
     let manifest = book.loads.remove(&load).unwrap();
+    book.restock_loads.remove(&load);
     book.road_freight_tracking.finish_load(load, true);
     let at_depot = manifest.collected_by_destination(world);
     clear_assignment(world, &manifest, load);
@@ -3877,7 +4149,7 @@ pub(crate) fn cancel_removed(sim: &mut Simulation, removal: CargoRemoval) {
         .loads
         .iter()
         .filter_map(|(&id, load)| {
-            ((endpoint(load.source) && !load.picked_up(world))
+            ((endpoint(load.source) && !load.picked_up())
                 || endpoint(load.destination)
                 || matches!(removal, CargoRemoval::Driver(driver) if load.driver == driver)
                 || matches!(removal, CargoRemoval::Truck(truck) if load.vehicle == truck))
@@ -3999,19 +4271,19 @@ fn release(
     if shipments.is_empty() && loads.is_empty() {
         return;
     }
-    // A depot whose shelf reached its high watermark counting this stock stopped
-    // refilling. Without it the shelf may fall back below the mark.
-    let filled: Vec<_> = shipments
-        .iter()
-        .map(|id| book.shipments[id].destination)
-        .chain(loads.iter().map(|id| book.loads[id].destination))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .filter(|&depot| {
-            depot_staging(book, world, resources, depot)
-                .is_some_and(|(_, staged, high)| staged >= high)
-        })
-        .collect();
+    let mut affected = BTreeMap::<Endpoint, (u32, bool)>::new();
+    for &id in &shipments {
+        let shipment = &book.shipments[&id];
+        let (units, covered) = affected.entry(shipment.destination).or_default();
+        *units += shipment.quantity.units;
+        *covered |= book.restock_booking(shipment.destination, id);
+    }
+    for &id in &loads {
+        let load = &book.loads[&id];
+        let (units, covered) = affected.entry(load.destination).or_default();
+        *units += load.units();
+        *covered |= book.restock_load(load.destination, id);
+    }
     let map = resources.read::<Map>();
     let infos = resources.read::<BuildingInfos>();
     let now = elapsed_ticks(resources).0;
@@ -4032,6 +4304,7 @@ fn release(
     }
     for id in loads {
         let load = book.loads.remove(&id).unwrap();
+        book.restock_loads.remove(&id);
         if matches!(load.destination.soul, SoulID::FreightStation(_)) {
             resources.write::<FreightTrace>().release_export_space(
                 load.destination,
@@ -4061,8 +4334,19 @@ fn release(
         }
     }
     drop((market, map, infos));
-    for depot in filled {
-        keep_restocking(book, world, resources, depot);
+    for (depot, (removed, covered)) in affected {
+        if let Some((company, staged, high)) = depot_staging(book, world, resources, depot) {
+            // Old snapshots have no restocking provenance. For them, a cancellation
+            // that crosses the watermark immediately can still reopen the refill.
+            if staged < high
+                && (covered
+                    || (!book.restock_cutoffs.contains_key(&company)
+                        && staged.saturating_add(removed) >= high))
+            {
+                book.restocking.insert(company);
+                book.restock_cutoffs.remove(&company);
+            }
+        }
     }
 }
 
@@ -4144,20 +4428,21 @@ fn audit_freight_bays(world: &World, resources: &Resources, now: u64) {
     let mut parking = resources.write::<ParkingManagement>();
     let map = resources.read::<Map>();
     if now % BAY_PRUNE_INTERVAL == 0 {
-        parking.prune_bays(&map);
+        parking.prune_bays(&map, world, &resources.read::<BuildingInfos>());
     }
     let due = |key: u64| common::hash_u64(key) % rounds == round;
     for (id, company) in world.companies.iter() {
         if due(common::hash_u64(id)) {
             if let Some(site) = map.get(company.comp.building) {
-                parking.sync_bays(&map, site.id, freight_bays_wanted(site.kind));
+                let wanted = freight_bays_wanted(site.kind, company.comp.trucks.len());
+                parking.sync_bays_at(&map, site.id, wanted, Some(now));
             }
         }
     }
     for (id, station) in world.freight_stations.iter() {
         if due(common::hash_u64(id)) {
             if let Some(site) = map.get(station.f.building) {
-                parking.sync_bays(&map, site.id, freight_bays_wanted(site.kind));
+                parking.sync_bays_at(&map, site.id, freight_bays_wanted(site.kind, 0), Some(now));
             }
         }
     }
@@ -4266,7 +4551,7 @@ pub fn cargo_update(world: &mut World, resources: &mut Resources) {
             } else {
                 load.routing_error_since = None;
             }
-            let picked_up = load.picked_up_by(human, collecting);
+            let picked_up = load.picked_up();
             let holds_load = human.work.as_ref().is_some_and(|work| {
                 matches!(work.kind, WorkKind::Driver {
                     load: Some(token),
@@ -5521,6 +5806,45 @@ mod lifecycle_tests {
         }
     }
 
+    fn park_load_at(f: &mut Fixture, driver: HumanID, truck: VehicleID, site: BuildingID) {
+        let (spot, transform) = {
+            let map = f.ctx.g.map();
+            let door = map.get(site).unwrap().door_pos;
+            let mut parking = f.ctx.g.write::<ParkingManagement>();
+            let spot = parking
+                .reserve_freight_curb(
+                    &map,
+                    site,
+                    door,
+                    None,
+                    crate::map_dynamic::FreightParking::PriorityReturn,
+                )
+                .unwrap();
+            let transform = spot.get(&map.parking).unwrap().trans;
+            (spot, transform)
+        };
+        let actor = &mut f.ctx.g.world_mut_unchecked().vehicles[truck];
+        actor.trans = transform;
+        let old = std::mem::replace(&mut actor.vehicle.state, VehicleState::Parked(spot));
+        if let VehicleState::Parked(old) = old {
+            f.ctx.g.write::<ParkingManagement>().free(old);
+        }
+        let world = f.ctx.g.world_mut_unchecked();
+        world.edit_human(driver, |human| {
+            human.location = Location::Vehicle(truck);
+            human.router.use_vehicle(Some(truck));
+            human.router.set_test_route(
+                Destination::Building(site),
+                vec![RoutingStep::Park(truck, None)],
+            );
+        });
+        let (world, resources) = f.ctx.g.world_res();
+        crate::map_dynamic::routing_update_system(world, resources);
+        f.ctx.g.world_mut_unchecked().edit_human(driver, |human| {
+            human.location = Location::Building(site);
+        });
+    }
+
     fn warehouse(f: &mut Fixture, name: &str) -> Endpoint {
         let x = if name == "small-depot" { 205.0 } else { 180.0 };
         let proto = GoodsCompanyID::new(name);
@@ -5600,6 +5924,7 @@ mod lifecycle_tests {
         };
         human.location = Location::Building(at);
         human.router.use_vehicle(Some(truck));
+        park_load_at(f, driver, truck, at);
         assert!(complete_delivery(&mut f.ctx.g, token, driver, truck, at).is_ok());
         assert!(complete_delivery(&mut f.ctx.g, token, driver, truck, at).is_err());
         f.ctx.g.world_mut_unchecked().humans[driver].location = Location::Building(origin);
@@ -6188,6 +6513,7 @@ mod lifecycle_tests {
                     .g
                     .write::<BuildingInfos>()
                     .set_owner(at, terminal.soul);
+                park_load_at(&mut f, driver, truck, at);
                 assert!(complete_delivery(&mut f.ctx.g, token, driver, truck, at).is_ok());
                 assert_eq!(f.ctx.g.get(station).unwrap().f.waiting_cargo, 16);
                 let expected = f
@@ -7008,23 +7334,26 @@ mod lifecycle_tests {
         let at = depot.building;
         assert!(complete_delivery(&mut f.ctx.g, load, puller, depot_truck, at).is_err());
 
-        for _ in 0..8_000 {
+        let mut walked_into_the_mine = false;
+        for _ in 0..30_000 {
             f.ctx.tick_fast();
+            walked_into_the_mine |=
+                f.ctx.g.world().humans[puller].location == Location::Building(f.source.building);
             if f.ctx
                 .g
                 .read::<CargoBook>()
                 .loads
                 .get(&load)
-                .is_some_and(|load| load.used_truck)
+                .is_some_and(TruckLoad::picked_up)
             {
                 break;
             }
         }
+        assert!(f.ctx.g.read::<CargoBook>().loads.get(&load).is_some_and(TruckLoad::picked_up));
         let mut resumed: Simulation = Bincode::decode(&Bincode::encode(&f.ctx.g).unwrap()).unwrap();
-        assert!(resumed.read::<CargoBook>().loads[&load].used_truck);
+        assert!(resumed.read::<CargoBook>().loads[&load].picked_up());
         assert_eq!(f.ctx.g.hashes(), resumed.hashes());
         let mut schedule = Simulation::schedule();
-        let mut walked_into_the_mine = false;
         for _ in 0..30_000 {
             f.ctx.tick_fast();
             resumed.tick(&mut schedule, &[]);
@@ -7771,6 +8100,14 @@ mod lifecycle_tests {
         (parked_at, refused)
     }
 
+    fn fixture_bays_wanted(kind: BuildingKind) -> usize {
+        let fleet = match kind {
+            BuildingKind::GoodsCompany(id) => id.prototype().n_trucks as usize,
+            _ => 0,
+        };
+        freight_bays_wanted(kind, fleet)
+    }
+
     #[test]
     fn freight8_a_fleet_owner_opens_with_curb_bays_that_cars_cannot_take() {
         let mut f = Fixture::new();
@@ -7779,7 +8116,7 @@ mod lifecycle_tests {
             let parking = f.ctx.g.read::<ParkingManagement>();
             let map = f.ctx.g.map();
             let bays = parking.bays_of(company.building).to_vec();
-            let wanted = freight_bays_wanted(map.get(company.building).unwrap().kind);
+            let wanted = fixture_bays_wanted(map.get(company.building).unwrap().kind);
             assert!(wanted > 0);
             assert_eq!(bays.len(), wanted, "{company:?} holds its bays");
             let door = map.get(company.building).unwrap().door_pos;
@@ -7834,6 +8171,10 @@ mod lifecycle_tests {
             assert!(!parking.is_spot_free(bays[0]), "a car is on it");
             bays
         };
+        for _ in 0..2 {
+            assert!(plan_the_trip_to_the_plant(&mut f).1);
+        }
+        assert_eq!(f.ctx.g.read::<ParkingManagement>().bays_of(plant), bays);
         let at = cars.iter().position(|spot| spot.id() == bays[0]).unwrap();
         f.ctx.g.write::<ParkingManagement>().free(cars.remove(at));
 
@@ -7845,7 +8186,7 @@ mod lifecycle_tests {
     #[test]
     fn freight8_a_buildings_bays_follow_its_fleet() {
         let wanted =
-            |name: &str| freight_bays_wanted(BuildingKind::GoodsCompany(GoodsCompanyID::new(name)));
+            |name: &str| fixture_bays_wanted(BuildingKind::GoodsCompany(GoodsCompanyID::new(name)));
         let _loaded = Fixture::new();
         // One bay for a truck calling, one for each of its own that is back.
         assert_eq!(wanted("small-depot"), 3);
@@ -7857,7 +8198,7 @@ mod lifecycle_tests {
             0,
             "a plant only takes freight in"
         );
-        assert_eq!(freight_bays_wanted(BuildingKind::House), 0);
+        assert_eq!(freight_bays_wanted(BuildingKind::House, 0), 0);
         let eligible = |name: &str| {
             freight_bays_eligible(BuildingKind::GoodsCompany(GoodsCompanyID::new(name)))
         };
@@ -7869,7 +8210,7 @@ mod lifecycle_tests {
     fn freight8_bays_are_given_up_with_their_building_and_replaced_when_covered() {
         let mut f = Fixture::new();
         let depot = warehouse(&mut f, "small-depot").building;
-        let wanted = freight_bays_wanted(f.ctx.g.map().get(depot).unwrap().kind);
+        let wanted = fixture_bays_wanted(f.ctx.g.map().get(depot).unwrap().kind);
         let covered = f.ctx.g.read::<ParkingManagement>().bays_of(depot)[0];
         // A driveway covers one of the bays.
         f.ctx.g.write::<ParkingManagement>().mask(covered);
@@ -7887,7 +8228,7 @@ mod lifecycle_tests {
         let mut parking = f.ctx.g.write::<ParkingManagement>();
         assert_eq!(parking.sync_bays(&map, depot, wanted), 0);
         assert!(parking.bays_of(depot).is_empty());
-        parking.prune_bays(&map);
+        parking.prune_bays(&map, f.ctx.g.world(), &f.ctx.g.read::<BuildingInfos>());
         assert!(
             !parking.bays_of(f.source.building).is_empty(),
             "the mine keeps its own"
@@ -7898,7 +8239,7 @@ mod lifecycle_tests {
     fn freight8_a_crowded_curb_is_claimed_and_opens_as_cars_leave() {
         let mut f = Fixture::new();
         let depot = warehouse(&mut f, "small-depot").building;
-        let wanted = freight_bays_wanted(f.ctx.g.map().get(depot).unwrap().kind);
+        let wanted = fixture_bays_wanted(f.ctx.g.map().get(depot).unwrap().kind);
         f.ctx.g.write::<ParkingManagement>().release_bays(depot);
         // Cars hold every spot a bay could be.
         let mut held = fill_the_curb_around(&mut f, depot);
@@ -7953,12 +8294,165 @@ mod lifecycle_tests {
     }
 
     #[test]
+    fn bays2_a_failed_factory_startup_releases_its_claims() {
+        let mut f = Fixture::new();
+        let road = f.ctx.g.map().get(f.source.building).unwrap().connected_road;
+        let proto = GoodsCompanyID::new("coal-mine");
+        let site = f
+            .ctx
+            .g
+            .map_mut()
+            .build_special_building(
+                &OBB::new(vec2(350.0, 130.0), Vec2::X, 20.0, 20.0),
+                BuildingKind::GoodsCompany(proto),
+                BuildingGen::CenteredDoor {
+                    vertical_factor: 1.0,
+                },
+                None,
+                road,
+            )
+            .unwrap();
+        let _cars = fill_the_curb_around(&mut f, site);
+        assert!(company_soul(&mut f.ctx.g, site, proto).is_none());
+        assert!(f.ctx.g.read::<ParkingManagement>().bays_of(site).is_empty());
+    }
+
+    #[test]
+    fn bays2_a_loaded_return_tries_the_curb_before_using_the_last_bay() {
+        use crate::map_dynamic::FreightParking;
+        let f = Fixture::new();
+        let mine = f.source.building;
+        let map = f.ctx.g.map();
+        let door = map.get(mine).unwrap().door_pos;
+        let mut parking = f.ctx.g.write::<ParkingManagement>();
+        let curb = parking
+            .reserve_freight_curb(&map, mine, door, None, FreightParking::PriorityReturn)
+            .unwrap();
+        assert_eq!(parking.bay_owner(curb.id()), None);
+        let _held: Vec<_> = std::iter::from_fn(|| parking.reserve_near(door, &map).ok()).collect();
+        assert!(parking
+            .reserve_freight_curb(&map, mine, door, None, FreightParking::EmptyReturn)
+            .is_err());
+        let bay = parking
+            .reserve_freight_curb(&map, mine, door, None, FreightParking::PriorityReturn)
+            .unwrap();
+        assert_eq!(parking.bay_owner(bay.id()), Some(mine));
+    }
+
+    #[test]
+    fn bays2_a_startup_truck_can_take_the_only_free_bay() {
+        let mut f = Fixture::new();
+        let mine = f.source.building;
+        let map = f.ctx.g.map();
+        let door = map.get(mine).unwrap().door_pos;
+        let mut parking = f.ctx.g.write::<ParkingManagement>();
+        let _held: Vec<_> = std::iter::from_fn(|| parking.reserve_near(door, &map).ok()).collect();
+        let last = parking
+            .bays_of(mine)
+            .iter()
+            .copied()
+            .find(|&spot| parking.is_spot_free(spot))
+            .unwrap();
+        drop((parking, map));
+        let truck = crate::transportation::spawn_parked_truck(&mut f.ctx.g, mine, door)
+            .expect("startup can take the last bay after the curb is exhausted");
+        assert!(matches!(&f.ctx.g.world().vehicles[truck].vehicle.state,
+            VehicleState::Parked(spot) if spot.id() == last));
+    }
+
+    #[test]
+    fn bays2_a_driver_at_the_recipient_cannot_unload_a_truck_still_at_the_source() {
+        let mut f = Fixture::new();
+        f.seed(16, 1);
+        f.update(FREIGHT_MATCH_INTERVAL);
+        let id = f.token();
+        let (driver, truck, at) = (f.driver, f.truck, f.destination.building);
+        f.ctx
+            .g
+            .write::<CargoBook>()
+            .loads
+            .get_mut(&id)
+            .unwrap()
+            .used_truck = true;
+        f.ctx.g.world_mut_unchecked().edit_human(driver, |human| {
+            human.location = Location::Building(at);
+            human.router.use_vehicle(Some(truck));
+        });
+        assert_eq!(
+            complete_delivery(&mut f.ctx.g, id, driver, truck, at),
+            Err(DeliveryRejection::TruckNotParked),
+        );
+        park_load_at(&mut f, driver, truck, at);
+        assert!(complete_delivery(&mut f.ctx.g, id, driver, truck, at).is_ok());
+    }
+
+    #[test]
+    fn bays2_an_idle_depot_truck_records_a_missed_departure_until_covered() {
+        let mut f = Fixture::new();
+        let depot = warehouse(&mut f, "small-depot");
+        let (driver, _) = staff_depot(&mut f, depot);
+        let SoulID::GoodsCompany(company) = depot.soul else {
+            unreachable!()
+        };
+        f.seed(0, 1);
+        f.ctx
+            .g
+            .write::<Market>()
+            .produce(depot.soul, Fixture::coal(), 16);
+        let plant = f.destination;
+        book_coal(&mut f, depot, plant, 16);
+
+        depot_driver_is_away(&mut f, driver);
+        f.update(FREIGHT_MATCH_INTERVAL);
+        assert_eq!(
+            f.ctx.g.read::<CargoBook>().depot_departures(company),
+            DepotDepartures {
+                dispatched: 0,
+                missed_with_idle_truck: 1
+            }
+        );
+
+        f.ctx.g.world_mut_unchecked().edit_human(driver, |human| {
+            human.location = Location::Building(depot.building);
+        });
+        f.update(2 * FREIGHT_MATCH_INTERVAL);
+        assert_eq!(
+            f.ctx.g.read::<CargoBook>().depot_departures(company),
+            DepotDepartures {
+                dispatched: 1,
+                missed_with_idle_truck: 1
+            }
+        );
+    }
+
+    #[test]
+    fn bays2_boarding_then_losing_the_decision_does_not_collect_cargo() {
+        let (mut f, _, driver, truck) = pull_fixture();
+        mine_driver_is_late(&mut f);
+        f.update(FREIGHT_MATCH_INTERVAL);
+        let id = f.token();
+        f.ctx.g.world_mut_unchecked().edit_human(driver, |human| {
+            human.location = Location::Vehicle(truck);
+            human.router.use_vehicle(Some(truck));
+            human.decision.kind = crate::souls::human::HumanDecisionKind::Yield;
+        });
+        f.ctx
+            .g
+            .write::<CargoBook>()
+            .loads
+            .get_mut(&id)
+            .unwrap()
+            .used_truck = true;
+        assert!(!f.ctx.g.read::<CargoBook>().loads[&id].picked_up());
+    }
+
+    #[test]
     fn freight8_a_building_whose_bays_are_all_busy_claims_one_more_for_a_truck_calling() {
         let mut f = Fixture::new();
         let depot = warehouse(&mut f, "small-depot").building;
         let map = f.ctx.g.map();
         let door = map.get(depot).unwrap().door_pos;
-        let wanted = freight_bays_wanted(map.get(depot).unwrap().kind);
+        let wanted = fixture_bays_wanted(map.get(depot).unwrap().kind);
         let mut parking = f.ctx.g.write::<ParkingManagement>();
         let base = parking.bays_of(depot).to_vec();
         assert_eq!(base.len(), wanted);
@@ -7970,7 +8464,13 @@ mod lifecycle_tests {
 
         // A truck coming home goes to the curb instead of making the depot claim more.
         let home = parking
-            .reserve_freight_curb(&map, Some(depot), door, true)
+            .reserve_freight_curb(
+                &map,
+                depot,
+                door,
+                None,
+                crate::map_dynamic::FreightParking::EmptyReturn,
+            )
             .unwrap();
         assert_eq!(parking.bays_of(depot).len(), wanted);
         assert_eq!(parking.bay_owner(home.id()), None);
@@ -7978,7 +8478,13 @@ mod lifecycle_tests {
         // Trucks calling make it claim one more each, up to a few.
         for extra in 1..=2 {
             let spot = parking
-                .reserve_freight_curb(&map, Some(depot), door, false)
+                .reserve_freight_curb(
+                    &map,
+                    depot,
+                    door,
+                    None,
+                    crate::map_dynamic::FreightParking::Visitor,
+                )
                 .unwrap();
             assert_eq!(
                 parking.bay_owner(spot.id()),
@@ -7990,7 +8496,13 @@ mod lifecycle_tests {
             trucks.push(spot);
         }
         let curb = parking
-            .reserve_freight_curb(&map, Some(depot), door, false)
+            .reserve_freight_curb(
+                &map,
+                depot,
+                door,
+                None,
+                crate::map_dynamic::FreightParking::Visitor,
+            )
             .unwrap();
         assert_eq!(
             parking.bay_owner(curb.id()),
@@ -8012,12 +8524,12 @@ mod lifecycle_tests {
         let mut f = Fixture::new();
         let depot = warehouse(&mut f, "small-depot").building;
         let parking = f.ctx.g.read::<ParkingManagement>();
-        let (mine, plant) = (f.source.building, depot);
-        assert!(!parking.bays_of(mine).is_empty() && !parking.bays_of(plant).is_empty());
+        let mine = f.source.building;
+        assert!(!parking.bays_of(mine).is_empty() && !parking.bays_of(depot).is_empty());
         let mut with_bays = Vec::new();
         parking.save(&mut with_bays).unwrap();
         let loaded = ParkingManagement::load(&with_bays).unwrap();
-        for building in [mine, plant] {
+        for building in [mine, depot] {
             assert_eq!(loaded.bays_of(building), parking.bays_of(building));
             for &bay in loaded.bays_of(building) {
                 assert_eq!(loaded.bay_owner(bay), Some(building));
@@ -8032,23 +8544,96 @@ mod lifecycle_tests {
         // payload with bays only adds to it.
         let mut empty = f.ctx.g.write::<ParkingManagement>();
         empty.release_bays(mine);
-        empty.release_bays(plant);
+        empty.release_bays(depot);
         let mut legacy = Vec::new();
         empty.save(&mut legacy).unwrap();
         assert!(with_bays.starts_with(&legacy));
         assert!(with_bays.len() > legacy.len());
         let old = ParkingManagement::load(&legacy).unwrap();
-        assert!(old.bays_of(mine).is_empty() && old.bays_of(plant).is_empty());
+        assert!(old.bays_of(mine).is_empty() && old.bays_of(depot).is_empty());
 
         // A spot cannot be the bay of two buildings, and nothing trails.
-        let spot = loaded.bays_of(plant)[0];
-        let duplicated = BTreeMap::from([(mine, vec![spot]), (plant, vec![spot])]);
+        let spot = loaded.bays_of(depot)[0];
+        let duplicated = BTreeMap::from([(mine, vec![spot]), (depot, vec![spot])]);
         let mut bad = legacy.clone();
         Bincode::encode_writer(&duplicated, &mut bad).unwrap();
         assert!(ParkingManagement::load(&bad).is_err());
         let mut trailing = with_bays.clone();
         trailing.push(0);
         assert!(ParkingManagement::load(&trailing).is_err());
+    }
+
+    #[test]
+    fn bays2_a_refusal_bay_releases_after_its_saved_idle_period() {
+        let mut f = Fixture::new();
+        let plant = f.destination.building;
+        let _cars = fill_the_curb_around(&mut f, plant);
+        assert!(plan_the_trip_to_the_plant(&mut f).1);
+        let map = f.ctx.g.map();
+        let mut parking = f.ctx.g.write::<ParkingManagement>();
+        let spot = parking.bays_of(plant)[0];
+        let now = TICKS_PER_HOUR;
+        assert_eq!(parking.sync_bays_at(&map, plant, 0, Some(now)), 1);
+        let mut saved = Vec::new();
+        parking.save(&mut saved).unwrap();
+        let mut restored = ParkingManagement::load(&saved).unwrap();
+        assert_eq!(
+            restored.sync_bays_at(&map, plant, 0, Some(now + TICKS_PER_HOUR)),
+            0
+        );
+        assert_eq!(restored.bay_owner(spot), None);
+    }
+
+    #[test]
+    fn bays2_the_snapshot_rejects_an_unrelated_spot_and_a_missing_owner() {
+        let f = Fixture::new();
+        let map = f.ctx.g.map();
+        let mine = f.source.building;
+        let spot = f.ctx.g.read::<ParkingManagement>().bays_of(mine)[0];
+        let mut legacy = Vec::new();
+        ParkingManagement::default().save(&mut legacy).unwrap();
+        for building in [BuildingID::default(), f.destination.building] {
+            let mut corrupted = legacy.clone();
+            Bincode::encode_writer(&BTreeMap::from([(building, vec![spot])]), &mut corrupted)
+                .unwrap();
+            let mut parking = ParkingManagement::load(&corrupted).unwrap();
+            assert!(parking
+                .validate_bays(&map, f.ctx.g.world(), &f.ctx.g.read::<BuildingInfos>(), 0,)
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn bays2_a_road_edit_reanchors_an_owned_bay_that_still_exists() {
+        let mut f = Fixture::with_road_loop("coal-mine", "coal-power-plant", true, 250.0);
+        let mine = f.source.building;
+        let original = f.ctx.g.read::<ParkingManagement>().bays_of(mine)[0];
+        assert!(matches!(&f.ctx.g.world().vehicles[f.truck].vehicle.state,
+            VehicleState::Parked(spot) if spot.id() == original));
+        let south = road_along(&f, None, Some(250.0));
+        let east = road_along(&f, Some(500.0), None);
+        let west = road_along(&f, Some(100.0), None);
+        {
+            let mut map = f.ctx.g.map_mut();
+            map.remove_road(east).unwrap();
+            map.remove_road(west).unwrap();
+            // The door's road association follows its new frontage.
+            map.buildings[mine].connected_road = Some(south);
+            assert!(map.parking.get(original).is_some());
+        }
+        on_topology_changed(&mut f.ctx.g);
+        let map = f.ctx.g.map();
+        let parking = f.ctx.g.read::<ParkingManagement>();
+        assert!(parking.bay_owner(original).is_none());
+        assert!(!parking.bays_of(mine).is_empty());
+        assert!(parking.bays_of(mine).iter().all(|&spot| {
+            let lane = map.parking_to_drive(spot).unwrap();
+            map.get(lane).unwrap().parent == south
+        }));
+        let VehicleState::Parked(truck_bay) = &f.ctx.g.world().vehicles[f.truck].vehicle.state else {
+            panic!("the truck should move to a bay on the new frontage");
+        };
+        assert_eq!(parking.bay_owner(truck_bay.id()), Some(mine));
     }
 
     #[test]
@@ -8109,6 +8694,47 @@ mod lifecycle_tests {
             restocking_after_cancelled_booking(40),
             "the shelf fell back below its high watermark"
         );
+    }
+
+    #[test]
+    fn bays2_a_cancelled_booking_rearms_after_intervening_sales() {
+        let mut f = Fixture::new();
+        let depot = warehouse(&mut f, "small-depot");
+        let (driver, _) = staff_depot(&mut f, depot);
+        let SoulID::GoodsCompany(company) = depot.soul else {
+            unreachable!()
+        };
+        f.seed(16, 240);
+        f.ctx
+            .g
+            .write::<Market>()
+            .produce(depot.soul, Fixture::coal(), 40);
+        let mine = f.source;
+        let booking = book_coal(&mut f, mine, depot, 16);
+        f.ctx.g.write::<CargoBook>().restocking.insert(company);
+        mine_driver_is_late(&mut f);
+        depot_driver_is_away(&mut f, driver);
+        f.update(FREIGHT_MATCH_INTERVAL);
+        {
+            let book = f.ctx.g.read::<CargoBook>();
+            assert!(!book.is_restocking(company));
+            assert!(book.shipments.contains_key(&booking));
+        }
+        f.ctx
+            .g
+            .write::<Market>()
+            .produce(depot.soul, Fixture::coal(), -12);
+        let (world, resources) = f.ctx.g.world_res();
+        let mut book = resources.write::<CargoBook>();
+        release(
+            &mut book,
+            world,
+            resources,
+            vec![booking],
+            Vec::new(),
+            Release::Cancelled,
+        );
+        assert!(book.is_restocking(company));
     }
 
     #[test]
@@ -8408,6 +9034,7 @@ mod lifecycle_tests {
         ));
         // After the usual window, the walk to the door still unloads.
         f.at_tick(FREIGHT_MATCH_INTERVAL + DELIVERY_EXPIRY + WALKING_GRACE - 1);
+        park_load_at(&mut f, driver, truck, at);
         assert!(complete_delivery(&mut f.ctx.g, token, driver, truck, at).is_ok());
     }
 
@@ -8424,6 +9051,8 @@ mod lifecycle_tests {
             human.router.use_vehicle(Some(depot_truck));
             human.router.target_dest = Some(Destination::Building(depot.building));
         });
+        let mine = f.source.building;
+        park_load_at(&mut f, puller, depot_truck, mine);
         f.ctx.remove_fixture_building(f.source.building);
         f.update(2 * FREIGHT_MATCH_INTERVAL);
         assert!(
@@ -8437,6 +9066,7 @@ mod lifecycle_tests {
             .edit_human(puller, |human| {
                 human.location = Location::Building(depot.building)
             });
+        park_load_at(&mut f, puller, depot_truck, depot.building);
         assert!(
             complete_delivery(&mut f.ctx.g, load, puller, depot_truck, depot.building).is_ok()
         );
@@ -8447,6 +9077,7 @@ mod lifecycle_tests {
     /// `Collect` is done, and the decision that heads for the depot has not run.
     fn truck_parked_at_the_supplier(f: &mut Fixture, puller: HumanID, truck: VehicleID) {
         let mine = f.source.building;
+        park_load_at(f, puller, truck, mine);
         f.ctx.g.world_mut_unchecked().edit_human(puller, |human| {
             human.location = Location::Outside;
             human.router.use_vehicle(Some(truck));
@@ -8498,6 +9129,7 @@ mod lifecycle_tests {
         f.ctx.g.world_mut_unchecked().edit_human(puller, |human| {
             human.location = Location::Building(depot.building)
         });
+        park_load_at(&mut f, puller, depot_truck, depot.building);
         assert!(complete_delivery(&mut f.ctx.g, load, puller, depot_truck, depot.building).is_ok());
     }
 
@@ -8570,6 +9202,7 @@ mod lifecycle_tests {
         f.ctx.g.world_mut_unchecked().edit_human(puller, |human| {
             human.location = Location::Building(back);
         });
+        park_load_at(&mut f, puller, depot_truck, back);
         for _ in 0..3 {
             f.ctx.g.world_mut_unchecked().edit_human(puller, |human| {
                 human.decision.wait = 0;
@@ -9085,6 +9718,8 @@ mod lifecycle_tests {
         // The fixture supplies the buyer's consumption and keeps housing and jobs fixed.
         let (world, resources) = f.ctx.g.world_res();
         electricity_flow_system(world, resources);
+        let produced = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let farm_endpoint = f.source;
         let mut schedule = SeqSchedule::default();
         for (name, system) in [
             (
@@ -9101,16 +9736,47 @@ mod lifecycle_tests {
             ("itinerary", itinerary_update),
             ("cargo", cargo_update),
         ] {
+            let produced = produced.clone();
             schedule.add_system(Box::new(RunnableFn {
                 name,
                 f: move |sim: &mut Simulation| {
+                    let measure_production = name == "company"
+                        && (TICKS_PER_BUDGET_DAY..3 * TICKS_PER_BUDGET_DAY)
+                            .contains(&elapsed_ticks(&sim.resources).0);
+                    let before = measure_production.then(|| {
+                        on_hand(&sim.read::<Market>(), farm_endpoint, vegetable)
+                    });
                     let (world, resources) = sim.world_res();
                     system(world, resources);
+                    if let Some(before) = before {
+                        ParCommandBuffer::<CompanyEnt>::apply(sim);
+                        let after = on_hand(&sim.read::<Market>(), farm_endpoint, vegetable);
+                        produced.fetch_add(
+                            u64::from(after - before), std::sync::atomic::Ordering::Relaxed,
+                        );
+                    }
                 },
             }));
         }
         // This buyer represents aggregated demand at one drop-off. It needs six
         // units per game minute, the farm's full output.
+        let accounted_at_farm = |f: &Fixture| {
+            let held = on_hand(&f.ctx.g.read::<Market>(), f.source, vegetable);
+            let stock = f.ctx.g.read::<CargoBook>().stock_for(f.source.building);
+            let booked = stock.get(&vegetable).map_or(0, |row| row.reserved);
+            let loaded: u32 = f
+                .ctx
+                .g
+                .read::<CargoBook>()
+                .outgoing_loads(f.source.building)
+                .flat_map(|load| &load.items)
+                .filter(|item| item.item == vegetable)
+                .map(|item| item.units)
+                .sum();
+            u64::from(held + booked + loaded)
+        };
+        let mut opening_stock = 0;
+        let mut closing_stock = 0;
         let previous = TEST_BATCH_TICKS_SCALE.with(|scale| scale.replace(1.0 / 360.0));
         for tick in 1..=3 * TICKS_PER_BUDGET_DAY {
             f.ctx.g.tick(&mut schedule, &[]);
@@ -9120,6 +9786,11 @@ mod lifecycle_tests {
                 if consumed > 0 {
                     market.produce(f.destination.soul, vegetable, -consumed);
                 }
+            }
+            if tick == TICKS_PER_BUDGET_DAY - 1 {
+                opening_stock = accounted_at_farm(&f);
+            } else if tick == 3 * TICKS_PER_BUDGET_DAY - 1 {
+                closing_stock = accounted_at_farm(&f);
             }
         }
         TEST_BATCH_TICKS_SCALE.with(|scale| scale.set(previous));
@@ -9135,13 +9806,17 @@ mod lifecycle_tests {
         let daily_output = (TICKS_PER_BUDGET_DAY as f64 * f64::from(recipe.production[0].amount)
             / recipe.batch_ticks())
         .round() as u64;
-        // A truck leaves with what is ready. Faster round trips mean more, smaller
-        // loads, and the two days can end up to a truckload short of the output
-        // while the rest waits booked at the farm.
+        let total_delivered = delivered.into_iter().sum::<u64>();
         let truckload = u64::from(farm_proto.cargo_capacity_units.unwrap());
         assert!(
-            delivered.into_iter().sum::<u64>() + truckload >= 2 * daily_output,
+            total_delivered + truckload >= 2 * daily_output,
             "{delivered:?} of 2 x {daily_output}"
+        );
+        let total_produced = produced.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            total_delivered + closing_stock,
+            total_produced + opening_stock,
+            "delivered {total_delivered}, produced {total_produced}, opening {opening_stock}, closing {closing_stock}",
         );
     }
 
@@ -9199,6 +9874,7 @@ mod lifecycle_tests {
             human.location = Location::Building(destination);
             human.router.use_vehicle(Some(truck));
         }
+        park_load_at(&mut f, driver, truck, destination);
         assert!(complete_delivery(&mut f.ctx.g, token, driver, truck, destination).is_ok());
 
         // The empty leg back to the depot cannot be planned.
@@ -10178,6 +10854,7 @@ mod lifecycle_tests {
             human.location = Location::Building(destination);
             human.router.use_vehicle(Some(truck));
         }
+        park_load_at(f, driver, truck, destination);
         assert!(complete_delivery(&mut f.ctx.g, token, driver, truck, destination).is_ok());
         assert!(f.ctx.g.read::<CargoBook>().returning.contains_key(&truck));
         elapsed_ticks(&f.ctx.g.resources).0

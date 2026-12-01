@@ -883,7 +883,20 @@ impl Market {
                 let applicant = market
                     .buy_orders
                     .iter()
-                    .min_by_key(|&(buyer, order)| (OrderedFloat(pos.distance2(order.pos)), *buyer))
+                    .min_by_key(|&(buyer, order)| {
+                        let time_or_distance = if priority == HiringPriority::Freight {
+                            match *buyer {
+                                SoulID::Human(id) => world
+                                    .humans
+                                    .get(id)
+                                    .map_or(f32::MAX, |human| human.commute_seconds(&map, pos)),
+                                _ => f32::MAX,
+                            }
+                        } else {
+                            pos.distance2(order.pos)
+                        };
+                        (OrderedFloat(time_or_distance), *buyer)
+                    })
                     .map(|(&buyer, _)| buyer);
                 let buyer = match applicant {
                     Some(buyer) => {
@@ -917,17 +930,18 @@ impl Market {
                                 })
                                 .collect::<Vec<_>>()
                         });
-                        // The worker whose home is nearest the new workplace comes first:
-                        // a transfer is a new commute.
+                        // Depots rank transfers by commute. Other employers prefer
+                        // fuller rosters, then the donor workplace's distance.
                         let Some((index, worker)) = donors
                             .iter()
                             .enumerate()
                             .filter_map(|(index, &(staffing, id, door))| {
+                                let target = (priority == HiringPriority::Freight).then_some(pos);
                                 let (commute, worker) = Self::transferable_worker(
                                     world,
                                     &map,
                                     &world.companies[id],
-                                    pos,
+                                    target,
                                 )?;
                                 let key =
                                     (commute, staffing, OrderedFloat(pos.distance2(door)), id);
@@ -974,9 +988,9 @@ impl Market {
                     && map
                         .get(workplace)
                         .is_some_and(|building| !building.is_orphaned()))
-                .then_some((seller, workplace, order.pos))
+                .then_some((seller, workplace))
             });
-            if let Some((seller, workplace, order_pos)) = recipient {
+            if let Some((seller, workplace)) = recipient {
                 let surplus = world.companies.iter().find_map(|(id, company)| {
                     let priority = HiringPriority::for_company(company.comp.proto);
                     if company.workers.0.len() <= 1
@@ -997,7 +1011,7 @@ impl Market {
                     if building.is_orphaned() || rate <= 0.0 || supply - rate < 1.25 * demand {
                         return None;
                     }
-                    let (_, worker) = Self::transferable_worker(world, &map, company, order_pos)?;
+                    let (_, worker) = Self::transferable_worker(world, &map, company, None)?;
                     Some((id, worker))
                 });
                 if let Some((donor, worker)) = surplus {
@@ -1021,22 +1035,26 @@ impl Market {
         world: &World,
         map: &Map,
         company: &CompanyEnt,
-        near: Vec2,
+        near: Option<Vec2>,
     ) -> Option<(OrderedFloat<f32>, HumanID)> {
-        company
-            .workers
-            .0
-            .iter()
-            .copied()
-            .filter_map(|worker| {
-                let human = world.humans.get(worker)?;
-                let work = human.work.as_ref()?;
-                (company.comp.driver != Some(worker)
-                    && work.workplace == company.comp.building
-                    && matches!(work.kind, WorkKind::Worker))
-                .then(|| (OrderedFloat(human.commute_seconds(map, near)), worker))
+        let mut candidates = company.workers.0.iter().copied().filter_map(|worker| {
+            let human = world.humans.get(worker)?;
+            let work = human.work.as_ref()?;
+            (company.comp.driver != Some(worker)
+                && work.workplace == company.comp.building
+                && matches!(work.kind, WorkKind::Worker))
+            .then(|| {
+                (
+                    OrderedFloat(near.map_or(0.0, |near| human.commute_seconds(map, near))),
+                    worker,
+                )
             })
-            .min()
+        });
+        if near.is_some() {
+            candidates.min()
+        } else {
+            candidates.next()
+        }
     }
 
     fn release_worker(

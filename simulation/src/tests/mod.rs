@@ -1359,7 +1359,17 @@ fn zones2_profiled_business_slots_and_closure_are_authoritative() {
     assert!(tax_level_two > tax_level_one);
     assert!((tax_level_two - tax_level_one * 2).abs() <= 2);
 
+    let bay = {
+        use crate::map_dynamic::ParkingManagement;
+        let mut parking = test.g.write::<ParkingManagement>();
+        assert_eq!(parking.sync_bays(&test.g.map(), building, 1), 1);
+        parking.bays_of(building)[0]
+    };
     assert!(lifecycle::close_business(&mut test.g, company));
+    assert_eq!(
+        test.g.read::<crate::map_dynamic::ParkingManagement>().bay_owner(bay),
+        None,
+    );
     assert!(!lifecycle::close_business(&mut test.g, company));
     let map = test.g.map();
     let site = map.get(building).unwrap();
