@@ -563,17 +563,17 @@ impl PreparedRoadEdit {
         } else {
             RoadEditStatus::NoChange
         };
-        let new_stamp = if let Some(edits) = direction_edits {
-            edits.commit(&mut map, preview.road);
-            stamp(&map, &map.roads[preview.road], &[])
-                .expect("committed lane plan contains live lane keys")
-        } else if let Some(edit) = curb_edit {
+        let new_stamp = if direction_edits.is_some() || curb_edit.is_some() {
             let (src, dst) = (map.roads[preview.road].src, map.roads[preview.road].dst);
-            map.install_curb_lanes(preview.road, edit);
+            if let Some(edits) = direction_edits {
+                edits.commit(&mut map, preview.road);
+            }
+            if let Some(edit) = curb_edit {
+                map.install_curb_lanes(preview.road, edit);
+            }
             drop(map);
-            sim.write::<JunctionAdmission>().reset_junction(src);
-            sim.write::<JunctionAdmission>().reset_junction(dst);
             crate::world_command::reanchor_parking(sim, [src, dst]);
+            crate::map_dynamic::reconcile_player_road_edit(sim, &[src, dst].into_iter().collect());
             let map = sim.map();
             stamp(&map, &map.roads[preview.road], &[])
                 .expect("committed lane plan contains live lane keys")
@@ -1109,39 +1109,8 @@ fn verify_curb_handoff(
             }
         }
     }
-    let lanes: Vec<LaneID> = own.iter().chain(&neighbours).copied().collect();
     verify_direction_handoff(sim, road, removed, &moved, budget)?;
     let world = sim.world();
-    let spots: Vec<_> = lanes
-        .iter()
-        .flat_map(|&lane| {
-            map.parking
-                .lane_spots
-                .get(lane)
-                .into_iter()
-                .flatten()
-                .copied()
-        })
-        .collect();
-    if !spots.is_empty() {
-        // A parked car whose bay vanishes is re-anchored or released. A car still on its way
-        // to a bay, or a trip that has booked it, would arrive at nothing.
-        budget.spend_road_work(world.vehicles.len() + world.humans.len())?;
-        use crate::transportation::VehicleState;
-        if world.vehicles.values().any(|vehicle| {
-            matches!(
-                &vehicle.vehicle.state,
-                VehicleState::RoadToPark(_, _, spot) | VehicleState::ReturningToDepot { spot, .. }
-                    if spots.contains(&spot.id())
-            )
-        }) || world
-            .humans
-            .values()
-            .any(|human| human.router.has_reserved_spot(|spot| spots.contains(&spot)))
-        {
-            return Err(Rejection::BusyConflict);
-        }
-    }
     budget.spend_road_work(world.humans.len())?;
     let walking = |kind| match kind {
         TraverseKind::Lane(id) => moved.contains(&id),
@@ -1151,10 +1120,10 @@ fn verify_curb_handoff(
         if human.location != crate::transportation::Location::Outside {
             continue;
         }
-        if human.it.get_travers().is_some_and(|path| walking(path.kind))
-            || human.it.get_route().is_some_and(|route| {
-                walking(route.cur.kind) || route.reversed_route.iter().any(|path| walking(path.kind))
-            })
+        if human
+            .it
+            .get_travers()
+            .is_some_and(|path| walking(path.kind))
         {
             return Err(Rejection::BusyConflict);
         }
@@ -1267,15 +1236,6 @@ fn prepare_same_width_directions(
         if !replaceable(kind) {
             return Ok(None);
         }
-        if kind == LaneKind::Parking {
-            let parking = sim.read::<crate::map_dynamic::ParkingManagement>();
-            if let Some(spots) = map.parking.lane_spots.get(id) {
-                budget.spend_road_work(spots.len())?;
-                if spots.iter().any(|&spot| !parking.is_spot_free(spot)) {
-                    return Err(Rejection::BusyConflict);
-                }
-            }
-        }
         remove.push(id);
     }
     verify_direction_handoff(sim, road, &remove, &remove, budget)?;
@@ -1366,74 +1326,58 @@ fn verify_direction_handoff(
         TraverseKind::Lane(id) => changed.contains(&id),
         TraverseKind::Turn(turn) => turn.parent == road.src || turn.parent == road.dst,
     };
-    for (_, vehicle) in vehicles.iter() {
-        if matches!(
-            vehicle.it.target(),
-            Some(crate::map_dynamic::ItineraryTarget::DirectedLane(lane, _)) if changed.contains(&lane)
-        ) {
-            return Err(Rejection::BusyConflict);
+    for vehicle in vehicles.values() {
+        if vehicle.vehicle.state.is_parked() || vehicle.collider.is_none() {
+            continue;
         }
-        if vehicle.collider.is_some() {
-            let rear = vehicle.vehicle.kind.width() * 0.5;
-            let position = vehicle.trans.pos;
-            if let Some(path) = vehicle.it.get_travers() {
-                if let TraverseKind::Lane(id) = path.kind {
-                    if let Some(lane) = map.get(id).filter(|lane| lane.kind.vehicles()) {
-                        let (entrance, start) = match path.dir {
-                            super::TraverseDirection::Forward => (lane.src, lane.points.first()),
-                            super::TraverseDirection::Backward => (lane.dst, lane.points.last()),
-                        };
-                        if (entrance == road.src || entrance == road.dst)
-                            && start.is_close(position, rear + 0.8)
-                        {
-                            return Err(Rejection::BusyConflict);
-                        }
-                    }
-                }
-            } else {
-                let body = vehicle.trans.dir * rear;
-                let envelope = geom::Segment3::new(position - body, position + body);
-                for id in [road.src, road.dst] {
-                    let junction = &map.intersections()[id];
-                    if !junction
-                        .pos
-                        .is_close(position, junction.radius + rear + 1.0)
+        if let Some(path) = vehicle.it.get_travers() {
+            if affected(path.kind) {
+                return Err(Rejection::BusyConflict);
+            }
+            // The nose can already be on an unchanged lane while the rear is
+            // still sweeping the junction that will be rebuilt.
+            if let TraverseKind::Lane(id) = path.kind {
+                if let Some(lane) = map.get(id).filter(|lane| lane.kind.vehicles()) {
+                    let (entrance, start) = match path.dir {
+                        super::TraverseDirection::Forward => (lane.src, lane.points.first()),
+                        super::TraverseDirection::Backward => (lane.dst, lane.points.last()),
+                    };
+                    let rear = vehicle.vehicle.kind.width() * 0.5;
+                    if (entrance == road.src || entrance == road.dst)
+                        && start.is_close(vehicle.trans.pos, rear + 0.8)
                     {
-                        continue;
-                    }
-                    for turn in junction.raw_turns() {
-                        budget.spend_road_work(1)?;
-                        if turn.kind != super::TurnKind::Driving {
-                            continue;
-                        }
-                        budget.spend_road_work(turn.points.len())?;
-                        if turn.points.segments().any(|segment| {
-                            crate::transportation::junction_admission::segments_close(
-                                segment, envelope, 1.0,
-                            )
-                        }) {
-                            return Err(Rejection::BusyConflict);
-                        }
+                        return Err(Rejection::BusyConflict);
                     }
                 }
             }
+            continue;
         }
-        if let Some(route) = vehicle.it.get_route() {
-            budget.spend_road_work(route.reversed_route.len())?;
-            if affected(route.cur.kind)
-                || route.reversed_route.iter().any(|path| affected(path.kind))
-            {
+        // A vehicle between traversals can still occupy a lane the edit moves.
+        let pos = vehicle.trans.pos;
+        let extent = vehicle.vehicle.kind.width() * 0.5;
+        for &id in changed {
+            let lane = &map.lanes()[id];
+            if !lane.kind.vehicles() {
+                continue;
+            }
+            budget.spend_road_work(lane.points.len())?;
+            if lane.points.project_dist2(pos) < (extent + lane.kind.width() * 0.5).powi(2) {
                 return Err(Rejection::BusyConflict);
             }
-        } else if vehicle.collider.is_some() {
-            budget.spend_road_work(road.interfaced_points().len())?;
-            let (position, width) = (vehicle.trans.pos, vehicle.vehicle.kind.width());
-            if road
-                .interfaced_points()
-                .project(position)
-                .is_close(position, 0.5 * (road.width + width))
+        }
+        for joint in [road.src, road.dst] {
+            let joint = &map.intersections()[joint];
+            if !joint.pos.is_close(pos, joint.radius + extent) {
+                continue;
+            }
+            for turn in joint
+                .raw_turns()
+                .filter(|turn| turn.kind == super::TurnKind::Driving)
             {
-                return Err(Rejection::BusyConflict);
+                budget.spend_road_work(turn.points.len())?;
+                if turn.points.project_dist2(pos) < (extent + 1.0).powi(2) {
+                    return Err(Rejection::BusyConflict);
+                }
             }
         }
     }

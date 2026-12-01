@@ -1429,6 +1429,137 @@ impl Itinerary {
     }
 }
 
+/// Replan routes that lost a lane, or whose active junction movement was rebuilt.
+pub(crate) fn reconcile_player_road_edit(
+    sim: &mut crate::Simulation,
+    rebuilt: &BTreeSet<crate::map::IntersectionID>,
+) {
+    use crate::map::LaneKind;
+    use crate::transportation::{DrivewayTraffic, Location};
+
+    crate::transportation::reanchor_curb_parking(sim);
+    let tick = Tick(sim.get_tick());
+    let (world, resources) = sim.world_res();
+    let map = resources.read::<Map>();
+    let driveways = resources.read::<DrivewayTraffic>();
+    let mut grid = resources.write::<TransportGrid>();
+    let mut admission = resources.write::<JunctionAdmission>();
+    let mut parking = resources.write::<ParkingManagement>();
+    let mut buildings = resources.write::<crate::map_dynamic::BuildingInfos>();
+    for &junction in rebuilt {
+        admission.reset_junction(junction);
+    }
+    let valid = |path: &Traversable| match path.kind {
+        TraverseKind::Turn(id) => map.allows_turn(id) && path.raw_points(&map).is_some(),
+        TraverseKind::Lane(_) => path.raw_points(&map).is_some(),
+    };
+    let repair = |it: &mut Itinerary,
+                  trans: &mut geom::Transform,
+                  grid: &TransportGrid,
+                  radius,
+                  collider| {
+        let ItineraryKind::Route(route, kind) = &it.kind else {
+            if it.get_travers().is_some_and(|path| !valid(path)) {
+                *it = Itinerary::NONE;
+                return Some(true);
+            }
+            return None;
+        };
+        let current = route.cur;
+        let relocate = !valid(&current)
+            || matches!(current.kind, TraverseKind::Turn(id) if rebuilt.contains(&id.parent))
+            || matches!(current.kind, TraverseKind::Lane(id) if map.get(id).is_some_and(|lane|
+                (rebuilt.contains(&lane.src) || rebuilt.contains(&lane.dst))
+                    && lane.points.project_dist2(trans.pos) > 0.25));
+        let target = match route.target {
+            ItineraryTarget::DirectedLane(lane, _) if map.get(lane).is_none() => {
+                ItineraryTarget::Position(route.end_pos)
+            }
+            target => target,
+        };
+        if !relocate && target == route.target && route.reversed_route.iter().all(valid) {
+            return None;
+        }
+        let kind = *kind;
+        let mut no_lane = false;
+        if relocate {
+            let lane_kind = match kind {
+                PathKind::Pedestrian => LaneKind::Walking,
+                PathKind::Vehicle => LaneKind::Driving,
+                PathKind::Rail => LaneKind::Rail,
+            };
+            if let Some(at) = crate::transportation::edit_lane_pose(
+                &map, grid, *trans, lane_kind, radius, collider,
+            ) {
+                *trans = at;
+            } else {
+                no_lane = true;
+            }
+        }
+        *it = (!no_lane)
+            .then(|| Itinerary::route_to_target(tick, trans.pos, target, &map, kind))
+            .flatten()
+            .unwrap_or_else(|| Itinerary::retry_after_edit(kind, target, it.road_approach));
+        Some(no_lane)
+    };
+    for (id, car) in world.vehicles.iter_mut() {
+        if !car.vehicle.state.is_parked()
+            && !driveways.owns(id)
+            && repair(
+                &mut car.it,
+                &mut car.trans,
+                &grid,
+                car.vehicle.kind.width() * 0.5,
+                car.collider,
+            )
+            .is_some()
+        {
+            car.speed.0 = 0.0;
+            relocate_migrated_collider(&mut grid, car.collider, &car.trans);
+            grid.maintain_deterministic();
+        }
+    }
+    let walkers: Vec<_> = world
+        .humans
+        .iter()
+        .filter_map(|(id, walker)| {
+            (walker.location == Location::Outside && walker.it.get_travers().is_some())
+                .then_some(id)
+        })
+        .collect();
+    for id in walkers {
+        world.edit_human(id, |walker| {
+            let Some(no_lane) = repair(
+                &mut walker.it,
+                &mut walker.trans,
+                &grid,
+                0.3,
+                walker.collider,
+            ) else {
+                return;
+            };
+            walker.speed.0 = 0.0;
+            if no_lane {
+                let home = walker.home.house;
+                if let Some(building) = map.get(home) {
+                    walker.location = Location::Building(home);
+                    walker.trans.pos = building.door_pos;
+                    walker.router.cancel_route(&mut parking);
+                    walker.it = Itinerary::NONE;
+                    buildings.get_in(home, crate::SoulID::Human(id));
+                    if let Some(collider) = walker.collider.take() {
+                        grid.remove_maintain(collider.0);
+                    }
+                }
+            }
+            relocate_migrated_collider(&mut grid, walker.collider, &walker.trans);
+            grid.maintain_deterministic();
+        });
+    }
+    // Rail consists keep their positions and reservations until the train system can replan them.
+    grid.maintain_deterministic();
+}
+
 pub(crate) fn reconcile_roundabout_snapshot(sim: &mut crate::Simulation) {
     let (world, resources) = sim.world_res();
     let map = resources.read::<Map>();

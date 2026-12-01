@@ -203,6 +203,7 @@ impl ReceivedCommands {
                             input,
                             WorldCommand::MapBuildSpecialBuilding { .. }
                                 | WorldCommand::MapPlaceParkingLot { .. }
+                                | WorldCommand::MapForceParkingLot { .. }
                         ) {
                             return None;
                         }

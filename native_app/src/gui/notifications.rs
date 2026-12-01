@@ -751,6 +751,74 @@ pub(crate) fn lot_fault_message(fault: simulation::map::building_parking::LotFau
     }
 }
 
+pub(crate) fn placement_clearance_message(
+    clearance: &simulation::world_command::PlacementClearance,
+    total: prototypes::Money,
+) -> String {
+    let mut items = Vec::new();
+    for (count, label) in [
+        (clearance.buildings.len(), "buildings or parking facilities"),
+        (clearance.vacant_lots.len(), "vacant lots"),
+        (clearance.trees.len(), "trees"),
+    ] {
+        if count != 0 {
+            items.push(format!("Clear {count} {label}"));
+        }
+    }
+    if !clearance.parked_cars.is_empty() {
+        items.push(format!(
+            "Relocate {} parked cars",
+            clearance.parked_cars.len()
+        ));
+    }
+    if !clearance.moving_cars.is_empty() {
+        items.push(format!(
+            "Relocate {} vehicles in the footprint",
+            clearance.moving_cars.len()
+        ));
+    }
+    items.push(format!("Total {total}"));
+    items.join(" · ")
+}
+
+pub(crate) fn draw_placement_clearance(
+    sim: &simulation::Simulation,
+    draw: &mut crate::rendering::immediate::ImmediateDraw,
+    clearance: &simulation::world_command::PlacementClearance,
+) {
+    let map = sim.map();
+    let red = simulation::colors().gui_danger;
+    for &id in &clearance.buildings {
+        if let Some(building) = map.get(id) {
+            let points = building
+                .obb
+                .corners
+                .map(|point| point.z(building.door_pos.z + 0.6));
+            draw.polyline(points.to_vec(), 0.4, true).color(red);
+        }
+    }
+    for &id in &clearance.vacant_lots {
+        if let Some(lot) = map.get(id) {
+            let points = lot
+                .shape
+                .corners
+                .map(|point| point.z(map.environment().height(point).unwrap_or(0.0) + 0.6));
+            draw.polyline(points.to_vec(), 0.3, true).color(red);
+        }
+    }
+    for &point in &clearance.trees {
+        if let Some(z) = map.environment().height(point) {
+            draw.stroke_circle(point.z(z + 0.6), 1.2, 0.25).color(red);
+        }
+    }
+    for &id in clearance.parked_cars.union(&clearance.moving_cars) {
+        if let Some(car) = sim.world().vehicles.get(id) {
+            draw.stroke_circle(car.trans.pos.up(0.6), 2.5, 0.25)
+                .color(red);
+        }
+    }
+}
+
 pub(crate) fn command_message(command: &str, reason: Rejection) -> std::borrow::Cow<'static, str> {
     use Rejection::*;
     if let Locked { milestone } = reason {
@@ -779,6 +847,10 @@ pub(crate) fn command_message(command: &str, reason: Rejection) -> std::borrow::
         ("MapRemoveBuilding", BusyConflict) => {
             "Close parking and wait for the remaining cars to leave"
         }
+        ("MapPlaceParkingLot" | "MapUpdateIntersectionPolicy", BuildingOverlap) => {
+            "A building overlaps this site. Hold Shift to clear eligible buildings."
+        }
+        (_, ProtectedPlacementBuilding) => "A protected building occupies this site",
         (_, Rejection::BuildingOverlap) => "Another building already occupies this site.",
         (_, Rejection::RoadOverlap) => "Another road is in the way of the wider road.",
         (_, Rejection::FootpathAttached) => {
@@ -809,10 +881,10 @@ pub(crate) fn command_message(command: &str, reason: Rejection) -> std::borrow::
         }
         (_, ParkingLotAccess) => "This edit would alter a surface parking lot's access",
         ("MapMakeWalkingPath" | "MapMakeConnection" | "MapMakeMultipleConnections", BusyConflict) => {
-            "Cars are entering or leaving a driveway here. Try again in a moment"
+            "Traffic is using a lane or driveway affected by this edit"
         }
         ("MapUpgradeRoad", BusyConflict) => {
-            "Vehicles, parked-car trips or walkers are using this road. Try again in a moment"
+            "Traffic is using a lane or service route affected by this edit"
         }
         (_, BusyConflict) => "Traffic or a service route still needs this movement",
         (_, LegacyBuildingRemoval) => "Get a demolition quote for this site",

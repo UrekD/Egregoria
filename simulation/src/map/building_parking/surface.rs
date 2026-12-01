@@ -3,7 +3,7 @@ use super::{BuildingParkingKind, ParkingLayout, StallPath, CAR_RADIUS};
 use crate::map::{BuildingID, CurbAnchor, Map, ProjectFilter, RoadID, RoadSide};
 use crate::map::{PathEndpoint, ProjectKind, ROAD_Z_OFFSET};
 use crate::map_dynamic::DirectedEndpoint;
-use crate::transportation::{prepare_driveway_mouth, Sweep};
+use crate::transportation::{prepare_surface_driveway_mouth, Sweep};
 use crate::world_command::Rejection;
 use geom::{
     BoldLine, Intersect, LinearColor, PolyLine, Polygon, Shape, Transform, Vec2, Vec3, OBB,
@@ -21,7 +21,9 @@ const STALL_DEPTH: f32 = 5.0;
 const STALL_CENTER: f32 = DEPTH - STALL_DEPTH * 0.5 - 0.5;
 /// How far the straight front edge may stand back from the curb of a bending road, about the
 /// width of the sidewalk it leaves bare.
-const MAX_FRONT_GAP: f32 = 3.0;
+// A wide lot uses a straight tangent and a short apron back to the curved curb.
+const MAX_FRONT_GAP: f32 = 14.0;
+const MAX_CURB_APRON: f32 = 15.5;
 /// How far geometry may drift when a road edit moves a lot's curb anchors along their roads.
 pub(in crate::map) const RESTORE_TOLERANCE: f32 = 0.05;
 /// How far a front edge may reach into the carriageway before the lot stands back from the curb.
@@ -130,7 +132,7 @@ pub enum LotFault {
     Slope,
     /// Part of the paving or its approach is under water.
     Water,
-    /// The front edge does not follow a straight stretch of the road.
+    /// The lot needs more room between the curb and its frontage.
     Frontage,
     /// No entrance is chosen, or a chosen one is not on the lot's frontage with room for a driveway.
     Entrance,
@@ -458,7 +460,7 @@ pub fn lot_footprint(map: &Map, frame: LotFrame, width_blocks: u8) -> Option<Lot
         return Some(pad_at_curb);
     };
     // On the inside of a bend the road's carriageway reaches into the straight front edge. Stand
-    // the lot back from the curb by that much, as far as the sidewalk allows.
+    // the lot back from the curb by that much, within reach of its entrance apron.
     let road = map.get(anchor.road)?;
     let mut standoff = 0.0;
     let mut placed = pad_at_curb;
@@ -475,6 +477,37 @@ pub fn lot_footprint(map: &Map, frame: LotFrame, width_blocks: u8) -> Option<Lot
             return Some(pad_at_curb);
         }
         placed = pad(front + (outward * standoff).z0());
+    }
+    if standoff > 0.0 {
+        // Preserve the original placement wherever it already clears the carriageway.
+        // On sharper bends a sampled edge can clear while its segment still clips the road.
+        let carriageway = road.boldline();
+        let overlaps = |pad: LotFootprint| {
+            let hits = |block: OBB| {
+                carriageway.intersects(&Polygon::from(block.expand(-0.025).corners.as_slice()))
+            };
+            if pad.painted.is_some() {
+                pad.blocks().any(hits)
+            } else {
+                hits(pad.shape)
+            }
+        };
+        if overlaps(placed) {
+            let mut first = standoff;
+            let mut last = MAX_FRONT_GAP;
+            let at = |distance: f32| pad(front + (outward * distance).z0());
+            if !overlaps(at(last)) {
+                for _ in 0..7 {
+                    let middle = (first + last) * 0.5;
+                    if overlaps(at(middle)) {
+                        first = middle;
+                    } else {
+                        last = middle;
+                    }
+                }
+                placed = at(last);
+            }
+        }
     }
     Some(placed)
 }
@@ -497,7 +530,8 @@ fn mouth_edge(map: &Map, footprint: LotFootprint, anchor: CurbAnchor) -> Option<
     let at = footprint.local(edge);
     let half_width = footprint.width * 0.5;
     let fits = if outward.dot(footprint.outward) >= 0.98 {
-        at.x.abs() <= half_width - 3.0 && (-6.0..=0.12).contains(&at.y)
+        let apron = if footprint.grid { MAX_FRONT_GAP } else { 6.0 };
+        at.x.abs() <= half_width - 3.0 && (-apron..=0.12).contains(&at.y)
     } else if outward.dot(-footprint.outward) >= 0.98 {
         at.x.abs() <= half_width - 3.0
             && (footprint.depth - 0.12..=footprint.depth + 6.0).contains(&at.y)
@@ -527,7 +561,7 @@ pub fn lot_mouth_fault(map: &Map, footprint: LotFootprint, anchor: CurbAnchor) -
 
 fn lot_mouth(map: &Map, footprint: LotFootprint, anchor: CurbAnchor) -> Result<Vec3, LotFault> {
     let (edge, _) = mouth_edge(map, footprint, anchor).ok_or(LotFault::Entrance)?;
-    prepare_driveway_mouth(map, anchor).map_err(|_| LotFault::EntranceBlocked)?;
+    prepare_surface_driveway_mouth(map, anchor).map_err(|_| LotFault::EntranceBlocked)?;
     Ok(edge)
 }
 
@@ -537,7 +571,7 @@ pub fn lot_gate_position(
     endpoint: PathEndpoint,
 ) -> Option<Vec3> {
     let mut work = crate::map::MAX_WATER_BATCH_WORK;
-    checked_gate_position(map, footprint, endpoint, None, &mut work).ok()
+    checked_gate_position(map, footprint, endpoint, None, &mut |_| false, &mut work).ok()
 }
 
 fn spend_geometry_work(work: &mut usize, units: usize) -> Result<(), Rejection> {
@@ -563,6 +597,7 @@ fn checked_gate_position(
     footprint: LotFootprint,
     endpoint: PathEndpoint,
     own: Option<BuildingID>,
+    clear: &mut impl FnMut(BuildingID) -> bool,
     work: &mut usize,
 ) -> Result<Vec3, Rejection> {
     let point = match endpoint {
@@ -581,11 +616,16 @@ fn checked_gate_position(
         at.x.clamp(-footprint.width * 0.5, footprint.width * 0.5),
         at.y.clamp(0.0, footprint.depth),
     );
-    if nearest.distance2(at) > 6.0_f32.powi(2) {
+    let max_gap = if footprint.grid && matches!(endpoint, PathEndpoint::Sidewalk(_)) && at.y < 0.0 {
+        MAX_CURB_APRON
+    } else {
+        6.0
+    };
+    if nearest.distance2(at) > max_gap.powi(2) {
         return Err(LotFault::Gate.into());
     }
     let corridor = footprint.pedestrian_corridor(point.xy());
-    if corridor.axis()[1].mag() > 6.01 {
+    if corridor.axis()[1].mag() > max_gap + 0.01 {
         return Err(LotFault::Gate.into());
     }
     authorize_surface_pad(map, &corridor.corners, work)?;
@@ -615,7 +655,7 @@ fn checked_gate_position(
                 pad.map_or_else(
                     || building.obb.intersects(&corridor),
                     |pad| pad.blocks().any(|block| block.intersects(&corridor)),
-                )
+                ) && !clear(id)
             }
             _ => false,
         };
@@ -670,6 +710,7 @@ fn surface_sweep_clear(
     own: Option<BuildingID>,
     mouth: Mouth,
     sweep: &Sweep,
+    clear: &mut impl FnMut(BuildingID) -> bool,
     work: &mut usize,
 ) -> Result<(), Rejection> {
     let footprint = BoldLine::new(
@@ -700,7 +741,9 @@ fn surface_sweep_clear(
                         || footprint.intersects(&building.obb),
                         |pad| pad.blocks().any(|block| footprint.intersects(&block)),
                     )
-                    .then_some(Rejection::BuildingOverlap)
+                    .then(|| !clear(id))
+                    .filter(|&blocked| blocked)
+                    .map(|_| Rejection::BuildingOverlap)
             }
             ProjectKind::Road(id) if id != mouth.spec.at.road => {
                 let road = &map.roads()[id];
@@ -963,6 +1006,17 @@ pub(in crate::map) fn prepare_surface_layout(
     own: Option<BuildingID>,
     work: &mut usize,
 ) -> Result<ParkingLayout, Rejection> {
+    prepare_surface_layout_with_clearance(map, draft, pad, own, &mut |_| false, work)
+}
+
+pub(in crate::map) fn prepare_surface_layout_with_clearance(
+    map: &Map,
+    draft: SurfaceLotDraft,
+    pad: LotFootprint,
+    own: Option<BuildingID>,
+    clear: &mut impl FnMut(BuildingID) -> bool,
+    work: &mut usize,
+) -> Result<ParkingLayout, Rejection> {
     crate::map::spend_water_work(
         work,
         1_024 * usize::from(draft.width_blocks) * usize::from(draft.frame.depth_blocks()),
@@ -993,7 +1047,7 @@ pub(in crate::map) fn prepare_surface_layout(
             return Err(LotFault::EntrancesClose.into());
         }
         let (_, approach, release, from, to, _, _) =
-            prepare_driveway_mouth(map, spec.at).map_err(|_| LotFault::EntranceBlocked)?;
+            prepare_surface_driveway_mouth(map, spec.at).map_err(|_| LotFault::EntranceBlocked)?;
         mouths.push(Mouth {
             spec,
             edge,
@@ -1017,7 +1071,7 @@ pub(in crate::map) fn prepare_surface_layout(
     // Validate the revision even when the selected sidewalk's point still looks the same.
     map.path_endpoint_position(gate)
         .ok_or(Rejection::StaleRoadEdit)?;
-    let door = checked_gate_position(map, pad, gate, own, work)?;
+    let door = checked_gate_position(map, pad, gate, own, clear, work)?;
     let gate_bounds = pad.pedestrian_corridor(door.xy()).bbox();
     let mut paths = Vec::new();
     let mut slots = Vec::new();
@@ -1060,7 +1114,7 @@ pub(in crate::map) fn prepare_surface_layout(
                 }
                 authorize_surface_pad(map, &clearance.corners, work)?;
             }
-            surface_sweep_clear(map, own, mouth, sweep, work)?;
+            surface_sweep_clear(map, own, mouth, sweep, clear, work)?;
             let envelope = sweep.bounds();
             bounds.ll = bounds.ll.min(envelope.ll);
             bounds.ur = bounds.ur.max(envelope.ur);

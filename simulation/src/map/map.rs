@@ -138,6 +138,22 @@ pub(crate) struct PreparedSpecialBuilding {
     surface: Option<super::building_parking::SurfaceGeometry>,
 }
 
+impl PreparedSpecialBuilding {
+    pub(crate) fn surface_pad(&self) -> Option<super::building_parking::LotFootprint> {
+        self.surface.as_ref().map(|surface| surface.pad)
+    }
+
+    pub(crate) fn vacant_lots(&self) -> impl Iterator<Item = LotID> + '_ {
+        self.cleared_lots
+            .iter()
+            .flatten()
+            .filter_map(|project| match project {
+                ProjectKind::Lot(id) => Some(*id),
+                _ => None,
+            })
+    }
+}
+
 /// Map-side placement validated against a specific live lot and frontage.
 pub(crate) struct PreparedGrowable {
     lot: LotID,
@@ -1048,6 +1064,165 @@ impl Map {
             None
         };
         Ok((next, preview))
+    }
+
+    pub(crate) fn stage_roundabout_clearance(
+        &self,
+        id: IntersectionID,
+        preview: &super::JunctionPlacementPreview,
+        remaining: &mut usize,
+    ) -> Result<
+        (geom::Polygon, crate::world_command::PlacementClearance),
+        crate::world_command::Rejection,
+    > {
+        use crate::world_command::{PlacementClearance, Rejection};
+        use geom::{Intersect, Shape};
+
+        let target = &self.intersections[id];
+        let polygon: geom::Polygon = preview
+            .outlines
+            .iter()
+            .map(|outline| {
+                outline
+                    .iter()
+                    .map(|pos| pos.xy())
+                    .collect::<geom::Polygon>()
+            })
+            .find(|outline| outline.contains(target.pos.xy()))
+            .ok_or(Rejection::WaterConnection(
+                ConnectionError::RoundaboutGeometry,
+            ))?;
+        let bounds = polygon.bbox();
+        self.spatial_map
+            .reserve_construction_query(bounds, remaining)
+            .map_err(|error| Rejection::water_connection_error(error.into()))?;
+        let same_level = |z: f32| (target.pos.z - z).abs() <= 2.5;
+        let touches = |other: &geom::Polygon| {
+            polygon.intersects(other) || polygon.segments().any(|a|
+                other.segments().any(|b| a.intersects(&b)))
+        };
+        let mut clearance = PlacementClearance::default();
+        for hit in self
+            .spatial_map
+            .construction_candidates(bounds, ProjectFilter::ALL)
+        {
+            match hit {
+                ProjectKind::Intersection(other)
+                    if other != id && same_level(self.intersections[other].pos.z) =>
+                {
+                    let joint = &self.intersections[other];
+                    let mut work = WaterTopologyWork::new();
+                    work.remaining = *remaining;
+                    let outline = super::junction_outline(joint, &self.roads, &mut work.geometry())
+                        .map_err(Rejection::water_connection_error)?;
+                    *remaining = work.remaining;
+                    spend_water_work(
+                        remaining,
+                        polygon.len().saturating_mul(outline.len().max(1)),
+                    )
+                    .map_err(|error| Rejection::water_connection_error(error.into()))?;
+                    let overlaps = if outline.len() >= 3 {
+                        touches(&outline)
+                    } else {
+                        polygon.intersects(&joint.bcircle())
+                    };
+                    if overlaps {
+                        let direction = (joint.pos - target.pos)
+                            .xy()
+                            .try_normalize()
+                            .unwrap_or(Vec2::X);
+                        let reach = polygon
+                            .iter()
+                            .map(|&point| point.dot(direction))
+                            .fold(f32::NEG_INFINITY, f32::max);
+                        let edge = if outline.len() >= 3 {
+                            outline
+                                .iter()
+                                .map(|&point| point.dot(direction))
+                                .fold(f32::INFINITY, f32::min)
+                        } else {
+                            joint.pos.xy().dot(direction) - joint.bcircle().radius
+                        };
+                        return Err(Rejection::WaterConnection(
+                            ConnectionError::RoundaboutNearbyJunction(
+                                (reach - edge).ceil().max(1.0) as u16,
+                            ),
+                        ));
+                    }
+                }
+                ProjectKind::Road(road) if !target.roads.contains(&road) => {
+                    let road = &self.roads[road];
+                    spend_water_work(remaining, road.points().len().saturating_mul(polygon.len()))
+                        .map_err(|error| Rejection::water_connection_error(error.into()))?;
+                    if same_level(road.points().project_2d(target.pos.xy()).z)
+                        && road.boldline().intersects(&polygon)
+                    {
+                        return Err(Rejection::WaterConnection(
+                            ConnectionError::RoundaboutRoadOverlap,
+                        ));
+                    }
+                }
+                ProjectKind::Building(site) => {
+                    let building = &self.buildings[site];
+                    if !same_level(building.door_pos.z) {
+                        continue;
+                    }
+                    let pad = self.surface_lot_footprint(site);
+                    spend_water_work(
+                        remaining,
+                        polygon.len()
+                            * (pad.map_or(4, |pad| 4 * pad.blocks().count())
+                                + building.zone.as_ref().map_or(0, |zone| zone.poly.len())),
+                    )
+                    .map_err(|error| Rejection::water_connection_error(error.into()))?;
+                    if pad.map_or_else(
+                        || polygon.intersects(&building.obb),
+                        |pad| pad.blocks().any(|block| polygon.intersects(&block)),
+                    ) || building
+                        .zone
+                        .as_ref()
+                        .is_some_and(|zone| touches(&zone.poly))
+                    {
+                        clearance.buildings.insert(site);
+                    }
+                }
+                ProjectKind::Lot(lot) => {
+                    spend_water_work(remaining, polygon.len() * 4)
+                        .map_err(|error| Rejection::water_connection_error(error.into()))?;
+                    if polygon.intersects(&self.lots[lot].shape) {
+                        clearance.vacant_lots.insert(lot);
+                    }
+                }
+                _ => {}
+            }
+        }
+        clearance.trees = self.construction_trees(&polygon, remaining)?;
+        Ok((polygon, clearance))
+    }
+
+    pub(crate) fn refresh_lot_clearance(&self, prepared: &mut PreparedSpecialBuilding) {
+        use geom::Intersect;
+        let Some(pad) = prepared.surface_pad() else {
+            return;
+        };
+        prepared.cleared_lots = Some(
+            self.spatial_map
+                .query(pad.shape, ProjectFilter::LOT)
+                .filter(|kind| {
+                    matches!(kind, ProjectKind::Lot(id) if pad.blocks()
+                .any(|block| block.expand(-0.025).intersects(&self.lots[*id].shape)))
+                })
+                .collect(),
+        );
+    }
+
+    pub(crate) fn clear_roundabout_site(&mut self, polygon: &geom::Polygon) {
+        use geom::{Intersect, Shape};
+        let lots = self.spatial_map.construction_candidates(polygon.bbox(), ProjectFilter::LOT)
+            .filter(|kind| matches!(kind, ProjectKind::Lot(id) if polygon.intersects(&self.lots[*id].shape)))
+            .collect();
+        self.clean_lots_inner(lots);
+        self.clear_construction_trees(polygon);
     }
 
     pub fn remove_intersection(&mut self, src: IntersectionID) {
@@ -2400,6 +2575,7 @@ impl Map {
         Ok((prepared, parking))
     }
 
+    #[cfg(test)]
     pub(crate) fn prepare_surface_lot(
         &self,
         draft: super::building_parking::SurfaceLotDraft,
@@ -2412,8 +2588,26 @@ impl Map {
         ),
         crate::world_command::Rejection,
     > {
+        self.prepare_surface_lot_placement(draft, false, remaining)
+            .map(|(building, layout, quote, _)| (building, layout, quote))
+    }
+
+    pub(crate) fn prepare_surface_lot_placement(
+        &self,
+        draft: super::building_parking::SurfaceLotDraft,
+        force: bool,
+        remaining: &mut usize,
+    ) -> Result<
+        (
+            PreparedSpecialBuilding,
+            super::building_parking::ParkingLayout,
+            u64,
+            BTreeSet<BuildingID>,
+        ),
+        crate::world_command::Rejection,
+    > {
         use super::building_parking::{
-            lot_footprint, prepare_surface_layout, LotFault, MAX_WIDTH_BLOCKS,
+            lot_footprint, prepare_surface_layout_with_clearance, LotFault, MAX_WIDTH_BLOCKS,
         };
         use super::special_placement::PlacementError;
         use crate::world_command::Rejection;
@@ -2455,7 +2649,7 @@ impl Map {
                     self.get(id).map_or(1, |joint| 128 * joint.roads.len())
                 }
                 ProjectKind::Building(id) => {
-                    if self.get(id).is_some_and(|building| {
+                    if !force && self.get(id).is_some_and(|building| {
                         matches!(building.kind, BuildingKind::ParkingLot { .. })
                             && self
                                 .surface_lot_footprint(id)
@@ -2469,18 +2663,31 @@ impl Map {
             };
             charge(remaining, work)?;
         }
+        let mut clearing = BTreeSet::new();
+        let mut clear = |id| {
+            if force {
+                clearing.insert(id);
+            }
+            force
+        };
         // Test the occupied blocks individually so an unpainted recess remains buildable.
         let mut validate = |shape: OBB| {
             self.spatial_map
                 .reserve_construction_query(shape.bbox().expand(24.0), remaining)
                 .map_err(|_| Rejection::WaterWorkLimit)?;
-            match super::special_placement::placement_overlap(self, road, shape.expand(-0.025)) {
+            let footprint = shape.expand(-0.025);
+            match super::special_placement::infrastructure_overlap(self, road, footprint) {
                 None => (),
                 Some(PlacementError::IntersectionOverlap) => return Err(LotFault::Junction.into()),
-                Some(_) if self.building_overlaps(shape.expand(-0.025)) => {
-                    return Err(Rejection::BuildingOverlap)
-                }
                 Some(_) => return Err(LotFault::Road.into()),
+            }
+            if self.service_apron_overlaps(&footprint) {
+                return Err(Rejection::BuildingOverlap);
+            }
+            for id in self.building_overlaps_at(footprint) {
+                if !clear(id) {
+                    return Err(Rejection::BuildingOverlap);
+                }
             }
             self.authorize_new_building(
                 &shape,
@@ -2490,7 +2697,9 @@ impl Map {
                 None,
                 Some(primary.road),
             )?;
-            if self.surface_access_obstructed_by(shape) {
+            if self.surface_lot_count != 0
+                && self.surface_access_blockers(shape).any(|id| !clear(id))
+            {
                 return Err(Rejection::BusyConflict);
             }
             Ok(())
@@ -2503,7 +2712,8 @@ impl Map {
         } else {
             validate(pad.shape)?;
         }
-        let layout = prepare_surface_layout(self, draft, pad, None, remaining)?;
+        let layout =
+            prepare_surface_layout_with_clearance(self, draft, pad, None, &mut clear, remaining)?;
         self.spatial_map
             .reserve_lot_query(pad.shape.bbox(), 8, 1, 0, remaining)
             .map_err(|_| Rejection::WaterWorkLimit)?;
@@ -2553,7 +2763,7 @@ impl Map {
             draft.cost().inner(),
             self.environment.water_revision(),
         ));
-        Ok((prepared, layout, quote))
+        Ok((prepared, layout, quote, clearing))
     }
 
     pub(crate) fn commit_special_building(
@@ -2597,6 +2807,7 @@ impl Map {
                 })
                 .collect();
             parcels.sort_unstable_by_key(|&(id, _)| id);
+            parcels.truncate(MAX_SURFACE_FRONTAGE);
             if !parcels.is_empty() {
                 self.surface_lots.origins.insert(
                     id,
@@ -3949,7 +4160,44 @@ impl Map {
         Some(rid)
     }
 
-    fn clear_construction_trees(&mut self, shape: impl geom::Intersect<Vec2>) {
+    pub(crate) fn construction_trees(
+        &self,
+        shape: impl geom::Intersect<Vec2>,
+        remaining: &mut usize,
+    ) -> Result<Vec<Vec2>, crate::world_command::Rejection> {
+        use crate::world_command::Rejection;
+        let bounds = shape.bbox();
+        let mut trees = Vec::new();
+        let mut over_limit = false;
+        self.environment
+            .trees
+            .query_aabb_visitor(bounds.ll, bounds.ur, |(_, point)| {
+                if spend_water_work(remaining, 1).is_err() {
+                    over_limit = true;
+                } else if shape.intersects(&point) && self.can_clear_construction_tree(point) {
+                    trees.push(point);
+                }
+            });
+        if over_limit {
+            return Err(Rejection::WaterWorkLimit);
+        }
+        trees.sort_unstable_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+        Ok(trees)
+    }
+
+    fn can_clear_construction_tree(&self, point: Vec2) -> bool {
+        self.land_ownership.check_point(point).is_ok()
+            && (!self.land_ownership.is_tiled()
+                || !self
+                    .spatial_map
+                    .query(
+                        point,
+                        ProjectFilter::ROAD | ProjectFilter::INTER | ProjectFilter::BUILDING,
+                    )
+                    .any(|object| self.land_ownership.is_protected(object)))
+    }
+
+    pub(crate) fn clear_construction_trees(&mut self, shape: impl geom::Intersect<Vec2>) {
         let land = &self.land_ownership;
         let spatial = &self.spatial_map;
         self.environment.remove_trees_near_filtered(
@@ -4160,14 +4408,15 @@ impl Map {
     }
 
     pub(crate) fn surface_access_obstructed_by(&self, footprint: OBB) -> bool {
+        self.surface_lot_count != 0 && self.surface_access_blockers(footprint).next().is_some()
+    }
+
+    fn surface_access_blockers(&self, footprint: OBB) -> impl Iterator<Item = BuildingID> + '_ {
         use geom::{Intersect, Shape};
-        if self.surface_lot_count == 0 {
-            return false;
-        }
         self.spatial_map
             .construction_candidates(footprint.bbox().expand(24.0), ProjectFilter::BUILDING)
             .filter_map(|kind| kind.as_building())
-            .any(|id| {
+            .filter(move |&id| {
                 let building = &self.buildings[id];
                 if !matches!(building.kind, BuildingKind::ParkingLot { .. }) {
                     return false;
@@ -4189,15 +4438,18 @@ impl Map {
     }
 
     pub fn building_overlaps(&self, obb: OBB) -> bool {
+        self.building_overlaps_at(obb).next().is_some() || self.service_apron_overlaps(&obb)
+    }
+
+    fn building_overlaps_at(&self, obb: OBB) -> impl Iterator<Item = BuildingID> + '_ {
         use geom::Intersect;
         self.spatial_map
             .query(obb, ProjectFilter::BUILDING)
             .filter_map(|kind| kind.as_building())
-            .any(|id| {
+            .filter(move |&id| {
                 self.surface_lot_footprint(id)
                     .is_none_or(|pad| pad.blocks().any(|block| block.intersects(&obb)))
             })
-            || self.service_apron_overlaps(&obb)
     }
 
     pub(crate) fn service_apron_overlaps(&self, shape: &OBB) -> bool {

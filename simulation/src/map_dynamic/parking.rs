@@ -98,6 +98,10 @@ impl ParkingManagement {
         self.masked_spots.contains_key(&spot)
     }
 
+    pub(crate) fn is_service_reserved(&self, spot: ParkingSpotID) -> bool {
+        self.service_spots.contains_key(&spot)
+    }
+
     pub(crate) fn is_unreserved(&self, spot: ParkingSpotID) -> bool {
         !self.reserved_spots.contains(&spot) && !self.service_spots.contains_key(&spot)
     }

@@ -113,7 +113,7 @@ pub fn roadedit_properties(uiw: &UiWorld, sim: &Simulation) {
                     let default = RoundaboutPolicy::default();
                     Some(RoundaboutPolicy {
                         radius: minimum
-                            .map_or(default.radius, |minimum| default.radius.max(minimum)),
+                            .unwrap_or(default.radius),
                     })
                 } else {
                     None
@@ -142,15 +142,29 @@ pub fn roadedit_properties(uiw: &UiWorld, sim: &Simulation) {
             minrow(8.0, || {
                 let message = match placement {
                     Ok(preview) => {
-                        let radius = preview
-                            .topology
-                            .junctions
-                            .iter()
-                            .find(|j| j.existing == Some(v.id))
-                            .and_then(|j| j.roundabout_radius);
+                        let radius = preview.junction_placement.as_ref().and_then(|placement| {
+                            placement
+                                .topology
+                                .junctions
+                                .iter()
+                                .find(|j| j.existing == Some(v.id))
+                                .and_then(|j| j.roundabout_radius)
+                        });
                         radius.map_or_else(
                             || "Ordinary junction · No construction charge".into(),
-                            |r| format!("Roundabout · {r:.1} m radius · No construction charge"),
+                            |r| {
+                                format!(
+                                    "Roundabout · {r:.1} m radius · {}",
+                                    if state.force_placement {
+                                        crate::gui::notifications::placement_clearance_message(
+                                            &preview.clearance,
+                                            preview.cost,
+                                        )
+                                    } else {
+                                        format!("Total {}", preview.cost)
+                                    }
+                                )
+                            },
                         )
                     }
                     Err(reason) => crate::gui::notifications::command_message(
@@ -159,7 +173,12 @@ pub fn roadedit_properties(uiw: &UiWorld, sim: &Simulation) {
                     )
                     .into_owned(),
                 };
-                textc(on_secondary_container(), message);
+                let color = if state.force_placement {
+                    goryak::error()
+                } else {
+                    on_secondary_container()
+                };
+                textc(color, message);
                 if (placement.is_ok()
                     || matches!(
                         placement,

@@ -170,33 +170,30 @@ pub(crate) fn reanchor_parked(sim: &mut Simulation, vehicle: VehicleID) {
     let VehicleState::Parked(old) = &v.vehicle.state else {
         return;
     };
-    if old.exists(&sim.map().parking) {
+    let unchanged = sim
+        .map()
+        .parking
+        .get(old.id())
+        .map(|bay| bay.trans)
+        .filter(|_| !sim.read::<ParkingManagement>().is_masked(old.id()));
+    if let Some(at) = unchanged {
+        sim.world.vehicles[vehicle].trans = at;
         return;
     }
     let (trans, width) = (v.trans, v.vehicle.kind.width());
+    let masked = sim.read::<ParkingManagement>().is_masked(old.id());
     let new_spot = {
         let map = sim.map();
-        let mut parking = sim.write::<ParkingManagement>();
-        parking
-            .reserve_near_radius(trans.pos, &map, REANCHOR_RADIUS)
-            .ok()
-            .and_then(|spot| {
-                let at = spot.get(&map.parking).map(|data| data.trans)?;
-                // Stay on the same curb: facing the same way, in the same line of bays.
-                let dir = trans.dir.xy().normalize();
-                let delta = at.pos.xy() - trans.pos.xy();
-                let lateral = (delta.x * dir.y - delta.y * dir.x).abs();
-                if at.dir.xy().normalize().dot(dir) >= 0.9 && lateral <= 1.5 {
-                    Some((spot, at))
-                } else {
-                    parking.free(spot);
-                    None
-                }
-            })
+        reserve_replacement_bay(&map, &mut sim.write::<ParkingManagement>(), trans, !masked)
+    };
+    let release_pose = if new_spot.is_none() && masked {
+        edit_release_pose(sim, trans, width, None)
+    } else {
+        trans
     };
     let released = new_spot
         .is_none()
-        .then(|| put_vehicle_in_transport_grid(sim, width, trans));
+        .then(|| put_vehicle_in_transport_grid(sim, width, release_pose));
     let v = unwrap_ret!(sim.world.vehicles.get_mut(vehicle));
     let previous = std::mem::replace(&mut v.vehicle.state, VehicleState::Driving);
     if let VehicleState::Parked(old) = previous {
@@ -207,6 +204,246 @@ pub(crate) fn reanchor_parked(sim: &mut Simulation, vehicle: VehicleID) {
         v.trans = at;
     }
     v.collider = released;
+    if released.is_some() {
+        v.trans = release_pose;
+    }
+}
+
+fn reserve_replacement_bay(
+    map: &crate::map::Map,
+    parking: &mut ParkingManagement,
+    trans: Transform,
+    same_curb: bool,
+) -> Option<(SpotReservation, Transform)> {
+    use crate::map::{LaneKind, ProjectFilter, ProjectKind};
+    use ordered_float::OrderedFloat;
+
+    let near = trans.pos;
+    let bay = map
+        .spatial_map()
+        .query_around(near.xy(), REANCHOR_RADIUS, ProjectFilter::ROAD)
+        .filter_map(|project| match project {
+            ProjectKind::Road(id) => map.get(id),
+            _ => None,
+        })
+        .flat_map(|road| road.lanes_iter())
+        .filter(|&(_, kind)| kind == LaneKind::Parking)
+        .filter_map(|(lane, _)| map.parking.closest_spots(lane, near))
+        .flatten()
+        .filter_map(|id| {
+            let at = map.parking.get(id)?.trans;
+            let delta = at.pos.xy() - near.xy();
+            let dir = trans.dir.xy().normalize();
+            let aligned = (delta.x * dir.y - delta.y * dir.x).abs() <= 1.5
+                && at.dir.xy().normalize().dot(dir) >= 0.9;
+            let distance = at.pos.distance2(near);
+            ((!same_curb || aligned) && distance <= REANCHOR_RADIUS.powi(2)
+                && (at.pos.z - near.z).abs() <= 2.0
+                && parking.is_spot_free(id))
+            .then_some((OrderedFloat(distance), id, at))
+        })
+        .min_by_key(|&(distance, id, _)| (distance, id));
+    let (_, id, at) = bay?;
+    Some((parking.reserve_exact(id)?, at))
+}
+
+pub(crate) fn edit_lane_pose(
+    map: &crate::map::Map,
+    grid: &TransportGrid,
+    trans: Transform,
+    kind: crate::map::LaneKind,
+    radius: f32,
+    own: Option<Transporter>,
+) -> Option<Transform> {
+    let lane = &map.lanes()[map.nearest_lane(trans.pos, kind, None)?];
+    let (near, segment) = lane.points.project_segment(trans.pos);
+    let at = segment.checked_sub(1).map_or(0.0, |before| {
+        lane.points
+            .segments()
+            .take(before)
+            .map(|part| part.src.distance(part.dst))
+            .sum::<f32>()
+            + lane.points[before].distance(near)
+    });
+    let end = lane.points.length();
+    let spacing = 2.0 * radius + 0.5;
+    for offset in [0.0, 1.0, -1.0, 2.0, -2.0, 3.0, -3.0, 4.0, -4.0] {
+        let (pos, dir) = lane
+            .points
+            .point_dir_along((at + offset * spacing).clamp(0.0, end));
+        let occupied = grid
+            .query_around(pos.xy(), radius + 5.0)
+            .any(|(handle, point)| {
+                own.is_none_or(|own| own.0 != handle)
+                    && grid.get(handle).is_some_and(|(_, state)| {
+                        (pos.z - state.height).abs() <= 2.0
+                            && point.distance2(pos.xy()) < (radius + state.radius).powi(2)
+                    })
+            });
+        if !occupied {
+            return Some(Transform::new_dir(pos, dir));
+        }
+    }
+    None
+}
+
+fn edit_release_pose(
+    sim: &Simulation,
+    trans: Transform,
+    width: f32,
+    own: Option<Transporter>,
+) -> Transform {
+    edit_lane_pose(
+        &sim.map(),
+        &sim.read::<TransportGrid>(),
+        trans,
+        crate::map::LaneKind::Driving,
+        width * 0.5,
+        own,
+    )
+    .unwrap_or(trans)
+}
+
+pub(crate) fn move_vehicle_to_lane(sim: &mut Simulation, car: VehicleID) {
+    let Some(vehicle) = sim.world.vehicles.get(car) else {
+        return;
+    };
+    if vehicle.vehicle.state.is_parked() {
+        return;
+    }
+    let at = edit_release_pose(
+        sim,
+        vehicle.trans,
+        vehicle.vehicle.kind.width(),
+        vehicle.collider,
+    );
+    let vehicle = &mut sim.world.vehicles[car];
+    cancel_curb_manoeuvre(vehicle, &mut sim.resources.write::<ParkingManagement>());
+    vehicle.trans = at;
+    vehicle.speed.0 = 0.0;
+    vehicle.it = Itinerary::NONE;
+    if let Some(collider) = vehicle.collider {
+        let mut grid = sim.resources.write::<TransportGrid>();
+        grid.set_position(collider.0, at.pos.xy());
+        if let Some((_, state)) = grid.get_mut(collider.0) {
+            state.dir = at.dir.xy();
+            state.height = at.pos.z;
+            state.speed = 0.0;
+        }
+        grid.maintain_deterministic();
+    }
+}
+
+fn cancel_curb_manoeuvre(vehicle: &mut VehicleEnt, parking: &mut ParkingManagement) {
+    match std::mem::replace(&mut vehicle.vehicle.state, VehicleState::Driving) {
+        VehicleState::RoadToPark(_, _, spot) | VehicleState::ReturningToDepot { spot, .. } => {
+            parking.free(spot);
+        }
+        state => vehicle.vehicle.state = state,
+    }
+}
+
+/// Release ordinary parking users before clearing their facility or changing its access.
+pub(crate) fn evacuate_site_parking(sim: &mut Simulation, site: crate::map::BuildingID) {
+    let actors = sim
+        .write::<DrivewayTraffic>()
+        .properties
+        .evacuate_site(site);
+    for (id, driver, was_stored) in actors {
+        if let Some(car) = sim.world.vehicles.get(id) {
+            let at_driveway = car.it.driveway_phase().is_some();
+            if was_stored || at_driveway {
+                let (trans, width, collider) = (car.trans, car.vehicle.kind.width(), car.collider);
+                let bay = {
+                    let map = sim.map();
+                    reserve_replacement_bay(&map, &mut sim.write::<ParkingManagement>(), trans, false)
+                };
+                if let Some((spot, at)) = bay {
+                    if let Some(collider) = collider {
+                        sim.write::<TransportGrid>().remove_maintain(collider.0);
+                    }
+                    let actor = &mut sim.world.vehicles[id];
+                    actor.vehicle.state = VehicleState::Parked(spot);
+                    actor.trans = at;
+                    actor.collider = None;
+                } else {
+                    let at = edit_release_pose(sim, trans, width, collider);
+                    let collider = match collider {
+                        Some(collider) => {
+                            let mut grid = sim.write::<TransportGrid>();
+                            grid.set_position(collider.0, at.pos.xy());
+                            if let Some((_, state)) = grid.get_mut(collider.0) {
+                                state.dir = at.dir.xy();
+                                state.height = at.pos.z;
+                                state.speed = 0.0;
+                            }
+                            collider
+                        }
+                        None => put_vehicle_in_transport_grid(sim, width, at),
+                    };
+                    let actor = &mut sim.world.vehicles[id];
+                    actor.vehicle.state = VehicleState::Driving;
+                    actor.trans = at;
+                    actor.collider = Some(collider);
+                }
+                sim.world.vehicles[id].speed.0 = 0.0;
+            }
+            sim.world.vehicles[id].it = Itinerary::NONE;
+        }
+        let parking = &mut sim.resources.write::<ParkingManagement>();
+        sim.world
+            .edit_human(driver, |human| human.router.cancel_route(parking));
+    }
+}
+
+/// Reconcile curb reservations before a player edit can be saved or another edit can quote them.
+pub(crate) fn reanchor_curb_parking(sim: &mut Simulation) {
+    let (parked, approaching, reserved) = {
+        let map = sim.map();
+        let parking = sim.read::<ParkingManagement>();
+        let unavailable = |id| !map.parking.contains(id) || parking.is_masked(id);
+        let mut parked = Vec::new();
+        let mut approaching = Vec::new();
+        for (id, car) in sim.world.vehicles.iter() {
+            match &car.vehicle.state {
+                VehicleState::Parked(spot)
+                    if unavailable(spot.id())
+                        || spot
+                            .get(&map.parking)
+                            .is_some_and(|bay| bay.trans != car.trans) =>
+                {
+                    parked.push(id)
+                }
+                VehicleState::RoadToPark(_, _, spot) | VehicleState::ReturningToDepot { spot, .. }
+                    if unavailable(spot.id()) => {
+                    approaching.push(id)
+                }
+                _ => {}
+            }
+        }
+        let reserved = sim
+            .world
+            .humans
+            .iter()
+            .filter_map(|(id, human)| human.router.has_reserved_spot(unavailable).then_some(id))
+            .collect::<Vec<_>>();
+        (parked, approaching, reserved)
+    };
+    let mut parked = parked;
+    parked.sort_unstable();
+    for id in parked {
+        reanchor_parked(sim, id);
+    }
+    for id in approaching {
+        let actor = &mut sim.world.vehicles[id];
+        cancel_curb_manoeuvre(actor, &mut sim.resources.write::<ParkingManagement>());
+        actor.it = Itinerary::NONE;
+    }
+    let parking = &mut sim.resources.write::<ParkingManagement>();
+    for id in reserved {
+        sim.world
+            .edit_human(id, |human| human.router.cancel_route(parking));
+    }
 }
 
 pub fn spawn_parked_vehicle(
@@ -672,21 +909,35 @@ mod pathpark_driveway {
         footprint: AABB,
     }
 
+    type DrivewayMouth = (
+        Vec3,
+        DirectedEndpoint,
+        DirectedEndpoint,
+        Transform,
+        Transform,
+        Vec2,
+        Vec2,
+    );
+
     pub(crate) fn prepare_driveway_mouth(
         map: &Map,
         anchor: CurbAnchor,
-    ) -> Result<
-        (
-            Vec3,
-            DirectedEndpoint,
-            DirectedEndpoint,
-            Transform,
-            Transform,
-            Vec2,
-            Vec2,
-        ),
-        DrivewayError,
-    > {
+    ) -> Result<DrivewayMouth, DrivewayError> {
+        driveway_mouth(map, anchor, 0.99)
+    }
+
+    pub(crate) fn prepare_surface_driveway_mouth(
+        map: &Map,
+        anchor: CurbAnchor,
+    ) -> Result<DrivewayMouth, DrivewayError> {
+        driveway_mouth(map, anchor, 0.976)
+    }
+
+    fn driveway_mouth(
+        map: &Map,
+        anchor: CurbAnchor,
+        chord_alignment: f32,
+    ) -> Result<DrivewayMouth, DrivewayError> {
         use DrivewayError::*;
         let road = map.get(anchor.road).ok_or(Stale)?;
         if map.pick_curb(anchor.road, anchor.side, anchor.station_cm) != Some(anchor)
@@ -743,8 +994,8 @@ mod pathpark_driveway {
             .xy()
             .try_normalize()
             .ok_or(InvalidGeometry)?;
-        if a.dir.xy().dot(direction) < 0.99
-            || b.dir.xy().dot(direction) < 0.99
+        if a.dir.xy().dot(direction) < chord_alignment
+            || b.dir.xy().dot(direction) < chord_alignment
             || (a.pos.z - b.pos.z).abs() > 0.35
         {
             return Err(InvalidGeometry);
@@ -1203,6 +1454,17 @@ mod pathpark_driveway {
             map: &Map,
             remaining: &mut usize,
         ) -> Result<BTreeSet<RoadID>, WaterEditError> {
+            let mut roads = self.proof_protected_roads(map, remaining)?;
+            self.properties
+                .protected_motion_roads(map, &mut roads, remaining)?;
+            Ok(roads)
+        }
+
+        pub(crate) fn proof_protected_roads(
+            &self,
+            map: &Map,
+            remaining: &mut usize,
+        ) -> Result<BTreeSet<RoadID>, WaterEditError> {
             let mut roads = BTreeSet::new();
             crate::map::spend_water_work(remaining, self.facilities.len())?;
             for facility in &self.facilities {
@@ -1218,8 +1480,6 @@ mod pathpark_driveway {
                     }
                 }
             }
-            self.properties
-                .protected_motion_roads(map, &mut roads, remaining)?;
             Ok(roads)
         }
 

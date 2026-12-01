@@ -94,7 +94,9 @@ fn frame_lot_placements<'a>(
         .enumerate()
         .filter_map(
             move |(flattened, (sender, local, command_index, command))| {
-                let WorldCommand::MapPlaceParkingLot { quote, .. } = command else {
+                let (WorldCommand::MapPlaceParkingLot { quote, .. }
+                | WorldCommand::MapForceParkingLot { quote, .. }) = command
+                else {
                     return None;
                 };
                 let result = outcomes

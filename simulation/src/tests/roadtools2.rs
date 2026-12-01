@@ -412,7 +412,7 @@ mod road_options_in_play {
 
     /// A car on its way to a bay the edit leaves in place but lays out again.
     #[test]
-    fn a_car_heading_for_a_retained_bay_blocks_the_edit() {
+    fn a_car_heading_for_a_retained_bay_does_not_block_the_edit() {
         use crate::map::RoadSide;
         use crate::map_dynamic::ParkingManagement;
         use crate::transportation::VehicleKind;
@@ -449,10 +449,10 @@ mod road_options_in_play {
         )
         .unwrap();
         sim.world.vehicles[car].begin_parking(bay, spot);
-        assert_eq!(
-            preview(&sim, road, to_left).err(),
-            Some(Rejection::BusyConflict)
-        );
+        let (command, _) = preview(&sim, road, to_left).unwrap();
+        sim.apply_commands([&command]);
+        assert_eq!(sim.read::<CommandOutcomes>().accepted, [0]);
+        assert!(sim.world().vehicles.contains_key(car));
     }
 
     #[test]

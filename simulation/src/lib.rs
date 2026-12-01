@@ -1032,6 +1032,8 @@ impl Simulation {
                         | WorldCommand::MapMakeWalkingPath { .. }
                         | WorldCommand::MapPlaceParkingGarage { .. }
                         | WorldCommand::MapPlaceParkingLot { .. }
+                        | WorldCommand::MapForceParkingLot { .. }
+                        | WorldCommand::MapConvertRoundabout { .. }
                 )
             })
         {

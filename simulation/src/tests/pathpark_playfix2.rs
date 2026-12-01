@@ -626,3 +626,496 @@ fn a_footpath_beside_a_lots_frontage_or_gate_is_refused_before_the_click() {
         );
     }
 }
+
+#[test]
+fn lots_ux_parked_cars_clear_a_new_lot_entrance() {
+    use crate::transportation::{spawn_parked_vehicle_with_spot, VehicleKind, VehicleState};
+
+    let mut ctx = straight_street();
+    let (lot, bay) = {
+        let map = ctx.g.map();
+        let at = curb(&map, 262., 115.);
+        let frame = LotFrame::Curb(at);
+        let edge = crate::map::building_parking::curb_edge(&map, at).unwrap().0;
+        let lane = map.roads()[at.road].parking_on(at.side).unwrap();
+        let bay = map
+            .parking
+            .closest_spots(lane, edge)
+            .unwrap()
+            .next()
+            .unwrap();
+        (draft(frame, 2, &[at]), bay)
+    };
+    let spot = ctx
+        .g
+        .write::<crate::map_dynamic::ParkingManagement>()
+        .reserve_exact(bay)
+        .unwrap();
+    let car = spawn_parked_vehicle_with_spot(&mut ctx.g, VehicleKind::Car, spot).unwrap();
+    place_and_reload(&mut ctx, lot);
+    let vehicle = &ctx.g.world().vehicles[car];
+    assert!(matches!(&vehicle.vehicle.state, VehicleState::Parked(spot) if spot.id() != bay));
+}
+
+#[test]
+fn lots_ux_wide_lots_follow_a_bending_street() {
+    for north in [true, false] {
+        let mut ctx = bending_street();
+        let LotFrame::Curb(at) = bend_frame(&ctx, north) else {
+            unreachable!()
+        };
+        for (width, depth) in [(6, 4), (8, 6), (8, 8)] {
+            let frame = LotFrame::CurbGrid {
+                at,
+                depth_blocks: depth,
+            };
+            let lot = draft(frame, width, &[at]);
+            assert_eq!(
+                ctx.g.quote_surface_lot(lot).map(|_| ()),
+                Ok(()),
+                "north={north} width={width} depth={depth}"
+            );
+        }
+        let frame = LotFrame::CurbGrid {
+            at,
+            depth_blocks: 8,
+        };
+        place_and_reload(&mut ctx, draft(frame, 8, &[at]));
+    }
+}
+
+#[test]
+fn lots_ux_one_way_reversal_keeps_parked_cars() {
+    use crate::map::road_edit::{preview_road_upgrade, road_edit_stamp, RoadUpgrade};
+    use crate::map::SmallRoadPreset;
+    use crate::transportation::{spawn_parked_vehicle, VehicleKind};
+    use crate::world_command::PrepareBudget;
+
+    let mut ctx = TestCtx::new();
+    let mut street = WorldCommand::MapMakeConnection {
+        from: MapProject::ground(vec3(75., 100., 0.)),
+        to: MapProject::ground(vec3(450., 100., 0.)),
+        inter: None,
+        pat: SmallRoadPreset::LocalOneWay { curb_parking: true }.lane_pattern(),
+    };
+    ctx.g.apply_commands([&street]);
+    assert_eq!(ctx.g.read::<CommandOutcomes>().accepted, [0]);
+    let road = curb(&ctx.g.map(), 262., 112.).road;
+    let car = spawn_parked_vehicle(&mut ctx.g, VehicleKind::Car, vec3(262., 100., 0.)).unwrap();
+
+    let mut budget = PrepareBudget::for_preview(4_194_304);
+    let expected = road_edit_stamp(&ctx.g, road, &mut budget).unwrap();
+    let change = RoadUpgrade::ReverseOneWay;
+    let quote = preview_road_upgrade(&ctx.g, road, expected, &change, &mut budget)
+        .unwrap()
+        .quote;
+    street = WorldCommand::MapUpgradeRoad {
+        road,
+        expected,
+        change,
+        quote,
+    };
+    ctx.g.apply_commands([&street]);
+    assert_eq!(ctx.g.read::<CommandOutcomes>().accepted, [0]);
+    assert!(ctx.g.world().vehicles.contains_key(car));
+}
+
+#[test]
+fn lots_ux_road_deletion_hands_off_moving_traffic_immediately() {
+    use crate::map::{LaneKind, PathKind};
+    use crate::map_dynamic::Itinerary;
+    use crate::transportation::{
+        put_pedestrian_in_transport_grid, spawn_driving_vehicle, Location, TransportGrid,
+        VehicleKind,
+    };
+    use geom::Transform;
+    use prototypes::Tick;
+
+    let mut ctx = straight_street();
+    let (road, start, dir, end) = {
+        let map = ctx.g.map();
+        let road = &map.roads()[curb(&map, 262., 115.).road];
+        let lane = &map.lanes()[road
+            .lanes_iter()
+            .find(|&(_, kind)| kind == LaneKind::Driving)
+            .unwrap()
+            .0];
+        let (start, dir) = lane.points.point_dir_along(85.0);
+        (road.id, start, dir, lane.points.point_along(140.0))
+    };
+    let car = spawn_driving_vehicle(&mut ctx.g, VehicleKind::Car, Transform::new_dir(start, dir))
+        .unwrap();
+    let route = Itinerary::route(Tick(0), start, end, &ctx.g.map(), PathKind::Vehicle).unwrap();
+    ctx.g.world.vehicles[car].speed.0 = 5.0;
+    ctx.g.world.vehicles[car].it = route;
+    assert!(ctx.g.world().vehicles[car].it.get_travers().is_some());
+    let home = ctx.build_house_near(vec2(140.0, 115.0));
+    let person = crate::souls::human::spawn_human(&mut ctx.g, home).unwrap();
+    let (walk_start, walk_route) = {
+        let map = ctx.g.map();
+        let sidewalk = map.roads()[road]
+            .lanes_iter()
+            .find(|&(_, kind)| kind == LaneKind::Walking)
+            .unwrap()
+            .0;
+        let points = &map.lanes()[sidewalk].points;
+        let start = points.point_along(80.0);
+        let route = Itinerary::route(
+            Tick(0),
+            start,
+            points.point_along(130.0),
+            &map,
+            PathKind::Pedestrian,
+        )
+        .unwrap();
+        (start, route)
+    };
+    ctx.g
+        .write::<crate::map_dynamic::BuildingInfos>()
+        .get_out(home, crate::SoulID::Human(person));
+    let collider =
+        put_pedestrian_in_transport_grid(&mut ctx.g.write::<TransportGrid>(), walk_start);
+    ctx.g.world.edit_human(person, |human| {
+        human.location = Location::Outside;
+        human.trans.pos = walk_start;
+        human.speed.0 = 1.0;
+        human.it = walk_route;
+        human.collider = Some(collider);
+    });
+    let command = WorldCommand::MapRemoveRoad(road);
+    command.preview(&ctx.g).unwrap();
+    ctx.g.apply_commands([&command]);
+    assert!(ctx.g.map().get(road).is_none());
+    let actor = &ctx.g.world().vehicles[car];
+    assert!(actor
+        .it
+        .get_travers()
+        .is_none_or(|traversal| traversal.raw_points(&ctx.g.map()).is_some()));
+    let human = &ctx.g.world().humans[person];
+    assert!(human
+        .it
+        .get_travers()
+        .is_none_or(|traversal| traversal.raw_points(&ctx.g.map()).is_some()));
+    assert_ne!(human.trans.pos, walk_start);
+    let restored: crate::Simulation = Bincode::decode(&Bincode::encode(&ctx.g).unwrap()).unwrap();
+    assert_eq!(ctx.g.hashes(), restored.hashes());
+}
+
+#[test]
+fn lots_ux_path_split_reanchors_a_parked_car_immediately() {
+    use crate::transportation::{spawn_parked_vehicle, VehicleKind, VehicleState};
+
+    let mut ctx = straight_street();
+    let car = spawn_parked_vehicle(&mut ctx.g, VehicleKind::Car, vec3(262., 100., 0.)).unwrap();
+    let from = ctx.g.map().pick_path_ground(26_200, 8_000).unwrap();
+    let to = ctx.g.map().pick_path_ground(26_200, 12_000).unwrap();
+    let command = WorldCommand::MapMakeWalkingPath {
+        from,
+        to,
+        control: None,
+    };
+    command.preview(&ctx.g).unwrap();
+    ctx.g.apply_commands([&command]);
+    assert!(ctx
+        .g
+        .read::<CommandOutcomes>()
+        .walking_path(0)
+        .unwrap()
+        .is_ok());
+    let actor = &ctx.g.world().vehicles[car];
+    if let VehicleState::Parked(spot) = &actor.vehicle.state {
+        assert!(spot.exists(&ctx.g.map().parking));
+    }
+    let restored: crate::Simulation = Bincode::decode(&Bincode::encode(&ctx.g).unwrap()).unwrap();
+    assert_eq!(ctx.g.hashes(), restored.hashes());
+}
+
+#[test]
+#[ignore = "needs a Lesce Town slot"]
+fn lots_ux_roundabout_census_lesce() {
+    use crate::map::RoundaboutPolicy;
+
+    let root = std::env::var_os("EGR_LESCE_ROOT").expect("Lesce slot directory");
+    let name = std::env::var("EGR_LESCE_SLOT").unwrap_or_else(|_| "lesce_town".into());
+    super::init_test_simulation();
+    let id = common::saveload::SlotId::new(&name).unwrap();
+    let sim = crate::Simulation::load_from_slot(std::path::Path::new(&root), &id)
+        .expect("Lesce slot loads");
+    let junctions: Vec<_> = sim
+        .map()
+        .intersections()
+        .values()
+        .filter(|joint| matches!(joint.roads.len(), 3 | 4) && !joint.is_roundabout())
+        .map(|joint| (joint.id, joint.turn_policy, joint.light_policy))
+        .collect();
+    for force in [false, true] {
+        let mut categories = BTreeMap::new();
+        for &(inter, mut turn, light) in &junctions {
+            turn.roundabout = Some(RoundaboutPolicy {
+                radius: RoundaboutPolicy::min_radius(4).unwrap(),
+            });
+            let command = WorldCommand::MapConvertRoundabout {
+                inter,
+                turn,
+                light,
+                force,
+                quote: None,
+            };
+            let bucket = match command.preview(&sim) {
+                Ok(_) => "convertible".into(),
+                Err(reason) => match reason {
+                    Rejection::WaterConnection(
+                        crate::map::ConnectionError::RoundaboutArmShort(_),
+                    ) => "short arm".into(),
+                    Rejection::WaterConnection(
+                        crate::map::ConnectionError::RoundaboutNearbyJunction(_),
+                    ) => "nearby junction".into(),
+                    _ => format!("{reason:?}"),
+                },
+            };
+            *categories.entry(bucket).or_insert(0usize) += 1;
+        }
+        println!("Lesce 3–4-arm junctions, force={force}: {categories:?}");
+    }
+}
+
+#[test]
+fn lots_ux_force_lists_and_replaces_overlapping_parking() {
+    let mut ctx = straight_street();
+    let at = curb(&ctx.g.map(), 262.0, 115.0);
+    let lot = draft(LotFrame::Curb(at), 2, &[at]);
+    place_and_reload(&mut ctx, lot);
+    let old = ctx
+        .g
+        .read::<CommandOutcomes>()
+        .parking_lot(0)
+        .unwrap()
+        .unwrap();
+    let old_site = ctx.g.map().parking_lot_building(old).unwrap();
+    assert!(ctx.g.quote_surface_lot(lot).is_err());
+    let preview = ctx.g.preview_surface_lot(lot, true).unwrap();
+    assert_eq!(
+        preview.clearance.buildings.into_iter().collect::<Vec<_>>(),
+        [old_site]
+    );
+    assert_eq!(preview.cost, lot.cost());
+    let command = WorldCommand::MapForceParkingLot {
+        draft: lot,
+        quote: preview.quote,
+    };
+    assert_eq!(command.preview(&ctx.g).unwrap().cost, preview.cost);
+    ctx.g.apply_commands([&command]);
+    assert!(ctx.g.map().parking_lot_building(old).is_none());
+    let new = ctx
+        .g
+        .read::<CommandOutcomes>()
+        .parking_lot(0)
+        .unwrap()
+        .unwrap();
+    assert_ne!(old, new);
+    let before = ctx.g.hashes();
+    ctx.g.apply_commands([&command]);
+    assert_eq!(
+        ctx.g.hashes(),
+        before,
+        "the old clearance quote cannot bulldoze the replacement"
+    );
+    let restored: crate::Simulation = Bincode::decode(&Bincode::encode(&ctx.g).unwrap()).unwrap();
+    assert_eq!(ctx.g.hashes(), restored.hashes());
+}
+
+#[test]
+fn lots_ux_only_traffic_inside_the_lot_needs_force() {
+    use crate::transportation::{spawn_driving_vehicle, VehicleKind};
+    use geom::{Transform, Vec3};
+
+    let mut ctx = straight_street();
+    let at = curb(&ctx.g.map(), 262.0, 115.0);
+    let frame = LotFrame::Curb(at);
+    let lot = draft(frame, 2, &[at]);
+    let pad = lot_footprint(&ctx.g.map(), frame, 2).unwrap();
+    let car = spawn_driving_vehicle(
+        &mut ctx.g,
+        VehicleKind::Car,
+        Transform::new_dir(pad.front + pad.outward.z0() * 6.0, Vec3::X),
+    )
+    .unwrap();
+    ctx.g.world.vehicles[car].speed.0 = 5.0;
+    assert!(matches!(
+        ctx.g.preview_surface_lot(lot, false),
+        Err(Rejection::BusyConflict)
+    ));
+    let preview = ctx.g.preview_surface_lot(lot, true).unwrap();
+    assert!(preview.clearance.moving_cars.contains(&car));
+    ctx.g.apply_commands([&WorldCommand::MapForceParkingLot {
+        draft: lot,
+        quote: preview.quote,
+    }]);
+    assert!(ctx
+        .g
+        .read::<CommandOutcomes>()
+        .parking_lot(0)
+        .unwrap()
+        .is_ok());
+    assert!(!pad.contains(ctx.g.world().vehicles[car].trans.pos));
+}
+
+#[test]
+fn lots_ux_roundabout_force_clears_a_vacant_building_at_the_minimum_radius() {
+    use crate::map::{BuildingKind, RoundaboutPolicy};
+    use geom::OBB;
+    use prototypes::BuildingGen;
+
+    let mut ctx = TestCtx::new();
+    let center = vec3(250.0, 300.0, 0.0);
+    for end in [
+        vec3(410.0, 300.0, 0.0),
+        vec3(250.0, 470.0, 0.0),
+        vec3(100.0, 300.0, 0.0),
+        vec3(250.0, 150.0, 0.0),
+    ] {
+        ctx.build_roads(&[center, end]);
+    }
+    let (inter, mut turn, light) = {
+        let map = ctx.g.map();
+        let junction = map
+            .intersections()
+            .values()
+            .find(|joint| joint.pos.xy() == center.xy())
+            .unwrap();
+        assert_eq!(junction.roads.len(), 4);
+        (junction.id, junction.turn_policy, junction.light_policy)
+    };
+    let house = ctx
+        .g
+        .map_mut()
+        .build_special_building(
+            &OBB::new(vec2(262.0, 312.0), geom::Vec2::X, 4.0, 4.0),
+            BuildingKind::House,
+            BuildingGen::NoWalkway {
+                door_pos: geom::Vec2::ZERO,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    ctx.g
+        .write::<crate::map_dynamic::BuildingInfos>()
+        .insert(house);
+    turn.roundabout = Some(RoundaboutPolicy {
+        radius: RoundaboutPolicy::min_radius(4).unwrap(),
+    });
+    let convert = |force, quote| WorldCommand::MapConvertRoundabout {
+        inter,
+        turn,
+        light,
+        force,
+        quote,
+    };
+    assert!(matches!(
+        convert(false, None).preview(&ctx.g),
+        Err(Rejection::BuildingOverlap)
+    ));
+    let preview = convert(true, None).preview(&ctx.g).unwrap();
+    assert!(preview.clearance.buildings.contains(&house));
+    assert!(preview.cost > prototypes::Money::ZERO);
+    let rings = &preview
+        .junction_placement
+        .as_ref()
+        .unwrap()
+        .topology
+        .junctions;
+    let radius = rings
+        .iter()
+        .find(|joint| joint.existing == Some(inter))
+        .unwrap()
+        .roundabout_radius
+        .unwrap();
+    ctx.g
+        .apply_commands([&convert(true, preview.roundabout_quote)]);
+    assert_eq!(ctx.g.read::<CommandOutcomes>().accepted, [0]);
+    assert!(ctx.g.map().get(house).is_none());
+    assert_eq!(
+        ctx.g
+            .map()
+            .get(inter)
+            .unwrap()
+            .roundabout_geometry()
+            .unwrap()
+            .radius,
+        radius
+    );
+    let restored: crate::Simulation = Bincode::decode(&Bincode::encode(&ctx.g).unwrap()).unwrap();
+    assert_eq!(ctx.g.hashes(), restored.hashes());
+}
+
+#[test]
+fn lots_ux_surface_lots_on_50_to_300_meter_curves() {
+    use crate::map::import::{ImportedCity, ImportedJunction, ImportedLink};
+    use crate::map::{LandMode, LightPolicy};
+    use crate::{MapPreset, NewGameOptions, Simulation};
+
+    super::init_test_simulation();
+    for radius in [50.0, 100.0, 300.0] {
+        let center = vec2(300.0, 350.0);
+        let points: Vec<_> = (0..=96)
+            .map(|i| {
+                let angle = std::f32::consts::FRAC_PI_3 * (i as f32 / 48.0 - 1.0);
+                center + vec2(angle.cos(), angle.sin()) * radius
+            })
+            .collect();
+        let junctions = [points[0], points[96]]
+            .into_iter()
+            .enumerate()
+            .map(|(id, position)| ImportedJunction {
+                id,
+                position,
+                roundabout_radius: None,
+                light_policy: LightPolicy::Auto,
+            })
+            .collect();
+        let city = ImportedCity {
+            junctions,
+            links: vec![ImportedLink {
+                source_way_ids: vec![1],
+                from: 0,
+                to: 1,
+                points,
+                pattern: LanePatternBuilder::new().build(),
+                frontage: false,
+            }],
+            ..Default::default()
+        };
+        let (sim, network) = Simulation::from_imported_city(
+            &city,
+            &NewGameOptions {
+                preset: MapPreset::Flat,
+                land_mode: LandMode::Unrestricted,
+                terrain_chunks: NewGameOptions::MIN_TERRAIN_CHUNKS,
+                ..NewGameOptions::default()
+            },
+        )
+        .unwrap();
+        let street = network.roads[&0];
+        let map = sim.map();
+        let station = (map.roads()[street].length() * 50.0).round() as u32;
+        let anchors = [RoadSide::Right, RoadSide::Left]
+            .map(|side| map.pick_curb(street, side, station).unwrap());
+        drop(map);
+        for at in anchors {
+            for (width, depth) in [(2, 2), (4, 4), (6, 8)] {
+                let frame = LotFrame::CurbGrid {
+                    at,
+                    depth_blocks: depth,
+                };
+                let draft = draft(frame, width, &[at]);
+                assert!(
+                    sim.quote_surface_lot(draft).is_ok(),
+                    "{radius} m, {:?}, {width} x {depth}: {:?}",
+                    at.side,
+                    sim.quote_surface_lot(draft)
+                );
+            }
+        }
+    }
+}

@@ -5,8 +5,8 @@ pub use surface::{
     curb_edge, lot_footprint, lot_gate_position, lot_mouth_fault, lot_mouth_position, LotFault,
     LotFootprint, LotFrame, LotMouth, MouthUse, SurfaceLotDraft, BLOCK_SIZE, MAX_WIDTH_BLOCKS,
 };
-pub(super) use surface::{gate_corridor, prepare_surface_layout, surface_mesh};
-use surface::{SurfaceAccess, RESTORE_TOLERANCE};
+pub(super) use surface::{gate_corridor, prepare_surface_layout_with_clearance, surface_mesh};
+use surface::{prepare_surface_layout, SurfaceAccess, RESTORE_TOLERANCE};
 
 use crate::map::{
     spend_water_work, BuildingID, CurbAnchor, Map, ParkingSpotID, PathEndpoint, ProjectFilter,
@@ -280,6 +280,10 @@ impl ParkingLayout {
 
     pub(super) fn door(&self) -> Vec3 {
         self.door
+    }
+
+    pub(crate) fn masked_bays(&self) -> &[ParkingSpotID] {
+        &self.masks
     }
 
     pub(crate) fn bounds(&self) -> AABB {
@@ -868,8 +872,34 @@ impl BuildingParking {
         layout: &ParkingLayout,
         replacing: Option<BuildingID>,
     ) -> bool {
-        (replacing.is_some_and(|id| self.sites.contains_key(&id)) || self.sites.len() < MAX_SITES)
-            && layout.masks.iter().all(|&id| parking.is_unreserved(id))
+        self.fits_with(
+            layout,
+            |id| Some(id) == replacing,
+            |spot| parking.is_unreserved(spot),
+        )
+    }
+
+    pub(crate) fn fits_placement(
+        &self,
+        parking: &ParkingManagement,
+        layout: &ParkingLayout,
+        clearing: &BTreeSet<BuildingID>,
+    ) -> bool {
+        self.fits_with(
+            layout,
+            |id| clearing.contains(&id),
+            |spot| !parking.is_service_reserved(spot),
+        )
+    }
+
+    fn fits_with(
+        &self,
+        layout: &ParkingLayout,
+        clearing: impl Fn(BuildingID) -> bool,
+        available_bay: impl Fn(ParkingSpotID) -> bool,
+    ) -> bool {
+        (self.sites.len() < MAX_SITES || self.sites.keys().copied().any(&clearing))
+            && layout.masks.iter().copied().all(available_bay)
             && layout.anchors().all(|anchor| {
                 let station = anchor.station_cm;
                 let nearby = station.saturating_sub(MOUTH_SPACING_CM)
@@ -879,7 +909,7 @@ impl BuildingParking {
                         .range((*nearby.start(), BuildingID::default())..)
                         .take_while(|(station, _)| nearby.contains(station))
                         .all(|&(station, id)| {
-                            Some(id) == replacing
+                            clearing(id)
                                 || self.sites[&id].layout.anchors().all(|other| {
                                     other.road != anchor.road
                                         || other.station_cm != station
@@ -1494,6 +1524,63 @@ impl BuildingParking {
         })
     }
 
+    pub(crate) fn roundabout_access_blockers(
+        &self,
+        roads: &BTreeSet<RoadID>,
+        footprint: &geom::Polygon,
+    ) -> BTreeSet<BuildingID> {
+        roads
+            .iter()
+            .flat_map(|road| {
+                self.mouths
+                    .get(road)
+                    .into_iter()
+                    .flatten()
+                    .map(|&(_, site)| site)
+                    .chain(self.surface_roads.get(road).into_iter().flatten().copied())
+            })
+            .filter(|site| footprint.intersects(&self.sites[site].layout.bounds()))
+            .collect()
+    }
+
+    pub(crate) fn private_sites_on(&self, roads: &BTreeSet<RoadID>) -> BTreeSet<BuildingID> {
+        roads
+            .iter()
+            .flat_map(|road| self.mouths.get(road).into_iter().flatten())
+            .filter_map(|&(_, id)| (!self.sites[&id].layout.kind.is_public()).then_some(id))
+            .collect()
+    }
+
+    pub(crate) fn stored_cars_at<'a>(
+        &'a self,
+        sites: &'a BTreeSet<BuildingID>,
+    ) -> impl Iterator<Item = VehicleID> + 'a {
+        sites
+            .iter()
+            .filter_map(|id| self.sites.get(id))
+            .flat_map(|site| site.occupied.keys().copied())
+    }
+
+    pub(crate) fn evacuate_site(&mut self, id: BuildingID) -> Vec<(VehicleID, HumanID, bool)> {
+        let Some(site) = self.sites.get(&id) else {
+            return Vec::new();
+        };
+        let actors: Vec<_> = site
+            .occupied
+            .keys()
+            .map(|&car| (car, self.parked[&car].driver, true))
+            .chain(
+                site.held
+                    .keys()
+                    .map(|&car| (car, self.arrivals[&car].driver, false)),
+            )
+            .collect();
+        for &(car, _, _) in &actors {
+            self.vehicle_removed(car);
+        }
+        actors
+    }
+
     pub(crate) fn guard_surface_demolition(
         &self,
         map: &Map,
@@ -1502,7 +1589,7 @@ impl BuildingParking {
     ) -> Result<(), crate::world_command::Rejection> {
         use crate::world_command::Rejection;
 
-        if self.surface_roads.is_empty() {
+        if !self.sites.values().any(|site| site.layout.kind.is_public()) {
             return Ok(());
         }
         let mut work = super::WaterTopologyWork::new();
@@ -1510,7 +1597,15 @@ impl BuildingParking {
         let clips = super::demolition_road_clips(map, &[edit], &mut work.geometry());
         *remaining = work.remaining;
         for (id, clip) in clips.map_err(Rejection::water_connection_error)? {
-            if self.protects_surface_road(id)
+            let public_garage = self.mouths.get(&id).is_some_and(|mouths| {
+                mouths.iter().any(|&(_, site)| {
+                    matches!(
+                        self.sites[&site].layout.kind,
+                        BuildingParkingKind::PublicGarage(_)
+                    )
+                })
+            });
+            if (self.protects_surface_road(id) || public_garage)
                 && clip.as_ref().is_none_or(|clip| {
                     clip.as_slice() != map.roads()[id].interfaced_points().as_slice()
                 })

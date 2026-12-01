@@ -38,11 +38,11 @@ fn pathpark_home_car_uses_its_own_parcel() {
     assert!(Bincode::decode::<crate::Simulation>(&Bincode::encode(&vacant).unwrap()).is_ok());
 
     crate::souls::human::spawn_human(&mut ctx.g, house).unwrap();
-    let car = ctx
+    let (car_id, car) = ctx
         .g
         .world
         .vehicles
-        .values()
+        .iter()
         .next()
         .expect("new resident's car");
     assert!(
@@ -53,8 +53,11 @@ fn pathpark_home_car_uses_its_own_parcel() {
     assert!(lot.shape.contains(car.trans.pos.xy()));
     ctx.g
         .apply_commands([&WorldCommand::MapRemoveRoad(lot.parent)]);
-    assert!(ctx.g.map().get(lot.parent).is_some());
-    assert_eq!(ctx.g.building_parking(house).unwrap().occupied, 1);
+    assert!(ctx.g.map().get(lot.parent).is_none());
+    assert!(ctx.g.building_parking(house).is_none());
+    assert!(ctx.g.world.vehicles.contains_key(car_id));
+    let restored: crate::Simulation = Bincode::decode(&Bincode::encode(&ctx.g).unwrap()).unwrap();
+    assert_eq!(ctx.g.hashes(), restored.hashes());
 }
 
 #[test]
@@ -884,23 +887,21 @@ fn pathpark_wave3_local_one_way_reverses_with_optional_curb_bays() {
             change,
             quote: preview.quote,
         };
-        if let Some(spot) = old_bay {
-            use crate::map_dynamic::ParkingManagement;
+        let parked = old_bay.map(|spot| {
             let reservation = ctx
                 .g
-                .write::<ParkingManagement>()
+                .write::<crate::map_dynamic::ParkingManagement>()
                 .reserve_exact(spot)
                 .unwrap();
-            ctx.g.apply_commands([&command]);
-            assert!(matches!(
-                ctx.g
-                    .read::<crate::world_command::CommandOutcomes>()
-                    .road_edit(0),
-                Some(Err(crate::world_command::Rejection::BusyConflict)),
-            ));
-            ctx.g.write::<ParkingManagement>().free(reservation);
-        }
+            crate::transportation::spawn_parked_vehicle_with_spot(
+                &mut ctx.g,
+                crate::transportation::VehicleKind::Car,
+                reservation,
+            )
+            .unwrap()
+        });
         ctx.g.apply_commands([&command]);
+        assert!(parked.is_none_or(|id| ctx.g.world.vehicles.contains_key(id)));
         {
             let outcomes = ctx.g.read::<crate::world_command::CommandOutcomes>();
             assert_eq!(outcomes.accepted, [0], "{:?}", outcomes.last);

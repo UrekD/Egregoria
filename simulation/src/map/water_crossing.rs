@@ -24,6 +24,10 @@ pub enum ConnectionError {
     /// The ring is too small for the roads that meet at the junction: the least
     /// radius in whole metres that is not, or zero when the tool offers none.
     RoundaboutTooSmall(u16),
+    RoundaboutArmShort(u16),
+    RoundaboutNearbyJunction(u16),
+    RoundaboutGeometry,
+    RoundaboutRoadOverlap,
     OutOfBounds,
     Grade,
     WetAnchor(WaterTileCoord),
@@ -52,6 +56,21 @@ impl fmt::Display for ConnectionError {
                 )
             };
         }
+        match *self {
+            Self::RoundaboutArmShort(meters) => {
+                return write!(
+                    f,
+                    "A roundabout arm needs at least {meters} m more clearance"
+                )
+            }
+            Self::RoundaboutNearbyJunction(meters) => {
+                return write!(
+                    f,
+                    "Move the neighbouring junction at least {meters} m farther away"
+                )
+            }
+            _ => {}
+        }
         f.write_str(match self {
             Self::OccupiedServiceAccess => "The road supports an occupied fire service bay",
             Self::PathOverlapsRoad => {
@@ -60,6 +79,10 @@ impl fmt::Display for ConnectionError {
             }
             Self::InvalidEndpoint => "Invalid road or rail endpoint",
             Self::RoundaboutRailConflict => "A same-level railway conflicts with this roundabout",
+            Self::RoundaboutGeometry => {
+                "Reangle the road approaches so the roundabout entries and exits have room"
+            }
+            Self::RoundaboutRoadOverlap => "A road crosses the roundabout footprint",
             Self::OutOfBounds => "The crossing leaves the map",
             Self::Grade => "The deck or a lane is too steep",
             Self::WetAnchor(_) => "Start or end on dry land or attach to an elevated deck",
@@ -68,7 +91,10 @@ impl fmt::Display for ConnectionError {
             Self::WetJunction(_) => "The junction extends over water without enough clearance",
             Self::WorkLimit => "The crossing exceeds the water work limit",
             Self::Stale => "The road network or water changed during placement",
-            Self::LandDenied(_) | Self::RoundaboutTooSmall(_) => unreachable!(),
+            Self::LandDenied(_)
+            | Self::RoundaboutTooSmall(_)
+            | Self::RoundaboutArmShort(_)
+            | Self::RoundaboutNearbyJunction(_) => unreachable!(),
         })
     }
 }
@@ -2653,7 +2679,7 @@ impl JunctionRoute {
 
 // The outer footprint includes the sidewalks at the full road width. Use the
 // same clipped arm positions and turns as the junction renderer.
-fn junction_outline(
+pub(crate) fn junction_outline(
     junction: &Intersection,
     roads: &Roads,
     work: &mut CrossingWork<'_>,
@@ -3060,7 +3086,29 @@ pub(crate) fn prepare_junction_update(
     graph.invalidate(id)?;
     graph.validate_land()?;
     if ring_minimum && next.is_roundabout() {
-        LocalTopology::ring_fits(&graph.junctions[id])?;
+        let junction = &graph.junctions[id];
+        if let Err(reason) = LocalTopology::ring_fits(junction) {
+            let available = junction
+                .roads
+                .iter()
+                .map(|&road| {
+                    junction
+                        .pos
+                        .xy()
+                        .distance(graph.roads[road].interface_point(id).xy())
+                        - 6.0
+                })
+                .fold(f32::INFINITY, f32::min);
+            if let Some(minimum) = crate::map::RoundaboutPolicy::min_radius(junction.roads.len()) {
+                if available < minimum {
+                    return Err(ConnectionError::RoundaboutArmShort(
+                        (minimum - available).ceil() as u16,
+                    ));
+                }
+                return Err(ConnectionError::RoundaboutGeometry);
+            }
+            return Err(reason);
+        }
     }
     if map.environment().strict_water_siting() {
         graph.validate()?;
