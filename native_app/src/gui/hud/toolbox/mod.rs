@@ -442,15 +442,15 @@ fn categories_list(uiworld: &UiWorld, toolbox: ToolboxSnapshot) {
 const CONSTRUCTION_BUTTON_SIZE: Vec2 = Vec2::new(68.0, 28.0);
 
 fn construction_button(label: &str, tip: String, active: bool) -> bool {
+    let mut button = if active {
+        button_primary(label)
+    } else {
+        button_secondary(label)
+    };
+    button.padding = Pad::balanced(8.0, 4.0);
     let mut clicked = false;
     constrained(Constraints::tight(CONSTRUCTION_BUTTON_SIZE), || {
-        clicked = tooltip(tip, || {
-            if active {
-                button_primary(label).show()
-            } else {
-                button_secondary(label).show()
-            }
-        }).clicked;
+        clicked = tooltip(tip, || button.show()).clicked;
     });
     clicked
 }
@@ -469,7 +469,9 @@ fn construction_actions(uiworld: &UiWorld) {
             ("Redo", InputAction::RedoConstruction, true),
         ] {
             let bindings = uiworld.read::<Bindings>();
-            let tip = bindings.0.get(&action)
+            let tip = bindings
+                .0
+                .get(&action)
                 .filter(|binding| !binding.0.is_empty())
                 .map_or_else(|| label.to_owned(), |binding| format!("{label} ({binding})"));
             if construction_button(label, tip, false) {
