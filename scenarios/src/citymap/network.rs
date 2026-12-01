@@ -2539,12 +2539,39 @@ mod tests {
         }
         drop(map);
 
+        // The player's pedestrian street is the citymap's two-sided walking link.
         let player_command = WorldCommand::MapMakeMultipleConnections(
             vec![
                 MapProject::ground(vec2(20.0, 20.0).z(10.0)),
                 MapProject::ground(vec2(100.0, 20.0).z(10.0)),
             ],
             vec![(0, 1, None, RoadClass::Walk.pattern(false, 0.0))],
+        );
+        sim.apply_commands([&player_command]);
+        let outcomes = sim.read::<CommandOutcomes>();
+        assert!(outcomes.rejections_for(0).is_empty());
+        let batch = outcomes.connection_batch(0).unwrap();
+        let placed = batch.links[0].as_ref().unwrap()[0];
+        drop(outcomes);
+        let map = sim.map();
+        assert_eq!(
+            map.roads()[placed]
+                .lanes_iter()
+                .map(|(_, kind)| kind)
+                .collect::<Vec<_>>(),
+            [LaneKind::Walking, LaneKind::Walking]
+        );
+        drop(map);
+
+        // Any other pedestrian-only layout stays an authored-only pattern.
+        let mut wide = RoadClass::Walk.pattern(false, 0.0);
+        wide.lanes_forward.push((LaneKind::Walking, 4.0));
+        let player_command = WorldCommand::MapMakeMultipleConnections(
+            vec![
+                MapProject::ground(vec2(20.0, 60.0).z(10.0)),
+                MapProject::ground(vec2(100.0, 60.0).z(10.0)),
+            ],
+            vec![(0, 1, None, wide)],
         );
         sim.apply_commands([&player_command]);
         let outcomes = sim.read::<CommandOutcomes>();

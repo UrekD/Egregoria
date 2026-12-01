@@ -1,6 +1,7 @@
 use super::itinerary::RerouteFailures;
 use crate::map::{ Lane, LaneKind, Map, ParkingSpot, ParkingSpotID, ParkingSpots, RoadID};
 use crate::souls::service_dispatch::ServiceCurbOwner;
+use crate::{CompanyID, VehicleID};
 use common::saveload::{Bincode, Encoder};
 use common::AccessCmp;
 use geom::Vec3;
@@ -18,6 +19,10 @@ pub struct SpotReservation(ParkingSpotID);
 #[derive(Default, Serialize, Deserialize)]
 pub struct ParkingManagement {
     reserved_spots: BTreeSet<ParkingSpotID>,
+    #[serde(skip)]
+    vehicle_claims: BTreeMap<ParkingSpotID, VehicleID>,
+    #[serde(skip)]
+    return_depots: BTreeMap<ParkingSpotID, CompanyID>,
     #[serde(skip)]
     service_spots: BTreeMap<ParkingSpotID, ServiceCurbOwner>,
     #[serde(skip)]
@@ -83,7 +88,52 @@ impl ParkingManagement {
         if !self.reserved_spots.remove(&spot.0) {
             log::warn!("{:?} wasn't reserved", spot.0);
         }
+        self.vehicle_claims.remove(&spot.0);
+        self.return_depots.remove(&spot.0);
         std::mem::forget(spot);
+    }
+
+    pub(crate) fn claim_vehicle(&mut self, spot: &SpotReservation, vehicle: VehicleID) {
+        debug_assert!(self.reserved_spots.contains(&spot.id()));
+        self.vehicle_claims.insert(spot.id(), vehicle);
+        self.return_depots.remove(&spot.id());
+    }
+
+    pub(crate) fn claim_truck_return(
+        &mut self,
+        spot: &SpotReservation,
+        truck: VehicleID,
+        company: CompanyID,
+    ) {
+        self.claim_vehicle(spot, truck);
+        self.return_depots.insert(spot.id(), company);
+    }
+
+    pub(crate) fn return_depot(&self, spot: ParkingSpotID) -> Option<CompanyID> {
+        self.return_depots.get(&spot).copied()
+    }
+
+    pub(crate) fn vehicle_claimant(&self, spot: ParkingSpotID) -> Option<VehicleID> {
+        self.vehicle_claims.get(&spot).copied()
+    }
+
+    pub(crate) fn restore_vehicle_claims(&mut self, world: &crate::World) {
+        self.vehicle_claims = world
+            .vehicles
+            .iter()
+            .filter_map(|(id, actor)| Some((actor.vehicle.state.curb_reservation()?.id(), id)))
+            .collect();
+        self.return_depots.clear();
+        for (company, actor) in world.companies.iter() {
+            for &truck in &actor.comp.trucks {
+                if let Some(crate::transportation::VehicleState::ReturningToDepot {
+                    spot, ..
+                }) = world.vehicles.get(truck).map(|actor| &actor.vehicle.state)
+                {
+                    self.return_depots.entry(spot.id()).or_insert(company);
+                }
+            }
+        }
     }
 
     pub fn is_free(&self, spot: SpotReservation) -> bool {
@@ -96,6 +146,10 @@ impl ParkingManagement {
 
     pub(crate) fn is_masked(&self, spot: ParkingSpotID) -> bool {
         self.masked_spots.contains_key(&spot)
+    }
+
+    pub(crate) fn is_service_reserved(&self, spot: ParkingSpotID) -> bool {
+        self.service_spots.contains_key(&spot)
     }
 
     pub(crate) fn is_unreserved(&self, spot: ParkingSpotID) -> bool {

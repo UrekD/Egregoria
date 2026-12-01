@@ -1,7 +1,7 @@
 use crate::economy::{Bought, Sold, Workers};
 use crate::map::{
     BuildingID, BuildingKind, GrowableBusinessState, GrowableLotError, GrowableSiteState, LotID,
-    Map, PreparedGrowable, PreparedGrowableAppearance, ZoneCell,
+    Map, ParkingSpotID, PreparedGrowable, PreparedGrowableAppearance, ZoneCell,
 };
 use crate::map_dynamic::{
     BuildingInfos, DispatchID, Dispatcher, Itinerary, ItineraryFollower, ItineraryLeader,
@@ -29,6 +29,7 @@ use prototypes::{GoodsCompanyID, MAX_PROFILED_SLOTS};
 use serde::Deserialize;
 use slotmapd::__impl::Serialize;
 use slotmapd::{new_key_type, HopSlotMap, Key};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Formatter};
 use std::ops::{Deref, DerefMut};
 
@@ -296,9 +297,82 @@ impl ActivitySet {
 }
 
 #[derive(Default)]
+struct HumanTransportIndex {
+    curb: BTreeMap<ParkingSpotID, HumanID>,
+    by_human: slotmapd::SecondaryMap<HumanID, HumanTransportRefs>,
+    owners: BTreeMap<VehicleID, BTreeSet<HumanID>>,
+    riders: BTreeMap<VehicleID, BTreeSet<HumanID>>,
+}
+
+#[derive(Default)]
+struct HumanTransportRefs {
+    curb: Vec<ParkingSpotID>,
+    owned: Option<VehicleID>,
+    riding: Option<VehicleID>,
+}
+
+impl HumanTransportIndex {
+    fn update(&mut self, id: HumanID, human: Option<&HumanEnt>) {
+        if !self.by_human.contains_key(id) {
+            self.by_human.insert(id, HumanTransportRefs::default());
+        }
+        let refs = &mut self.by_human[id];
+        let owned = human.and_then(|human| human.router.personal_car);
+        let riding = human.and_then(|human| match human.location {
+            Location::Vehicle(vehicle) => Some(vehicle),
+            _ => None,
+        });
+        Self::update_vehicle(id, &mut self.owners, &mut refs.owned, owned);
+        Self::update_vehicle(id, &mut self.riders, &mut refs.riding, riding);
+
+        let bays = || {
+            human
+                .into_iter()
+                .flat_map(|human| human.router.reserved_spots())
+        };
+        if !bays().eq(refs.curb.iter().copied()) {
+            for bay in refs.curb.drain(..) {
+                if self.curb.get(&bay) == Some(&id) {
+                    self.curb.remove(&bay);
+                }
+            }
+            refs.curb.extend(bays());
+            self.curb.extend(refs.curb.iter().map(|&bay| (bay, id)));
+        }
+        if human.is_none() {
+            self.by_human.remove(id);
+        }
+    }
+
+    fn update_vehicle(
+        id: HumanID,
+        index: &mut BTreeMap<VehicleID, BTreeSet<HumanID>>,
+        previous: &mut Option<VehicleID>,
+        next: Option<VehicleID>,
+    ) {
+        if *previous == next {
+            return;
+        }
+        if let Some(vehicle) = *previous {
+            if let std::collections::btree_map::Entry::Occupied(mut entry) = index.entry(vehicle) {
+                entry.get_mut().remove(&id);
+                if entry.get().is_empty() {
+                    entry.remove();
+                }
+            }
+        }
+        if let Some(vehicle) = next {
+            index.entry(vehicle).or_default().insert(id);
+        }
+        *previous = next;
+    }
+}
+
+#[derive(Default)]
 struct HumanActivity {
     slots: Vec<(HumanID, u8)>,
     sets: [ActivitySet; HumanWork::COUNT],
+    transport: HumanTransportIndex,
     dirty: bool,
     #[cfg(test)]
     full_scan: bool,
@@ -317,6 +391,7 @@ impl HumanActivity {
             self.slots.resize(slot + 1, (HumanID::null(), 0));
         }
         self.slots[slot].0 = id;
+        self.transport.update(id, Some(human));
         self.set(slot, HumanWork::membership(human));
     }
 
@@ -334,6 +409,7 @@ impl HumanActivity {
 
     fn refresh(&mut self, id: HumanID, human: &HumanEnt) {
         if !self.dirty {
+            self.transport.update(id, Some(human));
             self.set(Self::slot(id), HumanWork::membership(human));
         }
     }
@@ -358,6 +434,7 @@ impl HumanActivity {
     fn rebuild(&mut self, humans: &HopSlotMap<HumanID, HumanEnt>) {
         if self.dirty {
             self.slots.clear();
+            self.transport = HumanTransportIndex::default();
             for set in &mut self.sets {
                 set.clear();
             }
@@ -567,6 +644,36 @@ impl HumanStorage {
         }
     }
 
+    pub(crate) fn curb_claimants(
+        &mut self,
+        bays: impl IntoIterator<Item = ParkingSpotID>,
+    ) -> BTreeSet<HumanID> {
+        self.activity.rebuild(&self.entities);
+        bays.into_iter()
+            .filter_map(|bay| self.activity.transport.curb.get(&bay).copied())
+            .collect()
+    }
+
+    pub(crate) fn vehicle_claimants(
+        &mut self,
+        vehicle: VehicleID,
+    ) -> (Option<HumanID>, Vec<HumanID>) {
+        self.activity.rebuild(&self.entities);
+        let transport = &self.activity.transport;
+        let owner = transport
+            .owners
+            .get(&vehicle)
+            .and_then(|owners| owners.first().copied());
+        let riders = transport
+            .riders
+            .get(&vehicle)
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        (owner, riders)
+    }
+
     fn insert_indexed(&mut self, human: HumanEnt) -> HumanID {
         let id = self.entities.insert(human);
         if !self.activity.dirty {
@@ -578,6 +685,7 @@ impl HumanStorage {
     fn remove_indexed(&mut self, id: HumanID) -> Option<HumanEnt> {
         let human = self.entities.remove(id)?;
         if !self.activity.dirty {
+            self.activity.transport.update(id, None);
             self.activity.set(HumanActivity::slot(id), 0);
         }
         Some(human)

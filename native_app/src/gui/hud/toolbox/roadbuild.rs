@@ -4,10 +4,11 @@ use yakui::{
     Pivot, Vec2,
 };
 
-use goryak::{image_button, mincolumn, minrow, padxy, primary};
-use simulation::map::LanePatternBuilder;
+use goryak::{image_button, mincolumn, minrow, on_secondary_container, padxy, primary, textc};
+use simulation::map::{LanePatternBuilder, RoadSides};
 
 use crate::gui::hud::toolbox::updown_value;
+use crate::gui::road_options::sides_picker;
 use crate::gui::roadbuild::{HeightReference, RoadBuildResource, Snapping};
 use crate::gui::textures::UiTextures;
 use crate::uiworld::UiWorld;
@@ -189,6 +190,11 @@ pub fn roadbuild_properties(uiw: &UiWorld) {
                         .one_way(true),
                 ),
                 (
+                    "roadedit_crosswalk",
+                    "Pedestrian street",
+                    LanePatternBuilder::new().n_lanes(0).speed_limit(4.0),
+                ),
+                (
                     "roadtypes_rail",
                     "Rail",
                     LanePatternBuilder::new().rail(true),
@@ -204,7 +210,7 @@ pub fn roadbuild_properties(uiw: &UiWorld) {
                 let mut l = List::column();
                 l.main_axis_size = MainAxisSize::Min;
                 l.show(|| {
-                    let is_active = &state.pattern_builder == builder;
+                    let is_active = same_road_type(&state.pattern_builder, builder);
                     let (default_col, hover_col) = if is_active {
                         let c = Color::WHITE.adjust(0.5);
                         (c, c)
@@ -241,6 +247,41 @@ pub fn roadbuild_properties(uiw: &UiWorld) {
             }
         });
     });
+    curb_options(&mut state.pattern_builder);
+}
+
+/// Whether two builders are the same kind of road, whatever their parking and sidewalks.
+fn same_road_type(a: &LanePatternBuilder, b: &LanePatternBuilder) -> bool {
+    a.n_lanes == b.n_lanes
+        && a.one_way == b.one_way
+        && a.rail == b.rail
+        && a.speed_limit == b.speed_limit
+}
+
+/// Parking and sidewalk sides of the road about to be drawn.
+fn curb_options(builder: &mut LanePatternBuilder) {
+    // Rail has no curb and a pedestrian street is all sidewalk.
+    if builder.rail || builder.n_lanes == 0 {
+        return;
+    }
+    padxy(12.0, 4.0, || {
+        minrow(24.0, || {
+            let one_way = builder.one_way;
+            // A one-way road parks along the side its traffic drives on.
+            if let Some(sides) = sides_picker("Parking", builder.parking, |sides| {
+                !one_way || matches!(sides, RoadSides::None | RoadSides::Right)
+            }) {
+                builder.parking = sides;
+            }
+            if let Some(sides) = sides_picker("Sidewalks", builder.sidewalks, |_| true) {
+                builder.sidewalks = sides;
+            }
+            textc(
+                on_secondary_container(),
+                "Left and right face the way you draw",
+            );
+        });
+    });
 }
 
 pub fn local_properties(uiw: &UiWorld) {
@@ -252,7 +293,10 @@ pub fn local_properties(uiw: &UiWorld) {
                 goryak::on_secondary_container(),
                 "Curb parking",
             );
-            goryak::textc(goryak::on_secondary_container(), "1 driving lane · 25 km/h");
+            goryak::textc(
+                goryak::on_secondary_container(),
+                "1 driving lane · 25 km/h · sidewalks on both sides",
+            );
         });
     });
 }

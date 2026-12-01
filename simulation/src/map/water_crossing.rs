@@ -6,8 +6,8 @@ use crate::map::terrain::CELL_SIZE;
 use geom::{Intersect, PolyLine3, Polygon, Shape, Vec2, Vec3, AABB};
 
 use crate::map::{
-    profile_height, spend_water_work, Environment, Intersection, IntersectionID, Intersections,
-    LaneKind, LanePattern, Lanes, Lot, Map, MapProject, PointGenerateError, ProjectFilter,
+    profile_height, spend_water_work, BuildingID, Environment, Intersection, IntersectionID, Intersections,
+    LaneKind, LanePattern, Lanes, Lot, LotID, Map, MapProject, PointGenerateError, ProjectFilter,
     ProjectKind, Road, RoadID, RoadSegmentKind, Roads, SpatialMap, Turn, WaterEditError,
     WaterFootprint, WaterTileCoord, WaterTopologyWork, MAX_SLOPE, ROAD_Z_OFFSET,
 };
@@ -24,6 +24,10 @@ pub enum ConnectionError {
     /// The ring is too small for the roads that meet at the junction: the least
     /// radius in whole metres that is not, or zero when the tool offers none.
     RoundaboutTooSmall(u16),
+    RoundaboutArmShort(u16),
+    RoundaboutNearbyJunction(u16),
+    RoundaboutGeometry,
+    RoundaboutRoadOverlap,
     OutOfBounds,
     Grade,
     WetAnchor(WaterTileCoord),
@@ -35,6 +39,7 @@ pub enum ConnectionError {
     LandDenied(crate::map::LandDenial),
     OccupiedServiceAccess,
     PathOverlapsRoad,
+    RoadOverlap,
 }
 
 impl fmt::Display for ConnectionError {
@@ -52,13 +57,34 @@ impl fmt::Display for ConnectionError {
                 )
             };
         }
+        match *self {
+            Self::RoundaboutArmShort(meters) => {
+                return write!(
+                    f,
+                    "A roundabout arm needs at least {meters} m more clearance"
+                )
+            }
+            Self::RoundaboutNearbyJunction(meters) => {
+                return write!(
+                    f,
+                    "Move the neighbouring junction at least {meters} m farther away"
+                )
+            }
+            _ => {}
+        }
         f.write_str(match self {
             Self::OccupiedServiceAccess => "The road supports an occupied fire service bay",
             Self::PathOverlapsRoad => {
-                "The footpath would overlap a road. End it at the roadside instead"
+                "A footpath may cross up to three roads with sidewalks on both sides, away from \
+                 junctions, or end at the roadside"
             }
+            Self::RoadOverlap => "Leave room for the road and its junctions",
             Self::InvalidEndpoint => "Invalid road or rail endpoint",
             Self::RoundaboutRailConflict => "A same-level railway conflicts with this roundabout",
+            Self::RoundaboutGeometry => {
+                "Reangle the road approaches so the roundabout entries and exits have room"
+            }
+            Self::RoundaboutRoadOverlap => "A road crosses the roundabout footprint",
             Self::OutOfBounds => "The crossing leaves the map",
             Self::Grade => "The deck or a lane is too steep",
             Self::WetAnchor(_) => "Start or end on dry land or attach to an elevated deck",
@@ -67,7 +93,10 @@ impl fmt::Display for ConnectionError {
             Self::WetJunction(_) => "The junction extends over water without enough clearance",
             Self::WorkLimit => "The crossing exceeds the water work limit",
             Self::Stale => "The road network or water changed during placement",
-            Self::LandDenied(_) | Self::RoundaboutTooSmall(_) => unreachable!(),
+            Self::LandDenied(_)
+            | Self::RoundaboutTooSmall(_)
+            | Self::RoundaboutArmShort(_)
+            | Self::RoundaboutNearbyJunction(_) => unreachable!(),
         })
     }
 }
@@ -95,8 +124,71 @@ impl From<WaterEditError> for ConnectionError {
 #[derive(Clone, Debug)]
 pub struct RoadPreview {
     pub deck: PolyLine3,
+    pub drawn_span: Option<RoadDrawnSpan>,
     pub junctions: Vec<Vec<Vec3>>,
     pub crosses_water: bool,
+    pub topology: RoadTopologyPreview,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RoadDrawnSpan {
+    pub horizontal_length: f32,
+    pub grade_percent: f32,
+}
+
+impl RoadDrawnSpan {
+    fn from_profile(profile: &PolyLine3) -> Self {
+        let horizontal_length: f32 = profile
+            .segments()
+            .map(|s| s.src.xy().distance(s.dst.xy()))
+            .sum();
+        let grade_percent = if horizontal_length > 0.0 {
+            (profile.last().z - profile.first().z) / horizontal_length * 100.0
+        } else {
+            0.0
+        };
+        Self {
+            horizontal_length,
+            grade_percent,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RoadTopologyPreview {
+    pub splits: Vec<RoadSplitPreview>,
+    pub junctions: Vec<JunctionPreview>,
+    pub crosswalks: Vec<PolyLine3>,
+    pub removed_lots: BTreeSet<LotID>,
+    /// Occupied parcels newly touched by the construction footprint.
+    pub building_frontages: BTreeSet<BuildingID>,
+    /// Occupied site zones newly touched by the construction footprint.
+    pub building_zones: BTreeSet<BuildingID>,
+    pub zoned_lots: BTreeSet<LotID>,
+    pub parking_entrances: Vec<Vec3>,
+    pub limited: bool,
+    pub(crate) work_used: usize,
+    pub(crate) changed_roads: BTreeSet<RoadID>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RoadSplitPreview {
+    pub road: RoadID,
+    pub position: Vec3,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct JunctionPreview {
+    pub existing: Option<IntersectionID>,
+    pub position: Vec3,
+    pub previous_roundabout_radius: Option<f32>,
+    pub roundabout_radius: Option<f32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct JunctionPlacementPreview {
+    pub topology: RoadTopologyPreview,
+    pub outlines: Vec<Vec<Vec3>>,
 }
 
 #[derive(Clone, Debug)]
@@ -172,9 +264,141 @@ pub(crate) struct PreparedApproach {
 }
 
 impl PreparedTopologyEdit {
+    pub(crate) fn validate_profile(&self) -> Result<(), ConnectionError> {
+        check_profile_error(self.profile_error)
+    }
+
     pub(crate) fn matches(&self, map: &Map) -> bool {
         self.revision == topology_revision(map)
     }
+
+    /// The second half of a staged edit is prepared against the map its first half leaves.
+    pub(crate) fn rebase(&mut self, map: &Map) {
+        self.revision = topology_revision(map);
+    }
+}
+
+/// The stretches of a footpath that crosses carriageways, staged together against the roads
+/// they meet.
+pub(crate) struct PreparedCrossing {
+    pub(crate) legs: Vec<PreparedTopologyEdit>,
+}
+
+/// Stages a footpath from `from` to `to` over the carriageways at `mids`, in the order it meets
+/// them: each road is split there and the stretches on either side end at the new junction.
+pub(crate) fn prepare_crossing(
+    map: &Map,
+    from: CrossingEndpoint,
+    mids: &[CrossingEndpoint],
+    to: CrossingEndpoint,
+    profiles: Vec<PolyLine3>,
+    check_water: bool,
+    preview: bool,
+    work: &mut CrossingWork<'_>,
+) -> Result<PreparedCrossing, ConnectionError> {
+    let pattern = crate::map::SmallRoadPreset::WalkingPath.lane_pattern();
+    let mut graph = LocalTopology::new(map, work);
+    graph.preview = preview.then(RoadTopologyPreview::default);
+    let mut joints = vec![graph.resolve(from)?];
+    for &mid in mids {
+        joints.push(graph.resolve(mid)?);
+    }
+    joints.push(graph.resolve(to)?);
+    if profiles.len() + 1 != joints.len() {
+        return Err(ConnectionError::InvalidEndpoint);
+    }
+    let mut paths = Vec::with_capacity(profiles.len());
+    for (pair, profile) in joints.windows(2).zip(profiles.iter()) {
+        let road = graph.add_road(pair[0], pair[1], profile.clone(), &pattern, false, 0)?;
+        paths.push(road);
+    }
+    for &joint in &joints {
+        graph.invalidate(joint)?;
+    }
+    for &path in &paths {
+        if graph.roads[path].interfaced_points().length() < 2.0 {
+            return Err(ConnectionError::InvalidEndpoint);
+        }
+    }
+    let (sides, approaches) = graph.verify_path_correspondence(&joints, &paths)?;
+    let land_outlines = graph.validate_land()?;
+    graph.check_ring_minimum()?;
+    let frontage_work = graph.frontage_work;
+    let (wet, junctions) = if check_water {
+        graph.validate()?
+    } else {
+        (BTreeSet::new(), land_outlines)
+    };
+    if paths.iter().any(|path| wet.contains(path)) {
+        return Err(ConnectionError::Grade);
+    }
+    let tiled = map.land_ownership().is_tiled();
+    let decks: Vec<PolyLine3> = if check_water || tiled {
+        paths
+            .iter()
+            .map(|&path| graph.roads[path].interfaced_points().clone())
+            .collect()
+    } else {
+        profiles.clone()
+    };
+    let strips: Vec<_> = if preview {
+        profiles
+            .iter()
+            .map(|profile| (profile, pattern.width()))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let (topology, outlines) = graph.finish_preview(&[], &strips);
+    let junctions = if junctions.is_empty() {
+        outlines
+    } else {
+        junctions
+    };
+    let mut topology = Some(topology);
+    let last = profiles.len() - 1;
+    let mut approaches = Some(approaches);
+    let legs = profiles
+        .iter()
+        .zip(decks)
+        .enumerate()
+        .map(|(index, (profile, deck))| PreparedTopologyEdit {
+            revision: topology_revision(map),
+            profile: profile.clone(),
+            elevated: false,
+            check_water,
+            profile_error: None,
+            merges: None,
+            frontage_work,
+            walking: Some(PreparedWalkingTopology {
+                // The footpath attaches to a curb only at its two ends.
+                sides: [
+                    if index == 0 { sides[0] } else { None },
+                    if index == last { sides[joints.len() - 1] } else { None },
+                ],
+                approaches: if index == 0 {
+                    approaches.take().unwrap_or_default()
+                } else {
+                    Vec::new()
+                },
+            }),
+            merge_frontage_work: [0; 2],
+            #[cfg(test)]
+            merge_lot_allowances: [0; 2],
+            preview: RoadPreview {
+                deck,
+                drawn_span: None,
+                junctions: if preview {
+                    junctions.clone()
+                } else {
+                    Vec::new()
+                },
+                crosses_water: false,
+                topology: topology.take().unwrap_or_default(),
+            },
+        })
+        .collect();
+    Ok(PreparedCrossing { legs })
 }
 
 fn topology_revision(map: &Map) -> (u64, u64, u64, u64, usize) {
@@ -230,8 +454,9 @@ impl Map {
             .needs_topology_preparation()
             .then(WaterTopologyWork::new);
         let (a, b, prepared) = self.prepare_connection(from, to, elbow, pattern, work.as_mut())?;
-        if let Some(prepared) = prepared {
+        if let Some(mut prepared) = prepared {
             check_profile_error(prepared.profile_error)?;
+            prepared.preview.drawn_span = Some(RoadDrawnSpan::from_profile(&prepared.profile));
             return Ok(prepared.preview);
         }
         let bounds = self.environment().bounds();
@@ -250,11 +475,172 @@ impl Map {
         );
         check_profile_error(error)?;
         Ok(RoadPreview {
+            drawn_span: Some(RoadDrawnSpan::from_profile(&deck)),
             deck,
             junctions: Vec::new(),
             crosses_water: false,
+            topology: RoadTopologyPreview::default(),
         })
     }
+}
+
+fn construction_spans(profile: &PolyLine3) -> impl Iterator<Item = geom::Segment3> + '_ {
+    // Limit the reach of each spatial query even when a straight deck has only two points.
+    let max_span = 4.0 * CELL_SIZE;
+    profile.segments().flat_map(move |span| {
+        let count = (span.src.xy().distance(span.dst.xy()) / max_span)
+            .ceil()
+            .max(1.0) as usize;
+        (0..count).map(move |part| {
+            let at = |i| span.src + (span.dst - span.src) * (i as f32 / count as f32);
+            geom::Segment3::new(at(part), at(part + 1))
+        })
+    })
+}
+
+impl Map {
+    fn check_unattached_road_clearance(
+        &self,
+        profile: &PolyLine3,
+        width: f32,
+        ends: [ProjectKind; 2],
+        remaining: &mut usize,
+    ) -> Result<(), ConnectionError> {
+        let half_width = width * 0.5;
+        for span in construction_spans(profile) {
+            let bounds = AABB::new_ll_ur(
+                span.src.xy().min(span.dst.xy()),
+                span.src.xy().max(span.dst.xy()),
+            );
+            for kind in self
+                .spatial_map
+                .road_placement_candidates(bounds.expand(half_width), remaining)?
+            {
+                if ends.contains(&kind) {
+                    continue;
+                }
+                match kind {
+                    ProjectKind::Road(id) => {
+                        let road = &self.roads[id];
+                        // Shared approaches are checked against the staged roads,
+                        // including the two new children of a split.
+                        if ends.contains(&ProjectKind::Intersection(road.src))
+                            || ends.contains(&ProjectKind::Intersection(road.dst))
+                            || is_track(road, remaining)?
+                        {
+                            continue;
+                        }
+                        let clearance = half_width + road.width * 0.5;
+                        check_clearance_span(span, road.points(), clearance, remaining)?;
+                    }
+                    ProjectKind::Intersection(id) => {
+                        spend_water_work(remaining, 1)?;
+                        let joint = &self.intersections[id];
+                        let clearance = half_width + joint.bcircle().radius;
+                        let center = joint.pos.xy().z((joint.pos.z + ROAD_Z_OFFSET) * clearance);
+                        let probe = scale_clearance_span(span, clearance);
+                        if probe.project(center).distance2(center) <= clearance * clearance {
+                            if joint.roads.is_empty() {
+                                return Err(ConnectionError::RoadOverlap);
+                            }
+                            for &arm in &joint.roads {
+                                if !is_track(&self.roads[arm], remaining)? {
+                                    return Err(ConnectionError::RoadOverlap);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn is_track(road: &Road, remaining: &mut usize) -> Result<bool, ConnectionError> {
+    spend_water_work(remaining, road.n_lanes() + 1)?;
+    Ok(road.lanes_iter().all(|(_, kind)| kind.is_rail()))
+}
+
+fn scale_clearance_span(span: geom::Segment3, clearance: f32) -> geom::Segment3 {
+    // Scale one metre vertically to the horizontal clearance distance.
+    let scale = |p: Vec3| p.xy().z(p.z * clearance);
+    geom::Segment3::new(scale(span.src), scale(span.dst))
+}
+
+fn check_clearance_span(
+    span: geom::Segment3,
+    other: &PolyLine3,
+    clearance: f32,
+    remaining: &mut usize,
+) -> Result<(), ConnectionError> {
+    use crate::transportation::junction_admission::segments_close;
+
+    spend_water_work(remaining, other.len())?;
+    let probe = scale_clearance_span(span, clearance);
+    if other.segments().any(|span| {
+        segments_close(
+            probe,
+            scale_clearance_span(span, clearance),
+            clearance * clearance,
+        )
+    }) {
+        return Err(ConnectionError::RoadOverlap);
+    }
+    Ok(())
+}
+
+fn check_attached_road_clearance(
+    road: &Road,
+    other: &Road,
+    remaining: &mut usize,
+) -> Result<(), ConnectionError> {
+    use crate::map::road_edit::{clearance_samples, overlaps_beyond_junctions};
+
+    spend_water_work(remaining, road.points().len() + other.points().len())?;
+    let outside_shared_mouths = |arm: &Road, adjoining: &Road| {
+        let [start, end] = [arm.src, arm.dst].map(|joint| {
+            if adjoining.other_end(joint).is_some() {
+                arm.interface_from(joint).max(0.0)
+            } else {
+                0.0
+            }
+        });
+        (start + end < arm.length()).then(|| arm.points().cut(start, end))
+    };
+    let mut check_centerlines = |a: &PolyLine3, b: &PolyLine3| -> Result<(), ConnectionError> {
+        for span in a.segments() {
+            check_clearance_span(span, b, 0.001, remaining)?;
+        }
+        Ok(())
+    };
+
+    // A crossing outside either staged mouth needs its own junction. Use a
+    // millimetre of horizontal tolerance for the centerlines.
+    if let Some(deck) = outside_shared_mouths(road, other) {
+        check_centerlines(&deck, other.points())?;
+    }
+    if let Some(deck) = outside_shared_mouths(other, road) {
+        check_centerlines(&deck, road.points())?;
+    }
+
+    // Let adjacent arms diverge from their shared junction just as in a widening.
+    let shared = [road.src, road.dst].map(|joint| other.other_end(joint).is_some());
+    spend_water_work(
+        remaining,
+        other.points().len().saturating_mul(clearance_samples(road.points())),
+    )?;
+    if overlaps_beyond_junctions(
+        other.points(),
+        other.width * 0.5,
+        road.points(),
+        road.width * 0.5,
+        shared,
+    ) {
+        return Err(ConnectionError::RoadOverlap);
+    }
+    Ok(())
 }
 
 /// Prove that the new deck and every affected road clip and junction can
@@ -390,15 +776,19 @@ pub(crate) fn prepare_topology(
     pattern: &LanePattern,
     check_water: bool,
     stage_merges: bool,
+    road_preview: bool,
+    check_clearance: bool,
     work: &mut CrossingWork<'_>,
 ) -> Result<PreparedTopologyEdit, ConnectionError> {
     let env = map.environment();
     let bounds = env.bounds();
+    let ends = [from.kind, to.kind];
+    let legacy_ground = map.uses_legacy_ground_profile(ends, elbow);
     for xy in [Some(from.pos.xy()), Some(to.pos.xy()), elbow]
         .into_iter()
         .flatten()
     {
-        if !bounds.contains(xy) {
+        if !bounds.contains(xy) && !legacy_ground {
             return Err(ConnectionError::OutOfBounds);
         }
     }
@@ -417,7 +807,7 @@ pub(crate) fn prepare_topology(
         work.profile(length)?;
     }
     let elevated = Road::is_elevated_span(from.pos, to.pos, env);
-    let (profile, error) = Road::generate_points_with_span(
+    let (profile, mut error) = Road::generate_points_with_span(
         from.pos,
         to.pos,
         segment(from.pos, to.pos, elbow),
@@ -425,6 +815,11 @@ pub(crate) fn prepare_topology(
         env,
         elevated,
     );
+    // Unrestricted straight ground links used the heightfinder's fallback
+    // where legacy terrain runs out. Keep that profile in both quote and commit.
+    if legacy_ground && error == Some(PointGenerateError::OutsideOfMap) {
+        error = None;
+    }
     if map.land_ownership().is_tiled() || pattern.is_walking_path() {
         check_profile_error(error)?;
     }
@@ -437,6 +832,13 @@ pub(crate) fn prepare_topology(
     } else {
         (profile, false)
     };
+    if check_clearance && !check_water {
+        check_profile_error(error)?;
+    }
+    // Legacy at-grade railway crossings use the existing rail safety checks.
+    if check_clearance && !pattern.lanes().all(|(kind, _, _)| kind.is_rail()) {
+        map.check_unattached_road_clearance(&profile, pattern.width(), ends, work.remaining)?;
+    }
     let elevated = (elevated || lifted) && error != Some(PointGenerateError::OutsideOfMap);
     let mut prepared = stage_connection(
         map,
@@ -447,6 +849,8 @@ pub(crate) fn prepare_topology(
         elevated,
         check_water,
         stage_merges,
+        road_preview,
+        check_clearance,
         work,
     )?;
     if !check_water {
@@ -464,19 +868,36 @@ fn stage_connection(
     elevated: bool,
     check_water: bool,
     stage_merges: bool,
+    road_preview: bool,
+    check_clearance: bool,
     work: &mut CrossingWork<'_>,
 ) -> Result<PreparedTopologyEdit, ConnectionError> {
     let mut graph = LocalTopology::new(map, work);
+    graph.preview = road_preview.then(RoadTopologyPreview::default);
     let src = graph.resolve(from)?;
     let dst = graph.resolve(to)?;
     let mut id = graph.add_road(src, dst, profile.clone(), pattern, elevated, 0)?;
+    if check_clearance {
+        let attached: BTreeSet<_> = [src, dst]
+            .into_iter()
+            .flat_map(|joint| graph.junctions[joint].roads.iter().copied())
+            .filter(|&road| road != id)
+            .collect();
+        for arm in attached {
+            check_attached_road_clearance(
+                &graph.roads[id],
+                &graph.roads[arm],
+                graph.work.remaining,
+            )?;
+        }
+    }
     let tiled = map.land_ownership().is_tiled();
-    if check_water
+    let invalidated = check_water
         || tiled
         || pattern.is_walking_path()
         || graph.touches_ring(src)?
-        || graph.touches_ring(dst)?
-    {
+        || graph.touches_ring(dst)?;
+    if invalidated {
         graph.invalidate(src)?;
         graph.invalidate(dst)?;
     }
@@ -488,7 +909,11 @@ fn stage_connection(
         if road.interfaced_points().length() < 2.0 {
             return Err(ConnectionError::InvalidEndpoint);
         }
-        Some(graph.verify_path_correspondence([src, dst], id)?)
+        let (sides, approaches) = graph.verify_path_correspondence(&[src, dst], &[id])?;
+        Some(PreparedWalkingTopology {
+            sides: [sides[0], sides[1]],
+            approaches,
+        })
     } else {
         None
     };
@@ -503,12 +928,16 @@ fn stage_connection(
     } else {
         (BTreeSet::new(), land_outlines)
     };
-    let merges = stage_merges.then(|| {
-        if !check_water
-            && (![src, dst].into_iter().any(|joint| graph.shallow_merge_roads(joint).is_some())
-                || graph.invalidate(src).and_then(|_| graph.invalidate(dst)).is_err())
-        {
-            return [false; 2];
+    let mut merges = stage_merges.then_some([false; 2]);
+    let stage_merge_layout = stage_merges
+        && (check_water
+            || [src, dst]
+                .into_iter()
+                .any(|joint| graph.shallow_merge_roads(joint).is_some()));
+    if stage_merge_layout {
+        if !invalidated {
+            graph.invalidate(src)?;
+            graph.invalidate(dst)?;
         }
         // Tiled commit generates the split children and the connecting road
         // before the first merge. Unrestricted commit generates only the link.
@@ -520,11 +949,11 @@ fn stage_connection(
                 FrontageGeneration::bound(&graph.roads[road], pattern, tiled)
             })
             .collect();
-        [0, 1].map(|end| {
-            let junction = [src, dst][end];
+        let mut ends = [false; 2];
+        for (end, junction) in [src, dst].into_iter().enumerate() {
             let new_lots = frontage.iter().map(|generation| generation.count).sum();
             if let Some((merged, (next_wet, next_junctions))) =
-                graph.stage_shallow_merge(junction, &frontage, new_lots)
+                graph.stage_shallow_merge(junction, &frontage, new_lots)?
             {
                 id = merged;
                 wet = next_wet;
@@ -543,12 +972,22 @@ fn stage_connection(
                         true,
                     ));
                 }
-                true
-            } else {
-                false
+                ends[end] = true;
             }
-        })
-    });
+        }
+        merges = Some(ends);
+    }
+    let preview_invalidations: &[_] = if invalidated || stage_merge_layout {
+        &[]
+    } else {
+        &[src, dst]
+    };
+    let (topology, outlines) =
+        graph.finish_preview(preview_invalidations, &[(&profile, pattern.width())]);
+    let drawn_span = road_preview.then(|| RoadDrawnSpan::from_profile(&profile));
+    if junctions.is_empty() {
+        junctions = outlines;
+    }
     let deck = if check_water || tiled || merges.is_some_and(|ends| ends.contains(&true)) {
         graph.roads[id].interfaced_points().clone()
     } else {
@@ -568,8 +1007,10 @@ fn stage_connection(
         merge_lot_allowances,
         preview: RoadPreview {
             deck,
+            drawn_span,
             junctions,
             crosses_water: wet.contains(&id),
+            topology,
         },
     })
 }
@@ -910,10 +1351,14 @@ struct LocalTopology<'map, 'work, 'budget> {
     loaded_junctions: BTreeSet<IntersectionID>,
     changed_roads: BTreeSet<RoadID>,
     changed_junctions: BTreeSet<IntersectionID>,
+    rebuilt_junctions: BTreeSet<IntersectionID>,
+    legacy_mouths: BTreeMap<IntersectionID, BTreeMap<RoadID, (Vec3, Vec3)>>,
     removed_junctions: BTreeSet<IntersectionID>,
     frontage_work: usize,
     wet_splits: BTreeSet<IntersectionID>,
     spatial: SpatialMap,
+    preview: Option<RoadTopologyPreview>,
+    lot_parents: BTreeMap<LotID, RoadID>,
 }
 
 impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
@@ -933,10 +1378,14 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
             loaded_junctions: BTreeSet::new(),
             changed_roads: BTreeSet::new(),
             changed_junctions: BTreeSet::new(),
+            rebuilt_junctions: BTreeSet::new(),
+            legacy_mouths: BTreeMap::new(),
             removed_junctions: BTreeSet::new(),
             frontage_work: 0,
             wet_splits: BTreeSet::new(),
             spatial: SpatialMap::default(),
+            preview: None,
+            lot_parents: BTreeMap::new(),
         }
     }
 
@@ -1036,6 +1485,12 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
                 let after =
                     self.add_road(junction, dst, after, &pattern, road.elevated_span(), 0)?;
                 let live = self.live_roads[&original];
+                if let Some(preview) = &mut self.preview {
+                    preview.splits.push(RoadSplitPreview {
+                        road: live,
+                        position: endpoint.pos,
+                    });
+                }
                 self.splits.insert(live, [before, after]);
                 self.lot_sources.insert(before, BTreeSet::from([live]));
                 self.lot_sources.insert(after, BTreeSet::from([live]));
@@ -1050,6 +1505,24 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
                 self.work
                     .charge(self.map.road_lot_count(live).saturating_mul(segments))?;
                 self.reserve_reassigned_lots([live], None, &[])?;
+                if let Some(preview) = &mut self.preview {
+                    let children = [&self.roads[before], &self.roads[after]];
+                    for id in self.map.road_lots(live) {
+                        if preview.removed_lots.contains(&id) {
+                            continue;
+                        }
+                        let parent = (!self.map.no_frontage.contains(&live))
+                            .then(|| {
+                                self.map.lots[id].split_frontage(self.map.environment(), children)
+                            })
+                            .flatten();
+                        if let Some(parent) = parent {
+                            self.lot_parents.insert(id, parent);
+                        } else {
+                            preview.removed_lots.insert(id);
+                        }
+                    }
+                }
                 Ok(junction)
             }
             _ => Err(ConnectionError::InvalidEndpoint),
@@ -1069,9 +1542,12 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
             points.len() + self.junctions[src].roads.len() + self.junctions[dst].roads.len(),
         )?;
         let id = Road::insert_profile(&mut self.roads, src, dst, points, pattern.width(), elevated);
-        if pattern.is_walking_path() {
-            self.roads[id].mark_staged_path();
-        }
+        // The interface and frontage rules need lane kinds before positions are generated.
+        self.roads[id].install_lane_keys(
+            pattern
+                .lanes()
+                .map(|(kind, direction, _)| (crate::map::LaneID::default(), kind, direction)),
+        );
         self.patterns.insert(id, pattern.clone());
         self.junctions[src].add_road(&self.roads, &self.roads[id]);
         self.junctions[dst].add_road(&self.roads, &self.roads[id]);
@@ -1079,6 +1555,15 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
         self.update_interfaces(src)?;
         self.update_interfaces(dst)?;
         self.reserve_lot_clearance(id, new_lots)?;
+        if let Some(preview) = &mut self.preview {
+            let road = &self.roads[id];
+            let circles = [src, dst].map(|id| self.junctions[id].bcircle());
+            preview.removed_lots.extend(Lot::intersecting_road_lots(
+                self.map,
+                &road.boldline(),
+                circles,
+            ));
+        }
         Ok(id)
     }
 
@@ -1086,14 +1571,14 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
     /// junction. Compare lane identities by cross-section order before commit.
     fn verify_path_correspondence(
         &mut self,
-        endpoints: [IntersectionID; 2],
-        path: RoadID,
-    ) -> Result<PreparedWalkingTopology, ConnectionError> {
+        endpoints: &[IntersectionID],
+        paths: &[RoadID],
+    ) -> Result<(Vec<Option<crate::map::RoadSide>>, Vec<PreparedApproach>), ConnectionError> {
         use crate::map::{LaneKind, TurnKind};
 
-        let mut sides = [None; 2];
+        let mut sides = vec![None; endpoints.len()];
         let mut approaches = BTreeMap::new();
-        let mut affected = BTreeSet::from(endpoints);
+        let mut affected: BTreeSet<_> = endpoints.iter().copied().collect();
         let splits: Vec<_> = self.splits.keys().copied().collect();
         for id in splits {
             let road = &self.map.roads[id];
@@ -1126,11 +1611,16 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
                 let Some(endpoint) = endpoints.iter().position(|&id| id == joint) else {
                     continue;
                 };
+                let attached: Vec<_> = paths
+                    .iter()
+                    .copied()
+                    .filter(|path| staged.roads.contains(path))
+                    .collect();
                 let other: Vec<_> = staged
                     .roads
                     .iter()
                     .copied()
-                    .filter(|&id| id != path)
+                    .filter(|id| !attached.contains(id))
                     .collect();
                 if other.iter().all(|id| self.roads[*id].is_walking_path()) {
                     continue;
@@ -1139,12 +1629,25 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
                     return Err(ConnectionError::InvalidEndpoint);
                 };
                 let turns = staged.turn_policy.generate_turns(staged, &lanes, &self.roads);
-                let dir = self.roads[path].dir_from(joint);
-                let side =
-                    |road| crate::map::turn_policy::facing_side(&self.roads[road], joint, dir);
-                sides[endpoint] = side(*before);
-                if sides[endpoint].is_none() || sides[endpoint] != side(*after) {
-                    return Err(ConnectionError::InvalidEndpoint);
+                let side = |road, path: RoadID| {
+                    crate::map::turn_policy::facing_side(
+                        &self.roads[road],
+                        joint,
+                        self.roads[path].dir_from(joint),
+                    )
+                };
+                // Each footpath leaves the carriageway on a side both of its halves face,
+                // and two footpaths at one junction take opposite sides.
+                let mut taken = Vec::new();
+                for &path in &attached {
+                    let facing = side(*before, path);
+                    if facing.is_none() || facing != side(*after, path) || taken.contains(&facing) {
+                        return Err(ConnectionError::InvalidEndpoint);
+                    }
+                    taken.push(facing);
+                }
+                if let [facing] = taken.as_slice() {
+                    sides[endpoint] = *facing;
                 }
                 let through = |src: RoadID, dst: RoadID| {
                     self.roads[src]
@@ -1169,22 +1672,36 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
                     .filter(|(_, kind)| *kind == TurnKind::Driving)
                     .map(|(turn, _)| (turn.src, turn.dst))
                     .collect();
-                let path_joins = turns
-                    .iter()
-                    .filter(|(turn, kind)| {
-                        *kind == TurnKind::WalkingCorner && lanes[turn.src].parent == path
-                    })
-                    .count();
+                let on_path = |lane: crate::map::LaneID| attached.contains(&lanes[lane].parent);
+                let path_joins = |path: RoadID| {
+                    turns
+                        .iter()
+                        .filter(|(turn, kind)| {
+                            *kind == TurnKind::WalkingCorner && lanes[turn.src].parent == path
+                        })
+                        .count()
+                };
                 let continuous = turns
                     .iter()
                     .filter(|(turn, kind)| {
-                        *kind == TurnKind::WalkingCorner && lanes[turn.src].parent != path
+                        *kind == TurnKind::WalkingCorner && !on_path(turn.src)
                     })
                     .count();
+                let crosswalks = turns
+                    .iter()
+                    .filter(|(_, kind)| *kind == TurnKind::Crosswalk)
+                    .count();
+                // The carriageway keeps the sidewalks it had: one through movement for each.
+                let sidewalks = [crate::map::RoadSide::Left, crate::map::RoadSide::Right]
+                    .into_iter()
+                    .filter(|&side| self.roads[*before].sidewalk_on(side).is_some())
+                    .count();
+                // A single footpath only joins the sidewalks on its side. Footpaths on both sides
+                // are linked by the crosswalks, never directly.
                 if expected != driving
-                    || path_joins != 2
-                    || continuous != 2
-                    || turns.iter().any(|(_, kind)| *kind == TurnKind::Crosswalk)
+                    || attached.iter().any(|&path| path_joins(path) != 2)
+                    || continuous != sidewalks
+                    || crosswalks != if attached.len() == 2 { 2 } else { 0 }
                 {
                     return Err(ConnectionError::InvalidEndpoint);
                 }
@@ -1274,8 +1791,40 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
                 log::debug!("Walking split changed the signal order at {live:?}");
                 return Err(ConnectionError::Stale);
             }
-            let turns = staged.turn_policy.generate_turns(staged, &lanes, &self.roads);
-            if expected != Some(turns.into_iter().collect()) {
+            let turns: BTreeSet<_> = staged
+                .turn_policy
+                .generate_turns(staged, &lanes, &self.roads)
+                .into_iter()
+                .collect();
+            // Footpaths attached to the junction itself add movements of their own.
+            let attached: Vec<_> = paths
+                .iter()
+                .copied()
+                .filter(|path| staged.roads.contains(path))
+                .collect();
+            let on_path = |lane: crate::map::LaneID| attached.contains(&lanes[lane].parent);
+            let unchanged = match &expected {
+                None => false,
+                Some(expected) if attached.is_empty() => *expected == turns,
+                Some(expected) => {
+                    expected.is_subset(&turns)
+                        // A second footpath opposite the first makes the junction a crossing,
+                        // which adds a crosswalk over each carriageway: between the two
+                        // sidewalks of one arm.
+                        && turns.difference(expected).all(|(turn, kind)| {
+                            on_path(turn.src)
+                                || on_path(turn.dst)
+                                || (*kind == crate::map::TurnKind::Crosswalk
+                                    && lanes[turn.src].parent == lanes[turn.dst].parent)
+                        })
+                        && attached.iter().all(|&path| {
+                            turns
+                                .iter()
+                                .any(|(turn, _)| lanes[turn.src].parent == path)
+                        })
+                }
+            };
+            if !unchanged {
                 log::debug!("Walking split changed the movement set at {live:?}");
                 return Err(ConnectionError::Stale);
             }
@@ -1283,7 +1832,227 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
         let approaches = approaches.into_iter().map(|((road, child, ordinal), id)| {
             PreparedApproach { road, child, ordinal, points: lanes[id].points.clone() }
         }).collect();
-        Ok(PreparedWalkingTopology { sides, approaches })
+        Ok((sides, approaches))
+    }
+
+    fn record_encroachment(
+        &mut self,
+        footprint: &geom::ShapeEnum,
+        previous: Option<&geom::ShapeEnum>,
+        surface_height: impl Fn(Vec2) -> f32,
+    ) -> Result<(), ConnectionError> {
+        let preview = self.preview.as_mut().expect("preview is being collected");
+        let bounds = footprint.bbox().expand(crate::map::MAX_LOT_SIZE);
+        self.map
+            .spatial_map
+            .reserve_construction_query(bounds, self.work.remaining)?;
+        for object in self
+            .map
+            .spatial_map
+            .construction_candidates(bounds, ProjectFilter::BUILDING)
+        {
+            let ProjectKind::Building(id) = object else {
+                continue;
+            };
+            let building = &self.map.buildings[id];
+            if (surface_height(building.door_pos.xy()) - building.door_pos.z).abs() > 2.5 {
+                continue;
+            }
+            // Occupied sites keep their road association through a split or merge.
+            // These markers describe overlap with the footprint, independently of access.
+            let parcel = self
+                .map
+                .lot_origin(id)
+                .map_or(building.obb, |lot| lot.shape);
+            let newly_touched = |shape: &geom::ShapeEnum| {
+                footprint.intersects(shape) && previous.is_none_or(|old| !old.intersects(shape))
+            };
+            self.work.charge(16)?;
+            if !preview.building_frontages.contains(&id)
+                && newly_touched(&geom::ShapeEnum::OBB(parcel))
+            {
+                preview.building_frontages.insert(id);
+            }
+            if let Some(zone) = &building.zone {
+                if !preview.building_zones.contains(&id) {
+                    self.work.charge(zone.poly.len().saturating_mul(4))?;
+                    if newly_touched(&geom::ShapeEnum::Polygon(zone.poly.clone())) {
+                        preview.building_zones.insert(id);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_preview(
+        &mut self,
+        invalidations: &[IntersectionID],
+        strips: &[(&PolyLine3, f32)],
+    ) -> (RoadTopologyPreview, Vec<Vec<Vec3>>) {
+        if self.preview.is_none() {
+            return (RoadTopologyPreview::default(), Vec::new());
+        }
+        let preview = self.preview.as_ref().expect("preview is being collected");
+        if preview.limited {
+            return (self.preview.take().unwrap(), Vec::new());
+        }
+        // Overlay generation borrows the unused allowance. Restore the admission
+        // counters before handing the staged edit back for any remaining checks.
+        let remaining = *self.work.remaining;
+        let samples = *self.work.samples;
+        let tiles = *self.work.tiles;
+        let result = (|| {
+            for &id in invalidations {
+                self.invalidate(id)?;
+            }
+            let captured_work = self.preview.as_ref().expect("collected preview").work_used;
+            self.work.charge(captured_work)?;
+            self.collect_preview(strips)
+        })();
+        let mut preview = self.preview.take().expect("collected preview");
+        preview.work_used = remaining - *self.work.remaining;
+        *self.work.remaining = remaining;
+        *self.work.samples = samples;
+        *self.work.tiles = tiles;
+        match result {
+            Ok(outlines) => (preview, outlines),
+            Err(_) => {
+                preview.limited = true;
+                (preview, Vec::new())
+            }
+        }
+    }
+
+    fn collect_preview(
+        &mut self,
+        strips: &[(&PolyLine3, f32)],
+    ) -> Result<Vec<Vec<Vec3>>, ConnectionError> {
+        use geom::{BoldLine, PolyLine, Segment, ShapeEnum};
+
+        for &(profile, width) in strips {
+            for span in construction_spans(profile) {
+                let (a, b) = (span.src.xy(), span.dst.xy());
+                let footprint =
+                    ShapeEnum::BoldLine(BoldLine::new(PolyLine::new(vec![a, b]), width * 0.5));
+                self.record_encroachment(&footprint, None, |point| {
+                    let fraction = Segment::new(a, b).project_t(point);
+                    span.src.z + (span.dst.z - span.src.z) * fraction
+                })?;
+            }
+        }
+        let joints: Vec<_> = self
+            .rebuilt_junctions
+            .iter()
+            .copied()
+            .filter(|&id| !self.junctions[id].roads.is_empty())
+            .collect();
+        let mut arms = BTreeSet::new();
+        for &id in &joints {
+            self.ensure_arms(id)?;
+            arms.extend(self.junctions[id].roads.iter().copied());
+        }
+        let mut lanes = Lanes::default();
+        for id in arms {
+            let pattern = self.pattern(id);
+            let road = &mut self.roads[id];
+            self.work.charge(
+                road.interfaced_points()
+                    .len()
+                    .saturating_mul(pattern.lanes().count()),
+            )?;
+            road.clear_staged_lanes();
+            road.make_lanes(&pattern, &mut lanes);
+            for (lane, _) in road.lanes_iter() {
+                lanes[lane].gen_pos(road);
+            }
+        }
+        let mut outlines = Vec::new();
+        for id in joints {
+            let joint = &self.junctions[id];
+            let existing = self.live_junctions.get(&id).copied();
+            let before = existing.map(|id| &self.map.intersections[id]);
+            let previous = before.map(|joint| geom::ShapeEnum::Circle(joint.bcircle()));
+            let footprint = geom::ShapeEnum::Circle(joint.bcircle());
+            let z = joint.pos.z + ROAD_Z_OFFSET;
+            self.record_encroachment(&footprint, previous.as_ref(), |_| z)?;
+            let preview = self.preview.as_mut().expect("preview is being collected");
+            let joint = &mut self.junctions[id];
+            let lane_count: usize = joint.roads.iter().map(|&id| self.roads[id].n_lanes()).sum();
+            let span = junction_support_bounds(joint, &self.roads)
+                .map_or(0.0, |bounds| bounds.size().mag());
+            let turn_work = 32_usize.saturating_add((span.sqrt() * 20.0) as usize);
+            self.work.charge(
+                lane_count
+                    .saturating_mul(lane_count)
+                    .saturating_mul(turn_work),
+            )?;
+            joint.update_turns(&lanes, &self.roads);
+            preview.junctions.push(JunctionPreview {
+                existing,
+                position: joint.pos,
+                previous_roundabout_radius: before
+                    .and_then(Intersection::roundabout_geometry)
+                    .map(|ring| ring.radius),
+                roundabout_radius: joint.roundabout_geometry().map(|ring| ring.radius),
+            });
+            let old_crosswalks: Vec<_> = before
+                .into_iter()
+                .flat_map(Intersection::turns)
+                .filter(|turn| turn.kind.is_crosswalk())
+                .collect();
+            for turn in joint.turns().filter(|turn| turn.kind.is_crosswalk()) {
+                let legacy_points = self.legacy_mouths.get(&id).map(|mouths| {
+                    [turn.id.src, turn.id.dst].map(|lane| {
+                        let lane = &lanes[lane];
+                        mouths.get(&lane.parent).map_or_else(
+                            || lane.get_inter_node_pos(id),
+                            |&(point, normal)| {
+                                let offset = crate::map::lane_centre_offset(
+                                    lane.kind,
+                                    lane.dist_from_bottom,
+                                    self.roads[lane.parent].width,
+                                );
+                                point + normal * offset
+                            },
+                        )
+                    })
+                });
+                let points = legacy_points
+                    .as_ref()
+                    .map_or_else(|| turn.points.as_slice(), |points| points.as_slice());
+                self.work
+                    .charge(points.len().saturating_mul(old_crosswalks.len() + 1))?;
+                if !old_crosswalks.iter().any(|old| {
+                    let before = old.points.as_slice();
+                    points == before
+                        || (points.len() == before.len() && points.iter().eq(before.iter().rev()))
+                }) {
+                    preview.crosswalks.push(PolyLine3::new(points.to_vec()));
+                }
+            }
+            let outline = junction_outline(joint, &self.roads, self.work)?;
+            if outline.len() >= 3 {
+                outlines.push(
+                    outline
+                        .iter()
+                        .map(|p| p.z(joint.pos.z + ROAD_Z_OFFSET))
+                        .collect(),
+                );
+            }
+        }
+        let preview = self.preview.as_mut().expect("collected preview");
+        for (&local, &live) in &self.live_roads {
+            let old = &self.map.roads[live];
+            if self
+                .roads
+                .get(local)
+                .is_none_or(|road| interfaces(road) != interfaces(old))
+            {
+                preview.changed_roads.insert(live);
+            }
+        }
+        Ok(outlines)
     }
 
     fn reserve_lot_clearance(
@@ -1387,6 +2156,35 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
         Ok(())
     }
 
+    fn capture_legacy_mouths(&mut self, id: IntersectionID) {
+        let Some(preview) = &mut self.preview else {
+            return;
+        };
+        let roads = &self.junctions[id].roads;
+        let cost = roads.len();
+        if cost > self.work.remaining.saturating_sub(preview.work_used) {
+            preview.limited = true;
+            return;
+        }
+        preview.work_used += cost;
+        // A later legacy invalidation can reclip a road without regenerating
+        // turns at its far end. Use the mouths from the last turn rebuild.
+        let mouths = roads
+            .iter()
+            .filter_map(|&id_on_road| {
+                let road = &self.roads[id_on_road];
+                let points = road.interfaced_points();
+                let (point, direction) = if road.src == id {
+                    (points.first(), points.first_dir()?)
+                } else {
+                    (points.last(), points.last_dir()?)
+                };
+                Some((road.id, (point, -direction.perp_up())))
+            })
+            .collect();
+        self.legacy_mouths.insert(id, mouths);
+    }
+
     fn invalidate(&mut self, id: IntersectionID) -> Result<(), ConnectionError> {
         self.ensure_arms(id)?;
         let direct = self.junctions[id].roads.clone();
@@ -1394,13 +2192,30 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
             self.changed_junctions.remove(&id);
             return Ok(());
         }
+        if self.preview.is_some() {
+            self.rebuilt_junctions.insert(id);
+        }
         if !self.map.import_lane_reserve {
             self.update_interfaces(id)?;
+            let ring = self.junctions[id].is_roundabout()
+                || self
+                    .live_junctions
+                    .get(&id)
+                    .is_some_and(|&live| self.map.intersections[live].is_roundabout());
+            let mut nearby = BTreeSet::new();
             for road in direct {
                 let other = self.roads[road].other_end(id).unwrap();
                 self.update_interfaces(other)?;
+                if self.preview.is_some() && (ring || self.junctions[other].is_roundabout()) {
+                    self.rebuilt_junctions.insert(other);
+                    nearby.insert(other);
+                }
                 self.rebuild_clip(road)?;
             }
+            for joint in nearby {
+                self.capture_legacy_mouths(joint);
+            }
+            self.capture_legacy_mouths(id);
             return Ok(());
         }
 
@@ -1425,7 +2240,11 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
         for (id, old) in previous {
             let road = &mut self.roads[id];
             reserve_import_lane(road);
-            if old != interfaces(road) || direct.contains(&id) {
+            let changed = old != interfaces(road);
+            if changed && self.preview.is_some() {
+                self.rebuilt_junctions.extend([road.src, road.dst]);
+            }
+            if changed || direct.contains(&id) {
                 self.changed_junctions.extend([road.src, road.dst]);
                 self.rebuild_clip(id)?;
             }
@@ -1462,11 +2281,23 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
         joint: IntersectionID,
         frontage: &[FrontageGeneration],
         new_lots: usize,
-    ) -> Option<(RoadID, (BTreeSet<RoadID>, Vec<Vec<Vec3>>))> {
-        let [first, second] = self.shallow_merge_roads(joint)?;
+    ) -> Result<Option<(RoadID, (BTreeSet<RoadID>, Vec<Vec<Vec3>>))>, ConnectionError> {
+        let Some([first, second]) = self.shallow_merge_roads(joint) else {
+            return Ok(None);
+        };
         let a = &self.roads[first];
         let b = &self.roads[second];
-        let (src, dst) = (a.other_end(joint)?, b.other_end(joint)?);
+        let (src, dst) = (a.other_end(joint).unwrap(), b.other_end(joint).unwrap());
+        for live in [joint, src, dst]
+            .into_iter()
+            .filter_map(|id| self.live_junctions.get(&id))
+        {
+            match self.map.check_junction_topology_edit(*live) {
+                Ok(()) => {}
+                Err(ConnectionError::WorkLimit) => return Err(ConnectionError::WorkLimit),
+                Err(_) => return Ok(None),
+            }
+        }
         let mut pattern = self.pattern(first);
         let mut other = self.pattern(second);
         if a.src == joint {
@@ -1476,14 +2307,14 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
             std::mem::swap(&mut other.lanes_forward, &mut other.lanes_backward);
         }
         if pattern != other {
-            return None;
+            return Ok(None);
         }
 
         // Reserve the merge's live profiling, lot scans and reassignment before
         // testing geometry. Keep a snapshot of only this bounded local topology.
         let length = a.length() + b.length();
         let samples = (length.ceil() as usize + 2).saturating_mul(3);
-        spend_water_work(self.work.samples, samples).ok()?;
+        spend_water_work(self.work.samples, samples)?;
         self.work
             .charge(
                 samples
@@ -1494,7 +2325,7 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
                         self.map.lots.len().saturating_add(new_lots).saturating_mul(2)
                     }),
             )
-            .ok()?;
+            ?;
         let elevated = a.elevated_span()
             || b.elevated_span()
             || Road::is_elevated_span(
@@ -1522,7 +2353,7 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
             generated_samples,
             frontage_attempt_work(a.width, true),
         );
-        self.work.charge(new_lots.saturating_mul(per_lot)).ok()?;
+        self.work.charge(new_lots.saturating_mul(per_lot))?;
         let snapshot_cost = self
             .roads
             .values()
@@ -1539,7 +2370,7 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
                             .sum::<usize>()
                 })
                 .sum::<usize>();
-        self.work.charge(snapshot_cost).ok()?;
+        self.work.charge(snapshot_cost)?;
         let mut trial = LocalTopology {
             map: self.map,
             work: self.work,
@@ -1555,19 +2386,29 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
             loaded_junctions: self.loaded_junctions.clone(),
             changed_roads: self.changed_roads.clone(),
             changed_junctions: self.changed_junctions.clone(),
+            rebuilt_junctions: self.rebuilt_junctions.clone(),
+            legacy_mouths: self.legacy_mouths.clone(),
             removed_junctions: self.removed_junctions.clone(),
             frontage_work: 0,
             wet_splits: self.wet_splits.clone(),
             spatial: SpatialMap::default(),
+            preview: self.preview.clone(),
+            lot_parents: self.lot_parents.clone(),
         };
+        let frontage_blocked = self
+            .live_roads
+            .get(&first)
+            .is_some_and(|id| self.map.no_frontage.contains(id));
         let points = a.merged_profile(b, joint);
-        let result = (|| {
+        let trial_result = (|| {
             trial.ensure_arms(src)?;
             trial.ensure_arms(dst)?;
             trial.remove_road(first);
             trial.remove_road(second);
             trial.validate_removed_junction(joint)?;
             trial.changed_junctions.remove(&joint);
+            trial.rebuilt_junctions.remove(&joint);
+            trial.legacy_mouths.remove(&joint);
             let id = trial.add_road(src, dst, points, &pattern, elevated, new_lots)?;
             trial.invalidate(src)?;
             trial.invalidate(dst)?;
@@ -1576,6 +2417,35 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
                 Some(profile_points),
                 frontage,
             )?;
+            if let Some(preview) = &mut trial.preview {
+                let merged = &trial.roads[id];
+                for lot in lot_sources
+                    .iter()
+                    .flat_map(|&source| trial.map.road_lots(source))
+                {
+                    if preview.removed_lots.contains(&lot) {
+                        continue;
+                    }
+                    let parent = trial
+                        .lot_parents
+                        .get(&lot)
+                        .copied()
+                        .or_else(|| trial.road_keys.get(&trial.map.lots[lot].parent).copied());
+                    if parent.is_some_and(|parent| [first, second].contains(&parent)) {
+                        if frontage_blocked
+                            || !Lot::has_dry_frontage(
+                                trial.map.environment(),
+                                merged,
+                                &trial.map.lots[lot].shape,
+                            )
+                        {
+                            preview.removed_lots.insert(lot);
+                        } else {
+                            trial.lot_parents.insert(lot, id);
+                        }
+                    }
+                }
+            }
             trial.lot_sources.insert(id, lot_sources);
             let outlines = trial.validate_land()?;
             let validation = if trial.map.environment().strict_water_siting() {
@@ -1584,8 +2454,12 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
                 (BTreeSet::new(), outlines)
             };
             Ok::<_, ConnectionError>((id, validation))
-        })()
-        .ok()?;
+        })();
+        let result = match trial_result {
+            Ok(result) => result,
+            Err(ConnectionError::WorkLimit) => return Err(ConnectionError::WorkLimit),
+            Err(_) => return Ok(None),
+        };
         self.roads = trial.roads;
         self.junctions = trial.junctions;
         self.junction_keys = trial.junction_keys;
@@ -1597,10 +2471,14 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
         self.loaded_junctions = trial.loaded_junctions;
         self.changed_roads = trial.changed_roads;
         self.changed_junctions = trial.changed_junctions;
+        self.rebuilt_junctions = trial.rebuilt_junctions;
+        self.legacy_mouths = trial.legacy_mouths;
         self.removed_junctions = trial.removed_junctions;
         self.frontage_work = trial.frontage_work;
         self.wet_splits = trial.wet_splits;
-        Some(result)
+        self.preview = trial.preview;
+        self.lot_parents = trial.lot_parents;
+        Ok(Some(result))
     }
 
     fn validate_removed_junction(&mut self, id: IntersectionID) -> Result<(), ConnectionError> {
@@ -1903,6 +2781,8 @@ pub(crate) struct RoadReplacementProjection {
     pub(crate) affected_roads_omitted: usize,
     pub(crate) reclipped_roads: Vec<RoadID>,
     pub(crate) material: u64,
+    /// The work to lay out the road's frontage again on owned land, reserved from the budget.
+    pub(crate) frontage_work: usize,
 }
 
 /// Projects the replacement through the same junction interfaces and land/cut
@@ -1968,14 +2848,17 @@ pub(crate) fn prepare_road_replacement(
     affected_roads.truncate(MAX_PREVIEW_ROADS);
     Ok(RoadReplacementProjection {
         preview: RoadPreview {
+            drawn_span: None,
             deck: deck.clone(),
             junctions,
             crosses_water: wet.contains(&local),
+            topology: RoadTopologyPreview::default(),
         },
         affected_roads,
         affected_roads_omitted,
         reclipped_roads,
         material,
+        frontage_work: graph.frontage_work,
     })
 }
 
@@ -2147,7 +3030,7 @@ impl JunctionRoute {
 
 // The outer footprint includes the sidewalks at the full road width. Use the
 // same clipped arm positions and turns as the junction renderer.
-fn junction_outline(
+pub(crate) fn junction_outline(
     junction: &Intersection,
     roads: &Roads,
     work: &mut CrossingWork<'_>,
@@ -2278,7 +3161,9 @@ pub(crate) fn prepare_direct_road(
                 pos: b,
                 split: None,
             };
-            prepare_topology(map, from, to, None, pattern, true, false, work)
+            prepare_topology(
+                map, from, to, None, pattern, true, false, false, false, work,
+            )
         }
         explicit => {
             let length = match &explicit {
@@ -2329,7 +3214,9 @@ pub(crate) fn prepare_direct_road(
                 pos: b,
                 split: None,
             };
-            stage_connection(map, from, to, profile, pattern, elevated, true, false, work)
+            stage_connection(
+                map, from, to, profile, pattern, elevated, true, false, false, false, work,
+            )
         }
     }
 }
@@ -2529,8 +3416,9 @@ pub(crate) fn prepare_junction_update(
     map: &Map,
     next: &Intersection,
     ring_minimum: bool,
+    preview: bool,
     work: &mut CrossingWork<'_>,
-) -> Result<(), ConnectionError> {
+) -> Result<Option<JunctionPlacementPreview>, ConnectionError> {
     if next.turn_policy.roundabout.is_some_and(|policy| {
         !policy.radius.is_finite() || !(0.0..=40_960.0).contains(&policy.radius)
     }) {
@@ -2544,18 +3432,47 @@ pub(crate) fn prepare_junction_update(
         return Err(ConnectionError::RoundaboutRailConflict);
     }
     let mut graph = LocalTopology::new(map, work);
+    if preview {
+        graph.preview = Some(RoadTopologyPreview::default());
+    }
     let id = graph.load_junction(next.id)?;
     graph.junctions[id].turn_policy = next.turn_policy;
     graph.junctions[id].light_policy = next.light_policy;
     graph.invalidate(id)?;
     graph.validate_land()?;
     if ring_minimum && next.is_roundabout() {
-        LocalTopology::ring_fits(&graph.junctions[id])?;
+        let junction = &graph.junctions[id];
+        if let Err(reason) = LocalTopology::ring_fits(junction) {
+            let available = junction
+                .roads
+                .iter()
+                .map(|&road| {
+                    junction
+                        .pos
+                        .xy()
+                        .distance(graph.roads[road].interface_point(id).xy())
+                        - 6.0
+                })
+                .fold(f32::INFINITY, f32::min);
+            if let Some(minimum) = crate::map::RoundaboutPolicy::min_radius(junction.roads.len()) {
+                if available < minimum {
+                    return Err(ConnectionError::RoundaboutArmShort(
+                        (minimum - available).ceil() as u16,
+                    ));
+                }
+                return Err(ConnectionError::RoundaboutGeometry);
+            }
+            return Err(reason);
+        }
     }
     if map.environment().strict_water_siting() {
         graph.validate()?;
     }
-    Ok(())
+    if preview {
+        let (topology, outlines) = graph.finish_preview(&[], &[]);
+        return Ok(Some(JunctionPlacementPreview { topology, outlines }));
+    }
+    Ok(None)
 }
 
 pub(crate) struct ExistingJunctionCrossing {
@@ -2809,6 +3726,32 @@ mod harden1_tests {
                 Default::default(),
             )
             .unwrap(),
+        );
+    }
+
+    #[test]
+    fn road_preview_merge_reports_exhaustion_only_when_a_reservation_fails() {
+        let map = Map::empty();
+        let mut budget = WaterTopologyWork::new();
+        let mut work = budget.geometry();
+        let mut graph = LocalTopology::new(&map, &mut work);
+        let joint = graph.new_junction(vec2(150., 100.).z0());
+        let src = graph.new_junction(vec2(50., 100.).z0());
+        let dst = graph.new_junction(vec2(250., 100.).z0());
+        let pattern = LanePatternBuilder::new().build();
+        for (start, end) in [(src, joint), (joint, dst)] {
+            let profile =
+                PolyLine3::new(vec![graph.junctions[start].pos, graph.junctions[end].pos]);
+            graph
+                .add_road(start, end, profile, &pattern, false, 0)
+                .unwrap();
+        }
+        let samples = *graph.work.samples;
+        spend_water_work(graph.work.samples, samples).unwrap();
+        assert!(graph.stage_shallow_merge(src, &[], 0).unwrap().is_none());
+        assert_eq!(
+            graph.stage_shallow_merge(joint, &[], 0).unwrap_err(),
+            ConnectionError::WorkLimit
         );
     }
 

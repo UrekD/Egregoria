@@ -14,6 +14,7 @@ mod hud;
 pub mod inspect;
 pub(crate) mod notifications;
 pub(crate) mod overlays;
+pub(crate) mod road_options;
 mod textures;
 pub(crate) mod traffic_repair;
 mod tools;

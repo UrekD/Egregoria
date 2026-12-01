@@ -212,6 +212,17 @@ fn snap_to_road(
 }
 
 pub(super) fn placement_overlap(map: &Map, selected: &Road, obb: OBB) -> Option<PlacementError> {
+    infrastructure_overlap(map, selected, obb).or_else(|| {
+        map.building_overlaps(obb)
+            .then_some(PlacementError::Occupied)
+    })
+}
+
+pub(super) fn infrastructure_overlap(
+    map: &Map,
+    selected: &Road,
+    obb: OBB,
+) -> Option<PlacementError> {
     let footprint = Polygon::from(obb.corners.as_slice());
     let mut junctions = BTreeSet::from([selected.src, selected.dst]);
     let mut road_overlap = false;
@@ -239,7 +250,7 @@ pub(super) fn placement_overlap(map: &Map, selected: &Road, obb: OBB) -> Option<
     }) {
         return Some(PlacementError::IntersectionOverlap);
     }
-    (road_overlap || map.building_overlaps(obb)).then_some(PlacementError::Occupied)
+    road_overlap.then_some(PlacementError::Occupied)
 }
 
 fn intersection_overlaps(map: &Map, inter: &Intersection, obb: &OBB) -> bool {

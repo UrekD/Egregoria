@@ -941,7 +941,10 @@ fn gameplay_projection(sim: &Simulation) -> u64 {
             | VehicleState::ReturningToDepot { spot, .. } => {
                 reservations.entry(slot_ffi(spot)).or_default().insert(id);
             }
-            VehicleState::Driving | VehicleState::Panicking(_) | VehicleState::ParkedAtDepot => {}
+            VehicleState::Driving
+            | VehicleState::Panicking(_)
+            | VehicleState::ParkedAtDepot
+            | VehicleState::ParkedOffRoad => {}
         }
     }
     write_u64_le(&mut hash, reservations.len() as u64);

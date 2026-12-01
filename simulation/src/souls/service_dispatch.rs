@@ -1242,6 +1242,46 @@ fn park_at(sim: &mut Simulation, truck: VehicleID, pose: Transform) {
     }
 }
 
+/// Recover a deployed truck whose current pavement was removed. Its crew
+/// leaves through the station's usual return phase.
+pub(crate) fn recover_edited_truck(sim: &mut Simulation, truck: VehicleID) -> bool {
+    let response = {
+        let mut fleet = sim.write::<FireFleet>();
+        if !fleet.owns_truck(truck) {
+            return false;
+        }
+        fleet.stations.iter_mut().find_map(|(&site, station)| {
+            if station.truck != truck {
+                return None;
+            }
+            Some((site, station.apron.clone(), station.trip.take()?))
+        })
+    };
+    let Some((site, apron, mut trip)) = response else {
+        return true;
+    };
+    release_scene(sim, &mut trip);
+    park_at(sim, truck, apron.bay);
+    for (seat, driver) in trip.crew.into_iter().enumerate() {
+        if let Some(driver) = driver.filter(|&id| sim.world().humans.contains_key(id)) {
+            exit_truck(sim, driver, &apron, seat);
+        }
+    }
+    trip.failed = true;
+    trip.outbound = None;
+    trip.inbound = None;
+    transition(&mut trip, elapsed_tick(sim), ServiceTripPhase::LeavingTruck);
+    let mut fleet = sim.write::<FireFleet>();
+    fleet.sweeps.remove(&truck);
+    fleet.outbound.remove(&truck);
+    fleet.routes.recoveries.remove(&truck);
+    if fleet.assignments.get(&trip.incident) == Some(&site) {
+        fleet.assignments.remove(&trip.incident);
+    }
+    fleet.stations.get_mut(&site).unwrap().trip = Some(trip);
+    true
+}
+
 fn claim_sweep(
     sim: &Simulation,
     truck: VehicleID,
@@ -1983,7 +2023,12 @@ mod tests {
         let start = destination.pos - 18.0 * destination.dir;
         let car = spawn_driving_vehicle(&mut test.g, VehicleKind::Car,
             Transform::new_dir(start, destination.dir)).unwrap();
-        test.g.world.vehicles[car].begin_parking(destination, spot);
+        test.g.world.vehicles[car].begin_parking(
+            car,
+            destination,
+            spot,
+            &mut test.g.resources.write::<ParkingManagement>(),
+        );
         let crossing = start + (SWEEP_RADIUS + VehicleKind::Car.width() * 0.5 + 0.01) * destination.dir;
         let perpendicular = destination.dir.xy().perpendicular().z0();
         let path = std::array::from_fn(|i| crossing + (i as f32 - 8.0) * perpendicular);

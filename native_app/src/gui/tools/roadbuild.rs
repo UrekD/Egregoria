@@ -1,16 +1,15 @@
 use engine::AudioKind;
-use geom::{
-    BoldLine, BoldSpline, Camera, Line, LinearColor, PolyLine, Radians, Ray, ShapeEnum, Spline,
-};
+use geom::{Camera, Line, LinearColor, Radians, Ray, Spline};
 use geom::{PolyLine3, Vec2, Vec3};
 use itertools::Itertools;
 use ordered_float::OrderedFloat;
 use simulation::map::{
-    ConnectionError, LanePattern, LanePatternBuilder, Map, MapProject, ProjectFilter, ProjectKind,
-    PylonPosition, RoadPreview, ROAD_Z_OFFSET, ZONE_CELL_SIZE,
+    LanePattern, LanePatternBuilder, Map, MapProject, ProjectFilter, ProjectKind, PylonPosition,
+    RoadDrawnSpan, ROAD_Z_OFFSET, ZONE_CELL_SIZE,
 };
-use simulation::world_command::{Rejection, WorldCommand, WorldCommands};
+use simulation::world_command::{ActionPreview, Rejection, WorldCommand, WorldCommands};
 use simulation::Simulation;
+use std::time::{Duration, Instant};
 use BuildState::{Curved, CurvedConnection, Hover, Start, StartCurved};
 use ProjectKind::{Building, Ground, Intersection, Road};
 
@@ -52,6 +51,7 @@ pub fn roadbuild(sim: &Simulation, uiworld: &UiWorld) {
     if !tool.is_roadbuild() {
         state.build_state = Hover;
         state.height_offset = 0.0;
+        state.preview.clear();
         return;
     }
 
@@ -201,76 +201,47 @@ pub fn roadbuild(sim: &Simulation, uiworld: &UiWorld) {
     }
 
     let is_rail = builder.rail;
-
-    let mut is_valid = match (state.build_state, cur_proj.kind) {
-        (Hover, Building(_)) => false,
-        (StartCurved(sel_proj), Ground) => {
-            compatible(map, cur_proj, sel_proj)
-                && check_angle(map, sel_proj, cur_proj.pos.xy(), is_rail)
-        }
-        (StartCurved(sel_proj), Intersection(_) | Road(_)) => compatible(map, sel_proj, cur_proj),
-        (Start(selected_proj), _) => {
-            let sp = BoldLine::new(
-                PolyLine::new(vec![selected_proj.pos.xy(), cur_proj.pos.xy()]),
-                patwidth * 0.5,
-            );
-
-            compatible(map, cur_proj, selected_proj)
-                && check_angle(map, selected_proj, cur_proj.pos.xy(), is_rail)
-                && check_angle(map, cur_proj, selected_proj.pos.xy(), is_rail)
-                && !check_intersect(
-                    map,
-                    &ShapeEnum::BoldLine(sp),
-                    (selected_proj.pos.z + cur_proj.pos.z) / 2.0,
-                    cur_proj.kind,
-                    selected_proj.kind,
-                )
-        }
-        (CurvedConnection(src, dst), _) => {
-            let sp = Spline {
-                from: src.pos.xy(),
-                to: dst.pos.xy(),
-                from_derivative: (cur_proj.pos.xy() - src.pos.xy())
-                    * std::f32::consts::FRAC_1_SQRT_2,
-                to_derivative: (dst.pos.xy() - cur_proj.pos.xy()) * std::f32::consts::FRAC_1_SQRT_2,
-            };
-
-            compatible(map, dst, src)
-                && check_angle(map, src, cur_proj.pos.xy(), is_rail)
-                && check_angle(map, dst, cur_proj.pos.xy(), is_rail)
-                && !sp.is_steep(builder.width())
-                && !check_intersect(
-                    map,
-                    &ShapeEnum::BoldSpline(BoldSpline::new(sp, patwidth * 0.5)),
-                    (src.pos.z + dst.pos.z) / 2.0,
-                    src.kind,
-                    dst.kind,
-                )
-        }
-        (Curved(interpoint, selected_proj), _) => {
-            let sp = Spline {
-                from: selected_proj.pos.xy(),
-                to: cur_proj.pos.xy(),
-                from_derivative: (interpoint - selected_proj.pos.xy())
-                    * std::f32::consts::FRAC_1_SQRT_2,
-                to_derivative: (cur_proj.pos.xy() - interpoint) * std::f32::consts::FRAC_1_SQRT_2,
-            };
-
-            compatible(map, cur_proj, selected_proj)
-                && check_angle(map, selected_proj, interpoint, is_rail)
-                && check_angle(map, cur_proj, interpoint, is_rail)
-                && !sp.is_steep(builder.width())
-                && !check_intersect(
-                    map,
-                    &ShapeEnum::BoldSpline(BoldSpline::new(sp, patwidth * 0.5)),
-                    (selected_proj.pos.z + cur_proj.pos.z) / 2.0,
-                    selected_proj.kind,
-                    cur_proj.kind,
-                )
-        }
-        _ => true,
+    let click = inp.just_act.contains(&InputAction::Select);
+    let incompatible = |src, dst| {
+        (!compatible(map, src, dst))
+            .then_some("Choose two separate road endpoints at least 10 m apart")
     };
-
+    let bad_angle = |src, heading| {
+        (!check_angle(map, src, heading, is_rail)).then_some("Join the road at a wider angle")
+    };
+    let curve_refusal = |src: MapProject, dst: MapProject, control: Vec2| {
+        incompatible(src, dst)
+            .or_else(|| bad_angle(src, control))
+            .or_else(|| bad_angle(dst, control))
+            .or_else(|| {
+                let curve = Spline {
+                    from: src.pos.xy(),
+                    to: dst.pos.xy(),
+                    from_derivative: (control - src.pos.xy()) * std::f32::consts::FRAC_1_SQRT_2,
+                    to_derivative: (dst.pos.xy() - control) * std::f32::consts::FRAC_1_SQRT_2,
+                };
+                curve
+                    .is_steep(builder.width())
+                    .then_some("Make the bend gentler")
+            })
+    };
+    let local_refusal = match (state.build_state, cur_proj.kind) {
+        (Hover, Building(_)) => Some("Choose a road or ground endpoint"),
+        (StartCurved(src), Ground) => {
+            incompatible(src, cur_proj).or_else(|| bad_angle(src, cur_proj.pos.xy()))
+        }
+        (StartCurved(src), Intersection(_) | Road(_)) => incompatible(src, cur_proj),
+        (Start(src), _) => incompatible(src, cur_proj)
+            .or_else(|| bad_angle(src, cur_proj.pos.xy()))
+            .or_else(|| bad_angle(cur_proj, src.pos.xy())),
+        (CurvedConnection(src, dst), _) => curve_refusal(src, dst, cur_proj.pos.xy()),
+        (Curved(control, src), _) => curve_refusal(src, cur_proj, control),
+        _ => None,
+    };
+    let mut is_valid = local_refusal.is_none();
+    if let Some(reason) = local_refusal {
+        *uiworld.write::<ErrorTooltip>() = ErrorTooltip::new(reason);
+    }
     let build_pattern = || {
         if tool == Tool::LocalOneWay {
             simulation::map::SmallRoadPreset::LocalOneWay {
@@ -297,68 +268,70 @@ pub fn roadbuild(sim: &Simulation, uiworld: &UiWorld) {
     potential_command.0.clear();
 
     let mut points = None;
+    let mut drawn_span = None;
+    let mut placement = None;
+    let mut detail = None;
 
     if let Some((src, dst, inter, ref pat)) = build_args {
-        match state.preview(map, src, dst, inter, pat) {
-            Ok(preview) => {
+        let command = WorldCommand::MapMakeConnection {
+            from: src,
+            to: dst,
+            inter,
+            pat: pat.clone(),
+        };
+        let selecting = is_valid && click;
+        let (quote, pending) = state.preview(sim, &command, selecting);
+        match quote {
+            Ok(quote) => {
+                let preview = quote.road.as_ref().expect("connection preview has a deck");
                 points = Some(preview.deck.clone());
+                drawn_span = preview.drawn_span;
                 let color = if is_valid {
                     simulation::colors().gui_primary
                 } else {
                     simulation::colors().gui_danger
                 };
                 for outline in &preview.junctions {
-                    immdraw.polyline(outline.clone(), 1.0, true).color(color);
+                    immdraw
+                        .polyline(
+                            outline.iter().map(|p| p.up(0.65)).collect::<Vec<_>>(),
+                            1.0,
+                            true,
+                        )
+                        .color(color);
                 }
                 if is_valid {
-                    let command = WorldCommand::MapMakeConnection {
-                        from: src,
-                        to: dst,
-                        inter,
-                        pat: pat.clone(),
-                    };
-                    match command.check_access(sim) {
-                        Ok(()) => {
-                            if preview.crosses_water {
-                                *uiworld.write::<ErrorTooltip>() = ErrorTooltip::new("Bridge");
-                            }
-                            potential_command.set(command);
-                        }
-                        Err(reason) => {
-                            is_valid = false;
-                            *uiworld.write::<ErrorTooltip>() =
-                                ErrorTooltip::new(crate::gui::notifications::command_message(
-                                    "MapMakeConnection",
-                                    reason,
-                                ));
-                        }
+                    draw_topology_preview(map, immdraw, &preview.topology);
+                    let mut readout = connection_readout(quote);
+                    if pending {
+                        readout.push_str("\nUpdating preview…");
+                    }
+                    detail = Some(readout);
+                    if selecting {
+                        placement = Some(command);
                     }
                 }
             }
-            Err(error) => {
-                let message = match error {
-                    ConnectionError::LandDenied(reason) => {
-                        crate::gui::notifications::command_message(
-                            "MapMakeConnection",
-                            Rejection::LandDenied(*reason),
-                        )
+            Err(reason) => {
+                if local_refusal.is_none() {
+                    let message = placement_refusal("MapMakeConnection", *reason, selecting);
+                    *uiworld.write::<ErrorTooltip>() = ErrorTooltip::new(message);
+                    if pending {
+                        detail = Some("Updating preview…".into());
                     }
-                    _ => error.to_string().into(),
-                };
-                *uiworld.write::<ErrorTooltip>() = ErrorTooltip::new(message);
-                is_valid = false;
-                let (a, b) = match (
-                    src.road_connection_position(map),
-                    dst.road_connection_position(map),
-                ) {
-                    (Some(a), Some(b)) => (a, b),
-                    _ => (src.pos, dst.pos),
-                };
-                if a.is_finite() && b.is_finite() && a != b {
-                    immdraw
-                        .line(a.up(0.4), b.up(0.4), patwidth)
-                        .color(simulation::colors().gui_danger);
                 }
+                is_valid = false;
+            }
+        }
+        if points.is_none() {
+            let (a, b) = (src.pos, dst.pos);
+            if a.is_finite() && b.is_finite() && a != b {
+                let color = if is_valid {
+                    simulation::colors().gui_primary
+                } else {
+                    simulation::colors().gui_danger
+                };
+                immdraw.line(a.up(0.4), b.up(0.4), patwidth).color(color);
             }
         }
     } else if cur_proj.kind == Ground
@@ -371,14 +344,16 @@ pub fn roadbuild(sim: &Simulation, uiworld: &UiWorld) {
     }
 
     if let Some((anchor, _)) = &measurement {
-        let tooltip = &mut *uiworld.write::<ErrorTooltip>();
-        tooltip.detail = Some(precision_readout(
-            map,
-            *anchor,
-            cur_proj,
-            build_args.as_ref(),
-            points.as_ref(),
+        let measurement =
+            precision_readout(map, *anchor, cur_proj, build_args.as_ref(), drawn_span);
+        detail = Some(detail.map_or_else(
+            || measurement.clone(),
+            |quote| format!("{measurement}\n{quote}"),
         ));
+    }
+    if let Some(detail) = detail {
+        let mut tooltip = uiworld.write::<ErrorTooltip>();
+        tooltip.detail = Some(detail);
         tooltip.isworld = true;
     }
 
@@ -390,6 +365,7 @@ pub fn roadbuild(sim: &Simulation, uiworld: &UiWorld) {
         is_valid,
         points,
         interpolation_points,
+        build_args.as_ref().map(|(_, _, _, pattern)| pattern),
     );
 
     if let Some((anchor, snap)) = measurement {
@@ -422,33 +398,167 @@ pub fn roadbuild(sim: &Simulation, uiworld: &UiWorld) {
                 state.build_state = CurvedConnection(p, cur_proj);
             }
 
-            (Start(_), _) => {
-                // Straight connection to something
-                immsound.play("road_lay", AudioKind::Ui);
-                if let Some(wc) = potential_command.0.drain(..).next() {
-                    commands.push(wc);
+            (Start(_) | CurvedConnection(_, _) | Curved(_, _), _) => {
+                if let Some(command) = placement {
+                    immsound.play("road_lay", AudioKind::Ui);
+                    commands.push(command);
+                    state.build_state = Hover;
+                    state.preview.clear();
                 }
-                state.build_state = Hover;
-            }
-            (CurvedConnection(_, _), _) => {
-                immsound.play("road_lay", AudioKind::Ui);
-                if let Some(wc) = potential_command.0.drain(..).next() {
-                    commands.push(wc);
-                }
-                state.build_state = Hover;
-            }
-            (Curved(_, _), _) => {
-                // Interpolated connection to something
-                immsound.play("road_lay", AudioKind::Ui);
-                if let Some(wc) = potential_command.0.drain(..).next() {
-                    commands.push(wc);
-                }
-                state.build_state = Hover;
             }
             _ => {}
         }
     }
 }
+
+/// Draw the affected features of the prepared construction on the live map.
+pub(super) fn draw_topology_preview(
+    map: &Map,
+    draw: &mut ImmediateDraw,
+    topology: &simulation::map::RoadTopologyPreview,
+) {
+    let junction_color = LinearColor::new(0.35, 0.92, 0.99, 1.0);
+    let split_color = LinearColor::new(1.0, 0.79, 0.2, 1.0);
+    let danger = LinearColor::new(1.0, 0.17, 0.14, 1.0);
+    for junction in &topology.junctions {
+        let at = junction.position.up(1.05);
+        if junction.existing.is_none() {
+            draw.stroke_circle(at, 3.2, 0.8).color(junction_color);
+        }
+        if let Some(radius) = junction.roundabout_radius {
+            draw.stroke_circle(at, radius, 1.2).color(junction_color);
+        } else if let Some(radius) = junction.previous_roundabout_radius {
+            draw.stroke_circle(at, radius, 1.2).color(danger);
+        }
+    }
+    for split in &topology.splits {
+        let at = split.position.up(1.2);
+        draw.stroke_circle(at, 5.5, 1.3).color(split_color);
+        for axis in [Vec2::X, Vec2::Y] {
+            let offset = (axis * 2.2).z0();
+            draw.line(at - offset, at + offset, 0.85).color(split_color);
+        }
+    }
+    for crosswalk in &topology.crosswalks {
+        for (point, heading) in crosswalk.equipoints_dir(2.0, false).take(128) {
+            let across =
+                (heading.xy().perpendicular() * simulation::map::CROSSWALK_WIDTH * 0.5).z0();
+            let at = point.up(0.9);
+            draw.line(at - across, at + across, 0.65)
+                .color(LinearColor::new(0.98, 1.0, 0.95, 1.0));
+        }
+    }
+    for &id in &topology.removed_lots {
+        if let Some(lot) = map.get(id) {
+            let z = lot.height + 0.38;
+            draw.obb(lot.shape, z)
+                .color(LinearColor::new(1.0, 0.15, 0.12, 0.34));
+            draw.polyline(
+                lot.shape.corners.map(|p| p.z(z + 0.08)).to_vec(),
+                0.65,
+                true,
+            )
+            .color(danger);
+        }
+    }
+    for &id in &topology.building_frontages {
+        if let Some(building) = map.get(id) {
+            let shape = map.lot_origin(id).map_or(building.obb, |lot| lot.shape);
+            let z = building.height + 0.55;
+            draw.polyline(shape.corners.map(|p| p.z(z)).to_vec(), 0.9, true)
+                .color(split_color);
+        }
+    }
+    for &id in &topology.building_zones {
+        if let Some(building) = map.get(id) {
+            if let Some(zone) = &building.zone {
+                let z = building.height + 0.55;
+                draw.polyline(
+                    zone.poly.iter().map(|p| p.z(z)).collect::<Vec<_>>(),
+                    0.8,
+                    true,
+                )
+                .color(split_color);
+            }
+        }
+    }
+    for &at in &topology.parking_entrances {
+        draw.circle(at.up(0.9), 2.0).color(split_color);
+        draw.stroke_circle(at.up(0.95), 3.4, 0.6).color(split_color);
+    }
+}
+
+fn connection_readout(quote: &ActionPreview) -> String {
+    let road = quote.road.as_ref().expect("connection preview has a deck");
+    let topology = &road.topology;
+    let cost = quote.road_cost.expect("connection preview is itemized");
+    let mut lines = vec![format!(
+        "{} total  ·  {} setup + {} lanes",
+        quote.cost, cost.setup, cost.lanes
+    )];
+    let added_junctions = topology
+        .junctions
+        .iter()
+        .filter(|joint| joint.existing.is_none())
+        .count();
+    let mut effects = Vec::new();
+    for (count, singular, plural) in [
+        (topology.splits.len(), "road split", "road splits"),
+        (added_junctions, "new junction", "new junctions"),
+        (topology.crosswalks.len(), "crosswalk", "crosswalks"),
+        (
+            topology.parking_entrances.len(),
+            "parking entrance affected",
+            "parking entrances affected",
+        ),
+    ] {
+        if count > 0 {
+            effects.push(format!(
+                "{count} {}",
+                if count == 1 { singular } else { plural }
+            ));
+        }
+    }
+    if road.crosses_water {
+        effects.push("Bridge".into());
+    }
+    if !effects.is_empty() {
+        lines.push(effects.join("  ·  "));
+    }
+    if !topology.removed_lots.is_empty() {
+        let lots = topology.removed_lots.len();
+        if topology.limited {
+            lines.push(format!("{lots} lots cleared"));
+        } else {
+            lines.push(format!(
+                "{lots} lots cleared · {} zoned",
+                topology.zoned_lots.len()
+            ));
+        }
+    }
+    if !topology.building_frontages.is_empty() || !topology.building_zones.is_empty() {
+        lines.push(format!(
+            "Encroachment · {} occupied parcels · {} site zones",
+            topology.building_frontages.len(),
+            topology.building_zones.len()
+        ));
+    }
+    for joint in &topology.junctions {
+        match (joint.previous_roundabout_radius, joint.roundabout_radius) {
+            (None, Some(_)) => lines.push("Roundabout forms".into()),
+            (Some(_), None) => lines.push("Ordinary junction forms".into()),
+            _ => {}
+        }
+    }
+    if topology.limited {
+        lines.push("Some construction effects could not be previewed".into());
+    }
+    lines.join("\n")
+}
+
+pub(super) const ROAD_PREVIEW_WORK: usize = 1_048_576;
+const PREVIEW_INTERVAL: Duration = Duration::from_millis(32);
+pub(super) const PREVIEW_REFRESH: Duration = Duration::from_millis(150);
 
 const PRECISION_ANGLE: f32 = std::f32::consts::PI / 12.0;
 const ALIGNMENT_ANGLE: f32 = std::f32::consts::PI / 36.0;
@@ -552,7 +662,7 @@ fn precision_readout(
     anchor: Vec3,
     cursor: MapProject,
     connection: Option<&(MapProject, MapProject, Option<Vec2>, LanePattern)>,
-    deck: Option<&PolyLine3>,
+    drawn_span: Option<RoadDrawnSpan>,
 ) -> String {
     let (from, to) = connection.map_or((anchor, cursor.pos), |(from, to, _, _)| {
         (
@@ -560,24 +670,25 @@ fn precision_readout(
             to.road_connection_position(map).unwrap_or(to.pos),
         )
     });
-    let span = deck.map_or_else(
+    let span = drawn_span.map_or_else(
         || from.xy().distance(to.xy()),
-        |deck| {
-            deck.segments()
-                .map(|segment| segment.src.xy().distance(segment.dst.xy()))
-                .sum()
+        |span| span.horizontal_length,
+    );
+    let grade = drawn_span.map_or_else(
+        || {
+            if span > 0.0 {
+                (to.z - from.z) / span * 100.0
+            } else {
+                0.0
+            }
         },
+        |span| span.grade_percent,
     );
     let angle = (cursor.pos.xy() - anchor.xy())
         .angle_cossin()
         .0
         .to_degrees()
         .rem_euclid(360.0);
-    let grade = if span > 0.0 {
-        (to.z - from.z) / span * 100.0
-    } else {
-        0.0
-    };
     let attachment = match cursor.kind {
         Intersection(_) => "  ·  Junction",
         Road(_) => "  ·  Road split",
@@ -595,46 +706,116 @@ pub struct RoadBuildResource {
     pub height_offset: f32,
     pub height_reference: HeightReference,
     suppress_chaining: bool,
-    preview: Option<CachedConnectionPreview>,
+    preview: ConstructionPreviewCache<RoadPreviewKey>,
 }
 
-struct CachedConnectionPreview {
+type RoadPreviewKey = (
+    (ProjectKind, Vec3),
+    (ProjectKind, Vec3),
+    Option<Vec2>,
+    LanePattern,
+);
+
+pub(super) struct ConstructionPreviewCache<K> {
+    cached: Option<CachedPreview<K>>,
+}
+
+struct CachedPreview<K> {
     revision: (u64, u64, u64, u64, usize),
-    from: MapProject,
-    to: MapProject,
-    elbow: Option<Vec2>,
-    pattern: LanePattern,
-    result: Result<RoadPreview, ConnectionError>,
+    key: K,
+    at: Instant,
+    result: Result<ActionPreview, Rejection>,
+}
+
+impl<K> Default for ConstructionPreviewCache<K> {
+    fn default() -> Self {
+        Self { cached: None }
+    }
+}
+
+impl<K: PartialEq> ConstructionPreviewCache<K> {
+    pub(super) fn clear(&mut self) {
+        self.cached = None;
+    }
+
+    pub(super) fn get(
+        &mut self,
+        sim: &Simulation,
+        key: K,
+        command: &WorldCommand,
+        selecting: bool,
+    ) -> (&Result<ActionPreview, Rejection>, bool) {
+        let revision = sim.map().road_preview_revision();
+        let pending = self
+            .cached
+            .as_ref()
+            .is_some_and(|cached| cached.revision != revision || cached.key != key);
+        let refresh = selecting
+            || self.cached.as_ref().is_none_or(|cached| {
+                let age = cached.at.elapsed();
+                cached.revision.0 != revision.0
+                    || age
+                        >= if pending {
+                            PREVIEW_INTERVAL
+                        } else {
+                            PREVIEW_REFRESH
+                        }
+            });
+        if refresh {
+            let result = if selecting {
+                command.preview(sim)
+            } else {
+                command.preview_with_work_limit(sim, ROAD_PREVIEW_WORK)
+            };
+            self.cached = Some(CachedPreview {
+                revision,
+                key,
+                at: Instant::now(),
+                result,
+            });
+        }
+        (
+            &self.cached.as_ref().expect("preview was requested").result,
+            pending && !refresh,
+        )
+    }
+}
+
+pub(super) fn placement_refusal(
+    kind: &'static str,
+    reason: Rejection,
+    selecting: bool,
+) -> std::borrow::Cow<'static, str> {
+    if !selecting && matches!(reason, Rejection::WaterWorkLimit | Rejection::RoadWorkLimit) {
+        "Preview limit reached. Click to check placement.".into()
+    } else {
+        crate::gui::notifications::command_message(kind, reason)
+    }
 }
 
 impl RoadBuildResource {
     fn preview(
         &mut self,
-        map: &Map,
-        from: MapProject,
-        to: MapProject,
-        elbow: Option<Vec2>,
-        pattern: &LanePattern,
-    ) -> &Result<RoadPreview, ConnectionError> {
-        let revision = map.road_preview_revision();
-        let same_project = |a: MapProject, b: MapProject| a.kind == b.kind && a.pos == b.pos;
-        if !self.preview.as_ref().is_some_and(|preview| {
-            preview.revision == revision
-                && same_project(preview.from, from)
-                && same_project(preview.to, to)
-                && preview.elbow == elbow
-                && &preview.pattern == pattern
-        }) {
-            self.preview = Some(CachedConnectionPreview {
-                revision,
-                from,
-                to,
-                elbow,
-                pattern: pattern.clone(),
-                result: map.preview_connection(from, to, elbow, pattern),
-            });
-        }
-        &self.preview.as_ref().unwrap().result
+        sim: &Simulation,
+        command: &WorldCommand,
+        selecting: bool,
+    ) -> (&Result<ActionPreview, Rejection>, bool) {
+        let WorldCommand::MapMakeConnection {
+            from,
+            to,
+            inter,
+            pat,
+        } = command
+        else {
+            unreachable!("road tool previews a connection");
+        };
+        let key = (
+            (from.kind, from.pos),
+            (to.kind, to.pos),
+            *inter,
+            pat.clone(),
+        );
+        self.preview.get(sim, key, command, selecting)
     }
 
     fn grid_mouse_height(&self, map: &Map, unprojected: Vec3, grid_size: f32) -> Vec3 {
@@ -668,6 +849,7 @@ impl RoadBuildResource {
             return false;
         }
         self.build_state = Hover;
+        self.preview.clear();
         // A delayed command acknowledgement can arrive after Close.
         self.suppress_chaining = true;
         true
@@ -781,42 +963,10 @@ fn compatible(map: &Map, x: MapProject, y: MapProject) -> bool {
         (Road(id), Road(id2)) => id != id2,
         (Intersection(id), Intersection(id2)) => id != id2,
         (Intersection(id_inter), Road(id_road)) | (Road(id_road), Intersection(id_inter)) => {
-            let r = &map.roads()[id_road];
-            r.src != id_inter && r.dst != id_inter
+            map.get(id_road).is_some_and(|r| r.src != id_inter && r.dst != id_inter)
         }
         _ => false,
     }
-}
-
-/// Check if the given shape intersects with any existing road or intersection
-fn check_intersect(
-    map: &Map,
-    obj: &ShapeEnum,
-    z: f32,
-    start: ProjectKind,
-    end: ProjectKind,
-) -> bool {
-    map.spatial_map()
-        .query(obj, ProjectFilter::ROAD | ProjectFilter::INTER)
-        .any(move |x| {
-            if let Road(rid) = x {
-                let r = &map.roads()[rid];
-                if (r.points.first().z - z).abs() > 1.0 || (r.points.last().z - z).abs() > 1.0 {
-                    return false;
-                }
-                if let Intersection(id) = start {
-                    if r.src == id || r.dst == id {
-                        return false;
-                    }
-                }
-                if let Intersection(id) = end {
-                    if r.src == id || r.dst == id {
-                        return false;
-                    }
-                }
-            }
-            x != start && x != end
-        })
 }
 
 impl RoadBuildResource {
@@ -829,6 +979,7 @@ impl RoadBuildResource {
         is_valid: bool,
         points: Option<PolyLine3>,
         interpolation_points: Vec<Vec3>,
+        pattern: Option<&LanePattern>,
     ) {
         let mut proj_pos = proj.pos;
         proj_pos.z += 0.4;
@@ -888,6 +1039,10 @@ impl RoadBuildResource {
 
         immdraw.circle(p.first().up(0.1), patwidth * 0.5).color(col);
         immdraw.circle(p.last().up(0.1), patwidth * 0.5).color(col);
+        // The lanes it will have: sidewalks and parking bays show on the side they are on, over a
+        // fainter outline of the road.
+        let stripes = pattern.filter(|_| is_valid);
+        let stripe_deck = stripes.map(|_| p.clone());
         immdraw
             .polyline(
                 p.into_vec()
@@ -897,7 +1052,10 @@ impl RoadBuildResource {
                 patwidth,
                 false,
             )
-            .color(col);
+            .color(if stripes.is_some() { col.a(0.3) } else { col });
+        if let Some((pattern, deck)) = stripes.zip(stripe_deck) {
+            crate::gui::road_options::draw_lane_stripes(immdraw, pattern, &deck);
+        }
     }
 
     #[cfg(test)]
@@ -1038,6 +1196,148 @@ mod tests {
     use super::*;
     use geom::{vec2, vec3};
     use simulation::map::Environment;
+
+    #[test]
+    fn roadtools_preview_keeps_the_curved_quote_between_refreshes() {
+        scenarios::ensure_repo_root_cwd();
+        simulation::init::init();
+        let sim = Simulation::new_authored_flat(1, 0).unwrap();
+        let mut state = RoadBuildResource::default();
+        let command = |y| WorldCommand::MapMakeConnection {
+            from: MapProject::ground(vec3(70.0, 100.0, 0.0)),
+            to: MapProject::ground(vec3(190.0, 170.0, 0.0)),
+            inter: Some(vec2(145.0, y)),
+            pat: LanePatternBuilder::new().build(),
+        };
+        let (first, updating) = state.preview(&sim, &command(100.0), false);
+        assert!(!updating);
+        let first = first.as_ref().unwrap().road.as_ref().unwrap().deck.clone();
+        state.preview.cached.as_mut().unwrap().at = Instant::now();
+        let (pending, updating) = state.preview(&sim, &command(145.0), false);
+        assert!(updating);
+        assert_eq!(
+            pending
+                .as_ref()
+                .unwrap()
+                .road
+                .as_ref()
+                .unwrap()
+                .deck
+                .as_slice(),
+            first.as_slice()
+        );
+        let (selected, updating) = state.preview(&sim, &command(145.0), true);
+        assert!(!updating);
+        assert_ne!(
+            selected
+                .as_ref()
+                .unwrap()
+                .road
+                .as_ref()
+                .unwrap()
+                .deck
+                .as_slice(),
+            first.as_slice()
+        );
+    }
+
+    #[test]
+    fn roadtools_preview_shift_measures_the_extension_only() {
+        scenarios::ensure_repo_root_cwd();
+        simulation::init::init();
+        let sim = Simulation::new_authored_flat(2, 0).unwrap();
+        let pat = LanePatternBuilder::new().build();
+        let start = MapProject::ground(vec3(260.0, 120.0, 0.0));
+        let end = MapProject::ground(vec3(360.0, 120.0, 0.0));
+        let (junction, _) = sim
+            .write::<Map>()
+            .make_connection(
+                MapProject::ground(vec3(60.0, 120.0, 0.0)),
+                start,
+                None,
+                &pat,
+            )
+            .unwrap();
+        let start = MapProject {
+            kind: Intersection(junction),
+            ..start
+        };
+        let args = (start, end, None, pat.clone());
+        let command = WorldCommand::MapMakeConnection {
+            from: start,
+            to: end,
+            inter: None,
+            pat,
+        };
+        let quote = command.preview(&sim).unwrap().road.unwrap();
+        assert!(
+            quote.deck.length() > 200.0,
+            "the rendered deck includes the old street"
+        );
+        let text = precision_readout(&sim.map(), start.pos, end, Some(&args), quote.drawn_span);
+        assert!(text.starts_with("100.0 m"), "{text}");
+    }
+
+    #[test]
+    fn roadtools_preview_stationary_footpath_reuses_its_quote() {
+        scenarios::ensure_repo_root_cwd();
+        simulation::init::init();
+        let sim = Simulation::new_authored_flat(1, 0).unwrap();
+        let map = sim.map();
+        let from = map.pick_path_ground(7000, 10000).unwrap();
+        let to = map.pick_path_ground(19000, 17000).unwrap();
+        drop(map);
+        let mut cache = ConstructionPreviewCache::default();
+        let key = (from, to, None::<[i32; 2]>);
+        let command = WorldCommand::MapMakeWalkingPath {
+            from,
+            to,
+            control: None,
+        };
+        assert!(cache.get(&sim, key, &command, false).0.is_ok());
+        let shown_at = Instant::now() - PREVIEW_INTERVAL;
+        cache.cached.as_mut().unwrap().at = shown_at;
+        let (quote, pending) = cache.get(&sim, key, &command, false);
+        assert!(quote.is_ok() && !pending);
+        assert_eq!(cache.cached.as_ref().unwrap().at, shown_at);
+    }
+
+    #[test]
+    fn roadtools_preview_explains_the_attachment_angle() {
+        scenarios::ensure_repo_root_cwd();
+        simulation::init::init();
+        let sim = Simulation::new_authored_flat(1, 0).unwrap();
+        let start = MapProject::ground(vec3(70.0, 180.0, 0.0));
+        let (_, road) = sim
+            .write::<Map>()
+            .make_connection(
+                start,
+                MapProject::ground(vec3(230.0, 180.0, 0.0)),
+                None,
+                &LanePatternBuilder::new().build(),
+            )
+            .unwrap();
+        let joint = sim.map().get(road).unwrap().src;
+        let ui = ui(Tool::RoadbuildStraight);
+        {
+            let mut state = ui.write::<RoadBuildResource>();
+            state.build_state = Start(MapProject {
+                kind: Intersection(joint),
+                ..start
+            });
+            state.snapping = Snapping::None;
+        }
+        {
+            let mut input = ui.write::<InputMap>();
+            input.act.insert(InputAction::NoSnapping);
+            input.unprojected = Some(vec3(160.0, 190.0, 0.0));
+        }
+        roadbuild(&sim, &ui);
+        assert_eq!(
+            ui.read::<ErrorTooltip>().msg.as_deref(),
+            Some("Join the road at a wider angle")
+        );
+    }
 
     #[test]
     fn roadtools_precision_applies_the_previewed_straight_endpoint_and_curve_control() {

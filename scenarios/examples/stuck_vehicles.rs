@@ -524,7 +524,9 @@ fn classify(
         VehicleState::Panicking(_) => "panicking",
         VehicleState::RoadToPark(..) => "road_to_park",
         VehicleState::ReturningToDepot { .. } => "returning_to_depot",
-        VehicleState::Parked(_) | VehicleState::ParkedAtDepot => "parked",
+        VehicleState::Parked(_) | VehicleState::ParkedAtDepot | VehicleState::ParkedOffRoad => {
+            "parked"
+        }
     };
     let driver = world
         .humans
@@ -582,7 +584,9 @@ fn classify(
             VehicleState::Panicking(_) => "panicking",
             VehicleState::RoadToPark(..) => "road_to_park",
             VehicleState::ReturningToDepot { .. } => "returning_to_depot",
-            VehicleState::Parked(_) | VehicleState::ParkedAtDepot => "parked",
+            VehicleState::Parked(_) | VehicleState::ParkedAtDepot | VehicleState::ParkedOffRoad => {
+                "parked"
+            }
         };
         let moving = if h.speed.0.abs() > 0.1 {
             "moving"

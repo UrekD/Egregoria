@@ -6,7 +6,8 @@ use crate::map::building_parking::BuildingParking;
 use crate::map::{BuildingID, Map, ParkingSpotID, PathKind, Pathfinder, TraverseDirection};
 use crate::map_dynamic::transit::{elapsed_ticks, WAIT_NOT_STARTED};
 use crate::map_dynamic::{
-    BuildingInfos, DirectedEndpoint, DirectedPlan, DirectedSearch, DirectedSearchResult, Itinerary, LineID, ParkingManagement, ParkingReserveError, SpotReservation,
+    BuildingInfos, DirectedEndpoint, DirectedPlan, DirectedSearch, DirectedSearchResult, Itinerary,
+    ItineraryTarget, LineID, ParkingManagement, ParkingReserveError, SpotReservation,
     StopID, Transit, NEAR_PARKING_RADIUS, OBJECTIVE_OK_DIST,
 };
 use crate::souls::desire::WorkKind;
@@ -1185,6 +1186,7 @@ pub fn routing_update_system(world: &mut World, resources: &mut Resources) {
                     };
                     let mut traffic = resources.write::<DrivewayTraffic>();
                     let properties = &mut traffic.properties;
+                    let held = properties.held_access(car);
                     if plan.is_some() {
                         let now = elapsed_ticks(resources);
                         if now.0.saturating_sub(started.0) > 240 {
@@ -1197,11 +1199,29 @@ pub fn routing_update_system(world: &mut World, resources: &mut Resources) {
                             unreachable!()
                         };
                         let route = plan.as_ref().unwrap();
-                        if !route.valid(map) {
-                            h.router.last_error = Some(RouterError::PropertyParkingBlocked);
-                            h.router.reset_dest();
-                            return;
+                        if !route.valid(map)
+                            || held.is_some_and(|target| route.destination() != target)
+                        {
+                            let origin = properties.stored_access(car).or_else(|| {
+                                let lane = PathKind::Vehicle.nearest_lane(map, actor.trans.pos)?;
+                                directed_at(map, actor.trans.pos, lane)
+                            });
+                            let refreshed = origin.zip(held).and_then(|(origin, target)| {
+                                let mut work = PROPERTY_WORK_PER_INTENT;
+                                match DirectedSearch::new(origin, target).advance(map, &mut work) {
+                                    DirectedSearchResult::Feasible(plan) => Some(Box::new(plan)),
+                                    _ => None,
+                                }
+                            });
+                            if let Some(refreshed) = refreshed {
+                                *plan = Some(refreshed);
+                            } else {
+                                h.router.last_error = Some(RouterError::PropertyParkingBlocked);
+                                h.router.reset_dest();
+                                return;
+                            }
                         }
+                        let route = plan.as_ref().unwrap();
                         if properties.parked_at(car).is_some() {
                             if !properties.start_departure(
                                 &mut resources.write::<TransportGrid>(),
@@ -1218,7 +1238,18 @@ pub fn routing_update_system(world: &mut World, resources: &mut Resources) {
                         h.router.trip_mode.drove();
                         return;
                     }
-                    !properties.is_moving(car) && actor.it.has_ended(0.0)
+                    if properties.is_moving(car) {
+                        return;
+                    }
+                    if let Some(target) = held.filter(|target| {
+                        actor.it.target()
+                            != Some(ItineraryTarget::DirectedLane(target.lane, target.offset()))
+                    }) {
+                        actor.it =
+                            Itinerary::wait_for_reroute_to_lane(target.lane, target.offset());
+                        return;
+                    }
+                    actor.it.has_ended(0.0)
                 }
                 RoutingStep::ParkProperty(car, site, deadline) => {
                     let Some(actor) = world.vehicles.get_mut(car) else {
@@ -1425,12 +1456,16 @@ pub fn routing_update_system(world: &mut World, resources: &mut Resources) {
                 RoutingStep::Park(vehicle, ref mut spot) => {
                     if let Some(spot_resa) = spot.take() {
                         let Some(spot) = spot_resa.get(&map.parking) else {
+                            resources.write::<ParkingManagement>().free(spot_resa);
                             h.router.reset_dest();
                             return;
                         };
 
-                        if let Some(vehicle) = world.vehicles.get_mut(vehicle) {
-                            vehicle.begin_parking(spot.trans, spot_resa);
+                        let mut parking = resources.write::<ParkingManagement>();
+                        if let Some(actor) = world.vehicles.get_mut(vehicle) {
+                            actor.begin_parking(vehicle, spot.trans, spot_resa, &mut parking);
+                        } else {
+                            parking.free(spot_resa);
                         }
                     }
                 }
@@ -1619,7 +1654,7 @@ fn recover_abandoned_car(
     vehicle.it = Itinerary::NONE;
     if let Some(spot) = reserve_beside(pos, parking, map) {
         if let Some(trans) = spot.get(&map.parking).map(|spot| spot.trans) {
-            vehicle.begin_parking(trans, spot);
+            vehicle.begin_parking(car, trans, spot, parking);
             return;
         }
         parking.free(spot);
@@ -1633,6 +1668,7 @@ fn recover_abandoned_car(
             }
             vehicle.trans = trans;
             vehicle.speed.0 = 0.0;
+            parking.claim_vehicle(&spot, car);
             vehicle.vehicle.state = VehicleState::Parked(spot);
             return;
         }
@@ -1792,7 +1828,11 @@ fn can_drive(map: &Map, from: Vec3, to: Vec3) -> bool {
     }
 }
 
-fn directed_at(map: &Map, pos: Vec3, lane: crate::map::LaneID) -> Option<DirectedEndpoint> {
+pub(crate) fn directed_at(
+    map: &Map,
+    pos: Vec3,
+    lane: crate::map::LaneID,
+) -> Option<DirectedEndpoint> {
     let points = &map.get(lane)?.points;
     let (projection, end) = points.project_segment_2d(pos.xy());
     let start = end.checked_sub(1)?;
@@ -2152,7 +2192,7 @@ impl Router {
     }
 
     /// Whether a planned or current step uses the vehicle.
-    fn plans_with(&self, id: VehicleID) -> bool {
+    pub(crate) fn plans_with(&self, id: VehicleID) -> bool {
         self.step_vehicles().any(|vehicle| vehicle == id)
     }
 
@@ -2188,8 +2228,13 @@ impl Router {
     }
 
     pub(crate) fn has_reserved_spot(&self, mut matches: impl FnMut(crate::map::ParkingSpotID) -> bool) -> bool {
-        self.cur_step.iter().chain(&self.steps).any(|step| {
-            matches!(step, RoutingStep::Park(_, Some(spot)) if matches(spot.id()))
+        self.reserved_spots().any(&mut matches)
+    }
+
+    pub(crate) fn reserved_spots(&self) -> impl Iterator<Item = crate::map::ParkingSpotID> + '_ {
+        self.cur_step.iter().chain(&self.steps).filter_map(|step| match step {
+            RoutingStep::Park(_, Some(spot)) => Some(spot.id()),
+            _ => None,
         })
     }
 
@@ -3313,6 +3358,46 @@ mod tests {
         (ctx, human, car, destination)
     }
 
+    #[test]
+    fn lots_ux_demolishing_a_booked_bay_cancels_the_claim_after_reload() {
+        let mut ctx = TestCtx::new();
+        ctx.build_roads(&[vec3(100., 100., 0.), vec3(500., 100., 0.)]);
+        ctx.build_roads(&[vec3(100., 350., 0.), vec3(500., 350., 0.)]);
+        let home = ctx.build_house_near(vec2(300., 100.));
+        let human = spawn_human(&mut ctx.g, home).unwrap();
+        let car = crate::transportation::spawn_parked_vehicle(
+            &mut ctx.g,
+            VehicleKind::Car,
+            vec3(300., 100., 0.),
+        )
+        .unwrap();
+        let (road, claim) = {
+            let map = ctx.g.map();
+            let claim = ctx
+                .g
+                .write::<ParkingManagement>()
+                .reserve_near(vec3(300., 350., 0.), &map)
+                .unwrap();
+            let lane = claim.get(&map.parking).unwrap().parent;
+            (map.lanes()[lane].parent, claim)
+        };
+        let bay = claim.id();
+        ctx.g.world.edit_human(human, |actor| {
+            actor.router = Router::new(Some(car));
+            actor.router.steps.push(RoutingStep::Park(car, Some(claim)));
+        });
+        let mut loaded: crate::Simulation = Bincode::decode(&Bincode::encode(&ctx.g).unwrap()).unwrap();
+        loaded.apply_commands([&crate::world_command::WorldCommand::MapRemoveRoad(road)]);
+        assert!(loaded.map().get(road).is_none());
+        assert!(loaded.read::<ParkingManagement>().is_unreserved(bay));
+        assert!(!loaded.world().humans[human]
+            .router
+            .has_reserved_spot(|id| id == bay));
+        assert!(loaded.world().vehicles[car].vehicle.state.is_parked());
+        let restored: crate::Simulation = Bincode::decode(&Bincode::encode(&loaded).unwrap()).unwrap();
+        assert_eq!(loaded.hashes(), restored.hashes());
+    }
+
     fn traffic1_plan(ctx: &mut TestCtx, human: HumanID, destination: Vec3) -> Vec<RoutingStep> {
         let (world, resources) = ctx.g.world_res();
         world.humans[human]
@@ -3393,7 +3478,12 @@ mod tests {
                 .unwrap()
         };
         let spot_trans = spot.get(&ctx.g.map().parking).unwrap().trans;
-        ctx.g.world.vehicles[car].begin_parking(spot_trans, spot);
+        ctx.g.world.vehicles[car].begin_parking(
+            car,
+            spot_trans,
+            spot,
+            &mut ctx.g.resources.write::<ParkingManagement>(),
+        );
         let h = &mut ctx.g.world.humans[human];
         h.location = Location::Vehicle(car);
         if let Some(collider) = h.collider.take() {

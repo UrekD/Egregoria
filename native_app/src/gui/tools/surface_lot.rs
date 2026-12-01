@@ -27,6 +27,7 @@ pub(crate) struct SurfaceLotTool {
     painting: bool,
     pending: Option<PendingLot>,
     quoted_cost: Option<prototypes::Money>,
+    clearance: Option<String>,
 }
 
 impl Default for SurfaceLotTool {
@@ -42,6 +43,7 @@ impl Default for SurfaceLotTool {
             painting: false,
             pending: None,
             quoted_cost: None,
+            clearance: None,
         }
     }
 }
@@ -58,6 +60,7 @@ impl SurfaceLotTool {
         self.draft = None;
         self.pending = None;
         self.quoted_cost = None;
+        self.clearance = None;
         self.picking_gate = false;
         self.painting = false;
         had_frame
@@ -65,6 +68,7 @@ impl SurfaceLotTool {
 }
 
 pub(crate) fn properties(uiw: &UiWorld) {
+    let force = uiw.read::<InputMap>().act.contains(&InputAction::PrecisionRoad);
     let mut state = uiw.write::<SurfaceLotTool>();
     padxy(12.0, 8.0, || {
         mincolumn(4.0, || {
@@ -112,9 +116,12 @@ pub(crate) fn properties(uiw: &UiWorld) {
                         "Choose up to two curb entrances, then click inside the lot to build"
                     };
                     textc(color, help);
-                    if let Some(cost) = state.quoted_cost {
+                    if let Some(clearance) = &state.clearance {
+                        textc(if force { goryak::error() } else { color }, clearance.clone());
+                    } else if let Some(cost) = state.quoted_cost {
                         textc(color, format!("Construction {cost}"));
                     }
+                    textc(color, "Hold Shift to clear eligible overlaps");
                     textc(
                         color,
                         format!(
@@ -257,9 +264,14 @@ pub(crate) fn update(sim: &Simulation, uiw: &UiWorld) {
     potential.0.clear();
     let mut state = uiw.write::<SurfaceLotTool>();
     let input = uiw.read::<InputMap>();
+    let force = input.act.contains(&InputAction::PrecisionRoad);
     let pointer = input.unprojected.filter(|_| !has_pointer_over_ui(&input));
     if let Some(pending) = &mut state.pending {
-        let matches = |command: &WorldCommand| matches!(command, WorldCommand::MapPlaceParkingLot { quote, .. } if *quote == pending.quote);
+        let matches = |command: &WorldCommand| {
+            matches!(command,
+            WorldCommand::MapPlaceParkingLot { quote, .. } | WorldCommand::MapForceParkingLot { quote, .. }
+            if *quote == pending.quote)
+        };
         let received = uiw.received_commands();
         let network_outcome = received
             .lot_placements
@@ -486,10 +498,19 @@ pub(crate) fn update(sim: &Simulation, uiw: &UiWorld) {
     }
     drop(map);
 
-    let preview = sim.quote_surface_lot(draft);
-    state.quoted_cost = preview.as_ref().ok().map(|&(_, cost)| cost);
+    let preview = sim.preview_surface_lot(draft, force);
+    state.quoted_cost = preview.as_ref().ok().map(|preview| preview.cost);
+    state.clearance = preview
+        .as_ref()
+        .ok()
+        .filter(|preview| force || !preview.clearance.parked_cars.is_empty())
+        .map(|preview| {
+            crate::gui::notifications::placement_clearance_message(&preview.clearance, preview.cost)
+        });
     let chosen_entrance = draft.mouths.iter().any(Option::is_some);
-    let color = if preview.is_ok() {
+    let color = if force && preview.is_ok() {
+        danger
+    } else if preview.is_ok() {
         success
     } else if !chosen_entrance {
         blue
@@ -498,8 +519,20 @@ pub(crate) fn update(sim: &Simulation, uiw: &UiWorld) {
     };
     outline(&mut draw, pad, color);
     match preview {
-        Ok((quote, _)) => {
-            let command = WorldCommand::MapPlaceParkingLot { draft, quote };
+        Ok(preview) => {
+            if force {
+                crate::gui::notifications::draw_placement_clearance(
+                    sim,
+                    &mut draw,
+                    &preview.clearance,
+                );
+            }
+            let quote = preview.quote;
+            let command = if force {
+                WorldCommand::MapForceParkingLot { draft, quote }
+            } else {
+                WorldCommand::MapPlaceParkingLot { draft, quote }
+            };
             if confirm {
                 let mut commands = uiw.commands();
                 let index = commands.as_ref().len();

@@ -203,6 +203,9 @@ impl ReceivedCommands {
                             input,
                             WorldCommand::MapBuildSpecialBuilding { .. }
                                 | WorldCommand::MapPlaceParkingLot { .. }
+                                | WorldCommand::MapForceParkingLot { .. }
+                                | WorldCommand::MapUpdateIntersectionPolicy { .. }
+                                | WorldCommand::MapConvertRoundabout { .. }
                         ) {
                             return None;
                         }
@@ -235,6 +238,25 @@ impl ReceivedCommands {
             .iter()
             .find(|result| result.index == index && matches(&result.input))
             .map(|result| result.outcome)
+    }
+
+    #[cfg(any(feature = "multiplayer", test))]
+    pub(crate) fn record_roundabout_placement(
+        &mut self,
+        index: usize,
+        input: WorldCommand,
+        outcome: Result<(), Option<Rejection>>,
+    ) {
+        self.placements.push(PlacementResult {
+            input,
+            index,
+            outcome,
+        });
+    }
+
+    #[cfg(feature = "multiplayer")]
+    pub(crate) fn record_accepted(&mut self, command: WorldCommand) {
+        self.commands.push(command);
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &WorldCommand> {

@@ -19,6 +19,18 @@ impl Default for Government {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoadConstructionCost {
+    pub setup: Money,
+    pub lanes: Money,
+}
+
+impl RoadConstructionCost {
+    pub fn total(self) -> Money {
+        self.setup + self.lanes
+    }
+}
+
 impl Government {
     pub fn action_cost(action: &WorldCommand, sim: &Simulation) -> Money {
         Self::checked_action_cost(action, sim).unwrap_or(Money::MAX)
@@ -92,21 +104,37 @@ impl Government {
     }
 
     pub(crate) fn connection_cost_at_length(dist: f32, pat: &LanePattern) -> Option<Money> {
-        let lanes = i64::try_from(
+        Self::connection_cost_breakdown(dist, pat).map(RoadConstructionCost::total)
+    }
+
+    pub(crate) fn connection_cost_breakdown(
+        dist: f32,
+        pat: &LanePattern,
+    ) -> Option<RoadConstructionCost> {
+        Self::lane_cost_breakdown(
+            dist,
             pat.lanes_forward
                 .len()
                 .checked_add(pat.lanes_backward.len())?,
         )
-        .ok()?;
+    }
+
+    /// Laying `lanes` lanes along `dist` metres: a new road pays for every lane, an existing road
+    /// that gains curb lanes pays for the added ones.
+    pub(crate) fn lane_edit_cost(dist: f32, lanes: usize) -> Option<Money> {
+        Self::lane_cost_breakdown(dist, lanes).map(RoadConstructionCost::total)
+    }
+
+    fn lane_cost_breakdown(dist: f32, lanes: usize) -> Option<RoadConstructionCost> {
         let units = 0.03 * dist;
         if !units.is_finite() || units >= i64::MAX as f32 {
             return None;
         }
-        Self::checked_bucks(
-            ((units as i64).max(1))
-                .checked_mul(lanes)?
-                .checked_add(50)?,
-        )
+        let lanes =
+            Self::checked_bucks(((units as i64).max(1)).checked_mul(i64::try_from(lanes).ok()?)?)?;
+        let setup = Money::new_bucks(50);
+        setup.inner().checked_add(lanes.inner())?;
+        Some(RoadConstructionCost { setup, lanes })
     }
 
     fn zone_cost(price: Money, area: f32) -> Option<Money> {

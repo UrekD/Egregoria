@@ -117,6 +117,12 @@ pub(crate) struct ConnectionEndpoint {
     pub(super) split_point: Option<(Vec3, usize)>,
 }
 
+impl ConnectionEndpoint {
+    pub(crate) fn project_kind(self) -> ProjectKind {
+        self.kind
+    }
+}
+
 pub(crate) struct RoadSplit {
     pub original: RoadID,
     pub junction: IntersectionID,
@@ -136,6 +142,22 @@ pub(crate) struct PreparedSpecialBuilding {
     kind: BuildingKind,
     cleared_lots: Option<Vec<ProjectKind>>,
     surface: Option<super::building_parking::SurfaceGeometry>,
+}
+
+impl PreparedSpecialBuilding {
+    pub(crate) fn surface_pad(&self) -> Option<super::building_parking::LotFootprint> {
+        self.surface.as_ref().map(|surface| surface.pad)
+    }
+
+    pub(crate) fn vacant_lots(&self) -> impl Iterator<Item = LotID> + '_ {
+        self.cleared_lots
+            .iter()
+            .flatten()
+            .filter_map(|project| match project {
+                ProjectKind::Lot(id) => Some(*id),
+                _ => None,
+            })
+    }
 }
 
 /// Map-side placement validated against a specific live lot and frontage.
@@ -630,6 +652,14 @@ impl Map {
         self.land_ownership.is_tiled() || self.environment.has_water_configuration()
     }
 
+    pub(super) fn uses_legacy_ground_profile(
+        &self,
+        ends: [ProjectKind; 2],
+        elbow: Option<Vec2>,
+    ) -> bool {
+        !self.needs_topology_preparation() && elbow.is_none() && ends == [ProjectKind::Ground; 2]
+    }
+
     pub fn junction_rules(&self, id: IntersectionID) -> Option<&JunctionRules> {
         self.junction_rules.get(&id)
     }
@@ -713,7 +743,10 @@ impl Map {
         Ok(())
     }
 
-    fn check_junction_topology_edit(&self, id: IntersectionID) -> Result<(), ConnectionError> {
+    pub(super) fn check_junction_topology_edit(
+        &self,
+        id: IntersectionID,
+    ) -> Result<(), ConnectionError> {
         self.check_junction_edit(id, true)
     }
 
@@ -940,37 +973,72 @@ impl Map {
         }
         let changes_geometry = next.turn_policy.roundabout != inter.turn_policy.roundabout;
         self.check_junction_edit(id, changes_geometry)?;
-        if !changes_geometry && inter.roads.iter().any(|road| self.service_frontages.contains_key(road)) {
+        if (self.environment.strict_water_siting()
+            || self.land_ownership.is_tiled()
+            || changes_geometry)
+            && (changes_geometry
+                || !inter
+                    .roads
+                    .iter()
+                    .any(|road| self.service_frontages.contains_key(road)))
+        {
+            super::prepare_junction_update(
+                self,
+                &next,
+                false,
+                false,
+                &mut WaterTopologyWork::new().geometry(),
+            )?;
+        }
+        self.commit_intersection_policy(next);
+        Ok(())
+    }
+
+    pub(crate) fn commit_intersection_policy(&mut self, next: Intersection) {
+        let id = next.id;
+        let inter = &self.intersections[id];
+        if next.turn_policy.roundabout == inter.turn_policy.roundabout
+            && inter
+                .roads
+                .iter()
+                .any(|road| self.service_frontages.contains_key(road))
+        {
             self.intersections[id] = next;
             self.refresh_junction_paths(id, true);
             self.driving_graph_changed();
             self.subscribers.dispatch(UpdateType::Road, &self.intersections[id]);
-            self.check_invariants();
-            return Ok(());
+        } else {
+            queue_construction_cut(
+                &mut self.pending_construction_cuts,
+                &self.environment,
+                inter,
+            );
+            self.intersections[id] = next;
+            self.invalidate(id);
         }
-        if self.environment.strict_water_siting()
-            || self.land_ownership.is_tiled()
-            || changes_geometry
-        {
-            super::prepare_junction_update(self, &next, false, &mut WaterTopologyWork::new().geometry())?;
-        }
-        queue_construction_cut(
-            &mut self.pending_construction_cuts,
-            &self.environment,
-            inter,
-        );
-        self.intersections[id] = next;
-        self.invalidate(id);
         self.check_invariants();
-        Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn prepare_intersection_policy(
         &self,
         id: IntersectionID,
         turn: super::TurnPolicy,
         light: super::LightPolicy,
     ) -> Result<(), ConnectionError> {
+        let mut work = super::MAX_WATER_BATCH_WORK;
+        self.stage_intersection_policy(id, turn, light, false, &mut work)
+            .map(|_| ())
+    }
+
+    pub(crate) fn stage_intersection_policy(
+        &self,
+        id: IntersectionID,
+        turn: super::TurnPolicy,
+        light: super::LightPolicy,
+        preview_topology: bool,
+        remaining: &mut usize,
+    ) -> Result<(Intersection, Option<super::JunctionPlacementPreview>), ConnectionError> {
         let mut next = self
             .get(id)
             .ok_or(ConnectionError::InvalidEndpoint)?
@@ -992,19 +1060,184 @@ impl Map {
         }
         next.turn_policy = turn;
         next.light_policy = light;
-        if changed_roundabout
+        let preview = if changed_roundabout
             || self.environment.strict_water_siting()
             || self.land_ownership.is_tiled()
         {
-            let ring_minimum = changed_roundabout && next.roads.len() > 1;
-            super::prepare_junction_update(
+            let mut work = WaterTopologyWork::new();
+            work.remaining = *remaining;
+            let preview = super::prepare_junction_update(
                 self,
                 &next,
-                ring_minimum,
-                &mut WaterTopologyWork::new().geometry(),
-            )?;
+                changed_roundabout && next.roads.len() > 1,
+                preview_topology && changed_roundabout,
+                &mut work.geometry(),
+            );
+            *remaining = work.remaining;
+            preview?
+        } else {
+            None
+        };
+        Ok((next, preview))
+    }
+
+    pub(crate) fn stage_roundabout_clearance(
+        &self,
+        id: IntersectionID,
+        preview: &super::JunctionPlacementPreview,
+        remaining: &mut usize,
+    ) -> Result<
+        (geom::Polygon, crate::world_command::PlacementClearance),
+        crate::world_command::Rejection,
+    > {
+        use crate::world_command::{PlacementClearance, Rejection};
+        use geom::{Intersect, Shape};
+
+        let target = &self.intersections[id];
+        let polygon: geom::Polygon = preview
+            .outlines
+            .iter()
+            .map(|outline| {
+                outline
+                    .iter()
+                    .map(|pos| pos.xy())
+                    .collect::<geom::Polygon>()
+            })
+            .find(|outline| outline.contains(target.pos.xy()))
+            .ok_or(Rejection::WaterConnection(
+                ConnectionError::RoundaboutGeometry,
+            ))?;
+        let bounds = polygon.bbox();
+        self.spatial_map
+            .reserve_construction_query(bounds, remaining)
+            .map_err(|error| Rejection::water_connection_error(error.into()))?;
+        let same_level = |z: f32| (target.pos.z - z).abs() <= 2.5;
+        let touches = |other: &geom::Polygon| {
+            polygon.intersects(other) || polygon.segments().any(|a|
+                other.segments().any(|b| a.intersects(&b)))
+        };
+        let mut clearance = PlacementClearance::default();
+        for hit in self
+            .spatial_map
+            .construction_candidates(bounds, ProjectFilter::ALL)
+        {
+            match hit {
+                ProjectKind::Intersection(other)
+                    if other != id && same_level(self.intersections[other].pos.z) =>
+                {
+                    let joint = &self.intersections[other];
+                    let mut work = WaterTopologyWork::new();
+                    work.remaining = *remaining;
+                    let outline = super::junction_outline(joint, &self.roads, &mut work.geometry())
+                        .map_err(Rejection::water_connection_error)?;
+                    *remaining = work.remaining;
+                    spend_water_work(
+                        remaining,
+                        polygon.len().saturating_mul(outline.len().max(1)),
+                    )
+                    .map_err(|error| Rejection::water_connection_error(error.into()))?;
+                    let overlaps = if outline.len() >= 3 {
+                        touches(&outline)
+                    } else {
+                        polygon.intersects(&joint.bcircle())
+                    };
+                    if overlaps {
+                        let direction = (joint.pos - target.pos)
+                            .xy()
+                            .try_normalize()
+                            .unwrap_or(Vec2::X);
+                        let reach = polygon
+                            .iter()
+                            .map(|&point| point.dot(direction))
+                            .fold(f32::NEG_INFINITY, f32::max);
+                        let edge = if outline.len() >= 3 {
+                            outline
+                                .iter()
+                                .map(|&point| point.dot(direction))
+                                .fold(f32::INFINITY, f32::min)
+                        } else {
+                            joint.pos.xy().dot(direction) - joint.bcircle().radius
+                        };
+                        return Err(Rejection::WaterConnection(
+                            ConnectionError::RoundaboutNearbyJunction(
+                                (reach - edge).ceil().max(1.0) as u16,
+                            ),
+                        ));
+                    }
+                }
+                ProjectKind::Road(road) if !target.roads.contains(&road) => {
+                    let road = &self.roads[road];
+                    spend_water_work(remaining, road.points().len().saturating_mul(polygon.len()))
+                        .map_err(|error| Rejection::water_connection_error(error.into()))?;
+                    if same_level(road.points().project_2d(target.pos.xy()).z)
+                        && road.boldline().intersects(&polygon)
+                    {
+                        return Err(Rejection::WaterConnection(
+                            ConnectionError::RoundaboutRoadOverlap,
+                        ));
+                    }
+                }
+                ProjectKind::Building(site) => {
+                    let building = &self.buildings[site];
+                    if !same_level(building.door_pos.z) {
+                        continue;
+                    }
+                    let pad = self.surface_lot_footprint(site);
+                    spend_water_work(
+                        remaining,
+                        polygon.len()
+                            * (pad.map_or(4, |pad| 4 * pad.blocks().count())
+                                + building.zone.as_ref().map_or(0, |zone| zone.poly.len())),
+                    )
+                    .map_err(|error| Rejection::water_connection_error(error.into()))?;
+                    if pad.map_or_else(
+                        || polygon.intersects(&building.obb),
+                        |pad| pad.blocks().any(|block| polygon.intersects(&block)),
+                    ) || building
+                        .zone
+                        .as_ref()
+                        .is_some_and(|zone| touches(&zone.poly))
+                    {
+                        clearance.buildings.insert(site);
+                    }
+                }
+                ProjectKind::Lot(lot) => {
+                    spend_water_work(remaining, polygon.len() * 4)
+                        .map_err(|error| Rejection::water_connection_error(error.into()))?;
+                    if polygon.intersects(&self.lots[lot].shape) {
+                        clearance.vacant_lots.insert(lot);
+                    }
+                }
+                _ => {}
+            }
         }
-        Ok(())
+        clearance.trees = self.construction_trees(&polygon, remaining)?;
+        Ok((polygon, clearance))
+    }
+
+    pub(crate) fn refresh_lot_clearance(&self, prepared: &mut PreparedSpecialBuilding) {
+        use geom::Intersect;
+        let Some(pad) = prepared.surface_pad() else {
+            return;
+        };
+        prepared.cleared_lots = Some(
+            self.spatial_map
+                .query(pad.shape, ProjectFilter::LOT)
+                .filter(|kind| {
+                    matches!(kind, ProjectKind::Lot(id) if pad.blocks()
+                .any(|block| block.expand(-0.025).intersects(&self.lots[*id].shape)))
+                })
+                .collect(),
+        );
+    }
+
+    pub(crate) fn clear_roundabout_site(&mut self, polygon: &geom::Polygon) {
+        use geom::{Intersect, Shape};
+        let lots = self.spatial_map.construction_candidates(polygon.bbox(), ProjectFilter::LOT)
+            .filter(|kind| matches!(kind, ProjectKind::Lot(id) if polygon.intersects(&self.lots[*id].shape)))
+            .collect();
+        self.clean_lots_inner(lots);
+        self.clear_construction_trees(polygon);
     }
 
     pub fn remove_intersection(&mut self, src: IntersectionID) {
@@ -1574,7 +1807,9 @@ impl Map {
             }
             length = a.distance(elbow) + elbow.distance(b);
         }
-        if !map_bounds.contains(a) || !map_bounds.contains(b) {
+        if (!map_bounds.contains(a) || !map_bounds.contains(b))
+            && !self.uses_legacy_ground_profile([from.kind, to.kind], elbow)
+        {
             return Err(ConnectionError::OutOfBounds);
         }
         if !wet_lane_count_fits(pattern) || length > 65_536.0 {
@@ -1648,6 +1883,8 @@ impl Map {
             pattern,
             check_geometry,
             stage_merges,
+            work.road_preview,
+            work.check_road_clearance,
             &mut work.geometry(),
         );
         work.profile_samples += profile_samples;
@@ -1657,6 +1894,99 @@ impl Map {
         }
         self.authorize_service_frontage(&prepared.preview.deck, pattern.width(), &mut work.remaining)?;
         Ok((profile_samples, Some(prepared)))
+    }
+
+    /// Stages the stretches of a footpath that crosses carriageways: `from` to the first road, on
+    /// to the next and finally to `to`. Each road at `mids` is split once, for both stretches
+    /// that end at it.
+    pub(super) fn prepare_resolved_crossing(
+        &self,
+        from: ConnectionEndpoint,
+        mids: &[ConnectionEndpoint],
+        to: ConnectionEndpoint,
+        profiles: Vec<PolyLine3>,
+        work: &mut WaterTopologyWork,
+    ) -> Result<super::PreparedCrossing, ConnectionError> {
+        let pattern = super::SmallRoadPreset::WalkingPath.lane_pattern();
+        let map_bounds = self.environment.bounds();
+        let length: f32 = profiles.iter().map(PolyLine3::length).sum();
+        let endpoints: Vec<_> = std::iter::once(from)
+            .chain(mids.iter().copied())
+            .chain(std::iter::once(to))
+            .collect();
+        if endpoints
+            .iter()
+            .any(|endpoint| !map_bounds.contains(endpoint.pos.xy()))
+        {
+            return Err(ConnectionError::OutOfBounds);
+        }
+        if length > 65_536.0 {
+            return Err(ConnectionError::WorkLimit);
+        }
+        let mut junctions = BTreeSet::new();
+        let mut splits = Vec::new();
+        for endpoint in &endpoints {
+            match endpoint.kind {
+                ProjectKind::Intersection(id) => {
+                    junctions.insert(id);
+                }
+                ProjectKind::Road(id) => {
+                    let road = &self.roads[id];
+                    junctions.extend([road.src, road.dst]);
+                    splits.push(id);
+                }
+                _ => {}
+            }
+        }
+        let mut profile_samples = profile_sample_bound(length).saturating_mul(4);
+        let invalidations = endpoints.len() + 3 * splits.len();
+        for &id in &splits {
+            let road = &self.roads[id];
+            if !road.elevated_span() {
+                let samples = profile_sample_bound(road.length()).saturating_add(5);
+                profile_samples =
+                    profile_samples.saturating_add(samples.saturating_mul(1 + invalidations));
+            }
+        }
+        let profile_samples = self.reserve_water_topology(
+            junctions,
+            &splits,
+            2,
+            length,
+            profile_samples,
+            invalidations,
+            work,
+        )?;
+        let endpoint = |resolved: ConnectionEndpoint| CrossingEndpoint {
+            kind: resolved.kind,
+            pos: resolved.pos,
+            split: resolved.split_point,
+        };
+        // A road split is never proven dry, so strict maps check the footprint.
+        let check_geometry = self.environment.strict_water_siting();
+        if check_geometry {
+            spend_water_work(
+                &mut work.remaining,
+                super::generated_frontage_work(length, &pattern, check_geometry),
+            )?;
+        }
+        work.spend_profile_samples(profile_samples);
+        let prepared = super::prepare_crossing(
+            self,
+            endpoint(from),
+            &mids.iter().copied().map(endpoint).collect::<Vec<_>>(),
+            endpoint(to),
+            profiles,
+            check_geometry,
+            work.road_preview,
+            &mut work.geometry(),
+        );
+        work.profile_samples += profile_samples;
+        let prepared = prepared?;
+        for leg in &prepared.legs {
+            self.authorize_service_frontage(&leg.preview.deck, pattern.width(), &mut work.remaining)?;
+        }
+        Ok(prepared)
     }
 
     fn authorize_service_frontage(
@@ -2264,11 +2594,7 @@ impl Map {
         Ok((prepared, parking))
     }
 
-    /// Prepares a surface lot. One lot may cost `MAX_SURFACE_LOT_WORK` to
-    /// place; a load allows each lot more than that (`SURFACE_LOT_LOAD_WORK`)
-    /// and what its neighbourhood costs besides, so a city of any size reloads
-    /// however it grew around the lot. A lot over its work is rejected with
-    /// `WaterWorkLimit`.
+    #[cfg(test)]
     pub(crate) fn prepare_surface_lot(
         &self,
         draft: super::building_parking::SurfaceLotDraft,
@@ -2281,9 +2607,32 @@ impl Map {
         ),
         crate::world_command::Rejection,
     > {
+        self.prepare_surface_lot_placement(draft, false, remaining)
+            .map(|(building, layout, quote, _)| (building, layout, quote))
+    }
+
+    /// Prepares a surface lot. One lot may cost `MAX_SURFACE_LOT_WORK` to
+    /// place; a load allows each lot more than that (`SURFACE_LOT_LOAD_WORK`)
+    /// and what its neighbourhood costs besides, so a city of any size reloads
+    /// however it grew around the lot. A lot over its work is rejected with
+    /// `WaterWorkLimit`.
+    pub(crate) fn prepare_surface_lot_placement(
+        &self,
+        draft: super::building_parking::SurfaceLotDraft,
+        force: bool,
+        remaining: &mut usize,
+    ) -> Result<
+        (
+            PreparedSpecialBuilding,
+            super::building_parking::ParkingLayout,
+            u64,
+            BTreeSet<BuildingID>,
+        ),
+        crate::world_command::Rejection,
+    > {
         let mut lot_work = (*remaining).min(super::building_parking::MAX_SURFACE_LOT_WORK);
         let allowance = lot_work;
-        let prepared = self.prepare_surface_lot_within(draft, &mut lot_work);
+        let prepared = self.prepare_surface_lot_within(draft, force, &mut lot_work);
         *remaining -= allowance - lot_work;
         prepared
     }
@@ -2291,17 +2640,19 @@ impl Map {
     fn prepare_surface_lot_within(
         &self,
         draft: super::building_parking::SurfaceLotDraft,
+        force: bool,
         remaining: &mut usize,
     ) -> Result<
         (
             PreparedSpecialBuilding,
             super::building_parking::ParkingLayout,
             u64,
+            BTreeSet<BuildingID>,
         ),
         crate::world_command::Rejection,
     > {
         use super::building_parking::{
-            lot_footprint, prepare_surface_layout, LotFault, MAX_WIDTH_BLOCKS,
+            lot_footprint, prepare_surface_layout_with_clearance, LotFault, MAX_WIDTH_BLOCKS,
         };
         use super::special_placement::PlacementError;
         use crate::world_command::Rejection;
@@ -2343,7 +2694,7 @@ impl Map {
                     self.get(id).map_or(1, |joint| 128 * joint.roads.len())
                 }
                 ProjectKind::Building(id) => {
-                    if self.get(id).is_some_and(|building| {
+                    if !force && self.get(id).is_some_and(|building| {
                         matches!(building.kind, BuildingKind::ParkingLot { .. })
                             && self
                                 .surface_lot_footprint(id)
@@ -2357,18 +2708,31 @@ impl Map {
             };
             charge(remaining, work)?;
         }
+        let mut clearing = BTreeSet::new();
+        let mut clear = |id| {
+            if force {
+                clearing.insert(id);
+            }
+            force
+        };
         // Test the occupied blocks individually so an unpainted recess remains buildable.
         let mut validate = |shape: OBB| {
             self.spatial_map
                 .reserve_construction_query(shape.bbox().expand(24.0), remaining)
                 .map_err(|_| Rejection::WaterWorkLimit)?;
-            match super::special_placement::placement_overlap(self, road, shape.expand(-0.025)) {
+            let footprint = shape.expand(-0.025);
+            match super::special_placement::infrastructure_overlap(self, road, footprint) {
                 None => (),
                 Some(PlacementError::IntersectionOverlap) => return Err(LotFault::Junction.into()),
-                Some(_) if self.building_overlaps(shape.expand(-0.025)) => {
-                    return Err(Rejection::BuildingOverlap)
-                }
                 Some(_) => return Err(LotFault::Road.into()),
+            }
+            if self.service_apron_overlaps(&footprint) {
+                return Err(Rejection::BuildingOverlap);
+            }
+            for id in self.building_overlaps_at(footprint) {
+                if !clear(id) {
+                    return Err(Rejection::BuildingOverlap);
+                }
             }
             self.authorize_new_building(
                 &shape,
@@ -2378,7 +2742,9 @@ impl Map {
                 None,
                 Some(primary.road),
             )?;
-            if self.surface_access_obstructed_by(shape) {
+            if self.surface_lot_count != 0
+                && self.surface_access_blockers(shape).any(|id| !clear(id))
+            {
                 return Err(Rejection::BusyConflict);
             }
             Ok(())
@@ -2391,7 +2757,8 @@ impl Map {
         } else {
             validate(pad.shape)?;
         }
-        let layout = prepare_surface_layout(self, draft, pad, None, remaining)?;
+        let layout =
+            prepare_surface_layout_with_clearance(self, draft, pad, None, &mut clear, remaining)?;
         charge(remaining, layout.surface_geometry_work())?;
         self.spatial_map
             .reserve_lot_query(pad.shape.bbox(), 8, 1, 0, remaining)
@@ -2442,7 +2809,7 @@ impl Map {
             draft.cost().inner(),
             self.environment.water_revision(),
         ));
-        Ok((prepared, layout, quote))
+        Ok((prepared, layout, quote, clearing))
     }
 
     pub(crate) fn commit_special_building(
@@ -2486,6 +2853,7 @@ impl Map {
                 })
                 .collect();
             parcels.sort_unstable_by_key(|&(id, _)| id);
+            parcels.truncate(MAX_SURFACE_FRONTAGE);
             if !parcels.is_empty() {
                 self.surface_lots.origins.insert(
                     id,
@@ -3100,6 +3468,74 @@ impl Map {
         }
     }
 
+    /// Rewrites the parking and sidewalk lanes of `id` in place. The traffic lanes keep their keys,
+    /// so routes and junction rules that name them stay valid. The carriageway, both junctions and
+    /// the road's frontage are rebuilt for the new width.
+    pub(super) fn install_curb_lanes(&mut self, id: RoadID, edit: super::road_edit::CurbEdit) {
+        use super::road_edit::CurbLane;
+
+        let super::road_edit::CurbEdit {
+            width,
+            remove,
+            lanes,
+            frontage_work,
+        } = edit;
+        for lane in remove {
+            if self.lanes[lane].kind == LaneKind::Parking {
+                self.parking.remove_spots(lane);
+            }
+            self.lanes.remove(lane);
+        }
+        let mut keys = Vec::with_capacity(lanes.len());
+        for (direction, placement) in lanes {
+            let (lane, kind) = match placement {
+                CurbLane::Retain {
+                    id,
+                    kind,
+                    offset,
+                    speed,
+                } => {
+                    let lane = &mut self.lanes[id];
+                    lane.dist_from_bottom = offset;
+                    lane.speed_limit = speed;
+                    (id, kind)
+                }
+                CurbLane::Add(mut lane) => {
+                    let kind = lane.kind;
+                    let id = self.lanes.insert_with_key(|id| {
+                        lane.id = id;
+                        lane
+                    });
+                    (id, kind)
+                }
+            };
+            keys.push((lane, kind, direction));
+        }
+        let road = &mut self.roads[id];
+        road.width = width;
+        road.install_lane_keys(keys);
+        let (src, dst) = (road.src, road.dst);
+        self.spatial_map.update(&self.roads[id]);
+        self.invalidate(src);
+        self.invalidate(dst);
+        self.spatial_map.update(&self.roads[id]);
+        self.refresh_driving_road(id);
+        Lot::remove_intersecting_lots(self, id);
+
+        // Lots sit a fixed distance from the road edge and only on sides with a sidewalk, so the
+        // empty ones are laid out again for the new width.
+        let lots = self.road_lot_ids(id);
+        self.clean_reassigned_lots(lots);
+        if self.land_ownership.is_tiled() {
+            let mut work = frontage_work;
+            self.generate_land_frontage(id, &mut work)
+                .expect("prepared curb edit reserved its frontage");
+        } else {
+            Lot::generate_along_road(self, id);
+        }
+        self.check_invariants();
+    }
+
     pub(crate) fn add_intersection(&mut self, pos: Vec3) -> IntersectionID {
         let id = Intersection::make(&mut self.intersections, &mut self.spatial_map, pos);
         queue_construction_cut(
@@ -3417,22 +3853,13 @@ impl Map {
         let mut rejected_lots = Vec::new();
         for id in self.road_lot_ids(split_road_id) {
             let lot = &self.lots[id];
-            let p = lot.shape.corners[0].z(lot.height);
-            let d1 = self.roads[roads[0]].points.project(p).distance(p);
-            let d2 = self.roads[roads[1]].points.project(p).distance(p);
-            let (parent, distance) = if d1 < d2 {
-                (roads[0], d1)
-            } else {
-                (roads[1], d2)
-            };
-            let road = &self.roads[parent];
-            if frontage_blocked
-                || distance >= road.width * 0.5 + 1.5
-                || !Lot::has_dry_frontage(&self.environment, road, &lot.shape)
-            {
-                rejected_lots.push(id);
-            } else {
+            let parent = (!frontage_blocked)
+                .then(|| lot.split_frontage(&self.environment, roads.map(|id| &self.roads[id])))
+                .flatten();
+            if let Some(parent) = parent {
                 self.reparent_lot(id, parent);
+            } else {
+                rejected_lots.push(id);
             }
         }
         self.clean_reassigned_lots(rejected_lots);
@@ -3779,7 +4206,44 @@ impl Map {
         Some(rid)
     }
 
-    fn clear_construction_trees(&mut self, shape: impl geom::Intersect<Vec2>) {
+    pub(crate) fn construction_trees(
+        &self,
+        shape: impl geom::Intersect<Vec2>,
+        remaining: &mut usize,
+    ) -> Result<Vec<Vec2>, crate::world_command::Rejection> {
+        use crate::world_command::Rejection;
+        let bounds = shape.bbox();
+        let mut trees = Vec::new();
+        let mut over_limit = false;
+        self.environment
+            .trees
+            .query_aabb_visitor(bounds.ll, bounds.ur, |(_, point)| {
+                if spend_water_work(remaining, 1).is_err() {
+                    over_limit = true;
+                } else if shape.intersects(&point) && self.can_clear_construction_tree(point) {
+                    trees.push(point);
+                }
+            });
+        if over_limit {
+            return Err(Rejection::WaterWorkLimit);
+        }
+        trees.sort_unstable_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+        Ok(trees)
+    }
+
+    fn can_clear_construction_tree(&self, point: Vec2) -> bool {
+        self.land_ownership.check_point(point).is_ok()
+            && (!self.land_ownership.is_tiled()
+                || !self
+                    .spatial_map
+                    .query(
+                        point,
+                        ProjectFilter::ROAD | ProjectFilter::INTER | ProjectFilter::BUILDING,
+                    )
+                    .any(|object| self.land_ownership.is_protected(object)))
+    }
+
+    pub(crate) fn clear_construction_trees(&mut self, shape: impl geom::Intersect<Vec2>) {
         let land = &self.land_ownership;
         let spatial = &self.spatial_map;
         self.environment.remove_trees_near_filtered(
@@ -3990,14 +4454,15 @@ impl Map {
     }
 
     pub(crate) fn surface_access_obstructed_by(&self, footprint: OBB) -> bool {
+        self.surface_lot_count != 0 && self.surface_access_blockers(footprint).next().is_some()
+    }
+
+    fn surface_access_blockers(&self, footprint: OBB) -> impl Iterator<Item = BuildingID> + '_ {
         use geom::{Intersect, Shape};
-        if self.surface_lot_count == 0 {
-            return false;
-        }
         self.spatial_map
             .construction_candidates(footprint.bbox().expand(24.0), ProjectFilter::BUILDING)
             .filter_map(|kind| kind.as_building())
-            .any(|id| {
+            .filter(move |&id| {
                 let building = &self.buildings[id];
                 if !matches!(building.kind, BuildingKind::ParkingLot { .. }) {
                     return false;
@@ -4019,15 +4484,18 @@ impl Map {
     }
 
     pub fn building_overlaps(&self, obb: OBB) -> bool {
+        self.building_overlaps_at(obb).next().is_some() || self.service_apron_overlaps(&obb)
+    }
+
+    fn building_overlaps_at(&self, obb: OBB) -> impl Iterator<Item = BuildingID> + '_ {
         use geom::Intersect;
         self.spatial_map
             .query(obb, ProjectFilter::BUILDING)
             .filter_map(|kind| kind.as_building())
-            .any(|id| {
+            .filter(move |&id| {
                 self.surface_lot_footprint(id)
                     .is_none_or(|pad| pad.blocks().any(|block| block.intersects(&obb)))
             })
-            || self.service_apron_overlaps(&obb)
     }
 
     pub(crate) fn service_apron_overlaps(&self, shape: &OBB) -> bool {
@@ -4302,6 +4770,8 @@ const MAX_WATER_PROFILE_SAMPLES: usize = 65_536;
 
 pub(crate) struct WaterTopologyWork {
     pub(crate) remaining: usize,
+    pub(crate) road_preview: bool,
+    pub(crate) check_road_clearance: bool,
     profile_samples: usize,
     deck_tiles: usize,
 }
@@ -4310,6 +4780,8 @@ impl WaterTopologyWork {
     pub(crate) fn new() -> Self {
         Self {
             remaining: super::MAX_WATER_BATCH_WORK,
+            road_preview: false,
+            check_road_clearance: false,
             profile_samples: MAX_WATER_PROFILE_SAMPLES,
             deck_tiles: MAX_DECK_TILE_TESTS,
         }
@@ -4335,7 +4807,7 @@ impl WaterTopologyWork {
     }
 }
 
-fn connection_profile_length_bound(a: Vec2, b: Vec2, elbow: Option<Vec2>) -> f32 {
+pub(crate) fn connection_profile_length_bound(a: Vec2, b: Vec2, elbow: Option<Vec2>) -> f32 {
     // The Hermite control polygon bounds the sampled length. Each tangent
     // has length 1/sqrt(2) times its elbow leg, with a 1/3 control offset.
     let chord = a.distance(b);
@@ -4346,7 +4818,7 @@ fn connection_profile_length_bound(a: Vec2, b: Vec2, elbow: Option<Vec2>) -> f32
     })
 }
 
-fn profile_sample_bound(length: f32) -> usize {
+pub(crate) fn profile_sample_bound(length: f32) -> usize {
     // The profiler samples once per meter plus the endpoints. The lane clip
     // can extend a road shorter than two meters to a two-meter interface.
     (length.ceil() as usize).max(2).saturating_add(2)

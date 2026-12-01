@@ -29,6 +29,7 @@ use simulation::world_command::{
 use simulation::{Simulation, SlotCapture};
 use slotmapd::Key;
 
+use crate::gui::road_options::{curb_summary, draw_lane_stripes, sides_picker};
 use crate::gui::{notifications::command_message, InspectedRoad};
 use crate::rendering::immediate::ImmediateDraw;
 use crate::session::SessionState;
@@ -202,7 +203,10 @@ impl Quote {
                 } else {
                     format!("{:.0}–{:.0} km/h", min * 3.6, max * 3.6)
                 };
-                format!("Driving lanes {forward} forward · {backward} backward · {speed}")
+                format!(
+                    "Driving lanes {forward} forward · {backward} backward · {speed} · {}",
+                    curb_summary(pattern)
+                )
             }
             WorldCommand::MapSetJunctionRules {
                 junction, rules, ..
@@ -632,6 +636,38 @@ pub(crate) fn render_road(uiw: &UiWorld, sim: &Simulation, map: &Map, road: &Roa
                     );
                 }
             });
+            // Parking and sidewalks can be switched per side without touching the traffic lanes.
+            if road.allows_motor_access() && !pattern.lanes().any(|(kind, _, _)| kind.is_rail()) {
+                let (parking, sidewalks) = pattern.curb_sides();
+                // A local one-way street keeps a sidewalk on both sides: its layout has no other.
+                let fixed_sidewalks = pattern.local_one_way;
+                let picked = (
+                    // Parking goes beside a driving lane, on whichever side that is.
+                    sides_picker("Parking", parking, |sides| pattern.allows_curb_parking(sides)),
+                    if fixed_sidewalks {
+                        textc(
+                            on_secondary_container(),
+                            "Local one-way streets keep both sidewalks",
+                        );
+                        None
+                    } else {
+                        sides_picker("Sidewalks", sidewalks, |_| true)
+                    },
+                );
+                if picked.0.is_some() || picked.1.is_some() {
+                    let next = pattern.with_curbs(
+                        picked.0.unwrap_or(parking),
+                        picked.1.unwrap_or(sidewalks),
+                    );
+                    if let Some(next) = next {
+                        state.request(
+                            sim,
+                            target,
+                            road_request(sim, road.id, RoadUpgrade::Replace(next)),
+                        );
+                    }
+                }
+            }
             minrow(6.0, || {
                 for (widen, label) in [
                     (false, "Preview narrower road"),
@@ -1122,6 +1158,18 @@ pub(crate) fn draw_selected(sim: &Simulation, uiw: &UiWorld, draw: &mut Immediat
             simulation::colors().gui_success.into(),
         );
     }
+    if let Some(Quote {
+        preview: RoadEditPreview::Upgrade(preview),
+        command:
+            WorldCommand::MapUpgradeRoad {
+                change: RoadUpgrade::Replace(pattern),
+                ..
+            },
+        ..
+    }) = &state.quote
+    {
+        draw_lane_stripes(draw, pattern, &preview.deck);
+    }
 }
 
 fn draw_path(draw: &mut ImmediateDraw, points: &PolyLine3, width: f32, color: LinearColor) {
@@ -1431,6 +1479,7 @@ pub(crate) fn test_road_upgrade(sim: &Simulation) -> (RoadID, WorldCommand) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use simulation::map::RoadSides;
 
     #[test]
     fn p7_native_builtin_comparison_matches_headless() {
@@ -1479,6 +1528,31 @@ mod tests {
         let native = job.reply.recv_timeout(Duration::from_secs(120)).unwrap().unwrap();
         let headless = compare_captured_city(expected, &edit, &AtomicBool::new(false)).unwrap();
         assert_eq!(native, headless);
+    }
+
+    #[test]
+    fn road_options_quote_names_the_curb_change_and_is_committable() {
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let sim = Simulation::new_authored_flat(1, 6042).unwrap();
+        let (road, _) = test_road_upgrade(&sim);
+        let pattern = {
+            let map = sim.map();
+            map.get(road).unwrap().pattern(map.lanes())
+        };
+        let (_, sidewalks) = pattern.curb_sides();
+        let next = pattern
+            .with_curbs(RoadSides::Left, sidewalks)
+            .expect("a two-way road parks on one side");
+        let quote = Quote::new(&sim, road_request(&sim, road, RoadUpgrade::Replace(next)).unwrap())
+            .expect("a curb edit quotes");
+        assert!(quote.summary.contains("Parking Left"), "{}", quote.summary);
+        assert!(quote.committable());
+        let RoadEditPreview::Upgrade(preview) = &quote.preview else {
+            unreachable!()
+        };
+        assert!(preview.cost > prototypes::Money::ZERO);
+        assert!(preview.projected_topology.is_none());
     }
 
     #[test]

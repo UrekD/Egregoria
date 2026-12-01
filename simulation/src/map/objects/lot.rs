@@ -1,10 +1,10 @@
 use crate::map::terrain::CELL_SIZE;
 use crate::map::{
     spend_water_work, Building, Environment, FrontageStations, LotOrigin, Map, ProjectFilter,
-    ProjectKind, Road, RoadID, UpdateType,
+    LaneKind, ProjectKind, Road, RoadID, UpdateType,
     WaterEditError, WaterFootprint, WaterTileCoord, MAX_WATER_BATCH_WORK,
 };
-use geom::{Intersect, Polygon, Segment, Shape, Vec2, Vec3, AABB, OBB};
+use geom::{BoldLine, Circle, Intersect, Polygon, Segment, Shape, Vec2, Vec3, AABB, OBB};
 use ordered_float::OrderedFloat;
 use prototypes::BuildingGen;
 use serde::{Deserialize, Serialize};
@@ -202,6 +202,7 @@ impl Lot {
         !map.no_frontage.contains(&road.id)
             && !map.land_ownership().is_protected(road.id.into())
             && road.has_sidewalks()
+            && road.lanes_iter().any(|(_, kind)| kind == LaneKind::Driving)
     }
 
     /// Check the lot, its adjoining deck and ground-level access.
@@ -490,34 +491,56 @@ impl Lot {
         Ok(false)
     }
 
-    pub(crate) fn remove_intersecting_lots(map: &mut Map, road: RoadID) {
-        let r = unwrap_retlog!(map.roads.get(road), "{:?} does not exist", road);
-        let road_shape = r.boldline();
-        let mut to_remove: BTreeSet<_> = map
+    pub(crate) fn intersecting_road_lots(
+        map: &Map,
+        strip: &BoldLine,
+        junctions: impl IntoIterator<Item = Circle>,
+    ) -> BTreeSet<LotID> {
+        let mut lots: BTreeSet<_> = map
             .spatial_map
-            .query(road_shape.bbox(), ProjectFilter::LOT)
+            .query(strip.bbox(), ProjectFilter::LOT)
             .filter_map(|object| {
                 let id = object.to_lot()?;
                 let shape = &map.lots[id].shape;
-                road_shape
+                strip
                     .intersects(&Polygon::from(shape.corners.as_slice()))
                     .then_some(id)
             })
             .collect();
-
-        // Connecting a road can widen its junctions before the lane update. Use
-        // their new bounds both to clear old lots and to place the new ones.
-        for id in [r.src, r.dst] {
-            let junction = unwrap_cont!(map.intersections.get_mut(id));
-            junction.update_interface_radius(&mut map.roads);
-            map.spatial_map.update(junction);
-            to_remove.extend(
+        for circle in junctions {
+            lots.extend(
                 map.spatial_map
-                    .query(junction.bcircle(), ProjectFilter::LOT)
+                    .query(circle, ProjectFilter::LOT)
                     .filter_map(ProjectKind::to_lot),
             );
         }
+        lots
+    }
 
+    pub(crate) fn split_frontage(&self, env: &Environment, children: [&Road; 2]) -> Option<RoadID> {
+        let point = self.shape.corners[0].z(self.height);
+        let [first, second] = children.map(|road| road.points.project(point).distance(point));
+        let (road, distance) = if first < second {
+            (children[0], first)
+        } else {
+            (children[1], second)
+        };
+        (distance < road.width * 0.5 + 1.5 && Self::has_dry_frontage(env, road, &self.shape))
+            .then_some(road.id)
+    }
+
+    pub(crate) fn remove_intersecting_lots(map: &mut Map, road: RoadID) {
+        let r = unwrap_retlog!(map.roads.get(road), "{:?} does not exist", road);
+        let strip = r.boldline();
+        let ends = [r.src, r.dst];
+        // Clear lots against the widened junctions before the lane update.
+        let junctions = ends.map(|id| {
+            let junction = map.intersections.get_mut(id)?;
+            junction.update_interface_radius(&mut map.roads);
+            map.spatial_map.update(junction);
+            Some(junction.bcircle())
+        });
+        let to_remove = Self::intersecting_road_lots(map, &strip, junctions.into_iter().flatten());
         for &lot in &to_remove {
             map.remove_lot_record(lot);
         }

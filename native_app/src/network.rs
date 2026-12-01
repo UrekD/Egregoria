@@ -94,7 +94,9 @@ fn frame_lot_placements<'a>(
         .enumerate()
         .filter_map(
             move |(flattened, (sender, local, command_index, command))| {
-                let WorldCommand::MapPlaceParkingLot { quote, .. } = command else {
+                let (WorldCommand::MapPlaceParkingLot { quote, .. }
+                | WorldCommand::MapForceParkingLot { quote, .. }) = command
+                else {
                     return None;
                 };
                 let result = outcomes
@@ -114,6 +116,69 @@ fn frame_lot_placements<'a>(
 
 pub fn is_singleplayer(uiw: &UiWorld) -> bool {
     matches!(*uiw.read::<NetworkState>(), NetworkState::Singleplayer(_))
+}
+
+#[cfg(any(feature = "multiplayer", test))]
+fn record_local_roundabouts<'a>(
+    received: &mut crate::uiworld::ReceivedCommands,
+    outcomes: &CommandOutcomes,
+    inputs: impl IntoIterator<Item = (bool, &'a WorldCommands)>,
+) {
+    let mut offset = 0;
+    for (local, commands) in inputs {
+        if local {
+            for (index, input) in commands.iter().enumerate() {
+                if matches!(
+                    input,
+                    WorldCommand::MapUpdateIntersectionPolicy { .. }
+                        | WorldCommand::MapConvertRoundabout { .. }
+                ) {
+                    let flattened = offset + index;
+                    let outcome = if outcomes.accepted.contains(&flattened) {
+                        Ok(())
+                    } else {
+                        Err(outcomes
+                            .rejections_for(flattened)
+                            .first()
+                            .map(|&(_, reason)| reason)
+                            .or_else(|| outcomes.batch_rejection()))
+                    };
+                    received.record_roundabout_placement(index, input.clone(), outcome);
+                }
+            }
+        }
+        offset += commands.as_ref().len();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn edits_ux_network_roundabout_receipts_use_the_local_command_index() {
+    use simulation::map::{IntersectionID, LightPolicy, TurnPolicy};
+    use simulation::world_command::Rejection;
+
+    scenarios::ensure_repo_root_cwd();
+    crate::init::init();
+    let mut sim = simulation::Simulation::new_authored_flat(1, 0).unwrap();
+    let ring = WorldCommand::MapUpdateIntersectionPolicy {
+        inter: IntersectionID::default(),
+        turn: TurnPolicy::default(),
+        light: LightPolicy::default(),
+    };
+    let remote = WorldCommands::from(vec![ring.clone(), ring.clone()]);
+    let local = WorldCommands::from(vec![ring]);
+    sim.apply_commands(remote.iter().chain(local.iter()));
+    let mut received = crate::uiworld::ReceivedCommands::default();
+    record_local_roundabouts(
+        &mut received,
+        &sim.read::<CommandOutcomes>(),
+        [(false, &remote), (true, &local)],
+    );
+    assert_eq!(
+        received.placement(0, |_| true),
+        Some(Err(Some(Rejection::MissingReference)))
+    );
+    assert_eq!(received.placement(1, |_| true), None);
 }
 
 #[cfg(feature = "multiplayer")]
@@ -201,7 +266,7 @@ mod inner {
         }
 
         if let Some(inputs) = inputs_to_apply {
-            let mut merged = WorldCommands::default();
+            let mut received = ReceivedCommands::default();
             let mut purchases = Vec::new();
             let mut traffic_edits = Vec::new();
             let mut lot_placements = Vec::new();
@@ -219,6 +284,11 @@ mod inner {
                     .world_update
                     .add_value(t.as_secs_f32());
                 let outcomes = sim.read::<CommandOutcomes>();
+                super::record_local_roundabouts(
+                    &mut received,
+                    &outcomes,
+                    inputs.iter().map(|input| (input.sent_by_me, &input.inp)),
+                );
                 let local = || {
                     super::local_frame_commands(
                         inputs.iter().map(|input| (input.sent_by_me, &input.inp)),
@@ -245,13 +315,12 @@ mod inner {
                 ));
                 for (index, command) in local() {
                     if outcomes.accepted.contains(&index) {
-                        merged.push(command.clone());
+                        received.record_accepted(command.clone());
                     }
                 }
             }
             crate::gui::overlays::land_tiles::receive_network(&state.uiw, &purchases);
             crate::gui::traffic_repair::receive_network(&state.uiw, &traffic_edits);
-            let mut received = ReceivedCommands::new(merged);
             received.traffic_edits = traffic_edits;
             received.lot_placements = lot_placements;
             received.tile_purchases = purchases;

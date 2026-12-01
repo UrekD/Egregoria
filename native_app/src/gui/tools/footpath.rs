@@ -1,4 +1,6 @@
-use crate::gui::roadbuild::PrecisionSnap;
+use crate::gui::roadbuild::{
+    draw_topology_preview, placement_refusal, ConstructionPreviewCache, PrecisionSnap,
+};
 use crate::gui::{ErrorTooltip, PotentialCommands, Tool};
 use crate::inputmap::{DeckPicker, InputAction, InputMap};
 use crate::rendering::immediate::ImmediateDraw;
@@ -15,7 +17,12 @@ pub(crate) struct FootpathTool {
     curved: bool,
     start: Option<PathEndpoint>,
     end: Option<PathEndpoint>,
-    quoted_cost: Option<prototypes::Money>,
+    quoted_cost: Option<simulation::economy::RoadConstructionCost>,
+    crossing: bool,
+    preview: ConstructionPreviewCache<(PathEndpoint, PathEndpoint, Option<[i32; 2]>)>,
+    pending: bool,
+    limited: bool,
+    encroaches: bool,
 }
 
 impl FootpathTool {
@@ -23,6 +30,11 @@ impl FootpathTool {
         let had_start = self.start.take().is_some();
         self.end = None;
         self.quoted_cost = None;
+        self.crossing = false;
+        self.preview.clear();
+        self.pending = false;
+        self.limited = false;
+        self.encroaches = false;
         had_start
     }
 }
@@ -41,12 +53,32 @@ pub(crate) fn properties(uiw: &UiWorld) {
             let instruction = match (state.start, state.end) {
                 (_, Some(_)) => "Click to set the bend",
                 (Some(_), None) => "Choose the end · Hold Shift for precision snapping",
-                _ => "Choose a start on the ground, a footpath, or a sidewalk",
+                _ => "Choose a start on the ground, a footpath, a sidewalk or a junction",
             };
             let color = on_secondary_container();
             textc(color, instruction);
+            if state.pending {
+                textc(color, "Updating preview…");
+            }
+            if state.limited {
+                textc(color, "Some construction effects could not be previewed");
+            }
+            if state.encroaches {
+                textc(color, "Encroaches on occupied parcels or site zones");
+            }
+            if state.crossing {
+                textc(color, "Crossing: each road is split and walkers cross at a crosswalk");
+            }
             if let Some(cost) = state.quoted_cost {
-                textc(color, format!("Construction {cost}"));
+                textc(
+                    color,
+                    format!(
+                        "{} total · {} setup + {} lanes",
+                        cost.total(),
+                        cost.setup,
+                        cost.lanes
+                    ),
+                );
             }
         });
     });
@@ -144,7 +176,7 @@ pub(crate) fn update(sim: &Simulation, uiw: &UiWorld) {
     });
     if blocked {
         *uiw.write::<ErrorTooltip>() = ErrorTooltip::new(
-            "Footpaths join a roadside away from junctions, road ends and bridges",
+            "Footpaths join a roadside or junction away from road ends and bridges",
         );
     }
     let cursor_pos = cursor.and_then(|endpoint| map.path_endpoint_position(endpoint));
@@ -172,10 +204,21 @@ pub(crate) fn update(sim: &Simulation, uiw: &UiWorld) {
     let control = state.end.map(|_| [x, y]);
     let command = WorldCommand::MapMakeWalkingPath { from, to, control };
     let markers = [marker_position(&map, from, a), marker_position(&map, to, b)];
-    drop(map);
-    let preview = command.preview(sim);
-    state.quoted_cost = preview.as_ref().ok().map(|preview| preview.cost);
     let choosing_end = state.curved && state.end.is_none();
+    let selecting = click && !choosing_end;
+    let (preview, pending) = state
+        .preview
+        .get(sim, (from, to, control), &command, selecting);
+    let quoted = preview.as_ref().ok();
+    let road = quoted.and_then(|quote| quote.road.as_ref());
+    let crossing = road.is_some_and(|road| {
+        !road.topology.crosswalks.is_empty() && !road.topology.splits.is_empty()
+    });
+    let limited = road.is_some_and(|road| road.topology.limited);
+    let encroaches = road.is_some_and(|road| {
+        !road.topology.building_frontages.is_empty() || !road.topology.building_zones.is_empty()
+    });
+    let quoted_cost = quoted.and_then(|quote| quote.road_cost);
     let color = if preview.is_ok() || choosing_end {
         success
     } else {
@@ -184,32 +227,30 @@ pub(crate) fn update(sim: &Simulation, uiw: &UiWorld) {
     for marker in markers {
         draw.stroke_circle(marker.up(0.2), 1.4, 0.45).color(color);
     }
-    if let Some(road) = preview
-        .as_ref()
-        .ok()
-        .and_then(|preview| preview.road.as_ref())
-    {
+    if let Some(road) = road {
         draw.polyline(road.deck.as_slice().to_vec(), 3.0, false)
             .color(color.a(0.55));
+        draw_topology_preview(&map, &mut draw, &road.topology);
     } else if a.distance2(b) > 0.01 {
         draw.line(a.up(0.25), b.up(0.25), 3.0).color(color.a(0.55));
     }
+    let refusal = preview.as_ref().err().copied();
+    state.crossing = crossing;
+    state.limited = limited;
+    state.encroaches = encroaches;
+    state.quoted_cost = quoted_cost;
+    state.pending = pending;
     if choosing_end {
         if click && from != to {
             state.end = Some(to);
         }
         return;
     }
-    match preview {
-        Ok(_) if click => {
-            uiw.commands().push(command);
-            state.cancel();
-        }
-        Ok(_) => potential.set(command),
-        Err(reason) => {
-            *uiw.write::<ErrorTooltip>() = ErrorTooltip::new(
-                crate::gui::notifications::command_message("MapMakeWalkingPath", reason),
-            );
-        }
+    if let Some(reason) = refusal {
+        *uiw.write::<ErrorTooltip>() =
+            ErrorTooltip::new(placement_refusal("MapMakeWalkingPath", reason, selecting));
+    } else if selecting {
+        uiw.commands().push(command);
+        state.cancel();
     }
 }

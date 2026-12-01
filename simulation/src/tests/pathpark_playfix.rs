@@ -234,11 +234,51 @@ fn assert_clip_refused(ctx: &mut TestCtx, command: WorldCommand) {
     assert_eq!(ctx.g.hashes(), before, "a refused footpath changes nothing");
 }
 
+/// A footpath that meets one carriageway builds a crossing there instead of being refused.
+fn assert_crossing_built(ctx: &mut TestCtx, command: WorldCommand) {
+    let roads = ctx.g.map().roads().len();
+    assert!(
+        command.preview(&ctx.g).is_ok(),
+        "{:?}",
+        command.preview(&ctx.g).err()
+    );
+    ctx.g.apply_commands([&command]);
+    assert!(ctx
+        .g
+        .read::<CommandOutcomes>()
+        .walking_path(0)
+        .unwrap()
+        .is_ok());
+    // The carriageway is split in two and the footpath is built in two halves.
+    assert_eq!(ctx.g.map().roads().len(), roads + 3);
+}
+
 #[test]
-fn footpath_across_a_road_is_refused() {
+fn footpath_across_a_road_builds_a_crossing() {
     let mut ctx = two_streets();
     let command = walk(ground(&ctx, 250., 80.), ground(&ctx, 250., 120.));
-    assert_clip_refused(&mut ctx, command);
+    assert_crossing_built(&mut ctx, command);
+}
+
+#[test]
+fn footpath_across_two_roads_crosses_both() {
+    let mut ctx = two_streets();
+    let roads = ctx.g.map().roads().len();
+    let command = walk(ground(&ctx, 250., 80.), ground(&ctx, 250., 245.));
+    assert!(
+        command.preview(&ctx.g).is_ok(),
+        "{:?}",
+        command.preview(&ctx.g).err()
+    );
+    ctx.g.apply_commands([&command]);
+    assert!(ctx
+        .g
+        .read::<CommandOutcomes>()
+        .walking_path(0)
+        .unwrap()
+        .is_ok());
+    // Both carriageways are split, and the footpath is built in three stretches.
+    assert_eq!(ctx.g.map().roads().len(), roads + 5);
 }
 
 #[test]
@@ -259,10 +299,25 @@ fn footpath_cannot_run_back_over_the_road_it_leaves() {
 }
 
 #[test]
-fn footpath_beyond_a_second_road_is_refused() {
+fn footpath_from_a_roadside_across_a_second_road_builds_a_crossing() {
     let mut ctx = two_streets();
+    // Attaching to the first road's sidewalk splits it, and the second road is crossed.
+    let roads = ctx.g.map().roads().len();
     let command = walk(attach(&ctx, 150., 103.), ground(&ctx, 150., 245.));
-    assert_clip_refused(&mut ctx, command);
+    assert!(
+        command.preview(&ctx.g).is_ok(),
+        "{:?}",
+        command.preview(&ctx.g).err()
+    );
+    ctx.g.apply_commands([&command]);
+    assert!(ctx
+        .g
+        .read::<CommandOutcomes>()
+        .walking_path(0)
+        .unwrap()
+        .is_ok());
+    // Both carriageways are split and the footpath is built in two halves.
+    assert_eq!(ctx.g.map().roads().len(), roads + 4);
 }
 
 #[test]
@@ -437,6 +492,90 @@ fn garage_round_trip_without_an_edit_is_the_control() {
 #[test]
 fn footpath_waits_for_cars_in_flight_and_then_keeps_a_stored_car_and_its_garage() {
     garage_round_trip(true);
+}
+
+#[test]
+fn lots_ux_distant_split_keeps_a_booked_stall() {
+    use crate::economy::TripPurpose;
+    use crate::map::LaneKind;
+    use crate::map_dynamic::{Destination, Itinerary};
+    use crate::tests::pathpark_growables::property_trip;
+    use crate::transportation::{DrivewayTraffic, Location, TransportGrid};
+    use common::saveload::{Bincode, Encoder};
+    use geom::Transform;
+    use prototypes::Tick;
+
+    let (mut ctx, home, human, car, garage) = property_trip();
+    ctx.g.world.edit_human(human, |human| {
+        human
+            .router
+            .go_to_for(Destination::Building(garage), TripPurpose::Work);
+    });
+    assert!((0..4_000).any(|_| {
+        ctx.g
+            .world
+            .edit_human(human, |human| human.decision.wait = u8::MAX);
+        ctx.tick_fast();
+        ctx.g.building_parking(home).unwrap().occupied == 0
+            && ctx.g.building_parking(garage).unwrap().held == 1
+            && ctx.g.world.vehicles[car].it.driveway_phase().is_none()
+    }));
+    // Keep the real booking and start the final driving leg on another road.
+    let (pose, route) = {
+        let map = ctx.g.map();
+        let target = ctx
+            .g
+            .read::<DrivewayTraffic>()
+            .properties
+            .held_access(car)
+            .unwrap();
+        let dest_road = map.lanes()[target.lane].parent;
+        map.lanes()
+            .values()
+            .filter(|lane| lane.kind == LaneKind::Driving && lane.parent != dest_road)
+            .find_map(|lane| {
+                let offset = lane.points.length() * 0.6;
+                let route = Itinerary::route_between_lanes(
+                    Tick(ctx.g.get_tick()),
+                    &map,
+                    (lane.id, offset),
+                    (target.lane, target.offset()),
+                )?;
+                let (pos, dir) = lane.points.point_dir_along(offset);
+                Some((Transform::new_dir(pos, dir), route))
+            })
+            .unwrap()
+    };
+    let actor = &mut ctx.g.world.vehicles[car];
+    actor.trans = pose;
+    actor.speed.0 = 0.0;
+    actor.it = route;
+    let collider = actor.collider.unwrap();
+    {
+        let mut grid = ctx.g.write::<TransportGrid>();
+        grid.set_position(collider.0, pose.pos.xy());
+        let (_, state) = grid.get_mut(collider.0).unwrap();
+        state.dir = pose.dir.xy();
+        state.height = pose.pos.z;
+        state.speed = 0.0;
+        grid.maintain_deterministic();
+    }
+    let command = walk(attach(&ctx, 400., 103.), ground(&ctx, 400., 150.));
+    ctx.g.apply_commands([&command]);
+    {
+        let outcomes = ctx.g.read::<CommandOutcomes>();
+        assert_eq!(outcomes.accepted, [0], "{:?}", outcomes.rejections_for(0));
+    }
+    assert_eq!(ctx.g.building_parking(garage).unwrap().held, 1);
+    ctx.g = Bincode::decode(&Bincode::encode(&ctx.g).unwrap()).unwrap();
+    assert!((0..4_000).any(|_| {
+        ctx.g
+            .world
+            .edit_human(human, |human| human.decision.wait = u8::MAX);
+        ctx.tick_fast();
+        ctx.g.world.humans[human].location == Location::Building(garage)
+            && ctx.g.building_parking(garage).unwrap().occupied == 1
+    }));
 }
 
 #[test]
@@ -694,6 +833,7 @@ fn parking_census() {
             let name = match &vehicle.vehicle.state {
                 VehicleState::Parked(_) => "street-parked",
                 VehicleState::ParkedAtDepot => "parked-at-depot/property",
+                VehicleState::ParkedOffRoad => "parked-off-road",
                 VehicleState::Driving => "driving",
                 _ => "other",
             };
@@ -1081,4 +1221,110 @@ fn a_long_road_command_pays_for_the_pieces_it_walks() {
     let mut budget = sites * 200;
     command.guard_driveways(&ctx.g, &mut budget).unwrap();
     assert!(budget < sites * 200 - sites * 48 + 1, "the pieces were not charged: {budget}");
+}
+
+#[test]
+fn a_crossing_at_a_driveway_names_the_driveway_as_the_reason() {
+    let (mut ctx, house, entrance) = street_with_house();
+    let before = ctx.g.hashes();
+    // The footpath itself clears the entrance, the junction it makes in the road does not.
+    let command = walk(
+        ground(&ctx, entrance.x - 32., 70.),
+        ground(&ctx, entrance.x - 32., 120.),
+    );
+    assert_eq!(
+        command.preview(&ctx.g).err(),
+        Some(Rejection::ParkingEntranceTooClose)
+    );
+    ctx.g.apply_commands([&command]);
+    assert_eq!(ctx.g.hashes(), before);
+    driveway_survives(&ctx, house);
+}
+
+#[test]
+fn a_crossing_away_from_a_driveway_keeps_the_driveway() {
+    let (mut ctx, house, entrance) = street_with_house();
+    let x = if entrance.x > 250. { 150. } else { 350. };
+    let command = walk(ground(&ctx, x, 70.), ground(&ctx, x, 128.));
+    assert!(
+        command.preview(&ctx.g).is_ok(),
+        "{:?}",
+        command.preview(&ctx.g).err()
+    );
+    ctx.g.apply_commands([&command]);
+    assert!(ctx
+        .g
+        .read::<CommandOutcomes>()
+        .walking_path(0)
+        .unwrap()
+        .is_ok());
+    driveway_survives(&ctx, house);
+}
+
+/// A curved footpath is checked along the deck it is built on, not along chords between its ends:
+/// this one crosses the road well clear of the driveway but swings over it on the way.
+#[test]
+fn a_curved_crossing_is_checked_along_its_deck() {
+    let (mut ctx, house, entrance) = street_with_house();
+    assert_eq!(entrance.x, 394.);
+    let (from, to) = (ground(&ctx, 348., 133.), ground(&ctx, 331., 83.));
+    // The same ends joined straight cross the road far from the driveway and are accepted.
+    let straight = walk(from, to);
+    assert!(
+        straight.preview(&ctx.g).is_ok(),
+        "{:?}",
+        straight.preview(&ctx.g).err()
+    );
+    let curved = WorldCommand::MapMakeWalkingPath {
+        from,
+        to,
+        control: Some([38_900, 11_800]),
+    };
+    let before = ctx.g.hashes();
+    assert_eq!(
+        curved.preview(&ctx.g).err(),
+        Some(Rejection::ParkingEntranceTooClose)
+    );
+    ctx.g.apply_commands([&curved]);
+    assert_eq!(ctx.g.hashes(), before);
+    driveway_survives(&ctx, house);
+}
+
+/// How far a crossing has to keep from a driveway depends on the angle it meets the road at: the
+/// footpath's own heading there, not that of a chord to its far end.
+#[test]
+fn a_curved_crossing_is_judged_by_its_own_heading() {
+    let (mut ctx, house, _) = street_with_house();
+    let command = WorldCommand::MapMakeWalkingPath {
+        from: ground(&ctx, 332., 115.),
+        to: ground(&ctx, 339., 57.),
+        control: Some([37_300, 11_300]),
+    };
+    assert_crossing_built(&mut ctx, command);
+    driveway_survives(&ctx, house);
+}
+
+/// The driveway guard runs crossing detection on the budget it is given, and looks at the bounds
+/// of the footpath first.
+#[test]
+fn the_driveway_guard_pays_for_crossing_detection() {
+    let (ctx, _, _) = street_with_house();
+    let command = walk(ground(&ctx, 250., 80.), ground(&ctx, 250., 120.));
+    assert_eq!(
+        command.guard_driveways(&ctx.g, &mut 1),
+        Err(Rejection::WaterWorkLimit)
+    );
+    let mut remaining = 4_000_000;
+    command.guard_driveways(&ctx.g, &mut remaining).unwrap();
+    assert!(remaining < 4_000_000);
+    // A control point off the map is refused for what it is, not for the work it would cost.
+    let off_map = WorldCommand::MapMakeWalkingPath {
+        from: ground(&ctx, 250., 80.),
+        to: ground(&ctx, 250., 120.),
+        control: Some([i32::MAX / 4, 0]),
+    };
+    assert_eq!(
+        off_map.guard_driveways(&ctx.g, &mut 1),
+        Err(Rejection::WaterConnection(crate::map::ConnectionError::OutOfBounds))
+    );
 }

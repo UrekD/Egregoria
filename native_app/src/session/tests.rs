@@ -174,14 +174,15 @@ fn p4_world_replacement_clears_world_identity_and_requires_fresh_input() {
         0.0,
         simulation::map::ProjectFilter::ALL,
     ));
-    *uiw.write::<RoadEditorResource>() = RoadEditorResource {
-        inspect: Some(IntersectionComponent {
+    {
+        let mut editor = uiw.write::<RoadEditorResource>();
+        editor.inspect = Some(IntersectionComponent {
             id: intersection,
             light_policy: Default::default(),
             turn_policy: Default::default(),
-        }),
-        dirty: true,
-    };
+        });
+        editor.dirty = true;
+    }
     uiw.write::<SpecialBuildingResource>().last_obb =
         Some(OBB::new(Vec2::ZERO, Vec2::X, 10.0, 10.0));
     uiw.write::<ImmediateDraw>()

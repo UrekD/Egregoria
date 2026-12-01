@@ -244,11 +244,6 @@ impl Road {
         }
     }
 
-    pub(crate) fn mark_staged_path(&mut self) {
-        self.lanes_forward
-            .push((LaneID::default(), LaneKind::Walking));
-    }
-
     pub(crate) fn clear_staged_lanes(&mut self) {
         self.lanes_forward.clear();
         self.lanes_backward.clear();

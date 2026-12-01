@@ -3,7 +3,10 @@ use yakui::{
     column, image, reflow, Alignment, CrossAxisAlignment, Dim2, MainAxisAlignment, Pivot, Vec2,
 };
 
-use goryak::{on_secondary_container, padxy, primary_image_button, textc};
+use goryak::{
+    button_primary, button_secondary, minrow, on_secondary_container, padxy, primary_image_button,
+    textc,
+};
 use simulation::map::{LightPolicy, RoundaboutPolicy};
 use simulation::Simulation;
 
@@ -110,7 +113,7 @@ pub fn roadedit_properties(uiw: &UiWorld, sim: &Simulation) {
                     let default = RoundaboutPolicy::default();
                     Some(RoundaboutPolicy {
                         radius: minimum
-                            .map_or(default.radius, |minimum| default.radius.max(minimum)),
+                            .unwrap_or(default.radius),
                     })
                 } else {
                     None
@@ -134,4 +137,65 @@ pub fn roadedit_properties(uiw: &UiWorld, sim: &Simulation) {
             }
         });
     });
+    if let Some(placement) = &state.placement {
+        padxy(12.0, 6.0, || {
+            minrow(8.0, || {
+                let message = match placement {
+                    Ok(preview) => {
+                        let radius = preview.junction_placement.as_ref().and_then(|placement| {
+                            placement
+                                .topology
+                                .junctions
+                                .iter()
+                                .find(|j| j.existing == Some(v.id))
+                                .and_then(|j| j.roundabout_radius)
+                        });
+                        if preview
+                            .junction_placement
+                            .as_ref()
+                            .is_some_and(|placement| placement.topology.limited)
+                        {
+                            "Some construction effects could not be previewed".into()
+                        } else {
+                            radius.map_or_else(
+                                || "Ordinary junction · No construction charge".into(),
+                                |r| {
+                                    format!(
+                                        "Roundabout · {r:.1} m radius · {}",
+                                        crate::gui::notifications::placement_clearance_message(
+                                            &preview.clearance,
+                                            preview.cost,
+                                        )
+                                    )
+                                },
+                            )
+                        }
+                    }
+                    Err(reason) => crate::gui::notifications::command_message(
+                        "MapUpdateIntersectionPolicy",
+                        *reason,
+                    )
+                    .into_owned(),
+                };
+                let color = if state.force_placement {
+                    goryak::error()
+                } else {
+                    on_secondary_container()
+                };
+                textc(color, message);
+                if (placement.is_ok()
+                    || matches!(
+                        placement,
+                        Err(simulation::world_command::Rejection::WaterWorkLimit)
+                    ))
+                    && button_primary("Apply").show().clicked
+                {
+                    state.confirm_placement = true;
+                }
+                if button_secondary("Cancel").show().clicked {
+                    state.cancel_placement = true;
+                }
+            });
+        });
+    }
 }

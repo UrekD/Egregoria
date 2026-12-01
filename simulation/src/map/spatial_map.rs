@@ -15,6 +15,8 @@ use std::ops::{BitOr, Neg, Sub};
 
 // A generated lot is at most 40 m square and can span at most 3x3 cells.
 const GENERATED_LOT_CELLS: usize = 9;
+/// What one exact projection onto a spline costs, in polyline-point units.
+const SPLINE_TEST_COST: usize = 32;
 const CELL_SIZE: i32 = 50;
 const MAX_LOT_CELLS: usize = 256;
 pub(super) const MAX_LOT_MEMBERSHIPS: usize = 4_194_304;
@@ -524,12 +526,53 @@ impl SpatialMap {
             .filter_map(move |(_, _, p)| shape.intersects(self.near.get(p)?.as_ref()).then_some(*p))
     }
 
+    /// Meter the broad and exact tests used while positioning a road in the tool.
+    pub(crate) fn road_placement_candidates(
+        &self,
+        bounds: AABB,
+        remaining: &mut usize,
+    ) -> Result<impl Iterator<Item = ProjectKind> + '_, WaterEditError> {
+        self.reserve_apron_query(bounds, remaining)?;
+        Ok(self.broad.query(bounds, false).filter_map(|(_, _, &kind)| {
+            matches!(kind, ProjectKind::Road(_) | ProjectKind::Intersection(_)).then_some(kind)
+        }))
+    }
+
     pub(crate) fn reserve_apron_query(&self, bounds: AABB, work: &mut usize) -> Result<(), WaterEditError> {
         let cells = CellRange::checked(bounds).ok_or(WaterEditError::Limit)?;
         spend_water_work(work, cells.len())?;
         for cell in cells.iter().filter_map(|id| self.broad.storage.cell(id)) {
             // Charge raw memberships before deduplication or exact testing.
             spend_water_work(work, cell.entries.len().saturating_mul(2))?;
+        }
+        Ok(())
+    }
+
+    /// Pays for a circle query before it runs: the cells it visits, every raw membership in them
+    /// and the exact shape test each membership can cost. Deduplication and the broad filters
+    /// only ever do less than this.
+    pub(crate) fn reserve_circle_query(
+        &self,
+        center: Vec2,
+        radius: f32,
+        work: &mut usize,
+    ) -> Result<(), WaterEditError> {
+        let bounds = Circle { center, radius }.bbox();
+        let cells = CellRange::checked(bounds).ok_or(WaterEditError::Limit)?;
+        spend_water_work(work, cells.len())?;
+        for cell in cells.iter().filter_map(|id| self.broad.storage.cell(id)) {
+            for &(handle, _) in &cell.entries {
+                let shape_cost: usize = self
+                    .near
+                    .get(&self.broad.objects[handle].obj)
+                    .map_or(1, |shape| match shape.as_ref() {
+                        ShapeEnum::BoldLine(line) => line.line.n_points(),
+                        ShapeEnum::Polygon(polygon) => polygon.len(),
+                        ShapeEnum::BoldSpline(_) => SPLINE_TEST_COST,
+                        _ => 1,
+                    });
+                spend_water_work(work, shape_cost.saturating_add(2))?;
+            }
         }
         Ok(())
     }

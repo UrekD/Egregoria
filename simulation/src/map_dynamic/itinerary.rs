@@ -260,6 +260,19 @@ pub struct Route {
     target: ItineraryTarget,
 }
 
+impl Route {
+    fn live_target(&self, map: &Map, kind: PathKind) -> ItineraryTarget {
+        match self.target {
+            ItineraryTarget::DirectedLane(lane, offset)
+                if directed_lane_points(map, lane, offset, kind).is_none() =>
+            {
+                ItineraryTarget::Position(self.end_pos)
+            }
+            target => target,
+        }
+    }
+}
+
 pub const OBJECTIVE_OK_DIST: f32 = 3.0;
 const REROUTE_WAIT_TICKS: u16 = 200;
 const MAX_REROUTE_FAILURES: usize = 8_192;
@@ -752,7 +765,11 @@ impl Itinerary {
                 let points = match r.cur.points(map) {
                     Some(x) => x,
                     None => {
-                        *self = Self::retry_after_edit(pathkind, r.target, self.road_approach);
+                        *self = Self::retry_after_edit(
+                            pathkind,
+                            r.live_target(map, pathkind),
+                            self.road_approach,
+                        );
                         return None;
                     }
                 };
@@ -771,7 +788,9 @@ impl Itinerary {
                             );
                             let Some(path) = path else {
                                 *self =
-                                    Self::retry_after_edit(pathkind, r.target, self.road_approach);
+                                    Self::retry_after_edit(
+                                        pathkind, r.live_target(map, pathkind), self.road_approach,
+                                    );
                                 return None;
                             };
                             path
@@ -968,10 +987,9 @@ impl Itinerary {
             self.road_approach = self.initial_road_approach(map, position, None);
         }
         if let ItineraryKind::Route(ref active, kind) = self.kind {
-            if matches!(active.target, ItineraryTarget::DirectedLane(..))
-                && active.cur.raw_points(map).is_none()
+            if kind != PathKind::Rail && active.cur.raw_points(map).is_none()
             {
-                *self = Self::retry_after_edit(kind, active.target, self.road_approach);
+                *self = Self::retry_after_edit(kind, active.live_target(map, kind), self.road_approach);
             }
         }
         let mut on_initial_approach = true;
@@ -1011,7 +1029,11 @@ impl Itinerary {
                                 self.observe_road_entry(position, next, map, &mut on_road_entry);
                                 if reason == HoldReason::InvalidTraversal {
                                     if let ItineraryKind::Route(ref active, kind) = self.kind {
-                                        *self = Self::retry_after_edit(kind, active.target, self.road_approach);
+                                        *self = Self::retry_after_edit(
+                                            kind,
+                                            active.live_target(map, kind),
+                                            self.road_approach,
+                                        );
                                     }
                                 }
                                 admission.hold = Some(reason);
@@ -1520,6 +1542,272 @@ impl Itinerary {
             };
         } else {
             *self = Itinerary::NONE;
+        }
+    }
+}
+
+/// Actors near the old geometry, collected before its lanes and turns disappear.
+#[derive(Default)]
+pub(crate) struct RoadEditTraffic {
+    vehicles: BTreeMap<crate::VehicleID, Option<LaneID>>,
+    walkers: BTreeSet<crate::HumanID>,
+    curb_claims: BTreeSet<crate::map::ParkingSpotID>,
+}
+
+impl RoadEditTraffic {
+    pub(crate) fn capture(
+        sim: &crate::Simulation,
+        map: &Map,
+        projects: impl IntoIterator<Item = crate::map::ProjectKind>,
+    ) -> Self {
+        use crate::map::{LaneKind, ProjectKind};
+        use crate::transportation::{ColliderOwnerLookup, TraversalOwner};
+
+        let mut roads = BTreeSet::new();
+        let mut junctions = BTreeSet::new();
+        for project in projects {
+            match project {
+                ProjectKind::Road(id) => {
+                    if let Some(road) = map.get(id) {
+                        junctions.extend([road.src, road.dst]);
+                        roads.insert(id);
+                    }
+                }
+                ProjectKind::Intersection(id) => {
+                    junctions.insert(id);
+                    if let Some(joint) = map.get(id) {
+                        for &arm in &joint.roads {
+                            if let Some(road) = map.get(arm) {
+                                junctions.extend([road.src, road.dst]);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let joints: Vec<_> = junctions.iter().filter_map(|&id| map.get(id)).collect();
+        roads.extend(joints.iter().flat_map(|joint| joint.roads.iter().copied()));
+        if roads.is_empty() {
+            return Self::default();
+        }
+
+        let parking = sim.read::<ParkingManagement>();
+        let curb_claims = roads
+            .iter()
+            .filter_map(|&id| map.get(id))
+            .flat_map(|road| road.lanes_iter())
+            .filter(|&(_, kind)| kind == LaneKind::Parking)
+            .flat_map(|(id, _)| map.apron_spots(id))
+            .filter(|&spot| !parking.is_unreserved(spot))
+            .collect();
+        let mut captured = Self {
+            curb_claims,
+            ..Self::default()
+        };
+        let world = sim.world();
+        let mut grid = sim.write::<TransportGrid>();
+        if grid.len() == 0 {
+            return captured;
+        }
+        grid.refresh_admission_colliders(world);
+        let mut owners = BTreeSet::new();
+        let mut collect = |ll, ur| {
+            grid.query_aabb_visitor(ll, ur, |(handle, _)| {
+                if let ColliderOwnerLookup::Owned(owner) = grid.collider_owner(world, handle) {
+                    owners.insert(owner);
+                }
+            });
+        };
+        for joint in joints {
+            let reach = joint
+                .roads
+                .iter()
+                .filter_map(|&id| map.get(id))
+                .map(|road| road.interface_from(joint.id))
+                .fold(0.0, f32::max);
+            let extent = geom::Vec2::splat(reach + 8.0);
+            collect(joint.pos.xy() - extent, joint.pos.xy() + extent);
+        }
+        for &id in &roads {
+            let road = &map.roads()[id];
+            let extent = geom::Vec2::splat(road.width * 0.5 + 6.0);
+            for segment in road.points().segments() {
+                let (a, b) = (segment.src.xy(), segment.dst.xy());
+                collect(a.min(b) - extent, a.max(b) + extent);
+            }
+        }
+
+        for owner in owners {
+            match owner {
+                TraversalOwner::Vehicle(id) => {
+                    let vehicle = &world.vehicles[id];
+                    let idle_lane = if vehicle.it.get_travers().is_none() {
+                        map.nearest_lane(vehicle.trans.pos, LaneKind::Driving, Some(5.0))
+                            .filter(|&lane| {
+                                let lane = &map.lanes()[lane];
+                                roads.contains(&lane.parent)
+                                    && lane.points.project_dist2(vehicle.trans.pos) <= 25.0
+                            })
+                    } else {
+                        None
+                    };
+                    captured.vehicles.insert(id, idle_lane);
+                }
+                TraversalOwner::Human(id) => {
+                    captured.walkers.insert(id);
+                }
+                TraversalOwner::Train(_) => {}
+            }
+        }
+        captured
+    }
+
+    pub(crate) fn reconcile(
+        self,
+        sim: &mut crate::Simulation,
+        rebuilt: &BTreeSet<IntersectionID>,
+        demolition: bool,
+    ) {
+        use crate::map::LaneKind;
+        use crate::transportation::DrivewayTraffic;
+
+        let interrupted = {
+            let (world, resources) = sim.world_res();
+            resources.write::<DrivewayTraffic>().properties.unwind_invalid_departures(
+                &resources.read::<Map>(), world, &mut resources.write::<TransportGrid>(),
+            )
+        };
+        for (driver, gate) in interrupted {
+            crate::souls::lifecycle::settle_transport_edit(sim, driver, gate);
+        }
+        let mut remaining = crate::map::MAX_WATER_BATCH_WORK;
+        crate::transportation::reanchor_curb_parking(
+            sim,
+            &self.curb_claims,
+            !demolition,
+            &mut remaining,
+        );
+
+        let (world, resources) = sim.world_res();
+        let map = resources.read::<Map>();
+        let mut admission = resources.write::<JunctionAdmission>();
+        for &junction in rebuilt {
+            admission.reset_junction(junction);
+        }
+        drop(admission);
+        let driveways = resources.read::<DrivewayTraffic>();
+        let mut grid = resources.write::<TransportGrid>();
+        let mut destinations = Vec::new();
+        let mut displaced_vehicles = Vec::new();
+        let mut displaced_walkers = Vec::new();
+        let repair = |it: &mut Itinerary,
+                      trans: &mut geom::Transform,
+                      grid: &mut TransportGrid,
+                      destinations: &mut Vec<(Vec3, f32)>,
+                      idle_lane: Option<LaneID>,
+                      lane_kind: LaneKind,
+                      radius,
+                      collider,
+                      remaining: &mut usize| {
+            let relocate = match it.get_travers().copied().map(|step| step.kind) {
+                Some(TraverseKind::Turn(id)) => {
+                    !map.allows_turn(id) || rebuilt.contains(&id.parent)
+                }
+                Some(TraverseKind::Lane(id)) => map.get(id).is_none_or(|lane| {
+                    (rebuilt.contains(&lane.src) || rebuilt.contains(&lane.dst))
+                        && lane.points.project_dist2(trans.pos) > 0.25
+                }),
+                None => idle_lane.is_some_and(|id| map.get(id).is_none()),
+            };
+            if !relocate {
+                return None;
+            }
+            if let ItineraryKind::Route(ref route, kind) = it.kind {
+                *it = Itinerary::retry_after_edit(
+                    kind,
+                    route.live_target(&map, kind),
+                    it.road_approach,
+                );
+            } else {
+                *it = Itinerary::NONE;
+            }
+            let Some(at) = crate::transportation::edit_lane_pose(
+                &map,
+                grid,
+                *trans,
+                lane_kind,
+                radius,
+                collider,
+                destinations,
+                remaining,
+                |_, _| Some(true),
+            ) else {
+                return Some(false);
+            };
+            *trans = at;
+            relocate_migrated_collider(grid, collider, trans);
+            destinations.push((at.pos, radius));
+            Some(true)
+        };
+        for (id, idle_lane) in self.vehicles {
+            let Some(actor) = world.vehicles.get_mut(id) else {
+                continue;
+            };
+            if actor.vehicle.state.is_parked()
+                || actor.it.driveway_phase().is_some()
+                || driveways.owns(id)
+            {
+                continue;
+            }
+            let radius = actor.vehicle.kind.width() * 0.5;
+            if let Some(relocated) = repair(
+                &mut actor.it,
+                &mut actor.trans,
+                &mut grid,
+                &mut destinations,
+                idle_lane,
+                LaneKind::Driving,
+                radius,
+                actor.collider,
+                &mut remaining,
+            ) {
+                actor.speed.0 = 0.0;
+                if !relocated {
+                    displaced_vehicles.push(id);
+                }
+            }
+        }
+        for id in self.walkers {
+            world.edit_human(id, |walker| {
+                if walker.location != Location::Outside {
+                    return;
+                }
+                if let Some(relocated) = repair(
+                    &mut walker.it,
+                    &mut walker.trans,
+                    &mut grid,
+                    &mut destinations,
+                    None,
+                    LaneKind::Walking,
+                    0.3,
+                    walker.collider,
+                    &mut remaining,
+                ) {
+                    walker.speed.0 = 0.0;
+                    if !relocated {
+                        displaced_walkers.push((id, walker.trans.pos));
+                    }
+                }
+            });
+        }
+        if !destinations.is_empty() {
+            grid.maintain_deterministic();
+        }
+        drop((map, grid, driveways));
+        crate::transportation::recover_edit_vehicles(sim, &displaced_vehicles, &mut remaining);
+        for (walker, pos) in displaced_walkers {
+            crate::souls::lifecycle::settle_transport_edit(sim, walker, pos);
         }
     }
 }
@@ -3565,6 +3853,10 @@ mod pathpark_route {
     impl DirectedPlan {
         pub(crate) fn origin(&self) -> DirectedEndpoint {
             self.from
+        }
+
+        pub(crate) fn destination(&self) -> DirectedEndpoint {
+            self.to
         }
 
         pub(crate) fn roads<'a>(&'a self, map: &'a Map) -> impl Iterator<Item = RoadID> + 'a {
