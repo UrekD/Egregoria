@@ -1,5 +1,28 @@
 # Changelog
 
+## v0.15.0
+
+Changes since v0.14.1.
+
+### Added
+- **Passenger transit (P8).** Passengers transfer between bus and rail services, and rail lines can run on a schedule. Journey planning resumes across a save and a load, and rail exits stay protected.
+- **Resilient bus lines.** A suspended bus line retries with a backoff and shows its status instead of staying down.
+- **Road options.** Parking and sidewalks can be switched per side on a road already in use, with in-place curb upgrades, lane preview stripes, crossing hints and a pedestrian street preset. Footpaths join road junctions and cross one carriageway through a crosswalk.
+- **Construction previews.** Roads and footpaths preview the lots, zoned cells and parking entrances they remove, and edits hand traffic and parked cars over instead of dropping them.
+- **Undo and redo.** The toolbar can undo and redo construction, and move a garage or a service building to a new site.
+- **Freight capacity.** Freight buildings get curb loading bays, and a building can claim an extra bay for a truck that finds every bay busy. Warehouses collect with their own trucks, full producers export, and depots hire commute-aware drivers.
+- **Bulldozer confirmation** is optional in the settings.
+
+### Changed
+- Saves from v0.12.0 to v0.14.1 load. Replays recorded by v0.14.1 or earlier are discarded on load, and peers on older releases are refused (command protocol `commands.9`).
+- Houses keep their saved exterior and entrance when they upgrade; the walls and roof scale between residence levels instead of being regenerated.
+- Roof generation is bounded in time and memory. A malformed wavefront returns no roof instead of stalling or unwinding, and the fallback house is a closed, correctly wound shell.
+- House placement can generate different exteriors for some lots. To play an older replay, use the version that recorded it.
+
+### Fixed
+- Passenger saves stay loadable, headings stay finite and transit is not planned from nowhere.
+- PathPark keeps the lane-graph revision across a save and a resume, bounds edit route checks and sizes surface lot load work by how crowded the lot is.
+
 ## v0.14.1
 
 Changes since v0.14.0.

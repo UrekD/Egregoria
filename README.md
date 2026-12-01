@@ -127,10 +127,17 @@ On Linux, `make p5-shots` regenerates the P5 screenshots under Xvfb from freshly
 - **Performance.** About 9% fewer instructions per simulation run than v0.13.1 in the same scenarios.
 - **Roundabouts.** Roundabout behaviour is unchanged from v0.13.1 in this release.
 
+### Milestone P8 — released in v0.15.0
+
+- **Passenger transit.** Passengers transfer between bus and rail services, and rail lines can run on a schedule. Suspended bus lines retry and show their status.
+- **Road options and construction previews.** Switch parking and sidewalks per side on roads in use, lay pedestrian streets and footpaths that cross a carriageway, and preview what a road or footpath removes before building it.
+- **Undo and redo.** Construction can be undone and redone, and garages and service buildings can be moved.
+- **Freight.** Freight buildings have curb loading bays, warehouses collect with their own trucks and full producers export.
+- **Houses.** Saved houses keep their entrance when they upgrade, and roof generation is bounded.
+
 ### Coming next
 
-- **P8 passenger transit.** Transfers between services and passenger rail.
-- **Tower capacity** and **CS2-scale maps.**
+- **Tower capacity**, **services**, **households** and **CS2-scale maps.**
 
 Developer commands (see `Makefile`): `make check`, `make test`, `make scenarios`, `make determinism`, `make perf`, `make shots`.
 
