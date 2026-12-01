@@ -433,3 +433,214 @@ impl SpotReservation {
         map.parking_to_drive_pos(self.0)
     }
 }
+
+/// The truck curb stop of P9B-G0 candidate B (agent-docs P9B-SERVICES §4): a metered reservation of
+/// a run of consecutive curb bays that fits a truck. Candidate A (lane dwell) was adopted, so this
+/// is exercised by its own tests only; P9B-1c moves it out of `cfg(test)` if the fallback is
+/// ever needed.
+#[cfg(test)]
+mod truck_curb {
+    use super::{ParkingManagement, SpotReservation};
+    use crate::map::{LaneID, LaneKind, Map, ParkingSpotID, CROSSWALK_WIDTH};
+    use crate::souls::service_access::AccessBudget;
+    use crate::transportation::VehicleKind;
+    use geom::Vec3;
+    use serde::{Deserialize, Serialize};
+
+/// Slack kept free at each end of a truck inside its curb run, in metres.
+pub(crate) const TRUCK_CURB_MARGIN: f32 = 1.0;
+/// How far a truck's curb run stays from either end of its parking lane (the junction mouth and
+/// its crosswalk), so its pull-in and pull-out never reach a junction.
+pub(crate) const TRUCK_CURB_CLEARANCE: f32 = 8.0;
+/// Roads, and runs of bays per lane, a truck curb search looks at before it gives up.
+const TRUCK_CURB_ROADS: usize = 16;
+const TRUCK_CURB_WINDOWS: usize = 12;
+
+/// Why no curb span could be reserved for a truck stop.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TruckCurbError {
+    /// The curb within reach was searched and no free run of bays fits the truck.
+    NoCurbAccess,
+    /// The caller's work allowance ran out before any run was found.
+    WorkLimit,
+}
+
+/// A run of consecutive curb bays held for one truck stop: the truck parks in `primary`, the
+/// bays on either side (`flank`) keep its body clear of other cars. Every bay is an ordinary
+/// reservation, so it persists in `reserved_spots` and is released with `free`.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct TruckCurb {
+    lane: LaneID,
+    /// Every bay of the run, in the order they lie along the lane.
+    bays: Vec<ParkingSpotID>,
+    primary: SpotReservation,
+    flank: Vec<SpotReservation>,
+}
+
+impl TruckCurb {
+    pub(crate) fn lane(&self) -> LaneID {
+        self.lane
+    }
+
+    pub(crate) fn bays(&self) -> impl Iterator<Item = ParkingSpotID> + '_ {
+        self.bays.iter().copied()
+    }
+
+    /// The bay the truck parks in: the middle one, so the flank keeps both ends clear.
+    pub(crate) fn primary_bay(&self) -> ParkingSpotID {
+        self.primary.id()
+    }
+
+    pub(crate) fn split(self) -> (SpotReservation, Vec<SpotReservation>) {
+        (self.primary, self.flank)
+    }
+}
+
+
+impl ParkingManagement {
+    /// Reserves a run of free curb bays near `near` that fits a `kind` vehicle: consecutive bays
+    /// of one parking lane whose length holds the vehicle with `TRUCK_CURB_MARGIN` to spare at
+    /// each end, and that stay `TRUCK_CURB_CLEARANCE` clear of both ends of the lane. Every road,
+    /// lane, projection and bay inspected is charged to `budget`; at most `TRUCK_CURB_ROADS` roads
+    /// and `TRUCK_CURB_WINDOWS` runs per lane are looked at, nearest first, so the search is
+    /// finite whatever the map holds. The run nearest to `near` wins (ties by lane, then
+    /// position); it is reserved all at once or not at all.
+    pub(crate) fn reserve_truck_curb(
+        &mut self,
+        near: Vec3,
+        map: &Map,
+        radius: f32,
+        kind: VehicleKind,
+        budget: &mut AccessBudget,
+    ) -> Result<TruckCurb, TruckCurbError> {
+        use ordered_float::OrderedFloat;
+
+        /// Spends `units`; on a shortfall spends what is left and says so.
+        fn charge(budget: &mut AccessBudget, units: usize) -> bool {
+            match budget.0.checked_sub(units) {
+                Some(left) => {
+                    budget.0 = left;
+                    true
+                }
+                None => {
+                    budget.0 = 0;
+                    false
+                }
+            }
+        }
+
+        let gap = CROSSWALK_WIDTH + 1.0;
+        let wanted = kind.width() + 2.0 * TRUCK_CURB_MARGIN;
+        let mut best: Option<(OrderedFloat<f32>, LaneID, usize, usize)> = None;
+        let mut out_of_work = false;
+        'roads: for road in map
+            .spatial_map()
+            .parking_roads(near.xy(), radius)
+            .take(TRUCK_CURB_ROADS)
+        {
+            if !charge(budget, 1) {
+                out_of_work = true;
+                break;
+            }
+            let Some(road) = map.get(road) else { continue };
+            for (lane_id, lane_kind) in road.lanes_iter() {
+                if lane_kind != LaneKind::Parking {
+                    continue;
+                }
+                if !charge(budget, 1) {
+                    out_of_work = true;
+                    break 'roads;
+                }
+                let (Some(lane), Some(bays)) =
+                    (map.get(lane_id), map.parking.lane_spots.get(lane_id))
+                else {
+                    continue;
+                };
+                let length = lane.points.length();
+                let step = (length - 2.0 * gap) / bays.len().max(1) as f32;
+                if bays.is_empty() || step <= 0.0 {
+                    continue;
+                }
+                let need = ((wanted / step).ceil() as usize).max(1);
+                // First and last run starts that keep the clearance at both ends.
+                let first = (((TRUCK_CURB_CLEARANCE - gap) / step).ceil().max(0.0)) as usize;
+                let Some(last) = (((length - TRUCK_CURB_CLEARANCE - gap) / step).floor() as isize)
+                    .checked_sub(need as isize)
+                    .filter(|&last| last >= first as isize)
+                else {
+                    continue;
+                };
+                // Where `near` falls along the lane, as the starting run.
+                if !charge(budget, lane.points.n_points().saturating_mul(2)) {
+                    out_of_work = true;
+                    break 'roads;
+                }
+                let station = lane.points.length_at_proj(lane.points.project_2d(near.xy()));
+                let ideal = (((station - gap) / step - need as f32 * 0.5).round() as isize)
+                    .clamp(first as isize, last);
+                for shift in 0..(2 * TRUCK_CURB_WINDOWS) as isize {
+                    let start = ideal + if shift % 2 == 0 { shift / 2 } else { -(shift + 1) / 2 };
+                    if start < first as isize || start > last {
+                        continue;
+                    }
+                    let start = start as usize;
+                    if !charge(budget, need) {
+                        out_of_work = true;
+                        break 'roads;
+                    }
+                    let run = &bays[start..start + need];
+                    if !run.iter().all(|&bay| self.is_spot_free(bay)) {
+                        continue;
+                    }
+                    let Some(middle) = map.parking.get(run[need / 2]) else {
+                        continue;
+                    };
+                    let distance = middle.trans.pos.distance2(near);
+                    if distance <= radius * radius {
+                        let candidate = (OrderedFloat(distance), lane_id, start, need);
+                        if best.is_none_or(|best| candidate < best) {
+                            best = Some(candidate);
+                        }
+                    }
+                    // The runs are visited nearest first: the first free one is this lane's best.
+                    break;
+                }
+            }
+        }
+        let Some((_, lane, start, need)) = best else {
+            return Err(if out_of_work {
+                TruckCurbError::WorkLimit
+            } else {
+                TruckCurbError::NoCurbAccess
+            });
+        };
+        let bays: Vec<ParkingSpotID> = map.parking.lane_spots[lane][start..start + need].to_vec();
+        for &bay in &bays {
+            self.reserved_spots.insert(bay);
+        }
+        let primary = bays[need / 2];
+        Ok(TruckCurb {
+            lane,
+            flank: bays
+                .iter()
+                .filter(|&&bay| bay != primary)
+                .map(|&bay| SpotReservation(bay))
+                .collect(),
+            primary: SpotReservation(primary),
+            bays,
+        })
+    }
+
+    pub(crate) fn free_truck_curb(&mut self, curb: TruckCurb) {
+        let (primary, flank) = curb.split();
+        for spot in std::iter::once(primary).chain(flank) {
+            self.free(spot);
+        }
+    }
+}
+}
+
+#[cfg(test)]
+pub(crate) use truck_curb::{
+    TruckCurb, TruckCurbError, TRUCK_CURB_CLEARANCE, TRUCK_CURB_MARGIN,
+};

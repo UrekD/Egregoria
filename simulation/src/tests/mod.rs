@@ -25,6 +25,7 @@ mod p5_spine_followups;
 mod p6_water;
 mod p7_road_edit;
 pub(crate) mod p9_fire;
+mod p9b_g0_truck_stop;
 mod pathpark_growables;
 pub(crate) mod pathpark_lifecycle;
 mod pathpark_playfix;
