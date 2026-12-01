@@ -10,6 +10,8 @@ use crate::Simulation;
 #[macro_use]
 pub mod desire;
 
+pub mod demography;
+pub mod education;
 pub mod demolition;
 pub mod development;
 pub mod events;

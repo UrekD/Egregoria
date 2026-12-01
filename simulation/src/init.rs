@@ -8,7 +8,7 @@ use std::sync::Once;
 
 use common::saveload::{save_dir, sweep_stale_tmp};
 #[allow(unused_imports)]
-use common::saveload::{Bincode, Encoder, JSONPretty, JSON};
+use common::saveload::{Bincode, Encoder, WireDecode, WireReader, JSONPretty, JSON};
 use flat_spatial::cell::{CellObject, GridCell};
 use flat_spatial::grid::GridObjects;
 use flat_spatial::storage::CellIdx;
@@ -298,6 +298,7 @@ fn register_systems_and_resources() {
         SAVELOAD_FUNCS.push(SaveLoadFunc {
             name: "fire_scenario_rules",
             optional: true,
+            hash_default: None,
             save: Box::new(|sim, output| {
                 Bincode::encode_writer(&*sim.read::<FireScenarioRules>(), output)
             }),
@@ -314,6 +315,7 @@ fn register_systems_and_resources() {
         SAVELOAD_FUNCS.push(SaveLoadFunc {
             name: "fire_fleet",
             optional: false,
+            hash_default: None,
             save: Box::new(|sim, output| FireFleet::save(sim, output)),
             load: Box::new(|sim, data| {
                 sim.insert(FireFleet::load(data)?);
@@ -345,6 +347,7 @@ fn register_systems_and_resources() {
         SAVELOAD_FUNCS.push(SaveLoadFunc {
             name: "pmanagement",
             optional: false,
+            hash_default: None,
             save: Box::new(|sim, output| sim.read::<ParkingManagement>().save(output)),
             load: Box::new(|sim, data| {
                 sim.insert(ParkingManagement::load(data)?);
@@ -376,6 +379,13 @@ fn register_systems_and_resources() {
     register_optional_resource::<crate::map_dynamic::transit::RailRefresh>(
         "passenger_rail_refresh",
     );
+    register_optional_wire_resource::<crate::souls::demography::Demography>("demography");
+    register_optional_wire_resource::<crate::economy::jobtiers::JobTiers>("job_tiers");
+    register_optional_wire_resource::<crate::map::districts::Districts>("districts");
+    register_optional_wire_resource::<crate::economy::goals::Goals>("goals");
+    register_optional_wire_resource::<crate::economy::income::DemandP10>("demand_p10");
+    register_optional_wire_resource::<crate::economy::goals::CityStatsP10>("citystats_p10");
+    register_optional_wire_resource::<crate::economy::income::IncomeSnapshot>("income_snapshot");
 }
 
 fn register_utility_water_sample() {
@@ -383,6 +393,7 @@ fn register_utility_water_sample() {
         SAVELOAD_FUNCS.push(SaveLoadFunc {
             name: "utility_water_sample",
             optional: true,
+            hash_default: None,
             save: Box::new(|sim, output| {
                 let flow = sim.read::<UtilityFlow>();
                 // The live reader validates membership after reload on dry maps as well.
@@ -413,6 +424,7 @@ fn register_simulation_options() {
         SAVELOAD_FUNCS.push(SaveLoadFunc {
             name: "simoptions",
             optional: false,
+            hash_default: None,
             save: Box::new(|sim, output| {
                 Bincode::encode_writer(&*sim.read::<SimulationOptions>(), output)
             }),
@@ -449,6 +461,7 @@ fn register_junction_policies() {
         SAVELOAD_FUNCS.push(SaveLoadFunc {
             name: "junction_policies",
             optional: true,
+            hash_default: None,
             save: Box::new(|sim, output| {
                 Bincode::encode_writer(&sim.map().save_junction_policies(), output)
             }),
@@ -467,6 +480,7 @@ fn register_junction_admission() {
         SAVELOAD_FUNCS.push(SaveLoadFunc {
             name: "junction_admission",
             optional: true,
+            hash_default: None,
             save: Box::new(|sim, output| {
                 Bincode::encode_writer(&*sim.read::<JunctionAdmission>(), output)
             }),
@@ -484,6 +498,7 @@ fn register_property_parking() {
         SAVELOAD_FUNCS.push(SaveLoadFunc {
             name: "surface_lots",
             optional: true,
+            hash_default: None,
             save: Box::new(|sim, output| Bincode::encode_writer(&sim.map().surface_lots, output)),
             load: Box::new(|sim, data| {
                 let frontage = Bincode::decode(data)?;
@@ -493,6 +508,7 @@ fn register_property_parking() {
         SAVELOAD_FUNCS.push(SaveLoadFunc {
             name: "property_parking",
             optional: true,
+            hash_default: None,
             save: Box::new(|sim, output| sim.read::<DrivewayTraffic>().properties.save(output)),
             load: Box::new(|sim, data| {
                 sim.write::<DrivewayTraffic>().properties =
@@ -511,6 +527,7 @@ fn register_driveway_traffic() {
         SAVELOAD_FUNCS.push(SaveLoadFunc {
             name: "driveway_traffic",
             optional: true, // Required by the PathPark snapshot schema in SimulationDeser.
+            hash_default: None,
             save: Box::new(|sim, output| {
                 let traffic = sim.read::<DrivewayTraffic>();
                 let revision = (!traffic.proof_is_empty() || traffic.properties.has_searches())
@@ -546,6 +563,7 @@ fn register_lane_scoring() {
         SAVELOAD_FUNCS.push(SaveLoadFunc {
             name: "lane_scoring",
             optional: true,
+            hash_default: None,
             save: Box::new(|sim, output| {
                 Bincode::encode_writer(&sim.map().lane_scoring_pilot(), output)
             }),
@@ -563,6 +581,7 @@ fn register_land_ownership() {
             // A legacy world defaults to unrestricted. Tiled provenance still
             // requires a matching mask in the post-load validator.
             optional: true,
+            hash_default: None,
             save: Box::new(|sim, output| {
                 output.write_all(&crate::map::encode_land(sim.map().land_ownership())?)
             }),
@@ -580,6 +599,7 @@ fn register_pending_construction_cuts() {
         SAVELOAD_FUNCS.push(SaveLoadFunc {
             name: "pending_construction_cuts",
             optional: true,
+            hash_default: None,
             save: Box::new(|sim, output| {
                 Bincode::encode_writer(&sim.map().pending_construction_cuts, output)
             }),
@@ -629,6 +649,7 @@ fn register_lot_layout() {
         SAVELOAD_FUNCS.push(SaveLoadFunc {
             name: "lot_layout",
             optional: true,
+            hash_default: None,
             save: Box::new(|sim, output| Bincode::encode_writer(&sim.map().lot_layout, output)),
             load: Box::new(|sim, data| {
                 sim.map_mut().lot_layout = Bincode::decode(data)?;
@@ -646,6 +667,7 @@ fn register_road_frontage() {
         SAVELOAD_FUNCS.push(SaveLoadFunc {
             name: "road_frontage",
             optional: true,
+            hash_default: None,
             save: Box::new(|sim, output| Bincode::encode_writer(&sim.map().no_frontage, output)),
             load: Box::new(|sim, data| {
                 sim.map_mut().no_frontage = Bincode::decode(data)?;
@@ -666,6 +688,7 @@ fn register_cargo_progress() {
         SAVELOAD_FUNCS.push(SaveLoadFunc {
             name: "cargo_progress",
             optional: true,
+            hash_default: None,
             save: Box::new(|sim, output| {
                 Bincode::encode_writer(&sim.read::<CargoBook>().progress, &mut *output)?;
                 let trace = sim.read::<FreightTrace>();
@@ -721,6 +744,7 @@ fn register_rail_trips() {
         SAVELOAD_FUNCS.push(SaveLoadFunc {
             name: "rail_trips",
             optional: true,
+            hash_default: None,
             save: Box::new(|sim, output| {
                 let trips: BTreeMap<_, _> = sim.world().freight_stations.iter()
                     .filter(|(_, station)| !station.f.rail_trips.is_empty())
@@ -753,6 +777,7 @@ fn register_trip_origins() {
         SAVELOAD_FUNCS.push(SaveLoadFunc {
             name: "trip_origins",
             optional: true,
+            hash_default: None,
             save: Box::new(|sim, output| {
                 let origins: BTreeMap<_, _> = sim
                     .world()
@@ -783,6 +808,7 @@ fn register_replay() {
         (*std::ptr::addr_of_mut!(SAVELOAD_FUNCS)).push(SaveLoadFunc {
             name: ReplayJson::RESOURCE_NAME,
             optional: false,
+            hash_default: None,
             save: Box::new(|sim, output| {
                 ReplayJson::encode_writer(&*sim.read::<Replay>(), output)
             }),
@@ -818,6 +844,7 @@ fn register_transport_grid() {
         SAVELOAD_FUNCS.push(SaveLoadFunc {
             name: "transport_grid",
             optional: false,
+            hash_default: None,
             save: Box::new(|sim, output| {
                 let mut data = crate::SlotBuffer::new(output.remaining());
                 Bincode::encode_writer(&*sim.read::<TransportGrid>(), &mut data)?;
@@ -841,11 +868,20 @@ pub(crate) struct SaveLoadFunc {
     pub name: &'static str,
     /// Saves without this entry keep the value set by the init functions.
     pub optional: bool,
+    /// Optional resources introduced by the P10 spine have no hash entry in
+    /// their default state so stock simulations retain the parent hash map.
+    hash_default: Option<Vec<u8>>,
     pub save: Box<dyn Fn(&Simulation, &mut crate::SlotBuffer) -> io::Result<()> + 'static>,
     pub load: Box<dyn Fn(&mut Simulation, &[u8]) -> std::io::Result<()> + 'static>,
 }
 
 impl SaveLoadFunc {
+    pub fn hash(&self, sim: &Simulation) -> Option<u64> {
+        let bytes = self.encode(sim);
+        (self.hash_default.as_deref() != Some(bytes.as_slice()))
+            .then(|| common::hash_u64(bytes.as_slice()))
+    }
+
     pub fn encode(&self, sim: &Simulation) -> Vec<u8> {
         let mut output = crate::SlotBuffer::new(usize::MAX);
         (self.save)(sim, &mut output).unwrap();
@@ -900,9 +936,28 @@ fn register_optional_resource<T: 'static + Default + Send + Sync + Serialize + D
         SAVELOAD_FUNCS.push(SaveLoadFunc {
             name,
             optional: true,
+            hash_default: None,
             save: Box::new(|sim, output| Bincode::encode_writer(&*sim.read::<T>(), output)),
             load: Box::new(|sim, data| {
                 sim.resources.insert(Bincode::decode::<T>(data)?);
+                Ok(())
+            }),
+        });
+    }
+}
+
+fn register_optional_wire_resource<T: 'static + Default + Send + Sync + Serialize + WireDecode>(
+    name: &'static str,
+) {
+    register_resource_noserialize::<T>();
+    unsafe {
+        SAVELOAD_FUNCS.push(SaveLoadFunc {
+            name,
+            optional: true,
+            hash_default: Some(Bincode::encode(&T::default()).unwrap()),
+            save: Box::new(|sim, output| Bincode::encode_writer(&*sim.read::<T>(), output)),
+            load: Box::new(|sim, data| {
+                sim.resources.insert(WireReader::decode::<T>(data)?);
                 Ok(())
             }),
         });
@@ -945,6 +1000,7 @@ fn register_resource_noinit<T: 'static + Send + Sync + Serialize + DeserializeOw
         SAVELOAD_FUNCS.push(SaveLoadFunc {
             name,
             optional: false,
+            hash_default: None,
             save: Box::new(move |sim, output| E::encode_writer(&*sim.read::<T>(), output)),
             load: Box::new(move |sim, data| {
                 sim.resources.insert(E::decode::<T>(data)?);
@@ -953,3 +1009,7 @@ fn register_resource_noinit<T: 'static + Send + Sync + Serialize + DeserializeOw
         });
     }
 }
+
+#[cfg(test)]
+#[path = "tests/p10_spine.rs"]
+mod p10_spine;

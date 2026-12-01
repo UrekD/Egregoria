@@ -1166,8 +1166,9 @@ impl Simulation {
 
         unsafe {
             for l in &*addr_of!(SAVELOAD_FUNCS) {
-                let v = l.encode(self);
-                hashes.insert(l.name.to_string(), common::hash_u64(&*v));
+                if let Some(hash) = l.hash(self) {
+                    hashes.insert(l.name.to_string(), hash);
+                }
             }
         }
 

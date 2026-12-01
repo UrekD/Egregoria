@@ -59,6 +59,7 @@ pub mod procgen {
 
 mod authored;
 mod change_detection;
+pub mod districts;
 mod electricity_cache;
 mod height_override;
 pub mod import;

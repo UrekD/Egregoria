@@ -1,3 +1,8 @@
+use crate::map::districts::{
+    validate_district_color, validate_district_name, validate_district_paint_area,
+    validate_district_policy, DCell, DistrictID, Policy, MAX_DISTRICT_NAME_BYTES,
+    PAINT_WIRE_DESCRIPTORS,
+};
 use crate::map::building_parking::{GarageKind, ParkingLayout, SurfaceLotDraft};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -110,6 +115,30 @@ where
         }
     }
     deserializer.deserialize_seq(Bounded::<T, LIMIT>(std::marker::PhantomData))
+}
+
+fn bounded_command_string<'de, D: serde::Deserializer<'de>, const LIMIT: usize>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    use serde::de::{Error, Visitor};
+
+    struct Bounded<const LIMIT: usize>;
+    impl<'de, const LIMIT: usize> Visitor<'de> for Bounded<LIMIT> {
+        type Value = String;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "a string with at most {LIMIT} bytes")
+        }
+
+        fn visit_str<E: Error>(self, value: &str) -> Result<String, E> {
+            if value.len() > LIMIT {
+                return Err(E::invalid_length(value.len(), &self));
+            }
+            Ok(value.to_owned())
+        }
+    }
+
+    deserializer.deserialize_str(Bounded::<LIMIT>)
 }
 
 fn bounded_frame_wire<'de, D: serde::Deserializer<'de>>(
@@ -369,6 +398,28 @@ macro_rules! define_world_command {
                 expected_pattern: u64,
                 schedule: RailSchedule,
             },
+            DistrictCreate {
+                #[serde(deserialize_with = "bounded_command_string::<_, MAX_DISTRICT_NAME_BYTES>")]
+                name: String,
+                color: u8,
+            },
+            DistrictPaint {
+                area: OBB,
+                district: Option<DistrictID>,
+            },
+            DistrictSetPolicy {
+                id: DistrictID,
+                policy: Policy,
+            },
+            DistrictEdit {
+                id: DistrictID,
+                #[serde(deserialize_with = "bounded_command_string::<_, MAX_DISTRICT_NAME_BYTES>")]
+                name: String,
+                color: u8,
+            },
+            DistrictRemove {
+                id: DistrictID,
+            },
         }
     };
 }
@@ -442,6 +493,16 @@ pub enum Rejection {
     FireAccess(AccessError),
     StaleFireApronQuote,
     ParkingLotAccess,
+    UnknownDistrict,
+    DistrictRemoving,
+    BadDistrictName,
+    BadDistrictColor,
+    DistrictPolicyOutOfRange,
+    PolicyNotActive,
+    DistrictIdExhausted,
+    DistrictWorkLimit,
+    DistrictCellUnowned(DCell),
+    DistrictOutOfMap(DCell),
 }
 
 impl From<LandDenial> for Rejection {
@@ -1478,6 +1539,7 @@ impl WorldCommand {
             TransitCreateRailLine { calls, consist, .. } => {
                 calls.len().saturating_add(consist.len())
             }
+            DistrictPaint { .. } => PAINT_WIRE_DESCRIPTORS,
             EditWater(WaterEdit::CarveRiver { polyline, .. }) => polyline.points().len(),
             EditWater(WaterEdit::FillLake { basin, .. }) => basin.points().len(),
             _ => 0,
@@ -1507,6 +1569,11 @@ impl WorldCommand {
             zone.poly.len() <= MAX_ZONE_VERTICES
                 && zone.poly.as_slice().iter().all(|point| point.is_finite())
                 && zone.area.is_finite()
+        };
+        // Until command application lands, keep valid district shapes out of
+        // live batches and commands.8 recordings.
+        let inactive_district = |shape: Result<(), Rejection>| {
+            Some(Ok(shape.err().unwrap_or(Rejection::MutationFailed)))
         };
         let fits = match self {
             Terraform {
@@ -1601,6 +1668,13 @@ impl WorldCommand {
             TransitAddRailPlatform { platform } => {
                 platform.offset.is_finite() && platform.length.is_finite()
             }
+            DistrictCreate { name, color } | DistrictEdit { name, color, .. } => {
+                return inactive_district(validate_district_name(name)
+                    .and_then(|_| validate_district_color(*color)));
+            }
+            DistrictPaint { area, .. } => return inactive_district(validate_district_paint_area(area)),
+            DistrictSetPolicy { policy, .. } => return inactive_district(validate_district_policy(*policy)),
+            DistrictRemove { .. } => return inactive_district(Ok(())),
             TransitSetRailSchedule { .. } => true,
             TransitCreateRailLine { calls, consist, .. } => {
                 calls.len() <= MAX_LINE_STOPS && consist.len() <= MAX_PASSENGER_STOCK
@@ -1798,6 +1872,11 @@ impl WorldCommand {
             TransitAddRailPlatform { .. } => "TransitAddRailPlatform",
             TransitCreateRailLine { .. } => "TransitCreateRailLine",
             TransitSetRailSchedule { .. } => "TransitSetRailSchedule",
+            DistrictCreate { .. } => "DistrictCreate",
+            DistrictPaint { .. } => "DistrictPaint",
+            DistrictSetPolicy { .. } => "DistrictSetPolicy",
+            DistrictEdit { .. } => "DistrictEdit",
+            DistrictRemove { .. } => "DistrictRemove",
             TransitRemoveStop { .. } => "TransitRemoveStop",
             TransitCreateLine { .. } => "TransitCreateLine",
             TransitEditLine { .. } => "TransitEditLine",
@@ -2104,7 +2183,12 @@ impl WorldCommand {
             | TransitEditLine { .. }
             | TransitRemoveLine { .. }
             | TransitSetVehicles { .. }
-            | TransitSetFare { .. } => true,
+            | TransitSetFare { .. }
+            | DistrictCreate { .. }
+            | DistrictPaint { .. }
+            | DistrictSetPolicy { .. }
+            | DistrictEdit { .. }
+            | DistrictRemove { .. } => true,
         };
         if exists {
             Ok(())
@@ -3202,6 +3286,11 @@ impl WorldCommand {
             }
             SetLotLayout(layout) => sim.map_mut().set_lot_layout(layout),
             Init(_) => return Err(Rejection::UnexpectedInit),
+            DistrictCreate { .. }
+            | DistrictPaint { .. }
+            | DistrictSetPolicy { .. }
+            | DistrictEdit { .. }
+            | DistrictRemove { .. } => return Err(Rejection::MutationFailed),
             UpdateZone { building, ref zone } => {
                 sim.map_mut()
                     .update_zone(building, zone.clone())

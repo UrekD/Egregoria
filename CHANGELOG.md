@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Added optional household, job-tier, district, income, and goal save resources and reserved the district command shapes for future activation.
+
 ## v0.14.0
 
 Changes since v0.13.1.
