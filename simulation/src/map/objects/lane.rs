@@ -225,6 +225,30 @@ impl LanePattern {
     pub fn width(&self) -> f32 {
         self.lanes().map(|(kind, _, _)| kind.width()).sum()
     }
+
+    /// Whether curb parking may go on `sides`: only beside a side that has a driving lane.
+    pub fn allows_curb_parking(&self, sides: RoadSides) -> bool {
+        let driving = |side: &[(LaneKind, f32)]| side.iter().any(|&(kind, _)| kind == LaneKind::Driving);
+        (!sides.left() || driving(&self.lanes_backward))
+            && (!sides.right() || driving(&self.lanes_forward))
+    }
+
+    /// Each lane with the offset of its centre from the road's centreline, as `Lane::gen_pos`
+    /// places it: along `-perp_up()` of the direction of travel from source to destination.
+    pub fn lane_offsets(&self) -> impl Iterator<Item = (LaneKind, f32)> + '_ {
+        let width = self.width();
+        self.lanes().scan(0.0, move |from_bottom, (kind, _, _)| {
+            let offset = lane_centre_offset(kind, *from_bottom, width);
+            *from_bottom += kind.width();
+            Some((kind, offset))
+        })
+    }
+}
+
+/// The offset of a lane's centre from the road's centreline, along `-perp_up()` of the direction
+/// of travel. `dist_from_bottom` is the width of the lanes laid out before it.
+pub fn lane_centre_offset(kind: LaneKind, dist_from_bottom: f32, road_width: f32) -> f32 {
+    kind.width() * 0.5 + dist_from_bottom - road_width * 0.5
 }
 
 /// The sides of a road that carry a curb feature such as parking or a sidewalk.
@@ -457,7 +481,7 @@ impl Lane {
 
     pub fn gen_pos(&mut self, parent_road: &Road) {
         let dist_from_bottom = self.dist_from_bottom;
-        let lane_dist = self.kind.width() * 0.5 + dist_from_bottom - parent_road.width * 0.5;
+        let lane_dist = lane_centre_offset(self.kind, dist_from_bottom, parent_road.width);
 
         let middle_points = parent_road.interfaced_points();
 

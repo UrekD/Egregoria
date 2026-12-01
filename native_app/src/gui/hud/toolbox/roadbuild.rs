@@ -293,7 +293,10 @@ pub fn local_properties(uiw: &UiWorld) {
                 goryak::on_secondary_container(),
                 "Curb parking",
             );
-            goryak::textc(goryak::on_secondary_container(), "1 driving lane · 25 km/h");
+            goryak::textc(
+                goryak::on_secondary_container(),
+                "1 driving lane · 25 km/h · sidewalks on both sides",
+            );
         });
     });
 }

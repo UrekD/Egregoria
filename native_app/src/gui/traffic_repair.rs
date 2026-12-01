@@ -17,7 +17,7 @@ use simulation::map::road_edit::{
 };
 use simulation::map::{
     ApproachRole, IntersectionID, JunctionRules, LaneID, LaneKind, LanePattern, Map, Road, RoadID,
-    RoadSides, TurnID, TurnKind,
+    TurnID, TurnKind,
 };
 use simulation::transportation::queue_diagnostics::{
     explain_queue, parking_pressure, BlockerChainEnd, ParkingAvailability, ParkingPressure,
@@ -639,12 +639,20 @@ pub(crate) fn render_road(uiw: &UiWorld, sim: &Simulation, map: &Map, road: &Roa
             // Parking and sidewalks can be switched per side without touching the traffic lanes.
             if road.allows_motor_access() && !pattern.lanes().any(|(kind, _, _)| kind.is_rail()) {
                 let (parking, sidewalks) = pattern.curb_sides();
-                let one_way = road.is_one_way();
+                // A local one-way street keeps a sidewalk on both sides: its layout has no other.
+                let fixed_sidewalks = pattern.local_one_way;
                 let picked = (
-                    sides_picker("Parking", parking, |sides| {
-                        !one_way || matches!(sides, RoadSides::None | RoadSides::Right)
-                    }),
-                    sides_picker("Sidewalks", sidewalks, |_| true),
+                    // Parking goes beside a driving lane, on whichever side that is.
+                    sides_picker("Parking", parking, |sides| pattern.allows_curb_parking(sides)),
+                    if fixed_sidewalks {
+                        textc(
+                            on_secondary_container(),
+                            "Local one-way streets keep both sidewalks",
+                        );
+                        None
+                    } else {
+                        sides_picker("Sidewalks", sidewalks, |_| true)
+                    },
                 );
                 if picked.0.is_some() || picked.1.is_some() {
                     let next = pattern.with_curbs(
@@ -1471,6 +1479,7 @@ pub(crate) fn test_road_upgrade(sim: &Simulation) -> (RoadID, WorldCommand) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use simulation::map::RoadSides;
 
     #[test]
     fn p7_native_builtin_comparison_matches_headless() {

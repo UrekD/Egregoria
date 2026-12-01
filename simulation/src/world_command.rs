@@ -2165,22 +2165,43 @@ impl WorldCommand {
             kind: ProjectKind,
             pos: Vec2,
         }
+        /// A straight or curved run to sweep for driveway sites. `via` are the points between
+        /// the two ends, `headings` the way the run leaves each end where the curve is known.
+        struct Link {
+            from: End,
+            to: End,
+            via: Vec<Vec2>,
+            headings: Option<[Vec2; 2]>,
+            width: f32,
+        }
         let project = |project: &MapProject| End {
             kind: project.kind,
             pos: project.pos.xy(),
         };
-        let mut links: Vec<(End, End, Option<Vec2>, f32)> = Vec::new();
+        let mut links: Vec<Link> = Vec::new();
         match self {
             MapMakeConnection {
                 from,
                 to,
                 inter,
                 pat,
-            } => links.push((project(from), project(to), *inter, pat.width())),
+            } => links.push(Link {
+                from: project(from),
+                to: project(to),
+                via: inter.into_iter().copied().collect(),
+                headings: None,
+                width: pat.width(),
+            }),
             MapMakeMultipleConnections(projects, batch) => {
                 for (from, to, control, pattern) in batch {
                     if let Some((from, to)) = projects.get(*from).zip(projects.get(*to)) {
-                        links.push((project(from), project(to), *control, pattern.width()));
+                        links.push(Link {
+                            from: project(from),
+                            to: project(to),
+                            via: control.into_iter().copied().collect(),
+                            headings: None,
+                            width: pattern.width(),
+                        });
                     }
                 }
             }
@@ -2200,20 +2221,60 @@ impl WorldCommand {
                     let width = crate::map::SmallRoadPreset::WalkingPath
                         .lane_pattern()
                         .width();
-                    // A footpath over a carriageway joins it halfway, like two footpaths would.
-                    if let Some((road, pos)) = map.path_crossing_point(*from, *to, *control) {
-                        let mid = End {
-                            kind: ProjectKind::Road(road),
-                            pos,
-                        };
-                        let first = End { kind: from_end.kind, pos: from_end.pos };
-                        let second = End { kind: to_end.kind, pos: to_end.pos };
-                        links.push((first, End { kind: mid.kind, pos: mid.pos }, None, width));
-                        links.push((mid, second, None, width));
+                    // A footpath over carriageways joins each of them halfway, like separate
+                    // footpaths would, and runs along the deck it will be built on. Its bounds
+                    // and length are checked, and its work paid for, before anything is sampled.
+                    let crossings = match map.path_crossings(*from, *to, *control, remaining) {
+                        Err(
+                            error @ (ConnectionError::OutOfBounds | ConnectionError::WorkLimit),
+                        ) => return Err(Rejection::water_connection_error(error)),
+                        Ok(Some(crossings)) => Some(crossings),
+                        _ => None,
+                    };
+                    if let Some(crossings) = crossings {
+                        let mut start = from_end;
+                        let stops = crossings
+                            .roads
+                            .iter()
+                            .map(|&(road, pos)| End {
+                                kind: ProjectKind::Road(road),
+                                pos,
+                            })
+                            .chain(std::iter::once(to_end));
+                        for (deck, stop) in crossings.legs.iter().zip(stops) {
+                            let headings = deck
+                                .first_dir()
+                                .zip(deck.last_dir())
+                                .map(|(first, last)| [first.xy(), -last.xy()]);
+                            // The deck, sampled every few metres, between its two ends.
+                            let length = deck.length();
+                            let inner = ((length / 8.0).ceil() as usize).saturating_sub(1);
+                            let via = deck
+                                .points_dirs_along((1..=inner).map(|i| i as f32 * 8.0))
+                                .map(|(point, _)| point.xy())
+                                .collect();
+                            let next = End {
+                                kind: stop.kind,
+                                pos: stop.pos,
+                            };
+                            links.push(Link {
+                                from: std::mem::replace(&mut start, End { kind: stop.kind, pos: stop.pos }),
+                                to: next,
+                                via,
+                                headings,
+                                width,
+                            });
+                        }
                     } else {
                         let control =
                             control.map(|[x, y]| vec2(x as f32 * 0.01, y as f32 * 0.01));
-                        links.push((from_end, to_end, control, width));
+                        links.push(Link {
+                            from: from_end,
+                            to: to_end,
+                            via: control.into_iter().collect(),
+                            headings: None,
+                            width,
+                        });
                     }
                 }
             }
@@ -2228,10 +2289,17 @@ impl WorldCommand {
         };
         let cm = |meters: f32| (meters * 100.0).ceil() as u32;
         let bounds = map.environment().bounds();
-        for (from, to, control, width) in &links {
-            let polyline: Vec<Vec2> = [Some(from.pos), *control, Some(to.pos)]
-                .into_iter()
-                .flatten()
+        for Link {
+            from,
+            to,
+            via,
+            headings,
+            width,
+        } in &links
+        {
+            let polyline: Vec<Vec2> = std::iter::once(from.pos)
+                .chain(via.iter().copied())
+                .chain(std::iter::once(to.pos))
                 .collect();
             // The edit planner refuses these as well, but only after this walk of the link.
             if polyline.iter().any(|point| !bounds.contains(*point)) {
@@ -2265,11 +2333,14 @@ impl WorldCommand {
                     }
                 }
             }
-            for (end, other) in [
-                (from, control.unwrap_or(to.pos)),
-                (to, control.unwrap_or(from.pos)),
+            for (end, other, known) in [
+                (from, via.first().copied().unwrap_or(to.pos), headings.map(|h| h[0])),
+                (to, via.last().copied().unwrap_or(from.pos), headings.map(|h| h[1])),
             ] {
-                let Some(heading) = (other - end.pos).try_normalize() else {
+                let Some(heading) = known
+                    .and_then(Vec2::try_normalize)
+                    .or_else(|| (other - end.pos).try_normalize())
+                else {
                     continue;
                 };
                 match end.kind {

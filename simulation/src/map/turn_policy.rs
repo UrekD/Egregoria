@@ -3,7 +3,7 @@ use crate::map::{
     TurnKind,
 };
 use egui_inspect::{Inspect, OptionDefault};
-use geom::{vec2, Vec2};
+use geom::{pseudo_angle, vec2, Vec2};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::iter::{Extend, Iterator};
@@ -316,8 +316,23 @@ impl TurnPolicy {
         if n_roads == inter.roads.len() {
             return;
         }
-        // Footpaths meet each other directly only on the same side of a carriageway.
-        let mut paths: Vec<(LaneID, Option<RoadSide>)> = Vec::new();
+        // A footpath at a junction of three or more carriageways lies between two of them, and
+        // joins the sidewalks of those two alone: any other would cut across the traffic of the
+        // arms in between. The arms are in order of angle.
+        let sector = |path: &crate::map::Road| -> Option<[RoadID; 2]> {
+            if arms.len() < 3 {
+                return None;
+            }
+            let angle = pseudo_angle(path.dir_from(inter.id));
+            let next = arms
+                .iter()
+                .position(|&arm| pseudo_angle(roads[arm].dir_from(inter.id)) > angle)
+                .unwrap_or(0);
+            Some([arms[(next + arms.len() - 1) % arms.len()], arms[next]])
+        };
+        // Footpaths meet each other directly only in the same sector of the junction or, where
+        // it has two carriageways, on the same side of them.
+        let mut paths: Vec<(LaneID, Option<RoadSide>, Option<[RoadID; 2]>)> = Vec::new();
         for road in inter.roads.iter().filter_map(|id| roads.get(*id)) {
             if !road.is_walking_path() {
                 continue;
@@ -332,19 +347,28 @@ impl TurnPolicy {
             let side = arms.first().and_then(|&arm| {
                 facing_side(&roads[arm], inter.id, road.dir_from(inter.id))
             });
-            for &(other, other_side) in &paths {
-                if arms.is_empty() || other_side == side {
+            let bounds = sector(road);
+            for &(other, other_side, other_bounds) in &paths {
+                let together = if bounds.is_some() {
+                    bounds == other_bounds
+                } else {
+                    other_side == side
+                };
+                if arms.is_empty() || together {
                     join(other);
                 }
             }
             for &arm in arms.as_ref() {
+                if bounds.is_some_and(|bounds| !bounds.contains(&arm)) {
+                    continue;
+                }
                 if let Some(other) = facing_side(&roads[arm], inter.id, road.dir_from(inter.id))
                     .and_then(|side| roads[arm].sidewalk_on(side))
                 {
                     join(other);
                 }
             }
-            paths.push((lane, side));
+            paths.push((lane, side, bounds));
         }
     }
 

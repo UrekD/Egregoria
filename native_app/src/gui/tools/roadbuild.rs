@@ -890,10 +890,10 @@ impl RoadBuildResource {
 
         immdraw.circle(p.first().up(0.1), patwidth * 0.5).color(col);
         immdraw.circle(p.last().up(0.1), patwidth * 0.5).color(col);
-        // The lanes it will have: sidewalks and parking bays show on the side they are on.
-        if let Some(pattern) = pattern.filter(|_| is_valid) {
-            crate::gui::road_options::draw_lane_stripes(immdraw, pattern, &p);
-        }
+        // The lanes it will have: sidewalks and parking bays show on the side they are on, over a
+        // fainter outline of the road.
+        let stripes = pattern.filter(|_| is_valid);
+        let stripe_deck = stripes.map(|_| p.clone());
         immdraw
             .polyline(
                 p.into_vec()
@@ -903,7 +903,10 @@ impl RoadBuildResource {
                 patwidth,
                 false,
             )
-            .color(col);
+            .color(if stripes.is_some() { col.a(0.3) } else { col });
+        if let Some((pattern, deck)) = stripes.zip(stripe_deck) {
+            crate::gui::road_options::draw_lane_stripes(immdraw, pattern, &deck);
+        }
     }
 
     #[cfg(test)]

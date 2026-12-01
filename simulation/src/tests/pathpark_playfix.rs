@@ -261,10 +261,24 @@ fn footpath_across_a_road_builds_a_crossing() {
 }
 
 #[test]
-fn footpath_across_two_roads_is_refused() {
+fn footpath_across_two_roads_crosses_both() {
     let mut ctx = two_streets();
+    let roads = ctx.g.map().roads().len();
     let command = walk(ground(&ctx, 250., 80.), ground(&ctx, 250., 245.));
-    assert_clip_refused(&mut ctx, command);
+    assert!(
+        command.preview(&ctx.g).is_ok(),
+        "{:?}",
+        command.preview(&ctx.g).err()
+    );
+    ctx.g.apply_commands([&command]);
+    assert!(ctx
+        .g
+        .read::<CommandOutcomes>()
+        .walking_path(0)
+        .unwrap()
+        .is_ok());
+    // Both carriageways are split, and the footpath is built in three stretches.
+    assert_eq!(ctx.g.map().roads().len(), roads + 5);
 }
 
 #[test]
@@ -1160,4 +1174,72 @@ fn a_crossing_away_from_a_driveway_keeps_the_driveway() {
         .unwrap()
         .is_ok());
     driveway_survives(&ctx, house);
+}
+
+/// A curved footpath is checked along the deck it is built on, not along chords between its ends:
+/// this one crosses the road well clear of the driveway but swings over it on the way.
+#[test]
+fn a_curved_crossing_is_checked_along_its_deck() {
+    let (mut ctx, house, entrance) = street_with_house();
+    assert_eq!(entrance.x, 394.);
+    let (from, to) = (ground(&ctx, 348., 133.), ground(&ctx, 331., 83.));
+    // The same ends joined straight cross the road far from the driveway and are accepted.
+    let straight = walk(from, to);
+    assert!(
+        straight.preview(&ctx.g).is_ok(),
+        "{:?}",
+        straight.preview(&ctx.g).err()
+    );
+    let curved = WorldCommand::MapMakeWalkingPath {
+        from,
+        to,
+        control: Some([38_900, 11_800]),
+    };
+    let before = ctx.g.hashes();
+    assert_eq!(
+        curved.preview(&ctx.g).err(),
+        Some(Rejection::ParkingEntranceTooClose)
+    );
+    ctx.g.apply_commands([&curved]);
+    assert_eq!(ctx.g.hashes(), before);
+    driveway_survives(&ctx, house);
+}
+
+/// How far a crossing has to keep from a driveway depends on the angle it meets the road at: the
+/// footpath's own heading there, not that of a chord to its far end.
+#[test]
+fn a_curved_crossing_is_judged_by_its_own_heading() {
+    let (mut ctx, house, _) = street_with_house();
+    let command = WorldCommand::MapMakeWalkingPath {
+        from: ground(&ctx, 332., 115.),
+        to: ground(&ctx, 339., 57.),
+        control: Some([37_300, 11_300]),
+    };
+    assert_crossing_built(&mut ctx, command);
+    driveway_survives(&ctx, house);
+}
+
+/// The driveway guard runs crossing detection on the budget it is given, and looks at the bounds
+/// of the footpath first.
+#[test]
+fn the_driveway_guard_pays_for_crossing_detection() {
+    let (ctx, _, _) = street_with_house();
+    let command = walk(ground(&ctx, 250., 80.), ground(&ctx, 250., 120.));
+    assert_eq!(
+        command.guard_driveways(&ctx.g, &mut 1),
+        Err(Rejection::WaterWorkLimit)
+    );
+    let mut remaining = 4_000_000;
+    command.guard_driveways(&ctx.g, &mut remaining).unwrap();
+    assert!(remaining < 4_000_000);
+    // A control point off the map is refused for what it is, not for the work it would cost.
+    let off_map = WorldCommand::MapMakeWalkingPath {
+        from: ground(&ctx, 250., 80.),
+        to: ground(&ctx, 250., 120.),
+        control: Some([i32::MAX / 4, 0]),
+    };
+    assert_eq!(
+        off_map.guard_driveways(&ctx.g, &mut 1),
+        Err(Rejection::WaterConnection(crate::map::ConnectionError::OutOfBounds))
+    );
 }

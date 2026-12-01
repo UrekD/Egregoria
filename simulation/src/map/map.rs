@@ -1659,20 +1659,25 @@ impl Map {
         Ok((profile_samples, Some(prepared)))
     }
 
-    /// Stages the two footpaths of a crossing: `from` to the carriageway at `mid`, and from there
-    /// to `to`. The road at `mid` is split once, for both of them.
+    /// Stages the stretches of a footpath that crosses carriageways: `from` to the first road, on
+    /// to the next and finally to `to`. Each road at `mids` is split once, for both stretches
+    /// that end at it.
     pub(super) fn prepare_resolved_crossing(
         &self,
         from: ConnectionEndpoint,
-        mid: ConnectionEndpoint,
+        mids: &[ConnectionEndpoint],
         to: ConnectionEndpoint,
-        profiles: [PolyLine3; 2],
+        profiles: Vec<PolyLine3>,
         work: &mut WaterTopologyWork,
     ) -> Result<super::PreparedCrossing, ConnectionError> {
         let pattern = super::SmallRoadPreset::WalkingPath.lane_pattern();
         let map_bounds = self.environment.bounds();
         let length: f32 = profiles.iter().map(PolyLine3::length).sum();
-        if [from, mid, to]
+        let endpoints: Vec<_> = std::iter::once(from)
+            .chain(mids.iter().copied())
+            .chain(std::iter::once(to))
+            .collect();
+        if endpoints
             .iter()
             .any(|endpoint| !map_bounds.contains(endpoint.pos.xy()))
         {
@@ -1683,7 +1688,7 @@ impl Map {
         }
         let mut junctions = BTreeSet::new();
         let mut splits = Vec::new();
-        for endpoint in [from, mid, to] {
+        for endpoint in &endpoints {
             match endpoint.kind {
                 ProjectKind::Intersection(id) => {
                     junctions.insert(id);
@@ -1697,7 +1702,7 @@ impl Map {
             }
         }
         let mut profile_samples = profile_sample_bound(length).saturating_mul(4);
-        let invalidations = 3 + 3 * splits.len();
+        let invalidations = endpoints.len() + 3 * splits.len();
         for &id in &splits {
             let road = &self.roads[id];
             if !road.elevated_span() {
@@ -1732,7 +1737,7 @@ impl Map {
         let prepared = super::prepare_crossing(
             self,
             endpoint(from),
-            endpoint(mid),
+            &mids.iter().copied().map(endpoint).collect::<Vec<_>>(),
             endpoint(to),
             profiles,
             check_geometry,
@@ -1740,7 +1745,7 @@ impl Map {
         );
         work.profile_samples += profile_samples;
         let prepared = prepared?;
-        for leg in [&prepared.first, &prepared.second] {
+        for leg in &prepared.legs {
             self.authorize_service_frontage(&leg.preview.deck, pattern.width(), &mut work.remaining)?;
         }
         Ok(prepared)
@@ -3172,6 +3177,7 @@ impl Map {
             width,
             remove,
             lanes,
+            frontage_work,
         } = edit;
         for lane in remove {
             if self.lanes[lane].kind == LaneKind::Parking {
@@ -3220,10 +3226,9 @@ impl Map {
         let lots = self.road_lot_ids(id);
         self.clean_reassigned_lots(lots);
         if self.land_ownership.is_tiled() {
-            let mut work = super::MAX_WATER_BATCH_WORK;
-            if let Err(error) = self.generate_land_frontage(id, &mut work) {
-                log::error!("could not regenerate the frontage of {id:?}: {error:?}");
-            }
+            let mut work = frontage_work;
+            self.generate_land_frontage(id, &mut work)
+                .expect("prepared curb edit reserved its frontage");
         } else {
             Lot::generate_along_road(self, id);
         }
@@ -4465,7 +4470,7 @@ impl WaterTopologyWork {
     }
 }
 
-fn connection_profile_length_bound(a: Vec2, b: Vec2, elbow: Option<Vec2>) -> f32 {
+pub(crate) fn connection_profile_length_bound(a: Vec2, b: Vec2, elbow: Option<Vec2>) -> f32 {
     // The Hermite control polygon bounds the sampled length. Each tangent
     // has length 1/sqrt(2) times its elbow leg, with a 1/3 control offset.
     let chord = a.distance(b);
@@ -4476,7 +4481,7 @@ fn connection_profile_length_bound(a: Vec2, b: Vec2, elbow: Option<Vec2>) -> f32
     })
 }
 
-fn profile_sample_bound(length: f32) -> usize {
+pub(crate) fn profile_sample_bound(length: f32) -> usize {
     // The profiler samples once per meter plus the endpoints. The lane clip
     // can extend a road shorter than two meters to a two-meter interface.
     (length.ceil() as usize).max(2).saturating_add(2)

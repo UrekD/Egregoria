@@ -48,7 +48,7 @@ pub(crate) fn properties(uiw: &UiWorld) {
             let color = on_secondary_container();
             textc(color, instruction);
             if state.crossing {
-                textc(color, "Crossing: the road is split and walkers cross at a crosswalk");
+                textc(color, "Crossing: each road is split and walkers cross at a crosswalk");
             }
             if let Some(cost) = state.quoted_cost {
                 textc(color, format!("Construction {cost}"));
@@ -149,7 +149,7 @@ pub(crate) fn update(sim: &Simulation, uiw: &UiWorld) {
     });
     if blocked {
         *uiw.write::<ErrorTooltip>() = ErrorTooltip::new(
-            "Footpaths join a roadside or junction away from road ends and bridges. Cross a road by ending the footpath on its far side",
+            "Footpaths join a roadside or junction away from road ends and bridges",
         );
     }
     let cursor_pos = cursor.and_then(|endpoint| map.path_endpoint_position(endpoint));
@@ -177,13 +177,21 @@ pub(crate) fn update(sim: &Simulation, uiw: &UiWorld) {
     let control = state.end.map(|_| [x, y]);
     let command = WorldCommand::MapMakeWalkingPath { from, to, control };
     let markers = [marker_position(&map, from, a), marker_position(&map, to, b)];
-    // Where the footpath meets the carriageway it crosses, and which way the road runs there.
-    let crossing = map.path_crossing_point(from, to, control).and_then(|(road, at)| {
-        let road = map.get(road)?;
-        let (point, _, tangent) = road.points().project_segment_dir(at.z(0.0));
-        Some((point, tangent.xy().try_normalize()?, road.width))
-    });
-    state.crossing = crossing.is_some();
+    // Where the footpath meets each carriageway it crosses, and which way the road runs there.
+    let mut budget = simulation::map::MAX_WATER_BATCH_WORK;
+    let crossings: Vec<_> = map
+        .path_crossings(from, to, control, &mut budget)
+        .ok()
+        .flatten()
+        .map_or_else(Vec::new, |crossings| crossings.roads)
+        .into_iter()
+        .filter_map(|(road, at)| {
+            let road = map.get(road)?;
+            let (point, _, tangent) = road.points().project_segment_dir(at.z(0.0));
+            Some((point, tangent.xy().try_normalize()?, road.width))
+        })
+        .collect();
+    state.crossing = !crossings.is_empty();
     drop(map);
     let preview = command.preview(sim);
     state.quoted_cost = preview.as_ref().ok().map(|preview| preview.cost);
@@ -206,7 +214,7 @@ pub(crate) fn update(sim: &Simulation, uiw: &UiWorld) {
     } else if a.distance2(b) > 0.01 {
         draw.line(a.up(0.25), b.up(0.25), 3.0).color(color.a(0.55));
     }
-    if let Some((at, tangent, width)) = crossing {
+    for (at, tangent, width) in crossings {
         // Zebra stripes across the carriageway, along the footpath.
         let along = (b - a).xy().try_normalize().unwrap_or(Vec2::Y);
         for stripe in -2..=2 {

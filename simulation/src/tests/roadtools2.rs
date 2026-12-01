@@ -175,6 +175,41 @@ mod road_options {
         assert_eq!(kinds(&loaded, road), kinds(&sim, road));
     }
 
+    /// The offsets a pattern reports are where the committed lanes lie, along the road's left.
+    #[test]
+    fn lane_offsets_match_the_lanes_that_get_built() {
+        let (mut sim, road) = fixture();
+        let builder = LanePatternBuilder::new()
+            .parking_sides(RoadSides::Left)
+            .sidewalk_sides(RoadSides::Right);
+        let (command, _) = preview(&sim, road, builder).unwrap();
+        sim.apply_commands([&command]);
+        assert_eq!(sim.read::<CommandOutcomes>().accepted, [0]);
+        let map = sim.map();
+        let road = &map.roads()[road];
+        let pattern = road.pattern(map.lanes());
+        // The fixture road is straight, so the same side of it holds all along.
+        let (_, along) = road.interfaced_points().point_dir_along(150.0);
+        let left = -along.xy().normalize().perpendicular();
+        let offsets: Vec<_> = pattern.lane_offsets().collect();
+        assert_eq!(offsets.len(), road.lanes_iter().count());
+        for ((kind, offset), (lane, lane_kind)) in offsets.into_iter().zip(road.lanes_iter()) {
+            assert_eq!(kind, lane_kind);
+            let middle = map.lanes()[lane].points.point_along(150.0);
+            let measured = (middle - road.interfaced_points().project(middle))
+                .xy()
+                .dot(left);
+            assert!(
+                (measured - offset).abs() < 0.01,
+                "{kind:?}: {measured} against {offset}"
+            );
+        }
+        // The right-hand sidewalk is the first lane, on the right of travel: a negative offset.
+        let (kind, offset) = pattern.lane_offsets().next().unwrap();
+        assert_eq!(kind, LaneKind::Walking);
+        assert!(offset < 0.0);
+    }
+
     #[test]
     fn options_apply_per_side() {
         let (mut sim, road) = fixture();
@@ -270,6 +305,33 @@ mod road_options_in_play {
         assert_eq!(sim.hashes(), replayed.hashes());
     }
 
+    /// Laying frontage out again on owned land is paid for when the edit is prepared.
+    #[test]
+    fn a_curb_edit_on_owned_land_reserves_its_frontage_work() {
+        use crate::map::road_edit::{prepare_upgrade, road_edit_stamp, RoadUpgrade};
+        use crate::world_command::PrepareBudget;
+
+        let work = |sim: &Simulation, road, builder: LanePatternBuilder| {
+            let mut budget = PrepareBudget::for_preview(4_194_304);
+            let expected = road_edit_stamp(sim, road, &mut budget).unwrap();
+            prepare_upgrade(
+                sim,
+                road,
+                expected,
+                &RoadUpgrade::Replace(builder.build()),
+                &mut budget,
+            )
+            .unwrap()
+            .curb_frontage_work()
+        };
+        let (sim, road) = tiled();
+        let reserved = work(&sim, road, LanePatternBuilder::new().parking(false));
+        assert!(reserved.is_some_and(|work| work > 0), "{reserved:?}");
+        // With no sidewalk left there is no frontage to lay out.
+        let none = work(&sim, road, LanePatternBuilder::new().sidewalks(false));
+        assert_eq!(none, Some(0));
+    }
+
     #[test]
     fn sidewalks_drop_their_frontage_and_come_back() {
         let (mut sim, road) = tiled();
@@ -301,6 +363,95 @@ mod road_options_in_play {
                 vec![Driving, Parking, Walking],
                 vec![Driving, Parking, Walking]
             ]
+        );
+    }
+
+    /// A walker whose route runs along a sidewalk the edit keeps but moves.
+    #[test]
+    fn a_walker_routed_along_a_retained_sidewalk_blocks_the_edit() {
+        use crate::map::{PathKind, RoadID};
+        use crate::map_dynamic::Itinerary;
+        use crate::transportation::{put_pedestrian_in_transport_grid, Location, TransportGrid};
+        use prototypes::Tick;
+
+        let (mut sim, road): (Simulation, RoadID) = fixture();
+        let house = {
+            let lot = sim.map().lots().keys().next().unwrap();
+            let house = sim.map_mut().build_house(lot).unwrap();
+            sim.write::<crate::map_dynamic::BuildingInfos>()
+                .insert(house);
+            crate::souls::residence::on_house_built(&sim, house);
+            house
+        };
+        let (start, destination) = {
+            let map = sim.map();
+            let lane = map.roads()[road]
+                .lanes_iter()
+                .find(|&(_, kind)| kind == LaneKind::Walking)
+                .unwrap()
+                .0;
+            let points = &map.lanes()[lane].points;
+            (points.point_along(80.0), points.point_along(160.0))
+        };
+        let walk = Itinerary::route(Tick(0), start, destination, &sim.map(), PathKind::Pedestrian)
+            .expect("a walking route along the sidewalk");
+        let walker = crate::souls::human::spawn_human(&mut sim, house).unwrap();
+        let collider = put_pedestrian_in_transport_grid(&mut sim.write::<TransportGrid>(), start);
+        sim.world.edit_human(walker, |human| {
+            human.location = Location::Outside;
+            human.trans.pos = start;
+            human.it = walk;
+            human.collider = Some(collider);
+        });
+        // Dropping the parking moves the sidewalks, which stay.
+        assert_eq!(
+            preview(&sim, road, LanePatternBuilder::new().parking(false)).err(),
+            Some(Rejection::BusyConflict)
+        );
+    }
+
+    /// A car on its way to a bay the edit leaves in place but lays out again.
+    #[test]
+    fn a_car_heading_for_a_retained_bay_blocks_the_edit() {
+        use crate::map::RoadSide;
+        use crate::map_dynamic::ParkingManagement;
+        use crate::transportation::VehicleKind;
+
+        let (mut sim, road) = fixture();
+        // Sidewalks on the right only; the edit to come moves the left bays by a sidewalk's width.
+        let (command, _) = preview(
+            &sim,
+            road,
+            LanePatternBuilder::new().sidewalk_sides(RoadSides::Right),
+        )
+        .unwrap();
+        sim.apply_commands([&command]);
+        assert_eq!(sim.read::<CommandOutcomes>().accepted, [0]);
+        let to_left = LanePatternBuilder::new().sidewalk_sides(RoadSides::Left);
+        assert!(preview(&sim, road, to_left).is_ok());
+
+        let (spot, bay) = {
+            let map = sim.map();
+            let spot = sim
+                .write::<ParkingManagement>()
+                .reserve_near(vec3(300.0, 206.0, 0.0), &map)
+                .unwrap();
+            let lane = map.roads()[road].parking_on(RoadSide::Left).unwrap();
+            assert_eq!(spot.get(&map.parking).unwrap().parent, lane);
+            let bay = spot.get(&map.parking).unwrap().trans;
+            (spot, bay)
+        };
+        // Far from the road: only the booked bay ties the car to it.
+        let car = spawn_driving_vehicle(
+            &mut sim,
+            VehicleKind::Car,
+            Transform::new_dir(vec3(150.0, 120.0, 0.0), vec3(1.0, 0.0, 0.0)),
+        )
+        .unwrap();
+        sim.world.vehicles[car].begin_parking(bay, spot);
+        assert_eq!(
+            preview(&sim, road, to_left).err(),
+            Some(Rejection::BusyConflict)
         );
     }
 
@@ -378,6 +529,91 @@ mod road_options_with_buildings {
             }
             Err(reason) => assert_eq!(reason, Rejection::BuildingOverlap),
         }
+    }
+}
+
+mod road_options_beside_roads {
+    use super::road_options::{fixture, preview};
+    use crate::map::{LanePatternBuilder, MapProject, ProjectFilter, ProjectKind, RoadID, RoadSides};
+    use crate::world_command::{CommandOutcomes, Rejection, WorldCommand};
+    use crate::Simulation;
+    use geom::{vec2, vec3};
+
+    fn narrow() -> LanePatternBuilder {
+        LanePatternBuilder::new().parking(false).sidewalks(false)
+    }
+
+    /// A narrow road, and a narrow road from its end that swings away and comes back beside it.
+    fn road_and_a_loop_back() -> (Simulation, RoadID) {
+        super::super::init_test_simulation();
+        let mut sim = Simulation::new_authored_flat(2, 6042).unwrap();
+        sim.apply_commands([&WorldCommand::MapMakeConnection {
+            from: MapProject::ground(vec3(100.0, 200.0, 0.0)),
+            to: MapProject::ground(vec3(300.0, 200.0, 0.0)),
+            inter: None,
+            pat: narrow().build(),
+        }]);
+        let road = sim.map().roads().keys().next().unwrap();
+        let end = sim.map().roads()[road].dst;
+        let from = MapProject {
+            pos: sim.map().get(end).unwrap().pos,
+            kind: ProjectKind::Intersection(end),
+        };
+        sim.apply_commands([&WorldCommand::MapMakeConnection {
+            from,
+            to: MapProject::ground(vec3(184.0, 213.0, 0.0)),
+            inter: Some(vec2(318.0, 223.0)),
+            pat: narrow().build(),
+        }]);
+        assert_eq!(sim.read::<CommandOutcomes>().accepted, [0]);
+        assert!(sim.map().get(road).is_some());
+        (sim, road)
+    }
+
+    /// The road that meets this one at a junction is not exempt from a widening beyond it.
+    #[test]
+    fn widening_into_a_road_that_loops_back_is_refused() {
+        let (sim, road) = road_and_a_loop_back();
+        assert_eq!(
+            preview(&sim, road, LanePatternBuilder::new()).err(),
+            Some(Rejection::RoadOverlap)
+        );
+    }
+
+    #[test]
+    fn a_widening_that_stays_clear_of_the_loop_is_accepted() {
+        let (sim, road) = road_and_a_loop_back();
+        let one_lane = LanePatternBuilder::new()
+            .sidewalks(false)
+            .parking_sides(RoadSides::Right);
+        assert!(preview(&sim, road, one_lane).is_ok());
+    }
+
+    /// Next to a junction two roads overlap by construction, and widening one is no exception.
+    #[test]
+    fn widening_a_road_at_its_junction_is_not_an_overlap() {
+        let (mut sim, _) = fixture();
+        let onto = sim
+            .map()
+            .project(vec3(300.0, 200.0, 0.0), 2.0, ProjectFilter::ROAD);
+        sim.apply_commands([&WorldCommand::MapMakeConnection {
+            from: MapProject::ground(vec3(300.0, 20.0, 0.0)),
+            to: onto,
+            inter: None,
+            pat: narrow().build(),
+        }]);
+        assert_eq!(sim.read::<CommandOutcomes>().accepted, [0]);
+        let stem = {
+            let map = sim.map();
+            map.roads()
+                .values()
+                .find(|road| {
+                    road.points().first().y < 100.0 || road.points().last().y < 100.0
+                })
+                .expect("the stem")
+                .id
+        };
+        assert!(preview(&sim, stem, LanePatternBuilder::new()).is_ok());
     }
 }
 
@@ -497,23 +733,82 @@ mod crossings {
         );
     }
 
-    #[test]
-    fn crossing_two_roads_at_once_is_still_refused() {
-        let (mut sim, _) = fixture();
+    fn second_road(sim: &mut Simulation, y: f32) {
         sim.apply_commands([&WorldCommand::MapMakeConnection {
-            from: crate::map::MapProject::ground(geom::vec3(100.0, 250.0, 0.0)),
-            to: crate::map::MapProject::ground(geom::vec3(500.0, 250.0, 0.0)),
+            from: crate::map::MapProject::ground(geom::vec3(100.0, y, 0.0)),
+            to: crate::map::MapProject::ground(geom::vec3(500.0, y, 0.0)),
             inter: None,
             pat: crate::map::LanePatternBuilder::new().build(),
         }]);
         assert_eq!(sim.read::<CommandOutcomes>().accepted, [0]);
+    }
+
+    #[test]
+    fn a_footpath_across_a_dual_carriageway_crosses_both_roads() {
+        let (mut sim, _) = fixture();
+        second_road(&mut sim, 250.0);
         let command = path(&sim, (30_000, 17_000), (30_000, 28_000));
+        assert!(
+            command.preview(&sim).is_ok(),
+            "{:?}",
+            command.preview(&sim).err()
+        );
+        sim.apply_commands([&command]);
+        assert_eq!(
+            sim.read::<CommandOutcomes>().accepted,
+            [0],
+            "{:?}",
+            sim.read::<CommandOutcomes>().last
+        );
+        let paths = crossing_paths(&sim);
+        assert_eq!(paths.len(), 3, "a stretch before, between and after");
+        let map = sim.map();
+        // Both carriageways are split.
+        assert_eq!(map.roads().values().filter(|r| !r.is_walking_path()).count(), 4);
+        // Walkers get from the first stretch to the last, over both crosswalks.
+        let lane_of = |path: RoadID| map.roads()[path].lanes_iter().next().unwrap().0;
+        let ends: Vec<_> = paths
+            .iter()
+            .map(|&path| {
+                let points = &map.lanes()[lane_of(path)].points;
+                (path, points.first().y.min(points.last().y))
+            })
+            .collect();
+        let first = ends.iter().min_by(|a, b| a.1.total_cmp(&b.1)).unwrap().0;
+        let last = ends.iter().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap().0;
+        let walk = |from, to| {
+            PathKind::Pedestrian.path(
+                &map,
+                Tick(0),
+                Traversable::new(TraverseKind::Lane(from), TraverseDirection::Backward),
+                to,
+            )
+        };
+        assert!(walk(lane_of(first), lane_of(last)).is_some());
+        assert!(walk(lane_of(last), lane_of(first)).is_some());
+    }
+
+    #[test]
+    fn a_footpath_over_more_roads_than_it_may_cross_is_refused() {
+        let (mut sim, _) = fixture();
+        for y in [250.0, 300.0, 350.0] {
+            second_road(&mut sim, y);
+        }
+        let command = path(&sim, (30_000, 17_000), (30_000, 38_000));
         assert!(matches!(
             command.preview(&sim),
             Err(Rejection::WaterConnection(
                 crate::map::ConnectionError::PathOverlapsRoad
             ))
         ));
+    }
+
+    #[test]
+    fn a_footpath_along_a_road_is_still_refused() {
+        let (sim, _) = fixture();
+        // Runs beside the carriageway, inside its sidewalk.
+        let command = path(&sim, (20_000, 20_800), (40_000, 20_800));
+        assert!(command.preview(&sim).is_err());
     }
 }
 
@@ -660,7 +955,7 @@ mod crossing_limits {
     use super::road_options::{fixture, preview};
     use crate::map::{ConnectionError, LanePatternBuilder, RoadSides};
     use crate::transportation::{spawn_driving_vehicle, VehicleKind};
-    use crate::world_command::{CommandOutcomes, Rejection};
+    use crate::world_command::{CommandOutcomes, Rejection, WorldCommand};
     use geom::Transform;
 
     #[test]
@@ -695,6 +990,105 @@ mod crossing_limits {
                 ConnectionError::PathOverlapsRoad
             ))
         );
+    }
+
+    /// Crossing detection checks the footpath is on the map before it samples anything, and pays
+    /// for the work it does.
+    #[test]
+    fn crossing_detection_validates_first_and_is_paid_for() {
+        let (sim, _) = fixture();
+        let map = sim.map();
+        let from = map.pick_path_ground(30_000, 17_000).unwrap();
+        let to = map.pick_path_ground(30_000, 23_000).unwrap();
+        // A control point far off the map is refused outright, however little there is to spend.
+        let off_map = Some([i32::MAX / 4, 0]);
+        let result = map.path_crossings(from, to, off_map, &mut 0);
+        assert_eq!(result.err(), Some(ConnectionError::OutOfBounds));
+        // On the map, the samples have to be paid for.
+        let result = map.path_crossings(from, to, None, &mut 0);
+        assert_eq!(result.err(), Some(ConnectionError::WorkLimit));
+        let mut remaining = 1_000_000;
+        let crossings = map
+            .path_crossings(from, to, None, &mut remaining)
+            .unwrap()
+            .expect("the footpath crosses the road");
+        assert!(remaining < 1_000_000);
+        assert_eq!(crossings.roads.len(), 1);
+        assert_eq!(crossings.legs.len(), 2);
+    }
+
+    /// A footpath may join the remaining curb of a road that has a sidewalk on one side only.
+    #[test]
+    fn a_footpath_joins_the_remaining_curb_of_a_one_sidewalk_road() {
+        use crate::map::{
+            PathKind, Pathfinder, RoadSide, Traversable, TraverseDirection, TraverseKind,
+        };
+        use prototypes::Tick;
+
+        let (mut sim, road) = fixture();
+        let (upgrade, _) = preview(
+            &sim,
+            road,
+            LanePatternBuilder::new().sidewalk_sides(RoadSides::Right),
+        )
+        .unwrap();
+        sim.apply_commands([&upgrade]);
+        assert_eq!(sim.read::<CommandOutcomes>().accepted, [0]);
+        let command = {
+            let map = sim.map();
+            let curb = map
+                .pick_path_sidewalk(road, RoadSide::Right, 20_000)
+                .expect("the remaining curb is pickable");
+            let lane = map.roads()[road].sidewalk_on(RoadSide::Right).unwrap();
+            let at = map.lanes()[lane].points.point_along(200.0);
+            let away = if at.y < 200.0 { -25.0 } else { 25.0 };
+            WorldCommand::MapMakeWalkingPath {
+                from: map
+                    .pick_path_ground((at.x * 100.0) as i32, ((at.y + away) * 100.0) as i32)
+                    .unwrap(),
+                to: curb,
+                control: None,
+            }
+        };
+        assert!(
+            command.preview(&sim).is_ok(),
+            "{:?}",
+            command.preview(&sim).err()
+        );
+        sim.apply_commands([&command]);
+        assert_eq!(
+            sim.read::<CommandOutcomes>().accepted,
+            [0],
+            "{:?}",
+            sim.read::<CommandOutcomes>().last
+        );
+        // The carriageway is split in two, each half keeps its sidewalk, and the footpath joins both.
+        let map = sim.map();
+        let halves: Vec<_> = map
+            .roads()
+            .values()
+            .filter(|road| !road.is_walking_path())
+            .collect();
+        assert_eq!(halves.len(), 2);
+        assert!(halves
+            .iter()
+            .all(|road| road.sidewalk_on(RoadSide::Right).is_some()
+                && road.sidewalk_on(RoadSide::Left).is_none()));
+        let footpath = map.roads().values().find(|road| road.is_walking_path()).unwrap();
+        let lane_of = |road: &crate::map::Road| road.lanes_iter().next().unwrap().0;
+        for half in halves {
+            let sidewalk = half.sidewalk_on(RoadSide::Right).unwrap();
+            let walk = |from, to| {
+                PathKind::Pedestrian.path(
+                    &map,
+                    Tick(0),
+                    Traversable::new(TraverseKind::Lane(from), TraverseDirection::Backward),
+                    to,
+                )
+            };
+            assert!(walk(lane_of(footpath), sidewalk).is_some());
+            assert!(walk(sidewalk, lane_of(footpath)).is_some());
+        }
     }
 
     #[test]
@@ -754,13 +1148,62 @@ mod crossing_on_owned_land {
             assert_eq!(outcomes.accepted, [0], "{:?}", outcomes.last);
         }
         assert_eq!(crossing_paths(&sim).len(), 2);
-        assert!(preview.road.is_some());
+        let road = preview.road.as_ref().expect("a deck to draw");
+        // Both stretches see the same junction outlines; the preview lists each once.
+        assert!(!road.junctions.is_empty());
+        for (index, outline) in road.junctions.iter().enumerate() {
+            assert!(road.junctions[index + 1..].iter().all(|other| other != outline));
+        }
         let replay = sim.read::<Replay>().clone();
         let (mut replayed, mut loader) = Simulation::try_from_replay(replay).unwrap();
         assert!(loader.advance_tick(&mut replayed, &mut Simulation::schedule()));
         assert_eq!(sim.hashes(), replayed.hashes());
         let loaded: Simulation = Bincode::decode(&Bincode::encode(&sim).unwrap()).unwrap();
         assert_eq!(crossing_paths(&loaded).len(), 2);
+        assert_eq!(loaded.hashes().get("map"), sim.hashes().get("map"));
+    }
+}
+
+mod crossing_two_roads_on_owned_land {
+    use super::crossings::{crossing_paths, path};
+    use super::road_options_in_play::tiled;
+    use crate::map::{LanePatternBuilder, MapProject};
+    use crate::world_command::CommandOutcomes;
+    use crate::{Replay, Simulation};
+    use common::saveload::{Bincode, Encoder};
+    use geom::vec3;
+
+    #[test]
+    fn a_dual_carriageway_crossing_replays_and_reloads_identically() {
+        let (mut sim, _) = tiled();
+        sim.apply_commands([&crate::world_command::WorldCommand::MapMakeConnection {
+            from: MapProject::ground(vec3(4200., 3760., 0.)),
+            to: MapProject::ground(vec3(4500., 3760., 0.)),
+            inter: None,
+            pat: LanePatternBuilder::default().build(),
+        }]);
+        assert_eq!(sim.read::<CommandOutcomes>().accepted, [0]);
+        let command = path(&sim, (435_000, 365_000), (435_000, 380_000));
+        let preview = command
+            .preview(&sim)
+            .expect("a crossing of both roads previews on owned land");
+        // The junction outlines of the stretches are listed once each.
+        let junctions = &preview.road.as_ref().expect("a deck to draw").junctions;
+        for (index, outline) in junctions.iter().enumerate() {
+            assert!(junctions[index + 1..].iter().all(|other| other != outline));
+        }
+        sim.apply_commands([&command]);
+        {
+            let outcomes = sim.read::<CommandOutcomes>();
+            assert_eq!(outcomes.accepted, [0], "{:?}", outcomes.last);
+        }
+        assert_eq!(crossing_paths(&sim).len(), 3);
+        let replay = sim.read::<Replay>().clone();
+        let (mut replayed, mut loader) = Simulation::try_from_replay(replay).unwrap();
+        assert!(loader.advance_tick(&mut replayed, &mut Simulation::schedule()));
+        assert_eq!(sim.hashes(), replayed.hashes());
+        let loaded: Simulation = Bincode::decode(&Bincode::encode(&sim).unwrap()).unwrap();
+        assert_eq!(crossing_paths(&loaded).len(), 3);
         assert_eq!(loaded.hashes().get("map"), sim.hashes().get("map"));
     }
 }
@@ -773,7 +1216,7 @@ mod junction_attachment {
     };
     use crate::world_command::{CommandOutcomes, Rejection, WorldCommand};
     use common::saveload::{Bincode, Encoder};
-    use geom::vec3;
+    use geom::{vec2, vec3};
     use prototypes::Tick;
 
     fn t_junction() -> (crate::Simulation, crate::map::IntersectionID) {
@@ -876,6 +1319,143 @@ mod junction_attachment {
         assert_eq!(loaded.map().get(joint).unwrap().roads.len(), 4);
     }
 
+    fn attachment(sim: &crate::Simulation, joint: crate::map::IntersectionID) -> PathEndpoint {
+        let map = sim.map();
+        let pos = map.get(joint).unwrap().pos;
+        map.pick_path_attachment(ProjectKind::Intersection(joint), pos)
+            .expect("a junction takes footpaths")
+    }
+
+    fn build(sim: &mut crate::Simulation, from: (i32, i32), to: PathEndpoint) {
+        let command = WorldCommand::MapMakeWalkingPath {
+            from: sim.map().pick_path_ground(from.0, from.1).unwrap(),
+            to,
+            control: None,
+        };
+        assert!(
+            command.preview(sim).is_ok(),
+            "{from:?}: {:?}",
+            command.preview(sim).err()
+        );
+        sim.apply_commands([&command]);
+        let outcomes = sim.read::<CommandOutcomes>();
+        assert_eq!(outcomes.accepted, [0], "{:?}", outcomes.last);
+    }
+
+    /// Two carriageways meeting at a bend, and nothing else.
+    fn two_arm_junction() -> (super::TestCtx, crate::map::IntersectionID) {
+        let ctx = super::TestCtx::new();
+        ctx.build_roads(&[
+            vec3(100.0, 200.0, 0.0),
+            vec3(500.0, 200.0, 0.0),
+            vec3(700.0, 400.0, 0.0),
+        ]);
+        let joint = {
+            let map = ctx.g.map();
+            let joint = map
+                .intersections()
+                .values()
+                .find(|joint| joint.pos.xy().distance(vec2(500.0, 200.0)) < 1.0)
+                .expect("the bend")
+                .id;
+            assert_eq!(map.get(joint).unwrap().roads.len(), 2);
+            drop(map);
+            joint
+        };
+        (ctx, joint)
+    }
+
+    /// A second footpath on the other side of a two-arm junction turns it into a crossing.
+    #[test]
+    fn a_second_footpath_attaches_opposite_the_first_at_a_two_arm_junction() {
+        let (mut ctx, joint) = two_arm_junction();
+        let sim = &mut ctx.g;
+        let to = attachment(sim, joint);
+        build(sim, (47_750, 23_900), to);
+        let to = attachment(sim, joint);
+        build(sim, (50_000, 15_500), to);
+        let map = sim.map();
+        let junction = map.get(joint).unwrap();
+        assert_eq!(junction.roads.len(), 4);
+        assert_eq!(
+            junction
+                .turns()
+                .filter(|turn| turn.kind == TurnKind::Crosswalk)
+                .count(),
+            2
+        );
+        // Walkers get from either footpath to the other, over the crosswalks.
+        let paths: Vec<_> = junction
+            .roads
+            .iter()
+            .filter(|&&road| map.roads()[road].is_walking_path())
+            .map(|&road| map.roads()[road].lanes_iter().next().unwrap().0)
+            .collect();
+        assert_eq!(paths.len(), 2);
+        let walk = |from, to| {
+            PathKind::Pedestrian.path(
+                &map,
+                Tick(0),
+                Traversable::new(TraverseKind::Lane(from), TraverseDirection::Backward),
+                to,
+            )
+        };
+        assert!(walk(paths[0], paths[1]).is_some() && walk(paths[1], paths[0]).is_some());
+    }
+
+    /// A footpath beside a corner of a junction joins the sidewalks of that corner, not those
+    /// across the carriageways.
+    #[test]
+    fn a_footpath_at_a_junction_never_cuts_across_traffic() {
+        use geom::Segment;
+
+        let (mut sim, joint) = t_junction();
+        let to = attachment(&sim, joint);
+        build(&mut sim, (34_000, 16_000), to);
+        let map = sim.map();
+        let junction = map.get(joint).unwrap();
+        let path = junction
+            .roads
+            .iter()
+            .copied()
+            .find(|&road| map.roads()[road].is_walking_path())
+            .unwrap();
+        let corners: Vec<_> = junction
+            .turns()
+            .filter(|turn| {
+                turn.kind == TurnKind::WalkingCorner
+                    && [turn.id.src, turn.id.dst]
+                        .iter()
+                        .any(|&lane| map.lanes()[lane].parent == path)
+            })
+            .collect();
+        // The corner is bounded by two carriageways: the footpath joins the sidewalk of each.
+        assert_eq!(corners.len(), 2);
+        let driving: Vec<_> = junction
+            .turns()
+            .filter(|turn| turn.kind == TurnKind::Driving)
+            .collect();
+        assert!(!driving.is_empty());
+        for corner in corners {
+            for turn in &driving {
+                for walk in corner.points.segments() {
+                    for drive in turn.points.segments() {
+                        let (walk, drive) = (
+                            Segment::new(walk.src.xy(), walk.dst.xy()),
+                            Segment::new(drive.src.xy(), drive.dst.xy()),
+                        );
+                        assert!(
+                            walk.intersection_point(&drive).is_none(),
+                            "{:?} crosses {:?}",
+                            corner.id,
+                            turn.id
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_stale_junction_refuses_footpaths() {
         let (sim, joint) = t_junction();
@@ -948,6 +1528,38 @@ mod curb_sides {
             .build()
             .with_curbs(RoadSides::None, RoadSides::None)
             .is_none());
+    }
+
+    /// Parking goes beside a driving lane, whichever way the one-way road is turned.
+    #[test]
+    fn a_reversed_one_way_road_can_park_on_its_driving_side() {
+        use crate::map::LaneKind::{Driving, Parking, Walking};
+        let forward = LanePatternBuilder::new().one_way(true).parking(false).build();
+        let mut reversed = forward.clone();
+        std::mem::swap(&mut reversed.lanes_forward, &mut reversed.lanes_backward);
+        assert_eq!(
+            reversed.lanes_backward.iter().map(|l| l.0).collect::<Vec<_>>(),
+            [Driving, Walking]
+        );
+        // Facing the other way, the traffic is on the left.
+        assert_eq!(reversed.curb_sides(), (RoadSides::None, RoadSides::Both));
+        assert!(reversed.allows_curb_parking(RoadSides::Left));
+        assert!(!reversed.allows_curb_parking(RoadSides::Right));
+        assert!(!reversed.allows_curb_parking(RoadSides::Both));
+        assert!(forward.allows_curb_parking(RoadSides::Right));
+        assert!(!forward.allows_curb_parking(RoadSides::Left));
+        assert!(forward.allows_curb_parking(RoadSides::None));
+        // Parking comes back where the pattern allows it, and only there.
+        let parked = reversed.with_curbs(RoadSides::Left, RoadSides::Both).unwrap();
+        assert_eq!(
+            parked.lanes_backward.iter().map(|l| l.0).collect::<Vec<_>>(),
+            [Driving, Parking, Walking]
+        );
+        assert!(reversed.with_curbs(RoadSides::Right, RoadSides::Both).is_none());
+        let two_way = LanePatternBuilder::new().build();
+        for sides in ALL {
+            assert!(two_way.allows_curb_parking(sides));
+        }
     }
 
     #[test]
