@@ -813,7 +813,20 @@ pub(crate) fn command_message(command: &str, reason: Rejection) -> std::borrow::
         (_, InvalidTrain) => "Train cannot be placed here",
         (_, CostOverflow) => "Construction cost is too large",
         (_, InsufficientFunds) => "Not enough money",
-        (_, MutationFailed) => "The map change could not be applied",
+        (
+            _,
+            MutationFailed
+            | UnknownDistrict
+            | DistrictRemoving
+            | BadDistrictName
+            | BadDistrictColor
+            | DistrictPolicyOutOfRange
+            | PolicyNotActive
+            | DistrictIdExhausted
+            | DistrictWorkLimit
+            | DistrictCellUnowned(_)
+            | DistrictOutOfMap(_),
+        ) => "The map change could not be applied",
         (_, TransitNotImplemented) => "Transit editing is unavailable",
         (_, UnexpectedInit) => "Init is available only when creating a world",
         (_, InvalidInitOptions) => "Invalid world options",
