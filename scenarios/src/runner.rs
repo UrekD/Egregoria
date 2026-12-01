@@ -385,6 +385,14 @@ impl ScenarioCtx {
         self.run_ticks_observed(n, |_| {});
     }
 
+    /// Milliseconds the latest tick spent in one scheduled system, if it ran.
+    pub(crate) fn latest_system_ms(&self, name: &str) -> Option<f32> {
+        self.sched
+            .latest_samples()
+            .find(|(system, _)| *system == name)
+            .map(|(_, ms)| ms)
+    }
+
     pub(crate) fn run_ticks_observed(
         &mut self,
         n: u64,
@@ -428,7 +436,14 @@ impl ScenarioCtx {
             self.run_ticks(1);
             let mut total = 0.0;
             for (name, ms) in self.sched.latest_samples().filter(|(name, _)| {
-                matches!(*name, "advance_fire_trips" | "events_update" | "demolition_update" | "dispatch_fire")
+                matches!(
+                    *name,
+                    "advance_fire_trips"
+                        | "events_update"
+                        | "demolition_update"
+                        | "dispatch_fire"
+                        | "closure_update"
+                )
             }) {
                 total += f64::from(ms);
                 let (sum, max) = phases.entry(name).or_insert((0.0, 0.0_f64));
