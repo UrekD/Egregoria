@@ -1181,7 +1181,14 @@ fn clear_references(
                     }
                 }
             }
-            cancel_trip(human_id, human, resources, &mut parking);
+            if collected_load_goes_on(human, includes) {
+                // The supplier is gone but its stock is aboard: only the route
+                // pointed there. The drive back and the unload stay on the stack.
+                human.router.cancel_route(&mut parking);
+                human.it = Itinerary::NONE;
+            } else {
+                cancel_trip(human_id, human, resources, &mut parking);
+            }
         }
     };
     if let Some(affected) = affected {
@@ -1215,6 +1222,22 @@ fn clear_references(
     for truck in returning_trucks {
         return_truck_to_depot(sim, truck);
     }
+}
+
+/// A freight driver whose truck has collected its load and whose remaining
+/// decisions (the drive to the depot and the unload) do not involve the
+/// removed buildings.
+fn collected_load_goes_on(human: &HumanEnt, includes: impl Fn(BuildingID) -> bool + Copy) -> bool {
+    matches!(
+        human.work.as_ref().map(|work| work.kind),
+        Some(WorkKind::Driver {
+            load: Some(token),
+            deliver_order: Some(destination),
+            ..
+        }) if !includes(destination)
+            && human.decision.kind.references_load(token)
+            && !human.decision.kind.references_any_building(includes)
+    )
 }
 
 fn truck_company(sim: &Simulation, truck: VehicleID) -> Option<CompanyID> {
@@ -1335,7 +1358,9 @@ fn return_truck_to_depot(sim: &mut Simulation, truck: VehicleID) {
         return; // Removing the company also removes its fleet.
     };
     let door = depot.door_pos;
-    let spot = sim.write::<ParkingManagement>().reserve_near(door, &map);
+    let spot =
+        sim.write::<ParkingManagement>()
+            .reserve_freight_curb(&map, Some(building), door, true);
     let Ok(spot) = spot else {
         drop(map);
         let replacement = spawn_truck_at_depot(sim, door);

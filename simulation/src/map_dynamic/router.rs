@@ -2409,6 +2409,24 @@ impl Router {
         Some(steps)
     }
 
+    /// The building a truck is on its way to.
+    fn freight_stop(
+        &self,
+        vehicle: VehicleID,
+        cars: &HopSlotMap<VehicleID, VehicleEnt>,
+    ) -> Option<BuildingID> {
+        match self.target_dest {
+            Some(Destination::Building(site))
+                if cars
+                    .get(vehicle)
+                    .is_some_and(|car| matches!(car.vehicle.kind, VehicleKind::Truck)) =>
+            {
+                Some(site)
+            }
+            _ => None,
+        }
+    }
+
     fn steps_to(
         &mut self,
         obj: Vec3,
@@ -2470,6 +2488,11 @@ impl Router {
                 parking
                     .reserve_near_radius(obj, map, NEAR_PARKING_RADIUS)
                     .or_else(|_| parking.reserve_near_radius(obj, map, PERSONAL_CAR_ACCESS_RADIUS))
+            } else if let Some(site) = self.freight_stop(car, cars) {
+                // A freight truck calling at a building uses one of the bays
+                // kept for it before it competes for the curb.
+                let own = self.trip_purpose == TripPurpose::FreightReturn;
+                parking.reserve_freight_curb(map, Some(site), obj, own)
             } else {
                 parking.reserve_near(obj, map)
             }

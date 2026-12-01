@@ -1,5 +1,8 @@
 use super::itinerary::RerouteFailures;
-use crate::map::{ Lane, LaneKind, Map, ParkingSpot, ParkingSpotID, ParkingSpots, RoadID};
+use crate::map::{
+    Building, BuildingID, BuildingKind, Lane, LaneKind, Map, ParkingSpot, ParkingSpotID,
+    ParkingSpots, RoadID,
+};
 use crate::souls::service_dispatch::ServiceCurbOwner;
 use common::saveload::{Bincode, Encoder};
 use common::AccessCmp;
@@ -9,6 +12,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::option::Option::None;
 
 pub(crate) const NEAR_PARKING_RADIUS: f32 = 100.0;
+
+/// A freight bay lies at most this far from the door of the building it
+/// serves. A lot can leave the door a good way from the street; the curb search
+/// a bay replaces had no limit and parked trucks hundreds of metres away.
+pub(crate) const BAY_RADIUS: f32 = 150.0;
+/// Bays one building can hold.
+const BAY_LIMIT: usize = 8;
+const BAY_SITE_LIMIT: usize = 65_536;
+/// Curb inspections a claim may spend looking for bays.
+const BAY_CLAIM_WORK: usize = 512;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[repr(transparent)]
@@ -28,6 +41,21 @@ pub struct ParkingManagement {
     pub(crate) reroute_failures: RerouteFailures,
     #[serde(skip)]
     search_observations: ParkingSearchObservations,
+    /// Curb bays kept for the trucks of a freight building, nearest its door
+    /// first. Saved after the service curb.
+    #[serde(skip)]
+    bays: BTreeMap<BuildingID, Vec<ParkingSpotID>>,
+    #[serde(skip)]
+    bay_owner: BTreeMap<ParkingSpotID, BuildingID>,
+    #[serde(skip)]
+    bay_stats: BayStats,
+}
+
+/// How freight trucks found their curb, since the game started.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BayStats {
+    pub bay: u64,
+    pub curb: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -94,6 +122,46 @@ impl ParkingManagement {
         self.is_unreserved(spot) && !self.is_masked(spot)
     }
 
+    /// Whether a vehicle that has no claim on the spot may take it. A curb
+    /// spot kept as a freight bay is for the trucks of its building.
+    pub(crate) fn is_curb_open(&self, spot: ParkingSpotID) -> bool {
+        self.is_spot_free(spot) && !self.bay_owner.contains_key(&spot)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bay_owner(&self, spot: ParkingSpotID) -> Option<BuildingID> {
+        self.bay_owner.get(&spot).copied()
+    }
+
+    pub(crate) fn bays_of(&self, building: BuildingID) -> &[ParkingSpotID] {
+        self.bays.get(&building).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn bay_stats(&self) -> BayStats {
+        self.bay_stats
+    }
+
+    /// The curb bays `building` holds for its trucks, and how many of them are free.
+    pub fn bay_summary(&self, building: BuildingID) -> (usize, usize) {
+        let bays = self.bays_of(building);
+        let free = bays.iter().filter(|&&spot| self.is_spot_free(spot)).count();
+        (bays.len(), free)
+    }
+
+    /// For each building that keeps bays: how many it holds and how many are free.
+    pub fn bay_report(&self) -> Vec<(BuildingID, usize, usize)> {
+        self.bays
+            .iter()
+            .map(|(&building, spots)| {
+                let free = spots
+                    .iter()
+                    .filter(|&&spot| self.is_spot_free(spot))
+                    .count();
+                (building, spots.len(), free)
+            })
+            .collect()
+    }
+
     pub(crate) fn is_masked(&self, spot: ParkingSpotID) -> bool {
         self.masked_spots.contains_key(&spot)
     }
@@ -104,16 +172,55 @@ impl ParkingManagement {
 
     pub(crate) fn save(&self, mut output: &mut dyn std::io::Write) -> std::io::Result<()> {
         Bincode::encode_writer(self, &mut output)?;
-        Bincode::encode_writer(&self.service_spots, output)
+        Bincode::encode_writer(&self.service_spots, &mut output)?;
+        // Appended last, and only when a building holds a bay: a game without
+        // freight bays saves what it always did.
+        if !self.bays.is_empty() {
+            Bincode::encode_writer(&self.bays, output)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn load(mut input: &[u8]) -> std::io::Result<Self> {
         let mut parking: Self = Bincode::decode_reader(&mut input)?;
         if !input.is_empty() {
-            parking.service_spots = Bincode::decode(input)?;
+            parking.service_spots = Bincode::decode_reader(&mut input)?;
             parking.tagged = true;
         }
+        if !input.is_empty() {
+            let bays: BTreeMap<BuildingID, Vec<ParkingSpotID>> =
+                Bincode::decode_reader(&mut input)?;
+            if !input.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "trailing parking data",
+                ));
+            }
+            parking.restore_bays(bays)?;
+        }
         Ok(parking)
+    }
+
+    fn restore_bays(
+        &mut self,
+        bays: BTreeMap<BuildingID, Vec<ParkingSpotID>>,
+    ) -> std::io::Result<()> {
+        let invalid = |what| std::io::Error::new(std::io::ErrorKind::InvalidData, what);
+        if bays.len() > BAY_SITE_LIMIT {
+            return Err(invalid("too many freight bay sites"));
+        }
+        for (&building, spots) in &bays {
+            if spots.is_empty() || spots.len() > BAY_LIMIT {
+                return Err(invalid("a building holds too many or no freight bays"));
+            }
+            for &spot in spots {
+                if self.bay_owner.insert(spot, building).is_some() {
+                    return Err(invalid("a curb spot is a bay twice"));
+                }
+            }
+        }
+        self.bays = bays;
+        Ok(())
     }
 
     pub(crate) fn restore_service_curb(
@@ -172,7 +279,7 @@ impl ParkingManagement {
     }
 
     pub(crate) fn reserve_exact(&mut self, spot: ParkingSpotID) -> Option<SpotReservation> {
-        (self.is_spot_free(spot) && self.reserved_spots.insert(spot))
+        (self.is_curb_open(spot) && self.reserved_spots.insert(spot))
             .then_some(SpotReservation(spot))
     }
 
@@ -181,6 +288,19 @@ impl ParkingManagement {
         map: &Map,
         near: Vec3,
         remaining: &mut usize,
+    ) -> (Vec<ParkingSpotID>, Vec<ParkingSpotID>) {
+        self.curb_candidates(map, near, remaining, false)
+    }
+
+    /// Curb spots around `near`, nearest first on each lane. `held` also lists
+    /// spots a vehicle holds; spots kept as bays, covered by a driveway or kept
+    /// for a service are never listed.
+    fn curb_candidates(
+        &self,
+        map: &Map,
+        near: Vec3,
+        remaining: &mut usize,
+        held: bool,
     ) -> (Vec<ParkingSpotID>, Vec<ParkingSpotID>) {
         use ordered_float::OrderedFloat;
         if *remaining == 0 {
@@ -236,9 +356,14 @@ impl ParkingManagement {
                 *remaining -= 1;
                 let bay = map.parking.get(spot).unwrap();
                 let distance = bay.trans.pos.distance2(near);
-                if distance <= radius.powi(2)
-                    && (bay.trans.pos.z - near.z).abs() < 4.0
-                    && self.is_spot_free(spot)
+                let available = if held {
+                    !self.is_masked(spot)
+                        && !self.service_spots.contains_key(&spot)
+                        && !self.bay_owner.contains_key(&spot)
+                } else {
+                    self.is_curb_open(spot)
+                };
+                if distance <= radius.powi(2) && (bay.trans.pos.z - near.z).abs() < 4.0 && available
                 {
                     let candidates = if distance <= NEAR_PARKING_RADIUS.powi(2) {
                         &mut curb
@@ -299,7 +424,7 @@ impl ParkingManagement {
             let Some(spot) = spots.random_spot(rng.wrapping_add(i_try)) else {
                 continue;
             };
-            if self.is_spot_free(spot) && self.reserved_spots.insert(spot) {
+            if self.is_curb_open(spot) && self.reserved_spots.insert(spot) {
                 return Some(SpotReservation(spot));
             }
         }
@@ -394,6 +519,7 @@ impl ParkingManagement {
                                 .is_some_and(|data| data.trans.pos.xy().distance2(near.xy()) <= max)
                         }) && !self.masked_spots.contains_key(&spot)
                             && !self.service_spots.contains_key(&spot)
+                            && !self.bay_owner.contains_key(&spot)
                             && self.reserved_spots.insert(spot)
                         {
                             if let Some(stats) = observation {
@@ -413,6 +539,204 @@ impl ParkingManagement {
             stats.exhausted = stats.exhausted.saturating_add(1);
         }
         Err(E::NoSpotFoundAfterSearch)
+    }
+}
+
+/// How many curb bays a building keeps for freight trucks: two for trucks
+/// calling there, which stay a while as their drivers walk to the door, and one
+/// for each of its own trucks that is back, up to three for a depot and two for
+/// a producer. A freight station keeps two. A building that sends and takes no
+/// road freight keeps none.
+pub(crate) fn freight_bays_wanted(kind: BuildingKind) -> usize {
+    match kind {
+        BuildingKind::GoodsCompany(id) => {
+            if prototypes::try_prototypes().is_none() {
+                return 0;
+            }
+            let Some(proto) = prototypes::try_prototype(id) else {
+                return 0;
+            };
+            let trucks = proto.n_trucks as usize;
+            if proto.storage.is_some() {
+                return trucks.min(3) + 2;
+            }
+            let takes_freight = proto
+                .recipe
+                .as_ref()
+                .is_some_and(|recipe| !recipe.consumption.is_empty());
+            match (trucks, takes_freight) {
+                (0, false) => 0,
+                (trucks, _) => trucks.min(2) + 2,
+            }
+        }
+        BuildingKind::RailFreightStation(_) => 2,
+        _ => 0,
+    }
+}
+
+/// Whether a truck on the road network can drive to the curb bay and out of it
+/// again: the bay's approach and the building's own road share a driving
+/// component. This is the check the freight planner makes for a door.
+fn truck_reaches_bay(map: &Map, site: &Building, spot: ParkingSpotID) -> bool {
+    let Some(connected) = site.connected_road.and_then(|road| map.get(road)) else {
+        return false;
+    };
+    let Some(component) = map
+        .parking_to_drive_pos(spot)
+        .and_then(|pos| map.nearest_lane(pos, LaneKind::Driving, None))
+        .and_then(|lane| map.driving_component(lane))
+    else {
+        return false;
+    };
+    connected
+        .lanes_iter()
+        .any(|(lane, _)| map.driving_component(lane) == Some(component))
+}
+
+impl ParkingManagement {
+    fn bay_usable(&self, map: &Map, spot: ParkingSpotID, door: Vec3) -> bool {
+        map.parking.get(spot).is_some_and(|bay| {
+            bay.trans.pos.distance(door) <= BAY_RADIUS && (bay.trans.pos.z - door.z).abs() < 4.0
+        }) && !self.is_masked(spot)
+            && !self.service_spots.contains_key(&spot)
+    }
+
+    /// Brings the bays of `building` to `wanted`: spots that no longer exist,
+    /// moved away, or were taken by a driveway or a service are given up, and
+    /// curb spots near the door that a truck can reach are claimed for the rest,
+    /// free ones first. A spot a car holds is claimed too and is the truck's once
+    /// the car leaves. Returns the bays the building holds now.
+    pub(crate) fn sync_bays(&mut self, map: &Map, building: BuildingID, wanted: usize) -> usize {
+        let Some(site) = map.get(building) else {
+            self.release_bays(building);
+            return 0;
+        };
+        let door = site.door_pos;
+        let wanted = wanted.min(BAY_LIMIT);
+        let held = self.bays.remove(&building).unwrap_or_default();
+        let (mut kept, given_up): (Vec<_>, Vec<_>) = held
+            .into_iter()
+            .partition(|&spot| self.bay_usable(map, spot, door));
+        for spot in given_up {
+            self.bay_owner.remove(&spot);
+        }
+        while kept.len() > wanted {
+            if let Some(spot) = kept.pop() {
+                self.bay_owner.remove(&spot);
+            }
+        }
+        if kept.len() < wanted {
+            let mut work = BAY_CLAIM_WORK;
+            // A spot a car holds is claimed too: the bay is the truck's once
+            // the car leaves, and a crowded curb never frees a spot near the
+            // door for anyone else.
+            let (curb, street) = self.curb_candidates(map, door, &mut work, true);
+            let mut candidates: Vec<_> = curb
+                .into_iter()
+                .chain(street)
+                .filter_map(|spot| {
+                    let bay = map.parking.get(spot)?;
+                    let distance = bay.trans.pos.distance(door);
+                    let own_road =
+                        map.lanes().get(bay.parent).map(|lane| lane.parent) == site.connected_road;
+                    // A spot that is free now serves at once; one a car holds may be
+                    // held for a day. Then nearest first, a little preferring the
+                    // building's own street.
+                    let score = distance + if own_road { 0.0 } else { 30.0 };
+                    (distance <= BAY_RADIUS).then_some((
+                        !self.is_spot_free(spot),
+                        ordered_float::OrderedFloat(score),
+                        spot,
+                    ))
+                })
+                .collect();
+            candidates.sort_unstable();
+            for (_, _, spot) in candidates {
+                if kept.len() == wanted {
+                    break;
+                }
+                if truck_reaches_bay(map, site, spot)
+                    && self.bay_owner.insert(spot, building).is_none()
+                {
+                    kept.push(spot);
+                }
+            }
+        }
+        let count = kept.len();
+        if count > 0 {
+            self.bays.insert(building, kept);
+        }
+        count
+    }
+
+    pub(crate) fn release_bays(&mut self, building: BuildingID) {
+        for spot in self.bays.remove(&building).unwrap_or_default() {
+            self.bay_owner.remove(&spot);
+        }
+    }
+
+    /// Gives up the bays of buildings that are gone or no longer need any.
+    pub(crate) fn prune_bays(&mut self, map: &Map) {
+        let stale: Vec<_> = self
+            .bays
+            .keys()
+            .copied()
+            .filter(|&building| {
+                map.get(building)
+                    .is_none_or(|site| freight_bays_wanted(site.kind) == 0)
+            })
+            .collect();
+        for building in stale {
+            self.release_bays(building);
+        }
+    }
+
+    /// A free bay of `building`. A truck of the building's own, coming home,
+    /// leaves the last free bay for a truck calling there.
+    pub(crate) fn reserve_bay(
+        &mut self,
+        map: &Map,
+        building: BuildingID,
+        own: bool,
+    ) -> Option<SpotReservation> {
+        let mut free =
+            self.bays.get(&building)?.iter().copied().filter(|&spot| {
+                self.is_spot_free(spot) && map.parking_to_drive_pos(spot).is_some()
+            });
+        let spot = free.next()?;
+        if own && free.next().is_none() {
+            return None;
+        }
+        self.reserved_spots
+            .insert(spot)
+            .then_some(SpotReservation(spot))
+    }
+
+    /// The curb for a freight truck that calls at `building`: one of its bays
+    /// when one is free, otherwise the nearest curb to `near`. `own` marks a
+    /// truck of the building itself.
+    pub(crate) fn reserve_freight_curb(
+        &mut self,
+        map: &Map,
+        building: Option<BuildingID>,
+        near: Vec3,
+        own: bool,
+    ) -> Result<SpotReservation, ParkingReserveError> {
+        if let Some(building) = building {
+            // A building that holds none yet (an older save, a curb that was
+            // full) claims what it can before its first truck looks.
+            if self.bays_of(building).is_empty() {
+                if let Some(site) = map.get(building) {
+                    self.sync_bays(map, building, freight_bays_wanted(site.kind));
+                }
+            }
+            if let Some(spot) = self.reserve_bay(map, building, own) {
+                self.bay_stats.bay += 1;
+                return Ok(spot);
+            }
+        }
+        self.bay_stats.curb += 1;
+        self.reserve_near(near, map)
     }
 }
 

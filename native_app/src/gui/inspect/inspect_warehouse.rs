@@ -11,7 +11,7 @@ use simulation::economy::{
     Market,
 };
 use simulation::map::{BuildingID, BuildingKind, Map};
-use simulation::map_dynamic::BuildingInfos;
+use simulation::map_dynamic::{BuildingInfos, ParkingManagement};
 use simulation::world_command::WorldCommand;
 use simulation::{Simulation, SoulID};
 use yakui::Vec2;
@@ -55,6 +55,15 @@ pub(crate) fn section(uiw: &UiWorld, sim: &Simulation, building: BuildingID) {
                 "Warehouse"
             } else {
                 "Stock and freight"
+            },
+        );
+        let (bays, free_bays) = sim.read::<ParkingManagement>().bay_summary(building);
+        textc(
+            on_secondary_container(),
+            if bays == 0 {
+                "No truck bay · trucks use the curb".to_string()
+            } else {
+                format!("{bays} truck bays · {free_bays} free")
             },
         );
         if let Some(storage) = storage {

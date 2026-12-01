@@ -19,7 +19,7 @@ use crate::map_dynamic::transit::elapsed_ticks;
 use crate::map_dynamic::{site_power_status, BuildingInfos, ElectricityFlow, NEAR_PARKING_RADIUS};
 use crate::souls::desire::WorkKind;
 use crate::transportation::Location;
-use crate::transportation::{spawn_parked_vehicle, spawn_truck_at_depot, VehicleKind};
+use crate::transportation::{spawn_parked_truck, spawn_truck_at_depot};
 use crate::utils::resources::Resources;
 use crate::world::{CompanyEnt, HumanID, HumanStorage, VehicleID};
 use crate::{ParCommandBuffer, SoulID, VehicleEnt};
@@ -186,13 +186,21 @@ pub fn company_soul(
     let height = b.height;
     drop(map);
 
+    {
+        // The curb is as free as it will ever be when a building opens.
+        let map = sim.map();
+        let wanted = crate::map_dynamic::freight_bays_wanted(BuildingKind::GoodsCompany(proto.id));
+        sim.write::<crate::map_dynamic::ParkingManagement>()
+            .sync_bays(&map, build_id, wanted);
+    }
+
     let mut trucks = vec![];
     if proto.storage.is_some()
         || (proto.id.is_growable() && sim.read::<CargoBook>().growable_freight)
     {
         trucks.extend((0..proto.n_trucks).map(|_| spawn_truck_at_depot(sim, door_pos)));
     } else if proto.kind == CompanyKind::Factory && !proto.id.is_growable() && proto.n_trucks > 0 {
-        trucks.push(spawn_parked_vehicle(sim, VehicleKind::Truck, door_pos)?);
+        trucks.push(spawn_parked_truck(sim, build_id, door_pos)?);
         trucks.extend((1..proto.n_trucks).map(|_| spawn_truck_at_depot(sim, door_pos)));
     }
 
@@ -509,7 +517,8 @@ struct FleetStaffing<'a> {
 }
 
 impl FleetStaffing<'_> {
-    /// Workers at the depot come first, then the nearest homes.
+    /// Workers at the depot come first, then whoever gets there soonest: a
+    /// car outpaces a walk of several times its length.
     fn driver_rank(
         &self,
         humans: &HumanStorage,
@@ -517,12 +526,12 @@ impl FleetStaffing<'_> {
         worker: HumanID,
     ) -> (bool, OrderedFloat<f32>, HumanID) {
         let human = &humans[worker];
-        let door = self.map.get(building).map(|b| b.door_pos);
-        let home = self.map.get(human.home.house).map(|b| b.door_pos);
-        let distance = door.zip(home).map_or(f32::MAX, |(a, b)| a.distance2(b));
+        let commute = self.map.get(building).map_or(f32::MAX, |b| {
+            human.commute_seconds(self.map, b.door_pos.xy())
+        });
         (
             human.location != Location::Building(building),
-            OrderedFloat(distance),
+            OrderedFloat(commute),
             worker,
         )
     }
@@ -573,8 +582,8 @@ impl FleetStaffing<'_> {
 }
 
 /// Pairs idle staff with trucks that have no driver. Staff at the depot are
-/// served first, then the nearest homes, then ID order. A parked truck whose
-/// driver is late goes to a worker who is already there.
+/// served first, then those with the shortest commute, then ID order. A parked
+/// truck whose driver is late goes to a worker who is already there.
 fn assign_fleet_drivers(
     company: &mut CompanyEnt,
     humans: &mut HumanStorage,

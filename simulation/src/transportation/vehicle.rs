@@ -1,5 +1,6 @@
 pub use pathpark_driveway::*;
 
+use crate::map::BuildingID;
 use crate::map_dynamic::{Itinerary, ParkingManagement, SpotReservation};
 use crate::transportation::{TransportGrid, TransportState, TransportationGroup, Transporter};
 use crate::utils::rand_provider::RandProvider;
@@ -220,6 +221,21 @@ pub fn spawn_parked_vehicle(
     drop((map, pm));
 
     spawn_parked_vehicle_with_spot(sim, kind, spot_id)
+}
+
+/// A truck parked at the curb of `building`: in one of its bays when one is free.
+pub(crate) fn spawn_parked_truck(
+    sim: &mut Simulation,
+    building: BuildingID,
+    near: Vec3,
+) -> Option<VehicleID> {
+    let spot = {
+        let map = sim.map();
+        sim.write::<ParkingManagement>()
+            .reserve_freight_curb(&map, Some(building), near, true)
+            .ok()?
+    };
+    spawn_parked_vehicle_with_spot(sim, VehicleKind::Truck, spot)
 }
 
 pub fn spawn_parked_vehicle_with_spot(
