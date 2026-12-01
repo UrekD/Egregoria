@@ -175,6 +175,29 @@ pub(super) fn transit_lines(uiworld: &UiWorld, opened: &mut bool) {
     }
 }
 
+fn bus_status_text(status: Option<BusLineStatus>, suspended: bool) -> Option<String> {
+    Some(match status {
+        Some(BusLineStatus::Delayed) => "Delayed".into(),
+        // Only a countdown that is still running is shown in minutes.
+        Some(BusLineStatus::Suspended {
+            retry_in_ticks: Some(ticks),
+        }) if ticks > 0 => {
+            let minutes = ticks.div_ceil(prototypes::TICKS_PER_MINUTE);
+            format!("Suspended — retrying in {minutes} min")
+        }
+        Some(BusLineStatus::Suspended {
+            retry_in_ticks: Some(_),
+        }) => "Suspended — retrying soon".into(),
+        Some(BusLineStatus::WaitingForBuses) => "Suspended — waiting for buses to clear".into(),
+        Some(BusLineStatus::TestingRoute) => "Suspended — testing route".into(),
+        Some(BusLineStatus::Suspended {
+            retry_in_ticks: None,
+        }) => "Suspended".into(),
+        None if suspended => "Suspended".into(),
+        None => return None,
+    })
+}
+
 fn render_line(details: &LineDetails, commands: &mut Vec<WorldCommand>, can_author: bool) -> bool {
     let line = &details.line;
     let color = on_secondary_container();
@@ -193,21 +216,9 @@ fn render_line(details: &LineDetails, commands: &mut Vec<WorldCommand>, can_auth
             format!("{kind} line {}", line.id.data().as_ffi() as u32),
         );
     });
-    match details.bus_status {
-        Some(BusLineStatus::Delayed) => textc(error(), "Delayed"),
-        Some(BusLineStatus::Suspended {
-            retry_in_ticks: Some(ticks),
-        }) => {
-            let minutes = ticks.div_ceil(prototypes::TICKS_PER_MINUTE);
-            textc(error(), format!("Suspended — retrying in {minutes} min"))
-        }
-        Some(BusLineStatus::TestingRoute) => textc(error(), "Suspended — testing route"),
-        Some(BusLineStatus::Suspended {
-            retry_in_ticks: None,
-        }) => textc(error(), "Suspended"),
-        None if line.suspended => textc(error(), "Suspended"),
-        None => (),
-    };
+    if let Some(status) = bus_status_text(details.bus_status, line.suspended) {
+        textc(error(), status);
+    }
     textc(
         color,
         format!(
@@ -349,5 +360,34 @@ impl PanelState {
 
     pub(crate) fn is_clear(&self) -> bool {
         self.lines.is_empty() && self.commands.is_empty() && self.edit.is_none()
+    }
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+
+    #[test]
+    fn bus_status_text_never_counts_down_from_zero() {
+        let text = |status| bus_status_text(Some(status), true).unwrap();
+        let minute = prototypes::TICKS_PER_MINUTE;
+        assert_eq!(
+            text(BusLineStatus::Suspended {
+                retry_in_ticks: Some(0)
+            }),
+            "Suspended — retrying soon"
+        );
+        assert_eq!(
+            text(BusLineStatus::Suspended {
+                retry_in_ticks: Some(minute + 1)
+            }),
+            "Suspended — retrying in 2 min"
+        );
+        assert_eq!(
+            text(BusLineStatus::WaitingForBuses),
+            "Suspended — waiting for buses to clear"
+        );
+        assert_eq!(bus_status_text(None, false), None);
+        assert_eq!(bus_status_text(None, true).as_deref(), Some("Suspended"));
     }
 }

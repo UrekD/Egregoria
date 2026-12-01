@@ -335,6 +335,42 @@ fn p3a_suspends_after_three_skips_and_ejects_if_no_stop_is_reachable() {
 }
 
 #[test]
+fn transit_resume_retiring_a_blocked_bus_replans_its_riders_and_keeps_the_line() {
+    let (mut ctx, line) = loop_fixture();
+    let [first, second] = two_stops(&ctx.g, line);
+    let blocked = bus_at(&mut ctx.g, line, 0, None);
+    let id = waiter(&mut ctx.g, line, first, second, Tick(0));
+    let destination = ctx.g.get(id).unwrap().router.target_dest;
+    let (world, resources) = ctx.g.world_res();
+    assert!(Router::board(&mut world.humans[id], blocked, resources));
+    ctx.build_roads(&[vec3(500.0, 100.0, 0.0), vec3(680.0, 100.0, 0.0)]);
+    ctx.g.world.vehicles[blocked].trans.pos = vec3(590.0, 100.0, 0.0);
+    ctx.g
+        .write::<Transit>()
+        .runs
+        .get_mut(&blocked)
+        .unwrap()
+        .failures = 2;
+    // Another bus is ready to serve a call, so the blocked one retires.
+    let ready = bus_at(&mut ctx.g, line, 1, None);
+
+    set_elapsed(&ctx.g, 6 * 60 * prototypes::TICKS_PER_REALTIME_SECOND);
+    dispatch(&mut ctx.g);
+    board(&mut ctx.g);
+
+    assert!(ctx.g.get(blocked).is_none());
+    assert!(ctx.g.get(ready).is_some());
+    let transit = ctx.g.read::<Transit>();
+    assert!(!transit.lines[line].suspended);
+    let human = ctx.g.get(id).unwrap();
+    assert_eq!(human.location, Location::Outside);
+    assert_eq!(human.router.target_dest, destination);
+    assert!(human.router.cur_step().is_none());
+    assert!(human.collider.is_some());
+    assert!(!transit.allows_line_for_trip(id, &human.router, line));
+}
+
+#[test]
 fn p3a_wait_gives_up_once_after_the_give_up_window() {
     let (mut ctx, line) = loop_fixture();
     let [first, second] = two_stops(&ctx.g, line);

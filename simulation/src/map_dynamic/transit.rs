@@ -142,6 +142,14 @@ impl BusRecovery {
         *calls
     }
 
+    fn retain_lines(&mut self, lines: &HopSlotMap<LineID, TransitLine>) {
+        if self.last_call.is_empty() && self.retries.is_empty() {
+            return;
+        }
+        self.last_call.retain(|line, _| lines.contains_key(*line));
+        self.retries.retain(|line, _| lines.contains_key(*line));
+    }
+
     fn forget(&mut self, line: LineID) {
         self.last_call.remove(&line);
         self.retries.remove(&line);
@@ -418,7 +426,7 @@ impl Transit {
             tick,
             line,
         });
-        log::warn!("Bus line {line:?} suspended after losing scheduled service");
+        log::warn!("Transit line {line:?} suspended after losing scheduled service");
     }
 
     pub(crate) fn stored_stop_lane(&self, stop: StopID) -> Option<(LaneID, f32)> {
