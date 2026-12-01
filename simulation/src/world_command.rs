@@ -802,7 +802,13 @@ impl PreparedAction<'_> {
                 if let Some((polygon, _)) = footprint {
                     sim.map_mut().clear_roundabout_site(&polygon);
                 }
-                sim.map_mut().commit_intersection_policy(*next);
+                {
+                    let mut map = sim.map_mut();
+                    let joint = map.get(junction).expect("prepared junction exists");
+                    if joint.turn_policy != next.turn_policy || joint.light_policy != next.light_policy {
+                        map.commit_intersection_policy(*next);
+                    }
+                }
                 if let Some(traffic) = traffic {
                     reanchor_parking(sim, [junction]);
                     traffic.reconcile(sim, &BTreeSet::from([junction]), false);
@@ -2237,8 +2243,8 @@ impl WorldCommand {
                     Self::add_road_frontage_preview(
                         sim,
                         &mut road.topology,
-                        &mut budget.remaining,
-                    )?;
+                        budget.remaining,
+                    );
                     Ok(ActionPreview {
                         road: Some(road),
                         road_cost: Some(cost),
@@ -2256,8 +2262,8 @@ impl WorldCommand {
                         Self::add_road_frontage_preview(
                             sim,
                             &mut placement.topology,
-                            &mut budget.remaining,
-                        )?;
+                            budget.remaining,
+                        );
                     }
                     Ok(ActionPreview {
                         junction_placement,
@@ -2271,8 +2277,8 @@ impl WorldCommand {
                     Self::add_road_frontage_preview(
                         sim,
                         &mut road.topology,
-                        &mut budget.remaining,
-                    )?;
+                        budget.remaining,
+                    );
                     Ok(ActionPreview {
                         road: Some(road),
                         road_cost: Some(cost),
@@ -2307,30 +2313,36 @@ impl WorldCommand {
     fn add_road_frontage_preview(
         sim: &Simulation,
         preview: &mut crate::map::RoadTopologyPreview,
-        work: &mut usize,
-    ) -> Result<(), Rejection> {
+        remaining: usize,
+    ) {
         use geom::Shape;
 
-        let map = sim.map();
-        let zone = sim.read::<ZoneGrid>();
-        if !zone.cells().is_empty() {
-            for &id in &preview.removed_lots {
-                let lot = &map.lots()[id];
-                let size = lot.shape.bbox().size() / crate::map::ZONE_CELL_SIZE;
-                let cells = (size.x.ceil() as usize + 1).saturating_mul(size.y.ceil() as usize + 1);
-                crate::map::spend_water_work(work, cells)
-                    .map_err(|error| Rejection::water_error(&error))?;
-                if zone.lot_zone(&lot.shape).is_some() {
-                    preview.zoned_lots.insert(id);
+        if preview.limited {
+            return;
+        }
+        let mut work = remaining.saturating_sub(preview.work_used);
+        let result = (|| -> Result<(), WaterEditError> {
+            let map = sim.map();
+            let zone = sim.read::<ZoneGrid>();
+            if !zone.cells().is_empty() {
+                for &id in &preview.removed_lots {
+                    let lot = &map.lots()[id];
+                    let size = lot.shape.bbox().size() / crate::map::ZONE_CELL_SIZE;
+                    let cells =
+                        (size.x.ceil() as usize + 1).saturating_mul(size.y.ceil() as usize + 1);
+                    crate::map::spend_water_work(&mut work, cells)?;
+                    if zone.lot_zone(&lot.shape).is_some() {
+                        preview.zoned_lots.insert(id);
+                    }
                 }
             }
-        }
-        preview.parking_entrances = sim
-            .read::<crate::transportation::DrivewayTraffic>()
-            .properties
-            .affected_entrances(&map, &preview.changed_roads, work)
-            .map_err(|error| Rejection::water_error(&error))?;
-        Ok(())
+            preview.parking_entrances = sim
+                .read::<crate::transportation::DrivewayTraffic>()
+                .properties
+                .affected_entrances(&map, &preview.changed_roads, &mut work)?;
+            Ok(())
+        })();
+        preview.limited = result.is_err();
     }
 
     /// New roads and footpaths may split a road that has parking entrances, as long as the
@@ -2983,7 +2995,8 @@ impl WorldCommand {
         let mut radius = requested;
         let (next, preview) = loop {
             turn.roundabout = Some(RoundaboutPolicy { radius });
-            match map.stage_intersection_policy(id, turn, light, &mut budget.remaining) {
+            // Both preview and commit need the staged ring outline for clearance.
+            match map.stage_intersection_policy(id, turn, light, true, &mut budget.remaining) {
                 Ok((next, Some(preview))) => break (next, preview),
                 Ok((_, None)) => return Err(Rejection::StaleRoadEdit),
                 Err(ConnectionError::RoundaboutGeometry)
@@ -3159,6 +3172,7 @@ impl WorldCommand {
                     sim.read::<crate::transportation::junction_admission::JunctionAdmission>();
                 let mut work = WaterTopologyWork::new();
                 work.remaining = budget.remaining;
+                work.road_preview = budget.preview_topology;
                 let prepared =
                     map.prepare_walking_path(*from, *to, *control, &admission, &mut work);
                 budget.remaining = work.remaining;
@@ -3219,21 +3233,13 @@ impl WorldCommand {
                     return Err(Rejection::InvalidConnection);
                 }
                 let map = sim.map();
-                let use_shared_budget = budget.preview_topology
-                    || budget.shared_topology
-                    || map.land_ownership().is_tiled()
-                    || map.checks_rail_sweeps(pat);
                 let mut work = WaterTopologyWork::new();
-                // Commit still stages the deck and topology. Display-only details have
-                // their own preview budget.
+                // Display-only details have their own preview budget.
+                work.remaining = budget.remaining;
                 work.road_preview = budget.preview_topology;
-                if use_shared_budget {
-                    work.remaining = budget.remaining;
-                }
+                work.check_road_clearance = !budget.authored_connections;
                 let prepared = map.prepare_connection(*from, *to, *inter, pat, Some(&mut work));
-                if use_shared_budget {
-                    budget.remaining = work.remaining;
-                }
+                budget.remaining = work.remaining;
                 let (from, to, topology) = prepared.map_err(Rejection::water_connection_error)?;
                 let topology = topology.expect("player road placement stages topology");
                 topology
@@ -3343,17 +3349,22 @@ impl WorldCommand {
                 );
             }
             MapUpdateIntersectionPolicy { inter, turn, light } => {
-                if turn.roundabout.is_some()
-                    && map
-                        .get(*inter)
-                        .is_some_and(|joint| joint.turn_policy.roundabout != turn.roundabout)
-                {
+                let changing_ring = map
+                    .get(*inter)
+                    .is_some_and(|joint| joint.turn_policy.roundabout != turn.roundabout);
+                if changing_ring && turn.roundabout.is_some() {
                     return Self::prepare_roundabout(
                         sim, *inter, *turn, *light, false, None, true, budget,
                     );
                 }
                 let (next, preview) = map
-                    .stage_intersection_policy(*inter, *turn, *light, &mut budget.remaining)
+                    .stage_intersection_policy(
+                        *inter,
+                        *turn,
+                        *light,
+                        budget.preview_topology || changing_ring,
+                        &mut budget.remaining,
+                    )
                     .map_err(Rejection::water_connection_error)?;
                 return Ok(PreparedAction::IntersectionPolicy(
                     Box::new(next),
@@ -3977,6 +3988,35 @@ impl From<&WorldCommands> for Vec<WorldCommand> {
     fn from(x: &WorldCommands) -> Self {
         x.commands.clone()
     }
+}
+
+#[cfg(test)]
+#[test]
+fn road_preview_dry_single_connections_debit_the_same_batch_allowance() {
+    crate::tests::init_test_simulation();
+    let mut sim = Simulation::new_authored_flat(2, 6042).unwrap();
+    let pat = LanePatternBuilder::new().build();
+    let connection = |y| MapMakeConnection {
+        from: MapProject::ground(vec3(100., y, 0.)),
+        to: MapProject::ground(vec3(260., y, 0.)),
+        inter: None,
+        pat: pat.clone(),
+    };
+    let (first, second) = (connection(200.), connection(400.));
+    let mut batch = PrepareBudget::new(&[&first, &second], sim.map().environment());
+    assert!(!batch.shared_topology);
+    let before = batch.remaining;
+    assert_eq!(
+        first.apply_in_batch(&mut sim, BudgetCategory::Construction, &mut batch),
+        None
+    );
+    assert!(batch.remaining < before);
+    batch.remaining = 1;
+    assert_eq!(
+        second.apply_in_batch(&mut sim, BudgetCategory::Construction, &mut batch),
+        Some(Rejection::WaterWorkLimit),
+    );
+    assert_eq!(sim.map().roads().len(), 1);
 }
 
 #[cfg(test)]

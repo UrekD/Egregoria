@@ -527,37 +527,15 @@ impl SpatialMap {
     }
 
     /// Meter the broad and exact tests used while positioning a road in the tool.
-    pub fn road_placement_intersects(
+    pub(crate) fn road_placement_candidates(
         &self,
-        shape: &ShapeEnum,
-        compare: impl Fn(ProjectKind) -> bool,
+        bounds: AABB,
         remaining: &mut usize,
-    ) -> Result<bool, WaterEditError> {
-        let bounds = shape.bbox();
+    ) -> Result<impl Iterator<Item = ProjectKind> + '_, WaterEditError> {
         self.reserve_apron_query(bounds, remaining)?;
-        let points = match shape {
-            ShapeEnum::BoldLine(line) => line.line.n_points(),
-            // Adaptive spline samples grow with the square root of the span.
-            ShapeEnum::BoldSpline(_) => (bounds.size().mag().sqrt() * 64.0) as usize + 8,
-            _ => 1,
-        };
-        for (_, _, &kind) in self.broad.query(bounds, false) {
-            if !matches!(kind, ProjectKind::Road(_) | ProjectKind::Intersection(_))
-                || !compare(kind)
-            {
-                continue;
-            }
-            let object = self.near[&kind].as_ref();
-            let candidate_points = match object {
-                ShapeEnum::BoldLine(line) => line.line.n_points(),
-                _ => 1,
-            };
-            spend_water_work(remaining, points.saturating_mul(candidate_points))?;
-            if shape.intersects(object) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok(self.broad.query(bounds, false).filter_map(|(_, _, &kind)| {
+            matches!(kind, ProjectKind::Road(_) | ProjectKind::Intersection(_)).then_some(kind)
+        }))
     }
 
     pub(crate) fn reserve_apron_query(&self, bounds: AABB, work: &mut usize) -> Result<(), WaterEditError> {

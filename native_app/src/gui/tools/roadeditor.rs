@@ -9,6 +9,9 @@ use simulation::map::{IntersectionID, LightPolicy, TurnPolicy};
 use simulation::map::{ProjectFilter, ProjectKind, TurnKind};
 use simulation::world_command::{ActionPreview, Rejection, WorldCommand};
 use simulation::Simulation;
+use std::time::Instant;
+
+use super::roadbuild::{PREVIEW_REFRESH, ROAD_PREVIEW_WORK};
 
 #[derive(Clone)]
 pub struct IntersectionComponent {
@@ -27,7 +30,17 @@ pub struct RoadEditorResource {
     pub cancel_placement: bool,
     placement_revision: Option<(u64, u64, u64, u64, usize)>,
     placement_balance: Money,
+    placement_checked_at: Option<Instant>,
     awaiting_ring: Option<(usize, WorldCommand)>,
+}
+
+impl RoadEditorResource {
+    fn placement_needs_retry(&self) -> bool {
+        matches!(self.placement, None | Some(Err(Rejection::BusyConflict)))
+            && self
+                .placement_checked_at
+                .is_none_or(|at| at.elapsed() >= PREVIEW_REFRESH)
+    }
 }
 
 fn roundabout_request(
@@ -164,6 +177,7 @@ pub fn roadeditor(sim: &Simulation, uiworld: &UiWorld) {
     let force = inp.act.contains(&InputAction::PrecisionRoad);
     let refresh = state.dirty
         || state.placement_revision != Some(revision)
+        || state.placement_needs_retry()
         || state.force_placement != force
         || (matches!(state.placement, Some(Err(Rejection::InsufficientFunds)))
             && state.placement_balance != balance);
@@ -202,11 +216,12 @@ pub fn roadeditor(sim: &Simulation, uiworld: &UiWorld) {
             state.placement = Some(if confirm {
                 command.preview(sim)
             } else {
-                command.preview_with_work_limit(sim, super::roadbuild::ROAD_PREVIEW_WORK)
+                command.preview_with_work_limit(sim, ROAD_PREVIEW_WORK)
             });
         }
         state.placement_revision = Some(revision);
         state.placement_balance = balance;
+        state.placement_checked_at = Some(Instant::now());
         state.force_placement = force;
         state.dirty = false;
     } else if !changing_ring && state.dirty {
@@ -382,6 +397,23 @@ mod tests {
             Some(Ok(_))
         ));
         assert_eq!(sim.map().road_preview_revision(), revision);
+    }
+
+    #[test]
+    fn roadtools_preview_retries_a_transient_or_unacknowledged_roundabout_placement() {
+        let mut state = RoadEditorResource {
+            placement: Some(Err(Rejection::BusyConflict)),
+            placement_checked_at: Some(Instant::now()),
+            ..Default::default()
+        };
+        assert!(!state.placement_needs_retry());
+        state.placement_checked_at = Some(Instant::now() - PREVIEW_REFRESH);
+        assert!(state.placement_needs_retry());
+
+        state.placement = None;
+        assert!(state.placement_needs_retry());
+        state.placement = Some(Err(Rejection::InvalidConnection));
+        assert!(!state.placement_needs_retry());
     }
 
     #[test]

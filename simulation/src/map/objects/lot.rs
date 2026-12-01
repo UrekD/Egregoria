@@ -494,7 +494,7 @@ impl Lot {
     pub(crate) fn intersecting_road_lots(
         map: &Map,
         strip: &BoldLine,
-        junctions: [Circle; 2],
+        junctions: impl IntoIterator<Item = Circle>,
     ) -> BTreeSet<LotID> {
         let mut lots: BTreeSet<_> = map
             .spatial_map
@@ -534,16 +534,13 @@ impl Lot {
         let strip = r.boldline();
         let ends = [r.src, r.dst];
         // Clear lots against the widened junctions before the lane update.
-        for id in ends {
-            let junction = &mut map.intersections[id];
+        let junctions = ends.map(|id| {
+            let junction = map.intersections.get_mut(id)?;
             junction.update_interface_radius(&mut map.roads);
             map.spatial_map.update(junction);
-        }
-        let to_remove = Self::intersecting_road_lots(
-            map,
-            &strip,
-            ends.map(|id| map.intersections[id].bcircle()),
-        );
+            Some(junction.bcircle())
+        });
+        let to_remove = Self::intersecting_road_lots(map, &strip, junctions.into_iter().flatten());
         for &lot in &to_remove {
             map.remove_lot_record(lot);
         }

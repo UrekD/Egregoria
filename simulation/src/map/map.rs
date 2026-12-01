@@ -652,6 +652,14 @@ impl Map {
         self.land_ownership.is_tiled() || self.environment.has_water_configuration()
     }
 
+    pub(super) fn uses_legacy_ground_profile(
+        &self,
+        ends: [ProjectKind; 2],
+        elbow: Option<Vec2>,
+    ) -> bool {
+        !self.needs_topology_preparation() && elbow.is_none() && ends == [ProjectKind::Ground; 2]
+    }
+
     pub fn junction_rules(&self, id: IntersectionID) -> Option<&JunctionRules> {
         self.junction_rules.get(&id)
     }
@@ -1019,7 +1027,7 @@ impl Map {
         light: super::LightPolicy,
     ) -> Result<(), ConnectionError> {
         let mut work = super::MAX_WATER_BATCH_WORK;
-        self.stage_intersection_policy(id, turn, light, &mut work)
+        self.stage_intersection_policy(id, turn, light, false, &mut work)
             .map(|_| ())
     }
 
@@ -1028,6 +1036,7 @@ impl Map {
         id: IntersectionID,
         turn: super::TurnPolicy,
         light: super::LightPolicy,
+        preview_topology: bool,
         remaining: &mut usize,
     ) -> Result<(Intersection, Option<super::JunctionPlacementPreview>), ConnectionError> {
         let mut next = self
@@ -1061,7 +1070,7 @@ impl Map {
                 self,
                 &next,
                 changed_roundabout && next.roads.len() > 1,
-                changed_roundabout,
+                preview_topology && changed_roundabout,
                 &mut work.geometry(),
             );
             *remaining = work.remaining;
@@ -1798,7 +1807,9 @@ impl Map {
             }
             length = a.distance(elbow) + elbow.distance(b);
         }
-        if !map_bounds.contains(a) || !map_bounds.contains(b) {
+        if (!map_bounds.contains(a) || !map_bounds.contains(b))
+            && !self.uses_legacy_ground_profile([from.kind, to.kind], elbow)
+        {
             return Err(ConnectionError::OutOfBounds);
         }
         if !wet_lane_count_fits(pattern) || length > 65_536.0 {
@@ -1873,6 +1884,7 @@ impl Map {
             check_geometry,
             stage_merges,
             work.road_preview,
+            work.check_road_clearance,
             &mut work.geometry(),
         );
         work.profile_samples += profile_samples;
@@ -1966,6 +1978,7 @@ impl Map {
             endpoint(to),
             profiles,
             check_geometry,
+            work.road_preview,
             &mut work.geometry(),
         );
         work.profile_samples += profile_samples;
@@ -4731,6 +4744,7 @@ const MAX_WATER_PROFILE_SAMPLES: usize = 65_536;
 pub(crate) struct WaterTopologyWork {
     pub(crate) remaining: usize,
     pub(crate) road_preview: bool,
+    pub(crate) check_road_clearance: bool,
     profile_samples: usize,
     deck_tiles: usize,
 }
@@ -4740,6 +4754,7 @@ impl WaterTopologyWork {
         Self {
             remaining: super::MAX_WATER_BATCH_WORK,
             road_preview: false,
+            check_road_clearance: false,
             profile_samples: MAX_WATER_PROFILE_SAMPLES,
             deck_tiles: MAX_DECK_TILE_TESTS,
         }
