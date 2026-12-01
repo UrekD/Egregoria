@@ -998,7 +998,7 @@ fn lots_ux_road_deletion_hands_off_moving_traffic_immediately() {
 
 #[test]
 fn lots_ux_road_deletion_moves_cars_to_distinct_poses_on_a_surviving_lane() {
-    use crate::map::{LaneKind, PathKind};
+    use crate::map::{LaneKind, PathKind, SmallRoadPreset};
     use crate::map_dynamic::Itinerary;
     use crate::transportation::{
         edit_lane_pose, spawn_driving_vehicle, TransportGrid, VehicleKind,
@@ -1006,12 +1006,29 @@ fn lots_ux_road_deletion_moves_cars_to_distinct_poses_on_a_surviving_lane() {
     use geom::Transform;
     use prototypes::Tick;
 
-    let mut ctx = straight_street();
-    let removed = curb(&ctx.g.map(), 262., 115.).road;
-    ctx.build_roads(&[vec3(75., 124., 0.), vec3(450., 124., 0.)]);
+    super::init_test_simulation();
+    let mut sim = crate::Simulation::new_authored_flat(2, 6042).unwrap();
+    let (removed, surviving) = {
+        let mut map = sim.map_mut();
+        let pattern = SmallRoadPreset::LocalOneWay {
+            curb_parking: false,
+        }
+        .lane_pattern();
+        let mut street = |y| {
+            map.make_connection(
+                MapProject::ground(vec3(75., y, 0.)),
+                MapProject::ground(vec3(450., y, 0.)),
+                None,
+                &pattern,
+            )
+            .unwrap()
+            .1
+        };
+        (street(100.), street(124.))
+    };
     let cars: Vec<_> = (0..12)
         .map(|i| {
-            let map = ctx.g.map();
+            let map = sim.map();
             let lane = map.roads()[removed]
                 .lanes_iter()
                 .find(|&(_, kind)| kind == LaneKind::Driving)
@@ -1030,24 +1047,27 @@ fn lots_ux_road_deletion_moves_cars_to_distinct_poses_on_a_surviving_lane() {
             .unwrap();
             drop(map);
             let id =
-                spawn_driving_vehicle(&mut ctx.g, VehicleKind::Car, Transform::new_dir(pos, dir))
+                spawn_driving_vehicle(&mut sim, VehicleKind::Car, Transform::new_dir(pos, dir))
                     .unwrap();
-            ctx.g.world.vehicles[id].it = route;
+            sim.world.vehicles[id].it = route;
             (id, pos)
         })
         .collect();
-    ctx.g
-        .apply_commands([&WorldCommand::MapRemoveRoad(removed)]);
-    assert_eq!(ctx.g.read::<CommandOutcomes>().accepted, [0]);
-    let map = ctx.g.map();
-    let grid = ctx.g.read::<TransportGrid>();
+    sim.apply_commands([&WorldCommand::MapRemoveRoad(removed)]);
+    assert_eq!(sim.read::<CommandOutcomes>().accepted, [0]);
+    let map = sim.map();
+    let grid = sim.read::<TransportGrid>();
     let mut destinations: Vec<geom::Vec3> = Vec::new();
     for (id, origin) in cars {
-        let car = &ctx.g.world().vehicles[id];
+        let car = &sim.world().vehicles[id];
         let pos = car.trans.pos;
-        assert!(car.collider.is_some());
+        assert!(
+            car.collider.is_some(),
+            "car at {origin:?} recovered to {pos:?}"
+        );
         assert!(origin.distance2(pos) <= 32.0_f32.powi(2));
         let lane = map.nearest_lane(pos, LaneKind::Driving, Some(5.0)).unwrap();
+        assert_eq!(map.lanes()[lane].parent, surviving);
         assert!(map.lanes()[lane].points.project_dist2(pos) < 0.01);
         assert!(destinations
             .iter()
@@ -1395,7 +1415,7 @@ fn lots_ux_roundabout_force_clears_a_vacant_building_at_the_minimum_radius() {
     ctx.g.apply_commands([&apply]);
     assert_eq!(
         ctx.g.read::<CommandOutcomes>().rejections_for(0),
-        [("MapConvertRoundabout", Rejection::BusyConflict)],
+        [("MapUpdateIntersectionPolicy", Rejection::BusyConflict)],
     );
     assert!(matches!(
         convert(true, None).preview(&ctx.g),
