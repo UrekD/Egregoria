@@ -8,7 +8,7 @@ use prototypes::{
 
 use crate::economy::{
     cargo::{uses_road_freight, CargoBook},
-    find_trade_place, record_coal_stockout, Market,
+    find_trade_place, record_coal_stockout, JobRosters, Market,
 };
 use crate::map::{
     Building, BuildingID, BuildingKind, GrowableBusinessState, Map, Zone, MAX_ZONE_AREA,
@@ -24,6 +24,7 @@ use crate::{Simulation, World};
 
 use super::desire::Work;
 use super::residence::{power_status, PowerStatus};
+use std::cell::LazyCell;
 
 pub fn recipe_init(recipe: &Recipe, soul: SoulID, near: Vec2, market: &mut Market) {
     for item in &recipe.consumption {
@@ -286,9 +287,13 @@ pub fn company_system(world: &mut World, res: &mut Resources) {
     let coal_plant = GoodsCompanyID::new("coal-power-plant");
     let coal = ItemID::new("coal");
     let growable_freight = res.read::<CargoBook>().growable_freight;
-    let trucked_in = res
-        .read::<CargoBook>()
-        .inputs_in_transit(elapsed_ticks(res).0);
+    // Most ticks no company needs it, and it only changes with the cargo book.
+    let trucked_in = LazyCell::new(|| {
+        res.read::<CargoBook>()
+            .inputs_in_transit(elapsed_ticks(res).0)
+    });
+    let mut rosters = res.write::<JobRosters>();
+    rosters.forget_removed_companies(world);
 
     world.companies.iter_mut().for_each(|(me, c)| {
         let soul = SoulID::GoodsCompany(me);
@@ -411,22 +416,35 @@ pub fn company_system(world: &mut World, res: &mut Resources) {
             }
         }
 
-        for &worker in &c.workers.0 {
-            if world
-                .humans
-                .get(worker)
-                .is_some_and(|human| human.work.is_none())
-            {
-                world.humans.edit(worker, |human| {
-                    let offset = common::rand::randu(common::hash_u64(worker) as u32);
-                    let mut work = Work::new(c.comp.building, WorkKind::Worker, offset);
-                    if b.development().is_some() {
-                        work.employer = Some(me);
-                    }
-                    human.work = Some(work);
-                    human.bought.0.remove(&job_opening);
-                });
+        // Work is only cleared together with a roster change or the company, so
+        // a roster that was fully staffed stays staffed until it changes.
+        if rosters.is_staffed(me, &c.workers.0) {
+            debug_assert!(
+                c.workers
+                    .0
+                    .iter()
+                    .all(|&worker| world.humans.get(worker).is_none_or(|h| h.work.is_some())),
+                "a staffed roster lost a worker's Work"
+            );
+        } else {
+            for &worker in &c.workers.0 {
+                if world
+                    .humans
+                    .get(worker)
+                    .is_some_and(|human| human.work.is_none())
+                {
+                    world.humans.edit(worker, |human| {
+                        let offset = common::rand::randu(common::hash_u64(worker) as u32);
+                        let mut work = Work::new(c.comp.building, WorkKind::Worker, offset);
+                        if b.development().is_some() {
+                            work.employer = Some(me);
+                        }
+                        human.work = Some(work);
+                        human.bought.0.remove(&job_opening);
+                    });
+                }
             }
+            rosters.mark_staffed(me, &c.workers.0);
         }
         if proto.storage.is_some() {
             assign_fleet_drivers(c, &mut world.humans, &world.vehicles);
@@ -482,6 +500,10 @@ fn assign_fleet_drivers(
     humans: &mut HumanStorage,
     vehicles: &slotmapd::HopSlotMap<VehicleID, VehicleEnt>,
 ) -> Option<HumanID> {
+    if company.comp.trucks.is_empty() {
+        // Nothing can be driven or paired, and no worker leads a truck.
+        return None;
+    }
     let building = company.comp.building;
     let work_at = |worker: HumanID| {
         humans
@@ -531,4 +553,167 @@ fn assign_fleet_drivers(
         });
     }
     first
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::economy::JobRosters;
+    use crate::map::{BuildingKind, Density, ProjectFilter, ProjectKind};
+    use crate::souls::human::spawn_human;
+    use crate::souls::residence::{Residence, Residences};
+    use crate::tests::TestCtx;
+    use crate::world::CompanyID;
+    use geom::{vec2, vec3, Vec3, OBB};
+    use prototypes::ResidencePrototypeID;
+
+    struct Fixture {
+        ctx: TestCtx,
+        companies: [CompanyID; 2],
+        residents: Vec<HumanID>,
+    }
+
+    fn fixture() -> Fixture {
+        let mut ctx = TestCtx::new_fast();
+        ctx.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(500.0, 100.0, 0.0)]);
+        let ProjectKind::Road(road) = ctx
+            .g
+            .map()
+            .project(vec3(300.0, 100.0, 0.0), 2.0, ProjectFilter::ROAD)
+            .kind
+        else {
+            panic!("no fixture road");
+        };
+        let house = ctx.build_house_near(vec2(150.0, 125.0));
+        ctx.g.write::<Residences>().by_building.insert(
+            house,
+            Residence {
+                prototype: ResidencePrototypeID::new("residence-low-l1"),
+                density: Density::Low,
+                level: 1,
+                capacity: 6,
+            },
+        );
+        let residents = (0..6)
+            .map(|_| spawn_human(&mut ctx.g, house).unwrap())
+            .collect();
+        let companies = [200.0, 320.0].map(|x| {
+            let proto = GoodsCompanyID::new("commercial-l1").prototype();
+            let building = ctx
+                .g
+                .map_mut()
+                .build_special_building(
+                    &OBB::new(vec2(x, 80.0), geom::Vec2::X, 20.0, 20.0),
+                    BuildingKind::GoodsCompany(proto.id),
+                    proto.bgen,
+                    None,
+                    Some(road),
+                )
+                .unwrap();
+            let company = ctx.g.world_mut_unchecked().insert(CompanyEnt {
+                trans: Transform::new(Vec3::ZERO),
+                comp: GoodsCompanyState {
+                    proto: proto.id,
+                    building,
+                    max_workers: 12,
+                    progress: 0.0,
+                    driver: None,
+                    trucks: vec![],
+                },
+                workers: Default::default(),
+                sold: Default::default(),
+                bought: Default::default(),
+            });
+            let mut infos = ctx.g.write::<BuildingInfos>();
+            infos.insert(building);
+            infos.set_owner(building, SoulID::GoodsCompany(company));
+            company
+        });
+        Fixture {
+            ctx,
+            companies,
+            residents,
+        }
+    }
+
+    impl Fixture {
+        fn run_company_system(&mut self) {
+            let (world, res) = self.ctx.g.world_res();
+            company_system(world, res);
+        }
+
+        fn workplace(&self, human: HumanID) -> Option<crate::map::BuildingID> {
+            self.ctx.g.world().humans[human]
+                .work
+                .as_ref()
+                .map(|work| work.workplace)
+        }
+
+        fn building(&self, company: CompanyID) -> crate::map::BuildingID {
+            self.ctx.g.world().companies[company].comp.building
+        }
+
+        fn is_staffed(&self, company: CompanyID) -> bool {
+            self.ctx
+                .g
+                .read::<JobRosters>()
+                .is_staffed(company, &self.ctx.g.world().companies[company].workers.0)
+        }
+    }
+
+    #[test]
+    fn scale_s2_staffing_cache_follows_every_roster_edit() {
+        let mut f = fixture();
+        let [shop, other] = f.companies;
+        let r = f.residents.clone();
+        f.ctx.g.world.companies[shop].workers.0 = vec![r[0], r[1]];
+        assert!(!f.is_staffed(shop));
+        f.run_company_system();
+        assert_eq!(f.workplace(r[0]), Some(f.building(shop)));
+        assert_eq!(f.workplace(r[1]), Some(f.building(shop)));
+        assert!(f.is_staffed(shop));
+
+        // A hire is staffed on the tick it joins the roster.
+        f.ctx.g.world.companies[shop].workers.0.push(r[2]);
+        assert!(!f.is_staffed(shop));
+        f.run_company_system();
+        assert_eq!(f.workplace(r[2]), Some(f.building(shop)));
+
+        // An in-place swap keeps the roster length.
+        f.ctx.g.world.companies[shop].workers.0[1] = r[3];
+        assert!(!f.is_staffed(shop));
+        f.run_company_system();
+        assert_eq!(f.workplace(r[3]), Some(f.building(shop)));
+
+        // A transfer leaves the donor, loses Work and joins the other company.
+        f.ctx.g.world.companies[shop]
+            .workers
+            .0
+            .retain(|&w| w != r[0]);
+        f.ctx.g.world.humans[r[0]].work = None;
+        f.ctx.g.world.companies[other].workers.0.push(r[0]);
+        f.run_company_system();
+        assert_eq!(f.workplace(r[0]), Some(f.building(other)));
+        assert!(f.is_staffed(shop) && f.is_staffed(other));
+        // Nothing changed, nothing to assign.
+        f.run_company_system();
+        assert_eq!(f.workplace(r[0]), Some(f.building(other)));
+    }
+
+    #[test]
+    fn scale_s2_staffing_cache_forgets_removed_companies() {
+        let mut f = fixture();
+        let [shop, other] = f.companies;
+        let r = f.residents.clone();
+        f.ctx.g.world.companies[shop].workers.0 = vec![r[0]];
+        f.ctx.g.world.companies[other].workers.0 = vec![r[1]];
+        f.run_company_system();
+        assert!(f.is_staffed(shop) && f.is_staffed(other));
+
+        let roster = f.ctx.g.world.companies[shop].workers.0.clone();
+        f.ctx.g.world_mut_unchecked().companies.remove(shop);
+        f.run_company_system();
+        assert!(!f.ctx.g.read::<JobRosters>().is_staffed(shop, &roster));
+        assert!(f.is_staffed(other));
+    }
 }

@@ -12,7 +12,7 @@ use prototypes::{
 };
 
 use crate::economy::balance::{periodic_tick, shelf_delivery_item, shelf_delivery_units};
-use crate::economy::{walking_component, JobRosters, Stamped, WalkingComponents};
+use crate::economy::{walking_component, DoorComponent, JobRosters, Stamped, WalkingComponents};
 use crate::economy::{
     Budget, ItemID, TripPurpose, TICKS_PER_BUDGET_DAY, WORKER_CONSUMPTION_PER_MINUTE,
 };
@@ -96,17 +96,104 @@ impl ShelfIndex {
 }
 
 impl WalkingComponents {
-    fn lane_component(&mut self, map: &Map, lane: LaneID) -> LaneID {
-        if self.generation != map.walking_topology_generation {
+    /// Drops the labels and door lanes of a walking topology that is no longer
+    /// current. Every lookup calls this first, so a stale entry is never served.
+    pub(crate) fn sync(&mut self, map: &Map) {
+        let key = (map.identity(), map.walking_topology_generation);
+        if self.key != Some(key) {
             self.labels.clear();
-            self.generation = map.walking_topology_generation;
+            self.doors.clear();
+            self.warm_cursor = None;
+            self.warm_pass = None;
+            self.warm_done = None;
+            self.key = Some(key);
         }
+    }
+
+    /// Residences whose doors are resolved per tick. A city of 50,000 homes is
+    /// covered well within one demand interval.
+    pub(crate) const WARM_HOMES_PER_TICK: usize = 64;
+
+    /// Resolves the doors of the next few residences, in building order and
+    /// wrapping around, so that after a topology change or a load the demand
+    /// sample finds them cached instead of resolving every home in one tick.
+    /// A pass that saw an unchanged set of residences leaves nothing to do
+    /// until the residences or the walking topology change.
+    /// Lookups only fill the caches; components are compared for equality, so
+    /// the order they are first resolved in is not observable.
+    pub(crate) fn warm_homes(&mut self, map: &Map, residences: &Residences) {
+        use std::ops::Bound::{Excluded, Unbounded};
+        self.sync(map);
+        let generation = residences.generation();
+        if self.warm_done == Some(generation) {
+            return;
+        }
+        let pass = *self.warm_pass.get_or_insert(generation);
+        let start = self.warm_cursor.map_or(Unbounded, Excluded);
+        let mut last = None;
+        let mut visited = 0;
+        for (&id, _) in residences
+            .by_building
+            .range((start, Unbounded))
+            .take(Self::WARM_HOMES_PER_TICK)
+        {
+            last = Some(id);
+            visited += 1;
+            if let Some(home) = map.get(id) {
+                self.door_component(map, home);
+            }
+        }
+        if visited < Self::WARM_HOMES_PER_TICK {
+            // The pass reached the last residence. Residences added or removed
+            // meanwhile may have been skipped, so only an unchanged set counts.
+            self.warm_cursor = None;
+            self.warm_pass = None;
+            self.warm_done = (pass == generation).then_some(generation);
+        } else {
+            self.warm_cursor = last;
+        }
+    }
+
+    fn lane_component(&mut self, map: &Map, lane: LaneID) -> LaneID {
+        self.sync(map);
         walking_component(map, &mut self.labels, lane)
     }
 
     pub(crate) fn component_at(&mut self, map: &Map, pos: Vec3) -> Option<LaneID> {
         let lane = map.nearest_lane(pos, LaneKind::Walking, None)?;
         Some(self.lane_component(map, lane))
+    }
+
+    /// The component at a building's door. The nearest walking lane of a door
+    /// only changes with the walking topology, so it is looked up once per
+    /// topology and door position.
+    pub(crate) fn door_component(&mut self, map: &Map, building: &Building) -> Option<LaneID> {
+        self.sync(map);
+        let pos = building.door_pos;
+        if let Some(door) = self.doors.get(&building.id).filter(|door| door.pos == pos) {
+            debug_assert_eq!(
+                door.lane,
+                map.nearest_lane(pos, LaneKind::Walking, None),
+                "stale door lane for {:?}",
+                building.id
+            );
+            return door.component;
+        }
+        #[cfg(test)]
+        {
+            self.door_scans += 1;
+        }
+        let lane = map.nearest_lane(pos, LaneKind::Walking, None);
+        let component = lane.map(|lane| self.lane_component(map, lane));
+        self.doors.insert(
+            building.id,
+            DoorComponent {
+                pos,
+                lane,
+                component,
+            },
+        );
+        component
     }
 
     pub(crate) fn reaches_building(
@@ -120,7 +207,7 @@ impl WalkingComponents {
         };
         road.lanes_iter().any(|(lane, kind)| {
             kind == LaneKind::Walking && self.lane_component(map, lane) == origin
-        }) && self.component_at(map, target.door_pos) == Some(origin)
+        }) && self.door_component(map, target) == Some(origin)
     }
 }
 
