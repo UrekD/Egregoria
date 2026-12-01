@@ -1516,17 +1516,7 @@ impl Map {
         } else {
             // Nothing else is staged on an unrestricted map, but a ring that takes the
             // edit must still be one afterwards: stage the edit to see what is left of it.
-            let at_ring = |endpoint: ConnectionEndpoint| match endpoint.kind {
-                ProjectKind::Intersection(id) => vec![id],
-                ProjectKind::Road(id) => self
-                    .get(id)
-                    .map_or_else(Vec::new, |road| vec![road.src, road.dst]),
-                _ => Vec::new(),
-            };
-            if [from, to].into_iter().flat_map(at_ring).any(|id| {
-                self.get(id)
-                    .is_some_and(|junction| junction.roundabout_geometry().is_some())
-            }) {
+            if self.touches_working_ring([from, to]) {
                 self.prepare_resolved_connection_inner(
                     from,
                     to,
@@ -1539,6 +1529,111 @@ impl Map {
             None
         };
         Ok((from, to, prepared))
+    }
+
+    /// A copy of the map with a connection made on it as the commit makes it, and the
+    /// junctions it touched: what parking entrances are rebased on before the real map is
+    /// written. `topology` is whether the commit stages the edit.
+    pub(crate) fn staged_connection(
+        &self,
+        from: ConnectionEndpoint,
+        to: ConnectionEndpoint,
+        elbow: Option<Vec2>,
+        pattern: &LanePattern,
+        topology: bool,
+    ) -> Result<(Map, Vec<IntersectionID>), ConnectionError> {
+        let mut staged = self.clone();
+        let mut work = topology.then(WaterTopologyWork::new);
+        let prepared = match &mut work {
+            Some(work) => {
+                staged
+                    .prepare_resolved_connection_inner(from, to, elbow, pattern, true, work)?
+                    .1
+            }
+            None => None,
+        };
+        let outcome =
+            staged.make_resolved_connection(from, to, elbow, pattern, prepared, work.as_mut())?;
+        let junctions = [outcome.src, outcome.dst].into_iter().flatten().collect();
+        Ok((staged, junctions))
+    }
+
+    /// Like `staged_connection` for one link of a batch, which the commit makes without
+    /// merging the junctions it leaves.
+    pub(crate) fn staged_link(
+        &self,
+        from: ConnectionEndpoint,
+        to: ConnectionEndpoint,
+        elbow: Option<Vec2>,
+        pattern: &LanePattern,
+        topology: bool,
+    ) -> Result<(Map, Vec<IntersectionID>), ConnectionError> {
+        let mut staged = self.clone();
+        let prepared = if topology {
+            staged
+                .prepare_resolved_connection(from, to, elbow, pattern, &mut WaterTopologyWork::new())?
+                .1
+        } else {
+            None
+        };
+        let connected = staged.commit_prepared_connection(from, to, elbow, pattern, prepared)?;
+        Ok((staged, vec![connected.src, connected.dst]))
+    }
+
+    /// The roads an edit at these endpoints can split or retrim: a road it splits, and the
+    /// roads at the junctions it joins or splits one into, and at their neighbours.
+    pub(crate) fn retrim_reach(&self, endpoints: [ConnectionEndpoint; 2]) -> BTreeSet<RoadID> {
+        let mut junctions = BTreeSet::new();
+        let mut roads = BTreeSet::new();
+        for endpoint in endpoints {
+            match endpoint.kind {
+                ProjectKind::Intersection(id) => {
+                    junctions.insert(id);
+                }
+                ProjectKind::Road(id) => {
+                    roads.insert(id);
+                    if let Some(road) = self.get(id) {
+                        junctions.extend([road.src, road.dst]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for id in junctions.clone() {
+            for &road in self.get(id).into_iter().flat_map(|joint| &joint.roads) {
+                junctions.extend(self.get(road).and_then(|road| road.other_end(id)));
+            }
+        }
+        for id in junctions {
+            roads.extend(self.get(id).into_iter().flat_map(|joint| joint.roads.iter().copied()));
+        }
+        roads
+    }
+
+    /// Whether an edit at these endpoints can retrim a ring that works: the ring itself, or
+    /// a junction a road away from it, whose arms share a short road with the ring's.
+    fn touches_working_ring(&self, endpoints: [ConnectionEndpoint; 2]) -> bool {
+        let works = |id: IntersectionID| {
+            self.get(id)
+                .is_some_and(|junction| junction.roundabout_geometry().is_some())
+        };
+        let beside = |id: IntersectionID| {
+            works(id)
+                || self.get(id).is_some_and(|junction| {
+                    junction.roads.iter().any(|&road| {
+                        self.get(road)
+                            .and_then(|road| road.other_end(id))
+                            .is_some_and(works)
+                    })
+                })
+        };
+        endpoints.into_iter().any(|endpoint| match endpoint.kind {
+            ProjectKind::Intersection(id) => beside(id),
+            ProjectKind::Road(id) => self
+                .get(id)
+                .is_some_and(|road| works(road.src) || works(road.dst)),
+            _ => false,
+        })
     }
 
     pub(crate) fn prepare_resolved_connection(
@@ -1876,6 +1971,17 @@ impl Map {
             )?
             .1
         } else {
+            // The same holds for a bulk link: the ring beside it is staged before the write.
+            if prepared.is_none() && self.touches_working_ring([from, to]) {
+                self.prepare_resolved_connection_inner(
+                    from,
+                    to,
+                    interpoint,
+                    pattern,
+                    false,
+                    &mut WaterTopologyWork::new(),
+                )?;
+            }
             prepared
         };
         let connection_segment = match interpoint {

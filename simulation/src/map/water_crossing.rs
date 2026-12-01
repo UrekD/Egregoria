@@ -1618,13 +1618,13 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
     /// Whether the junction `id` or a road's far end is a ring that works on the live map.
     fn touches_ring(&mut self, id: IntersectionID) -> Result<bool, ConnectionError> {
         self.ensure_arms(id)?;
+        // The far end of a road is a shell until its arms are loaded: the live ring says.
         let works = |graph: &Self, id: IntersectionID| {
-            graph.junctions[id].is_roundabout()
-                && graph
-                    .live_junctions
-                    .get(&id)
-                    .and_then(|&live| graph.map.intersections.get(live))
-                    .is_some_and(|live| live.roundabout_geometry().is_some())
+            graph
+                .live_junctions
+                .get(&id)
+                .and_then(|&live| graph.map.intersections.get(live))
+                .is_some_and(|live| live.roundabout_geometry().is_some())
         };
         if works(self, id) {
             return Ok(true);
@@ -1928,6 +1928,7 @@ pub(crate) fn prepare_road_replacement(
     graph.invalidate(to)?;
     graph.reserve_lot_clearance(local, 0)?;
     graph.validate_land()?;
+    graph.check_ring_minimum()?;
     let (wet, junctions) = graph.validate()?;
     for id in &graph.changed_roads {
         graph

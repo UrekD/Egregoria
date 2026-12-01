@@ -663,6 +663,40 @@ fn reanchor_parking(sim: &Simulation, junctions: impl IntoIterator<Item = Inters
     );
 }
 
+/// An edit that splits or retrims the roads of parking entrances is staged on a copy of the
+/// map first: it is refused, with the map as it was, if public or occupied parking would be
+/// left without its entrance. `earlier` are the junctions a batch has already edited.
+fn stage_parking(
+    sim: &Simulation,
+    map: &Map,
+    reach: impl FnOnce(&Map) -> BTreeSet<RoadID>,
+    earlier: &BTreeSet<IntersectionID>,
+    stage: impl FnOnce(&Map) -> Result<(Map, Vec<IntersectionID>), crate::map::ConnectionError>,
+) -> Result<(), Rejection> {
+    let traffic = sim.read::<crate::transportation::DrivewayTraffic>();
+    stage_parking_with(&traffic, &sim.read::<ParkingManagement>(), map, reach, earlier, stage)
+}
+
+fn stage_parking_with(
+    traffic: &crate::transportation::DrivewayTraffic,
+    parking: &ParkingManagement,
+    map: &Map,
+    reach: impl FnOnce(&Map) -> BTreeSet<RoadID>,
+    earlier: &BTreeSet<IntersectionID>,
+    stage: impl FnOnce(&Map) -> Result<(Map, Vec<IntersectionID>), crate::map::ConnectionError>,
+) -> Result<(), Rejection> {
+    if traffic.properties.is_empty() || !traffic.properties.touches_roads(&reach(map)) {
+        return Ok(());
+    }
+    let (mut staged, junctions) = stage(map).map_err(Rejection::water_connection_error)?;
+    let junctions: BTreeSet<_> = earlier.iter().copied().chain(junctions).collect();
+    if traffic.properties.rebase_holds(&mut staged, &junctions, parking) {
+        Ok(())
+    } else {
+        Err(Rejection::ParkingEntranceTooClose)
+    }
+}
+
 pub(crate) enum PreparedAction<'a> {
     Purchase(TilePurchased, crate::map::land_frontage::PreparedFrontage),
     Paint(crate::map::EligiblePaintCells),
@@ -675,7 +709,12 @@ pub(crate) enum PreparedAction<'a> {
         work: Option<WaterTopologyWork>,
         cost: Money,
     },
-    WalkingPath(crate::map::PreparedWalkingPath, Money),
+    WalkingPath {
+        path: crate::map::PreparedWalkingPath,
+        ends: [crate::map::PathEndpoint; 2],
+        control: Option<[i32; 2]>,
+        cost: Money,
+    },
     SpecialBuilding(crate::map::PreparedSpecialBuilding, Option<Box<FireApronPreview>>, Money),
     RetrofitFireApron(BuildingID, Box<FireApronPreview>, Money),
     ParkingFacility {
@@ -707,6 +746,13 @@ impl PreparedAction<'_> {
                 mut work,
                 cost,
             } => {
+                stage_parking(
+                    sim,
+                    &sim.map(),
+                    |map| map.retrim_reach([from, to]),
+                    &BTreeSet::new(),
+                    |map| map.staged_connection(from, to, elbow, pattern, work.is_some()),
+                )?;
                 let outcome = sim
                     .map_mut()
                     .make_resolved_connection(from, to, elbow, pattern, topology, work.as_mut())
@@ -714,7 +760,24 @@ impl PreparedAction<'_> {
                 reanchor_parking(sim, [outcome.src, outcome.dst].into_iter().flatten());
                 WorldCommand::charge_construction(sim, cost, construction);
             }
-            Self::WalkingPath(prepared, cost) => {
+            Self::WalkingPath {
+                path: prepared,
+                ends: [from, to],
+                control,
+                cost,
+            } => {
+                {
+                    let map = sim.map();
+                    let admission = sim
+                        .read::<crate::transportation::junction_admission::JunctionAdmission>();
+                    stage_parking(
+                        sim,
+                        &map,
+                        |map| prepared.reach(map),
+                        &BTreeSet::new(),
+                        |map| map.staged_walking_path(from, to, control, &admission),
+                    )?;
+                }
                 let connected = sim
                     .map_mut()
                     .commit_walking_path(prepared)
@@ -2123,7 +2186,11 @@ impl WorldCommand {
                         ..ActionPreview::priced(cost)
                     })
                 }
-                PreparedAction::WalkingPath(prepared, cost) => Ok(ActionPreview {
+                PreparedAction::WalkingPath {
+                    path: prepared,
+                    cost,
+                    ..
+                } => Ok(ActionPreview {
                     road: Some(prepared.preview()),
                     ..ActionPreview::priced(cost)
                 }),
@@ -2605,7 +2672,12 @@ impl WorldCommand {
                 let (a, b) = prepared.positions();
                 let pattern = crate::map::SmallRoadPreset::WalkingPath.lane_pattern();
                 let cost = Self::affordable_cost(sim, Government::connection_cost(a, b, &pattern))?;
-                return Ok(PreparedAction::WalkingPath(prepared, cost));
+                return Ok(PreparedAction::WalkingPath {
+                    path: prepared,
+                    ends: [*from, *to],
+                    control: *control,
+                    cost,
+                });
             }
             MapMakeConnection {
                 from,
@@ -2894,6 +2966,18 @@ impl WorldCommand {
             };
             if let Some(work) = &mut water_work {
                 work.spend_profile_samples(profile_samples);
+            }
+            // Earlier links of the batch have not rebased the entrances yet: stage them too.
+            if let Err(reason) = stage_parking_with(
+                &sim.read::<crate::transportation::DrivewayTraffic>(),
+                &sim.read::<ParkingManagement>(),
+                &map,
+                |map| map.retrim_reach([fromproj, toproj]),
+                &junctions,
+                |map| map.staged_link(fromproj, toproj, interpoint, pat, water_work.is_some()),
+            ) {
+                record_link(index, Err(reason));
+                continue;
             }
             let connected =
                 match map.commit_prepared_connection(fromproj, toproj, interpoint, pat, prepared) {
@@ -3401,6 +3485,157 @@ fn p7_mixed_dry_connections_share_remaining_work_at_each_index() {
         ]
     );
     assert_eq!(sim.hashes(), before);
+}
+
+/// A loop of streets with a public garage whose entrance is on the lower street at x = 150.
+#[cfg(test)]
+fn street_with_a_public_garage() -> (crate::tests::TestCtx, BuildingID) {
+    use crate::map::building_parking::parking_entrance_near;
+
+    let ctx = crate::tests::TestCtx::new();
+    ctx.build_roads(&[
+        vec3(75.0, 100.0, 0.0),
+        vec3(450.0, 100.0, 0.0),
+        vec3(450.0, 280.0, 0.0),
+        vec3(75.0, 280.0, 0.0),
+        vec3(75.0, 100.0, 0.0),
+    ]);
+    let entrance = parking_entrance_near(&ctx.g.map(), vec3(150.0, 119.0, 0.0)).unwrap();
+    let mut ctx = ctx;
+    ctx.g.apply_commands([&MapPlaceParkingGarage {
+        kind: GarageKind::MultiStorey,
+        entrance,
+    }]);
+    let garage = ctx
+        .g
+        .read::<CommandOutcomes>()
+        .parking_garage(0)
+        .unwrap()
+        .unwrap();
+    (ctx, garage)
+}
+
+/// A street split where the garage's entrance is cannot be followed by it. The edit guards
+/// refuse such a split before it is prepared; the staged rebase is what stands behind them,
+/// so the edit is committed here as the guards would let it through.
+#[cfg(test)]
+#[test]
+fn a_split_that_strands_a_public_garage_is_refused_with_the_map_as_it_was() {
+    let (mut ctx, garage) = street_with_a_public_garage();
+    let project = |x| {
+        ctx.g
+            .map()
+            .project(vec3(x, 100.0, 0.0), 2.0, crate::map::ProjectFilter::ROAD)
+    };
+    let link = |x| MapMakeConnection {
+        from: project(x),
+        to: MapProject::ground(vec3(x, 160.0, 0.0)),
+        inter: None,
+        pat: crate::map::SmallRoadPreset::LocalOneWay {
+            curb_parking: false,
+        }
+        .lane_pattern(),
+    };
+    let (near, far) = (link(150.0), link(300.0));
+    let sim = &mut ctx.g;
+
+    let before = sim.hashes();
+    let roads = sim.map().roads().len();
+    let refused = near
+        .prepare_single(sim, &mut PrepareBudget::for_preview(MAX_WATER_BATCH_WORK))
+        .and_then(|prepared| prepared.commit(sim, BudgetCategory::Construction));
+    assert_eq!(refused, Err(Rejection::ParkingEntranceTooClose));
+    assert_eq!(sim.map().roads().len(), roads, "a refused split left roads");
+    assert_eq!(sim.hashes(), before, "a refused split changed the world");
+    assert!(sim.building_parking(garage).is_some());
+
+    // The same edit well away from the entrance is made, and the garage follows it.
+    far.prepare_single(sim, &mut PrepareBudget::for_preview(MAX_WATER_BATCH_WORK))
+        .and_then(|prepared| prepared.commit(sim, BudgetCategory::Construction))
+        .unwrap();
+    assert!(sim.map().roads().len() > roads);
+    let entrance = sim.building_parking(garage).unwrap().entrance;
+    assert_eq!(
+        sim.map()
+            .pick_curb(entrance.road, entrance.side, entrance.station_cm),
+        Some(entrance)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn a_footpath_that_strands_a_public_garage_is_refused_with_the_map_as_it_was() {
+    use crate::map::ProjectFilter;
+
+    let (mut ctx, garage) = street_with_a_public_garage();
+    let path = |x: f32| {
+        let map = ctx.g.map();
+        let at = vec3(x, 103.0, 0.0);
+        let hit = map.project(at, 2.0, ProjectFilter::ROAD | ProjectFilter::INTER);
+        MapMakeWalkingPath {
+            from: map.pick_path_attachment(hit.kind, at).unwrap(),
+            to: map
+                .pick_path_ground((x * 100.0) as i32, 16_000)
+                .unwrap(),
+            control: None,
+        }
+    };
+    let (near, far) = (path(150.0), path(300.0));
+    let sim = &mut ctx.g;
+    let before = sim.hashes();
+    let refused = near
+        .prepare_single(sim, &mut PrepareBudget::for_preview(MAX_WATER_BATCH_WORK))
+        .and_then(|prepared| prepared.commit(sim, BudgetCategory::Construction));
+    assert_eq!(refused, Err(Rejection::ParkingEntranceTooClose));
+    assert_eq!(sim.hashes(), before, "a refused footpath changed the world");
+    far.prepare_single(sim, &mut PrepareBudget::for_preview(MAX_WATER_BATCH_WORK))
+        .and_then(|prepared| prepared.commit(sim, BudgetCategory::Construction))
+        .unwrap();
+    assert!(sim.building_parking(garage).is_some());
+}
+
+// A link of a batch is refused on its own: the others are made.
+#[cfg(test)]
+#[test]
+fn a_batch_link_that_strands_a_public_garage_is_refused_and_the_others_are_made() {
+    let (mut ctx, garage) = street_with_a_public_garage();
+    let sim = &mut ctx.g;
+    let on_street = |x| {
+        sim.map()
+            .project(vec3(x, 100.0, 0.0), 2.0, crate::map::ProjectFilter::ROAD)
+    };
+    let projects = vec![
+        on_street(150.0),
+        MapProject::ground(vec3(150.0, 160.0, 0.0)),
+        on_street(300.0),
+        MapProject::ground(vec3(300.0, 160.0, 0.0)),
+    ];
+    let pattern = crate::map::SmallRoadPreset::LocalOneWay {
+        curb_parking: false,
+    }
+    .lane_pattern();
+    let links = vec![(0, 1, None, pattern.clone()), (2, 3, None, pattern)];
+    let roads = sim.map().roads().len();
+    sim.write::<CommandOutcomes>().clear();
+    MapMakeMultipleConnections(projects.clone(), links.clone())
+        .apply_connections(
+            sim,
+            &projects,
+            &links,
+            BudgetCategory::Construction,
+            &mut PrepareBudget::for_preview(MAX_WATER_BATCH_WORK),
+        )
+        .unwrap();
+    let outcome = sim.read::<CommandOutcomes>().connection_batch(0).unwrap().links.clone();
+    assert_eq!(outcome[0], Err(Rejection::ParkingEntranceTooClose));
+    assert!(outcome[1].is_ok(), "{outcome:?}");
+    assert!(sim.map().roads().len() > roads);
+    let entrance = sim.building_parking(garage).unwrap().entrance;
+    assert_eq!(
+        sim.map()
+            .pick_curb(entrance.road, entrance.side, entrance.station_cm),
+        Some(entrance)
+    );
 }
 
 impl Simulation {

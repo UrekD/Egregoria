@@ -583,6 +583,15 @@ impl LayoutDraft {
     }
 }
 
+/// What the sites whose anchors a topology edit made stale become.
+#[derive(Default)]
+struct Rebase {
+    /// The new layout of each site that follows the edit, and whether it is a surface lot.
+    layouts: Vec<(BuildingID, ParkingLayout, bool)>,
+    /// The sites that cannot, with the road their entrance was on.
+    failed: Vec<(BuildingID, RoadID)>,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct BuildingParking {
     #[serde(deserialize_with = "bounded_parking_map::<_, _, _, MAX_SITES>")]
@@ -1538,13 +1547,72 @@ impl BuildingParking {
     }
 
     /// Entrances follow the roads a topology edit replaced or retrimmed. One that cannot keep
-    /// its exact geometry is retired when vacant; the edit guards keep that from happening.
+    /// its exact geometry is retired when vacant; `rebase_holds` keeps the edit from leaving
+    /// any other one behind.
     pub(crate) fn reanchor(
         &mut self,
         map: &mut Map,
         junctions: &BTreeSet<crate::map::IntersectionID>,
         parking: &mut ParkingManagement,
     ) {
+        let rebase = self.plan_rebase(map, junctions, parking);
+        for (id, layout, surface) in rebase.layouts {
+            if surface {
+                self.replace_surface(id, layout, parking);
+            } else {
+                self.replace_layout(id, layout, parking);
+            }
+        }
+        let lost: BTreeSet<_> = rebase.failed.iter().map(|&(_, road)| road).collect();
+        if !lost.is_empty() {
+            self.retire_invalidated_vacant(map, &lost, parking);
+            for road in lost {
+                if self.mouths.contains_key(&road) {
+                    log::error!("parking entrances on {road:?} could not follow a road edit");
+                }
+            }
+        }
+    }
+
+    /// Whether a topology edit that `staged` already carries leaves every public or occupied
+    /// entrance on roads it can follow: the ones that cannot are retired when vacant and
+    /// private, and the edit must not be made when any other would be left behind.
+    pub(crate) fn rebase_holds(
+        &self,
+        staged: &mut Map,
+        junctions: &BTreeSet<crate::map::IntersectionID>,
+        parking: &ParkingManagement,
+    ) -> bool {
+        self.plan_rebase(staged, junctions, parking)
+            .failed
+            .iter()
+            .all(|&(id, _)| {
+                let layout = &self.sites[&id].layout;
+                let anchor = layout.anchor;
+                !self.busy(id)
+                    && !layout.kind.is_public()
+                    && (staged.pick_curb(anchor.road, anchor.side, anchor.station_cm)
+                        != Some(anchor)
+                        || layout.masks.iter().any(|&mask| !staged.parking.contains(mask)))
+            })
+    }
+
+    /// Some entrance, gate or frontage of a site lies on one of `roads`.
+    pub(crate) fn touches_roads(&self, roads: &BTreeSet<RoadID>) -> bool {
+        roads
+            .iter()
+            .any(|road| self.mouths.contains_key(road) || self.surface_roads.contains_key(road))
+    }
+
+    /// The layouts the sites whose anchors went stale on `map` take, and those that cannot
+    /// follow, with the road they were on. The geometry of surface lots is installed on `map`
+    /// as they are found, so the next lot is matched on the roads the last one left.
+    fn plan_rebase(
+        &self,
+        map: &mut Map,
+        junctions: &BTreeSet<crate::map::IntersectionID>,
+        parking: &ParkingManagement,
+    ) -> Rebase {
         let mut stale = BTreeSet::new();
         for (&road, mouths) in &self.mouths {
             if map.get(road).is_none() {
@@ -1571,35 +1639,28 @@ impl BuildingParking {
                 }
             }
         }
-        let mut lost = BTreeSet::new();
+        let mut rebase = Rebase::default();
         for id in stale {
+            let road = self.sites[&id].layout.anchor.road;
             if matches!(
                 self.sites[&id].layout.kind,
                 BuildingParkingKind::SurfaceLot(_)
             ) {
                 match self.rebased_surface(map, parking, id) {
-                    Some((pad, layout)) => self.replace_surface(map, id, pad, layout, parking),
-                    None => {
-                        lost.insert(self.sites[&id].layout.anchor.road);
+                    Some((pad, layout)) => {
+                        map.install_surface_geometry(id, layout.surface_geometry(pad));
+                        rebase.layouts.push((id, layout, true));
                     }
+                    None => rebase.failed.push((id, road)),
                 }
                 continue;
             }
             match self.rebased(map, parking, id) {
-                Some(layout) => self.replace_layout(id, layout, parking),
-                None => {
-                    lost.insert(self.sites[&id].layout.anchor.road);
-                }
+                Some(layout) => rebase.layouts.push((id, layout, false)),
+                None => rebase.failed.push((id, road)),
             }
         }
-        if !lost.is_empty() {
-            self.retire_invalidated_vacant(map, &lost, parking);
-            for road in lost {
-                if self.mouths.contains_key(&road) {
-                    log::error!("parking entrances on {road:?} could not follow a road edit");
-                }
-            }
-        }
+        rebase
     }
 
     /// The surface lot `id` hung on the roads that now carry its frontage, entrances and gate,
@@ -1677,14 +1738,11 @@ impl BuildingParking {
 
     fn replace_surface(
         &mut self,
-        map: &mut Map,
         id: BuildingID,
-        pad: LotFootprint,
         layout: ParkingLayout,
         parking: &mut ParkingManagement,
     ) {
         let before: Vec<_> = self.sites[&id].layout.protected_roads().collect();
-        let geometry = layout.surface_geometry(pad);
         self.replace_layout(id, layout, parking);
         for road in before {
             if let Some(sites) = self.surface_roads.get_mut(&road) {
@@ -1697,7 +1755,6 @@ impl BuildingParking {
         for road in self.sites[&id].layout.protected_roads() {
             self.surface_roads.entry(road).or_default().insert(id);
         }
-        map.install_surface_geometry(id, geometry);
     }
 
     /// A new road or footpath may join the road at `station_cm` only if no surface lot has its

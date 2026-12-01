@@ -604,6 +604,26 @@ mod pathpark {
             })
         }
 
+        /// A copy of the map with the footpath made on it, and the junctions it touched.
+        pub(crate) fn staged_walking_path(
+            &self,
+            from: PathEndpoint,
+            to: PathEndpoint,
+            control: Option<[i32; 2]>,
+            admission: &crate::transportation::junction_admission::JunctionAdmission,
+        ) -> Result<(Map, Vec<IntersectionID>), ConnectionError> {
+            let mut staged = self.clone();
+            let prepared = staged.prepare_walking_path(
+                from,
+                to,
+                control,
+                admission,
+                &mut WaterTopologyWork::new(),
+            )?;
+            let connected = staged.commit_walking_path(prepared)?;
+            Ok((staged, vec![connected.src, connected.dst]))
+        }
+
         pub(crate) fn commit_walking_path(
             &mut self,
             path: PreparedWalkingPath,
@@ -701,6 +721,11 @@ mod pathpark {
                         None
                     }
                 })
+        }
+
+        /// The roads the path can split or retrim.
+        pub(crate) fn reach(&self, map: &Map) -> BTreeSet<RoadID> {
+            map.retrim_reach([self.from, self.to])
         }
 
         pub(crate) fn positions(&self) -> (Vec3, Vec3) {

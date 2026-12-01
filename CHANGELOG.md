@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased (v0.14.2)
+
+Changes since v0.14.1.
+
+### Changed
+- **Roundabout merges.** Drivers on converging entry lanes are ranked by how far their noses are from the hold line, not by where the centres of their bodies are, so a bus no longer loses to the cars of the other lane for being long. The driver that has waited longest goes first among those level with each other, and the clock it waited by is kept, and saved, from the hold line until it has merged. Before, the clock was dropped as the driver entered its turn and the merge fell back to vehicle IDs. On saturated rings of two lanes per arm the longest wait for a lane's turn fell from 1,730 to 712 ticks (4 arms), 1,747 to 1,255 (5 arms) and 3,484 to 2,277 (7 arms), and the vehicles that stood over 500 ticks from 9 to 0, 61 to 28 and 160 to 111.
+- The road tool holds every edit that retrims a ring to the ring's minimum radius: a link that joins the junction next to a ring, a batch of links, and a road upgrade are refused if they would leave the ring smaller than the road tool builds one, as edits at the ring itself were in v0.14.1.
+- A road split or retrim that would leave a public garage or surface lot, or a driveway with a car in it, without its entrance is refused before the map is written. The entrances are rebased on a copy of the map first.
+
+### Fixed
+- The soak measurement counted two cars queued on one straight lane as overlapping bodies when the line they stand on is not an axis. The 2.00 m overlap reported for the saturated seven-arm ring was that, two vehicles 22 m apart: the deepest overlap on that ring is 0.46 m.
+
+### Known issues
+- Roundabouts fed faster than they can take cars, with two lanes on every arm, still wait long on rings of 5 to 7 arms: on a 7-arm ring of the minimum radius 111 of 448 cars stand for over 500 ticks and a lane waits up to 2,277 ticks for its turn (none stands as long as the 2,000 ticks of a lock). The ring is fed four times faster than it takes cars; the lanes next to the platoons of the ring are the ones that wait. Four arms and fewer keep moving.
+- Roundabouts under pedestrian crowds: vehicles still queue for over 500 ticks on most ring sizes, and the walkers add to it on some (the 7-arm ring of 40 m holds 13 vehicles and the 6-arm ring of 26 m 14, and 0 and 3 without the walkers; the 7-arm ring of 30 m holds 16 with them and 18 without). A bus passing a vehicle that creeps onto the ring sinks up to 0.74 m into it. On a few rings a run holds more vehicles, or sinks deeper, than v0.14.1's did. See `CROWD_ROWS` in `p7_junction.rs` for every ring.
+- The shallow merge of two roads that a batch of links makes once its links are made is not checked against a ring or a parking entrance.
+
 ## v0.14.1
 
 Changes since v0.14.0.

@@ -892,6 +892,7 @@ impl Itinerary {
                     }
                     if boundary.reached_by(dist_to_move) {
                         if let Err(reason) = admission.frame.try_enter(
+                            map,
                             admission.state,
                             admission.user.owner,
                             &boundary,
