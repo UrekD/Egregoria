@@ -1,6 +1,7 @@
 use crate::builders::CommandSink;
 use crate::MetricSample;
 use geom::Vec3;
+use prototypes::TICKS_PER_HOUR;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use simulation::economy::Government;
@@ -21,6 +22,7 @@ use std::time::Duration;
 
 pub const MEDIAN_TICKS_PER_SEC: &str = "median_ticks_per_sec";
 pub const P99_MS_PER_TICK: &str = "p99_ms_per_tick";
+pub const MEAN_MS_PER_TICK: &str = "mean_ms_per_tick";
 pub(crate) const P50_MS_PER_TICK: &str = "p50_ms_per_tick";
 pub(crate) const P95_MS_PER_TICK: &str = "p95_ms_per_tick";
 
@@ -236,13 +238,30 @@ pub struct PerfTimings {
     max_tick: u64,
 }
 
+impl PerfTimings {
+    /// Mean milliseconds per tick of every system in the measured window.
+    pub(crate) fn system_mean_ms(&self) -> impl Iterator<Item = (&'static str, f64)> + '_ {
+        self.system_timings
+            .iter()
+            .map(|(&system, timing)| (system, timing.mean_ms))
+    }
+}
+
 #[derive(Serialize)]
 struct SystemTiming {
+    mean_ms: f64,
     median_ms: f64,
     p99_ms: f32,
     max_ms: f32,
     max_tick: u64,
+    /// Residue of `max_tick` for the 1,000-tick periodic passes (demand, growth cadence).
+    max_phase_1000: u64,
+    /// Residue of `max_tick` within the game hour, where the hourly passes run.
+    max_phase_hour: u64,
 }
+
+/// Cadence of the periodic economy passes that land in a few fixed ticks of a window.
+const PHASE_PERIODIC: u64 = 1_000;
 
 #[derive(Default)]
 struct PerfTimingRecorder {
@@ -273,6 +292,8 @@ impl PerfTimingRecorder {
                 .iter_mut()
                 .filter(|(_, samples)| !samples.is_empty())
                 .map(|(&system, samples)| {
+                    let mean_ms = samples.iter().map(|&(_, ms)| f64::from(ms)).sum::<f64>()
+                        / samples.len() as f64;
                     // Preserve tick order for equal durations so the last maximum wins.
                     samples.sort_by(|a, b| a.1.total_cmp(&b.1));
                     let n = samples.len();
@@ -281,10 +302,13 @@ impl PerfTimingRecorder {
                     let p99_ms = samples[(n * 99).div_ceil(100) - 1].1;
                     let (max_tick, max_ms) = samples[n - 1];
                     let timing = SystemTiming {
+                        mean_ms,
                         median_ms,
                         p99_ms,
                         max_ms,
                         max_tick,
+                        max_phase_1000: max_tick % PHASE_PERIODIC,
+                        max_phase_hour: max_tick % TICKS_PER_HOUR,
                     };
                     (system, timing)
                 })
@@ -517,6 +541,10 @@ impl ScenarioCtx {
                 (P95_MS_PER_TICK.to_string(), percentile_ms(95)),
                 (P99_MS_PER_TICK.to_string(), percentile_ms(99)),
                 ("max_ms_per_tick".to_string(), times[n - 1].as_secs_f64() * 1_000.0),
+                (
+                    MEAN_MS_PER_TICK.to_string(),
+                    times.iter().map(Duration::as_secs_f64).sum::<f64>() * 1_000.0 / n as f64,
+                ),
             ]);
         }
         self.sample_with_extra(label, extra)
@@ -1166,7 +1194,15 @@ mod tests {
             json!(timings.measured.unwrap()),
             json!({
                 "system_timings": {
-                    "periodic": {"median_ms": 1.0, "p99_ms": 4.0, "max_ms": 20.0, "max_tick": 2}
+                    "periodic": {
+                        "mean_ms": 124.0 / 102.0,
+                        "median_ms": 1.0,
+                        "p99_ms": 4.0,
+                        "max_ms": 20.0,
+                        "max_tick": 2,
+                        "max_phase_1000": 2,
+                        "max_phase_hour": 2,
+                    }
                 },
                 "max_ms_per_tick": 40.0,
                 "max_tick": 3,
