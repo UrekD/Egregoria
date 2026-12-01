@@ -303,6 +303,8 @@ fn p3a_suspends_after_three_skips_and_ejects_if_no_stop_is_reachable() {
     let [first, second] = two_stops(&ctx.g, line);
     let bus = bus_at(&mut ctx.g, line, 0, None);
     let id = waiter(&mut ctx.g, line, first, second, Tick(0));
+    let waiting = waiter(&mut ctx.g, line, first, second, WAIT_NOT_STARTED);
+    let destination = ctx.g.get(id).unwrap().router.target_dest;
     let (world, resources) = ctx.g.world_res();
     assert!(Router::board(&mut world.humans[id], bus, resources));
     ctx.build_roads(&[vec3(500.0, 100.0, 0.0), vec3(680.0, 100.0, 0.0)]);
@@ -320,7 +322,16 @@ fn p3a_suspends_after_three_skips_and_ejects_if_no_stop_is_reachable() {
     assert!(ctx.g.read::<Transit>().lines[line].suspended);
     assert!(ctx.g.read::<Transit>().headway(line).is_none());
     assert!(ctx.g.get(bus).is_none());
-    assert_eq!(ctx.g.get(id).unwrap().location, Location::Outside);
+    board(&mut ctx.g);
+    let transit = ctx.g.read::<Transit>();
+    for passenger in [id, waiting] {
+        let human = ctx.g.get(passenger).unwrap();
+        assert_eq!(human.location, Location::Outside);
+        assert_eq!(human.router.target_dest, destination);
+        assert!(human.router.cur_step().is_none());
+        assert!(human.collider.is_some());
+        assert!(!transit.allows_line_for_trip(passenger, &human.router, line));
+    }
 }
 
 #[test]

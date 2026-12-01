@@ -359,6 +359,7 @@ fn register_systems_and_resources() {
     register_resource_default::<Dispatcher, Bincode>("dispatcher");
     register_replay();
     register_resource_default::<Transit, Bincode>("transit");
+    register_optional_resource::<crate::map_dynamic::transit::BusRecovery>("bus_recovery");
     register_resource_default::<TripStats, Bincode>("trip_stats");
     register_resource_default::<TransitStats, Bincode>("transit_stats");
     register_resource_default::<ProgressionState, Bincode>("progression");
