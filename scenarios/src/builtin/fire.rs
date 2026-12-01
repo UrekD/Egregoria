@@ -7,7 +7,7 @@ use simulation::souls::events::{fire_incident, offer_fixture_fire, ServiceIncide
 use simulation::world_command::WorldCommand;
 use simulation::{Simulation, SimulationOptions, SimulationReplayLoader, SnapshotRevision};
 
-use crate::builders::{fill_houses, grant_money, grid_city};
+use crate::builders::{fill_houses, grant_money, grid_city, place_company};
 use crate::{Scenario, ScenarioCtx};
 
 const OPTIONS: SimulationOptions = SimulationOptions {
@@ -750,13 +750,37 @@ fn run_scale(ctx: &mut ScenarioCtx) -> Result<(), String> {
         ("cold_load_ms".into(), load_ms),
         ("road_edit_ms".into(), cutoff),
     ]);
+    // Shared-host wall peaks are informational (§14): a literal millisecond ceiling measured the
+    // host, not the work. The work gates below are counters, not clocks.
+    let labels = [
+        "normal",
+        "first_tick_after_edit",
+        "first_tick_after_reload",
+        "burst_and_drain",
+    ];
+    let sweeps = ctx
+        .sim
+        .read::<simulation::souls::lifecycle::ClosureSweeps>();
+    let meters = &sweeps.meters;
+    let settle_bound = simulation::souls::lifecycle::SETTLE_UNITS + meters.peak_max_entity_records;
+    let closure_idle = sweeps.is_idle();
+    let (peak_settle, passes) = (meters.peak_settle_units, meters.passes.len());
+    drop(sweeps);
+    let sample = ctx.samples.last_mut().unwrap();
+    for (label, (p99, peak)) in labels.iter().zip(&measurements) {
+        sample.extra.insert(format!("p99_ms_{label}"), *p99);
+        sample.extra.insert(format!("peak_ms_{label}"), *peak);
+    }
+    sample.extra.extend([
+        ("closure_peak_settle_units".into(), f64::from(peak_settle)),
+        ("closure_passes".into(), passes as f64),
+    ]);
     if counters.overflow != 0
         || peak_delay > TICKS_PER_MINUTE
-        || measurements
-            .into_iter()
-            .any(|(p99, peak)| p99 > 1.0 || peak > 5.0)
+        || peak_settle > settle_bound
+        || !closure_idle
     {
-        return Err("P9 scale exceeded work, delay or overflow gates".into());
+        return Err("P9 scale exceeded work, delay, overflow or settlement gates".into());
     }
     Ok(())
 }
@@ -916,4 +940,336 @@ fn natural_week(ctx: &mut ScenarioCtx, label: &str) -> Result<f64, String> {
         ctx.sim.get_tick()
     );
     Ok(rate)
+}
+
+pub const CLOSURE_SCALE: (Scenario, SimulationOptions) = (
+    Scenario {
+        name: "p9_closure_scale",
+        run: run_closure_scale,
+    },
+    SCALE.1,
+);
+
+/// What one closure window at one population recorded.
+struct ClosureWindow {
+    agents: usize,
+    humans: usize,
+    /// Settlement ticks, in order.
+    meters: Vec<simulation::souls::lifecycle::SettleMeter>,
+    passes: Vec<simulation::souls::lifecycle::PassRecord>,
+    peak_entity_records: u32,
+    max_local_units: u32,
+    candidates_scanned: u64,
+    sweeps_bytes: usize,
+    roster: usize,
+    /// Wall time of whole ticks, informational: the median tick before the losses and the
+    /// slowest settlement tick.
+    median_tick_ms: f64,
+    max_quiet_tick_ms: f64,
+    max_settle_tick_ms: f64,
+}
+
+impl ClosureWindow {
+    fn busy_median(&self) -> f64 {
+        let mut units: Vec<_> = self.meters.iter().map(|m| m.settle_units).collect();
+        units.sort_unstable();
+        f64::from(units.get(units.len() / 2).copied().unwrap_or(0))
+    }
+}
+
+/// 40 simultaneous fire losses at 2.5k, 5k and 10k agents. Settlement is staged in the closure
+/// sweep (P9B-0a2 §3.3), so its per-tick counters must be bounded by the budget and flat in the
+/// population, every pass must meet its completion bound, and a save taken mid-sweep must resume
+/// to the uninterrupted hash.
+fn run_closure_scale(ctx: &mut ScenarioCtx) -> Result<(), String> {
+    use simulation::souls::lifecycle::{SETTLE_FLOOR, SETTLE_UNITS};
+
+    let mut windows = Vec::new();
+    for agents in [2_500, 5_000, 10_000] {
+        let window = closure_window(ctx, agents)?;
+        let label = format!("closure_{agents}");
+        ctx.sample(&label);
+        let longest = window
+            .passes
+            .iter()
+            .map(|pass| pass.finished - pass.started)
+            .max()
+            .unwrap_or(0);
+        let peak = window
+            .meters
+            .iter()
+            .map(|m| m.settle_units)
+            .max()
+            .unwrap_or(0);
+        ctx.samples.last_mut().unwrap().extra.extend([
+            ("agents".into(), window.humans as f64),
+            ("settle_ticks".into(), window.meters.len() as f64),
+            ("peak_settle_units".into(), f64::from(peak)),
+            ("median_settle_units".into(), window.busy_median()),
+            (
+                "max_entity_records".into(),
+                f64::from(window.peak_entity_records),
+            ),
+            ("employer_roster".into(), window.roster as f64),
+            ("passes".into(), window.passes.len() as f64),
+            ("longest_pass_ticks".into(), longest as f64),
+            (
+                "max_closure_local_units".into(),
+                f64::from(window.max_local_units),
+            ),
+            (
+                "evictee_candidates_scanned".into(),
+                window.candidates_scanned as f64,
+            ),
+            ("mid_sweep_bytes".into(), window.sweeps_bytes as f64),
+            ("median_quiet_tick_ms".into(), window.median_tick_ms),
+            ("max_quiet_tick_ms".into(), window.max_quiet_tick_ms),
+            ("max_settle_tick_ms".into(), window.max_settle_tick_ms),
+        ]);
+        eprintln!(
+            "P9 closure {agents}: {} humans, {} settle ticks, peak {peak} units, median {:.0}, \
+             max entity records {}, {} passes (longest {longest} ticks), mid-sweep resource {} bytes, \
+             tick wall: quiet median {:.3} ms, slowest quiet {:.3} ms, slowest settlement tick {:.3} ms",
+            window.humans,
+            window.meters.len(),
+            window.busy_median(),
+            window.peak_entity_records,
+            window.passes.len(),
+            window.sweeps_bytes,
+            window.median_tick_ms,
+            window.max_quiet_tick_ms,
+            window.max_settle_tick_ms,
+        );
+        windows.push(window);
+    }
+    // Flat in the population: the per-tick work is the budget, whatever the city size.
+    let medians: Vec<f64> = windows.iter().map(ClosureWindow::busy_median).collect();
+    let (low, high) = medians.iter().fold((f64::MAX, 0.0_f64), |(low, high), &m| {
+        (low.min(m), high.max(m))
+    });
+    if low <= 0.0 || high / low > 1.25 {
+        return Err(format!(
+            "settlement work per tick is not flat across 2.5k/5k/10k agents: medians {medians:?}"
+        ));
+    }
+    let floor = SETTLE_FLOOR;
+    for window in &windows {
+        if window.peak_entity_records > 256 {
+            return Err(format!(
+                "G-entity failed at {} agents: {} records released at one entity (> 256); add a \
+                 (slot, record) sub-cursor",
+                window.agents, window.peak_entity_records
+            ));
+        }
+        let departed: u32 = window.passes.iter().map(|pass| pass.departed).sum();
+        if departed == 0 || window.roster == 0 || window.peak_entity_records == 0 {
+            return Err(format!(
+                "{} agents: the fixture did not depart anyone ({departed} souls) or release a roster",
+                window.agents
+            ));
+        }
+        let bound = SETTLE_UNITS + window.peak_entity_records;
+        if let Some(meter) = window.meters.iter().find(|m| m.settle_units > bound) {
+            return Err(format!(
+                "{} agents: settle units over the bound: {meter:?}",
+                window.agents
+            ));
+        }
+        for pass in &window.passes {
+            let records = pass.trade_records_removed + pass.cargo_records_released;
+            let allowed = pass.t_pass + records.div_ceil(u64::from(floor)) + 1;
+            if pass.finished - pass.started > allowed {
+                return Err(format!(
+                    "{} agents: pass {} took {} ticks, bound {allowed}",
+                    window.agents,
+                    pass.id,
+                    pass.finished - pass.started
+                ));
+            }
+        }
+        if window.max_local_units > 8 {
+            return Err(format!(
+                "{} agents: one closure did {} units of synchronous work",
+                window.agents, window.max_local_units
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn closure_window(ctx: &mut ScenarioCtx, agents: usize) -> Result<ClosureWindow, String> {
+    use simulation::map::BuildingKind;
+    use simulation::map_dynamic::{BuildingInfos, Destination};
+    use simulation::souls::desire::{Work, WorkKind};
+    use simulation::souls::human::spawn_human;
+    use simulation::souls::lifecycle::{ClosureSweeps, HUMANS, SETTLE_FLOOR};
+    use simulation::SoulID;
+
+    ctx.sim = Simulation::new_authored_flat(42, 0).map_err(|error| error.to_string())?;
+    grant_money(ctx, prototypes::Money::new_bucks(3_000_000));
+    grid_city(ctx, vec2(9000.0, 8000.0), 32, 32, 160.0);
+    // Every house is filled (two residents), so the residents of a closed house have nowhere to
+    // go and depart with it. Agents are the humans, as in the other scale fixtures.
+    let houses = fill_houses(ctx, agents / 2);
+    if houses.len() != agents / 2 {
+        return Err(format!(
+            "closure fixture built {} of {} houses",
+            houses.len(),
+            agents / 2
+        ));
+    }
+    for &house in &houses {
+        while spawn_human(&mut ctx.sim, house).is_some() {}
+    }
+    let humans = ctx.sim.world().humans.len();
+    let sites: Vec<_> = (0..40).map(|i| houses[i * houses.len() / 40]).collect();
+
+    // One employer whose whole roster is the residents of the sites: the entity that releases
+    // the most records when they depart (G-entity).
+    let factory = place_company(ctx, "flour-factory", vec2(9000.0 + 2560.0, 8000.0 + 2560.0))
+        .ok_or("closure fixture found no site for its employer")?;
+    ctx.run_ticks(2);
+    let Some(SoulID::GoodsCompany(employer)) = ctx.sim.read::<BuildingInfos>().owner(factory)
+    else {
+        return Err("closure fixture employer has no company".into());
+    };
+    let mut roster = Vec::new();
+    for &site in &sites {
+        let residents = ctx
+            .sim
+            .read::<BuildingInfos>()
+            .get(site)
+            .map(|info| info.residents.clone());
+        for soul in residents.into_iter().flatten() {
+            if let SoulID::Human(id) = soul {
+                roster.push(id);
+            }
+        }
+    }
+    for &id in &roster {
+        ctx.sim.world_mut_unchecked().edit_human(id, |human| {
+            human.work = Some(Work::new(factory, WorkKind::Worker, 0.0));
+        });
+    }
+    ctx.sim.world_mut_unchecked().companies[employer]
+        .workers
+        .0
+        .extend(roster.iter().copied());
+    for &site in &sites {
+        if !offer_fixture_fire(&ctx.sim, site) {
+            return Err(format!("closure fixture offer refused at {site:?}"));
+        }
+    }
+    let closed = |sim: &Simulation| {
+        sites
+            .iter()
+            .filter(|&&site| {
+                sim.map()
+                    .get(site)
+                    .is_some_and(|building| building.kind == BuildingKind::SiteRemnant)
+            })
+            .count()
+    };
+
+    let mut window = ClosureWindow {
+        agents,
+        humans,
+        meters: Vec::new(),
+        passes: Vec::new(),
+        peak_entity_records: 0,
+        max_local_units: 0,
+        candidates_scanned: 0,
+        sweeps_bytes: 0,
+        roster: roster.len(),
+        median_tick_ms: 0.0,
+        max_quiet_tick_ms: 0.0,
+        max_settle_tick_ms: 0.0,
+    };
+    let mut quiet_ticks_ms = Vec::new();
+    let mut cut: Option<(Simulation, u64)> = None;
+    // Humans a pass has visited so far, to know when the humans class still has more than its floor.
+    let mut visited = (u64::MAX, 0usize);
+    for _ in 0..60_000u64 {
+        let mut meter = None;
+        let mut mid_sweep = false;
+        let started = std::time::Instant::now();
+        ctx.run_ticks_observed(1, |sim| {
+            let now = simulation::diagnostics::elapsed_tick(sim).0;
+            let sweeps = sim.read::<ClosureSweeps>();
+            if sweeps.meters.last.tick == now && sweeps.meters.last.settle_units > 0 {
+                meter = Some(sweeps.meters.last);
+            }
+            mid_sweep = sweeps.pass.is_some();
+        });
+        let tick_ms = started.elapsed().as_secs_f64() * 1000.0;
+        if meter.is_none() && !mid_sweep {
+            quiet_ticks_ms.push(tick_ms);
+        } else {
+            window.max_settle_tick_ms = window.max_settle_tick_ms.max(tick_ms);
+        }
+        if let Some(meter) = meter {
+            if visited.0 != meter.pass {
+                visited = (meter.pass, 0);
+            }
+            let remaining = humans.saturating_sub(visited.1);
+            // Per-class floor: the humans class has far more work than a floor until its tail.
+            if remaining > 2 * SETTLE_FLOOR as usize
+                && meter.class_had_work[HUMANS]
+                && meter.class_units[HUMANS] < SETTLE_FLOOR
+            {
+                return Err(format!(
+                    "{agents} agents: humans starved below the floor: {meter:?}"
+                ));
+            }
+            visited.1 += meter.human_slots_visited as usize;
+            window.meters.push(meter);
+        }
+        if cut.is_none() && mid_sweep {
+            window.sweeps_bytes = ctx.sim.read::<ClosureSweeps>().encoded_len();
+            cut = Some((round_trip(&ctx.sim)?, ctx.sim.get_tick()));
+        }
+        if closed(&ctx.sim) == sites.len() && ctx.sim.read::<ClosureSweeps>().is_idle() {
+            break;
+        }
+    }
+    quiet_ticks_ms.sort_by(f64::total_cmp);
+    window.median_tick_ms = quiet_ticks_ms
+        .get(quiet_ticks_ms.len() / 2)
+        .copied()
+        .unwrap_or(0.0);
+    window.max_quiet_tick_ms = quiet_ticks_ms.last().copied().unwrap_or(0.0);
+    let sweeps = ctx.sim.read::<ClosureSweeps>();
+    if !sweeps.is_idle() || closed(&ctx.sim) != sites.len() {
+        return Err(format!(
+            "{agents} agents: {}/40 sites collapsed and the sweep did not finish",
+            closed(&ctx.sim)
+        ));
+    }
+    window.passes = sweeps.meters.passes.clone();
+    window.peak_entity_records = sweeps.meters.peak_max_entity_records;
+    window.max_local_units = sweeps.meters.max_closure_local_units;
+    window.candidates_scanned = sweeps.meters.evictee_candidates_scanned;
+    drop(sweeps);
+    for (id, human) in ctx.sim.world().humans.iter() {
+        let stale = human
+            .work
+            .as_ref()
+            .is_some_and(|work| sites.contains(&work.workplace))
+            || sites
+                .iter()
+                .any(|&site| human.router.target_dest == Some(Destination::Building(site)));
+        if stale {
+            return Err(format!("{agents} agents: {id:?} still names a closed site"));
+        }
+    }
+    let (copy, cut_tick) = cut.ok_or("no pass was running at any tick")?;
+    let mut resumed = ScenarioCtx::from_sim(copy);
+    resumed.run_ticks(ctx.sim.get_tick() - cut_tick);
+    let (a, b) = (ctx.sim.hashes(), resumed.sim.hashes());
+    if let Some(resource) = a.keys().find(|key| a[*key] != b[*key]) {
+        return Err(format!(
+            "{agents} agents: resume from mid-sweep diverged in {resource}"
+        ));
+    }
+    Ok(window)
 }

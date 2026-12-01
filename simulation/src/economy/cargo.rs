@@ -449,6 +449,55 @@ pub struct CargoBook {
     road_deadlines: Option<RoadDeadlineWindow>,
     #[serde(skip)]
     road_freight_tracking: RoadFreightTracking,
+    // Derived from the shipments and loads. A decoded book starts stale and rebuilds on first use.
+    #[serde(skip, default = "EndpointIndex::stale")]
+    endpoints: EndpointIndex,
+}
+
+/// A shipment or load that names a building as an endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum CargoKey {
+    Shipment(ShipmentId),
+    Load(LoadId),
+}
+
+/// Shipments and loads by endpoint building, so a closure locates its cargo without a scan.
+#[derive(Default)]
+struct EndpointIndex {
+    by_building: BTreeMap<BuildingID, BTreeSet<CargoKey>>,
+    stale: bool,
+}
+
+impl EndpointIndex {
+    fn stale() -> Self {
+        Self {
+            by_building: BTreeMap::new(),
+            stale: true,
+        }
+    }
+
+    fn add(&mut self, key: CargoKey, source: BuildingID, destination: BuildingID) {
+        if self.stale {
+            return;
+        }
+        for building in [source, destination] {
+            self.by_building.entry(building).or_default().insert(key);
+        }
+    }
+
+    fn remove(&mut self, key: CargoKey, source: BuildingID, destination: BuildingID) {
+        if self.stale {
+            return;
+        }
+        for building in [source, destination] {
+            if let Some(keys) = self.by_building.get_mut(&building) {
+                keys.remove(&key);
+                if keys.is_empty() {
+                    self.by_building.remove(&building);
+                }
+            }
+        }
+    }
 }
 
 impl Default for CargoBook {
@@ -475,6 +524,7 @@ impl Default for CargoBook {
             import_blockers: BTreeMap::new(),
             road_deadlines: None,
             road_freight_tracking: RoadFreightTracking::default(),
+            endpoints: EndpointIndex::default(),
         }
     }
 }
@@ -514,6 +564,149 @@ enum Release {
 }
 
 impl CargoBook {
+    fn insert_shipment(&mut self, id: ShipmentId, shipment: Shipment) {
+        self.endpoints.add(
+            CargoKey::Shipment(id),
+            shipment.source.building,
+            shipment.destination.building,
+        );
+        self.shipments.insert(id, shipment);
+    }
+
+    fn remove_shipment(&mut self, id: &ShipmentId) -> Option<Shipment> {
+        let shipment = self.shipments.remove(id)?;
+        self.endpoints.remove(
+            CargoKey::Shipment(*id),
+            shipment.source.building,
+            shipment.destination.building,
+        );
+        Some(shipment)
+    }
+
+    fn insert_load(&mut self, id: LoadId, load: TruckLoad) {
+        self.endpoints.add(
+            CargoKey::Load(id),
+            load.source.building,
+            load.destination.building,
+        );
+        self.loads.insert(id, load);
+    }
+
+    fn remove_load(&mut self, id: &LoadId) -> Option<TruckLoad> {
+        let load = self.loads.remove(id)?;
+        self.endpoints.remove(
+            CargoKey::Load(*id),
+            load.source.building,
+            load.destination.building,
+        );
+        Some(load)
+    }
+
+    /// Rebuilds the endpoint index after a decode. Done once; mutations keep it current.
+    pub(crate) fn refresh_endpoints(&mut self) {
+        if !self.endpoints.stale {
+            return;
+        }
+        let shipments = self.shipments.iter().map(|(&id, s)| {
+            (
+                CargoKey::Shipment(id),
+                s.source.building,
+                s.destination.building,
+            )
+        });
+        let loads = self.loads.iter().map(|(&id, l)| {
+            (
+                CargoKey::Load(id),
+                l.source.building,
+                l.destination.building,
+            )
+        });
+        let mut index = EndpointIndex::default();
+        for (key, source, destination) in shipments.chain(loads) {
+            index.add(key, source, destination);
+        }
+        self.endpoints = index;
+    }
+
+    /// Shipments and loads that name any of `sites`, in key order, at most `limit`.
+    pub(crate) fn located(
+        &self,
+        sites: impl Iterator<Item = BuildingID>,
+        limit: usize,
+    ) -> Vec<CargoKey> {
+        debug_assert!(!self.endpoints.stale);
+        let mut keys = BTreeSet::new();
+        for site in sites {
+            keys.extend(
+                self.endpoints
+                    .by_building
+                    .get(&site)
+                    .into_iter()
+                    .flatten()
+                    .copied(),
+            );
+        }
+        keys.into_iter().take(limit).collect()
+    }
+
+    /// A queued shipment between two endpoints, as matching would reserve it.
+    #[cfg(test)]
+    pub(crate) fn add_test_shipment(
+        &mut self,
+        source: Endpoint,
+        destination: Endpoint,
+    ) -> ShipmentId {
+        let id = ShipmentId(self.next_token());
+        let shipment = Shipment {
+            source,
+            destination,
+            quantity: ItemQuantity {
+                item: ItemID::new("flour"),
+                units: 1,
+            },
+            reserved_at: 0,
+        };
+        self.insert_shipment(id, shipment);
+        id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn add_test_load(&mut self, source: Endpoint, destination: Endpoint) -> LoadId {
+        let id = LoadId(self.next_token());
+        let load = TruckLoad {
+            vehicle: VehicleID::default(),
+            items: Vec::new(),
+            source,
+            destination,
+            driver: HumanID::default(),
+            departed_at: 0,
+            due_at: u64::MAX,
+            used_truck: false,
+            routing_error_since: None,
+        };
+        self.insert_load(id, load);
+        id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_cargo_count(&self) -> usize {
+        self.shipments.len() + self.loads.len()
+    }
+
+    /// Brute-force twin of `located` for tests.
+    #[cfg(test)]
+    pub(crate) fn located_by_scan(&self, sites: &BTreeSet<BuildingID>) -> BTreeSet<CargoKey> {
+        let shipments = self.shipments.iter().filter_map(|(&id, s)| {
+            (sites.contains(&s.source.building) || sites.contains(&s.destination.building))
+                .then_some(CargoKey::Shipment(id))
+        });
+        let loads = self.loads.iter().filter_map(|(&id, l)| {
+            (sites.contains(&l.source.building) || sites.contains(&l.destination.building))
+                .then_some(CargoKey::Load(id))
+        });
+        shipments.chain(loads).collect()
+    }
+
     pub fn road_shipment_progress(&self, id: ShipmentId) -> Option<&RoadShipmentProgress> {
         self.road_freight_tracking.shipments.get(&id)
     }
@@ -1054,7 +1247,7 @@ impl CargoBook {
         let id = ShipmentId(self.next_token());
         let ItemQuantity { item, units } = shipment.quantity;
         market.produce(shipment.source.soul, item, -(units as i32));
-        self.shipments.insert(id, shipment);
+        self.insert_shipment(id, shipment);
         id
     }
 
@@ -2679,7 +2872,7 @@ fn dispatch(
                     .or_default() += loaded;
                 shipment.quantity.units -= loaded;
                 if shipment.quantity.units == 0 {
-                    book.shipments.remove(&id);
+                    book.remove_shipment(&id);
                 }
             }
             let from = map.buildings()[source.building].door_pos;
@@ -2690,7 +2883,7 @@ fn dispatch(
             let load = LoadId(book.next_token());
             book.road_freight_tracking.loaded(load, truck, observed_portions);
             book.returning.remove(&truck);
-            book.loads.insert(
+            book.insert_load(
                 load,
                 TruckLoad {
                     vehicle: truck,
@@ -2927,7 +3120,7 @@ pub fn complete_delivery(
         .ok_or(DeliveryRejection::UnknownLoad)?;
     check_unload(world, resources, manifest, load, driver, truck, at, now)?;
 
-    let manifest = book.loads.remove(&load).unwrap();
+    let manifest = book.remove_load(&load).unwrap();
     book.road_freight_tracking.finish_load(load, true);
     clear_assignment(world, &manifest, load);
     book.returning.insert(
@@ -3057,6 +3250,55 @@ pub(crate) fn cancel_removed(sim: &mut Simulation, removal: CargoRemoval) {
     );
 }
 
+/// The synchronous part of closing a site: routes cached for it are dropped and its
+/// import desk and station fleet settle now. Shipments and loads that name it are located
+/// through the endpoint index and released in the closure sweep (`release_located`).
+pub(crate) fn cancel_site_imports(sim: &mut Simulation, building: BuildingID) {
+    let resources = &sim.resources;
+    let mut book = resources.write::<CargoBook>();
+    book.routes.forget(building);
+    cancel_removed_imports(
+        &mut book,
+        resources,
+        CargoRemoval::Building(building),
+        |end| end.building == building,
+    );
+}
+
+/// Shipments and loads that still name any of `sites`.
+pub(crate) fn located_cargo(sim: &Simulation, sites: &[BuildingID], limit: usize) -> usize {
+    let mut book = sim.write::<CargoBook>();
+    book.refresh_endpoints();
+    book.located(sites.iter().copied(), limit).len()
+}
+
+/// Releases up to `budget` shipments and loads that name any of `sites` and returns how many
+/// it released. Each is cancelled exactly as `cancel_removed` cancels it.
+pub(crate) fn release_located(sim: &mut Simulation, sites: &[BuildingID], budget: usize) -> usize {
+    let (world, resources) = sim.world_res();
+    let mut book = resources.write::<CargoBook>();
+    book.refresh_endpoints();
+    let keys = book.located(sites.iter().copied(), budget);
+    let released = keys.len();
+    let mut shipments = Vec::new();
+    let mut loads = Vec::new();
+    for key in keys {
+        match key {
+            CargoKey::Shipment(id) => shipments.push(id),
+            CargoKey::Load(id) => loads.push(id),
+        }
+    }
+    release(
+        &mut book,
+        world,
+        resources,
+        shipments,
+        loads,
+        Release::Cancelled,
+    );
+    released
+}
+
 /// A removed station loses its import stock and fleet. A removed buyer's open
 /// orders close; its loaded trucks return their cargo to the station.
 fn cancel_removed_imports(
@@ -3173,14 +3415,14 @@ fn release(
         }
     };
     for id in shipments {
-        let shipment = book.shipments.remove(&id).unwrap();
+        let shipment = book.remove_shipment(&id).unwrap();
         if let Some(progress) = book.road_freight_tracking.shipments.get_mut(&id) {
             progress.cancelled = true;
         }
         restore(shipment.source, shipment.quantity, world);
     }
     for id in loads {
-        let load = book.loads.remove(&id).unwrap();
+        let load = book.remove_load(&id).unwrap();
         if matches!(load.destination.soul, SoulID::FreightStation(_)) {
             resources.write::<FreightTrace>().release_export_space(
                 load.destination,
@@ -7926,5 +8168,73 @@ mod lifecycle_tests {
             "the cargo is back in station stock"
         );
         assert_eq!(f.hand(f.destination), 0);
+    }
+}
+
+#[cfg(test)]
+mod endpoint_index_tests {
+    use super::*;
+    use common::saveload::{Bincode, Encoder};
+
+    fn endpoint(n: u64) -> Endpoint {
+        use slotmapd::Key;
+        let building = BuildingID::from(slotmapd::KeyData::from_ffi((1 << 32) | n));
+        assert_eq!(building.data().as_ffi() as u32 as u64, n);
+        Endpoint {
+            soul: SoulID::Human(HumanID::default()),
+            building,
+        }
+    }
+
+    fn sites(ids: &[u64]) -> BTreeSet<BuildingID> {
+        ids.iter().map(|&n| endpoint(n).building).collect()
+    }
+
+    fn assert_matches_scan(book: &mut CargoBook, probe: &[u64]) {
+        book.refresh_endpoints();
+        for subset in [probe.to_vec(), probe[..1].to_vec(), probe[1..].to_vec()] {
+            let wanted = sites(&subset);
+            let found: BTreeSet<_> = book
+                .located(wanted.iter().copied(), usize::MAX)
+                .into_iter()
+                .collect();
+            assert_eq!(found, book.located_by_scan(&wanted), "probe {subset:?}");
+        }
+    }
+
+    #[test]
+    fn the_endpoint_index_equals_a_scan_through_every_mutation_and_a_reload() {
+        let mut book = CargoBook::default();
+        let mut shipments = Vec::new();
+        let mut loads = Vec::new();
+        for n in 0..12u64 {
+            shipments.push(book.add_test_shipment(endpoint(n % 5), endpoint(5 + n % 4)));
+            if n % 3 == 0 {
+                loads.push(book.add_test_load(endpoint(n % 4), endpoint(2 + n % 6)));
+            }
+        }
+        let probe = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+        assert_matches_scan(&mut book, &probe);
+        for id in shipments.drain(..5) {
+            book.remove_shipment(&id).unwrap();
+        }
+        book.remove_load(&loads.pop().unwrap()).unwrap();
+        assert_matches_scan(&mut book, &probe);
+
+        // A decoded book starts stale and rebuilds, with the same answers.
+        let bytes = Bincode::encode(&book).unwrap();
+        let mut decoded: CargoBook = Bincode::decode(&bytes).unwrap();
+        assert!(decoded.endpoints.stale);
+        assert_matches_scan(&mut decoded, &probe);
+        assert!(!decoded.endpoints.stale);
+        assert_eq!(decoded.test_cargo_count(), book.test_cargo_count());
+        // The index drops empty entries, so removing everything leaves it empty.
+        for id in shipments {
+            decoded.remove_shipment(&id).unwrap();
+        }
+        for id in loads {
+            decoded.remove_load(&id).unwrap();
+        }
+        assert!(decoded.endpoints.by_building.is_empty());
     }
 }

@@ -242,6 +242,7 @@ fn register_systems_and_resources() {
     register_system_sim("events_update", events_update);
     register_system_sim("growth_update", crate::souls::growth::growth_update);
     register_system_sim("demolition_update", demolition_update);
+    register_system_sim("closure_update", crate::souls::lifecycle::closure_update);
     register_system(
         "refresh_electricity_flow_system",
         crate::map_dynamic::refresh_electricity_flow_system,
@@ -363,6 +364,7 @@ fn register_systems_and_resources() {
     register_lot_layout();
     register_road_frontage();
     register_cargo_progress();
+    register_closure_sweeps();
     register_rail_trips();
     register_trip_origins();
 }
@@ -638,6 +640,33 @@ fn register_road_frontage() {
             save: Box::new(|sim, output| Bincode::encode_writer(&sim.map().no_frontage, output)),
             load: Box::new(|sim, data| {
                 sim.map_mut().no_frontage = Bincode::decode(data)?;
+                Ok(())
+            }),
+        });
+    }
+}
+
+// Progress and departure data of the staged closure sweep. Optional so that saves from
+// before it decode with an empty sweep. Registered after "map", "cargo_book" and the world
+// so that its restore check sees the closed sites and the live souls.
+fn register_closure_sweeps() {
+    use crate::souls::lifecycle::ClosureSweeps;
+
+    register_resource_noserialize::<ClosureSweeps>();
+    unsafe {
+        SAVELOAD_FUNCS.push(SaveLoadFunc {
+            name: "closure_sweeps",
+            optional: true,
+            save: Box::new(|sim, output| {
+                Bincode::encode_writer(&*sim.read::<ClosureSweeps>(), output)
+            }),
+            load: Box::new(|sim, data| {
+                let sweeps = Bincode::decode::<ClosureSweeps>(data)?;
+                sweeps.validate(sim).map_err(|reason| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, reason)
+                })?;
+                sim.write::<CargoBook>().refresh_endpoints();
+                sim.insert(sweeps);
                 Ok(())
             }),
         });

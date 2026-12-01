@@ -53,6 +53,8 @@ impl Fixture {
     fn ruin(&mut self) {
         let cause = crate::souls::demolition::SiteRemnantCause::Decline;
         crate::souls::demolition::ruin_site(&mut self.ctx.g, self.site, cause).unwrap();
+        // Saves are taken between ticks, after the command buffers have drained.
+        crate::utils::scheduler::drain_commands(&mut self.ctx.g);
         assert!(!self.ctx.g.map().is_open_site(self.site));
     }
 
@@ -552,5 +554,671 @@ mod purchases {
         }
         assert!(!fx.human().router.references_building(store));
         assert!(!fx.human().goods.has_pickup());
+    }
+}
+
+/// P9B-0a2: the settlement of a closure is staged in the closure sweep, not done on the loss tick.
+mod staged {
+    use super::*;
+    use crate::economy::cargo::{CargoBook, Endpoint};
+    use crate::economy::{Market, Trade, TradeTarget};
+    use crate::map::{ProjectFilter, ProjectKind};
+    use crate::map_dynamic::BuildingInfos;
+    use crate::souls::demolition::{ruin_site, SiteRemnantCause};
+    use crate::souls::lifecycle::{
+        closure_update, ClosureSweeps, SettleBudget, SettleMeter, CARGO, COMPANIES, HUMANS,
+    };
+    use crate::utils::scheduler::drain_commands;
+    use crate::SoulID;
+    use geom::{Vec2, OBB};
+    use prototypes::{GoodsCompanyID, ItemID, Money};
+
+    struct Town {
+        ctx: TestCtx,
+        houses: Vec<BuildingID>,
+    }
+
+    impl Town {
+        /// A street loop with `houses` houses and nobody living in them yet.
+        fn new(houses: usize) -> Self {
+            let mut ctx = TestCtx::new();
+            ctx.build_roads(&[
+                vec3(75., 100., 0.),
+                vec3(750., 100., 0.),
+                vec3(750., 500., 0.),
+                vec3(75., 500., 0.),
+                vec3(75., 100., 0.),
+            ]);
+            ctx.set_residential_demand(0.0);
+            let mut town = Self {
+                ctx,
+                houses: Vec::new(),
+            };
+            town.build_houses(houses);
+            town
+        }
+
+        fn build_houses(&mut self, count: usize) {
+            let lots: Vec<_> = self.ctx.g.map().lots().values().map(|lot| lot.id).collect();
+            for lot in lots {
+                if self.houses.len() == count {
+                    break;
+                }
+                let built = self.ctx.g.map_mut().build_house(lot);
+                if let Some(house) = built {
+                    self.ctx.g.write::<BuildingInfos>().insert(house);
+                    crate::souls::residence::on_house_built(&self.ctx.g, house);
+                    self.houses.push(house);
+                }
+            }
+            assert_eq!(self.houses.len(), count, "the street has too few lots");
+        }
+
+        fn fill(&mut self, house: BuildingID) -> Vec<HumanID> {
+            let mut humans = Vec::new();
+            while let Some(human) = spawn_human(&mut self.ctx.g, house) {
+                humans.push(human);
+            }
+            assert!(!humans.is_empty());
+            humans
+        }
+
+        fn employ(&mut self, humans: &[HumanID], site: BuildingID) {
+            for &human in humans {
+                self.ctx.g.world.edit_human(human, |h| {
+                    h.work = Some(Work::new(site, WorkKind::Worker, 0.0));
+                });
+            }
+        }
+
+        fn works_at(&self, human: HumanID, site: BuildingID) -> bool {
+            self.ctx.g.world.humans[human]
+                .work
+                .as_ref()
+                .is_some_and(|work| work.workplace == site)
+        }
+    }
+
+    // Free functions so a reloaded simulation can be driven the same way.
+    fn close(sim: &mut Simulation, site: BuildingID) {
+        ruin_site(sim, site, SiteRemnantCause::Decline).unwrap();
+        drain_commands(sim);
+    }
+
+    fn budget(sim: &Simulation, units: u32, floor: u32) {
+        sim.write::<ClosureSweeps>().budget = SettleBudget { units, floor };
+    }
+
+    fn idle(sim: &Simulation) -> bool {
+        sim.read::<ClosureSweeps>().is_idle()
+    }
+
+    fn step(sim: &mut Simulation) -> SettleMeter {
+        closure_update(sim);
+        drain_commands(sim);
+        sim.read::<ClosureSweeps>().meters.last
+    }
+
+    fn settle(sim: &mut Simulation) -> Vec<SettleMeter> {
+        let mut steps = Vec::new();
+        for _ in 0..10_000 {
+            if idle(sim) {
+                return steps;
+            }
+            steps.push(step(sim));
+        }
+        panic!("the sweep never finished");
+    }
+
+    fn store(town: &mut Town, x: f32) -> (BuildingID, SoulID) {
+        let at = vec2(x, 145.);
+        let ProjectKind::Road(road) = town
+            .ctx
+            .g
+            .map()
+            .project(vec3(at.x, 100., 0.), 2., ProjectFilter::ROAD)
+            .kind
+        else {
+            panic!("no frontage on the fixture street");
+        };
+        let proto = GoodsCompanyID::new("commercial-l1").prototype();
+        let kind = BuildingKind::GoodsCompany(proto.id);
+        let building = town
+            .ctx
+            .g
+            .map_mut()
+            .build_special_building(
+                &OBB::new(at, Vec2::X, 20., 20.),
+                kind,
+                proto.bgen,
+                None,
+                Some(road),
+            )
+            .unwrap();
+        crate::souls::growth::on_growable_placed(&town.ctx.g, building, kind);
+        crate::souls::add_souls_to_empty_buildings(&mut town.ctx.g);
+        let owner = town.ctx.g.read::<BuildingInfos>().owner(building).unwrap();
+        (building, owner)
+    }
+
+    /// The first `empty` houses are sites nobody lives in; every other house is filled.
+    fn census_with(houses: usize, empty: usize) -> (Town, BuildingID, Vec<HumanID>) {
+        let mut town = Town::new(houses);
+        let site = town.houses[0];
+        let mut humans = Vec::new();
+        for house in town.houses[empty..].to_vec() {
+            humans.extend(town.fill(house));
+        }
+        (town, site, humans)
+    }
+
+    fn census(houses: usize) -> (Town, BuildingID, Vec<HumanID>) {
+        census_with(houses, 1)
+    }
+
+    #[test]
+    fn p9b_a_closure_leaves_the_scrub_to_the_sweep() {
+        let (mut town, site, humans) = census(8);
+        town.employ(&humans, site);
+        close(&mut town.ctx.g, site);
+        // The loss tick did the local part only: the site is recorded, nobody is scrubbed.
+        assert!(town.ctx.g.read::<ClosureSweeps>().pending_site(site));
+        assert!(
+            humans.iter().all(|&human| town.works_at(human, site)),
+            "the loss tick scrubbed references that the sweep owns"
+        );
+        budget(&town.ctx.g, 8, 2);
+        let steps = settle(&mut town.ctx.g);
+        assert!(humans.iter().all(|&human| !town.works_at(human, site)));
+        assert!(!town.ctx.g.read::<ClosureSweeps>().pending_site(site));
+        let record = *town
+            .ctx
+            .g
+            .read::<ClosureSweeps>()
+            .meters
+            .passes
+            .last()
+            .unwrap();
+        assert!(
+            steps.len() as u64 <= record.t_pass,
+            "{} ticks exceeded the recorded bound {}",
+            steps.len(),
+            record.t_pass
+        );
+        for meter in &steps {
+            assert!(
+                meter.settle_units <= 8 + meter.max_entity_records,
+                "{meter:?}"
+            );
+        }
+        assert_eq!(
+            steps.iter().map(|m| m.human_slots_visited).sum::<u32>() as usize,
+            humans.len(),
+            "each human is visited once"
+        );
+    }
+
+    #[test]
+    fn p9b_every_class_gets_its_floor_while_it_has_work() {
+        let (mut town, site, humans) = census(8);
+        let stores: Vec<_> = [233., 333., 433.].map(|x| store(&mut town, x)).to_vec();
+        town.employ(&humans, site);
+        let other = town.houses[1];
+        let from = Endpoint {
+            soul: SoulID::Human(humans[0]),
+            building: other,
+        };
+        let to = Endpoint {
+            soul: SoulID::Human(humans[0]),
+            building: site,
+        };
+        for _ in 0..8 {
+            town.ctx.g.write::<CargoBook>().add_test_shipment(from, to);
+        }
+        close(&mut town.ctx.g, site);
+        assert_eq!(town.ctx.g.read::<CargoBook>().test_cargo_count(), 8);
+        budget(&town.ctx.g, 6, 2);
+        let steps = settle(&mut town.ctx.g);
+        let first = steps[0];
+        assert_eq!(first.class_had_work, [true; 3]);
+        for class in [HUMANS, COMPANIES, CARGO] {
+            assert!(
+                first.class_units[class] >= 2,
+                "class {class} starved: {first:?}"
+            );
+        }
+        for meter in &steps {
+            assert!(
+                meter.settle_units <= 6 + meter.max_entity_records,
+                "{meter:?}"
+            );
+            for class in [HUMANS, COMPANIES, CARGO] {
+                assert!(
+                    !meter.class_had_work[class] || meter.class_units[class] > 0,
+                    "a class with work made no progress: {meter:?}"
+                );
+            }
+        }
+        assert_eq!(
+            steps.iter().map(|m| m.cargo_records_released).sum::<u32>(),
+            8
+        );
+        assert_eq!(town.ctx.g.read::<CargoBook>().test_cargo_count(), 0);
+        assert_eq!(
+            steps.iter().map(|m| m.company_slots_visited).sum::<u32>() as usize,
+            town.ctx.g.world.companies.len()
+        );
+        for (building, _) in stores {
+            assert!(
+                town.ctx.g.map().is_open_site(building),
+                "other sites stay open"
+            );
+        }
+    }
+
+    #[test]
+    fn p9b_churn_during_a_pass_never_extends_it() {
+        let (mut town, site, humans) = census(8);
+        town.employ(&humans, site);
+        close(&mut town.ctx.g, site);
+        budget(&town.ctx.g, 6, 2);
+        let mut survivors = humans.clone();
+        let mut steps = Vec::new();
+        for _ in 0..10_000 {
+            if idle(&town.ctx.g) {
+                break;
+            }
+            steps.push(step(&mut town.ctx.g));
+            // Churn: the highest-slot human leaves and a newcomer takes the slot.
+            if let Some(gone) = survivors.pop() {
+                let home = town.ctx.g.world.humans[gone].home.house;
+                crate::souls::lifecycle::despawn_human(&mut town.ctx.g, gone);
+                drain_commands(&mut town.ctx.g);
+                assert!(spawn_human(&mut town.ctx.g, home).is_some());
+            }
+        }
+        assert!(idle(&town.ctx.g));
+        let record = *town
+            .ctx
+            .g
+            .read::<ClosureSweeps>()
+            .meters
+            .passes
+            .last()
+            .unwrap();
+        let visits: u32 = steps.iter().map(|m| m.human_slots_visited).sum();
+        assert!(
+            visits <= record.human_end,
+            "{visits} visits for {} slots",
+            record.human_end
+        );
+        for meter in &steps {
+            if let Some(slot) = meter.max_human_slot {
+                assert!(
+                    slot < record.human_end,
+                    "visited slot {slot} of {}",
+                    record.human_end
+                );
+            }
+        }
+        assert!(steps.len() as u64 <= record.t_pass);
+        for &human in &survivors {
+            assert!(
+                !town.works_at(human, site),
+                "a surviving human kept the reference"
+            );
+        }
+    }
+
+    /// A tower whose residents have nowhere to go: they all depart.
+    fn tower() -> (
+        Town,
+        BuildingID,
+        Vec<HumanID>,
+        HumanID,
+        SoulID,
+        Vec<HumanID>,
+    ) {
+        let mut town = Town::new(4);
+        let site = town.houses[0];
+        let residents = town.fill(site);
+        let mut others = Vec::new();
+        for house in town.houses[1..].to_vec() {
+            others.extend(town.fill(house));
+        }
+        let (_, company) = store(&mut town, 233.);
+        let survivor = others[0];
+        let bread = ItemID::new("bread");
+        let trade = |buyer, seller| Trade {
+            buyer: TradeTarget(buyer),
+            seller: TradeTarget(seller),
+            qty: 1,
+            kind: bread,
+            money_delta: Money::ZERO,
+        };
+        town.ctx.g.world.humans[survivor].bought.0.insert(
+            bread,
+            vec![
+                trade(SoulID::Human(survivor), SoulID::Human(residents[0])),
+                trade(SoulID::Human(survivor), company),
+            ],
+        );
+        let SoulID::GoodsCompany(id) = company else {
+            panic!("the store has no company");
+        };
+        let employer = &mut town.ctx.g.world.companies[id];
+        employer.workers.0.extend(residents.iter().copied());
+        employer.comp.driver = Some(residents[residents.len() - 1]);
+        employer
+            .sold
+            .0
+            .push(trade(SoulID::Human(residents[0]), company));
+        (town, site, residents, survivor, company, others)
+    }
+
+    #[test]
+    fn p9b_departed_souls_are_scrubbed_from_trades_and_rosters_by_the_sweep() {
+        let (mut town, site, residents, survivor, company, _) = tower();
+        close(&mut town.ctx.g, site);
+        let bread = ItemID::new("bread");
+        for &resident in &residents {
+            assert!(
+                town.ctx.g.get(resident).is_none(),
+                "nowhere to go: they depart"
+            );
+            assert!(town
+                .ctx
+                .g
+                .read::<ClosureSweeps>()
+                .is_departed(SoulID::Human(resident)));
+        }
+        // Their records are still on the books until the sweep reaches the holders.
+        assert_eq!(town.ctx.g.world.humans[survivor].bought.0[&bread].len(), 2);
+        let SoulID::GoodsCompany(id) = company else {
+            unreachable!()
+        };
+        assert!(!town.ctx.g.world.companies[id].workers.0.is_empty());
+
+        budget(&town.ctx.g, 4, 1);
+        let steps = settle(&mut town.ctx.g);
+        let trades = &town.ctx.g.world.humans[survivor].bought.0[&bread];
+        assert_eq!(trades.len(), 1);
+        assert_eq!(trades[0].seller, TradeTarget(company));
+        let employer = &town.ctx.g.world.companies[id];
+        assert!(employer.workers.0.is_empty());
+        assert_eq!(employer.comp.driver, None);
+        assert!(employer.sold.0.is_empty());
+        for &resident in &residents {
+            for (_, market) in town.ctx.g.read::<Market>().iter() {
+                assert!(market.buy_order(SoulID::Human(resident)).is_none());
+                assert!(market.sell_order(SoulID::Human(resident)).is_none());
+            }
+        }
+        let released: u32 = steps.iter().map(|m| m.trade_records_removed).sum();
+        assert!(released >= 4, "{released} records released");
+        let meters = &town.ctx.g.read::<ClosureSweeps>().meters;
+        let people = residents.len() as u32;
+        assert!(
+            meters.max_closure_local_units <= 2 * people,
+            "local work {} for {people} residents",
+            meters.max_closure_local_units
+        );
+        assert!(meters.evictee_candidates_scanned <= 64 + 32 * u64::from(people));
+    }
+
+    #[test]
+    fn p9b_a_departed_residents_car_is_scrubbed_by_the_sweep_not_by_a_scan() {
+        use crate::transportation::{spawn_parked_vehicle, VehicleKind};
+        let (mut town, site, residents, survivor, ..) = tower();
+        let owner = residents[0];
+        let pos = town.ctx.g.world.humans[owner].trans.pos;
+        let car = spawn_parked_vehicle(&mut town.ctx.g, VehicleKind::Car, pos).unwrap();
+        town.ctx.g.world.humans[owner].router.personal_car = Some(car);
+        // The survivor rides along: the one reference that is not the owner's.
+        town.ctx.g.world.humans[survivor].location = Location::Vehicle(car);
+        close(&mut town.ctx.g, site);
+        assert!(town.ctx.g.get(owner).is_none() && town.ctx.g.get(car).is_none());
+        assert!(town.ctx.g.read::<ClosureSweeps>().is_departed_car(car));
+        budget(&town.ctx.g, 4, 1);
+        settle(&mut town.ctx.g);
+        let survivor = &town.ctx.g.world.humans[survivor];
+        assert_eq!(
+            survivor.location,
+            Location::Outside,
+            "the passenger is put outside"
+        );
+        assert!(!survivor.router.references_vehicle(car));
+        assert!(!town.ctx.g.read::<ClosureSweeps>().is_departed_car(car));
+    }
+
+    #[test]
+    fn p9b_closures_in_one_tick_and_in_consecutive_ticks_merge_into_passes() {
+        let (mut town, first, humans) = census_with(8, 3);
+        let (second, third) = (town.houses[1], town.houses[2]);
+        // Humans of the last three houses work at the three sites.
+        let groups: Vec<_> = humans.chunks(3).take(3).map(<[_]>::to_vec).collect();
+        for (site, group) in [first, second, third].into_iter().zip(&groups) {
+            town.employ(group, site);
+        }
+        budget(&town.ctx.g, 6, 2);
+        close(&mut town.ctx.g, first);
+        close(&mut town.ctx.g, second);
+        step(&mut town.ctx.g);
+        // A closure on the next tick waits for the running pass and gets its own.
+        close(&mut town.ctx.g, third);
+        {
+            let sweeps = town.ctx.g.read::<ClosureSweeps>();
+            let pass = sweeps.pass.as_ref().expect("the first batch is in a pass");
+            assert_eq!(
+                pass.batch.sites.keys().copied().collect::<Vec<_>>().len(),
+                2
+            );
+            assert!(
+                pass.batch.sites.contains_key(&first) && pass.batch.sites.contains_key(&second)
+            );
+            assert!(sweeps.next.sites.contains_key(&third));
+        }
+        let steps = settle(&mut town.ctx.g);
+        let sweeps = town.ctx.g.read::<ClosureSweeps>();
+        assert_eq!(sweeps.meters.passes.len(), 2);
+        let (a, b) = (sweeps.meters.passes[0], sweeps.meters.passes[1]);
+        assert!(a.id < b.id && a.sites == 2 && b.sites == 1);
+        drop(sweeps);
+        for (site, group) in [first, second, third].into_iter().zip(&groups) {
+            assert!(group.iter().all(|&human| !town.works_at(human, site)));
+        }
+        assert!(!steps.is_empty());
+    }
+
+    fn assert_same_hashes(a: &Simulation, b: &Simulation, when: &str) {
+        let (a, b) = (a.hashes(), b.hashes());
+        let differing: Vec<_> = a
+            .iter()
+            .filter(|(key, hash)| b.get(*key) != Some(hash))
+            .map(|(key, _)| key.as_str())
+            .collect();
+        assert!(
+            differing.is_empty(),
+            "{when}: resources differ: {differing:?}"
+        );
+    }
+
+    #[test]
+    fn p9b_reload_mid_sweep_matches_the_uninterrupted_run() {
+        let (mut town, site, residents, ..) = tower();
+        let humans: Vec<_> = town.ctx.g.world.humans.keys().collect();
+        town.employ(&humans, site);
+        budget(&town.ctx.g, 4, 1);
+        close(&mut town.ctx.g, site);
+        step(&mut town.ctx.g);
+        step(&mut town.ctx.g);
+        assert!(
+            town.ctx.g.read::<ClosureSweeps>().pass.is_some(),
+            "the cut is mid-pass"
+        );
+        assert!(!residents.is_empty());
+        let mut resumed: Simulation =
+            Bincode::decode(&Bincode::encode(&town.ctx.g).unwrap()).expect("a mid-pass save loads");
+        assert_same_hashes(&town.ctx.g, &resumed, "after reload");
+        budget(&resumed, 4, 1);
+        settle(&mut town.ctx.g);
+        settle(&mut resumed);
+        assert_same_hashes(&town.ctx.g, &resumed, "after settlement");
+    }
+
+    #[test]
+    fn p9b_reload_after_demolition_before_settlement_matches_the_uninterrupted_run() {
+        let (mut town, site, residents, ..) = tower();
+        let humans: Vec<_> = town.ctx.g.world.humans.keys().collect();
+        town.employ(&humans, site);
+        close(&mut town.ctx.g, site);
+        assert!(!residents.is_empty());
+        {
+            // The paid clearance finishes before the first sweep tick.
+            let g = &mut town.ctx.g;
+            let mut remaining = usize::MAX;
+            g.map()
+                .prepare_demolition_clearance(site, &mut remaining)
+                .unwrap();
+            g.map_mut().clear_prepared_building(site).unwrap();
+            crate::souls::demolition::forget_site(g, site);
+        }
+        assert!(town.ctx.g.map().get(site).is_none());
+        assert!(town.ctx.g.read::<ClosureSweeps>().pending_site(site));
+        let mut resumed: Simulation = Bincode::decode(&Bincode::encode(&town.ctx.g).unwrap())
+            .expect("a demolished pending site loads");
+        assert!(resumed.read::<ClosureSweeps>().pending_site(site));
+        assert!(!resumed.read::<ClosureSweeps>().next.departed.is_empty());
+        assert_same_hashes(&town.ctx.g, &resumed, "after reload");
+        budget(&town.ctx.g, 4, 1);
+        budget(&resumed, 4, 1);
+        settle(&mut town.ctx.g);
+        settle(&mut resumed);
+        assert!(humans
+            .iter()
+            .all(|&h| !town.ctx.g.world.humans.contains_key(h) || !town.works_at(h, site)));
+        assert_same_hashes(&town.ctx.g, &resumed, "after settlement");
+    }
+
+    #[test]
+    fn p9b_restore_rejects_a_pending_site_that_is_not_closed_and_a_live_departed_soul() {
+        let (mut town, site, ..) = census(3);
+        let live = town.houses[1];
+        let human = town.ctx.g.world.humans.keys().next().unwrap();
+        for corrupt in 0..2 {
+            let mut sim: Simulation =
+                Bincode::decode(&Bincode::encode(&town.ctx.g).unwrap()).unwrap();
+            {
+                let mut sweeps = sim.write::<ClosureSweeps>();
+                if corrupt == 0 {
+                    sweeps.next.sites.insert(live, geom::Vec3::ZERO);
+                } else {
+                    sweeps.next.departed.insert(SoulID::Human(human));
+                }
+            }
+            let bytes = Bincode::encode(&sim).unwrap();
+            assert!(
+                Bincode::decode::<Simulation>(&bytes).is_err(),
+                "case {corrupt} loaded"
+            );
+        }
+        let _ = site;
+    }
+
+    #[test]
+    fn p9b_a_save_without_the_sweep_resource_loads_with_an_empty_sweep() {
+        let (town, ..) = census(3);
+        let mut sim: Simulation = Bincode::decode(&Bincode::encode(&town.ctx.g).unwrap()).unwrap();
+        assert!(sim.read::<ClosureSweeps>().is_idle());
+        sim.write::<ClosureSweeps>().next_pass_id = 7;
+        assert_eq!(sim.read::<ClosureSweeps>().next_pass_id, 7);
+    }
+
+    /// G-iter: resuming a slot-ordered walk. `HopSlotMap` has no `iter_from`, so the candidate is
+    /// `iter().skip(k)`; the adopted fallback is the recorded key list. The numbers go to stderr
+    /// (run with `--nocapture`); the assertions are functional only, because ns timings flake.
+    #[test]
+    fn p9b_g_iter_resume_cost_report() {
+        use std::time::Instant;
+
+        fn median(mut samples: Vec<u128>) -> u128 {
+            samples.sort_unstable();
+            samples[samples.len() / 2]
+        }
+        for slots in [10_000usize, 100_000] {
+            let mut map = slotmapd::HopSlotMap::<HumanID, u32>::with_key();
+            let keys: Vec<_> = (0..slots as u32).map(|n| map.insert(n)).collect();
+            // Vacate every seventh slot so the walk has hops to take.
+            for key in keys.iter().step_by(7) {
+                map.remove(*key);
+            }
+            let occupied: Vec<HumanID> = map.keys().collect();
+            let mut line = format!("G-iter slots={slots}:");
+            for (name, at) in [("1%", 1usize), ("50%", 50), ("99%", 99)] {
+                let cursor = occupied.len() * at / 100;
+                let reps = 200;
+                let skip = median(
+                    (0..reps)
+                        .map(|_| {
+                            let start = Instant::now();
+                            let next = map.keys().skip(cursor).next();
+                            let ns = start.elapsed().as_nanos();
+                            assert_eq!(next, Some(occupied[cursor]));
+                            ns
+                        })
+                        .collect(),
+                );
+                let listed = median(
+                    (0..reps)
+                        .map(|_| {
+                            let start = Instant::now();
+                            let next = map.get(occupied[cursor]).map(|_| occupied[cursor]);
+                            let ns = start.elapsed().as_nanos();
+                            assert_eq!(next, Some(occupied[cursor]));
+                            ns
+                        })
+                        .collect(),
+                );
+                line += &format!(" {name}: skip {skip} ns, key list {listed} ns;");
+            }
+            eprintln!("{line}");
+        }
+    }
+
+    #[test]
+    fn p9b_work_assignment_skips_a_closed_workplace() {
+        let mut town = Town::new(2);
+        let house = town.houses[0];
+        let human = spawn_human(&mut town.ctx.g, house).unwrap();
+        let proto = GoodsCompanyID::new("flour-factory").prototype();
+        town.ctx
+            .apply(&[crate::WorldCommand::MapBuildSpecialBuilding {
+                pos: OBB::new(vec2(509.0, 100.0), Vec2::X, 20.0, 20.0),
+                kind: BuildingKind::GoodsCompany(proto.id),
+                gen: proto.bgen,
+                zone: None,
+                connected_road: None,
+            }]);
+        let workplace = town
+            .ctx
+            .g
+            .map()
+            .buildings()
+            .iter()
+            .find_map(|(id, b)| (b.kind == BuildingKind::GoodsCompany(proto.id)).then_some(id))
+            .unwrap();
+        let Some(SoulID::GoodsCompany(company)) =
+            crate::souls::goods_company::company_soul(&mut town.ctx.g, workplace, proto.id)
+        else {
+            panic!("no company for the factory");
+        };
+        town.ctx.g.world.companies[company].workers.0.push(human);
+        assert!(town.ctx.g.map_mut().close_building(workplace).is_some());
+        let (world, resources) = town.ctx.g.world_res();
+        crate::souls::goods_company::company_system(world, resources);
+        assert!(
+            world.humans[human].work.is_none(),
+            "a worker was assigned to a closed workplace"
+        );
     }
 }

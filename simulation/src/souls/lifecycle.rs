@@ -4,7 +4,7 @@ use crate::economy::cargo::{
 };
 use geom::Vec3;
 use itertools::Itertools;
-use prototypes::{GameTime, GoodsCompanyID, ItemID, TICKS_PER_HOUR};
+use prototypes::{GameTime, GoodsCompanyID, ItemID, Tick, TICKS_PER_HOUR};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -119,7 +119,7 @@ fn finish_company_departures(sim: &mut Simulation) {
             .map(|id| (id, None))
             .chain(removed_sites.into_iter().map(|(id, door)| (id, Some(door))))
             .collect();
-        clear_references(sim, &sites, affected);
+        clear_references(sim, &sites, affected, false);
     }
     for company in attached {
         despawn_company(sim, company);
@@ -159,18 +159,7 @@ pub(crate) fn close_site(
         .properties
         .remove_empty(id, &mut sim.write::<ParkingManagement>());
     residence::on_building_removed(sim, id);
-    let home = (original.kind == BuildingKind::House).then_some((id, original.door_pos));
-    let departed = remove_building(sim, original, was_external_target, Some(cause));
-    if cause == super::demolition::SiteRemnantCause::Fire
-        && (departed.len() > 1 || (home.is_some() && !departed.is_empty()))
-        && sim.world.departing.is_none()
-    {
-        prepare_human_departures(
-            sim,
-            departed.into_iter().map(|id| (id, Departure::default())).collect(),
-            home,
-        );
-    }
+    remove_building(sim, original, was_external_target, Some(cause));
     true
 }
 
@@ -220,11 +209,24 @@ fn remove_building(
     cause: Option<super::demolition::SiteRemnantCause>,
 ) -> Vec<HumanID> {
     let id = building.id;
-    cancel_removed(sim, CargoRemoval::Building(id));
+    // A closure only locates its cargo here; the sweep releases it (§3.2 indexed class).
+    let staged = cause.is_some();
+    if staged {
+        crate::economy::cargo::cancel_site_imports(sim, id);
+    } else {
+        cancel_removed(sim, CargoRemoval::Building(id));
+    }
+    let owner = if staged {
+        sim.read::<BuildingInfos>().owner(id)
+    } else {
+        None
+    };
+    let mut local_units = 0u32;
     let departing = if building.has_residential_use() {
         let (world, resources) = sim.world_res();
         let infos = resources.read::<BuildingInfos>();
         if let Some(info) = infos.get(id) {
+            local_units += info.residents.len() as u32;
             let mut market = resources.write::<Market>();
             for &resident in &info.residents {
                 if let SoulID::Human(human) = resident {
@@ -236,19 +238,14 @@ fn remove_building(
             }
         }
         drop(infos);
-        residence::evict_residents(
-            sim,
-            id,
-            building.door_pos,
-            cause == Some(super::demolition::SiteRemnantCause::Fire),
-        )
+        residence::evict_residents(sim, id, building.door_pos, staged)
     } else {
         Vec::new()
     };
     sim.write::<BuildingInfos>().remove(id);
-    if matches!(building.kind, BuildingKind::GoodsCompany(_))
-        || (cause.is_some() && building.has_residential_use())
-    {
+    if staged {
+        stage_closure(sim, &building, &departing, owner, local_units);
+    } else if matches!(building.kind, BuildingKind::GoodsCompany(_)) {
         sim.world
             .company_departures
             .removed_sites
@@ -302,8 +299,39 @@ fn remove_building(
         }
         _ => {}
     }
-    clear_building_references(sim, id, Some(building.door_pos));
+    if !staged {
+        clear_building_references(sim, id, Some(building.door_pos));
+    }
     departing
+}
+
+/// Records a closure for the sweep: its site and door, and the souls that left with it.
+/// The company that owned the site is despawned now so its own cleanup is staged too.
+fn stage_closure(
+    sim: &mut Simulation,
+    building: &Building,
+    departing: &[HumanID],
+    owner: Option<SoulID>,
+    local_units: u32,
+) {
+    let mut sweeps = sim.write::<ClosureSweeps>();
+    sweeps.next.sites.insert(building.id, building.door_pos);
+    let souls = departing
+        .iter()
+        .map(|&human| SoulID::Human(human))
+        .chain(owner.filter(|soul| matches!(soul, SoulID::GoodsCompany(_))));
+    for soul in souls {
+        sweeps.next.departed.insert(soul);
+        sweeps.fresh.insert(soul);
+    }
+    let local_units = local_units + departing.len() as u32;
+    let meters = &mut sweeps.meters;
+    meters.closure_local_units += u64::from(local_units);
+    meters.max_closure_local_units = meters.max_closure_local_units.max(local_units);
+    drop(sweeps);
+    if let Some(SoulID::GoodsCompany(company)) = owner {
+        despawn_company(sim, company);
+    }
 }
 
 pub(crate) fn human_dropped(sim: &mut Simulation, id: HumanID, human: &mut HumanEnt) {
@@ -348,9 +376,27 @@ pub(crate) fn human_dropped(sim: &mut Simulation, id: HumanID, human: &mut Human
             market.cancel_retail_purchase(trade, seller_pos);
         }
     }
-    let employers = clear_soul_references(sim, SoulID::Human(id));
+    let mut employers = clear_soul_references(sim, SoulID::Human(id));
+    if sim.read::<ClosureSweeps>().is_departed(SoulID::Human(id)) {
+        // Rosters that name this human without a work record are settled in the sweep.
+        if let Some(employer) = human.work.as_ref().and_then(|work| work.employer) {
+            employers.get_or_insert_with(Vec::new).push(employer);
+        }
+    }
     if let (Some(_), Some(car), Some(batch)) = (&employers, removed_car, &mut sim.world.departing) {
         batch.removed_cars.insert(car);
+    }
+    if sim.read::<ClosureSweeps>().is_departed(SoulID::Human(id)) {
+        if let Some(car) = removed_car {
+            sim.write::<ClosureSweeps>().next.cars.insert(car);
+        }
+        // The only building a human can be inside is the one it is located in.
+        if let Location::Building(building) = human.location {
+            if let Some(info) = sim.write::<BuildingInfos>().get_mut(building) {
+                info.inside
+                    .retain(|&occupant| occupant != SoulID::Human(id));
+            }
+        }
     }
 
     if let Some(WorkKind::Driver { truck, .. }) = human.work.as_ref().map(|work| work.kind) {
@@ -485,7 +531,7 @@ pub(crate) fn company_dropped(sim: &mut Simulation, id: CompanyID, company: Comp
     clear_soul_references(sim, SoulID::GoodsCompany(id));
     if shared_address {
         clear_company_workers(sim, id, &company);
-    } else if needs_address_cleanup {
+    } else if needs_address_cleanup && !sim.read::<ClosureSweeps>().pending_site(building) {
         sim.world.company_departures.vacated_sites.insert(building);
     }
     schedule_company_cleanup(sim);
@@ -557,7 +603,9 @@ pub(crate) fn freight_station_dropped(
 ) {
     cancel_removed(sim, CargoRemoval::Soul(SoulID::FreightStation(id)));
     clear_soul_references(sim, SoulID::FreightStation(id));
-    clear_building_references(sim, station.f.building, None);
+    if !sim.read::<ClosureSweeps>().pending_site(station.f.building) {
+        clear_building_references(sim, station.f.building, None);
+    }
     let (world, resources) = sim.world_res();
     let mut dispatcher = resources.write::<Dispatcher>();
     let mut reservations = resources.write::<TrainReservations>();
@@ -589,6 +637,13 @@ pub(crate) fn freight_station_dropped(
 }
 
 pub(crate) fn vehicle_dropped(sim: &mut Simulation, id: VehicleID, position: Vec3) {
+    if sim.read::<ClosureSweeps>().is_departed_car(id) {
+        // A personal car carries no cargo and no company names it. Whatever else names it is
+        // found by the sweep, so the drop does not scan every human and company.
+        detach_transit_vehicle(sim, id, position);
+        sim.write::<RandomVehicles>().vehicles.remove(&id);
+        return;
+    }
     cancel_removed(sim, CargoRemoval::Truck(id));
     detach_transit_vehicle(sim, id, position);
     let (world, resources) = sim.world_res();
@@ -870,6 +925,8 @@ fn clear_soul_references(sim: &mut Simulation, soul: SoulID) -> Option<Vec<Compa
             }
         }
     }
+    // A soul that left with a closure settles its trades and rosters in the sweep.
+    let staged = resources.read::<ClosureSweeps>().is_departed(soul);
     let mut market = resources.write::<Market>();
     let legacy_buyers = if seller {
         market.index_human_buyers(world);
@@ -885,10 +942,10 @@ fn clear_soul_references(sim: &mut Simulation, soul: SoulID) -> Option<Vec<Compa
         _ => None,
     };
     let company_departure = matches!(soul, SoulID::GoodsCompany(_));
-    if company_departure {
+    if company_departure && !staged {
         world.company_departures.dropped.insert(soul);
     }
-    if departure.is_some() || company_departure {
+    if departure.is_some() || company_departure || staged {
         // Keep account and ownership changes in drop order. Only the shared
         // trade buffers and building occupancy lists can wait for the batch.
         market.remove_account(soul);
@@ -935,6 +992,10 @@ fn clear_soul_references(sim: &mut Simulation, soul: SoulID) -> Option<Vec<Compa
         }
         return Some(entry.employers);
     }
+    if staged && !seller {
+        // The sweep visits every human and company, so neither is scanned here.
+        return Some(Vec::new());
+    }
     if seller {
         for buyer in legacy_buyers {
             world.edit_human(buyer, &mut remove_human_trades);
@@ -955,12 +1016,12 @@ fn clear_soul_references(sim: &mut Simulation, soul: SoulID) -> Option<Vec<Compa
 }
 
 pub(crate) fn clear_building_references(sim: &mut Simulation, id: BuildingID, door: Option<Vec3>) {
-    clear_references(sim, &BTreeMap::from([(id, door)]), None);
+    clear_references(sim, &BTreeMap::from([(id, door)]), None, false);
 }
 
 pub(crate) fn clear_abandoned_home_references(sim: &mut Simulation, homes: &[(BuildingID, Vec3)]) {
     let buildings = homes.iter().map(|&(id, door)| (id, Some(door))).collect();
-    clear_references(sim, &buildings, None);
+    clear_references(sim, &buildings, None, false);
 
     let (world, resources) = sim.world_res();
     let infos = resources.read::<BuildingInfos>();
@@ -1110,16 +1171,20 @@ fn building_references(
         .then_some(BuildingReferences { door, seller_removed, route_affected, food_affected })
 }
 
+/// `staged` marks a closure-sweep visit: the humans in `affected` are the whole call, so a freed
+/// driver is cleared on its employer instead of by a scan of every company.
 fn clear_references(
     sim: &mut Simulation,
     buildings: &BTreeMap<BuildingID, Option<Vec3>>,
     affected: Option<Vec<HumanID>>,
+    staged: bool,
 ) {
     let (world, resources) = sim.world_res();
     let mut parking = resources.write::<ParkingManagement>();
     let fleet = resources.read::<super::service_dispatch::FireFleet>();
     let mut returning_trucks = BTreeSet::new();
     let mut idle_drivers = BTreeSet::new();
+    let mut staged_drivers = Vec::new();
     let includes = |id| buildings.contains_key(&id);
     let mut clear = |human_id, human: &mut crate::world::HumanEdit<'_>| {
         let Some(BuildingReferences { door, seller_removed, route_affected, food_affected }) =
@@ -1160,7 +1225,12 @@ fn clear_references(
                         .write::<Dispatcher>()
                         .free(DispatchID::SmallTruck(*truck));
                     returning_trucks.insert(*truck);
-                    idle_drivers.insert(human_id);
+                    match work.employer.filter(|_| staged) {
+                        Some(employer) => staged_drivers.push((human_id, employer)),
+                        None => {
+                            idle_drivers.insert(human_id);
+                        }
+                    }
                     work.kind = WorkKind::Worker;
                     cancel = true;
                 }
@@ -1198,6 +1268,13 @@ fn clear_references(
         for (&id, door) in buildings {
             if let Some(info) = infos.get_mut(id).filter(|_| door.is_some()) {
                 info.inside.clear();
+            }
+        }
+    }
+    for (driver, employer) in staged_drivers {
+        if let Some(company) = world.companies.get_mut(employer) {
+            if company.comp.driver == Some(driver) {
+                company.comp.driver = None;
             }
         }
     }
@@ -1458,4 +1535,578 @@ fn cancel_trip(
 
 fn detach_transit_vehicle(sim: &mut Simulation, id: VehicleID, position: Vec3) {
     crate::map_dynamic::transit::on_vehicle_dropped(sim, id, position);
+}
+
+/// Settlement units per tick, shared by every class of staged closure work. One unit is a
+/// human slot visited, a company slot visited, a trade record removed or a cargo record released.
+pub const SETTLE_UNITS: u32 = 512;
+/// Units each class is guaranteed per tick while it has work.
+pub const SETTLE_FLOOR: u32 = SETTLE_UNITS / 4;
+/// Finished passes kept for the scenario runner and tests.
+const PASS_HISTORY: usize = 64;
+
+/// Sites closed together and the souls that left with them.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Batch {
+    /// Closed site to its door, as `CompanyDepartures.removed_sites` keeps it.
+    pub sites: BTreeMap<BuildingID, Vec3>,
+    /// Souls removed by these closures.
+    pub departed: BTreeSet<SoulID>,
+    /// Personal cars of the departed. They are gone; what still names them is scrubbed in the sweep.
+    pub cars: BTreeSet<VehicleID>,
+}
+
+impl Batch {
+    fn is_empty(&self) -> bool {
+        self.sites.is_empty() && self.departed.is_empty() && self.cars.is_empty()
+    }
+}
+
+/// One settlement pass over the world as it was when the pass started.
+///
+/// `HopSlotMap` cannot resume at a slot, so the occupied slots are recorded in slot order at the
+/// start (G-iter fallback): `humans` and `companies` hold their keys and the cursors index them.
+/// A soul spawned after the start is never visited; it cannot hold a reference to the batch's sites
+/// because producers are gated. `*_end` is one past the highest occupied slot at the start.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Pass {
+    pub id: u64,
+    pub batch: Batch,
+    pub started: Tick,
+    pub human_end: u32,
+    pub human_cursor: u32,
+    pub company_end: u32,
+    pub company_cursor: u32,
+    pub cargo_at_start: u32,
+    humans: Vec<HumanID>,
+    companies: Vec<CompanyID>,
+}
+
+/// Progress and departure data of the staged closure sweep. Persisted in `closure_sweeps`.
+#[derive(Default, Serialize, Deserialize)]
+pub struct ClosureSweeps {
+    pub pass: Option<Pass>,
+    pub next: Batch,
+    pub next_pass_id: u64,
+    /// Departed souls whose cached trades and occupancy are not purged yet.
+    #[serde(skip)]
+    fresh: BTreeSet<SoulID>,
+    #[serde(skip)]
+    pub budget: SettleBudget,
+    #[serde(skip)]
+    pub meters: ClosureMeters,
+}
+
+/// Units per tick and the per-class floor. Tests shrink them to exercise the budget.
+#[derive(Clone, Copy, Debug)]
+pub struct SettleBudget {
+    pub units: u32,
+    pub floor: u32,
+}
+
+impl Default for SettleBudget {
+    fn default() -> Self {
+        Self {
+            units: SETTLE_UNITS,
+            floor: SETTLE_FLOOR,
+        }
+    }
+}
+
+/// Class indexes of `SettleMeter` arrays.
+pub const HUMANS: usize = 0;
+pub const COMPANIES: usize = 1;
+pub const CARGO: usize = 2;
+
+/// Work done by one `closure_update`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SettleMeter {
+    /// Elapsed tick of the update.
+    pub tick: u64,
+    pub pass: u64,
+    pub settle_units: u32,
+    pub human_slots_visited: u32,
+    pub company_slots_visited: u32,
+    pub trade_records_removed: u32,
+    pub cargo_records_released: u32,
+    /// Most records released while visiting one entity.
+    pub max_entity_records: u32,
+    /// Units spent per class (humans, companies, cargo).
+    pub class_units: [u32; 3],
+    /// Whether each class had work when the tick began.
+    pub class_had_work: [bool; 3],
+    /// Highest slot index visited among humans and companies.
+    pub max_human_slot: Option<u32>,
+    pub max_company_slot: Option<u32>,
+}
+
+/// A completed pass and the inputs of its completion bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PassRecord {
+    pub id: u64,
+    pub started: u64,
+    pub finished: u64,
+    pub sites: u32,
+    pub departed: u32,
+    pub human_end: u32,
+    pub company_end: u32,
+    pub cargo_at_start: u32,
+    pub floor: u32,
+    /// `max(⌈human_end/F⌉, ⌈company_end/F⌉, ⌈cargo_at_start/F⌉)`.
+    pub t_pass: u64,
+    pub trade_records_removed: u64,
+    pub cargo_records_released: u64,
+}
+
+/// Counters for the scenario runner. Not persisted.
+#[derive(Clone, Debug, Default)]
+pub struct ClosureMeters {
+    pub last: SettleMeter,
+    pub peak_settle_units: u32,
+    pub peak_max_entity_records: u32,
+    /// Work of the local-synchronous part of each closure, in items.
+    pub closure_local_units: u64,
+    pub closure_index_units: u64,
+    pub max_closure_local_units: u32,
+    pub evictee_candidates_scanned: u64,
+    pub passes: Vec<PassRecord>,
+    pass_trades: u64,
+    pass_cargo: u64,
+}
+
+impl ClosureSweeps {
+    /// No site is waiting or being settled.
+    pub fn is_idle(&self) -> bool {
+        self.pass.is_none() && self.next.is_empty()
+    }
+
+    /// The site is closed and still owes settlement.
+    pub fn pending_site(&self, site: BuildingID) -> bool {
+        self.next.sites.contains_key(&site)
+            || self
+                .pass
+                .as_ref()
+                .is_some_and(|pass| pass.batch.sites.contains_key(&site))
+    }
+
+    /// The car belonged to a soul that left with a closure whose settlement is not finished.
+    pub(crate) fn is_departed_car(&self, car: VehicleID) -> bool {
+        self.next.cars.contains(&car)
+            || self
+                .pass
+                .as_ref()
+                .is_some_and(|pass| pass.batch.cars.contains(&car))
+    }
+
+    /// The soul left with a closure whose settlement is not finished.
+    pub fn is_departed(&self, soul: SoulID) -> bool {
+        self.next.departed.contains(&soul)
+            || self
+                .pass
+                .as_ref()
+                .is_some_and(|pass| pass.batch.departed.contains(&soul))
+    }
+
+    /// Bytes this resource adds to a snapshot.
+    pub fn encoded_len(&self) -> usize {
+        use common::saveload::Encoder;
+        common::saveload::Bincode::encode(self).map_or(0, |bytes| bytes.len())
+    }
+
+    /// Restore check: the persisted state must be one the runtime can produce.
+    pub(crate) fn validate(&self, sim: &Simulation) -> Result<(), String> {
+        let map = sim.map();
+        let batches = self.pass.iter().map(|pass| &pass.batch).chain([&self.next]);
+        for batch in batches {
+            for &site in batch.sites.keys() {
+                // A site demolished mid-sweep is legitimately absent.
+                if map
+                    .get(site)
+                    .is_some_and(|b| b.kind != BuildingKind::SiteRemnant)
+                {
+                    return Err(format!("pending site {site:?} is not closed"));
+                }
+            }
+            for &soul in &batch.departed {
+                let alive = match soul {
+                    SoulID::Human(id) => sim.world.humans.contains_key(id),
+                    SoulID::GoodsCompany(id) => sim.world.companies.contains_key(id),
+                    _ => false,
+                };
+                if alive {
+                    return Err(format!("departed soul {soul:?} is alive"));
+                }
+            }
+        }
+        if let Some(pass) = &self.pass {
+            if pass.id >= self.next_pass_id
+                || pass.human_cursor as usize > pass.humans.len()
+                || pass.company_cursor as usize > pass.companies.len()
+            {
+                return Err("pass cursor out of range".into());
+            }
+            let ascending = |slots: Vec<u32>, end: u32| {
+                slots.windows(2).all(|pair| pair[0] < pair[1])
+                    && slots.last().is_none_or(|&s| s < end)
+            };
+            if !ascending(
+                pass.humans.iter().map(|&id| slot_of(id)).collect(),
+                pass.human_end,
+            ) || !ascending(
+                pass.companies.iter().map(|&id| slot_of(id)).collect(),
+                pass.company_end,
+            ) {
+                return Err("pass slots are not ascending below their end".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn slot_of<K: slotmapd::Key>(id: K) -> u32 {
+    // HopSlotMap iteration visits increasing slot indices, held in the low 32 bits.
+    id.data().as_ffi() as u32
+}
+
+/// One tick of staged closure settlement.
+pub fn closure_update(sim: &mut Simulation) {
+    purge_departed(sim);
+    let tick = super::events::elapsed_tick(sim).0;
+    let Some(mut pass) = take_pass(sim, tick) else {
+        return;
+    };
+    profiling::scope!("souls::closure_update");
+    let budget = sim.read::<ClosureSweeps>().budget;
+    let mut meter = SettleMeter {
+        tick,
+        pass: pass.id,
+        ..SettleMeter::default()
+    };
+    let sites: Vec<BuildingID> = pass.batch.sites.keys().copied().collect();
+    let has_work = |sim: &Simulation, pass: &Pass, class: usize| match class {
+        HUMANS => (pass.human_cursor as usize) < pass.humans.len(),
+        COMPANIES => (pass.company_cursor as usize) < pass.companies.len(),
+        _ => crate::economy::cargo::located_cargo(sim, &sites, 1) > 0,
+    };
+    for class in [HUMANS, COMPANIES, CARGO] {
+        meter.class_had_work[class] = has_work(sim, &pass, class);
+    }
+    let mut used = [0u32; 3];
+    for class in [HUMANS, COMPANIES, CARGO] {
+        if meter.class_had_work[class] {
+            used[class] = settle_class(sim, &mut pass, class, budget.floor, &mut meter);
+        }
+    }
+    let mut left = budget.units.saturating_sub(used.iter().sum());
+    for class in [CARGO, COMPANIES, HUMANS] {
+        if left == 0 {
+            break;
+        }
+        if has_work(sim, &pass, class) {
+            let more = settle_class(sim, &mut pass, class, left, &mut meter);
+            used[class] += more;
+            left = left.saturating_sub(more);
+        }
+    }
+    meter.class_units = used;
+    meter.settle_units = used.iter().sum();
+    let done = ![HUMANS, COMPANIES, CARGO]
+        .into_iter()
+        .any(|class| has_work(sim, &pass, class));
+    let mut sweeps = sim.write::<ClosureSweeps>();
+    let meters = &mut sweeps.meters;
+    meters.peak_settle_units = meters.peak_settle_units.max(meter.settle_units);
+    meters.peak_max_entity_records = meters.peak_max_entity_records.max(meter.max_entity_records);
+    meters.pass_trades += u64::from(meter.trade_records_removed);
+    meters.pass_cargo += u64::from(meter.cargo_records_released);
+    meters.last = meter;
+    if done {
+        let f = u64::from(budget.floor.max(1));
+        let t_pass = [pass.human_end, pass.company_end, pass.cargo_at_start]
+            .into_iter()
+            .map(|count| u64::from(count).div_ceil(f))
+            .max()
+            .unwrap_or(0);
+        let record = PassRecord {
+            id: pass.id,
+            started: pass.started.0,
+            finished: tick,
+            sites: pass.batch.sites.len() as u32,
+            departed: pass.batch.departed.len() as u32,
+            human_end: pass.human_end,
+            company_end: pass.company_end,
+            cargo_at_start: pass.cargo_at_start,
+            floor: budget.floor,
+            t_pass,
+            trade_records_removed: sweeps.meters.pass_trades,
+            cargo_records_released: sweeps.meters.pass_cargo,
+        };
+        sweeps.meters.pass_trades = 0;
+        sweeps.meters.pass_cargo = 0;
+        sweeps.meters.passes.push(record);
+        let excess = sweeps.meters.passes.len().saturating_sub(PASS_HISTORY);
+        sweeps.meters.passes.drain(..excess);
+    } else {
+        sweeps.pass = Some(pass);
+    }
+}
+
+fn take_pass(sim: &mut Simulation, tick: u64) -> Option<Pass> {
+    {
+        let mut sweeps = sim.write::<ClosureSweeps>();
+        if let Some(pass) = sweeps.pass.take() {
+            return Some(pass);
+        }
+        if sweeps.next.is_empty() {
+            return None;
+        }
+    }
+    Some(start_pass(sim, tick))
+}
+
+fn start_pass(sim: &mut Simulation, tick: u64) -> Pass {
+    let batch = std::mem::take(&mut sim.write::<ClosureSweeps>().next);
+    let humans: Vec<HumanID> = sim.world.humans.keys().collect();
+    let companies: Vec<CompanyID> = sim.world.companies.keys().collect();
+    let end = |last: Option<u32>| last.map_or(0, |slot| slot + 1);
+    let sites: Vec<BuildingID> = batch.sites.keys().copied().collect();
+    let cargo_at_start = crate::economy::cargo::located_cargo(sim, &sites, usize::MAX);
+    let mut sweeps = sim.write::<ClosureSweeps>();
+    let id = sweeps.next_pass_id;
+    sweeps.next_pass_id += 1;
+    sweeps.meters.closure_index_units += cargo_at_start as u64;
+    Pass {
+        id,
+        batch,
+        started: Tick(tick),
+        human_end: end(humans.last().map(|&id| slot_of(id))),
+        human_cursor: 0,
+        company_end: end(companies.last().map(|&id| slot_of(id))),
+        company_cursor: 0,
+        cargo_at_start: cargo_at_start as u32,
+        humans,
+        companies,
+    }
+}
+
+/// Departed souls have no account; drop the trades the market cached for them, once per batch of
+/// departures. Their building occupancy is removed where they stood, when each is dropped.
+fn purge_departed(sim: &mut Simulation) {
+    let fresh = std::mem::take(&mut sim.write::<ClosureSweeps>().fresh);
+    if !fresh.is_empty() {
+        sim.write::<Market>().remove_cached_trades(&fresh);
+    }
+}
+
+fn settle_class(
+    sim: &mut Simulation,
+    pass: &mut Pass,
+    class: usize,
+    budget: u32,
+    meter: &mut SettleMeter,
+) -> u32 {
+    match class {
+        HUMANS => settle_humans(sim, pass, budget, meter),
+        COMPANIES => settle_companies(sim, pass, budget, meter),
+        _ => {
+            let sites: Vec<BuildingID> = pass.batch.sites.keys().copied().collect();
+            let released =
+                crate::economy::cargo::release_located(sim, &sites, budget as usize) as u32;
+            meter.cargo_records_released += released;
+            released
+        }
+    }
+}
+
+/// Scrubs each visited human of the pass's sites and of trades with departed souls. An entity
+/// costs one unit plus the records it releases, and the entity that crosses the budget finishes.
+fn settle_humans(
+    sim: &mut Simulation,
+    pass: &mut Pass,
+    budget: u32,
+    meter: &mut SettleMeter,
+) -> u32 {
+    let doors: BTreeMap<BuildingID, Option<Vec3>> = pass
+        .batch
+        .sites
+        .iter()
+        .map(|(&id, &door)| (id, Some(door)))
+        .collect();
+    let mut used = 0;
+    while used < budget && (pass.human_cursor as usize) < pass.humans.len() {
+        let id = pass.humans[pass.human_cursor as usize];
+        pass.human_cursor += 1;
+        used += 1;
+        meter.human_slots_visited += 1;
+        let slot = slot_of(id);
+        meter.max_human_slot = meter.max_human_slot.max(Some(slot));
+        if !sim.world.humans.contains_key(id) {
+            continue;
+        }
+        if !doors.is_empty() {
+            clear_references(sim, &doors, Some(vec![id]), true);
+        }
+        scrub_departed_cars(sim, id, &pass.batch.cars);
+        let removed = remove_departed_trades(sim, id, &pass.batch.departed);
+        used += removed;
+        meter.trade_records_removed += removed;
+        meter.max_entity_records = meter.max_entity_records.max(removed);
+    }
+    used
+}
+
+fn references_any_vehicle(human: &HumanEnt, cars: &BTreeSet<VehicleID>) -> bool {
+    let router = &human.router;
+    let mut hit = router.personal_car.is_some_and(|car| cars.contains(&car))
+        || router
+            .selected_vehicle()
+            .is_some_and(|car| cars.contains(&car))
+        || router.step_vehicles().any(|car| cars.contains(&car))
+        || matches!(human.location, Location::Vehicle(car) if cars.contains(&car));
+    decision_vehicles(&human.decision.kind, &mut |car| hit |= cars.contains(&car));
+    hit
+}
+
+/// A human that still rides in, plans with or decides on a departed car is put outside and its
+/// trip is cancelled, as `vehicle_dropped` does for any other vehicle.
+fn scrub_departed_cars(sim: &mut Simulation, id: HumanID, cars: &BTreeSet<VehicleID>) {
+    if cars.is_empty()
+        || !sim
+            .world
+            .humans
+            .get(id)
+            .is_some_and(|human| references_any_vehicle(human, cars))
+    {
+        return;
+    }
+    let (world, resources) = sim.world_res();
+    let mut parking = resources.write::<ParkingManagement>();
+    world.humans.edit(id, |human| {
+        let riding = matches!(human.location, Location::Vehicle(car) if cars.contains(&car));
+        if riding {
+            let pos = human.trans.pos;
+            move_outside(human, pos, resources);
+        }
+        let mut cancel = riding;
+        for &car in cars {
+            cancel |=
+                human.router.forget_vehicle(car) || human.decision.kind.references_vehicle(car);
+        }
+        if cancel {
+            cancel_trip(id, human, resources, &mut parking);
+        }
+    });
+}
+
+/// Removes the trades a human has with departed souls, refunding retail purchases.
+fn remove_departed_trades(sim: &mut Simulation, id: HumanID, departed: &BTreeSet<SoulID>) -> u32 {
+    let involves =
+        |trade: &Trade| departed.contains(&trade.buyer.0) || departed.contains(&trade.seller.0);
+    if departed.is_empty()
+        || !sim
+            .world
+            .humans
+            .get(id)
+            .is_some_and(|human| human.bought.0.values().flatten().any(involves))
+    {
+        return 0;
+    }
+    let (world, resources) = sim.world_res();
+    let mut market = resources.write::<Market>();
+    let bread = ItemID::new("bread");
+    let retail = ItemID::new("retail-goods");
+    let mut removed = 0;
+    world.humans.edit(id, |human| {
+        human.bought.0.retain(|&item, trades| {
+            let count = trades.len();
+            trades.retain(|trade| {
+                if !involves(trade) {
+                    return true;
+                }
+                removed += 1;
+                if item == retail {
+                    market.cancel_retail_purchase(*trade, None);
+                }
+                false
+            });
+            if item == bread && count != 0 && trades.is_empty() {
+                human.food.cancel_purchase();
+            }
+            !trades.is_empty() || count == 0
+        });
+    });
+    removed
+}
+
+/// Settles each visited company: despawns one still attached to a closed site, removes its
+/// trades with departed souls and its departed workers, and reposts their openings.
+fn settle_companies(
+    sim: &mut Simulation,
+    pass: &mut Pass,
+    budget: u32,
+    meter: &mut SettleMeter,
+) -> u32 {
+    let departed = &pass.batch.departed;
+    let involves =
+        |trade: &Trade| departed.contains(&trade.buyer.0) || departed.contains(&trade.seller.0);
+    let job = ItemID::new("job-opening");
+    let mut used = 0;
+    while used < budget && (pass.company_cursor as usize) < pass.companies.len() {
+        let id = pass.companies[pass.company_cursor as usize];
+        pass.company_cursor += 1;
+        used += 1;
+        meter.company_slots_visited += 1;
+        meter.max_company_slot = meter.max_company_slot.max(Some(slot_of(id)));
+        let mut records = 0;
+        let attached;
+        {
+            let (world, resources) = sim.world_res();
+            let Some(entity) = world.companies.get_mut(id) else {
+                continue;
+            };
+            attached = pass.batch.sites.contains_key(&entity.comp.building);
+            if !departed.is_empty() {
+                let count = |entity: &CompanyEnt| {
+                    entity.sold.0.len() + entity.bought.0.values().map(Vec::len).sum::<usize>()
+                };
+                let before = count(entity);
+                entity.sold.0.retain(|trade| !involves(trade));
+                for trades in entity.bought.0.values_mut() {
+                    trades.retain(|trade| !involves(trade));
+                }
+                records += before - count(entity);
+                let workers = entity.workers.0.len();
+                entity
+                    .workers
+                    .0
+                    .retain(|&worker| !departed.contains(&SoulID::Human(worker)));
+                let left = workers - entity.workers.0.len();
+                if entity
+                    .comp
+                    .driver
+                    .is_some_and(|driver| departed.contains(&SoulID::Human(driver)))
+                {
+                    entity.comp.driver = None;
+                    records += 1;
+                }
+                records += left;
+                if left > 0 {
+                    let map = resources.read::<Map>();
+                    if let Some(building) = map.get(entity.comp.building) {
+                        let mut market = resources.write::<Market>();
+                        let soul = SoulID::GoodsCompany(id);
+                        market.produce(soul, job, left as i32);
+                        market.sell_all(soul, building.door_pos.xy(), job, 0);
+                    }
+                }
+            }
+        }
+        if attached {
+            despawn_company(sim, id);
+        }
+        used += records as u32;
+        meter.trade_records_removed += records as u32;
+        meter.max_entity_records = meter.max_entity_records.max(records as u32);
+    }
+    used
 }

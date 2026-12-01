@@ -276,7 +276,7 @@ pub(crate) fn elapsed_tick(sim: &Simulation) -> Tick {
 
 pub fn events_update(sim: &mut Simulation) {
     let tick = elapsed_tick(sim);
-    let mut loss = None;
+    let mut losses = Vec::new();
     {
         let mut incidents = sim.write::<ServiceIncidents>();
         let risk_due = incidents.next_risk_minute <= tick.0 / TICKS_PER_MINUTE;
@@ -337,10 +337,10 @@ pub fn events_update(sim: &mut Simulation) {
             if incident.damage == LOSS_MINUTES as u8 {
                 incidents.active.remove(&id);
                 history.record(tick, id, FireEventKind::Collapsed);
-                // A site closure includes entity cleanup in the command drain.
-                // Leave the remaining due incidents scheduled for the next tick.
-                loss = Some(id);
-                break;
+                // The closure's synchronous part is local to the site. Its settlement is
+                // staged in the closure sweep, so every due loss of this tick is closed now.
+                losses.push(id);
+                continue;
             }
             incident.position = building.obb.center().z(building.height);
             incident.intensity = (1 + incident.damage / 10).min(9)
@@ -350,11 +350,11 @@ pub fn events_update(sim: &mut Simulation) {
             let next_update = incident.next_update;
             incidents.scheduled.insert((next_update, id));
         }
-        if loss.is_none() {
+        if losses.is_empty() {
             process_offers(&map, &mut incidents, &mut history, tick);
         }
     }
-    if let Some(id) = loss {
+    for id in losses {
         super::demolition::ruin_site(sim, id, super::demolition::SiteRemnantCause::Fire)
             .expect("an incident loss retains its occupied site");
     }

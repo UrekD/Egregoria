@@ -411,7 +411,9 @@ pub fn company_system(world: &mut World, res: &mut Resources) {
             }
         }
 
-        for &worker in &c.workers.0 {
+        // A closed site is no workplace: its company is leaving.
+        let open = map.is_open_site(b.id);
+        for &worker in c.workers.0.iter().filter(|_| open) {
             if world
                 .humans
                 .get(worker)

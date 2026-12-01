@@ -1,6 +1,6 @@
 use scenarios::builtin::{
-    demo_cities, growth_basic, pathpark, perf, water_fixtures, zones2_scenarios, P9_SCALE, P9_SOAK, PERF_10K,
-    SCENARIOS,
+    demo_cities, growth_basic, pathpark, perf, water_fixtures, zones2_scenarios, P9_CLOSURE_SCALE,
+    P9_SCALE, P9_SOAK, PERF_10K, SCENARIOS,
 };
 use scenarios::runner::{PerfTimings, ProjectionCheckpoint, MEDIAN_TICKS_PER_SEC, P99_MS_PER_TICK};
 use scenarios::{perf_scale, MetricSample, ScenarioCtx};
@@ -27,6 +27,7 @@ fn usage() -> String {
         .iter()
         .map(|(scenario, _)| scenario.name)
         .chain([
+            P9_CLOSURE_SCALE.0.name,
             P9_SCALE.0.name,
             P9_SOAK.0.name,
             PERF_10K.0.name,
@@ -276,7 +277,7 @@ fn run() -> Result<(), String> {
         "zones2_staged" => zones2_scenarios().collect(),
         _ => SCENARIOS
             .iter()
-            .chain([&P9_SCALE, &P9_SOAK, &PERF_10K, &pathpark::SCALE])
+            .chain([&P9_CLOSURE_SCALE, &P9_SCALE, &P9_SOAK, &PERF_10K, &pathpark::SCALE])
             .filter(|(scenario, _)| scenario.name == name)
             .collect(),
     };

@@ -30,6 +30,7 @@ pub const PERF_10K: (Scenario, SimulationOptions) = (
 
 pub const P9_SCALE: (Scenario, SimulationOptions) = fire::SCALE;
 pub const P9_SOAK: (Scenario, SimulationOptions) = fire::SOAK;
+pub const P9_CLOSURE_SCALE: (Scenario, SimulationOptions) = fire::CLOSURE_SCALE;
 
 pub const ZONES2_L3: (Scenario, SimulationOptions) = zones2::ATTAINMENT;
 

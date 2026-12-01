@@ -138,28 +138,62 @@ fn p9_checks_truck_apron_on_a_stock_parking_road() {
 }
 
 #[test]
-fn p9_round2_simultaneous_fire_losses_are_spread_across_ticks_and_reload() {
+fn p9_round2_simultaneous_fire_losses_close_together_settle_eventually_and_reload_mid_sweep() {
     use crate::souls::events::{events_update, offer_fixture_fire};
+    use crate::souls::lifecycle::{closure_update, ClosureSweeps, SettleBudget};
     use crate::utils::scheduler::drain_commands;
 
     let (mut test, _) = fire_station_on_parking_loop();
     let sites = [100.0, 135.0, 170.0].map(|x| test.build_house_near(vec2(x, 435.0)));
+    let residents: Vec<_> = sites
+        .iter()
+        .map(|&site| crate::souls::human::spawn_human(&mut test.g, site).unwrap())
+        .collect();
+    // Neighbours elsewhere give the sweep humans to visit.
+    let safe = test.build_house_near(vec2(300.0, 435.0));
+    while crate::souls::human::spawn_human(&mut test.g, safe).is_some() {}
     for site in sites {
         assert!(offer_fixture_fire(&test.g, site));
     }
     events_update(&mut test.g);
     test.g.write::<prototypes::GameTime>().tick.0 += 85 * TICKS_PER_MINUTE;
-    for count in 1..=sites.len() {
-        events_update(&mut test.g);
-        drain_commands(&mut test.g);
-        assert_eq!(
-            sites.iter().filter(|&&site| test.g.map().is_ruined(site)).count(),
-            count
+    events_update(&mut test.g);
+    drain_commands(&mut test.g);
+    // Nowhere to move to: the residents left with their homes.
+    assert!(residents.iter().all(|&human| test.g.get(human).is_none()));
+    // The synchronous part of a closure is local, so every due loss closes on this tick.
+    assert!(sites.iter().all(|&site| test.g.map().is_ruined(site)));
+    assert_eq!(test.g.read::<ServiceIncidents>().active().count(), 0);
+    {
+        let sweeps = test.g.read::<ClosureSweeps>();
+        assert!(
+            sites.iter().all(|&site| sweeps.pending_site(site)),
+            "settlement is staged"
         );
-        assert_eq!(test.g.read::<ServiceIncidents>().active().count(), sites.len() - count);
-        test.g = Bincode::decode(&Bincode::encode(&test.g).unwrap()).unwrap();
-        test.g.write::<prototypes::GameTime>().tick.0 += 1;
     }
+    // Cut mid-sweep: one tick of a one-unit budget leaves the first pass running.
+    test.g.write::<ClosureSweeps>().budget = SettleBudget { units: 1, floor: 1 };
+    closure_update(&mut test.g);
+    drain_commands(&mut test.g);
+    assert!(
+        test.g.read::<ClosureSweeps>().pass.is_some(),
+        "the cut is mid-pass"
+    );
+    let mut resumed: Simulation = Bincode::decode(&Bincode::encode(&test.g).unwrap()).unwrap();
+    resumed.write::<ClosureSweeps>().budget = SettleBudget { units: 1, floor: 1 };
+    for sim in [&mut test.g, &mut resumed] {
+        for _ in 0..1_000 {
+            if sim.read::<ClosureSweeps>().is_idle() {
+                break;
+            }
+            closure_update(sim);
+            drain_commands(sim);
+        }
+        let sweeps = sim.read::<ClosureSweeps>();
+        assert!(sweeps.is_idle(), "the sweep settles eventually");
+        assert!(sites.iter().all(|&site| !sweeps.pending_site(site)));
+    }
+    assert_eq!(test.g.hashes(), resumed.hashes());
 }
 
 #[test]
@@ -354,6 +388,8 @@ fn p9_station_closure_waits_for_the_crew_to_return_to_the_door() {
         let quote = demolition_quote(&test.g, station).unwrap().quote;
         let mut work = crate::map::MAX_WATER_BATCH_WORK;
         start_demolition(&mut test.g, station, quote, &mut work).unwrap();
+        // A save is taken between ticks, after the command buffers have drained.
+        crate::utils::scheduler::drain_commands(&mut test.g);
         let mut restored: Simulation = Bincode::decode(&Bincode::encode(&test.g).unwrap()).unwrap();
         let mut schedule = Simulation::schedule();
         for _ in 0..28_000 {

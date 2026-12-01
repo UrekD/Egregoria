@@ -190,6 +190,10 @@ pub fn on_building_removed(sim: &mut Simulation, building: BuildingID) {
     sim.write::<Happiness>().by_building.remove(&building);
 }
 
+/// Vacant homes a closure considers: a base plus a share per resident displaced.
+const EVICTION_WINDOW_BASE: usize = 64;
+const EVICTION_WINDOW_PER_EVICTEE: usize = 32;
+
 pub(crate) fn evict_residents(
     sim: &mut Simulation,
     building: BuildingID,
@@ -250,12 +254,18 @@ fn evict_from_homes(
         return Vec::new();
     }
 
+    // A closure looks at a window of the vacancy index sized by its own evictees, so its
+    // cost does not grow with the city. Every other caller scans all residences.
+    let evictees: usize = displaced.iter().map(|(_, residents)| residents.len()).sum();
+    let window = EVICTION_WINDOW_BASE + EVICTION_WINDOW_PER_EVICTEE * evictees;
+    let mut scanned = 0usize;
     let mut vacancies = {
         let residences = sim.read::<Residences>();
         let map = sim.map();
         let mut infos = sim.write::<BuildingInfos>();
         let candidates = if use_vacancy_index {
-            let cached = infos.vacant_homes(&map, &residences).collect::<Vec<_>>();
+            let cached = infos.vacant_homes(&map, &residences).take(window).collect::<Vec<_>>();
+            scanned = cached.len();
             itertools::Either::Left(
                 cached.into_iter().filter_map(|id| {
                     residences.by_building.get(&id).map(|residence| (id, residence))
@@ -286,6 +296,11 @@ fn evict_from_homes(
         }
         vacancies
     };
+    if scanned > 0 {
+        sim.write::<lifecycle::ClosureSweeps>()
+            .meters
+            .evictee_candidates_scanned += scanned as u64;
+    }
 
     let mut nearest = Vec::new();
     let (world, resources) = sim.world_res();
