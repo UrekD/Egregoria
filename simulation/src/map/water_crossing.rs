@@ -974,9 +974,13 @@ fn stage_connection(
         let mut ends = [false; 2];
         for (end, junction) in [src, dst].into_iter().enumerate() {
             let new_lots = frontage.iter().map(|generation| generation.count).sum();
-            if let Some((merged, (next_wet, next_junctions))) =
-                graph.stage_shallow_merge(junction, &frontage, new_lots)?
-            {
+            // A merge the work cannot cover is left unmade, as before the preview was
+            // staged: the junction stays and the road is placed.
+            let merge = match graph.stage_shallow_merge(junction, &frontage, new_lots) {
+                Err(ConnectionError::WorkLimit) => None,
+                merge => merge?,
+            };
+            if let Some((merged, (next_wet, next_junctions))) = merge {
                 id = merged;
                 wet = next_wet;
                 junctions = next_junctions;
@@ -2334,14 +2338,14 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
 
         // Reserve the merge's live profiling, lot scans and reassignment before
         // testing geometry. Keep a snapshot of only this bounded local topology.
-        // A merge the work cannot cover is skipped, and costs nothing: the roads
-        // stay joined at the junction.
+        // A merge the work cannot cover is reported, and costs nothing: the caller leaves
+        // the roads joined at the junction.
         let saved = self.work.saved();
         let length = a.length() + b.length();
         let samples = (length.ceil() as usize + 2).saturating_mul(3);
         if spend_water_work(self.work.samples, samples).is_err() {
             self.work.restore(saved);
-            return Ok(None);
+            return Err(ConnectionError::WorkLimit);
         }
         if self
             .work
@@ -2357,7 +2361,7 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
             .is_err()
         {
             self.work.restore(saved);
-            return Ok(None);
+            return Err(ConnectionError::WorkLimit);
         }
         let elevated = a.elevated_span()
             || b.elevated_span()
@@ -2388,7 +2392,7 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
         );
         if self.work.charge(new_lots.saturating_mul(per_lot)).is_err() {
             self.work.restore(saved);
-            return Ok(None);
+            return Err(ConnectionError::WorkLimit);
         }
         let snapshot_cost = self
             .roads
@@ -2408,7 +2412,7 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
                 .sum::<usize>();
         if self.work.charge(snapshot_cost).is_err() {
             self.work.restore(saved);
-            return Ok(None);
+            return Err(ConnectionError::WorkLimit);
         }
         let mut trial = LocalTopology {
             map: self.map,
