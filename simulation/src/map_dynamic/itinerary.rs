@@ -447,8 +447,8 @@ impl Itinerary {
     /// Installs a checked, reversed lane/turn path without starting a second search.
     pub(crate) fn service_drive(
         map: &Map,
-        from: crate::souls::service_access::DirectedLaneAnchor,
-        to: crate::souls::service_access::DirectedLaneAnchor,
+        from: crate::services::access::DirectedLaneAnchor,
+        to: crate::services::access::DirectedLaneAnchor,
         reversed_route: Vec<Traversable>,
     ) -> Option<Self> {
         let start = from.offset_cm as f32 / 100.0;
@@ -1718,8 +1718,10 @@ fn update_itineraries<const DRIVEWAYS: bool>(
     // before any user's final itinerary movement.
     let mut junction_state = resources.write::<JunctionAdmission>();
     let fleet = resources.read::<crate::souls::service_dispatch::FireFleet>();
-    let sweeps = fleet.has_sweeps();
-    use crate::souls::service_dispatch::FireWorkTiming;
+    let registry = resources.read::<crate::services::claims::ClaimRegistry>();
+    let claims = registry.read().unwrap();
+    let sweeps = claims.has_sweeps();
+    use crate::services::fire::FireWorkTiming;
     let timing = sweeps && resources.read::<FireWorkTiming>().enabled;
     let mut sweep_elapsed = std::time::Duration::ZERO;
     let mut junction_frame = if map.has_junction_controller() {
@@ -1796,7 +1798,7 @@ fn update_itineraries<const DRIVEWAYS: bool>(
             |traversal: Option<&Traversable>, from, to| {
                 if let Some(user) = sweep_owner {
                     let start = timing.then(std::time::Instant::now);
-                    let clear = fleet.sweep_allows(user.owner, from, to, user.half_extent);
+                    let clear = claims.sweep_allows(user.owner, from, to, user.half_extent);
                     if let Some(start) = start {
                         sweep_elapsed += start.elapsed();
                     }
@@ -1816,7 +1818,7 @@ fn update_itineraries<const DRIVEWAYS: bool>(
             time.seconds,
             map,
             |start, target, kind| {
-                if truck.is_some_and(|truck| fleet.owns_truck(truck)) {
+                if truck.is_some_and(|truck| claims.owns_vehicle(truck)) {
                     return None;
                 }
                 failures.route(time.tick, start, target, map, kind)

@@ -3,7 +3,8 @@ use crate::map::{
     TraverseDirection, TraverseKind,
 };
 use crate::map_dynamic::{Itinerary, Transit, OBJECTIVE_OK_DIST};
-use crate::souls::service_dispatch::{FireFleet, FireWorkTiming};
+use crate::services::claims::{ClaimRegistry, ServiceClaims};
+use crate::services::fire::FireWorkTiming;
 use crate::transportation::junction_admission::{self, segments_close, GAP, VEHICLE_BODY_RADIUS};
 use crate::transportation::queue_diagnostics::{QueueDiagnostics, QueueHoldReason, QueueRevision};
 use crate::transportation::{
@@ -984,8 +985,9 @@ pub fn vehicle_decision_system(world: &mut World, resources: &mut Resources) {
     let map = &*resources.read::<Map>();
     let time = &*resources.read::<GameTime>();
     let grid = &*resources.read::<TransportGrid>();
-    let fleet = resources.read::<FireFleet>();
-    let sweeps = fleet.has_sweeps();
+    let registry = resources.read::<ClaimRegistry>();
+    let claims = registry.read().unwrap();
+    let sweeps = claims.has_sweeps();
     let timing = sweeps && resources.read::<FireWorkTiming>().enabled;
     let mut elapsed = Duration::ZERO;
     let mut diagnostics = resources.write::<QueueDiagnostics>();
@@ -1012,7 +1014,7 @@ pub fn vehicle_decision_system(world: &mut World, resources: &mut Resources) {
         let Some(collider) = entity.collider else {
             continue;
         };
-        if sweeps && !parking_step_clear(&fleet, map, id, entity, 0.0, timing.then_some(&mut elapsed)) {
+        if sweeps && !parking_step_clear(&claims, map, id, entity, 0.0, timing.then_some(&mut elapsed)) {
             entity.speed.0 = 0.0;
             continue;
         }
@@ -1161,8 +1163,9 @@ pub fn vehicle_state_update_system(world: &mut World, resources: &mut Resources)
     super::DrivewayTraffic::update(world, resources);
     let buffer = &*resources.read::<ParCommandBuffer<VehicleEnt>>();
     let map = &*resources.read::<Map>();
-    let fleet = resources.read::<FireFleet>();
-    let sweeps = fleet.has_sweeps();
+    let registry = resources.read::<ClaimRegistry>();
+    let claims = registry.read().unwrap();
+    let sweeps = claims.has_sweeps();
     let timing = sweeps && resources.read::<FireWorkTiming>().enabled;
     let mut elapsed = Duration::ZERO;
     let validation = &mut world.parking_validation;
@@ -1218,7 +1221,7 @@ pub fn vehicle_state_update_system(world: &mut World, resources: &mut Resources)
         }
         let was_parking = matches!(v.vehicle.state, VehicleState::RoadToPark(..));
         if sweeps && was_parking
-            && !parking_step_clear(&fleet, map, ent, v, DELTA / TIME_TO_PARK, timing.then_some(&mut elapsed))
+            && !parking_step_clear(&claims, map, ent, v, DELTA / TIME_TO_PARK, timing.then_some(&mut elapsed))
         {
             return;
         }
@@ -1241,7 +1244,7 @@ pub fn vehicle_state_update_system(world: &mut World, resources: &mut Resources)
 }
 
 fn parking_step_clear(
-    fleet: &FireFleet,
+    claims: &ServiceClaims,
     map: &Map,
     id: VehicleID,
     entity: &VehicleEnt,
@@ -1258,7 +1261,7 @@ fn parking_step_clear(
     } else {
         spline.get(progress)
     };
-    let clear = fleet.sweep_allows(
+    let clear = claims.sweep_allows(
         junction_admission::EntryOwner::Vehicle(id),
         entity.trans.pos,
         next,

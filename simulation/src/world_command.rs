@@ -33,8 +33,8 @@ use crate::map::{
 use crate::map_dynamic::{transit, BuildingInfos, LineID, ParkingManagement, StopID};
 use crate::multiplayer::chat::Message;
 use crate::multiplayer::MultiplayerState;
-use crate::souls::service_access::{is_fire_station, AccessError, FireApronPreview};
-use crate::souls::service_dispatch::{commission, prepare_new_apron, prepare_retrofit, FireApronQuote};
+use crate::services::access::{AccessError, FireApronPreview};
+use crate::services::fire::{commission, is_fire_station, prepare_new_apron, prepare_retrofit, FireApronQuote};
 use crate::souls::demolition::{prepare_demolition, start_demolition, DemolitionQuote, DemolitionReceipt};
 use crate::souls::residence;
 use crate::transportation::testing_vehicles::RandomVehicles;
@@ -730,12 +730,12 @@ impl PreparedAction<'_> {
                 let id = sim.map_mut().commit_special_building(prepared);
                 sim.write::<BuildingInfos>().insert(id);
                 if let Some(apron) = apron {
-                    commission(sim, id, *apron);
+                    commission(sim, id, *apron).expect("prepared frontage is still available");
                 }
                 WorldCommand::charge_construction(sim, cost, construction);
             }
             Self::RetrofitFireApron(site, apron, cost) => {
-                commission(sim, site, *apron);
+                commission(sim, site, *apron)?;
                 WorldCommand::charge_construction(sim, cost, construction);
             }
             Self::ParkingFacility {

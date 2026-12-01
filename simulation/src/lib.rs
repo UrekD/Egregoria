@@ -56,6 +56,8 @@ pub mod map_dynamic;
 pub mod multiplayer;
 mod rerun;
 pub mod souls;
+#[path = "souls/services/mod.rs"]
+pub(crate) mod services;
 #[cfg(test)]
 mod tests;
 pub mod transportation;
@@ -748,8 +750,12 @@ impl Simulation {
     }
 
     fn with_initial_resources() -> Self {
+        Self::with_world(World::default())
+    }
+
+    fn with_world(world: World) -> Self {
         let mut sim = Simulation {
-            world: Default::default(),
+            world,
             resources: Default::default(),
         };
 
@@ -758,6 +764,7 @@ impl Simulation {
                 (s.f)(&mut sim);
             }
         }
+        services::init(&mut sim);
         sim
     }
 
@@ -1092,7 +1099,7 @@ impl Simulation {
             }
             let generation = self.map().walking_topology_generation;
             if generation != apron_revision {
-                souls::service_dispatch::reconcile_idle_aprons(self);
+                services::fire::reconcile_idle_aprons(self);
                 apron_revision = generation;
             }
             utils::scheduler::drain_commands(self);
@@ -2282,17 +2289,8 @@ impl SimulationDeser {
                 return Err(corrupt(format!("Unexpected presence or absence of resource {resource}")));
             }
         }
-        let mut sim = Simulation {
-            // Resource initializers can rebuild derived indexes from the loaded world.
-            world: self.world,
-            resources: Resources::default(),
-        };
-
-        unsafe {
-            for s in &*addr_of!(INIT_FUNCS) {
-                (s.f)(&mut sim);
-            }
-        }
+        // Resource initializers can rebuild derived indexes from the loaded world.
+        let mut sim = Simulation::with_world(self.world);
 
         let map_bytes = self
             .res
@@ -2435,7 +2433,7 @@ impl SimulationDeser {
         crate::souls::demolition::restore_remnants(&mut sim).map_err(|reason| corrupt(reason.into()))?;
         crate::souls::events::restore_incidents(&sim, !has_incidents)
             .map_err(|reason| corrupt(reason.into()))?;
-        crate::souls::service_dispatch::restore_fire_fleet(&sim)
+        services::restore_services(&sim)
             .map_err(|reason| corrupt(reason.into()))?;
         sim.read::<economy::cargo::FreightTrace>()
             .validate_ownership(
