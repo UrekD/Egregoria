@@ -295,18 +295,24 @@ impl ActivitySet {
     }
 }
 
-/// The employment state of a human that the market reads without visiting it.
-const ENGAGED_WORK: u8 = 1;
-const ENGAGED_HIRE: u8 = 2;
+/// The employment state of a human that the market reads without visiting it
+/// is kept in the two bits of a slot's mask above its `HumanWork` sets.
+const ENGAGED_WORK: u8 = 1 << HumanWork::COUNT;
+const ENGAGED_HIRE: u8 = 1 << (HumanWork::COUNT + 1);
+const ENGAGED: u8 = ENGAGED_WORK | ENGAGED_HIRE;
+const _: () = assert!(HumanWork::COUNT + 2 <= u8::BITS as usize);
 
 fn engagement(human: &HumanEnt) -> u8 {
-    static JOB: std::sync::OnceLock<prototypes::ItemID> = std::sync::OnceLock::new();
-    let job = JOB.get_or_init(|| prototypes::ItemID::new("job-opening"));
-    let hire = human
-        .bought
-        .0
-        .get(job)
-        .is_some_and(|trades| !trades.is_empty());
+    // Most humans have bought nothing pending, which the first test settles.
+    let hire = !human.bought.0.is_empty() && {
+        static JOB: std::sync::OnceLock<prototypes::ItemID> = std::sync::OnceLock::new();
+        let job = JOB.get_or_init(|| prototypes::ItemID::new("job-opening"));
+        human
+            .bought
+            .0
+            .get(job)
+            .is_some_and(|trades| !trades.is_empty())
+    };
     (u8::from(human.work.is_some()) * ENGAGED_WORK) | (u8::from(hire) * ENGAGED_HIRE)
 }
 
@@ -315,8 +321,6 @@ struct HumanActivity {
     slots: Vec<(HumanID, u8)>,
     sets: [ActivitySet; HumanWork::COUNT],
     dirty: bool,
-    /// `ENGAGED_*` bits of every slot, as of the last refresh.
-    engagement: Vec<u8>,
     /// Humans holding `Work`; only meaningful while not dirty.
     employed: usize,
     /// Advances when a human may have lost `Work` or left the world.
@@ -348,34 +352,11 @@ impl HumanActivity {
             self.slots.resize(slot + 1, (HumanID::null(), 0));
         }
         self.slots[slot].0 = id;
-        self.set(slot, HumanWork::membership(human));
-        self.set_engagement(slot, engagement(human));
-    }
-
-    fn set_engagement(&mut self, slot: usize, now: u8) {
-        if slot >= self.engagement.len() {
-            self.engagement.resize(slot + 1, 0);
-        }
-        let before = std::mem::replace(&mut self.engagement[slot], now);
-        if before == now {
-            return;
-        }
-        match (before & ENGAGED_WORK != 0, now & ENGAGED_WORK != 0) {
-            (false, true) => self.employed += 1,
-            (true, false) => {
-                self.employed -= 1;
-                self.released += 1;
-            }
-            _ => {}
-        }
-        if now & !before != 0 {
-            self.engaged += 1;
-        }
+        self.set(slot, HumanWork::membership(human) | engagement(human));
     }
 
     fn forget(&mut self, slot: usize) {
         self.set(slot, 0);
-        self.set_engagement(slot, 0);
         self.engaged += 1;
     }
 
@@ -385,9 +366,24 @@ impl HumanActivity {
         if changed == 0 {
             return;
         }
+        let before = *previous;
         *previous = mask;
-        for kind in set_bits(u64::from(changed)) {
+        for kind in set_bits(u64::from(changed & !ENGAGED)) {
             self.sets[kind].toggle(slot);
+        }
+        if changed & ENGAGED == 0 {
+            return;
+        }
+        match (before & ENGAGED_WORK != 0, mask & ENGAGED_WORK != 0) {
+            (false, true) => self.employed += 1,
+            (true, false) => {
+                self.employed -= 1;
+                self.released += 1;
+            }
+            _ => {}
+        }
+        if mask & !before & ENGAGED != 0 {
+            self.engaged += 1;
         }
     }
 
@@ -396,9 +392,10 @@ impl HumanActivity {
             self.released += 1;
             self.engaged += 1;
         } else {
-            let slot = Self::slot(id);
-            self.set(slot, HumanWork::membership(human));
-            self.set_engagement(slot, engagement(human));
+            self.set(
+                Self::slot(id),
+                HumanWork::membership(human) | engagement(human),
+            );
         }
     }
 
@@ -422,7 +419,6 @@ impl HumanActivity {
     fn rebuild(&mut self, humans: &HopSlotMap<HumanID, HumanEnt>) {
         if self.dirty {
             self.slots.clear();
-            self.engagement.clear();
             self.employed = 0;
             for set in &mut self.sets {
                 set.clear();
