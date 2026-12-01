@@ -1403,6 +1403,8 @@ pub(crate) fn release_station(sim: &mut Simulation, site: BuildingID) {
             fleet.idle_ready.remove(&site);
             fleet.roster_dirty.remove(&site);
             fleet.station_power.remove(&site);
+            fleet.roster_cursor = None;
+            fleet.roster_at = Tick(0);
             fleet.invalidate_routes();
             if let Some(sites) = fleet.road_stations.get_mut(&station.apron.road) {
                 sites.remove(&site);
@@ -1449,10 +1451,21 @@ fn update_rosters(sim: &mut Simulation, now: Tick) {
     let map = sim.resources.read::<Map>();
     let infos = sim.resources.read::<BuildingInfos>();
     let power = sim.resources.read::<ElectricityFlow>();
+    let dirty = !fleet.roster_dirty.is_empty();
+    if dirty {
+        fleet.roster_cursor = None;
+        fleet.roster_at = fleet.roster_at.max(Tick(now.0 + 1));
+    } else if fleet.roster_cursor.is_none() {
+        if now < fleet.roster_at {
+            return;
+        }
+        fleet.roster_at = now;
+    }
     for _ in 0..ROSTER_STEPS_PER_TICK {
-        let site = if let Some(site) = fleet.roster_dirty.pop_first() {
+        let site = if dirty {
+            let Some(site) = fleet.roster_dirty.pop_first() else { break };
             site
-        } else if now >= fleet.roster_at || fleet.roster_cursor.is_some() {
+        } else {
             let next = fleet
                 .stations
                 .range((fleet.roster_cursor.map_or(Unbounded, Excluded), Unbounded))
@@ -1465,8 +1478,6 @@ fn update_rosters(sim: &mut Simulation, now: Tick) {
             };
             fleet.roster_cursor = Some(site);
             site
-        } else {
-            break;
         };
         let powered = map
             .electricity
@@ -2767,6 +2778,15 @@ pub(crate) fn restore_fire_fleet(sim: &Simulation) -> Result<(), &'static str> {
     fleet.station_grid = grid;
     fleet.station_ranges = ranges;
     fleet.idle_ready = idle;
+    // The existing timer stores the start tick while a periodic roster pass is running.
+    // Each admitted tick consumed a full page until the pass set its next due time.
+    if fleet.roster_at.0 != 0 && fleet.roster_at <= now {
+        let pages = now.0 - fleet.roster_at.0 + 1;
+        let visited = pages.saturating_mul(ROSTER_STEPS_PER_TICK as u64);
+        if visited <= fleet.stations.len() as u64 {
+            fleet.roster_cursor = fleet.stations.keys().nth(visited as usize - 1).copied();
+        }
+    }
     let horizon = now.0.saturating_add(HOLD_DEADLINE);
     for (&(alarm_tick, site, id), alarm) in &fleet.alarms {
         if alarm.due.0 > horizon
@@ -3069,6 +3089,30 @@ mod tests {
                 .station_ids()
                 .all(|site| restored.map().get(site).is_some()));
         }
+    }
+
+    #[test]
+    fn p9b_dispatch_resumes_a_partial_periodic_roster_after_reload() {
+        let (mut test, _, _, _) = crate::tests::p9_fire::staffed_fire_at_alarm_in(4);
+        add_station_circuits(&mut test, 10, 4);
+        let start = Tick(test.g.get_tick() + 1);
+        *test.g.write::<GameTime>() = GameTime::new(start);
+        let now = elapsed_tick(&test.g);
+        assert_ne!(now, Tick(0));
+        test.g.write::<FireFleet>().roster_dirty.clear();
+        update_rosters(&mut test.g, now);
+        let cursor = test.g.read::<FireFleet>().roster_cursor;
+        assert!(cursor.is_some());
+
+        let bytes = Bincode::encode(&test.g).unwrap();
+        let mut restored = Simulation::decode_snapshot(&bytes).unwrap();
+        assert_eq!(restored.read::<FireFleet>().roster_cursor, cursor);
+        for sim in [&mut test.g, &mut restored] {
+            *sim.write::<GameTime>() = GameTime::new(Tick(start.0 + 1));
+            update_rosters(sim, Tick(now.0 + 1));
+            assert!(sim.read::<FireFleet>().roster_cursor.is_none());
+        }
+        assert_eq!(test.g.hashes(), restored.hashes());
     }
 
     #[test]
