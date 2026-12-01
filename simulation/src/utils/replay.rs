@@ -1016,7 +1016,6 @@ fn p7_snapshot_discards_active_or_nonempty_p6_replay() {
 fn hotfix_release_rejects_old_replays_and_loads_their_snapshots() {
     let sim = crate::tests::TestCtx::new().g;
     let registry = crate::STOCK_PRE_FIRE_REGISTRY;
-    assert_eq!(replay_version(), "0.14.1+commands.7");
     for release in ["0.12.0", "0.12.9", "0.13.0", "0.13.1"] {
         let mut prior = Replay {
             version: format!("{release}+commands.2"),
@@ -1062,12 +1061,19 @@ fn hotfix_release_rejects_old_replays_and_loads_their_snapshots() {
 
 #[cfg(test)]
 #[test]
-fn v0_14_0_snapshots_load_and_their_replays_are_discarded() {
+fn patch_snapshots_load_and_their_replays_are_discarded() {
+    for release in ["0.14.0", "0.14.1"] {
+        assert_patch_snapshot_loads_and_discards_replay(release);
+    }
+    assert_eq!(replay_version(), "0.14.2+commands.7");
+}
+
+#[cfg(test)]
+fn assert_patch_snapshot_loads_and_discards_replay(release: &str) {
     let sim = crate::tests::TestCtx::new().g;
     let registry = prototypes::prototypes().fingerprint();
-    assert_eq!(replay_version(), "0.14.1+commands.7");
     let mut prior = Replay {
-        version: "0.14.0+commands.7".to_owned(),
+        version: format!("{release}+commands.7"),
         enabled: true,
         registry: Some(registry),
         ..Replay::default()
@@ -1075,14 +1081,17 @@ fn v0_14_0_snapshots_load_and_their_replays_are_discarded() {
     prior.push(Tick(INITIAL_TICK), WorldCommand::MapLoadParis);
     let revision = SnapshotRevision::new(1);
     let bytes = ReplayJson::encode_sidecar(&prior, revision).unwrap();
-    assert!(matches!(
-        ReplayJson::decode_sidecar(&bytes, Some(revision)),
-        Err(SaveLoadError::IncompatibleReplay { version }) if version == prior.version
-    ));
+    assert!(
+        matches!(
+            ReplayJson::decode_sidecar(&bytes, Some(revision)),
+            Err(SaveLoadError::IncompatibleReplay { version }) if version == prior.version
+        ),
+        "standalone replay from v{release} should be refused"
+    );
     let header = crate::RegistrySlotSnapshotHeader {
         slot: crate::SlotSnapshotHeader {
             magic: crate::REGISTRY_SLOT_MAGIC,
-            version: "0.14.0".to_owned(),
+            version: release.to_owned(),
             revision,
         },
         registry,
@@ -1091,7 +1100,7 @@ fn v0_14_0_snapshots_load_and_their_replays_are_discarded() {
     resources.insert("replay".to_owned(), bytes);
     let payload = crate::SimulationSer {
         header: crate::SaveHeader {
-            version: "0.14.0".to_owned(),
+            version: release.to_owned(),
         },
         world: &sim.world,
         res: resources,

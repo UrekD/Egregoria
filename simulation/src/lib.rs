@@ -135,8 +135,6 @@ const PRE_P7_VERSION: &str = "0.11.1";
 #[cfg(test)]
 const PRE_FIRE_VERSION: &str = "0.12.0";
 const PRE_FLEET_VERSION: &str = "0.13.0";
-/// The release before v0.14.1: the same snapshot layout, its replays obsolete.
-const PRE_PATCH_VERSION: &str = "0.14.0";
 const STOCK_PRE_FIRE_REGISTRY: u64 = 0x3043_cb34_6553_1b7d;
 const STOCK_PRE_SCALE_REGISTRY: u64 = 0x72b8_f131_c320_71d4;
 const VERSION: &str = include_str!("../../VERSION");
@@ -144,17 +142,6 @@ const PRE_PROPERTY_PARKING_VERSION: &str = "0.12.0+pathpark.1";
 const PROPERTY_PARKING_VERSION: &str = "0.12.0+pathpark.2";
 const SURFACE_LOT_SNAPSHOT_VERSION: &str = "0.12.0+pathpark.3";
 const PATHPARK_SNAPSHOT_VERSION: &str = "0.12.0+pathpark.4";
-
-fn has_property_parking(version: &str) -> bool {
-    matches!(
-        version,
-        VERSION
-            | PRE_PATCH_VERSION
-            | PROPERTY_PARKING_VERSION
-            | SURFACE_LOT_SNAPSHOT_VERSION
-            | PATHPARK_SNAPSHOT_VERSION
-    )
-}
 
 fn pathpark_preview_snapshot(version: &str) -> bool {
     matches!(
@@ -169,8 +156,7 @@ fn pathpark_preview_snapshot(version: &str) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SnapshotSchema {
     Current,
-    /// v0.14.0 snapshots: laid out as the current ones, with replays recorded
-    /// by a release whose simulation no longer matches.
+    /// v0.14.0 and v0.14.1 snapshots share the current layout and carry obsolete replays.
     PrePatch,
     P9Wave1,
     PathPark,
@@ -184,7 +170,7 @@ impl SnapshotSchema {
     fn for_version(version: &str) -> Option<Self> {
         Some(match version {
             VERSION => Self::Current,
-            PRE_PATCH_VERSION => Self::PrePatch,
+            "0.14.0" | "0.14.1" => Self::PrePatch,
             PRE_P7_VERSION => Self::P6,
             PRE_ORIGIN_VERSION => Self::PreOrigin,
             PRE_SCALE_VERSION => Self::PreScale,
@@ -252,7 +238,7 @@ impl SnapshotSchema {
     fn accepts_legacy_replay(self, version: &str, snapshot_version: &str) -> bool {
         match self {
             Self::Current => false,
-            Self::PrePatch => version == "0.14.0+commands.7",
+            Self::PrePatch => version.split_once('+') == Some((snapshot_version, "commands.7")),
             Self::P9Wave1 => version == "0.13.0+commands.3",
             Self::PathPark => version == match snapshot_version {
                 PRE_PROPERTY_PARKING_VERSION => "0.12.0+commands.3",
@@ -2258,6 +2244,9 @@ impl SimulationDeser {
         }
 
         let requires_driveways = schema.current_layout() || pathpark_preview_snapshot(version);
+        let requires_surface_lots = schema.current_layout()
+            || matches!(version, SURFACE_LOT_SNAPSHOT_VERSION | PATHPARK_SNAPSHOT_VERSION);
+        let requires_property_parking = requires_surface_lots || version == PROPERTY_PARKING_VERSION;
         unsafe {
             for l in &*addr_of!(SAVELOAD_FUNCS) {
                 if schema != SnapshotSchema::Current {
@@ -2282,15 +2271,8 @@ impl SimulationDeser {
                 }
                 let Some(data) = self.res.get(l.name) else {
                     let required = (requires_driveways && l.name == "driveway_traffic")
-                        || (has_property_parking(&self._header.version)
-                            && l.name == "property_parking")
-                        || (matches!(
-                            self._header.version.as_str(),
-                            VERSION
-                                | PRE_PATCH_VERSION
-                                | PATHPARK_SNAPSHOT_VERSION
-                                | SURFACE_LOT_SNAPSHOT_VERSION
-                        ) && l.name == "surface_lots");
+                        || (requires_property_parking && l.name == "property_parking")
+                        || (requires_surface_lots && l.name == "surface_lots");
                     if l.optional && !required {
                         continue;
                     }
@@ -2302,7 +2284,7 @@ impl SimulationDeser {
                     sim.insert(map.0);
                     continue;
                 }
-                if l.name == "property_parking" && !has_property_parking(&self._header.version) {
+                if l.name == "property_parking" && !requires_property_parking {
                     use crate::map::building_parking::BuildingParking;
                     let empty = Bincode::encode(&BuildingParking::default())
                         .map_err(|error| corrupt(error.to_string()))?;

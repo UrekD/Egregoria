@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (v0.14.2)
+## v0.14.2
 
 Changes since v0.14.1.
 
@@ -8,10 +8,12 @@ Changes since v0.14.1.
 - **Roundabout merges.** Drivers on converging entry lanes are ranked by how far their noses are from the hold line, not by where the centres of their bodies are, so a bus no longer loses to the cars of the other lane for being long. The driver that has waited longest goes first among those level with each other, and the clock it waited by is kept, and saved, from the hold line until it has merged. Before, the clock was dropped as the driver entered its turn and the merge fell back to vehicle IDs. On saturated rings of two lanes per arm the longest a queue head waited at its hold line before it drove onto the ring fell from 1,640 to 649 ticks (4 arms), 1,599 to 1,113 (5 arms) and 3,384 to 1,695 (7 arms), the vehicles that stood over 500 ticks from 9 to 0, 61 to 28 and 160 to 111, and the longest stop from 942 to 382, 1,298 to 1,023 and 2,643 to 1,402 (below the 2,000 of a lock).
 - The road tool holds every edit that retrims a ring to the ring's minimum radius: a link that joins the junction next to a ring, a batch of links, a road upgrade, the shallow merge of the two straight roads a link leaves at a dead end, and the removal of a road or junction beside a ring. An edit that would leave the ring smaller than the road tool builds one is refused as edits at the ring itself were in v0.14.1, and a merge that would is not made: the junction stays.
 - A road split, retrim or merge that would leave a public garage or surface lot, or a driveway with a car in it, without its entrance is refused before the map is written (a merge a batch makes at its end is left unmade). The entrances are rebased on a copy of the map first: one copy for a command, however many links it has, and charged to the command's work budget. Only the entrances on the roads the edit reaches are checked: the roads at the junctions it touches or splits, and at their neighbours, not those of every site.
+- Saves from v0.12.0 through v0.14.1 remain loadable. Recordings from v0.14.1 are discarded when opening a city, and standalone replays and multiplayer peers from earlier releases are refused.
 
 ### Fixed
 - The soak measurement counted two cars queued on one straight lane as overlapping bodies when the line they stand on is not an axis. The 2.00 m overlap reported for the saturated seven-arm ring was that, two vehicles 22 m apart: the deepest overlap on that ring is 0.47 m.
 - A clock a driver carries on its ring turn no longer outlives the crossing it stands on when a save is loaded that does not allow the crossing.
+- PathPark saves preserve the lane-graph revision even when driveways are idle, so parking and road edits resume deterministically after a reload.
 
 ### Known issues
 - Roundabouts fed faster than they can take cars, with two lanes on every arm, still wait long on rings of 5 to 7 arms: on a 7-arm ring of the minimum radius 111 of 448 cars stand for over 500 ticks and a queue head waits up to 1,695 ticks (none stands as long as the 2,000 ticks of a lock). The ring is fed four times faster than it takes cars; the lanes next to the platoons of the ring are the ones that wait. Four arms and fewer keep moving.
