@@ -2077,7 +2077,8 @@ fn start_pass(sim: &mut Simulation, tick: u64) -> Pass {
     let cargo_at_start = crate::economy::cargo::located_cargo_bound(sim, &sites);
     let mut sweeps = sim.write::<ClosureSweeps>();
     let id = sweeps.next_pass_id;
-    sweeps.next_pass_id += 1;
+    // Restore refuses a sequence with no id left; a running city cannot reach it.
+    sweeps.next_pass_id = sweeps.next_pass_id.saturating_add(1);
     sweeps.meters.closure_index_units += sites.len() as u64;
     Pass {
         id,

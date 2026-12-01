@@ -3341,7 +3341,10 @@ pub(crate) fn cancel_removed(sim: &mut Simulation, removal: CargoRemoval) {
         _ => false,
     };
     let (shipments, loads) = split_keys(removal_keys(&book, world, removal));
-    cancel_removed_imports(&mut book, resources, removal, endpoint);
+    // A driver owns no import desk, fleet or order, so the import side has nothing to settle.
+    if !matches!(removal, CargoRemoval::Driver(..)) {
+        cancel_removed_imports(&mut book, resources, removal, endpoint);
+    }
     release(
         &mut book,
         world,
