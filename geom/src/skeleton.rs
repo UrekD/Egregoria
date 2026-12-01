@@ -2,7 +2,6 @@
 
 use crate::{vec2, vec2d, Rayd, Segmentd, Vec2, Vec2d, Vec3};
 use ordered_float::OrderedFloat;
-use std::cell::Cell;
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 
@@ -25,10 +24,11 @@ const EPSILON: f64 = 0.00001;
 /// Coordinates beyond this (or non-finite ones) are rejected up front.
 const MAX_COORD: f64 = 1e7;
 /// A straight skeleton of `n` vertices needs about `n` edge events and at most `n` split events
-/// (two new vertices each). The caps below are far above that, so they only fire when the
-/// wavefront is corrupt and would otherwise never finish.
+/// (two new vertices each). The event and vertex caps leave room for obsolete events.
 const EVENTS_PER_VERTEX: usize = 64;
 const VERTICES_PER_VERTEX: usize = 16;
+// Cap repeated scans of original edges and wavefront rings, including event setup.
+const CHECKS_PER_VERTEX: usize = 256;
 const BUDGET_SLACK: usize = 256;
 
 /// Why [`try_skeleton`] gave up on a polygon.
@@ -40,16 +40,42 @@ pub enum SkeletonError {
     EventBudget,
     /// The wavefront grew past its vertex bound.
     VertexBudget,
-    /// A wavefront ring stopped being a cycle.
+    /// Scheduling events or scanning the wavefront exceeded the work budget.
+    WorkBudget,
+    /// The wavefront had invalid links, or its rings could not finish collapsing.
     CorruptWavefront,
 }
 
 /// Work done by one skeleton run, for tests.
 #[derive(Copy, Clone, Debug, Default)]
-#[allow(dead_code)]
 struct Stats {
     events: usize,
     vertices: usize,
+    checks: usize,
+}
+
+struct Work<'a> {
+    stats: &'a mut Stats,
+    max_checks: usize,
+    max_vertices: usize,
+}
+
+impl Work<'_> {
+    fn charge(&mut self, checks: usize) -> Result<(), SkeletonError> {
+        if checks > self.max_checks - self.stats.checks {
+            return Err(SkeletonError::WorkBudget);
+        }
+        self.stats.checks += checks;
+        Ok(())
+    }
+
+    fn add_vertices(&mut self, count: usize) -> Result<(), SkeletonError> {
+        if count > self.max_vertices - self.stats.vertices {
+            return Err(SkeletonError::VertexBudget);
+        }
+        self.stats.vertices += count;
+        Ok(())
+    }
 }
 
 pub fn window<T>(lst: &[T]) -> impl Iterator<Item = (&T, &T, &T)> {
@@ -231,9 +257,16 @@ struct LAVertex {
 
 impl LAVertex {
     #[allow(clippy::let_and_return)]
-    pub(crate) fn next_event(&self, slav: &SLAV, vs: &Vertices) -> Option<Event> {
+    fn next_event(
+        &self,
+        slav: &SLAV,
+        vs: &Vertices,
+        work: &mut Work<'_>,
+    ) -> Result<Option<Event>, SkeletonError> {
+        let (prev, next) = self.links(vs)?;
         let mut events = vec![];
         if self.is_reflex {
+            work.charge(slav.original_edges.len())?;
             // a reflex vertex may generate a split event
             // split events happen when a vertex hits an opposite edge, splitting the polygon in two.
             #[cfg(test)]
@@ -292,13 +325,11 @@ impl LAVertex {
                         continue;
                     }
                     let bisector = Rayd::new(i, bisect_vec);
-                    let b = bisector.intersection_point(&self.bisector);
-                    if b.is_none() {
+                    let Some(b) = bisector.intersection_point(&self.bisector) else {
                         #[cfg(test)]
                         println!("\t\t no bisec");
                         continue;
-                    }
-                    let b = b.unwrap();
+                    };
 
                     let left = edge
                         .bisector_left
@@ -340,18 +371,14 @@ impl LAVertex {
             }
         }
 
-        let i_prev = self
-            .bisector
-            .intersection_point(&vs[self.prev.unwrap().0].bisector);
-        let i_next = self
-            .bisector
-            .intersection_point(&vs[self.next.unwrap().0].bisector);
+        let i_prev = self.bisector.intersection_point(&prev.bisector);
+        let i_next = self.bisector.intersection_point(&next.bisector);
 
         if let Some(i_prev) = i_prev {
             events.push(Event::Edge(EdgeEvent::new(
                 self.edge_left.as_line().project(i_prev).distance(i_prev),
                 i_prev,
-                self.prev.unwrap(),
+                prev.id,
                 self.id,
             )));
         }
@@ -361,20 +388,18 @@ impl LAVertex {
                 self.edge_right.as_line().project(i_next).distance(i_next),
                 i_next,
                 self.id,
-                self.next.unwrap(),
+                next.id,
             )));
         }
 
         if events.is_empty() {
-            return None;
+            return Ok(None);
         }
 
         #[cfg(test)]
         println!(
             "choosing events between ({:?}-{:?}-{:?})",
-            vs[self.prev.unwrap().0].bisector,
-            self.bisector,
-            vs[self.next.unwrap().0].bisector
+            prev.bisector, self.bisector, next.bisector
         );
 
         let mut min_ev = None;
@@ -392,37 +417,31 @@ impl LAVertex {
         if let Some(ref e) = min_ev {
             println!("Generated new event for {:?}: {:?}", self.id, e)
         }
-        min_ev
+        Ok(min_ev)
     }
 
-    pub fn invalidate(&mut self, lavs: &mut Lavs) {
+    fn links<'a>(&self, vs: &'a Vertices) -> Result<(&'a Self, &'a Self), SkeletonError> {
+        let prev = self.prev.and_then(|id| vs.get(id.0));
+        let next = self.next.and_then(|id| vs.get(id.0));
+        let (Some(prev), Some(next)) = (prev, next) else {
+            return Err(SkeletonError::CorruptWavefront);
+        };
+        if !self.valid
+            || !prev.valid
+            || !next.valid
+            || prev.next != Some(self.id)
+            || next.prev != Some(self.id)
+        {
+            return Err(SkeletonError::CorruptWavefront);
+        }
+        Ok((prev, next))
+    }
+
+    fn invalidate(&mut self) {
         #[cfg(test)]
         println!("invalidating {:?}", self.point);
         self.valid = false;
-        if let Some(id) = self.lav {
-            let lav = &mut lavs[id.0];
-            if lav.head.unwrap() == self.id {
-                lav.head = self.next;
-            }
-            self.lav = None;
-        }
-    }
-
-    pub fn invalidate_known(&mut self, lav: &mut LAV) {
-        #[cfg(test)]
-        println!("invalidating {:?}", self.point);
-
-        self.valid = false;
-
-        if let Some(id) = self.lav {
-            if id != lav.id {
-                panic!("invalidating known lav but it's not this vertices lav!");
-            }
-            if lav.head.unwrap() == self.id {
-                lav.head = self.next;
-            }
-            self.lav = None;
-        }
+        self.lav = None;
     }
 }
 
@@ -484,7 +503,8 @@ impl SLAV {
         vs: &mut Vertices,
         lavs: &mut Lavs,
         event: EdgeEvent,
-    ) -> (Option<Subtree>, Vec<Event>) {
+        work: &mut Work<'_>,
+    ) -> Result<(Subtree, Vec<Event>), SkeletonError> {
         let mut sinks = vec![];
         let mut events = vec![];
 
@@ -493,9 +513,17 @@ impl SLAV {
         let vap = va.point;
         let vbp = vb.point;
 
-        let lav = &mut lavs[va.lav.unwrap().0];
+        let lav_id = va.lav.ok_or(SkeletonError::CorruptWavefront)?;
+        let lav = lavs
+            .get_mut(lav_id.0)
+            .ok_or(SkeletonError::CorruptWavefront)?;
+        let (prev, _) = va.links(vs)?;
+        let (_, next) = vb.links(vs)?;
+        if prev.lav != Some(lav_id) || next.lav != Some(lav_id) {
+            return Err(SkeletonError::CorruptWavefront);
+        }
 
-        if va.prev == vb.next {
+        if prev.id == next.id {
             #[cfg(test)]
             println!(
                 "{} Peak event at intersection {:?} from <{:?},{:?},{:?}> in {:?}",
@@ -506,12 +534,12 @@ impl SLAV {
                 va.prev,
                 lav.id
             );
-            self.lavs
-                .remove(self.lavs.iter().position(|&x| x == lav.id).unwrap());
-            for vertex in lav.iter_keys(vs) {
+            let ring = lav.keys(vs)?;
+            self.remove_lav(lav.id)?;
+            for vertex in ring {
                 let vertex = &mut vs[vertex.0];
                 sinks.push(vertex.point);
-                vertex.invalidate_known(lav);
+                vertex.invalidate();
             }
         } else {
             #[cfg(test)]
@@ -520,38 +548,45 @@ impl SLAV {
                 event.distance, event.intersection_point, event.vertex_a, event.vertex_b, lav.id
             );
 
-            let new_vertex =
-                lav.unify(vs, event.vertex_a, event.vertex_b, event.intersection_point);
-            let h = lav.head.unwrap();
-            if h == event.vertex_a || h == event.vertex_b {
-                lav.head = Some(new_vertex);
+            if lav.len <= 3 {
+                return Err(SkeletonError::CorruptWavefront);
             }
+            work.add_vertices(1)?;
+            let new_vertex = lav.unify(
+                vs,
+                event.vertex_a,
+                event.vertex_b,
+                prev.id,
+                next.id,
+                event.intersection_point,
+            );
             sinks.push(vap);
             sinks.push(vbp);
-            if let Some(next_event) = vs[new_vertex.0].next_event(self, vs) {
+            if let Some(next_event) = vs[new_vertex.0].next_event(self, vs, work)? {
                 events.push(next_event);
             }
         }
 
-        (
-            Some(Subtree::new(
-                event.intersection_point,
-                event.distance,
-                sinks,
-            )),
+        Ok((
+            Subtree::new(event.intersection_point, event.distance, sinks),
             events,
-        )
+        ))
     }
 
-    #[allow(unknown_lints)]
-    #[allow(clippy::needless_late_init)]
     pub fn handle_split_event(
         &mut self,
         vs: &mut Vertices,
         lavs: &mut Lavs,
         event: SplitEvent,
-    ) -> (Option<Subtree>, Vec<Event>) {
+        work: &mut Work<'_>,
+    ) -> Result<(Option<Subtree>, Vec<Event>), SkeletonError> {
         let v = vs[event.vertex.0].clone();
+        let v_lav = v.lav.ok_or(SkeletonError::CorruptWavefront)?;
+        let (prev, next) = v.links(vs)?;
+        if prev.lav != Some(v_lav) || next.lav != Some(v_lav) {
+            return Err(SkeletonError::CorruptWavefront);
+        }
+        let (prev, next) = (prev.id, next.id);
         #[cfg(test)]
         println!(
             "{} Split event at intersection {:?} from vertex {:?}, for edge {:?} in {:?}",
@@ -559,80 +594,84 @@ impl SLAV {
         );
 
         let mut sinks = vec![v.point];
-        let mut vertices: Vec<VertexID> = vec![];
-
-        let mut x = None;
-        let mut y = None;
+        let mut holder = None;
 
         let norm = event.opposite_edge.vec().normalize();
 
         // An edge cut by earlier splits can be held by vertices of several lavs: the first valid
-        // holder wins. Searching on after it would overwrite `x`/`y` with a vertex from another
-        // lav and splice the rings into one that never closes.
+        // holder wins.
         'search: for &l in &self.lavs {
-            for v in lavs[l.0].iter_keys(vs) {
-                let v = &vs[v.0];
+            let lav = &lavs[l.0];
+            work.charge(lav.len)?;
+            for id in lav.keys(vs)? {
+                let candidate = &vs[id.0];
                 #[cfg(test)]
-                println!("{:?} in {:?}", v.id, v.lav);
+                println!("{:?} in {:?}", candidate.id, candidate.lav);
 
-                if approx_equal_vec(norm, v.edge_left.vec().normalize())
-                    && approx_equal_vec(event.opposite_edge.src, v.edge_left.src)
+                let (x, y) = if approx_equal_vec(norm, candidate.edge_left.vec().normalize())
+                    && approx_equal_vec(event.opposite_edge.src, candidate.edge_left.src)
                 {
-                    x = Some(v.id);
-                    y = v.prev;
-                } else if approx_equal_vec(norm, v.edge_right.vec().normalize())
-                    && approx_equal_vec(event.opposite_edge.src, v.edge_right.src)
+                    (Some(id), candidate.prev)
+                } else if approx_equal_vec(norm, candidate.edge_right.vec().normalize())
+                    && approx_equal_vec(event.opposite_edge.src, candidate.edge_right.src)
                 {
-                    y = Some(v.id);
-                    x = v.next;
+                    (candidate.next, Some(id))
+                } else {
+                    continue;
+                };
+                let (Some(x), Some(y)) = (x, y) else {
+                    return Err(SkeletonError::CorruptWavefront);
+                };
+                if x == v.id || y == v.id {
+                    continue;
                 }
 
-                if let Some(x_id) = x {
-                    let xx = &vs[x_id.0];
-                    let yy = &vs[y.unwrap().0];
-                    let left = yy
-                        .bisector
-                        .dir
-                        .normalize()
-                        .cross((event.intersection_point - yy.point).normalize())
-                        >= -EPSILON;
-                    let right = xx
-                        .bisector
-                        .dir
-                        .normalize()
-                        .cross((event.intersection_point - xx.point).normalize())
-                        <= EPSILON;
+                let xx = &vs[x.0];
+                let yy = &vs[y.0];
+                let left = yy
+                    .bisector
+                    .dir
+                    .normalize()
+                    .cross((event.intersection_point - yy.point).normalize())
+                    >= -EPSILON;
+                let right = xx
+                    .bisector
+                    .dir
+                    .normalize()
+                    .cross((event.intersection_point - xx.point).normalize())
+                    <= EPSILON;
 
-                    #[cfg(test)]
-                    println!(
-                        "Vertex {:?} holds edge as {} edge ({}, {})",
-                        v.id,
-                        if x_id == v.id { "left" } else { "right" },
-                        left,
-                        right
-                    );
+                #[cfg(test)]
+                println!(
+                    "Vertex {:?} holds edge as {} edge ({}, {})",
+                    id,
+                    if x == id { "left" } else { "right" },
+                    left,
+                    right
+                );
 
-                    if left && right {
-                        break 'search;
-                    } else {
-                        x = None;
-                        y = None;
-                    }
+                if left && right {
+                    holder = Some((x, y, l));
+                    break 'search;
                 }
             }
         }
 
-        if x.is_none() {
+        let Some((x, y, edge_lav)) = holder else {
             #[cfg(test)]
             println!(
                 "Failed split event {:?} (equivalent edge event is expected to follow)",
                 event
             );
-            return (None, vec![]);
+            return Ok((None, vec![]));
+        };
+        let joined = v_lav != edge_lav;
+        let mut new_len = lavs[v_lav.0].len + 1;
+        if joined {
+            new_len += lavs[edge_lav.0].len;
         }
-
-        let x = x.unwrap();
-        let y = y.unwrap();
+        work.charge(new_len)?;
+        work.add_vertices(2)?;
 
         let v1 = VertexID(vs.len());
         vs.push(LAVertex::new(
@@ -643,9 +682,9 @@ impl SLAV {
             None,
         ));
 
-        vs[v1.0].prev = Some(v.prev.unwrap());
+        vs[v1.0].prev = Some(prev);
         vs[v1.0].next = Some(x);
-        vs[v.prev.unwrap().0].next = Some(v1);
+        vs[prev.0].next = Some(v1);
         vs[x.0].prev = Some(v1);
 
         let v2 = VertexID(vs.len());
@@ -658,219 +697,215 @@ impl SLAV {
         ));
 
         vs[v2.0].prev = Some(y);
-        vs[v2.0].next = Some(v.next.unwrap());
-        vs[v.next.unwrap().0].prev = Some(v2);
+        vs[v2.0].next = Some(next);
+        vs[next.0].prev = Some(v2);
         vs[y.0].next = Some(v2);
-
-        let new_lavs;
-        self.remove_lav(v.lav.unwrap());
 
         #[cfg(test)]
         println!("v1:{:?} v2:{:?}", vs[v1.0].point, vs[v2.0].point);
 
-        if v.lav.unwrap() != vs[x.0].lav.unwrap() {
-            self.remove_lav(vs[x.0].lav.unwrap());
-            new_lavs = vec![LAV::from_chain(lavs, vs, Some(v1))];
+        let first = LAV::walk(vs, v1, new_len)?;
+        let second = if joined {
+            if first.len() != new_len || !first.contains(&v2) {
+                return Err(SkeletonError::CorruptWavefront);
+            }
+            None
         } else {
-            new_lavs = vec![
-                LAV::from_chain(lavs, vs, Some(v1)),
-                LAV::from_chain(lavs, vs, Some(v2)),
-            ];
+            if first.contains(&v2) {
+                return Err(SkeletonError::CorruptWavefront);
+            }
+            let remaining = new_len - first.len();
+            let ring = LAV::walk(vs, v2, remaining)?;
+            if ring.len() != remaining {
+                return Err(SkeletonError::CorruptWavefront);
+            }
+            Some(ring)
+        };
+
+        self.remove_lav(v_lav)?;
+        if joined {
+            self.remove_lav(edge_lav)?;
         }
+        vs[event.vertex.0].invalidate();
 
-        for l in new_lavs {
-            if lavs[l.0].len > 2 {
-                self.lavs.push(l);
-                vertices.push(lavs[l.0].head.unwrap());
-            } else {
-                #[cfg(test)]
-                println!(
-                    "LAV {:?} has collapsed into the line {:?}--{:?}",
-                    l,
-                    vs[lavs[l.0].head.unwrap().0].point,
-                    vs[vs[lavs[l.0].head.unwrap().0].next.unwrap().0].point
-                );
-
-                sinks.push(vs[vs[lavs[l.0].head.unwrap().0].next.unwrap().0].point);
-                for v in lavs[l.0].iter_keys(vs) {
-                    vs[v.0].invalidate_known(&mut lavs[l.0])
+        let mut vertices = vec![];
+        for ring in std::iter::once(first).chain(second) {
+            let [head, next, rest @ ..] = ring.as_slice() else {
+                return Err(SkeletonError::CorruptWavefront);
+            };
+            if rest.is_empty() {
+                sinks.push(vs[next.0].point);
+                for id in ring {
+                    vs[id.0].invalidate();
                 }
+            } else {
+                self.lavs.push(LAV::from_ring(lavs, vs, *head, &ring));
+                vertices.push(*head);
             }
         }
 
         let mut events = vec![];
         for vertex in vertices {
-            events.extend(vs[vertex.0].next_event(self, vs).into_iter());
+            events.extend(vs[vertex.0].next_event(self, vs, work)?);
         }
 
-        vs[event.vertex.0].invalidate(lavs);
-
-        (
+        Ok((
             Some(Subtree::new(
                 event.intersection_point,
                 event.distance,
                 sinks,
             )),
             events,
-        )
+        ))
     }
 
-    fn remove_lav(&mut self, id: LavID) {
-        self.lavs
-            .remove(self.lavs.iter().position(|x| *x == id).unwrap());
+    fn remove_lav(&mut self, id: LavID) -> Result<(), SkeletonError> {
+        let index = self
+            .lavs
+            .iter()
+            .position(|&x| x == id)
+            .ok_or(SkeletonError::CorruptWavefront)?;
+        self.lavs.remove(index);
+        Ok(())
     }
 }
 
 impl SLAV {
-    pub fn new(vs: &mut Vertices, lavs: &mut Lavs, polygon: &[Vec2], holes: &[&[Vec2]]) -> Self {
-        let lavs_l = std::iter::once(normalize_contour(
-            polygon.iter().map(|v| vec2d(v.x as f64, v.y as f64)),
-        ))
-        .chain(
-            holes
-                .iter()
-                .map(|x| normalize_contour(x.iter().map(|v| vec2d(v.x as f64, v.y as f64)))),
-        )
-        .map(|x| LAV::from_polygon(lavs, vs, &x))
-        .collect::<Vec<_>>();
-
-        let original_edges: Vec<OriginalEdge> = lavs
-            .iter()
-            .flat_map(|x| x.iter_keys(vs))
-            .map(|vertex| {
-                let vertex = &vs[vertex.0];
-                let prev = &vs[vertex.prev.unwrap().0];
-                OriginalEdge::new(
-                    Segmentd::new(prev.point, vertex.point),
-                    prev.bisector,
-                    vertex.bisector,
-                )
-            })
-            .collect();
-
-        SLAV {
-            lavs: lavs_l,
-            original_edges,
+    fn new(
+        vs: &mut Vertices,
+        lavs: &mut Lavs,
+        polygon: &[Vec2],
+        holes: &[&[Vec2]],
+    ) -> Result<Self, SkeletonError> {
+        let rings = std::iter::once(polygon).chain(holes.iter().copied());
+        let mut active = Vec::new();
+        for ring in rings {
+            let contour = normalize_contour(ring.iter().map(|v| vec2d(v.x as f64, v.y as f64)));
+            if contour.len() < 3 {
+                return Err(SkeletonError::InvalidInput);
+            }
+            active.push(LAV::from_polygon(lavs, vs, &contour));
         }
+
+        let mut original_edges = Vec::with_capacity(vs.len());
+        for vertex in vs.iter() {
+            let (prev, _) = vertex.links(vs)?;
+            original_edges.push(OriginalEdge::new(
+                vertex.edge_left,
+                prev.bisector,
+                vertex.bisector,
+            ));
+        }
+
+        Ok(SLAV {
+            lavs: active,
+            original_edges,
+        })
     }
 }
 
 #[allow(clippy::upper_case_acronyms)]
 struct LAV {
     id: LavID,
-    head: Option<VertexID>,
+    head: VertexID,
     len: usize,
-    /// Set when a walk of the ring did not return to its head.
-    broken: Cell<bool>,
 }
 
 impl LAV {
-    pub fn iter_keys(&self, vs: &Vertices) -> Vec<VertexID> {
-        if let Some(head) = self.head {
-            // A ring holds each vertex at most once, so a longer walk never closes.
-            let ring: Vec<_> = std::iter::successors(Some(head), move |&cur| {
-                vs[cur.0].next.filter(|&x| x != head)
-            })
-            .take(vs.len() + 1)
-            .collect();
-            if ring.len() > vs.len() {
-                self.broken.set(true);
-                return ring[..vs.len()].to_vec();
+    fn walk(vs: &Vertices, head: VertexID, limit: usize) -> Result<Vec<VertexID>, SkeletonError> {
+        let mut ring = Vec::new();
+        let mut cursor = head;
+        for _ in 0..limit {
+            let vertex = vs.get(cursor.0).ok_or(SkeletonError::CorruptWavefront)?;
+            let (_, next) = vertex.links(vs)?;
+            ring.push(cursor);
+            cursor = next.id;
+            if cursor == head {
+                return Ok(ring);
             }
-            ring
-        } else {
-            vec![]
         }
+        Err(SkeletonError::CorruptWavefront)
     }
 
-    pub fn from_polygon(lavs: &mut Lavs, vs: &mut Vertices, polygon: &[Vec2d]) -> LavID {
-        let lav_id = LavID(lavs.len());
-        let mut len = 0;
-        let mut head = None;
-        for (&prev, &point, &next) in window(polygon) {
-            len += 1;
-            let vertex = VertexID(vs.len());
-            vs.push(LAVertex::new(
-                vertex,
+    fn keys(&self, vs: &Vertices) -> Result<Vec<VertexID>, SkeletonError> {
+        let ring = Self::walk(vs, self.head, self.len)?;
+        if ring.len() != self.len || ring.iter().any(|id| vs[id.0].lav != Some(self.id)) {
+            return Err(SkeletonError::CorruptWavefront);
+        }
+        Ok(ring)
+    }
+
+    fn from_polygon(lavs: &mut Lavs, vs: &mut Vertices, polygon: &[Vec2d]) -> LavID {
+        let id = LavID(lavs.len());
+        let len = polygon.len();
+        let start = vs.len();
+        for (i, (&prev, &point, &next)) in window(polygon).enumerate() {
+            let mut vertex = LAVertex::new(
+                VertexID(start + i),
                 point,
                 Segmentd::new(prev, point),
                 Segmentd::new(point, next),
                 None,
-            ));
-            vs[vertex.0].lav = Some(lav_id);
-            if let Some(head) = head {
-                vs[vertex.0].next = Some(head);
-                let prev_head = vs[head.0].prev;
-                vs[vertex.0].prev = prev_head;
-                vs[prev_head.unwrap().0].next = Some(vertex);
-                vs[head.0].prev = Some(vertex);
-            } else {
-                head = Some(vertex);
-                vs[vertex.0].prev = Some(vertex);
-                vs[vertex.0].next = Some(vertex);
-            }
+            );
+            vertex.prev = Some(VertexID(start + (i + len - 1) % len));
+            vertex.next = Some(VertexID(start + (i + 1) % len));
+            vertex.lav = Some(id);
+            vs.push(vertex);
         }
         lavs.push(LAV {
-            id: lav_id,
-            head,
+            id,
+            head: VertexID(start),
             len,
-            broken: Cell::new(false),
         });
-        lav_id
+        id
     }
 
-    pub fn from_chain(lavs: &mut Lavs, vs: &mut Vertices, head: Option<VertexID>) -> LavID {
-        let lav_id = LavID(lavs.len());
-        lavs.push({
-            let mut l = LAV {
-                id: lav_id,
-                head,
-                len: 0,
-                broken: Cell::new(false),
-            };
-            for vertex in l.iter_keys(vs) {
-                l.len += 1;
-                vs[vertex.0].lav = Some(lav_id);
-            }
-            l
+    fn from_ring(lavs: &mut Lavs, vs: &mut Vertices, head: VertexID, ring: &[VertexID]) -> LavID {
+        let id = LavID(lavs.len());
+        for vertex in ring {
+            vs[vertex.0].lav = Some(id);
+        }
+        lavs.push(LAV {
+            id,
+            head,
+            len: ring.len(),
         });
-        lav_id
+        id
     }
 
-    pub fn unify(
+    fn unify(
         &mut self,
         vs: &mut Vertices,
         vertex_a: VertexID,
         vertex_b: VertexID,
+        prev: VertexID,
+        next: VertexID,
         point: Vec2d,
     ) -> VertexID {
-        let va = &vs[vertex_a.0].clone();
-        let vb = &vs[vertex_b.0].clone();
+        let va = &vs[vertex_a.0];
+        let vb = &vs[vertex_b.0];
 
         let replacement = VertexID(vs.len());
-        vs.push(LAVertex::new(
+        let mut vertex = LAVertex::new(
             replacement,
             point,
             va.edge_left,
             vb.edge_right,
             Some((vb.bisector.dir.normalize(), va.bisector.dir.normalize())),
-        ));
+        );
+        vertex.lav = Some(self.id);
+        vertex.prev = Some(prev);
+        vertex.next = Some(next);
+        vs.push(vertex);
 
-        vs[replacement.0].lav = Some(self.id);
-
-        let h = self.head.unwrap();
-        if h == vertex_a || h == vertex_b {
-            self.head = Some(replacement);
+        if self.head == vertex_a || self.head == vertex_b {
+            self.head = replacement;
         }
+        vs[prev.0].next = Some(replacement);
+        vs[next.0].prev = Some(replacement);
 
-        vs[va.prev.unwrap().0].next = Some(replacement);
-        vs[vb.next.unwrap().0].prev = Some(replacement);
-
-        vs[replacement.0].prev = va.prev;
-        vs[replacement.0].next = vb.next;
-
-        vs[vertex_a.0].invalidate_known(self);
-        vs[vertex_b.0].invalidate_known(self);
+        vs[vertex_a.0].invalidate();
+        vs[vertex_b.0].invalidate();
 
         self.len -= 1;
 
@@ -923,10 +958,14 @@ pub fn skeleton(polygon: &[Vec2], holes: &[&[Vec2]]) -> Vec<Subtree> {
 /// Runs in bounded time and memory for any input: degenerate or self-intersecting polygons that
 /// would send the wavefront into a loop come back as an error.
 pub fn try_skeleton(polygon: &[Vec2], holes: &[&[Vec2]]) -> Result<Vec<Subtree>, SkeletonError> {
-    run(polygon, holes).map(|(output, _)| output)
+    run(polygon, holes, &mut Stats::default())
 }
 
-fn run(polygon: &[Vec2], holes: &[&[Vec2]]) -> Result<(Vec<Subtree>, Stats), SkeletonError> {
+fn run(
+    polygon: &[Vec2],
+    holes: &[&[Vec2]],
+    stats: &mut Stats,
+) -> Result<Vec<Subtree>, SkeletonError> {
     #[cfg(test)]
     println!("beginning skeleton {:?}", polygon);
 
@@ -938,7 +977,10 @@ fn run(polygon: &[Vec2], holes: &[&[Vec2]]) -> Result<(Vec<Subtree>, Stats), Ske
                 && v.y.abs() < MAX_COORD as f32
         })
     };
-    if polygon.len() < 3 || !valid(polygon) || !holes.iter().all(|h| valid(h)) {
+    if std::iter::once(polygon)
+        .chain(holes.iter().copied())
+        .any(|ring| ring.len() < 3 || !valid(ring))
+    {
         return Err(SkeletonError::InvalidInput);
     }
 
@@ -947,34 +989,31 @@ fn run(polygon: &[Vec2], holes: &[&[Vec2]]) -> Result<(Vec<Subtree>, Stats), Ske
     let mut output = vec![];
     let mut queue = BinaryHeap::new();
 
-    let mut slav = SLAV::new(&mut vs, &mut lavs, polygon, holes);
-    if lavs.iter().any(|l| l.len < 3) {
-        return Err(SkeletonError::InvalidInput);
-    }
+    let mut slav = SLAV::new(&mut vs, &mut lavs, polygon, holes)?;
+    let n = vs.len();
+    let max_events = EVENTS_PER_VERTEX * n + BUDGET_SLACK;
+    stats.vertices = n;
+    let mut work = Work {
+        stats,
+        max_checks: CHECKS_PER_VERTEX * n + BUDGET_SLACK,
+        max_vertices: VERTICES_PER_VERTEX * n + BUDGET_SLACK,
+    };
 
-    let max_events = EVENTS_PER_VERTEX * vs.len() + BUDGET_SLACK;
-    let max_vertices = VERTICES_PER_VERTEX * vs.len() + BUDGET_SLACK;
-
-    for &lav in &slav.lavs {
-        for vertex in lavs[lav.0].iter_keys(&vs) {
-            if let Some(ev) = vs[vertex.0].next_event(&slav, &vs) {
-                queue.push(Reverse(ev))
-            }
+    for vertex in &vs {
+        if let Some(ev) = vertex.next_event(&slav, &vs, &mut work)? {
+            queue.push(Reverse(ev));
         }
     }
 
-    let mut popped = 0;
-    #[cfg(test)]
-    let mut counter = 0;
-    while !queue.is_empty() && !slav.lavs.is_empty() {
-        popped += 1;
-        if popped > max_events {
+    while !slav.lavs.is_empty() {
+        if work.stats.events == max_events {
             return Err(SkeletonError::EventBudget);
         }
+        let Reverse(event) = queue.pop().ok_or(SkeletonError::CorruptWavefront)?;
+        work.stats.events += 1;
         #[cfg(test)]
         {
-            counter += 1;
-            println!("---- round {}", counter);
+            println!("---- round {}", work.stats.events);
             println!(
                 "queue is {:?}",
                 queue
@@ -993,18 +1032,25 @@ fn run(polygon: &[Vec2], holes: &[&[Vec2]]) -> Result<(Vec<Subtree>, Stats), Ske
             );
         }
 
-        let i = queue.pop().unwrap().0;
-
         #[cfg(test)]
-        println!("managing event {:?}", i);
-        let (arc, events) = match i {
+        println!("managing event {:?}", event);
+        let (arc, events) = match event {
             Event::Edge(e) => {
-                if !vs[e.vertex_a.0].valid || !vs[e.vertex_b.0].valid {
+                let a = &vs[e.vertex_a.0];
+                let b = &vs[e.vertex_b.0];
+                // A split can leave both endpoints live after separating them.
+                if !a.valid
+                    || !b.valid
+                    || a.lav != b.lav
+                    || a.next != Some(b.id)
+                    || b.prev != Some(a.id)
+                {
                     #[cfg(test)]
                     println!("{} Discarded outdated event {:?}", e.distance, e);
                     continue;
                 }
-                slav.handle_edge_event(&mut vs, &mut lavs, e)
+                let (arc, events) = slav.handle_edge_event(&mut vs, &mut lavs, e, &mut work)?;
+                (Some(arc), events)
             }
             Event::Split(s) => {
                 if !vs[s.vertex.0].valid {
@@ -1012,16 +1058,9 @@ fn run(polygon: &[Vec2], holes: &[&[Vec2]]) -> Result<(Vec<Subtree>, Stats), Ske
                     println!("{} Discarded outdated event {:?}", s.distance, s);
                     continue;
                 }
-                slav.handle_split_event(&mut vs, &mut lavs, s)
+                slav.handle_split_event(&mut vs, &mut lavs, s, &mut work)?
             }
         };
-
-        if lavs.iter().any(|l| l.broken.get()) {
-            return Err(SkeletonError::CorruptWavefront);
-        }
-        if vs.len() > max_vertices {
-            return Err(SkeletonError::VertexBudget);
-        }
 
         queue.extend(events.into_iter().map(Reverse));
         output.extend(arc.into_iter());
@@ -1037,13 +1076,7 @@ fn run(polygon: &[Vec2], holes: &[&[Vec2]]) -> Result<(Vec<Subtree>, Stats), Ske
         return Err(SkeletonError::CorruptWavefront);
     }
 
-    Ok((
-        output,
-        Stats {
-            events: popped,
-            vertices: vs.len(),
-        },
-    ))
+    Ok(output)
 }
 
 pub fn faces_from_skeleton(
@@ -1097,13 +1130,13 @@ pub fn faces_from_skeleton(
         for (top, cur, next) in triangles {
             let new_pos = (cur + next) * 0.5;
 
-            graph.get_mut(&cur).unwrap().retain(|&x| x != next);
-            graph.get_mut(&next).unwrap().retain(|&x| x != cur);
+            graph.get_mut(&cur)?.retain(|&x| x != next);
+            graph.get_mut(&next)?.retain(|&x| x != cur);
 
-            let neighs = graph.remove(&top).unwrap();
+            let neighs = graph.remove(&top)?;
 
             for nei in &neighs {
-                for p in graph.get_mut(nei).unwrap() {
+                for p in graph.get_mut(nei)? {
                     if *p == top {
                         *p = new_pos;
                     }
@@ -1111,7 +1144,7 @@ pub fn faces_from_skeleton(
             }
 
             graph.insert(new_pos, neighs);
-            heights.insert(new_pos, heights[&top]);
+            heights.insert(new_pos, *heights.get(&top)?);
         }
     }
 
@@ -1128,33 +1161,28 @@ pub fn faces_from_skeleton(
     let mut faces = vec![];
     let mut visited = FastSet::default();
 
-    fn next_v(graph: &FastMap<Vec2, Vec<Vec2>>, cur: Vec2, next: Vec2) -> (Vec2, Vec2) {
-        let l = &graph[&next];
-        let i = l.iter().position(|&x| x == cur).unwrap();
-        let prev = if i == 0 { l.len() - 1 } else { i - 1 };
-        (next, l[prev])
-    }
-
     fn explore(
         graph: &FastMap<Vec2, Vec<Vec2>>,
         visited: &mut FastSet<(Vec2, Vec2)>,
         heights: &FastMap<Vec2, f32>,
         start: Vec2,
         mut next: Vec2,
-    ) -> Vec<Vec3> {
-        let mut face = vec![start.z(heights[&start])];
+    ) -> Option<Vec<Vec3>> {
+        let mut face = vec![start.z(*heights.get(&start)?)];
         let mut cur = start;
         while next != start {
             if !visited.insert((cur, next)) {
-                return face;
+                return Some(face);
             }
-            let (c, n) = next_v(graph, cur, next);
-            cur = c;
-            next = n;
-            face.push(cur.z(heights[&cur]));
+            let neighbors = graph.get(&next)?;
+            let i = neighbors.iter().position(|&x| x == cur)?;
+            let previous = if i == 0 { neighbors.len() - 1 } else { i - 1 };
+            cur = next;
+            next = neighbors[previous];
+            face.push(cur.z(*heights.get(&cur)?));
         }
         visited.insert((cur, next));
-        face
+        Some(face)
     }
 
     let mut contour = None;
@@ -1163,14 +1191,14 @@ pub fn faces_from_skeleton(
     for (&node, l) in &graph {
         for &edge in l {
             if !visited.contains(&(node, edge)) {
-                let face = explore(&graph, &mut visited, &heights, node, edge);
+                let face = explore(&graph, &mut visited, &heights, node, edge)?;
 
                 let mut sum = 0.0;
                 for (_, cur, next) in window(&face) {
                     sum += (next.x - cur.x) * (next.y + cur.y);
                 }
 
-                // is clockwise therefore is the contour
+                // The counter-clockwise exterior bounds the clockwise roof faces.
                 if sum <= 0.0 {
                     contour = Some(face);
                     continue;
@@ -1224,7 +1252,6 @@ fn canonicalize_ring(ring: &mut [Vec3], is_roof: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ordered_float::OrderedFloat;
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
 
@@ -1419,18 +1446,21 @@ mod tests {
     /// A ring of `n` corners needs a few hundred bytes per wavefront vertex and the vertex
     /// count is capped at `VERTICES_PER_VERTEX * n`; the bound leaves an order of magnitude on top.
     fn heap_bound(n: usize) -> usize {
-        1 << 20 | (n.max(1) * (64 << 10))
+        (1 << 20) + n * (64 << 10)
     }
 
-    fn assert_bounded(name: &str, poly: &[Vec2]) -> Option<Stats> {
-        let (result, peak) = peak_heap(|| std::panic::catch_unwind(|| run(poly, &[])));
+    fn assert_bounded(
+        name: &str,
+        poly: &[Vec2],
+        holes: &[&[Vec2]],
+    ) -> (Result<Vec<Subtree>, SkeletonError>, Stats) {
+        let n = poly.len() + holes.iter().map(|hole| hole.len()).sum::<usize>();
+        let mut stats = Stats::default();
+        let (result, peak) = peak_heap(|| run(poly, holes, &mut stats));
         assert!(
-            peak <= heap_bound(poly.len()),
+            peak <= heap_bound(n),
             "{name}: skeleton held {peak} bytes for {poly:?}"
         );
-        let outcome = result.unwrap_or(Err(SkeletonError::CorruptWavefront));
-        let stats = outcome.ok()?.1;
-        let n = poly.len();
         assert!(
             stats.events <= EVENTS_PER_VERTEX * n + BUDGET_SLACK,
             "{name}: {poly:?}"
@@ -1439,7 +1469,11 @@ mod tests {
             stats.vertices <= VERTICES_PER_VERTEX * n + BUDGET_SLACK,
             "{name}: {poly:?}"
         );
-        Some(stats)
+        assert!(
+            stats.checks <= CHECKS_PER_VERTEX * n + BUDGET_SLACK,
+            "{name}: {poly:?}"
+        );
+        (result, stats)
     }
 
     fn fuzz(name: &str, seed: u64, cases: usize, gen: fn(&mut Rng) -> Vec<Vec2>) -> (usize, usize) {
@@ -1448,7 +1482,8 @@ mod tests {
         let mut worst = 0;
         for _ in 0..cases {
             let poly = gen(&mut rng);
-            if let Some(stats) = assert_bounded(name, &poly) {
+            let (result, stats) = assert_bounded(name, &poly, &[]);
+            if result.is_ok() {
                 ok += 1;
                 worst = worst.max(stats.events * 100 / poly.len().max(1));
             }
@@ -1481,6 +1516,67 @@ mod tests {
     #[test]
     fn degenerate_polygons_finish_within_the_budget() {
         fuzz("degenerate", 0x5eed_0004, 6000, degenerate);
+    }
+
+    #[test]
+    fn bow_tie_does_not_return_a_partial_skeleton() {
+        let poly = [
+            vec2(0.0, 0.0),
+            vec2(4.0, 4.0),
+            vec2(0.0, 4.0),
+            vec2(4.0, 0.0),
+        ];
+        assert_eq!(
+            try_skeleton(&poly, &[]).unwrap_err(),
+            SkeletonError::CorruptWavefront
+        );
+        assert!(skeleton(&poly, &[]).is_empty());
+    }
+
+    #[test]
+    fn reflex_edge_search_has_a_work_budget() {
+        let n = 1024;
+        let poly: Vec<_> = (0..n)
+            .map(|i| {
+                let angle = std::f32::consts::TAU * i as f32 / n as f32;
+                let radius = if i % 2 == 0 { 20.0 } else { 10.0 };
+                vec2(angle.cos(), angle.sin()) * radius
+            })
+            .collect();
+        let (result, stats) = assert_bounded("large star", &poly, &[]);
+        assert_eq!(result.unwrap_err(), SkeletonError::WorkBudget);
+        assert_eq!(stats.events, 0, "event setup must share the work budget");
+    }
+
+    #[test]
+    fn polygons_with_holes_finish_within_the_budget() {
+        let outer = crate::Polygon::rect(80.0, 60.0);
+        let mut rng = Rng(0x5eed_0005);
+        for _ in 0..100 {
+            let mut hole = crate::Polygon::rect(rng.range(5.0, 20.0), rng.range(5.0, 15.0)).0;
+            let offset = vec2(rng.range(15.0, 45.0), rng.range(10.0, 35.0));
+            for corner in &mut hole {
+                *corner += offset;
+            }
+            hole.reverse();
+            let (result, _) = assert_bounded("rectangular hole", outer.as_slice(), &[&hole]);
+            assert!(!result.unwrap().is_empty());
+        }
+
+        assert_eq!(
+            assert_bounded("invalid hole", outer.as_slice(), &[&[Vec2::ZERO; 3]])
+                .0
+                .unwrap_err(),
+            SkeletonError::InvalidInput
+        );
+    }
+
+    #[test]
+    fn faces_reject_an_ambiguous_triangle_merge() {
+        let poly = crate::Polygon::rect(20.0, 20.0);
+        let skeleton = try_skeleton(poly.as_slice(), &[]).unwrap();
+        assert!(faces_from_skeleton(poly.as_slice(), &skeleton, false).is_some());
+        assert!(faces_from_skeleton(poly.as_slice(), &skeleton, true).is_none());
     }
 
     #[test]
@@ -1657,90 +1753,87 @@ mod tests {
 
     #[test]
     fn test_big() {
-        let mut skeleton = skeleton(
-            &[
-                vec2(208.0, 131.0),
-                vec2(213.0, 142.0),
-                vec2(168.0, 141.0),
-                vec2(260.0, 168.0),
-                vec2(246.0, 149.0),
-                vec2(277.0, 142.0),
-                vec2(271.0, 163.0),
-                vec2(302.0, 180.0),
-                vec2(268.0, 173.0),
-                vec2(305.0, 196.0),
-                vec2(319.0, 225.0),
-                vec2(367.0, 214.0),
-                vec2(423.0, 169.0),
-                vec2(471.0, 160.0),
-                vec2(540.0, 208.0),
-                vec2(588.0, 268.0),
-                vec2(616.0, 270.0),
-                vec2(644.0, 308.0),
-                vec2(630.0, 446.0),
-                vec2(647.0, 472.0),
-                vec2(641.0, 459.0),
-                vec2(656.0, 467.0),
-                vec2(660.0, 450.0),
-                vec2(646.0, 423.0),
-                vec2(687.0, 447.0),
-                vec2(666.0, 495.0),
-                vec2(651.0, 495.0),
-                vec2(711.0, 580.0),
-                vec2(728.0, 584.0),
-                vec2(714.0, 557.0),
-                vec2(746.0, 560.0),
-                vec2(735.0, 569.0),
-                vec2(744.0, 617.0),
-                vec2(769.0, 594.0),
-                vec2(753.0, 624.0),
-                vec2(771.0, 628.0),
-                vec2(793.0, 700.0),
-                vec2(842.0, 708.0),
-                vec2(871.0, 759.0),
-                vec2(902.0, 780.0),
-                vec2(891.0, 788.0),
-                vec2(871.0, 773.0),
-                vec2(887.0, 799.0),
-                vec2(947.0, 774.0),
-                vec2(964.0, 782.0),
-                vec2(978.0, 689.0),
-                vec2(985.0, 678.0),
-                vec2(990.0, 695.0),
-                vec2(984.0, 555.0),
-                vec2(868.0, 338.0),
-                vec2(854.0, 294.0),
-                vec2(869.0, 316.0),
-                vec2(887.0, 314.0),
-                vec2(892.0, 366.0),
-                vec2(895.0, 322.0),
-                vec2(805.0, 196.0),
-                vec2(747.0, 61.0),
-                vec2(759.0, 59.0),
-                vec2(753.0, 43.0),
-                vec2(691.0, 33.0),
-                vec2(683.0, 98.0),
-                vec2(661.0, 72.0),
-                vec2(355.0, 83.0),
-                vec2(333.0, 46.0),
-                vec2(35.0, 70.0),
-                vec2(70.0, 144.0),
-                vec2(50.0, 165.0),
-                vec2(77.0, 154.0),
-                vec2(87.0, 125.0),
-                vec2(99.0, 139.0),
-                vec2(106.0, 118.0),
-                vec2(122.0, 139.0),
-                vec2(89.0, 152.0),
-                vec2(169.0, 124.0),
-            ],
-            &[],
+        let mut polygon = [
+            vec2(208.0, 131.0),
+            vec2(213.0, 142.0),
+            vec2(168.0, 141.0),
+            vec2(260.0, 168.0),
+            vec2(246.0, 149.0),
+            vec2(277.0, 142.0),
+            vec2(271.0, 163.0),
+            vec2(302.0, 180.0),
+            vec2(268.0, 173.0),
+            vec2(305.0, 196.0),
+            vec2(319.0, 225.0),
+            vec2(367.0, 214.0),
+            vec2(423.0, 169.0),
+            vec2(471.0, 160.0),
+            vec2(540.0, 208.0),
+            vec2(588.0, 268.0),
+            vec2(616.0, 270.0),
+            vec2(644.0, 308.0),
+            vec2(630.0, 446.0),
+            vec2(647.0, 472.0),
+            vec2(641.0, 459.0),
+            vec2(656.0, 467.0),
+            vec2(660.0, 450.0),
+            vec2(646.0, 423.0),
+            vec2(687.0, 447.0),
+            vec2(666.0, 495.0),
+            vec2(651.0, 495.0),
+            vec2(711.0, 580.0),
+            vec2(728.0, 584.0),
+            vec2(714.0, 557.0),
+            vec2(746.0, 560.0),
+            vec2(735.0, 569.0),
+            vec2(744.0, 617.0),
+            vec2(769.0, 594.0),
+            vec2(753.0, 624.0),
+            vec2(771.0, 628.0),
+            vec2(793.0, 700.0),
+            vec2(842.0, 708.0),
+            vec2(871.0, 759.0),
+            vec2(902.0, 780.0),
+            vec2(891.0, 788.0),
+            vec2(871.0, 773.0),
+            vec2(887.0, 799.0),
+            vec2(947.0, 774.0),
+            vec2(964.0, 782.0),
+            vec2(978.0, 689.0),
+            vec2(985.0, 678.0),
+            vec2(990.0, 695.0),
+            vec2(984.0, 555.0),
+            vec2(868.0, 338.0),
+            vec2(854.0, 294.0),
+            vec2(869.0, 316.0),
+            vec2(887.0, 314.0),
+            vec2(892.0, 366.0),
+            vec2(895.0, 322.0),
+            vec2(805.0, 196.0),
+            vec2(747.0, 61.0),
+            vec2(759.0, 59.0),
+            vec2(753.0, 43.0),
+            vec2(691.0, 33.0),
+            vec2(683.0, 98.0),
+            vec2(661.0, 72.0),
+            vec2(355.0, 83.0),
+            vec2(333.0, 46.0),
+            vec2(35.0, 70.0),
+            vec2(70.0, 144.0),
+            vec2(50.0, 165.0),
+            vec2(77.0, 154.0),
+            vec2(87.0, 125.0),
+            vec2(99.0, 139.0),
+            vec2(106.0, 118.0),
+            vec2(122.0, 139.0),
+            vec2(89.0, 152.0),
+            vec2(169.0, 124.0),
+        ];
+        assert_eq!(
+            try_skeleton(&polygon, &[]).unwrap_err(),
+            SkeletonError::CorruptWavefront
         );
-
-        assert!(!skeleton.is_empty());
-        skeleton.sort_by_key(|x| OrderedFloat(x.source.x));
-        for sub in skeleton {
-            println!("{:?}", sub);
-        }
+        polygon.reverse();
+        assert!(!try_skeleton(&polygon, &[]).unwrap().is_empty());
     }
 }
