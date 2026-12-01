@@ -803,6 +803,7 @@ impl CargoBook {
     /// Shipments and loads that name any of `sites`, in key order, at most `limit`. The per-site
     /// sets are merged lazily, so the work is bounded by `limit` and the number of sites, not by
     /// how many records the sites hold.
+    #[cfg(test)]
     pub(crate) fn located(
         &self,
         sites: impl Iterator<Item = BuildingID>,
@@ -871,6 +872,7 @@ impl CargoBook {
 
     /// Upper bound of what `located` can return for `sites`: a record that names two of them
     /// is counted twice. One lookup per site.
+    #[cfg(test)]
     pub(crate) fn located_bound(&self, sites: impl Iterator<Item = BuildingID>) -> usize {
         debug_assert!(!self.endpoints.stale);
         sites

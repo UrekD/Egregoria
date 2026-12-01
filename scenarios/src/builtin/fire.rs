@@ -652,6 +652,26 @@ pub const SCALE: (Scenario, SimulationOptions) = (
     },
 );
 
+#[derive(serde::Deserialize)]
+struct FireScaleBaselines {
+    p9_fire_scale: FireScaleBaseline,
+}
+
+#[derive(serde::Deserialize)]
+struct FireScaleBaseline {
+    median_p99_ms: f64,
+    median_peak_ms: f64,
+    ceiling_ratio: f64,
+}
+
+fn fire_scale_baseline() -> FireScaleBaseline {
+    serde_json::from_str::<FireScaleBaselines>(include_str!(
+        "../../../scripts/perf/p9_baselines.json"
+    ))
+    .expect("pinned fire scale baseline")
+    .p9_fire_scale
+}
+
 fn run_scale(ctx: &mut ScenarioCtx) -> Result<(), String> {
     use simulation::souls::service_dispatch::{service_station, FireFleet, FireResponseEventKind};
     use std::time::Instant;
@@ -712,7 +732,8 @@ fn run_scale(ctx: &mut ScenarioCtx) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     let load_ms = start.elapsed().as_secs_f64() * 1000.0;
     measurements.push(ctx.measure_fire_window("first_tick_after_reload", 1));
-    measurements.push(ctx.measure_fire_window("burst_and_drain", 24_000));
+    let burst_timing = ctx.measure_fire_window("burst_and_drain", 24_000);
+    measurements.push(burst_timing);
 
     let fleet = ctx.sim.read::<FireFleet>();
     let site_returns = burst
@@ -763,8 +784,7 @@ fn run_scale(ctx: &mut ScenarioCtx) -> Result<(), String> {
         ("cold_load_ms".into(), load_ms),
         ("road_edit_ms".into(), cutoff),
     ]);
-    // Shared-host wall peaks are informational (§14): a literal millisecond ceiling measured the
-    // host, not the work. The work gates below are counters, not clocks.
+    // Record all windows, with a pinned comparison for the summed burst phases.
     let labels = [
         "normal",
         "first_tick_after_edit",
@@ -782,6 +802,17 @@ fn run_scale(ctx: &mut ScenarioCtx) -> Result<(), String> {
         sample.extra.insert(format!("p99_ms_{label}"), *p99);
         sample.extra.insert(format!("peak_ms_{label}"), *peak);
     }
+    let baseline = fire_scale_baseline();
+    let p99_ratio = burst_timing.0 / baseline.median_p99_ms;
+    let peak_ratio = burst_timing.1 / baseline.median_peak_ms;
+    sample.extra.extend([
+        ("p99_ratio_burst_and_drain".into(), p99_ratio),
+        ("peak_ratio_burst_and_drain".into(), peak_ratio),
+    ]);
+    eprintln!(
+        "P9 fire burst vs post-0a1: p99 {p99_ratio:.3}x, peak {peak_ratio:.3}x (ceiling {:.2}x)",
+        baseline.ceiling_ratio,
+    );
     let longest = closure
         .passes
         .iter()
@@ -846,6 +877,11 @@ fn run_scale(ctx: &mut ScenarioCtx) -> Result<(), String> {
             simulation::souls::lifecycle::SETTLE_UNITS,
             closure.local_overrun,
             closure.idle
+        ));
+    }
+    if p99_ratio > baseline.ceiling_ratio || peak_ratio > baseline.ceiling_ratio {
+        return Err(format!(
+            "fire burst exceeded the post-0a1 timing ceiling: p99 {p99_ratio:.3}x, peak {peak_ratio:.3}x"
         ));
     }
     Ok(())
@@ -2332,6 +2368,9 @@ fn compare_fixed_human_end(ctx: &mut ScenarioCtx, city: &ClosureCity) -> Result<
             if ctx.sim.read::<ClosureSweeps>().is_idle() {
                 break;
             }
+            // Advance the clock and isolate the settlement phase from new market matches.
+            let tick = prototypes::Tick(ctx.sim.get_tick() + 1);
+            *ctx.sim.write::<prototypes::GameTime>() = prototypes::GameTime::new(tick);
             closure_update(&mut ctx.sim);
             meters.push(ctx.sim.read::<ClosureSweeps>().meters.last);
         }
@@ -2339,6 +2378,7 @@ fn compare_fixed_human_end(ctx: &mut ScenarioCtx, city: &ClosureCity) -> Result<
         if !sweeps.is_idle() {
             return Err(format!("fixed-end sweep stalled at {agents} agents"));
         }
+        check_pass_bounds(&sweeps.meters.passes, "fixed-end closure sweep")?;
         if sweeps.meters.passes.last().map(|pass| pass.human_end) != Some(human_end) {
             return Err(format!(
                 "fixed-end sweep changed human_end for {agents} agents"
