@@ -36,7 +36,9 @@ pub use rail::{
 
 #[cfg(test)]
 pub(super) use service::tests::recovery_leg_fixture;
-pub use service::{transit_board_update, transit_dispatch_update, BUS_CAPACITY};
+pub use service::{
+    bus_line_statuses, transit_board_update, transit_dispatch_update, BusLineStatus, BUS_CAPACITY,
+};
 
 pub(crate) const WAIT_NOT_STARTED: Tick = Tick(u64::MAX);
 /// Waiting for a bus is bounded by bus movement, so real time (12 real minutes,
@@ -86,6 +88,72 @@ pub struct LineSuspension {
     pub seq: u64,
     pub tick: Tick,
     pub line: LineID,
+}
+
+// Kept in an optional snapshot section so existing Transit data keeps its wire format.
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct BusRecovery {
+    last_call: BTreeMap<LineID, Tick>,
+    retries: BTreeMap<LineID, BusRetry>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct BusRetry {
+    backoff: u8,
+    phase: RetryPhase,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+enum RetryPhase {
+    Cooldown(Tick),
+    Testing { calls: usize },
+}
+
+impl BusRecovery {
+    fn phase(&self, line: LineID) -> Option<RetryPhase> {
+        self.retries.get(&line).map(|retry| retry.phase)
+    }
+
+    fn defer(&mut self, line: LineID, now: Tick, headway: u64) {
+        const MAX_BACKOFF: u8 = 3;
+        let backoff = self
+            .retries
+            .get(&line)
+            .map_or(0, |retry| retry.backoff.saturating_add(1).min(MAX_BACKOFF));
+        let delay = headway.saturating_mul(1 << backoff);
+        self.retries.insert(
+            line,
+            BusRetry {
+                backoff,
+                phase: RetryPhase::Cooldown(Tick(now.0.saturating_add(delay))),
+            },
+        );
+    }
+
+    fn record_test_call(&mut self, line: LineID, scheduled: bool) -> usize {
+        let RetryPhase::Testing { calls } = &mut self.retries.get_mut(&line).unwrap().phase else {
+            unreachable!("only a test bus records test calls");
+        };
+        *calls = if scheduled {
+            calls.saturating_add(1)
+        } else {
+            0
+        };
+        *calls
+    }
+
+    fn retain_lines(&mut self, lines: &HopSlotMap<LineID, TransitLine>) {
+        if self.last_call.is_empty() && self.retries.is_empty() {
+            return;
+        }
+        self.last_call.retain(|line, _| lines.contains_key(*line));
+        self.retries.retain(|line, _| lines.contains_key(*line));
+    }
+
+    fn forget(&mut self, line: LineID) {
+        self.last_call.remove(&line);
+        self.retries.remove(&line);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -291,6 +359,24 @@ impl Transit {
         })
     }
 
+    fn nominal_bus_headway(&self, line: LineID) -> u64 {
+        let info = &self.lines[line];
+        let dwell = info.stops.len() as u64 * service::DWELL_TICKS;
+        let times = self.leg_times.get(&line).map_or(&[][..], |times| {
+            if times.nominal.is_empty() {
+                &times.learned
+            } else {
+                &times.nominal
+            }
+        });
+        times
+            .iter()
+            .copied()
+            .fold(dwell, u64::saturating_add)
+            .div_ceil(u64::from(info.target_vehicles.max(1)))
+            .max(service::DWELL_TICKS)
+    }
+
     /// Estimated elapsed ticks for the directed legs in stop order, and the stop dwell.
     pub fn directed_leg_times(&self, line: LineID) -> Option<(&[u64], u64)> {
         let count = self.lines.get(line)?.stops.len();
@@ -340,7 +426,7 @@ impl Transit {
             tick,
             line,
         });
-        log::warn!("Transit line {line:?} suspended after three consecutive skipped stops");
+        log::warn!("Transit line {line:?} suspended after losing scheduled service");
     }
 
     pub(crate) fn stored_stop_lane(&self, stop: StopID) -> Option<(LaneID, f32)> {
@@ -888,6 +974,7 @@ pub(crate) fn apply(
             }
             let removed = replace_stops(world, &map, &mut transit, *line, stops.clone(), now);
             transit.lines[*line].suspended = false;
+            resources.write::<BusRecovery>().forget(*line);
             world.humans.edit_each(|id, human| {
                 if matches!(human.router.cur_step(), Some(RoutingStep::WaitAtStop { line: waiting, .. }) if waiting == line)
                     && removed
@@ -905,6 +992,14 @@ pub(crate) fn apply(
         }
         (TransitSetVehicles { line, n }, _) => {
             transit.lines[*line].target_vehicles = *n;
+            if *n == 0 {
+                let mut recovery = resources.write::<BusRecovery>();
+                if let Some(retry) = recovery.retries.get_mut(line) {
+                    if matches!(retry.phase, RetryPhase::Testing { .. }) {
+                        retry.phase = RetryPhase::Cooldown(now);
+                    }
+                }
+            }
         }
         (TransitSetFare { line, fare }, _) => transit.lines[*line].fare = *fare,
         _ => return Err(Rejection::TransitNotImplemented),
@@ -1024,6 +1119,13 @@ fn remove_stops(
             resources.write::<JourneyStats>().pattern_changed(line);
             replace_stops(world, map, transit, line, kept, now);
             refresh_line_times(map, transit, line);
+            let mut recovery = resources.write::<BusRecovery>();
+            recovery.last_call.remove(&line);
+            if let Some(retry) = recovery.retries.get_mut(&line) {
+                if matches!(retry.phase, RetryPhase::Testing { .. }) {
+                    retry.phase = RetryPhase::Testing { calls: 0 };
+                }
+            }
         }
     }
 
@@ -1053,6 +1155,7 @@ fn remove_line(
     line: LineID,
 ) {
     transit.lines.remove(line);
+    resources.write::<BusRecovery>().forget(line);
     resources.write::<JourneyStats>().remove_line(line);
     transit.leg_times.remove(&line);
     let vehicles = resources.read::<ParCommandBuffer<VehicleEnt>>();

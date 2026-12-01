@@ -102,6 +102,14 @@ fn compare_branches(ctx: &mut ScenarioCtx) -> Result<Simulation, String> {
         )
     };
     let day_end_hashes = ctx.sim.hashes();
+    // A suspension that recovers within the day is fine; one still standing is not.
+    let (suspended_at_end, suspensions) = {
+        let transit = ctx.sim.read::<Transit>();
+        (
+            transit.lines[line].suspended,
+            transit.suspensions_since(0).count(),
+        )
+    };
     ctx.sample("with_transit");
     let transit_sample = ctx.samples.len() - 1;
     with_line.finish(ctx, start + TICKS_PER_BUDGET_DAY);
@@ -116,10 +124,11 @@ fn compare_branches(ctx: &mut ScenarioCtx) -> Result<Simulation, String> {
     let expected_upkeep = -i128::from(settled_bus_ticks) * i128::from(Money::new_bucks(25).inner())
         / i128::from(TICKS_PER_BUDGET_DAY);
     let summary = format!(
-        "bus trips={} car trips={}/{} carless commute={commute_b:.1}/{commute_a:.1} ticks (matched={matched}, matched means={matched_b:.1}/{matched_a:.1}, missing={missing_b}/{missing_a}, pending={pending_b}/{pending_a}, expired={expired_b}/{expired_a}) boardings={boards} max wait={max_wait} give-ups={}/{wait_attempts} upkeep={}/{} (inner units)",
+        "bus trips={} car trips={}/{} carless commute={commute_b:.1}/{commute_a:.1} ticks (matched={matched}, matched means={matched_b:.1}/{matched_a:.1}, missing={missing_b}/{missing_a}, pending={pending_b}/{pending_a}, expired={expired_b}/{expired_a}) boardings={boards} max wait={max_wait} give-ups={}/{wait_attempts} upkeep={}/{} (inner units) suspensions={suspensions} suspended at day end={suspended_at_end}",
         transit.bus, transit.car, control_totals.car, transit.give_ups, transit.upkeep, expected_upkeep,
     );
     if running_buses != usize::from(FLEET_SIZE)
+        || suspended_at_end
         || transit.bus < 50
         || commute_b > commute_a * MAX_ALL_ATTEMPT_COMMUTE_RATIO
         || matched_b >= matched_a
@@ -216,6 +225,7 @@ fn compare_branches(ctx: &mut ScenarioCtx) -> Result<Simulation, String> {
         ("boardings".into(), boards as f64),
         ("transit_upkeep".into(), transit.upkeep as f64),
         ("give_ups".into(), transit.give_ups as f64),
+        ("line_suspensions".into(), suspensions as f64),
         ("wait_attempts".into(), wait_attempts as f64),
     ]);
     Ok(control.sim)

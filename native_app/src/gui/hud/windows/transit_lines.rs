@@ -7,8 +7,8 @@ use goryak::{
 use prototypes::Money;
 use simulation::economy::TransitStats;
 use simulation::map_dynamic::transit::{
-    simulation_elapsed_ticks, JourneyStats, LineJourneyStats, PassengerRailLine, RailSchedule,
-    RailTransit,
+    bus_line_statuses, simulation_elapsed_ticks, BusLineStatus, JourneyStats, LineJourneyStats,
+    PassengerRailLine, RailSchedule, RailTransit,
 };
 use simulation::map_dynamic::{LineID, Transit, TransitLine};
 use simulation::world_command::WorldCommand;
@@ -52,6 +52,7 @@ impl RailSummary {
 
 struct LineDetails {
     line: TransitLine,
+    bus_status: Option<BusLineStatus>,
     running: usize,
     boardings: u64,
     journeys: LineJourneyStats,
@@ -78,6 +79,7 @@ impl super::GUIWindows {
         let edit = state.edit.take();
         state.lines.clear();
         if self.transit_lines_open {
+            let bus_statuses = bus_line_statuses(sim);
             let transit = sim.read::<Transit>();
             let stats = sim.read::<TransitStats>();
             let journeys = sim.read::<JourneyStats>();
@@ -105,6 +107,7 @@ impl super::GUIWindows {
                 .lines
                 .extend(transit.lines.values().map(|line| LineDetails {
                     line: line.clone(),
+                    bus_status: bus_statuses.get(&line.id).copied(),
                     running: running.get(&line.id).copied().unwrap_or_default(),
                     boardings: stats.boardings.get(&line.id).copied().unwrap_or_default(),
                     journeys: journeys.line(line.id),
@@ -172,6 +175,29 @@ pub(super) fn transit_lines(uiworld: &UiWorld, opened: &mut bool) {
     }
 }
 
+fn bus_status_text(status: Option<BusLineStatus>, suspended: bool) -> Option<String> {
+    Some(match status {
+        Some(BusLineStatus::Delayed) => "Delayed".into(),
+        // Only a countdown that is still running is shown in minutes.
+        Some(BusLineStatus::Suspended {
+            retry_in_ticks: Some(ticks),
+        }) if ticks > 0 => {
+            let minutes = ticks.div_ceil(prototypes::TICKS_PER_MINUTE);
+            format!("Suspended — retrying in {minutes} min")
+        }
+        Some(BusLineStatus::Suspended {
+            retry_in_ticks: Some(_),
+        }) => "Suspended — retrying soon".into(),
+        Some(BusLineStatus::WaitingForBuses) => "Suspended — waiting for buses to clear".into(),
+        Some(BusLineStatus::TestingRoute) => "Suspended — testing route".into(),
+        Some(BusLineStatus::Suspended {
+            retry_in_ticks: None,
+        }) => "Suspended".into(),
+        None if suspended => "Suspended".into(),
+        None => return None,
+    })
+}
+
 fn render_line(details: &LineDetails, commands: &mut Vec<WorldCommand>, can_author: bool) -> bool {
     let line = &details.line;
     let color = on_secondary_container();
@@ -189,10 +215,10 @@ fn render_line(details: &LineDetails, commands: &mut Vec<WorldCommand>, can_auth
             color,
             format!("{kind} line {}", line.id.data().as_ffi() as u32),
         );
-        if line.suspended {
-            textc(error(), "Suspended");
-        }
     });
+    if let Some(status) = bus_status_text(details.bus_status, line.suspended) {
+        textc(error(), status);
+    }
     textc(
         color,
         format!(
@@ -320,6 +346,7 @@ impl PanelState {
     pub(crate) fn seed_edit(&mut self, line: &TransitLine) {
         self.lines.push(LineDetails {
             line: line.clone(),
+            bus_status: None,
             running: 0,
             boardings: 0,
             journeys: LineJourneyStats::default(),
@@ -333,5 +360,34 @@ impl PanelState {
 
     pub(crate) fn is_clear(&self) -> bool {
         self.lines.is_empty() && self.commands.is_empty() && self.edit.is_none()
+    }
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+
+    #[test]
+    fn bus_status_text_never_counts_down_from_zero() {
+        let text = |status| bus_status_text(Some(status), true).unwrap();
+        let minute = prototypes::TICKS_PER_MINUTE;
+        assert_eq!(
+            text(BusLineStatus::Suspended {
+                retry_in_ticks: Some(0)
+            }),
+            "Suspended — retrying soon"
+        );
+        assert_eq!(
+            text(BusLineStatus::Suspended {
+                retry_in_ticks: Some(minute + 1)
+            }),
+            "Suspended — retrying in 2 min"
+        );
+        assert_eq!(
+            text(BusLineStatus::WaitingForBuses),
+            "Suspended — waiting for buses to clear"
+        );
+        assert_eq!(bus_status_text(None, false), None);
+        assert_eq!(bus_status_text(None, true).as_deref(), Some("Suspended"));
     }
 }

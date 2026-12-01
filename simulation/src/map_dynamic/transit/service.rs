@@ -1,12 +1,12 @@
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use geom::{Transform, Vec3};
 use prototypes::{Tick, DELTA, TICKS_PER_REALTIME_SECOND};
 
 use super::{
-    detach_for_replan, elapsed_ticks, walkable_egress, Berth, BusRun, Transit, TransitStop,
-    GIVE_UP_TICKS,
+    detach_for_replan, elapsed_ticks, line_times, walkable_egress, Berth, BusRecovery, BusRun,
+    RetryPhase, Transit, TransitStop, GIVE_UP_TICKS,
 };
 use crate::economy::{on_wait_timeout, TripProgress};
 use crate::map::Map;
@@ -20,6 +20,7 @@ use crate::{
 /// Boarding is agent movement, so the dwell is in real time.
 pub(super) const DWELL_TICKS: u64 = 3 * TICKS_PER_REALTIME_SECOND;
 const MAX_CONSECUTIVE_SKIPS: u8 = 3;
+const MISSED_HEADWAYS: u64 = 3;
 pub const BUS_CAPACITY: usize = 40;
 const BERTH_DISTANCE: f32 = 6.0;
 const BOARDING_DISTANCE: f32 = 8.0;
@@ -130,14 +131,138 @@ fn arrived(vehicle: &VehicleEnt, stop: &TransitStop) -> bool {
     at_berth(vehicle, stop) && vehicle.it.has_ended(0.0) && vehicle.speed.0 < ARRIVAL_SPEED
 }
 
+fn scheduled_leg(transit: &Transit, bus: VehicleID, run: &BusRun) -> Option<usize> {
+    let stops = &transit.lines.get(run.line)?.stops;
+    let previous = run
+        .next_stop_idx
+        .checked_sub(1)
+        .or_else(|| stops.len().checked_sub(1))?;
+    (transit.legs.get(&bus)?.from == Some(*stops.get(previous)?)).then_some(previous)
+}
+
+fn scheduled_leg_ticks(transit: &Transit, bus: VehicleID, run: &BusRun, expected: u64) -> u64 {
+    scheduled_leg(transit, bus, run)
+        .and_then(|previous| transit.leg_times.get(&run.line)?.learned.get(previous))
+        .map_or(expected, |&learned| expected.max(learned))
+}
+
+fn has_recent_call(
+    transit: &Transit,
+    recovery: &BusRecovery,
+    world: &World,
+    line: LineID,
+    failed: VehicleID,
+    now: Tick,
+) -> bool {
+    let headway = transit
+        .headway(line)
+        .unwrap_or_else(|| transit.nominal_bus_headway(line));
+    recovery
+        .last_call
+        .get(&line)
+        .is_some_and(|last| now.0.saturating_sub(last.0) < headway.saturating_mul(MISSED_HEADWAYS))
+        || transit.runs.iter().any(|(&bus, run)| {
+            // A bus later in dispatch order may already be ready to serve a call.
+            bus != failed
+                && run.line == line
+                && run.dwell_until.is_none()
+                && world
+                    .vehicles
+                    .get(bus)
+                    .zip(
+                        transit.lines[line]
+                            .stops
+                            .get(run.next_stop_idx)
+                            .and_then(|&stop| transit.stops.get(stop)),
+                    )
+                    .is_some_and(|(vehicle, stop)| arrived(vehicle, stop))
+        })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BusLineStatus {
+    Delayed,
+    /// `retry_in_ticks` is exact: no bus is left to retire and the cooldown is running.
+    /// `None` means no retry is planned.
+    Suspended {
+        retry_in_ticks: Option<u64>,
+    },
+    /// A retry waits until the last bus of the failed run has retired.
+    WaitingForBuses,
+    TestingRoute,
+}
+
+/// A leg is delayed once it exceeds its scheduled time by half again. Ordinary
+/// traffic regularly overshoots the learned average, so the bare schedule would
+/// flicker. The label then holds until a stop is served, which clears `failures`.
+const DELAYED_MARGIN_NUM: u64 = 3;
+const DELAYED_MARGIN_DEN: u64 = 2;
+
+/// Bus line statuses that require attention, keyed by line.
+pub fn bus_line_statuses(sim: &Simulation) -> BTreeMap<LineID, BusLineStatus> {
+    let transit = sim.read::<Transit>();
+    let recovery = sim.read::<BusRecovery>();
+    let rail = sim.read::<super::RailTransit>();
+    let now = super::simulation_elapsed_ticks(sim);
+    let mut running = BTreeSet::new();
+    let mut delayed = BTreeSet::new();
+    for (&bus, run) in &transit.runs {
+        if sim.get(bus).is_none() {
+            continue;
+        }
+        running.insert(run.line);
+        let expected = transit.legs.get(&bus).map_or(0, |leg| leg.expected_ticks);
+        let allowed = scheduled_leg_ticks(&transit, bus, run, expected)
+            .saturating_mul(DELAYED_MARGIN_NUM)
+            / DELAYED_MARGIN_DEN;
+        if run.failures > 0
+            || (run.dwell_until.is_none()
+                && expected > 0
+                && now.0.saturating_sub(run.leg_started.0) > allowed)
+        {
+            delayed.insert(run.line);
+        }
+    }
+
+    transit
+        .lines
+        .iter()
+        .filter_map(|(id, line)| {
+            if rail.lines.contains_key(&id) {
+                return None;
+            }
+            let status = if line.suspended {
+                match (line.target_vehicles, recovery.phase(id)) {
+                    (0, _) => BusLineStatus::Suspended {
+                        retry_in_ticks: None,
+                    },
+                    (_, Some(RetryPhase::Testing { .. })) => BusLineStatus::TestingRoute,
+                    // Dispatch retries once the line has no buses left.
+                    _ if running.contains(&id) => BusLineStatus::WaitingForBuses,
+                    (_, Some(RetryPhase::Cooldown(until))) => BusLineStatus::Suspended {
+                        retry_in_ticks: Some(until.0.saturating_sub(now.0)),
+                    },
+                    // Dispatch starts the cooldown for a legacy suspension next tick.
+                    (_, None) => BusLineStatus::Suspended {
+                        retry_in_ticks: Some(transit.nominal_bus_headway(id)),
+                    },
+                }
+            } else if line.target_vehicles > 0 && delayed.contains(&id) {
+                BusLineStatus::Delayed
+            } else {
+                return None;
+            };
+            Some((id, status))
+        })
+        .collect()
+}
+
 pub fn transit_dispatch_update(world: &mut World, resources: &mut Resources) {
     let mut transit = resources.write::<Transit>();
-    if transit.runs.is_empty()
-        && !transit
-            .lines
-            .values()
-            .any(|line| line.target_vehicles > 0 && !line.suspended)
-    {
+    let mut recovery = resources.write::<BusRecovery>();
+    // Entries of lines that no longer exist (an old or corrupt save) would never be pruned.
+    recovery.retain_lines(&transit.lines);
+    if transit.runs.is_empty() && !transit.lines.values().any(|line| line.target_vehicles > 0) {
         return;
     }
     let rail = resources.read::<super::RailTransit>();
@@ -163,26 +288,50 @@ pub fn transit_dispatch_update(world: &mut World, resources: &mut Resources) {
         let Some(stop) = transit.stops.get(stop_id) else {
             continue;
         };
+        let testing =
+            line.suspended && matches!(recovery.phase(run.line), Some(RetryPhase::Testing { .. }));
 
         if let Some(until) = run.dwell_until {
-            if now < until || line.suspended || line.target_vehicles == 0 {
+            if now < until || (line.suspended && !testing) || line.target_vehicles == 0 {
                 continue;
             }
             let next = (run.next_stop_idx + 1) % line.stops.len();
             transit.runs.get_mut(&bus).unwrap().next_stop_idx = next;
-            crate::diagnostics::record_service_offer();
+            if !testing {
+                crate::diagnostics::record_service_offer();
+            }
             begin_leg(&mut transit, &map, bus, vehicle, now, Some(stop_id));
         } else if arrived(vehicle, stop) {
-            crate::diagnostics::record_service_completion();
-            let previous = (run.next_stop_idx + line.stops.len() - 1) % line.stops.len();
             let line_id = run.line;
             let actual = now.0.saturating_sub(run.leg_started.0);
-            if transit.legs.get(&bus).and_then(|leg| leg.from) == Some(line.stops[previous]) {
-                if let Some(expected) = transit
-                    .leg_times
-                    .get_mut(&line_id)
-                    .and_then(|times| times.learned.get_mut(previous))
-                {
+            let scheduled = scheduled_leg(&transit, bus, run);
+            if testing {
+                let calls = recovery.record_test_call(line_id, scheduled.is_some());
+                if calls == line.stops.len() {
+                    if !bus_loop_routable(&transit, &map, line_id) {
+                        recovery.defer(line_id, now, transit.nominal_bus_headway(line_id));
+                        vehicles.kill(bus);
+                        continue;
+                    }
+                    recovery.retries.remove(&line_id);
+                    recovery.last_call.insert(line_id, now);
+                    // The next departure counts as an offer, so this call is one too.
+                    crate::diagnostics::record_service_completion();
+                    transit.lines[line_id].suspended = false;
+                    transit.revision += 1;
+                    log::info!("Bus line {line_id:?} resumed");
+                }
+            } else {
+                crate::diagnostics::record_service_completion();
+                if !line.suspended && line.target_vehicles > 0 {
+                    recovery.last_call.insert(line_id, now);
+                }
+                if let Some(expected) = scheduled.and_then(|previous| {
+                    transit
+                        .leg_times
+                        .get_mut(&line_id)
+                        .and_then(|times| times.learned.get_mut(previous))
+                }) {
                     // Smooth travel observations from completed legs, including
                     // delays from traffic.
                     *expected = (7 * u128::from(*expected) + u128::from(actual)).div_ceil(8) as u64;
@@ -195,21 +344,21 @@ pub fn transit_dispatch_update(world: &mut World, resources: &mut Resources) {
         } else {
             let planned_leg = transit.legs.get(&bus).filter(|leg| leg.expected_ticks > 0);
             let expected = planned_leg.map_or_else(
-                    || nominal_leg_ticks(&transit, run, vehicle.trans.pos, stop.berth),
-                    |leg| leg.expected_ticks,
-                );
-            let nominal_timeout = expected.saturating_mul(3);
+                || nominal_leg_ticks(&transit, run, vehicle.trans.pos, stop.berth),
+                |leg| leg.expected_ticks,
+            );
             // Buses completing a scheduled call during retirement get the same
             // traffic allowance. A finished route at the berth gets time to brake.
             let completed_route = vehicle.it.has_ended(0.0);
             let braking = completed_route && at_berth(vehicle, stop);
             let timeout = if vehicle.it.get_route().is_some() && (!completed_route || braking) {
                 let braking_grace = if braking { BRAKING_GRACE_TICKS } else { 0 };
-                nominal_timeout
+                scheduled_leg_ticks(&transit, bus, run, expected)
+                    .saturating_mul(3)
                     .max(GIVE_UP_TICKS)
                     .saturating_add(braking_grace)
             } else {
-                nominal_timeout
+                expected.saturating_mul(3)
             };
             if now.0.saturating_sub(run.leg_started.0) <= timeout {
                 if planned_leg.is_some() && vehicle.it.is_missing() && !at_berth(vehicle, stop) {
@@ -221,22 +370,32 @@ pub fn transit_dispatch_update(world: &mut World, resources: &mut Resources) {
                 }
                 continue;
             }
-            if line.suspended {
+            let line_id = run.line;
+            if line.suspended || line.target_vehicles == 0 {
+                if testing {
+                    recovery.defer(line_id, now, transit.nominal_bus_headway(line_id));
+                }
                 vehicles.kill(bus);
                 continue;
             }
-            let line_id = run.line;
             let next = (run.next_stop_idx + 1) % line.stops.len();
             let run = transit.runs.get_mut(&bus).unwrap();
             run.next_stop_idx = next;
-            run.failures += 1;
-            let suspend = run.failures >= MAX_CONSECUTIVE_SKIPS;
+            run.failures = run.failures.saturating_add(1);
+            let exhausted = run.failures >= MAX_CONSECUTIVE_SKIPS;
             transit.legs.entry(bus).or_default().skipped.insert(stop_id);
-            if suspend {
-                transit.suspend(line_id, now);
-                suspensions.push((line_id, bus));
-            } else {
+            if !exhausted {
                 begin_leg(&mut transit, &map, bus, vehicle, now, None);
+                continue;
+            }
+            // A blocked bus retires when the line still makes calls. Suspend
+            // service only after a gap measured against the line's timetable.
+            if has_recent_call(&transit, &recovery, world, line_id, bus, now) {
+                vehicles.kill(bus);
+            } else {
+                transit.suspend(line_id, now);
+                recovery.defer(line_id, now, transit.nominal_bus_headway(line_id));
+                suspensions.push((line_id, bus));
             }
         }
     }
@@ -262,22 +421,41 @@ pub fn transit_dispatch_update(world: &mut World, resources: &mut Resources) {
         }
     }
 
-    let spawn: Vec<_> = transit
+    let dispatch: Vec<_> = transit
         .lines
         .iter()
         .filter_map(|(id, line)| {
-            (!line.suspended
-                && !rail.lines.contains_key(&id)
-                && counts.get(&id).copied().unwrap_or(0) < line.target_vehicles as usize)
-                .then_some(id)
+            if line.target_vehicles == 0 || rail.lines.contains_key(&id) {
+                return None;
+            }
+            let running = counts.get(&id).copied().unwrap_or(0);
+            if !line.suspended {
+                return (running < usize::from(line.target_vehicles)).then_some((id, false));
+            }
+            match recovery.phase(id) {
+                Some(RetryPhase::Cooldown(until)) => {
+                    (running == 0 && now >= until).then_some((id, true))
+                }
+                // Start a cooldown for legacy suspensions and for a test bus lost
+                // outside dispatch (for example during road construction).
+                None | Some(RetryPhase::Testing { .. }) if running == 0 => {
+                    recovery.defer(id, now, transit.nominal_bus_headway(id));
+                    None
+                }
+                _ => None,
+            }
         })
         .collect();
-    if !spawn.is_empty() {
+    if !dispatch.is_empty() {
         // The scheduler drains this before boarding. A single callback keeps
         // spawn order stable when multiple lines share a berth.
         vehicles.exec_ent(VehicleID::default(), move |sim| {
-            for line in spawn {
-                spawn_bus(sim, line, now);
+            for (line, retry) in dispatch {
+                if retry {
+                    retry_bus_line(sim, line, now);
+                } else {
+                    spawn_bus(sim, line, now);
+                }
             }
         });
     }
@@ -307,21 +485,58 @@ fn route_to_retirement_stop(
     }
 }
 
-fn spawn_bus(sim: &mut Simulation, line: LineID, now: Tick) {
+fn bus_loop_routable(transit: &Transit, map: &Map, line: LineID) -> bool {
+    let berths: Option<Vec<_>> = transit.lines[line]
+        .stops
+        .iter()
+        .map(|&stop| transit.berth(map, stop))
+        .collect();
+    berths.is_some_and(|berths| {
+        berths.len() >= 2 && line_times(map, &berths).all(|ticks| ticks.is_some())
+    })
+}
+
+fn retry_bus_line(sim: &mut Simulation, line: LineID, now: Tick) {
+    // The line or its retry entry may be gone by the time the callback runs.
+    if !sim.read::<BusRecovery>().retries.contains_key(&line) {
+        return;
+    }
+    let Some((routable, headway)) = ({
+        let transit = sim.read::<Transit>();
+        transit.lines.contains_key(line).then(|| {
+            (
+                bus_loop_routable(&transit, &sim.map(), line),
+                transit.nominal_bus_headway(line),
+            )
+        })
+    }) else {
+        sim.write::<BusRecovery>().forget(line);
+        return;
+    };
+    if routable && spawn_bus(sim, line, now) {
+        if let Some(retry) = sim.write::<BusRecovery>().retries.get_mut(&line) {
+            retry.phase = RetryPhase::Testing { calls: 0 };
+        }
+    } else {
+        sim.write::<BusRecovery>().defer(line, now, headway);
+    }
+}
+
+fn spawn_bus(sim: &mut Simulation, line: LineID, now: Tick) -> bool {
     let berth = {
         let transit = sim.read::<Transit>();
         let Some(&stop) = transit.lines.get(line).and_then(|line| line.stops.first()) else {
-            return;
+            return false;
         };
         transit.berth(&sim.map(), stop)
     };
-    let Some(berth) = berth else { return };
+    let Some(berth) = berth else { return false };
     let trans = Transform {
         pos: berth.pos,
         dir: berth.dir,
     };
     let Some(bus) = spawn_driving_vehicle(sim, VehicleKind::Bus, trans) else {
-        return;
+        return false;
     };
     sim.write::<Transit>().runs.insert(
         bus,
@@ -333,6 +548,7 @@ fn spawn_bus(sim: &mut Simulation, line: LineID, now: Tick) {
             failures: 0,
         },
     );
+    true
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
@@ -377,6 +593,7 @@ pub fn transit_board_update(world: &mut World, resources: &mut Resources) {
         return;
     }
     let rail = resources.read::<super::RailTransit>();
+    let recovery = resources.read::<BusRecovery>();
     let now = elapsed_ticks(resources);
     let map = resources.read::<Map>();
     let vehicles = resources.read::<ParCommandBuffer<VehicleEnt>>();
@@ -407,7 +624,9 @@ pub fn transit_board_update(world: &mut World, resources: &mut Resources) {
             continue;
         }
         let force_alight = line.suspended || line.target_vehicles == 0;
-        let retiring = force_alight || *count > line.target_vehicles as usize;
+        let testing =
+            line.suspended && matches!(recovery.phase(run.line), Some(RetryPhase::Testing { .. }));
+        let retiring = (force_alight && !testing) || *count > line.target_vehicles as usize;
         service.insert(
             ServiceVehicle::Bus(bus),
             StopService {
@@ -418,7 +637,7 @@ pub fn transit_board_update(world: &mut World, resources: &mut Resources) {
                 closed: false,
                 remaining: 0,
                 capacity: BUS_CAPACITY,
-                boarding: !retiring,
+                boarding: !retiring && !line.suspended,
                 platform: None,
                 occurrence: super::journey::ServiceOccurrence {
                     vehicle: ServiceVehicle::Bus(bus),
@@ -428,7 +647,7 @@ pub fn transit_board_update(world: &mut World, resources: &mut Resources) {
                 },
             },
         );
-        if !retiring {
+        if !retiring && !line.suspended {
             queues.entry((run.line, stop.id)).or_default();
         }
     }
@@ -799,7 +1018,7 @@ pub(in crate::map_dynamic) mod tests {
     use geom::{vec2, vec3};
     use prototypes::{GameTime, Money, TICKS_PER_HOUR};
 
-    use super::super::WAIT_NOT_STARTED;
+    use super::super::{BusRetry, WAIT_NOT_STARTED};
     use super::*;
     use crate::economy::{Budget, BudgetCategory, TICKS_PER_BUDGET_DAY};
     use crate::map::{LaneKind, LanePatternBuilder, ProjectFilter};
@@ -934,6 +1153,600 @@ pub(in crate::map_dynamic) mod tests {
                 .it
                 .update(vehicle.trans.pos, 1_000.0, now, 0, &resources.read::<Map>());
         assert!(vehicle.it.has_ended(0.0));
+    }
+
+    #[test]
+    fn transit_resume_a_healthy_bus_keeps_the_line_open() {
+        let (mut ctx, line) = loop_fixture();
+        let (blocked, _) = start_routed_bus(&mut ctx, line, true);
+        let now = Tick(2 * GIVE_UP_TICKS);
+        ctx.g.write::<GameTime>().tick = Tick(crate::INITIAL_TICK + now.0);
+        let stop = {
+            let transit = ctx.g.read::<Transit>();
+            transit.stops[transit.lines[line].stops[1]].clone()
+        };
+        let serving = spawn_driving_vehicle(
+            &mut ctx.g,
+            VehicleKind::Bus,
+            Transform {
+                pos: stop.berth,
+                dir: stop.dir.z0(),
+            },
+        )
+        .unwrap();
+        let (world, resources) = ctx.g.world_res();
+        {
+            let mut transit = resources.write::<Transit>();
+            transit.lines[line].target_vehicles = 2;
+            transit.runs.get_mut(&blocked).unwrap().failures = MAX_CONSECUTIVE_SKIPS - 1;
+            transit.runs.insert(
+                serving,
+                BusRun {
+                    line,
+                    next_stop_idx: 1,
+                    dwell_until: None,
+                    leg_started: now,
+                    failures: 0,
+                },
+            );
+        }
+
+        transit_dispatch_update(world, resources);
+        drain_commands(&mut ctx.g);
+
+        assert!(ctx.g.get(blocked).is_none());
+        let transit = ctx.g.read::<Transit>();
+        assert!(transit.runs[&serving].dwell_until.is_some());
+        assert!(
+            !transit.lines[line].suspended,
+            "a second bus still serves the line"
+        );
+        assert!(transit.headway(line).is_some());
+    }
+
+    #[test]
+    fn transit_resume_crowded_line_recovers_across_a_save() {
+        let (mut ctx, line) = loop_fixture();
+        let (bus, _) = start_routed_bus(&mut ctx, line, true);
+        let (first, second) = {
+            let transit = ctx.g.read::<Transit>();
+            let map = ctx.g.map();
+            let stops = &transit.lines[line].stops;
+            (
+                transit.berth(&map, stops[0]).unwrap(),
+                transit.berth(&map, stops[1]).unwrap(),
+            )
+        };
+        let traffic: Vec<_> = (0..5)
+            .map(|index| {
+                spawn_driving_vehicle(
+                    &mut ctx.g,
+                    VehicleKind::Car,
+                    Transform {
+                        pos: second.pos - second.dir * (index as f32 * 6.0),
+                        dir: second.dir,
+                    },
+                )
+                .unwrap()
+            })
+            .collect();
+        for _ in 0..800 {
+            ctx.tick_fast();
+        }
+        assert!(ctx.g.get(bus).unwrap().trans.pos.distance(first.pos) > BERTH_DISTANCE);
+        assert_eq!(ctx.g.read::<Transit>().runs[&bus].dwell_until, None);
+
+        let mut now = 0;
+        for _ in 0..MAX_CONSECUTIVE_SKIPS {
+            now += 2 * GIVE_UP_TICKS;
+            ctx.g.write::<GameTime>().tick = Tick(crate::INITIAL_TICK + now);
+            let (world, resources) = ctx.g.world_res();
+            transit_dispatch_update(world, resources);
+        }
+        assert!(ctx.g.read::<Transit>().lines[line].suspended);
+
+        // The retiring bus cannot reach its next stop while traffic is stopped.
+        now += 2 * GIVE_UP_TICKS;
+        ctx.g.write::<GameTime>().tick = Tick(crate::INITIAL_TICK + now);
+        let (world, resources) = ctx.g.world_res();
+        transit_dispatch_update(world, resources);
+        transit_board_update(world, resources);
+        drain_commands(&mut ctx.g);
+        assert!(ctx.g.get(bus).is_none());
+        let berth_blocker = spawn_driving_vehicle(
+            &mut ctx.g,
+            VehicleKind::Car,
+            Transform {
+                pos: first.pos,
+                dir: first.dir,
+            },
+        )
+        .unwrap();
+        let headway = ctx.g.read::<Transit>().nominal_bus_headway(line);
+        let first_attempt = now + GIVE_UP_TICKS;
+        let second_attempt = first_attempt + 2 * headway;
+        let third_attempt = second_attempt + 2 * GIVE_UP_TICKS + 4 * headway;
+        let mut restored: Simulation = Bincode::decode(&Bincode::encode(&ctx.g).unwrap()).unwrap();
+
+        for sim in [&mut ctx.g, &mut restored] {
+            // The spawn berth is still blocked, so the first retry is refused.
+            dispatch_at(sim, first_attempt);
+            assert!(sim.read::<Transit>().lines[line].suspended);
+            assert!(sim.read::<Transit>().runs.is_empty());
+            assert_eq!(
+                bus_line_statuses(sim)[&line],
+                BusLineStatus::Suspended {
+                    retry_in_ticks: Some(2 * headway)
+                }
+            );
+
+            // The berth frees but the traffic is still there: the test bus times out
+            // behind it and the backoff doubles again.
+            sim.read::<ParCommandBuffer<VehicleEnt>>()
+                .kill(berth_blocker);
+            drain_commands(sim);
+            dispatch_at(sim, second_attempt - 1);
+            assert!(sim.read::<Transit>().runs.is_empty());
+            dispatch_at(sim, second_attempt);
+            assert_eq!(bus_line_statuses(sim)[&line], BusLineStatus::TestingRoute);
+            assert!(sim.read::<Transit>().headway(line).is_none());
+            let mut schedule = Simulation::schedule();
+            for _ in 0..800 {
+                sim.tick(&mut schedule, &[]);
+            }
+            assert!(matches!(
+                sim.read::<BusRecovery>().phase(line),
+                Some(RetryPhase::Testing { calls: 0 })
+            ));
+            let failed_at = second_attempt + 2 * GIVE_UP_TICKS;
+            dispatch_at(sim, failed_at);
+            assert!(sim.read::<Transit>().lines[line].suspended);
+            assert!(sim.read::<Transit>().runs.is_empty());
+            assert_eq!(
+                bus_line_statuses(sim)[&line],
+                BusLineStatus::Suspended {
+                    retry_in_ticks: Some(4 * headway)
+                }
+            );
+
+            for vehicle in traffic.iter().copied() {
+                sim.read::<ParCommandBuffer<VehicleEnt>>().kill(vehicle);
+            }
+            drain_commands(sim);
+            dispatch_at(sim, third_attempt - 1);
+            assert!(sim.read::<Transit>().runs.is_empty());
+            dispatch_at(sim, third_attempt);
+            assert_eq!(bus_line_statuses(sim)[&line], BusLineStatus::TestingRoute);
+
+            // Save while the test bus has made some, but not all, of its calls.
+            let mut mid_test: Option<(Simulation, u64)> = None;
+            let mut ticks = 0;
+            for _ in 0..3 * headway {
+                if !sim.read::<Transit>().lines[line].suspended {
+                    break;
+                }
+                if mid_test.is_none()
+                    && matches!(
+                        sim.read::<BusRecovery>().phase(line),
+                        Some(RetryPhase::Testing { calls }) if calls > 0
+                    )
+                {
+                    mid_test = Some((
+                        Bincode::decode(&Bincode::encode(&*sim).unwrap()).unwrap(),
+                        0,
+                    ));
+                }
+                sim.tick(&mut schedule, &[]);
+                if let Some((_, after)) = &mut mid_test {
+                    *after += 1;
+                }
+                ticks += 1;
+            }
+            let transit = sim.read::<Transit>();
+            assert!(
+                !transit.lines[line].suspended,
+                "service should return after traffic clears ({ticks} ticks)"
+            );
+            assert!(transit.headway(line).is_some());
+            assert_eq!(transit.suspensions_since(0).count(), 1);
+            drop(transit);
+
+            let (mut copy, after) = mid_test.expect("the test bus made a call before resuming");
+            assert!(matches!(
+                copy.read::<BusRecovery>().phase(line),
+                Some(RetryPhase::Testing { calls }) if calls > 0
+            ));
+            let mut copy_schedule = Simulation::schedule();
+            for _ in 0..after {
+                copy.tick(&mut copy_schedule, &[]);
+            }
+            assert!(!copy.read::<Transit>().lines[line].suspended);
+            assert_eq!(sim.hashes(), copy.hashes());
+        }
+        assert_eq!(ctx.g.hashes(), restored.hashes());
+    }
+
+    /// Runs the whole schedule (no manual dispatch, no clock jumps) until `done`.
+    fn tick_until(ctx: &mut TestCtx, limit: u64, mut done: impl FnMut(&Simulation) -> bool) -> u64 {
+        for ticks in 0..limit {
+            if done(&ctx.g) {
+                return ticks;
+            }
+            ctx.tick_fast();
+        }
+        panic!("condition not reached within {limit} ticks");
+    }
+
+    #[test]
+    fn transit_resume_a_jammed_loop_suspends_then_recovers_in_real_time() {
+        let (mut ctx, line) = loop_fixture();
+        ctx.apply(&[WorldCommand::TransitSetVehicles { line, n: 2 }]);
+        assert_eq!(ctx.g.read::<CommandOutcomes>().accepted, [0]);
+        let headway = ctx.g.read::<Transit>().nominal_bus_headway(line);
+        let loop_ticks = 2 * headway;
+
+        // Healthy service first: the line makes calls and shows no status.
+        tick_until(&mut ctx, 4 * loop_ticks, |sim| {
+            sim.read::<Transit>().runs.len() == 2 && sim.read::<BusRecovery>().last_call.contains_key(&line)
+        });
+        assert!(bus_line_statuses(&ctx.g).get(&line).is_none());
+
+        // Jam the road in front of the second stop. The cars never move.
+        let second = {
+            let transit = ctx.g.read::<Transit>();
+            transit
+                .berth(&ctx.g.map(), transit.lines[line].stops[1])
+                .unwrap()
+        };
+        let jam: Vec<_> = (0..5)
+            .filter_map(|index| {
+                spawn_driving_vehicle(
+                    &mut ctx.g,
+                    VehicleKind::Car,
+                    Transform {
+                        pos: second.pos - second.dir * (index as f32 * 6.0),
+                        dir: second.dir,
+                    },
+                )
+            })
+            .collect();
+        assert!(jam.len() >= 3, "the jam must block the lane");
+
+        // Buses give up after a bounded number of stalled legs; delayed shows first.
+        let mut saw_delayed = false;
+        let suspended_after = tick_until(&mut ctx, 12 * GIVE_UP_TICKS, |sim| {
+            saw_delayed |= bus_line_statuses(sim).get(&line) == Some(&BusLineStatus::Delayed);
+            sim.read::<Transit>().lines[line].suspended
+        });
+        assert!(saw_delayed, "a stalled line reads Delayed before it suspends");
+        assert!(suspended_after > GIVE_UP_TICKS, "not suspended on a single stall");
+        assert_eq!(ctx.g.read::<Transit>().suspensions_since(0).count(), 1);
+
+        // Retries fail while the jam stands: the backoff grows, the line stays down.
+        let mut waited = false;
+        tick_until(&mut ctx, 12 * GIVE_UP_TICKS, |sim| {
+            waited |= bus_line_statuses(sim).get(&line) == Some(&BusLineStatus::WaitingForBuses);
+            sim.read::<BusRecovery>()
+                .retries
+                .get(&line)
+                .is_some_and(|retry| retry.backoff >= 2)
+        });
+        assert!(waited, "retiring buses are reported while the retry waits");
+        assert!(ctx.g.read::<Transit>().lines[line].suspended);
+
+        // The jam clears: the line resumes within a bound derived from its own timetable
+        // (the longest cooldown, an in-flight test bus timing out, one test loop).
+        for car in jam {
+            ctx.g.read::<ParCommandBuffer<VehicleEnt>>().kill(car);
+        }
+        drain_commands(&mut ctx.g);
+        let bound = 8 * headway + GIVE_UP_TICKS + 2 * loop_ticks;
+        let mut mid_test: Option<(Simulation, u64)> = None;
+        let recovered_after = tick_until(&mut ctx, bound, |sim| {
+            if mid_test.is_none()
+                && matches!(
+                    sim.read::<BusRecovery>().phase(line),
+                    Some(RetryPhase::Testing { calls }) if calls > 0
+                )
+            {
+                mid_test = Some((Bincode::decode(&Bincode::encode(sim).unwrap()).unwrap(), 0));
+            } else if let Some((_, after)) = &mut mid_test {
+                *after += 1;
+            }
+            !sim.read::<Transit>().lines[line].suspended
+        });
+        let transit = ctx.g.read::<Transit>();
+        assert!(transit.headway(line).is_some());
+        assert_eq!(transit.suspensions_since(0).count(), 1);
+        assert!(bus_line_statuses(&ctx.g).get(&line).is_none());
+        drop(transit);
+        println!("recovered {recovered_after} ticks after the jam cleared (bound {bound})");
+
+        let (mut copy, after) = mid_test.expect("the test bus made a call before resuming");
+        let mut schedule = Simulation::schedule();
+        for _ in 0..after {
+            copy.tick(&mut schedule, &[]);
+        }
+        assert!(!copy.read::<Transit>().lines[line].suspended);
+        assert_eq!(ctx.g.hashes(), copy.hashes());
+    }
+
+    fn dispatch_at(sim: &mut Simulation, tick: u64) {
+        sim.write::<GameTime>().tick = Tick(crate::INITIAL_TICK + tick);
+        let (world, resources) = sim.world_res();
+        transit_dispatch_update(world, resources);
+        drain_commands(sim);
+        let (world, resources) = sim.world_res();
+        transit_board_update(world, resources);
+        drain_commands(sim);
+    }
+
+    fn set_elapsed(sim: &mut Simulation, now: u64) {
+        sim.write::<GameTime>().tick = Tick(crate::INITIAL_TICK + now);
+    }
+
+    /// A routed bus one skip short of exhaustion, with the clock far past its deadline.
+    fn blocked_bus(ctx: &mut TestCtx, line: LineID, now: u64) -> VehicleID {
+        let (bus, _) = start_routed_bus(ctx, line, true);
+        ctx.g
+            .write::<Transit>()
+            .runs
+            .get_mut(&bus)
+            .unwrap()
+            .failures = MAX_CONSECUTIVE_SKIPS - 1;
+        set_elapsed(&mut ctx.g, now);
+        bus
+    }
+
+    fn dispatch_once(sim: &mut Simulation) {
+        let (world, resources) = sim.world_res();
+        transit_dispatch_update(world, resources);
+        drain_commands(sim);
+    }
+
+    #[test]
+    fn transit_resume_a_call_inside_three_headways_retires_the_blocked_bus() {
+        let (mut ctx, line) = loop_fixture();
+        let now = 2 * GIVE_UP_TICKS;
+        let bus = blocked_bus(&mut ctx, line, now);
+        let window = MISSED_HEADWAYS * ctx.g.read::<Transit>().headway(line).unwrap();
+        assert!(window < now);
+        ctx.g
+            .write::<BusRecovery>()
+            .last_call
+            .insert(line, Tick(now - window + 1));
+
+        dispatch_once(&mut ctx.g);
+
+        assert!(ctx.g.get(bus).is_none(), "the blocked bus retires");
+        assert!(!ctx.g.read::<Transit>().lines[line].suspended);
+        assert!(ctx.g.read::<BusRecovery>().retries.is_empty());
+        assert_eq!(ctx.g.read::<Transit>().suspensions_since(0).count(), 0);
+    }
+
+    #[test]
+    fn transit_resume_a_call_older_than_three_headways_suspends_the_line() {
+        let (mut ctx, line) = loop_fixture();
+        let now = 2 * GIVE_UP_TICKS;
+        blocked_bus(&mut ctx, line, now);
+        let window = MISSED_HEADWAYS * ctx.g.read::<Transit>().headway(line).unwrap();
+        ctx.g
+            .write::<BusRecovery>()
+            .last_call
+            .insert(line, Tick(now - window));
+
+        dispatch_once(&mut ctx.g);
+
+        assert!(ctx.g.read::<Transit>().lines[line].suspended);
+        assert!(ctx.g.read::<BusRecovery>().retries.contains_key(&line));
+        assert_eq!(ctx.g.read::<Transit>().suspensions_since(0).count(), 1);
+    }
+
+    #[test]
+    fn transit_resume_a_line_that_stays_blocked_retires_buses_until_the_window_ages_out() {
+        let (mut ctx, line) = loop_fixture();
+        let now = 2 * GIVE_UP_TICKS;
+        let first = blocked_bus(&mut ctx, line, now);
+        let headway = ctx.g.read::<Transit>().headway(line).unwrap();
+        ctx.g
+            .write::<BusRecovery>()
+            .last_call
+            .insert(line, Tick(now - headway));
+        dispatch_once(&mut ctx.g);
+        assert!(ctx.g.get(first).is_none());
+        assert!(!ctx.g.read::<Transit>().lines[line].suspended);
+
+        // The replacement is blocked too and no call happens in between.
+        let later = now + 2 * GIVE_UP_TICKS;
+        assert!(later - now > MISSED_HEADWAYS * headway);
+        blocked_bus(&mut ctx, line, later);
+        dispatch_once(&mut ctx.g);
+
+        assert!(ctx.g.read::<Transit>().lines[line].suspended);
+        assert_eq!(ctx.g.read::<Transit>().suspensions_since(0).count(), 1);
+    }
+
+    /// A suspended line whose test bus is one stop from completing the loop.
+    fn testing_fixture(calls: usize) -> (TestCtx, LineID, VehicleID) {
+        let (mut ctx, line) = loop_fixture();
+        let stop = {
+            let transit = ctx.g.read::<Transit>();
+            transit.stops[transit.lines[line].stops[1]].clone()
+        };
+        let first = ctx.g.read::<Transit>().lines[line].stops[0];
+        let bus = spawn_driving_vehicle(
+            &mut ctx.g,
+            VehicleKind::Bus,
+            Transform {
+                pos: stop.berth,
+                dir: stop.dir.z0(),
+            },
+        )
+        .unwrap();
+        let mut transit = ctx.g.write::<Transit>();
+        transit.lines[line].target_vehicles = 1;
+        transit.suspend(line, Tick(0));
+        transit.runs.insert(
+            bus,
+            BusRun {
+                line,
+                next_stop_idx: 1,
+                dwell_until: None,
+                leg_started: Tick(0),
+                failures: 0,
+            },
+        );
+        transit.legs.entry(bus).or_default().from = Some(first);
+        drop(transit);
+        ctx.g.write::<BusRecovery>().retries.insert(
+            line,
+            BusRetry {
+                backoff: 0,
+                phase: RetryPhase::Testing { calls },
+            },
+        );
+        (ctx, line, bus)
+    }
+
+    #[test]
+    fn transit_resume_the_final_test_call_counts_as_a_completed_service() {
+        let (mut ctx, line, _) = testing_fixture(1);
+        crate::diagnostics::begin_benchmark_work();
+        dispatch_once(&mut ctx.g);
+        let work = crate::diagnostics::end_benchmark_work();
+
+        assert!(!ctx.g.read::<Transit>().lines[line].suspended, "resumed");
+        assert_eq!(work.service_completions, 1);
+        assert_eq!(work.service_offers, 0);
+    }
+
+    #[test]
+    fn transit_resume_a_partial_test_call_does_not_resume_the_line() {
+        let (mut ctx, line, _) = testing_fixture(0);
+        crate::diagnostics::begin_benchmark_work();
+        dispatch_once(&mut ctx.g);
+        let work = crate::diagnostics::end_benchmark_work();
+
+        assert!(ctx.g.read::<Transit>().lines[line].suspended);
+        assert_eq!(work.service_completions, 0);
+        assert!(matches!(
+            ctx.g.read::<BusRecovery>().phase(line),
+            Some(RetryPhase::Testing { calls: 1 })
+        ));
+    }
+
+    fn at_tick(ctx: &mut TestCtx, now: u64) -> BTreeMap<LineID, BusLineStatus> {
+        set_elapsed(&mut ctx.g, now);
+        bus_line_statuses(&ctx.g)
+    }
+
+    #[test]
+    fn transit_resume_delayed_needs_a_margin_over_the_scheduled_leg() {
+        let (mut ctx, line) = loop_fixture();
+        let (bus, expected) = start_routed_bus(&mut ctx, line, true);
+        let scheduled = {
+            let transit = ctx.g.read::<Transit>();
+            scheduled_leg_ticks(&transit, bus, &transit.runs[&bus], expected)
+        };
+        let margin = scheduled + scheduled / 2;
+
+        assert!(at_tick(&mut ctx, scheduled).is_empty());
+        assert!(
+            at_tick(&mut ctx, scheduled + 1).is_empty(),
+            "an ordinarily slow leg is not a delay"
+        );
+        assert!(at_tick(&mut ctx, margin).is_empty());
+        assert_eq!(
+            at_tick(&mut ctx, margin + 1).get(&line),
+            Some(&BusLineStatus::Delayed)
+        );
+    }
+
+    #[test]
+    fn transit_resume_delayed_holds_until_a_stop_is_served() {
+        let (mut ctx, line) = loop_fixture();
+        let (bus, _) = start_routed_bus(&mut ctx, line, true);
+        ctx.g
+            .write::<Transit>()
+            .runs
+            .get_mut(&bus)
+            .unwrap()
+            .failures = 1;
+        assert_eq!(
+            at_tick(&mut ctx, 1).get(&line),
+            Some(&BusLineStatus::Delayed)
+        );
+    }
+
+    #[test]
+    fn transit_resume_a_new_line_without_buses_is_not_delayed() {
+        let (mut ctx, line) = loop_fixture();
+        ctx.g.write::<Transit>().lines[line].target_vehicles = 1;
+        assert!(at_tick(&mut ctx, 1).is_empty());
+    }
+
+    #[test]
+    fn transit_resume_the_countdown_is_exact_only_when_no_bus_is_retiring() {
+        let (mut ctx, line) = loop_fixture();
+        let (bus, _) = start_routed_bus(&mut ctx, line, true);
+        let headway = {
+            let mut transit = ctx.g.write::<Transit>();
+            transit.suspend(line, Tick(0));
+            transit.nominal_bus_headway(line)
+        };
+        ctx.g.write::<BusRecovery>().defer(line, Tick(0), headway);
+
+        assert_eq!(
+            at_tick(&mut ctx, headway / 2)[&line],
+            BusLineStatus::WaitingForBuses
+        );
+        // Legacy suspensions without a retry entry behave the same way.
+        ctx.g.write::<BusRecovery>().forget(line);
+        assert_eq!(at_tick(&mut ctx, 1)[&line], BusLineStatus::WaitingForBuses);
+
+        ctx.g.write::<BusRecovery>().defer(line, Tick(0), headway);
+        ctx.g.read::<ParCommandBuffer<VehicleEnt>>().kill(bus);
+        drain_commands(&mut ctx.g);
+        assert_eq!(
+            at_tick(&mut ctx, headway / 2)[&line],
+            BusLineStatus::Suspended {
+                retry_in_ticks: Some(headway - headway / 2)
+            }
+        );
+    }
+
+    #[test]
+    fn transit_resume_retry_survives_a_line_or_retry_entry_that_vanished() {
+        let (mut ctx, line) = loop_fixture();
+        let missing = LineID::default();
+        retry_bus_line(&mut ctx.g, missing, Tick(10));
+        ctx.g.write::<BusRecovery>().defer(missing, Tick(0), 100);
+        retry_bus_line(&mut ctx.g, missing, Tick(10));
+        assert!(!ctx.g.read::<BusRecovery>().retries.contains_key(&missing));
+
+        // No retry entry: nothing may be spawned for a line nobody is retrying.
+        ctx.g.write::<Transit>().suspend(line, Tick(0));
+        retry_bus_line(&mut ctx.g, line, Tick(10));
+        assert!(ctx.g.read::<Transit>().runs.is_empty());
+        assert!(!ctx.g.read::<BusRecovery>().retries.contains_key(&line));
+    }
+
+    #[test]
+    fn transit_resume_dispatch_prunes_retry_state_of_lines_that_no_longer_exist() {
+        let (mut ctx, line) = loop_fixture();
+        let stale = LineID::default();
+        {
+            let mut recovery = ctx.g.write::<BusRecovery>();
+            recovery.last_call.insert(stale, Tick(5));
+            recovery.last_call.insert(line, Tick(6));
+            recovery.defer(stale, Tick(5), 100);
+        }
+        dispatch_once(&mut ctx.g);
+
+        let recovery = ctx.g.read::<BusRecovery>();
+        assert!(!recovery.last_call.contains_key(&stale));
+        assert!(!recovery.retries.contains_key(&stale));
+        assert_eq!(recovery.last_call.get(&line), Some(&Tick(6)));
     }
 
     #[test]
