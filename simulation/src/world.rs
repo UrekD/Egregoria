@@ -307,7 +307,7 @@ fn engagement(human: &HumanEnt) -> u8 {
         .0
         .get(job)
         .is_some_and(|trades| !trades.is_empty());
-    u8::from(human.work.is_some()) * ENGAGED_WORK | u8::from(hire) * ENGAGED_HIRE
+    (u8::from(human.work.is_some()) * ENGAGED_WORK) | (u8::from(hire) * ENGAGED_HIRE)
 }
 
 #[derive(Default)]

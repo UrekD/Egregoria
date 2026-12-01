@@ -14,6 +14,7 @@ use crate::map_dynamic::{BuildingInfos, EnvGrid};
 use crate::souls::{lifecycle, residence};
 use crate::{GrowablePlan, Simulation};
 use common::FastMap;
+use std::collections::hash_map::Entry;
 use geom::{Vec2, OBB};
 use ordered_float::OrderedFloat;
 use prototypes::{
@@ -294,25 +295,28 @@ fn warm_growth_caches(sim: &Simulation) {
             continue;
         };
         built += usize::from(!voted);
-        if !forms.contains_key(&id) {
-            if let Ok(site) = check_site(&map, lot, cell) {
-                if let Some(profile) = site.profile {
-                    forms.insert(id, CachedForm::new(&map, site, profile, revision));
-                    built += 1;
-                    #[cfg(test)]
-                    {
-                        *warmed_forms += 1;
-                    }
+        if let Entry::Vacant(form) = forms.entry(id) {
+            if let Some(profile) = check_site(&map, lot, cell)
+                .ok()
+                .and_then(|site| site.profile.map(|profile| (site, profile)))
+                .map(|(site, profile)| CachedForm::new(&map, site, profile, revision))
+            {
+                form.insert(profile);
+                built += 1;
+                #[cfg(test)]
+                {
+                    *warmed_forms += 1;
                 }
-                distances.entry(id).or_insert_with(|| {
-                    OrderedFloat(nearest_building_distance(
-                        center_index,
-                        lot.shape.center(),
-                        0,
-                        f32::INFINITY,
-                    ))
-                });
             }
+        }
+        if let Entry::Vacant(distance) = distances.entry(id) {
+            distance.insert(OrderedFloat(nearest_building_distance(
+                center_index,
+                lot.shape.center(),
+                0,
+                f32::INFINITY,
+            )));
+            built += 1;
         }
     }
 }
