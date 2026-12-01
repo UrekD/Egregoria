@@ -7,8 +7,8 @@ use goryak::{
 use prototypes::Money;
 use simulation::economy::TransitStats;
 use simulation::map_dynamic::transit::{
-    simulation_elapsed_ticks, JourneyStats, LineJourneyStats, PassengerRailLine, RailSchedule,
-    RailTransit,
+    bus_line_statuses, simulation_elapsed_ticks, BusLineStatus, JourneyStats, LineJourneyStats,
+    PassengerRailLine, RailSchedule, RailTransit,
 };
 use simulation::map_dynamic::{LineID, Transit, TransitLine};
 use simulation::world_command::WorldCommand;
@@ -52,6 +52,7 @@ impl RailSummary {
 
 struct LineDetails {
     line: TransitLine,
+    bus_status: Option<BusLineStatus>,
     running: usize,
     boardings: u64,
     journeys: LineJourneyStats,
@@ -78,6 +79,7 @@ impl super::GUIWindows {
         let edit = state.edit.take();
         state.lines.clear();
         if self.transit_lines_open {
+            let bus_statuses = bus_line_statuses(sim);
             let transit = sim.read::<Transit>();
             let stats = sim.read::<TransitStats>();
             let journeys = sim.read::<JourneyStats>();
@@ -105,6 +107,7 @@ impl super::GUIWindows {
                 .lines
                 .extend(transit.lines.values().map(|line| LineDetails {
                     line: line.clone(),
+                    bus_status: bus_statuses.get(&line.id).copied(),
                     running: running.get(&line.id).copied().unwrap_or_default(),
                     boardings: stats.boardings.get(&line.id).copied().unwrap_or_default(),
                     journeys: journeys.line(line.id),
@@ -189,10 +192,22 @@ fn render_line(details: &LineDetails, commands: &mut Vec<WorldCommand>, can_auth
             color,
             format!("{kind} line {}", line.id.data().as_ffi() as u32),
         );
-        if line.suspended {
-            textc(error(), "Suspended");
-        }
     });
+    match details.bus_status {
+        Some(BusLineStatus::Delayed) => textc(error(), "Delayed"),
+        Some(BusLineStatus::Suspended {
+            retry_in_ticks: Some(ticks),
+        }) => {
+            let minutes = ticks.div_ceil(prototypes::TICKS_PER_MINUTE);
+            textc(error(), format!("Suspended — retrying in {minutes} min"))
+        }
+        Some(BusLineStatus::TestingRoute) => textc(error(), "Suspended — testing route"),
+        Some(BusLineStatus::Suspended {
+            retry_in_ticks: None,
+        }) => textc(error(), "Suspended"),
+        None if line.suspended => textc(error(), "Suspended"),
+        None => (),
+    };
     textc(
         color,
         format!(
@@ -320,6 +335,7 @@ impl PanelState {
     pub(crate) fn seed_edit(&mut self, line: &TransitLine) {
         self.lines.push(LineDetails {
             line: line.clone(),
+            bus_status: None,
             running: 0,
             boardings: 0,
             journeys: LineJourneyStats::default(),
