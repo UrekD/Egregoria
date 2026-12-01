@@ -578,7 +578,7 @@ impl PreparedRoadEdit {
                 map.install_curb_lanes(preview.road, edit);
             }
             drop(map);
-            crate::world_command::reanchor_parking(sim, [src, dst]);
+            crate::world_command::reanchor_parking_after(sim, [src, dst], []);
             traffic.reconcile(sim, &[src, dst].into_iter().collect(), false);
             let map = sim.map();
             stamp(&map, &map.roads[preview.road], &[])

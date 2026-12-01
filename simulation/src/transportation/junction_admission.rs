@@ -147,6 +147,19 @@ impl JunctionAdmission {
             .map_or(0, |clock| tick.saturating_sub(clock.eligible_since))
     }
 
+    /// Makes the crossing of `vehicle`, and the clock that stands on it, one a loaded snapshot
+    /// must refuse: the turn taken backwards, which the ring does not allow.
+    #[cfg(test)]
+    pub(crate) fn corrupt_crossing(&mut self, vehicle: VehicleID) {
+        let owner = EntryOwner::Vehicle(vehicle);
+        if let Some(crossing) = self.crossings.get_mut(&owner) {
+            crossing.backwards = true;
+        }
+        if let Some(clock) = self.waiting.get_mut(&owner) {
+            clock.crossing.backwards = true;
+        }
+    }
+
     pub(crate) fn crossing_turn(&self, turn: TurnID) -> bool {
         self.crossings
             .values()
@@ -196,24 +209,26 @@ impl JunctionAdmission {
         if self.waiting.values().any(|clock| clock.seen > tick) {
             return Err("junction admission clock is ahead of the simulation");
         }
+        // The crossings are validated first: a clock carried on a turn stands on its crossing.
         let valid_crossing = |crossing| crossing_valid(map, crossing);
+        self.crossings.retain(|&owner, crossing| {
+            valid_crossing(*crossing)
+                && actor_on_grid(world, grid, owner)
+                    .is_some_and(|actor| still_occupies(map, *crossing, &actor))
+        });
         self.waiting.retain(|&owner, clock| {
             if tick.saturating_sub(clock.seen) > 1 {
                 return false;
             }
             let Some(boundary) = clock_approach(map, world, grid, &self.crossings, owner, clock)
             else {
-                return false;
+                return self.crossings.get(&owner) == Some(&clock.crossing)
+                    && merge_pending(map, world, owner, clock.crossing);
             };
             if boundary.distance > HOLD_TOLERANCE || boundary.speed.abs() > 0.2 {
                 clock.stopped_since = None;
             }
             true
-        });
-        self.crossings.retain(|&owner, crossing| {
-            valid_crossing(*crossing)
-                && actor_on_grid(world, grid, owner)
-                    .is_some_and(|actor| still_occupies(map, *crossing, &actor))
         });
         Ok(())
     }
@@ -236,6 +251,43 @@ fn actor_on_grid<'a>(
         EntryOwner::Vehicle(_) => TransportationGroup::Vehicles,
     };
     (grid.get(actor.collider.0)?.1.group == expected).then_some(actor)
+}
+
+/// The vehicle `owner` is on its way into the ring that `crossing` names, along the turn it
+/// names, and has not yet reached the point where the turn joins the circulating lane.
+fn merge_pending(map: &Map, world: &World, owner: EntryOwner, crossing: Crossing) -> bool {
+    let EntryOwner::Vehicle(id) = owner else {
+        return false;
+    };
+    let Some(vehicle) = world.vehicles.get(id) else {
+        return false;
+    };
+    let Some(route) = vehicle.it.get_route() else {
+        return false;
+    };
+    let on_turn = TraverseKind::Turn(crossing.turn);
+    // The grant is consumed with the nose at the hold point, before the route moves on to the turn.
+    if route
+        .reversed_route
+        .last()
+        .is_some_and(|next| next.kind == on_turn)
+    {
+        return true;
+    }
+    let Some(intersection) = map.get(crossing.turn.parent) else {
+        return false;
+    };
+    let (Some(ring), Some(turn)) = (
+        intersection.roundabout_geometry(),
+        intersection.raw_turn(crossing.turn),
+    ) else {
+        return false;
+    };
+    route.cur.kind == on_turn
+        && vehicle
+            .it
+            .local_path()
+            .contains(&turn.points.as_slice()[roundabout_merge_index(turn, ring)])
 }
 
 /// The approach a wait clock records is still held by its actor. A loaded
@@ -815,6 +867,26 @@ impl JunctionFrame {
                 });
             }
         }
+        // A driver on its way into a ring keeps the age it was granted its entry at, until it
+        // has merged.
+        for (&owner, &clock) in &state.waiting {
+            if waiting.len() >= MAX_REQUESTS {
+                break;
+            }
+            if !waiting.contains_key(&owner)
+                && retained.get(&owner) == Some(&clock.crossing)
+                && merge_pending(map, world, owner, clock.crossing)
+            {
+                waiting.insert(
+                    owner,
+                    WaitClock {
+                        seen: tick,
+                        stopped_since: None,
+                        ..clock
+                    },
+                );
+            }
+        }
         state.waiting = waiting;
         state.crossings = retained;
         frame
@@ -1016,6 +1088,7 @@ impl JunctionFrame {
     /// A grant is consumed only when the user would move their nose past the hold point.
     pub(crate) fn try_enter(
         &mut self,
+        map: &Map,
         state: &mut JunctionAdmission,
         owner: EntryOwner,
         boundary: &EntryBoundary,
@@ -1044,7 +1117,13 @@ impl JunctionFrame {
             return Err(HoldReason::Conflict);
         }
         self.grants.remove(&owner);
-        state.waiting.remove(&owner);
+        // A driver that enters a ring keeps its clock until it has merged: the ring orders the
+        // drivers converging on one port by it.
+        if !matches!(owner, EntryOwner::Vehicle(_))
+            || !map.is_yield_roundabout(boundary.crossing.turn.parent)
+        {
+            state.waiting.remove(&owner);
+        }
         state.crossings.insert(owner, boundary.crossing);
         Ok(())
     }

@@ -2,7 +2,7 @@
 
 ## v0.15.0
 
-Changes since v0.14.1.
+Changes since v0.14.2.
 
 ### Added
 - **Passenger transit (P8).** Passengers transfer between bus and rail services, and rail lines can run on a schedule. Journey planning resumes across a save and a load, and rail exits stay protected.
@@ -14,14 +14,35 @@ Changes since v0.14.1.
 - **Bulldozer confirmation** is optional in the settings.
 
 ### Changed
-- Saves from v0.12.0 to v0.14.1 load. Replays recorded by v0.14.1 or earlier are discarded on load, and peers on older releases are refused (command protocol `commands.9`).
+- Saves from v0.12.0 to v0.14.2 load. Replays recorded by v0.14.2 or earlier are discarded on load, and peers on older releases are refused (command protocol `commands.9`).
 - Houses keep their saved exterior and entrance when they upgrade; the walls and roof scale between residence levels instead of being regenerated.
 - Roof generation is bounded in time and memory. A malformed wavefront returns no roof instead of stalling or unwinding, and the fallback house is a closed, correctly wound shell.
 - House placement can generate different exteriors for some lots. To play an older replay, use the version that recorded it.
 
 ### Fixed
 - Passenger saves stay loadable, headings stay finite and transit is not planned from nowhere.
-- PathPark keeps the lane-graph revision across a save and a resume, bounds edit route checks and sizes surface lot load work by how crowded the lot is.
+- PathPark bounds edit route checks and sizes surface lot load work by how crowded the lot is.
+
+## v0.14.2
+
+Changes since v0.14.1.
+
+### Changed
+- **Roundabout merges.** Drivers on converging entry lanes are ranked by how far their noses are from the hold line, not by where the centres of their bodies are, so a bus no longer loses to the cars of the other lane for being long. The driver that has waited longest goes first among those level with each other, and the clock it waited by is kept, and saved, from the hold line until it has merged. Before, the clock was dropped as the driver entered its turn and the merge fell back to vehicle IDs. On saturated rings of two lanes per arm the longest a queue head waited at its hold line before it drove onto the ring fell from 1,640 to 649 ticks (4 arms), 1,599 to 1,113 (5 arms) and 3,384 to 1,695 (7 arms), the vehicles that stood over 500 ticks from 9 to 0, 61 to 28 and 160 to 111, and the longest stop from 942 to 382, 1,298 to 1,023 and 2,643 to 1,402 (below the 2,000 of a lock).
+- The road tool holds every edit that retrims a ring to the ring's minimum radius: a link that joins the junction next to a ring, a batch of links, a road upgrade, the shallow merge of the two straight roads a link leaves at a dead end, and the removal of a road or junction beside a ring. An edit that would leave the ring smaller than the road tool builds one is refused as edits at the ring itself were in v0.14.1, and a merge that would is not made: the junction stays.
+- A road split, retrim or merge that would leave a public garage or surface lot, or a driveway with a car in it, without its entrance is refused before the map is written (a merge a batch makes at its end is left unmade). The entrances are rebased on a copy of the map first: one copy for a command, however many links it has, and charged to the command's work budget. Only the entrances on the roads the edit reaches are checked: the roads at the junctions it touches or splits, and at their neighbours, not those of every site.
+- Saves from v0.12.0 through v0.14.1 remain loadable. Recordings from v0.14.1 are discarded when opening a city, and standalone replays and multiplayer peers from earlier releases are refused.
+
+### Fixed
+- The soak measurement counted two cars queued on one straight lane as overlapping bodies when the line they stand on is not an axis. The 2.00 m overlap reported for the saturated seven-arm ring was that, two vehicles 22 m apart: the deepest overlap on that ring is 0.47 m.
+- A clock a driver carries on its ring turn no longer outlives the crossing it stands on when a save is loaded that does not allow the crossing.
+- PathPark saves preserve the lane-graph revision even when driveways are idle, so parking and road edits resume deterministically after a reload.
+
+### Known issues
+- Roundabouts fed faster than they can take cars, with two lanes on every arm, still wait long on rings of 5 to 7 arms: on a 7-arm ring of the minimum radius 111 of 448 cars stand for over 500 ticks and a queue head waits up to 1,695 ticks (none stands as long as the 2,000 ticks of a lock). The ring is fed four times faster than it takes cars; the lanes next to the platoons of the ring are the ones that wait. Four arms and fewer keep moving.
+- Roundabouts under pedestrian crowds: vehicles still queue for over 500 ticks on most ring sizes, and the walkers add to it on some. A bus passing a vehicle that creeps onto the ring sinks up to 0.77 m into it, and under one crowd of the 5-arm ring two bodies cross, as they did on the 5-, 6- and 7-arm rings in v0.14.1. What the rings do is measured over 40 runs (5 ring sizes, 2 radii, 4 crowds of 20 to 36 walkers every 3,300 to 4,300 ticks): the vehicles stopped over 500 ticks fell from 424 to 283 against v0.14.1's merge, and on every ring size are no more than v0.14.1's. A run of one ring and crowd moves by a factor of two either way with any change to the merge, so a single run says little of a ring: on 4 of the 10 single runs v0.14.1 measured (the 5-arm ring at both radii, the 6-arm at 26 m and the 7-arm at 30 m) the ring now stops more vehicles or sinks deeper, and on 3 (the 4-arm ring at 16 m, the 6-arm at 36 m and the 7-arm at 40 m) it stops fewer or sinks less. On the 5- and 7-arm rings one more crowd of the four sinks a body past 0.25 m than in v0.14.1, and on the 6-arm ring two fewer (17 runs of 40 in both). See `CROWD_BASELINE` in `p7_junction.rs` for the rings.
+- Road removal and road upgrade near a parking entrance are not staged. The edit guards refuse them beside a public, occupied or protected entrance, and a vacant private one is retired; a removal or an upgrade the guards let through is not checked against the entrances.
+- A link whose own shallow merge would leave a public garage or occupied driveway without its entrance is refused with the link; the merge alone is not left unmade for a single link as it is for a batch.
 
 ## v0.14.1
 

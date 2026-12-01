@@ -371,23 +371,22 @@ fn path_crossing(
     None
 }
 
-/// Which of the drivers converging on one port goes first: the ones waiting at
-/// their hold line, the one that has waited longest among those, then the others by
-/// how close they are to the port, and the older vehicle when those tie.
-fn merge_order(
-    entry: &RingEntry,
-    id: VehicleID,
-) -> (
-    bool,
-    ordered_float::OrderedFloat<f32>,
-    std::cmp::Reverse<u64>,
-    VehicleID,
-) {
+/// Which of the drivers converging on one port goes first: the ones waiting at their hold
+/// line, then the others by how far their noses are from it, in steps of `MERGE_LEVEL`. Among
+/// those level with each other the one that has waited longest goes first, and the older
+/// vehicle when those tie. A driver is ranked by its nose, not by the centre of its body: a
+/// bus that stands level with a car has not waited less for being longer, and a long vehicle
+/// held behind the cars of the other lane would never be reached.
+fn merge_order(entry: &RingEntry, id: VehicleID) -> (bool, u32, std::cmp::Reverse<u64>, VehicleID) {
     let waiting = entry.distance_to_hold <= MERGE_WAITING;
     (
         !waiting,
-        ordered_float::OrderedFloat(if waiting { 0.0 } else { entry.distance_to_port }),
-        std::cmp::Reverse(if waiting { entry.waited } else { 0 }),
+        if waiting {
+            0
+        } else {
+            (entry.distance_to_hold / MERGE_LEVEL) as u32
+        },
+        std::cmp::Reverse(entry.waited),
         id,
     )
 }
@@ -1566,6 +1565,9 @@ fn ring_edge(radius: f32) -> f32 {
 const RING_HOLD_LINE: f32 = 4.6;
 // A driver this close to its hold line is waiting at it.
 const MERGE_WAITING: f32 = 0.5;
+// Noses this close to each other's distance from the hold line are level: the driver that has
+// waited longer goes first.
+const MERGE_LEVEL: f32 = 0.75;
 // A ring driver this slow is standing.
 const RING_STANDING: f32 = 1.0;
 // How far ahead of a ring driver the traffic that can hold it up is looked for.
@@ -2619,8 +2621,8 @@ fn waiting_entry(distance_to_hold: f32, distance_to_port: f32, waited: u64) -> R
     }
 }
 
-// Drivers stopped at their hold lines on converging entry lanes go in the order
-// they began to wait, not in the order of their ids; equal waits fall back to the id.
+// Drivers at their hold lines on converging entry lanes go in the order they began to wait,
+// not in the order of their ids; equal waits fall back to the id.
 #[cfg(test)]
 #[test]
 fn stopped_entrants_merge_in_the_order_they_began_to_wait() {
@@ -2638,4 +2640,23 @@ fn stopped_entrants_merge_in_the_order_they_began_to_wait() {
     // A driver still on its way in goes after every one that is waiting, however long.
     let moving = waiting_entry(5.0, 9.0, 0);
     assert!(merge_order(&short, high) < merge_order(&moving, low));
+}
+
+// Drivers are ranked by their noses: a bus level with a car at the hold line, whose body is
+// centred further from the port, has the same rank, and the one that waited longer goes first.
+#[cfg(test)]
+#[test]
+fn a_long_vehicle_level_with_a_car_is_not_ranked_behind_it() {
+    let id = |n: u64| VehicleID::from(slotmapd::KeyData::from_ffi((1 << 32) | n));
+    let (car, bus) = (id(1), id(2));
+    // Both noses are 2 m from the line; the bus is centred 2.25 m further from the port.
+    let car_entry = waiting_entry(2.0, 4.0, 10);
+    let bus_entry = waiting_entry(2.0, 6.25, 500);
+    assert!(merge_order(&bus_entry, bus) < merge_order(&car_entry, car));
+    // The car that has waited as long goes first on its id, the length of the bus no matter.
+    let equal = waiting_entry(2.0, 6.25, 10);
+    assert!(merge_order(&car_entry, car) < merge_order(&equal, bus));
+    // A nose that is a step nearer the line goes first, whoever has waited longer.
+    let nearer = waiting_entry(1.0, 3.0, 0);
+    assert!(merge_order(&nearer, bus) < merge_order(&bus_entry, car));
 }

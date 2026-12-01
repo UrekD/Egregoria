@@ -156,7 +156,7 @@ mod pathpark {
         road_edit::{stamp, RoadEditStamp},
         ConnectionEndpoint, ConnectionError, IntersectionID, JunctionRules, LaneID, Map,
         PreparedTopologyEdit, ProjectFilter, ProjectKind, Road, RoadID, SmallRoadPreset, TurnID,
-        WaterTopologyWork, ROAD_Z_OFFSET,
+        WaterEditError, WaterTopologyWork, ROAD_Z_OFFSET,
     };
     use geom::{vec2, PolyLine3, Segment, Vec2, Vec3};
     use serde::{Deserialize, Serialize};
@@ -213,12 +213,14 @@ mod pathpark {
     }
 
     /// A footpath, or the stretches of one that crosses carriageways at `mids`.
+    #[derive(Clone)]
     pub(crate) struct PreparedWalkingPath {
         legs: Vec<PathLeg>,
         mids: Vec<ConnectionEndpoint>,
         rules: Vec<SplitRules>,
     }
 
+    #[derive(Clone)]
     struct PathLeg {
         from: ConnectionEndpoint,
         to: ConnectionEndpoint,
@@ -259,6 +261,7 @@ mod pathpark {
     /// The most carriageways one footpath may cross: a dual carriageway and a bit more.
     const MAX_PATH_CROSSINGS: usize = 3;
 
+    #[derive(Clone)]
     struct SplitRules {
         road: RoadID,
         joint: IntersectionID,
@@ -1114,6 +1117,35 @@ mod pathpark {
                 })
                 .collect();
             roads.into_iter()
+        }
+
+        /// The roads the path can split or retrim.
+        pub(crate) fn reach(
+            &self,
+            map: &Map,
+            remaining: &mut usize,
+        ) -> Result<BTreeSet<RoadID>, WaterEditError> {
+            let mut reach = BTreeSet::new();
+            for leg in &self.legs {
+                reach.extend(map.retrim_reach([leg.from, leg.to], remaining)?);
+            }
+            Ok(reach)
+        }
+
+        /// This path prepared on `map`, a copy of the one it was prepared on. The later
+        /// stretches of a crossing are rebased by the commit, as they are on the live map.
+        pub(crate) fn staged_on(&self, map: &Map) -> Self {
+            Self {
+                legs: self
+                    .legs
+                    .iter()
+                    .map(|leg| PathLeg {
+                        topology: leg.topology.staged_on(map),
+                        ..leg.clone()
+                    })
+                    .collect(),
+                ..self.clone()
+            }
         }
 
         pub(crate) fn positions(&self) -> (Vec3, Vec3) {

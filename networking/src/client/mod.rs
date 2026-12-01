@@ -425,6 +425,8 @@ fn release_rejects_legacy_handshakes() {
         "0.13.0+commands.2",
         "0.13.1+commands.2",
         "0.14.0+commands.7",
+        "0.14.1+commands.7",
+        "0.14.2+commands.7",
     ] {
         assert_legacy_handshake_rejected(identity);
     }

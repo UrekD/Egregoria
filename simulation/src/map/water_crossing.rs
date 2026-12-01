@@ -246,6 +246,7 @@ impl<'a> CrossingWork<'a> {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct PreparedTopologyEdit {
     revision: (u64, u64, u64, u64, usize),
     pub(crate) profile: PolyLine3,
@@ -261,11 +262,13 @@ pub(crate) struct PreparedTopologyEdit {
     merge_lot_allowances: [usize; 2],
 }
 
+#[derive(Clone)]
 pub(crate) struct PreparedWalkingTopology {
     pub(crate) sides: [Option<crate::map::RoadSide>; 2],
     pub(crate) approaches: Vec<PreparedApproach>,
 }
 
+#[derive(Clone)]
 pub(crate) struct PreparedApproach {
     pub(crate) road: RoadID,
     pub(crate) child: Option<usize>,
@@ -285,6 +288,15 @@ impl PreparedTopologyEdit {
     /// The second half of a staged edit is prepared against the map its first half leaves.
     pub(crate) fn rebase(&mut self, map: &Map) {
         self.revision = topology_revision(map);
+    }
+
+    /// This edit prepared on `map`, for the copy of it that stages the edit: the copy is the
+    /// same topology under an identity of its own.
+    pub(crate) fn staged_on(&self, map: &Map) -> Self {
+        Self {
+            revision: topology_revision(map),
+            ..self.clone()
+        }
     }
 }
 
@@ -2475,6 +2487,7 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
             }
             trial.lot_sources.insert(id, lot_sources);
             let outlines = trial.validate_land()?;
+            trial.check_ring_minimum()?;
             let validation = if trial.map.environment().strict_water_siting() {
                 trial.validate()?
             } else {
@@ -2523,13 +2536,13 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
     /// Whether the junction `id` or a road's far end is a ring that works on the live map.
     fn touches_ring(&mut self, id: IntersectionID) -> Result<bool, ConnectionError> {
         self.ensure_arms(id)?;
+        // The far end of a road is a shell until its arms are loaded: the live ring says.
         let works = |graph: &Self, id: IntersectionID| {
-            graph.junctions[id].is_roundabout()
-                && graph
-                    .live_junctions
-                    .get(&id)
-                    .and_then(|&live| graph.map.intersections.get(live))
-                    .is_some_and(|live| live.roundabout_geometry().is_some())
+            graph
+                .live_junctions
+                .get(&id)
+                .and_then(|&live| graph.map.intersections.get(live))
+                .is_some_and(|live| live.roundabout_geometry().is_some())
         };
         if works(self, id) {
             return Ok(true);
@@ -2835,6 +2848,7 @@ pub(crate) fn prepare_road_replacement(
     graph.invalidate(to)?;
     graph.reserve_lot_clearance(local, 0)?;
     graph.validate_land()?;
+    graph.check_ring_minimum()?;
     let (wet, junctions) = graph.validate()?;
     for id in &graph.changed_roads {
         graph
@@ -3135,10 +3149,12 @@ pub(crate) fn prepare_merge(
     graph.remove_road(first);
     graph.remove_road(second);
     let merged = graph.add_road(src, dst, profile.clone(), pattern, elevated, 0)?;
-    if check_water || map.land_ownership().is_tiled() {
+    let at_ring = graph.touches_ring(src)? || graph.touches_ring(dst)?;
+    if check_water || map.land_ownership().is_tiled() || at_ring {
         graph.invalidate(src)?;
         graph.invalidate(dst)?;
         graph.validate_land()?;
+        graph.check_ring_minimum()?;
         if check_water {
             graph.validate()?;
         }
@@ -3321,6 +3337,7 @@ pub(crate) fn prepare_road_removal(
         graph.validate_removed_junction(dst)?;
     }
     graph.validate_land()?;
+    graph.check_ring_minimum()?;
     if map.environment().strict_water_siting() {
         graph.validate()?;
     }
@@ -3350,6 +3367,7 @@ pub(crate) fn prepare_junction_removal(
     }
     graph.changed_junctions.remove(&junction);
     graph.validate_land()?;
+    graph.check_ring_minimum()?;
     if map.environment().strict_water_siting() {
         graph.validate()?;
     }

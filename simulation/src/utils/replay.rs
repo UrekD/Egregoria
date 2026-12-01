@@ -1084,7 +1084,7 @@ fn hotfix_release_rejects_old_replays_and_loads_their_snapshots() {
 #[cfg(test)]
 #[test]
 fn pre_passenger_snapshot_of_the_stock_releases_discards_their_recording() {
-    for release in [crate::PRE_PASSENGER_VERSION, crate::PRE_PASSENGER_PATCH_VERSION] {
+    for release in [crate::PRE_PASSENGER_VERSION, "0.14.1", "0.14.2"] {
         pre_passenger_snapshot_discards_its_recording(release);
     }
 }
@@ -1103,10 +1103,13 @@ fn pre_passenger_snapshot_discards_its_recording(release: &str) {
     prior.push(Tick(INITIAL_TICK), WorldCommand::MapLoadParis);
     let revision = SnapshotRevision::new(1);
     let bytes = ReplayJson::encode_sidecar(&prior, revision).unwrap();
-    assert!(matches!(
-        ReplayJson::decode_sidecar(&bytes, Some(revision)),
-        Err(SaveLoadError::IncompatibleReplay { version }) if version == prior.version
-    ));
+    assert!(
+        matches!(
+            ReplayJson::decode_sidecar(&bytes, Some(revision)),
+            Err(SaveLoadError::IncompatibleReplay { version }) if version == prior.version
+        ),
+        "standalone replay from v{release} should be refused"
+    );
     let header = crate::RegistrySlotSnapshotHeader {
         slot: crate::SlotSnapshotHeader {
             magic: crate::REGISTRY_SLOT_MAGIC,

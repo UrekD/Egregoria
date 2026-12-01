@@ -326,8 +326,21 @@ impl Default for Map {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times a map was copied on this thread.
+#[cfg(test)]
+pub(crate) fn map_clones() -> usize {
+    CLONES.with(std::cell::Cell::get)
+}
+
 impl Clone for Map {
     fn clone(&self) -> Self {
+        #[cfg(test)]
+        CLONES.with(|clones| clones.set(clones.get() + 1));
         let mut spatial_map = SpatialMap::default();
         for building in self.buildings.values() {
             spatial_map.insert(building);
@@ -1279,7 +1292,14 @@ impl Map {
                 }
             }
         }
-        if self.environment.strict_water_siting() || self.land_ownership.is_tiled() {
+        if self.environment.strict_water_siting()
+            || self.land_ownership.is_tiled()
+            || self.intersections[src].roads.iter().any(|&road| {
+                self.get(road).is_some_and(|road| {
+                    self.beside_working_ring(road.src) || self.beside_working_ring(road.dst)
+                })
+            })
+        {
             super::prepare_junction_removal(self, src, &mut WaterTopologyWork::new().geometry())?;
         }
         Ok(())
@@ -1795,17 +1815,7 @@ impl Map {
         } else {
             // Nothing else is staged on an unrestricted map, but a ring that takes the
             // edit must still be one afterwards: stage the edit to see what is left of it.
-            let at_ring = |endpoint: ConnectionEndpoint| match endpoint.kind {
-                ProjectKind::Intersection(id) => vec![id],
-                ProjectKind::Road(id) => self
-                    .get(id)
-                    .map_or_else(Vec::new, |road| vec![road.src, road.dst]),
-                _ => Vec::new(),
-            };
-            if [from, to].into_iter().flat_map(at_ring).any(|id| {
-                self.get(id)
-                    .is_some_and(|junction| junction.roundabout_geometry().is_some())
-            }) {
+            if self.touches_working_ring([from, to]) {
                 self.prepare_resolved_connection_inner(
                     from,
                     to,
@@ -1818,6 +1828,122 @@ impl Map {
             None
         };
         Ok((from, to, prepared))
+    }
+
+    /// The roads an edit at these endpoints can split, retrim or remove: a road it splits, and
+    /// the roads at the junctions it joins or splits one into, and at their neighbours. A
+    /// junction an edit invalidates re-clips its roads, and an imported map re-clips the roads
+    /// of its neighbours as well.
+    pub(crate) fn retrim_reach(
+        &self,
+        endpoints: [ConnectionEndpoint; 2],
+        remaining: &mut usize,
+    ) -> Result<BTreeSet<RoadID>, WaterEditError> {
+        let mut junctions = BTreeSet::new();
+        let mut roads = BTreeSet::new();
+        for endpoint in endpoints {
+            match endpoint.kind {
+                ProjectKind::Intersection(id) => {
+                    junctions.insert(id);
+                }
+                ProjectKind::Road(id) => {
+                    roads.insert(id);
+                    if let Some(road) = self.get(id) {
+                        junctions.extend([road.src, road.dst]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.reach_around(junctions, roads, remaining)
+    }
+
+    /// The roads the merge of the two roads at `junction` can remove or retrim, if it is one
+    /// the commit of an edit merges: the two roads, and those around the junctions they join.
+    pub(crate) fn merge_reach(
+        &self,
+        junction: IntersectionID,
+        remaining: &mut usize,
+    ) -> Result<Option<BTreeSet<RoadID>>, WaterEditError> {
+        let Some([first, second]) = self.get(junction).map(|joint| joint.roads.as_slice()) else {
+            return Ok(None);
+        };
+        let (first, second) = (*first, *second);
+        let (Some(a), Some(b)) = (self.get(first), self.get(second)) else {
+            return Ok(None);
+        };
+        if a.dir_from(junction).dot(b.dir_from(junction)) >= -0.9 {
+            return Ok(None);
+        }
+        let ends = [a.other_end(junction), b.other_end(junction)]
+            .into_iter()
+            .flatten();
+        self.reach_around(ends.collect(), BTreeSet::from([first, second]), remaining)
+            .map(Some)
+    }
+
+    fn reach_around(
+        &self,
+        mut junctions: BTreeSet<IntersectionID>,
+        mut roads: BTreeSet<RoadID>,
+        remaining: &mut usize,
+    ) -> Result<BTreeSet<RoadID>, WaterEditError> {
+        for id in junctions.clone() {
+            if let Some(joint) = self.get(id) {
+                spend_water_work(remaining, 1 + joint.roads.len())?;
+                for &road in &joint.roads {
+                    junctions.extend(self.get(road).and_then(|road| road.other_end(id)));
+                }
+            }
+        }
+        for joint in junctions.into_iter().filter_map(|id| self.get(id)) {
+            spend_water_work(remaining, 1 + joint.roads.len())?;
+            roads.extend(joint.roads.iter().copied());
+        }
+        Ok(roads)
+    }
+
+    /// What a copy of the map made to stage an edit costs, in the units of the edit budgets:
+    /// the objects that are copied.
+    pub(crate) fn stage_cost(&self) -> usize {
+        self.roads
+            .len()
+            .saturating_add(self.lanes.len())
+            .saturating_add(self.intersections.len())
+            .saturating_add(self.buildings.len())
+            .saturating_add(self.lots.len())
+    }
+
+    /// Whether the junction is a ring that works, or a junction a road away from one, whose
+    /// arms share a short road with the ring's.
+    pub(super) fn beside_working_ring(&self, id: IntersectionID) -> bool {
+        let works = |id: IntersectionID| {
+            self.get(id)
+                .is_some_and(|junction| junction.roundabout_geometry().is_some())
+        };
+        works(id)
+            || self.get(id).is_some_and(|junction| {
+                junction.roads.iter().any(|&road| {
+                    self.get(road)
+                        .and_then(|road| road.other_end(id))
+                        .is_some_and(works)
+                })
+            })
+    }
+
+    /// Whether an edit at these endpoints can retrim a ring that works: the ring itself, or
+    /// a junction a road away from it, whose arms share a short road with the ring's.
+    fn touches_working_ring(&self, endpoints: [ConnectionEndpoint; 2]) -> bool {
+        endpoints.into_iter().any(|endpoint| match endpoint.kind {
+            ProjectKind::Intersection(id) => self.beside_working_ring(id),
+            ProjectKind::Road(id) => self.get(id).is_some_and(|road| {
+                [road.src, road.dst].into_iter().any(|end| {
+                    self.get(end)
+                        .is_some_and(|junction| junction.roundabout_geometry().is_some())
+                })
+            }),
+            _ => false,
+        })
     }
 
     pub(crate) fn prepare_resolved_connection(
@@ -2252,6 +2378,17 @@ impl Map {
             )?
             .1
         } else {
+            // The same holds for a bulk link: the ring beside it is staged before the write.
+            if prepared.is_none() && self.touches_working_ring([from, to]) {
+                self.prepare_resolved_connection_inner(
+                    from,
+                    to,
+                    interpoint,
+                    pattern,
+                    false,
+                    &mut WaterTopologyWork::new(),
+                )?;
+            }
             prepared
         };
         let connection_segment = match interpoint {
@@ -3295,7 +3432,11 @@ impl Map {
             self.check_junction_topology_edit(road.src)?;
             self.check_junction_topology_edit(road.dst)?;
         }
-        if self.environment.strict_water_siting() || self.land_ownership.is_tiled() {
+        if self.environment.strict_water_siting()
+            || self.land_ownership.is_tiled()
+            || self.beside_working_ring(road.src)
+            || self.beside_working_ring(road.dst)
+        {
             super::prepare_road_removal(self, road_id, &mut WaterTopologyWork::new().geometry())?;
         }
         Ok(())
@@ -4081,13 +4222,21 @@ impl Map {
 
         let check_water = self.environment.strict_water_siting();
         let mut frontage_work = prepared_frontage.unwrap_or_default();
+        // The merged road replaces two roads at the ends: a ring there must still be one.
+        let at_ring =
+            self.beside_working_ring(r1_extremity) || self.beside_working_ring(r2_extremity);
         if prepared_frontage.is_none()
-            && (self.land_ownership.is_tiled() || check_water || work.is_some())
+            && (self.land_ownership.is_tiled() || check_water || work.is_some() || at_ring)
         {
             if self.intersections[same_inter].roads.len() != 2 {
                 return Ok(None);
             }
-            let work = work.ok_or(ConnectionError::WorkLimit)?;
+            let mut local = WaterTopologyWork::new();
+            let work = match work {
+                Some(work) => work,
+                None if at_ring && !self.land_ownership.is_tiled() && !check_water => &mut local,
+                None => return Err(ConnectionError::WorkLimit),
+            };
             frontage_work = super::prepare_merge(
                 self,
                 road1,
@@ -4921,6 +5070,7 @@ impl Map {
 const MAX_WET_LINK_LANES: usize = 32;
 const MAX_WATER_PROFILE_SAMPLES: usize = 65_536;
 
+#[derive(Clone)]
 pub(crate) struct WaterTopologyWork {
     pub(crate) remaining: usize,
     pub(crate) road_preview: bool,
