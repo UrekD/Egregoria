@@ -1,4 +1,6 @@
-use crate::map::building_parking::{GarageKind, ParkingLayout, SurfaceLotDraft};
+use crate::map::building_parking::{
+    spend_parking_work, GarageKind, ParkingLayout, ParkingRebase, SurfaceLotDraft,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -649,78 +651,31 @@ impl ActionPreview {
     }
 }
 
-/// Parking entrances follow the roads a new connection splits, retrims or merges: `reach` are
-/// the roads it can have changed, taken before it was made.
-fn reanchor_parking(sim: &Simulation, reach: &BTreeSet<RoadID>) {
-    let mut traffic = sim.write::<crate::transportation::DrivewayTraffic>();
-    if traffic.properties.is_empty() || reach.is_empty() {
-        return;
+/// Parking entrances follow the roads a new connection splits, retrims or merges.
+fn reanchor_parking(sim: &Simulation, map: &mut Map, rebase: Option<ParkingRebase>) {
+    if let Some(rebase) = rebase {
+        sim.write::<crate::transportation::DrivewayTraffic>()
+            .properties
+            .reanchor(map, rebase, &mut sim.write::<ParkingManagement>());
     }
-    traffic.properties.reanchor(
-        &mut sim.map_mut(),
-        reach,
-        &mut sim.write::<ParkingManagement>(),
-    );
 }
 
-/// What a merge staged on the copy of the map comes to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StagedMerge {
-    /// Nothing hangs on the roads it reaches: it is made as it would be anyway.
-    Unstaged,
-    /// The copy made it, or did not, and every entrance follows: the live map does the same.
-    Holds,
-    /// Public or occupied parking would be left without its entrance: the junction stays.
-    Strands,
-}
-
-/// An edit that splits, retrims or merges the roads of parking entrances is made on a copy of
-/// the map first, and is refused, with the map as it was, if public or occupied parking would
-/// be left without its entrance. A command keeps one copy for all its edits, with the ones
-/// it accepted made on it as well, so a batch of any length copies the map once; it is copied
-/// again, and charged again, only after an edit was refused on it. Work is charged to
-/// `budget`: the objects of each copy, and the roads each edit reaches.
+/// A command stages its parking-sensitive edits on one map copy. After a refused edit,
+/// the next candidate starts from the live map and pays for a new copy. The accepted
+/// rebase is kept until the live edits finish.
+#[derive(Default)]
 struct ParkingStage {
     twin: Option<Map>,
-    /// The roads the accepted edits can have removed or retrimmed: what the entrances are
-    /// rebased on, which also covers the entrances of earlier edits not yet rebased.
     reach: BTreeSet<RoadID>,
-    budget: usize,
-    spent: usize,
+    rebase: Option<ParkingRebase>,
 }
 
 impl ParkingStage {
-    fn new(budget: usize) -> Self {
-        Self {
-            twin: None,
-            reach: BTreeSet::new(),
-            budget,
-            spent: 0,
+    fn accept(&mut self, reach: BTreeSet<RoadID>, rebase: Option<ParkingRebase>) {
+        self.reach.extend(reach);
+        if rebase.is_some() {
+            self.rebase = rebase;
         }
-    }
-
-    fn charge(&mut self, units: usize) -> Result<(), Rejection> {
-        match self.spent.checked_add(units) {
-            Some(spent) if spent <= self.budget => {
-                self.spent = spent;
-                Ok(())
-            }
-            _ => Err(Rejection::RoadWorkLimit),
-        }
-    }
-
-    /// The copy of `live` that has the accepted edits made on it.
-    fn copy(&mut self, live: &Map) -> Result<Map, Rejection> {
-        if let Some(twin) = self.twin.take() {
-            return Ok(twin);
-        }
-        self.charge(live.stage_cost())?;
-        Ok(live.clone())
-    }
-
-    /// The edit that follows has been made on the live map, or has not: the copy follows it.
-    fn accept(&mut self, reach: &BTreeSet<RoadID>) {
-        self.reach.extend(reach.iter().copied());
     }
 
     /// The live map did not take what the copy took.
@@ -728,86 +683,64 @@ impl ParkingStage {
         self.twin = None;
     }
 
-    /// Makes `edit` on the copy before it is made on `live`, whose roads `reach` it can have
-    /// changed. `None` if it need not be staged: no entrance hangs on `reach` and no copy was
-    /// made yet that has to follow the live map.
+    /// Returns the rebase to install if the live edit succeeds. No copy is needed
+    /// until a candidate reaches parking. Once made, the copy follows later edits.
     fn stage<T>(
         &mut self,
-        traffic: &crate::transportation::DrivewayTraffic,
-        parking: &ParkingManagement,
+        sim: &Simulation,
         live: &Map,
         reach: &BTreeSet<RoadID>,
-        edit: impl FnOnce(&mut Map) -> Result<T, crate::map::ConnectionError>,
-    ) -> Result<Option<T>, Rejection> {
+        remaining: &mut usize,
+        edit: impl FnOnce(&mut Map, &mut usize) -> Result<T, Rejection>,
+    ) -> Result<Option<(T, ParkingRebase)>, Rejection> {
+        let traffic = sim.read::<crate::transportation::DrivewayTraffic>();
         if traffic.properties.is_empty() {
             return Ok(None);
         }
-        // The entrances the accepted edits reached have not followed them yet: they stand
-        // or fall with this edit as well.
+        // Earlier live edits have not rebased their entrances yet. Charge for scanning
+        // their reach even when the new edit reaches no entrance.
+        spend_parking_work(remaining, self.reach.len().saturating_add(reach.len()))?;
         let all: BTreeSet<_> = self.reach.union(reach).copied().collect();
-        let touches = traffic.properties.touches_roads(&all);
-        if !(touches || self.twin.is_some()) {
+        if self.twin.is_none() && !traffic.properties.touches_roads(&all) {
             return Ok(None);
         }
-        self.charge(reach.len())?;
-        let mut twin = self.copy(live)?;
-        let made = edit(&mut twin).map_err(Rejection::water_connection_error)?;
-        if touches && !traffic.properties.rebase_holds(&mut twin, &all, parking) {
-            return Err(Rejection::ParkingEntranceTooClose);
-        }
+        let mut twin = if let Some(twin) = self.twin.take() {
+            twin
+        } else {
+            spend_parking_work(remaining, live.stage_cost())?;
+            live.clone()
+        };
+        let made = edit(&mut twin, remaining)?;
+        let rebase = traffic.properties.prepare_rebase(
+            &mut twin,
+            &all,
+            &sim.read::<ParkingManagement>(),
+            remaining,
+        )?;
         self.twin = Some(twin);
-        Ok(Some(made))
-    }
-
-    /// `merge` on the copy, which says whether it merged the junction.
-    fn stage_merge(
-        &mut self,
-        traffic: &crate::transportation::DrivewayTraffic,
-        parking: &ParkingManagement,
-        live: &Map,
-        reach: &BTreeSet<RoadID>,
-        merge: impl FnOnce(&mut Map) -> Result<bool, crate::map::ConnectionError>,
-    ) -> StagedMerge {
-        match self.stage(traffic, parking, live, reach, merge) {
-            Ok(None) => StagedMerge::Unstaged,
-            Ok(Some(_)) => StagedMerge::Holds,
-            Err(Rejection::ParkingEntranceTooClose | Rejection::RoadWorkLimit) => {
-                StagedMerge::Strands
-            }
-            // The merge is refused on the copy as it is on the live map.
-            Err(_) => StagedMerge::Holds,
-        }
+        Ok(Some((made, rebase)))
     }
 }
 
-/// The roads an edit can change, if parking entrances hang on any of them to follow it.
-fn parking_reach(
-    sim: &Simulation,
-    reach: impl FnOnce(&Map) -> BTreeSet<RoadID>,
-) -> BTreeSet<RoadID> {
-    let traffic = sim.read::<crate::transportation::DrivewayTraffic>();
-    if traffic.properties.is_empty() {
-        BTreeSet::new()
-    } else {
-        reach(&sim.map())
-    }
-}
-
-/// Stages the one edit of a command on a copy of the map: see `ParkingStage`.
+/// Stages a single edit using the work left after its geometry was prepared.
 fn stage_single(
     sim: &Simulation,
-    reach: &BTreeSet<RoadID>,
-    edit: impl FnOnce(&mut Map) -> Result<(), crate::map::ConnectionError>,
-) -> Result<(), Rejection> {
-    ParkingStage::new(MAX_WATER_BATCH_WORK)
-        .stage(
-            &sim.read::<crate::transportation::DrivewayTraffic>(),
-            &sim.read::<ParkingManagement>(),
-            &sim.map(),
-            reach,
-            edit,
-        )
-        .map(|_| ())
+    remaining: &mut usize,
+    reach: impl FnOnce(&Map, &mut usize) -> Result<BTreeSet<RoadID>, WaterEditError>,
+    edit: impl FnOnce(&mut Map, &mut usize) -> Result<(), Rejection>,
+) -> Result<Option<ParkingRebase>, Rejection> {
+    if sim
+        .read::<crate::transportation::DrivewayTraffic>()
+        .properties
+        .is_empty()
+    {
+        return Ok(None);
+    }
+    let map = sim.map();
+    let reach = reach(&map, remaining).map_err(|_| Rejection::RoadWorkLimit)?;
+    ParkingStage::default()
+        .stage(sim, &map, &reach, remaining, edit)
+        .map(|staged| staged.map(|((), rebase)| rebase))
 }
 
 pub(crate) enum PreparedAction<'a> {
@@ -820,10 +753,12 @@ pub(crate) enum PreparedAction<'a> {
         pattern: &'a LanePattern,
         topology: Option<crate::map::PreparedTopologyEdit>,
         work: Option<WaterTopologyWork>,
+        replay_work: usize,
         cost: Money,
     },
     WalkingPath {
         path: crate::map::PreparedWalkingPath,
+        replay_work: usize,
         cost: Money,
     },
     SpecialBuilding(crate::map::PreparedSpecialBuilding, Option<Box<FireApronPreview>>, Money),
@@ -840,7 +775,12 @@ pub(crate) enum PreparedAction<'a> {
 }
 
 impl PreparedAction<'_> {
-    fn commit(self, sim: &mut Simulation, construction: BudgetCategory) -> Result<(), Rejection> {
+    fn commit(
+        self,
+        sim: &mut Simulation,
+        construction: BudgetCategory,
+        budget: &mut PrepareBudget,
+    ) -> Result<(), Rejection> {
         match self {
             Self::Purchase(purchase, frontage) => {
                 sim.map_mut().buy_prepared_tile(purchase.tile);
@@ -855,44 +795,49 @@ impl PreparedAction<'_> {
                 pattern,
                 topology,
                 mut work,
+                replay_work,
                 cost,
             } => {
-                let reach = parking_reach(sim, |map| map.retrim_reach([from, to]));
-                stage_single(sim, &reach, |twin| {
-                    // The copy is made as the commit makes it: the same preparation, the same
-                    // budget, the same merges.
-                    let topology = topology.as_ref().map(|edit| edit.staged_on(twin));
-                    twin.make_resolved_connection(
-                        from,
-                        to,
-                        elbow,
-                        pattern,
-                        topology,
-                        work.clone().as_mut(),
-                    )
-                    .map(|_| ())
-                })?;
+                let rebase = stage_single(
+                    sim,
+                    &mut budget.remaining,
+                    |map, remaining| map.retrim_reach([from, to], remaining),
+                    |twin, remaining| {
+                        spend_parking_work(remaining, replay_work)?;
+                        let topology = topology.as_ref().map(|edit| edit.staged_on(twin));
+                        twin.make_resolved_connection(from, to, elbow, pattern, topology, None)
+                            .map(|_| ())
+                            .map_err(Rejection::water_connection_error)
+                    },
+                )?;
                 sim.map_mut()
                     .make_resolved_connection(from, to, elbow, pattern, topology, work.as_mut())
                     .map_err(Rejection::water_connection_error)?;
-                reanchor_parking(sim, &reach);
+                reanchor_parking(sim, &mut sim.map_mut(), rebase);
                 WorldCommand::charge_construction(sim, cost, construction);
             }
             Self::WalkingPath {
                 path: prepared,
+                replay_work,
                 cost,
             } => {
-                let reach = parking_reach(sim, |map| prepared.reach(map));
-                stage_single(sim, &reach, |twin| {
-                    twin.commit_walking_path(prepared.staged_on(twin))
-                        .map(|_| ())
-                })?;
+                let rebase = stage_single(
+                    sim,
+                    &mut budget.remaining,
+                    |map, remaining| prepared.reach(map, remaining),
+                    |twin, remaining| {
+                        spend_parking_work(remaining, replay_work)?;
+                        twin.commit_walking_path(prepared.staged_on(twin))
+                            .map(|_| ())
+                            .map_err(Rejection::water_connection_error)
+                    },
+                )?;
                 let connected = sim
                     .map_mut()
                     .commit_walking_path(prepared)
                     .map_err(Rejection::water_connection_error)?;
                 let road = connected.road;
-                reanchor_parking(sim, &reach);
+                reanchor_parking(sim, &mut sim.map_mut(), rebase);
                 WorldCommand::charge_construction(sim, cost, construction);
                 let mut outcomes = sim.write::<CommandOutcomes>();
                 let index = outcomes.command_ranges.len();
@@ -1541,7 +1486,7 @@ impl WorldCommand {
                     PreparedAction::Purchase(purchase, _) => Some(*purchase),
                     _ => None,
                 };
-                prepared.commit(sim, construction)?;
+                prepared.commit(sim, construction, water)?;
                 if let Some(purchase) = purchase {
                     let mut outcomes = sim.write::<CommandOutcomes>();
                     let index = outcomes.command_ranges.len();
@@ -2743,6 +2688,7 @@ impl WorldCommand {
                     sim.read::<crate::transportation::junction_admission::JunctionAdmission>();
                 let mut work = WaterTopologyWork::new();
                 work.remaining = budget.remaining;
+                let before_geometry = work.remaining;
                 let prepared =
                     map.prepare_walking_path(*from, *to, *control, &admission, &mut work);
                 budget.remaining = work.remaining;
@@ -2783,6 +2729,7 @@ impl WorldCommand {
                 let cost = Self::affordable_cost(sim, Government::connection_cost(a, b, &pattern))?;
                 return Ok(PreparedAction::WalkingPath {
                     path: prepared,
+                    replay_work: before_geometry - work.remaining,
                     cost,
                 });
             }
@@ -2798,7 +2745,12 @@ impl WorldCommand {
                 let map = sim.map();
                 let shared_topology = map.land_ownership().is_tiled()
                     || budget.shared_topology
-                    || map.checks_rail_sweeps(pat);
+                    || map.checks_rail_sweeps(pat)
+                    || !sim
+                        .read::<crate::transportation::DrivewayTraffic>()
+                        .properties
+                        .is_empty();
+                let before_geometry = budget.remaining;
                 let mut work = (shared_topology || map.needs_topology_preparation())
                     .then(WaterTopologyWork::new);
                 if let Some(work) = &mut work {
@@ -2822,6 +2774,7 @@ impl WorldCommand {
                     pattern: pat,
                     topology,
                     work,
+                    replay_work: before_geometry - budget.remaining,
                     cost,
                 });
             }
@@ -2984,7 +2937,12 @@ impl WorldCommand {
             return Err(Rejection::InvalidConnection);
         }
         let mut map = sim.map_mut();
+        let parking_present = !sim
+            .read::<crate::transportation::DrivewayTraffic>()
+            .properties
+            .is_empty();
         let shared_topology = tiled
+            || parking_present
             || batch.shared_topology
             || links
                 .iter()
@@ -3003,17 +2961,7 @@ impl WorldCommand {
         let mut junctions = BTreeSet::new();
         let mut splits = BTreeMap::new();
         let mut connected_any = false;
-        let parking_present = !sim
-            .read::<crate::transportation::DrivewayTraffic>()
-            .properties
-            .is_empty();
-        let mut stage = ParkingStage::new(if shared_topology {
-            water_work
-                .as_ref()
-                .map_or(batch.remaining, |work| work.remaining)
-        } else {
-            batch.remaining
-        });
+        let mut stage = ParkingStage::default();
         let mut details = vec![Err(Rejection::WaterWorkLimit); links.len()];
         let mut record_link = |index: usize, result: Result<RoadID, Rejection>| {
             details[index] = result;
@@ -3023,6 +2971,7 @@ impl WorldCommand {
             );
         };
         for (index, &(from, to, interpoint, ref pat)) in links.iter().enumerate() {
+            let before_geometry = water_work.as_ref().map_or(0, |work| work.remaining);
             let mut resolve = |index: usize| {
                 let Some(project) = endpoints[index] else { return Ok(None) };
                 if let ProjectKind::Road(id) = project.kind {
@@ -3087,25 +3036,38 @@ impl WorldCommand {
             }
             // Earlier links of the batch have not rebased the entrances yet: the copy of the
             // map carries them, and is rebased on the roads of every link so far.
-            let reach = if parking_present {
-                map.retrim_reach([fromproj, toproj])
-            } else {
-                BTreeSet::new()
-            };
-            if let Err(reason) = stage.stage(
-                &sim.read::<crate::transportation::DrivewayTraffic>(),
-                &sim.read::<ParkingManagement>(),
-                &map,
-                &reach,
-                |twin| {
+            let (reach, rebase) = if parking_present {
+                let work = water_work
+                    .as_mut()
+                    .expect("parking edits share topology work");
+                let replay_work = before_geometry - work.remaining;
+                let reach = match map.retrim_reach([fromproj, toproj], &mut work.remaining) {
+                    Ok(reach) => reach,
+                    Err(_) => {
+                        record_link(index, Err(Rejection::RoadWorkLimit));
+                        break;
+                    }
+                };
+                let staged = stage.stage(sim, &map, &reach, &mut work.remaining, |twin, remaining| {
+                    spend_parking_work(remaining, replay_work)?;
                     let prepared = prepared.as_ref().map(|edit| edit.staged_on(twin));
                     twin.commit_prepared_connection(fromproj, toproj, interpoint, pat, prepared)
                         .map(|_| ())
-                },
-            ) {
-                record_link(index, Err(reason));
-                continue;
-            }
+                        .map_err(Rejection::water_connection_error)
+                });
+                match staged {
+                    Ok(staged) => (reach, staged.map(|((), rebase)| rebase)),
+                    Err(reason) => {
+                        record_link(index, Err(reason));
+                        if work.remaining == 0 {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                (BTreeSet::new(), None)
+            };
             let connected =
                 match map.commit_prepared_connection(fromproj, toproj, interpoint, pat, prepared) {
                     Ok(connected) => connected,
@@ -3115,7 +3077,7 @@ impl WorldCommand {
                         continue;
                     }
                 };
-            stage.accept(&reach);
+            stage.accept(reach, rebase);
             for split in connected.splits.into_iter().flatten() {
                 splits.insert(split.original, split);
             }
@@ -3138,34 +3100,55 @@ impl WorldCommand {
         // junction is kept when an entrance would be left behind.
         let mut merged = BTreeMap::new();
         for &junction in &junctions {
-            let reach = if parking_present {
-                map.merge_reach(junction)
-            } else {
-                None
-            };
-            if let Some(reach) = &reach {
-                let mut copy_work = water_work.clone();
-                let staged = stage.stage_merge(
-                    &sim.read::<crate::transportation::DrivewayTraffic>(),
-                    &sim.read::<ParkingManagement>(),
-                    &map,
-                    reach,
-                    |twin| {
-                        twin.merge_shallow_junction(junction, copy_work.as_mut())
-                            .map(|merged| merged.is_some())
-                    },
-                );
-                if staged == StagedMerge::Strands {
-                    continue;
+            let mut reach = BTreeSet::new();
+            let mut rebase = None;
+            let mut replay = None;
+            if parking_present {
+                let work = water_work
+                    .as_mut()
+                    .expect("parking edits share topology work");
+                match map.merge_reach(junction, &mut work.remaining) {
+                    Ok(Some(roads)) => reach = roads,
+                    Ok(None) => continue,
+                    Err(_) => break,
+                }
+                let mut staged_work = work.clone();
+                let staged =
+                    stage.stage(sim, &map, &reach, &mut work.remaining, |twin, remaining| {
+                        staged_work.remaining = *remaining;
+                        let mut before = staged_work.clone();
+                        let merged = twin.merge_shallow_junction(junction, Some(&mut staged_work));
+                        *remaining = staged_work.remaining;
+                        let merged = merged.map_err(Rejection::water_connection_error)?;
+                        if merged.is_some() {
+                            // The live merge repeats the same geometry work. Reserve it
+                            // before accepting the staged result and touching the live map.
+                            let units = before.remaining - staged_work.remaining;
+                            spend_parking_work(remaining, units)?;
+                            before.remaining = units;
+                            replay = Some(before);
+                        }
+                        Ok(merged)
+                    });
+                // Keep the remaining profile and deck allowances from the staged merge.
+                staged_work.remaining = work.remaining;
+                *work = staged_work;
+                match staged {
+                    Ok(Some((Some(_), prepared))) => rebase = Some(prepared),
+                    Ok(Some((None, _))) => continue,
+                    Ok(None) => {}
+                    Err(_) if work.remaining == 0 => break,
+                    Err(_) => continue,
                 }
             }
-            match map.merge_shallow_junction(junction, water_work.as_mut()) {
+            let result =
+                map.merge_shallow_junction(junction, replay.as_mut().or(water_work.as_mut()));
+            match result {
                 Ok(Some((old, new))) => {
                     merged.extend(old.into_iter().map(|id| (id, new)));
-                    if let Some(reach) = &reach {
-                        stage.accept(reach);
-                    }
+                    stage.accept(reach, rebase);
                 }
+                _ if replay.is_some() => stage.diverged(),
                 Err(_) if water_work.as_ref().is_some_and(|work| work.remaining == 0) => break,
                 _ => {}
             }
@@ -3220,23 +3203,13 @@ impl WorldCommand {
         outcomes
             .connections
             .insert(index, ConnectionBatchOutcome { links, projects });
-        {
-            let mut traffic = sim.write::<crate::transportation::DrivewayTraffic>();
-            if !traffic.properties.is_empty() && !stage.reach.is_empty() {
-                traffic.properties.reanchor(
-                    &mut map,
-                    &stage.reach,
-                    &mut sim.write::<ParkingManagement>(),
-                );
-            }
-        }
+        reanchor_parking(sim, &mut map, stage.rebase);
         map.check_invariants();
         if shared_topology {
             if let Some(work) = water_work {
                 batch.remaining = work.remaining;
             }
         }
-        batch.remaining = batch.remaining.saturating_sub(stage.spent);
         Ok(connected_any)
     }
 
@@ -3673,6 +3646,91 @@ fn street_with_a_public_garage() -> (crate::tests::TestCtx, BuildingID) {
     (ctx, garage)
 }
 
+#[cfg(test)]
+#[test]
+fn parking_preflight_uses_the_work_left_after_connection_geometry() {
+    use crate::map::{map_clones, ProjectFilter, SmallRoadPreset};
+
+    for edit in ["road", "path", "batch"] {
+        let (mut ctx, _) = street_with_a_public_garage();
+        let map = ctx.g.map();
+        let at = vec3(300.0, 103.0, 0.0);
+        let hit = map.project(at, 4.0, ProjectFilter::ROAD);
+        let to = MapProject::ground(vec3(300.0, 160.0, 0.0));
+        let pattern = SmallRoadPreset::LocalOneWay {
+            curb_parking: false,
+        }
+        .lane_pattern();
+        let command = match edit {
+            "road" => MapMakeConnection {
+                from: hit,
+                to,
+                inter: None,
+                pat: pattern,
+            },
+            "path" => MapMakeWalkingPath {
+                from: map.pick_path_attachment(hit.kind, at).unwrap(),
+                to: map.pick_path_ground(30_000, 16_000).unwrap(),
+                control: None,
+            },
+            "batch" => MapMakeMultipleConnections(vec![hit, to], vec![(0, 1, None, pattern)]),
+            _ => unreachable!(),
+        };
+        let mut budget = PrepareBudget::for_preview(MAX_WATER_BATCH_WORK);
+        budget.shared_topology = true;
+        command
+            .guard_driveways(&ctx.g, &mut budget.remaining)
+            .unwrap();
+        if let MapMakeMultipleConnections(projects, links) = &command {
+            let mut work = WaterTopologyWork::new();
+            work.remaining = budget.remaining;
+            let from = map
+                .resolve_water_connection_endpoint(projects[0], &mut work.remaining)
+                .unwrap()
+                .unwrap();
+            let to = map
+                .resolve_water_connection_endpoint(projects[1], &mut work.remaining)
+                .unwrap()
+                .unwrap();
+            map.prepare_resolved_connection(from, to, None, &links[0].3, &mut work)
+                .unwrap();
+            budget.remaining = work.remaining;
+        } else {
+            command.prepare_single(&ctx.g, &mut budget).unwrap();
+        }
+        let preparation = MAX_WATER_BATCH_WORK - budget.remaining;
+        let copy = map.stage_cost();
+        assert!(preparation > 1 && copy > 1);
+        budget.remaining = preparation + copy - 1;
+        drop(map);
+
+        let before = ctx.g.hashes();
+        let copies = map_clones();
+        ctx.g.write::<CommandOutcomes>().clear();
+        let rejection =
+            command.apply_in_batch(&mut ctx.g, BudgetCategory::Construction, &mut budget);
+        let rejection = if edit == "batch" {
+            ctx.g
+                .read::<CommandOutcomes>()
+                .connection_batch(0)
+                .unwrap()
+                .links[0]
+                .as_ref()
+                .err()
+                .copied()
+        } else {
+            rejection
+        };
+        assert_eq!(rejection, Some(Rejection::RoadWorkLimit), "{edit}");
+        assert_eq!(
+            budget.remaining, 0,
+            "{edit} did not debit the shared budget"
+        );
+        assert_eq!(map_clones(), copies, "{edit} copied the map past the limit");
+        assert_eq!(ctx.g.hashes(), before, "{edit} changed the live world");
+    }
+}
+
 /// A street split where the garage's entrance is cannot be followed by it. The edit guards
 /// refuse such a split before it is prepared; the staged rebase is what stands behind them,
 /// so the edit is committed here as the guards would let it through.
@@ -3699,17 +3757,19 @@ fn a_split_that_strands_a_public_garage_is_refused_with_the_map_as_it_was() {
 
     let before = sim.hashes();
     let roads = sim.map().roads().len();
+    let mut budget = PrepareBudget::for_preview(MAX_WATER_BATCH_WORK);
     let refused = near
-        .prepare_single(sim, &mut PrepareBudget::for_preview(MAX_WATER_BATCH_WORK))
-        .and_then(|prepared| prepared.commit(sim, BudgetCategory::Construction));
+        .prepare_single(sim, &mut budget)
+        .and_then(|prepared| prepared.commit(sim, BudgetCategory::Construction, &mut budget));
     assert_eq!(refused, Err(Rejection::ParkingEntranceTooClose));
     assert_eq!(sim.map().roads().len(), roads, "a refused split left roads");
     assert_eq!(sim.hashes(), before, "a refused split changed the world");
     assert!(sim.building_parking(garage).is_some());
 
     // The same edit well away from the entrance is made, and the garage follows it.
-    far.prepare_single(sim, &mut PrepareBudget::for_preview(MAX_WATER_BATCH_WORK))
-        .and_then(|prepared| prepared.commit(sim, BudgetCategory::Construction))
+    let mut budget = PrepareBudget::for_preview(MAX_WATER_BATCH_WORK);
+    far.prepare_single(sim, &mut budget)
+        .and_then(|prepared| prepared.commit(sim, BudgetCategory::Construction, &mut budget))
         .unwrap();
     assert!(sim.map().roads().len() > roads);
     let entrance = sim.building_parking(garage).unwrap().entrance;
@@ -3739,13 +3799,15 @@ fn a_footpath_that_strands_a_public_garage_is_refused_with_the_map_as_it_was() {
     let (near, far) = (path(150.0), path(300.0));
     let sim = &mut ctx.g;
     let before = sim.hashes();
+    let mut budget = PrepareBudget::for_preview(MAX_WATER_BATCH_WORK);
     let refused = near
-        .prepare_single(sim, &mut PrepareBudget::for_preview(MAX_WATER_BATCH_WORK))
-        .and_then(|prepared| prepared.commit(sim, BudgetCategory::Construction));
+        .prepare_single(sim, &mut budget)
+        .and_then(|prepared| prepared.commit(sim, BudgetCategory::Construction, &mut budget));
     assert_eq!(refused, Err(Rejection::ParkingEntranceTooClose));
     assert_eq!(sim.hashes(), before, "a refused footpath changed the world");
-    far.prepare_single(sim, &mut PrepareBudget::for_preview(MAX_WATER_BATCH_WORK))
-        .and_then(|prepared| prepared.commit(sim, BudgetCategory::Construction))
+    let mut budget = PrepareBudget::for_preview(MAX_WATER_BATCH_WORK);
+    far.prepare_single(sim, &mut budget)
+        .and_then(|prepared| prepared.commit(sim, BudgetCategory::Construction, &mut budget))
         .unwrap();
     assert!(sim.building_parking(garage).is_some());
 }
@@ -3816,48 +3878,51 @@ impl Simulation {
 /// What a stage stands behind, with the edits made on the copy by hand.
 #[cfg(test)]
 mod parking_stage {
-    use super::*;
-    use crate::transportation::DrivewayTraffic;
+    use super::{ParkingStage, Rejection, MAX_WATER_BATCH_WORK};
+    use std::collections::BTreeSet;
 
     #[test]
-    fn an_edit_that_strands_a_public_garage_is_refused_and_the_copy_is_made_afresh() {
+    fn a_stage_copies_once_and_charges_again_after_a_refusal() {
         let (ctx, garage) = super::street_with_a_public_garage();
         let sim = &ctx.g;
         let street = sim.building_parking(garage).unwrap().entrance.road;
-        let (traffic, parking, map) = (
-            sim.read::<DrivewayTraffic>(),
-            sim.read::<ParkingManagement>(),
-            sim.map(),
-        );
+        let map = sim.map();
         let reach = BTreeSet::from([street]);
-        let mut stage = ParkingStage::new(MAX_WATER_BATCH_WORK);
+        let mut stage = ParkingStage::default();
+        let mut remaining = MAX_WATER_BATCH_WORK;
 
         let before = crate::map::map_clones();
-        let held = stage.stage(&traffic, &parking, &map, &reach, |_| Ok(()));
-        assert_eq!(held, Ok(Some(())));
-        assert!(stage.twin.is_some());
+        let staged = stage.stage(sim, &map, &reach, &mut remaining, |_, _| Ok(()));
+        assert!(matches!(staged, Ok(Some(_))));
+        stage.accept(reach.clone(), staged.unwrap().map(|((), rebase)| rebase));
         // The copy takes the next edit, whether or not it reaches an entrance.
         let elsewhere = BTreeSet::new();
-        assert_eq!(
-            stage.stage(&traffic, &parking, &map, &elsewhere, |_| Ok(())),
-            Ok(Some(()))
-        );
+        assert!(matches!(
+            stage.stage(sim, &map, &elsewhere, &mut remaining, |_, _| Ok(())),
+            Ok(Some(_))
+        ));
         assert_eq!(crate::map::map_clones() - before, 1);
 
-        let refused = stage.stage(&traffic, &parking, &map, &reach, |twin| {
-            twin.try_remove_road(street).map(|_| ())
+        let before_refusal = remaining;
+        let refused = stage.stage(sim, &map, &reach, &mut remaining, |twin, _| {
+            twin.try_remove_road(street)
+                .map(|_| ())
+                .map_err(Rejection::water_connection_error)
         });
-        assert_eq!(refused, Err(Rejection::ParkingEntranceTooClose));
+        assert!(matches!(refused, Err(Rejection::ParkingEntranceTooClose)));
+        assert!(
+            remaining < before_refusal,
+            "the refused edit did not spend work"
+        );
         assert!(stage.twin.is_none(), "the copy kept a refused edit");
         assert!(map.get(street).is_some(), "the live map was edited");
-        // The next edit starts from a copy of the live map again, and is charged for it.
-        let spent = stage.spent;
-        assert_eq!(
-            stage.stage(&traffic, &parking, &map, &reach, |_| Ok(())),
-            Ok(Some(()))
-        );
+        let before_retry = remaining;
+        assert!(matches!(
+            stage.stage(sim, &map, &reach, &mut remaining, |_, _| Ok(())),
+            Ok(Some(_))
+        ));
         assert_eq!(crate::map::map_clones() - before, 2);
-        assert!(stage.spent >= spent + map.stage_cost());
+        assert!(before_retry - remaining >= map.stage_cost());
     }
 
     #[test]
@@ -3865,28 +3930,27 @@ mod parking_stage {
         let (ctx, garage) = super::street_with_a_public_garage();
         let sim = &ctx.g;
         let street = sim.building_parking(garage).unwrap().entrance.road;
-        let (traffic, parking, map) = (
-            sim.read::<DrivewayTraffic>(),
-            sim.read::<ParkingManagement>(),
-            sim.map(),
-        );
+        let map = sim.map();
         let reach = BTreeSet::from([street]);
-        let mut stage = ParkingStage::new(MAX_WATER_BATCH_WORK);
-        let strands = stage.stage_merge(&traffic, &parking, &map, &reach, |twin| {
-            twin.try_remove_road(street).map(|_| true)
+        let mut stage = ParkingStage::default();
+        let mut remaining = MAX_WATER_BATCH_WORK;
+        let strands = stage.stage(sim, &map, &reach, &mut remaining, |twin, _| {
+            twin.try_remove_road(street)
+                .map(|_| true)
+                .map_err(Rejection::water_connection_error)
         });
-        assert_eq!(strands, StagedMerge::Strands);
+        assert!(matches!(strands, Err(Rejection::ParkingEntranceTooClose)));
         assert!(stage.twin.is_none());
-        assert_eq!(
-            stage.stage_merge(&traffic, &parking, &map, &reach, |_| Ok(false)),
-            StagedMerge::Holds
-        );
+        assert!(matches!(
+            stage.stage(sim, &map, &reach, &mut remaining, |_, _| Ok(false)),
+            Ok(Some((false, _)))
+        ));
         // Nothing hangs on the roads a merge far from the garage reaches, and no copy exists.
-        let mut stage = ParkingStage::new(MAX_WATER_BATCH_WORK);
-        assert_eq!(
-            stage.stage_merge(&traffic, &parking, &map, &BTreeSet::new(), |_| Ok(true)),
-            StagedMerge::Unstaged
-        );
+        let mut stage = ParkingStage::default();
+        assert!(matches!(
+            stage.stage(sim, &map, &BTreeSet::new(), &mut remaining, |_, _| Ok(true)),
+            Ok(None)
+        ));
         assert!(stage.twin.is_none());
     }
 
@@ -3938,34 +4002,25 @@ mod parking_stage {
         let (ctx, garage) = super::street_with_a_public_garage();
         let sim = &ctx.g;
         let street = sim.building_parking(garage).unwrap().entrance.road;
-        let (traffic, parking, map) = (
-            sim.read::<DrivewayTraffic>(),
-            sim.read::<ParkingManagement>(),
-            sim.map(),
-        );
+        let map = sim.map();
         let reach = BTreeSet::from([street]);
-        let mut stage = ParkingStage::new(map.stage_cost());
+        let mut stage = ParkingStage::default();
         let before = crate::map::map_clones();
-        // The roads the edit reaches are charged first: the copy no longer fits.
-        assert_eq!(
-            stage.stage(&traffic, &parking, &map, &reach, |_| Ok(())),
+        let mut remaining = map.stage_cost();
+        assert!(matches!(
+            stage.stage(sim, &map, &reach, &mut remaining, |_, _| Ok(())),
             Err(Rejection::RoadWorkLimit)
-        );
-        assert_eq!(
-            crate::map::map_clones() - before,
-            0,
-            "a copy was made past the budget"
-        );
-        let mut stage = ParkingStage::new(map.stage_cost() + reach.len());
-        assert_eq!(
-            stage.stage(&traffic, &parking, &map, &reach, |_| Ok(())),
-            Ok(Some(()))
-        );
-        assert_eq!(stage.spent, map.stage_cost() + reach.len());
-        // A second edit on the same copy costs what it reaches, not another copy.
-        assert_eq!(
-            stage.stage(&traffic, &parking, &map, &reach, |_| Ok(())),
+        ));
+        assert_eq!(remaining, 0);
+        assert_eq!(crate::map::map_clones(), before);
+
+        // A later edit with empty reach still has to pay for scanning earlier reach.
+        let other = map.roads().keys().find(|&road| road != street).unwrap();
+        stage.accept(BTreeSet::from([other]), None);
+        assert!(matches!(
+            stage.stage(sim, &map, &BTreeSet::new(), &mut remaining, |_, _| Ok(())),
             Err(Rejection::RoadWorkLimit)
-        );
+        ));
+        assert_eq!(crate::map::map_clones(), before);
     }
 }

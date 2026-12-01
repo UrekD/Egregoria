@@ -156,7 +156,7 @@ mod pathpark {
         road_edit::{stamp, RoadEditStamp},
         ConnectedRoad, ConnectionEndpoint, ConnectionError, IntersectionID, JunctionRules, LaneID, Map,
         PreparedTopologyEdit, ProjectFilter, ProjectKind, Road, RoadID, SmallRoadPreset, TurnID,
-        WaterTopologyWork, ROAD_Z_OFFSET,
+        WaterEditError, WaterTopologyWork, ROAD_Z_OFFSET,
     };
     use geom::{vec2, PolyLine3, Vec2, Vec3};
     use serde::{Deserialize, Serialize};
@@ -706,8 +706,12 @@ mod pathpark {
         }
 
         /// The roads the path can split or retrim.
-        pub(crate) fn reach(&self, map: &Map) -> BTreeSet<RoadID> {
-            map.retrim_reach([self.from, self.to])
+        pub(crate) fn reach(
+            &self,
+            map: &Map,
+            remaining: &mut usize,
+        ) -> Result<BTreeSet<RoadID>, WaterEditError> {
+            map.retrim_reach([self.from, self.to], remaining)
         }
 
         /// This path prepared on `map`, a copy of the one it was prepared on.

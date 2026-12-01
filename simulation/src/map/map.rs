@@ -1555,7 +1555,11 @@ impl Map {
     /// the roads at the junctions it joins or splits one into, and at their neighbours. A
     /// junction an edit invalidates re-clips its roads, and an imported map re-clips the roads
     /// of its neighbours as well.
-    pub(crate) fn retrim_reach(&self, endpoints: [ConnectionEndpoint; 2]) -> BTreeSet<RoadID> {
+    pub(crate) fn retrim_reach(
+        &self,
+        endpoints: [ConnectionEndpoint; 2],
+        remaining: &mut usize,
+    ) -> Result<BTreeSet<RoadID>, WaterEditError> {
         let mut junctions = BTreeSet::new();
         let mut roads = BTreeSet::new();
         for endpoint in endpoints {
@@ -1572,46 +1576,52 @@ impl Map {
                 _ => {}
             }
         }
-        self.reach_around(junctions, roads)
+        self.reach_around(junctions, roads, remaining)
     }
 
     /// The roads the merge of the two roads at `junction` can remove or retrim, if it is one
     /// the commit of an edit merges: the two roads, and those around the junctions they join.
-    pub(crate) fn merge_reach(&self, junction: IntersectionID) -> Option<BTreeSet<RoadID>> {
-        let [first, second] = *self.get(junction)?.roads else {
-            return None;
+    pub(crate) fn merge_reach(
+        &self,
+        junction: IntersectionID,
+        remaining: &mut usize,
+    ) -> Result<Option<BTreeSet<RoadID>>, WaterEditError> {
+        let Some([first, second]) = self.get(junction).map(|joint| joint.roads.as_slice()) else {
+            return Ok(None);
         };
-        let angle = self
-            .get(first)?
-            .dir_from(junction)
-            .dot(self.get(second)?.dir_from(junction));
-        if angle >= -0.9 {
-            return None;
+        let (first, second) = (*first, *second);
+        let (Some(a), Some(b)) = (self.get(first), self.get(second)) else {
+            return Ok(None);
+        };
+        if a.dir_from(junction).dot(b.dir_from(junction)) >= -0.9 {
+            return Ok(None);
         }
-        let ends = [first, second]
+        let ends = [a.other_end(junction), b.other_end(junction)]
             .into_iter()
-            .filter_map(|road| self.get(road)?.other_end(junction));
-        Some(self.reach_around(ends.collect(), BTreeSet::from([first, second])))
+            .flatten();
+        self.reach_around(ends.collect(), BTreeSet::from([first, second]), remaining)
+            .map(Some)
     }
 
     fn reach_around(
         &self,
         mut junctions: BTreeSet<IntersectionID>,
         mut roads: BTreeSet<RoadID>,
-    ) -> BTreeSet<RoadID> {
+        remaining: &mut usize,
+    ) -> Result<BTreeSet<RoadID>, WaterEditError> {
         for id in junctions.clone() {
-            for &road in self.get(id).into_iter().flat_map(|joint| &joint.roads) {
-                junctions.extend(self.get(road).and_then(|road| road.other_end(id)));
+            if let Some(joint) = self.get(id) {
+                spend_water_work(remaining, 1 + joint.roads.len())?;
+                for &road in &joint.roads {
+                    junctions.extend(self.get(road).and_then(|road| road.other_end(id)));
+                }
             }
         }
-        for id in junctions {
-            roads.extend(
-                self.get(id)
-                    .into_iter()
-                    .flat_map(|joint| joint.roads.iter().copied()),
-            );
+        for joint in junctions.into_iter().filter_map(|id| self.get(id)) {
+            spend_water_work(remaining, 1 + joint.roads.len())?;
+            roads.extend(joint.roads.iter().copied());
         }
-        roads
+        Ok(roads)
     }
 
     /// What a copy of the map made to stage an edit costs, in the units of the edit budgets:
