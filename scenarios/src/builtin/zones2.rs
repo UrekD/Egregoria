@@ -278,7 +278,6 @@ fn paint_commissioning_core(
             (0, 0, Residential, Low),
             (0, 1, Residential, Low),
             (0, 2, Residential, Medium),
-            (1, 1, Residential, Medium),
             (2, 0, Commercial, Low),
             (4, 0, Industrial, Low),
             (4, 1, Industrial, Low),
@@ -319,9 +318,19 @@ fn grow_city_with_health(
 ) -> Result<BuildingID, String> {
     let freight = paint_commissioning_core(ctx, true, replay_root, with_health, extra_sites)?;
     if let Some(root) = replay_root {
-        const EARLY_CORE: u64 = BOOTSTRAP_END + 6 * TICKS_PER_HOUR;
-        advance_to(ctx, EARLY_CORE)?;
-        let early = l1_core_towers(&ctx.sim);
+        // With jobs waiting, the first towers upgrade within hours. Capture the core at the first
+        // whole hour that has a level 1 tower.
+        let mut early = Vec::new();
+        for hour in 1..=6 {
+            advance_to(ctx, BOOTSTRAP_END + hour * TICKS_PER_HOUR)?;
+            early = l1_core_towers(&ctx.sim);
+            if !early.is_empty() {
+                break;
+            }
+        }
+        if early.is_empty() {
+            return Err("no level 1 core tower stood within six hours of the core paint".into());
+        }
         publish(
             &ctx.sim,
             root,
@@ -363,30 +372,53 @@ fn l1_core_towers(sim: &Simulation) -> Vec<(BuildingID, geom::Vec3)> {
         .collect()
 }
 
+/// Paint the north half of each block.
+fn paint_half_blocks(
+    ctx: &mut ScenarioCtx,
+    blocks: impl IntoIterator<Item = (u32, u32, ZoneKind, Density)>,
+) {
+    let commands: Vec<_> = blocks
+        .into_iter()
+        .map(|(x, y, kind, density)| WorldCommand::ZonePaint {
+            area: geom::OBB::new(
+                ORIGIN + vec2(x as f32 + 0.5, y as f32 + 0.25) * BLOCK,
+                Vec2::X,
+                BLOCK,
+                0.5 * BLOCK,
+            ),
+            kind: Some(kind),
+            density,
+        })
+        .collect();
+    ctx.submit(&commands);
+    ctx.flush();
+}
+
 fn paint_core(ctx: &mut ScenarioCtx, mixed: bool) {
     paint_zone_blocks(
         ctx,
         ORIGIN,
         BLOCK,
         [
-            (1, 2, Residential, High),
-            (2, 1, Residential, High),
-            (2, 2, Residential, High),
-            (0, 3, Residential, Medium),
-            (1, 3, Residential, High),
             (3, 1, Commercial, Low),
             (3, 2, Commercial, Low),
             (4, 3, Office, High),
             (4, 4, Industrial, Medium),
         ],
     );
-    let infill = if mixed {
-        [(2, 3, MixedUse, Medium), (3, 3, MixedUse, High)]
+    // Towers hold their full residents at 1:1 and 70% of them park a car at the curb, so the
+    // district paints half blocks of housing to keep curb space for the freight trucks.
+    if mixed {
+        paint_half_blocks(
+            ctx,
+            [(2, 2, Residential, High), (2, 3, MixedUse, Medium), (3, 3, MixedUse, High)],
+        );
     } else {
-        // Replace the Mixed Use blocks with pure housing at the same densities.
-        [(2, 3, Residential, Medium), (3, 3, Residential, High)]
-    };
-    paint_zone_blocks(ctx, ORIGIN, BLOCK, infill);
+        // The pure control grows without the Mixed Use blocks. Pure towers hold more residents than
+        // Mixed Use ones, so `match_pure_sites` adds the housing it needs, which it can do where it
+        // cannot retire occupied towers.
+        paint_half_blocks(ctx, [(2, 2, Residential, High)]);
+    }
     if !mixed {
         paint_zone_blocks(
             ctx,
