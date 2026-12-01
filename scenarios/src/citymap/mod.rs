@@ -2521,13 +2521,16 @@ mod tests {
         elbow: Option<Vec2>,
         class: RoadClass,
     ) {
-        sim.apply_commands([&WorldCommand::MapMakeConnection {
-            from,
-            to: MapProject::ground(to.z(10.0)),
-            inter: elbow,
-            pat: class.pattern(false, 0.0),
-        }]);
-        assert_eq!(sim.read::<CommandOutcomes>().accepted, [0]);
+        // The command refuses a road that overlaps another beyond their junctions;
+        // the validation under test guards the layouts that skip that check.
+        sim.write::<simulation::map::Map>()
+            .try_connect(
+                from,
+                MapProject::ground(to.z(10.0)),
+                elbow,
+                &class.pattern(false, 0.0),
+            )
+            .unwrap();
     }
 
     #[test]

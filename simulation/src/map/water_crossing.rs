@@ -224,6 +224,16 @@ impl<'a> CrossingWork<'a> {
         Ok(spend_water_work(self.remaining, work)?)
     }
 
+    /// The work and samples left, to give back what an attempt that was skipped spent.
+    fn saved(&self) -> (usize, usize) {
+        (*self.remaining, *self.samples)
+    }
+
+    fn restore(&mut self, (remaining, samples): (usize, usize)) {
+        *self.remaining = remaining;
+        *self.samples = samples;
+    }
+
     fn profile(&mut self, length: f32) -> Result<(), ConnectionError> {
         let samples = (length.ceil() as usize).max(2).saturating_add(2);
         spend_water_work(self.samples, samples)?;
@@ -2312,10 +2322,17 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
 
         // Reserve the merge's live profiling, lot scans and reassignment before
         // testing geometry. Keep a snapshot of only this bounded local topology.
+        // A merge the work cannot cover is skipped, and costs nothing: the roads
+        // stay joined at the junction.
+        let saved = self.work.saved();
         let length = a.length() + b.length();
         let samples = (length.ceil() as usize + 2).saturating_mul(3);
-        spend_water_work(self.work.samples, samples)?;
-        self.work
+        if spend_water_work(self.work.samples, samples).is_err() {
+            self.work.restore(saved);
+            return Ok(None);
+        }
+        if self
+            .work
             .charge(
                 samples
                     .saturating_mul((pattern.lanes().count() + 1) * 8)
@@ -2325,7 +2342,11 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
                         self.map.lots.len().saturating_add(new_lots).saturating_mul(2)
                     }),
             )
-            ?;
+            .is_err()
+        {
+            self.work.restore(saved);
+            return Ok(None);
+        }
         let elevated = a.elevated_span()
             || b.elevated_span()
             || Road::is_elevated_span(
@@ -2353,7 +2374,10 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
             generated_samples,
             frontage_attempt_work(a.width, true),
         );
-        self.work.charge(new_lots.saturating_mul(per_lot))?;
+        if self.work.charge(new_lots.saturating_mul(per_lot)).is_err() {
+            self.work.restore(saved);
+            return Ok(None);
+        }
         let snapshot_cost = self
             .roads
             .values()
@@ -2370,7 +2394,10 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
                             .sum::<usize>()
                 })
                 .sum::<usize>();
-        self.work.charge(snapshot_cost)?;
+        if self.work.charge(snapshot_cost).is_err() {
+            self.work.restore(saved);
+            return Ok(None);
+        }
         let mut trial = LocalTopology {
             map: self.map,
             work: self.work,

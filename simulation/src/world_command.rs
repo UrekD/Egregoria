@@ -3150,6 +3150,21 @@ impl WorldCommand {
         Ok(())
     }
 
+    /// A new road may not cross the exit of a platform with riders aboard, nor end on it.
+    fn check_rail_egress(
+        sim: &Simulation,
+        rail: &crate::map_dynamic::transit::RailTransit,
+        map: &Map,
+        ends: [crate::map::ProjectKind; 2],
+        topology: &crate::map::PreparedTopologyEdit,
+        pat: &LanePattern,
+        budget: &mut PrepareBudget,
+    ) -> Result<(), Rejection> {
+        let transit = sim.read::<crate::map_dynamic::Transit>();
+        rail.check_occupied_egress(&transit, sim.world(), map, &ends, budget)?;
+        rail.check_egress_crossing(&transit, &topology.preview.deck, pat.width(), budget)
+    }
+
     fn check_parking_facility(
         sim: &Simulation,
         layout: &ParkingLayout,
@@ -3698,26 +3713,26 @@ impl WorldCommand {
                 work.check_road_clearance = !budget.authored_connections;
                 let prepared = map.prepare_connection(*from, *to, *inter, pat, Some(&mut work));
                 budget.remaining = work.remaining;
+                if matches!(prepared, Err(ConnectionError::RoadOverlap)) && rail.has_occupied_runs()
+                {
+                    // A road across an occupied platform's exit is refused for that
+                    // reason before it is refused for overlapping a road.
+                    work.check_road_clearance = false;
+                    work.remaining = budget.remaining;
+                    let unchecked =
+                        map.prepare_connection(*from, *to, *inter, pat, Some(&mut work));
+                    budget.remaining = work.remaining;
+                    if let Ok((from, to, Some(topology))) = unchecked {
+                        Self::check_rail_egress(sim, &rail, &map, [from.kind, to.kind], &topology, pat, budget)?;
+                    }
+                }
                 let (from, to, topology) = prepared.map_err(Rejection::water_connection_error)?;
                 let topology = topology.expect("player road placement stages topology");
                 topology
                     .validate_profile()
                     .map_err(Rejection::water_connection_error)?;
                 if rail.has_occupied_runs() {
-                    let transit = sim.read::<crate::map_dynamic::Transit>();
-                    rail.check_occupied_egress(
-                        &transit,
-                        sim.world(),
-                        &map,
-                        &[from.kind, to.kind],
-                        budget,
-                    )?;
-                    rail.check_egress_crossing(
-                        &transit,
-                        &topology.preview.deck,
-                        pat.width(),
-                        budget,
-                    )?;
+                    Self::check_rail_egress(sim, &rail, &map, [from.kind, to.kind], &topology, pat, budget)?;
                 }
                 let cost = Government::connection_cost_breakdown(from.pos.distance(to.pos), pat)
                     .ok_or(Rejection::CostOverflow)?;
@@ -3846,13 +3861,20 @@ impl WorldCommand {
                         sim, *inter, *turn, *light, false, None, true, budget,
                     );
                 }
+                // Each policy is checked with its own work, so a batch of them is not
+                // limited by their number.
+                let mut own_work = MAX_WATER_BATCH_WORK;
                 let (next, preview) = map
                     .stage_intersection_policy(
                         *inter,
                         *turn,
                         *light,
                         budget.preview_topology || changing_ring,
-                        &mut budget.remaining,
+                        if budget.shared_topology {
+                            &mut budget.remaining
+                        } else {
+                            &mut own_work
+                        },
                     )
                     .map_err(Rejection::water_connection_error)?;
                 return Ok(PreparedAction::IntersectionPolicy(

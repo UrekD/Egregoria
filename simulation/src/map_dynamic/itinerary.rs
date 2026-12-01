@@ -1750,13 +1750,16 @@ impl RoadEditTraffic {
             destinations.push((at.pos, radius));
             Some(true)
         };
+        let fire_fleet = resources.read::<crate::souls::service_dispatch::FireFleet>();
         for (id, idle_lane) in self.vehicles {
             let Some(actor) = world.vehicles.get_mut(id) else {
                 continue;
             };
+            // A fire truck whose route is cut holds where it stands; the station reports it.
             if actor.vehicle.state.is_parked()
                 || actor.it.driveway_phase().is_some()
                 || driveways.owns(id)
+                || fire_fleet.owns_truck(id)
             {
                 continue;
             }
@@ -1804,7 +1807,7 @@ impl RoadEditTraffic {
         if !destinations.is_empty() {
             grid.maintain_deterministic();
         }
-        drop((map, grid, driveways));
+        drop((map, grid, driveways, fire_fleet));
         crate::transportation::recover_edit_vehicles(sim, &displaced_vehicles, &mut remaining);
         for (walker, pos) in displaced_walkers {
             crate::souls::lifecycle::settle_transport_edit(sim, walker, pos);

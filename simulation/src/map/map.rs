@@ -2657,7 +2657,7 @@ impl Map {
             .map(|(building, layout, quote, _)| (building, layout, quote))
     }
 
-    /// Prepares a surface lot. One lot may cost `MAX_SURFACE_LOT_WORK` to
+    /// Prepares a surface lot. One lot may cost `surface_lot_work_limit` to
     /// place; a load allows each lot more than that (`SURFACE_LOT_LOAD_WORK`)
     /// and what its neighbourhood costs besides, so a city of any size reloads
     /// however it grew around the lot. A lot over its work is rejected with
@@ -2676,7 +2676,7 @@ impl Map {
         ),
         crate::world_command::Rejection,
     > {
-        let mut lot_work = (*remaining).min(super::building_parking::MAX_SURFACE_LOT_WORK);
+        let mut lot_work = (*remaining).min(super::building_parking::surface_lot_work_limit(draft));
         let allowance = lot_work;
         let prepared = self.prepare_surface_lot_within(draft, force, &mut lot_work);
         *remaining -= allowance - lot_work;

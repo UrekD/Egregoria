@@ -536,7 +536,8 @@ impl Lot {
         // Clear lots against the widened junctions before the lane update.
         let junctions = ends.map(|id| {
             let junction = map.intersections.get_mut(id)?;
-            junction.update_interface_radius(&mut map.roads);
+            let roads = map.roads.edit(junction.roads.iter().copied());
+            junction.update_interface_radius(roads);
             map.spatial_map.update(junction);
             Some(junction.bcircle())
         });

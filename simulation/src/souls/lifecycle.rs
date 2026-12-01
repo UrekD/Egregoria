@@ -1507,34 +1507,48 @@ fn stop_freight_driver(
     });
 }
 
-/// Returns a truck to its depot. A truck that is parked or parking away from
-/// the depot is replaced by a new one there.
+/// Returns a truck to its depot. A truck that is parked, parking or left off the
+/// road away from the depot is replaced by a new one there.
 fn recall_truck(sim: &mut Simulation, truck: VehicleID, away: bool) {
     if away
         && sim.get(truck).is_some_and(|vehicle| {
             matches!(
                 vehicle.vehicle.state,
-                VehicleState::Parked(_) | VehicleState::RoadToPark(..)
+                VehicleState::Parked(_)
+                    | VehicleState::RoadToPark(..)
+                    | VehicleState::ParkedOffRoad
             )
         })
+        && replace_truck_at_depot(sim, truck)
     {
-        if let Some(company) = truck_company(sim, truck) {
-            let depot = sim.get(company).unwrap().comp.building;
-            let door = sim.map().get(depot).map(|building| building.door_pos);
-            if let Some(door) = door {
-                let replacement = spawn_truck_at_depot(sim, door);
-                replace_truck(sim, company, truck, replacement);
-                return;
-            }
-        }
+        return;
     }
     return_truck_to_depot(sim, truck);
+}
+
+/// Replaces `truck` with a new one parked at its company's depot.
+fn replace_truck_at_depot(sim: &mut Simulation, truck: VehicleID) -> bool {
+    let Some(company) = truck_company(sim, truck) else {
+        return false;
+    };
+    let depot = sim.get(company).unwrap().comp.building;
+    let Some(door) = sim.map().get(depot).map(|building| building.door_pos) else {
+        return false;
+    };
+    let replacement = spawn_truck_at_depot(sim, door);
+    replace_truck(sim, company, truck, replacement);
+    true
 }
 
 fn return_truck_to_depot(sim: &mut Simulation, truck: VehicleID) {
     let Some(vehicle) = sim.get(truck) else {
         return;
     };
+    // A road edit left it beside the road with nowhere to drive from.
+    if matches!(vehicle.vehicle.state, VehicleState::ParkedOffRoad) {
+        replace_truck_at_depot(sim, truck);
+        return;
+    }
     if !matches!(
         vehicle.vehicle.state,
         VehicleState::Driving | VehicleState::Panicking(_)

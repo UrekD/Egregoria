@@ -36,12 +36,24 @@ pub(crate) const DRIVEWAY_PAD_WORK: usize = crate::map::MAX_WATER_BATCH_WORK / 4
 /// Work one surface lot may cost to place. A lot that needs more is not
 /// offered, however large the city.
 pub(crate) const MAX_SURFACE_LOT_WORK: usize = crate::map::MAX_WATER_BATCH_WORK / 16;
+/// Work one painted block of a surface lot may cost to place: the overlap
+/// checks of each block sweep the neighbourhood, so a lot's cost grows with its
+/// blocks. The placement tests spend up to 7.5k a block, in lots from 4 to 64
+/// blocks; the limit leaves twice that for a crowded neighbourhood.
+pub(crate) const SURFACE_BLOCK_WORK: usize = MAX_SURFACE_LOT_WORK / 16;
 /// Work a load allows for each surface lot's own footprint, layout and
 /// geometry, before the neighbourhood: four times the placement ceiling. A
 /// lot's cost also counts the objects near it, which building beside it after
 /// it was placed raises, so a load adds what the neighbourhood costs now (see
 /// `site_load_work`).
 pub(crate) const SURFACE_LOT_LOAD_WORK: usize = 4 * MAX_SURFACE_LOT_WORK;
+
+/// Work `draft` may cost to place: `MAX_SURFACE_LOT_WORK`, or more for a lot of
+/// more than sixteen blocks, in proportion to its blocks.
+pub(crate) fn surface_lot_work_limit(draft: SurfaceLotDraft) -> usize {
+    MAX_SURFACE_LOT_WORK.max((draft.block_count() as usize).saturating_mul(SURFACE_BLOCK_WORK))
+}
+
 /// How far past its bounds a layout's checks reach: the placement overlap
 /// tests widen a paving block's box by this much.
 const NEIGHBOURHOOD_M: f32 = 24.0;
