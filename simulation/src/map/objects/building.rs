@@ -257,6 +257,12 @@ impl PreparedBuilding {
         self.0.mesh = crate::map::building_parking::surface_mesh(pad, stalls);
     }
 
+    pub(in crate::map) fn at_id(self, id: BuildingID) -> Building {
+        let mut building = self.0;
+        building.id = id;
+        building
+    }
+
     pub(in crate::map) fn insert(
         self,
         buildings: &mut Buildings,
@@ -264,11 +270,7 @@ impl PreparedBuilding {
         electricity: &mut ElectricityCache,
         roads: &mut Roads,
     ) -> BuildingID {
-        let mut building = self.0;
-        let id = buildings.insert_with_key(|id| {
-            building.id = id;
-            building
-        });
+        let id = buildings.insert_with_key(|id| self.at_id(id));
         electricity.add_object(id);
         let building = &buildings[id];
         if let Some(road) = building.connected_road {

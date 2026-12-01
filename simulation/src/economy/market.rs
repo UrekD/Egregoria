@@ -370,6 +370,22 @@ impl Market {
         );
     }
 
+    pub(crate) fn relocate_orders(&mut self, soul: SoulID, door: Vec2) {
+        for (&kind, market) in &mut self.markets {
+            if let Some(order) = market.buy_orders.get_mut(&soul) {
+                order.pos = door;
+            }
+            if let Some(order) = market.sell_orders.get_mut(&soul) {
+                order.pos = door;
+            }
+            if let Some(shelves) = &mut self.shelves {
+                if shelves.positions.contains_key(&(soul, kind)) {
+                    shelves.insert(soul, kind, door);
+                }
+            }
+        }
+    }
+
     pub fn sell_all(&mut self, soul: SoulID, near: Vec2, kind: ItemID, stock: u32) {
         let capital = self.markets[&kind].capital(soul).unwrap_or(0);
         if capital <= 0 {

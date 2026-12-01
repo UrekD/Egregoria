@@ -25,7 +25,7 @@ const UPGRADE_LAND_VALUE: f32 = 50.0;
 pub(crate) const UNSERVED_CHECKS: u8 = 12;
 pub(crate) const UPDATE_OFFSET: u64 = TICKS_PER_HOUR - 2;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Residence {
     pub prototype: ResidencePrototypeID,
     pub density: Density,

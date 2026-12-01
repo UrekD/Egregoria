@@ -198,6 +198,8 @@ pub struct FireFleet {
     #[serde(deserialize_with = "decode_stations")]
     stations: BTreeMap<BuildingID, Station>,
     #[serde(skip)]
+    construction_before: Option<BTreeMap<BuildingID, Option<FireApronPreview>>>,
+    #[serde(skip)]
     deployed: BTreeSet<HumanID>,
     #[serde(skip)]
     outbound: BTreeMap<VehicleID, (BuildingID, u64, [HumanID; 2])>,
@@ -575,9 +577,10 @@ pub(crate) fn prepare_new_apron(
     road: Option<RoadID>,
     door: Vec3,
     footprint: geom::OBB,
+    replacing: Option<BuildingID>,
     remaining: &mut usize,
 ) -> Result<(FireApronPreview, Money), Rejection> {
-    let apron = prepare_apron(sim, road, door, Some(footprint), remaining)?;
+    let apron = prepare_apron(sim, road, door, Some(footprint), replacing, remaining)?;
     let quote = apron_quote(&apron);
     Ok((apron, quote.price))
 }
@@ -606,6 +609,7 @@ pub(crate) fn prepare_retrofit(
         building.connected_road,
         building.door_pos,
         None,
+        None,
         remaining,
     )?;
     if apron_quote(&apron) != quote {
@@ -619,10 +623,16 @@ fn prepare_apron(
     road: Option<RoadID>,
     door: Vec3,
     footprint: Option<geom::OBB>,
+    replacing: Option<BuildingID>,
     remaining: &mut usize,
 ) -> Result<FireApronPreview, Rejection> {
-    if sim.resources.read::<FireFleet>().stations.len() >= STATION_LIMIT {
-        return Err(Rejection::FireAccess(AccessError::WorkLimit));
+    {
+        let fleet = sim.read::<FireFleet>();
+        if fleet.stations.len() >= STATION_LIMIT
+            && !replacing.is_some_and(|id| fleet.stations.contains_key(&id))
+        {
+            return Err(Rejection::FireAccess(AccessError::WorkLimit));
+        }
     }
     let allowance = (*remaining).min(APRON_WORK);
     let mut work = AccessBudget(allowance);
@@ -661,7 +671,12 @@ pub(crate) fn reconcile_idle_aprons(sim: &mut Simulation) {
     let retire = {
         let map = sim.map();
         let mut fleet = sim.write::<FireFleet>();
-        fleet.stations.iter_mut().filter_map(|(&site, station)| {
+        let FireFleet {
+            stations,
+            construction_before,
+            ..
+        } = &mut *fleet;
+        stations.iter_mut().filter_map(|(&site, station)| {
             if station.trip.is_some() {
                 return None;
             }
@@ -687,6 +702,11 @@ pub(crate) fn reconcile_idle_aprons(sim: &mut Simulation) {
                     reanchor(apron.departure.lane, *apron.departure_sweep.last().unwrap()),
                 ) {
                     if arrival.offset_cm < departure.offset_cm {
+                        if arrival != apron.arrival || departure != apron.departure {
+                            if let Some(history) = construction_before {
+                                history.entry(site).or_insert_with(|| Some(apron.clone()));
+                            }
+                        }
                         apron.arrival = arrival;
                         apron.departure = departure;
                         return None;
@@ -711,6 +731,7 @@ pub(crate) fn commission(sim: &mut Simulation, site: BuildingID, apron: FireApro
     guard_frontage(sim, site, &apron);
     let truck = crate::transportation::spawn_fire_truck(sim, apron.bay);
     let mut fleet = sim.resources.write::<FireFleet>();
+    fleet.track_construction_apron(site);
     assert!(fleet
         .stations
         .insert(
@@ -730,6 +751,39 @@ pub(crate) fn commission(sim: &mut Simulation, site: BuildingID, apron: FireApro
     fleet.roster_at = Tick(0);
 }
 
+pub(crate) fn release_apron_claims(sim: &Simulation, site: BuildingID, apron: &FireApronPreview) {
+    release_frontage(sim, site, apron);
+    sim.write::<ParkingManagement>().release_service_curb(
+        ServiceCurbOwner::Station(site),
+        &apron.parking_displacements,
+    );
+}
+
+pub(crate) fn relocate_station(sim: &mut Simulation, site: BuildingID, apron: FireApronPreview) {
+    let previous = {
+        let mut fleet = sim.write::<FireFleet>();
+        fleet.track_construction_apron(site);
+        fleet.stations.get_mut(&site).map(|station| {
+            debug_assert!(station.trip.is_none());
+            (
+                std::mem::replace(&mut station.apron, apron.clone()),
+                station.truck,
+            )
+        })
+    };
+    let Some((previous, truck)) = previous else {
+        commission(sim, site, apron);
+        return;
+    };
+    release_apron_claims(sim, site, &previous);
+    guard_frontage(sim, site, &apron);
+    assert!(sim.write::<ParkingManagement>().reserve_service_curb(
+        ServiceCurbOwner::Station(site),
+        &apron.parking_displacements,
+    ));
+    sim.world.vehicles[truck].trans = apron.bay;
+}
+
 pub(crate) fn clearance_blocked(sim: &Simulation, site: BuildingID) -> bool {
     let fleet = sim.read::<FireFleet>();
     fleet.active_stations.iter().any(|station| {
@@ -738,18 +792,73 @@ pub(crate) fn clearance_blocked(sim: &Simulation, site: BuildingID) -> bool {
     })
 }
 
+impl FireFleet {
+    pub(crate) fn construction_route_in_use(
+        &self,
+        affected: impl Fn(crate::map::TraverseKind) -> bool,
+    ) -> bool {
+        self.active_stations.iter().any(|site| {
+            self.stations.get(site).and_then(|station| station.trip.as_ref()).is_some_and(|trip| {
+                trip.outbound.iter().chain(&trip.inbound).flatten().any(|path| affected(path.kind))
+            })
+        })
+    }
+
+    pub(crate) fn construction_apron(&self, id: BuildingID) -> Option<&FireApronPreview> {
+        self.stations.get(&id).map(|station| &station.apron)
+    }
+
+    pub(crate) fn begin_construction_history(&mut self) {
+        self.construction_before = Some(BTreeMap::new());
+    }
+
+    pub(crate) fn finish_construction_history(
+        &mut self,
+    ) -> crate::map::RecordPatch<BuildingID, FireApronPreview> {
+        let changes = self.construction_before.take().unwrap();
+        crate::map::RecordPatch(
+            changes
+                .into_iter()
+                .filter_map(|(id, before)| {
+                    let after = self.construction_apron(id);
+                    (!crate::map::same_record(before.as_ref(), after))
+                        .then(|| (id, [before, after.cloned()]))
+                })
+                .collect(),
+        )
+    }
+
+    fn track_construction_apron(&mut self, id: BuildingID) {
+        if let Some(history) = &mut self.construction_before {
+            history
+                .entry(id)
+                .or_insert_with(|| self.stations.get(&id).map(|site| site.apron.clone()));
+        }
+    }
+
+    pub(crate) fn construction_busy(&self, site: BuildingID) -> bool {
+        self.stations.get(&site).is_some_and(|station| {
+            station.trip.is_some()
+                || station.returned != 0
+                || station.recovered != 0
+                || station.overtime_ticks != 0
+        })
+    }
+}
+
 pub(crate) fn release_station(sim: &mut Simulation, site: BuildingID) {
-    let station = sim.resources.write::<FireFleet>().stations.remove(&site);
+    let station = {
+        let mut fleet = sim.resources.write::<FireFleet>();
+        fleet.track_construction_apron(site);
+        fleet.stations.remove(&site)
+    };
     if let Some(station) = station {
         assert!(station.trip.is_none(), "occupied station clearance");
         sim.resources
             .write::<FireFleet>()
             .trucks
             .remove(&station.truck);
-        release_frontage(sim, site, &station.apron);
-        sim.resources
-            .write::<ParkingManagement>()
-            .release_service_curb(ServiceCurbOwner::Station(site), &station.apron.parking_displacements);
+        release_apron_claims(sim, site, &station.apron);
         sim.world.vehicles.remove(station.truck);
     }
 }

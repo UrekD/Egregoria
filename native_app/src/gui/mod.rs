@@ -72,6 +72,7 @@ pub fn run_ui_systems(sim: &Simulation, uiworld: &UiWorld) {
     selectable::selectable(sim, uiworld);
     toolbox::transit::update_tool(uiworld, sim);
     parkinglot::update(sim, uiworld);
+    move_building::update(sim, uiworld);
     overlays::land_tiles::show_unowned_hover(sim, uiworld);
 }
 
@@ -182,6 +183,7 @@ pub enum Tool {
     Footpath,
     LocalOneWay,
     ParkingLot,
+    MoveBuilding,
 }
 
 impl Tool {

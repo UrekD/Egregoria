@@ -59,6 +59,8 @@ pub enum InputAction {
     Bulldozer,
     OpenLandTiles,
     PrecisionRoad,
+    UndoConstruction,
+    RedoConstruction,
 }
 
 // All unit inputs need to match
@@ -457,6 +459,8 @@ const DEFAULT_BINDINGS: &[(InputAction, &[&[UnitInput]])] = &[
     (Cancel,          &[&[Mouse(Right)]]),
     (Bulldozer,       &[&[Key(K::c("B"))]]),
     (OpenLandTiles,   &[&[Key(K::c("L"))]]),
+    (UndoConstruction, &[&[Key(K::Control), Key(K::c("Z"))]]),
+    (RedoConstruction, &[&[Key(K::Control), Key(K::c("Y"))]]),
 ];
 
 impl Default for Bindings {
@@ -519,7 +523,7 @@ impl Bindings {
 }
 
 fn added_later(action: &InputAction) -> bool {
-    matches!(action, Cancel | Bulldozer | OpenLandTiles | PrecisionRoad)
+    matches!(action, Cancel | Bulldozer | OpenLandTiles | PrecisionRoad | UndoConstruction | RedoConstruction)
         || SPEED_DEFAULTS.iter().any(|(speed, _, _)| speed == action)
 }
 
@@ -1117,6 +1121,8 @@ impl Display for InputAction {
                 SpeedMax => "Simulation Speed MAX",
                 Cancel => "Cancel tool / Deselect (click)",
                 Bulldozer => "Bulldozer",
+                UndoConstruction => "Undo construction",
+                RedoConstruction => "Redo construction",
                 OpenChat => "Interact with Chat",
                 SizeUp => "Size Up",
                 SizeDown => "Size Down",

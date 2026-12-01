@@ -80,6 +80,23 @@ impl ZoneGrid {
         self.generation
     }
 
+    pub(crate) fn restore_construction(
+        &mut self,
+        changes: impl IntoIterator<Item = (ZoneCellCoord, Option<ZoneCell>)>,
+    ) {
+        let mut changes = changes.into_iter().peekable();
+        if changes.peek().is_some() {
+            self.generation += 1;
+        }
+        for (coord, cell) in changes {
+            if let Some(cell) = cell {
+                self.cells.insert(coord, cell);
+            } else {
+                self.cells.remove(&coord);
+            }
+        }
+    }
+
     pub(crate) fn paint_replacement(
         kind: Option<ZoneKind>,
         density: Density,
@@ -396,7 +413,7 @@ fn lot_vote(
     Some(ZoneCell { kind, density })
 }
 
-pub(super) fn cell_center((x, y): (i32, i32)) -> Vec2 {
+pub(crate) fn cell_center((x, y): (i32, i32)) -> Vec2 {
     (vec2(x as f32, y as f32) + Vec2::splat(0.5)) * ZONE_CELL_SIZE
 }
 

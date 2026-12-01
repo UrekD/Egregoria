@@ -199,11 +199,82 @@ fn remove_site_inner(sim: &mut Simulation, id: BuildingID) -> bool {
     }
     let was_external_target = sim.map().external_train_stations.first() == Some(&id);
     let removed = sim.map_mut().remove_building(id);
-    let Some(building) = removed else {
-        return false;
+    finish_site_removal(sim, removed, was_external_target)
+}
+
+pub(crate) fn check_site_move(
+    sim: &Simulation,
+    id: BuildingID,
+) -> Result<(), crate::world_command::Rejection> {
+    if super::service_dispatch::clearance_blocked(sim, id)
+        || super::events::fire_incident(sim, id).is_some()
+        || sim
+            .read::<crate::transportation::DrivewayTraffic>()
+            .properties
+            .is_moving_at(id)
+    {
+        return Err(crate::world_command::Rejection::ConstructionSiteInUse);
+    }
+    Ok(())
+}
+
+pub(crate) fn relocate_garage(
+    sim: &mut Simulation,
+    id: BuildingID,
+    layout: crate::map::building_parking::ParkingLayout,
+) {
+    let positions = sim
+        .resources
+        .write::<crate::transportation::DrivewayTraffic>()
+        .properties
+        .relocate_garage(id, layout, &mut sim.resources.write::<ParkingManagement>());
+    for (car, driver, pose) in positions {
+        if let Some(actor) = sim.world.vehicles.get_mut(car) {
+            actor.trans = pose;
+        }
+        sim.world.edit_human(driver, |human| {
+            if human.location == Location::Vehicle(car) {
+                human.trans.pos = pose.pos;
+            }
+        });
+    }
+}
+
+pub(crate) fn reanchor_moved_site(sim: &mut Simulation, id: BuildingID) {
+    use crate::map_dynamic::Destination;
+
+    let (door, center) = {
+        let map = sim.resources.read::<Map>();
+        let site = map.get(id).expect("relocated site is live");
+        (site.door_pos, site.obb.center().z(site.height))
     };
-    finish_site_removal(sim, building, was_external_target);
-    true
+    if let Some(SoulID::GoodsCompany(owner)) = sim.resources.read::<BuildingInfos>().owner(id) {
+        if let Some(company) = sim.world.companies.get_mut(owner) {
+            company.trans.pos = center;
+            sim.resources
+                .write::<Market>()
+                .relocate_orders(SoulID::GoodsCompany(owner), door.xy());
+            for &truck in &company.comp.trucks {
+                if let Some(vehicle) = sim.world.vehicles.get_mut(truck) {
+                    if matches!(vehicle.vehicle.state, VehicleState::ParkedAtDepot) {
+                        vehicle.trans.pos = door;
+                    }
+                }
+            }
+        }
+    }
+    // Plans can contain a walking endpoint at the former door even though their
+    // building destination is still valid. Keep the destination and replan it.
+    sim.world.humans.edit_each_split(|_, human| {
+        if human.location == Location::Building(id) {
+            human.trans.pos = door;
+        }
+        if human.router.target_dest == Some(Destination::Building(id))
+            && human.location != Location::Building(id)
+        {
+            human.router.defer_replan();
+        }
+    });
 }
 
 /// Placement has authorized removal of every site and settled its parking claims.
@@ -213,10 +284,17 @@ pub(crate) fn remove_prepared_site(sim: &mut Simulation, id: BuildingID) {
         .map_mut()
         .clear_prepared_building(id)
         .expect("prepared placement clearance contains a live site");
-    finish_site_removal(sim, building, was_external_target);
+    finish_site_removal(sim, Some(building), was_external_target);
 }
 
-fn finish_site_removal(sim: &mut Simulation, building: Building, was_external_target: bool) {
+fn finish_site_removal(
+    sim: &mut Simulation,
+    removed: Option<Building>,
+    was_external_target: bool,
+) -> bool {
+    let Some(building) = removed else {
+        return false;
+    };
     let id = building.id;
     super::service_dispatch::release_station(sim, id);
     super::events::remove_incident(sim, id);
@@ -226,6 +304,7 @@ fn finish_site_removal(sim: &mut Simulation, building: Building, was_external_ta
         .remove_empty(id, &mut sim.write::<ParkingManagement>());
     residence::on_building_removed(sim, id);
     remove_building(sim, building, was_external_target, None);
+    true
 }
 
 fn remove_building(
@@ -1126,6 +1205,21 @@ fn building_references(
     let food_affected = human.food.references_store(includes);
     (door.is_some() || seller_removed || work_affected || route_affected || food_affected)
         .then_some(BuildingReferences { door, seller_removed, route_affected, food_affected })
+}
+
+pub(crate) fn site_references_in_use(
+    sim: &Simulation,
+    includes: impl Fn(BuildingID) -> bool + Copy,
+) -> bool {
+    sim.world().humans.values().any(|human| {
+        building_references(
+            human,
+            includes,
+            |id| includes(id).then_some(Vec3::ZERO),
+            true,
+        )
+        .is_some()
+    })
 }
 
 fn clear_references(

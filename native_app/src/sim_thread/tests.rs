@@ -1125,3 +1125,34 @@ fn p7_receipt_paused_batch_survives_capture_without_persisting_receipt() {
     assert_eq!(speeds, [11.0, 11.0]);
     assert!(restored.read::<CommandOutcomes>().road_edit(0).is_none());
 }
+
+#[test]
+fn construction_history_worker_tracks_paused_player_batches() {
+    use geom::{vec2, Vec2, OBB};
+    use simulation::map::{Density, ZoneGrid, ZoneKind};
+
+    let (sim, schedule) = world();
+    let mut driver = SimThread::start(sim, schedule, 1, None);
+    let paint = WorldCommand::ZonePaint {
+        area: OBB::new(vec2(120.0, 120.0), Vec2::X, 40.0, 40.0),
+        kind: Some(ZoneKind::Residential),
+        density: Density::Low,
+    };
+    for (command, painted) in [
+        (paint, true),
+        (WorldCommand::UndoConstruction, false),
+        (WorldCommand::RedoConstruction, true),
+    ] {
+        assert!(driver
+            .submit(Request::Batch(WorldCommands::from(vec![command])))
+            .is_ok());
+        let ReplyKind::Applied(batch) = receive(&mut driver).kind else {
+            panic!("expected an applied construction command");
+        };
+        assert_eq!(batch.accepted_indices, [0]);
+        assert!(!batch.advanced);
+        let view = driver.view();
+        let sim = view.try_read().unwrap();
+        assert_eq!(!sim.read::<ZoneGrid>().cells().is_empty(), painted);
+    }
+}

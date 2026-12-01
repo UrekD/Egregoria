@@ -48,6 +48,7 @@ extern crate egui_inspect;
 #[macro_use]
 extern crate log as extern_log;
 
+mod construction_history;
 pub mod diagnostics;
 pub mod economy;
 pub mod init;
@@ -125,6 +126,7 @@ debug_inspect_impl!(SoulID);
 pub struct Simulation {
     pub(crate) world: World,
     resources: Resources,
+    construction_history: construction_history::ConstructionHistory,
 }
 
 const RNG_SEED: u64 = 123;
@@ -759,6 +761,7 @@ impl Simulation {
         let mut sim = Simulation {
             world: Default::default(),
             resources: Default::default(),
+            construction_history: Default::default(),
         };
 
         unsafe {
@@ -1020,15 +1023,30 @@ impl Simulation {
         };
         let mut batch = Vec::new();
         let remaining = &mut commands;
-        let commands = if let Some(second) = remaining.next() {
+        let all_commands = if let Some(second) = remaining.next() {
             batch.extend([first, second]);
             batch.extend(remaining.take(limit - 1));
             batch.as_slice()
         } else {
             std::slice::from_ref(&first)
         };
+        // The trailing replay marker is metadata, including in a full player batch.
+        let mut excess = None;
+        let (commands, checkpoint) = match all_commands.split_last() {
+            Some((&&WorldCommand::ConstructionCheckpoint { reset }, commands)) => {
+                if all_commands.len() > limit {
+                    excess = remaining.next();
+                }
+                if excess.is_none() {
+                    (commands, Some(reset))
+                } else {
+                    (all_commands, None)
+                }
+            }
+            _ => (all_commands, None),
+        };
         if commands.len() > limit {
-            self.reject_command_batch(commands, remaining, tiled);
+            self.reject_command_batch(commands, excess.into_iter().chain(remaining), tiled);
             return;
         }
         if commands.len() > world_command::MAX_TILED_COMMANDS
@@ -1084,8 +1102,22 @@ impl Simulation {
             replay.enabled && !replay.migrated_city()
         };
         let mut apron_revision = topology_generation;
+        let history_marker = checkpoint.filter(|_| parent.is_none());
+        if history_marker == Some(true) {
+            self.construction_history.reset();
+        }
+        let has_construction = admitted
+            .iter()
+            .any(|command| command.is_tracked_construction());
+        let track = history_marker.is_some() && has_construction;
+        let mut history_entry = construction_history::Entry::default();
+        let mut entry_rejection = None;
+        let mut world_replaced = false;
+        let mut changed_chunks = std::collections::BTreeSet::new();
         for (index, (command, wire_error)) in commands.iter().zip(wire_errors).enumerate() {
             let start = self.read::<CommandOutcomes>().command_start();
+            let mut history_frame = None;
+            let mut observe_chunks = false;
             if let Some(error) = wire_error {
                 command.reject_wire(self, error);
             } else {
@@ -1096,7 +1128,27 @@ impl Simulation {
                 }
                 match command.admitted(tiled, &water) {
                     Ok(()) => {
-                        command.apply_in_batch(self, construction, &mut water);
+                        if command.is_construction_step() && (has_construction || parent.is_some())
+                        {
+                            command.reject(self, Rejection::ConstructionStepRequiresSeparateBatch);
+                        } else {
+                            if track
+                                && entry_rejection.is_none()
+                                && command.is_tracked_construction()
+                            {
+                                history_frame =
+                                    Some(construction_history::Frame::capture(self, command));
+                            }
+                            observe_chunks = parent.is_none()
+                                && self.construction_history.session_started
+                                && command.changes_construction_environment();
+                            if observe_chunks {
+                                self.map_mut().begin_construction_observation();
+                            }
+                            let rejection = command.apply_in_batch(self, construction, &mut water);
+                            world_replaced |=
+                                rejection.is_none() && command.replaces_construction_world();
+                        }
                     }
                     Err(reason) => command.reject_unadmitted(self, reason),
                 }
@@ -1107,7 +1159,26 @@ impl Simulation {
                 apron_revision = generation;
             }
             utils::scheduler::drain_commands(self);
+            if observe_chunks {
+                let chunks = self.map().construction_updates().collect();
+                self.construction_history.invalidate_chunks(&chunks);
+                changed_chunks.extend(chunks);
+            }
+            if let Some(frame) = history_frame {
+                entry_rejection = frame.finish(self, command, &mut history_entry).err();
+            }
             self.write::<CommandOutcomes>().record_command(index, start);
+        }
+        if parent.is_none() {
+            if world_replaced {
+                self.construction_history.reset();
+            } else if let Some(reason) = entry_rejection {
+                self.construction_history.record(Err(reason));
+            } else if !history_entry.is_empty() {
+                history_entry.measure_retained_bytes();
+                self.construction_history.record(Ok(history_entry));
+                self.construction_history.invalidate_chunks(&changed_chunks);
+            }
         }
         if self.map().walking_topology_generation != topology_generation {
             transit::on_topology_changed(self);
@@ -1116,6 +1187,11 @@ impl Simulation {
             transit::on_driving_policy_changed(self);
         }
         if record {
+            if let Some(reset) = history_marker {
+                let tick = self.read::<GameTime>().tick;
+                self.write::<Replay>()
+                    .push(tick, WorldCommand::ConstructionCheckpoint { reset });
+            }
             self.write::<Replay>().record_batch(
                 recording_start,
                 steps_systems,
@@ -2268,6 +2344,7 @@ impl SimulationDeser {
             // Resource initializers can rebuild derived indexes from the loaded world.
             world: self.world,
             resources: Resources::default(),
+            construction_history: Default::default(),
         };
 
         unsafe {

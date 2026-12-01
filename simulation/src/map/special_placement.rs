@@ -211,7 +211,7 @@ fn snap_to_road(
     })
 }
 
-pub(super) fn placement_overlap(map: &Map, selected: &Road, obb: OBB) -> Option<PlacementError> {
+pub(crate) fn placement_overlap(map: &Map, selected: &Road, obb: OBB) -> Option<PlacementError> {
     infrastructure_overlap(map, selected, obb).or_else(|| {
         map.building_overlaps(obb)
             .then_some(PlacementError::Occupied)

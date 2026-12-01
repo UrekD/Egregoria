@@ -874,6 +874,22 @@ impl State {
                 self.uiw.write::<InputMap>().suppress_shortcuts();
             } else if !replaying {
                 GuiState::apply_time_shortcut(&self.uiw);
+                let history_step = {
+                    let mut input = self.uiw.write::<InputMap>();
+                    let undo = input.just_act.remove(&InputAction::UndoConstruction);
+                    let redo = input.just_act.remove(&InputAction::RedoConstruction);
+                    if undo {
+                        Some(false)
+                    } else if redo {
+                        Some(true)
+                    } else {
+                        None
+                    }
+                };
+                if history_step.is_some_and(|redo| gui::queue_construction_step(&self.uiw, redo)) {
+                    self.deferred_input.clear();
+                    self.bulldozer_view = None;
+                }
                 let switches_tool = {
                     let input = self.uiw.read::<InputMap>();
                     input.just_act.contains(&InputAction::Cancel)

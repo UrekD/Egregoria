@@ -68,6 +68,7 @@ fn register_ui_resources() {
     register_resource_noserialize::<GuiState>();
     register_world_resource::<TerraformingResource>();
     register_world_resource::<BulldozerState>();
+    register_world_resource::<crate::gui::move_building::MoveBuildingTool>();
     register_resource_noserialize::<DebugObjs>();
     register_resource_noserialize::<DebugState>();
     register_world_resource::<ErrorTooltip>();

@@ -25,6 +25,10 @@ use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
+#[path = "construction_history.rs"]
+mod construction_history;
+pub(crate) use construction_history::{same_record, MapPatch, RecordPatch};
+use construction_history::{ConstructionStore, MapJournal};
 #[path = "water_edit.rs"]
 mod water_edit;
 pub use water_edit::WaterEditPreview;
@@ -136,6 +140,8 @@ pub(crate) struct ConnectedRoad {
     pub splits: [Option<RoadSplit>; 2],
 }
 
+pub(crate) struct PreparedBuildingRemoval(pub(super) BuildingID);
+
 pub(crate) struct PreparedSpecialBuilding {
     building: super::PreparedBuilding,
     shape: OBB,
@@ -214,11 +220,11 @@ pub struct Map {
     pub(crate) active_service_frontages: BTreeSet<(RoadID, BuildingID)>,
     pub(super) land_ownership: super::LandOwnership,
     pub(super) land_frontage: super::land_frontage::LandFrontage,
-    pub(crate) roads: SharedGeometry<Roads>,
-    pub(crate) lanes: SharedGeometry<Lanes>,
-    pub(crate) intersections: SharedGeometry<Intersections>,
-    pub(crate) buildings: SharedGeometry<Buildings>,
-    pub(crate) lots: SharedGeometry<Lots>,
+    pub(crate) roads: ConstructionStore<RoadID, Road>,
+    pub(crate) lanes: ConstructionStore<LaneID, Lane>,
+    pub(crate) intersections: ConstructionStore<IntersectionID, Intersection>,
+    pub(crate) buildings: ConstructionStore<BuildingID, Building>,
+    pub(crate) lots: ConstructionStore<LotID, Lot>,
     pub(crate) fire_cohorts: BTreeSet<(u8, BuildingID)>,
     pub(super) ruins: BTreeSet<BuildingID>,
     pub(super) ruin_land_value: BTreeMap<(i32, i32), u32>,
@@ -253,6 +259,8 @@ pub struct Map {
     pub(super) environment: SharedGeometry<Environment>,
     pub parking: ParkingSpots,
     pub subscribers: MapSubscribers,
+    pub(super) construction_subscriber: Option<MapSubscriber>,
+    pub(super) construction_journal: Option<MapJournal>,
     pub(crate) pending_construction_cuts: BTreeSet<TerrainChunkID>,
     pub(super) construction_cut_revision: u64,
     pub(super) water_services: super::WaterServiceCache,
@@ -339,6 +347,12 @@ impl Clone for Map {
             spatial_map.insert(lot);
         }
 
+        self.clone_with_spatial(spatial_map.into())
+    }
+}
+
+impl Map {
+    fn clone_with_spatial(&self, spatial_map: SharedGeometry<SpatialMap>) -> Self {
         // Like a loaded map, the clone starts with its own subscriptions and identity.
         Self {
             land_ownership: self.land_ownership.clone(),
@@ -352,7 +366,7 @@ impl Clone for Map {
             ruins: self.ruins.clone(),
             ruin_land_value: self.ruin_land_value.clone(),
             lots: self.lots.clone(),
-            spatial_map: spatial_map.into(),
+            spatial_map,
             external_train_stations: self.external_train_stations.clone(),
             lot_origins: self.lot_origins.clone(),
             surface_lot_count: self.surface_lot_count,
@@ -386,12 +400,12 @@ impl Map {
             land_ownership: super::LandOwnership::Unrestricted,
             land_frontage: Default::default(),
             lots_by_road: BTreeMap::new(),
-            roads: SharedGeometry::default(),
-            lanes: SharedGeometry::default(),
-            intersections: SharedGeometry::default(),
+            roads: ConstructionStore::default(),
+            lanes: ConstructionStore::default(),
+            intersections: ConstructionStore::default(),
             parking: ParkingSpots::default(),
-            buildings: SharedGeometry::default(),
-            lots: SharedGeometry::default(),
+            buildings: ConstructionStore::default(),
+            lots: ConstructionStore::default(),
             environment: SharedGeometry::default(),
             spatial_map: SharedGeometry::default(),
             fire_cohorts: BTreeSet::new(),
@@ -423,6 +437,8 @@ impl Map {
             construction_cut_revision: 0,
             water_services: super::WaterServiceCache::default(),
             subscribers: MapSubscribers::default(),
+            construction_subscriber: None,
+            construction_journal: None,
         }
     }
 
@@ -823,6 +839,9 @@ impl Map {
 
     pub(crate) fn install_junction_rules(&mut self, id: IntersectionID, rules: JunctionRules) {
         let previous = self.junction_rules.get(&id);
+        if let Some(journal) = &mut self.construction_journal {
+            journal.rules.entry(id).or_insert_with(|| previous.cloned());
+        }
         let old_mask = previous.map_or(&[][..], JunctionRules::forbidden);
         if old_mask != rules.forbidden() {
             self.driving_graph_changed();
@@ -834,6 +853,8 @@ impl Map {
             self.junction_rules.insert(id, rules);
         }
         self.junction_policy_revision += 1;
+        self.subscribers
+            .dispatch(UpdateType::Road, &self.intersections[id]);
     }
 
     pub(crate) fn save_junction_policies(&self) -> SavedJunctionPolicies {
@@ -1330,6 +1351,15 @@ impl Map {
         })
     }
 
+    pub(crate) fn prepare_building_removal(
+        &self,
+        id: BuildingID,
+        remaining: &mut usize,
+    ) -> Result<PreparedBuildingRemoval, super::LandDenial> {
+        self.authorize_building_removal_budgeted(id, remaining)?;
+        Ok(PreparedBuildingRemoval(id))
+    }
+
     pub(crate) fn prepare_demolition_clearance(
         &self,
         id: BuildingID,
@@ -1370,6 +1400,9 @@ impl Map {
     }
 
     pub(crate) fn close_building(&mut self, id: BuildingID) -> Option<Building> {
+        if self.buildings.get(id)?.kind == BuildingKind::ExternalTrading {
+            self.record_train_station(id);
+        }
         let building = self.buildings.get_mut(id)?;
         if building.kind == BuildingKind::SiteRemnant {
             return None;
@@ -1475,6 +1508,20 @@ impl Map {
     }
 
     pub(crate) fn clear_prepared_building(&mut self, id: BuildingID) -> Option<Building> {
+        if self.buildings.get(id)?.kind == BuildingKind::ExternalTrading {
+            self.record_train_station(id);
+        }
+        self.record_surface_site(id);
+        if let Some(journal) = &mut self.construction_journal {
+            journal
+                .ruins
+                .entry(id)
+                .or_insert_with(|| self.ruins.get(&id).map(|_| ()));
+            journal
+                .origins
+                .entry(id)
+                .or_insert_with(|| self.lot_origins.get(&id).copied());
+        }
         let b = self.buildings.remove(id)?;
         if self.ruins.remove(&id) {
             self.update_ruin_land_value(b.obb.center(), false);
@@ -2812,9 +2859,37 @@ impl Map {
         Ok((prepared, layout, quote, clearing))
     }
 
+    fn insert_building(&mut self, building: PreparedBuilding) -> BuildingID {
+        let frontage = building.connected_road();
+        let id = building.insert(
+            self.buildings.edit([]),
+            &mut self.spatial_map,
+            &mut self.electricity,
+            self.roads.edit(frontage),
+        );
+        self.buildings.record_inserted(id);
+        id
+    }
+
     pub(crate) fn commit_special_building(
         &mut self,
         prepared: PreparedSpecialBuilding,
+    ) -> BuildingID {
+        self.place_special_building(prepared, None)
+    }
+
+    pub(crate) fn commit_building_move(
+        &mut self,
+        source: PreparedBuildingRemoval,
+        target: PreparedSpecialBuilding,
+    ) -> BuildingID {
+        self.place_special_building(target, Some(source.0))
+    }
+
+    fn place_special_building(
+        &mut self,
+        prepared: PreparedSpecialBuilding,
+        moving: Option<BuildingID>,
     ) -> BuildingID {
         let PreparedSpecialBuilding {
             building,
@@ -2823,16 +2898,40 @@ impl Map {
             cleared_lots,
             surface,
         } = prepared;
-        let id = building.insert(
-            &mut self.buildings,
-            &mut self.spatial_map,
-            &mut self.electricity,
-            &mut self.roads,
-        );
+        let id = if let Some(id) = moving {
+            let previous = &self.buildings[id];
+            queue_construction_cut(
+                &mut self.pending_construction_cuts,
+                &self.environment,
+                previous,
+            );
+            self.subscribers.dispatch(UpdateType::Building, previous);
+            let old_road = previous.connected_road;
+            let new_road = building.connected_road();
+            if old_road != new_road {
+                self.electricity.remove_object(id);
+                self.electricity.add_object(id);
+                if let Some(road) = old_road {
+                    self.roads[road]
+                        .connected_buildings
+                        .retain(|&site| site != id);
+                }
+                if let Some(road) = new_road {
+                    self.roads[road].connected_buildings.push(id);
+                    self.electricity.add_edge(id, road);
+                }
+            }
+            self.buildings[id] = building.at_id(id);
+            self.spatial_map.update(&self.buildings[id]);
+            id
+        } else {
+            self.insert_building(building)
+        };
         self.index_fire_candidate(id);
         let cleared_lots = cleared_lots
             .unwrap_or_else(|| self.spatial_map.query(shape, ProjectFilter::LOT).collect());
         if matches!(kind, BuildingKind::ParkingLot { .. }) {
+            self.record_surface_site(id);
             self.surface_lot_count += 1;
             self.surface_lots.insert(id);
             let mut parcels: Vec<_> = cleared_lots
@@ -2882,6 +2981,7 @@ impl Map {
             .dispatch(UpdateType::Building, &self.buildings[id]);
 
         if kind == BuildingKind::ExternalTrading {
+            self.record_train_station(id);
             self.external_train_stations.push(id);
         }
 
@@ -2992,12 +3092,7 @@ impl Map {
             return Err(GrowableLotError::InfeasibleGrade);
         }
 
-        let id = prepared.building.insert(
-            &mut self.buildings,
-            &mut self.spatial_map,
-            &mut self.electricity,
-            &mut self.roads,
-        );
+        let id = self.insert_building(prepared.building);
         self.consume_building_lot(prepared.lot, id, true);
         // Older maps can contain overlapping lots. Consume those replaced by this footprint.
         self.clean_lots_inner(
@@ -3158,12 +3253,7 @@ impl Map {
         )?;
         self.authorize_building_grade(lot.shape, building.base_height())
             .ok()?;
-        let id = building.insert(
-            &mut self.buildings,
-            &mut self.spatial_map,
-            &mut self.electricity,
-            &mut self.roads,
-        );
+        let id = self.insert_building(building);
 
         self.consume_building_lot(lot_id, id, growable);
         Some(id)
@@ -3185,6 +3275,12 @@ impl Map {
             .building_changed(&self.environment, &self.roads, &self.buildings[id]);
         self.subscribers
             .dispatch(UpdateType::Building, &self.buildings[id]);
+        if let Some(journal) = &mut self.construction_journal {
+            journal
+                .origins
+                .entry(id)
+                .or_insert_with(|| self.lot_origins.get(&id).copied());
+        }
         self.lot_origins.insert(
             id,
             LotOrigin {
@@ -3295,9 +3391,23 @@ impl Map {
         }
     }
 
+    fn set_no_frontage(&mut self, id: RoadID, blocked: bool) -> bool {
+        if let Some(journal) = &mut self.construction_journal {
+            journal
+                .no_frontage
+                .entry(id)
+                .or_insert_with(|| self.no_frontage.get(&id).map(|_| ()));
+        }
+        if blocked {
+            self.no_frontage.insert(id)
+        } else {
+            self.no_frontage.remove(&id)
+        }
+    }
+
     fn remove_road_inner(&mut self, road_id: RoadID) -> Option<Road> {
         let road = self.remove_raw_road(road_id)?;
-        self.no_frontage.remove(&road_id);
+        self.set_no_frontage(road_id, false);
         queue_construction_cut(
             &mut self.pending_construction_cuts,
             &self.environment,
@@ -3446,7 +3556,11 @@ impl Map {
         }
         let junction = &self.intersections[id];
         if update_signals || junction.is_roundabout() {
-            junction.update_traffic_control(&mut self.lanes, &self.roads);
+            let lanes = junction
+                .roads
+                .iter()
+                .flat_map(|&road| self.roads[road].lanes_iter().map(|(id, _)| id));
+            junction.update_traffic_control(self.lanes.edit(lanes), &self.roads);
         }
         if junction.roundabout_geometry().is_some() {
             self.roundabouts.insert(id);
@@ -3537,7 +3651,8 @@ impl Map {
     }
 
     pub(crate) fn add_intersection(&mut self, pos: Vec3) -> IntersectionID {
-        let id = Intersection::make(&mut self.intersections, &mut self.spatial_map, pos);
+        let id = Intersection::make(self.intersections.edit([]), &mut self.spatial_map, pos);
+        self.intersections.record_inserted(id);
         queue_construction_cut(
             &mut self.pending_construction_cuts,
             &self.environment,
@@ -3554,12 +3669,14 @@ impl Map {
         self.lane_topology_changed();
         for &id in junctions {
             let junction = &mut self.intersections[id];
-            junction.update_interface_radius(&mut self.roads);
+            let roads = self.roads.edit(junction.roads.iter().copied());
+            junction.update_interface_radius(roads);
         }
         for &id in roads {
             let road = &mut self.roads[id];
             super::reserve_import_lane(road);
-            road.update_lanes(&mut self.lanes, &mut self.parking, &self.environment);
+            let lanes = self.lanes.edit(road.lanes_iter().map(|(id, _)| id));
+            road.update_lanes(lanes, &mut self.parking, &self.environment);
             queue_construction_cut(&mut self.pending_construction_cuts, &self.environment, road);
             self.subscribers.dispatch(UpdateType::Road, road);
         }
@@ -3609,7 +3726,8 @@ impl Map {
 
     fn invalidate_legacy(&mut self, id: IntersectionID) {
         let inter = &mut self.intersections[id];
-        inter.update_interface_radius(&mut self.roads);
+        let roads = self.roads.edit(inter.roads.iter().copied());
+        inter.update_interface_radius(roads);
 
         let changed_roundabout = inter.is_roundabout() || self.roundabouts.contains(&id);
         let mut nearby_junctions = BTreeSet::new();
@@ -3632,7 +3750,8 @@ impl Map {
                 &self.environment,
                 other_end,
             );
-            other_end.update_interface_radius(&mut self.roads);
+            let roads = self.roads.edit(other_end.roads.iter().copied());
+            other_end.update_interface_radius(roads);
             queue_construction_cut(
                 &mut self.pending_construction_cuts,
                 &self.environment,
@@ -3644,7 +3763,9 @@ impl Map {
             }
 
             #[allow(clippy::indexing_slicing)] // borrowed before
-            self.roads[x].update_lanes(&mut self.lanes, &mut self.parking, &self.environment);
+            let road = &mut self.roads[x];
+            let lanes = self.lanes.edit(road.lanes_iter().map(|(id, _)| id));
+            road.update_lanes(lanes, &mut self.parking, &self.environment);
             self.spatial_map.update_auxiliary(&self.roads[x]);
             self.spatial_map.set_additional_occupancy(
                 oend_id.into(),
@@ -3698,7 +3819,8 @@ impl Map {
                 &self.environment,
                 intersection,
             );
-            intersection.update_interface_radius(&mut self.roads);
+            let roads = self.roads.edit(intersection.roads.iter().copied());
+            intersection.update_interface_radius(roads);
             queue_construction_cut(
                 &mut self.pending_construction_cuts,
                 &self.environment,
@@ -3727,7 +3849,8 @@ impl Map {
                     road,
                 );
                 self.subscribers.dispatch(UpdateType::Road, road);
-                road.update_lanes(&mut self.lanes, &mut self.parking, &self.environment);
+                let lanes = self.lanes.edit(road.lanes_iter().map(|(id, _)| id));
+                road.update_lanes(lanes, &mut self.parking, &self.environment);
                 self.spatial_map.update_auxiliary(road);
             }
             if changed {
@@ -3815,9 +3938,10 @@ impl Map {
             None,
         )?;
 
-        let frontage_blocked = self.no_frontage.remove(&split_road_id);
+        let frontage_blocked = self.set_no_frontage(split_road_id, false);
         if frontage_blocked {
-            self.no_frontage.extend([r1, r2]);
+            self.set_no_frontage(r1, true);
+            self.set_no_frontage(r2, true);
         }
 
         self.invalidate(r.src);
@@ -3843,6 +3967,12 @@ impl Map {
 
             let parent = if d1 < d2 { r1.id } else { r2.id };
             b.connected_road = Some(parent);
+            if let Some(journal) = &mut self.construction_journal {
+                journal
+                    .origins
+                    .entry(b.id)
+                    .or_insert_with(|| self.lot_origins.get(&b.id).copied());
+            }
             if let Some(origin) = self.lot_origins.get_mut(&b.id) {
                 origin.parent_road = parent;
             }
@@ -4003,9 +4133,9 @@ impl Map {
             .expect("validated merge endpoints");
 
         if frontage_blocked {
-            self.no_frontage.remove(&road1);
-            self.no_frontage.remove(&road2);
-            self.no_frontage.insert(new_r);
+            self.set_no_frontage(road1, false);
+            self.set_no_frontage(road2, false);
+            self.set_no_frontage(new_r, true);
         }
         let new_r = &mut self.roads[new_r];
         log::info!("merge_road new road is {:?}", new_r.id);
@@ -4022,6 +4152,12 @@ impl Map {
         {
             let b = self.buildings.get_mut(*b).expect("road building exists");
             b.connected_road = Some(new_r.id);
+            if let Some(journal) = &mut self.construction_journal {
+                journal
+                    .origins
+                    .entry(b.id)
+                    .or_insert_with(|| self.lot_origins.get(&b.id).copied());
+            }
             if let Some(origin) = self.lot_origins.get_mut(&b.id) {
                 origin.parent_road = new_r.id;
             }
@@ -4169,12 +4305,16 @@ impl Map {
             segment,
             pattern,
             &self.environment,
-            &mut self.roads,
-            &mut self.lanes,
+            self.roads.edit([]),
+            self.lanes.edit([]),
             &mut self.parking,
             &mut self.spatial_map,
             inherited_span,
         );
+        self.roads.record_inserted(rid);
+        for (id, _) in self.roads[rid].lanes_iter() {
+            self.lanes.record_inserted(id);
+        }
         self.lane_topology_changed();
 
         self.electricity.add_object(rid);
@@ -4246,22 +4386,35 @@ impl Map {
     pub(crate) fn clear_construction_trees(&mut self, shape: impl geom::Intersect<Vec2>) {
         let land = &self.land_ownership;
         let spatial = &self.spatial_map;
-        self.environment.remove_trees_near_filtered(
-            shape,
-            |point| {
-                land.check_point(point).is_ok()
-                    && (!land.is_tiled()
-                        || !spatial
-                            .query(
-                                point,
-                                ProjectFilter::ROAD
-                                    | ProjectFilter::INTER
-                                    | ProjectFilter::BUILDING,
-                            )
-                            .any(|object| land.is_protected(object)))
-            },
-            |chunk| self.subscribers.dispatch_chunk(UpdateType::Terrain, chunk),
-        );
+        let removable = |point| {
+            land.check_point(point).is_ok()
+                && (!land.is_tiled()
+                    || !spatial
+                        .query(
+                            point,
+                            ProjectFilter::ROAD | ProjectFilter::INTER | ProjectFilter::BUILDING,
+                        )
+                        .any(|object| land.is_protected(object)))
+        };
+        if let Some(journal) = &mut self.construction_journal {
+            let bounds = shape.bbox();
+            journal.trees.extend(
+                self.environment
+                    .trees
+                    .query_aabb(bounds.ll, bounds.ur)
+                    .filter_map(|(handle, point)| {
+                        if shape.intersects(&point) && removable(point) {
+                            self.environment.trees.get(handle).map(|(_, tree)| *tree)
+                        } else {
+                            None
+                        }
+                    }),
+            );
+        }
+        self.environment
+            .remove_trees_near_filtered(shape, removable, |chunk| {
+                self.subscribers.dispatch_chunk(UpdateType::Terrain, chunk)
+            });
     }
 
     // Public helpers
@@ -4332,6 +4485,12 @@ impl Map {
     }
 
     pub(crate) fn mark_ruined(&mut self, id: BuildingID) {
+        if let Some(journal) = &mut self.construction_journal {
+            journal
+                .ruins
+                .entry(id)
+                .or_insert_with(|| self.ruins.get(&id).map(|_| ()));
+        }
         if self.ruins.insert(id) {
             let building = &self.buildings[id];
             let center = building.obb.center();
@@ -4401,6 +4560,7 @@ impl Map {
         building: BuildingID,
         poses: &[geom::Transform],
     ) {
+        self.record_surface_site(building);
         let stalls = poses
             .iter()
             .map(|&pose| self.parking.insert_surface(pose))
@@ -4434,6 +4594,7 @@ impl Map {
         building: BuildingID,
         geometry: super::building_parking::SurfaceGeometry,
     ) {
+        self.record_surface_site(building);
         self.install_surface_footprint(building, geometry.pad);
         self.surface_lots.geometry.insert(building, geometry);
     }
@@ -4443,6 +4604,7 @@ impl Map {
         id: BuildingID,
         pad: super::building_parking::LotFootprint,
     ) {
+        self.record_surface_site(id);
         self.surface_lots.footprints.insert(id, pad);
     }
 

@@ -72,7 +72,7 @@ pub struct DemolitionView {
     pub blocker: Option<ClearanceBlocker>,
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct DemolitionJob {
     quote: DemolitionQuote,
     accepted_at: Tick,
@@ -81,8 +81,8 @@ struct DemolitionJob {
     blocked: Option<ClearanceBlocker>,
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
-struct SiteRemnant {
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SiteRemnant {
     original_kind: BuildingKind,
     cause: SiteRemnantCause,
     job: Option<DemolitionJob>,
@@ -97,6 +97,36 @@ pub struct SiteRemnants {
 }
 
 impl SiteRemnants {
+    pub(crate) fn construction_sites(&self) -> &BTreeMap<BuildingID, SiteRemnant> {
+        &self.sites
+    }
+
+    pub(crate) fn restore_construction_site(
+        &mut self,
+        site: BuildingID,
+        saved: Option<SiteRemnant>,
+        now: Tick,
+    ) -> Option<SiteRemnant> {
+        if let Some(job) = self.sites.remove(&site).and_then(|remnant| remnant.job) {
+            self.due.remove(&(job.next_update, site));
+        }
+        let mut saved = saved?;
+        if let Some(job) = &mut saved.job {
+            let shift = |tick: Tick| {
+                Tick(
+                    now.0
+                        .saturating_add(tick.0.saturating_sub(job.accepted_at.0)),
+                )
+            };
+            job.next_update = shift(job.next_update);
+            job.work_started = job.work_started.map(shift);
+            job.accepted_at = now;
+            self.due.insert((job.next_update, site));
+        }
+        self.sites.insert(site, saved);
+        Some(saved)
+    }
+
     pub fn blocked_jobs(&self) -> impl Iterator<Item = BuildingID> + '_ {
         self.due.iter().filter_map(|&(_, site)| {
             self.sites[&site]

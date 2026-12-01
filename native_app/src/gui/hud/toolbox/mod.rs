@@ -93,12 +93,15 @@ pub(super) fn render(
                         }
                         blur_bg(secondary_container().with_alpha(0.3), 0.0, || {
                             padxy(12.0, 10.0, || {
-                                let mut toolbar = List::row();
-                                toolbar.cross_axis_alignment = CrossAxisAlignment::Center;
-                                toolbar.show(|| {
-                                    spacer(1);
-                                    minrow(10.0, || categories_list(uiworld, toolbox));
-                                    spacer(1);
+                                mincolumn(6.0, || {
+                                    minrow(6.0, || construction_actions(uiworld));
+                                    let mut toolbar = List::row();
+                                    toolbar.cross_axis_alignment = CrossAxisAlignment::Center;
+                                    toolbar.show(|| {
+                                        spacer(1);
+                                        minrow(10.0, || categories_list(uiworld, toolbox));
+                                        spacer(1);
+                                    });
                                 });
                             });
                         });
@@ -114,6 +117,7 @@ fn tool_properties(uiw: &UiWorld, sim: &Simulation, yakui_width: f32) -> bool {
 
     match tool {
         Tool::Hand => return false,
+        Tool::MoveBuilding => crate::gui::move_building::properties(uiw),
         Tool::Bulldozer => {
             let mut settings = uiw.write::<Settings>();
             let before = settings.bulldozer_drag;
@@ -435,6 +439,48 @@ fn categories_list(uiworld: &UiWorld, toolbox: ToolboxSnapshot) {
     crate::gui::overlays::land_tiles::toolbar(uiworld, toolbox.has_land_tiles);
 }
 
+const CONSTRUCTION_BUTTON_SIZE: Vec2 = Vec2::new(68.0, 28.0);
+
+fn construction_button(label: &str, tip: String, active: bool) -> bool {
+    let mut button = if active {
+        button_primary(label)
+    } else {
+        button_secondary(label)
+    };
+    button.padding = Pad::balanced(8.0, 4.0);
+    let mut clicked = false;
+    constrained(Constraints::tight(CONSTRUCTION_BUTTON_SIZE), || {
+        clicked = tooltip(tip, || button.show()).clicked;
+    });
+    clicked
+}
+
+fn construction_actions(uiworld: &UiWorld) {
+    let moving = *uiworld.read::<Tool>() == Tool::MoveBuilding;
+    if construction_button("Move", "Move building".to_owned(), moving) {
+        close_tool(uiworld);
+        if !moving {
+            *uiworld.write::<Tool>() = Tool::MoveBuilding;
+        }
+    }
+    if crate::network::is_singleplayer(uiworld) {
+        for (label, action, redo) in [
+            ("Undo", InputAction::UndoConstruction, false),
+            ("Redo", InputAction::RedoConstruction, true),
+        ] {
+            let bindings = uiworld.read::<Bindings>();
+            let tip = bindings
+                .0
+                .get(&action)
+                .filter(|binding| !binding.0.is_empty())
+                .map_or_else(|| label.to_owned(), |binding| format!("{label} ({binding})"));
+            if construction_button(label, tip, false) {
+                crate::gui::queue_construction_step(uiworld, redo);
+            }
+        }
+    }
+}
+
 /// A 64 px round toolbar tile drawn from an icon font glyph, for categories without artwork.
 fn glyph_tile(glyph: &str, active: bool, label: String) -> bool {
     // Matches the translucent grey disc of the toolbar artwork.
@@ -680,7 +726,7 @@ mod toolbar1_tests {
         }
     }
 
-    fn layout(uiw: &UiWorld, sim: &Simulation, viewport: Vec2) -> (Vec<Rect>, Vec<Rect>) {
+    fn layout(uiw: &UiWorld, sim: &Simulation, viewport: Vec2) -> (Vec<Rect>, Vec<Rect>, Vec<Rect>) {
         let mut ui = Yakui::new();
         let fonts = ui.dom().get_global_or_init(Fonts::default);
         fonts.add(
@@ -701,11 +747,14 @@ mod toolbar1_tests {
         let (mut buttons, mut images) = (Vec::new(), Vec::new());
         widget_rects::<ButtonWidget>(&ui, ui.dom().root(), &mut buttons);
         widget_rects::<ImageButtonWidget>(&ui, ui.dom().root(), &mut images);
-        let (tiles, mut shelf): (Vec<_>, Vec<_>) = buttons
+        let (tiles, remaining): (Vec<_>, Vec<_>) = buttons
             .into_iter()
             .partition(|rect| rect.size() == Vec2::splat(64.0));
+        let (actions, mut shelf): (Vec<_>, Vec<_>) = remaining
+            .into_iter()
+            .partition(|rect| rect.size() == CONSTRUCTION_BUTTON_SIZE);
         shelf.extend(images);
-        (tiles, shelf)
+        (tiles, shelf, actions)
     }
 
     #[test]
@@ -734,7 +783,7 @@ mod toolbar1_tests {
                 ToolSelection::Mode(ToolMode::Bulldoze),
             ] {
                 select_tool(&uiw, &sim, selection);
-                let (tiles, shelf) = layout(&uiw, &sim, viewport.size());
+                let (tiles, shelf, actions) = layout(&uiw, &sim, viewport.size());
                 assert_eq!(
                     tiles.len(),
                     ToolCategory::ALL.len(),
@@ -746,6 +795,9 @@ mod toolbar1_tests {
                 }
                 let bar_top = tiles[0].pos().y;
                 assert!(tiles.iter().all(inside), "{w}x{h} {selection:?} {tiles:?}");
+                assert_eq!(actions.len(), 3);
+                assert!(actions.iter().all(inside));
+                assert!(actions.iter().all(|rect| rect.max().y <= bar_top));
                 for rect in &shelf {
                     assert!(inside(rect), "{w}x{h} {selection:?} control {rect:?}");
                     assert!(rect.max().y <= bar_top, "{w}x{h} {selection:?} {rect:?}");
@@ -777,10 +829,11 @@ mod toolbar1_tests {
 
         for scale in [0.5, 1.0] {
             uiw.write::<Settings>().gui_scale = scale;
-            let (_, shelf) = layout(&uiw, &sim, size);
+            let (_, shelf, actions) = layout(&uiw, &sim, size);
             // Six palette choices, three densities, three brush controls, two plot layouts.
             assert_eq!(shelf.len(), 14);
-            for rect in shelf {
+            assert_eq!(actions.len(), 3);
+            for rect in shelf.into_iter().chain(actions) {
                 assert!(
                     viewport.contains_point(rect.pos()) && viewport.contains_point(rect.max()),
                     "Egui scale {scale}: zoning control {rect:?} lies outside the viewport"

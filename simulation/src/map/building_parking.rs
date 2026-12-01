@@ -282,6 +282,10 @@ impl ParkingLayout {
         self.paths.len() * usize::from(MOTION_TICKS + 1) * 4
     }
 
+    pub(crate) fn masks(&self) -> &[ParkingSpotID] {
+        &self.masks
+    }
+
     pub(super) fn surface_geometry(&self, pad: LotFootprint) -> SurfaceGeometry {
         let apron = self
             .paths
@@ -694,6 +698,8 @@ pub(crate) struct BuildingParking {
     #[serde(deserialize_with = "bounded_parking_map::<_, _, _, MAX_SITES>")]
     sites: BTreeMap<BuildingID, Site>,
     #[serde(skip)]
+    construction_before: Option<BTreeMap<BuildingID, Option<(ParkingLayout, bool)>>>,
+    #[serde(skip)]
     mouths: BTreeMap<RoadID, BTreeSet<(u32, BuildingID)>>,
     #[serde(skip)]
     swept_bounds: BTreeMap<(i32, i32), BTreeSet<BuildingID>>,
@@ -836,6 +842,43 @@ const LEGACY_STAGED_SEARCH_RUNTIME: u8 = 0xff;
 const STAGED_SEARCH_RUNTIME: u8 = 0xfe;
 
 impl BuildingParking {
+    pub(crate) fn construction_layout(&self, id: BuildingID) -> Option<(&ParkingLayout, bool)> {
+        self.sites
+            .get(&id)
+            .map(|site| (&site.layout, !site.closing))
+    }
+
+    pub(crate) fn begin_construction_history(&mut self) {
+        self.construction_before = Some(BTreeMap::new());
+    }
+
+    pub(crate) fn finish_construction_history(
+        &mut self,
+    ) -> crate::map::RecordPatch<BuildingID, (ParkingLayout, bool)> {
+        let changes = self.construction_before.take().unwrap();
+        crate::map::RecordPatch(
+            changes
+                .into_iter()
+                .filter_map(|(id, before)| {
+                    let after = self
+                        .construction_layout(id)
+                        .map(|(layout, open)| (layout.clone(), open));
+                    (before != after).then_some((id, [before, after]))
+                })
+                .collect(),
+        )
+    }
+
+    fn track_construction_site(&mut self, id: BuildingID) {
+        if let Some(history) = &mut self.construction_before {
+            history.entry(id).or_insert_with(|| {
+                self.sites
+                    .get(&id)
+                    .map(|site| (site.layout.clone(), !site.closing))
+            });
+        }
+    }
+
     pub(crate) fn save(&self, output: impl std::io::Write) -> std::io::Result<()> {
         if !self.searches.is_empty() {
             Bincode::encode_writer(
@@ -1062,6 +1105,7 @@ impl BuildingParking {
 
     pub(crate) fn remove_empty(&mut self, id: BuildingID, parking: &mut ParkingManagement) {
         debug_assert!(!self.busy(id));
+        self.track_construction_site(id);
         if let Some(site) = self.sites.remove(&id) {
             for anchor in site.layout.anchors() {
                 if let Some(mouths) = self.mouths.get_mut(&anchor.road) {
@@ -1107,6 +1151,7 @@ impl BuildingParking {
     }
 
     pub(crate) fn set_open(&mut self, id: BuildingID, open: bool) -> bool {
+        self.track_construction_site(id);
         let Some(site) = self.sites.get_mut(&id) else {
             return false;
         };
@@ -2139,12 +2184,54 @@ impl BuildingParking {
         })
     }
 
+    pub(crate) fn is_moving_at(&self, id: BuildingID) -> bool {
+        self.motions.contains_key(&id)
+    }
+
+    pub(crate) fn relocate_garage(
+        &mut self,
+        id: BuildingID,
+        layout: ParkingLayout,
+        parking: &mut ParkingManagement,
+    ) -> Vec<(VehicleID, HumanID, geom::Transform)> {
+        let Some(site) = self.sites.get(&id) else {
+            self.install(id, layout, parking);
+            return Vec::new();
+        };
+        debug_assert!(!self.is_moving_at(id));
+        let old_cell = garage_cell(site.layout.door);
+        let new_cell = garage_cell(layout.door);
+        let approaching: Vec<_> = site.held.keys().copied().collect();
+        for car in approaching {
+            // The old approach ends at the old curb. Its driver can plan again.
+            self.release_arrival(car);
+        }
+        if old_cell != new_cell {
+            let old = self.public_garages.get_mut(&old_cell).unwrap();
+            old.remove(&id);
+            if old.is_empty() {
+                self.public_garages.remove(&old_cell);
+            }
+            self.public_garages.entry(new_cell).or_default().insert(id);
+        }
+        self.replace_layout(id, layout, parking);
+        let site = &self.sites[&id];
+        site.occupied
+            .iter()
+            .map(|(&car, &slot)| {
+                let pose = site.layout.path(slot).into.pose(MOTION_TICKS);
+                (car, self.parked[&car].driver, pose)
+            })
+            .collect()
+    }
+
     fn replace_layout(
         &mut self,
         id: BuildingID,
         layout: ParkingLayout,
         parking: &mut ParkingManagement,
     ) {
+        self.track_construction_site(id);
         let Some(site) = self.sites.get_mut(&id) else {
             return;
         };
