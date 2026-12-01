@@ -725,7 +725,13 @@ impl PreparedAction<'_> {
                 reanchor_parking(sim, [outcome.src, outcome.dst].into_iter().flatten());
                 WorldCommand::charge_construction(sim, cost.total(), construction);
             }
-            Self::IntersectionPolicy(next, _) => sim.map_mut().commit_intersection_policy(*next),
+            Self::IntersectionPolicy(next, _) => {
+                let mut map = sim.map_mut();
+                let joint = map.get(next.id).expect("prepared junction exists");
+                if joint.turn_policy != next.turn_policy || joint.light_policy != next.light_policy {
+                    map.commit_intersection_policy(*next);
+                }
+            }
             Self::WalkingPath(prepared, cost) => {
                 let connected = sim
                     .map_mut()

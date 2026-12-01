@@ -1974,8 +1974,48 @@ fn road_preview_projects_roundabout_conversion_both_ways() {
 }
 
 #[test]
+fn road_preview_reapplying_a_roundabout_policy_keeps_the_road_revision() {
+    use crate::map::{LanePatternBuilder, RoundaboutPolicy};
+
+    super::init_test_simulation();
+    let mut sim = Simulation::new_authored_flat(2, 6042).unwrap();
+    let pat = LanePatternBuilder::new().build();
+    let (junction, mut turn, light) = {
+        let mut map = sim.map_mut();
+        let (_, host) = map
+            .make_connection(ground(60., 260.), ground(510., 260.), None, &pat)
+            .unwrap();
+        let (junction, _) = map
+            .make_connection(
+                ground(260., 450.),
+                MapProject {
+                    kind: ProjectKind::Road(host),
+                    ..ground(260., 260.)
+                },
+                None,
+                &pat,
+            )
+            .unwrap();
+        let joint = map.get(junction).unwrap();
+        (junction, joint.turn_policy, joint.light_policy)
+    };
+    turn.roundabout = Some(RoundaboutPolicy { radius: 32. });
+    let command = WorldCommand::MapUpdateIntersectionPolicy {
+        inter: junction,
+        turn,
+        light,
+    };
+    sim.apply_commands([&command]);
+    assert_eq!(sim.read::<CommandOutcomes>().accepted, [0]);
+    let revision = sim.map().road_preview_revision();
+    sim.apply_commands([&command]);
+    assert_eq!(sim.read::<CommandOutcomes>().accepted, [0]);
+    assert_eq!(sim.map().road_preview_revision(), revision);
+}
+
+#[test]
 fn road_preview_refuses_unconnected_same_level_crossing() {
-    use crate::map::LanePatternBuilder;
+    use crate::map::{ConnectionError, LanePatternBuilder};
 
     super::init_test_simulation();
     let mut sim = Simulation::new_authored_flat(2, 6042).unwrap();
@@ -1989,10 +2029,101 @@ fn road_preview_refuses_unconnected_same_level_crossing() {
         inter: None,
         pat,
     };
-    assert!(command.preview(&sim).is_err());
+    let reason = Rejection::WaterConnection(ConnectionError::RoadOverlap);
+    assert_eq!(command.preview(&sim).err(), Some(reason));
     sim.apply_commands([&command]);
-    assert!(sim.read::<CommandOutcomes>().accepted.is_empty());
+    let outcomes = sim.read::<CommandOutcomes>();
+    assert_eq!(outcomes.last, [("MapMakeConnection", reason)]);
+    assert!(outcomes.accepted.is_empty());
     assert_eq!(sim.map().roads().len(), 1);
+}
+
+#[test]
+fn road_preview_allows_legacy_level_track_crossings() {
+    use crate::map::LanePatternBuilder;
+
+    super::init_test_simulation();
+    for (host_rail, new_rail) in [(true, false), (false, true), (true, true)] {
+        let mut sim = Simulation::new_authored_flat(2, 6042).unwrap();
+        let pattern = |rail| LanePatternBuilder::new().rail(rail).build();
+        sim.map_mut()
+            .make_connection(
+                ground(60., 170.),
+                ground(510., 170.),
+                None,
+                &pattern(host_rail),
+            )
+            .unwrap();
+        let command = WorldCommand::MapMakeConnection {
+            from: ground(245., 90.),
+            to: ground(245., 320.),
+            inter: None,
+            pat: pattern(new_rail),
+        };
+        let quote = command.preview(&sim).err();
+        sim.apply_commands([&command]);
+        let outcomes = sim.read::<CommandOutcomes>();
+        assert_eq!(
+            (quote, outcomes.last.first().map(|&(_, reason)| reason)),
+            (None, None),
+            "host railway: {host_rail}, new railway: {new_rail}"
+        );
+        assert_eq!(outcomes.accepted, [0]);
+        assert_eq!(sim.map().roads().len(), 2);
+    }
+}
+
+#[test]
+fn road_preview_refuses_second_same_level_crossing_of_an_attached_road() {
+    use crate::map::{ConnectionError, LanePatternBuilder};
+    use geom::vec2;
+
+    super::init_test_simulation();
+    for (split, reverse) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut sim = Simulation::new_authored_flat(2, 6042).unwrap();
+        let pat = LanePatternBuilder::new().build();
+        let (mut from, mut to) = {
+            let mut map = sim.map_mut();
+            let at = |x, y| {
+                let xy = vec2(x, y);
+                MapProject::ground(xy.z(map.environment().height(xy).unwrap()))
+            };
+            let attachment = at(150., 260.);
+            let start = if split { at(60., 260.) } else { attachment };
+            let end = at(510., 260.);
+            let to = at(480., 170.);
+            let (_, host) = map
+                .make_connection(start, end, None, &pat)
+                .unwrap();
+            let kind = if split {
+                ProjectKind::Road(host)
+            } else {
+                ProjectKind::Intersection(map.roads()[host].src)
+            };
+            (MapProject { kind, ..attachment }, to)
+        };
+        if reverse {
+            std::mem::swap(&mut from, &mut to);
+        }
+        let command = WorldCommand::MapMakeConnection {
+            from,
+            to,
+            inter: Some(vec2(300., 450.)),
+            pat,
+        };
+        let quote = command.preview(&sim).err();
+        sim.apply_commands([&command]);
+        let outcomes = sim.read::<CommandOutcomes>();
+        let reason = Some(Rejection::WaterConnection(ConnectionError::RoadOverlap));
+        assert_eq!(
+            (quote, outcomes.last.first().map(|&(_, reason)| reason)),
+            (reason, reason),
+            "split attachment: {split}, reversed: {reverse}"
+        );
+        assert!(outcomes.accepted.is_empty());
+        assert_eq!(sim.map().roads().len(), 1);
+        assert_eq!(sim.map().intersections().len(), 2);
+    }
 }
 
 #[test]
@@ -2098,7 +2229,8 @@ fn road_preview_high_degree_overlay_does_not_veto_construction() {
     };
     let quote = command.preview(&sim);
     sim.apply_commands([&command]);
-    assert_eq!(sim.read::<CommandOutcomes>().accepted, [0]);
+    let outcomes = sim.read::<CommandOutcomes>();
+    assert_eq!(outcomes.accepted, [0], "{:?}", outcomes.last);
     assert!(quote.unwrap().road.unwrap().topology.limited);
 }
 

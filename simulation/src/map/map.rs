@@ -630,6 +630,14 @@ impl Map {
         self.land_ownership.is_tiled() || self.environment.has_water_configuration()
     }
 
+    pub(super) fn uses_legacy_ground_profile(
+        &self,
+        ends: [ProjectKind; 2],
+        elbow: Option<Vec2>,
+    ) -> bool {
+        !self.needs_topology_preparation() && elbow.is_none() && ends == [ProjectKind::Ground; 2]
+    }
+
     pub fn junction_rules(&self, id: IntersectionID) -> Option<&JunctionRules> {
         self.junction_rules.get(&id)
     }
@@ -1618,7 +1626,9 @@ impl Map {
             }
             length = a.distance(elbow) + elbow.distance(b);
         }
-        if !map_bounds.contains(a) || !map_bounds.contains(b) {
+        if (!map_bounds.contains(a) || !map_bounds.contains(b))
+            && !self.uses_legacy_ground_profile([from.kind, to.kind], elbow)
+        {
             return Err(ConnectionError::OutOfBounds);
         }
         if !wet_lane_count_fits(pattern) || length > 65_536.0 {

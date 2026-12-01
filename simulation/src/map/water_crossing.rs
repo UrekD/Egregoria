@@ -473,16 +473,13 @@ fn construction_spans(profile: &PolyLine3) -> impl Iterator<Item = geom::Segment
 }
 
 impl Map {
-    fn check_road_clearance(
+    fn check_unattached_road_clearance(
         &self,
         profile: &PolyLine3,
         width: f32,
         ends: [ProjectKind; 2],
         remaining: &mut usize,
     ) -> Result<(), ConnectionError> {
-        use crate::transportation::junction_admission::segments_close;
-        use geom::Segment3;
-
         let half_width = width * 0.5;
         for span in construction_spans(profile) {
             let bounds = AABB::new_ll_ur(
@@ -496,37 +493,35 @@ impl Map {
                 if ends.contains(&kind) {
                     continue;
                 }
-                // Scale the vertical axis so grade-separated decks can pass through
-                // the same horizontal footprint. One metre is the tool's level tolerance.
-                let scaled = |segment: Segment3, clearance| {
-                    let scale = |p: Vec3| p.xy().z(p.z * clearance);
-                    Segment3::new(scale(segment.src), scale(segment.dst))
-                };
                 match kind {
                     ProjectKind::Road(id) => {
                         let road = &self.roads[id];
+                        // Shared approaches are checked against the staged roads,
+                        // including the two new children of a split.
                         if ends.contains(&ProjectKind::Intersection(road.src))
                             || ends.contains(&ProjectKind::Intersection(road.dst))
+                            || is_track(road, remaining)?
                         {
                             continue;
                         }
-                        spend_water_work(remaining, road.points().len())?;
                         let clearance = half_width + road.width * 0.5;
-                        let probe = scaled(span, clearance);
-                        if road.points().segments().any(|other| {
-                            segments_close(probe, scaled(other, clearance), clearance * clearance)
-                        }) {
-                            return Err(ConnectionError::RoadOverlap);
-                        }
+                        check_clearance_span(span, road.points(), clearance, remaining)?;
                     }
                     ProjectKind::Intersection(id) => {
                         spend_water_work(remaining, 1)?;
                         let joint = &self.intersections[id];
                         let clearance = half_width + joint.bcircle().radius;
                         let center = joint.pos.xy().z((joint.pos.z + ROAD_Z_OFFSET) * clearance);
-                        let probe = scaled(span, clearance);
+                        let probe = scale_clearance_span(span, clearance);
                         if probe.project(center).distance2(center) <= clearance * clearance {
-                            return Err(ConnectionError::RoadOverlap);
+                            if joint.roads.is_empty() {
+                                return Err(ConnectionError::RoadOverlap);
+                            }
+                            for &arm in &joint.roads {
+                                if !is_track(&self.roads[arm], remaining)? {
+                                    return Err(ConnectionError::RoadOverlap);
+                                }
+                            }
                         }
                     }
                     _ => {}
@@ -535,6 +530,91 @@ impl Map {
         }
         Ok(())
     }
+}
+
+fn is_track(road: &Road, remaining: &mut usize) -> Result<bool, ConnectionError> {
+    spend_water_work(remaining, road.n_lanes() + 1)?;
+    Ok(road.lanes_iter().all(|(_, kind)| kind.is_rail()))
+}
+
+fn scale_clearance_span(span: geom::Segment3, clearance: f32) -> geom::Segment3 {
+    // Scale one metre vertically to the horizontal clearance distance.
+    let scale = |p: Vec3| p.xy().z(p.z * clearance);
+    geom::Segment3::new(scale(span.src), scale(span.dst))
+}
+
+fn check_clearance_span(
+    span: geom::Segment3,
+    other: &PolyLine3,
+    clearance: f32,
+    remaining: &mut usize,
+) -> Result<(), ConnectionError> {
+    use crate::transportation::junction_admission::segments_close;
+
+    spend_water_work(remaining, other.len())?;
+    let probe = scale_clearance_span(span, clearance);
+    if other.segments().any(|span| {
+        segments_close(
+            probe,
+            scale_clearance_span(span, clearance),
+            clearance * clearance,
+        )
+    }) {
+        return Err(ConnectionError::RoadOverlap);
+    }
+    Ok(())
+}
+
+fn check_attached_road_clearance(
+    road: &Road,
+    other: &Road,
+    remaining: &mut usize,
+) -> Result<(), ConnectionError> {
+    use crate::map::road_edit::{clearance_samples, overlaps_beyond_junctions};
+
+    spend_water_work(remaining, road.points().len() + other.points().len())?;
+    let outside_shared_mouths = |arm: &Road, adjoining: &Road| {
+        let [start, end] = [arm.src, arm.dst].map(|joint| {
+            if adjoining.other_end(joint).is_some() {
+                arm.interface_from(joint).max(0.0)
+            } else {
+                0.0
+            }
+        });
+        (start + end < arm.length()).then(|| arm.points().cut(start, end))
+    };
+    let mut check_centerlines = |a: &PolyLine3, b: &PolyLine3| -> Result<(), ConnectionError> {
+        for span in a.segments() {
+            check_clearance_span(span, b, 0.001, remaining)?;
+        }
+        Ok(())
+    };
+
+    // A crossing outside either staged mouth needs its own junction. Use a
+    // millimetre of horizontal tolerance for the centerlines.
+    if let Some(deck) = outside_shared_mouths(road, other) {
+        check_centerlines(&deck, other.points())?;
+    }
+    if let Some(deck) = outside_shared_mouths(other, road) {
+        check_centerlines(&deck, road.points())?;
+    }
+
+    // Let adjacent arms diverge from their shared junction just as in a widening.
+    let shared = [road.src, road.dst].map(|joint| other.other_end(joint).is_some());
+    spend_water_work(
+        remaining,
+        other.points().len().saturating_mul(clearance_samples(road.points())),
+    )?;
+    if overlaps_beyond_junctions(
+        other.points(),
+        other.width * 0.5,
+        road.points(),
+        road.width * 0.5,
+        shared,
+    ) {
+        return Err(ConnectionError::RoadOverlap);
+    }
+    Ok(())
 }
 
 /// Prove that the new deck and every affected road clip and junction can
@@ -676,11 +756,13 @@ pub(crate) fn prepare_topology(
 ) -> Result<PreparedTopologyEdit, ConnectionError> {
     let env = map.environment();
     let bounds = env.bounds();
+    let ends = [from.kind, to.kind];
+    let legacy_ground = map.uses_legacy_ground_profile(ends, elbow);
     for xy in [Some(from.pos.xy()), Some(to.pos.xy()), elbow]
         .into_iter()
         .flatten()
     {
-        if !bounds.contains(xy) {
+        if !bounds.contains(xy) && !legacy_ground {
             return Err(ConnectionError::OutOfBounds);
         }
     }
@@ -699,7 +781,7 @@ pub(crate) fn prepare_topology(
         work.profile(length)?;
     }
     let elevated = Road::is_elevated_span(from.pos, to.pos, env);
-    let (profile, error) = Road::generate_points_with_span(
+    let (profile, mut error) = Road::generate_points_with_span(
         from.pos,
         to.pos,
         segment(from.pos, to.pos, elbow),
@@ -707,6 +789,11 @@ pub(crate) fn prepare_topology(
         env,
         elevated,
     );
+    // Unrestricted straight ground links used the heightfinder's fallback
+    // where legacy terrain runs out. Keep that profile in both quote and commit.
+    if legacy_ground && error == Some(PointGenerateError::OutsideOfMap) {
+        error = None;
+    }
     if map.land_ownership().is_tiled() || pattern.is_walking_path() {
         check_profile_error(error)?;
     }
@@ -719,16 +806,12 @@ pub(crate) fn prepare_topology(
     } else {
         (profile, false)
     };
-    if check_clearance {
-        if !check_water {
-            check_profile_error(error)?;
-        }
-        map.check_road_clearance(
-            &profile,
-            pattern.width(),
-            [from.kind, to.kind],
-            work.remaining,
-        )?;
+    if check_clearance && !check_water {
+        check_profile_error(error)?;
+    }
+    // Legacy at-grade railway crossings use the existing rail safety checks.
+    if check_clearance && !pattern.lanes().all(|(kind, _, _)| kind.is_rail()) {
+        map.check_unattached_road_clearance(&profile, pattern.width(), ends, work.remaining)?;
     }
     let elevated = (elevated || lifted) && error != Some(PointGenerateError::OutsideOfMap);
     let mut prepared = stage_connection(
@@ -741,6 +824,7 @@ pub(crate) fn prepare_topology(
         check_water,
         stage_merges,
         road_preview,
+        check_clearance,
         work,
     )?;
     if !check_water {
@@ -759,6 +843,7 @@ fn stage_connection(
     check_water: bool,
     stage_merges: bool,
     road_preview: bool,
+    check_clearance: bool,
     work: &mut CrossingWork<'_>,
 ) -> Result<PreparedTopologyEdit, ConnectionError> {
     let mut graph = LocalTopology::new(map, work);
@@ -766,6 +851,20 @@ fn stage_connection(
     let src = graph.resolve(from)?;
     let dst = graph.resolve(to)?;
     let mut id = graph.add_road(src, dst, profile.clone(), pattern, elevated, 0)?;
+    if check_clearance {
+        let attached: BTreeSet<_> = [src, dst]
+            .into_iter()
+            .flat_map(|joint| graph.junctions[joint].roads.iter().copied())
+            .filter(|&road| road != id)
+            .collect();
+        for arm in attached {
+            check_attached_road_clearance(
+                &graph.roads[id],
+                &graph.roads[arm],
+                graph.work.remaining,
+            )?;
+        }
+    }
     let tiled = map.land_ownership().is_tiled();
     let invalidated = check_water
         || tiled
@@ -1769,7 +1868,6 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
             return (RoadTopologyPreview::default(), Vec::new());
         }
         let preview = self.preview.as_ref().expect("preview is being collected");
-        let captured_work = preview.work_used;
         if preview.limited {
             return (self.preview.take().unwrap(), Vec::new());
         }
@@ -1778,11 +1876,16 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
         let remaining = *self.work.remaining;
         let samples = *self.work.samples;
         let tiles = *self.work.tiles;
-        *self.work.remaining = remaining.saturating_sub(captured_work);
-        let result = self.collect_preview(invalidations, strips);
+        let result = (|| {
+            for &id in invalidations {
+                self.invalidate(id)?;
+            }
+            let captured_work = self.preview.as_ref().expect("collected preview").work_used;
+            self.work.charge(captured_work)?;
+            self.collect_preview(strips)
+        })();
         let mut preview = self.preview.take().expect("collected preview");
-        preview.work_used =
-            (remaining - *self.work.remaining).saturating_add(preview.work_used - captured_work);
+        preview.work_used = remaining - *self.work.remaining;
         *self.work.remaining = remaining;
         *self.work.samples = samples;
         *self.work.tiles = tiles;
@@ -1797,14 +1900,10 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
 
     fn collect_preview(
         &mut self,
-        invalidations: &[IntersectionID],
         strips: &[(&PolyLine3, f32)],
     ) -> Result<Vec<Vec<Vec3>>, ConnectionError> {
         use geom::{BoldLine, PolyLine, Segment, ShapeEnum};
 
-        for &id in invalidations {
-            self.invalidate(id)?;
-        }
         for &(profile, width) in strips {
             for span in construction_spans(profile) {
                 let (a, b) = (span.src.xy(), span.dst.xy());
@@ -3089,7 +3188,9 @@ pub(crate) fn prepare_direct_road(
                 pos: b,
                 split: None,
             };
-            stage_connection(map, from, to, profile, pattern, elevated, true, false, false, work)
+            stage_connection(
+                map, from, to, profile, pattern, elevated, true, false, false, false, work,
+            )
         }
     }
 }

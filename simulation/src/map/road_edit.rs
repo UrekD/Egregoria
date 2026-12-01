@@ -1005,7 +1005,7 @@ fn prepare_curb_edit(
 const CLEARANCE_STEP: f32 = 1.0;
 
 /// How many samples `overlaps_beyond_junctions` takes along `other`.
-fn clearance_samples(other: &PolyLine3) -> usize {
+pub(super) fn clearance_samples(other: &PolyLine3) -> usize {
     let length = other.length();
     if length.is_finite() {
         (length / CLEARANCE_STEP).ceil() as usize + 1
@@ -1018,9 +1018,9 @@ fn clearance_samples(other: &PolyLine3) -> usize {
 /// of `other` overlaps when, in plan, it is within the two half-widths of `ours` and is on the
 /// same level there: its height at the nearest point of `ours` differs by less than a deck's
 /// thickness. `shared` says whether the start and the end of `other` are such junctions. The
-/// overlap there belongs to the junction for as long as the two roads are drawing apart from
-/// each other; where they stop doing so, still within reach, they run side by side and it is real.
-fn overlaps_beyond_junctions(
+/// overlap there belongs to the junction for as long as the two roads are drawing apart in plan.
+/// The profiles can change height quickly at the shared endpoint.
+pub(super) fn overlaps_beyond_junctions(
     ours: &PolyLine3,
     half_ours: f32,
     other: &PolyLine3,
@@ -1036,23 +1036,23 @@ fn overlaps_beyond_junctions(
         return true;
     }
     let count = clearance_samples(other) - 1;
-    let samples: Vec<(bool, f32)> = other
+    let samples: Vec<(f32, bool)> = other
         .points_dirs_along((0..=count).map(|i| (i as f32 * CLEARANCE_STEP).min(length)))
         .map(|(point, _)| {
             let near = ours.project_2d(point.xy());
             let distance = near.xy().distance(point.xy());
-            (distance < reach && (point.z - near.z).abs() <= LEVEL, distance)
+            (distance, (point.z - near.z).abs() <= LEVEL)
         })
         .collect();
     let mut owned = vec![false; samples.len()];
     let mut claim = |order: &mut dyn Iterator<Item = usize>| {
         let mut previous = None;
         for index in order {
-            let (overlap, distance) = samples[index];
+            let (distance, _) = samples[index];
             let apart = previous.map_or(true, |before: f32| {
                 distance - before > DIVERGENCE * CLEARANCE_STEP
             });
-            if !overlap || !apart {
+            if distance >= reach || !apart {
                 break;
             }
             owned[index] = true;
@@ -1068,7 +1068,7 @@ fn overlaps_beyond_junctions(
     samples
         .iter()
         .zip(&owned)
-        .any(|(&(overlap, _), &owned)| overlap && !owned)
+        .any(|(&(distance, same_level), &owned)| distance < reach && same_level && !owned)
 }
 
 /// Nothing may be using what a curb edit moves: the lanes it drops, the lanes of the road that
