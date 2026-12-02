@@ -1,0 +1,15 @@
+[
+  {"LoadSlot": "p12-smoke"},
+  {"FrameProfileGraphics": "Default"},
+  {"SetWarp": 0},
+  {"Camera": {"x": 5600, "y": 1300, "z": 0, "yaw": 0, "pitch": 1.2, "dist": 900}},
+  {"SetOverlay": "Off"},
+  {"WaitFrames": 5},
+  {"CaptureFrameProfile": {"name": "p12-smoke-off", "frames": 30}},
+  {"SetOverlay": "Freight"},
+  {"WaitFrames": 5},
+  {"CaptureFrameProfile": {"name": "p12-smoke-freight-stub", "frames": 30}},
+  {"SetOverlay": "Off"},
+  {"CaptureFrameProfile": {"name": "p12-smoke-off-return", "frames": 30}},
+  "Exit"
+]
