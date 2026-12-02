@@ -493,8 +493,8 @@ impl ServiceDemand {
         }
     }
 
-    /// Retire pending work for a departing resident at the lifecycle boundary.
-    pub fn human_departed(&self, person: HumanID) {
+    /// Retire a departing resident's rolls and enforce the post-departure quota.
+    pub fn human_departed(&self, person: HumanID, population: usize) {
         let mut state = self.state.lock().unwrap();
         let first = BuildingID::from(slotmapd::KeyData::from_ffi(0));
         let range = (person, first)..=(person, BuildingID::null());
@@ -509,6 +509,22 @@ impl ServiceDemand {
             if batch.people.is_empty() {
                 state.saved.injuries.remove(&site);
             }
+            state.saved.skip_injuries(1);
+        }
+        // Retire from the tail so earlier rolls keep their processing order.
+        while state.injury_sites.len() > population {
+            let mut entry = state
+                .saved
+                .injuries
+                .last_entry()
+                .expect("indexed injury batch");
+            let site = *entry.key();
+            let people = &mut entry.get_mut().people;
+            let person = people.pop_last().expect("nonempty injury batch");
+            if people.is_empty() {
+                entry.remove_entry();
+            }
+            state.injury_sites.remove(&(person, site));
             state.saved.skip_injuries(1);
         }
     }
@@ -1429,8 +1445,43 @@ mod tests {
         assert_eq!(error.to_string(), "invalid service demand cursor or site");
     }
 
+    fn reopen_injury_slot(city: &Simulation) -> Result<Simulation, crate::SaveLoadError> {
+        let slot = city.encode_slot(crate::SnapshotRevision::new(1))?;
+        Simulation::load_compressed_snapshot(&slot.into_snapshot_bytes(), crate::MAX_SNAPSHOT_BYTES)
+    }
+
+    #[test]
+    fn p9b_1a_injury_quota_round_trips_after_an_unqueued_departure() {
+        use crate::souls::{human::spawn_human, lifecycle::despawn_human};
+        use crate::utils::scheduler::drain_commands;
+
+        let mut city = authored_city(1);
+        let [first, second] = [0, 1].map(|index| authored_house(&city, index));
+        let survivor = spawn_human(&mut city, first).unwrap();
+        let departed = spawn_human(&mut city, second).unwrap();
+        ServiceDemand::enable(&city);
+        for site in [first, second] {
+            city.read::<ServiceDemand>()
+                .queue_injuries(&city, site, [survivor].into());
+        }
+        assert_eq!(reopen_injury_slot(&city).unwrap().hashes(), city.hashes());
+
+        despawn_human(&mut city, departed);
+        drain_commands(&mut city);
+        assert_eq!(city.world.humans.len(), 1);
+        let reopened = reopen_injury_slot(&city).expect("slot after unqueued departure");
+        assert_eq!(reopened.hashes(), city.hashes());
+        let demand = reopened.read::<ServiceDemand>();
+        let state = demand.state.lock().unwrap();
+        assert_eq!(state.injury_sites, [(survivor, first)].into());
+        assert_eq!(state.saved.injury_skipped, 1);
+    }
+
     #[test]
     fn p9b_1a_runtime_injury_quota_round_trips_at_three_population_scales() {
+        use crate::souls::lifecycle::despawn_human;
+        use crate::utils::scheduler::drain_commands;
+
         for scale in [1, 4, 16] {
             let mut city = authored_city(scale);
             let people: BTreeSet<_> = (0..usize::from(scale) * 2)
@@ -1451,9 +1502,10 @@ mod tests {
             assert_eq!(state.saved.injuries.len(), 2);
             assert_eq!(state.saved.injuries[&sites[1]].people, first_batch);
             assert_eq!(state.saved.injury_skipped, (people.len() * 3 / 2) as u64);
+            let mut skipped = state.saved.injury_skipped;
             drop(state);
             drop(demand);
-            let reopened = Simulation::decode_snapshot(&Bincode::encode(&city).unwrap()).unwrap();
+            let reopened = reopen_injury_slot(&city).unwrap();
             assert_eq!(reopened.hashes(), city.hashes());
             let demand = reopened.read::<ServiceDemand>();
             let mut seen = Vec::new();
@@ -1480,15 +1532,47 @@ mod tests {
             assert_eq!(seen, expected);
             assert_eq!(work.person_rolls, people.len());
 
-            let departed = *first_batch.first().unwrap();
-            let demand = city.read::<ServiceDemand>();
-            demand.human_departed(departed);
-            let state = demand.state.lock().unwrap();
-            assert_eq!(state.injury_sites.len(), people.len() - 2);
-            assert_eq!(
-                state.saved.injury_skipped,
-                (people.len() * 3 / 2 + 2) as u64
-            );
+            let mut queued: BTreeSet<_> = sites[..2]
+                .iter()
+                .flat_map(|&site| first_batch.iter().map(move |&person| (site, person)))
+                .collect();
+            let mut residents: Vec<_> = people.iter().copied().collect();
+            let mut rng = crate::RandProvider::new(u64::from(scale));
+            // Start with a random unqueued resident to exercise the full quota at every scale.
+            let mut next = first_batch.len() + rng.next_u32() as usize % first_batch.len();
+            while !residents.is_empty() {
+                let departed = residents.swap_remove(next);
+                despawn_human(&mut city, departed);
+                drain_commands(&mut city);
+                let population = residents.len();
+                assert_eq!(city.world.humans.len(), population);
+
+                let before = queued.len();
+                queued.retain(|&(_, person)| person != departed);
+                while queued.len() > population {
+                    queued.pop_last();
+                }
+                skipped += (before - queued.len()) as u64;
+
+                let reopened = reopen_injury_slot(&city).unwrap_or_else(|error| {
+                    panic!("{scale}x slot with {population} residents: {error:?}")
+                });
+                assert_eq!(reopened.hashes(), city.hashes());
+                assert_eq!(city.read::<ServiceDemand>().counters(), (0, skipped));
+                let demand = reopened.read::<ServiceDemand>();
+                let state = demand.state.lock().unwrap();
+                let actual: BTreeSet<_> = state
+                    .injury_sites
+                    .iter()
+                    .map(|&(person, site)| (site, person))
+                    .collect();
+                assert_eq!(actual, queued);
+                assert_eq!(state.saved.injury_skipped, skipped);
+
+                if population != 0 {
+                    next = rng.next_u32() as usize % population;
+                }
+            }
         }
     }
 

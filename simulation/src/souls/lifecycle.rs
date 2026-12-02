@@ -387,7 +387,8 @@ fn stage_closure(
 }
 
 pub(crate) fn human_dropped(sim: &mut Simulation, id: HumanID, human: &mut HumanEnt) {
-    sim.read::<crate::service_demand::ServiceDemand>().human_departed(id);
+    sim.read::<crate::service_demand::ServiceDemand>()
+        .human_departed(id, sim.world.humans.len());
     crate::services::fire::human_dropped(sim, id, human.work.as_ref().map(|work| work.workplace));
     // Found through the cargo index: what a departing driver carried, and the shipments of the
     // single-truck company they drove for.
