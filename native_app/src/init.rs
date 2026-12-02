@@ -109,6 +109,7 @@ fn register_ui_resources() {
     register_resource_noserialize::<Timings>();
     register_world_resource::<Tool>();
     register_world_resource::<WorldCommands>();
+    register_world_resource::<overlays::cache::FrameGuard>();
     register_world_resource::<LoadState>();
     register_resource_noserialize::<SaveLoadState>();
     register_resource_noserialize::<EconomyState>();

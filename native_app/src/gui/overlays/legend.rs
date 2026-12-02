@@ -63,7 +63,9 @@ impl OverlayMode {
         use OverlayMode::*;
 
         let labels = match self {
-            Off | Transit | Traffic | WaterBodies => return None,
+            Off | Transit | Traffic | WaterBodies | Freight | Noise | PopulationDensity | Employment => {
+                return None;
+            }
             Power => ["Blackout / disconnected", "Powered"],
             Water => ["No water", "Supplied"],
             Sewage => ["No sewage service", "Served"],
@@ -92,6 +94,17 @@ impl OverlayMode {
             opacity,
         })
     }
+}
+
+pub(super) fn read_status(status: simulation::info_views::ReadStatus) {
+    use simulation::info_views::ReadStatus::*;
+    let text = match status {
+        Loading => "Loading…",
+        Partial { .. } => "Partial coverage",
+        Unavailable(_) => "Unavailable",
+        Ready => return,
+    };
+    goryak::textc(goryak::on_secondary_container(), text);
 }
 
 pub(super) fn render(mode: OverlayMode, label: &str, empty: bool, uiw: &UiWorld) {

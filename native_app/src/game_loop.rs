@@ -51,7 +51,7 @@ use crate::sim_thread::{
 use crate::uiworld::{ReceivedCommands, SaveLoadState, UiWorld};
 use prototypes::GameTime;
 use simulation::utils::scheduler::SeqSchedule;
-use simulation::world_command::{WorldCommand, WorldCommands};
+use simulation::world_command::WorldCommand;
 
 pub const VERSION: &str = include_str!("../../VERSION");
 
@@ -65,7 +65,7 @@ pub struct State {
     applied_batch: Option<BatchId>,
     rendered_batch: Option<BatchId>,
     batch_in_flight: bool,
-    staged: Option<WorldCommands>,
+    staged: Option<Request>,
     sent_warp: u32,
     sampled_step: Option<(u64, u64, Option<Instant>)>,
     frame_profile_panel: crate::frame_profile::Panel,
@@ -465,6 +465,7 @@ impl engine::framework::State for State {
         }
 
         if !acquired {
+            gui::overlays::clear_info_view();
             self.uiw.write::<SaveLoadState>().authoring_blocked = true;
             if view_input {
                 if session::world_interaction(&self.uiw) {
@@ -581,6 +582,7 @@ impl State {
         } else {
             self.local_snapshot.capture_map(sim, generation, false)
         };
+        gui::overlays::capture_info_view(&self.uiw, sim, generation, epoch);
         let world_draw = self.prepared.as_ref().is_some_and(|frame| {
             frame.view.stamp.generation == generation && frame.view.stamp.map_epoch == epoch
         });
@@ -691,6 +693,7 @@ impl State {
     }
 
     fn reset_render_source(&mut self) {
+        gui::overlays::clear_info_view();
         *self.uiw.write::<gui::chat::GUIChatState>() = Default::default();
         self.local_snapshot = SnapshotSource::default();
         self.pending_map = None;
@@ -1482,11 +1485,20 @@ impl State {
             return;
         }
         let commands = std::mem::take(&mut *self.uiw.commands());
+        let guard = self.uiw.write::<gui::overlays::cache::FrameGuard>().0.take();
         if commands.is_empty() {
             return;
         }
-        if sim_thread::can_submit_batch(&commands) {
-            self.staged = Some(commands);
+        let fits = if guard.is_some() {
+            sim_thread::fits(&commands)
+        } else {
+            sim_thread::can_submit_batch(&commands)
+        };
+        if fits {
+            self.staged = Some(match guard {
+                Some((index, action)) => Request::GuardedBatch { commands, index, action },
+                None => Request::Batch(commands),
+            });
         } else {
             gui::specialbuilding::reject_local_batch(&self.uiw, &commands);
             land_tiles::reject_local_batch(&self.uiw, &commands);
@@ -1510,12 +1522,16 @@ impl State {
         let Some(driver) = &mut self.driver else {
             return;
         };
-        let Some(commands) = self.staged.take() else {
+        let Some(request) = self.staged.take() else {
             return;
         };
-        let land_purchase = land_tiles::queued_in(&self.uiw, &commands);
-        let traffic_edit = gui::traffic_repair::worker_batch_queued(&self.uiw, &commands);
-        match driver.submit(Request::Batch(commands)) {
+        let commands = match &request {
+            Request::Batch(commands) | Request::GuardedBatch { commands, .. } => commands,
+            _ => unreachable!("only world command batches are staged"),
+        };
+        let land_purchase = land_tiles::queued_in(&self.uiw, commands);
+        let traffic_edit = gui::traffic_repair::worker_batch_queued(&self.uiw, commands);
+        match driver.submit(request) {
             Ok(id) => {
                 if land_purchase {
                     land_tiles::bind_worker_batch(&self.uiw, id);
@@ -1526,8 +1542,8 @@ impl State {
                 self.last_batch = Some(id);
                 self.batch_in_flight = true;
             }
-            Err(SubmitErrorWithRequest(SubmitError::Full, Request::Batch(batch))) => {
-                self.staged = Some(batch);
+            Err(SubmitErrorWithRequest(SubmitError::Full, request)) => {
+                self.staged = Some(request);
             }
             Err(SubmitErrorWithRequest(SubmitError::Oversized, _)) => {
                 unreachable!("a sealed frame already passed admission")

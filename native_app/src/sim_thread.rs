@@ -14,11 +14,12 @@ use simulation::transportation::RoadThroughput;
 use simulation::utils::replay::{ReplayAdvance, ReplayBudget, ReplayNext, ReplayOperation};
 use simulation::utils::scheduler::SeqSchedule;
 use simulation::world_command::{
-    CommandOutcomes, LinkOutcome, Rejection, WorldCommand, WorldCommands,
+    command_preparation_fits, CommandOutcomes, LinkOutcome, Rejection, WorldCommand, WorldCommands,
 };
 use simulation::{Simulation, SimulationReplayLoader, SlotCapture};
 
 use crate::automation::{FixtureOp, FixtureOutcome};
+use crate::gui::overlays::cache::GuardedAction;
 use crate::gui::traffic_repair::TrafficEditReceipt;
 use crate::rendering::world_snapshot::{CaptureWork, SnapshotSource, ViewRequest, WorldUpdate};
 use crate::session::{save_coordinator::SavePermit, CityProgress};
@@ -27,11 +28,6 @@ use engine::frame_profile::SimWorkTotals;
 pub(crate) const BATCH_BYTES: usize = 256 * 1024;
 const BATCH_COMMANDS: usize = 256;
 const BATCH_WORK: usize = 2_048;
-// The replay envelope preserves historical groups and import commands as a
-// single operation. It is independent of the live editor and reply budgets.
-const REPLAY_COMMANDS: usize = 16_384;
-const REPLAY_BYTES: usize = 4 * 1024 * 1024;
-const REPLAY_WORK: usize = 32_768;
 const BATCH_CREDITS: usize = 8;
 // One extra credit is always available to fence or stop a full batch queue.
 const CONTROL_CREDITS: usize = 1;
@@ -136,6 +132,11 @@ impl AppliedBatch {
 
 pub(crate) enum Request {
     Batch(WorldCommands),
+    GuardedBatch {
+        commands: WorldCommands,
+        index: usize,
+        action: GuardedAction,
+    },
     SetWarp(u32),
     PauseFence {
         through_batch: Option<BatchId>,
@@ -719,7 +720,7 @@ impl SimThread {
         if self.is_finished() {
             return Err(SubmitErrorWithRequest(SubmitError::Closed, request));
         }
-        let batch = matches!(&request, Request::Batch(_));
+        let batch = matches!(&request, Request::Batch(_) | Request::GuardedBatch { .. });
         let reserved = matches!(
             &request,
             Request::PauseFence { .. }
@@ -734,10 +735,15 @@ impl SimThread {
         {
             return Err(SubmitErrorWithRequest(SubmitError::Full, request));
         }
-        if let Request::Batch(commands) = &request {
-            if !can_submit_batch(commands) {
-                return Err(SubmitErrorWithRequest(SubmitError::Oversized, request));
+        let fits = match &request {
+            Request::Batch(commands) => can_submit_batch(commands),
+            Request::GuardedBatch { commands, index, .. } => {
+                *index < commands.as_ref().len() && fits(commands) && !is_background_import(commands)
             }
+            _ => true,
+        };
+        if !fits {
+            return Err(SubmitErrorWithRequest(SubmitError::Oversized, request));
         }
         match self.requests.try_send(Envelope { id, request }) {
             Ok(()) => {
@@ -828,7 +834,7 @@ impl Write for LimitedWriter {
 
 pub(crate) fn fits(commands: &WorldCommands) -> bool {
     commands.as_ref().len() <= BATCH_COMMANDS
-        && work_fits(commands.iter(), BATCH_WORK, false)
+        && command_preparation_fits(commands.iter(), BATCH_WORK, false)
         && Bincode::encode_writer(commands, LimitedWriter(BATCH_BYTES)).is_ok()
 }
 
@@ -857,68 +863,7 @@ fn is_background_replay_import(commands: &[(prototypes::Tick, WorldCommand)]) ->
         })
 }
 
-pub(crate) fn fits_replay_batch(commands: &[(prototypes::Tick, WorldCommand)]) -> bool {
-    commands.len() <= REPLAY_COMMANDS
-        && work_fits(
-            commands.iter().map(|(_, command)| command),
-            REPLAY_WORK,
-            true,
-        )
-        && Bincode::encode_writer(&commands, LimitedWriter(REPLAY_BYTES)).is_ok()
-}
-
-// Include generated objects and indexed outcomes as well as the command itself.
-fn work_fits<'a>(
-    commands: impl Iterator<Item = &'a WorldCommand>,
-    limit: usize,
-    replay: bool,
-) -> bool {
-    let mut remaining = limit;
-    for command in commands {
-        use WorldCommand::*;
-        let expanded = match command {
-            // An Init in a playback batch is rejected without bootstrapping.
-            Init(_) if !replay => return false,
-            SpawnRandomCars { n_cars } if replay || *n_cars <= 512 => *n_cars,
-            AddTrain { n_wagons, .. } if replay || *n_wagons <= 128 => *n_wagons as usize,
-            SpawnTrain { wagons, .. } if replay || wagons.len() <= 128 => wagons.len(),
-            SpawnRandomCars { .. } | AddTrain { .. } | SpawnTrain { .. } => return false,
-            MapLoadParis => 11_348 + 17_958,
-            MapLoadTestField { size, .. } => {
-                let size = *size as usize;
-                size.saturating_mul(size.saturating_add(size.saturating_sub(1).saturating_mul(2)))
-            }
-            MapMakeConnection { pat, .. } => pat.lanes().count(),
-            MapMakeMultipleConnections(projects, links) => {
-                if projects.len().saturating_add(links.len()) > remaining {
-                    return false;
-                }
-                links.iter().fold(projects.len(), |work, (_, _, _, pat)| {
-                    work.saturating_add(2).saturating_add(pat.lanes().count())
-                })
-            }
-            Terraform { radius, .. } => ((radius / 100.0).powi(2) as usize).min(400),
-            ZonePaint { area, .. } => {
-                // Cells are 8 m square. Charge for the footprint and cap the
-                // cost of shapes that the map will reject before applying.
-                ((area.axis()[0].mag() * area.axis()[1].mag() / 256.0) as usize).min(625)
-            }
-            UpdateZone { zone, .. }
-            | MapBuildSpecialBuilding {
-                zone: Some(zone), ..
-            } => zone.poly.0.len(),
-            TransitCreateLine { stops } | TransitEditLine { stops, .. } => stops.len(),
-            // These can scan or rebuild a significant part of the existing map.
-            SetLotLayout(_) | EditWater(_) => BATCH_WORK / 2,
-            _ => 0,
-        };
-        let Some(left) = remaining.checked_sub(expanded.saturating_add(1)) else {
-            return false;
-        };
-        remaining = left;
-    }
-    true
-}
+pub(crate) use simulation::world_command::fits_replay_batch;
 
 enum ImportKind {
     Live {
@@ -1172,7 +1117,7 @@ impl Worker {
         let world_required = self.pending.as_ref().is_none_or(|envelope| {
             matches!(
                 envelope.request,
-                Request::Batch(_) | Request::Capture { .. } | Request::CaptureComparison { .. }
+                Request::Batch(_) | Request::GuardedBatch { .. } | Request::Capture { .. } | Request::CaptureComparison { .. }
             )
         });
         let reply = if world_required {
@@ -1415,19 +1360,14 @@ impl Worker {
         let Envelope { id, request } = envelope;
         let kind = match request {
             Request::Batch(commands) if !commands.is_empty() && self.replay.is_none() => {
-                let sim = sim.unwrap();
-                let mut tracked = commands.clone();
-                tracked.track_construction(sim);
-                let advanced = !commands.iter().all(WorldCommand::is_instant);
-                if advanced {
-                    self.tick(sim, &tracked);
-                } else {
-                    sim.apply_commands(tracked.as_ref());
-                    self.status.boundary.tick = sim.get_tick();
-                }
-                self.applied_batch(sim, id, commands, advanced)
+                self.apply_live_batch(sim.unwrap(), id, commands, None)
             }
-            Request::Batch(_) => ReplyKind::Rejected("The world cannot apply that batch."),
+            Request::GuardedBatch { commands, index, action } if self.replay.is_none() => {
+                self.apply_live_batch(sim.unwrap(), id, commands, Some((index, action)))
+            }
+            Request::Batch(_) | Request::GuardedBatch { .. } => {
+                ReplyKind::Rejected("The world cannot apply that batch.")
+            }
             Request::SetWarp(warp) => {
                 self.clock.set_warp(warp.min(MAX_WARP));
                 ReplyKind::WarpSet
@@ -1530,6 +1470,31 @@ impl Worker {
             }
         };
         Some(Reply { id, kind })
+    }
+
+    fn apply_live_batch(
+        &mut self,
+        sim: &mut Simulation,
+        id: BatchId,
+        commands: WorldCommands,
+        guarded: Option<(usize, GuardedAction)>,
+    ) -> ReplyKind {
+        let mut tracked = commands.clone();
+        tracked.track_construction(sim);
+        let check = |sim: &Simulation, index, command: &WorldCommand| {
+            guarded.is_none_or(|(guarded_index, guard)| {
+                index != guarded_index || guard.matches(sim, command)
+            })
+        };
+        let check = guarded.as_ref().map(|_| &check as &simulation::world_command::CommandGuard<'_>);
+        let advanced = !commands.iter().all(WorldCommand::is_instant);
+        if advanced {
+            self.tick_with_guard(sim, &tracked, check);
+        } else {
+            sim.apply_commands_with_guard(tracked.as_ref(), check);
+            self.status.boundary.tick = sim.get_tick();
+        }
+        self.applied_batch(sim, id, commands, advanced)
     }
 
     fn applied_batch(
@@ -1673,8 +1638,17 @@ impl Worker {
     }
 
     fn tick(&mut self, sim: &mut Simulation, commands: &WorldCommands) {
+        self.tick_with_guard(sim, commands, None);
+    }
+
+    fn tick_with_guard(
+        &mut self,
+        sim: &mut Simulation,
+        commands: &WorldCommands,
+        guard: Option<&simulation::world_command::CommandGuard<'_>>,
+    ) {
         self.clock.consume_due();
-        self.status.last_tick_duration = sim.tick(&mut self.schedule, commands.as_ref());
+        self.status.last_tick_duration = sim.tick_with_command_guard(&mut self.schedule, commands.as_ref(), guard);
         self.status.boundary.completed_step += 1;
         self.status.boundary.tick = sim.get_tick();
         self.clock.completed += 1;

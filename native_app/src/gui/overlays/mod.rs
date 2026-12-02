@@ -1,3 +1,4 @@
+pub(crate) mod cache;
 mod ground;
 pub(crate) mod land_tiles;
 mod legend;
@@ -47,6 +48,10 @@ pub(crate) enum OverlayMode {
     Happiness,
     Transit,
     Traffic,
+    Freight,
+    Noise,
+    PopulationDensity,
+    Employment,
 }
 
 pub(crate) fn effective_overlay(
@@ -177,9 +182,46 @@ impl TileIndex {
 
 thread_local! {
     static CACHE: RefCell<OverlayCache> = RefCell::new(OverlayCache::default());
+    static VIEW_FENCE: RefCell<cache::ViewFence> = RefCell::default();
+    static STUB_STATUS: RefCell<Option<(OverlayMode, simulation::info_views::ReadStatus)>> = RefCell::default();
+}
+
+pub(crate) fn capture_info_view(
+    uiworld: &UiWorld,
+    sim: &Simulation,
+    session_generation: u64,
+    render_map_generation: u64,
+) {
+    let mode = current_overlay(*uiworld.read::<OverlayMode>(), uiworld);
+    if !mode.is_stub() {
+        clear_info_view();
+        return;
+    }
+    let ticket = cache::ViewTicket {
+        session_generation,
+        render_map_generation,
+        mode,
+        filter: 0,
+        selection_revision: 0,
+        target: None,
+        source: sim.info_view_stamp(),
+    };
+    VIEW_FENCE.with_borrow_mut(|fence| {
+        fence.observe(Some(ticket));
+        let mut meter = cache::reference_frame_meter();
+        let _ = sim.maintain_info_views(&mut meter);
+        let page = cache::stub_page(ticket, fence);
+        STUB_STATUS.with_borrow_mut(|status| *status = Some((mode, page.status)));
+    });
+}
+
+pub(crate) fn clear_info_view() {
+    VIEW_FENCE.with_borrow_mut(|fence| fence.observe(None));
+    STUB_STATUS.with_borrow_mut(|status| *status = None);
 }
 
 pub(crate) fn reset_world_cache() {
+    clear_info_view();
     CACHE.with_borrow_mut(|cache| *cache = OverlayCache::default());
     view::reset_world_cache();
     ground::reset_world_cache();
@@ -189,6 +231,7 @@ pub(crate) fn reset_world_cache() {
 #[cfg(test)]
 pub(crate) fn world_cache_is_clear() -> bool {
     CACHE.with_borrow(|cache| cache.changes.is_none() && cache.tiles.chunks.is_empty())
+        && STUB_STATUS.with_borrow(|status| status.is_none())
         && view::world_cache_is_clear()
         && ground::world_cache_is_clear()
         && water_bodies::world_cache_is_clear()
@@ -199,7 +242,8 @@ const FOOTPRINT_PADDING: f32 = 6.0;
 impl OverlayMode {
     fn data_version(self, sim: &Simulation, map: &Map) -> u64 {
         match self {
-            Self::Off | Self::Traffic | Self::WaterBodies => 0,
+            Self::Off | Self::Traffic | Self::WaterBodies | Self::Freight | Self::Noise
+            | Self::PopulationDensity | Self::Employment => 0,
             Self::Power => power_version(map, &sim.read::<ElectricityFlow>()),
             Self::Transit => transit::invalidation_key(&sim.read::<Transit>()),
             Self::Coverage(kind) => service_reach_version(sim, kind),
@@ -222,6 +266,10 @@ impl OverlayMode {
 }
 
 impl OverlayMode {
+    fn is_stub(self) -> bool {
+        matches!(self, Self::Freight | Self::Noise | Self::PopulationDensity | Self::Employment)
+    }
+
     fn is_utility(self) -> bool {
         matches!(self, Self::Power | Self::Water | Self::Sewage)
     }
@@ -287,7 +335,7 @@ pub(crate) fn draw(sim: &Simulation, uiworld: &UiWorld) {
             return;
         }
 
-        if mode == OverlayMode::Off {
+        if mode == OverlayMode::Off || mode.is_stub() {
             if cache.mode != mode {
                 draw.clear_persistent();
                 cache.tiles.clear();
@@ -679,38 +727,45 @@ pub(crate) fn is_coverage_receiver(kind: BuildingKind) -> bool {
 pub(crate) fn selector(uiworld: &UiWorld, show_unfinished_ui: bool) {
     use OverlayMode::*;
 
-    const MODES: [(OverlayMode, &str); 16] = [
-        (Off, "Overlay off"),
-        (Power, "Power"),
-        (Water, "Water"),
-        (Sewage, "Sewage"),
-        (WaterBodies, "Water Bodies"),
-        (Coverage(ServiceKind::Health), "Health coverage"),
-        (Coverage(ServiceKind::Fire), "Fire prevention reach"),
-        (Coverage(ServiceKind::Police), "Police coverage"),
-        (Coverage(ServiceKind::School), "School coverage"),
-        (Coverage(ServiceKind::Garbage), "Garbage coverage"),
-        (Coverage(ServiceKind::Park), "Park coverage"),
-        (Pollution, "Pollution"),
-        (LandValue, "Land value"),
-        (Happiness, "Happiness"),
-        (Transit, "Transit"),
-        (Traffic, "Traffic"),
+    const MODES: [(OverlayMode, &str, &str); 20] = [
+        (Off, "", "Off"),
+        (Transit, "Transport", "Public transport"),
+        (Freight, "Transport", "Freight"),
+        (LandValue, "Environment", "Land value"),
+        (Noise, "Environment", "Noise"),
+        (Pollution, "Environment", "Pollution"),
+        (Coverage(ServiceKind::Health), "Services", "Health coverage"),
+        (Coverage(ServiceKind::Fire), "Services", "Fire prevention reach"),
+        (Coverage(ServiceKind::Police), "Services", "Police coverage"),
+        (Coverage(ServiceKind::School), "Services", "School coverage"),
+        (Coverage(ServiceKind::Garbage), "Services", "Garbage coverage"),
+        (Coverage(ServiceKind::Park), "Services", "Park coverage"),
+        (Happiness, "People", "Happiness and needs"),
+        (PopulationDensity, "People", "Population density"),
+        (Employment, "People", "Employment"),
+        (Power, "Utilities", "Power"),
+        (Water, "Utilities", "Water"),
+        (Sewage, "Utilities", "Sewage"),
+        (WaterBodies, "Utilities", "Water Bodies"),
+        (Traffic, "Transport", "Traffic"),
     ];
 
-    // Traffic is the last entry until its renderer and legend land.
     let show_traffic = traffic::AVAILABLE || show_unfinished_ui;
-    let count = MODES.len() - usize::from(!show_traffic);
-    let modes = &MODES[..count];
-    let labels = MODES.map(|(_, label)| label);
+    let mut modes = MODES[..MODES.len() - usize::from(!show_traffic)].to_vec();
+    if show_traffic {
+        let traffic = modes.pop().unwrap();
+        modes.insert(1, traffic);
+    }
+    let labels: Vec<_> = modes.iter().map(|(_, group, name)| {
+        if group.is_empty() { format!("Info views · {name}") } else { format!("{group} · {name}") }
+    }).collect();
+    let label_refs: Vec<_> = labels.iter().map(String::as_str).collect();
     let mut manual = uiworld.write::<OverlayMode>();
     let mut selected = modes
         .iter()
-        .position(|(option, _)| *option == *manual)
+        .position(|(option, _, _)| *option == *manual)
         .unwrap_or(0);
-    if tooltip(labels[selected], || {
-        combo_box(&mut selected, &labels[..count], 170.0)
-    }) {
+    if tooltip("Info views", || combo_box(&mut selected, &label_refs, 215.0)) {
         *manual = modes[selected].0;
     }
     let mode = current_overlay(*manual, uiworld);
@@ -722,11 +777,18 @@ pub(crate) fn selector(uiworld: &UiWorld, show_unfinished_ui: bool) {
             transit::legend(empty);
         }
         Traffic if !show_traffic => {}
+        mode if mode.is_stub() => {
+            let status = STUB_STATUS.with_borrow(|status| {
+                status.filter(|(captured, _)| *captured == mode)
+                    .map_or(simulation::info_views::ReadStatus::Loading, |(_, state)| state)
+            });
+            legend::read_status(status);
+        }
         _ => {
             let label = modes
                 .iter()
-                .find_map(|&(option, label)| (option == mode).then_some(label))
-                .unwrap_or(labels[selected]);
+                .find_map(|&(option, _, label)| (option == mode).then_some(label))
+                .unwrap_or(modes[selected].2);
             legend::render(mode, label, empty, uiworld);
             if mode == OverlayMode::Coverage(ServiceKind::Fire) {
                 CACHE.with_borrow(|cache| {

@@ -225,7 +225,11 @@ pub(crate) fn prepare_ground(uiw: &UiWorld, sim: &Simulation, world_generation: 
             OverlayMode::Off
             | OverlayMode::Traffic
             | OverlayMode::Transit
-            | OverlayMode::WaterBodies => unreachable!(),
+            | OverlayMode::WaterBodies
+            | OverlayMode::Freight
+            | OverlayMode::Noise
+            | OverlayMode::PopulationDensity
+            | OverlayMode::Employment => unreachable!(),
         }
         cache.revision = cache.revision.wrapping_add(1);
         prep.upload = Some((atlas, key, cache.revision, mode_changed));

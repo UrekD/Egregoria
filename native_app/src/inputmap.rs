@@ -135,6 +135,45 @@ pub(crate) struct SurfaceHits {
     pub water: Option<WaterHit>,
 }
 
+/// Ground and water paging providers share the entire hand-click meter.
+#[allow(dead_code)] // The terrain and hydrology producers attach in P1.
+pub(crate) trait SurfacePages {
+    fn ground(
+        &mut self,
+        meter: &mut simulation::info_views::WorkMeter,
+    ) -> std::task::Poll<Option<(Vec3, Vec3)>>;
+    fn water(
+        &mut self,
+        ground_limit: f32,
+        meter: &mut simulation::info_views::WorkMeter,
+    ) -> std::task::Poll<Option<WaterHit>>;
+}
+
+#[derive(Default)]
+#[allow(dead_code)]
+pub(crate) struct SurfaceProjection {
+    ground: Option<Option<(Vec3, Vec3)>>,
+}
+
+#[allow(dead_code)]
+impl SurfaceProjection {
+    pub fn resume(
+        &mut self,
+        ray: Ray3,
+        pages: &mut impl SurfacePages,
+        meter: &mut simulation::info_views::WorkMeter,
+    ) -> std::task::Poll<SurfaceHits> {
+        use std::task::Poll;
+        if self.ground.is_none() {
+            let Poll::Ready(ground) = pages.ground(meter) else { return Poll::Pending };
+            self.ground = Some(ground);
+        }
+        let ground = self.ground.flatten();
+        let limit = ground.map_or(f32::MAX, |(point, _)| ray_parameter(ray, point));
+        pages.water(limit, meter).map(|water| SurfaceHits { ground, water })
+    }
+}
+
 struct WorldProjection {
     ray: Ray3,
     surfaces: SurfaceHits,
@@ -1537,5 +1576,70 @@ mod water_w4_tests {
         let edge = cast(96.0);
         assert!(edge.water.is_none());
         assert!(edge.nearest().is_some());
+    }
+}
+
+#[cfg(test)]
+mod info_view_projection_tests {
+    use super::*;
+    use simulation::info_views::{Work, WorkKind, WorkMeter};
+    use std::task::Poll;
+
+    struct ShallowRayPages {
+        ground_visits: u32,
+        water_visits: u32,
+        ground: (Vec3, Vec3),
+        water: WaterHit,
+    }
+
+    impl SurfacePages for ShallowRayPages {
+        fn ground(&mut self, meter: &mut WorkMeter) -> Poll<Option<(Vec3, Vec3)>> {
+            while self.ground_visits != 0 {
+                if !meter.spend(WorkKind::RawCell, 1) {
+                    return Poll::Pending;
+                }
+                self.ground_visits -= 1;
+            }
+            Poll::Ready(Some(self.ground))
+        }
+
+        fn water(&mut self, limit: f32, meter: &mut WorkMeter) -> Poll<Option<WaterHit>> {
+            while self.water_visits != 0 {
+                if !meter.spend(WorkKind::RawCell, 1) {
+                    return Poll::Pending;
+                }
+                self.water_visits -= 1;
+            }
+            Poll::Ready((self.water.t <= limit).then_some(self.water))
+        }
+    }
+
+    #[test]
+    fn p12_native_shallow_wet_projection_yields_before_lower_priority_pick() {
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let mut sim = simulation::Simulation::new_authored_flat(2, 41).unwrap();
+        sim.edit_water(simulation::map::WaterEdit::SetSeaLevel { level_dm: Some(50) }).unwrap();
+        let map = sim.map();
+        let ray = Ray3 { from: geom::vec3(16.0, 100.0, 9.0), dir: geom::vec3(1.0, 0.0, -0.02) };
+        let oracle = SurfaceHits::cast(map.environment(), ray);
+        let mut provider = ShallowRayPages {
+            ground_visits: 3,
+            water_visits: 4,
+            ground: oracle.ground.unwrap(),
+            water: oracle.water.unwrap(),
+        };
+        let mut projection = SurfaceProjection::default();
+        for _ in 0..6 {
+            let mut work = WorkMeter::new(Work::uniform(1));
+            assert!(projection.resume(ray, &mut provider, &mut work).is_pending());
+            assert_eq!(work.work().count(WorkKind::RawCell), 1);
+        }
+        let mut work = WorkMeter::new(Work::uniform(1));
+        let Poll::Ready(actual) = projection.resume(ray, &mut provider, &mut work) else {
+            panic!("projection should be complete after the seventh visit");
+        };
+        assert_eq!(work.work().count(WorkKind::RawCell), 1);
+        assert_eq!(actual.nearest(), oracle.nearest());
     }
 }
