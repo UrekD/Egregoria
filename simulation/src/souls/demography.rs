@@ -10,7 +10,7 @@ use slotmapd::{Key, KeyData};
 use crate::economy::{
     goals::{CityStatsP10, Goals},
     income::{DemandP10, IncomeSnapshot},
-    jobtiers::JobTiers,
+    jobtiers::{professional_enabled, JobTiers},
     population::PopulationScale,
     Budget,
 };
@@ -27,10 +27,10 @@ pub const RETIRED: u8 = 1;
 pub const RETIRE_PENDING: u8 = 2;
 pub const RETIRE_GRACE_SLICES: u64 = SLICES_PER_DAY;
 
-const RETIRE_AGE_YEARS: u64 = 65;
+const RETIRE_AGE_YEARS: i64 = 65;
 // Retirement is the furthest regular event scheduled ahead of its subject's
-// current age. Use that life-year span as the scheduling horizon.
-const EVENT_HORIZON: u64 = RETIRE_AGE_YEARS * LIFE_YEAR_DAYS as u64 * SLICES_PER_DAY;
+// current age. Use that life-year span to bound event and expiry dates.
+const DATE_HORIZON: u64 = RETIRE_AGE_YEARS as u64 * LIFE_YEAR_DAYS as u64 * SLICES_PER_DAY;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum EduLevel {
@@ -214,6 +214,11 @@ pub const fn life_day(slice: u64) -> i64 {
 fn age_years(born: i64, day: i64) -> Option<u32> {
     let days = u64::try_from(day.checked_sub(born)?).ok()?;
     (days / u64::from(LIFE_YEAR_DAYS)).try_into().ok()
+}
+
+fn birthday_slice(born_life_day: i64, years: i64) -> Option<u64> {
+    let birthday = born_life_day.checked_add(years.checked_mul(i64::from(LIFE_YEAR_DAYS))?)?;
+    birthday.checked_mul(SLICES_PER_DAY as i64)?.try_into().ok()
 }
 
 impl Demography {
@@ -466,10 +471,11 @@ impl Demography {
             return Err("invalid retirement deadline or pending flag".into());
         }
 
+        let latest_due_slice = target.saturating_add(DATE_HORIZON);
         for (&id, cohort) in &self.cohorts {
-            self.validate_cohort(id, cohort, map, day)?;
+            self.validate_cohort(id, cohort, map, day, latest_due_slice)?;
         }
-        self.validate_events(target)?;
+        self.validate_events(latest_due_slice)?;
         self.validate_ledger(day)
     }
 
@@ -505,6 +511,11 @@ impl Demography {
                 return Err(format!("invalid event reference for {id:?}"));
             }
         }
+        if let Some((due_slice, _)) = life.retire_event {
+            if birthday_slice(life.born_life_day, RETIRE_AGE_YEARS) != Some(due_slice) {
+                return Err(format!("invalid retirement event date for {id:?}"));
+            }
+        }
         Ok(())
     }
 
@@ -514,6 +525,7 @@ impl Demography {
         cohort: &Cohort,
         map: &Map,
         day: i64,
+        latest_due_slice: u64,
     ) -> Result<(), String> {
         if id.0 >= self.next_cohort
             || !(1..=MAX_COHORT).contains(&cohort.n)
@@ -553,6 +565,12 @@ impl Demography {
                 {
                     return Err(format!("invalid cohort position or stage dates for {id:?}"));
                 }
+                if expires_slice > latest_due_slice {
+                    return Err(format!("invalid cohort expiry date for {id:?}"));
+                }
+                if self.past_events_stage(expires_slice) {
+                    return Err(format!("cohort expiry is past its processing stage for {id:?}"));
+                }
                 let age = age_years(cohort.born_life_day, life_day(since_slice))
                     .ok_or_else(|| format!("invalid age at cohort transition for {id:?}"))?;
                 let waiting = matches!(cohort.stage, CohortStage::Waiting { .. });
@@ -566,16 +584,16 @@ impl Demography {
             if cohort.come_of_age.is_some() {
                 return Err(format!("waiting cohort {id:?} has a ComeOfAge event"));
             }
+            if cohort.edu == EduLevel::Tertiary && !professional_enabled() {
+                return Err(format!("waiting cohort {id:?} has unavailable education"));
+            }
         } else {
             let Some(key) = cohort.come_of_age else {
                 return Err(format!("cohort {id:?} has no ComeOfAge event"));
             };
-            let due_day = cohort
-                .born_life_day
-                .checked_add(COME_OF_AGE_YEARS * i64::from(LIFE_YEAR_DAYS));
             if key.1 .0 >= self.next_event
                 || self.due.get(&key) != Some(&LifeEvent::ComeOfAge(id))
-                || due_day != Some(life_day(key.0))
+                || birthday_slice(cohort.born_life_day, COME_OF_AGE_YEARS) != Some(key.0)
                 || cohort.edu != EduLevel::None
                 || key.0 < self.slice
             {
@@ -585,19 +603,20 @@ impl Demography {
         Ok(())
     }
 
-    fn validate_events(&self, target: u64) -> Result<(), String> {
+    fn past_events_stage(&self, due_slice: u64) -> bool {
+        due_slice <= self.slice && self.stage != SliceStage::Events
+    }
+
+    fn validate_events(&self, latest_due_slice: u64) -> Result<(), String> {
         let mut ids = BTreeSet::new();
         for (&key, &event) in &self.due {
             let (due_slice, id) = key;
-            if id.0 >= self.next_event
-                || !ids.insert(id)
-                || due_slice > target.saturating_add(EVENT_HORIZON)
-            {
+            if id.0 >= self.next_event || !ids.insert(id) || due_slice > latest_due_slice {
                 return Err(format!(
                     "invalid or repeated event identifier or date for {key:?}"
                 ));
             }
-            if due_slice <= self.slice && self.stage != SliceStage::Events {
+            if self.past_events_stage(due_slice) {
                 return Err(format!("event is past its processing stage: {key:?}"));
             }
             let reciprocal = match event {

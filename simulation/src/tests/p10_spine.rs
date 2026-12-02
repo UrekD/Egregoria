@@ -48,8 +48,10 @@ fn p10_resources_are_optional_and_defaults_preserve_hashes() {
 
 #[test]
 fn name_bounds_on_both_decoders() {
-    use crate::world_command::{WorldCommand, WorldCommands};
-    use common::saveload::JSON;
+    use crate::world_command::ReplayCommandDto;
+
+    #[derive(serde::Deserialize)]
+    struct ReplayDto(#[serde(deserialize_with = "ReplayCommandDto::deserialize")] WorldCommand);
 
     for (name, valid) in [("é".repeat(32), true), ("é".repeat(33), false)] {
         let commands = [
@@ -64,20 +66,14 @@ fn name_bounds_on_both_decoders() {
             },
         ];
         for command in commands {
-            let mut frame = WorldCommands::default();
-            frame.push(command.clone());
-            let frame = Bincode::encode(&frame).unwrap();
-            let command = String::from_utf8(JSON::encode(&command).unwrap()).unwrap();
-            let replay =
-                format!(r#"{{"enabled":true,"commands":[[0,{command}]],"last_tick_recorded":0}}"#);
-            let framed = Bincode::decode::<WorldCommands>(&frame);
-            let recording = JSON::decode::<crate::Replay>(replay.as_bytes());
+            let wire = Bincode::decode::<WorldCommand>(&Bincode::encode(&command).unwrap());
+            let replay = JSON::decode::<ReplayDto>(&JSON::encode(&command).unwrap());
             if valid {
-                assert!(framed.is_ok(), "{:?}", framed.err());
-                assert!(recording.is_ok(), "{:?}", recording.err());
+                assert_eq!(wire.unwrap().kind(), command.kind());
+                assert_eq!(replay.unwrap().0.kind(), command.kind());
             } else {
-                assert!(framed.err().unwrap().to_string().contains("64 bytes"));
-                assert!(recording.unwrap_err().to_string().contains("64 bytes"));
+                assert!(wire.err().unwrap().to_string().contains("64 bytes"));
+                assert!(replay.err().unwrap().to_string().contains("64 bytes"));
             }
         }
     }
@@ -86,7 +82,7 @@ fn name_bounds_on_both_decoders() {
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 
-use common::saveload::{SnapshotRevision, WireDecode, WireReader};
+use common::saveload::{SnapshotRevision, WireDecode, WireReader, JSON};
 use geom::{vec2, vec3, Vec2, Vec3, OBB};
 use prototypes::{Tick, TICKS_PER_DAY};
 use serde::{de::DeserializeOwned, Serialize};
@@ -95,6 +91,8 @@ use slotmapd::{Key, KeyData};
 use crate::economy::{goals::*, income::*, jobtiers::*, CityStats, ZoneDemand};
 use crate::map::{districts::*, BuildingID, LandMode, ZoneKind};
 use crate::souls::demography::*;
+use crate::utils::replay::ReplayJson;
+use crate::world_command::{WorldCommand, WorldCommands};
 use crate::{CompanyID, HumanID, MapPreset, NewGameOptions};
 
 fn key<K: Key>(index: u32) -> K {
@@ -771,6 +769,86 @@ fn command_variant_discriminants_pinned() {
 }
 
 #[test]
+fn p10_rejects_staged_district_variants_in_command_frames() {
+    let ordinary = WorldCommand::MapLoadParis;
+    let frame = Bincode::encode(&WorldCommands::from(vec![ordinary.clone()])).unwrap();
+    let decoded: WorldCommands = Bincode::decode(&frame).unwrap();
+    assert!(matches!(
+        decoded.commands.as_slice(),
+        [WorldCommand::MapLoadParis]
+    ));
+
+    for staged in staged_district_commands() {
+        let variant = staged.kind();
+        let frame = WorldCommands::from(vec![ordinary.clone(), staged, ordinary.clone()]);
+        let bytes = Bincode::encode(&frame).unwrap();
+        let error = Bincode::decode::<WorldCommands>(&bytes)
+            .err()
+            .expect(variant);
+        assert!(
+            error.to_string().contains("district commands are inactive"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn p10_rejects_staged_district_variants_in_versioned_replays() {
+    init_test_simulation();
+    let registry = prototypes::prototypes().fingerprint();
+    let revision = SnapshotRevision::new(1);
+    let envelope = |command: &WorldCommand| {
+        let command = String::from_utf8(JSON::encode(command).unwrap()).unwrap();
+        format!(
+            r#"{{"version":"0.15.0+commands.8","registry":{registry},"revision":1,"enabled":true,"commands":[[1,{command}]],"last_tick_recorded":1}}"#
+        )
+    };
+    let ordinary = envelope(&WorldCommand::MapLoadParis);
+    assert!(ReplayJson::decode_sidecar(ordinary.as_bytes(), Some(revision)).is_ok());
+    assert!(ReplayJson::decode_snapshot(ordinary.as_bytes()).is_ok());
+
+    for command in staged_district_commands() {
+        let bytes = envelope(&command);
+        let error =
+            ReplayJson::decode_sidecar(bytes.as_bytes(), Some(revision)).expect_err(command.kind());
+        assert!(matches!(error, crate::SaveLoadError::Corrupt { .. }));
+        assert!(
+            error.to_string().contains("district commands are inactive"),
+            "{error}"
+        );
+        let error = ReplayJson::decode_snapshot(bytes.as_bytes()).expect_err(command.kind());
+        assert!(
+            error.to_string().contains("district commands are inactive"),
+            "{error}"
+        );
+    }
+}
+
+fn staged_district_commands() -> [WorldCommand; 5] {
+    let id = DistrictID(0);
+    [
+        WorldCommand::DistrictCreate {
+            name: "Riverside".into(),
+            color: 2,
+        },
+        WorldCommand::DistrictPaint {
+            area: OBB::new(Vec2::ZERO, Vec2::X, 32.0, 32.0),
+            district: Some(id),
+        },
+        WorldCommand::DistrictSetPolicy {
+            id,
+            policy: Policy::default(),
+        },
+        WorldCommand::DistrictEdit {
+            id,
+            name: "West Bank".into(),
+            color: 3,
+        },
+        WorldCommand::DistrictRemove { id },
+    ]
+}
+
+#[test]
 fn district_shapes_reject_bad_inputs_and_stay_inert() {
     use crate::economy::Government;
     use crate::world_command::{Rejection, WorldCommand::*};
@@ -865,6 +943,159 @@ fn district_shapes_reject_bad_inputs_and_stay_inert() {
     }
     assert_eq!(sim.read::<Government>().money, money);
     assert_eq!(sim.hashes(), before);
+}
+
+#[test]
+fn p10_rejects_cohort_expiry_after_events() {
+    let sim = cohort_checkpoint();
+    for waiting in [false, true] {
+        let mut demo = expiring_cohort(waiting, 1);
+        validate_checkpoint(&sim, &demo).unwrap();
+        for stage in [SliceStage::Visits, SliceStage::Flush] {
+            demo.stage = stage;
+            let error =
+                validate_checkpoint(&sim, &demo).expect_err("due expiry survived the Events stage");
+            assert!(
+                error.contains("expiry is past its processing stage"),
+                "{error}"
+            );
+            let mut future = expiring_cohort(waiting, 2);
+            future.stage = stage;
+            validate_checkpoint(&sim, &future).unwrap();
+        }
+    }
+}
+
+#[test]
+fn p10_rejects_cohort_expiry_beyond_the_date_horizon() {
+    let sim = cohort_checkpoint();
+    for waiting in [false, true] {
+        let error = validate_checkpoint(&sim, &expiring_cohort(waiting, u64::MAX))
+            .expect_err("expiry beyond the date horizon");
+        assert!(error.contains("invalid cohort expiry date"), "{error}");
+    }
+}
+
+#[test]
+fn p10_rejects_waiting_cohort_with_unavailable_education() {
+    let sim = cohort_checkpoint();
+    let mut demo = expiring_cohort(true, 2);
+    for edu in [EduLevel::None, EduLevel::Primary, EduLevel::Secondary] {
+        demo.cohorts.get_mut(&CohortId(0)).unwrap().edu = edu;
+        validate_checkpoint(&sim, &demo).unwrap();
+    }
+    demo.cohorts.get_mut(&CohortId(0)).unwrap().edu = EduLevel::Tertiary;
+    let error = validate_checkpoint(&sim, &demo).expect_err("unavailable tertiary education");
+    assert!(error.contains("unavailable education"), "{error}");
+}
+
+#[test]
+fn p10_rejects_graduation_off_the_birthday_slice() {
+    let sim = cohort_checkpoint();
+    let mut demo = expiring_cohort(false, 2);
+    validate_checkpoint(&sim, &demo).unwrap();
+    let cohort = CohortId(0);
+    let record = demo.cohorts.get_mut(&cohort).unwrap();
+    let (due_slice, id) = record.come_of_age.unwrap();
+    let late = (due_slice + SLICES_PER_DAY - 1, id);
+    demo.due.remove(&(due_slice, id));
+    demo.due.insert(late, LifeEvent::ComeOfAge(cohort));
+    record.come_of_age = Some(late);
+    let error = validate_checkpoint(&sim, &demo).expect_err("graduation late on the birthday");
+    assert!(error.contains("invalid ComeOfAge event"), "{error}");
+}
+
+#[test]
+fn p10_rejects_retirement_off_the_birthday_slice() {
+    let mut ctx = crate::tests::TestCtx::new();
+    ctx.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(440.0, 100.0, 0.0)]);
+    let home = ctx.build_house_near(vec2(250.0, 130.0));
+    let human = crate::souls::human::spawn_human(&mut ctx.g, home).unwrap();
+    let demo = |born_life_day, due_slice| {
+        let key = (due_slice, EventId(0));
+        Demography {
+            lives: BTreeMap::from([(
+                human,
+                Life {
+                    born_life_day,
+                    retire_event: Some(key),
+                    ..sample_life()
+                },
+            )]),
+            due: BTreeMap::from([(key, LifeEvent::Retire(human))]),
+            next_event: 1,
+            ..Demography::default()
+        }
+    };
+    validate_checkpoint(&ctx.g, &demo(-195, 0)).unwrap();
+    validate_checkpoint(&ctx.g, &demo(-90, 105 * SLICES_PER_DAY)).unwrap();
+    for (fixture, born, due) in [("age 30 retirement", -90, 0), ("one slice late", -195, 1)] {
+        let error = validate_checkpoint(&ctx.g, &demo(born, due)).expect_err(fixture);
+        assert!(error.contains("invalid retirement event date"), "{error}");
+    }
+}
+
+fn cohort_checkpoint() -> Simulation {
+    init_test_simulation();
+    let sim = Simulation::new(false);
+    sim.write::<prototypes::GameTime>().tick = Tick(crate::INITIAL_TICK + TICKS_PER_SLICE);
+    sim
+}
+
+fn expiring_cohort(waiting: bool, expires_slice: u64) -> Demography {
+    let cohort = CohortId(0);
+    let origin = key(1);
+    let last_pos = Vec2::ZERO;
+    let since_slice = 0;
+    let (stage, born_life_day, come_of_age) = if waiting {
+        (
+            CohortStage::Waiting {
+                since_slice,
+                expires_slice,
+                origin,
+                last_pos,
+                orphan: true,
+            },
+            -54,
+            None,
+        )
+    } else {
+        (
+            CohortStage::Ward {
+                since_slice,
+                expires_slice,
+                origin,
+                last_pos,
+            },
+            0,
+            Some((54 * SLICES_PER_DAY, EventId(0))),
+        )
+    };
+    Demography {
+        cohorts: BTreeMap::from([(
+            cohort,
+            Cohort {
+                stage,
+                born_life_day,
+                come_of_age,
+                ..sample_cohort(HumanID::default())
+            },
+        )]),
+        due: come_of_age
+            .into_iter()
+            .map(|key| (key, LifeEvent::ComeOfAge(cohort)))
+            .collect(),
+        next_event: 1,
+        next_cohort: 1,
+        slice: 1,
+        ..Demography::default()
+    }
+}
+
+fn validate_checkpoint(sim: &Simulation, demo: &Demography) -> Result<(), String> {
+    let bytes = Bincode::encode(demo).unwrap();
+    *sim.write::<Demography>() = WireReader::decode(&bytes).unwrap();
+    validate_households(sim)
 }
 
 #[test]
@@ -967,9 +1198,10 @@ fn validate_households_rejects_each_negative_fixture() {
             Some((come_of_age.0 + 1, come_of_age.1));
     });
     check_demo("duplicate event ID", "repeated event identifier", &|demo| {
-        let retire = (1, EventId(1));
+        let retire = (0, EventId(1));
         let senior = (2, EventId(1));
         let life = demo.lives.get_mut(&parent).unwrap();
+        life.born_life_day = -195;
         life.retire_event = Some(retire);
         life.senior_event = Some(senior);
         demo.due.insert(retire, LifeEvent::Retire(parent));
@@ -983,7 +1215,9 @@ fn validate_households_rejects_each_negative_fixture() {
         check_demo(fixture, "event is past its processing stage", &|demo| {
             let retire = (0, EventId(1));
             demo.stage = stage;
-            demo.lives.get_mut(&parent).unwrap().retire_event = Some(retire);
+            let life = demo.lives.get_mut(&parent).unwrap();
+            life.born_life_day = -195;
+            life.retire_event = Some(retire);
             demo.due.insert(retire, LifeEvent::Retire(parent));
             demo.next_event = 2;
         });

@@ -52,6 +52,7 @@ use crate::{
 
 pub(crate) const MAX_TILED_COMMANDS: usize = 256;
 pub(crate) const MAX_WIRE_COMMANDS: usize = 65_536;
+pub(crate) const INACTIVE_DISTRICT_COMMAND: &str = "district commands are inactive in this command protocol";
 use crate::map_dynamic::transit::{RailPlatformSpec, RailSchedule, MAX_PASSENGER_STOCK};
 
 const MAX_WAGONS: usize = 256;
@@ -167,6 +168,9 @@ fn bounded_frame_wire<'de, D: serde::Deserializer<'de>>(
                 let Some(command): Option<WorldCommand> = input.next_element()? else {
                     return Ok(commands);
                 };
+                if command.is_staged_district_command() {
+                    return Err(A::Error::custom(INACTIVE_DISTRICT_COMMAND));
+                }
                 remaining = remaining
                     .checked_sub(command.wire_descriptors())
                     .ok_or_else(|| {
@@ -434,9 +438,23 @@ define_world_command! {
 define_world_command! {
     #[derive(Deserialize)]
     #[serde(remote = "WorldCommand")]
-    pub(crate) enum ReplayWorldCommand;
+    pub(crate) enum ReplayCommandDto;
     zone = "Deserialize::deserialize",
     optional_zone = "Deserialize::deserialize",
+}
+
+pub(crate) struct ReplayWorldCommand;
+
+impl ReplayWorldCommand {
+    pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<WorldCommand, D::Error> {
+        let command = ReplayCommandDto::deserialize(deserializer)?;
+        if command.is_staged_district_command() {
+            return Err(serde::de::Error::custom(INACTIVE_DISTRICT_COMMAND));
+        }
+        Ok(command)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1513,6 +1531,18 @@ impl WorldCommand {
             WaterEditError::LandDenied(reason) => Rejection::LandDenied(reason),
             _ => Rejection::WaterTerrainConflict,
         }
+    }
+
+    // Enable these DTO variants in frames and replays with the protocol bump.
+    pub(crate) fn is_staged_district_command(&self) -> bool {
+        matches!(
+            self,
+            DistrictCreate { .. }
+                | DistrictPaint { .. }
+                | DistrictSetPolicy { .. }
+                | DistrictEdit { .. }
+                | DistrictRemove { .. }
+        )
     }
 
     pub(crate) fn wire_descriptors(&self) -> usize {
