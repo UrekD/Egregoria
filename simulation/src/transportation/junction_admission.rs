@@ -1189,14 +1189,16 @@ pub(super) fn tram_receiving_room(
     };
     let start = lane.points.first().xy();
     let reach = half_extent * 2.0 + GAP + grid.max_radius() + 3.0;
-    let actors: Vec<_> = grid.query_around(start, reach).take(257).filter_map(|(handle, _)| {
-        let ColliderOwnerLookup::Owned(TraversalOwner::Vehicle(vehicle)) =
+    let mut actors = Vec::new();
+    for (index, (handle, _)) in grid.query_around(start, reach).enumerate() {
+        if index >= 256 {
+            return false;
+        }
+        if let ColliderOwnerLookup::Owned(TraversalOwner::Vehicle(vehicle)) =
             grid.collider_owner(world, handle)
-        else { return None; };
-        Actor::get(world, EntryOwner::Vehicle(vehicle))
-    }).collect();
-    if actors.len() > 256 {
-        return false;
+        {
+            actors.extend(Actor::get(world, EntryOwner::Vehicle(vehicle)));
+        }
     }
     let vehicles: Vec<_> = actors.iter().collect();
     receiving_room(map, &request, &vehicles, &mut 32_768) == Some(true)

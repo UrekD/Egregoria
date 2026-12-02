@@ -1731,6 +1731,8 @@ impl RoadEditTraffic {
         }
         drop(admission);
         let driveways = resources.read::<DrivewayTraffic>();
+        let tram = resources.read::<crate::map_dynamic::transit::TramTransit>();
+        let tram_sweeps: Vec<_> = tram.grants.sweeps(&map).collect();
         let mut grid = resources.write::<TransportGrid>();
         let mut destinations = Vec::new();
         let mut displaced_vehicles = Vec::new();
@@ -1740,6 +1742,7 @@ impl RoadEditTraffic {
                       grid: &mut TransportGrid,
                       destinations: &mut Vec<(Vec3, f32)>,
                       idle_lane: Option<LaneID>,
+                      vehicle: Option<crate::VehicleID>,
                       lane_kind: LaneKind,
                       radius,
                       collider,
@@ -1775,7 +1778,16 @@ impl RoadEditTraffic {
                 collider,
                 destinations,
                 remaining,
-                |_, _| Some(true),
+                |pose, _| {
+                    let body = crate::transportation::footprint(&crate::transportation::TransportState {
+                        radius,
+                        dir: pose.dir.xy(),
+                        ..Default::default()
+                    });
+                    Some(tram_sweeps.iter().all(|(owner, _, sweep)| {
+                        Some(*owner) == vehicle || !sweep.overlaps(pose.pos, body)
+                    }))
+                },
             ) else {
                 return Some(false);
             };
@@ -1804,7 +1816,12 @@ impl RoadEditTraffic {
                 &mut grid,
                 &mut destinations,
                 idle_lane,
-                LaneKind::Driving,
+                Some(id),
+                if matches!(actor.vehicle.kind, VehicleKind::Tram) {
+                    LaneKind::Tram
+                } else {
+                    LaneKind::Driving
+                },
                 radius,
                 actor.collider,
                 &mut remaining,
@@ -1826,6 +1843,7 @@ impl RoadEditTraffic {
                     &mut grid,
                     &mut destinations,
                     None,
+                    None,
                     LaneKind::Walking,
                     0.3,
                     walker.collider,
@@ -1841,7 +1859,7 @@ impl RoadEditTraffic {
         if !destinations.is_empty() {
             grid.maintain_deterministic();
         }
-        drop((map, grid, driveways, fire_fleet));
+        drop((map, grid, driveways, fire_fleet, tram));
         crate::transportation::recover_edit_vehicles(sim, &displaced_vehicles, &mut remaining);
         for (walker, pos) in displaced_walkers {
             crate::souls::lifecycle::settle_transport_edit(sim, walker, pos);

@@ -60,7 +60,7 @@ pub fn vehicle_hold_reason(
     let grid = sim.read::<TransportGrid>();
     let collider = vehicle.collider?.0;
     let (_, own_state) = grid.get(collider)?;
-    let neighbours = grid.query_around(vehicle.trans.pos.xy(), grid.road_query_radius(12.0, own_state))
+    let neighbours = grid.query_around(vehicle.trans.pos.xy(), grid.road_query_radius(0.0, own_state))
         .filter(|&(handle, _)| handle != collider)
         .filter_map(|(handle, pos)| Some(((handle, grid.get(handle)?.1), pos)));
     let (distance, _, reason) = calc_front_dist(
@@ -136,7 +136,7 @@ pub(crate) fn stopped_vehicle_blockers(sim: &crate::Simulation) -> BTreeMap<Vehi
         let area = RoundaboutArea::at(&map, &vehicle.it, vehicle.trans.pos);
         let stop_dist = state.speed.powi(2) / (2.0 * vehicle.vehicle.kind.deceleration());
         let neighbours = grid
-            .query_around(position, grid.road_query_radius(12.0 + stop_dist, state))
+            .query_around(position, grid.road_query_radius(stop_dist, state))
             .filter(|&(handle, _)| handle != collider)
             .map(|(handle, pos)| ((handle, grid.get(handle).unwrap().1), pos));
         let (distance, _, reason) = calc_front_dist(
@@ -1138,7 +1138,7 @@ fn vehicle_decision_traced<const OBSERVE: bool>(
             grid.body(collider.0, own_state),
             it,
             area,
-            grid.query_around(trans.pos.xy(), grid.road_query_radius(12.0 + danger_length, own_state)),
+            grid.query_around(trans.pos.xy(), grid.road_query_radius(danger_length, own_state)),
             |handle| {
                 let state = grid.get(handle).expect("Handle not in transport grid").1;
                 ((OBSERVE || !released.is_empty()).then_some(handle), state, grid.body(handle, state))

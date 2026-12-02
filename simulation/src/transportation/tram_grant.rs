@@ -19,7 +19,10 @@ const COOLDOWN_TICKS: u64 = 100;
 pub(crate) const CLEAR_MARGIN: f32 = 0.5;
 const MAX_SWEEP_CANDIDATES: usize = 256;
 const MAX_SWEEP_SAMPLES: usize = 2_048;
-const SAMPLE_STEP: f32 = 0.5;
+const SAMPLE_STEP: f32 = 0.25;
+const MIN_SECTION_CHORD: f32 = 4.0;
+const SWEEP_PADDING: f32 = 0.25;
+const DECK_REACH: f32 = 5.0 + SAMPLE_STEP * 0.5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum ClaimState {
@@ -153,13 +156,23 @@ impl Sweep {
         if steps >= MAX_SWEEP_SAMPLES {
             return None;
         }
-        let poses: Vec<_> = (0..=steps)
-            .map(|step| {
-                let progress = (start + step as f32 * SAMPLE_STEP).min(end);
-                (path.point(progress), path.body(progress, half))
-            })
-            .collect();
-        let reach = half + TRAM_HALF_WIDTH;
+        let mut poses = Vec::with_capacity(steps + 1);
+        for step in 0..=steps {
+            let progress = (start + step as f32 * SAMPLE_STEP).min(end);
+            let sections = path.body(progress, half).sections(Vec2::ZERO)?;
+            if sections
+                .iter()
+                .any(|section| section.axis()[1].mag2() < MIN_SECTION_CHORD.powi(2))
+            {
+                return None;
+            }
+            // Each section anchor moves at most the path distance to the nearest
+            // sample. For a chord at least 3.75 m long between samples, a corner
+            // moves by at most 0.125 m * (1 + 2 * 1.5 / 3.75) = 0.225 m.
+            let body = Footprint::Sections(sections.map(|section| section.expand(SWEEP_PADDING)));
+            poses.push((path.point(progress), body));
+        }
+        let reach = half + TRAM_HALF_WIDTH + 2.0 * SWEEP_PADDING;
         let min = poses.iter().map(|(pos, _)| pos.xy()).reduce(Vec2::min)? - Vec2::splat(reach);
         let max = poses.iter().map(|(pos, _)| pos.xy()).reduce(Vec2::max)? + Vec2::splat(reach);
         Some(Self {
@@ -189,13 +202,16 @@ impl Sweep {
         self.poses.is_empty()
             || (!self.disjoint(pos.xy() - extent, pos.xy() + extent)
                 && self.poses.iter().any(|&(point, tram)| {
-                    (pos.z - point.z).abs() <= 5.0
+                    (pos.z - point.z).abs() <= DECK_REACH
                         && point.xy().is_close(pos.xy(), radius + self.reach)
                         && footprints_overlap((pos.xy(), body), (point.xy(), tram))
                 }))
     }
 
     pub(crate) fn blocks_step(&self, state: ClaimState, from: Vec3, to: Vec3, radius: f32) -> bool {
+        if self.poses.is_empty() {
+            return true;
+        }
         // Pending claims close ingress while letting existing occupants drain.
         if state == ClaimState::Pending && self.overlaps(from, Footprint::Disc(radius)) {
             return false;
@@ -203,16 +219,13 @@ impl Sweep {
         let extent = Vec2::splat(radius);
         let min = from.xy().min(to.xy()) - extent;
         let max = from.xy().max(to.xy()) + extent;
-        if self.poses.is_empty() {
-            return true;
-        }
         if self.disjoint(min, max) {
             return false;
         }
         let step = Segment::new(from.xy(), to.xy());
         self.poses.iter().any(|&(point, body)| {
-            if point.z + 5.0 < from.z.min(to.z)
-                || point.z - 5.0 > from.z.max(to.z)
+            if point.z + DECK_REACH < from.z.min(to.z)
+                || point.z - DECK_REACH > from.z.max(to.z)
                 || !step
                     .project(point.xy())
                     .is_close(point.xy(), radius + self.reach)

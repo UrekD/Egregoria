@@ -247,12 +247,14 @@ impl TransportGrid {
         }
     }
 
-    pub(super) fn road_query_radius(&self, stock: f32, own: &TransportState) -> f32 {
-        if self.trams == 0 {
-            stock
+    pub(super) fn road_query_radius(&self, braking_distance: f32, own: &TransportState) -> f32 {
+        let stock_reach = 12.0_f32;
+        let body_reach = if self.trams == 0 {
+            stock_reach
         } else {
-            stock.max(footprint(own).bound() + self.max_radius() + 2.0)
-        }
+            stock_reach.max(footprint(own).bound() + self.max_radius() + 2.0)
+        };
+        body_reach + braking_distance
     }
 
     pub fn set_position(&mut self, handle: GridHandle, pos: Vec2) {
