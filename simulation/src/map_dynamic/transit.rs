@@ -1412,3 +1412,7 @@ fn revalidate_stops(world: &mut World, resources: &Resources, topology_edited: b
         service::begin_leg(&mut transit, &map, id, &mut world.vehicles[id], now, None);
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/p8_tram_service.rs"]
+mod p8_tram_service;
