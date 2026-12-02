@@ -119,6 +119,10 @@ pub(crate) struct WorldInput {
 }
 
 impl WorldInput {
+    pub(crate) fn just_pressed(&self, action: InputAction) -> bool {
+        self.just_act.contains(&action)
+    }
+
     pub(crate) fn select_held(&self) -> bool {
         self.act.contains(&InputAction::Select)
     }
@@ -135,42 +139,48 @@ pub(crate) struct SurfaceHits {
     pub water: Option<WaterHit>,
 }
 
-/// Ground and water paging providers share the entire hand-click meter.
-#[allow(dead_code)] // The terrain and hydrology producers attach in P1.
-pub(crate) trait SurfacePages {
-    fn ground(
-        &mut self,
-        meter: &mut simulation::info_views::WorkMeter,
-    ) -> std::task::Poll<Option<(Vec3, Vec3)>>;
-    fn water(
-        &mut self,
-        ground_limit: f32,
-        meter: &mut simulation::info_views::WorkMeter,
-    ) -> std::task::Poll<Option<WaterHit>>;
-}
-
-#[derive(Default)]
-#[allow(dead_code)]
+/// Terrain and water share the hand click's meter and immutable render map.
 pub(crate) struct SurfaceProjection {
+    ray: Ray3,
+    terrain: geom::HeightmapRaycast,
     ground: Option<Option<(Vec3, Vec3)>>,
+    water: Option<simulation::map::WaterRaycast>,
 }
 
-#[allow(dead_code)]
 impl SurfaceProjection {
+    pub fn new(env: &Environment, ray: Ray3) -> Self {
+        Self {
+            ray,
+            terrain: env.terrain_ray(ray),
+            ground: None,
+            water: None,
+        }
+    }
+
     pub fn resume(
         &mut self,
-        ray: Ray3,
-        pages: &mut impl SurfacePages,
+        env: &Environment,
         meter: &mut simulation::info_views::WorkMeter,
     ) -> std::task::Poll<SurfaceHits> {
         use std::task::Poll;
         if self.ground.is_none() {
-            let Poll::Ready(ground) = pages.ground(meter) else { return Poll::Pending };
+            let Poll::Ready(ground) = env.resume_terrain_ray(&mut self.terrain, meter) else {
+                return Poll::Pending;
+            };
             self.ground = Some(ground);
+            let limit = ground.map_or(f32::MAX, |(point, _)| ray_parameter(self.ray, point));
+            self.water = env.water_ray(self.ray, limit);
         }
         let ground = self.ground.flatten();
-        let limit = ground.map_or(f32::MAX, |(point, _)| ray_parameter(ray, point));
-        pages.water(limit, meter).map(|water| SurfaceHits { ground, water })
+        if let Some(water) = self.water.as_mut() {
+            return env
+                .resume_water_ray(water, meter)
+                .map(|water| SurfaceHits { ground, water });
+        }
+        Poll::Ready(SurfaceHits {
+            ground,
+            water: None,
+        })
     }
 }
 
@@ -633,6 +643,18 @@ impl InputMap {
             .and_then(|hit| hit.surfaces.ground);
         self.unprojected = ground.map(|(pos, _)| pos.xy().z(pos.z.max(0.0)));
         self.unprojected_normal = ground.map(|(_, normal)| normal);
+    }
+
+    pub(crate) fn set_hand_projection(&mut self, ray: Ray3, surfaces: SurfaceHits) {
+        self.ray = Some(ray);
+        self.world_projection = Some(WorldProjection {
+            ray,
+            surfaces,
+            deck: None,
+            picked_deck: false,
+        });
+        self.unprojected = surfaces.ground.map(|(pos, _)| pos.xy().z(pos.z.max(0.0)));
+        self.unprojected_normal = surfaces.ground.map(|(_, normal)| normal);
     }
 
     fn world_projection(&self, ray: Ray3) -> Option<&WorldProjection> {
@@ -1585,59 +1607,31 @@ mod info_view_projection_tests {
     use simulation::info_views::{Work, WorkKind, WorkMeter};
     use std::task::Poll;
 
-    struct ShallowRayPages {
-        ground_visits: u32,
-        water_visits: u32,
-        ground: (Vec3, Vec3),
-        water: WaterHit,
-    }
-
-    impl SurfacePages for ShallowRayPages {
-        fn ground(&mut self, meter: &mut WorkMeter) -> Poll<Option<(Vec3, Vec3)>> {
-            while self.ground_visits != 0 {
-                if !meter.spend(WorkKind::RawCell, 1) {
-                    return Poll::Pending;
-                }
-                self.ground_visits -= 1;
-            }
-            Poll::Ready(Some(self.ground))
-        }
-
-        fn water(&mut self, limit: f32, meter: &mut WorkMeter) -> Poll<Option<WaterHit>> {
-            while self.water_visits != 0 {
-                if !meter.spend(WorkKind::RawCell, 1) {
-                    return Poll::Pending;
-                }
-                self.water_visits -= 1;
-            }
-            Poll::Ready((self.water.t <= limit).then_some(self.water))
-        }
-    }
-
     #[test]
-    fn p12_native_shallow_wet_projection_yields_before_lower_priority_pick() {
-        let mut environment = Environment::new(2, 1);
+    fn p12_native_shallow_wet_projection_charges_real_visits() {
+        let mut env = Environment::new(2, 1);
         let basin = geom::Polygon::centered_rect(geom::vec2(480.0, 128.0), 832.0, 128.0);
-        environment.fill_lake(&basin, -10, 4.0).unwrap();
+        env.fill_lake(&basin, -10, 4.0).unwrap();
         let ray = Ray3::new(geom::vec3(80.0, 100.0, 1.0), geom::vec3(1.0, 0.0, -0.08));
-        let oracle = SurfaceHits::cast(&environment, ray);
-        let mut provider = ShallowRayPages {
-            ground_visits: 3,
-            water_visits: 4,
-            ground: oracle.ground.expect("shallow ray must reach the lake bed"),
-            water: oracle.water.expect("shallow ray must cross the lake surface"),
-        };
-        let mut projection = SurfaceProjection::default();
-        for _ in 0..6 {
+        let oracle = SurfaceHits::cast(&env, ray);
+        assert!(oracle.water.is_some() && oracle.ground.is_some());
+        let mut projection = SurfaceProjection::new(&env, ray);
+        let mut visits = 0;
+        for _ in 0..256 {
             let mut work = WorkMeter::new(Work::uniform(1));
-            assert!(projection.resume(ray, &mut provider, &mut work).is_pending());
-            assert_eq!(work.work().count(WorkKind::RawCell), 1);
+            let hit = projection.resume(&env, &mut work);
+            let spent = work.work().count(WorkKind::RawCell);
+            visits += spent;
+            match hit {
+                Poll::Pending => assert_eq!(spent, 1),
+                Poll::Ready(hit) => {
+                    assert!(visits > 2);
+                    assert_eq!(hit.water, oracle.water);
+                    assert_eq!(hit.ground, oracle.ground);
+                    return;
+                }
+            }
         }
-        let mut work = WorkMeter::new(Work::uniform(1));
-        let Poll::Ready(actual) = projection.resume(ray, &mut provider, &mut work) else {
-            panic!("projection should be complete after the seventh visit");
-        };
-        assert_eq!(work.work().count(WorkKind::RawCell), 1);
-        assert_eq!(actual.nearest(), oracle.nearest());
+        panic!("wet ray did not finish in one-visit grants");
     }
 }

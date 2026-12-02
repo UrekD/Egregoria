@@ -1,6 +1,6 @@
 use crate::gui::follow::FollowEntity;
 use crate::gui::{InspectedBuilding, InspectedEntity, InspectedRoad, Tool};
-use crate::inputmap::{InputAction, InputMap, SurfaceHits};
+use crate::inputmap::{InputAction, InputMap, SurfaceHits, SurfaceProjection};
 use crate::rendering::immediate::ImmediateDraw;
 use crate::rendering::world_snapshot::{ActorKind, ViewStamp};
 use crate::uiworld::UiWorld;
@@ -14,16 +14,18 @@ use prototypes::{
     try_prototype, FreightStationPrototype, GoodsCompanyPrototype, GrowableCompanyID,
     GrowableCompanyPrototype, RenderAsset, RollingStockID, RollingStockPrototype, ServiceID,
 };
+use simulation::info_views::{WorkKind, WorkMeter};
 use simulation::map::{
     Building, BuildingID, BuildingKind, Buildings, Map, ProjectFilter, ProjectKind, RenderMap,
-    Road, RoadID, SpatialMap,
+    Road, RoadID, SpatialMap, SpatialPickCursor,
 };
 use simulation::transportation::VehicleKind;
 use simulation::{AnyEntity, Simulation, VehicleEnt, VehicleID, WagonEnt, WagonID};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::ops::RangeInclusive;
 use std::path::Path;
 use std::sync::Arc;
+use std::task::Poll;
 
 pub fn select_radius(id: AnyEntity) -> f32 {
     match id {
@@ -46,17 +48,26 @@ pub fn selectable(sim: &Simulation, uiworld: &UiWorld) {
     let tool = uiworld.read::<Tool>();
     let clicked = *tool == Tool::Hand && inp.just_act.contains(&InputAction::Select);
 
+    let hand_target = clicked
+        .then(|| uiworld.write::<VehiclePicker>().hand_hit.take())
+        .flatten();
+
     if clicked && !inspected.dontclear {
         inspected.dist2 = f32::INFINITY;
         let mut picker = uiworld.write::<VehiclePicker>();
-        inspected.e = picker
-            .hand_hit
-            .take()
-            .unwrap_or_else(|| picker.pick(sim, &inp))
-            .filter(|hit| hit.valid_in(sim))
-            .map(|hit| hit.entity);
+        inspected.e = if let Some(target) = hand_target {
+            target.entity(sim)
+        } else {
+            picker
+                .pick(sim, &inp)
+                .filter(|hit| hit.valid_in(sim))
+                .map(|hit| hit.entity)
+        };
         drop(picker);
-        if let Some(unproj) = inp.unprojected.filter(|_| inspected.e.is_none()) {
+        if let Some(unproj) = inp
+            .unprojected
+            .filter(|_| inspected.e.is_none() && hand_target.is_none())
+        {
             for (id, human) in &sim.world().humans {
                 let dist2 = human.trans.pos.xy().distance2(unproj.xy());
                 let radius = select_radius(id.into());
@@ -72,36 +83,48 @@ pub fn selectable(sim: &Simulation, uiworld: &UiWorld) {
         inspected_b.e = None;
         if inspected.e.is_none() {
             let map = sim.map();
-            inspected_b.e = inp
-                .ray
-                .and_then(|ray| {
-                    let picker = uiworld.read::<VehiclePicker>();
-                    let ray = normalize_pick_ray(ray)?;
-                    let (start, end) = visible_pick_depth(
-                        map.environment().bounds(),
-                        ray,
-                        inp.surface_hits(map.environment()),
-                    )?;
-                    picker
-                        .building_before(&map, ray, start, end)
-                        .map(|(_, id)| id)
-                })
-                .or_else(|| {
-                    map.spatial_map()
-                        .query(inp.unprojected?.xy(), ProjectFilter::BUILDING)
-                        .filter_map(|project| project.as_building())
-                        .find(|&id| map.get(id).is_some_and(|b| b.development().is_none()))
-                });
+            inspected_b.e = if let Some(target) = hand_target {
+                match target {
+                    HandTarget::Building(id) if map.buildings().contains_key(id) => Some(id),
+                    _ => None,
+                }
+            } else {
+                inp.ray
+                    .and_then(|ray| {
+                        let picker = uiworld.read::<VehiclePicker>();
+                        let ray = normalize_pick_ray(ray)?;
+                        let (start, end) = visible_pick_depth(
+                            map.environment().bounds(),
+                            ray,
+                            inp.surface_hits(map.environment()),
+                        )?;
+                        picker
+                            .building_before(&map, ray, start, end)
+                            .map(|(_, id)| id)
+                    })
+                    .or_else(|| {
+                        map.spatial_map()
+                            .query(inp.unprojected?.xy(), ProjectFilter::BUILDING)
+                            .filter_map(|project| project.as_building())
+                            .find(|&id| map.get(id).is_some_and(|b| b.development().is_none()))
+                    })
+            };
         }
     }
     if clicked && !inspected.dontclear && !inspected_b.dontclear {
         inspected_road.0 = None;
         if inspected.e.is_none() && inspected_b.e.is_none() {
-            if let Some(ray) = inp.ray {
-                inspected_road.0 = pick_road(&sim.map(), ray, inp.unprojected);
-                if inspected_road.0.is_some() {
-                    uiworld.write::<FollowEntity>().0 = None;
+            inspected_road.0 = if let Some(target) = hand_target {
+                match target {
+                    HandTarget::Road(id) if sim.map().roads().contains_key(id) => Some(id),
+                    _ => None,
                 }
+            } else {
+                inp.ray
+                    .and_then(|ray| pick_road(&sim.map(), ray, inp.unprojected))
+            };
+            if inspected_road.0.is_some() {
+                uiworld.write::<FollowEntity>().0 = None;
             }
         }
     }
@@ -179,10 +202,61 @@ pub(crate) struct DisplayedVehicle {
     pub transform: Transform,
 }
 
+#[derive(Default)]
+pub(crate) struct DisplayedActors {
+    rows: Vec<DisplayedVehicle>,
+    cells: FastMap<(i32, i32), Vec<usize>>,
+    max_scale: f32,
+}
+
+impl DisplayedActors {
+    const CELL: f32 = 64.0;
+
+    fn cell(position: Vec2) -> (i32, i32) {
+        let scaled = position / Self::CELL;
+        (scaled.x.floor() as i32, scaled.y.floor() as i32)
+    }
+
+    #[cfg(test)]
+    fn extend(&mut self, parts: impl IntoIterator<Item = DisplayedVehicle>) {
+        for part in parts {
+            self.push(part);
+        }
+    }
+
+    pub(crate) fn push(&mut self, part: DisplayedVehicle) {
+        self.cells
+            .entry(Self::cell(part.transform.pos.xy()))
+            .or_default()
+            .push(self.rows.len());
+        self.max_scale = self.max_scale.max(part.transform.dir.mag());
+        self.rows.push(part);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum HandTarget {
+    Empty,
+    Vehicle(VehicleHit),
+    Human(AnyEntity),
+    Building(BuildingID),
+    Road(RoadID),
+}
+
+impl HandTarget {
+    fn entity(self, sim: &Simulation) -> Option<AnyEntity> {
+        match self {
+            Self::Vehicle(hit) if hit.valid_in(sim) => Some(hit.entity),
+            Self::Human(id) if sim.world().contains(id) => Some(id),
+            _ => None,
+        }
+    }
+}
+
 pub(crate) struct VehiclePicker {
     presented: Option<(ViewStamp, Camera, Arc<RenderMap>)>,
-    displayed: Vec<DisplayedVehicle>,
-    pub(crate) hand_hit: Option<Option<VehicleHit>>,
+    displayed: Arc<DisplayedActors>,
+    pub(crate) hand_hit: Option<HandTarget>,
     snapshot: Option<(u64, usize, usize)>,
     grid: Grid<AnyEntity, Vec2>,
     radius: f32,
@@ -196,7 +270,7 @@ impl Default for VehiclePicker {
     fn default() -> Self {
         Self {
             presented: None,
-            displayed: Vec::new(),
+            displayed: Arc::default(),
             hand_hit: None,
             snapshot: None,
             grid: Grid::new(64),
@@ -213,7 +287,7 @@ impl VehiclePicker {
     pub(crate) fn reset(uiworld: &UiWorld, _generation: u64) {
         let mut picker = uiworld.write::<Self>();
         picker.presented = None;
-        picker.displayed.clear();
+        picker.displayed = Arc::default();
         picker.hand_hit = None;
         picker.snapshot = None;
         drop(picker.grid.clear());
@@ -225,10 +299,50 @@ impl VehiclePicker {
         stamp: ViewStamp,
         camera: Camera,
         map: Arc<RenderMap>,
-    ) -> &mut Vec<DisplayedVehicle> {
+    ) -> &mut DisplayedActors {
         self.presented = Some((stamp, camera, map));
-        self.displayed.clear();
-        &mut self.displayed
+        if Arc::get_mut(&mut self.displayed).is_none() {
+            self.displayed = Arc::default();
+        }
+        let displayed = Arc::get_mut(&mut self.displayed).unwrap();
+        displayed.rows.clear();
+        displayed.cells.clear();
+        displayed.max_scale = 0.0;
+        displayed
+    }
+
+    pub(crate) fn hand_pick(&self, ray: Ray3, generation: u64) -> Option<HandPick> {
+        let (stamp, _, map) = self.presented.as_ref()?;
+        (stamp.generation == generation).then_some(())?;
+        let ray = normalize_pick_ray(ray)?;
+        Some(HandPick {
+            map: map.clone(),
+            world: None,
+            displayed: self.displayed.clone(),
+            ray,
+            projection: SurfaceProjection::new(map.environment(), ray),
+            surfaces: None,
+            stage: HandStage::Vehicles(ActorSearch::default()),
+        })
+    }
+
+    fn displayed_bounds(&self, part: ActorKind) -> Option<AABB3> {
+        match part {
+            ActorKind::Car => Some(self.road_bounds(VehicleKind::Car)),
+            ActorKind::Truck => Some(self.road_bounds(VehicleKind::Truck)),
+            ActorKind::Bus => Some(self.road_bounds(VehicleKind::Bus)),
+            ActorKind::RollingStock(stock) => self.rail_bounds.get(&stock).copied(),
+            ActorKind::Pedestrian => None,
+        }
+    }
+
+    fn actor_padding(&self) -> f32 {
+        [VehicleKind::Car, VehicleKind::Truck, VehicleKind::Bus]
+            .into_iter()
+            .map(|kind| self.road_bounds(kind))
+            .chain(self.rail_bounds.values().copied())
+            .map(|bounds| bounds.ll.abs().max(bounds.ur.abs()).mag())
+            .fold(0.0, f32::max)
     }
 
     pub(crate) fn displayed_ray(&self, screen: Vec2, generation: u64) -> Option<Ray3> {
@@ -239,6 +353,7 @@ impl VehiclePicker {
         camera.unproj_ray(screen)
     }
 
+    #[cfg(test)]
     pub(crate) fn pick_displayed(&self, ray: Ray3, generation: u64) -> Option<VehicleHit> {
         let (stamp, _, map) = self.presented.as_ref()?;
         if stamp.generation != generation {
@@ -254,15 +369,10 @@ impl VehiclePicker {
         let query = ray_segment(ray, start, end).bbox();
         let (hit, depth) = self
             .displayed
+            .rows
             .iter()
             .filter_map(|part| {
-                let bounds = match part.kind {
-                    ActorKind::Car => self.road_bounds(VehicleKind::Car),
-                    ActorKind::Truck => self.road_bounds(VehicleKind::Truck),
-                    ActorKind::Bus => self.road_bounds(VehicleKind::Bus),
-                    ActorKind::RollingStock(stock) => *self.rail_bounds.get(&stock)?,
-                    ActorKind::Pedestrian => return None,
-                };
+                let bounds = self.displayed_bounds(part.kind)?;
                 if !query
                     .expand(pick_radius(bounds, part.transform))
                     .contains(part.transform.pos.xy())
@@ -508,6 +618,668 @@ impl VehiclePicker {
     }
 }
 
+/// An unfinished click owns the geometry and actor poses from its displayed frame.
+pub(crate) struct HandPick {
+    map: Arc<RenderMap>,
+    world: Option<simulation::info_views::WorldToken>,
+    displayed: Arc<DisplayedActors>,
+    ray: Ray3,
+    projection: SurfaceProjection,
+    surfaces: Option<SurfaceHits>,
+    stage: HandStage,
+}
+
+enum HandStage {
+    Vehicles(ActorSearch),
+    Humans(ActorSearch, Vec2),
+    Buildings(SpatialSearch, Option<(VehicleHit, f32)>),
+    Footprints(SpatialSearch, Vec2),
+    Roads(SpatialSearch),
+}
+
+impl HandPick {
+    pub(crate) fn matches(&mut self, sim: &Simulation) -> bool {
+        let world = sim.info_world_token();
+        *self.world.get_or_insert(world) == world && self.map.matches_pick_source(&sim.map())
+    }
+
+    pub(crate) fn resume(
+        &mut self,
+        picker: &VehiclePicker,
+        meter: &mut WorkMeter,
+    ) -> Poll<(Ray3, SurfaceHits, HandTarget)> {
+        let map = &self.map;
+        let ray = self.ray;
+        let surfaces = if let Some(hits) = self.surfaces {
+            hits
+        } else {
+            let Poll::Ready(hits) = self.projection.resume(map.environment(), meter) else {
+                return Poll::Pending;
+            };
+            self.surfaces = Some(hits);
+            hits
+        };
+        let bounds = map.environment().bounds();
+        let visible = visible_pick_depth(bounds, ray, surfaces);
+        let ground = surfaces.ground.map(|(point, _)| point.xy());
+        let road_limit = surfaces
+            .nearest()
+            .map_or(f32::MAX, |point| (point - ray.from).dot(ray.dir));
+        let done = |target| Poll::Ready((ray, surfaces, target));
+
+        loop {
+            self.stage = match &mut self.stage {
+                HandStage::Vehicles(search) => {
+                    let mut best = None;
+                    if let Some((start, end)) = visible {
+                        let query = ray_segment(ray, start, end);
+                        let Poll::Ready(found) = search.resume(
+                            &self.displayed,
+                            query,
+                            picker.actor_padding() * self.displayed.max_scale,
+                            meter,
+                            |part| {
+                                let model = picker.displayed_bounds(part.kind)?;
+                                let depth = instance_depth(ray, part.transform, model)?;
+                                (depth <= end).then_some((
+                                    VehicleHit {
+                                        part: part.part,
+                                        entity: part.entity,
+                                    },
+                                    depth,
+                                ))
+                            },
+                        ) else {
+                            return Poll::Pending;
+                        };
+                        best = found;
+                    }
+                    if best.is_none() {
+                        if let Some(ground) = ground {
+                            self.stage = HandStage::Humans(ActorSearch::default(), ground);
+                            continue;
+                        }
+                    }
+                    HandStage::Buildings(SpatialSearch::default(), best)
+                }
+                HandStage::Humans(search, ground) => {
+                    let query = Segment::new(*ground, *ground);
+                    let Poll::Ready(found) =
+                        search.resume(&self.displayed, query, 3.0, meter, |part| {
+                            let AnyEntity::HumanID(_) = part.entity else {
+                                return None;
+                            };
+                            let distance = part.transform.pos.xy().distance2(*ground);
+                            (distance < 9.0).then_some((
+                                VehicleHit {
+                                    part: part.part,
+                                    entity: part.entity,
+                                },
+                                distance,
+                            ))
+                        })
+                    else {
+                        return Poll::Pending;
+                    };
+                    if let Some((hit, _)) = found {
+                        return done(HandTarget::Human(hit.entity));
+                    }
+                    HandStage::Buildings(SpatialSearch::default(), None)
+                }
+                HandStage::Buildings(search, vehicle) => {
+                    let mut building = None;
+                    if let Some((start, end)) = visible {
+                        let end = vehicle.map_or(end, |(_, depth)| depth);
+                        if start <= end {
+                            let segment = ray_segment(ray, start, end);
+                            let Poll::Ready(found) =
+                                search.buildings(map, picker, ray, segment, start..=end, meter)
+                            else {
+                                return Poll::Pending;
+                            };
+                            building = found;
+                        }
+                    }
+                    match (*vehicle, building, ground) {
+                        (Some((hit, _)), None, _) => return done(HandTarget::Vehicle(hit)),
+                        // An occluded vehicle allows a nearby pedestrian to win.
+                        (Some(_), Some(_), Some(ground)) => {
+                            HandStage::Humans(ActorSearch::default(), ground)
+                        }
+                        (_, Some(id), _) => return done(HandTarget::Building(id)),
+                        (_, None, Some(ground)) => {
+                            HandStage::Footprints(SpatialSearch::default(), ground)
+                        }
+                        _ => HandStage::Roads(SpatialSearch::default()),
+                    }
+                }
+                HandStage::Footprints(search, ground) => {
+                    let segment = Segment::new(*ground, *ground);
+                    loop {
+                        if search.candidate.is_none() {
+                            let Poll::Ready(candidate) =
+                                search.next(map, segment, 0.0, ProjectFilter::BUILDING, meter)
+                            else {
+                                return Poll::Pending;
+                            };
+                            search.candidate = candidate;
+                        }
+                        let Some(ProjectKind::Building(id)) = search.candidate else {
+                            break;
+                        };
+                        if !meter.spend(WorkKind::Projection, 1) {
+                            return Poll::Pending;
+                        }
+                        search.candidate = None;
+                        let building = &map.buildings()[id];
+                        if building.development().is_none() && building.obb.contains(*ground) {
+                            return done(HandTarget::Building(id));
+                        }
+                    }
+                    HandStage::Roads(SpatialSearch::default())
+                }
+                HandStage::Roads(search) => {
+                    let Some((start, end)) = clip_pick_ray(ray, bounds, road_limit) else {
+                        return done(HandTarget::Empty);
+                    };
+                    let segment = ray_segment(ray, start, end);
+                    let Poll::Ready(road) = search.roads(map, ray, segment, road_limit, meter)
+                    else {
+                        return Poll::Pending;
+                    };
+                    return done(road.map_or(HandTarget::Empty, HandTarget::Road));
+                }
+            };
+        }
+    }
+}
+
+fn next_pick_box(segment: Segment, padding: f32, index: &mut usize) -> Option<AABB> {
+    let count = (segment.src.distance(segment.dst) / 64.0).ceil().max(1.0) as usize;
+    if *index >= count {
+        return None;
+    }
+    let at = |i| segment.src + (segment.dst - segment.src) * (i as f32 / count as f32);
+    let bounds = Segment::new(at(*index), at(*index + 1))
+        .bbox()
+        .expand(padding);
+    *index += 1;
+    Some(bounds)
+}
+
+#[derive(Default)]
+struct ActorSearch {
+    next_box: usize,
+    cell: Option<ActorCells>,
+    seen: FastSet<usize>,
+    best: Option<(usize, VehicleHit, f32)>,
+    pending: Option<usize>,
+}
+
+struct ActorCells {
+    min_x: i32,
+    end: (i32, i32),
+    at: (i32, i32),
+    slot: Option<(usize, usize)>,
+}
+
+impl ActorSearch {
+    fn resume(
+        &mut self,
+        actors: &DisplayedActors,
+        segment: Segment,
+        padding: f32,
+        meter: &mut WorkMeter,
+        mut exact: impl FnMut(&DisplayedVehicle) -> Option<(VehicleHit, f32)>,
+    ) -> Poll<Option<(VehicleHit, f32)>> {
+        loop {
+            if let Some(index) = self.pending {
+                if !meter.spend(WorkKind::Projection, 1) {
+                    return Poll::Pending;
+                }
+                self.pending = None;
+                if let Some((hit, depth)) = exact(&actors.rows[index]) {
+                    if self.best.is_none_or(|(old_index, _, old_depth)| {
+                        depth
+                            .total_cmp(&old_depth)
+                            .then_with(|| index.cmp(&old_index))
+                            .is_lt()
+                    }) {
+                        self.best = Some((index, hit, depth));
+                    }
+                }
+            }
+            if self.cell.is_none() {
+                let Some(bounds) = next_pick_box(segment, padding, &mut self.next_box) else {
+                    return Poll::Ready(self.best.map(|(_, hit, depth)| (hit, depth)));
+                };
+                let at = DisplayedActors::cell(bounds.ll);
+                let end = DisplayedActors::cell(bounds.ur);
+                self.cell = Some(ActorCells {
+                    min_x: at.0,
+                    end,
+                    at,
+                    slot: None,
+                });
+            }
+            let cell = self.cell.as_mut().unwrap();
+            if cell.slot.is_none() {
+                if !meter.spend(WorkKind::RawCell, 1) {
+                    return Poll::Pending;
+                }
+                cell.slot = Some((0, actors.cells.get(&cell.at).map_or(0, Vec::len)));
+            }
+            let (slot, count) = cell.slot.as_mut().unwrap();
+            if *slot < *count {
+                if !meter.spend(WorkKind::Membership, 1) {
+                    return Poll::Pending;
+                }
+                let index = actors.cells[&cell.at][*slot];
+                *slot += 1;
+                if self.seen.insert(index) {
+                    self.pending = Some(index);
+                }
+            } else if cell.at.0 < cell.end.0 {
+                cell.at.0 += 1;
+                cell.slot = None;
+            } else if cell.at.1 < cell.end.1 {
+                cell.at = (cell.min_x, cell.at.1 + 1);
+                cell.slot = None;
+            } else {
+                self.cell = None;
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct SpatialSearch {
+    next_box: usize,
+    cursor: Option<SpatialPickCursor>,
+    seen: BTreeSet<ProjectKind>,
+    candidate: Option<ProjectKind>,
+    best: Option<(f32, ProjectKind)>,
+    building: BuildingProbe,
+    road: RoadProbe,
+}
+
+impl SpatialSearch {
+    fn next(
+        &mut self,
+        map: &RenderMap,
+        segment: Segment,
+        padding: f32,
+        filter: ProjectFilter,
+        meter: &mut WorkMeter,
+    ) -> Poll<Option<ProjectKind>> {
+        loop {
+            if self.cursor.is_none() {
+                let Some(bounds) = next_pick_box(segment, padding, &mut self.next_box) else {
+                    return Poll::Ready(None);
+                };
+                self.cursor = SpatialPickCursor::new(bounds);
+                if self.cursor.is_none() {
+                    return Poll::Ready(None);
+                }
+            }
+            match self
+                .cursor
+                .as_mut()
+                .unwrap()
+                .next(map.spatial_map(), filter, meter)
+            {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(kind)) if self.seen.insert(kind) => {
+                    return Poll::Ready(Some(kind))
+                }
+                Poll::Ready(Some(_)) => {}
+                Poll::Ready(None) => self.cursor = None,
+            }
+        }
+    }
+
+    fn keep(&mut self, hit: Option<f32>, kind: ProjectKind) {
+        if let Some(depth) = hit {
+            if self
+                .best
+                .is_none_or(|(old, id)| depth.total_cmp(&old).then_with(|| kind.cmp(&id)).is_lt())
+            {
+                self.best = Some((depth, kind));
+            }
+        }
+    }
+
+    fn buildings(
+        &mut self,
+        map: &RenderMap,
+        picker: &VehiclePicker,
+        ray: Ray3,
+        segment: Segment,
+        range: RangeInclusive<f32>,
+        meter: &mut WorkMeter,
+    ) -> Poll<Option<BuildingID>> {
+        loop {
+            if self.candidate.is_none() {
+                let Poll::Ready(kind) = self.next(
+                    map,
+                    segment,
+                    picker.prefab_radius,
+                    ProjectFilter::BUILDING,
+                    meter,
+                ) else {
+                    return Poll::Pending;
+                };
+                self.candidate = kind;
+                self.building = BuildingProbe::default();
+            }
+            let Some(kind @ ProjectKind::Building(id)) = self.candidate else {
+                return Poll::Ready(self.best.and_then(|(_, kind)| kind.as_building()));
+            };
+            let building = &map.buildings()[id];
+            let model = picker
+                .building_meshes
+                .get(&building.kind)
+                .filter(|_| building.development().is_none());
+            let Poll::Ready(depth) =
+                self.building
+                    .resume(building, model, ray, segment, range.clone(), meter)
+            else {
+                return Poll::Pending;
+            };
+            self.keep(depth, kind);
+            self.candidate = None;
+        }
+    }
+
+    fn roads(
+        &mut self,
+        map: &RenderMap,
+        ray: Ray3,
+        segment: Segment,
+        limit: f32,
+        meter: &mut WorkMeter,
+    ) -> Poll<Option<RoadID>> {
+        loop {
+            if self.candidate.is_none() {
+                let Poll::Ready(kind) = self.next(
+                    map,
+                    segment,
+                    map.road_pick_padding(),
+                    ProjectFilter::ROAD,
+                    meter,
+                ) else {
+                    return Poll::Pending;
+                };
+                self.candidate = kind;
+                self.road = RoadProbe::default();
+            }
+            let Some(kind @ ProjectKind::Road(id)) = self.candidate else {
+                return Poll::Ready(self.best.and_then(|(_, kind)| match kind {
+                    ProjectKind::Road(id) => Some(id),
+                    _ => None,
+                }));
+            };
+            let Poll::Ready(depth) = self.road.resume(&map.roads()[id], ray, limit, meter) else {
+                return Poll::Pending;
+            };
+            self.keep(depth, kind);
+            self.candidate = None;
+        }
+    }
+}
+
+#[derive(Default)]
+struct BuildingProbe {
+    geometry: BuildingGeometry,
+    face: usize,
+    vertex: usize,
+    vertices: usize,
+    indices: usize,
+    depth: Option<f32>,
+}
+
+#[derive(Default)]
+enum BuildingGeometry {
+    #[default]
+    Start,
+    Prefab(Ray3),
+    Inspect {
+        generated: bool,
+    },
+    Shell,
+}
+
+impl BuildingProbe {
+    fn resume(
+        &mut self,
+        building: &Building,
+        model: Option<&PickMesh>,
+        ray: Ray3,
+        segment: Segment,
+        range: RangeInclusive<f32>,
+        meter: &mut WorkMeter,
+    ) -> Poll<Option<f32>> {
+        loop {
+            self.geometry = match self.geometry {
+                BuildingGeometry::Start => {
+                    if !meter.spend(WorkKind::Projection, 1) {
+                        return Poll::Pending;
+                    }
+                    if let Some(model) = model {
+                        let Some(local) = building_transform(building)
+                            .and_then(|transform| instance_ray(ray, transform))
+                        else {
+                            return Poll::Ready(None);
+                        };
+                        if box_depth(local, model.bounds).is_none_or(|depth| depth > *range.end()) {
+                            return Poll::Ready(None);
+                        }
+                        BuildingGeometry::Prefab(local)
+                    } else if !building.obb.intersects(&segment) {
+                        return Poll::Ready(None);
+                    } else if building.development().is_some() {
+                        if !building.height.is_finite() || !building.door_pos.is_finite() {
+                            return Poll::Ready(None);
+                        }
+                        BuildingGeometry::Inspect { generated: true }
+                    } else if let Some(growable) = legacy_growable(building.kind) {
+                        return Poll::Ready(placeholder_depth(
+                            building,
+                            ray,
+                            range,
+                            Some(growable),
+                        ));
+                    } else if flat_building_sprite(building.kind) {
+                        BuildingGeometry::Shell
+                    } else {
+                        BuildingGeometry::Inspect { generated: false }
+                    }
+                }
+                BuildingGeometry::Prefab(local) => {
+                    let triangles = &model.unwrap().triangles;
+                    while self.vertex < triangles.len() {
+                        if !meter.spend(WorkKind::Projection, 1) {
+                            return Poll::Pending;
+                        }
+                        self.test(local, &range, triangles[self.vertex]);
+                        self.vertex += 1;
+                    }
+                    return Poll::Ready(self.depth);
+                }
+                BuildingGeometry::Inspect { generated } => {
+                    let mut has_shell = false;
+                    while let Some((face, color)) = building.mesh.faces.get(self.face) {
+                        if self.vertex == 0 {
+                            if !meter.spend(WorkKind::Projection, 1) {
+                                return Poll::Pending;
+                            }
+                            if generated {
+                                if !(3..=MAX_SHELL_VERTICES).contains(&face.len())
+                                    || !<[f32; 4]>::from(*color).into_iter().all(f32::is_finite)
+                                {
+                                    return Poll::Ready(None);
+                                }
+                                self.vertices += face.len();
+                                self.indices += 3 * (face.len() - 2);
+                                if self.vertices > MAX_SHELL_VERTICES
+                                    || self.indices > MAX_SHELL_INDICES
+                                {
+                                    return Poll::Ready(None);
+                                }
+                            }
+                            self.vertex = 1;
+                        }
+                        while self.vertex <= face.len() {
+                            if !meter.spend(WorkKind::Projection, 1) {
+                                return Poll::Pending;
+                            }
+                            let point = face[self.vertex - 1];
+                            self.vertex += 1;
+                            if generated && !point.is_finite() {
+                                return Poll::Ready(None);
+                            }
+                            if !generated && point.z > building.height + 0.2 {
+                                has_shell = true;
+                                break;
+                            }
+                        }
+                        if has_shell {
+                            break;
+                        }
+                        self.face += 1;
+                        self.vertex = 0;
+                    }
+                    if !generated && !has_shell {
+                        return Poll::Ready(placeholder_depth(building, ray, range, None));
+                    }
+                    self.face = 0;
+                    self.vertex = 0;
+                    BuildingGeometry::Shell
+                }
+                BuildingGeometry::Shell => {
+                    while let Some((face, _)) = building.mesh.faces.get(self.face) {
+                        if self.vertex == 0 {
+                            if !meter.spend(WorkKind::Projection, 1) {
+                                return Poll::Pending;
+                            }
+                            self.vertex = 1;
+                        }
+                        while self.vertex + 1 < face.len() {
+                            if !meter.spend(WorkKind::Projection, 1) {
+                                return Poll::Pending;
+                            }
+                            self.test(
+                                ray,
+                                &range,
+                                [face[0], face[self.vertex], face[self.vertex + 1]],
+                            );
+                            self.vertex += 1;
+                        }
+                        self.face += 1;
+                        self.vertex = 0;
+                    }
+                    return Poll::Ready(self.depth);
+                }
+            };
+        }
+    }
+
+    fn test(&mut self, ray: Ray3, range: &RangeInclusive<f32>, [a, b, c]: [Vec3; 3]) {
+        if let Some(depth) = triangle_hit(ray, a, b, c, true).filter(|depth| range.contains(depth))
+        {
+            self.depth = Some(self.depth.map_or(depth, |old| old.min(depth)));
+        }
+    }
+}
+
+#[derive(Default)]
+struct RoadProbe {
+    point: usize,
+    first: [Vec3; 2],
+    last: [Vec3; 2],
+    edges: VecDeque<[Vec3; 2]>,
+    joins: usize,
+    depth: Option<f32>,
+}
+
+impl RoadProbe {
+    fn resume(
+        &mut self,
+        road: &Road,
+        ray: Ray3,
+        limit: f32,
+        meter: &mut WorkMeter,
+    ) -> Poll<Option<f32>> {
+        let points = road.interfaced_points();
+        let count = points.len();
+        let half_width = road.width * 0.5;
+        let edge = |point: Vec3, normal: Vec2| [point + normal.z0(), point - normal.z0()];
+        if self.point == 0 {
+            if !meter.spend(WorkKind::Projection, 1) {
+                return Poll::Pending;
+            }
+            let Some(first) = points.first_dir() else {
+                return Poll::Ready(None);
+            };
+            let Some(last) = points.last_dir() else {
+                return Poll::Ready(None);
+            };
+            let normal = -first.xy().perpendicular() * half_width;
+            self.first = edge(points[0], normal);
+            if count == 2 {
+                let [a, b] = self.first;
+                let [d, c] = edge(points[1], normal);
+                return Poll::Ready(quad_depth(ray, limit, [[a, b, c], [a, c, d]]));
+            }
+            self.last = edge(points[count - 1], -last.xy().perpendicular() * half_width);
+            self.point = 1;
+        }
+        // Keep the renderer's edge emission and stitching order, including
+        // repeated first edges or missing joins on a degenerate polyline.
+        while self.point + 1 < count {
+            if !meter.spend(WorkKind::Projection, 1) {
+                return Poll::Pending;
+            }
+            if self.joins == 0 {
+                self.edges.push_back(self.first);
+            }
+            let point = points[self.point];
+            let join =
+                Tesselator::polyline_join(points[self.point - 1], point, points[self.point + 1]);
+            self.point += 1;
+            if let Some((scale, direction)) = join {
+                self.test_edge(edge(point, scale * direction * half_width), ray, limit);
+                self.joins += 1;
+            }
+        }
+        if self.point + 1 == count && self.joins == count - 2 {
+            if !meter.spend(WorkKind::Projection, 1) {
+                return Poll::Pending;
+            }
+            self.test_edge(self.last, ray, limit);
+            self.point += 1;
+        }
+        Poll::Ready(self.depth)
+    }
+
+    fn test_edge(&mut self, edge: [Vec3; 2], ray: Ray3, limit: f32) {
+        self.edges.push_back(edge);
+        let [a, b] = self.edges.pop_front().unwrap();
+        let [c, d] = self.edges[0];
+        if let Some(depth) = quad_depth(ray, limit, [[a, b, c], [d, c, b]]) {
+            self.depth = Some(self.depth.map_or(depth, |old| old.min(depth)));
+        }
+    }
+}
+
+fn quad_depth(ray: Ray3, limit: f32, triangles: [[Vec3; 3]; 2]) -> Option<f32> {
+    triangles
+        .into_iter()
+        .filter_map(|[a, b, c]| triangle_hit(ray, a, b, c, false))
+        .filter(|depth| (0.0..=limit).contains(depth))
+        .min_by(f32::total_cmp)
+}
+
 fn normalize_pick_ray(ray: Ray3) -> Option<Ray3> {
     let length = ray.dir.mag();
     (ray.from.is_finite() && length.is_finite() && length > 0.0)
@@ -665,10 +1437,8 @@ fn building_depth(
     if building.development().is_some() {
         return PreparedShell::new(building)?.ray_depth(ray, range);
     }
-    let center = building.obb.center().z(building.height);
-    let transform = Transform::new_dir(center, building.obb.axis()[0].try_normalize()?.z0());
     if let Some(model) = model {
-        return model.depth(instance_ray(ray, transform)?, range);
+        return model.depth(instance_ray(ray, building_transform(building)?)?, range);
     }
     let growable = legacy_growable(building.kind);
     let has_shell = building
@@ -677,15 +1447,7 @@ fn building_depth(
         .iter()
         .flat_map(|(face, _)| face)
         .any(|point| point.z > building.height + 0.2);
-    let flat_sprite = match building.kind {
-        BuildingKind::GoodsCompany(id) => try_prototype(id).is_some_and(|proto| {
-            matches!(proto.asset, RenderAsset::Sprite { .. })
-                && proto.zone.is_none()
-                && proto.storage.is_none()
-                && try_prototype(ServiceID::from(id)).is_none()
-        }),
-        _ => false,
-    };
+    let flat_sprite = flat_building_sprite(building.kind);
     if growable.is_none() && (has_shell || flat_sprite) {
         return building
             .mesh
@@ -697,6 +1459,35 @@ fn building_depth(
             .min_by(f32::total_cmp);
     }
 
+    placeholder_depth(building, ray, range, growable)
+}
+
+fn building_transform(building: &Building) -> Option<Transform> {
+    let center = building.obb.center().z(building.height);
+    Some(Transform::new_dir(
+        center,
+        building.obb.axis()[0].try_normalize()?.z0(),
+    ))
+}
+
+fn flat_building_sprite(kind: BuildingKind) -> bool {
+    let BuildingKind::GoodsCompany(id) = kind else {
+        return false;
+    };
+    try_prototype(id).is_some_and(|proto| {
+        matches!(proto.asset, RenderAsset::Sprite { .. })
+            && proto.zone.is_none()
+            && proto.storage.is_none()
+            && try_prototype(ServiceID::from(id)).is_none()
+    })
+}
+
+fn placeholder_depth(
+    building: &Building,
+    ray: Ray3,
+    range: RangeInclusive<f32>,
+    growable: Option<&'static GrowableCompanyPrototype>,
+) -> Option<f32> {
     // The legacy renderer uses this volume for growable and placeholder buildings.
     let [width, length] = building.obb.axis().map(Vec2::mag);
     let height = (width.min(length) * 0.45).clamp(3.0, 18.0)
@@ -705,7 +1496,7 @@ fn building_depth(
         vec3(-width * 0.5, -length * 0.5, 0.0),
         vec3(width * 0.5, length * 0.5, height),
     );
-    instance_depth(ray, transform, bounds).filter(|depth| range.contains(depth))
+    instance_depth(ray, building_transform(building)?, bounds).filter(|depth| range.contains(depth))
 }
 
 // The orbit camera's maximum normal eye offset is about 1.7 km.

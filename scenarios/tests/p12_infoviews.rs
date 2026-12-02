@@ -84,6 +84,40 @@ fn p12_tape_checks_slot_identity_and_indexed_receipts() {
         String::from_utf8_lossy(&rejected.stderr).contains("receipt mismatch in batch 0, input 1")
     );
 
+    let mut excessive = wrong_receipt.clone();
+    excessive["steps"] = 36_001.into();
+    std::fs::write(&manifest, serde_json::to_vec(&excessive).unwrap()).unwrap();
+    let rejected = run("p12-tape", &[]);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("exceeds playback step budget"));
+
+    let mut calendar = tape.clone();
+    let calendar_tick = tape["start_tick"].as_u64().unwrap() + 1000;
+    calendar["batches"][0]["commands"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"SetGameTime": {
+            "tick": calendar_tick, "timestamp": 0.0, "seconds": 0,
+            "daytime": {"day": 0, "hour": 0, "minute": 0, "second": 0}
+        }}));
+    calendar["batches"][0]["receipts"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"index": 2, "accepted": true}));
+    std::fs::write(&manifest, serde_json::to_vec(&calendar).unwrap()).unwrap();
+    let report = assert_ok(run("p12-tape", &[]));
+    assert_eq!(report["end_tick"].as_u64(), Some(calendar_tick + 2));
+    assert_eq!(report["steps"], 2);
+
+    let mut wrong_state = tape.clone();
+    wrong_state["batches"][0]["state"] = serde_json::json!([
+        {"TaxRate": {"zone": "Residential", "rate_permille": 78}}
+    ]);
+    std::fs::write(&manifest, serde_json::to_vec(&wrong_state).unwrap()).unwrap();
+    let rejected = run("p12-tape", &[]);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("state mismatch in batch 0"));
+
     std::fs::write(&manifest, original).unwrap();
     let off = assert_ok(run("p12-tape", &[]));
     let on = assert_ok(run("p12-tape", &["--observe"]));

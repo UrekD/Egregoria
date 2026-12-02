@@ -215,6 +215,20 @@ impl Environment {
         self.heightmap.raycast(ray)
     }
 
+    pub fn terrain_ray(&self, ray: Ray3) -> geom::HeightmapRaycast {
+        geom::HeightmapRaycast::new(&self.heightmap, ray)
+    }
+
+    pub fn resume_terrain_ray(
+        &self,
+        cursor: &mut geom::HeightmapRaycast,
+        meter: &mut crate::info_views::WorkMeter,
+    ) -> std::task::Poll<Option<(Vec3, Vec3)>> {
+        cursor.resume(&self.heightmap, || {
+            meter.spend(crate::info_views::WorkKind::RawCell, 1)
+        })
+    }
+
     pub fn set_overrides(
         &mut self,
         chunk: TerrainChunkID,

@@ -8,6 +8,8 @@ use std::time::Instant;
 use prototypes::{Tick, ZoneKind};
 use serde::{Deserialize, Serialize};
 use simulation::economy::Budget;
+use simulation::map::{BuildingID, LandOwnership, LandTileId, RoadID, WaterBodyId};
+use simulation::map_dynamic::transit::simulation_elapsed_ticks;
 use simulation::world_command::{fits_replay_batch, CommandOutcomes, WorldCommand};
 use simulation::{
     ReplayBudget, ReplayNext, Simulation, SimulationReplayLoader, SlotId, SnapshotHeader,
@@ -17,6 +19,19 @@ use simulation::{
 use crate::{number_arg, parse_slot_id, path_arg};
 
 const MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+// The reference run covers 6,000 warm-up plus 30,000 measured schedule steps.
+const MAX_PLAYBACK_STEPS: u64 = 36_000;
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum TypedReceipt {
+    TilePurchase(String),
+    WaterEdit(String),
+    ConnectionBatch(String),
+    Demolition(String),
+    WalkingPath(String),
+    ParkingGarage(String),
+    ParkingLot(String),
+}
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -29,6 +44,8 @@ struct Receipt {
     links: Vec<String>,
     #[serde(default)]
     edit: Option<String>,
+    #[serde(default)]
+    typed: Option<TypedReceipt>,
 }
 
 impl Receipt {
@@ -54,6 +71,98 @@ impl Receipt {
                         .junction_edit(index)
                         .map(|result| format!("{result:?}"))
                 }),
+            typed: outcomes
+                .tile_purchase(index)
+                .map(|result| TypedReceipt::TilePurchase(format!("{result:?}")))
+                .or_else(|| {
+                    outcomes
+                        .water_edit(index)
+                        .map(|result| TypedReceipt::WaterEdit(format!("{result:?}")))
+                })
+                .or_else(|| {
+                    outcomes
+                        .connection_batch(index)
+                        .map(|result| TypedReceipt::ConnectionBatch(format!("{result:?}")))
+                })
+                .or_else(|| {
+                    outcomes
+                        .demolition(index)
+                        .map(|result| TypedReceipt::Demolition(format!("{result:?}")))
+                })
+                .or_else(|| {
+                    outcomes
+                        .walking_path(index)
+                        .map(|result| TypedReceipt::WalkingPath(format!("{result:?}")))
+                })
+                .or_else(|| {
+                    outcomes
+                        .parking_garage(index)
+                        .map(|result| TypedReceipt::ParkingGarage(format!("{result:?}")))
+                })
+                .or_else(|| {
+                    outcomes
+                        .parking_lot(index)
+                        .map(|result| TypedReceipt::ParkingLot(format!("{result:?}")))
+                }),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+enum StateAssertion {
+    TaxRate {
+        zone: ZoneKind,
+        rate_permille: u16,
+    },
+    TileOwned {
+        tile: LandTileId,
+        owned: bool,
+    },
+    WaterRevision {
+        revision: u64,
+    },
+    WaterAt {
+        point: geom::Vec2,
+        body: Option<WaterBodyId>,
+        level_dm: Option<i16>,
+    },
+    RoadExists {
+        road: RoadID,
+        exists: bool,
+    },
+    BuildingExists {
+        building: BuildingID,
+        exists: bool,
+    },
+}
+
+impl StateAssertion {
+    fn holds(&self, sim: &Simulation) -> bool {
+        let map = sim.map();
+        match *self {
+            Self::TaxRate {
+                zone,
+                rate_permille,
+            } => sim.read::<Budget>().tax_rate(zone) == rate_permille,
+            Self::TileOwned { tile, owned } => {
+                matches!(map.land_ownership(), LandOwnership::Tiled(_))
+                    && map.land_ownership().owns(tile) == owned
+            }
+            Self::WaterRevision { revision } => map.environment().water_revision() == revision,
+            Self::WaterAt {
+                point,
+                body,
+                level_dm,
+            } => {
+                let sample = map.environment().water_at(point);
+                sample.map(|water| water.body) == body
+                    && sample.map(|water| (water.surface_z * 10.0).round() as i16) == level_dm
+            }
+            Self::RoadExists { road, exists } => map.roads().contains_key(road) == exists,
+            Self::BuildingExists { building, exists } => {
+                map.buildings().contains_key(building) == exists
+            }
         }
     }
 }
@@ -65,6 +174,8 @@ struct Batch {
     advances: bool,
     commands: Vec<WorldCommand>,
     receipts: Vec<Receipt>,
+    #[serde(default)]
+    state: Vec<StateAssertion>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -116,6 +227,7 @@ impl Tape {
                             rejections: vec![],
                             links: vec![],
                             edit: None,
+                            typed: None,
                         },
                         Receipt {
                             index: 1,
@@ -123,8 +235,13 @@ impl Tape {
                             rejections: vec!["SetTaxRate: UnsupportedTax(MixedUse)".into()],
                             links: vec![],
                             edit: None,
+                            typed: None,
                         },
                     ],
+                    state: vec![StateAssertion::TaxRate {
+                        zone: ZoneKind::Residential,
+                        rate_permille: 75,
+                    }],
                 },
                 Batch {
                     step: 0,
@@ -136,7 +253,9 @@ impl Tape {
                         rejections: vec![],
                         links: vec![],
                         edit: None,
+                        typed: None,
                     }],
+                    state: vec![],
                 },
             ],
             final_residential_tax: Some(75),
@@ -171,6 +290,11 @@ impl Tape {
             return Err("tape start tick mismatch".into());
         }
 
+        if self.steps > MAX_PLAYBACK_STEPS {
+            return Err(format!(
+                "tape exceeds playback step budget of {MAX_PLAYBACK_STEPS}"
+            ));
+        }
         for (index, batch) in self.batches.iter().enumerate() {
             let count = batch.commands.len()
                 - usize::from(matches!(
@@ -251,9 +375,10 @@ fn playback(
     let mut checked_receipts = 0;
     let start_agents = sim.world().humans.len();
     let start = Instant::now();
+    let elapsed_start = simulation_elapsed_ticks(sim).0;
     loop {
-        let before = sim.get_tick();
-        match replay.next_operation(Tick(before), &budget) {
+        let before = simulation_elapsed_ticks(sim).0;
+        match replay.next_operation(Tick(sim.get_tick()), &budget) {
             ReplayNext::Settled { complete: true } => break,
             ReplayNext::Settled { complete: false } => return Err("tape did not complete".into()),
             ReplayNext::Run(operation) => {
@@ -262,6 +387,17 @@ fn playback(
                     .iter()
                     .map(|(_, command)| command)
                     .collect();
+                let declared = if commands.is_empty() {
+                    None
+                } else {
+                    let batch = tape.batches.get(batches).ok_or("unexpected tape batch")?;
+                    if before.checked_sub(elapsed_start) != Some(batch.step)
+                        || operation.advances() != batch.advances
+                    {
+                        return Err(format!("operation does not match manifest batch {batches}"));
+                    }
+                    Some(batch)
+                };
                 let previous = sim.read::<CommandOutcomes>().batch_seq();
                 if !sim.command_batch_fits(&commands) {
                     return Err(format!(
@@ -273,19 +409,28 @@ fn playback(
                 } else {
                     sim.apply_commands(commands.iter().copied());
                 }
-                if sim.get_tick() != before + u64::from(operation.advances()) {
-                    return Err(format!("unexpected tick delta at batch {batches}"));
+                if simulation_elapsed_ticks(sim).0.checked_sub(before)
+                    != Some(u64::from(operation.advances()))
+                {
+                    return Err(format!("unexpected schedule step delta at batch {batches}"));
                 }
-                if !commands.is_empty() {
+                if let Some(batch) = declared {
                     let outcomes = sim.read::<CommandOutcomes>();
                     if outcomes.batch_seq() <= previous || outcomes.batch_rejection().is_some() {
                         return Err(format!("batch {batches} lacks fresh indexed receipts"));
                     }
-                    let expected = &tape.batches[batches].receipts;
+                    let expected = &batch.receipts;
                     for receipt in expected {
                         let found = Receipt::read(receipt.index, &outcomes);
                         if &found != receipt {
                             return Err(format!("receipt mismatch in batch {batches}, input {}: expected {receipt:?}, got {found:?}", receipt.index));
+                        }
+                    }
+                    for assertion in &batch.state {
+                        if !assertion.holds(sim) {
+                            return Err(format!(
+                                "state mismatch in batch {batches}: {assertion:?}"
+                            ));
                         }
                     }
                     checked_receipts += expected.len();
@@ -294,6 +439,9 @@ fn playback(
                 replay.commit_operation(operation, Tick(sim.get_tick()), &mut budget);
             }
         }
+    }
+    if simulation_elapsed_ticks(sim).0.checked_sub(elapsed_start) != Some(tape.steps) {
+        return Err("tape ended at the wrong schedule step".into());
     }
     if batches != tape.batches.len() {
         return Err("tape ended before checking all batches".into());
@@ -442,6 +590,62 @@ fn stage(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn p12_tape_checks_typed_water_and_purchase_outcomes_before_the_next_operation() {
+        use simulation::map::WaterEdit;
+        scenarios::ScenarioCtx::initialize();
+        let world = || Simulation::new_authored_flat(1, 41).unwrap();
+        let mut sim = world();
+        let bytes = sim
+            .encode_slot(SnapshotRevision::new(42))
+            .unwrap()
+            .into_snapshot_bytes();
+        let header = Simulation::compressed_snapshot_header(&bytes).unwrap();
+        let mut tape = Tape::probe(&sim, &header).unwrap();
+        let commands = vec![
+            WorldCommand::EditWater(WaterEdit::SetSeaLevel { level_dm: None }),
+            WorldCommand::BuyTile {
+                tile: LandTileId { x: 0, y: 0 },
+            },
+        ];
+        let mut expected = world();
+        expected.apply_commands(&commands);
+        let mut receipts: Vec<_> = (0..commands.len())
+            .map(|index| Receipt::read(index, &expected.read::<CommandOutcomes>()))
+            .collect();
+        let water = receipts[0].typed.take().unwrap();
+        let purchase = receipts[1].typed.take().unwrap();
+        assert!(matches!(water, TypedReceipt::WaterEdit(_)));
+        assert!(matches!(purchase, TypedReceipt::TilePurchase(_)));
+        receipts[0].typed = Some(water);
+        receipts[1].typed = Some(purchase);
+        tape.batches.insert(
+            0,
+            Batch {
+                step: 0,
+                advances: false,
+                commands,
+                receipts,
+                state: vec![StateAssertion::WaterRevision {
+                    revision: expected.map().environment().water_revision(),
+                }],
+            },
+        );
+        assert_eq!(
+            playback(&mut sim, &header, &tape).unwrap().checked_receipts,
+            5
+        );
+        for index in 0..2 {
+            let saved = tape.batches[0].receipts[index].typed.take();
+            let error = playback(&mut world(), &header, &tape).err().unwrap();
+            assert!(
+                error.contains(&format!("receipt mismatch in batch 0, input {index}")),
+                "{error}"
+            );
+            tape.batches[0].receipts[index].typed = saved;
+        }
+    }
 
     #[test]
     fn p12_tape_admission_precedes_the_first_operation() {

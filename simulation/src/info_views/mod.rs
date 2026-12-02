@@ -14,24 +14,34 @@ pub const TRAFFIC_SHARD_TICKS: u64 = 10;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct WorldToken {
     pub map_identity: u64,
-    pub source_epoch: u64,
+    pub world_epoch: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ViewStamp {
     pub map_identity: u64,
+    pub world_epoch: u64,
     pub source_epoch: u64,
     /// Walking/geometry generation and driving-policy generation.
     pub topology_revision: (u64, u64),
     pub elapsed_tick: u64,
     pub publication_seq: u64,
+    pub edit_seq: u64,
 }
 
 impl ViewStamp {
     pub fn world(self) -> WorldToken {
         WorldToken {
             map_identity: self.map_identity,
+            world_epoch: self.world_epoch,
+        }
+    }
+
+    pub fn boundary(self) -> BoundaryStamp {
+        BoundaryStamp {
             source_epoch: self.source_epoch,
+            elapsed_tick: self.elapsed_tick,
+            edit_seq: self.edit_seq,
         }
     }
 }
@@ -265,6 +275,7 @@ impl<T> ChangeJournal<T> {
 
 pub(crate) struct Observation {
     pub enabled: bool,
+    pub world_epoch: u64,
     pub source_epoch: u64,
     pub edit_seq: u64,
     pub publication_seq: u64,
@@ -276,6 +287,7 @@ impl Default for Observation {
         static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
         Self {
             enabled: false,
+            world_epoch: NEXT_EPOCH.fetch_add(1, Ordering::Relaxed),
             source_epoch: NEXT_EPOCH.fetch_add(1, Ordering::Relaxed),
             edit_seq: 0,
             publication_seq: 0,
@@ -285,18 +297,37 @@ impl Default for Observation {
 }
 
 impl Observation {
-    pub fn reset(&mut self, started_at: u64, enabled: bool) {
-        *self = Self {
+    pub fn reset(&mut self, started_at: u64, enabled: bool, replace_world: bool) {
+        let mut next = Self {
             enabled,
             started_at,
             ..Self::default()
         };
+        if !replace_world {
+            next.world_epoch = self.world_epoch;
+        }
+        *self = next;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use crate::{Simulation, WorldCommand};
+
+    #[test]
+    fn p12_obs_toggle_fences_publications_but_preserves_world_identity() {
+        crate::tests::init_test_simulation();
+        let mut sim = Simulation::new_authored_flat(1, 41).unwrap();
+        let world = sim.info_world_token();
+        let source = sim.info_view_stamp();
+        sim.set_info_observation(true);
+        assert_eq!(sim.info_world_token(), world);
+        assert_ne!(sim.info_view_stamp(), source);
+        sim.set_info_observation(false);
+        assert_eq!(sim.info_world_token(), world);
+        sim.world_mut_unchecked();
+        assert_ne!(sim.info_world_token(), world);
+    }
 
     #[test]
     fn p12_obs_runtime_fences_paused_edits_and_preserves_hashes() {

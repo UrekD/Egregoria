@@ -2401,6 +2401,13 @@ impl Environment {
     }
 
     pub fn raycast_water(&self, ray: Ray3, max_t: f32) -> Option<WaterHit> {
+        match self.water_ray(ray, max_t)?.resume(self, || true) {
+            std::task::Poll::Ready(result) => result,
+            std::task::Poll::Pending => unreachable!(),
+        }
+    }
+
+    pub fn water_ray(&self, ray: Ray3, max_t: f32) -> Option<WaterRaycast> {
         if !ray.from.is_finite()
             || !ray.dir.is_finite()
             || !max_t.is_finite()
@@ -2440,79 +2447,179 @@ impl Environment {
         if start > end {
             return None;
         }
-
-        let point_at = |t: f64| axes.map(|(p, d, _)| p + d * t);
-        let plane_t = |water: Occupant| {
-            (f64::from(f32::from(water.level_dm) / 10.0) - f64::from(ray.from.z))
-                / f64::from(ray.dir.z)
-        };
-        let hit = |owner: WaterTileCoord, water: Occupant, t: f64, [x, y]: [f64; 2]| {
-            let min = owner.corner();
-            let max = min + Vec2::splat(CELL_SIZE);
-            let xy = vec2(
-                (x as f32).clamp(min.x, max.x.next_down()),
-                (y as f32).clamp(min.y, max.y.next_down()),
-            );
-            let sample = water.sample(self.base_height(xy)?);
-            Some(WaterHit {
-                point: xy.z(sample.surface_z),
-                t: t as f32,
-                sample,
-            })
-        };
-
-        let [x, y] = point_at(start);
-        let mut point = [x.clamp(0.0, axes[0].2), y.clamp(0.0, axes[1].2)];
-        let mut tile = [0; 2];
-        for i in 0..2 {
+        let point = axes.map(|(origin, speed, upper)| (origin + speed * start).clamp(0.0, upper));
+        let tile = std::array::from_fn(|i| {
             let grid = point[i] / PITCH;
-            tile[i] = grid.floor() as i16;
-            if grid.fract() == 0.0 && axes[i].1 < 0.0 {
-                tile[i] -= 1;
-            }
-        }
+            grid.floor() as i16 - i16::from(grid.fract() == 0.0 && axes[i].1 < 0.0)
+        });
+        Some(WaterRaycast {
+            ray,
+            axes,
+            bounds,
+            start,
+            end,
+            point,
+            tile,
+            crossed: 0,
+            state: WaterRayState::Crossing,
+        })
+    }
 
-        // At a crossing, test the half-open owner at the exact event before
-        // moving on. This also covers mixed-sign corner ties and vertical rays.
-        for _ in 0..usize::from(bounds.w as u16) + usize::from(bounds.h as u16) + 2 {
-            if let Some(owner) = bounds.position(point[0], point[1]) {
-                if let Some(water) = self.water.occupant(bounds, owner) {
-                    if plane_t(water) == start {
-                        return hit(owner, water, start, point);
+    pub fn resume_water_ray(
+        &self,
+        cursor: &mut WaterRaycast,
+        meter: &mut crate::info_views::WorkMeter,
+    ) -> std::task::Poll<Option<WaterHit>> {
+        cursor.resume(self, || {
+            meter.spend(crate::info_views::WorkKind::RawCell, 1)
+        })
+    }
+}
+
+/// A ray on one immutable water surface. Exact crossings use the half-open
+/// owner before testing the interior of the next cell.
+pub struct WaterRaycast {
+    ray: Ray3,
+    axes: [(f64, f64, f64); 2],
+    bounds: TileBounds,
+    start: f64,
+    end: f64,
+    point: [f64; 2],
+    tile: [i16; 2],
+    crossed: usize,
+    state: WaterRayState,
+}
+
+enum WaterRayState {
+    Crossing,
+    Interior,
+    Sample {
+        owner: WaterTileCoord,
+        water: Occupant,
+        t: f64,
+        point: [f64; 2],
+        height: geom::BaseHeightSample,
+    },
+    Done(Option<WaterHit>),
+}
+
+impl WaterRaycast {
+    fn plane_t(&self, water: Occupant) -> f64 {
+        (f64::from(f32::from(water.level_dm) / 10.0) - f64::from(self.ray.from.z))
+            / f64::from(self.ray.dir.z)
+    }
+
+    fn point_at(&self, t: f64) -> [f64; 2] {
+        self.axes.map(|(p, d, _)| p + d * t)
+    }
+
+    fn resume(
+        &mut self,
+        env: &Environment,
+        mut visit: impl FnMut() -> bool,
+    ) -> std::task::Poll<Option<WaterHit>> {
+        use std::task::Poll;
+        loop {
+            self.state = match self.state {
+                WaterRayState::Done(result) => return Poll::Ready(result),
+                WaterRayState::Crossing => {
+                    if self.crossed >= self.bounds.w as usize + self.bounds.h as usize + 2 {
+                        return Poll::Ready(None);
+                    }
+                    if !visit() {
+                        return Poll::Pending;
+                    }
+                    let owner = self.bounds.position(self.point[0], self.point[1]);
+                    if let Some((owner, water)) = owner
+                        .and_then(|owner| {
+                            env.water
+                                .occupant(self.bounds, owner)
+                                .map(|water| (owner, water))
+                        })
+                        .filter(|(_, water)| self.plane_t(*water) == self.start)
+                    {
+                        WaterRayState::Sample {
+                            owner,
+                            water,
+                            t: self.start,
+                            point: self.point,
+                            height: geom::BaseHeightSample::default(),
+                        }
+                    } else {
+                        WaterRayState::Interior
                     }
                 }
-            }
-            if start >= end || !bounds.contains(WaterTileCoord(tile[0], tile[1])) {
-                break;
-            }
-
-            let mut crossing = [f64::INFINITY; 2];
-            let mut edge = [0.0; 2];
-            for i in 0..2 {
-                let (origin, speed, _) = axes[i];
-                if speed != 0.0 {
-                    edge[i] = f64::from(tile[i] + i16::from(speed > 0.0)) * PITCH;
-                    crossing[i] = (edge[i] - origin) / speed;
+                WaterRayState::Interior => {
+                    let owner = WaterTileCoord(self.tile[0], self.tile[1]);
+                    if self.start >= self.end || !self.bounds.contains(owner) {
+                        return Poll::Ready(None);
+                    }
+                    if !visit() {
+                        return Poll::Pending;
+                    }
+                    let mut crossing = [f64::INFINITY; 2];
+                    let mut edge = [0.0; 2];
+                    for i in 0..2 {
+                        let (origin, speed, _) = self.axes[i];
+                        if speed != 0.0 {
+                            edge[i] = f64::from(self.tile[i] + i16::from(speed > 0.0)) * PITCH;
+                            crossing[i] = (edge[i] - origin) / speed;
+                        }
+                    }
+                    let next = crossing[0].min(crossing[1]).min(self.end);
+                    if let Some((water, t)) = env
+                        .water
+                        .occupant(self.bounds, owner)
+                        .map(|water| (water, self.plane_t(water)))
+                        .filter(|&(_, t)| t > self.start && t < next)
+                    {
+                        WaterRayState::Sample {
+                            owner,
+                            water,
+                            t,
+                            point: self.point_at(t),
+                            height: geom::BaseHeightSample::default(),
+                        }
+                    } else {
+                        self.point = self.point_at(next);
+                        for i in 0..2 {
+                            if crossing[i] == next {
+                                self.point[i] = edge[i];
+                                self.tile[i] += if self.axes[i].1 > 0.0 { 1 } else { -1 };
+                            }
+                        }
+                        self.start = next;
+                        self.crossed += 1;
+                        WaterRayState::Crossing
+                    }
                 }
-            }
-            let next = crossing[0].min(crossing[1]).min(end);
-            let owner = WaterTileCoord(tile[0], tile[1]);
-            if let Some(water) = self.water.occupant(bounds, owner) {
-                let t = plane_t(water);
-                if t > start && t < next {
-                    return hit(owner, water, t, point_at(t));
+                WaterRayState::Sample {
+                    owner,
+                    water,
+                    t,
+                    point: [x, y],
+                    ref mut height,
+                } => {
+                    let min = owner.corner();
+                    let max = min + Vec2::splat(CELL_SIZE);
+                    let xy = vec2(
+                        (x as f32).clamp(min.x, max.x.next_down()),
+                        (y as f32).clamp(min.y, max.y.next_down()),
+                    );
+                    let Poll::Ready(height) = height.resume(&env.heightmap, xy, &mut visit) else {
+                        return Poll::Pending;
+                    };
+                    WaterRayState::Done(height.map(|height| {
+                        let sample = water.sample(height);
+                        WaterHit {
+                            point: xy.z(sample.surface_z),
+                            t: t as f32,
+                            sample,
+                        }
+                    }))
                 }
-            }
-            point = point_at(next);
-            for i in 0..2 {
-                if crossing[i] == next {
-                    point[i] = edge[i];
-                    tile[i] += if axes[i].1 > 0.0 { 1 } else { -1 };
-                }
-            }
-            start = next;
+            };
         }
-        None
     }
 }
 

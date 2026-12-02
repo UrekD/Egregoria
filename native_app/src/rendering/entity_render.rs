@@ -6,7 +6,7 @@ use prototypes::{RenderAsset, RollingStockID, RollingStockPrototype};
 use std::time::Instant;
 
 use super::world_snapshot::{ActorKind, SelectionView, WorldView};
-use crate::gui::selectable::DisplayedVehicle;
+use crate::gui::selectable::{DisplayedActors, DisplayedVehicle};
 
 pub struct InstancedRender {
     pub path_not_found: SpriteBatchBuilder<true>,
@@ -71,7 +71,7 @@ impl InstancedRender {
         view: &WorldView,
         previous: Option<&WorldView>,
         selection: SelectionView,
-        displayed: &mut Vec<DisplayedVehicle>,
+        displayed: &mut DisplayedActors,
         fctx: &mut FrameContext<'_>,
     ) {
         profiling::scope!("entity_render::render");
@@ -118,10 +118,7 @@ impl InstancedRender {
                 ActorKind::Car => &mut self.cars,
                 ActorKind::Truck => &mut self.trucks,
                 ActorKind::Bus => &mut self.buses,
-                ActorKind::Pedestrian => {
-                    self.pedestrians.instances.push(instance);
-                    continue;
-                }
+                ActorKind::Pedestrian => &mut self.pedestrians,
                 ActorKind::RollingStock(id) => {
                     let Some(builder) = self.rolling_stock.get_mut(&id) else {
                         continue;

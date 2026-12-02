@@ -1481,12 +1481,14 @@ impl Worker {
     ) -> ReplyKind {
         let mut tracked = commands.clone();
         tracked.track_construction(sim);
-        let check = |sim: &Simulation, index, command: &WorldCommand| {
-            guarded.is_none_or(|(guarded_index, guard)| {
-                index != guarded_index || guard.matches(sim, command)
-            })
+        let check = |sim: &Simulation, command: &WorldCommand| {
+            guarded.is_some_and(|(_, guard)| guard.matches(sim, command))
         };
-        let check = guarded.as_ref().map(|_| &check as &simulation::world_command::CommandGuard<'_>);
+        let guard = guarded.map(|(index, _)| simulation::world_command::CommandGuard {
+            index,
+            check: &check,
+        });
+        let check = guard.as_ref();
         let advanced = !commands.iter().all(WorldCommand::is_instant);
         if advanced {
             self.tick_with_guard(sim, &tracked, check);

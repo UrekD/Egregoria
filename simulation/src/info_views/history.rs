@@ -336,6 +336,86 @@ mod tests {
     }
 
     #[test]
+    fn p12_obs_mixed_capture_preserves_numeric_coverage_and_item_remainder() {
+        use Resolution::{Coarse, Items, Numeric};
+        let trace = [
+            (Coarse, 1, 21, 100, 256),
+            (Coarse, 1, 22, 200, 1),
+            (Coarse, 7, 23, 3, 1),
+            (Numeric, 1, 41, 5, 1),
+            (Numeric, 1, 42, 17, 1),
+            (Numeric, 1, 41, 5, 1),
+            (Items, 1, 41, 5, 1),
+            (Items, 1, 11, 3, 1),
+            (Items, 1, 18, 7, 1),
+        ];
+        for (workers, shift) in [(1, 0), (4, 3), (8, 6)] {
+            let mut scheduled = trace;
+            scheduled.rotate_left(shift);
+            if workers > 1 {
+                scheduled.reverse();
+            }
+            let mut grants = BTreeMap::new();
+            for worker in (0..workers).rev() {
+                for (resolution, scope, id, units, work) in scheduled {
+                    let chunk = logical_chunk(scope);
+                    if chunk % workers == worker {
+                        grants
+                            .entry((resolution, scope))
+                            .or_insert_with(|| CaptureGrant::new(capture_credits(resolution)))
+                            .push(work, id, units);
+                    }
+                }
+            }
+
+            let mut histories = BTreeMap::new();
+            for ((resolution, scope), grant) in grants {
+                let history = histories
+                    .entry(resolution)
+                    .or_insert_with(|| MinuteHistory::new(0, 4));
+                history.prove_current_coverage();
+                match grant.seal() {
+                    Ok(rows) => history.set_current_value(scope, rows),
+                    Err(GrantLoss::WorkLimit) => history.mark_current_gap(Some(scope)),
+                    Err(reason) => panic!("unexpected grant loss: {reason:?}"),
+                }
+            }
+            for history in histories.values_mut() {
+                history.advance(TICKS_PER_MINUTE);
+            }
+            assert_eq!(histories[&Coarse].sample(0, &1, Some(0)), Sample::Missing);
+            assert_eq!(
+                histories[&Coarse].sample(0, &7, Some(0)),
+                Sample::Covered(&vec![(23, 3)])
+            );
+            for (resolution, completeness) in [
+                (Coarse, Completeness::Partial),
+                (Numeric, Completeness::Complete),
+                (Items, Completeness::Complete),
+            ] {
+                assert_eq!(
+                    histories[&resolution]
+                        .interval(&1, Some(0), resolution)
+                        .completeness,
+                    completeness
+                );
+            }
+            let Sample::Covered(numeric) = histories[&Numeric].sample(0, &1, Some(0)) else {
+                panic!("numeric coverage was lost with coarse data");
+            };
+            assert_eq!(numeric, &[(41, 5), (42, 17)]);
+            assert_eq!(numeric.iter().map(|(_, units)| units).sum::<u64>(), 22);
+            let Sample::Covered(items) = histories[&Items].sample(0, &1, Some(0)) else {
+                panic!("item coverage was lost with coarse data");
+            };
+            assert_eq!(
+                item_categories(items.iter().copied().collect(), 15, 2),
+                Some((vec![(11, 3), (18, 7)], 5))
+            );
+        }
+    }
+
+    #[test]
     fn p12_obs_journal_reseed_is_independent_of_history_gap_expiry() {
         let mut journal = ChangeJournal::new(1);
         let mut detail = MinuteHistory::new(50, 1);

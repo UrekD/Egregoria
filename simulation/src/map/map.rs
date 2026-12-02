@@ -266,57 +266,73 @@ pub struct Map {
 }
 
 /// A detached, read-only source for presentation geometry.
-pub struct RenderMap(Map, BTreeMap<BuildingID, Vec<[Vec3; 2]>>);
+pub struct RenderMap {
+    map: Map,
+    parking_pavement: BTreeMap<BuildingID, Vec<[Vec3; 2]>>,
+}
 
 impl RenderMap {
+    pub fn matches_pick_source(&self, map: &Map) -> bool {
+        self.map.identity() == map.identity()
+            && self.map.directed_route_revision() == map.directed_route_revision()
+            && self.map.environment.base_revision == map.environment.base_revision
+            && self.map.environment().water_revision() == map.environment().water_revision()
+    }
+
+    pub fn road_pick_padding(&self) -> f32 {
+        self.map.spatial_map.road_pick_padding()
+    }
+
     pub fn with_parking_pavement(mut self, pavement: BTreeMap<BuildingID, Vec<[Vec3; 2]>>) -> Self {
-        self.1 = pavement;
+        self.parking_pavement = pavement;
         self
     }
 
     pub fn parking_pavement(&self, building: BuildingID) -> &[[Vec3; 2]] {
-        self.1.get(&building).map_or(&[], Vec::as_slice)
+        self.parking_pavement
+            .get(&building)
+            .map_or(&[], Vec::as_slice)
     }
 
     pub fn is_ruined(&self, id: BuildingID) -> bool {
-        self.0.is_ruined(id)
+        self.map.is_ruined(id)
     }
 
     pub fn environment(&self) -> &Environment {
-        self.0.environment()
+        self.map.environment()
     }
 
     pub fn spatial_map(&self) -> &SpatialMap {
-        self.0.spatial_map()
+        self.map.spatial_map()
     }
 
     pub fn roads(&self) -> &Roads {
-        self.0.roads()
+        self.map.roads()
     }
 
     pub fn lanes(&self) -> &Lanes {
-        self.0.lanes()
+        self.map.lanes()
     }
 
     pub fn intersections(&self) -> &Intersections {
-        self.0.intersections()
+        self.map.intersections()
     }
 
     pub fn buildings(&self) -> &Buildings {
-        self.0.buildings()
+        self.map.buildings()
     }
 
     pub fn lots(&self) -> &Lots {
-        self.0.lots()
+        self.map.lots()
     }
 
     pub fn canonical_position(&self, object: ProjectKind) -> Vec2 {
-        object.canonical_position(&self.0)
+        object.canonical_position(&self.map)
     }
 
     pub fn check_growable_lot(&self, lot: &Lot, zone: ZoneCell) -> Result<(), GrowableLotError> {
         // The footprint and initial form use only pinned map geometry.
-        crate::souls::growth::check_growable_lot(&self.0, lot, zone).map(|_| ())
+        crate::souls::growth::check_growable_lot(&self.map, lot, zone).map(|_| ())
     }
 }
 
@@ -457,19 +473,25 @@ impl Map {
     /// Pin the immutable inputs used by terrain and map mesh preparation.
     /// The source has independent subscribers for the renderer's dirty chunks.
     pub fn render_snapshot(&self) -> RenderMap {
-        RenderMap(Self {
-            land_ownership: self.land_ownership.clone(),
-            no_frontage: self.no_frontage.clone(),
-            roads: self.roads.clone(),
-            lanes: self.lanes.clone(),
-            intersections: self.intersections.clone(),
-            buildings: self.buildings.clone(),
-            lots: self.lots.clone(),
-            spatial_map: self.spatial_map.clone(),
-            environment: self.environment.clone(),
-            ruins: self.ruins.clone(),
-            ..Self::empty()
-        }, BTreeMap::new())
+        RenderMap {
+            map: Self {
+                land_ownership: self.land_ownership.clone(),
+                no_frontage: self.no_frontage.clone(),
+                roads: self.roads.clone(),
+                lanes: self.lanes.clone(),
+                intersections: self.intersections.clone(),
+                buildings: self.buildings.clone(),
+                lots: self.lots.clone(),
+                spatial_map: self.spatial_map.clone(),
+                environment: self.environment.clone(),
+                ruins: self.ruins.clone(),
+                identity: self.identity,
+                walking_topology_generation: self.walking_topology_generation,
+                driving_policy_generation: self.driving_policy_generation,
+                ..Self::empty()
+            },
+            parking_pavement: BTreeMap::new(),
+        }
     }
 
     pub(crate) fn identity(&self) -> u64 {

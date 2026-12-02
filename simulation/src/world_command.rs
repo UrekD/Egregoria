@@ -63,7 +63,11 @@ const MIN_ROAD_COORD: f32 = -1_500.0;
 
 /// A runtime-only predicate run on the simulation owner immediately before
 /// the indexed command is recorded or applied.
-pub type CommandGuard<'a> = dyn Fn(&Simulation, usize, &WorldCommand) -> bool + 'a;
+#[derive(Clone, Copy)]
+pub struct CommandGuard<'a> {
+    pub index: usize,
+    pub check: &'a dyn Fn(&Simulation, &WorldCommand) -> bool,
+}
 
 // The native and headless replay drivers share the same operation envelope.
 pub fn fits_replay_batch(commands: &[(Tick, WorldCommand)]) -> bool {
@@ -628,7 +632,7 @@ impl Rejection {
 pub struct PrepareBudget {
     guard_terraform: bool,
     reject_surface: bool,
-    shared_topology: bool,
+    pub(crate) shared_topology: bool,
     preview_topology: bool,
     pub(crate) authored_connections: bool,
     demolition_preparations: u8,
@@ -672,12 +676,9 @@ impl PrepareBudget {
         let mut batch = Self {
             guard_terraform,
             reject_surface: false,
-            shared_topology: commands.iter().any(|command| {
-                matches!(
-                    command,
-                    MapUpgradeRoad { .. } | MapSetJunctionRules { .. } | MapMakeWalkingPath { .. }
-                )
-            }),
+            shared_topology: commands
+                .iter()
+                .any(|command| command.shares_topology_work()),
             preview_topology: false,
             authored_connections: false,
             demolition_preparations: 32,
@@ -1399,6 +1400,54 @@ impl CommandOutcomes {
         }
     }
 
+    pub(crate) fn in_batch(&self) -> bool {
+        self.batch_in_progress
+    }
+
+    pub(crate) fn append_group(&mut self, offset: usize, group: Self) {
+        let rejection_offset = self.last.len();
+        let link_offset = self.links.len();
+        self.sequence = group.sequence;
+        self.batch_rejection = self.batch_rejection.or(group.batch_rejection);
+        self.last.extend(group.last);
+        self.links.extend(group.links);
+        self.accepted
+            .extend(group.accepted.into_iter().map(|index| offset + index));
+        self.expired_guards
+            .extend(group.expired_guards.into_iter().map(|index| offset + index));
+        self.command_ranges
+            .extend(
+                group
+                    .command_ranges
+                    .into_iter()
+                    .map(|range| CommandOutcomeRanges {
+                        rejections: range.rejections.start + rejection_offset
+                            ..range.rejections.end + rejection_offset,
+                        links: range.links.start + link_offset..range.links.end + link_offset,
+                    }),
+            );
+        fn append<T>(
+            destination: &mut BTreeMap<usize, T>,
+            group: BTreeMap<usize, T>,
+            offset: usize,
+        ) {
+            destination.extend(
+                group
+                    .into_iter()
+                    .map(|(index, outcome)| (offset + index, outcome)),
+            );
+        }
+        append(&mut self.connections, group.connections, offset);
+        append(&mut self.tile_purchases, group.tile_purchases, offset);
+        append(&mut self.water_edits, group.water_edits, offset);
+        append(&mut self.road_edits, group.road_edits, offset);
+        append(&mut self.junction_edits, group.junction_edits, offset);
+        append(&mut self.demolitions, group.demolitions, offset);
+        append(&mut self.walking_paths, group.walking_paths, offset);
+        append(&mut self.parking_garages, group.parking_garages, offset);
+        append(&mut self.parking_lots, group.parking_lots, offset);
+    }
+
     pub(crate) fn command_start(&self) -> (usize, usize) {
         (self.last.len(), self.links.len())
     }
@@ -1705,6 +1754,20 @@ impl WorldCommands {
 }
 
 impl WorldCommand {
+    pub(crate) fn shares_topology_work(&self) -> bool {
+        matches!(
+            self,
+            MapUpgradeRoad { .. } | MapSetJunctionRules { .. } | MapMakeWalkingPath { .. }
+        )
+    }
+
+    pub(crate) fn uses_optional_shared_topology(&self) -> bool {
+        matches!(
+            self,
+            MapUpdateIntersectionPolicy { .. } | MapMakeMultipleConnections(..)
+        )
+    }
+
     pub(crate) fn is_tracked_construction(&self) -> bool {
         matches!(
             self,

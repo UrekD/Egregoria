@@ -1,6 +1,6 @@
 use simulation::info_views::{
-    history, BoundaryStamp, Completeness, ObservedInterval, ReadPage, UnavailableReason, ViewStamp,
-    Work, WorkKind, WorkMeter, WorldToken,
+    history, Completeness, ObservedInterval, ReadPage, UnavailableReason, ViewStamp, Work,
+    WorkKind, WorkMeter, WorldToken,
 };
 
 use super::OverlayMode;
@@ -22,6 +22,7 @@ impl ViewTicket {
         self.session_generation == other.session_generation
             && self.render_map_generation == other.render_map_generation
             && self.source.world() == other.source.world()
+            && self.source.source_epoch == other.source.source_epoch
             && self.mode == other.mode
             && self.filter == other.filter
             && self.selection_revision == other.selection_revision
@@ -39,6 +40,7 @@ impl ViewTicket {
             target: Some((61, 1)),
             source: ViewStamp {
                 map_identity: generation,
+                world_epoch: generation,
                 source_epoch: generation,
                 ..Default::default()
             },
@@ -84,12 +86,48 @@ pub(super) fn stub_page(ticket: ViewTicket, fence: &ViewFence) -> ReadPage<()> {
     ReadPage::pending(ticket.source, unavailable)
 }
 
+/// A complete readout carries the stamp from the page that produced it.
+#[allow(dead_code)] // Road/stop/facility readouts attach in later parts.
+pub(crate) struct ComparisonPage<T> {
+    ticket: ViewTicket,
+    interval: ObservedInterval,
+    value: T,
+}
+
+#[allow(dead_code)]
+impl<T> ComparisonPage<T> {
+    pub fn from_read(
+        ticket: ViewTicket,
+        mut page: ReadPage<(ObservedInterval, T)>,
+    ) -> Option<Self> {
+        if page.stamp != ticket.source
+            || page.status != simulation::info_views::ReadStatus::Ready
+            || page.cursor.is_some()
+            || page.rows.len() != 1
+        {
+            return None;
+        }
+        let (interval, value) = page.rows.pop()?;
+        if ticket.target.is_none()
+            || !full_window(interval)
+            || interval.end_tick > page.stamp.elapsed_tick
+        {
+            return None;
+        }
+        Some(Self {
+            ticket,
+            interval,
+            value,
+        })
+    }
+}
+
 /// Baselines survive rolling history and same-target revisions. The after
 /// page must prove the most recent edit, even for multiple edits at pause.
-#[allow(dead_code)] // Road/stop/facility readouts attach in later parts.
+#[allow(dead_code)]
 pub(crate) struct Comparison<T> {
-    before: Option<(ViewTicket, ObservedInterval, T)>,
-    edited: Option<(ViewTicket, BoundaryStamp)>,
+    before: Option<ComparisonPage<T>>,
+    edited: Option<ViewTicket>,
 }
 
 impl<T> Default for Comparison<T> {
@@ -103,52 +141,48 @@ impl<T> Default for Comparison<T> {
 
 #[allow(dead_code)]
 impl<T> Comparison<T> {
-    pub fn pin(&mut self, ticket: ViewTicket, interval: ObservedInterval, value: T) -> Option<()> {
-        if ticket.target.is_none() || !full_window(interval) {
-            return None;
-        }
-        self.before = Some((ticket, interval, value));
+    pub fn pin(&mut self, page: ComparisonPage<T>) {
+        self.before = Some(page);
         self.edited = None;
-        Some(())
     }
 
     pub fn before_value(&self) -> Option<&T> {
-        self.before.as_ref().map(|(_, _, value)| value)
+        self.before.as_ref().map(|page| &page.value)
     }
 
-    pub fn mark_edit(&mut self, ticket: ViewTicket, boundary: BoundaryStamp) {
-        let Some((before, frozen, _)) = self.before.as_ref() else {
+    pub fn mark_edit(&mut self, ticket: ViewTicket) {
+        let Some(before) = self.before.as_ref() else {
             return;
         };
-        if !before.same_focus(ticket) {
+        if !before.ticket.same_focus(ticket) {
             *self = Self::default();
             return;
         }
-        if boundary.source_epoch == ticket.source.source_epoch
-            && boundary.elapsed_tick >= frozen.end_tick
-            && self.edited.is_none_or(|(_, prior)| boundary.covers(prior))
+        let boundary = ticket.source.boundary();
+        if boundary.elapsed_tick >= before.interval.end_tick
+            && self.edited.is_none_or(|prior| {
+                boundary.covers(prior.source.boundary())
+                    && ticket.source.publication_seq >= prior.source.publication_seq
+            })
         {
-            self.edited = Some((ticket, boundary));
+            self.edited = Some(ticket);
         }
     }
 
-    pub fn accepts_after(
-        &self,
-        ticket: ViewTicket,
-        read: BoundaryStamp,
-        interval: ObservedInterval,
-    ) -> bool {
-        self.before.as_ref().zip(self.edited.as_ref()).is_some_and(
-            |((before, frozen, _), (edited, at))| {
-                before.same_focus(ticket)
-                    && edited.target == ticket.target
-                    && read.covers(*at)
-                    && full_window(interval)
-                    && interval.resolution == frozen.resolution
-                    && interval.start_tick >= at.elapsed_tick
-                    && interval.end_tick <= read.elapsed_tick
-            },
-        )
+    pub fn accepts_after(&self, page: &ComparisonPage<T>) -> bool {
+        self.before
+            .as_ref()
+            .zip(self.edited)
+            .is_some_and(|(before, edited)| {
+                let at = edited.source.boundary();
+                let read = page.ticket.source;
+                before.ticket.same_focus(page.ticket)
+                    && edited.target == page.ticket.target
+                    && read.boundary().covers(at)
+                    && read.publication_seq >= edited.source.publication_seq
+                    && page.interval.resolution == before.interval.resolution
+                    && page.interval.start_tick >= at.elapsed_tick
+            })
     }
 }
 
@@ -253,7 +287,7 @@ impl GuardedAction {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use simulation::info_views::{BoundaryStamp, Completeness, ObservedInterval, Resolution};
+    use simulation::info_views::{Completeness, ObservedInterval, Resolution};
 
     #[test]
     fn p12_native_replacement_and_same_tick_edits_fence_copied_pages() {
@@ -273,40 +307,51 @@ mod tests {
             resolution: Resolution::Numeric,
             completeness: Completeness::Complete,
         };
-        comparison.pin(ticket, before, 17).unwrap();
-        let edit = BoundaryStamp {
-            source_epoch: ticket.source.source_epoch,
-            elapsed_tick: 1150,
-            edit_seq: 2,
-        };
-        comparison.mark_edit(
-            ticket,
-            BoundaryStamp {
-                edit_seq: 1,
-                ..edit
+        let page = |elapsed_tick, edit_seq, publication_seq, revision| ViewTicket {
+            target: Some((61, revision)),
+            source: ViewStamp {
+                elapsed_tick,
+                edit_seq,
+                publication_seq,
+                ..ticket.source
             },
-        );
-        comparison.mark_edit(ticket, edit);
+            ..ticket
+        };
         let interval = |start_tick| ObservedInterval {
             start_tick,
             end_tick: start_tick + 1000,
             ..before
         };
-        assert_eq!(comparison.before_value(), Some(&17));
-        let read = BoundaryStamp {
-            elapsed_tick: 2200,
-            ..edit
+        let read = |stamp, interval, value| ReadPage {
+            stamp,
+            rows: vec![(interval, value)],
+            cursor: None,
+            status: simulation::info_views::ReadStatus::Ready,
+            work: Work::default(),
         };
-        assert!(!comparison.accepts_after(
-            ticket,
-            BoundaryStamp {
-                edit_seq: 1,
-                ..read
-            },
-            interval(1200)
-        ));
-        assert!(!comparison.accepts_after(ticket, read, interval(1100)));
-        assert!(comparison.accepts_after(ticket, read, interval(1200)));
+        let baseline = page(1100, 0, 1, 1);
+        comparison
+            .pin(ComparisonPage::from_read(baseline, read(baseline.source, before, 17)).unwrap());
+        comparison.mark_edit(page(1150, 1, 2, 2));
+        comparison.mark_edit(page(1150, 2, 3, 3));
+        assert_eq!(comparison.before_value(), Some(&17));
+
+        // A delivery cursor must keep the original stamp even when the caller
+        // has already received a fresh ticket for this target.
+        let stale = page(2200, 1, 2, 3);
+        let current = page(2200, 2, 4, 3);
+        assert!(
+            ComparisonPage::from_read(current, read(stale.source, interval(1200), 22)).is_none()
+        );
+        let stale =
+            ComparisonPage::from_read(stale, read(stale.source, interval(1200), 22)).unwrap();
+        assert!(!comparison.accepts_after(&stale));
+        let capture = |start_tick| {
+            ComparisonPage::from_read(current, read(current.source, interval(start_tick), 22))
+                .unwrap()
+        };
+        assert!(!comparison.accepts_after(&capture(1100)));
+        assert!(comparison.accepts_after(&capture(1200)));
     }
 }
 
@@ -314,7 +359,9 @@ mod tests {
 mod guard_tests {
     use super::*;
     use crate::sim_thread::{ReplyKind, Request, SimThread};
-    use simulation::world_command::{CommandOutcomes, Rejection, WorldCommand, WorldCommands};
+    use simulation::world_command::{
+        CommandGuard, CommandOutcomes, Rejection, WorldCommand, WorldCommands,
+    };
     use simulation::Simulation;
     use std::sync::{Arc, RwLock};
     use std::time::{Duration, Instant};
@@ -374,6 +421,104 @@ mod guard_tests {
     }
 
     #[test]
+    fn p12_native_expired_repair_and_undo_match_saved_replay() {
+        for undo_first in [false, true] {
+            check_expired_repair_and_undo(undo_first);
+        }
+    }
+
+    fn check_expired_repair_and_undo(undo_first: bool) {
+        let uiw = {
+            scenarios::ensure_repo_root_cwd();
+            crate::init::init();
+            crate::uiworld::UiWorld::with_defaults()
+        };
+        let mut sim = Simulation::new_with_options(simulation::SimulationOptions {
+            terrain_size: 16,
+            preset: simulation::MapPreset::Flat,
+            seed: 41,
+            ..simulation::SimulationOptions::LEGACY
+        });
+        let endpoint = |x| {
+            let xy = geom::vec2(x, 360.0);
+            let z = sim.map().environment().height(xy).unwrap();
+            simulation::map::MapProject::ground(xy.z(z))
+        };
+        let initial_roads = sim.map().roads().len();
+        let mut build = WorldCommands::from(vec![WorldCommand::MapMakeConnection {
+            from: endpoint(120.0),
+            to: endpoint(280.0),
+            inter: None,
+            pat: simulation::map::LanePatternBuilder::default().build(),
+        }]);
+        build.track_construction(&sim);
+        sim.tick(&mut Simulation::schedule(), build.iter());
+        assert_eq!(sim.map().roads().len(), initial_roads + 1);
+
+        // A quote from another world remains queued behind the worker's write lease.
+        let other = world();
+        let (_, repair) = crate::gui::traffic_repair::test_road_upgrade(&other);
+        if undo_first {
+            uiw.commands().push(WorldCommand::UndoConstruction);
+        }
+        assert!(queue_guarded_repair(&uiw, other.info_world_token(), repair));
+        if !undo_first {
+            uiw.commands().push(WorldCommand::UndoConstruction);
+        }
+        let request = crate::game_loop::stage_frame_commands(&uiw)
+            .ok()
+            .flatten()
+            .unwrap();
+        let shared = Arc::new(RwLock::new(sim));
+        let mut driver = SimThread::from_world(shared.clone(), Simulation::schedule(), 1);
+        let lease = shared.write().unwrap();
+        let mut queued = 0;
+        while driver.submit(Request::SetWarp(0)).is_ok() {
+            queued += 1;
+        }
+        let Err(crate::sim_thread::SubmitErrorWithRequest(
+            crate::sim_thread::SubmitError::Full,
+            request,
+        )) = driver.submit(request)
+        else {
+            panic!("guarded frame should wait for a worker credit");
+        };
+        drop(lease);
+        for _ in 0..queued {
+            receive(&mut driver);
+        }
+        driver.submit(request).ok().unwrap();
+        let ReplyKind::Applied(live) = receive(&mut driver).kind else {
+            panic!("missing indexed batch")
+        };
+        let sim = shared.read().unwrap();
+        let root = std::env::temp_dir().join(format!("p12-guard-replay-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let slot = simulation::SlotId::new("guard-parity").unwrap();
+        sim.encode_slot(simulation::SnapshotRevision::new(1))
+            .unwrap()
+            .publish(&root, &slot)
+            .unwrap();
+        let replay = Simulation::load_replay_from_slot(&root, &slot);
+        std::fs::remove_dir_all(&root).unwrap();
+        let replay = replay.unwrap();
+        let (mut replayed, mut cursor) = Simulation::from_replay(replay);
+        let mut schedule = Simulation::schedule();
+        while !cursor.advance_tick(&mut replayed, &mut schedule) {}
+        assert_eq!(sim.hashes(), replayed.hashes());
+        assert_eq!(sim.map().roads().len(), initial_roads);
+        assert_eq!(
+            live.rejections,
+            [(
+                usize::from(undo_first),
+                "InfoViewGuard",
+                Rejection::StaleRoadEdit
+            )]
+        );
+        assert!(!live.advanced);
+    }
+
+    #[test]
     fn p12_native_guarded_batch_preserves_order_step_and_undo() {
         let mut sim = world();
         let (road, command) = crate::gui::traffic_repair::test_road_upgrade(&sim);
@@ -405,12 +550,14 @@ mod guard_tests {
         let mut replayed = world();
         crate::gui::traffic_repair::test_road_upgrade(&replayed);
         batch.track_construction(&sim);
-        let guard = |sim: &Simulation, index, command: &WorldCommand| {
-            index != 1 || action.matches(sim, command)
+        let guard = CommandGuard {
+            index: 1,
+            check: &|sim, command| action.matches(sim, command),
         };
         let mut schedule = Simulation::schedule();
         let mut ordinary_schedule = Simulation::schedule();
         let start = sim.get_tick();
+        sim.set_info_observation(true);
         sim.tick_with_command_guard(&mut schedule, batch.as_ref(), Some(&guard));
         ordinary.tick(&mut ordinary_schedule, batch.as_ref());
         assert_eq!(sim.get_tick(), start + 1);
@@ -441,7 +588,10 @@ mod guard_tests {
         let before_expiry = sim.hashes();
         sim.apply_commands_with_guard(
             [outdated],
-            Some(&|sim, _, command| action.matches(sim, command)),
+            Some(&CommandGuard {
+                index: 0,
+                check: &|sim, command| action.matches(sim, command),
+            }),
         );
         assert_eq!(sim.read::<CommandOutcomes>().expired_guards(), [0]);
         assert_eq!(sim.hashes(), before_expiry);

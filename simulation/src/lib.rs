@@ -857,7 +857,7 @@ impl Simulation {
     pub fn set_info_observation(&self, enabled: bool) {
         let mut observation = self.resources.write::<info_views::Observation>();
         if observation.enabled != enabled {
-            observation.reset(transit::elapsed_ticks(&self.resources).0, enabled);
+            observation.reset(transit::elapsed_ticks(&self.resources).0, enabled, false);
         }
     }
 
@@ -882,7 +882,7 @@ impl Simulation {
     pub fn info_world_token(&self) -> info_views::WorldToken {
         info_views::WorldToken {
             map_identity: self.map().identity(),
-            source_epoch: self.read::<info_views::Observation>().source_epoch,
+            world_epoch: self.read::<info_views::Observation>().world_epoch,
         }
     }
 
@@ -891,10 +891,12 @@ impl Simulation {
         let map = self.map();
         info_views::ViewStamp {
             map_identity: map.identity(),
+            world_epoch: observation.world_epoch,
             source_epoch: observation.source_epoch,
             topology_revision: map.directed_route_revision(),
             elapsed_tick: transit::elapsed_ticks(&self.resources).0,
             publication_seq: observation.publication_seq,
+            edit_seq: observation.edit_seq,
         }
     }
 
@@ -907,7 +909,7 @@ impl Simulation {
     fn reset_info_epoch(&self) {
         let mut observation = self.resources.write::<info_views::Observation>();
         let enabled = observation.enabled;
-        observation.reset(transit::elapsed_ticks(&self.resources).0, enabled);
+        observation.reset(transit::elapsed_ticks(&self.resources).0, enabled, true);
     }
 
     fn publish_info_boundary(&self, paused_edit: bool) {
@@ -1155,7 +1157,41 @@ impl Simulation {
             self.reject_command_batch(commands, std::iter::empty(), tiled);
             return;
         }
+        let unguarded = commands
+            .iter()
+            .zip(&wire_errors)
+            .enumerate()
+            .filter(|(index, (_, error))| {
+                guard.is_none_or(|guard| guard.index != *index) && error.is_none()
+            })
+            .map(|(_, (command, _))| *command);
+        let mut has_construction = unguarded.clone().any(WorldCommand::is_tracked_construction);
+        let shares_topology = unguarded.clone().any(WorldCommand::shares_topology_work);
+        // Earlier operations cannot use a future repair as batch metadata.
+        // When the prefix needs its own admission decision, replay it separately.
+        if let Some(guard) = guard.filter(|guard| {
+            let Some(repair) = commands
+                .get(guard.index)
+                .filter(|_| wire_errors[guard.index].is_none())
+            else {
+                return false;
+            };
+            let prefix = &commands[..guard.index];
+            let has_prior_step = !has_construction
+                && repair.is_tracked_construction()
+                && prefix.iter().any(|command| command.is_construction_step());
+            let shares_prior_work = !shares_topology
+                && repair.shares_topology_work()
+                && prefix
+                    .iter()
+                    .any(|command| command.uses_optional_shared_topology());
+            (has_prior_step || shares_prior_work) && !self.read::<CommandOutcomes>().in_batch()
+        }) {
+            self.apply_before_guard(commands, checkpoint, steps_systems, construction, guard);
+            return;
+        }
         let mut water = PrepareBudget::new(admitted, self.map().environment());
+        water.shared_topology = shares_topology;
         water.authored_connections = authored_connections;
         let topology_generation = self.map().walking_topology_generation;
         let driving_generation = self.map().driving_policy_generation;
@@ -1172,17 +1208,13 @@ impl Simulation {
             self.construction_history.reset();
             reset_history = false;
         }
-        let has_construction = admitted
-            .iter()
-            .any(|command| command.is_tracked_construction());
-        let track = history_marker.is_some() && has_construction;
         let mut history_entry = construction_history::Entry::default();
         let mut entry_rejection = None;
         let mut world_replaced = false;
         let mut changed_chunks = std::collections::BTreeSet::new();
         let mut attempted = false;
         for (index, (command, wire_error)) in commands.iter().zip(wire_errors).enumerate() {
-            if guard.is_some_and(|check| !check(self, index, command)) {
+            if guard.is_some_and(|guard| guard.index == index && !(guard.check)(self, command)) {
                 self.write::<CommandOutcomes>().expire_guard(index);
                 continue;
             }
@@ -1197,6 +1229,8 @@ impl Simulation {
             if let Some(error) = wire_error {
                 command.reject_wire(self, error);
             } else {
+                has_construction |= command.is_tracked_construction();
+                water.shared_topology |= command.shares_topology_work();
                 // Preserve admitted positions, including preparation rejections and no-ops.
                 if record {
                     let tick = self.read::<GameTime>().tick;
@@ -1208,7 +1242,7 @@ impl Simulation {
                         {
                             command.reject(self, Rejection::ConstructionStepRequiresSeparateBatch);
                         } else {
-                            if track
+                            if history_marker.is_some()
                                 && entry_rejection.is_none()
                                 && command.is_tracked_construction()
                             {
@@ -1279,6 +1313,37 @@ impl Simulation {
             self.publish_info_boundary(true);
         }
         self.write::<CommandOutcomes>().finish_batch(parent);
+    }
+
+    fn apply_before_guard(
+        &mut self,
+        commands: &[&WorldCommand],
+        checkpoint: Option<bool>,
+        steps_systems: bool,
+        construction: BudgetCategory,
+        guard: &world_command::CommandGuard<'_>,
+    ) {
+        let marker = checkpoint.map(|reset| WorldCommand::ConstructionCheckpoint { reset });
+        let (prefix, suffix) = commands.split_at(guard.index);
+        self.apply_command_batch(
+            prefix.iter().copied().chain(marker.iter()),
+            false,
+            construction,
+            false,
+            None,
+        );
+        let mut outcomes = std::mem::take(&mut *self.write::<CommandOutcomes>());
+        let marker = checkpoint.map(|_| WorldCommand::ConstructionCheckpoint { reset: false });
+        self.apply_command_batch(
+            suffix.iter().copied().chain(marker.iter()),
+            steps_systems,
+            construction,
+            false,
+            Some(&world_command::CommandGuard { index: 0, ..*guard }),
+        );
+        let suffix = std::mem::take(&mut *self.write::<CommandOutcomes>());
+        outcomes.append_group(guard.index, suffix);
+        *self.write::<CommandOutcomes>() = outcomes;
     }
 
     fn reject_command_batch<'a>(
