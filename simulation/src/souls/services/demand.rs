@@ -79,7 +79,7 @@ struct State {
     saved: DemandSnapshot,
     cohorts: Cohorts,
     unstarted: usize,
-    injury_sites: BTreeMap<HumanID, BuildingID>,
+    injury_sites: BTreeSet<(HumanID, BuildingID)>,
     now: Tick,
 }
 
@@ -431,18 +431,19 @@ impl ServiceDemand {
         {
             return Err(invalid("invalid service demand cursor or site"));
         }
-        let mut injury_sites = BTreeMap::new();
+        let mut injury_sites = BTreeSet::new();
         for (&site, batch) in &saved.injuries {
             if !known_site(sim, site)
                 || batch.hour > now.0 / TICKS_PER_MINUTE / MINUTES_PER_HOUR
                 || batch.people.is_empty()
-                || batch.people.iter().any(|&person| {
-                    !sim.world.humans.contains_key(person)
-                        || injury_sites.insert(person, site).is_some()
-                })
+                || batch
+                    .people
+                    .iter()
+                    .any(|&person| !sim.world.humans.contains_key(person))
             {
                 return Err(invalid("invalid service injury batch"));
             }
+            injury_sites.extend(batch.people.iter().map(|&person| (person, site)));
         }
         Ok(Self {
             state: Arc::new(Mutex::new(State {
@@ -454,8 +455,9 @@ impl ServiceDemand {
         })
     }
 
-    /// Queue the distinct people present at collapse. The first pending roll
-    /// for each live person owns their place in the queue until it fires.
+    /// Queue the distinct people present at one collapse, in person ID order.
+    /// A later collapse can queue another roll for the same person within the
+    /// shared population-sized quota.
     pub fn queue_injuries(&self, sim: &Simulation, site: BuildingID, people: BTreeSet<HumanID>) {
         let now = elapsed_tick(sim);
         let mut state = self.state.lock().unwrap();
@@ -466,23 +468,21 @@ impl ServiceDemand {
             return;
         }
         let queued = people.len();
+        let room = sim
+            .world
+            .humans
+            .len()
+            .saturating_sub(state.injury_sites.len());
         let people: BTreeSet<_> = people
             .into_iter()
-            .filter(|&person| {
-                if !sim.world.humans.contains_key(person) {
-                    return false;
-                }
-                if let std::collections::btree_map::Entry::Vacant(entry) =
-                    state.injury_sites.entry(person)
-                {
-                    entry.insert(site);
-                    return true;
-                }
-                false
-            })
+            .filter(|&person| sim.world.humans.contains_key(person))
+            .take(room)
             .collect();
         state.saved.skip_injuries(queued - people.len());
         if !people.is_empty() {
+            state
+                .injury_sites
+                .extend(people.iter().map(|&person| (person, site)));
             state.saved.injuries.insert(
                 site,
                 Injuries {
@@ -496,7 +496,10 @@ impl ServiceDemand {
     /// Retire pending work for a departing resident at the lifecycle boundary.
     pub fn human_departed(&self, person: HumanID) {
         let mut state = self.state.lock().unwrap();
-        if let Some(site) = state.injury_sites.remove(&person) {
+        let first = BuildingID::from(slotmapd::KeyData::from_ffi(0));
+        let range = (person, first)..=(person, BuildingID::null());
+        while let Some((_, site)) = state.injury_sites.range(range.clone()).next().copied() {
+            state.injury_sites.remove(&(person, site));
             let batch = state
                 .saved
                 .injuries
@@ -516,7 +519,7 @@ impl ServiceDemand {
         if let Some(batch) = state.saved.injuries.remove(&site) {
             state.saved.skip_injuries(batch.people.len());
             for person in batch.people {
-                state.injury_sites.remove(&person);
+                state.injury_sites.remove(&(person, site));
             }
         }
     }
@@ -585,7 +588,7 @@ impl State {
             if batch.people.is_empty() {
                 entry.remove_entry();
             }
-            self.injury_sites.remove(&person);
+            self.injury_sites.remove(&(person, site));
             if !live
                 || !injury(
                     person,
@@ -1439,34 +1442,53 @@ mod tests {
             let sites: Vec<_> = (64..67).map(|index| authored_house(&city, index)).collect();
             ServiceDemand::enable(&city);
             let demand = city.read::<ServiceDemand>();
-            demand.queue_injuries(
-                &city,
-                sites[0],
-                people.iter().copied().take(people.len() / 2).collect(),
-            );
+            let first_batch: BTreeSet<_> = people.iter().copied().take(people.len() / 2).collect();
+            demand.queue_injuries(&city, sites[0], first_batch.clone());
             demand.queue_injuries(&city, sites[1], people.clone());
             demand.queue_injuries(&city, sites[2], people.clone());
             let state = demand.state.lock().unwrap();
             assert_eq!(state.injury_sites.len(), city.world.humans.len());
             assert_eq!(state.saved.injuries.len(), 2);
+            assert_eq!(state.saved.injuries[&sites[1]].people, first_batch);
             assert_eq!(state.saved.injury_skipped, (people.len() * 3 / 2) as u64);
             drop(state);
             drop(demand);
             let reopened = Simulation::decode_snapshot(&Bincode::encode(&city).unwrap()).unwrap();
             assert_eq!(reopened.hashes(), city.hashes());
             let demand = reopened.read::<ServiceDemand>();
-            let mut seen = BTreeSet::new();
+            let mut seen = Vec::new();
             let work = demand.advance(
                 &reopened,
                 7,
-                |person, _| {
-                    assert!(seen.insert(person));
+                |person, roll| {
+                    seen.push((person, roll));
                     true
                 },
                 |_, _| true,
             );
-            assert_eq!(seen, people);
+            let expected: Vec<_> = sites[..2]
+                .iter()
+                .flat_map(|&site| {
+                    first_batch.iter().map(move |&person| {
+                        (
+                            person,
+                            keyed_roll(7, 0, site, HEALTH_ONSET, person.data().as_ffi()),
+                        )
+                    })
+                })
+                .collect();
+            assert_eq!(seen, expected);
             assert_eq!(work.person_rolls, people.len());
+
+            let departed = *first_batch.first().unwrap();
+            let demand = city.read::<ServiceDemand>();
+            demand.human_departed(departed);
+            let state = demand.state.lock().unwrap();
+            assert_eq!(state.injury_sites.len(), people.len() - 2);
+            assert_eq!(
+                state.saved.injury_skipped,
+                (people.len() * 3 / 2 + 2) as u64
+            );
         }
     }
 
