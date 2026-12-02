@@ -619,13 +619,6 @@ fn assign_fleet_drivers(
             .filter(|work| work.workplace == building)
             .map(|work| work.kind)
     };
-    let mut idle: Vec<_> = company
-        .workers
-        .0
-        .iter()
-        .copied()
-        .filter(|&worker| matches!(work_at(humans, worker), Some(WorkKind::Worker)))
-        .collect();
     let mut driven: Vec<_> = company
         .workers
         .0
@@ -654,20 +647,47 @@ fn assign_fleet_drivers(
     if trucks.is_empty() && !late.contains(&true) {
         return driven.iter().map(|&(_, driver)| driver).min();
     }
-    idle.sort_unstable_by_key(|&worker| staffing.driver_rank(humans, building, worker));
-    trucks.sort_unstable();
+    let mut idle: Vec<_> = company
+        .workers
+        .0
+        .iter()
+        .copied()
+        .filter(|&worker| matches!(work_at(humans, worker), Some(WorkKind::Worker)))
+        .collect();
+    // With nobody idle there is nothing to pair, however many trucks wait.
+    if idle.is_empty() {
+        return driven.iter().map(|&(_, driver)| driver).min();
+    }
+    // Only pairing the trucks needs every idle worker in order. The key is read once
+    // per worker, and it ends in the worker's ID, so the order is the same.
+    let ordered = !trucks.is_empty();
+    if ordered {
+        idle.sort_by_cached_key(|&worker| staffing.driver_rank(humans, building, worker));
+        trucks.sort_unstable();
+    }
 
     for ((truck, driver), late) in driven.iter_mut().zip(late) {
         if !late {
             continue;
         }
-        let Some(position) = idle.iter().position(|&worker| {
+        let takes_over = |worker: HumanID| {
             humans[worker].location == Location::Building(building)
                 && humans[worker]
                     .work
                     .as_ref()
                     .is_some_and(|work| staffing.can_take_a_truck(work))
-        }) else {
+        };
+        // The first in order, found without ordering the rest.
+        let position = if ordered {
+            idle.iter().position(|&worker| takes_over(worker))
+        } else {
+            idle.iter()
+                .enumerate()
+                .filter(|&(_, &worker)| takes_over(worker))
+                .min_by_key(|&(_, &worker)| staffing.driver_rank(humans, building, worker))
+                .map(|(position, _)| position)
+        };
+        let Some(position) = position else {
             continue;
         };
         let (late, replacement, truck) = (*driver, idle.remove(position), *truck);
