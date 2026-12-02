@@ -64,6 +64,8 @@ fn p9b_dispatch_decode_is_bounded_against_the_parent_allocation_ceiling() {
     let valid = include_bytes!("../src/tests/fixtures/p9b-v0141-moving.bc");
     let (version, world, mut resources): (String, World, BTreeMap<String, Vec<u8>>) =
         Bincode::decode(valid).unwrap();
+    resources.remove("closure_sweeps").unwrap();
+    let valid = Bincode::encode(&(&version, &world, &resources)).unwrap();
     let empty = World::default();
     let missing_resource = Bincode::encode(&(&version, &empty, HUGE)).unwrap();
     let incomplete_resource = Bincode::encode(&(&version, &empty, 1u64, "map", HUGE, 0u8)).unwrap();
@@ -98,7 +100,29 @@ fn p9b_dispatch_decode_is_bounded_against_the_parent_allocation_ceiling() {
     let id = SlotId::new("decode").unwrap();
     let path = root.join("decode.bc");
     fs::write(&path, valid).unwrap();
-    assert!(Simulation::load_from_slot(&root, &id).is_ok());
+    let migrated = Simulation::load_from_slot(&root, &id).unwrap();
+    let site = migrated.map().buildings().keys().next().unwrap();
+    let current = Bincode::encode(&migrated).unwrap();
+    let (release, current_world, mut current_resources): (String, World, BTreeMap<String, Vec<u8>>) =
+        Bincode::decode(&current).unwrap();
+    let prefix = (
+        Some(prototypes::Tick(0)),
+        migrated.get_tick() / prototypes::TICKS_PER_MINUTE + 1,
+        None::<simulation::map::BuildingID>,
+        None::<simulation::service_demand::Visit>,
+    );
+    let oversized_injuries = Bincode::encode(&(prefix, 0usize, 1usize, site, 0u64, HUGE)).unwrap();
+    let duplicate_sites = Bincode::encode(&(prefix, 2usize, site, prototypes::Tick(0), site)).unwrap();
+    let invalid_new_resources = [
+        ("service_demand", oversized_injuries),
+        ("service_demand", duplicate_sites),
+        ("fleet_garbage", Bincode::encode(&HUGE).unwrap()),
+    ].map(|(name, data)| {
+        let old = current_resources.insert(name.into(), data).unwrap();
+        let bytes = Bincode::encode(&(&release, &current_world, &current_resources)).unwrap();
+        current_resources.insert(name.into(), old);
+        bytes
+    });
     for (name, bytes) in [
         ("resource_count", missing_resource.as_slice()),
         ("resource_bytes", incomplete_resource.as_slice()),
@@ -108,6 +132,9 @@ fn p9b_dispatch_decode_is_bounded_against_the_parent_allocation_ceiling() {
         ("fleet_alarms", malformed[1].as_slice()),
         ("fleet_dispatch", malformed[2].as_slice()),
         ("fleet_maintenance", malformed_maintenance.as_slice()),
+        ("demand_injuries", invalid_new_resources[0].as_slice()),
+        ("demand_duplicate_site", invalid_new_resources[1].as_slice()),
+        ("fleet_garbage", invalid_new_resources[2].as_slice()),
     ] {
         fs::write(&path, bytes).unwrap();
         ALLOCATIONS.set(Some(AllocationSample::default()));

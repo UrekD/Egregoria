@@ -58,6 +58,7 @@ mod rerun;
 pub mod souls;
 #[path = "souls/services/mod.rs"]
 pub(crate) mod services;
+pub use services::demand as service_demand;
 #[cfg(test)]
 mod tests;
 pub mod transportation;
@@ -141,22 +142,12 @@ const PRE_FLEET_VERSION: &str = "0.13.0";
 const PRE_PATCH_VERSION: &str = "0.14.0";
 const STOCK_PRE_FIRE_REGISTRY: u64 = 0x3043_cb34_6553_1b7d;
 const STOCK_PRE_SCALE_REGISTRY: u64 = 0x72b8_f131_c320_71d4;
+const V0141_VERSION: &str = "0.14.1";
 const VERSION: &str = include_str!("../../VERSION");
 const PRE_PROPERTY_PARKING_VERSION: &str = "0.12.0+pathpark.1";
 const PROPERTY_PARKING_VERSION: &str = "0.12.0+pathpark.2";
 const SURFACE_LOT_SNAPSHOT_VERSION: &str = "0.12.0+pathpark.3";
 const PATHPARK_SNAPSHOT_VERSION: &str = "0.12.0+pathpark.4";
-
-fn has_property_parking(version: &str) -> bool {
-    matches!(
-        version,
-        VERSION
-            | PRE_PATCH_VERSION
-            | PROPERTY_PARKING_VERSION
-            | SURFACE_LOT_SNAPSHOT_VERSION
-            | PATHPARK_SNAPSHOT_VERSION
-    )
-}
 
 fn pathpark_preview_snapshot(version: &str) -> bool {
     matches!(
@@ -171,8 +162,7 @@ fn pathpark_preview_snapshot(version: &str) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SnapshotSchema {
     Current,
-    /// v0.14.0 snapshots: laid out as the current ones, with replays recorded
-    /// by a release whose simulation no longer matches.
+    V0141,
     PrePatch,
     P9Wave1,
     PathPark,
@@ -184,8 +174,11 @@ enum SnapshotSchema {
 
 impl SnapshotSchema {
     fn for_version(version: &str) -> Option<Self> {
+        if version == VERSION {
+            return Some(Self::Current);
+        }
         Some(match version {
-            VERSION => Self::Current,
+            V0141_VERSION => Self::V0141,
             PRE_PATCH_VERSION => Self::PrePatch,
             PRE_P7_VERSION => Self::P6,
             PRE_ORIGIN_VERSION => Self::PreOrigin,
@@ -204,6 +197,15 @@ impl SnapshotSchema {
         let schema = Self::for_version(version).ok_or_else(|| SaveLoadError::Incompatible {
             version: version.to_owned(),
         })?;
+        // Before the integration version bump, the digest distinguishes the two layouts
+        // sharing the v0.14.1 release string. Current must win if both ever match.
+        let schema = if schema == Self::Current && version == V0141_VERSION
+            && schema.check_registry(fingerprint).is_err()
+        {
+            Self::V0141
+        } else {
+            schema
+        };
         // The unreleased P9 Wave 1 build shared the v0.13.0 version string.
         let schema = if version == PRE_FLEET_VERSION
             && Self::P9Wave1.check_registry(fingerprint).is_ok()
@@ -216,16 +218,39 @@ impl SnapshotSchema {
         Ok(schema)
     }
 
-    /// Whether the snapshot's resources are those of the current release.
-    fn current_layout(self) -> bool {
-        matches!(self, Self::Current | Self::PrePatch)
+    fn map_layout_014(self) -> bool {
+        matches!(self, Self::Current | Self::V0141 | Self::PrePatch)
+    }
+
+    fn has_fire_resources(self) -> bool {
+        self.map_layout_014()
+    }
+
+    fn has_incidents(self) -> bool {
+        self.has_fire_resources() || self == Self::P9Wave1
+    }
+
+    fn requires_driveways(self) -> bool {
+        self.map_layout_014() || self == Self::PathPark
+    }
+
+    fn property_parking_allowed(self, version: &str) -> bool {
+        self.map_layout_014()
+            || (self == Self::PathPark && version != PRE_PROPERTY_PARKING_VERSION)
+    }
+
+    fn requires_surface_lots(self, version: &str) -> bool {
+        self.map_layout_014()
+            || (self == Self::PathPark
+                && matches!(version, SURFACE_LOT_SNAPSHOT_VERSION | PATHPARK_SNAPSHOT_VERSION))
     }
 
     fn registry(self) -> Result<u64, SaveLoadError> {
         let installed = prototypes::try_prototypes().ok_or(SaveLoadError::PrototypeRegistry)?;
         let projection = installed.pre_fire_fingerprint();
         match self {
-            Self::Current | Self::PrePatch => Ok(installed.fingerprint()),
+            Self::Current => Ok(installed.fingerprint()),
+            Self::V0141 | Self::PrePatch => Ok(installed.fire_fingerprint()),
             Self::P9Wave1 => Ok(installed.pre_parking_fingerprint()),
             Self::PathPark => Ok(installed.pathpark_fingerprint()),
             Self::PreScale if matches!(projection, STOCK_PRE_FIRE_REGISTRY | STOCK_PRE_SCALE_REGISTRY) => {
@@ -254,6 +279,7 @@ impl SnapshotSchema {
     fn accepts_legacy_replay(self, version: &str, snapshot_version: &str) -> bool {
         match self {
             Self::Current => false,
+            Self::V0141 => version == "0.14.1+commands.7",
             Self::PrePatch => version == "0.14.0+commands.7",
             Self::P9Wave1 => version == "0.13.0+commands.3",
             Self::PathPark => version == match snapshot_version {
@@ -914,6 +940,7 @@ impl Simulation {
             *time = GameTime::new(Tick(time.tick.0 + 1));
         }
 
+        services::demand::ServiceDemand::advance_clock(self, Tick(self.get_tick()));
         game_schedule.execute(self);
 
         self.write::<Replay>().record_step(Tick(self.get_tick()));
@@ -1412,10 +1439,15 @@ impl Simulation {
             let zip = CompressedBincode::filename(save_name);
             let bc = Bincode::filename(save_name);
             match open_snapshot(&zip, &bc) {
-                Ok((file, kind, _)) if read_snapshot_header(&file, kind).is_ok_and(|header| header.version == VERSION) => {}
+                Ok((file, kind, _)) => {
+                    if !current_snapshot_file(file, kind).unwrap_or(false) {
+                        log::error!("Save the migrated city to a new slot to preserve the original");
+                        return false;
+                    }
+                }
                 Err(SaveLoadError::NotFound) => {}
-                _ => {
-                    log::error!("Save the migrated city to a new slot to preserve the original");
+                Err(error) => {
+                    log::error!("Could not check the original snapshot: {error}");
                     return false;
                 }
             }
@@ -2010,8 +2042,7 @@ impl EncodedSlot {
                         }
                         match open_snapshot(&paths.zip, &paths.bc) {
                             Ok((file, kind, _)) => {
-                                let header = read_snapshot_header(file, kind).map_err(io::Error::other)?;
-                                if header.version != VERSION {
+                                if !current_snapshot_file(file, kind).map_err(io::Error::other)? {
                                     return Err(io::Error::new(io::ErrorKind::AlreadyExists,
                                         "Save the migrated city to a new slot to preserve the original"));
                                 }
@@ -2134,6 +2165,22 @@ fn read_snapshot_header(
 
 const MAX_SNAPSHOT_BYTES: usize = 256 * 1024 * 1024;
 
+fn current_snapshot_file(mut file: fs::File, kind: SnapshotKind) -> Result<bool, SaveLoadError> {
+    let header = read_snapshot_header(&mut file, kind)?;
+    if header.version != VERSION {
+        return Ok(false);
+    }
+    if header.registry.is_some() {
+        return Ok(check_prototype_registry(header.registry).is_ok());
+    }
+    // Unenveloped debug files have no registry in their header.
+    file.rewind().map_err(SaveLoadError::Io)?;
+    let bytes = read_snapshot(file, kind)?;
+    let (_, payload) = snapshot_header(&bytes)?;
+    let snapshot: SimulationDeser = Bincode::decode_bounded(payload).map_err(corrupt_header)?;
+    Ok(snapshot.schema()? == SnapshotSchema::Current)
+}
+
 fn read_snapshot(mut file: fs::File, kind: SnapshotKind) -> Result<Vec<u8>, SaveLoadError> {
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).map_err(SaveLoadError::Io)?;
@@ -2239,7 +2286,7 @@ fn decode_snapshot_resources<'de, D: Deserializer<'de>>(
             while let Some(key) = input.next_key::<String>()? {
                 match resources.entry(key) {
                     Entry::Vacant(slot) => {
-                        slot.insert(input.next_value()?);
+                        slot.insert(input.next_value::<SnapshotResourceBytes>()?.0);
                     }
                     Entry::Occupied(_) => {
                         return Err(A::Error::custom("duplicate snapshot resource"))
@@ -2253,39 +2300,90 @@ fn decode_snapshot_resources<'de, D: Deserializer<'de>>(
     deserializer.deserialize_map(ResourcesVisitor)
 }
 
+// A bincode byte buffer has the existing Vec<u8> wire layout. Reading the
+// checked slice in one operation also avoids walking large resource blobs twice.
+struct SnapshotResourceBytes(Vec<u8>);
+
+impl<'de> Deserialize<'de> for SnapshotResourceBytes {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct BytesVisitor;
+        impl<'de> serde::de::Visitor<'de> for BytesVisitor {
+            type Value = SnapshotResourceBytes;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("snapshot resource bytes")
+            }
+
+            fn visit_byte_buf<E: serde::de::Error>(self, bytes: Vec<u8>) -> Result<Self::Value, E> {
+                Ok(SnapshotResourceBytes(bytes))
+            }
+
+            fn visit_bytes<E: serde::de::Error>(self, bytes: &[u8]) -> Result<Self::Value, E> {
+                Ok(SnapshotResourceBytes(bytes.to_vec()))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, input: A) -> Result<Self::Value, A::Error> {
+                use serde::de::value::SeqAccessDeserializer;
+                Vec::deserialize(SeqAccessDeserializer::new(input)).map(SnapshotResourceBytes)
+            }
+        }
+        deserializer.deserialize_byte_buf(BytesVisitor)
+    }
+}
+
 impl<'de> Deserialize<'de> for Simulation {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
         let snapshot = SimulationDeser::deserialize(deserializer)?;
-        if snapshot._header.version != VERSION {
+        if snapshot.schema().map_err(serde::de::Error::custom)? != SnapshotSchema::Current {
             return Err(serde::de::Error::custom("current simulation schema required"));
         }
         snapshot.into_sim().map_err(serde::de::Error::custom)
     }
 }
 
+const NEW_SERVICE_RESOURCES: [&str; 5] = [
+    "closure_sweeps", "service_demand", "fleet_garbage", "fleet_health", "fleet_police",
+];
+
 impl SimulationDeser {
+    fn schema(&self) -> Result<SnapshotSchema, SaveLoadError> {
+        let registry = self.res.get("prototype_registry")
+            .map(|bytes| Bincode::decode::<u64>(bytes))
+            .transpose()
+            .map_err(|error| SaveLoadError::Corrupt {
+                version: Some(self._header.version.clone()),
+                reason: error.to_string(),
+            })?;
+        SnapshotSchema::for_registry(&self._header.version, registry)
+    }
+
     fn into_sim(self) -> Result<Simulation, SaveLoadError> {
         let t = Instant::now();
         let corrupt = |reason| SaveLoadError::Corrupt {
             version: Some(self._header.version.clone()),
             reason,
         };
-        let registry = self
-            .res
-            .get("prototype_registry")
-            .map(|bytes| Bincode::decode(bytes))
-            .transpose()
-            .map_err(|error| corrupt(error.to_string()))?;
         let version = self._header.version.as_str();
-        let schema = SnapshotSchema::for_registry(version, registry)?;
-        let has_incidents = schema.current_layout() || schema == SnapshotSchema::P9Wave1;
+        let schema = self.schema()?;
+        let has_incidents = schema.has_incidents();
+        for resource in NEW_SERVICE_RESOURCES {
+            let present = self.res.contains_key(resource);
+            let invalid = match schema {
+                SnapshotSchema::Current => !present,
+                SnapshotSchema::V0141 | SnapshotSchema::PrePatch => present,
+                _ => false,
+            };
+            if invalid {
+                return Err(corrupt(format!("Unexpected presence or absence of resource {resource}")));
+            }
+        }
         for (resource, required) in [
             ("service_incidents", has_incidents),
             ("site_remnants", has_incidents),
-            ("fire_fleet", schema.current_layout()),
+            ("fire_fleet", schema.has_fire_resources()),
         ] {
             if self.res.contains_key(resource) != required {
                 return Err(corrupt(format!("Unexpected presence or absence of resource {resource}")));
@@ -2298,7 +2396,7 @@ impl SimulationDeser {
             .res
             .get("map")
             .ok_or_else(|| corrupt("Missing resource map".into()))?;
-        let map = if schema.current_layout() {
+        let map = if schema.map_layout_014() {
             Bincode::decode_bounded::<map::CurrentSnapshotMap>(map_bytes).map(|map| map.0)
         } else {
             Bincode::decode_bounded::<Map>(map_bytes)
@@ -2306,6 +2404,7 @@ impl SimulationDeser {
         .map_err(|error| corrupt(format!("Could not decode resource map: {error}")))?;
         let limits = DecodeLimits {
             buildings: map.buildings().len(),
+            humans: sim.world.humans.len(),
             roads: map.roads().len(),
             lanes: map.lanes().len(),
             parking_spots: map.parking.spots.len(),
@@ -2314,7 +2413,7 @@ impl SimulationDeser {
         sim.insert(map);
 
         limits.scope(|| -> Result<(), SaveLoadError> {
-            let requires_driveways = schema.current_layout() || pathpark_preview_snapshot(version);
+            let requires_driveways = schema.requires_driveways();
             unsafe {
                 for l in &*addr_of!(SAVELOAD_FUNCS) {
                     if l.name == "map" {
@@ -2323,7 +2422,7 @@ impl SimulationDeser {
                     if schema != SnapshotSchema::Current {
                         match l.name {
                             "service_incidents" | "site_remnants" if !has_incidents => continue,
-                            "fire_fleet" if !schema.current_layout() => continue,
+                            "fire_fleet" if !schema.has_fire_resources() => continue,
                             "site_remnants" if schema == SnapshotSchema::P9Wave1 => {
                                 let remnants =
                                     crate::souls::demolition::decode_wave1(&self.res[l.name])
@@ -2350,21 +2449,15 @@ impl SimulationDeser {
                     }
                     let Some(data) = self.res.get(l.name) else {
                         let required = (requires_driveways && l.name == "driveway_traffic")
-                            || (has_property_parking(&self._header.version)
+                            || (schema.property_parking_allowed(version)
                                 && l.name == "property_parking")
-                            || (matches!(
-                                self._header.version.as_str(),
-                                VERSION
-                                    | PRE_PATCH_VERSION
-                                    | PATHPARK_SNAPSHOT_VERSION
-                                    | SURFACE_LOT_SNAPSHOT_VERSION
-                            ) && l.name == "surface_lots");
+                            || (schema.requires_surface_lots(version) && l.name == "surface_lots");
                         if l.optional && !required {
                             continue;
                         }
                         return Err(corrupt(format!("Missing resource {}", l.name)));
                     };
-                    if l.name == "property_parking" && !has_property_parking(&self._header.version)
+                    if l.name == "property_parking" && !schema.property_parking_allowed(version)
                     {
                         use crate::map::building_parking::BuildingParking;
                         let empty = Bincode::encode(&BuildingParking::default())
@@ -2398,6 +2491,10 @@ impl SimulationDeser {
 
             Ok(())
         })?;
+
+        if !self.res.contains_key("service_demand") {
+            sim.write::<services::demand::ServiceDemand>().set_origin(Tick(sim.get_tick()));
+        }
 
         if !self.res.contains_key("surface_lots") {
             sim.map_mut().restore_legacy_parking_lot_ids();
@@ -2634,6 +2731,144 @@ mod p4_fix_ac_tests {
             fs::remove_file(path).unwrap();
         }
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn p9b_1a_uncommissioned_retrofit_rejects_without_a_mutation() {
+        let mut city = crate::tests::TestCtx::new_fast();
+        city.build_roads(&[geom::vec3(65., 115., 0.), geom::vec3(325., 115., 0.)]);
+        let site = city.build_house_near(geom::vec2(120., 90.));
+        let anchor = {
+            let map = city.g.map();
+            let road = map.get(site).unwrap().connected_road.unwrap();
+            map.pick_curb(road, map::RoadSide::Right, 9500).unwrap()
+        };
+        let request = |quote| WorldCommand::MapRetrofitServiceAccess { site, anchor, quote };
+        let before = city.g.hashes();
+        for quote in [0, u64::MAX] {
+            let commands = world_command::WorldCommands { commands: vec![request(quote)] };
+            let bytes = Bincode::encode(&commands).unwrap();
+            let received: world_command::WorldCommands = Bincode::decode(&bytes).unwrap();
+            let command = &received.commands[0];
+            assert_eq!(command.validate_and_price(&city.g),
+                Err(Rejection::ServiceAccess(crate::services::access::AccessError::MissingStation)));
+            city.g.apply_commands([command]);
+            assert_eq!(city.g.hashes(), before);
+        }
+    }
+
+    #[test]
+    fn p9b_1a_legacy_registry_projections_are_frozen() {
+        crate::tests::init_test_simulation();
+        let registry = prototypes::prototypes();
+        assert_eq!(registry.pre_fire_fingerprint(), STOCK_PRE_FIRE_REGISTRY);
+        assert_eq!(registry.pre_parking_fingerprint(), 0x7011_07b2_01b7_7429);
+        assert_eq!(registry.pathpark_fingerprint(), 0xf8f8_19b2_cb99_cf48);
+        assert_eq!(registry.fire_fingerprint(), 0x4eae_9d92_7f82_4d13);
+        assert_ne!(registry.fingerprint(), registry.fire_fingerprint());
+    }
+
+    #[test]
+    fn p9b_1a_legacy_profiles_reject_new_resources() {
+        crate::tests::init_test_simulation();
+        let frozen = include_bytes!("tests/fixtures/p9b-v0141-moving.bc");
+        for (schema, version) in [
+            (SnapshotSchema::V0141, V0141_VERSION),
+            (SnapshotSchema::PrePatch, PRE_PATCH_VERSION),
+        ] {
+            for name in NEW_SERVICE_RESOURCES {
+                let mut snapshot: SimulationDeser = Bincode::decode(frozen).unwrap();
+                snapshot._header.version = version.into();
+                snapshot.res.remove("closure_sweeps");
+                snapshot.res.insert("replay".into(), format!(
+                    r#"{{"version":"{version}+commands.7","enabled":false,"commands":[]}}"#
+                ).into_bytes());
+                assert!(snapshot.schema().is_ok_and(|actual| actual == schema));
+                snapshot.res.insert(name.into(), vec![0]);
+                assert!(matches!(
+                    snapshot.into_sim(),
+                    Err(SaveLoadError::Corrupt { reason, .. }) if reason.contains(name)
+                ), "{version} {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn p9b_1a_rejects_malformed_new_resource_lengths() {
+        let city = crate::tests::TestCtx::new_fast();
+        let encoded = Bincode::encode(&city.g).unwrap();
+        let huge = 1u64 << 40;
+        let demand_with_huge_map = Bincode::encode(&(None::<Tick>, 0u64,
+            None::<map::BuildingID>, None::<service_demand::Visit>, huge)).unwrap();
+        for (name, payload) in [
+            ("service_demand", demand_with_huge_map),
+            ("fleet_garbage", Bincode::encode(&huge).unwrap()),
+            ("fleet_health", Bincode::encode(&huge).unwrap()),
+            ("fleet_police", Bincode::encode(&huge).unwrap()),
+        ] {
+            let mut snapshot: SimulationDeser = Bincode::decode(&encoded).unwrap();
+            snapshot.res.insert(name.into(), payload);
+            assert!(matches!(
+                snapshot.into_sim(),
+                Err(SaveLoadError::Corrupt { reason, .. }) if reason.contains(name)
+            ), "{name}");
+        }
+    }
+
+    #[test]
+    fn p9b_1a_requires_each_current_service_resource() {
+        let city = crate::tests::TestCtx::new_fast();
+        let bytes = Bincode::encode(&city.g).unwrap();
+        for name in [
+            "closure_sweeps", "service_demand", "fleet_garbage", "fleet_health", "fleet_police",
+        ] {
+            let mut snapshot: SimulationDeser = Bincode::decode(&bytes).unwrap();
+            snapshot.res.remove(name);
+            assert!(matches!(
+                snapshot.into_sim(),
+                Err(SaveLoadError::Corrupt { reason, .. }) if reason.contains(name)
+            ), "{name}");
+        }
+    }
+
+    #[test]
+    fn p9b_1a_preserves_the_plain_snapshot_path_above_256_mib() {
+        crate::tests::init_test_simulation();
+        let frozen = include_bytes!("tests/fixtures/p9b-v0141-moving.bc");
+        let (version, world, mut resources): (String, World, BTreeMap<String, Vec<u8>>) =
+            Bincode::decode(frozen).unwrap();
+        resources.remove("closure_sweeps");
+        // Valid unknown resources survive the outer decoder. Make a sparse file
+        // so the test spends its time on the load path and allocates no padding.
+        const PAYLOAD: u64 = 257 * 1024 * 1024;
+        let root = save_root();
+        let path = root.join("large.bc");
+        let mut output = io::BufWriter::new(fs::File::create(path).unwrap());
+        Bincode::encode_writer(&(version, world, resources.len() + 1), &mut output).unwrap();
+        for (name, bytes) in resources {
+            Bincode::encode_writer(&(name, bytes.len()), &mut output).unwrap();
+            output.write_all(&bytes).unwrap();
+        }
+        Bincode::encode_writer(&("fixture_padding", PAYLOAD), &mut output).unwrap();
+        let prefix = output.stream_position().unwrap();
+        output.into_inner().unwrap().set_len(prefix + PAYLOAD).unwrap();
+        let loaded = Simulation::load_from_slot(&root, &SlotId::new("large").unwrap());
+        fs::remove_dir_all(&root).unwrap();
+        assert!(loaded.is_ok(), "{:?}", loaded.err());
+    }
+
+    #[test]
+    fn p9b_1a_v0141_embedded_recording_is_discarded() {
+        crate::tests::init_test_simulation();
+        let frozen = include_bytes!("tests/fixtures/p9b-v0141-moving.bc");
+        let mut snapshot: SimulationDeser = Bincode::decode(frozen).unwrap();
+        let registry: u64 = Bincode::decode(&snapshot.res["prototype_registry"]).unwrap();
+        snapshot.res.remove("closure_sweeps");
+        snapshot.res.insert("replay".into(), format!(
+            r#"{{"version":"0.14.1+commands.7","registry":{registry},"enabled":true,"commands":[[1,{{"ObsoleteCommand":[]}}]]}}"#
+        ).into_bytes());
+        let city = snapshot.into_sim().unwrap();
+        assert!(city.read::<Replay>().obsolete_recording_discarded());
     }
 
     #[test]

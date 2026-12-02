@@ -56,7 +56,7 @@ unsafe fn load_prototypes_str(l: Lua, main: &str) -> Result<(), PrototypeLoadErr
 
     validation::validate(&p)?;
 
-    (p.pathpark_fingerprint, p.fingerprint) = p
+    (p.pathpark_fingerprint, p.fire_fingerprint, p.fingerprint) = p
         .compute_fingerprints()
         .map_err(PrototypeLoadError::Fingerprint)?;
     // Match the layout used before parking was authored, for snapshot imports.
@@ -70,7 +70,7 @@ unsafe fn load_prototypes_str(l: Lua, main: &str) -> Result<(), PrototypeLoadErr
         .values_mut()
         .map(|p| (p.id, p.parking.take(), p.parking_by_level.take()))
         .collect();
-    (p.pre_fire_fingerprint, p.pre_parking_fingerprint) = p
+    (p.pre_fire_fingerprint, p.pre_parking_fingerprint, _) = p
         .compute_fingerprints()
         .map_err(PrototypeLoadError::Fingerprint)?;
     for (id, parking) in residences {
@@ -93,6 +93,11 @@ impl Prototypes {
     /// Identifies the effective prototype data in this registry.
     pub fn pre_parking_fingerprint(&self) -> u64 {
         self.pre_parking_fingerprint
+    }
+
+    /// Identifies the registry used by v0.14.x before waste, care and patrol fleets.
+    pub fn fire_fingerprint(&self) -> u64 {
+        self.fire_fingerprint
     }
 
     pub fn fingerprint(&self) -> u64 {

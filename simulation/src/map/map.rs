@@ -283,6 +283,7 @@ pub struct Map {
     pub(crate) buildings: SharedGeometry<Buildings>,
     pub(crate) lots: SharedGeometry<Lots>,
     pub(crate) fire_cohorts: BTreeSet<(u8, BuildingID)>,
+    pub(crate) service_site_observer: crate::services::demand::SiteObserver,
     pub(super) ruins: BTreeSet<BuildingID>,
     pub(super) ruin_land_value: BTreeMap<(i32, i32), u32>,
     pub(super) lots_by_road: BTreeMap<RoadID, BTreeSet<LotID>>,
@@ -412,6 +413,7 @@ impl Clone for Map {
             intersections: self.intersections.clone(),
             buildings: self.buildings.clone(),
             fire_cohorts: self.fire_cohorts.clone(),
+            service_site_observer: Default::default(),
             ruins: self.ruins.clone(),
             ruin_land_value: self.ruin_land_value.clone(),
             lots: self.lots.clone(),
@@ -460,6 +462,7 @@ impl Map {
             environment: SharedGeometry::default(),
             spatial_map: SharedGeometry::default(),
             fire_cohorts: BTreeSet::new(),
+            service_site_observer: Default::default(),
             ruins: BTreeSet::new(),
             ruin_land_value: BTreeMap::new(),
             external_train_stations: Default::default(),
@@ -1233,6 +1236,7 @@ impl Map {
         let original = building.clone();
         building.kind = BuildingKind::SiteRemnant;
         self.fire_cohorts.remove(&crate::souls::events::cohort_key(id));
+        self.service_site_observer.removed(id);
         self.water_services.building_removed(&self.environment, id);
         self.electricity.remove_object(id);
         self.external_train_stations.retain(|target| *target != id);
@@ -1336,6 +1340,7 @@ impl Map {
             self.update_ruin_land_value(b.obb.center(), false);
         }
         self.fire_cohorts.remove(&crate::souls::events::cohort_key(id));
+        self.service_site_observer.removed(id);
         if matches!(b.kind, BuildingKind::ParkingLot { .. }) {
             self.surface_lot_count -= 1;
             if let Some(stalls) = self.surface_lots.stalls.remove(&b.id) {
@@ -3998,6 +4003,7 @@ impl Map {
     }
 
     fn index_fire_candidate(&mut self, id: BuildingID) {
+        self.service_site_observer.inserted(&self.buildings[id]);
         if crate::souls::events::can_burn(self.buildings[id].kind) {
             self.fire_cohorts.insert(crate::souls::events::cohort_key(id));
         }

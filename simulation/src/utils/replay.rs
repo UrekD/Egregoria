@@ -207,7 +207,7 @@ impl Default for Replay {
 }
 
 impl Replay {
-    /// Whether loading the city discarded an embedded recording from P6.
+    /// Whether loading the city discarded an obsolete embedded recording.
     pub fn obsolete_recording_discarded(&self) -> bool {
         self.obsolete_recording_discarded
     }

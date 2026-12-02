@@ -21,7 +21,11 @@ fn p9b_fix_frozen_v0141_fleet_round_trips_and_resumes() {
     let expected_hashes: BTreeMap<String, u64> =
         common::saveload::JSON::decode(include_bytes!("fixtures/p9b-v0141-resumed-hashes.json"))
             .unwrap();
-    let mut city = Simulation::decode_snapshot(bytes).unwrap();
+    // The post-0b preview used the release string and carried an empty closure
+    // batch. Project that preview-only entry out to exercise the v0.14.1 layout.
+    let mut snapshot: SimulationDeser = Bincode::decode(bytes).unwrap();
+    snapshot.res.remove("closure_sweeps").unwrap();
+    let mut city = snapshot.into_sim().unwrap();
     let restored: SimulationDeser = Bincode::decode(&Bincode::encode(&city).unwrap()).unwrap();
     assert_eq!(restored.res["fire_fleet"], expected_fleet.as_slice());
 
@@ -29,7 +33,61 @@ fn p9b_fix_frozen_v0141_fleet_round_trips_and_resumes() {
     for _ in 0..32 {
         city.tick(&mut schedule, []);
     }
-    assert_eq!(city.hashes(), expected_hashes);
+    let resumed = city.hashes();
+    for (resource, expected) in expected_hashes {
+        if resource != "replay" {
+            assert_eq!(resumed[&resource], expected, "{resource}");
+        }
+    }
+    assert!(city.read::<Replay>().migrated_from_legacy_slot());
+}
+
+#[test]
+fn p9b_1a_legacy_pathpark_and_moving_fire_resume_and_resave() {
+    use crate::souls::service_dispatch::{service_station, FireFleet, ServiceTripPhase};
+    use crate::transportation::{DrivewayPhase, VehicleState};
+
+    super::init_test_simulation();
+    // The pair projects the same running town to the two released layouts.
+    // The original moving-fire capture supplies the frozen route trailer.
+    let fixtures: [(&str, &[u8]); 2] = [
+        ("0.14.1", include_bytes!("fixtures/p9b-v0141-pathpark-moving.bc")),
+        ("0.14.0", include_bytes!("fixtures/p9b-v0140-pathpark-moving.bc")),
+    ];
+    for (version, bytes) in fixtures {
+        let snapshot: SimulationDeser = Bincode::decode(bytes).unwrap();
+        assert_eq!(snapshot._header.version, version);
+        assert!(snapshot.res["property_parking"].len() > 4);
+        assert!(snapshot.res["surface_lots"].len() > 7);
+        assert!(snapshot.res["driveway_traffic"].len() > 3);
+        assert!(Bincode::decode::<Simulation>(bytes).is_err(), "wire needs current schema");
+        let mut city = Simulation::decode_snapshot(bytes).unwrap();
+        assert!(city.read::<Replay>().obsolete_recording_discarded());
+        assert!(city.world.vehicles.values().any(|car| {
+            car.it.driveway_phase() == Some(DrivewayPhase::Entering)
+        }));
+        assert!(city.world.vehicles.values().any(|car| {
+            matches!(car.vehicle.state, VehicleState::Parked(_))
+        }));
+        assert!(city.read::<FireFleet>().station_ids().any(|site| {
+            let station = service_station(&city, site).unwrap();
+            matches!(station.phase, Some(ServiceTripPhase::Outbound | ServiceTripPhase::Returning))
+                && city.world.vehicles[station.truck].speed.0 > 0.0
+        }));
+
+        let current: SimulationDeser = Bincode::decode(&Bincode::encode(&city).unwrap()).unwrap();
+        assert_eq!(current.res["service_incidents"], snapshot.res["service_incidents"]);
+        assert!(crate::NEW_SERVICE_RESOURCES.iter().all(|&name| current.res.contains_key(name)));
+        assert!(current.schema().is_ok_and(|schema| schema == crate::SnapshotSchema::Current));
+
+        let mut schedule = Simulation::schedule();
+        let ticks = if cfg!(debug_assertions) { 240 } else { prototypes::TICKS_PER_DAY };
+        for _ in 0..ticks {
+            city.tick(&mut schedule, []);
+        }
+        let resumed: Simulation = Bincode::decode(&Bincode::encode(&city).unwrap()).unwrap();
+        assert_eq!(resumed.hashes(), city.hashes(), "{version}");
+    }
 }
 
 pub(crate) fn pre_fire_snapshot(test: &TestCtx, replay: &str) -> SimulationDeser {

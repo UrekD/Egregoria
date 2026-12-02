@@ -362,6 +362,11 @@ macro_rules! define_world_command {
             MapPlaceParkingGarage { kind: GarageKind, entrance: crate::map::CurbAnchor },
             SetBuildingParkingOpen { building: BuildingID, open: bool },
             MapPlaceParkingLot { draft: SurfaceLotDraft, quote: u64 },
+            MapRetrofitServiceAccess {
+                site: BuildingID,
+                anchor: crate::map::CurbAnchor,
+                quote: u64,
+            },
         }
     };
 }
@@ -437,6 +442,7 @@ pub enum Rejection {
     ParkingLotAccess,
     ParkingEntranceTooClose,
     ParkingLotSite(crate::map::building_parking::LotFault),
+    ServiceAccess(AccessError),
 }
 
 impl From<LandDenial> for Rejection {
@@ -1252,6 +1258,7 @@ impl WorldCommand {
                 | MapSetJunctionRules { .. }
                 | MapStartDemolition { .. }
                 | MapRetrofitFireApron { .. }
+                | MapRetrofitServiceAccess { .. }
                 | MapMakeWalkingPath { .. }
                 | MapPlaceParkingGarage { .. }
                 | MapPlaceParkingLot { .. }
@@ -1558,6 +1565,7 @@ impl WorldCommand {
             | MapRemoveRoad(_)
             | MapStartDemolition { .. }
             | MapRetrofitFireApron { .. }
+            | MapRetrofitServiceAccess { .. }
             | MapBuildHouse(_)
             | SpawnRandomCars { .. }
             | MapLoadParis
@@ -1712,6 +1720,7 @@ impl WorldCommand {
             MapRemoveBuilding(_) => "MapRemoveBuilding",
             MapStartDemolition { .. } => "MapStartDemolition",
             MapRetrofitFireApron { .. } => "MapRetrofitFireApron",
+            MapRetrofitServiceAccess { .. } => "MapRetrofitServiceAccess",
             MapBuildHouse(_) => "MapBuildHouse",
             Terraform { .. } => "Terraform",
             SendMessage { .. } => "SendMessage",
@@ -1800,7 +1809,9 @@ impl WorldCommand {
 
     fn validate(&self, map: &Map) -> Result<(), Rejection> {
         let exists = match self {
-            MapStartDemolition { site, .. } | MapRetrofitFireApron { site, .. } => map.get(*site).is_some(),
+            MapStartDemolition { site, .. }
+            | MapRetrofitFireApron { site, .. }
+            | MapRetrofitServiceAccess { site, .. } => map.get(*site).is_some(),
             MapUpgradeRoad { road, .. } => map.get(*road).is_some(),
             MapSetJunctionRules { junction, .. } => map.get(*junction).is_some(),
             MapRemoveIntersection(id) | MapUpdateIntersectionPolicy { inter: id, .. } => {
@@ -2714,6 +2725,10 @@ impl WorldCommand {
                 .and_then(|base| base.inner().checked_add(extra.inner()).map(Money::new_inner)))?;
             return Ok(PreparedAction::SpecialBuilding(building, apron, cost));
         }
+        if matches!(self, MapRetrofitServiceAccess { .. }) {
+            // The new fleet domains supply the live preview and commit path.
+            return Err(Rejection::ServiceAccess(AccessError::MissingStation));
+        }
         if let MapRetrofitFireApron { site, quote } = *self {
             let apron = prepare_retrofit(sim, site, quote, &mut budget.remaining)?;
             let cost = Self::affordable_cost(sim, Some(quote.price))?;
@@ -3042,6 +3057,7 @@ impl WorldCommand {
             }
             MapStartDemolition { .. } => unreachable!("handled by apply_in_batch"),
             MapRetrofitFireApron { .. } => unreachable!("prepared fire apron"),
+            MapRetrofitServiceAccess { .. } => unreachable!("service retrofit requires preparation"),
             MapBuildHouse(id) => {
                 let building = sim
                     .map_mut()

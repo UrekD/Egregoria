@@ -386,6 +386,7 @@ fn register_systems_and_resources() {
     register_road_frontage();
     register_cargo_progress();
     register_closure_sweeps();
+    register_service_demand();
     register_rail_trips();
     register_trip_origins();
 }
@@ -689,6 +690,51 @@ fn register_closure_sweeps() {
                 sweeps.restore_fresh();
                 sim.write::<CargoBook>().refresh_endpoints();
                 sim.insert(sweeps);
+                Ok(())
+            }),
+        });
+    }
+}
+
+fn register_service_demand() {
+    use crate::services::demand::{GarbageFleet, HealthFleet, PoliceFleet, ServiceDemand};
+
+    register_empty_service_fleet::<GarbageFleet>("fleet_garbage");
+    register_empty_service_fleet::<HealthFleet>("fleet_health");
+    register_empty_service_fleet::<PoliceFleet>("fleet_police");
+    register_resource_noserialize::<ServiceDemand>();
+    unsafe {
+        SAVELOAD_FUNCS.push(SaveLoadFunc {
+            name: "service_demand",
+            optional: true,
+            save: Box::new(|sim, output| {
+                sim.read::<ServiceDemand>().encode(output)
+            }),
+            load: Box::new(|sim, data| {
+                sim.insert(ServiceDemand::decode(data, sim)?);
+                Ok(())
+            }),
+        });
+    }
+}
+
+fn register_empty_service_fleet<T>(name: &'static str)
+where
+    T: Default + Send + Sync + 'static,
+{
+    register_resource_noserialize::<T>();
+    unsafe {
+        SAVELOAD_FUNCS.push(SaveLoadFunc {
+            name,
+            optional: true,
+            save: Box::new(|_, output| Bincode::encode_writer(&0usize, output)),
+            load: Box::new(|_, data| {
+                // A zero-length station table is the only fleet state in this part.
+                let count = Bincode::decode_bounded::<usize>(data)?;
+                if count != 0 {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
+                        "uncommissioned fleet must have an empty station table"));
+                }
                 Ok(())
             }),
         });

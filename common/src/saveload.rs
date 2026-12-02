@@ -207,6 +207,7 @@ use ::bincode::{DefaultOptions, Options};
 pub struct DecodeLimits {
     pub input_bytes: usize,
     pub buildings: usize,
+    pub humans: usize,
     pub roads: usize,
     pub lanes: usize,
     pub parking_spots: usize,
@@ -216,7 +217,7 @@ pub struct DecodeLimits {
 thread_local! {
     static SNAPSHOT_LIMITS: std::cell::Cell<DecodeLimits> =
         const { std::cell::Cell::new(DecodeLimits {
-            input_bytes: 0, buildings: 0, roads: 0, lanes: 0, parking_spots: 0, incidents: 0,
+            input_bytes: 0, buildings: 0, humans: 0, roads: 0, lanes: 0, parking_spots: 0, incidents: 0,
         }) };
 }
 

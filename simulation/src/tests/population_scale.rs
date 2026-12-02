@@ -20,6 +20,9 @@ fn mark_legacy(snapshot: &mut SimulationDeser, schema: crate::SnapshotSchema, ve
     snapshot.res.remove("service_incidents");
     snapshot.res.remove("site_remnants");
     snapshot.res.remove("fire_fleet");
+    for resource in crate::NEW_SERVICE_RESOURCES {
+        snapshot.res.remove(resource);
+    }
     snapshot.res.insert(
         "prototype_registry".into(),
         Bincode::encode(&schema.registry().unwrap()).unwrap(),

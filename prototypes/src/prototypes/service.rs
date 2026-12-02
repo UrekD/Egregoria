@@ -89,6 +89,116 @@ impl FireServiceSpec {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct WasteServiceSpec {
+    pub vehicles: u32,
+    pub payload_units: u32,
+    pub stops_max: u32,
+    pub storage_units: u32,
+    pub process_per_hour: u32,
+    pub max_stop_dwell_s: u32,
+    pub crew_per_trip: u32,
+    pub shift_count: u32,
+}
+
+impl WasteServiceSpec {
+    fn from_lua(table: &Table, workers: u32) -> mlua::Result<Self> {
+        let spec = Self {
+            vehicles: service_integer(table, "vehicles", None)?,
+            payload_units: service_integer(table, "payload_units", None)?,
+            stops_max: service_integer(table, "stops_max", None)?,
+            storage_units: service_integer(table, "storage_units", None)?,
+            process_per_hour: service_integer(table, "process_per_hour", None)?,
+            max_stop_dwell_s: service_integer(table, "max_stop_dwell_s", None)?,
+            crew_per_trip: service_integer(table, "crew_per_trip", Some(2))?,
+            shift_count: service_integer(table, "shift_count", Some(3))?,
+        };
+        validate_staffing(spec.vehicles, spec.crew_per_trip, spec.shift_count, workers)?;
+        if spec.payload_units.checked_mul(spec.vehicles).is_none_or(|load| load > spec.storage_units) {
+            return Err(mlua::Error::external("waste storage_units must hold a full load for every vehicle"));
+        }
+        if spec.max_stop_dwell_s > 90 {
+            return Err(mlua::Error::external("waste max_stop_dwell_s must be at most 90"));
+        }
+        Ok(spec)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct CareServiceSpec {
+    pub beds: u32,
+    pub treat_minutes: u32,
+    pub ambulance_bays: u32,
+    pub crew_per_trip: u32,
+    pub shift_count: u32,
+}
+
+impl CareServiceSpec {
+    fn from_lua(table: &Table, workers: u32) -> mlua::Result<Self> {
+        let spec = Self {
+            beds: service_integer(table, "beds", None)?,
+            treat_minutes: service_integer(table, "treat_minutes", None)?,
+            ambulance_bays: service_integer(table, "ambulance_bays", None)?,
+            crew_per_trip: service_integer(table, "crew_per_trip", Some(2))?,
+            shift_count: service_integer(table, "shift_count", Some(3))?,
+        };
+        validate_staffing(spec.ambulance_bays, spec.crew_per_trip, spec.shift_count, workers)?;
+        Ok(spec)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct PatrolServiceSpec {
+    pub cars: u32,
+    pub crew_per_trip: u32,
+    pub shift_count: u32,
+}
+
+impl PatrolServiceSpec {
+    fn from_lua(table: &Table, workers: u32) -> mlua::Result<Self> {
+        let spec = Self {
+            cars: service_integer(table, "cars", None)?,
+            crew_per_trip: service_integer(table, "crew_per_trip", Some(2))?,
+            shift_count: service_integer(table, "shift_count", Some(3))?,
+        };
+        validate_staffing(spec.cars, spec.crew_per_trip, spec.shift_count, workers)?;
+        Ok(spec)
+    }
+}
+
+fn service_integer(table: &Table, field: &'static str, default: Option<u32>) -> mlua::Result<u32> {
+    let value = get_lua_opt::<f64>(table, field)?.or(default.map(f64::from));
+    match value {
+        Some(n) if (1.0..=f64::from(u32::MAX)).contains(&n) && n.fract() == 0.0 => Ok(n as u32),
+        _ => Err(mlua::Error::external(format!("field {field}: expected a positive u32 integer"))),
+    }
+}
+
+fn validate_staffing(vehicles: u32, crew: u32, shifts: u32, workers: u32) -> mlua::Result<()> {
+    let staffed_seats = vehicles.checked_mul(crew).and_then(|seats| seats.checked_mul(shifts));
+    if staffed_seats.is_none_or(|seats| seats > workers) {
+        return Err(mlua::Error::external("n_workers must cover vehicles × crew_per_trip × shift_count"));
+    }
+    Ok(())
+}
+
+fn fleet_spec<T>(
+    table: &Table,
+    field: &'static str,
+    actual_kind: ServiceKind,
+    expected_kind: ServiceKind,
+    workers: u32,
+    parse: impl FnOnce(&Table, u32) -> mlua::Result<T>,
+) -> mlua::Result<Option<T>> {
+    let Some(block) = get_lua_opt::<Table>(table, field)? else {
+        return Ok(None);
+    };
+    if actual_kind != expected_kind {
+        return Err(mlua::Error::external(format!("field {field}: requires a {expected_kind:?} service")));
+    }
+    parse(&block, workers).map(Some)
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct ServicePrototype {
     pub base: GoodsCompanyPrototype,
@@ -101,6 +211,12 @@ pub struct ServicePrototype {
     // The registry hashes this separately to preserve the pre-P9 stock projection.
     #[serde(skip)]
     pub fire: Option<FireServiceSpec>,
+    #[serde(skip)]
+    pub waste: Option<WasteServiceSpec>,
+    #[serde(skip)]
+    pub care: Option<CareServiceSpec>,
+    #[serde(skip)]
+    pub patrol: Option<PatrolServiceSpec>,
 }
 
 impl GoodsCompanyID {
@@ -151,6 +267,9 @@ impl Prototype for ServicePrototype {
         };
         Ok(Self {
             id: Self::ID::new(&base.name),
+            waste: fleet_spec(table, "waste", service_kind, ServiceKind::Garbage, base.n_workers, WasteServiceSpec::from_lua)?,
+            care: fleet_spec(table, "care", service_kind, ServiceKind::Health, base.n_workers, CareServiceSpec::from_lua)?,
+            patrol: fleet_spec(table, "patrol", service_kind, ServiceKind::Police, base.n_workers, PatrolServiceSpec::from_lua)?,
             base,
             service_kind,
             radius_m: get_lua(table, "radius_m")?,
@@ -181,6 +300,28 @@ impl Deref for ServicePrototype {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn p9b_1a_rejects_understaffed_or_undersized_waste_fleets() {
+        let lua = Lua::new();
+        let table: Table = lua.load(r#"return {
+            name = "test-depot", label = "Test Depot", kind = "store", n_workers = 6,
+            service_kind = "garbage", radius_m = 1000, capacity = 1,
+            upkeep_per_day = 1, bgen = "house", size = 20,
+            asset = "assets/sprites/garbage_depot.png", price = 1,
+            waste = {vehicles = 2, payload_units = 50, stops_max = 8,
+                storage_units = 100, process_per_hour = 50, max_stop_dwell_s = 90},
+        }"#).eval().unwrap();
+        let waste: Table = table.get("waste").unwrap();
+        assert!(ServicePrototype::from_lua(&table).is_err());
+        table.set("n_workers", 12).unwrap();
+        assert!(ServicePrototype::from_lua(&table).is_ok());
+        waste.set("storage_units", 99).unwrap();
+        assert!(ServicePrototype::from_lua(&table).is_err());
+        waste.set("storage_units", 100).unwrap();
+        waste.set("max_stop_dwell_s", 91).unwrap();
+        assert!(ServicePrototype::from_lua(&table).is_err());
+    }
 
     #[test]
     fn w3_water_reach_rejects_invalid_lua_overrides() {
