@@ -14,13 +14,10 @@ use crate::ParCommandBuffer;
 use crate::World;
 use flat_spatial::grid::GridHandle;
 use geom::{angle_lerpxy, Ray, Transform, Vec2, Vec3};
-use itertools::Either;
 use prototypes::{GameTime, DELTA, TICKS_PER_REALTIME_SECOND};
 use slotmapd::Key;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
-
-use super::traffic_neighbours::NeighbourIndex;
 
 const STOPPED_SPEED: f32 = 0.2;
 const STOPPED_BLOCK_DISTANCE: f32 = 1.5;
@@ -90,7 +87,7 @@ pub fn movement_cycles_at_cutoff(sim: &crate::Simulation) -> Vec<Vec<VehicleID>>
     let world = sim.world();
     // The simulation grid was last synchronized before itinerary movement.
     let mut grid = sim.read::<TransportGrid>().clone();
-    grid.refresh_admission_colliders(world);
+    grid.synchronize_snapshot(world);
     let transit = sim.read::<Transit>();
     let cutoff = crate::diagnostics::elapsed_tick(sim);
     let mut blockers = BTreeMap::new();
@@ -168,8 +165,6 @@ pub fn vehicle_decision_system(world: &mut World, resources: &mut Resources) {
     let map = &*resources.read::<Map>();
     let time = &*resources.read::<GameTime>();
     let grid = &*resources.read::<TransportGrid>();
-    let neighbours = NeighbourIndex::new(grid);
-    let neighbours = (!neighbours.is_empty()).then_some(&neighbours);
     let fleet = resources.read::<FireFleet>();
     let sweeps = fleet.has_sweeps();
     let timing = sweeps && resources.read::<FireWorkTiming>().enabled;
@@ -201,7 +196,6 @@ pub fn vehicle_decision_system(world: &mut World, resources: &mut Resources) {
                 map,
                 time,
                 grid,
-                neighbours,
                 id,
                 &mut entity.it,
                 &mut entity.trans,
@@ -212,11 +206,10 @@ pub fn vehicle_decision_system(world: &mut World, resources: &mut Resources) {
                 diagnostics.record_hold(id, traversal, tick, reason);
             }
         } else {
-            vehicle_decision_traced::<false>(
+            vehicle_decision(
                 map,
                 time,
                 grid,
-                neighbours,
                 id,
                 &mut entity.it,
                 &mut entity.trans,
@@ -242,14 +235,13 @@ pub fn vehicle_decision(
     vehicle: &mut Vehicle,
     collider: &Transporter,
 ) {
-    vehicle_decision_traced::<false>(map, time, cow, None, me, it, trans, kin, vehicle, collider);
+    vehicle_decision_traced::<false>(map, time, cow, me, it, trans, kin, vehicle, collider);
 }
 
 fn vehicle_decision_traced<const OBSERVE: bool>(
     map: &Map,
     time: &GameTime,
     grid: &TransportGrid,
-    index: Option<&NeighbourIndex<'_>>,
     id: VehicleID,
     it: &Itinerary,
     trans: &mut Transform,
@@ -262,20 +254,14 @@ fn vehicle_decision_traced<const OBSERVE: bool>(
         vehicle.state,
         VehicleState::Driving | VehicleState::Panicking(_) | VehicleState::ReturningToDepot { .. }
     ) {
-        let deceleration = vehicle.kind.deceleration();
-        let neighbours = || {
-            let danger_length = (own_state.speed.powi(2) / (2.0 * deceleration)).min(100.0);
-            let pos = trans.pos.xy();
-            let radius = 12.0 + danger_length;
-            match index {
-                Some(index) => Either::Left(index.query_around(pos, radius)),
-                None => Either::Right(grid.query_around(pos, radius)),
-            }
-            .map(|(handle, pos)| {
-                let state = grid.get(handle).expect("Handle not in transport grid").1;
-                (OBSERVE.then_some(handle), pos, state)
-            })
-        };
+        let danger_length =
+            (own_state.speed.powi(2) / (2.0 * vehicle.kind.deceleration())).min(100.0);
+        let neighbours =
+            grid.query_around(trans.pos.xy(), 12.0 + danger_length)
+                .map(|(handle, pos)| {
+                    let state = grid.get(handle).expect("Handle not in transport grid").1;
+                    (OBSERVE.then_some(handle), pos, state)
+                });
         calc_decision_traced(id, vehicle, map, time, trans, own_state, it, neighbours)
     } else {
         ((0.0, Vec3::ZERO), None)
@@ -524,12 +510,12 @@ pub fn calc_decision<'a>(
         trans,
         self_obj,
         it,
-        || neighs.map(|(pos, state)| (None, pos, state)),
+        neighs.map(|(pos, state)| (None, pos, state)),
     )
     .0
 }
 
-fn calc_decision_traced<'a, I>(
+fn calc_decision_traced<'a>(
     me: VehicleID,
     vehicle: &mut Vehicle,
     map: &Map,
@@ -537,11 +523,8 @@ fn calc_decision_traced<'a, I>(
     trans: &Transform,
     self_obj: &TransportState,
     it: &Itinerary,
-    neighs: impl FnOnce() -> I,
-) -> ((f32, Vec3), Option<QueueHoldReason>)
-where
-    I: Iterator<Item = (Option<GridHandle>, Vec2, &'a TransportState)>,
-{
+    neighs: impl Iterator<Item = (Option<GridHandle>, Vec2, &'a TransportState)>,
+) -> ((f32, Vec3), Option<QueueHoldReason>) {
     let default_return = ((0.0, trans.dir), Some(QueueHoldReason::Unknown));
     if vehicle.wait_time > 0.0 {
         vehicle.wait_time -= DELTA;
@@ -571,7 +554,7 @@ where
         trans,
         self_obj,
         it,
-        neighs(),
+        neighs,
         stopping_threshold.min(STOPPED_BLOCK_DISTANCE),
     );
 
