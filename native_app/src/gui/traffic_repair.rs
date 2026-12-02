@@ -157,29 +157,12 @@ struct CurbIntent {
 }
 
 impl CurbIntent {
-    fn between(road: &Road, live: &LanePattern, proposed: &LanePattern) -> Option<Self> {
-        let (old_parking, old_sidewalks) = live.curb_sides();
-        let (parking, sidewalks) = proposed.curb_sides();
-        if (parking, sidewalks) == (old_parking, old_sidewalks)
-            || live.with_curbs(parking, sidewalks).as_ref() != Some(proposed)
-        {
-            return None;
-        }
-        Some(Self {
-            src: road.src,
-            dst: road.dst,
-            parking: (old_parking != parking).then_some(parking),
-            sidewalks: (old_sidewalks != sidewalks).then_some(sidewalks),
-            one_way: !live.allows_curb_parking(RoadSides::Both),
-        })
-    }
-
-    fn request(
+    fn quote(
         self,
         sim: &Simulation,
         road: RoadID,
         expected: RoadEditStamp,
-    ) -> Result<RoadEditRequest, Rejection> {
+    ) -> Result<Quote, Rejection> {
         let map = sim.map();
         let segment = map.get(road).ok_or(Rejection::MissingReference)?;
         let live = segment.pattern(map.lanes());
@@ -191,21 +174,29 @@ impl CurbIntent {
                 sides
             }
         };
-        let mut parking = self.parking.map_or(parking, orient);
-        if self.one_way && !live.allows_curb_parking(parking) {
+        let parking = self.parking.map_or(parking, |requested| {
+            let sides = orient(requested);
             // An ordinary reversal can leave the stored endpoints in place.
             // Keep parking next to its driving lane after that lane changes sides.
-            parking = parking.mirrored();
-        }
+            if self.one_way && !live.allows_curb_parking(sides) {
+                sides.mirrored()
+            } else {
+                sides
+            }
+        });
         let sidewalks = self.sidewalks.map_or(sidewalks, orient);
         let proposed = live
             .with_curbs(parking, sidewalks)
             .ok_or(Rejection::InvalidRoadPattern)?;
-        Ok(RoadEditRequest::Upgrade {
+        let request = RoadEditRequest::Upgrade {
             road,
             expected,
             change: RoadUpgrade::Replace(proposed),
-        })
+        };
+        drop(map);
+        let mut quote = Quote::new(sim, request)?;
+        quote.curb_intent = Some(self);
+        Ok(quote)
     }
 }
 
@@ -241,7 +232,6 @@ impl Quote {
             _ => unreachable!("road edit preview corresponds to its request"),
         };
         let mut road_pattern = None;
-        let mut curb_intent = None;
         let summary = match &command {
             WorldCommand::MapUpgradeRoad { road, change, .. } => {
                 let map = sim.map();
@@ -253,10 +243,7 @@ impl Quote {
                         std::mem::swap(&mut reversed.lanes_forward, &mut reversed.lanes_backward);
                         (reversed, true)
                     }
-                    RoadUpgrade::Replace(pattern) => {
-                        curb_intent = CurbIntent::between(segment, &live, pattern);
-                        (pattern.clone(), false)
-                    }
+                    RoadUpgrade::Replace(pattern) => (pattern.clone(), false),
                 };
                 let curbs = curb_change_summary(&live, &pattern);
                 let summary = if reverse {
@@ -330,7 +317,7 @@ impl Quote {
             preview,
             summary,
             road_pattern,
-            curb_intent,
+            curb_intent: None,
         })
     }
 
@@ -411,11 +398,46 @@ impl TrafficRepairUi {
         target: EditTarget,
         request: Result<RoadEditRequest, Rejection>,
     ) {
+        self.set_quote(target, request.and_then(|request| Quote::new(sim, request)));
+    }
+
+    fn request_curbs(
+        &mut self,
+        sim: &Simulation,
+        road: &Road,
+        live: &LanePattern,
+        picked: (Option<RoadSides>, Option<RoadSides>),
+    ) {
+        // Carry over only explicitly chosen fields, using their current orientation.
+        let previous = self.quote.as_ref().and_then(|quote| {
+            let intent = quote.curb_intent?;
+            let (parking, sidewalks) = quote.road_pattern.as_ref()?.curb_sides();
+            Some((
+                intent.parking.map(|_| parking),
+                intent.sidewalks.map(|_| sidewalks),
+            ))
+        });
+        let (parking, sidewalks) = previous.unwrap_or_default();
+        let intent = CurbIntent {
+            src: road.src,
+            dst: road.dst,
+            parking: picked.0.or(parking),
+            sidewalks: picked.1.or(sidewalks),
+            one_way: !live.allows_curb_parking(RoadSides::Both),
+        };
+        let stamp = road_edit_stamp(sim, road.id, &mut PrepareBudget::for_preview(PREVIEW_WORK));
+        self.set_quote(
+            EditTarget::Road(road.id),
+            stamp.and_then(|stamp| intent.quote(sim, road.id, stamp)),
+        );
+    }
+
+    fn set_quote(&mut self, target: EditTarget, result: Result<Quote, Rejection>) {
         self.quote = None;
         self.selected_comparison.invalidate();
         self.receipt = None;
         self.error = None;
-        match request.and_then(|request| Quote::new(sim, request)) {
+        match result {
             Ok(quote) => self.quote = Some(quote),
             Err(reason) => {
                 self.error = Some((
@@ -426,9 +448,8 @@ impl TrafficRepairUi {
         }
     }
 
-    // A material change requires a fresh quote and a separate confirmation.
-    fn refresh_curb_quote(&mut self, sim: &Simulation) -> bool {
-        let Some(Quote {
+    fn refresh_curb_quote(&mut self, sim: &Simulation, revalidate: bool) -> bool {
+        let Some(previous @ Quote {
             command: WorldCommand::MapUpgradeRoad { road, expected, .. },
             curb_intent: Some(intent),
             ..
@@ -437,12 +458,18 @@ impl TrafficRepairUi {
             return false;
         };
         let current = road_edit_stamp(sim, *road, &mut PrepareBudget::for_preview(PREVIEW_WORK));
-        if current == Ok(*expected) {
+        if !revalidate && current == Ok(*expected) {
             return false;
         }
+        // Frontage and projected material can change while the target stamp stays equal.
         let target = EditTarget::Road(*road);
-        let request = current.and_then(|stamp| intent.request(sim, *road, stamp));
-        self.request(sim, target, request);
+        let fresh = current.and_then(|stamp| intent.quote(sim, *road, stamp));
+        if fresh.as_ref().is_ok_and(|quote| {
+            EditKey::of(&quote.command) == EditKey::of(&previous.command)
+        }) {
+            return false;
+        }
+        self.set_quote(target, fresh);
         true
     }
 
@@ -450,7 +477,7 @@ impl TrafficRepairUi {
         if self.pending.is_some() || !uiw.can_author() || !crate::session::world_interaction(uiw) {
             return;
         }
-        if self.refresh_curb_quote(sim) {
+        if self.refresh_curb_quote(sim, true) {
             return;
         }
         let Some(quote) = self.quote.take() else {
@@ -676,7 +703,7 @@ pub(crate) fn render_road(uiw: &UiWorld, sim: &Simulation, map: &Map, road: &Roa
     let target = EditTarget::Road(road.id);
     let mut state = uiw.write::<TrafficRepairUi>();
     state.select(Some(target));
-    let refreshed = state.refresh_curb_quote(sim);
+    let refreshed = state.refresh_curb_quote(sim, false);
     let lanes: Vec<_> = road
         .lanes_iter()
         .filter_map(|(lane, kind)| (kind == LaneKind::Driving).then_some(lane))
@@ -781,17 +808,7 @@ pub(crate) fn render_road(uiw: &UiWorld, sim: &Simulation, map: &Map, road: &Roa
                     },
                 );
                 if picked.0.is_some() || picked.1.is_some() {
-                    let next = pattern.with_curbs(
-                        picked.0.unwrap_or(parking),
-                        picked.1.unwrap_or(sidewalks),
-                    );
-                    if let Some(next) = next {
-                        state.request(
-                            sim,
-                            target,
-                            road_request(sim, road.id, RoadUpgrade::Replace(next)),
-                        );
-                    }
+                    state.request_curbs(sim, road, &pattern, picked);
                 }
             }
             minrow(6.0, || {
@@ -1606,12 +1623,10 @@ pub(crate) fn test_road_upgrade(sim: &Simulation) -> (RoadID, WorldCommand) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use simulation::map::RoadSides;
+    use geom::vec3;
+    use simulation::map::{LanePatternBuilder, MapProject};
 
     fn p11_one_way(parking: bool) -> (Simulation, RoadID) {
-        use geom::vec3;
-        use simulation::map::{LanePatternBuilder, MapProject};
-
         scenarios::ensure_repo_root_cwd();
         crate::init::init();
         let mut sim = Simulation::new_authored_flat(1, 6042).unwrap();
@@ -1628,26 +1643,142 @@ mod tests {
         (sim, road)
     }
 
+    fn p11_two_way() -> (Simulation, RoadID) {
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let mut sim = Simulation::new_authored_flat(1, 6042).unwrap();
+        sim.apply_commands([&WorldCommand::MapMakeConnection {
+            from: MapProject::ground(vec3(100.0, 180.0, 0.0)),
+            to: MapProject::ground(vec3(300.0, 180.0, 0.0)),
+            inter: None,
+            pat: LanePatternBuilder::new().build(),
+        }]);
+        let road = sim.map().roads().keys().next().unwrap();
+        (sim, road)
+    }
+
+    fn curb_request(
+        sim: &Simulation,
+        road: RoadID,
+        parking: RoadSides,
+        sidewalks: RoadSides,
+    ) -> Result<RoadEditRequest, Rejection> {
+        let pattern = {
+            let map = sim.map();
+            map.get(road)
+                .unwrap()
+                .pattern(map.lanes())
+                .with_curbs(parking, sidewalks)
+                .unwrap()
+        };
+        road_request(sim, road, RoadUpgrade::Replace(pattern))
+    }
+
+    fn pick_curbs(
+        state: &mut TrafficRepairUi,
+        sim: &Simulation,
+        road: RoadID,
+        parking: Option<RoadSides>,
+        sidewalks: Option<RoadSides>,
+    ) {
+        let map = sim.map();
+        let segment = map.get(road).unwrap();
+        state.request_curbs(
+            sim,
+            segment,
+            &segment.pattern(map.lanes()),
+            (parking, sidewalks),
+        );
+    }
+
+    #[test]
+    fn p11_road_options_requotes_frontage_changes_before_confirming() {
+        let (mut sim, road) = p11_two_way();
+        let uiw = UiWorld::with_defaults();
+        *uiw.write::<crate::session::SessionScreen>() = crate::session::SessionScreen::Playing;
+        let target = EditTarget::Road(road);
+        let mut state = uiw.write::<TrafficRepairUi>();
+        state.select(Some(target));
+        pick_curbs(&mut state, &sim, road, Some(RoadSides::Left), None);
+        let old = state.quote.as_ref().unwrap();
+        let key = EditKey::of(&old.command);
+        let WorldCommand::MapUpgradeRoad { expected, .. } = old.command else {
+            unreachable!();
+        };
+        let lot = sim.map().lots().keys().next().unwrap();
+        sim.apply_commands([&WorldCommand::MapBuildHouse(lot)]);
+        assert_eq!(sim.read::<CommandOutcomes>().accepted, [0]);
+        assert_eq!(
+            road_edit_stamp(&sim, road, &mut PrepareBudget::for_preview(PREVIEW_WORK)),
+            Ok(expected)
+        );
+        assert_eq!(
+            state.quote.as_ref().unwrap().command.preview(&sim).err(),
+            Some(Rejection::StaleRoadQuote)
+        );
+
+        state.confirm(&sim, &uiw);
+        assert!(
+            uiw.commands().as_ref().is_empty(),
+            "queued the stale curb quote"
+        );
+        let fresh = state.quote.as_ref().expect("a fresh curb quote");
+        assert_ne!(EditKey::of(&fresh.command), key);
+        let RoadEditPreview::Upgrade(preview) = &fresh.preview else {
+            unreachable!();
+        };
+        assert_eq!(preview.attached_buildings, 1);
+        state.confirm(&sim, &uiw);
+        let commands = std::mem::take(&mut *uiw.commands());
+        assert_eq!(commands.as_ref().len(), 1);
+        sim.apply_commands(commands.iter());
+        assert!(sim.read::<CommandOutcomes>().road_edit(0).unwrap().is_ok());
+    }
+
+    #[test]
+    fn p11_road_options_preserves_requested_masks_through_successive_refreshes() {
+        let (mut sim, road) = p11_two_way();
+        let target = EditTarget::Road(road);
+        let mut state = TrafficRepairUi::default();
+        state.select(Some(target));
+        pick_curbs(
+            &mut state,
+            &sim,
+            road,
+            Some(RoadSides::Right),
+            Some(RoadSides::Left),
+        );
+        for parking in [RoadSides::Right, RoadSides::None] {
+            let live = Quote::new(
+                &sim,
+                curb_request(&sim, road, parking, RoadSides::Both).unwrap(),
+            )
+            .unwrap();
+            sim.apply_commands([&live.command]);
+            assert!(sim.read::<CommandOutcomes>().road_edit(0).unwrap().is_ok());
+            assert!(state.refresh_curb_quote(&sim, false));
+        }
+        let fresh = state.quote.as_ref().expect("a fresh curb quote");
+        assert_eq!(
+            fresh.road_pattern.as_ref().unwrap().curb_sides(),
+            (RoadSides::Right, RoadSides::Left)
+        );
+    }
+
     #[test]
     fn p11_road_options_refreshes_a_curb_quote_after_live_reversal() {
         let (mut sim, road) = p11_one_way(false);
         let uiw = UiWorld::with_defaults();
         *uiw.write::<crate::session::SessionScreen>() = crate::session::SessionScreen::Playing;
         let target = EditTarget::Road(road);
-        let next = {
-            let map = sim.map();
-            map.get(road)
-                .unwrap()
-                .pattern(map.lanes())
-                .with_curbs(RoadSides::Right, RoadSides::Left)
-                .unwrap()
-        };
         let mut state = uiw.write::<TrafficRepairUi>();
         state.select(Some(target));
-        state.request(
+        pick_curbs(
+            &mut state,
             &sim,
-            target,
-            road_request(&sim, road, RoadUpgrade::Replace(next)),
+            road,
+            Some(RoadSides::Right),
+            Some(RoadSides::Left),
         );
         let old_key = EditKey::of(&state.quote.as_ref().unwrap().command);
         let reverse = Quote::new(

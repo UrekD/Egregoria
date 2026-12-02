@@ -4151,9 +4151,13 @@ impl WorldCommand {
             || links
                 .iter()
                 .any(|(_, _, _, pattern)| map.checks_rail_sweeps(pattern));
-        let mut water_work =
-            (shared_topology || map.needs_topology_preparation()).then(WaterTopologyWork::new);
-        if shared_topology {
+        let prepare_all_links = shared_topology || map.needs_topology_preparation();
+        let player_wide = !batch.authored_connections
+            && links.iter().any(|(_, _, _, pattern)| pattern.is_pedestrian_street());
+        // Wide links and optional shallow merges draw from the same allowance.
+        // Dry ordinary links can still use the fast path in a mixed batch.
+        let mut water_work = (prepare_all_links || player_wide).then(WaterTopologyWork::new);
+        if shared_topology || player_wide {
             if let Some(work) = &mut water_work {
                 work.remaining = batch.remaining;
             }
@@ -4175,7 +4179,9 @@ impl WorldCommand {
             );
         };
         for (index, &(from, to, interpoint, ref pat)) in links.iter().enumerate() {
-            let before_geometry = water_work.as_ref().map_or(0, |work| work.remaining);
+            let prepare_link = prepare_all_links || (player_wide && pat.is_pedestrian_street());
+            let mut link_work = water_work.as_mut().filter(|_| prepare_link);
+            let before_geometry = link_work.as_ref().map_or(0, |work| work.remaining);
             let mut resolve = |index: usize| {
                 let Some(project) = endpoints[index] else { return Ok(None) };
                 if let ProjectKind::Road(id) = project.kind {
@@ -4184,11 +4190,11 @@ impl WorldCommand {
                             id,
                             project.pos,
                             &splits,
-                            water_work.as_mut().map(|work| &mut work.remaining),
+                            link_work.as_deref_mut().map(|work| &mut work.remaining),
                         );
                     }
                 }
-                if let Some(work) = &mut water_work {
+                if let Some(work) = link_work.as_deref_mut() {
                     map.resolve_water_connection_endpoint(project, &mut work.remaining)
                 } else {
                     Ok(map.resolve_connection_endpoint(project))
@@ -4210,7 +4216,7 @@ impl WorldCommand {
                 record_link(index, Err(Rejection::InvalidConnection));
                 continue;
             }
-            let (profile_samples, prepared) = if let Some(work) = &mut water_work {
+            let (profile_samples, prepared) = if let Some(work) = link_work.as_deref_mut() {
                 match map.prepare_resolved_connection(fromproj, toproj, interpoint, pat, work) {
                     Ok(prepared) => prepared,
                     Err(error) => {
@@ -4228,7 +4234,7 @@ impl WorldCommand {
             if occupied_rail {
                 let rail = sim.read::<crate::map_dynamic::transit::RailTransit>();
                 let transit = sim.read::<crate::map_dynamic::Transit>();
-                let work = water_work.as_mut().unwrap();
+                let work = link_work.as_deref_mut().unwrap();
                 batch.remaining = work.remaining;
                 let result = rail
                     .check_occupied_egress(
@@ -4263,14 +4269,13 @@ impl WorldCommand {
                     continue;
                 }
             };
-            if let Some(work) = &mut water_work {
+            if let Some(work) = link_work.as_deref_mut() {
                 work.spend_profile_samples(profile_samples);
             }
             // Earlier links of the batch have not rebased the entrances yet: the copy of the
             // map carries them, and is rebased on the roads of every link so far.
             let (reach, rebase) = if parking_present {
-                let work = water_work
-                    .as_mut()
+                let work = link_work
                     .expect("parking edits share topology work");
                 let replay_work = before_geometry - work.remaining;
                 let reach = match map.retrim_reach([fromproj, toproj], &mut work.remaining) {
@@ -4437,7 +4442,7 @@ impl WorldCommand {
             .insert(index, ConnectionBatchOutcome { links, projects });
         let parking_rebase = stage.rebase;
         map.check_invariants();
-        if shared_topology {
+        if shared_topology || player_wide {
             if let Some(work) = water_work {
                 batch.remaining = work.remaining;
             }
@@ -4844,6 +4849,51 @@ fn road_preview_dry_single_connections_debit_the_same_batch_allowance() {
         Some(Rejection::WaterWorkLimit),
     );
     assert_eq!(sim.map().roads().len(), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn p11_wide_dry_batch_keeps_links_when_merge_work_runs_out() {
+    crate::tests::init_test_simulation();
+    let pattern = crate::map::SmallRoadPreset::PedestrianStreet.lane_pattern();
+    let projects = [100.0, 200.0, 300.0].map(|x| MapProject::ground(vec3(x, 180.0, 0.0)));
+    let links = [(0, 1, None, pattern.clone()), (1, 2, None, pattern.clone())];
+    let command = MapMakeMultipleConnections(projects.to_vec(), links.to_vec());
+    let cost = Government::connection_cost(projects[0].pos, projects[1].pos, &pattern).unwrap();
+    let apply = |work_limit, road_count| {
+        let mut sim = Simulation::new_authored_flat(1, 6042).unwrap();
+        let before = sim.read::<Government>().money;
+        assert!(!sim.map().land_ownership().is_tiled());
+        assert!(!sim.map().needs_topology_preparation());
+        let mut budget = PrepareBudget::for_preview(work_limit);
+        assert_eq!(
+            command.apply_in_batch(&mut sim, BudgetCategory::Construction, &mut budget),
+            None
+        );
+        let map = sim.map();
+        let outcomes = sim.read::<CommandOutcomes>();
+        let batch = outcomes.connection_batch(0).unwrap();
+        assert_eq!(
+            map.roads().len(),
+            road_count,
+            "optional merge changed the road count with {work_limit} work units"
+        );
+        let first = batch.links[0].as_ref().unwrap();
+        let second = batch.links[1].as_ref().unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(second.len(), 1);
+        assert!(map.get(first[0]).is_some());
+        assert!(map.get(second[0]).is_some());
+        assert!(batch.projects[0].is_some());
+        assert!(batch.projects[2].is_some());
+        assert_eq!(batch.projects[1].is_some(), road_count == 2);
+        assert_eq!(first != second, road_count == 2);
+        assert_eq!(before - sim.read::<Government>().money, cost + cost);
+        budget.remaining
+    };
+    // The tight allowance covers the two 100 m links but runs out during merge preparation.
+    assert_eq!(apply(40_000, 2), 0);
+    apply(MAX_WATER_BATCH_WORK, 1);
 }
 
 #[cfg(test)]
