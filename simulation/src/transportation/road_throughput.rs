@@ -14,12 +14,13 @@ pub enum RoadUserKind {
     Truck,
     Bus,
     Pedestrian,
+    Tram,
 }
 
 #[derive(Clone)]
 struct TickEntries {
     tick: u64,
-    counts: [u32; 4],
+    counts: [u32; 5],
 }
 
 /// Counts changes of road on reaching a travel lane, including departures
@@ -63,7 +64,7 @@ impl RoadThroughput {
         if entries.back().is_none_or(|latest| latest.tick != tick) {
             entries.push_back(TickEntries {
                 tick,
-                counts: [0; 4],
+                counts: [0; 5],
             });
         }
         let count = &mut entries.back_mut().unwrap().counts[kind as usize];
@@ -72,8 +73,26 @@ impl RoadThroughput {
 
     /// Entries in the last ten game minutes, in car, truck, bus and pedestrian order.
     pub fn recent(&self, road: RoadID, now: u64) -> [u32; 4] {
+        let [cars, trucks, buses, pedestrians, _] = self.recent_by_kind(road, now);
+        [cars, trucks, buses, pedestrians]
+    }
+
+    /// Entries in the last ten game minutes for one road user category.
+    pub fn recent_count(&self, road: RoadID, kind: RoadUserKind, now: u64) -> u32 {
         let window = window_start(now)..=now;
-        let mut totals = [0u32; 4];
+        self.entries
+            .get(&road)
+            .into_iter()
+            .flatten()
+            .filter(|entry| window.contains(&entry.tick))
+            .fold(0u32, |total, entry| {
+                total.saturating_add(entry.counts[kind as usize])
+            })
+    }
+
+    fn recent_by_kind(&self, road: RoadID, now: u64) -> [u32; 5] {
+        let window = window_start(now)..=now;
+        let mut totals = [0u32; 5];
         if let Some(entries) = self.entries.get(&road) {
             for entry in entries.iter().filter(|entry| window.contains(&entry.tick)) {
                 for (total, count) in totals.iter_mut().zip(entry.counts) {

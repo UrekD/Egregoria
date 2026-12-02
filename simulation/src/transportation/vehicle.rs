@@ -93,6 +93,15 @@ pub fn put_vehicle_in_transport_grid(sim: &Simulation, w: f32, trans: Transform)
 }
 
 impl VehicleKind {
+    /// Longitudinal length of the body. Legacy road users use the diameter of
+    /// their round collider for both dimensions.
+    pub fn body_length(self) -> f32 {
+        match self {
+            Self::Tram => 22.0,
+            _ => self.width(),
+        }
+    }
+
     pub fn width(self) -> f32 {
         match self {
             VehicleKind::Car => 4.5,
@@ -106,13 +115,15 @@ impl VehicleKind {
         match self {
             VehicleKind::Car => 3.0,
             VehicleKind::Truck => 2.5,
-            VehicleKind::Bus | VehicleKind::Tram => 2.0,
+            VehicleKind::Bus => 2.0,
+            VehicleKind::Tram => 1.1,
         }
     }
 
     pub fn deceleration(self) -> f32 {
         match self {
-            VehicleKind::Car | VehicleKind::Bus | VehicleKind::Truck | VehicleKind::Tram => 6.0,
+            VehicleKind::Car | VehicleKind::Bus | VehicleKind::Truck => 6.0,
+            VehicleKind::Tram => 2.4,
         }
     }
 
@@ -964,14 +975,13 @@ pub fn spawn_driving_vehicle(
     let vehicle = Vehicle::with_state(kind, VehicleState::Driving, tint, &mut rng);
     drop(rng);
 
-    let id = make_vehicle_entity(sim, trans, vehicle, Itinerary::NONE, true);
-    let collider = sim.world.vehicles[id].collider.unwrap();
-    sim.write::<TransportGrid>()
-        .get_mut(collider.0)
-        .unwrap()
-        .1
-        .height = trans.pos.z;
-    Some(id)
+    Some(make_vehicle_entity(
+        sim,
+        trans,
+        vehicle,
+        Itinerary::NONE,
+        true,
+    ))
 }
 
 pub(crate) fn spawn_fire_truck(sim: &mut Simulation, bay: Transform) -> VehicleID {
@@ -1009,8 +1019,17 @@ pub(crate) fn make_vehicle_entity(
         !matches!(vehicle.kind, VehicleKind::Tram),
         "tram vehicles are disabled"
     );
-    let w = vehicle.kind.width();
+    insert_vehicle_entity(sim, trans, vehicle, it, mk_collider)
+}
 
+fn insert_vehicle_entity(
+    sim: &mut Simulation,
+    trans: Transform,
+    vehicle: Vehicle,
+    it: Itinerary,
+    mk_collider: bool,
+) -> VehicleID {
+    let w = vehicle.kind.body_length();
     let mut collider = None;
     if mk_collider {
         collider = Some(put_vehicle_in_transport_grid(sim, w, trans));
@@ -1026,6 +1045,57 @@ pub(crate) fn make_vehicle_entity(
         sim.write::<ParkingManagement>().claim_vehicle(spot, id);
     }
     id
+}
+
+/// Whether a tram fits inside a platform window, expressed in metres along its berth lane.
+pub fn tram_berth_reached(
+    map: &Map,
+    itinerary: &Itinerary,
+    pose: Transform,
+    lane: LaneID,
+    direction: Vec3,
+    platform: std::ops::RangeInclusive<f32>,
+    length: f32,
+) -> bool {
+    use crate::map::{TraverseDirection, TraverseKind};
+
+    if !itinerary.get_travers().is_some_and(|step| {
+        step.kind == TraverseKind::Lane(lane) && step.dir == TraverseDirection::Forward
+    }) || !pose.pos.is_finite()
+        || !pose.dir.is_finite()
+        || !direction.is_finite()
+        || pose.dir.dot(direction) <= 0.0
+        || !length.is_finite()
+        || length <= 0.0
+    {
+        return false;
+    }
+    let Some(lane) = map.get(lane).filter(|lane| lane.kind == LaneKind::Tram) else {
+        return false;
+    };
+    if lane.points.len() < 2 {
+        return false;
+    }
+    let (point, segment) = lane.points.project_segment(pose.pos);
+    if !pose.pos.is_close(point, 0.25) {
+        return false;
+    }
+    let Some(start) = segment.checked_sub(1) else {
+        return false;
+    };
+    let offset = lane
+        .points
+        .segments()
+        .take(start)
+        .map(|edge| edge.src.distance(edge.dst))
+        .sum::<f32>()
+        + lane.points[start].distance(point);
+    let rear = offset - length * 0.5;
+    let front = offset + length * 0.5;
+    rear >= 0.0
+        && front <= lane.points.length()
+        && platform.contains(&rear)
+        && platform.contains(&front)
 }
 
 pub fn get_random_car_color(r: &mut RandProvider) -> Color {
@@ -1070,10 +1140,15 @@ impl Vehicle {
         tint: Color,
         rng: &mut RandProvider,
     ) -> Self {
+        let speed_multiplier = 0.95 + 0.1 * rng.next_f32();
         Self {
             ang_velocity: 0.0,
             wait_time: 0.0,
-            max_speed_multiplier: 0.95 + 0.1 * rng.next_f32(),
+            max_speed_multiplier: if matches!(kind, VehicleKind::Tram) {
+                1.0
+            } else {
+                speed_multiplier
+            },
             state,
             kind,
             tint,
@@ -2462,3 +2537,7 @@ mod pathpark_driveway {
         VehicleKind::Car.width() * 0.5
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/p8_tram_motion.rs"]
+mod p8_tram_motion;
