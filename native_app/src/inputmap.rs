@@ -1616,18 +1616,16 @@ mod info_view_projection_tests {
 
     #[test]
     fn p12_native_shallow_wet_projection_yields_before_lower_priority_pick() {
-        scenarios::ensure_repo_root_cwd();
-        crate::init::init();
-        let mut sim = simulation::Simulation::new_authored_flat(2, 41).unwrap();
-        sim.edit_water(simulation::map::WaterEdit::SetSeaLevel { level_dm: Some(50) }).unwrap();
-        let map = sim.map();
-        let ray = Ray3 { from: geom::vec3(16.0, 100.0, 9.0), dir: geom::vec3(1.0, 0.0, -0.02) };
-        let oracle = SurfaceHits::cast(map.environment(), ray);
+        let mut environment = Environment::new(2, 1);
+        let basin = geom::Polygon::centered_rect(geom::vec2(480.0, 128.0), 832.0, 128.0);
+        environment.fill_lake(&basin, -10, 4.0).unwrap();
+        let ray = Ray3::new(geom::vec3(80.0, 100.0, 1.0), geom::vec3(1.0, 0.0, -0.08));
+        let oracle = SurfaceHits::cast(&environment, ray);
         let mut provider = ShallowRayPages {
             ground_visits: 3,
             water_visits: 4,
-            ground: oracle.ground.unwrap(),
-            water: oracle.water.unwrap(),
+            ground: oracle.ground.expect("shallow ray must reach the lake bed"),
+            water: oracle.water.expect("shallow ray must cross the lake surface"),
         };
         let mut projection = SurfaceProjection::default();
         for _ in 0..6 {
