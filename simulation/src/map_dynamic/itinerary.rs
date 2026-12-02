@@ -1024,8 +1024,7 @@ impl Itinerary {
             let mut snap = 0.01;
             if let Some(admission) = &mut admission {
                 let tram = matches!(self.kind, ItineraryKind::Route(_, PathKind::Tram));
-                let check_trams = tram || !admission.tram_grants.is_empty();
-                let entry = if check_trams {
+                let entry = if tram {
                     crate::transportation::junction_admission::tram_entry_boundary
                 } else {
                     entry_boundary
@@ -1037,9 +1036,7 @@ impl Itinerary {
                         snap = 0.0;
                     }
                     if boundary.reached_by(dist_to_move) {
-                        let result = if check_trams && boundary.tram_holds(
-                            map, admission.tram_grants, admission.user.owner, tram,
-                        ) {
+                        let result = if tram && boundary.tram_holds(admission.tram_grants, admission.user.owner) {
                             Err(HoldReason::Conflict)
                         } else {
                             admission.frame.try_enter(
@@ -1907,7 +1904,7 @@ fn relocate_migrated_collider(
     }
 }
 
-fn distance_on_path(points: &PolyLine3, position: Vec3) -> f32 {
+pub(crate) fn distance_on_path(points: &PolyLine3, position: Vec3) -> f32 {
     let (point, segment) = points.project_segment(position);
     let Some(start) = segment.checked_sub(1) else {
         return 0.0;
@@ -2142,6 +2139,10 @@ fn update_itineraries<const DRIVEWAYS: bool>(
     // before any user's final itinerary movement.
     let mut junction_state = resources.write::<JunctionAdmission>();
     let tram_overlay = resources.read::<crate::map_dynamic::transit::TramTransit>();
+    let tram_sweeps: Vec<_> = tram_overlay.grants.sweeps(map).collect();
+    let needs_tram_egress = |pos| tram_sweeps.iter().any(|(_, _, sweep)| {
+        sweep.overlaps(pos, crate::transportation::tram_grant::pedestrian_body())
+    });
     let fleet = resources.read::<crate::souls::service_dispatch::FireFleet>();
     let sweeps = fleet.has_sweeps();
     use crate::souls::service_dispatch::FireWorkTiming;
@@ -2218,8 +2219,19 @@ fn update_itineraries<const DRIVEWAYS: bool>(
             held: &mut driveway_held,
         });
         let sweep_owner = if sweeps { user } else { None };
-        let move_on = (sweep_owner.is_some() || truck.is_some()).then_some(
+        let tram_user = user.filter(|_| !tram_sweeps.is_empty());
+        let mut tram_held = false;
+        let move_on = (sweep_owner.is_some() || truck.is_some() || tram_user.is_some()).then_some(
             |traversal: Option<&Traversable>, from, to| {
+                if let Some(user) = tram_user {
+                    if tram_sweeps.iter().any(|(id, state, sweep)| {
+                        user.owner != EntryOwner::Vehicle(*id)
+                            && sweep.blocks_step(*state, from, to, user.half_extent)
+                    }) {
+                        tram_held = true;
+                        return false;
+                    }
+                }
                 if let Some(user) = sweep_owner {
                     let start = timing.then(std::time::Instant::now);
                     let clear = fleet.sweep_allows(user.owner, from, to, user.half_extent);
@@ -2249,11 +2261,11 @@ fn update_itineraries<const DRIVEWAYS: bool>(
             },
             record,
             admission.as_mut(),
-            sweep_owner.is_some(),
+            sweep_owner.is_some() || tram_user.is_some(),
             move_on,
             driveway,
         );
-        if DRIVEWAYS && driveway_held {
+        if tram_held || (DRIVEWAYS && driveway_held) {
             return (Some(HoldReason::Conflict), None, None);
         }
         admission.map_or((None, None, None), |guard| {
@@ -2273,7 +2285,8 @@ fn update_itineraries<const DRIVEWAYS: bool>(
             && human.collider.is_some()
             && human.it.needs_clearance_check(tick, has_route_step)
             && !checked
-            && (human.it.is_pedestrian_egress() || needs_local_recovery(map, position))
+            && (human.it.is_pedestrian_egress() || needs_local_recovery(map, position)
+                || needs_tram_egress(position))
         {
             human.speed.0 = 0.0;
             if remaining_egress_checks == 0 {
@@ -2308,7 +2321,8 @@ fn update_itineraries<const DRIVEWAYS: bool>(
                 // final pose before releasing an obstruction at a ruled junction.
                 if !clearing
                     && (!checked || position != human.trans.pos)
-                    && needs_local_recovery(map, human.trans.pos)
+                    && (needs_local_recovery(map, human.trans.pos)
+                        || needs_tram_egress(human.trans.pos))
                 {
                     human.speed.0 = 0.0;
                     if remaining_egress_checks == 0 {

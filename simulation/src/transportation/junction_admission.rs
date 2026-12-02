@@ -346,17 +346,14 @@ pub(crate) struct EntryBoundary {
 impl EntryBoundary {
     pub(crate) fn tram_holds(
         &self,
-        map: &Map,
         grants: &super::tram_grant::TramGrants,
         owner: EntryOwner,
-        tram: bool,
     ) -> bool {
         let vehicle = match owner {
             EntryOwner::Vehicle(id) => Some(id),
             EntryOwner::Human(_) => None,
         };
-        (tram || !self.overlaps)
-            && grants.hold_entry(map, vehicle, tram, self.crossing.turn)
+        !grants.admits_tram(vehicle, self.crossing.turn)
     }
 
     pub(crate) fn reached_by(&self, travel: f32) -> bool {

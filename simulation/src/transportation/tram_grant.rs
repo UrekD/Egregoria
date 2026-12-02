@@ -1,19 +1,18 @@
 use std::collections::BTreeMap;
 
-use geom::{Vec2, Vec3};
+use geom::{Intersect, Segment, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::map::{Map, TrafficBehavior, TraverseKind, TurnID, TurnKind};
+use crate::map_dynamic::distance_on_path;
 use crate::map_dynamic::transit::{elapsed_ticks, TramTransit};
 use crate::utils::resources::Resources;
 use crate::world::VehicleID;
 use crate::World;
 use prototypes::GameTime;
 
-use super::tram_footprint::Footprint;
-use super::{
-    footprint, footprints_overlap, TransportGrid, TransportState, Transporter, VehicleKind,
-};
+use super::tram_footprint::{Footprint, TurnPath, TRAM_HALF_WIDTH};
+use super::{footprints_overlap, TransportGrid, Transporter, VehicleKind};
 
 pub(crate) const PENDING_MAX_TICKS: u64 = 1_500;
 const COOLDOWN_TICKS: u64 = 100;
@@ -21,7 +20,6 @@ pub(crate) const CLEAR_MARGIN: f32 = 0.5;
 const MAX_SWEEP_CANDIDATES: usize = 256;
 const MAX_SWEEP_SAMPLES: usize = 2_048;
 const SAMPLE_STEP: f32 = 0.5;
-const ENTRY_ZONE: f32 = 12.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum ClaimState {
@@ -56,25 +54,29 @@ impl TramGrants {
         self.cooldown.remove(&tram);
     }
 
+    #[cfg(test)]
     pub(crate) fn blocks(&self, map: &Map, owner: Option<VehicleID>, turn: TurnID) -> bool {
-        self.claims
-            .iter()
-            .any(|(&id, claim)| Some(id) != owner && movements_conflict(map, claim.turn, turn))
+        self.sweeps(map)
+            .any(|(id, _, sweep)| Some(id) != owner && sweep.meets_turn(map, turn))
     }
 
-    pub(crate) fn hold_entry(
-        &self,
-        map: &Map,
-        owner: Option<VehicleID>,
-        tram: bool,
-        turn: TurnID,
-    ) -> bool {
-        if tram {
-            return owner
-                .and_then(|id| self.claim(id))
-                .is_none_or(|claim| claim.turn != turn || claim.state != ClaimState::Active);
-        }
-        self.blocks(map, owner, turn)
+    pub(crate) fn admits_tram(&self, tram: Option<VehicleID>, turn: TurnID) -> bool {
+        tram.and_then(|id| self.claim(id))
+            .is_some_and(|claim| claim.turn == turn && claim.state == ClaimState::Active)
+    }
+
+    pub(crate) fn sweeps<'a>(
+        &'a self,
+        map: &'a Map,
+    ) -> impl Iterator<Item = (VehicleID, ClaimState, Sweep)> + 'a {
+        self.claims.iter().map(|(&id, claim)| {
+            (
+                id,
+                claim.state,
+                Sweep::new(map, claim.turn, VehicleKind::Tram.width())
+                    .unwrap_or_else(Sweep::unavailable),
+            )
+        })
     }
 
     pub(crate) fn request(
@@ -90,7 +92,11 @@ impl TramGrants {
         }
         self.cooldown.remove(&tram);
         if self.claim(tram).is_none() {
-            if self.blocks(map, Some(tram), turn) {
+            if self
+                .claims
+                .values()
+                .any(|claim| tram_movements_conflict(map, claim.turn, turn))
+            {
                 return;
             }
             self.claims.insert(
@@ -104,11 +110,11 @@ impl TramGrants {
         }
         let claim = self.claims.get_mut(&tram).unwrap();
         if claim.state == ClaimState::Pending {
-            if tick - claim.since >= PENDING_MAX_TICKS {
+            if ready() {
+                claim.state = ClaimState::Active;
+            } else if tick - claim.since >= PENDING_MAX_TICKS {
                 self.claims.remove(&tram);
                 self.cooldown.insert(tram, tick + COOLDOWN_TICKS);
-            } else if ready() {
-                claim.state = ClaimState::Active;
             }
         }
     }
@@ -129,149 +135,170 @@ impl TramGrants {
     }
 }
 
-/// Body poses sampled from the approach mouth, through the turn and into the exit.
+/// The area occupied from the head reaching the junction through measured tail clearance.
 pub(crate) struct Sweep {
     poses: Vec<(Vec3, Footprint)>,
     min: Vec2,
     max: Vec2,
-    entry_z: f32,
+    reach: f32,
 }
 
 impl Sweep {
     pub(crate) fn new(map: &Map, id: TurnID, length: f32) -> Option<Self> {
-        let turn = map.get(id.parent)?.find_turn(id)?;
-        let approach = &map.get(id.src)?.points;
-        let exit = &map.get(id.dst)?.points;
+        let path = TurnPath::new(map, id)?;
         let half = length * 0.5;
-        let mut poses = Vec::new();
-        for (path, start, end) in [
-            (
-                approach,
-                (approach.length() - half).max(0.0),
-                approach.length(),
-            ),
-            (&turn.points, 0.0, turn.points.length()),
-            (exit, 0.0, (half + CLEAR_MARGIN).min(exit.length())),
-        ] {
-            let steps = ((end - start) / SAMPLE_STEP).ceil() as usize;
-            if steps > MAX_SWEEP_SAMPLES.saturating_sub(poses.len()) {
-                return None;
-            }
-            for step in 0..=steps {
-                let (point, dir) =
-                    path.point_dir_along((start + step as f32 * SAMPLE_STEP).min(end));
-                let body = footprint(&TransportState {
-                    dir: dir.xy(),
-                    radius: half,
-                    ..Default::default()
-                });
-                poses.push((point, body));
-            }
+        let start = -half;
+        let end = path.turn_length() + half + super::junction_admission::GAP;
+        let steps = ((end - start) / SAMPLE_STEP).ceil() as usize;
+        if steps >= MAX_SWEEP_SAMPLES {
+            return None;
         }
-        let reach = poses.first()?.1.bound();
-        let entry_z = approach.last().z;
+        let poses: Vec<_> = (0..=steps)
+            .map(|step| {
+                let progress = (start + step as f32 * SAMPLE_STEP).min(end);
+                (path.point(progress), path.body(progress, half))
+            })
+            .collect();
+        let reach = half + TRAM_HALF_WIDTH;
         let min = poses.iter().map(|(pos, _)| pos.xy()).reduce(Vec2::min)? - Vec2::splat(reach);
         let max = poses.iter().map(|(pos, _)| pos.xy()).reduce(Vec2::max)? + Vec2::splat(reach);
         Some(Self {
             poses,
             min,
             max,
-            entry_z,
+            reach,
         })
+    }
+
+    fn unavailable() -> Self {
+        Self {
+            poses: Vec::new(),
+            min: Vec2::ZERO,
+            max: Vec2::ZERO,
+            reach: 0.0,
+        }
+    }
+
+    fn disjoint(&self, min: Vec2, max: Vec2) -> bool {
+        max.x < self.min.x || max.y < self.min.y || min.x > self.max.x || min.y > self.max.y
     }
 
     pub(crate) fn overlaps(&self, pos: Vec3, body: Footprint) -> bool {
-        self.poses.iter().any(|&(point, tram)| {
-            (pos.z - point.z).abs() <= 5.0
-                && footprints_overlap((pos.xy(), body), (point.xy(), tram))
-        })
+        let radius = body.bound();
+        let extent = Vec2::splat(radius);
+        self.poses.is_empty()
+            || (!self.disjoint(pos.xy() - extent, pos.xy() + extent)
+                && self.poses.iter().any(|&(point, tram)| {
+                    (pos.z - point.z).abs() <= 5.0
+                        && point.xy().is_close(pos.xy(), radius + self.reach)
+                        && footprints_overlap((pos.xy(), body), (point.xy(), tram))
+                }))
     }
 
-    fn meets_turn(&self, map: &Map, id: TurnID) -> bool {
-        let Some(turn) = map
-            .get(id.parent)
-            .and_then(|junction| junction.find_turn(id))
-        else {
-            return true;
-        };
-        let steps = (turn.points.length() / SAMPLE_STEP).ceil() as usize;
-        if steps > MAX_SWEEP_SAMPLES {
+    pub(crate) fn blocks_step(&self, state: ClaimState, from: Vec3, to: Vec3, radius: f32) -> bool {
+        // Pending claims close ingress while letting existing occupants drain.
+        if state == ClaimState::Pending && self.overlaps(from, Footprint::Disc(radius)) {
+            return false;
+        }
+        let extent = Vec2::splat(radius);
+        let min = from.xy().min(to.xy()) - extent;
+        let max = from.xy().max(to.xy()) + extent;
+        if self.poses.is_empty() {
             return true;
         }
-        let half = if matches!(turn.kind, TurnKind::Crosswalk | TurnKind::WalkingCorner) {
-            0.3
-        } else {
-            2.25
-        };
-        (0..=steps).any(|i| {
-            self.overlaps(
-                turn.points.point_along(i as f32 * SAMPLE_STEP),
-                Footprint::Disc(half),
-            )
+        if self.disjoint(min, max) {
+            return false;
+        }
+        let step = Segment::new(from.xy(), to.xy());
+        self.poses.iter().any(|&(point, body)| {
+            if point.z + 5.0 < from.z.min(to.z)
+                || point.z - 5.0 > from.z.max(to.z)
+                || !step
+                    .project(point.xy())
+                    .is_close(point.xy(), radius + self.reach)
+            {
+                return false;
+            }
+            body.sections(point.xy()).unwrap().iter().any(|section| {
+                section.is_close(from.xy(), radius)
+                    || section.is_close(to.xy(), radius)
+                    || section.intersects(&step)
+                    || section
+                        .segments()
+                        .iter()
+                        .any(|edge| step.project(edge.src).is_close(edge.src, radius))
+            })
         })
     }
 
-    pub(crate) fn occupied(
-        &self,
-        map: &Map,
-        id: TurnID,
-        grid: &TransportGrid,
-        ignore: Option<Transporter>,
-        zone: f32,
-    ) -> bool {
-        let candidate_reach = Vec2::splat(grid.max_radius() + zone);
-        let entries = map.intersections()[id.parent]
-            .turns()
-            .filter(|turn| turn.id != id && self.meets_turn(map, turn.id))
-            .filter_map(|turn| map.get(turn.id.src))
-            .map(|lane| {
-                let end = lane.points.last();
-                let start = lane
-                    .points
-                    .point_along((lane.points.length() - zone).max(0.0));
-                geom::Segment::new(start.xy(), end.xy())
-            })
-            .collect::<Vec<_>>();
-        let mut candidates = 0;
-        for (handle, xy) in grid.query_aabb(self.min - candidate_reach, self.max + candidate_reach)
+    pub(crate) fn occupied(&self, grid: &TransportGrid, ignore: Option<Transporter>) -> bool {
+        let reach = Vec2::splat(grid.max_radius());
+        for (index, (handle, xy)) in grid
+            .query_aabb(self.min - reach, self.max + reach)
+            .enumerate()
         {
+            if index >= MAX_SWEEP_CANDIDATES {
+                return true;
+            }
             if ignore.is_some_and(|own| handle == own.0) {
                 continue;
             }
-            candidates += 1;
-            if candidates > MAX_SWEEP_CANDIDATES {
-                return true;
-            }
-            let Some((_, state)) = grid.get(handle) else {
-                continue;
-            };
-            let pos = xy.z(state.height);
-            let body = footprint(state);
-            if self.overlaps(pos, body) {
-                return true;
-            }
-            if zone > 0.0
-                && (state.height - self.entry_z).abs() <= 5.0
-                && entries
-                    .iter()
-                    .any(|entry| entry.project(xy).is_close(xy, body.bound()))
-            {
-                return true;
+            if let Some((_, state)) = grid.get(handle) {
+                if self.overlaps(xy.z(state.height), grid.body(handle, state)) {
+                    return true;
+                }
             }
         }
         false
     }
+
+    #[cfg(test)]
+    fn meets_turn(&self, map: &Map, id: TurnID) -> bool {
+        let Some(turn) = map.get(id.parent).and_then(|joint| joint.find_turn(id)) else {
+            return true;
+        };
+        let steps = (turn.points.length() / SAMPLE_STEP).ceil() as usize;
+        let radius = if matches!(turn.kind, TurnKind::Crosswalk | TurnKind::WalkingCorner) {
+            0.3
+        } else {
+            VehicleKind::Car.width() * 0.5
+        };
+        steps >= MAX_SWEEP_SAMPLES
+            || (0..=steps).any(|i| {
+                self.overlaps(
+                    turn.points.point_along(i as f32 * SAMPLE_STEP),
+                    Footprint::Disc(radius),
+                )
+            })
+    }
 }
 
-fn movements_conflict(map: &Map, a: TurnID, b: TurnID) -> bool {
-    if a.parent != b.parent {
-        return false;
-    }
+fn tram_movements_conflict(map: &Map, a: TurnID, b: TurnID) -> bool {
     if a == b || a.dst == b.dst {
         return true;
     }
     let length = VehicleKind::Tram.width();
-    Sweep::new(map, a, length).is_none_or(|sweep| sweep.meets_turn(map, b))
+    let (Some(a), Some(b)) = (Sweep::new(map, a, length), Sweep::new(map, b, length)) else {
+        return true;
+    };
+    !a.disjoint(b.min, b.max) && b.poses.iter().any(|&(pos, body)| a.overlaps(pos, body))
+}
+
+pub(crate) fn pedestrian_body() -> Footprint {
+    Footprint::Disc(0.3)
+}
+
+pub(super) fn placement_clear(resources: &Resources, position: Vec3, body: Footprint) -> bool {
+    let tram = resources.read::<TramTransit>();
+    if tram.grants.is_empty() {
+        return true;
+    }
+    let map = resources.read::<Map>();
+    let blocked = tram
+        .grants
+        .sweeps(&map)
+        .any(|(_, _, sweep)| sweep.overlaps(position, body));
+    !blocked
 }
 
 pub(crate) fn approaching_turn(it: &crate::map_dynamic::Itinerary) -> Option<TurnID> {
@@ -288,15 +315,7 @@ pub(crate) fn tail_clear(map: &Map, turn: TurnID, center: Vec3, length: f32) -> 
     if lane.points.len() < 2 {
         return false;
     }
-    let (point, segment) = lane.points.project_segment(center);
-    lane.points
-        .segments()
-        .take(segment.saturating_sub(1))
-        .map(|segment| segment.vec().mag())
-        .sum::<f32>()
-        + lane.points[segment.saturating_sub(1)].distance(point)
-        - length * 0.5
-        >= CLEAR_MARGIN
+    distance_on_path(&lane.points, center) - length * 0.5 >= CLEAR_MARGIN
 }
 
 pub(crate) fn tram_grant_update(world: &mut World, resources: &mut Resources) {
@@ -360,7 +379,7 @@ pub(crate) fn tram_grant_update(world: &mut World, resources: &mut Resources) {
                 turn,
                 length * 0.5,
             ) && Sweep::new(&map, turn, length)
-                .is_some_and(|sweep| !sweep.occupied(&map, turn, &grid, tram.collider, ENTRY_ZONE))
+                .is_some_and(|sweep| !sweep.occupied(&grid, tram.collider))
         });
     }
 }

@@ -26,8 +26,9 @@ pub use road_throughput::{RoadThroughput, RoadUserKind};
 pub mod testing_vehicles;
 pub mod traffic_metrics;
 pub(crate) mod tram_grant;
-mod tram_footprint;
+pub(crate) mod tram_footprint;
 pub(crate) use tram_footprint::{footprint, footprints_overlap};
+use tram_footprint::{footprint_on_route, Footprint};
 pub mod train;
 mod vehicle;
 
@@ -111,6 +112,8 @@ pub struct TransportGrid {
     pending_positions: bool,
     #[serde(skip)]
     trams: usize,
+    #[serde(skip)]
+    tram_bodies: FastMap<GridHandle, Footprint>,
 }
 
 fn positions_may_be_pending() -> bool {
@@ -170,6 +173,7 @@ impl Clone for TransportGrid {
             explicit_traversal_watch: self.explicit_traversal_watch,
             pending_positions: self.pending_positions,
             trams: self.trams,
+            tram_bodies: self.tram_bodies.clone(),
         }
     }
 }
@@ -184,6 +188,7 @@ impl TransportGrid {
             explicit_traversal_watch: false,
             pending_positions: false,
             trams: 0,
+            tram_bodies: FastMap::default(),
         }
     }
 
@@ -200,15 +205,43 @@ impl TransportGrid {
         self.grid.insert(pos, state)
     }
 
-    pub(crate) fn restore_tram_count(&mut self, world: &World) {
-        self.trams = world.vehicles.values()
-            .filter(|vehicle| vehicle.collider.is_some() && matches!(vehicle.vehicle.kind, VehicleKind::Tram))
-            .count();
+    pub(crate) fn restore_tram_bodies(
+        &mut self,
+        world: &World,
+        map: &Map,
+        grants: &tram_grant::TramGrants,
+    ) {
+        self.tram_bodies.clear();
+        for (id, vehicle) in world.vehicles.iter() {
+            if !matches!(vehicle.vehicle.kind, VehicleKind::Tram) {
+                continue;
+            }
+            if let Some(collider) = vehicle.collider {
+                let Some((_, state)) = self.grid.get(collider.0) else {
+                    continue;
+                };
+                let claimed = grants.claim(id).map(|claim| claim.turn);
+                let body = footprint_on_route(map, &vehicle.it, vehicle.trans.pos, state, claimed);
+                self.tram_bodies.insert(collider.0, body);
+            }
+        }
+        self.trams = self.tram_bodies.len();
+    }
+
+    pub(super) fn set_tram_body(&mut self, handle: GridHandle, body: Footprint) {
+        self.tram_bodies.insert(handle, body);
+    }
+
+    pub(super) fn body(&self, handle: GridHandle, state: &TransportState) -> Footprint {
+        if state.radius <= tram_footprint::BUS_RADIUS {
+            return Footprint::Disc(state.radius);
+        }
+        self.tram_bodies.get(&handle).copied().unwrap_or_else(|| footprint(state))
     }
 
     pub fn max_radius(&self) -> f32 {
         if self.trams != 0 {
-            (VehicleKind::Tram.width() * 0.5).hypot(tram_footprint::TRAM_HALF_WIDTH)
+            VehicleKind::Tram.width() * 0.5 + tram_footprint::TRAM_HALF_WIDTH
         } else {
             tram_footprint::BUS_RADIUS
         }
@@ -233,6 +266,7 @@ impl TransportGrid {
 
     pub fn remove(&mut self, handle: GridHandle) -> Option<TransportState> {
         self.forget_collider(handle);
+        self.tram_bodies.remove(&handle);
         let state = self.grid.remove(handle)?;
         self.trams = self.trams.saturating_sub(usize::from(state.radius > tram_footprint::BUS_RADIUS));
         Some(state)
@@ -240,6 +274,7 @@ impl TransportGrid {
 
     pub fn remove_maintain(&mut self, handle: GridHandle) -> Option<TransportState> {
         self.forget_collider(handle);
+        self.tram_bodies.remove(&handle);
         let state = self.grid.remove_maintain(handle)?;
         self.trams = self.trams.saturating_sub(usize::from(state.radius > tram_footprint::BUS_RADIUS));
         Some(state)
@@ -377,21 +412,29 @@ impl TransportGrid {
 
     pub(crate) fn refresh_admission_colliders(&mut self, world: &World) {
         if self.humans.refresh || self.vehicles.refresh || self.pending_positions {
-            self.synchronize_owners(world);
+            self.synchronize_owners(world, None);
             self.maintain_deterministic();
         }
     }
 
-    fn synchronize_owners(&mut self, world: &World) {
+    fn synchronize_owners(
+        &mut self,
+        world: &World,
+        tram_geometry: Option<(&Map, &tram_grant::TramGrants)>,
+    ) {
         let Self {
             grid,
             humans,
             vehicles,
             pending_positions,
             trams,
+            tram_bodies,
             ..
         } = self;
         *trams = 0;
+        if tram_geometry.is_some() {
+            tram_bodies.clear();
+        }
         vehicles.refresh_from(
             world
                 .vehicles
@@ -411,7 +454,7 @@ impl TransportGrid {
                 vehicles.by_handle.remove(&coll.0);
                 return false;
             };
-            *trams += usize::from(matches!(v.vehicle.kind, VehicleKind::Tram));
+            let tram = matches!(v.vehicle.kind, VehicleKind::Tram);
             synchronize_collider(
                 grid,
                 coll,
@@ -420,6 +463,15 @@ impl TransportGrid {
                 Some(v.vehicle.flag),
                 *pending_positions,
             );
+            if tram {
+                *trams += 1;
+                if let Some((map, grants)) = tram_geometry {
+                    let state = grid.get(coll.0).unwrap().1;
+                    let turn = grants.claim(id).map(|claim| claim.turn);
+                    let body = footprint_on_route(map, &v.it, v.trans.pos, state, turn);
+                    tram_bodies.insert(coll.0, body);
+                }
+            }
             true
         });
         humans.entries.retain(|&(id, coll)| {
@@ -550,8 +602,12 @@ pub fn transport_grid_synchronize(world: &mut World, resources: &mut Resources) 
     profiling::scope!("physics::transport_grid_synchronize");
     let mut transport_grid = resources.write::<TransportGrid>();
 
+    let tram_geometry = (transport_grid.trams != 0).then(|| {
+        (resources.read::<Map>(), resources.read::<crate::map_dynamic::transit::TramTransit>())
+    });
+    let tram_geometry = tram_geometry.as_ref().map(|(map, tram)| (&**map, &tram.grants));
     let freshly_indexed = transport_grid.humans.refresh && transport_grid.vehicles.refresh;
-    transport_grid.synchronize_owners(world);
+    transport_grid.synchronize_owners(world, tram_geometry);
     // Replacing a world can reassign existing handles without an insert. After
     // pruning, every unaccounted handle may have an owner in the new world.
     if !freshly_indexed
@@ -560,7 +616,7 @@ pub fn transport_grid_synchronize(world: &mut World, resources: &mut Resources) 
     {
         transport_grid.humans.refresh = true;
         transport_grid.vehicles.refresh = true;
-        transport_grid.synchronize_owners(world);
+        transport_grid.synchronize_owners(world, tram_geometry);
     }
 
     transport_grid.maintain_deterministic();

@@ -2566,7 +2566,11 @@ impl SimulationDeser {
         sim.write::<ParkingManagement>()
             .restore_vehicle_claims(&sim.world);
         sim.world.reconcile_derived("after resource decode");
-        sim.write::<crate::transportation::TransportGrid>().restore_tram_count(&sim.world);
+        sim.write::<crate::transportation::TransportGrid>().restore_tram_bodies(
+            &sim.world,
+            &sim.map(),
+            &sim.read::<transit::TramTransit>().grants,
+        );
 
         log::info!(
             "took {}s to deserialize in total",

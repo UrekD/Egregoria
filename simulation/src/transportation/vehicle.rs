@@ -168,9 +168,14 @@ pub fn unpark(sim: &mut Simulation, vehicle: VehicleID) {
     if sim.read::<DrivewayTraffic>().owns(vehicle) {
         return;
     }
-    let v = unwrap_ret!(sim.world.vehicles.get_mut(vehicle));
+    let v = unwrap_ret!(sim.world.vehicles.get(vehicle));
     let w = v.vehicle.kind.width();
     let trans = v.trans;
+    let state = TransportState { radius: w * 0.5, dir: trans.dir.xy(), ..Default::default() };
+    if !super::tram_grant::placement_clear(&sim.resources, trans.pos, super::footprint(&state)) {
+        return;
+    }
+    let v = &mut sim.world.vehicles[vehicle];
 
     match std::mem::replace(&mut v.vehicle.state, VehicleState::Driving) {
         VehicleState::Parked(spot) => sim.write::<ParkingManagement>().free(spot),
@@ -918,7 +923,16 @@ pub fn spawn_parked_vehicle_with_spot(
 pub fn spawn_driving_vehicle(
     sim: &mut Simulation,
     kind: VehicleKind,
+    trans: Transform,
+) -> Option<VehicleID> {
+    spawn_driving_vehicle_on_route(sim, kind, trans, Itinerary::NONE)
+}
+
+pub(crate) fn spawn_driving_vehicle_on_route(
+    sim: &mut Simulation,
+    kind: VehicleKind,
     mut trans: Transform,
+    itinerary: Itinerary,
 ) -> Option<VehicleID> {
     let length_sq = trans.dir.mag2();
     if !trans.pos.is_finite() || !length_sq.is_finite() || trans.dir.xy().mag2() < f32::EPSILON {
@@ -926,15 +940,22 @@ pub fn spawn_driving_vehicle(
     }
     trans.dir /= length_sq.sqrt();
 
-    let radius = kind.width() * 0.5;
+    let state = TransportState {
+        radius: kind.width() * 0.5,
+        dir: trans.dir.xy(),
+        ..Default::default()
+    };
+    let body = if matches!(kind, VehicleKind::Tram) {
+        super::footprint_on_route(&sim.map(), &itinerary, trans.pos, &state, None)
+    } else {
+        super::footprint(&state)
+    };
+    if !super::tram_grant::placement_clear(&sim.resources, trans.pos, body) {
+        return None;
+    }
     {
         let grid = sim.read::<TransportGrid>();
         let center = trans.pos.xy();
-        let body = super::footprint(&TransportState {
-            radius,
-            dir: trans.dir.xy(),
-            ..Default::default()
-        });
         let extent = Vec2::splat(body.bound() + grid.max_radius());
         if grid
             .query_aabb(center - extent, center + extent)
@@ -942,7 +963,7 @@ pub fn spawn_driving_vehicle(
                 grid.get(id).is_some_and(|(_, other)| {
                     other.group == TransportationGroup::Vehicles
                         && (trans.pos.z - other.height).abs() <= 5.0
-                        && super::footprints_overlap((center, body), (pos, super::footprint(other)))
+                        && super::footprints_overlap((center, body), (pos, grid.body(id, other)))
                 })
             })
         {
@@ -961,10 +982,13 @@ pub fn spawn_driving_vehicle(
     }
     drop(rng);
 
-    let id = make_vehicle_entity(sim, trans, vehicle, Itinerary::NONE, true);
+    let id = make_vehicle_entity(sim, trans, vehicle, itinerary, true);
     let collider = sim.world.vehicles[id].collider.unwrap();
-    sim.write::<TransportGrid>()
-        .get_mut(collider.0)
+    let mut grid = sim.write::<TransportGrid>();
+    if matches!(kind, VehicleKind::Tram) {
+        grid.set_tram_body(collider.0, body);
+    }
+    grid.get_mut(collider.0)
         .unwrap()
         .1
         .height = trans.pos.z;

@@ -169,7 +169,7 @@ fn find_clearance(map: &Map, position: Vec3) -> Option<PedestrianClearance> {
     for junction in nearby_junctions {
         for turn in junction.turns() {
             work = work.checked_sub(1)?;
-            if matches!(turn.kind, TurnKind::Driving | TurnKind::Rail) {
+            if matches!(turn.kind, TurnKind::Driving | TurnKind::Rail | TurnKind::Tram) {
                 work = work.checked_sub(turn.points.len())?;
                 if occupies_path(&turn.points, 2.0, position) {
                     if let Some(ring) = junction.roundabout_geometry() {
