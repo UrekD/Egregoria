@@ -3347,7 +3347,7 @@ impl BridgeTraffic {
                 BridgeProgress::Abandoned => false,
                 BridgeProgress::Completed => {
                     let purpose = match car.vehicle.kind {
-                        VehicleKind::Bus => "Transit".into(),
+                        VehicleKind::Bus | VehicleKind::Tram => "Transit".into(),
                         VehicleKind::Truck => "Freight".into(),
                         VehicleKind::Car => format!("{:?}", sim.world().humans.values().find_map(|human| {
                             (matches!(human.location, Location::Vehicle(vehicle) if vehicle == id)

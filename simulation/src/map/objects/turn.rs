@@ -34,6 +34,7 @@ pub enum TurnKind {
     WalkingCorner,
     Driving,
     Rail,
+    Tram,
 }
 
 impl TurnKind {
@@ -128,7 +129,7 @@ impl Turn {
                     dst_road.dir_from(parent.id),
                     ring.curb_radius() + LaneKind::Walking.width() * 0.5,
                 )),
-                _ => None,
+                TurnKind::Crosswalk | TurnKind::Rail | TurnKind::Tram => None,
             };
             if let Some(points) = points {
                 self.points.extend(points.skip(1));
@@ -177,6 +178,7 @@ impl RoundaboutGeometry {
             .turn_policy
             .roundabout
             .filter(|_| intersection.is_roundabout())?;
+        // TRAM-AUDIT: roundabout geometry will exclude tram arms as well as rail.
         if intersection.roads.len() > 16 || intersection.has_rail_arm(roads) {
             return None;
         }

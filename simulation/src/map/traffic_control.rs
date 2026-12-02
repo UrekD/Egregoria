@@ -189,6 +189,7 @@ impl JunctionRules {
         budget: &mut PrepareBudget,
     ) -> Result<(), Rejection> {
         let inter = map.get(junction).ok_or(Rejection::MissingReference)?;
+        // TRAM-AUDIT: tram conflicts use the articulated sweep instead of a road-vehicle radius.
         let clearance = (VehicleKind::Bus.width() + LaneKind::Rail.width()) * 0.5 + 0.8;
         let mut bounds = AABB::new_ll_ur(inter.pos.xy(), inter.pos.xy());
         for turn in inter.raw_turns() {
@@ -222,6 +223,7 @@ impl JunctionRules {
                     continue;
                 }
                 let rail = map.get(id).ok_or(Rejection::MissingReference)?;
+                // TRAM-AUDIT: rail sweep checks need the dedicated rail versus tram clearance rule.
                 for turn in inter.raw_turns().filter(|turn| turn.kind != TurnKind::Rail) {
                     budget.spend_road_work(1)?;
                     for a in turn.points.segments() {
@@ -274,6 +276,7 @@ pub(crate) fn check_new_rail_sweeps(
         {
             continue;
         }
+        // TRAM-AUDIT: check the inverse rail versus tram construction order here.
         for turn in junction
             .raw_turns()
             .filter(|turn| turn.kind != TurnKind::Rail)

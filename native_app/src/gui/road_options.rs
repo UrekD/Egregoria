@@ -57,7 +57,7 @@ fn stripe_color(kind: LaneKind) -> Option<Color> {
         LaneKind::Parking => Some(Color::hsv(210.0, 0.55, 0.95, 0.55)),
         LaneKind::Driving | LaneKind::Bus => Some(Color::gray(0.15).a(0.45)),
         LaneKind::Biking => Some(Color::hsv(130.0, 0.6, 0.8, 0.5)),
-        LaneKind::Rail => None,
+        LaneKind::Rail | LaneKind::Tram => None,
     }
 }
 

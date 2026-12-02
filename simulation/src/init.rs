@@ -377,6 +377,7 @@ fn register_systems_and_resources() {
     register_optional_resource::<crate::map_dynamic::transit::RailRefresh>(
         "passenger_rail_refresh",
     );
+    register_optional_resource::<crate::map_dynamic::transit::TramTransit>("passenger_tram");
 }
 
 fn register_utility_water_sample() {

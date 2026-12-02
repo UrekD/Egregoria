@@ -401,6 +401,7 @@ macro_rules! define_world_command {
             UndoConstruction,
             RedoConstruction,
             MoveBuilding { building: BuildingID, destination: BuildingMove },
+            TransitAddTramStop { pos: Vec3, dir: Vec3 },
         }
     };
 }
@@ -486,6 +487,17 @@ pub enum Rejection {
     ConstructionHistoryLimit,
     ConstructionStepRequiresSeparateBatch,
     BuildingCannotMove,
+    ModeMismatch,
+    TramCurve,
+    TramClearance,
+    TramCrossing,
+    TramJunctionComplexity,
+    TramJunctionPolicy,
+    TramOccupied,
+    RailTramConflict,
+    RoundaboutTrackConflict,
+    CurbEditUnsupported,
+    TransitWorkLimit,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -1656,6 +1668,7 @@ impl WorldCommand {
                 | ZonePaint { .. }
                 | SetTaxRate { .. }
                 | TransitAddStop { .. }
+                | TransitAddTramStop { .. }
                 | TransitAddRailPlatform { .. }
                 | TransitCreateRailLine { .. }
                 | TransitSetRailSchedule { .. }
@@ -1908,7 +1921,7 @@ impl WorldCommand {
         let nested = match self {
             MapMakeConnection { pat, .. } => lanes(pat),
             MapUpgradeRoad {
-                change: RoadUpgrade::Replace(pat),
+                change: RoadUpgrade::Replace(pat) | RoadUpgrade::TramEdit(pat),
                 ..
             } => lanes(pat),
             MapSetJunctionRules { rules, .. } => rules.approaches().len() + rules.forbidden().len(),
@@ -1986,7 +1999,7 @@ impl WorldCommand {
                     && finite_pattern(pat)
             }
             MapUpgradeRoad {
-                change: RoadUpgrade::Replace(pattern),
+                change: RoadUpgrade::Replace(pattern) | RoadUpgrade::TramEdit(pattern),
                 ..
             } => {
                 if pattern
@@ -2052,6 +2065,7 @@ impl WorldCommand {
             AddTrain { dist, .. } => dist.is_finite(),
             SpawnTrain { dist, wagons, .. } => dist.is_finite() && wagons.len() <= MAX_WAGONS,
             TransitAddStop { pos, dir } => pos.is_finite() && dir.is_finite(),
+            TransitAddTramStop { pos, dir } => pos.is_finite() && dir.is_finite(),
             TransitAddRailPlatform { platform } => {
                 platform.offset.is_finite() && platform.length.is_finite()
             }
@@ -2267,6 +2281,7 @@ impl WorldCommand {
             SetTaxRate { .. } => "SetTaxRate",
             TransitAddStop { .. } => "TransitAddStop",
             TransitAddRailPlatform { .. } => "TransitAddRailPlatform",
+            TransitAddTramStop { .. } => "TransitAddTramStop",
             TransitCreateRailLine { .. } => "TransitCreateRailLine",
             TransitSetRailSchedule { .. } => "TransitSetRailSchedule",
             TransitRemoveStop { .. } => "TransitRemoveStop",
@@ -2300,7 +2315,31 @@ impl WorldCommand {
         Ok(())
     }
 
-    fn validate_progression(&self, sim: &Simulation) -> Result<(), Rejection> {
+    fn admit_tram(&self, sim: &Simulation, _batch: &mut PrepareBudget) -> Result<(), Rejection> {
+        use crate::map_dynamic::transit::TRAM_ENABLED;
+
+        let tram = match self {
+            TransitAddTramStop { .. } | MapUpgradeRoad { change: RoadUpgrade::TramEdit(_), .. } => true,
+            MapMakeConnection { pat, .. } | MapUpgradeRoad { change: RoadUpgrade::Replace(pat), .. } => {
+                pat.has_tram()
+            }
+            MapMakeMultipleConnections(_, links) => links.iter().any(|(_, _, _, pat)| pat.has_tram()),
+            // TRAM-AUDIT: line and vehicle commands will also need tram mode admission.
+            _ => false,
+        };
+        if !tram {
+            return Ok(());
+        }
+        if !TRAM_ENABLED {
+            return Err(Rejection::TransitNotImplemented);
+        }
+        can_build(sim, BuildCapability::BusService).map_err(|lock| Rejection::Locked {
+            milestone: lock.milestone,
+        })
+    }
+
+    fn validate_progression(&self, sim: &Simulation, batch: &mut PrepareBudget) -> Result<(), Rejection> {
+        self.admit_tram(sim, batch)?;
         let capability = match self {
             MapBuildSpecialBuilding { kind: BuildingKind::GoodsCompany(id), .. } => {
                 BuildCapability::Prototype(*id)
@@ -2573,6 +2612,7 @@ impl WorldCommand {
             | SetGameTime(_)
             | SetLotLayout(_)
             | TransitAddStop { .. }
+            | TransitAddTramStop { .. }
             | TransitAddRailPlatform { .. }
             | TransitCreateRailLine { .. }
             | TransitSetRailSchedule { .. }
@@ -3279,7 +3319,7 @@ impl WorldCommand {
                         kinds(&current.lanes_forward) != kinds(&pattern.lanes_forward)
                             || kinds(&current.lanes_backward) != kinds(&pattern.lanes_backward)
                     }),
-                    RoadUpgrade::ReverseOneWay => true,
+                    RoadUpgrade::ReverseOneWay | RoadUpgrade::TramEdit(_) => true,
                 };
                 protects(*road) || (changes_geometry && touches_road(*road))
             }
@@ -3698,7 +3738,7 @@ impl WorldCommand {
                 return Err(Rejection::MixedUseUnavailable);
             }
         }
-        self.validate_progression(sim)?;
+        self.validate_progression(sim, budget)?;
         let affected = match self {
             MapRemoveRoad(road) | MapUpgradeRoad { road, .. } => [ProjectKind::Road(*road), ProjectKind::Ground],
             MapRemoveIntersection(inter)
@@ -4114,6 +4154,7 @@ impl WorldCommand {
         construction: BudgetCategory,
         batch: &mut PrepareBudget,
     ) -> Result<bool, Rejection> {
+        self.admit_tram(sim, batch)?;
         let tiled = sim.map().land_ownership().is_tiled();
         if tiled && (projects.len() > 512 || links.len() > 256) {
             return Err(LandDenial::WorkLimit.into());
@@ -4562,6 +4603,7 @@ impl WorldCommand {
                 zone,
                 rate_permille,
             } => sim.write::<Budget>().set_tax_rate(zone, rate_permille),
+            TransitAddTramStop { .. } => return Err(Rejection::TransitNotImplemented),
             TransitAddStop { .. }
             | TransitAddRailPlatform { .. }
             | TransitCreateRailLine { .. }

@@ -22,6 +22,11 @@ use crate::{HumanEnt, HumanID, ParCommandBuffer, Simulation, VehicleEnt, Vehicle
 mod journey;
 mod rail;
 mod service;
+mod tram;
+
+pub(crate) use rail::bounded_map;
+pub use tram::{LineMode, ModeSpec, ServiceMode, TramTransit};
+pub(crate) use tram::{MAX_TRAM_RUNS, TRAM_ENABLED};
 
 pub(crate) use journey::{validate_journey_snapshot, PENDING_DEADLINE_TICKS};
 pub use journey::{JourneyStats, LineJourneyStats};
@@ -759,6 +764,7 @@ fn resolve_stop_on_roads<'a>(
                 let &(lane, _) = road
                     .outgoing_lanes_from(src)
                     .iter()
+                    // TRAM-AUDIT: tram stop resolution needs the requested mode’s lane kind.
                     .rfind(|(_, kind)| *kind == LaneKind::Driving)?;
                 Some((road, lane, road.sidewalks(src).outgoing?))
             })
@@ -818,6 +824,7 @@ fn resolve_stop_on_roads<'a>(
         .transpose()
 }
 
+// TRAM-AUDIT: tram berths will require lane kind, deck, and articulated body clearance.
 pub(crate) fn validate_saved_land_stops(sim: &Simulation) -> Result<(), String> {
     let map = sim.map();
     let transit = sim.read::<Transit>();

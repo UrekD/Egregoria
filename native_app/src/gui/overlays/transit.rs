@@ -67,6 +67,7 @@ fn leg_points(
     let (mode, start, end) = match platform_pair {
         Some((from, to)) => (PathKind::Rail, from.lane, to.lane),
         None => (
+            // TRAM-AUDIT: preview tram lines using their own lane projection and route graph.
             PathKind::Vehicle,
             map.nearest_lane(from, LaneKind::Driving, Some(4.0))?,
             map.nearest_lane(to, LaneKind::Driving, Some(4.0))?,

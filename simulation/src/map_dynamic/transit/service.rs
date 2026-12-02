@@ -535,6 +535,7 @@ fn spawn_bus(sim: &mut Simulation, line: LineID, now: Tick) -> bool {
         pos: berth.pos,
         dir: berth.dir,
     };
+    // TRAM-AUDIT: tram purchasing and dispatch will remain separate from this bus spawn.
     let Some(bus) = spawn_driving_vehicle(sim, VehicleKind::Bus, trans) else {
         return false;
     };

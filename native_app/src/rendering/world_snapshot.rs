@@ -454,6 +454,7 @@ pub(crate) enum ActorKind {
     Bus,
     Truck,
     RollingStock(RollingStockID),
+    Tram,
 }
 
 pub(crate) struct ActorSample {
@@ -566,17 +567,18 @@ impl EntitySamples {
                 continue;
             }
             self.record_reroute(id.into(), v.trans.pos, &v.it);
+            let service_tint = || {
+                transit
+                    .runs
+                    .get(&id)
+                    .and_then(|run| transit.lines.get(run.line))
+                    .map_or_else(|| v.vehicle.tint.into(), |line| line.color.into())
+            };
             let (kind, tint) = match v.vehicle.kind {
                 VehicleKind::Car => (ActorKind::Car, v.vehicle.tint.into()),
                 VehicleKind::Truck => (ActorKind::Truck, v.vehicle.tint.into()),
-                VehicleKind::Bus => (
-                    ActorKind::Bus,
-                    transit
-                        .runs
-                        .get(&id)
-                        .and_then(|run| transit.lines.get(run.line))
-                        .map_or_else(|| v.vehicle.tint.into(), |line| line.color.into()),
-                ),
+                VehicleKind::Bus => (ActorKind::Bus, service_tint()),
+                VehicleKind::Tram => (ActorKind::Tram, service_tint()),
             };
             self.actors.push(ActorSample {
                 id: ActorId::Vehicle(id),

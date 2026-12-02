@@ -42,6 +42,7 @@ impl LightPolicy {
                     .flat_map(|r| {
                         r.incoming_lanes_to(inter.id)
                             .iter()
+                            // TRAM-AUDIT: tram signal participation must use the shared control-mode decision.
                             .filter(|(_, kind)| kind.needs_light())
                             .map(|&(id, _)| id)
                     })

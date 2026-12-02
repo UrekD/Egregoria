@@ -1017,6 +1017,7 @@ pub(crate) fn hold_label(reason: QueueHoldReason) -> &'static str {
         QueueHoldReason::Conflict(_) => "Conflicting movement",
         QueueHoldReason::ExitFull => "Receiving lane full",
         QueueHoldReason::Signal => "Traffic signal",
+        QueueHoldReason::Grant => "Tram crossing reserved",
         QueueHoldReason::StopDwell => "Stop sign dwell",
         QueueHoldReason::BusDwell => "Bus stop dwell",
         QueueHoldReason::InvalidTraversal => "Movement changed",

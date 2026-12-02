@@ -34,6 +34,7 @@ struct Component {
 
 impl DrivingReachability {
     pub(super) fn build(map: &Map) -> Self {
+        // TRAM-AUDIT: exclude tram lanes from the stock driving index when tram tracks are installed.
         let lane_ids: Vec<_> = map.lanes.keys().collect();
         let mut index = SecondaryMap::with_capacity(lane_ids.len());
         for (i, &lane) in lane_ids.iter().enumerate() {

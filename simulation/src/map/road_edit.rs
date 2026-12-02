@@ -324,6 +324,7 @@ fn has_directed_alternative(
         for turn in inter.raw_turns() {
             budget.spend_road_work(1)?;
             if turn.id.src != id
+                // TRAM-AUDIT: extend the projected-effect guard to tram movements.
                 || turn.kind != super::TurnKind::Driving
                 || if turn.id.parent == removed.parent {
                     !rules.allows(turn.id)
@@ -348,6 +349,7 @@ fn has_directed_alternative(
 pub enum RoadUpgrade {
     Replace(LanePattern),
     ReverseOneWay,
+    TramEdit(LanePattern),
 }
 
 #[derive(Clone, Debug)]
@@ -605,9 +607,14 @@ pub(crate) fn prepare_upgrade(
     change: &RoadUpgrade,
     budget: &mut PrepareBudget,
 ) -> Result<PreparedRoadEdit, Rejection> {
-    if let RoadUpgrade::Replace(pattern) = change {
-        validate_pattern(pattern)?;
-    }
+    let replacement = match change {
+        RoadUpgrade::Replace(pattern) => {
+            validate_pattern(pattern)?;
+            Some(pattern)
+        }
+        RoadUpgrade::ReverseOneWay => None,
+        RoadUpgrade::TramEdit(_) => return Err(Rejection::TransitNotImplemented),
+    };
     let map = sim.map();
     let road = map.get(id).ok_or(Rejection::MissingReference)?;
     reserve_target(road, budget)?;
@@ -627,21 +634,18 @@ pub(crate) fn prepare_upgrade(
     if map.land_ownership().is_tiled() {
         authorize_road_deck(&map, road, budget)?;
     }
-    let pattern = match change {
-        RoadUpgrade::Replace(pattern) => pattern,
-        RoadUpgrade::ReverseOneWay => {
-            let carries_vehicles = |lanes: &[(LaneKind, f32)]| {
-                lanes.iter().any(|&(kind, _)| kind == LaneKind::Driving)
-            };
-            if carries_vehicles(&existing.lanes_forward)
-                == carries_vehicles(&existing.lanes_backward)
-            {
-                return Err(Rejection::InvalidRoadPattern);
-            }
-            std::mem::swap(&mut existing.lanes_forward, &mut existing.lanes_backward);
-            validate_pattern(&existing)?;
-            &existing
+    let pattern = if let Some(pattern) = replacement {
+        pattern
+    } else {
+        let carries_vehicles = |lanes: &[(LaneKind, f32)]| {
+            lanes.iter().any(|&(kind, _)| kind == LaneKind::Driving)
+        };
+        if carries_vehicles(&existing.lanes_forward) == carries_vehicles(&existing.lanes_backward) {
+            return Err(Rejection::InvalidRoadPattern);
         }
+        std::mem::swap(&mut existing.lanes_forward, &mut existing.lanes_backward);
+        validate_pattern(&existing)?;
+        &existing
     };
     let pattern_matches = |lanes: &[(LaneID, LaneKind)], requested: &[(LaneKind, f32)]| {
         lanes.len() == requested.len()
@@ -844,6 +848,7 @@ fn prepare_curb_edit(
     };
     if traffic(&existing.lanes_forward) != traffic(&pattern.lanes_forward)
         || traffic(&existing.lanes_backward) != traffic(&pattern.lanes_backward)
+        // TRAM-AUDIT: curb edits must also refuse tram roads once installed.
         || road.lanes_iter().any(|(_, kind)| kind.is_rail())
     {
         return Ok(None);
@@ -1429,6 +1434,7 @@ impl<'a> EditedGraph<'a> {
                         (turn.id.dst, turn.id.src)
                     };
                     if near == lane
+                        // TRAM-AUDIT: projected driving walks will need a separate tram proof.
                         && turn.kind == super::TurnKind::Driving
                         && !self.removed.contains(&far)
                         && self.map.allows_turn(turn.id)
@@ -1762,6 +1768,7 @@ impl RemovedFringe {
                         (turn.id.src, turn.id.dst)
                     };
                     if near == lane
+                        // TRAM-AUDIT: parameterize the removed fringe by the movement mode.
                         && turn.kind == super::TurnKind::Driving
                         && !removed.contains(&far)
                         && map.allows_turn(turn.id)
@@ -1894,6 +1901,7 @@ fn verify_service_routes(
         .copied()
         .filter(|&lane| {
             map.get(lane)
+                // TRAM-AUDIT: tram service proof must include removed tram lanes.
                 .is_some_and(|lane| lane.kind == LaneKind::Driving)
         })
         .collect();
@@ -2051,6 +2059,7 @@ fn verify_direction_handoff(
             }
             for turn in joint
                 .raw_turns()
+                // TRAM-AUDIT: lane handoff will need a separate tram movement check.
                 .filter(|turn| turn.kind == super::TurnKind::Driving)
             {
                 budget.spend_road_work(turn.points.len())?;
@@ -2161,6 +2170,9 @@ pub(super) fn stamp(
 }
 
 fn validate_pattern(pattern: &LanePattern) -> Result<(), Rejection> {
+    if pattern.has_tram() {
+        return Err(Rejection::TransitNotImplemented);
+    }
     if pattern.is_walking_only() {
         return Err(Rejection::InvalidConnection);
     }

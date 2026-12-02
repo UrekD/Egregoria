@@ -57,6 +57,7 @@ fn p9_recorded_p6_snapshot_warns_and_requires_new_slot() {
         "passenger_journey_stats",
         "passenger_rail",
         "passenger_rail_refresh",
+        "passenger_tram",
     ] {
         assert!(resources.remove(name).is_some());
     }

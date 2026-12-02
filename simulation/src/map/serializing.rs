@@ -315,6 +315,9 @@ impl SerializedMap {
             }
         }
         for (id, lane) in self.lanes.iter() {
+            if lane.kind.is_tram() {
+                return Err(format!("lane {id:?} uses disabled tram tracks"));
+            }
             if lane.id != id
                 || !valid_path(&lane.points)
                 || !lane.dist_from_bottom.is_finite()

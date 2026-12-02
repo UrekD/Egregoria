@@ -17,7 +17,7 @@ pub(crate) fn pre_fire_snapshot(test: &TestCtx, replay: &str) -> SimulationDeser
     snapshot.res.remove("site_remnants").unwrap();
     snapshot.res.remove("fire_fleet").unwrap();
     // No older layout has passenger resources.
-    for name in ["passenger_journey_stats", "passenger_rail", "passenger_rail_refresh"] {
+    for name in ["passenger_journey_stats", "passenger_rail", "passenger_rail_refresh", "passenger_tram"] {
         snapshot.res.remove(name).unwrap();
     }
     snapshot.res.insert(

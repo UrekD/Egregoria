@@ -13,6 +13,7 @@ use std::sync::Arc;
 // Captures share the old blocks. Recording after a capture copies at most
 // one partial block. Playback flattens once to keep its borrowed batch API.
 const REPLAY_BLOCK_LEN: usize = 256;
+#[cfg(test)]
 const PRE_ROOF_REPLAY_VERSION: &str = "0.15.0+commands.8";
 
 #[derive(Debug, Clone)]
@@ -503,18 +504,6 @@ impl ReplayJson {
 
     pub(crate) fn decode_snapshot(bytes: &[u8]) -> io::Result<Replay> {
         let header: ReplayHeader = JSON::decode(bytes)?;
-        if header.version == PRE_ROOF_REPLAY_VERSION {
-            let legacy: LegacySnapshotReplay = JSON::decode(bytes)?;
-            let discarded = legacy.enabled || legacy.commands || legacy.timeline.is_some();
-            if discarded || header.registry.is_some() {
-                crate::check_prototype_registry(header.registry).map_err(replay_decode_error)?;
-            }
-            return Ok(Replay {
-                obsolete_recording_discarded: discarded,
-                migrated_city: discarded,
-                ..Replay::default()
-            });
-        }
         let header = header.check_version().map_err(replay_decode_error)?;
         if header.enabled || header.registry.is_some() {
             crate::check_prototype_registry(header.registry).map_err(replay_decode_error)?;
@@ -1034,7 +1023,7 @@ fn p7_snapshot_discards_active_or_nonempty_p6_replay() {
 fn hotfix_release_rejects_old_replays_and_loads_their_snapshots() {
     let sim = crate::tests::TestCtx::new().g;
     let registry = crate::STOCK_PRE_FIRE_REGISTRY;
-    assert_eq!(replay_version(), "0.15.0+commands.9");
+    assert_eq!(replay_version(), "0.16.0+commands.10");
     for release in ["0.12.0", "0.12.9", "0.13.0", "0.13.1"] {
         let mut prior = Replay {
             version: format!("{release}+commands.2"),
@@ -1060,7 +1049,7 @@ fn hotfix_release_rejects_old_replays_and_loads_their_snapshots() {
         let mut resources = sim.snapshot_resources(true, usize::MAX).unwrap();
         for name in [
             "service_incidents", "site_remnants", "fire_fleet", "driveway_traffic", "property_parking",
-            "surface_lots", "passenger_journey_stats", "passenger_rail", "passenger_rail_refresh",
+            "surface_lots", "passenger_journey_stats", "passenger_rail", "passenger_rail_refresh", "passenger_tram",
         ] {
             resources.remove(name);
         }
@@ -1119,7 +1108,7 @@ fn pre_passenger_snapshot_discards_its_recording(release: &str) {
         registry,
     };
     let mut resources = sim.snapshot_resources(true, usize::MAX).unwrap();
-    for name in ["passenger_journey_stats", "passenger_rail", "passenger_rail_refresh"] {
+    for name in ["passenger_journey_stats", "passenger_rail", "passenger_rail_refresh", "passenger_tram"] {
         resources.remove(name);
     }
     resources.insert("prototype_registry".into(), common::saveload::Bincode::encode(&registry).unwrap());
@@ -1296,11 +1285,10 @@ fn scalemem_parent_save_upgrade_keeps_the_entrance() {
         (door, exterior, walkway, height)
     };
     sim.write::<Replay>().version = PRE_ROOF_REPLAY_VERSION.to_owned();
-    let bytes = sim
-        .encode_slot(SnapshotRevision::new(1))
-        .unwrap()
-        .into_snapshot_bytes();
-    let loaded = Simulation::load_compressed_snapshot(&bytes, crate::MAX_SNAPSHOT_BYTES).unwrap();
+    let mut snapshot: crate::SimulationDeser = Bincode::decode(&Bincode::encode(&sim).unwrap()).unwrap();
+    snapshot._header.version = crate::PRE_TRAM_VERSION.to_owned();
+    snapshot.res.remove("passenger_tram").unwrap();
+    let loaded = snapshot.into_sim().unwrap();
     let replay = loaded.read::<Replay>();
     assert!(replay.obsolete_recording_discarded() && replay.migrated_city() && !replay.enabled);
     assert_eq!(replay.command_count(), 0);

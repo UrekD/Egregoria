@@ -2166,6 +2166,7 @@ impl MapBuilders {
 
             let mut start = true;
             for l in road.lanes_iter().flat_map(|(l, _)| lanes.get(l)) {
+                // TRAM-AUDIT: tram track visuals need their own road-deck layer.
                 if l.kind.is_rail() {
                     let off = l.dist_from_bottom - road.width * 0.5 + LaneKind::Rail.width() * 0.5;
                     draw_off(&mut tess_map, mid_col, LaneKind::Rail.width(), off);
@@ -2253,6 +2254,7 @@ impl MapBuilders {
             // Rail turns
             for turn in inter
                 .turns()
+                // TRAM-AUDIT: render tram turn rails when tram geometry is installed.
                 .filter(|turn| matches!(turn.kind, TurnKind::Rail))
             {
                 ppoly.clear_extend(turn.points.as_slice());

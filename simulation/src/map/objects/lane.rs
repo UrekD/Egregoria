@@ -17,19 +17,23 @@ pub enum LaneKind {
     Parking,
     Walking,
     Rail,
+    Tram,
 }
 
 impl LaneKind {
+    // TRAM-AUDIT: keep reserved tracks out of ordinary road turns and motor access.
     #[inline]
     pub fn vehicles(self) -> bool {
         matches!(self, LaneKind::Driving | LaneKind::Biking | LaneKind::Bus)
     }
 
+    // TRAM-AUDIT: tram signal participation belongs to the tram junction policy.
     #[inline]
     pub fn needs_light(self) -> bool {
         matches!(self, LaneKind::Driving | LaneKind::Biking | LaneKind::Bus)
     }
 
+    // TRAM-AUDIT: tram lane arrows await tram turn generation.
     #[inline]
     pub fn needs_arrows(self) -> bool {
         matches!(
@@ -38,9 +42,20 @@ impl LaneKind {
         )
     }
 
+    // TRAM-AUDIT: use is_track only at shared rail and tram exclusion sites.
     #[inline]
     pub fn is_rail(self) -> bool {
         matches!(self, LaneKind::Rail)
+    }
+
+    #[inline]
+    pub fn is_tram(self) -> bool {
+        matches!(self, Self::Tram)
+    }
+
+    #[inline]
+    pub fn is_track(self) -> bool {
+        matches!(self, Self::Rail | Self::Tram)
     }
 
     #[inline]
@@ -50,6 +65,7 @@ impl LaneKind {
             LaneKind::Parking => 2.5,
             LaneKind::Walking => 3.0,
             LaneKind::Rail => 5.3,
+            LaneKind::Tram => 3.6,
         }
     }
 }
@@ -125,7 +141,20 @@ impl SmallRoadPreset {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TramOptionError {
+    UnpairedTracks,
+    MissingSidewalk,
+    Parking,
+    Rail,
+    UnsupportedLayout,
+}
+
 impl LanePattern {
+    pub fn has_tram(&self) -> bool {
+        self.lanes().any(|(kind, _, _)| kind.is_tram())
+    }
+
     pub(in crate::map) fn has_local_one_way_layout(&self) -> bool {
         let is_driving_side = |side: &[(LaneKind, f32)]| {
             matches!(
@@ -171,6 +200,7 @@ impl LanePattern {
     /// This pattern with curb parking and sidewalks on the given sides. Traffic lanes, their
     /// speeds and the speeds of curb lanes that stay are kept. `None` for a rail pattern, or
     /// where parking is asked for beside a side without a driving lane.
+    // TRAM-AUDIT: tram layouts will lock sidewalk and parking options.
     pub fn with_curbs(&self, parking: RoadSides, sidewalks: RoadSides) -> Option<LanePattern> {
         if self.lanes().any(|(kind, _, _)| kind.is_rail()) {
             return None;
@@ -227,6 +257,7 @@ impl LanePattern {
     }
 
     /// Whether curb parking may go on `sides`: only beside a side that has a driving lane.
+    // TRAM-AUDIT: street-running tracks will keep curb parking disabled.
     pub fn allows_curb_parking(&self, sides: RoadSides) -> bool {
         let driving = |side: &[(LaneKind, f32)]| side.iter().any(|&(kind, _)| kind == LaneKind::Driving);
         (!sides.left() || driving(&self.lanes_backward))

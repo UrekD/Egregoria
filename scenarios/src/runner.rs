@@ -934,6 +934,7 @@ fn gameplay_projection(sim: &Simulation) -> u64 {
             VehicleKind::Car => 0,
             VehicleKind::Truck => 1,
             VehicleKind::Bus => 2,
+            VehicleKind::Tram => 3,
         });
         match &vehicle.vehicle.state {
             VehicleState::Parked(spot)

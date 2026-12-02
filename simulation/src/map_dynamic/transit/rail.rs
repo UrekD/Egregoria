@@ -191,7 +191,7 @@ pub struct RailTransit {
     pub(super) pending_lines: BTreeMap<LineID, ()>,
 }
 
-pub(in crate::map_dynamic) fn bounded_map<'de, D, K, V, const LIMIT: usize>(
+pub(crate) fn bounded_map<'de, D, K, V, const LIMIT: usize>(
     deserializer: D,
 ) -> Result<BTreeMap<K, V>, D::Error>
 where

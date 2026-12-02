@@ -1658,6 +1658,7 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
                 let [before, after] = other.as_slice() else {
                     return Err(ConnectionError::InvalidEndpoint);
                 };
+                // TRAM-AUDIT: rail deck policy remains separate from the future tram road-deck checks.
                 let turns = staged.turn_policy.generate_turns(staged, &lanes, &self.roads);
                 let side = |road, path: RoadID| {
                     crate::map::turn_policy::facing_side(
@@ -1699,6 +1700,7 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
                     .collect();
                 let driving: BTreeSet<_> = turns
                     .iter()
+                    // TRAM-AUDIT: project tram through-pairs independently.
                     .filter(|(_, kind)| *kind == TurnKind::Driving)
                     .map(|(turn, _)| (turn.src, turn.dst))
                     .collect();
@@ -1771,6 +1773,7 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
                         log::debug!("Walking split changed a lane on {old:?}: {kind:?} to {new_kind:?}");
                         return Err(ConnectionError::Stale);
                     }
+                    // TRAM-AUDIT: retained approaches will include tram tracks.
                     if kind.vehicles() || kind == LaneKind::Walking || kind.is_rail() {
                         let original = &self.map.lanes[old_id];
                         let replacement = &mut lanes[new_id];

@@ -61,6 +61,7 @@ pub enum VehicleKind {
     Car,
     Truck,
     Bus,
+    Tram,
 }
 
 #[derive(Debug, Serialize, Deserialize, Inspect)]
@@ -97,6 +98,7 @@ impl VehicleKind {
             VehicleKind::Car => 4.5,
             VehicleKind::Truck => 6.0,
             VehicleKind::Bus => 9.0,
+            VehicleKind::Tram => 3.0,
         }
     }
 
@@ -104,13 +106,13 @@ impl VehicleKind {
         match self {
             VehicleKind::Car => 3.0,
             VehicleKind::Truck => 2.5,
-            VehicleKind::Bus => 2.0,
+            VehicleKind::Bus | VehicleKind::Tram => 2.0,
         }
     }
 
     pub fn deceleration(self) -> f32 {
         match self {
-            VehicleKind::Car | VehicleKind::Bus | VehicleKind::Truck => 6.0,
+            VehicleKind::Car | VehicleKind::Bus | VehicleKind::Truck | VehicleKind::Tram => 6.0,
         }
     }
 
@@ -119,6 +121,7 @@ impl VehicleKind {
             VehicleKind::Car => 0.5,
             VehicleKind::Truck => 3.0,
             VehicleKind::Bus => 4.0,
+            VehicleKind::Tram => 14.0,
         }
     }
 
@@ -126,6 +129,7 @@ impl VehicleKind {
         match self {
             VehicleKind::Car => 1.0,
             VehicleKind::Truck | VehicleKind::Bus => 0.8,
+            VehicleKind::Tram => 10.5 / 9.0,
         }
     }
 
@@ -133,7 +137,7 @@ impl VehicleKind {
         match self {
             VehicleKind::Car => 1.0,
             VehicleKind::Truck => 0.9,
-            VehicleKind::Bus => 0.8,
+            VehicleKind::Bus | VehicleKind::Tram => 0.8,
         }
     }
 }
@@ -630,6 +634,7 @@ pub(crate) fn recover_edit_vehicles(
         }
         let vehicle = &sim.world.vehicles[car];
         let trans = vehicle.trans;
+        // TRAM-AUDIT: retire tram service through the tram lifecycle before ordinary relocation.
         if matches!(vehicle.vehicle.kind, VehicleKind::Bus) {
             sim.read::<crate::utils::par_command_buffer::ParCommandBuffer<VehicleEnt>>()
                 .kill(car);
@@ -693,6 +698,7 @@ pub(crate) fn evacuate_site_parking(sim: &mut Simulation, site: crate::map::Buil
     let mut remaining = MAX_WATER_BATCH_WORK;
     for (id, driver, was_stored) in actors {
         if let Some(car) = sim.world.vehicles.get(id) {
+            // TRAM-AUDIT: tram bodies must stay out of driveway and parking recovery.
             let at_driveway = car.it.driveway_phase().is_some();
             if was_stored || at_driveway {
                 let (trans, width, collider) = (car.trans, car.vehicle.kind.width(), car.collider);
@@ -856,6 +862,9 @@ pub fn spawn_parked_vehicle(
     kind: VehicleKind,
     near: Vec3,
 ) -> Option<VehicleID> {
+    if matches!(kind, VehicleKind::Tram) {
+        return None;
+    }
     let map = sim.map();
     let mut pm = sim.write::<ParkingManagement>();
     let spot_id = pm.reserve_near(near, &map).ok()?;
@@ -890,6 +899,10 @@ pub fn spawn_parked_vehicle_with_spot(
     kind: VehicleKind,
     spot_id: SpotReservation,
 ) -> Option<VehicleID> {
+    if matches!(kind, VehicleKind::Tram) {
+        sim.write::<ParkingManagement>().free(spot_id);
+        return None;
+    }
     if matches!(kind, VehicleKind::Truck) {
         sim.write::<ParkingManagement>()
             .track_truck_reservation(&spot_id);
@@ -914,6 +927,10 @@ pub fn spawn_driving_vehicle(
     kind: VehicleKind,
     mut trans: Transform,
 ) -> Option<VehicleID> {
+    // TRAM-AUDIT: spawning awaits the articulated collider and tram dispatch.
+    if matches!(kind, VehicleKind::Tram) {
+        return None;
+    }
     let length_sq = trans.dir.mag2();
     if !trans.pos.is_finite() || !length_sq.is_finite() || trans.dir.xy().mag2() < f32::EPSILON {
         return None;
@@ -942,7 +959,7 @@ pub fn spawn_driving_vehicle(
     let mut rng = sim.write::<RandProvider>();
     let tint = match kind {
         VehicleKind::Car => get_random_car_color(&mut rng),
-        VehicleKind::Truck | VehicleKind::Bus => Color::WHITE,
+        VehicleKind::Truck | VehicleKind::Bus | VehicleKind::Tram => Color::WHITE,
     };
     let vehicle = Vehicle::with_state(kind, VehicleState::Driving, tint, &mut rng);
     drop(rng);
@@ -980,6 +997,7 @@ pub(crate) fn spawn_truck_at_depot(sim: &mut Simulation, door: Vec3) -> VehicleI
     make_vehicle_entity(sim, Transform::new(door), vehicle, Itinerary::NONE, false)
 }
 
+// TRAM-AUDIT: tram dispatch requires an articulated footprint before allocating a live collider.
 pub fn make_vehicle_entity(
     sim: &mut Simulation,
     trans: Transform,

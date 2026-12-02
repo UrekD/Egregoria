@@ -118,6 +118,8 @@ impl InstancedRender {
                 ActorKind::Car => &mut self.cars,
                 ActorKind::Truck => &mut self.trucks,
                 ActorKind::Bus => &mut self.buses,
+                // TRAM-AUDIT: render the articulated tram once its poses are available.
+                ActorKind::Tram => continue,
                 ActorKind::Pedestrian => {
                     self.pedestrians.instances.push(instance);
                     continue;

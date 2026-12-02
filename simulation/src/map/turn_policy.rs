@@ -390,6 +390,7 @@ impl TurnPolicy {
         dir1.dot(dir2) <= -0.2
     }
 
+    // TRAM-AUDIT: tram turns need separate generation with articulated clearance.
     pub fn generate_rail_turns(
         self,
         inter: &Intersection,
@@ -477,6 +478,7 @@ impl TurnPolicy {
         let mut turns = vec![];
 
         self.generate_vehicle_turns(inter, lanes, roads, &mut turns);
+        // TRAM-AUDIT: dispatch tram turn generation separately from the stock road and rail passes.
         self.generate_rail_turns(inter, lanes, roads, &mut turns);
 
         self.generate_walking_turns(inter, roads, &mut turns);

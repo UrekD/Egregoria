@@ -260,6 +260,7 @@ impl VehiclePicker {
                     ActorKind::Car => self.road_bounds(VehicleKind::Car),
                     ActorKind::Truck => self.road_bounds(VehicleKind::Truck),
                     ActorKind::Bus => self.road_bounds(VehicleKind::Bus),
+                    ActorKind::Tram => self.road_bounds(VehicleKind::Tram),
                     ActorKind::RollingStock(stock) => *self.rail_bounds.get(&stock)?,
                     ActorKind::Pedestrian => return None,
                 };
@@ -341,6 +342,10 @@ impl VehiclePicker {
             VehicleKind::Car => (0, 2.8, 1.1, 1.9),
             VehicleKind::Truck => (1, 4.0, 1.4, 3.7),
             VehicleKind::Bus => (2, 6.0, 2.1, 5.6),
+            // TRAM-AUDIT: use the section poses once the articulated actor is rendered.
+            VehicleKind::Tram => {
+                return AABB3::new(vec3(-11.0, -1.5, 0.0), vec3(11.0, 1.5, 3.5));
+            }
         };
         self.road_bounds[index]
             .unwrap_or_else(|| AABB3::new(vec3(-length, -width, 0.0), vec3(length, width, height)))

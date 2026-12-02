@@ -193,6 +193,7 @@ pub fn accrue_transit_upkeep(world: &World, resources: &Resources) {
             world
                 .vehicles
                 .get(id)
+                // TRAM-AUDIT: settle tram upkeep with the same signed remainder when the overlay is live.
                 .is_some_and(|vehicle| matches!(vehicle.vehicle.kind, VehicleKind::Bus))
         })
         .count() as u64;

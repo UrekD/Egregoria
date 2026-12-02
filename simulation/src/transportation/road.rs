@@ -1497,6 +1497,7 @@ fn calc_decision_traced<'a, N>(
             if !controlled {
                 let light = l.control_point();
 
+                // TRAM-AUDIT: swept claims will also gate ordinary road movers.
                 match l.control.get_behavior(time.seconds) {
                     TrafficBehavior::RED | TrafficBehavior::ORANGE => {
                         if light.is_close(

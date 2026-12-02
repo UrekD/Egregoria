@@ -1239,6 +1239,7 @@ fn still_occupies(map: &Map, crossing: Crossing, actor: &Actor<'_>) -> bool {
                 || (turn.kind == TurnKind::WalkingCorner
                     && !map.is_yield_roundabout(crossing.turn.parent))
         }
+        // TRAM-AUDIT: tram turn entry needs the swept claim alongside configured admission.
         EntryOwner::Vehicle(_) => turn.kind == TurnKind::Driving,
     };
     if !proper_mode || turn.points.len() > MAX_PATH_POINTS {

@@ -75,6 +75,7 @@ impl LaneScoringPilot {
             .ok_or(LaneScoringError::InvalidLaneGroup)?;
         if self.lanes.iter().any(|sample| {
             !map.get(sample.lane).is_some_and(|lane| {
+                // TRAM-AUDIT: movement scoring here applies to ordinary driving lanes.
                 matches!(lane.kind, LaneKind::Driving | LaneKind::Bus)
                     && (lane.parent, lane.src, lane.dst) == (first.parent, first.src, first.dst)
             })

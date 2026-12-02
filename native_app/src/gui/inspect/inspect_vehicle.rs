@@ -348,6 +348,7 @@ fn road_trip(
             VehicleKind::Car => "Car",
             VehicleKind::Truck => "Truck",
             VehicleKind::Bus => "Bus",
+            VehicleKind::Tram => "Tram",
         },
         operator: None,
         operator_link: None,
@@ -365,6 +366,8 @@ fn road_trip(
         VehicleKind::Car => car_trip(sim, map, operators.get(sim, id), &mut view),
         VehicleKind::Truck => truck_trip(sim, map, id, details, &mut view, operators),
         VehicleKind::Bus => bus_trip(sim, map, id, details, &mut view),
+        // TRAM-AUDIT: tram trip details depend on tram dispatch.
+        VehicleKind::Tram => {},
     }
     if !vehicle.vehicle.state.is_parked() && view.destination.is_none() {
         view.destination = itinerary_destination(map, &vehicle.it, LaneKind::Driving);
@@ -785,7 +788,7 @@ fn road_state(sim: &Simulation, map: &Map, id: VehicleID) -> String {
     if let Some(reason) = vehicle_hold_reason(sim, map, id) {
         let state = match reason {
             QueueHoldReason::Unknown => return "Waiting at junction".into(),
-            QueueHoldReason::Signal | QueueHoldReason::StopDwell | QueueHoldReason::ExitFull => {
+            QueueHoldReason::Signal | QueueHoldReason::Grant | QueueHoldReason::StopDwell | QueueHoldReason::ExitFull => {
                 "Waiting at junction"
             }
             QueueHoldReason::InvalidTraversal | QueueHoldReason::NoRoute => "Stuck",

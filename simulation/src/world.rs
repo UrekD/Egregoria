@@ -844,11 +844,17 @@ impl World {
             (&mut train.it, &mut train.trans, train.speed.0, None)
         });
         let vehicles = self.vehicles.values_mut().map(|vehicle| {
-            let kind = (!vehicle.it.is_inert()).then(|| match vehicle.vehicle.kind {
-                VehicleKind::Car => RoadUserKind::Car,
-                VehicleKind::Truck => RoadUserKind::Truck,
-                VehicleKind::Bus => RoadUserKind::Bus,
-            });
+            let kind = if vehicle.it.is_inert() {
+                None
+            } else {
+                match vehicle.vehicle.kind {
+                    VehicleKind::Car => Some(RoadUserKind::Car),
+                    VehicleKind::Truck => Some(RoadUserKind::Truck),
+                    VehicleKind::Bus => Some(RoadUserKind::Bus),
+                    // TRAM-AUDIT: add a throughput category when tram motion is enabled.
+                    VehicleKind::Tram => None,
+                }
+            };
             (&mut vehicle.it, &mut vehicle.trans, vehicle.speed.0, kind)
         });
         chain((humans, trains, vehicles))

@@ -305,6 +305,7 @@ impl RerouteFailures {
         );
         if self.map_revision != revision {
             if (self.map_revision.0, self.map_revision.1) == (revision.0, revision.1) {
+                // TRAM-AUDIT: invalidate tram failures on policy changes once tram retry is installed.
                 self.entries.retain(|key| key.kind != PathKind::Vehicle);
             } else {
                 self.entries.clear();
@@ -665,6 +666,7 @@ impl Itinerary {
             reversed_local_path: points,
             ..Self::default()
         };
+        // TRAM-AUDIT: keep the rail reservation path separate from tram admission.
         if matches!(pathkind, PathKind::Rail) {
             return Some(it);
         }
@@ -801,6 +803,7 @@ impl Itinerary {
                 }
                 self.reversed_local_path.reverse();
 
+                // TRAM-AUDIT: record tram entries under their own throughput category.
                 if track_road_entries && pathkind != PathKind::Rail {
                     let previous = self.road_approach.last_road();
                     self.road_approach = match r.cur.kind {
@@ -833,6 +836,7 @@ impl Itinerary {
         let ItineraryKind::Route(route, kind) = &self.kind else {
             return RoadApproach::Tracking(None);
         };
+        // TRAM-AUDIT: tram retry needs its own route graph and exhaustion outcome.
         if *kind == PathKind::Rail {
             return RoadApproach::Tracking(None);
         }
@@ -987,6 +991,7 @@ impl Itinerary {
             self.road_approach = self.initial_road_approach(map, position, None);
         }
         if let ItineraryKind::Route(ref active, kind) = self.kind {
+            // TRAM-AUDIT: tram traversal recovery must respect the swept claim.
             if kind != PathKind::Rail && active.cur.raw_points(map).is_none()
             {
                 *self = Self::retry_after_edit(kind, active.live_target(map, kind), self.road_approach);
@@ -2153,6 +2158,7 @@ fn update_itineraries<const DRIVEWAYS: bool>(
             move |road, path| {
                 let expected = match kind {
                     RoadUserKind::Pedestrian => PathKind::Pedestrian,
+                    // TRAM-AUDIT: thread tram mode explicitly before enabling tram retries.
                     _ => PathKind::Vehicle,
                 };
                 if path == expected {
@@ -2306,6 +2312,8 @@ fn update_itineraries<const DRIVEWAYS: bool>(
             VehicleKind::Car => RoadUserKind::Car,
             VehicleKind::Truck => RoadUserKind::Truck,
             VehicleKind::Bus => RoadUserKind::Bus,
+            // TRAM-AUDIT: tram movement and throughput need the tram route and grant.
+            VehicleKind::Tram => continue,
         };
         let before = observing.then(|| vehicle.it.get_travers().copied()).flatten();
         let (held, discharged, observed_hold) = update(

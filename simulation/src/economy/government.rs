@@ -107,6 +107,7 @@ impl Government {
         Self::connection_cost_breakdown(dist, pat).map(RoadConstructionCost::total)
     }
 
+    // TRAM-AUDIT: price the extra units for tram lanes when track quotes are available.
     pub(crate) fn connection_cost_breakdown(
         dist: f32,
         pat: &LanePattern,

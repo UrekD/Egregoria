@@ -21,7 +21,7 @@ fn mark_legacy(snapshot: &mut SimulationDeser, schema: crate::SnapshotSchema, ve
     snapshot.res.remove("site_remnants");
     snapshot.res.remove("fire_fleet");
     // No older layout has passenger resources.
-    for name in ["passenger_journey_stats", "passenger_rail", "passenger_rail_refresh"] {
+    for name in ["passenger_journey_stats", "passenger_rail", "passenger_rail_refresh", "passenger_tram"] {
         snapshot.res.remove(name);
     }
     snapshot.res.insert(

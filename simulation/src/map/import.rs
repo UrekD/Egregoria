@@ -236,11 +236,12 @@ fn import_network(map: &mut Map, city: &ImportedCity) -> Result<ImportedNetwork,
     let mut profiles = Vec::with_capacity(city.links.len());
     for (index, link) in city.links.iter().enumerate() {
         let lanes = link.pattern.lanes().count();
+        // TRAM-AUDIT: tram import will use the road-deck profile and its own layout checks.
         let rail = link
             .pattern
             .lanes()
             .any(|(kind, _, _)| kind == LaneKind::Rail);
-        if !(1..=16).contains(&lanes)
+        if link.pattern.has_tram() || !(1..=16).contains(&lanes)
             || link.pattern.lanes().any(|(kind, _, limit)| {
                 !limit.is_finite() || limit <= 0.0 || kind.is_rail() != rail
             })

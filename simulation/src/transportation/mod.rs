@@ -20,6 +20,8 @@ use common::FastMap;
 pub mod pedestrian;
 pub(crate) mod junction_admission;
 pub mod queue_diagnostics;
+pub mod tram_footprint;
+pub mod tram_grant;
 pub mod road;
 pub mod road_throughput;
 pub use road_throughput::{RoadThroughput, RoadUserKind};

@@ -121,6 +121,7 @@ fn service_staff(sim: &Simulation, building: &Building, slots: u32) -> ServiceSt
                             VehicleKind::Car => "In a car",
                             VehicleKind::Truck => "In a truck",
                             VehicleKind::Bus => "On a bus",
+                            VehicleKind::Tram => "On a tram",
                         });
                     position_label(label, vehicle.map_or(human.trans.pos, |v| v.trans.pos))
                 }

@@ -736,6 +736,7 @@ impl<'a> TransitPaths<'a> {
                 2,
                 car,
                 destination,
+                // TRAM-AUDIT: select the path kind from the line mode when routing tram legs.
                 PathKind::Vehicle,
             )?;
             // A car nobody can walk to, or that cannot be driven to the

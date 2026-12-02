@@ -1685,7 +1685,10 @@ impl Map {
         interpoint: Option<Vec2>,
         pattern: &LanePattern,
     ) -> bool {
-        if interpoint.is_some_and(|point| !point.is_finite()) || pattern.lanes().next().is_none() {
+        if pattern.has_tram()
+            || interpoint.is_some_and(|point| !point.is_finite())
+            || pattern.lanes().next().is_none()
+        {
             return false;
         }
         for lanes in [&pattern.lanes_forward, &pattern.lanes_backward] {

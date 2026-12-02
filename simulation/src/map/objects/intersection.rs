@@ -454,6 +454,7 @@ impl Intersection {
     pub(crate) fn has_rail_arm(&self, roads: &Roads) -> bool {
         self.roads
             .iter()
+            // TRAM-AUDIT: roundabout exclusions will need both kinds of track.
             .any(|&id| roads[id].lanes_iter().any(|(_, kind)| kind.is_rail()))
     }
 
@@ -489,6 +490,7 @@ impl Intersection {
         self.roads.iter().flat_map(move |&x| {
             let r = roads.get(x)?;
             r.outgoing_lanes_from(id).iter().find(|(_, kind)| {
+                // TRAM-AUDIT: include tram when track geometry contributes to junction clearance.
                 matches!(kind, LaneKind::Driving | LaneKind::Rail | LaneKind::Bus)
             })?;
             r.other_end(id)

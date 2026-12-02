@@ -192,7 +192,8 @@ impl RoadDetails {
                     other_limit = other_limit.max(limit);
                 }
                 LaneKind::Walking => walking += 1,
-                LaneKind::Parking => {}
+                // TRAM-AUDIT: show tram tracks as their own type when enabled.
+                LaneKind::Parking | LaneKind::Tram => {}
             }
         }
         let kind = match (driving + biking > 0, rail > 0, road_is_elevated(road)) {

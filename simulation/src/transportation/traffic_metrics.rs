@@ -128,6 +128,8 @@ pub fn sample_road_users(sim: &Simulation, road: RoadID) -> RoadUsers {
         match vehicle.vehicle.kind {
             VehicleKind::Car => users.cars += 1,
             VehicleKind::Bus => users.buses += 1,
+            // TRAM-AUDIT: include trams in occupancy when they have their own route.
+            VehicleKind::Tram => {}
             VehicleKind::Truck => {
                 users.trucks += 1;
                 let cargo = match cargo.manifest_for(id) {
@@ -239,6 +241,7 @@ fn vehicle_lane<'a>(
                 map.get(id)?
             };
             (requested(lane.parent)
+                // TRAM-AUDIT: tram occupancy needs an explicit lane-kind selection.
                 && matches!(lane.kind, LaneKind::Driving | LaneKind::Bus)
                 && within_lane(lane, pos))
             .then_some(lane)
@@ -261,6 +264,7 @@ fn sample_visible(
     let mut observations: FastMap<_, Observations> = FastMap::default();
     // Vehicle slot order fixes the order of floating-point additions.
     for (id, ent) in sim.world().vehicles.iter() {
+        // TRAM-AUDIT: tram dwell needs its own exclusion from moving traffic samples.
         if matches!(ent.vehicle.kind, VehicleKind::Bus)
             && transit
                 .runs
