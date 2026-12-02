@@ -2337,6 +2337,24 @@ impl Router {
         self.reserved_parking().map(|(_, spot)| spot)
     }
 
+    pub(crate) fn reserved_spots_match(&self, mut indexed: &[crate::map::ParkingSpotID]) -> bool {
+        if let Some(RoutingStep::Park(_, Some(spot))) = &self.cur_step {
+            match indexed.split_first() {
+                Some((first, rest)) if *first == spot.id() => indexed = rest,
+                _ => return false,
+            }
+        }
+        for step in &self.steps {
+            if let RoutingStep::Park(_, Some(spot)) = step {
+                match indexed.split_first() {
+                    Some((first, rest)) if *first == spot.id() => indexed = rest,
+                    _ => return false,
+                }
+            }
+        }
+        indexed.is_empty()
+    }
+
     pub fn cancel_route(&mut self, parking: &mut ParkingManagement) {
         if matches!(self.cur_step, Some(RoutingStep::RideTransit { .. })) {
             self.defer_replan();

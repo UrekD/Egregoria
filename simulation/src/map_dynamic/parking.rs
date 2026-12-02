@@ -8,7 +8,7 @@ use crate::souls::service_dispatch::ServiceCurbOwner;
 use crate::transportation::VehicleState;
 use crate::{CompanyID, SoulID, VehicleEnt, VehicleID, World};
 use common::saveload::{Bincode, Encoder};
-use common::AccessCmp;
+use common::{AccessCmp, FastMap};
 use geom::Vec3;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -52,6 +52,8 @@ pub struct ParkingManagement {
     pub(crate) reroute_failures: RerouteFailures,
     #[serde(skip)]
     search_observations: ParkingSearchObservations,
+    #[serde(skip)]
+    radius_searches: RadiusSearchCache,
     /// Curb bays kept for the trucks of a freight building, nearest its door
     /// first. Saved after the service curb.
     #[serde(skip)]
@@ -82,6 +84,23 @@ pub struct ParkingSearchStats {
 struct ParkingSearchObservations {
     map_identity: u64,
     roads: BTreeMap<RoadID, ParkingSearchStats>,
+}
+
+// Keep geometry for recently exhausted radius searches. Curb ownership and
+// reservations are checked again every time, including on a cache hit.
+const MAX_RADIUS_SEARCHES: usize = 512;
+const MAX_CACHED_CURBS: usize = 256;
+
+#[derive(Default)]
+struct RadiusSearchCache {
+    revision: (u64, (u64, u64), u64),
+    searches: FastMap<[u32; 4], RadiusSearch>,
+    scratch: Vec<(ParkingSpotID, bool)>,
+}
+
+struct RadiusSearch {
+    start_road: RoadID,
+    curbs: Vec<(ParkingSpotID, bool)>,
 }
 
 #[derive(Copy, Clone, Debug, Serialize, Deserialize)]
@@ -555,7 +574,7 @@ impl ParkingManagement {
         near: Vec3,
         map: &Map,
     ) -> Result<SpotReservation, ParkingReserveError> {
-        self.reserve_near_inner(near, map, None, 7, |_| true)
+        self.reserve_near_inner(near, map, None, 7, |_| true, None)
     }
 
     pub fn reserve_near_radius(
@@ -564,7 +583,88 @@ impl ParkingManagement {
         map: &Map,
         radius: f32,
     ) -> Result<SpotReservation, ParkingReserveError> {
-        self.reserve_near_inner(near, map, Some(radius), usize::MAX, |_| true)
+        let revision = (
+            map.identity(),
+            map.directed_route_revision(),
+            map.parking.revision(),
+        );
+        let key = [
+            near.x.to_bits(),
+            near.y.to_bits(),
+            near.z.to_bits(),
+            radius.to_bits(),
+        ];
+        let mut cache = std::mem::take(&mut self.radius_searches);
+        if cache.revision != revision {
+            cache.searches.clear();
+            cache.revision = revision;
+        }
+        let result = if let Some(search) = cache.searches.get(&key) {
+            let reserved = search.curbs.iter().find_map(|&(spot, other_road)| {
+                self.try_reserve_curb(spot, |_| true)
+                    .then_some((spot, other_road))
+            });
+            self.finish_search(
+                map,
+                search.start_road,
+                reserved.map(|(_, other_road)| other_road),
+            );
+            reserved
+                .map(|(spot, _)| SpotReservation(spot))
+                .ok_or(ParkingReserveError::NoSpotFoundAfterSearch)
+        } else {
+            let mut search = RadiusSearch {
+                start_road: RoadID::default(),
+                curbs: std::mem::take(&mut cache.scratch),
+            };
+            search.curbs.clear();
+            let result = self.reserve_near_inner(
+                near,
+                map,
+                Some(radius),
+                usize::MAX,
+                |_| true,
+                Some(&mut search),
+            );
+            if matches!(result, Err(ParkingReserveError::NoSpotFoundAfterSearch))
+                && search.curbs.len() <= MAX_CACHED_CURBS
+            {
+                if cache.searches.len() == MAX_RADIUS_SEARCHES {
+                    cache.searches.clear();
+                }
+                cache.searches.insert(key, search);
+            } else {
+                cache.scratch = search.curbs;
+            }
+            result
+        };
+        self.radius_searches = cache;
+        result
+    }
+
+    fn try_reserve_curb(
+        &mut self,
+        spot: ParkingSpotID,
+        accept: impl FnOnce(ParkingSpotID) -> bool,
+    ) -> bool {
+        !self.masked_spots.contains_key(&spot)
+            && !self.service_spots.contains_key(&spot)
+            && !self.bay_owner.contains_key(&spot)
+            && accept(spot)
+            && self.reserved_spots.insert(spot)
+    }
+
+    fn finish_search(&mut self, map: &Map, road: RoadID, other_road: Option<bool>) {
+        if self.search_observations.map_identity == map.identity() {
+            if let Some(stats) = self.search_observations.roads.get_mut(&road) {
+                stats.attempts = stats.attempts.saturating_add(1);
+                match other_road {
+                    None => stats.exhausted = stats.exhausted.saturating_add(1),
+                    Some(true) => stats.other_road = stats.other_road.saturating_add(1),
+                    Some(false) => {}
+                }
+            }
+        }
     }
 
     fn reserve_near_inner(
@@ -574,6 +674,7 @@ impl ParkingManagement {
         radius: Option<f32>,
         depth: usize,
         accept: impl Fn(ParkingSpotID) -> bool,
+        mut search: Option<&mut RadiusSearch>,
     ) -> Result<SpotReservation, ParkingReserveError> {
         use ParkingReserveError as E;
         let lane = map
@@ -581,13 +682,8 @@ impl ParkingManagement {
             .ok_or(E::FindingNearestLane)?;
         let lane = map.lanes().get(lane).ok_or(E::FetchingLaneData)?;
         let start_road = lane.parent;
-        let mut observation = if self.search_observations.map_identity == map.identity() {
-            self.search_observations.roads.get_mut(&start_road)
-        } else {
-            None
-        };
-        if let Some(stats) = observation.as_deref_mut() {
-            stats.attempts = stats.attempts.saturating_add(1);
+        if let Some(search) = search.as_deref_mut() {
+            search.start_road = start_road;
         }
 
         let idget = |l: &Lane| l.id;
@@ -632,22 +728,22 @@ impl ParkingManagement {
                 let plane = unwrap_or!(parent.parking_next_to(lane), continue);
 
                 if let Some(p_iter) = map.parking.closest_spots(plane, near) {
+                    let other_road = lane.parent != start_road;
                     for spot in p_iter {
-                        if max_dist2.is_none_or(|max| {
+                        if !max_dist2.is_none_or(|max| {
                             map.parking
                                 .get(spot)
                                 .is_some_and(|data| data.trans.pos.xy().distance2(near.xy()) <= max)
-                        }) && !self.masked_spots.contains_key(&spot)
-                            && !self.service_spots.contains_key(&spot)
-                            && !self.bay_owner.contains_key(&spot)
-                            && accept(spot)
-                            && self.reserved_spots.insert(spot)
-                        {
-                            if let Some(stats) = observation {
-                                if lane.parent != start_road {
-                                    stats.other_road = stats.other_road.saturating_add(1);
-                                }
+                        }) {
+                            continue;
+                        }
+                        if let Some(search) = search.as_deref_mut() {
+                            if search.curbs.len() <= MAX_CACHED_CURBS {
+                                search.curbs.push((spot, other_road));
                             }
+                        }
+                        if self.try_reserve_curb(spot, &accept) {
+                            self.finish_search(map, start_road, Some(other_road));
                             return Ok(SpotReservation(spot));
                         }
                     }
@@ -656,9 +752,7 @@ impl ParkingManagement {
             std::mem::swap(&mut potential, &mut next);
             next.clear();
         }
-        if let Some(stats) = observation {
-            stats.exhausted = stats.exhausted.saturating_add(1);
-        }
+        self.finish_search(map, start_road, None);
         Err(E::NoSpotFoundAfterSearch)
     }
 }
@@ -1049,6 +1143,46 @@ impl ParkingManagement {
         Some(SpotReservation(spot))
     }
 
+    fn reserve_freight_frontage(
+        &mut self,
+        map: &Map,
+        building: BuildingID,
+        door: Vec3,
+        can_reach: &impl Fn(ParkingSpotID) -> bool,
+    ) -> Option<SpotReservation> {
+        let road = map.get(map.get(building)?.connected_road?)?;
+        let curb = road
+            .lanes_iter()
+            .filter(|&(_, kind)| kind == LaneKind::Parking)
+            .filter_map(|(lane, _)| map.get(lane))
+            .min_by_key(|lane| (ordered_float::OrderedFloat(lane.points.project_dist2(door)), lane.id))?;
+        let on_frontage = |spot| {
+            map.parking.get(spot).is_some_and(|bay| bay.parent == curb.id) && can_reach(spot)
+        };
+        if let Some(spot) = self.reserve_reachable_bay(map, building, false, &on_frontage) {
+            return Some(spot);
+        }
+        if self.grow_bays(map, building, false, &on_frontage) {
+            return self.reserve_reachable_bay(map, building, false, &on_frontage);
+        }
+        // Prefer ordinary parking on the building's side before trying a
+        // bay across the road. Reversing direction can require a block loop,
+        // followed by a walk back via a crossing.
+        let mut work = BAY_CLAIM_WORK;
+        let spots = map.parking.curb_spots_near(curb, door, &mut work)?;
+        for spot in spots.take(work) {
+            if map.parking.get(spot).is_some_and(|bay| {
+                bay.trans.pos.distance2(door) <= BAY_RADIUS * BAY_RADIUS
+                    && (bay.trans.pos.z - door.z).abs() < 4.0
+            }) && self.try_reserve_curb(spot, can_reach)
+            {
+                self.truck_reservations.insert(spot);
+                return Some(SpotReservation(spot));
+            }
+        }
+        None
+    }
+
     pub(crate) fn reserve_freight_curb(
         &mut self,
         map: &Map,
@@ -1072,6 +1206,11 @@ impl ParkingManagement {
             }),
         };
         let visitor = purpose == FreightParking::Visitor;
+        if visitor && from.is_some() && !self.bays_of(building).is_empty() {
+            if let Some(spot) = self.reserve_freight_frontage(map, building, near, &accept) {
+                return Ok(spot);
+            }
+        }
         if let Some(spot) = self.reserve_reachable_bay(map, building, !visitor, &accept) {
             return Ok(spot);
         }
@@ -1083,7 +1222,7 @@ impl ParkingManagement {
                 return Ok(spot);
             }
         }
-        let reserved = self.reserve_near_inner(near, map, None, 7, accept);
+        let reserved = self.reserve_near_inner(near, map, None, 7, accept, None);
         if let Ok(spot) = &reserved {
             self.truck_reservations.insert(spot.id());
         } else {

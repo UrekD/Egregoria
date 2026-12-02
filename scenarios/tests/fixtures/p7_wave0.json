@@ -1200,7 +1200,7 @@
         "west_to_east_far_curb": 2356,
         "east_to_west_far_curb": 2424,
         "west_warehouse_to_east_warehouse": 3625,
-        "east_warehouse_to_west_warehouse": 3577
+        "east_warehouse_to_west_warehouse": 3750
       }
     },
     "expected_primary_improvement": true,

@@ -509,6 +509,33 @@ impl SpatialMap {
         self.query(Circle { center, radius }, filter)
     }
 
+    /// Road candidates for lookups whose result is ordered independently of
+    /// the spatial index, such as nearest lane with an ID tie-breaker.
+    pub(super) fn roads_around(
+        &self,
+        center: Vec2,
+        radius: f32,
+    ) -> impl Iterator<Item = RoadID> + '_ {
+        let circle = Circle { center, radius };
+        let bounds = circle.bbox();
+        let cells = self.broad.cell_range(bounds);
+        let multiple_cells = cells.first != cells.last;
+        let mut seen = FastSet::default();
+        cells
+            .iter()
+            .filter_map(|cell| self.broad.storage.cell(cell))
+            .flat_map(|cell| cell.roads.iter())
+            .filter_map(move |(&road, &handle)| {
+                if (multiple_cells && !seen.insert(road))
+                    || !bounds.intersects(&self.broad.objects[handle].aabb)
+                {
+                    return None;
+                }
+                let shape = self.near.get(&ProjectKind::Road(road))?;
+                circle.intersects(shape.as_ref()).then_some(road)
+            })
+    }
+
     /// Find buildings whose zone or physical footprint bounds intersect the query.
     pub fn building_candidates(&self, bounds: AABB) -> impl Iterator<Item = BuildingID> + '_ {
         self.construction_candidates(bounds, ProjectFilter::BUILDING)

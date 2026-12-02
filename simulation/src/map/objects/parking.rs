@@ -346,6 +346,27 @@ mod tests {
     use geom::vec3;
 
     #[test]
+    fn exhausted_radius_search_reuses_geometry_and_sees_released_curbs() {
+        let ctx = TestCtx::new();
+        ctx.build_roads(&[vec3(80.0, 100.0, 0.0), vec3(500.0, 100.0, 0.0)]);
+        let mut parking = ctx.g.write::<ParkingManagement>();
+        let map = ctx.g.map();
+        let point = vec3(260.0, 100.0, 0.3);
+        let mut reservations = Vec::new();
+        while let Ok(spot) = parking.reserve_near_radius(point, &map, 100.0) {
+            reservations.push(spot);
+        }
+        let released = reservations.pop().expect("the road has curb parking");
+        let expected = released.id();
+        CLOSEST_SPOT_INSPECTIONS.set(0);
+        assert!(parking.reserve_near_radius(point, &map, 100.0).is_err());
+        assert_eq!(CLOSEST_SPOT_INSPECTIONS.get(), 0, "repeated curb scan");
+        parking.free(released);
+        let reserved = parking.reserve_near_radius(point, &map, 100.0).unwrap();
+        assert_eq!(reserved.id(), expected);
+    }
+
+    #[test]
     fn pathpark_curb_discovery_does_not_scan_entire_lanes() {
         let ctx = TestCtx::new();
         ctx.build_roads(&[vec3(80.0, 100.0, 0.0), vec3(900.0, 100.0, 0.0)]);

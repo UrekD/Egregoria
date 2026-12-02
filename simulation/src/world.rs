@@ -312,48 +312,60 @@ struct HumanTransportRefs {
 }
 
 impl HumanTransportIndex {
-    fn update(&mut self, id: HumanID, human: Option<&HumanEnt>) {
-        if !self.by_human.contains_key(id) {
-            self.by_human.insert(id, HumanTransportRefs::default());
-        }
+    fn register(&mut self, id: HumanID, human: &HumanEnt) {
+        self.by_human.insert(id, HumanTransportRefs::default());
+        self.update(id, human);
+    }
+
+    fn update(&mut self, id: HumanID, human: &HumanEnt) {
         let refs = &mut self.by_human[id];
-        let owned = human.and_then(|human| human.router.personal_car);
-        let riding = human.and_then(|human| match human.location {
+        let owned = human.router.personal_car;
+        let riding = match human.location {
             Location::Vehicle(vehicle) => Some(vehicle),
             _ => None,
-        });
-        Self::update_vehicle(id, &mut self.owners, &mut refs.owned, owned);
-        Self::update_vehicle(id, &mut self.riders, &mut refs.riding, riding);
-
-        let bays = || {
-            human
-                .into_iter()
-                .flat_map(|human| human.router.reserved_spots())
         };
-        if !bays().eq(refs.curb.iter().copied()) {
+        if refs.owned != owned {
+            Self::replace_vehicle(id, &mut self.owners, refs.owned, owned);
+            refs.owned = owned;
+        }
+        if refs.riding != riding {
+            Self::replace_vehicle(id, &mut self.riders, refs.riding, riding);
+            refs.riding = riding;
+        }
+
+        if !human.router.reserved_spots_match(&refs.curb) {
             for bay in refs.curb.drain(..) {
                 if self.curb.get(&bay) == Some(&id) {
                     self.curb.remove(&bay);
                 }
             }
-            refs.curb.extend(bays());
+            refs.curb.extend(human.router.reserved_spots());
             self.curb.extend(refs.curb.iter().map(|&bay| (bay, id)));
-        }
-        if human.is_none() {
-            self.by_human.remove(id);
         }
     }
 
-    fn update_vehicle(
+    fn unregister(&mut self, id: HumanID) {
+        let refs = self.by_human.remove(id).unwrap();
+        if refs.owned.is_some() {
+            Self::replace_vehicle(id, &mut self.owners, refs.owned, None);
+        }
+        if refs.riding.is_some() {
+            Self::replace_vehicle(id, &mut self.riders, refs.riding, None);
+        }
+        for bay in refs.curb {
+            if self.curb.get(&bay) == Some(&id) {
+                self.curb.remove(&bay);
+            }
+        }
+    }
+
+    fn replace_vehicle(
         id: HumanID,
         index: &mut BTreeMap<VehicleID, BTreeSet<HumanID>>,
-        previous: &mut Option<VehicleID>,
+        previous: Option<VehicleID>,
         next: Option<VehicleID>,
     ) {
-        if *previous == next {
-            return;
-        }
-        if let Some(vehicle) = *previous {
+        if let Some(vehicle) = previous {
             if let std::collections::btree_map::Entry::Occupied(mut entry) = index.entry(vehicle) {
                 entry.get_mut().remove(&id);
                 if entry.get().is_empty() {
@@ -364,7 +376,6 @@ impl HumanTransportIndex {
         if let Some(vehicle) = next {
             index.entry(vehicle).or_default().insert(id);
         }
-        *previous = next;
     }
 }
 
@@ -391,7 +402,7 @@ impl HumanActivity {
             self.slots.resize(slot + 1, (HumanID::null(), 0));
         }
         self.slots[slot].0 = id;
-        self.transport.update(id, Some(human));
+        self.transport.register(id, human);
         self.set(slot, HumanWork::membership(human));
     }
 
@@ -409,7 +420,7 @@ impl HumanActivity {
 
     fn refresh(&mut self, id: HumanID, human: &HumanEnt) {
         if !self.dirty {
-            self.transport.update(id, Some(human));
+            self.transport.update(id, human);
             self.set(Self::slot(id), HumanWork::membership(human));
         }
     }
@@ -685,7 +696,7 @@ impl HumanStorage {
     fn remove_indexed(&mut self, id: HumanID) -> Option<HumanEnt> {
         let human = self.entities.remove(id)?;
         if !self.activity.dirty {
-            self.activity.transport.update(id, None);
+            self.activity.transport.unregister(id);
             self.activity.set(HumanActivity::slot(id), 0);
         }
         Some(human)
