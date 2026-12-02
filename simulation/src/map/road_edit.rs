@@ -464,6 +464,7 @@ pub(crate) struct PreparedRoadEdit {
 }
 
 /// Parking and sidewalk lanes added to or dropped from a road whose traffic lanes stay as they are.
+#[derive(Clone)]
 pub(super) struct CurbEdit {
     pub(super) width: f32,
     pub(super) remove: Vec<LaneID>,
@@ -472,6 +473,7 @@ pub(super) struct CurbEdit {
     pub(super) frontage_work: usize,
 }
 
+#[derive(Clone)]
 pub(super) enum CurbLane {
     Retain {
         id: LaneID,
@@ -482,11 +484,13 @@ pub(super) enum CurbLane {
     Add(Lane),
 }
 
+#[derive(Clone)]
 struct DirectionEdits {
     remove: Vec<LaneID>,
     lanes: Vec<(LaneDirection, LanePlacement)>,
 }
 
+#[derive(Clone)]
 enum LanePlacement {
     Retain { id: LaneID, kind: LaneKind },
     Add(Lane),
@@ -529,7 +533,13 @@ impl PreparedRoadEdit {
         self.curb_edit.as_ref().map(|edit| edit.frontage_work)
     }
 
-    pub(crate) fn commit(self, sim: &mut Simulation) -> Result<EditReceipt, Rejection> {
+    pub(crate) fn commit(
+        self,
+        sim: &mut Simulation,
+        remaining: &mut usize,
+    ) -> Result<EditReceipt, Rejection> {
+        use crate::world_command::{reanchor_parking, stage_single};
+
         let Self {
             preview,
             map_identity,
@@ -542,48 +552,62 @@ impl PreparedRoadEdit {
         if preview.projected_topology.is_some() {
             return Err(Rejection::RoadTopologyUnavailable);
         }
-        let mut map = sim.map_mut();
-        if map.identity() != map_identity || map.road_preview_revision() != topology_revision {
-            return Err(Rejection::StaleRoadEdit);
-        }
-        let road = map.get(preview.road).ok_or(Rejection::StaleRoadEdit)?;
-        if stamp(&map, road, &[])? != preview.stamp {
-            return Err(Rejection::StaleRoadEdit);
-        }
+        let road_id = preview.road;
+        let joints = {
+            let map = sim.map();
+            if map.identity() != map_identity || map.road_preview_revision() != topology_revision {
+                return Err(Rejection::StaleRoadEdit);
+            }
+            let road = map.get(road_id).ok_or(Rejection::StaleRoadEdit)?;
+            if stamp(&map, road, &[])? != preview.stamp {
+                return Err(Rejection::StaleRoadEdit);
+            }
+            BTreeSet::from([road.src, road.dst])
+        };
         if preview.cost > Money::ZERO && sim.read::<Government>().money < preview.cost {
             return Err(Rejection::InsufficientFunds);
         }
-        for (id, speed) in lane_edits {
-            map.lanes[id].speed_limit = speed;
-        }
-        let status = if direction_edits.is_some()
-            || curb_edit.is_some()
-            || preview.changed_lane_costs != 0
-        {
+        let apply = |map: &mut Map, direction: Option<DirectionEdits>, curb: Option<CurbEdit>| {
+            for &(id, speed) in &lane_edits {
+                map.lanes[id].speed_limit = speed;
+            }
+            if let Some(edits) = direction {
+                edits.commit(map, road_id);
+            }
+            if let Some(edit) = curb {
+                map.install_curb_lanes(road_id, edit);
+            }
+        };
+        let changes_topology = direction_edits.is_some() || curb_edit.is_some();
+        let status = if changes_topology || preview.changed_lane_costs != 0 {
             RoadEditStatus::Applied
         } else {
             RoadEditStatus::NoChange
         };
-        let new_stamp = if direction_edits.is_some() || curb_edit.is_some() {
+        let new_stamp = if changes_topology {
+            let rebase = stage_single(
+                sim,
+                remaining,
+                BTreeSet::new(),
+                |map, remaining| map.reach_around(joints.clone(), BTreeSet::new(), remaining),
+                |twin, _| {
+                    apply(twin, direction_edits.clone(), curb_edit.clone());
+                    Ok(())
+                },
+            )?;
             let traffic = crate::map_dynamic::RoadEditTraffic::capture(
                 sim,
-                &map,
-                [ProjectKind::Road(preview.road)],
+                &sim.map(),
+                [ProjectKind::Road(road_id)],
             );
-            let (src, dst) = (map.roads[preview.road].src, map.roads[preview.road].dst);
-            if let Some(edits) = direction_edits {
-                edits.commit(&mut map, preview.road);
-            }
-            if let Some(edit) = curb_edit {
-                map.install_curb_lanes(preview.road, edit);
-            }
-            drop(map);
-            crate::world_command::reanchor_parking_after(sim, [src, dst], []);
-            traffic.reconcile(sim, &[src, dst].into_iter().collect(), false);
+            apply(&mut sim.map_mut(), direction_edits, curb_edit);
+            reanchor_parking(sim, rebase);
+            traffic.reconcile(sim, &joints, false);
             let map = sim.map();
-            stamp(&map, &map.roads[preview.road], &[])
+            stamp(&map, &map.roads[road_id], &[])
                 .expect("committed lane plan contains live lane keys")
         } else {
+            apply(&mut sim.map_mut(), None, None);
             new_stamp
         };
         Ok(EditReceipt {

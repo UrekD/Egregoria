@@ -1882,7 +1882,7 @@ impl Map {
             .map(Some)
     }
 
-    fn reach_around(
+    pub(crate) fn reach_around(
         &self,
         mut junctions: BTreeSet<IntersectionID>,
         mut roads: BTreeSet<RoadID>,

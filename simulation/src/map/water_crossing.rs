@@ -521,6 +521,39 @@ fn construction_spans(profile: &PolyLine3) -> impl Iterator<Item = geom::Segment
 }
 
 impl Map {
+    fn check_rail_overlap(
+        &self,
+        profile: &PolyLine3,
+        remaining: &mut usize,
+    ) -> Result<(), ConnectionError> {
+        for span in construction_spans(profile) {
+            let bounds = AABB::new_ll_ur(
+                span.src.xy().min(span.dst.xy()),
+                span.src.xy().max(span.dst.xy()),
+            );
+            for kind in self
+                .spatial_map
+                .road_placement_candidates(bounds.expand(TRACK_ALIGNMENT_TOLERANCE), remaining)?
+            {
+                let ProjectKind::Road(id) = kind else {
+                    continue;
+                };
+                let road = &self.roads[id];
+                if is_track(road, remaining)? {
+                    spend_water_work(remaining, road.points().len())?;
+                    if road
+                        .points()
+                        .segments()
+                        .any(|other| coincident_track_spans(span, other))
+                    {
+                        return Err(ConnectionError::RoadOverlap);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn check_unattached_road_clearance(
         &self,
         profile: &PolyLine3,
@@ -578,6 +611,44 @@ impl Map {
         }
         Ok(())
     }
+}
+
+const TRACK_ALIGNMENT_TOLERANCE: f32 = 0.02;
+
+fn coincident_track_spans(a: geom::Segment3, b: geom::Segment3) -> bool {
+    let a_delta = a.dst - a.src;
+    let b_delta = b.dst - b.src;
+    let Some(axis) = a_delta.xy().try_normalize() else {
+        return false;
+    };
+    let Some(other_axis) = b_delta.xy().try_normalize() else {
+        return false;
+    };
+    if axis.perp_dot(other_axis).abs() > 0.001 {
+        return false;
+    }
+
+    let b_start = axis.dot((b.src - a.src).xy());
+    let b_end = axis.dot((b.dst - a.src).xy());
+    let a_length = a_delta.xy().mag();
+    let start = b_start.min(b_end).max(0.0);
+    let end = b_start.max(b_end).min(a_length);
+    if end - start <= TRACK_ALIGNMENT_TOLERANCE {
+        return false;
+    }
+
+    let separation = |station| {
+        let on_a = a.src + a_delta * (station / a_length);
+        let on_b = b.src + b_delta * ((station - b_start) / (b_end - b_start));
+        on_b - on_a
+    };
+    let first = separation(start);
+    let last = separation(end);
+    [first, last]
+        .into_iter()
+        .all(|delta| axis.perp_dot(delta.xy()).abs() <= TRACK_ALIGNMENT_TOLERANCE)
+        // Use the same one-metre vertical clearance as the road centerline check.
+        && (first.z.abs().min(last.z.abs()) <= 1.0 || first.z.signum() != last.z.signum())
 }
 
 fn is_track(road: &Road, remaining: &mut usize) -> Result<bool, ConnectionError> {
@@ -857,9 +928,12 @@ pub(crate) fn prepare_topology(
     if check_clearance && !check_water {
         check_profile_error(error)?;
     }
-    // Legacy at-grade railway crossings use the existing rail safety checks.
-    if check_clearance && !pattern.lanes().all(|(kind, _, _)| kind.is_rail()) {
-        map.check_unattached_road_clearance(&profile, pattern.width(), ends, work.remaining)?;
+    if check_clearance {
+        if pattern.lanes().all(|(kind, _, _)| kind.is_rail()) {
+            map.check_rail_overlap(&profile, work.remaining)?;
+        } else {
+            map.check_unattached_road_clearance(&profile, pattern.width(), ends, work.remaining)?;
+        }
     }
     let elevated = (elevated || lifted) && error != Some(PointGenerateError::OutsideOfMap);
     let mut prepared = stage_connection(

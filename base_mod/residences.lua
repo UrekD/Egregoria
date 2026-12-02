@@ -8,6 +8,9 @@ local function residences(density, capacities, lot_size_min, massing, mixed, leg
         if massing then
             if density == "high" then
                 parking = {kind = "garage", spaces = 8 + 4 * (level - 1)}
+            elseif density == "medium" and level >= 2 then
+                -- Medium blocks park on their lot from level 2, like the level-4 garage.
+                parking = {kind = "garage", spaces = 4 * math.max(1, level - 3)}
             elseif level >= 4 then
                 parking = {kind = "garage", spaces = 4 * (level - 3)}
                 if density == "low" then parking.fallback_surface_spaces = 1 end

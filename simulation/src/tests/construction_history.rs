@@ -387,17 +387,20 @@ fn construction_history_restores_roundabout_geometry() {
         .unwrap()
         .id;
     let policy = RoundaboutPolicy { radius: 24.0 };
-    apply(
-        &mut sim,
-        &[WorldCommand::MapUpdateIntersectionPolicy {
-            inter: junction,
-            turn: TurnPolicy {
-                roundabout: Some(policy),
-                ..TurnPolicy::default()
-            },
-            light: LightPolicy::default(),
-        }],
-    );
+    let turn = TurnPolicy {
+        roundabout: Some(policy),
+        ..TurnPolicy::default()
+    };
+    let convert = |quote| WorldCommand::MapConvertRoundabout {
+        inter: junction,
+        turn,
+        light: LightPolicy::default(),
+        force: false,
+        quote,
+    };
+    let quote = convert(None).preview(&sim).unwrap().roundabout_quote;
+    assert!(quote.is_some());
+    apply(&mut sim, &[convert(quote)]);
     let roundabout = |sim: &Simulation| sim.map().get(junction).unwrap().turn_policy.roundabout;
     assert_eq!(roundabout(&sim), Some(policy));
     apply(&mut sim, &[WorldCommand::UndoConstruction]);

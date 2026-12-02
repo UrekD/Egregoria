@@ -10,7 +10,7 @@ use crate::souls::residence::{self, Residence, Residences};
 use crate::souls::service_access::FireApronPreview;
 use crate::souls::service_dispatch::{self, FireFleet};
 use crate::transportation::DrivewayTraffic;
-use crate::world_command::{Rejection, WorldCommand};
+use crate::world_command::{CommandOutcomes, Rejection, WorldCommand};
 use crate::Simulation;
 use geom::{Vec2, Vec3, AABB};
 use prototypes::Money;
@@ -183,6 +183,9 @@ impl Frame {
                 .properties
                 .finish_construction_history();
             next.aprons = sim.write::<FireFleet>().finish_construction_history();
+            if sim.read::<CommandOutcomes>().has_irreversible_clearance() {
+                return Err(Rejection::ConstructionSiteInUse);
+            }
             if let WorldCommand::MoveBuilding { building, .. } = *command {
                 if next.map.buildings.0.contains_key(&building) {
                     next.moved_sites.insert(building);

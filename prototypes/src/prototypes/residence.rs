@@ -67,13 +67,9 @@ pub struct ResidencePrototype {
 }
 
 impl ResidencePrototype {
-    /// The parking this level gets on its lot: the declared one, else the medium-density rule.
+    /// The parking declared for this residence level.
     pub fn parking_spec(&self) -> Option<GrowableParking> {
-        self.parking.or_else(|| {
-            (self.massing.is_some() && self.density == Density::Medium)
-                .then(|| GrowableParking::medium_block(self.level))
-                .flatten()
-        })
+        self.parking
     }
 
     pub fn chain_key(&self) -> GrowableChainKey {

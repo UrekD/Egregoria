@@ -1267,10 +1267,12 @@ fn lots_ux_only_traffic_inside_the_lot_needs_force() {
     ));
     let preview = ctx.g.preview_surface_lot(lot, true).unwrap();
     assert!(preview.clearance.moving_cars.contains(&car));
-    ctx.g.apply_commands([&WorldCommand::MapForceParkingLot {
+    let mut batch = crate::world_command::WorldCommands::from(vec![WorldCommand::MapForceParkingLot {
         draft: lot,
         quote: preview.quote,
     }]);
+    batch.track_construction(&ctx.g);
+    ctx.g.apply_commands(batch.iter());
     assert!(ctx
         .g
         .read::<CommandOutcomes>()
@@ -1278,6 +1280,13 @@ fn lots_ux_only_traffic_inside_the_lot_needs_force() {
         .unwrap()
         .is_ok());
     assert!(!pad.contains(ctx.g.world().vehicles[car].trans.pos));
+    let before = ctx.g.hashes();
+    ctx.g.apply_commands([&WorldCommand::UndoConstruction]);
+    assert_eq!(
+        ctx.g.read::<CommandOutcomes>().rejections_for(0),
+        [("UndoConstruction", Rejection::ConstructionSiteInUse)]
+    );
+    assert_eq!(ctx.g.hashes(), before);
 }
 
 #[test]
@@ -1519,4 +1528,33 @@ fn lots_ux_surface_lots_on_50_to_300_meter_curves() {
             }
         }
     }
+}
+
+#[test]
+fn int015h_force_lot_without_clearance_can_be_undone_and_redone() {
+    let mut ctx = straight_street();
+    let at = curb(&ctx.g.map(), 262.0, 115.0);
+    let draft = draft(LotFrame::Curb(at), 2, &[at]);
+    let preview = ctx.g.preview_surface_lot(draft, true).unwrap();
+    let mut batch =
+        crate::world_command::WorldCommands::from(vec![WorldCommand::MapForceParkingLot {
+            draft,
+            quote: preview.quote,
+        }]);
+    batch.track_construction(&ctx.g);
+    ctx.g.apply_commands(batch.iter());
+    let lot = ctx
+        .g
+        .read::<CommandOutcomes>()
+        .parking_lot(0)
+        .unwrap()
+        .unwrap();
+    let building = ctx.g.map().parking_lot_building(lot).unwrap();
+    ctx.g.apply_commands([&WorldCommand::UndoConstruction]);
+    assert_eq!(ctx.g.read::<CommandOutcomes>().accepted, [0]);
+    assert!(ctx.g.map().get(building).is_none());
+    assert!(ctx.g.building_parking(building).is_none());
+    ctx.g.apply_commands([&WorldCommand::RedoConstruction]);
+    assert_eq!(ctx.g.read::<CommandOutcomes>().accepted, [0]);
+    assert!(ctx.g.building_parking(building).is_some());
 }

@@ -739,7 +739,7 @@ impl ActionPreview {
 }
 
 /// Parking entrances follow the roads a new connection splits, retrims or merges.
-fn reanchor_parking(sim: &mut Simulation, rebase: Option<ParkingRebase>) {
+pub(crate) fn reanchor_parking(sim: &mut Simulation, rebase: Option<ParkingRebase>) {
     let Some(rebase) = rebase else {
         return;
     };
@@ -756,45 +756,6 @@ fn reanchor_parking(sim: &mut Simulation, rebase: Option<ParkingRebase>) {
         );
 }
 
-/// Parking entrances follow the roads an edit that is not staged retrims: a removal or a
-/// ring conversion. `removed` are the roads it deleted. The edit guards refuse an edit that
-/// would leave a public or occupied entrance behind, so a refused rebase changes nothing.
-pub(crate) fn reanchor_parking_after(
-    sim: &mut Simulation,
-    junctions: impl IntoIterator<Item = IntersectionID>,
-    removed: impl IntoIterator<Item = RoadID>,
-) {
-    let (world, resources) = sim.world_res();
-    let mut traffic = resources.write::<crate::transportation::DrivewayTraffic>();
-    if traffic.properties.is_empty() {
-        return;
-    }
-    let mut map = resources.write::<Map>();
-    let mut reach: BTreeSet<RoadID> = removed.into_iter().collect();
-    reach.extend(
-        junctions
-            .into_iter()
-            .filter_map(|id| map.get(id))
-            .flat_map(|joint| joint.roads.iter().copied()),
-    );
-    let mut remaining = MAX_WATER_BATCH_WORK;
-    let rebase = traffic.properties.prepare_rebase(
-        &mut map,
-        &reach,
-        &resources.read::<ParkingManagement>(),
-        &mut remaining,
-    );
-    if let Ok(rebase) = rebase {
-        traffic.properties.reanchor(
-            &mut map,
-            rebase,
-            &mut resources.write::<ParkingManagement>(),
-            world,
-            &mut resources.write::<crate::transportation::TransportGrid>(),
-        );
-    }
-}
-
 /// A command stages its parking-sensitive edits on one map copy. After a refused edit,
 /// the next candidate starts from the live map and pays for a new copy. The accepted
 /// rebase is kept until the live edits finish.
@@ -803,6 +764,7 @@ struct ParkingStage {
     twin: Option<Map>,
     reach: BTreeSet<RoadID>,
     rebase: Option<ParkingRebase>,
+    cleared: BTreeSet<BuildingID>,
 }
 
 impl ParkingStage {
@@ -850,6 +812,7 @@ impl ParkingStage {
             &mut twin,
             &all,
             &sim.read::<ParkingManagement>(),
+            &self.cleared,
             remaining,
         )?;
         self.twin = Some(twin);
@@ -858,9 +821,10 @@ impl ParkingStage {
 }
 
 /// Stages a single edit using the work left after its geometry was prepared.
-fn stage_single(
+pub(crate) fn stage_single(
     sim: &Simulation,
     remaining: &mut usize,
+    cleared: BTreeSet<BuildingID>,
     reach: impl FnOnce(&Map, &mut usize) -> Result<BTreeSet<RoadID>, WaterEditError>,
     edit: impl FnOnce(&mut Map, &mut usize) -> Result<(), Rejection>,
 ) -> Result<Option<ParkingRebase>, Rejection> {
@@ -873,24 +837,13 @@ fn stage_single(
     }
     let map = sim.map();
     let reach = reach(&map, remaining).map_err(|_| Rejection::RoadWorkLimit)?;
-    ParkingStage::default()
+    let mut stage = ParkingStage {
+        cleared,
+        ..Default::default()
+    };
+    stage
         .stage(sim, &map, &reach, remaining, edit)
         .map(|staged| staged.map(|((), rebase)| rebase))
-}
-
-fn retire_removed_private_parking(sim: &mut Simulation, roads: &BTreeSet<RoadID>) {
-    use crate::transportation::DrivewayTraffic;
-
-    let sites = sim
-        .read::<DrivewayTraffic>()
-        .properties
-        .private_sites_on(roads);
-    for site in sites {
-        crate::transportation::evacuate_site_parking(sim, site);
-        sim.write::<DrivewayTraffic>()
-            .properties
-            .remove_empty(site, &mut sim.write::<ParkingManagement>());
-    }
 }
 
 pub(crate) enum PreparedAction<'a> {
@@ -917,6 +870,7 @@ pub(crate) enum PreparedAction<'a> {
         layout: ParkingLayout,
         cost: Money,
         surface: bool,
+        force: bool,
         clearance: PlacementClearance,
         moves: BTreeMap<crate::VehicleID, geom::Transform>,
     },
@@ -971,6 +925,7 @@ impl PreparedAction<'_> {
                 let rebase = stage_single(
                     sim,
                     &mut budget.remaining,
+                    BTreeSet::new(),
                     |map, remaining| map.retrim_reach([from, to], remaining),
                     |twin, remaining| {
                         spend_parking_work(remaining, replay_work)?;
@@ -992,6 +947,32 @@ impl PreparedAction<'_> {
             }
             Self::IntersectionPolicy(next, preview, clearance, cost, footprint) => {
                 let junction = next.id;
+                let rebase = if let Some(preview) = &preview {
+                    stage_single(
+                        sim,
+                        &mut budget.remaining,
+                        clearance.buildings.clone(),
+                        |map, remaining| {
+                            map.reach_around(
+                                BTreeSet::from([junction]),
+                                preview.topology.changed_roads.clone(),
+                                remaining,
+                            )
+                        },
+                        |twin, _| {
+                            for &id in &clearance.buildings {
+                                twin.clear_prepared_building(id);
+                            }
+                            if let Some((polygon, _)) = &footprint {
+                                twin.clear_roundabout_site(polygon);
+                            }
+                            twin.commit_intersection_policy((*next).clone());
+                            Ok(())
+                        },
+                    )?
+                } else {
+                    None
+                };
                 let traffic = preview.as_ref().map(|_| {
                     crate::map_dynamic::RoadEditTraffic::capture(
                         sim,
@@ -1010,8 +991,12 @@ impl PreparedAction<'_> {
                         map.commit_intersection_policy(*next);
                     }
                 }
+                if !clearance.buildings.is_empty() || !clearance.parked_cars.is_empty() {
+                    sim.write::<CommandOutcomes>()
+                        .record_irreversible_clearance();
+                }
+                reanchor_parking(sim, rebase);
                 if let Some(traffic) = traffic {
-                    reanchor_parking_after(sim, [junction], []);
                     traffic.reconcile(sim, &BTreeSet::from([junction]), false);
                 }
                 WorldCommand::charge_construction(sim, cost, construction);
@@ -1029,6 +1014,7 @@ impl PreparedAction<'_> {
                 let rebase = stage_single(
                     sim,
                     &mut budget.remaining,
+                    BTreeSet::new(),
                     |map, remaining| prepared.reach(map, remaining),
                     |twin, remaining| {
                         spend_parking_work(remaining, replay_work)?;
@@ -1067,9 +1053,14 @@ impl PreparedAction<'_> {
                 layout,
                 cost,
                 surface,
+                force,
                 clearance,
                 moves,
             } => {
+                let irreversible = force
+                    && (!clearance.buildings.is_empty()
+                        || !clearance.parked_cars.is_empty()
+                        || !moves.is_empty());
                 if !moves.is_empty() {
                     for (id, pose) in moves {
                         crate::transportation::move_vehicle_to_lane(sim, id, pose);
@@ -1103,6 +1094,9 @@ impl PreparedAction<'_> {
                 );
                 WorldCommand::charge_construction(sim, cost, construction);
                 let mut outcomes = sim.write::<CommandOutcomes>();
+                if irreversible {
+                    outcomes.record_irreversible_clearance();
+                }
                 let index = outcomes.command_ranges.len();
                 if surface {
                     let lot = sim
@@ -1115,7 +1109,7 @@ impl PreparedAction<'_> {
                 }
             }
             Self::RoadEdit(prepared) => {
-                let receipt = prepared.commit(sim)?;
+                let receipt = prepared.commit(sim, &mut budget.remaining)?;
                 WorldCommand::charge_construction(sim, receipt.debit, construction);
                 let mut outcomes = sim.write::<CommandOutcomes>();
                 let index = outcomes.command_ranges.len();
@@ -1144,9 +1138,11 @@ impl PreparedAction<'_> {
                 crate::souls::lifecycle::reanchor_moved_site(sim, id);
                 WorldCommand::charge_construction(sim, cost, construction);
             }
-            Self::Command(command, cost) => command.apply_one(sim, construction, cost, None)?,
+            Self::Command(command, cost) => {
+                command.apply_one(sim, construction, cost, None, budget)?
+            }
             Self::Transit(command, prepared, cost) => {
-                command.apply_one(sim, construction, cost, Some(prepared))?
+                command.apply_one(sim, construction, cost, Some(prepared), budget)?
             }
         }
         Ok(())
@@ -1181,6 +1177,7 @@ pub struct CommandOutcomes {
     links: Vec<LinkOutcome>,
     batch_in_progress: bool,
     batch_rejection: Option<Rejection>,
+    irreversible_clearance: Option<usize>,
     connections: BTreeMap<usize, ConnectionBatchOutcome>,
     tile_purchases: BTreeMap<usize, Result<TilePurchased, Rejection>>,
     water_edits: BTreeMap<usize, Result<WaterEditOutcome, WaterEditError>>,
@@ -1269,6 +1266,7 @@ impl CommandOutcomes {
         self.last.clear();
         self.accepted.clear();
         self.batch_rejection = None;
+        self.irreversible_clearance = None;
         self.command_ranges.clear();
         self.links.clear();
         self.connections.clear();
@@ -1280,6 +1278,14 @@ impl CommandOutcomes {
         self.walking_paths.clear();
         self.parking_garages.clear();
         self.parking_lots.clear();
+    }
+
+    fn record_irreversible_clearance(&mut self) {
+        self.irreversible_clearance = Some(self.command_ranges.len());
+    }
+
+    pub(crate) fn has_irreversible_clearance(&self) -> bool {
+        self.irreversible_clearance == Some(self.command_ranges.len())
     }
 
     pub(crate) fn begin_batch(&mut self) -> Option<Self> {
@@ -1617,6 +1623,7 @@ impl WorldCommand {
                 | MapMakeConnection { .. }
                 | MapMakeMultipleConnections(..)
                 | MapUpdateIntersectionPolicy { .. }
+                | MapConvertRoundabout { .. }
                 | MapBuildSpecialBuilding { .. }
                 | UpdateZone { .. }
                 | ZonePaint { .. }
@@ -1626,6 +1633,7 @@ impl WorldCommand {
                 | MapMakeWalkingPath { .. }
                 | MapPlaceParkingGarage { .. }
                 | MapPlaceParkingLot { .. }
+                | MapForceParkingLot { .. }
                 | MoveBuilding { .. }
         )
     }
@@ -3775,6 +3783,7 @@ impl WorldCommand {
                     layout,
                     cost,
                     surface: false,
+                    force: false,
                     clearance: PlacementClearance::default(),
                     moves: BTreeMap::new(),
                 });
@@ -3791,6 +3800,7 @@ impl WorldCommand {
                     layout,
                     cost: preview.cost,
                     surface: true,
+                    force,
                     clearance: preview.clearance,
                     moves,
                 });
@@ -4458,6 +4468,7 @@ impl WorldCommand {
         construction: BudgetCategory,
         cost: Money,
         prepared: Option<transit::PreparedTransit>,
+        budget: &mut PrepareBudget,
     ) -> Result<(), Rejection> {
         match *self {
             MapRemoveRoad(_) | MapRemoveIntersection(_) => {
@@ -4466,19 +4477,14 @@ impl WorldCommand {
                     MapRemoveIntersection(id) => ProjectKind::Intersection(id),
                     _ => unreachable!(),
                 };
-                let traffic =
-                    crate::map_dynamic::RoadEditTraffic::capture(sim, &sim.map(), [target]);
                 let (joints, removed) = {
-                    let mut map = sim.map_mut();
-                    let (joints, removed): (BTreeSet<_>, BTreeSet<_>) = match *self {
-                        MapRemoveRoad(id) => {
+                    let map = sim.map();
+                    match target {
+                        ProjectKind::Road(id) => {
                             let road = map.get(id).ok_or(Rejection::MissingReference)?;
-                            (
-                                [road.src, road.dst].into_iter().collect(),
-                                BTreeSet::from([id]),
-                            )
+                            (BTreeSet::from([road.src, road.dst]), BTreeSet::from([id]))
                         }
-                        MapRemoveIntersection(id) => {
+                        ProjectKind::Intersection(id) => {
                             let joint = map.get(id).ok_or(Rejection::MissingReference)?;
                             let roads: BTreeSet<_> = joint.roads.iter().copied().collect();
                             let joints = roads
@@ -4489,21 +4495,37 @@ impl WorldCommand {
                             (joints, roads)
                         }
                         _ => unreachable!(),
-                    };
-                    match *self {
-                        MapRemoveRoad(id) => {
-                            map.try_remove_road(id)
-                                .map_err(Rejection::water_connection_error)?;
-                        }
-                        MapRemoveIntersection(id) => map
-                            .try_remove_intersection(id)
-                            .map_err(Rejection::water_connection_error)?,
+                    }
+                };
+                let retired = sim
+                    .read::<crate::transportation::DrivewayTraffic>()
+                    .properties
+                    .private_sites_on(&removed);
+                let remove = |map: &mut Map| {
+                    match target {
+                        ProjectKind::Road(id) => map.try_remove_road(id).map(|_| ()),
+                        ProjectKind::Intersection(id) => map.try_remove_intersection(id),
                         _ => unreachable!(),
                     }
-                    (joints, removed)
+                    .map_err(Rejection::water_connection_error)
                 };
-                retire_removed_private_parking(sim, &removed);
-                reanchor_parking_after(sim, joints.iter().copied(), removed.iter().copied());
+                let rebase = stage_single(
+                    sim,
+                    &mut budget.remaining,
+                    retired.clone(),
+                    |map, remaining| map.reach_around(joints.clone(), removed, remaining),
+                    |twin, _| remove(twin),
+                )?;
+                let traffic =
+                    crate::map_dynamic::RoadEditTraffic::capture(sim, &sim.map(), [target]);
+                remove(&mut sim.map_mut())?;
+                for site in retired {
+                    crate::transportation::evacuate_site_parking(sim, site);
+                    sim.write::<crate::transportation::DrivewayTraffic>()
+                        .properties
+                        .remove_empty(site, &mut sim.write::<ParkingManagement>());
+                }
+                reanchor_parking(sim, rebase);
                 traffic.reconcile(sim, &joints, true);
             }
             MapRemoveBuilding(id) => {
@@ -5172,6 +5194,114 @@ impl Simulation {
 mod parking_stage {
     use super::{ParkingStage, Rejection, MAX_WATER_BATCH_WORK};
     use std::collections::BTreeSet;
+
+    #[test]
+    fn int015h_roundabout_rebase_refuses_before_mutation() {
+        use super::{BudgetCategory, PrepareBudget, WorldCommand};
+        use crate::map::building_parking::{
+            parking_entrance_near, LotFrame, LotMouth, MouthUse, SurfaceLotDraft,
+        };
+        use crate::map::RoundaboutPolicy;
+        use crate::tests::TestCtx;
+        use common::saveload::{Bincode, Encoder};
+        use geom::vec3;
+
+        let mut ctx = TestCtx::new();
+        let center = vec3(250.0, 300.0, 0.0);
+        for end in [
+            vec3(440.0, 300.0, 0.0),
+            vec3(250.0, 470.0, 0.0),
+            vec3(60.0, 300.0, 0.0),
+            vec3(250.0, 150.0, 0.0),
+        ] {
+            ctx.build_roads(&[center, end]);
+        }
+        let sim = &mut ctx.g;
+        let mut buildings = Vec::new();
+        for x in [125.0, 375.0] {
+            let at = parking_entrance_near(&sim.map(), vec3(x, 315.0, 0.0)).unwrap();
+            let draft = SurfaceLotDraft {
+                frame: LotFrame::Curb(at),
+                width_blocks: 2,
+                mouths: [
+                    Some(LotMouth {
+                        at,
+                        mode: MouthUse::Both,
+                    }),
+                    None,
+                ],
+                foot_gate: None,
+            };
+            let (quote, _) = sim.quote_surface_lot(draft).unwrap();
+            sim.apply_commands([&WorldCommand::MapPlaceParkingLot { draft, quote }]);
+            let lot = sim
+                .read::<super::CommandOutcomes>()
+                .parking_lot(0)
+                .unwrap()
+                .unwrap();
+            buildings.push(sim.map().parking_lot_building(lot).unwrap());
+        }
+        let (inter, mut turn, light) = {
+            let map = sim.map();
+            let joint = map
+                .intersections()
+                .values()
+                .find(|j| j.roads.len() == 4)
+                .unwrap();
+            (joint.id, joint.turn_policy, joint.light_policy)
+        };
+        turn.roundabout = Some(RoundaboutPolicy {
+            radius: RoundaboutPolicy::min_radius(4).unwrap(),
+        });
+        let convert = |quote| WorldCommand::MapConvertRoundabout {
+            inter,
+            turn,
+            light,
+            force: false,
+            quote,
+        };
+        let command = convert(convert(None).preview(sim).unwrap().roundabout_quote);
+        let snapshot = Bincode::encode(sim).unwrap();
+        let mut successful: crate::Simulation = Bincode::decode(&snapshot).unwrap();
+        let mut full_budget = PrepareBudget::for_preview(MAX_WATER_BATCH_WORK);
+        let prepared = command
+            .prepare_single(&successful, &mut full_budget)
+            .unwrap();
+        let after_geometry = full_budget.remaining;
+        prepared
+            .commit(
+                &mut successful,
+                BudgetCategory::Construction,
+                &mut full_budget,
+            )
+            .unwrap();
+        for building in buildings {
+            let old = sim.building_parking(building).unwrap().entrance;
+            let new = successful.building_parking(building).unwrap().entrance;
+            assert_ne!(old, new);
+            assert_eq!(
+                successful
+                    .map()
+                    .pick_curb(new.road, new.side, new.station_cm),
+                Some(new)
+            );
+        }
+
+        // Exhaust the work on the second rebase, after the first lot has been staged.
+        let mut budget = PrepareBudget::for_preview(MAX_WATER_BATCH_WORK);
+        let prepared = command.prepare_single(sim, &mut budget).unwrap();
+        budget.remaining = (after_geometry - full_budget.remaining).saturating_sub(1);
+        let before = sim.hashes();
+        let revision = sim.map().road_preview_revision();
+        assert_eq!(
+            prepared.commit(sim, BudgetCategory::Construction, &mut budget),
+            Err(Rejection::RoadWorkLimit)
+        );
+        assert_eq!(sim.map().road_preview_revision(), revision);
+        assert_eq!(sim.hashes(), before);
+        let restored: crate::Simulation = Bincode::decode(&Bincode::encode(sim).unwrap()).unwrap();
+        assert_eq!(restored.hashes(), before);
+    }
 
     #[test]
     fn a_stage_copies_once_and_charges_again_after_a_refusal() {

@@ -838,8 +838,7 @@ fn pathpark_medium_blocks_park_on_their_lot_from_level_two() {
                 _ => garage(8),
             };
             assert_eq!(home.parking_spec(), expected, "{}", home.name);
-            // The rule lives in code: the registry data, and its fingerprint, do not change.
-            assert_eq!(home.parking.is_some(), home.level >= 4, "{}", home.level);
+            assert_eq!(home.parking, expected, "{}", home.name);
         } else {
             assert_eq!(home.parking_spec(), home.parking, "{}", home.name);
         }
@@ -852,6 +851,7 @@ fn pathpark_medium_blocks_park_on_their_lot_from_level_two() {
         if shop.density == Density::Medium && shop.massing.is_some() && !mixed {
             medium_shops += 1;
             assert_eq!(shop.parking_at_level(1), None);
+            assert_eq!(shop.parking_by_level.unwrap()[..2], [garage(4); 2]);
             assert_eq!(shop.parking_at_level(2), garage(4));
             assert_eq!(shop.parking_at_level(3), garage(4));
             assert_eq!(shop.parking_at_level(4), garage(4));

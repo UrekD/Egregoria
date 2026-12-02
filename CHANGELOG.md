@@ -7,7 +7,7 @@ Changes since v0.14.2.
 ### Added
 - **Passenger transit (P8).** Passengers transfer between bus and rail services, and rail lines can run on a schedule. Journey planning resumes across a save and a load, and rail exits stay protected.
 - **Resilient bus lines.** A suspended bus line retries with a backoff and shows its status instead of staying down.
-- **Road options.** Parking and sidewalks can be switched per side on a road already in use, with in-place curb upgrades, lane preview stripes, crossing hints and a pedestrian street preset. Footpaths join road junctions and cross one carriageway through a crosswalk.
+- **Road options.** Parking and sidewalks can be switched per side on a road already in use, with in-place curb upgrades, lane preview stripes, crossing hints and a pedestrian street preset. Footpaths join road junctions and can cross up to three eligible roads through crosswalks.
 - **Construction previews.** Roads and footpaths preview the lots, zoned cells and parking entrances they remove, and edits hand traffic and parked cars over instead of dropping them.
 - **Undo and redo.** The toolbar can undo and redo construction, and move a garage or a service building to a new site.
 - **Freight capacity.** Freight buildings get curb loading bays, and a building can claim an extra bay for a truck that finds every bay busy. Warehouses collect with their own trucks, full producers export, and depots hire commute-aware drivers.
@@ -26,8 +26,8 @@ Changes since v0.14.2.
 - Long roads on wet maps and batches of junction policies are no longer refused for the work of checking them; a merge of two straight roads that the work does not cover is left unmade.
 - Surface lots of up to 64 blocks can be placed: the work allowed for placing one grows with its blocks.
 - Fire trucks whose route is cut by an edit hold where they stand, a company truck an edit left beside the road is replaced at its depot, and a car left beside the road is unparked before its owner drives it to a property.
-- Rail spurs that leave a rail junction can cross the junction's other rail arms.
-- Visiting freight trucks try the warehouse-side curb first. This avoids driving around the block and walking back from a bay across the road when there is room on the warehouse side.
+- Rail spurs can cross their junction's other rail arms. Coincident track is refused.
+- Visiting freight trucks try the warehouse-side curb first. This avoids driving around the block and walking back from a bay across the road when there is room on the warehouse side. In the repaired corridor fixture, the directed p95 freight delays are 1,152 ticks east to west and 1,430 ticks west to east.
 
 ## v0.14.2
 

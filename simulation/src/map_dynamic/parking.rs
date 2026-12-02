@@ -22,7 +22,6 @@ pub(crate) const NEAR_PARKING_RADIUS: f32 = 100.0;
 pub(crate) const BAY_RADIUS: f32 = 150.0;
 /// Bays one building can hold.
 const BAY_LIMIT: usize = 8;
-const BAY_SITE_LIMIT: usize = 65_536;
 /// Curb inspections a claim may spend looking for bays.
 const BAY_CLAIM_WORK: usize = 512;
 /// Bays a building may add, above what it is meant to hold, when its trucks find
@@ -269,8 +268,13 @@ impl ParkingManagement {
         // Bincode encodes maps and vectors as a count followed by their entries.
         // Check each count before reading or allocating storage for the entries.
         let sites: usize = Bincode::decode_reader(&mut *input)?;
-        if sites > BAY_SITE_LIMIT {
-            return Err(invalid("too many freight bay sites"));
+        // Each entry needs two variable-length integers for each slotmap key
+        // (site and first spot), plus the spot count.
+        const MIN_BYTES_PER_SITE: usize = 5;
+        if sites > input.len() / MIN_BYTES_PER_SITE {
+            return Err(invalid(
+                "freight bay site count exceeds the remaining input",
+            ));
         }
         for _ in 0..sites {
             let building = Bincode::decode_reader(&mut *input)?;
@@ -919,9 +923,6 @@ impl ParkingManagement {
             self.release_bays(building);
             return 0;
         };
-        if self.bays.len() == BAY_SITE_LIMIT && !self.bays.contains_key(&building) {
-            return 0;
-        }
         let held = self.bays.remove(&building).unwrap_or_default();
         let mut kept = Vec::with_capacity(held.len());
         for spot in held {
@@ -1045,9 +1046,6 @@ impl ParkingManagement {
                 .development()
                 .is_some_and(|dev| dev.business != Some(crate::map::GrowableBusinessState::Open))
         {
-            return false;
-        }
-        if self.bays.len() == BAY_SITE_LIMIT && !self.bays.contains_key(&building) {
             return false;
         }
         let mut kept = self.bays.remove(&building).unwrap_or_default();
@@ -1254,4 +1252,23 @@ impl SpotReservation {
     pub fn park_pos(&self, map: &Map) -> Option<Vec3> {
         map.parking_to_drive_pos(self.0)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn int015h_freight_bay_decode_scales_with_the_snapshot() {
+    let mut sites = slotmapd::SlotMap::<BuildingID, ()>::with_key();
+    let mut spots = slotmapd::SlotMap::<ParkingSpotID, ()>::with_key();
+    let mut parking = ParkingManagement::default();
+    for _ in 0..65_537 {
+        parking
+            .bays
+            .insert(sites.insert(()), vec![spots.insert(())]);
+    }
+    let mut encoded = Vec::new();
+    parking.save(&mut encoded).unwrap();
+    let loaded = ParkingManagement::load(&encoded).unwrap();
+    assert_eq!(loaded.bays, parking.bays);
+    assert_eq!(loaded.bay_owner.len(), sites.len());
+    assert!(ParkingManagement::load(&encoded[..encoded.len() - 1]).is_err());
 }

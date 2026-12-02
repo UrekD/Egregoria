@@ -1,5 +1,7 @@
 use crate::validation::ValidationError;
-use crate::{validation, Prototypes, PROTOTYPES};
+use crate::{
+    validation, GrowableCompanyID, GrowableParking, Prototypes, ResidencePrototypeID, PROTOTYPES,
+};
 use common::error::MultiError;
 use mlua::{Lua, Table};
 use std::io;
@@ -56,8 +58,12 @@ unsafe fn load_prototypes_str(l: Lua, main: &str) -> Result<(), PrototypeLoadErr
 
     validation::validate(&p)?;
 
-    (p.pathpark_fingerprint, p.pre_passenger_fingerprint, p.fingerprint) = p
+    p.fingerprint = p
         .compute_fingerprints()
+        .map_err(PrototypeLoadError::Fingerprint)?
+        .2;
+    (p.pathpark_fingerprint, p.pre_passenger_fingerprint) = p
+        .parking_migration_fingerprints()
         .map_err(PrototypeLoadError::Fingerprint)?;
     // Match the layout used before parking was authored, for snapshot imports.
     let residences: Vec<_> = p
@@ -90,6 +96,59 @@ unsafe fn load_prototypes_str(l: Lua, main: &str) -> Result<(), PrototypeLoadErr
 }
 
 impl Prototypes {
+    /// These stock declarations used to be supplied by code at runtime. Project
+    /// them out of the historical registry encoding for snapshot imports.
+    fn parking_migration_fingerprints(&mut self) -> io::Result<(u64, u64)> {
+        let garage = Some(GrowableParking::Garage {
+            spaces: 4,
+            fallback_surface_spaces: 0,
+        });
+        let mut residences = Vec::new();
+        for name in [
+            "residence-medium-l2",
+            "residence-medium-l3",
+            "residence-mixed-medium-l2",
+            "residence-mixed-medium-l3",
+        ] {
+            let id = ResidencePrototypeID::new(name);
+            if let Some(home) = self.residence.get_mut(&id) {
+                if home.parking == garage {
+                    residences.push((id, home.parking.take()));
+                }
+            }
+        }
+        let mut companies = Vec::new();
+        for name in [
+            "commercial-medium-l1",
+            "industrial-medium-l1",
+            "office-medium-l1",
+        ] {
+            let id = GrowableCompanyID::new(name);
+            if let Some(levels) = self
+                .growable_company
+                .get_mut(&id)
+                .and_then(|company| company.parking_by_level.as_mut())
+            {
+                companies.push((id, *levels));
+                for level in &mut levels[..2] {
+                    if *level == garage {
+                        *level = None;
+                    }
+                }
+            }
+        }
+        let projected = self
+            .compute_fingerprints()
+            .map(|(pathpark, passenger, _)| (pathpark, passenger));
+        for (id, parking) in residences {
+            self.residence.get_mut(&id).unwrap().parking = parking;
+        }
+        for (id, levels) in companies {
+            self.growable_company.get_mut(&id).unwrap().parking_by_level = Some(levels);
+        }
+        projected
+    }
+
     /// Identifies the effective prototype data in this registry.
     pub fn pre_parking_fingerprint(&self) -> u64 {
         self.pre_parking_fingerprint

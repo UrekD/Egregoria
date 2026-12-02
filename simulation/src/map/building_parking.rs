@@ -1977,6 +1977,7 @@ impl BuildingParking {
         map: &mut Map,
         reach: &BTreeSet<RoadID>,
         parking: &ParkingManagement,
+        cleared: &BTreeSet<BuildingID>,
         remaining: &mut usize,
     ) -> Result<ParkingRebase, Rejection> {
         spend_parking_work(remaining, reach.len())?;
@@ -1984,6 +1985,9 @@ impl BuildingParking {
         for &road in reach {
             let gone = map.get(road).is_none();
             for &(_, id) in self.mouths.get(&road).into_iter().flatten() {
+                if cleared.contains(&id) {
+                    continue;
+                }
                 let anchor = self.sites[&id].layout.anchor;
                 spend_parking_work(remaining, rebase_road_work(map, road))?;
                 if gone
@@ -1993,6 +1997,9 @@ impl BuildingParking {
                 }
             }
             for &id in self.surface_roads.get(&road).into_iter().flatten() {
+                if cleared.contains(&id) {
+                    continue;
+                }
                 if let BuildingParkingKind::SurfaceLot(draft) = self.sites[&id].layout.kind {
                     for road in draft
                         .protected_roads()
@@ -2038,6 +2045,9 @@ impl BuildingParking {
         }
         for &road in &rebase.failed_roads {
             for &(_, id) in self.mouths.get(&road).into_iter().flatten() {
+                if cleared.contains(&id) {
+                    continue;
+                }
                 let layout = &self.sites[&id].layout;
                 spend_parking_work(remaining, rebase_road_work(map, road) + layout.masks.len())?;
                 if !rebase.layouts.contains_key(&id) && self.can_retire(map, id) {

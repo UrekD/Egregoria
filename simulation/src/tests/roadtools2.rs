@@ -2552,3 +2552,39 @@ fn a_rail_spur_may_cross_the_rail_arm_of_its_junction() {
     let spur = link(&mut ctx, junction, ground(200., 20.), Some(vec2(320., 260.)));
     assert!(spur.is_empty(), "{spur:?}");
 }
+
+#[test]
+fn int015h_coincident_rail_spans_are_refused() {
+    use crate::map::{ConnectionError, LanePatternBuilder, ProjectFilter};
+
+    let mut ctx = TestCtx::new();
+    let rail = LanePatternBuilder::new().rail(true).build();
+    let link = |from, to| WorldCommand::MapMakeConnection {
+        from,
+        to,
+        inter: None,
+        pat: rail.clone(),
+    };
+    ctx.g
+        .apply_commands([&link(ground(100., 100.), ground(300., 100.))]);
+    assert_eq!(ctx.g.read::<CommandOutcomes>().accepted, [0]);
+    let junction = ctx
+        .g
+        .map()
+        .project(vec3(300., 100., 0.), 5., ProjectFilter::INTER);
+    assert!(matches!(junction.kind, ProjectKind::Intersection(_)));
+    let before = ctx.g.hashes();
+    for from in [junction, ground(350., 100.)] {
+        let command = link(from, ground(60., 100.));
+        assert!(matches!(
+            command.preview(&ctx.g),
+            Err(Rejection::WaterConnection(ConnectionError::RoadOverlap))
+        ));
+        ctx.g.apply_commands([&command]);
+        assert!(ctx.g.read::<CommandOutcomes>().accepted.is_empty());
+        assert_eq!(ctx.g.hashes(), before);
+    }
+    ctx.g
+        .apply_commands([&link(ground(200., 40.), ground(200., 180.))]);
+    assert_eq!(ctx.g.read::<CommandOutcomes>().accepted, [0]);
+}

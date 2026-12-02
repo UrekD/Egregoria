@@ -268,6 +268,11 @@ if zones2_profiles_enabled == true then
                 [4] = {kind = "garage", spaces = 4, fallback_surface_spaces = fallback},
                 [5] = {kind = "garage", spaces = 8, fallback_surface_spaces = fallback},
             }
+            if density == "medium" then
+                -- Medium blocks park on their lot from level 2, like the level-4 garage.
+                company.parking_by_level[2] = {kind = "garage", spaces = 4}
+                company.parking_by_level[3] = {kind = "garage", spaces = 4}
+            end
         end
         company.massing = {
             style = style,
