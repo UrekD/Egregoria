@@ -15,7 +15,7 @@ use crate::transportation::{
     VehicleKind,
 };
 use crate::utils::resources::Resources;
-use crate::world::TrainID;
+use crate::world::{TrainID, VehicleWork};
 use crate::{HumanWork, World};
 use egui_inspect::egui::Ui;
 use egui_inspect::{Inspect, InspectArgs};
@@ -2023,6 +2023,9 @@ fn movement_reaches_lane(lane: &Lane, from: Vec3, to: Vec3) -> bool {
     if from_dist2 <= half_width * half_width {
         return true;
     }
+    if from == to {
+        return false;
+    }
     // Every point of the movement is within its length of the start. A start
     // farther than that from the lane cannot reach it. The margin covers rounding.
     let reach = half_width + from.distance(to) + 1.0;
@@ -2031,9 +2034,6 @@ fn movement_reaches_lane(lane: &Lane, from: Vec3, to: Vec3) -> bool {
     }
     if within_lane(lane, to) {
         return true;
-    }
-    if from == to {
-        return false;
     }
     let movement = Segment3::new(from, to);
     let along_movement = movement.vec();
@@ -2111,7 +2111,8 @@ fn update_itineraries<const DRIVEWAYS: bool>(
     throughput.begin_tick(map, tick);
     let mut remaining_egress_checks = MAX_EGRESS_CHECKS_PER_TICK;
     let mut checked_clear = Vec::new();
-    if map.needs_junction_entry_checks() {
+    let checks_entries = map.needs_junction_entry_checks();
+    if checks_entries {
         world.humans.edit_active(HumanWork::Itinerary, |id, human| {
             if remaining_egress_checks != 0
                 && human.location == Location::Outside
@@ -2139,6 +2140,7 @@ fn update_itineraries<const DRIVEWAYS: bool>(
     let timing = sweeps && resources.read::<FireWorkTiming>().enabled;
     let mut sweep_elapsed = std::time::Duration::ZERO;
     let mut junction_frame = if map.has_junction_controller() {
+        world.reconcile_derived("junction admission");
         let mut grid = resources.write::<TransportGrid>();
         grid.refresh_admission_colliders(world);
         let incidents = (fleet.has_outbound()
@@ -2189,14 +2191,16 @@ fn update_itineraries<const DRIVEWAYS: bool>(
                 }
             }
         });
-        let mut admission = user.map(|user| MovementAdmission {
-            frame: &mut junction_frame,
-            state: &mut junction_state,
-            user,
-            hold: None,
-            observe_discharge: observing && matches!(user.owner, EntryOwner::Vehicle(_)),
-            discharged: None,
-        });
+        let mut admission = user
+            .filter(|_| checks_entries || observing)
+            .map(|user| MovementAdmission {
+                frame: &mut junction_frame,
+                state: &mut junction_state,
+                user,
+                hold: None,
+                observe_discharge: observing && matches!(user.owner, EntryOwner::Vehicle(_)),
+                discharged: None,
+            });
         let mut driveway_held = false;
         let driveway = user.filter(|_| DRIVEWAYS).map(|user| DrivewayMovement {
             traffic: driveways,
@@ -2324,12 +2328,14 @@ fn update_itineraries<const DRIVEWAYS: bool>(
             _ => {}
         }
     });
-    for (id, vehicle) in world.vehicles.iter_mut() {
+    // Inert itineraries only matter to the traversal index, which sees every vehicle.
+    let visit_inert = observed.is_some();
+    let mut step = |id: crate::VehicleID, vehicle: &mut crate::VehicleEnt| {
         if vehicle.it.is_inert() {
             if let Some(index) = &mut observed {
                 index.record(map, TraversalOwner::Vehicle(id), &vehicle.it);
             }
-            continue;
+            return;
         }
         let kind = match vehicle.vehicle.kind {
             VehicleKind::Car => RoadUserKind::Car,
@@ -2367,6 +2373,11 @@ fn update_itineraries<const DRIVEWAYS: bool>(
         if let Some(index) = &mut observed {
             index.record(map, TraversalOwner::Vehicle(id), &vehicle.it);
         }
+    };
+    if visit_inert {
+        world.vehicles.edit_each(|id, vehicle| step(id, vehicle));
+    } else {
+        world.vehicles.edit_active(VehicleWork::Moving, |id, vehicle| step(id, vehicle));
     }
 
     let reservations = resources.read::<TrainReservations>();

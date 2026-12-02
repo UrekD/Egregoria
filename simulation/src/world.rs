@@ -23,6 +23,7 @@ use crate::transportation::{
 use crate::utils::par_command_buffer::SimDrop;
 use crate::{impl_entity, impl_trans, Simulation};
 use common::iter::chain;
+use common::FastSet;
 use derive_more::{From, TryInto};
 use geom::{Transform, Vec2, Vec3};
 use prototypes::{GoodsCompanyID, MAX_PROFILED_SLOTS};
@@ -42,7 +43,7 @@ new_key_type! {
     pub struct CompanyID;
 }
 
-impl_entity!(VehicleID, VehicleEnt, vehicles);
+debug_inspect_impl!(VehicleID);
 debug_inspect_impl!(HumanID);
 impl_entity!(TrainID, TrainEnt, trains);
 impl_entity!(WagonID, WagonEnt, wagons);
@@ -199,10 +200,12 @@ pub enum HumanWork {
     /// Transit boarding examines humans outside and riders in transit, in one pass.
     Outside,
     Transit,
+    /// Humans that own a transport grid collider.
+    Collider,
 }
 
 impl HumanWork {
-    const COUNT: usize = 6;
+    const COUNT: usize = 7;
 
     const ITINERARY_MEMBERSHIP: u8 =
         (1 << Self::Pedestrian as usize) | (1 << Self::Itinerary as usize);
@@ -219,6 +222,7 @@ impl HumanWork {
 
     fn membership(human: &HumanEnt) -> u8 {
         let mut mask = Self::movement_membership(human);
+        mask |= u8::from(human.collider.is_some()) << Self::Collider as usize;
         mask |= u8::from(human.router.needs_route_change(&human.location))
             << Self::RouteChanged as usize;
         mask |= u8::from(human.router.has_route_step()) << Self::RouteStep as usize;
@@ -445,6 +449,18 @@ impl HumanActivity {
         }
     }
 
+    fn settled(&self, kind: HumanWork) -> Option<impl Iterator<Item = HumanID> + '_> {
+        #[cfg(test)]
+        if self.full_scan {
+            return None;
+        }
+        (!self.dirty).then(|| {
+            self.sets[kind as usize]
+                .active_slots()
+                .map(|slot| self.slots[slot].0)
+        })
+    }
+
     fn collect(
         &self,
         kind: HumanWork,
@@ -613,6 +629,12 @@ impl HumanStorage {
         );
     }
 
+    /// The humans in a work set, in slot order, when the sets are current.
+    /// A dirty index returns `None`: scan the storage instead.
+    pub(crate) fn settled_active(&self, kind: HumanWork) -> Option<impl Iterator<Item = HumanID> + '_> {
+        self.activity.settled(kind)
+    }
+
     pub(crate) fn has_active(&self, kind: HumanWork) -> bool {
         self.activity.dirty || !self.activity.sets[kind as usize].nonempty.is_empty()
     }
@@ -716,9 +738,439 @@ impl EntityID for HumanID {
     type Entity = HumanEnt;
 }
 
+/// Vehicle work that can be skipped at a phase's entry.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum VehicleWork {
+    /// Vehicles that own a transport grid collider.
+    Collider,
+    /// Vehicles whose state is not `Parked`. A parked vehicle changes state only through map edits.
+    Unparked,
+    /// Vehicles whose itinerary can still move them.
+    Moving,
+}
+
+impl VehicleWork {
+    const COUNT: usize = 3;
+
+    fn membership(vehicle: &VehicleEnt) -> u8 {
+        (u8::from(vehicle.collider.is_some()) << Self::Collider as usize)
+            | (u8::from(!matches!(vehicle.vehicle.state, VehicleState::Parked(_))) << Self::Unparked as usize)
+            | (u8::from(!vehicle.it.is_inert()) << Self::Moving as usize)
+    }
+}
+
+/// Distinct touches kept before the sets are rebuilt from the storage instead.
+const MIN_TOUCH_LIMIT: usize = 1_024;
+
+#[derive(Default)]
+struct VehicleActivity {
+    slots: Vec<(VehicleID, u8)>,
+    sets: [ActivitySet; VehicleWork::COUNT],
+    // Vehicles handed out mutably since the sets were last settled. Their
+    // membership is recomputed when a set is next read.
+    touched: FastSet<VehicleID>,
+    dirty: bool,
+    #[cfg(test)]
+    rebuilds: usize,
+}
+
+impl VehicleActivity {
+    fn slot(id: VehicleID) -> usize {
+        // Same slot layout as the human index.
+        id.data().as_ffi() as u32 as usize
+    }
+
+    fn register(&mut self, id: VehicleID, vehicle: &VehicleEnt) {
+        let slot = Self::slot(id);
+        if slot >= self.slots.len() {
+            self.slots.resize(slot + 1, (VehicleID::null(), 0));
+        }
+        self.slots[slot].0 = id;
+        self.set(slot, VehicleWork::membership(vehicle));
+    }
+
+    fn unregister(&mut self, id: VehicleID) {
+        let slot = Self::slot(id);
+        if self.slots.get(slot).is_some_and(|&(owner, _)| owner == id) {
+            self.set(slot, 0);
+        }
+    }
+
+    fn set(&mut self, slot: usize, mask: u8) {
+        let previous = &mut self.slots[slot].1;
+        let changed = *previous ^ mask;
+        if changed == 0 {
+            return;
+        }
+        *previous = mask;
+        for kind in set_bits(u64::from(changed)) {
+            self.sets[kind].toggle(slot);
+        }
+    }
+
+    fn touch(&mut self, id: VehicleID, population: usize) {
+        if self.dirty {
+            return;
+        }
+        if self.touched.insert(id) && self.touched.len() > MIN_TOUCH_LIMIT.max(population / 4) {
+            self.dirty = true;
+            self.touched.clear();
+        }
+    }
+
+    fn settle(&mut self, vehicles: &HopSlotMap<VehicleID, VehicleEnt>) {
+        if self.dirty {
+            self.slots.clear();
+            for set in &mut self.sets {
+                set.clear();
+            }
+            for (id, vehicle) in vehicles {
+                self.register(id, vehicle);
+            }
+            self.touched.clear();
+            self.dirty = false;
+            #[cfg(test)]
+            {
+                self.rebuilds += 1;
+            }
+        } else if !self.touched.is_empty() {
+            let mut touched = std::mem::take(&mut self.touched);
+            #[allow(
+                clippy::iter_over_hash_type,
+                reason = "updates commute across slots and stale generations cannot unregister a successor"
+            )]
+            for id in touched.drain() {
+                match vehicles.get(id) {
+                    Some(vehicle) => self.register(id, vehicle),
+                    None => self.unregister(id),
+                }
+            }
+            self.touched = touched;
+        }
+    }
+
+    fn is_settled(&self) -> bool {
+        !self.dirty && self.touched.is_empty()
+    }
+}
+
+/// Slot indices are deduplicated until the grid reads them. If a slot is
+/// reused in the meantime, only its final generation can own a collider.
+struct VehicleColliderChanges {
+    invalidated: bool,
+    queued: Vec<usize>,
+    marked: Vec<bool>,
+}
+
+impl Default for VehicleColliderChanges {
+    fn default() -> Self {
+        Self {
+            invalidated: true,
+            queued: Vec::new(),
+            marked: Vec::new(),
+        }
+    }
+}
+
+impl VehicleColliderChanges {
+    fn mark(&mut self, slot: usize) {
+        if self.invalidated {
+            return;
+        }
+        if slot >= self.marked.len() {
+            self.marked.resize(slot + 1, false);
+        }
+        if !std::mem::replace(&mut self.marked[slot], true) {
+            self.queued.push(slot);
+        }
+    }
+}
+
+fn vehicle_collider_state(vehicle: &VehicleEnt) -> Option<(Transporter, [u32; 6], u64)> {
+    let collider = vehicle.collider?;
+    let pos = vehicle.trans.pos;
+    let dir = vehicle.trans.dir;
+    let pose = [pos.x, pos.y, pos.z, dir.x, dir.y, vehicle.speed.0].map(f32::to_bits);
+    Some((collider, pose, vehicle.vehicle.flag))
+}
+
+/// Ordered vehicle storage with derived work sets. The serialized representation
+/// is the underlying slot map, including its slot generations.
+///
+/// Mutable access through `get_mut`, `IndexMut`, `insert`, `remove` and the
+/// `edit_*` methods keeps the work sets incremental. Any other mutable access
+/// reaches the slot map through `DerefMut` and rebuilds the sets when next read.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct VehicleStorage {
+    entities: HopSlotMap<VehicleID, VehicleEnt>,
+    #[serde(skip, default = "unindexed_vehicles")]
+    activity: VehicleActivity,
+    #[serde(skip)]
+    collider_changes: VehicleColliderChanges,
+}
+
+fn unindexed_vehicles() -> VehicleActivity {
+    VehicleActivity {
+        dirty: true,
+        ..Default::default()
+    }
+}
+
+impl Deref for VehicleStorage {
+    type Target = HopSlotMap<VehicleID, VehicleEnt>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.entities
+    }
+}
+
+/// Compatibility for raw fixture editing: mutable slot-map access dirties the sets.
+impl DerefMut for VehicleStorage {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.invalidate_index();
+        &mut self.entities
+    }
+}
+
+impl<'a> IntoIterator for &'a VehicleStorage {
+    type Item = (VehicleID, &'a VehicleEnt);
+    type IntoIter = slotmapd::hop::Iter<'a, VehicleID, VehicleEnt>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entities.iter()
+    }
+}
+
+impl std::ops::Index<VehicleID> for VehicleStorage {
+    type Output = VehicleEnt;
+
+    fn index(&self, id: VehicleID) -> &VehicleEnt {
+        &self.entities[id]
+    }
+}
+
+impl std::ops::IndexMut<VehicleID> for VehicleStorage {
+    fn index_mut(&mut self, id: VehicleID) -> &mut VehicleEnt {
+        let population = self.entities.len();
+        let vehicle = &mut self.entities[id];
+        self.activity.touch(id, population);
+        self.collider_changes.mark(VehicleActivity::slot(id));
+        vehicle
+    }
+}
+
+/// The storage keeps this guard until the edit callback returns. The index
+/// holds the old membership until the guard drops.
+pub(crate) struct VehicleEdit<'a> {
+    id: VehicleID,
+    vehicle: &'a mut VehicleEnt,
+    activity: &'a mut VehicleActivity,
+    collider_changes: &'a mut VehicleColliderChanges,
+    before: Option<(Transporter, [u32; 6], u64)>,
+}
+
+impl VehicleEdit<'_> {
+    fn new<'a>(
+        id: VehicleID,
+        vehicle: &'a mut VehicleEnt,
+        activity: &'a mut VehicleActivity,
+        collider_changes: &'a mut VehicleColliderChanges,
+    ) -> VehicleEdit<'a> {
+        VehicleEdit {
+            id,
+            before: vehicle_collider_state(vehicle),
+            vehicle,
+            activity,
+            collider_changes,
+        }
+    }
+}
+
+impl Deref for VehicleEdit<'_> {
+    type Target = VehicleEnt;
+
+    fn deref(&self) -> &Self::Target {
+        self.vehicle
+    }
+}
+
+impl DerefMut for VehicleEdit<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.vehicle
+    }
+}
+
+impl Drop for VehicleEdit<'_> {
+    fn drop(&mut self) {
+        let slot = VehicleActivity::slot(self.id);
+        if !self.activity.dirty {
+            self.activity.set(slot, VehicleWork::membership(self.vehicle));
+        }
+        if self.before != vehicle_collider_state(self.vehicle) {
+            self.collider_changes.mark(slot);
+        }
+    }
+}
+
+impl VehicleStorage {
+    pub fn get_mut(&mut self, id: VehicleID) -> Option<&mut VehicleEnt> {
+        let population = self.entities.len();
+        let vehicle = self.entities.get_mut(id)?;
+        self.activity.touch(id, population);
+        self.collider_changes.mark(VehicleActivity::slot(id));
+        Some(vehicle)
+    }
+
+    pub fn insert(&mut self, vehicle: VehicleEnt) -> VehicleID {
+        let has_collider = vehicle.collider.is_some();
+        let id = self.entities.insert(vehicle);
+        if has_collider {
+            self.collider_changes.mark(VehicleActivity::slot(id));
+        }
+        if !self.activity.dirty {
+            self.activity.register(id, &self.entities[id]);
+        }
+        id
+    }
+
+    pub fn remove(&mut self, id: VehicleID) -> Option<VehicleEnt> {
+        let vehicle = self.entities.remove(id)?;
+        if vehicle.collider.is_some() {
+            self.collider_changes.mark(VehicleActivity::slot(id));
+        }
+        if !self.activity.dirty {
+            self.activity.unregister(id);
+        }
+        Some(vehicle)
+    }
+
+    fn edit_guarded<R>(
+        &mut self,
+        id: VehicleID,
+        edit: impl FnOnce(&mut VehicleEdit<'_>) -> R,
+    ) -> Option<R> {
+        let mut vehicle = VehicleEdit::new(
+            id,
+            self.entities.get_mut(id)?,
+            &mut self.activity,
+            &mut self.collider_changes,
+        );
+        Some(edit(&mut vehicle))
+    }
+
+    /// Visits every vehicle in slot order.
+    pub(crate) fn edit_each(&mut self, mut edit: impl FnMut(VehicleID, &mut VehicleEdit<'_>)) {
+        for (id, vehicle) in &mut self.entities {
+            let mut vehicle =
+                VehicleEdit::new(id, vehicle, &mut self.activity, &mut self.collider_changes);
+            edit(id, &mut vehicle);
+        }
+    }
+
+    /// Visits the vehicles in a work set in slot order.
+    pub(crate) fn edit_active(
+        &mut self,
+        kind: VehicleWork,
+        mut edit: impl FnMut(VehicleID, &mut VehicleEdit<'_>),
+    ) {
+        self.activity.settle(&self.entities);
+        let kind = kind as usize;
+        // A callback can only change its current slot. Copying each word
+        // keeps the phase's order while allowing the callback to refresh it.
+        for group in 0..self.activity.sets[kind].nonempty.len() {
+            let blocks = self.activity.sets[kind].nonempty.get(group).copied().unwrap_or(0);
+            for bit in set_bits(blocks) {
+                let block = group * 64 + bit;
+                let slots = self.activity.sets[kind].words[block];
+                for offset in set_bits(slots) {
+                    let id = self.activity.slots[block * 64 + offset].0;
+                    self.edit_guarded(id, |vehicle| edit(id, vehicle));
+                }
+            }
+        }
+    }
+
+    /// The vehicles in a work set, in slot order, when the sets are current.
+    /// Stale sets return `None`: scan the storage instead.
+    pub(crate) fn settled_active(
+        &self,
+        kind: VehicleWork,
+    ) -> Option<impl Iterator<Item = VehicleID> + '_> {
+        self.activity.is_settled().then(|| {
+            self.activity.sets[kind as usize]
+                .active_slots()
+                .map(|slot| self.activity.slots[slot].0)
+        })
+    }
+
+    fn invalidate_index(&mut self) {
+        self.activity.dirty = true;
+        self.collider_changes.invalidated = true;
+    }
+
+    pub(crate) fn collider_changes_invalidated(&self) -> bool {
+        self.collider_changes.invalidated
+    }
+
+    pub(crate) fn clear_collider_changes(&mut self) {
+        let changes = &mut self.collider_changes;
+        for slot in changes.queued.drain(..) {
+            changes.marked[slot] = false;
+        }
+        changes.invalidated = false;
+    }
+
+    pub(crate) fn visit_collider_changes(
+        &mut self,
+        mut visit: impl FnMut(usize, Option<(VehicleID, &VehicleEnt)>),
+    ) {
+        self.settle();
+        let changes = &mut self.collider_changes;
+        debug_assert!(!changes.invalidated);
+        for slot in changes.queued.drain(..) {
+            changes.marked[slot] = false;
+            let entity = self
+                .activity
+                .slots
+                .get(slot)
+                .and_then(|&(id, _)| self.entities.get(id).map(|vehicle| (id, vehicle)));
+            visit(slot, entity);
+        }
+    }
+
+    fn settle(&mut self) {
+        self.activity.settle(&self.entities);
+    }
+}
+
+impl Entity for VehicleEnt {
+    type ID = VehicleID;
+
+    fn storage(w: &World) -> &HopSlotMap<VehicleID, Self> {
+        &w.vehicles
+    }
+
+    fn storage_mut(w: &mut World) -> &mut HopSlotMap<VehicleID, Self> {
+        &mut w.vehicles
+    }
+
+    fn insert(w: &mut World, vehicle: Self) -> VehicleID {
+        w.vehicles.insert(vehicle)
+    }
+
+    fn remove(w: &mut World, id: VehicleID) -> Option<Self> {
+        w.vehicles.remove(id)
+    }
+}
+
+impl EntityID for VehicleID {
+    type Entity = VehicleEnt;
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub struct World {
-    pub vehicles: HopSlotMap<VehicleID, VehicleEnt>,
+    pub vehicles: VehicleStorage,
     pub humans: HumanStorage,
     pub trains: HopSlotMap<TrainID, TrainEnt>,
     pub wagons: HopSlotMap<WagonID, WagonEnt>,
@@ -747,10 +1199,12 @@ impl World {
 
     pub fn invalidate_derived(&mut self, _reason: &'static str) {
         self.humans.activity.dirty = true;
+        self.vehicles.invalidate_index();
     }
 
     pub fn reconcile_derived(&mut self, _phase: &'static str) {
         self.humans.activity.rebuild(&self.humans.entities);
+        self.vehicles.settle();
     }
 
     #[cfg(test)]
@@ -1177,5 +1631,159 @@ mod tests {
             set.active_slots().collect::<Vec<_>>(),
             [1, 2, 64, 4096, last]
         );
+    }
+}
+
+#[cfg(test)]
+mod vehicle_activity_tests {
+    use super::*;
+    use crate::tests::TestCtx;
+    use crate::transportation::{spawn_driving_vehicle, spawn_parked_vehicle, unpark};
+    use common::saveload::Encoder;
+    use geom::vec3;
+
+    const KINDS: [VehicleWork; 3] = [
+        VehicleWork::Collider,
+        VehicleWork::Unparked,
+        VehicleWork::Moving,
+    ];
+
+    fn scanned(world: &World, kind: VehicleWork) -> Vec<VehicleID> {
+        world
+            .vehicles
+            .iter()
+            .filter(|(_, v)| match kind {
+                VehicleWork::Collider => v.collider.is_some(),
+                VehicleWork::Unparked => !matches!(v.vehicle.state, VehicleState::Parked(_)),
+                VehicleWork::Moving => !v.it.is_inert(),
+            })
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    fn assert_sets_match_a_scan(world: &mut World, step: &str) {
+        world.reconcile_derived("test");
+        for kind in KINDS {
+            let indexed: Vec<_> = world
+                .vehicles
+                .settled_active(kind)
+                .expect("settled sets")
+                .collect();
+            assert_eq!(indexed, scanned(world, kind), "{step}: {kind:?}");
+        }
+    }
+
+    fn fixture() -> (TestCtx, Vec<VehicleID>, Vec<VehicleID>) {
+        let mut ctx = TestCtx::new();
+        ctx.build_roads(&[vec3(70.0, 180.0, 0.0), vec3(470.0, 180.0, 0.0)]);
+        let driving = [100.0, 150.0, 200.0]
+            .into_iter()
+            .map(|x| {
+                spawn_driving_vehicle(
+                    &mut ctx.g,
+                    VehicleKind::Car,
+                    Transform::new_dir(vec3(x, 180.0, 0.0), Vec3::X),
+                )
+                .unwrap()
+            })
+            .collect();
+        let parked = [300.0, 340.0]
+            .into_iter()
+            .map(|x| {
+                spawn_parked_vehicle(&mut ctx.g, VehicleKind::Car, vec3(x, 180.0, 0.0)).unwrap()
+            })
+            .collect();
+        (ctx, driving, parked)
+    }
+
+    #[test]
+    fn s4_vehicle_sets_follow_every_tracked_mutation() {
+        let (mut ctx, driving, parked) = fixture();
+        let world = &mut ctx.g.world;
+        assert_sets_match_a_scan(world, "spawned");
+        assert_eq!(scanned(world, VehicleWork::Unparked), driving);
+        let rebuilds = world.vehicles.activity.rebuilds;
+
+        let route = Itinerary::simple(vec![vec3(400.0, 180.0, 0.0)]);
+        world.vehicles.get_mut(driving[0]).unwrap().it = route;
+        assert_sets_match_a_scan(world, "get_mut route");
+        assert_eq!(scanned(world, VehicleWork::Moving), [driving[0]]);
+
+        world.vehicles[driving[1]].collider = None;
+        assert_sets_match_a_scan(world, "index_mut collider");
+
+        unpark(&mut ctx.g, parked[0]);
+        let world = &mut ctx.g.world;
+        assert_sets_match_a_scan(world, "unpark");
+        assert!(scanned(world, VehicleWork::Unparked).contains(&parked[0]));
+
+        let removed = world.vehicles.remove(driving[2]).unwrap();
+        assert_sets_match_a_scan(world, "remove");
+        let reinserted = world.insert(removed);
+        assert_sets_match_a_scan(world, "insert reuses the slot");
+        assert_ne!(reinserted, driving[2]);
+
+        world.vehicles.edit_active(VehicleWork::Moving, |_, v| {
+            v.it = Itinerary::NONE;
+        });
+        assert_sets_match_a_scan(world, "edit_active ends the route");
+        assert!(scanned(world, VehicleWork::Moving).is_empty());
+
+        world.vehicles.edit_each(|id, v| {
+            if id == parked[1] {
+                v.vehicle.vehicle.state = VehicleState::Driving;
+            }
+        });
+        assert_sets_match_a_scan(world, "edit_each unparks");
+
+        assert_eq!(
+            world.vehicles.activity.rebuilds, rebuilds,
+            "tracked mutations never rebuild the sets"
+        );
+    }
+
+    #[test]
+    fn s4_vehicle_sets_deduplicate_repeated_touches() {
+        let (mut ctx, driving, _) = fixture();
+        let world = &mut ctx.g.world;
+        assert_sets_match_a_scan(world, "spawned");
+        let rebuilds = world.vehicles.activity.rebuilds;
+
+        world.vehicles.values_mut().for_each(|v| v.speed.0 = 1.0);
+        assert!(world.vehicles.settled_active(VehicleWork::Collider).is_none());
+        world.vehicles.values_mut().next().unwrap().collider = None;
+        assert_sets_match_a_scan(world, "values_mut");
+        assert_eq!(world.vehicles.activity.rebuilds, rebuilds + 1);
+
+        world.vehicles[driving[0]].collider = None;
+        for _ in 0..=MIN_TOUCH_LIMIT {
+            world.vehicles.get_mut(driving[1]).unwrap().speed.0 = 2.0;
+        }
+        assert!(world.vehicles.settled_active(VehicleWork::Collider).is_none());
+        assert_sets_match_a_scan(world, "repeated touches");
+        assert_eq!(world.vehicles.activity.rebuilds, rebuilds + 1);
+    }
+
+    #[test]
+    fn s4_vehicle_sets_still_bound_distinct_touches() {
+        let mut activity = VehicleActivity::default();
+        let mut ids = HopSlotMap::<VehicleID, ()>::with_key();
+        for _ in 0..MIN_TOUCH_LIMIT {
+            activity.touch(ids.insert(()), MIN_TOUCH_LIMIT);
+        }
+        assert!(!activity.dirty);
+        activity.touch(ids.insert(()), MIN_TOUCH_LIMIT);
+        assert!(activity.dirty);
+    }
+
+    #[test]
+    fn s4_vehicle_sets_survive_a_save_and_load() {
+        let (mut ctx, driving, _) = fixture();
+        ctx.g.world.vehicles.get_mut(driving[0]).unwrap().it =
+            Itinerary::simple(vec![vec3(400.0, 180.0, 0.0)]);
+        let bytes = common::saveload::Bincode::encode(&ctx.g).unwrap();
+        let mut loaded: Simulation = common::saveload::Bincode::decode(&bytes).unwrap();
+        assert_sets_match_a_scan(&mut loaded.world, "loaded");
+        assert_eq!(scanned(&loaded.world, VehicleWork::Moving), [driving[0]]);
     }
 }
