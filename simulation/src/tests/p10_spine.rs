@@ -824,6 +824,112 @@ fn p10_rejects_staged_district_variants_in_versioned_replays() {
     }
 }
 
+#[test]
+fn p10_rejects_export_of_staged_district_variants() {
+    use crate::utils::replay::SimulationReplayLoader;
+    use crate::Replay;
+    use std::io::ErrorKind;
+
+    init_test_simulation();
+    let revision = SnapshotRevision::new(1);
+    let checkpoint = |command: &WorldCommand| {
+        SimulationReplayLoader::checkpoint_playback(
+            Tick(1),
+            revision,
+            0,
+            [(0, false, std::slice::from_ref(command))],
+        )
+    };
+    let ordinary = WorldCommand::MapLoadParis;
+    assert!(checkpoint(&ordinary).is_ok());
+
+    for command in staged_district_commands() {
+        let variant = command.kind();
+        let mut replay = Replay::default();
+        replay.push(Tick(1), ordinary.clone());
+        replay.push(Tick(1), command.clone());
+        let playback = SimulationReplayLoader::new(replay.clone(), Tick(1), 0);
+
+        for replay in [&replay, &playback.replay] {
+            let mut embedded = Vec::new();
+            let mut sidecar = Vec::new();
+            for result in [
+                ReplayJson::encode(replay).map(|_| ()),
+                ReplayJson::encode_writer(replay, &mut embedded),
+                ReplayJson::write_sidecar(replay, revision, &mut sidecar),
+            ] {
+                let error = result.expect_err(variant);
+                assert_eq!(error.kind(), ErrorKind::InvalidData, "{error}");
+                assert!(
+                    error.to_string().contains("district commands are inactive"),
+                    "{error}"
+                );
+            }
+            assert!(embedded.is_empty(), "{variant}");
+            assert!(sidecar.is_empty(), "{variant}");
+        }
+        assert!(checkpoint(&command).is_err(), "{variant}");
+    }
+}
+
+#[test]
+fn p10_rejects_export_without_replacing_the_slot() {
+    use common::saveload::{slot_paths, SlotId};
+    use std::fs;
+
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    init_test_simulation();
+    let city = Simulation::new_game_with_replay(&NewGameOptions {
+        preset: MapPreset::Flat,
+        terrain_chunks: NewGameOptions::MIN_TERRAIN_CHUNKS,
+        ..NewGameOptions::default()
+    })
+    .unwrap();
+    let root = Scratch(std::env::temp_dir().join(format!("egr-p10-export-{}", std::process::id())));
+    fs::create_dir(&root.0).unwrap();
+    let slot = SlotId::new("p10-export").unwrap();
+    assert!(matches!(
+        city.save_to_slot(&root.0, &slot, SnapshotRevision::new(1)),
+        Ok(crate::SavePhase::Complete)
+    ));
+    assert_eq!(
+        Simulation::load_from_slot(&root.0, &slot).unwrap().hashes(),
+        city.hashes()
+    );
+    assert!(Simulation::load_replay_from_slot(&root.0, &slot).is_ok());
+    let paths = slot_paths(&root.0, &slot).unwrap();
+    let members = [&paths.zip, &paths.replay, &paths.meta];
+    let before = members.map(|path| fs::read(path).unwrap());
+
+    city.write::<crate::Replay>().push(
+        Tick(city.get_tick()),
+        WorldCommand::DistrictRemove { id: DistrictID(0) },
+    );
+    let error = match city.save_to_slot(&root.0, &slot, SnapshotRevision::new(2)) {
+        Err(error) => error,
+        Ok(phase) => panic!(
+            "staged replay saved as {phase:?}. Snapshot reopen: {:?}. Sidecar reopen: {:?}",
+            Simulation::load_from_slot(&root.0, &slot).err(),
+            Simulation::load_replay_from_slot(&root.0, &slot).err()
+        ),
+    };
+    assert!(
+        matches!(&error, crate::SaveLoadError::Encode(source)
+            if source.kind() == std::io::ErrorKind::InvalidData
+                && source.to_string().contains("district commands are inactive")),
+        "{error}"
+    );
+    assert_eq!(members.map(|path| fs::read(path).unwrap()), before);
+    assert!(Simulation::load_from_slot(&root.0, &slot).is_ok());
+    assert!(Simulation::load_replay_from_slot(&root.0, &slot).is_ok());
+}
+
 fn staged_district_commands() -> [WorldCommand; 5] {
     let id = DistrictID(0);
     [
