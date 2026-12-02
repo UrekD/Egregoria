@@ -15,10 +15,11 @@ use egui_inspect::Inspect;
 use geom::Vec3;
 use ordered_float::OrderedFloat;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 pub mod balance;
 mod budget;
@@ -60,28 +61,30 @@ pub struct Bought(pub BTreeMap<ItemID, Vec<Trade>>);
 #[derive(Inspect, Debug, Default, Serialize, Deserialize)]
 pub struct Workers(pub Vec<HumanID>);
 
-/// Walking components of the current walking topology and the walking lane
-/// nearest to each building door. Both are derived from the map. The components
-/// are dropped when the walking topology changes; a door's lane is kept for as
-/// long as no edit can have given it a nearer lane.
+/// Walking components and nearest door lanes of the current map. Each road
+/// batch revalidates the entries that could have changed.
 #[derive(Default)]
 pub(crate) struct WalkingComponents {
-    /// `(map identity, walking topology generation)` of the cached values.
+    /// `(map identity, walking edit revision)` of the cached values.
     key: Option<(u64, u64)>,
+    edits: Option<Arc<Mutex<crate::map::WalkingEdits>>>,
     labels: FastMap<LaneID, LaneID>,
+    members: FastMap<LaneID, Vec<LaneID>>,
     doors: FastMap<BuildingID, DoorComponent>,
-    /// The walking lanes at `key`, kept while `doors` holds entries that were
-    /// resolved against them.
-    lanes: Option<FastMap<LaneID, Box<[Vec3]>>>,
+    door_index: market::DoorIndex,
+    pending_doors: BTreeSet<BuildingID>,
     /// Last residence whose door was resolved ahead of the demand sample.
     warm_cursor: Option<BuildingID>,
     /// Residence generation the running warm-up pass started at.
     warm_pass: Option<u64>,
-    /// Residence generation a finished pass covered: every door is resolved.
+    /// Residence generation a finished pass covered. Edits queue their own doors.
     warm_done: Option<u64>,
     /// Door lookups that ran `Map::nearest_lane`.
     #[cfg(test)]
     pub(crate) door_scans: u64,
+    /// Door entries tested against changed roads.
+    #[cfg(test)]
+    pub(crate) door_candidates: u64,
     /// Lanes labelled by flood fills.
     #[cfg(test)]
     pub(crate) flooded_lanes: u64,
@@ -94,6 +97,7 @@ pub(super) struct DoorComponent {
     pub(super) pos: Vec3,
     pub(super) lane: Option<LaneID>,
     pub(super) distance2: f32,
+    pub(super) ring: usize,
 }
 
 static NEXT_STAMP: AtomicU64 = AtomicU64::new(1);
@@ -289,7 +293,6 @@ pub fn market_update(world: &mut World, resources: &mut Resources) {
     let map = resources.read::<Map>();
     let infos = resources.read::<BuildingInfos>();
     let mut components = resources.write::<WalkingComponents>();
-    components.sync(&map);
     components.warm_homes(
         &map,
         &resources.read::<crate::souls::residence::Residences>(),
@@ -364,8 +367,8 @@ pub fn market_update(world: &mut World, resources: &mut Resources) {
                     })
             });
             seller_lane.is_some_and(|seller_lane| {
-                walking_component(&map, &mut components.labels, buyer_lane)
-                    == walking_component(&map, &mut components.labels, seller_lane)
+                components.lane_component(&map, buyer_lane)
+                    == components.lane_component(&map, seller_lane)
             })
         },
         &BTreeMap::new(),
@@ -432,13 +435,20 @@ pub fn market_update(world: &mut World, resources: &mut Resources) {
 }
 
 /// Labels walking lanes connected by sidewalk corners and crossings for the current topology.
-fn walking_component(map: &Map, components: &mut FastMap<LaneID, LaneID>, start: LaneID) -> LaneID {
+fn walking_component(
+    map: &Map,
+    components: &mut FastMap<LaneID, LaneID>,
+    members: &mut FastMap<LaneID, Vec<LaneID>>,
+    start: LaneID,
+) -> LaneID {
     if let Some(&component) = components.get(&start) {
         return component;
     }
     let mut pending = vec![start];
+    let mut group = Vec::new();
     components.insert(start, start);
     while let Some(id) = pending.pop() {
+        group.push(id);
         let lane = &map.lanes()[id];
         for intersection in [lane.src, lane.dst] {
             for (turn, direction) in map.intersections()[intersection].turns_from(id) {
@@ -457,6 +467,7 @@ fn walking_component(map: &Map, components: &mut FastMap<LaneID, LaneID>, start:
             }
         }
     }
+    members.insert(start, group);
     start
 }
 

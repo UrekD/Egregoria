@@ -101,6 +101,22 @@ struct CachedForm {
 }
 
 impl CachedForm {
+    fn for_site(
+        entry: Entry<'_, LotID, Self>,
+        map: &Map,
+        site: GrowableSite,
+        profile: GrowableMassing,
+        revision: (u64, u64, u64),
+    ) -> (Result<GrowableFormFit, GrowableLotError>, bool) {
+        match entry {
+            Entry::Occupied(mut form) => form.get_mut().check(map, site, profile, revision),
+            Entry::Vacant(form) => (
+                form.insert(Self::new(map, site, profile, revision)).fit,
+                true,
+            ),
+        }
+    }
+
     fn new(
         map: &Map,
         site: GrowableSite,
@@ -123,9 +139,11 @@ impl CachedForm {
         site: GrowableSite,
         profile: GrowableMassing,
         revision: (u64, u64, u64),
-    ) -> Result<GrowableFormFit, GrowableLotError> {
+    ) -> (Result<GrowableFormFit, GrowableLotError>, bool) {
+        let mut rebuilt = false;
         if (self.zone, self.frontage, self.style) != (site.zone, site.frontage, profile.style) {
             *self = Self::new(map, site, profile, revision);
+            rebuilt = true;
         } else if self.revision != revision {
             self.revision = revision;
             let nodes = growable_shell::grade_nodes(map.environment(), site.shape);
@@ -134,9 +152,10 @@ impl CachedForm {
                 self.nodes
                     .extend(growable_shell::grade_nodes(map.environment(), site.shape));
                 self.fit = initial_form(map, site, profile, 0);
+                rebuilt = true;
             }
         }
-        self.fit
+        (self.fit, rebuilt)
     }
 }
 
@@ -295,17 +314,20 @@ fn warm_growth_caches(sim: &Simulation) {
             continue;
         };
         built += usize::from(!voted);
-        if let Entry::Vacant(form) = forms.entry(id) {
-            if let Some(profile) = check_site(&map, lot, cell)
-                .ok()
-                .and_then(|site| site.profile.map(|profile| (site, profile)))
-                .map(|(site, profile)| CachedForm::new(&map, site, profile, revision))
-            {
-                form.insert(profile);
-                built += 1;
-                #[cfg(test)]
-                {
-                    *warmed_forms += 1;
+        let form = forms.entry(id);
+        let needs_form = match &form {
+            Entry::Vacant(_) => true,
+            Entry::Occupied(form) => (form.get().zone, form.get().frontage) != (cell, lot.parent),
+        };
+        if needs_form {
+            if let Ok(site) = check_site(&map, lot, cell) {
+                if let Some(profile) = site.profile {
+                    let (_, rebuilt) = CachedForm::for_site(form, &map, site, profile, revision);
+                    built += usize::from(rebuilt);
+                    #[cfg(test)]
+                    {
+                        *warmed_forms += u64::from(rebuilt);
+                    }
                 }
             }
         }
@@ -358,14 +380,13 @@ fn grow_zoned_lots(
                 continue;
             };
             if let Some(profile) = site.profile {
-                let form = forms.entry(id).or_insert_with(|| {
-                    #[cfg(test)]
-                    {
-                        *cold_forms += 1;
-                    }
-                    CachedForm::new(&map, site, profile, revision)
-                });
-                if form.check(&map, site, profile, revision).is_err() {
+                let (fit, _rebuilt) =
+                    CachedForm::for_site(forms.entry(id), &map, site, profile, revision);
+                #[cfg(test)]
+                {
+                    *cold_forms += u64::from(_rebuilt);
+                }
+                if fit.is_err() {
                     continue;
                 }
             }
@@ -1050,7 +1071,7 @@ mod tests {
             let map = test.g.map();
             let next_revision = growable_shell::grade_revision(&map);
             assert_ne!(next_revision, revision);
-            assert!(cached.check(&map, site, profile, next_revision).is_err());
+            assert!(cached.check(&map, site, profile, next_revision).0.is_err());
             assert_eq!(cached.revision, next_revision);
         }
 
@@ -1060,7 +1081,7 @@ mod tests {
             map.environment_mut_for_test()
                 .terrain_apply(site.shape.bbox().expand(32.0), |_| -1.0);
             let next_revision = growable_shell::grade_revision(&map);
-            assert!(cached.check(&map, site, profile, next_revision).is_ok());
+            assert!(cached.check(&map, site, profile, next_revision).0.is_ok());
         }
     }
 
@@ -1478,12 +1499,16 @@ mod tests {
     }
 
     #[test]
-    fn scale_s2b_warm_growth_caches_finish_a_pass_over_the_lots_in_bounded_slices() {
+    fn scale_s2c_repaint_refreshes_warmed_forms_before_the_growth_pass() {
+        let (cold, _, cold_built) = growth_after(0, |_| {});
         let (test, warmed, built_by_the_pass) = growth_after(40, |_| {});
         let lots = test.g.map().lots().len();
-        assert!(warmed > 0 && lots > 0);
-        // Nothing was left for the pass to build on this street.
-        assert_eq!(built_by_the_pass, 0, "{lots} lots");
+        assert!(cold_built > 0 && warmed > 0 && lots > 0);
+        assert_eq!(cold.g.hashes(), test.g.hashes());
+        assert_eq!(
+            built_by_the_pass, 0,
+            "rebuilt forms on a street with {lots} lots"
+        );
     }
 
     #[test]

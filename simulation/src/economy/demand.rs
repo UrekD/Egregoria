@@ -1271,12 +1271,23 @@ mod tests {
     /// Four streets of 200 m roads, joined at one end, with a house on every lot
     /// but the last `spare`.
     fn walking_city(spare: usize) -> (TestCtx, Vec<BuildingID>, Vec<crate::map::LotID>) {
-        let mut ctx = TestCtx::new_fast();
+        walking_city_at(TestCtx::new_fast(), Vec3::ZERO, spare)
+    }
+
+    fn walking_city_at(
+        mut ctx: TestCtx,
+        offset: Vec3,
+        spare: usize,
+    ) -> (TestCtx, Vec<BuildingID>, Vec<crate::map::LotID>) {
         for y in [100.0, 300.0, 500.0, 700.0] {
-            let street: Vec<_> = (0..=4).map(|i| vec3(100.0 + 200.0 * i as f32, y, 0.0)).collect();
+            let street: Vec<_> = (0..=4)
+                .map(|i| vec3(100.0 + 200.0 * i as f32, y, 0.0) + offset)
+                .collect();
             ctx.build_roads(&street);
         }
-        let side: Vec<_> = (0..=3).map(|i| vec3(900.0, 100.0 + 200.0 * i as f32, 0.0)).collect();
+        let side: Vec<_> = (0..=3)
+            .map(|i| vec3(900.0, 100.0 + 200.0 * i as f32, 0.0) + offset)
+            .collect();
         ctx.build_roads(&side);
         let mut lots: Vec<_> = ctx.g.map().lots().keys().collect();
         let spare_lots = lots.split_off(lots.len() - spare);
@@ -1542,6 +1553,98 @@ mod tests {
         *ctx.g.write::<WalkingComponents>() = WalkingComponents::default();
         sample(&mut ctx.g, 1);
         assert_eq!(drivers_of(&ctx.g), sampled);
+    }
+
+    #[test]
+    fn scale_s2c_remote_road_batch_leaves_city_doors_and_components_warm_on_demand_tick() {
+        use crate::map::{LanePatternBuilder, MapProject};
+        use crate::WorldCommand;
+
+        let mut ctx = TestCtx::new_fast();
+        ctx.g = Simulation::new_authored_flat(4, 0).unwrap();
+        let (mut ctx, homes, _) = walking_city_at(ctx, vec3(350.0, 350.0, 10.0), 1);
+        for y in [500.0, 900.0] {
+            for x in [550.0, 950.0, 1300.0] {
+                ctx.g.apply_commands(&[WorldCommand::ZonePaint {
+                    area: OBB::new(vec2(x, y), Vec2::X, 384.0, 384.0),
+                    kind: Some(ZoneKind::Residential),
+                    density: Density::Low,
+                }]);
+            }
+        }
+        assert!(!ctx.g.read::<crate::map::ZoneGrid>().cells().is_empty());
+        for i in homes.len()..2_000 {
+            let home = homes[i % homes.len()];
+            ctx.g
+                .write::<Residences>()
+                .by_building
+                .get_mut(&home)
+                .unwrap()
+                .capacity += 1;
+            spawn_human(&mut ctx.g, home).unwrap();
+        }
+        assert_eq!(ctx.g.world.humans.len(), 2_000);
+        let snapshot = Bincode::encode(&ctx.g).unwrap();
+        ctx.g = Bincode::decode(&snapshot).unwrap();
+        let mut cold: Simulation = Bincode::decode(&snapshot).unwrap();
+        *cold.write::<WalkingComponents>() = WalkingComponents::default();
+        let work = |sim: &Simulation| {
+            let walking = sim.read::<WalkingComponents>();
+            (walking.door_scans, walking.flooded_lanes, walking.door_candidates)
+        };
+        let before = work(&ctx.g);
+        assert_eq!(before.0, homes.len() as u64);
+
+        let command = |x, y| WorldCommand::MapMakeConnection {
+            from: MapProject {
+                pos: vec3(x, y, 10.0),
+                kind: ProjectKind::Ground,
+            },
+            to: MapProject {
+                pos: vec3(x + 40.0, y, 10.0),
+                kind: ProjectKind::Ground,
+            },
+            inter: None,
+            pat: LanePatternBuilder::default().build(),
+        };
+        let commands = [command(60.0, 60.0), command(1700.0, 1500.0)];
+        let before_roads = ctx.g.map().roads().len();
+        let mut schedule = Simulation::schedule();
+        schedule.retain_systems(|name| matches!(name, "market_update" | "demand_update"));
+        for sim in [&mut ctx.g, &mut cold] {
+            sim.write::<GameTime>().tick.0 = DEMAND_OFFSET_TICKS - 1;
+            sim.tick(&mut schedule, &commands);
+            assert_eq!(sim.map().roads().len(), before_roads + 2);
+            assert!(sim.read::<ZoneDemand>().has_sample());
+        }
+        assert_eq!(cold.hashes(), ctx.g.hashes());
+        assert_eq!(drivers_of(&cold), drivers_of(&ctx.g));
+        assert_eq!(
+            work(&ctx.g),
+            before,
+            "the remote edits touched no city doors or walking turns"
+        );
+    }
+
+    #[test]
+    fn scale_s2c_door_edits_cover_the_nearest_lane_search_beyond_both_rings() {
+        let ctx = TestCtx::new_fast();
+        let home = home(&ctx, 4);
+        let mut door = ctx.g.map().get(home).unwrap().clone();
+        door.door_pos = vec3(440.0, 470.0, 0.0);
+        let mut walking = WalkingComponents::default();
+        let cache_door = |walking: &mut WalkingComponents| {
+            let map = ctx.g.map();
+            walking.door_component(&map, &door);
+            let (lane, ring) = map.nearest_lane_with_ring(door.door_pos, LaneKind::Walking, None);
+            assert_eq!(ring, Map::NEAREST_LANE_RINGS.len());
+            assert_eq!(walking.doors[&home].lane, lane);
+            lane.unwrap()
+        };
+        let before = cache_door(&mut walking);
+        ctx.build_roads(&[vec3(330.0, 280.0, 0.0), vec3(480.0, 280.0, 0.0)]);
+        assert_ne!(cache_door(&mut walking), before);
+        assert_eq!(walking.door_scans, 2);
     }
 
     #[test]

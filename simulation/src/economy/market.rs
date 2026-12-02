@@ -5,8 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use ordered_float::OrderedFloat;
 use serde::{Deserialize, Serialize};
 
-use common::FastMap;
-use geom::{Vec2, Vec3};
+use geom::{Circle, Intersect, Vec2, Vec3, AABB};
 use prototypes::{
     prototypes_iter, try_prototype, GoodsCompanyID, GoodsCompanyPrototype, ItemPrototype, Money,
     Power, ServiceID, ServiceKind, Tick, TICKS_PER_HOUR,
@@ -18,7 +17,8 @@ use crate::economy::{
     Budget, ItemID, TripPurpose, TICKS_PER_BUDGET_DAY, WORKER_CONSUMPTION_PER_MINUTE,
 };
 use crate::map::{
-    Building, BuildingID, BuildingKind, ElectricityNetworkID, LaneID, LaneKind, Map, MAX_ZONE_AREA,
+    Building, BuildingID, BuildingKind, ElectricityNetworkID, LaneID, LaneKind, Map, Road,
+    MAX_ZONE_AREA,
 };
 use crate::map_dynamic::{BuildingInfos, Destination, ElectricityFlow, UtilityTotals};
 use crate::souls::desire::WorkKind;
@@ -96,109 +96,216 @@ impl ShelfIndex {
     }
 }
 
-/// The walking lanes' points, to tell which parts of them an edit touched.
-type WalkingShapes = FastMap<LaneID, Box<[Vec3]>>;
+type DoorCells = BTreeMap<(i32, i32), BTreeSet<BuildingID>>;
 
-fn walking_shapes(map: &Map) -> WalkingShapes {
-    map.lanes()
-        .iter()
-        .filter(|(_, lane)| lane.kind == LaneKind::Walking)
-        .map(|(id, lane)| (id, lane.points.as_slice().into()))
-        .collect()
+/// Cached doors grouped by the reach of their nearest-lane search. Normal doors
+/// use the small rings. A door that fell back to the whole map can have a much
+/// greater reach, so put it in a coarser grid rather than growing all queries.
+#[derive(Default)]
+pub(super) struct DoorIndex {
+    cells: BTreeMap<u32, DoorCells>,
+    by_lane: BTreeMap<LaneID, BTreeSet<BuildingID>>,
+    unbounded: BTreeSet<BuildingID>,
 }
 
-/// The points of `new` that are not in the prefix and suffix it shares with
-/// `old`, with the points next to them: every segment that is not in `old`.
-fn changed_span(old: &[Vec3], new: &[Vec3]) -> std::ops::Range<usize> {
-    let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
-    let suffix = old
-        .iter()
-        .rev()
-        .zip(new.iter().rev())
-        .take(old.len().min(new.len()) - prefix)
-        .take_while(|(a, b)| a == b)
-        .count();
-    prefix.saturating_sub(1)..(new.len() - suffix + 1).min(new.len())
+impl DoorIndex {
+    fn cell(pos: Vec2, width: f32) -> (i32, i32) {
+        ((pos.x / width).floor() as i32, (pos.y / width).floor() as i32)
+    }
+
+    fn reach(door: DoorComponent) -> Option<u32> {
+        door.lane?;
+        let rings = Map::NEAREST_LANE_RINGS;
+        let radius = rings
+            .get(door.ring)
+            .copied()
+            .unwrap_or_else(|| rings[1].max(door.distance2.sqrt()));
+        (radius.ceil() as u32).checked_next_power_of_two()
+    }
+
+    fn insert(&mut self, id: BuildingID, door: DoorComponent) {
+        if let Some(lane) = door.lane {
+            self.by_lane.entry(lane).or_default().insert(id);
+        }
+        if let Some(reach) = Self::reach(door) {
+            let cell = Self::cell(door.pos.xy(), reach as f32);
+            self.cells
+                .entry(reach)
+                .or_default()
+                .entry(cell)
+                .or_default()
+                .insert(id);
+        } else {
+            self.unbounded.insert(id);
+        }
+    }
+
+    fn remove(&mut self, id: BuildingID, door: DoorComponent) {
+        if let Some(lane) = door.lane {
+            if let Entry::Occupied(mut entry) = self.by_lane.entry(lane) {
+                entry.get_mut().remove(&id);
+                if entry.get().is_empty() {
+                    entry.remove();
+                }
+            }
+        }
+        if let Some(reach) = Self::reach(door) {
+            let cell = Self::cell(door.pos.xy(), reach as f32);
+            let Entry::Occupied(mut grid) = self.cells.entry(reach) else {
+                return;
+            };
+            if let Entry::Occupied(mut entry) = grid.get_mut().entry(cell) {
+                entry.get_mut().remove(&id);
+                if entry.get().is_empty() {
+                    entry.remove();
+                }
+            }
+            if grid.get().is_empty() {
+                grid.remove();
+            }
+        } else {
+            self.unbounded.remove(&id);
+        }
+    }
+
+    fn nearby(&self, bounds: AABB, doors: &mut BTreeSet<BuildingID>) {
+        for (&reach, grid) in &self.cells {
+            let width = reach as f32;
+            let bounds = bounds.expand(width);
+            let (min_x, min_y) = Self::cell(bounds.ll, width);
+            let (max_x, max_y) = Self::cell(bounds.ur, width);
+            for x in min_x..=max_x {
+                for (_, ids) in grid.range((x, min_y)..=(x, max_y)) {
+                    doors.extend(ids);
+                }
+            }
+        }
+    }
 }
 
 impl WalkingComponents {
-    /// Walking lanes are looked up in rings of 20 m and 100 m around a door, then
-    /// anywhere. A lane that is farther from the door than the lane it found, and
-    /// than this, cannot be what that search returns instead.
-    const SEARCH_REACH: f32 = 100.0;
-    /// Slack on top of the reach, for how roads are matched to a ring.
-    const SEARCH_SLACK: f32 = 50.0;
-
-    /// Drops what a walking topology that is no longer current made of the lane
-    /// labels, and keeps the door lanes no edit can have changed. Every lookup
-    /// calls this first, so a stale entry is never served.
+    /// Apply only the road geometry and walking-edge edits observed on this map.
+    /// Each changed edge invalidates the old components of its endpoints.
     pub(crate) fn sync(&mut self, map: &Map) {
-        let key = (map.identity(), map.walking_topology_generation);
+        let key = (map.identity(), map.walking_edit_revision());
         if self.key == Some(key) {
             return;
         }
         let same_map = self.key.is_some_and(|(identity, _)| identity == key.0);
         self.key = Some(key);
-        self.labels.clear();
-        self.warm_cursor = None;
-        self.warm_pass = None;
-        self.warm_done = None;
-        match self.lanes.take() {
-            Some(before) if same_map && !self.doors.is_empty() => {
-                self.keep_unaffected_doors(map, before);
+        if !same_map {
+            self.edits = Some(map.watch_walking_edits());
+            self.clear_cached();
+            return;
+        }
+        let edits = std::mem::take(&mut *self.edits.as_ref().unwrap().lock().unwrap());
+        if edits.reset {
+            self.clear_cached();
+            return;
+        }
+
+        let mut affected = BTreeSet::new();
+        for lane in edits.lanes {
+            if let Some(&label) = self.labels.get(&lane) {
+                for member in self.members.remove(&label).unwrap() {
+                    self.labels.remove(&member);
+                }
             }
-            _ => self.doors.clear(),
+            if map.get(lane).is_none() {
+                if let Some(doors) = self.door_index.by_lane.get(&lane) {
+                    affected.extend(doors);
+                }
+            }
+        }
+        for road in edits.roads.into_iter().filter_map(|road| map.get(road)) {
+            self.affected_by_road(map, road, &mut affected);
+        }
+        for id in affected {
+            self.remove_door(id);
+            self.pending_doors.insert(id);
         }
     }
 
-    /// Keeps the doors whose nearest walking lane is as near as it was and which
-    /// no part of a lane that is new or reshaped since `before` is near enough
-    /// to have overtaken.
-    fn keep_unaffected_doors(&mut self, map: &Map, mut before: WalkingShapes) {
-        let mut now = WalkingShapes::default();
-        // The box around every segment that is new.
-        let mut touched: Option<(Vec2, Vec2)> = None;
-        let mut touch = |points: &[Vec3]| {
-            for point in points {
-                let (low, high) = touched.get_or_insert((point.xy(), point.xy()));
-                *low = low.min(point.xy());
-                *high = high.max(point.xy());
-            }
+    fn clear_cached(&mut self) {
+        self.labels.clear();
+        self.members.clear();
+        self.doors.clear();
+        self.door_index = DoorIndex::default();
+        self.pending_doors.clear();
+        self.warm_cursor = None;
+        self.warm_pass = None;
+        self.warm_done = None;
+    }
+
+    fn remove_door(&mut self, id: BuildingID) {
+        if let Some(door) = self.doors.remove(&id) {
+            self.door_index.remove(id, door);
+        }
+    }
+
+    fn affected_by_road(&mut self, map: &Map, road: &Road, affected: &mut BTreeSet<BuildingID>) {
+        let lanes: Vec<_> = road
+            .lanes_iter()
+            .filter(|&(_, kind)| kind == LaneKind::Walking)
+            .map(|(lane, _)| &map.lanes()[lane])
+            .collect();
+        if lanes.is_empty() {
+            return;
+        }
+        // Ring searches use the road's boldline. The global search uses the
+        // actual lane points, which can extend beyond that shape.
+        let mut candidates = self.door_index.unbounded.clone();
+        let bounds = |segment: geom::Segment3| {
+            let (a, b) = (segment.src.xy(), segment.dst.xy());
+            AABB::new_ll_ur(a.min(b), a.max(b))
         };
-        for (id, lane) in map.lanes().iter() {
-            if lane.kind != LaneKind::Walking {
+        for segment in road.points().segments() {
+            self.door_index
+                .nearby(bounds(segment).expand(road.width * 0.5), &mut candidates);
+        }
+        for lane in &lanes {
+            if let Some(doors) = self.door_index.by_lane.get(&lane.id) {
+                candidates.extend(doors);
+            }
+            let points = &lane.points;
+            self.door_index
+                .nearby(AABB::centered(points.first().xy(), Vec2::ZERO), &mut candidates);
+            for segment in points.segments() {
+                self.door_index.nearby(bounds(segment), &mut candidates);
+            }
+        }
+
+        #[cfg(test)]
+        {
+            self.door_candidates += candidates.len() as u64;
+        }
+        let shape = road.boldline();
+        for id in candidates {
+            let door = self.doors[&id];
+            let ring = Map::NEAREST_LANE_RINGS
+                .iter()
+                .position(|&radius| shape.intersects(&Circle::new(door.pos.xy(), radius)))
+                .unwrap_or(Map::NEAREST_LANE_RINGS.len());
+            let on_road = door
+                .lane
+                .and_then(|lane| map.get(lane))
+                .is_some_and(|lane| lane.parent == road.id);
+            if ring > door.ring && !on_road {
                 continue;
             }
-            let points = lane.points.as_slice();
-            match before.remove(&id) {
-                Some(old) if *old == *points => {
-                    now.insert(id, old);
-                    continue;
-                }
-                Some(old) => touch(&points[changed_span(&old, points)]),
-                None => touch(points),
+            let best = lanes
+                .iter()
+                .map(|lane| (ring, OrderedFloat(lane.points.project_dist2(door.pos)), lane.id))
+                .min();
+            let old = door
+                .lane
+                .map(|lane| (door.ring, OrderedFloat(door.distance2), lane));
+            // A changed winner can lose to an untouched road. A changed
+            // challenger matters only when it can outrank the cached winner.
+            if old.is_none() || best < old || (on_road && best != old) {
+                affected.insert(id);
             }
-            now.insert(id, points.into());
         }
-        self.doors.retain(|_, door| {
-            let Some(lane) = door.lane.filter(|lane| now.contains_key(lane)) else {
-                return false;
-            };
-            // The lane keeps its nearest point only if the part of it near the door stands.
-            if map.lanes()[lane].points.project_dist2(door.pos) != door.distance2 {
-                return false;
-            }
-            let Some((low, high)) = touched else {
-                return true;
-            };
-            let reach = door.distance2.sqrt().max(Self::SEARCH_REACH) + Self::SEARCH_SLACK;
-            let door = door.pos.xy();
-            door.x < low.x - reach
-                || door.x > high.x + reach
-                || door.y < low.y - reach
-                || door.y > high.y + reach
-        });
-        self.lanes = Some(now);
     }
 
     /// Residences whose doors are resolved per tick when none is cached, for a
@@ -209,11 +316,8 @@ impl WalkingComponents {
     /// Residences looked at per tick, cached or not.
     const WARM_VISITS_PER_TICK: usize = 4096;
 
-    /// Resolves the doors of the next few residences, in building order and
-    /// wrapping around, so that after a topology change the demand sample finds
-    /// them cached instead of resolving every home in one tick. A pass that saw
-    /// an unchanged set of residences leaves nothing to do until the residences
-    /// or the walking topology change.
+    /// Resolves edited doors first, then visits residences in building order
+    /// until a pass covers an unchanged residence set.
     /// Lookups only fill the caches; components are compared for equality, so
     /// the order they are first resolved in is not observable.
     pub(crate) fn warm_homes(&mut self, map: &Map, residences: &Residences) {
@@ -221,7 +325,30 @@ impl WalkingComponents {
         self.sync(map);
         // Doors of removed buildings are never asked for again.
         if self.doors.len() > map.buildings().len() {
-            self.doors.retain(|&id, _| map.buildings().contains_key(id));
+            let removed: Vec<_> = self
+                .doors
+                .keys()
+                .copied()
+                .filter(|&id| !map.buildings().contains_key(id))
+                .collect();
+            for id in removed {
+                self.remove_door(id);
+            }
+        }
+        let budget = Self::WARM_HOMES_PER_TICK
+            .max(residences.by_building.len().div_ceil(Self::WARM_PASS_TICKS));
+        let (mut resolved, mut visited) = (0, 0);
+        while resolved < budget && visited < Self::WARM_VISITS_PER_TICK {
+            let Some(id) = self.pending_doors.pop_first() else {
+                break;
+            };
+            visited += 1;
+            if residences.by_building.contains_key(&id) {
+                if let Some(home) = map.get(id) {
+                    self.door_component(map, home);
+                    resolved += 1;
+                }
+            }
         }
         let generation = residences.generation();
         if self.warm_done == Some(generation) {
@@ -230,9 +357,7 @@ impl WalkingComponents {
         let pass = *self.warm_pass.get_or_insert(generation);
         let start = self.warm_cursor.map_or(Unbounded, Excluded);
         let mut homes = residences.by_building.range((start, Unbounded));
-        let budget = Self::WARM_HOMES_PER_TICK
-            .max(residences.by_building.len().div_ceil(Self::WARM_PASS_TICKS));
-        let (mut last, mut resolved, mut visited) = (None, 0, 0);
+        let mut last = self.warm_cursor;
         let exhausted = loop {
             if resolved >= budget || visited >= Self::WARM_VISITS_PER_TICK {
                 break false;
@@ -292,11 +417,11 @@ impl WalkingComponents {
             .is_some_and(|door| door.pos == building.door_pos)
     }
 
-    fn lane_component(&mut self, map: &Map, lane: LaneID) -> LaneID {
+    pub(super) fn lane_component(&mut self, map: &Map, lane: LaneID) -> LaneID {
         self.sync(map);
         #[cfg(test)]
         let before = self.labels.len();
-        let component = walking_component(map, &mut self.labels, lane);
+        let component = walking_component(map, &mut self.labels, &mut self.members, lane);
         #[cfg(test)]
         {
             self.flooded_lanes += (self.labels.len() - before) as u64;
@@ -329,19 +454,18 @@ impl WalkingComponents {
         {
             self.door_scans += 1;
         }
-        if self.lanes.is_none() {
-            self.lanes = Some(walking_shapes(map));
-        }
-        let lane = map.nearest_lane(pos, LaneKind::Walking, None);
+        self.pending_doors.remove(&building.id);
+        self.remove_door(building.id);
+        let (lane, ring) = map.nearest_lane_with_ring(pos, LaneKind::Walking, None);
         let distance2 = lane.map_or(f32::INFINITY, |lane| map.lanes()[lane].points.project_dist2(pos));
-        self.doors.insert(
-            building.id,
-            DoorComponent {
-                pos,
-                lane,
-                distance2,
-            },
-        );
+        let door = DoorComponent {
+            pos,
+            lane,
+            distance2,
+            ring,
+        };
+        self.door_index.insert(building.id, door);
+        self.doors.insert(building.id, door);
         lane.map(|lane| self.lane_component(map, lane))
     }
 
