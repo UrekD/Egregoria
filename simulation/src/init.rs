@@ -265,6 +265,7 @@ fn register_systems_and_resources() {
     register_system_sim("progression_update", progression_update);
 
     register_resource_noserialize::<crate::world_command::CommandOutcomes>();
+    register_resource_noserialize::<crate::info_views::Observation>();
     register_resource_noserialize::<ParCommandBuffer<VehicleEnt>>();
     register_resource_noserialize::<ParCommandBuffer<TrainEnt>>();
     register_resource_noserialize::<ParCommandBuffer<HumanEnt>>();

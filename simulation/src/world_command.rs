@@ -2,11 +2,13 @@ use crate::map::building_parking::{
     spend_parking_work, GarageKind, ParkingLayout, ParkingRebase, SurfaceLotDraft,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Write};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use prototypes::{try_prototype, Money, RollingStockID};
+use common::saveload::{Bincode, Encoder};
+use prototypes::{try_prototype, Money, RollingStockID, Tick};
 use serde::{Deserialize, Serialize};
 
 use geom::{vec3, Polygon, Vec2, Vec3, OBB};
@@ -59,6 +61,89 @@ const MAX_ZONE_VERTICES: usize = 256;
 const MAX_ROAD_COORD: f32 = 512.0 * crate::NewGameOptions::MAX_TERRAIN_CHUNKS as f32 + 1_500.0;
 const MIN_ROAD_COORD: f32 = -1_500.0;
 
+/// A runtime-only predicate run on the simulation owner immediately before
+/// the indexed command is recorded or applied.
+pub type CommandGuard<'a> = dyn Fn(&Simulation, usize, &WorldCommand) -> bool + 'a;
+
+// The native and headless replay drivers share the same operation envelope.
+pub fn fits_replay_batch(commands: &[(Tick, WorldCommand)]) -> bool {
+    const REPLAY_COMMANDS: usize = 16_384;
+    const REPLAY_BYTES: usize = 4 * 1024 * 1024;
+    const REPLAY_WORK: usize = 32_768;
+
+    struct LimitedWriter(usize);
+    impl Write for LimitedWriter {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.0 = self.0.checked_sub(data.len()).ok_or(io::ErrorKind::InvalidData)?;
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    commands.len() <= REPLAY_COMMANDS
+        && command_preparation_fits(
+            commands.iter().map(|(_, command)| command),
+            REPLAY_WORK,
+            true,
+        )
+        && Bincode::encode_writer(&commands, LimitedWriter(REPLAY_BYTES)).is_ok()
+}
+
+// Include generated objects and indexed outcomes as well as the command itself.
+pub fn command_preparation_fits<'a>(
+    commands: impl Iterator<Item = &'a WorldCommand>,
+    limit: usize,
+    replay: bool,
+) -> bool {
+    let mut remaining = limit;
+    for command in commands {
+        use WorldCommand::*;
+        let expanded = match command {
+            // An Init in a playback batch is rejected without bootstrapping.
+            Init(_) if !replay => return false,
+            SpawnRandomCars { n_cars } if replay || *n_cars <= 512 => *n_cars,
+            AddTrain { n_wagons, .. } if replay || *n_wagons <= 128 => *n_wagons as usize,
+            SpawnTrain { wagons, .. } if replay || wagons.len() <= 128 => wagons.len(),
+            SpawnRandomCars { .. } | AddTrain { .. } | SpawnTrain { .. } => return false,
+            MapLoadParis => 11_348 + 17_958,
+            MapLoadTestField { size, .. } => {
+                let size = *size as usize;
+                size.saturating_mul(size.saturating_add(size.saturating_sub(1).saturating_mul(2)))
+            }
+            MapMakeConnection { pat, .. } => pat.lanes().count(),
+            MapMakeMultipleConnections(projects, links) => {
+                if projects.len().saturating_add(links.len()) > remaining {
+                    return false;
+                }
+                links.iter().fold(projects.len(), |work, (_, _, _, pat)| {
+                    work.saturating_add(2).saturating_add(pat.lanes().count())
+                })
+            }
+            Terraform { radius, .. } => ((radius / 100.0).powi(2) as usize).min(400),
+            ZonePaint { area, .. } => {
+                // Cells are 8 m square. Charge for the footprint and cap the
+                // cost of shapes that the map will reject before applying.
+                ((area.axis()[0].mag() * area.axis()[1].mag() / 256.0) as usize).min(625)
+            }
+            UpdateZone { zone, .. }
+            | MapBuildSpecialBuilding {
+                zone: Some(zone), ..
+            } => zone.poly.0.len(),
+            TransitCreateLine { stops } | TransitEditLine { stops, .. } => stops.len(),
+            // These can scan or rebuild a significant part of the existing map.
+            SetLotLayout(_) | EditWater(_) => 1_024,
+            _ => 0,
+        };
+        let Some(left) = remaining.checked_sub(expanded.saturating_add(1)) else {
+            return false;
+        };
+        remaining = left;
+    }
+    true
+}
 fn in_road_domain(point: Vec2) -> bool {
     point.is_finite()
         && (MIN_ROAD_COORD..=MAX_ROAD_COORD).contains(&point.x)
@@ -1181,6 +1266,7 @@ pub struct CommandOutcomes {
     links: Vec<LinkOutcome>,
     batch_in_progress: bool,
     batch_rejection: Option<Rejection>,
+    expired_guards: Vec<usize>,
     connections: BTreeMap<usize, ConnectionBatchOutcome>,
     tile_purchases: BTreeMap<usize, Result<TilePurchased, Rejection>>,
     water_edits: BTreeMap<usize, Result<WaterEditOutcome, WaterEditError>>,
@@ -1203,6 +1289,17 @@ impl CommandOutcomes {
 
     pub fn batch_rejection(&self) -> Option<Rejection> {
         self.batch_rejection
+    }
+
+    pub fn expired_guards(&self) -> &[usize] {
+        &self.expired_guards
+    }
+
+    pub(crate) fn expire_guard(&mut self, index: usize) {
+        self.expired_guards.push(index);
+        let start = self.command_start();
+        self.last.push(("InfoViewGuard", Rejection::StaleRoadEdit));
+        self.record_command(index, start);
     }
 
     pub fn batch_seq(&self) -> u64 {
@@ -1269,6 +1366,7 @@ impl CommandOutcomes {
         self.last.clear();
         self.accepted.clear();
         self.batch_rejection = None;
+        self.expired_guards.clear();
         self.command_ranges.clear();
         self.links.clear();
         self.connections.clear();

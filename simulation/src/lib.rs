@@ -52,6 +52,7 @@ mod construction_history;
 pub mod diagnostics;
 pub mod economy;
 pub mod init;
+pub mod info_views;
 pub mod map;
 pub mod map_dynamic;
 pub mod multiplayer;
@@ -725,6 +726,7 @@ impl Simulation {
             false,
             BudgetCategory::StarterInfrastructure,
             false,
+            None,
         );
         if options.preset == MapPreset::Waters {
             sim.check_waters_starters().map_err(|reason| {
@@ -803,6 +805,7 @@ impl Simulation {
             false,
             BudgetCategory::StarterInfrastructure,
             false,
+            None,
         );
         if opts.preset == MapPreset::Waters {
             sim.check_waters_starters()?;
@@ -851,11 +854,79 @@ impl Simulation {
         (&mut self.world, &mut self.resources)
     }
 
+    pub fn set_info_observation(&self, enabled: bool) {
+        let mut observation = self.resources.write::<info_views::Observation>();
+        if observation.enabled != enabled {
+            observation.reset(transit::elapsed_ticks(&self.resources).0, enabled);
+        }
+    }
+
+    pub fn info_observation_enabled(&self) -> bool {
+        self.read::<info_views::Observation>().enabled
+    }
+
+    pub fn info_observation_started_at(&self) -> Option<u64> {
+        let observation = self.read::<info_views::Observation>();
+        observation.enabled.then_some(observation.started_at)
+    }
+
+    pub fn info_boundary(&self) -> info_views::BoundaryStamp {
+        let observation = self.read::<info_views::Observation>();
+        info_views::BoundaryStamp {
+            source_epoch: observation.source_epoch,
+            elapsed_tick: transit::elapsed_ticks(&self.resources).0,
+            edit_seq: observation.edit_seq,
+        }
+    }
+
+    pub fn info_world_token(&self) -> info_views::WorldToken {
+        info_views::WorldToken {
+            map_identity: self.map().identity(),
+            source_epoch: self.read::<info_views::Observation>().source_epoch,
+        }
+    }
+
+    pub fn info_view_stamp(&self) -> info_views::ViewStamp {
+        let observation = self.read::<info_views::Observation>();
+        let map = self.map();
+        info_views::ViewStamp {
+            map_identity: map.identity(),
+            source_epoch: observation.source_epoch,
+            topology_revision: map.directed_route_revision(),
+            elapsed_tick: transit::elapsed_ticks(&self.resources).0,
+            publication_seq: observation.publication_seq,
+        }
+    }
+
+    /// Bounded paused maintenance entry point. Producers attach through this
+    /// boundary once they have a resumable bootstrap.
+    pub fn maintain_info_views(&self, _budget: &mut info_views::WorkMeter) -> info_views::BoundaryStamp {
+        self.info_boundary()
+    }
+
+    fn reset_info_epoch(&self) {
+        let mut observation = self.resources.write::<info_views::Observation>();
+        let enabled = observation.enabled;
+        observation.reset(transit::elapsed_ticks(&self.resources).0, enabled);
+    }
+
+    fn publish_info_boundary(&self, paused_edit: bool) {
+        if !paused_edit && !self.info_observation_enabled() {
+            return;
+        }
+        let mut observation = self.resources.write::<info_views::Observation>();
+        if paused_edit {
+            observation.edit_seq += 1;
+        }
+        observation.publication_seq += 1;
+    }
+
     /// Raw resource access for unrestricted authoring and fixtures.
     pub fn unrestricted_world_res(&mut self) -> Option<(&mut World, &mut Resources)> {
         if self.map().land_ownership().is_tiled() {
             return None;
         }
+        self.reset_info_epoch();
         Some(self.world_res())
     }
 
@@ -863,6 +934,7 @@ impl Simulation {
         &self.world
     }
     pub fn world_mut_unchecked(&mut self) -> &mut World {
+        self.reset_info_epoch();
         self.world.invalidate_derived("unchecked world access");
         &mut self.world
     }
@@ -895,13 +967,22 @@ impl Simulation {
         game_schedule: &mut SeqSchedule,
         commands: impl IntoIterator<Item = &'a WorldCommand>,
     ) -> Duration {
+        self.tick_with_command_guard(game_schedule, commands, None)
+    }
+
+    pub fn tick_with_command_guard<'a>(
+        &mut self,
+        game_schedule: &mut SeqSchedule,
+        commands: impl IntoIterator<Item = &'a WorldCommand>,
+        guard: Option<&world_command::CommandGuard<'_>>,
+    ) -> Duration {
         profiling::scope!("simulation::tick");
         let t = Instant::now();
         // It is very important that the first thing being done is applying commands
         // so that instant commands work on single player but the game is still deterministic
         {
             profiling::scope!("applying commands");
-            self.apply_command_batch(commands, true, BudgetCategory::Construction, false);
+            self.apply_command_batch(commands, true, BudgetCategory::Construction, false, guard);
         }
 
         {
@@ -912,13 +993,22 @@ impl Simulation {
         game_schedule.execute(self);
 
         self.write::<Replay>().record_step(Tick(self.get_tick()));
+        self.publish_info_boundary(false);
 
         t.elapsed()
     }
 
     /// Applies a command batch without advancing the simulation clock.
     pub fn apply_commands<'a>(&mut self, commands: impl IntoIterator<Item = &'a WorldCommand>) {
-        self.apply_command_batch(commands, false, BudgetCategory::Construction, false);
+        self.apply_commands_with_guard(commands, None);
+    }
+
+    pub fn apply_commands_with_guard<'a>(
+        &mut self,
+        commands: impl IntoIterator<Item = &'a WorldCommand>,
+        guard: Option<&world_command::CommandGuard<'_>>,
+    ) {
+        self.apply_command_batch(commands, false, BudgetCategory::Construction, false, guard);
     }
 
     /// Builds a batch in a fresh authored layout, including the legacy
@@ -944,7 +1034,7 @@ impl Simulation {
         {
             return Err(Rejection::InvalidConnection);
         }
-        self.apply_command_batch([command], false, BudgetCategory::Construction, true);
+        self.apply_command_batch([command], false, BudgetCategory::Construction, true, None);
         Ok(())
     }
 
@@ -1004,6 +1094,7 @@ impl Simulation {
         steps_systems: bool,
         construction: BudgetCategory,
         authored_connections: bool,
+        guard: Option<&world_command::CommandGuard<'_>>,
     ) {
         let limit = self.command_batch_limit();
         let tiled = limit == world_command::MAX_TILED_COMMANDS;
@@ -1040,20 +1131,7 @@ impl Simulation {
             self.reject_command_batch(commands, excess.into_iter().chain(remaining), tiled);
             return;
         }
-        if commands.len() > world_command::MAX_TILED_COMMANDS
-            && commands.iter().any(|command| {
-                matches!(
-                    command,
-                    WorldCommand::MapUpgradeRoad { .. }
-                        | WorldCommand::MapSetJunctionRules { .. }
-                        | WorldCommand::MapMakeWalkingPath { .. }
-                        | WorldCommand::MapPlaceParkingGarage { .. }
-                        | WorldCommand::MapPlaceParkingLot { .. }
-                        | WorldCommand::MapForceParkingLot { .. }
-                        | WorldCommand::MapConvertRoundabout { .. }
-                )
-            })
-        {
+        if Self::command_count_exceeds_preparation_limit(commands) {
             self.reject_command_batch(commands, std::iter::empty(), tiled);
             return;
         }
@@ -1073,12 +1151,7 @@ impl Simulation {
                 .collect::<Vec<_>>();
             &wire_commands
         };
-        if admitted
-            .iter()
-            .map(|command| command.wire_descriptors())
-            .fold(0usize, usize::saturating_add)
-            > map::MAX_WATER_BATCH_WORK
-        {
+        if !Self::command_descriptors_fit(admitted.iter().copied()) {
             self.reject_command_batch(commands, std::iter::empty(), tiled);
             return;
         }
@@ -1094,8 +1167,10 @@ impl Simulation {
         };
         let mut apron_revision = topology_generation;
         let history_marker = checkpoint.filter(|_| parent.is_none());
-        if history_marker == Some(true) {
+        let mut reset_history = history_marker == Some(true);
+        if reset_history && guard.is_none() {
             self.construction_history.reset();
+            reset_history = false;
         }
         let has_construction = admitted
             .iter()
@@ -1105,7 +1180,17 @@ impl Simulation {
         let mut entry_rejection = None;
         let mut world_replaced = false;
         let mut changed_chunks = std::collections::BTreeSet::new();
+        let mut attempted = false;
         for (index, (command, wire_error)) in commands.iter().zip(wire_errors).enumerate() {
+            if guard.is_some_and(|check| !check(self, index, command)) {
+                self.write::<CommandOutcomes>().expire_guard(index);
+                continue;
+            }
+            attempted = true;
+            if reset_history {
+                self.construction_history.reset();
+                reset_history = false;
+            }
             let start = self.read::<CommandOutcomes>().command_start();
             let mut history_frame = None;
             let mut observe_chunks = false;
@@ -1162,6 +1247,7 @@ impl Simulation {
         }
         if parent.is_none() {
             if world_replaced {
+                self.reset_info_epoch();
                 self.construction_history.reset();
             } else if let Some(reason) = entry_rejection {
                 self.construction_history.record(Err(reason));
@@ -1177,7 +1263,7 @@ impl Simulation {
         } else if self.map().driving_policy_generation != driving_generation {
             transit::on_driving_policy_changed(self);
         }
-        if record {
+        if record && (attempted || guard.is_none()) {
             if let Some(reset) = history_marker {
                 let tick = self.read::<GameTime>().tick;
                 self.write::<Replay>()
@@ -1188,6 +1274,9 @@ impl Simulation {
                 steps_systems,
                 Tick(self.get_tick()),
             );
+        }
+        if parent.is_none() && !steps_systems && attempted {
+            self.publish_info_boundary(true);
         }
         self.write::<CommandOutcomes>().finish_batch(parent);
     }
@@ -1220,6 +1309,43 @@ impl Simulation {
         }
         utils::scheduler::drain_commands(self);
         self.write::<CommandOutcomes>().finish_batch(parent);
+    }
+
+    fn command_count_exceeds_preparation_limit(commands: &[&WorldCommand]) -> bool {
+        commands.len() > world_command::MAX_TILED_COMMANDS
+            && commands.iter().any(|command| {
+                matches!(
+                    command,
+                    WorldCommand::MapUpgradeRoad { .. }
+                        | WorldCommand::MapSetJunctionRules { .. }
+                        | WorldCommand::MapMakeWalkingPath { .. }
+                        | WorldCommand::MapPlaceParkingGarage { .. }
+                        | WorldCommand::MapPlaceParkingLot { .. }
+                        | WorldCommand::MapForceParkingLot { .. }
+                        | WorldCommand::MapConvertRoundabout { .. }
+                )
+            })
+    }
+
+    fn command_descriptors_fit<'a>(commands: impl Iterator<Item = &'a WorldCommand>) -> bool {
+        commands
+            .map(WorldCommand::wire_descriptors)
+            .fold(0usize, usize::saturating_add)
+            <= map::MAX_WATER_BATCH_WORK
+    }
+
+    /// Inspect the outer simulation batch limits before applying a tape operation.
+    /// Individual command rejections still come from the normal indexed outcomes.
+    pub fn command_batch_fits(&self, commands: &[&WorldCommand]) -> bool {
+        let commands = match commands.split_last() {
+            Some((&&WorldCommand::ConstructionCheckpoint { .. }, prefix)) => prefix,
+            _ => commands,
+        };
+        commands.len() <= self.command_batch_limit()
+            && !Self::command_count_exceeds_preparation_limit(commands)
+            && Self::command_descriptors_fit(
+                commands.iter().copied().filter(|command| command.wire_error().is_none()),
+            )
     }
 
     pub fn command_batch_limit(&self) -> usize {
@@ -1284,6 +1410,20 @@ impl Simulation {
         let paths = saveload::slot_paths(root, id).map_err(SaveLoadError::Io)?;
         let (file, kind, _) = open_snapshot(&paths.zip, &paths.bc)?;
         Self::load_snapshot(file, kind)
+    }
+
+    /// Reopen the normal slot and read its identity from the same file handle.
+    pub fn load_revisioned_slot(
+        root: &Path,
+        id: &SlotId,
+    ) -> Result<(Self, SnapshotHeader), SaveLoadError> {
+        let paths = saveload::slot_paths(root, id).map_err(SaveLoadError::Io)?;
+        let (mut file, kind, _) = open_snapshot(&paths.zip, &paths.bc)?;
+        let header = read_snapshot_header(&mut file, kind)?;
+        header.check_load_compatibility()?;
+        file.rewind().map_err(SaveLoadError::Io)?;
+        let simulation = Self::decode_snapshot(&read_snapshot(file, kind)?)?;
+        Ok((simulation, header))
     }
 
     fn load_snapshot(mut file: fs::File, kind: SnapshotKind) -> Result<Self, SaveLoadError> {
@@ -1699,6 +1839,14 @@ pub struct SnapshotHeader {
 }
 
 impl SnapshotHeader {
+    pub fn registry_fingerprint(&self) -> Option<u64> {
+        self.registry
+    }
+
+    pub fn command_protocol() -> &'static str {
+        common::saveload::COMMAND_PROTOCOL_REVISION
+    }
+
     pub fn check_compatibility(&self) -> Result<(), SaveLoadError> {
         SnapshotSchema::for_registry(&self.version, self.registry).map(|_| ())
             .or_else(|error| {
