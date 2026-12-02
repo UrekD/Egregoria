@@ -17,6 +17,7 @@ pub enum LaneKind {
     Parking,
     Walking,
     Rail,
+    Tram,
 }
 
 impl LaneKind {
@@ -27,14 +28,14 @@ impl LaneKind {
 
     #[inline]
     pub fn needs_light(self) -> bool {
-        matches!(self, LaneKind::Driving | LaneKind::Biking | LaneKind::Bus)
+        matches!(self, LaneKind::Driving | LaneKind::Biking | LaneKind::Bus | LaneKind::Tram)
     }
 
     #[inline]
     pub fn needs_arrows(self) -> bool {
         matches!(
             self,
-            LaneKind::Driving | LaneKind::Biking | LaneKind::Bus | LaneKind::Rail
+            LaneKind::Driving | LaneKind::Biking | LaneKind::Bus | LaneKind::Rail | LaneKind::Tram
         )
     }
 
@@ -50,6 +51,7 @@ impl LaneKind {
             LaneKind::Parking => 2.5,
             LaneKind::Walking => 3.0,
             LaneKind::Rail => 5.3,
+            LaneKind::Tram => 3.6,
         }
     }
 }
@@ -87,6 +89,34 @@ pub struct LanePattern {
     pub lanes_backward: Vec<(LaneKind, f32)>,
     #[serde(default)]
     pub local_one_way: bool,
+}
+
+impl LanePattern {
+    pub fn tram(driving_lanes_per_side: u8) -> Self {
+        let mut side = vec![(LaneKind::Driving, 12.0); usize::from(driving_lanes_per_side)];
+        side.extend([(LaneKind::Tram, 10.5), (LaneKind::Walking, 1.4)]);
+        Self {
+            lanes_forward: side.clone(),
+            lanes_backward: side,
+            local_one_way: false,
+        }
+    }
+
+    pub fn has_tram(&self) -> bool {
+        self.lanes().any(|(kind, _, _)| kind == LaneKind::Tram)
+    }
+
+    pub fn valid_tram_options(&self) -> bool {
+        let valid_side = |side: &[(LaneKind, f32)]| {
+            let Some((traffic, curb)) = side.split_last_chunk::<2>() else {
+                return false;
+            };
+            traffic.len() <= 2
+                && traffic.iter().all(|&(kind, _)| kind == LaneKind::Driving)
+                && [curb[0].0, curb[1].0] == [LaneKind::Tram, LaneKind::Walking]
+        };
+        !self.local_one_way && valid_side(&self.lanes_forward) && valid_side(&self.lanes_backward)
+    }
 }
 
 fn decode_lane_pattern_side<'de, D: serde::Deserializer<'de>>(
@@ -172,6 +202,10 @@ impl LanePattern {
     /// speeds and the speeds of curb lanes that stay are kept. `None` for a rail pattern, or
     /// where parking is asked for beside a side without a driving lane.
     pub fn with_curbs(&self, parking: RoadSides, sidewalks: RoadSides) -> Option<LanePattern> {
+        if self.has_tram() {
+            return (parking == RoadSides::None && sidewalks == RoadSides::Both)
+                .then(|| self.clone());
+        }
         if self.lanes().any(|(kind, _, _)| kind.is_rail()) {
             return None;
         }
@@ -229,7 +263,8 @@ impl LanePattern {
     /// Whether curb parking may go on `sides`: only beside a side that has a driving lane.
     pub fn allows_curb_parking(&self, sides: RoadSides) -> bool {
         let driving = |side: &[(LaneKind, f32)]| side.iter().any(|&(kind, _)| kind == LaneKind::Driving);
-        (!sides.left() || driving(&self.lanes_backward))
+        (!self.has_tram() || sides == RoadSides::None)
+            && (!sides.left() || driving(&self.lanes_backward))
             && (!sides.right() || driving(&self.lanes_forward))
     }
 

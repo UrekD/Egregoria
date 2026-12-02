@@ -305,7 +305,7 @@ impl RerouteFailures {
         );
         if self.map_revision != revision {
             if (self.map_revision.0, self.map_revision.1) == (revision.0, revision.1) {
-                self.entries.retain(|key| key.kind != PathKind::Vehicle);
+                self.entries.retain(|key| !matches!(key.kind, PathKind::Vehicle | PathKind::Tram));
             } else {
                 self.entries.clear();
             }
@@ -340,8 +340,18 @@ impl RerouteFailures {
 
         // The tick seeds vehicle and rail search costs. Reachability for these
         // endpoints depends on the lane geometry and turns in this map revision.
-        let result = Itinerary::route_to_target(tick, start, target, map, kind);
-        if result.is_none() {
+        let mut budget_exhausted = false;
+        let result = if kind == PathKind::Tram {
+            let from = kind.nearest_lane(map, start)?;
+            Itinerary::route_from_using(start, from, target, map, kind, |current, to| {
+                let route = crate::map::tram_routes::tram_path(map, current, to);
+                budget_exhausted = matches!(route, Err(crate::map::tram_routes::TramRouteError::Budget));
+                route.ok()
+            })
+        } else {
+            Itinerary::route_to_target(tick, start, target, map, kind)
+        };
+        if result.is_none() && !budget_exhausted {
             if self.entries.len() == MAX_REROUTE_FAILURES {
                 self.entries.pop_first();
             }
@@ -400,6 +410,22 @@ impl Itinerary {
             PathKind::Vehicle,
             ItineraryTarget::DirectedLane(lane, offset),
         )
+    }
+
+    pub(crate) fn tram_retry(lane: LaneID, offset: f32) -> Self {
+        Self::retry(PathKind::Tram, ItineraryTarget::DirectedLane(lane, offset))
+    }
+
+    pub(crate) fn tram_route_between(
+        tick: Tick,
+        map: &Map,
+        (start_lane, start_offset): (LaneID, f32),
+        (end_lane, end_offset): (LaneID, f32),
+    ) -> Option<Self> {
+        let start = directed_lane_points(map, start_lane, start_offset, PathKind::Tram)?
+            .point_along(start_offset);
+        let target = ItineraryTarget::DirectedLane(end_lane, end_offset);
+        Self::route_from(tick, start, start_lane, target, map, PathKind::Tram)
     }
 
     fn retry(kind: PathKind, target: ItineraryTarget) -> Self {
@@ -997,20 +1023,30 @@ impl Itinerary {
             let dist = position.distance(p);
             let mut snap = 0.01;
             if let Some(admission) = &mut admission {
+                let tram = matches!(self.kind, ItineraryKind::Route(_, PathKind::Tram));
+                let check_trams = tram || !admission.tram_grants.is_empty();
+                let entry = if check_trams {
+                    crate::transportation::junction_admission::tram_entry_boundary
+                } else {
+                    entry_boundary
+                };
                 if let Some(boundary) =
-                    entry_boundary(map, self, position, dist_to_move, admission.user.half_extent)
+                    entry(map, self, position, dist_to_move, admission.user.half_extent)
                 {
                     if boundary.reached_by(dist) {
                         snap = 0.0;
                     }
                     if boundary.reached_by(dist_to_move) {
-                        if let Err(reason) = admission.frame.try_enter(
-                            map,
-                            admission.state,
-                            admission.user.owner,
-                            &boundary,
-                            on_initial_approach,
+                        let result = if check_trams && boundary.tram_holds(
+                            map, admission.tram_grants, admission.user.owner, tram,
                         ) {
+                            Err(HoldReason::Conflict)
+                        } else {
+                            admission.frame.try_enter(
+                                map, admission.state, admission.user.owner, &boundary, on_initial_approach,
+                            )
+                        };
+                        if let Err(reason) = result {
                             if boundary.distance <= dist + 0.001 {
                                 let next = if boundary.distance > 0.0 && dist > 0.0 {
                                     position + (p - position) * (boundary.distance / dist).min(1.0)
@@ -2052,6 +2088,7 @@ impl DrivewayMovement<'_> {
 struct MovementAdmission<'a> {
     frame: &'a mut JunctionFrame,
     state: &'a mut JunctionAdmission,
+    tram_grants: &'a crate::transportation::tram_grant::TramGrants,
     user: MovingOwner,
     hold: Option<HoldReason>,
     observe_discharge: bool,
@@ -2104,6 +2141,7 @@ fn update_itineraries<const DRIVEWAYS: bool>(
     // Boarding and routing have settled. Build grants from one frozen view
     // before any user's final itinerary movement.
     let mut junction_state = resources.write::<JunctionAdmission>();
+    let tram_overlay = resources.read::<crate::map_dynamic::transit::TramTransit>();
     let fleet = resources.read::<crate::souls::service_dispatch::FireFleet>();
     let sweeps = fleet.has_sweeps();
     use crate::souls::service_dispatch::FireWorkTiming;
@@ -2163,6 +2201,7 @@ fn update_itineraries<const DRIVEWAYS: bool>(
         let mut admission = user.map(|user| MovementAdmission {
             frame: &mut junction_frame,
             state: &mut junction_state,
+            tram_grants: &tram_overlay.grants,
             user,
             hold: None,
             observe_discharge: observing && matches!(user.owner, EntryOwner::Vehicle(_)),
@@ -2305,7 +2344,7 @@ fn update_itineraries<const DRIVEWAYS: bool>(
         let kind = match vehicle.vehicle.kind {
             VehicleKind::Car => RoadUserKind::Car,
             VehicleKind::Truck => RoadUserKind::Truck,
-            VehicleKind::Bus => RoadUserKind::Bus,
+            VehicleKind::Bus | VehicleKind::Tram => RoadUserKind::Bus,
         };
         let before = observing.then(|| vehicle.it.get_travers().copied()).flatten();
         let (held, discharged, observed_hold) = update(

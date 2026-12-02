@@ -1908,7 +1908,7 @@ impl WorldCommand {
         let nested = match self {
             MapMakeConnection { pat, .. } => lanes(pat),
             MapUpgradeRoad {
-                change: RoadUpgrade::Replace(pat),
+                change: RoadUpgrade::Replace(pat) | RoadUpgrade::TramEdit(pat),
                 ..
             } => lanes(pat),
             MapSetJunctionRules { rules, .. } => rules.approaches().len() + rules.forbidden().len(),
@@ -1986,7 +1986,7 @@ impl WorldCommand {
                     && finite_pattern(pat)
             }
             MapUpgradeRoad {
-                change: RoadUpgrade::Replace(pattern),
+                change: RoadUpgrade::Replace(pattern) | RoadUpgrade::TramEdit(pattern),
                 ..
             } => {
                 if pattern
@@ -3271,7 +3271,7 @@ impl WorldCommand {
             MapRemoveRoad(road) => touches_road(*road),
             MapUpgradeRoad { road, change, .. } => {
                 let changes_geometry = match change {
-                    RoadUpgrade::Replace(pattern) => map.get(*road).is_some_and(|current| {
+                    RoadUpgrade::Replace(pattern) | RoadUpgrade::TramEdit(pattern) => map.get(*road).is_some_and(|current| {
                         let current = current.pattern(map.lanes());
                         let kinds = |lanes: &[(LaneKind, f32)]| -> Vec<LaneKind> {
                             lanes.iter().map(|(kind, _)| *kind).collect()

@@ -213,6 +213,7 @@ fn register_systems_and_resources() {
     register_system("pedestrian_decision_system", pedestrian_decision_system);
     register_system("transport_grid_synchronize", transport_grid_synchronize);
     register_system("locomotive_system", locomotive_system);
+    register_system("tram_grant_update", crate::transportation::tram_grant::tram_grant_update);
     register_system("vehicle_decision_system", vehicle_decision_system);
     register_system("vehicle_state_update_system", vehicle_state_update_system);
     register_system("transit_stop_update", transit_stop_update);
@@ -374,6 +375,7 @@ fn register_systems_and_resources() {
         "passenger_journey_stats",
     );
     register_optional_resource::<crate::map_dynamic::transit::RailTransit>("passenger_rail");
+    register_optional_resource::<crate::map_dynamic::transit::TramTransit>("passenger_tram");
     register_optional_resource::<crate::map_dynamic::transit::RailRefresh>(
         "passenger_rail_refresh",
     );

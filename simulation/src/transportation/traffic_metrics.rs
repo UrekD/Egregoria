@@ -127,7 +127,7 @@ pub fn sample_road_users(sim: &Simulation, road: RoadID) -> RoadUsers {
         }
         match vehicle.vehicle.kind {
             VehicleKind::Car => users.cars += 1,
-            VehicleKind::Bus => users.buses += 1,
+            VehicleKind::Bus | VehicleKind::Tram => users.buses += 1,
             VehicleKind::Truck => {
                 users.trucks += 1;
                 let cargo = match cargo.manifest_for(id) {

@@ -34,7 +34,11 @@ struct Component {
 
 impl DrivingReachability {
     pub(super) fn build(map: &Map) -> Self {
-        let lane_ids: Vec<_> = map.lanes.keys().collect();
+        let lane_ids: Vec<_> = map
+            .lanes
+            .iter()
+            .filter_map(|(id, lane)| (lane.kind != super::LaneKind::Tram).then_some(id))
+            .collect();
         let mut index = SecondaryMap::with_capacity(lane_ids.len());
         for (i, &lane) in lane_ids.iter().enumerate() {
             index.insert(lane, i);

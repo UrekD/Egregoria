@@ -34,6 +34,7 @@ pub enum TurnKind {
     WalkingCorner,
     Driving,
     Rail,
+    Tram,
 }
 
 impl TurnKind {

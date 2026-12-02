@@ -348,6 +348,7 @@ fn has_directed_alternative(
 pub enum RoadUpgrade {
     Replace(LanePattern),
     ReverseOneWay,
+    TramEdit(LanePattern),
 }
 
 #[derive(Clone, Debug)]
@@ -460,6 +461,7 @@ pub(crate) struct PreparedRoadEdit {
     lane_edits: Vec<(LaneID, f32)>,
     direction_edits: Option<DirectionEdits>,
     curb_edit: Option<CurbEdit>,
+    tram_edit: Option<CurbEdit>,
     new_stamp: RoadEditStamp,
 }
 
@@ -537,6 +539,7 @@ impl PreparedRoadEdit {
             lane_edits,
             direction_edits,
             curb_edit,
+            tram_edit,
             new_stamp,
         } = self;
         if preview.projected_topology.is_some() {
@@ -556,6 +559,7 @@ impl PreparedRoadEdit {
         for (id, speed) in lane_edits {
             map.lanes[id].speed_limit = speed;
         }
+        let curb_edit = curb_edit.or(tram_edit);
         let status = if direction_edits.is_some()
             || curb_edit.is_some()
             || preview.changed_lane_costs != 0
@@ -605,8 +609,17 @@ pub(crate) fn prepare_upgrade(
     change: &RoadUpgrade,
     budget: &mut PrepareBudget,
 ) -> Result<PreparedRoadEdit, Rejection> {
-    if let RoadUpgrade::Replace(pattern) = change {
-        validate_pattern(pattern)?;
+    let tram_conversion = matches!(change, RoadUpgrade::TramEdit(_));
+    if let RoadUpgrade::Replace(pattern) | RoadUpgrade::TramEdit(pattern) = change {
+        if tram_conversion {
+            if !pattern.valid_tram_options()
+                || pattern.lanes().any(|(_, _, speed)| !(1.0..=40.0).contains(&speed))
+            {
+                return Err(Rejection::InvalidRoadPattern);
+            }
+        } else {
+            validate_pattern(pattern)?;
+        }
     }
     let map = sim.map();
     let road = map.get(id).ok_or(Rejection::MissingReference)?;
@@ -623,12 +636,26 @@ pub(crate) fn prepare_upgrade(
         return Err(Rejection::InvalidRoadPattern);
     }
     let mut existing = road.pattern(map.lanes());
+    if existing.has_tram() {
+        return Err(Rejection::BusyConflict);
+    }
     validate_pattern_layout(&existing)?;
+    if tram_conversion && !road.connected_buildings.is_empty() {
+        return Err(Rejection::BusyConflict);
+    }
+    if [road.src, road.dst].into_iter().any(|id| {
+        (tram_conversion && map.junction_rules(id).is_some())
+        || map.intersections()[id].roads.iter().any(|&arm| {
+            map.roads()[arm].lanes_iter().any(|(_, kind)| kind == LaneKind::Tram)
+        })
+    }) {
+        return Err(Rejection::BusyConflict);
+    }
     if map.land_ownership().is_tiled() {
         authorize_road_deck(&map, road, budget)?;
     }
     let pattern = match change {
-        RoadUpgrade::Replace(pattern) => pattern,
+        RoadUpgrade::Replace(pattern) | RoadUpgrade::TramEdit(pattern) => pattern,
         RoadUpgrade::ReverseOneWay => {
             let carries_vehicles = |lanes: &[(LaneKind, f32)]| {
                 lanes.iter().any(|&(kind, _)| kind == LaneKind::Driving)
@@ -670,6 +697,7 @@ pub(crate) fn prepare_upgrade(
     }
     let mut direction_edits = None;
     let mut curb_edit = None;
+    let mut tram_edit = None;
     let local_reversal = matches!(change, RoadUpgrade::ReverseOneWay) && road.is_local_one_way();
     let (deck, projected_topology, material, retained_lanes, lane_edits) = if same_geometry {
         let retained = road.lanes_iter().map(|(id, _)| id).collect::<Vec<_>>();
@@ -682,6 +710,11 @@ pub(crate) fn prepare_upgrade(
             })
             .collect::<Vec<_>>();
         (road.interfaced_points().clone(), None, 0, retained, edits)
+    } else if tram_conversion {
+        let curb = prepare_curb_edit(sim, &map, road, pattern, budget, true)?
+            .ok_or(Rejection::RoadTopologyUnavailable)?;
+        tram_edit = Some(curb.edit);
+        (curb.deck, None, curb.material, curb.retained, curb.speed_edits)
     } else if let Some((plan, retained, edits)) =
         prepare_same_width_directions(sim, &map, road, pattern, local_reversal, budget)?
     {
@@ -698,7 +731,7 @@ pub(crate) fn prepare_upgrade(
             retained,
             edits,
         )
-    } else if let Some(curb) = prepare_curb_edit(sim, &map, road, pattern, budget)? {
+    } else if let Some(curb) = prepare_curb_edit(sim, &map, road, pattern, budget, false)? {
         curb_edit = Some(curb.edit);
         (
             curb.deck,
@@ -809,6 +842,7 @@ pub(crate) fn prepare_upgrade(
         lane_edits,
         direction_edits,
         curb_edit,
+        tram_edit,
         new_stamp,
     })
 }
@@ -834,12 +868,13 @@ fn prepare_curb_edit(
     road: &Road,
     pattern: &LanePattern,
     budget: &mut PrepareBudget,
+    tram_conversion: bool,
 ) -> Result<Option<PreparedCurbEdit>, Rejection> {
     let existing = road.pattern(map.lanes());
     let traffic = |side: &[(LaneKind, f32)]| {
         side.iter()
             .map(|&(kind, _)| kind)
-            .filter(|&kind| !is_curb(kind))
+            .filter(|&kind| !is_curb(kind) && !(tram_conversion && kind == LaneKind::Tram))
             .collect::<Vec<_>>()
     };
     if traffic(&existing.lanes_forward) != traffic(&pattern.lanes_forward)
@@ -848,7 +883,7 @@ fn prepare_curb_edit(
     {
         return Ok(None);
     }
-    if road.elevated_span() {
+    if road.elevated_span() && !tram_conversion {
         return Err(Rejection::RoadTopologyUnavailable);
     }
     if road.is_local_one_way() && !pattern.has_local_one_way_layout() {
@@ -891,7 +926,7 @@ fn prepare_curb_edit(
                 offset,
                 speed,
             }
-        } else if is_curb(kind) {
+        } else if is_curb(kind) || (tram_conversion && kind == LaneKind::Tram) {
             budget.spend_road_work(road.interfaced_points().len() * 2)?;
             CurbLane::Add(Lane {
                 id: LaneID::default(),

@@ -96,6 +96,9 @@ impl SimDrop for VehicleEnt {
         }
         res.write::<crate::transportation::DrivewayTraffic>()
             .vehicle_removed(id);
+        if matches!(self.vehicle.kind, VehicleKind::Tram) {
+            res.write::<crate::map_dynamic::transit::TramTransit>().grants.release(id);
+        }
         lifecycle::vehicle_dropped(sim, id, self.trans.pos);
     }
 }
@@ -847,7 +850,7 @@ impl World {
             let kind = (!vehicle.it.is_inert()).then(|| match vehicle.vehicle.kind {
                 VehicleKind::Car => RoadUserKind::Car,
                 VehicleKind::Truck => RoadUserKind::Truck,
-                VehicleKind::Bus => RoadUserKind::Bus,
+                VehicleKind::Bus | VehicleKind::Tram => RoadUserKind::Bus,
             });
             (&mut vehicle.it, &mut vehicle.trans, vehicle.speed.0, kind)
         });

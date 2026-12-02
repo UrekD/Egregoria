@@ -34,6 +34,7 @@ pub enum PathKind {
     Pedestrian,
     Vehicle,
     Rail,
+    Tram,
 }
 
 impl Pathfinder for PathKind {
@@ -48,6 +49,7 @@ impl Pathfinder for PathKind {
             PathKind::Pedestrian => PedestrianPath.path(map, tick, start, end),
             PathKind::Vehicle => CarPath.path(map, tick, start, end),
             PathKind::Rail => RailPath.path(map, tick, start, end),
+            PathKind::Tram => super::tram_routes::tram_path(map, start, end).ok(),
         }
     }
 
@@ -56,6 +58,7 @@ impl Pathfinder for PathKind {
             PathKind::Pedestrian => PedestrianPath.nearest_lane(map, pos),
             PathKind::Vehicle => CarPath.nearest_lane(map, pos),
             PathKind::Rail => RailPath.nearest_lane(map, pos),
+            PathKind::Tram => map.nearest_lane(pos, LaneKind::Tram, None),
         }
     }
 
@@ -64,6 +67,7 @@ impl Pathfinder for PathKind {
             PathKind::Pedestrian => PedestrianPath.local_route(map, lane, start, end),
             PathKind::Vehicle => CarPath.local_route(map, lane, start, end),
             PathKind::Rail => RailPath.local_route(map, lane, start, end),
+            PathKind::Tram => CarPath.local_route(map, lane, start, end),
         }
     }
 
@@ -72,6 +76,7 @@ impl Pathfinder for PathKind {
             PathKind::Pedestrian => PedestrianPath.authorized_lane(kind),
             PathKind::Vehicle => CarPath.authorized_lane(kind),
             PathKind::Rail => RailPath.authorized_lane(kind),
+            PathKind::Tram => kind == LaneKind::Tram,
         }
     }
 }
@@ -1015,7 +1020,7 @@ pub(crate) fn live_pedestrian_step(map: &Map, from: Traversable, to: Traversable
         && walk_successors(map, from).any(|(step, _)| step == to)
 }
 
-fn build_driving_traversals(
+pub(super) fn build_driving_traversals(
     map: &Map,
     start: Traversable,
     lanes: impl ExactSizeIterator<Item = LaneID>,

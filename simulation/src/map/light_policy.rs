@@ -56,7 +56,17 @@ impl LightPolicy {
             }
         }
 
-        match self.resolve(in_road_lanes.len(), inter.turn_policy.left_turns) {
+        let mode = if self == LightPolicy::Auto
+            && in_road_lanes.len() >= 3
+            && in_road_lanes.iter().flatten().any(|&id| {
+                lanes.get(id).is_some_and(|lane| lane.kind == crate::map::LaneKind::Tram)
+            })
+        {
+            LightPolicy::Lights
+        } else {
+            self.resolve(in_road_lanes.len(), inter.turn_policy.left_turns)
+        };
+        match mode {
             LightPolicy::NoLights => {}
             LightPolicy::StopSigns => {
                 Self::stop_signs(in_road_lanes, lanes);

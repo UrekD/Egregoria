@@ -479,6 +479,29 @@ impl TurnPolicy {
         self.generate_vehicle_turns(inter, lanes, roads, &mut turns);
         self.generate_rail_turns(inter, lanes, roads, &mut turns);
 
+        for &source in &inter.roads {
+            for &(src, kind) in roads[source].incoming_lanes_to(inter.id) {
+                if kind != LaneKind::Tram {
+                    continue;
+                }
+                for &destination in &inter.roads {
+                    if source == destination {
+                        continue;
+                    }
+                    for &(dst, kind) in roads[destination].outgoing_lanes_from(inter.id) {
+                        if kind == LaneKind::Tram
+                            && Self::compatible_turn_sharpness_rail(
+                                lanes[src].orientation_from(inter.id),
+                                lanes[dst].orientation_from(inter.id),
+                            )
+                        {
+                            turns.push((TurnID::new(inter.id, src, dst, false), TurnKind::Tram));
+                        }
+                    }
+                }
+            }
+        }
+
         self.generate_walking_turns(inter, roads, &mut turns);
 
         turns

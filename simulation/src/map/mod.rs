@@ -72,6 +72,7 @@ mod map;
 mod indexed_astar;
 mod pathfinding;
 mod reachability;
+pub(crate) mod tram_routes;
 pub mod road_edit;
 mod serializing;
 pub(crate) use serializing::CurrentSnapshotMap;

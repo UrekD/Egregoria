@@ -241,6 +241,7 @@ fn import_network(map: &mut Map, city: &ImportedCity) -> Result<ImportedNetwork,
             .lanes()
             .any(|(kind, _, _)| kind == LaneKind::Rail);
         if !(1..=16).contains(&lanes)
+            || (link.pattern.has_tram() && !link.pattern.valid_tram_options())
             || link.pattern.lanes().any(|(kind, _, limit)| {
                 !limit.is_finite() || limit <= 0.0 || kind.is_rail() != rail
             })

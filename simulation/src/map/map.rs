@@ -245,6 +245,7 @@ pub struct Map {
     pub(super) lane_scoring: Option<LaneScoringPilot>,
     // Derived from lanes and turns. Map deserialization starts with an empty cache.
     pub(super) driving_reachability: OnceLock<DrivingReachability>,
+    pub(super) tram_routes: OnceLock<super::tram_routes::TramRoutes>,
     pub(super) walking_routes: OnceLock<WalkingRoutes>,
     // Imported networks reserve usable lane length when rebuilding junction geometry.
     pub(super) import_lane_reserve: bool,
@@ -440,6 +441,7 @@ impl Map {
             junction_rules: BTreeMap::new(),
             lane_scoring: None,
             driving_reachability: OnceLock::new(),
+            tram_routes: OnceLock::new(),
             walking_routes: OnceLock::new(),
             import_lane_reserve: false,
             lot_layout: LotLayout::default(),
@@ -1685,7 +1687,10 @@ impl Map {
         interpoint: Option<Vec2>,
         pattern: &LanePattern,
     ) -> bool {
-        if interpoint.is_some_and(|point| !point.is_finite()) || pattern.lanes().next().is_none() {
+        if interpoint.is_some_and(|point| !point.is_finite())
+            || pattern.lanes().next().is_none()
+            || (pattern.has_tram() && !pattern.valid_tram_options())
+        {
             return false;
         }
         for lanes in [&pattern.lanes_forward, &pattern.lanes_backward] {
@@ -3662,6 +3667,7 @@ impl Map {
     pub(super) fn lane_topology_changed(&mut self) {
         self.walking_topology_generation += 1;
         self.driving_reachability.take();
+        self.tram_routes.take();
         self.walking_routes.take();
         self.lane_scoring = None;
     }
@@ -3669,6 +3675,7 @@ impl Map {
     pub(crate) fn driving_graph_changed(&mut self) {
         self.driving_policy_generation += 1;
         self.driving_reachability.take();
+        self.tram_routes.take();
     }
 
     pub(super) fn refresh_junction_paths(&mut self, id: IntersectionID, update_signals: bool) {

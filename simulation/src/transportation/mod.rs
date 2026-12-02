@@ -25,6 +25,9 @@ pub mod road_throughput;
 pub use road_throughput::{RoadThroughput, RoadUserKind};
 pub mod testing_vehicles;
 pub mod traffic_metrics;
+pub(crate) mod tram_grant;
+mod tram_footprint;
+pub(crate) use tram_footprint::{footprint, footprints_overlap};
 pub mod train;
 mod vehicle;
 
@@ -106,6 +109,8 @@ pub struct TransportGrid {
     explicit_traversal_watch: bool,
     #[serde(skip, default = "positions_may_be_pending")]
     pending_positions: bool,
+    #[serde(skip)]
+    trams: usize,
 }
 
 fn positions_may_be_pending() -> bool {
@@ -164,6 +169,7 @@ impl Clone for TransportGrid {
                 .map(|_| TraversalUsers::default()),
             explicit_traversal_watch: self.explicit_traversal_watch,
             pending_positions: self.pending_positions,
+            trams: self.trams,
         }
     }
 }
@@ -177,6 +183,7 @@ impl TransportGrid {
             traversal_users: None,
             explicit_traversal_watch: false,
             pending_positions: false,
+            trams: 0,
         }
     }
 
@@ -189,7 +196,30 @@ impl TransportGrid {
                 self.vehicles.refresh = true;
             }
         }
+        self.trams += usize::from(state.radius > tram_footprint::BUS_RADIUS);
         self.grid.insert(pos, state)
+    }
+
+    pub(crate) fn restore_tram_count(&mut self, world: &World) {
+        self.trams = world.vehicles.values()
+            .filter(|vehicle| vehicle.collider.is_some() && matches!(vehicle.vehicle.kind, VehicleKind::Tram))
+            .count();
+    }
+
+    pub fn max_radius(&self) -> f32 {
+        if self.trams != 0 {
+            (VehicleKind::Tram.width() * 0.5).hypot(tram_footprint::TRAM_HALF_WIDTH)
+        } else {
+            tram_footprint::BUS_RADIUS
+        }
+    }
+
+    pub(super) fn road_query_radius(&self, stock: f32, own: &TransportState) -> f32 {
+        if self.trams == 0 {
+            stock
+        } else {
+            stock.max(footprint(own).bound() + self.max_radius() + 2.0)
+        }
     }
 
     pub fn set_position(&mut self, handle: GridHandle, pos: Vec2) {
@@ -203,12 +233,16 @@ impl TransportGrid {
 
     pub fn remove(&mut self, handle: GridHandle) -> Option<TransportState> {
         self.forget_collider(handle);
-        self.grid.remove(handle)
+        let state = self.grid.remove(handle)?;
+        self.trams = self.trams.saturating_sub(usize::from(state.radius > tram_footprint::BUS_RADIUS));
+        Some(state)
     }
 
     pub fn remove_maintain(&mut self, handle: GridHandle) -> Option<TransportState> {
         self.forget_collider(handle);
-        self.grid.remove_maintain(handle)
+        let state = self.grid.remove_maintain(handle)?;
+        self.trams = self.trams.saturating_sub(usize::from(state.radius > tram_footprint::BUS_RADIUS));
+        Some(state)
     }
 
     pub fn clear(&mut self) -> impl Iterator<Item = (Vec2, TransportState)> {
@@ -221,6 +255,7 @@ impl TransportGrid {
             .as_ref()
             .map(|_| TraversalUsers::default());
         self.pending_positions = false;
+        self.trams = 0;
         self.grid.clear()
     }
 
@@ -353,8 +388,10 @@ impl TransportGrid {
             humans,
             vehicles,
             pending_positions,
+            trams,
             ..
         } = self;
+        *trams = 0;
         vehicles.refresh_from(
             world
                 .vehicles
@@ -374,6 +411,7 @@ impl TransportGrid {
                 vehicles.by_handle.remove(&coll.0);
                 return false;
             };
+            *trams += usize::from(matches!(v.vehicle.kind, VehicleKind::Tram));
             synchronize_collider(
                 grid,
                 coll,

@@ -61,6 +61,7 @@ pub enum VehicleKind {
     Car,
     Truck,
     Bus,
+    Tram,
 }
 
 #[derive(Debug, Serialize, Deserialize, Inspect)]
@@ -97,6 +98,7 @@ impl VehicleKind {
             VehicleKind::Car => 4.5,
             VehicleKind::Truck => 6.0,
             VehicleKind::Bus => 9.0,
+            VehicleKind::Tram => 22.0,
         }
     }
 
@@ -105,12 +107,14 @@ impl VehicleKind {
             VehicleKind::Car => 3.0,
             VehicleKind::Truck => 2.5,
             VehicleKind::Bus => 2.0,
+            VehicleKind::Tram => 1.1,
         }
     }
 
     pub fn deceleration(self) -> f32 {
         match self {
             VehicleKind::Car | VehicleKind::Bus | VehicleKind::Truck => 6.0,
+            VehicleKind::Tram => 2.4,
         }
     }
 
@@ -119,6 +123,7 @@ impl VehicleKind {
             VehicleKind::Car => 0.5,
             VehicleKind::Truck => 3.0,
             VehicleKind::Bus => 4.0,
+            VehicleKind::Tram => 14.0,
         }
     }
 
@@ -126,6 +131,7 @@ impl VehicleKind {
         match self {
             VehicleKind::Car => 1.0,
             VehicleKind::Truck | VehicleKind::Bus => 0.8,
+            VehicleKind::Tram => 1.0,
         }
     }
 
@@ -133,7 +139,7 @@ impl VehicleKind {
         match self {
             VehicleKind::Car => 1.0,
             VehicleKind::Truck => 0.9,
-            VehicleKind::Bus => 0.8,
+            VehicleKind::Bus | VehicleKind::Tram => 0.8,
         }
     }
 }
@@ -924,14 +930,19 @@ pub fn spawn_driving_vehicle(
     {
         let grid = sim.read::<TransportGrid>();
         let center = trans.pos.xy();
-        let extent = Vec2::splat(radius + VehicleKind::Bus.width() * 0.5);
+        let body = super::footprint(&TransportState {
+            radius,
+            dir: trans.dir.xy(),
+            ..Default::default()
+        });
+        let extent = Vec2::splat(body.bound() + grid.max_radius());
         if grid
             .query_aabb(center - extent, center + extent)
             .any(|(id, pos)| {
                 grid.get(id).is_some_and(|(_, other)| {
                     other.group == TransportationGroup::Vehicles
                         && (trans.pos.z - other.height).abs() <= 5.0
-                        && center.is_close(pos, radius + other.radius)
+                        && super::footprints_overlap((center, body), (pos, super::footprint(other)))
                 })
             })
         {
@@ -942,9 +953,12 @@ pub fn spawn_driving_vehicle(
     let mut rng = sim.write::<RandProvider>();
     let tint = match kind {
         VehicleKind::Car => get_random_car_color(&mut rng),
-        VehicleKind::Truck | VehicleKind::Bus => Color::WHITE,
+        VehicleKind::Truck | VehicleKind::Bus | VehicleKind::Tram => Color::WHITE,
     };
-    let vehicle = Vehicle::with_state(kind, VehicleState::Driving, tint, &mut rng);
+    let mut vehicle = Vehicle::with_state(kind, VehicleState::Driving, tint, &mut rng);
+    if matches!(kind, VehicleKind::Tram) {
+        vehicle.max_speed_multiplier = 1.0;
+    }
     drop(rng);
 
     let id = make_vehicle_entity(sim, trans, vehicle, Itinerary::NONE, true);

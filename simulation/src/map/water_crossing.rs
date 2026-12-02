@@ -1771,7 +1771,7 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
                         log::debug!("Walking split changed a lane on {old:?}: {kind:?} to {new_kind:?}");
                         return Err(ConnectionError::Stale);
                     }
-                    if kind.vehicles() || kind == LaneKind::Walking || kind.is_rail() {
+                    if kind.vehicles() || matches!(kind, LaneKind::Walking | LaneKind::Rail | LaneKind::Tram) {
                         let original = &self.map.lanes[old_id];
                         let replacement = &mut lanes[new_id];
                         let displacement = original.get_inter_node_pos(live)

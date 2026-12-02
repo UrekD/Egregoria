@@ -157,11 +157,11 @@ impl BusRecovery {
 }
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
-struct Berth {
-    lane: LaneID,
-    offset: f32,
-    pos: Vec3,
-    dir: Vec3,
+pub(crate) struct Berth {
+    pub(crate) lane: LaneID,
+    pub(crate) offset: f32,
+    pub(crate) pos: Vec3,
+    pub(crate) dir: Vec3,
 }
 
 impl Berth {
@@ -172,6 +172,11 @@ impl Berth {
     fn target(self) -> ItineraryTarget {
         ItineraryTarget::DirectedLane(self.lane, self.offset)
     }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct TramTransit {
+    pub(crate) grants: crate::transportation::tram_grant::TramGrants,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -717,7 +722,7 @@ pub fn stops_removed_by_demolition(
             spend_water_work(remaining, units)?;
             roads.push(road);
         }
-        if resolve_stop_on_roads(&map, stop.pos, stop.dir, roads.drain(..), Some(&clips))
+        if resolve_stop_on_roads(&map, stop.pos, stop.dir, roads.drain(..), Some(&clips), LaneKind::Driving)
             .ok()
             .flatten()
             .is_none()
@@ -733,7 +738,16 @@ fn resolve_stop_checked(
     pos: Vec3,
     dir: Vec2,
 ) -> Result<Option<(Vec3, Berth)>, crate::map::LandDenial> {
-    resolve_stop_on_roads(map, pos, dir, stop_roads(map, pos), None)
+    resolve_stop_for_kind(map, pos, dir, LaneKind::Driving)
+}
+
+pub(crate) fn resolve_stop_for_kind(
+    map: &Map,
+    pos: Vec3,
+    dir: Vec2,
+    lane_kind: LaneKind,
+) -> Result<Option<(Vec3, Berth)>, crate::map::LandDenial> {
+    resolve_stop_on_roads(map, pos, dir, stop_roads(map, pos), None, lane_kind)
 }
 
 fn stop_roads(map: &Map, pos: Vec3) -> impl Iterator<Item = &Road> {
@@ -751,6 +765,7 @@ fn resolve_stop_on_roads<'a>(
     dir: Vec2,
     roads: impl Iterator<Item = &'a Road>,
     clips: Option<&BTreeMap<RoadID, Option<geom::PolyLine3>>>,
+    lane_kind: LaneKind,
 ) -> Result<Option<(Vec3, Berth)>, crate::map::LandDenial> {
     roads
         .flat_map(|road| {
@@ -759,7 +774,7 @@ fn resolve_stop_on_roads<'a>(
                 let &(lane, _) = road
                     .outgoing_lanes_from(src)
                     .iter()
-                    .rfind(|(_, kind)| *kind == LaneKind::Driving)?;
+                    .rfind(|(_, kind)| *kind == lane_kind)?;
                 Some((road, lane, road.sidewalks(src).outgoing?))
             })
         })
@@ -779,7 +794,8 @@ fn resolve_stop_on_roads<'a>(
             } else {
                 (lane, sidewalk)
             };
-            if lane.points.len() < 2 || lane.points.length() < 30.0 {
+            let minimum_length = if lane_kind == LaneKind::Tram { 40.0 } else { 30.0 };
+            if lane.points.len() < 2 || lane.points.length() < minimum_length {
                 return None;
             }
             let (projected, segment, lane_dir) = lane.points.project_segment_dir(pos);
