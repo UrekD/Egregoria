@@ -1016,6 +1016,90 @@ pub(in crate::map_dynamic) mod tests {
     }
 
     #[test]
+    fn scale_s3_bus_line_commands_reserve_tiled_berth_validation() {
+        use crate::map::{LandOwnership, LandTileId, OwnedTileRect, TileExtent};
+        use crate::world_command::{PrepareBudget, Rejection};
+
+        let (mut ctx, line) = loop_fixture();
+        let original = ctx.g.read::<Transit>().lines[line].stops.clone();
+        let mut reversed = original.clone();
+        reversed.reverse();
+        let commands = [
+            WorldCommand::TransitCreateLine {
+                stops: original.clone(),
+            },
+            WorldCommand::TransitEditLine {
+                line,
+                stops: reversed.clone(),
+            },
+        ];
+        let allowance = 10_000;
+        let unrestricted_costs = commands.each_ref().map(|command| {
+            let mut work = allowance;
+            assert!(super::super::prepare_with_work(&ctx.g, command, &mut work).is_ok());
+            allowance - work
+        });
+        let unrestricted_berth_cost = {
+            let mut work = allowance;
+            super::super::bus_stop_with_work(
+                &ctx.g.map(),
+                &ctx.g.read::<Transit>(),
+                original[0],
+                &mut work,
+            )
+            .unwrap();
+            allowance - work
+        };
+        ctx.g.map_mut().install_land_ownership(
+            LandOwnership::tiled(
+                TileExtent { width: 1, height: 1 },
+                OwnedTileRect {
+                    origin: LandTileId { x: 0, y: 0 },
+                    width: 1,
+                    height: 1,
+                },
+                Default::default(),
+            )
+            .unwrap(),
+        );
+
+        let before = ctx.g.read::<Transit>().revision;
+        for (command, cost) in commands.iter().zip(unrestricted_costs) {
+            let mut budget = PrepareBudget::for_preview(cost);
+            assert_eq!(
+                command.apply_in_batch(&mut ctx.g, BudgetCategory::Construction, &mut budget),
+                Some(Rejection::RoadWorkLimit),
+            );
+            let transit = ctx.g.read::<Transit>();
+            assert_eq!(transit.revision, before);
+            assert_eq!(transit.lines.len(), 1);
+            assert_eq!(transit.lines[line].stops, original);
+        }
+        let mut work = unrestricted_berth_cost;
+        assert!(matches!(
+            super::super::bus_stop_with_work(
+                &ctx.g.map(),
+                &ctx.g.read::<Transit>(),
+                original[0],
+                &mut work,
+            ),
+            Err(Rejection::RoadWorkLimit)
+        ));
+
+        for command in commands {
+            let mut budget = PrepareBudget::for_preview(allowance);
+            assert_eq!(
+                command.apply_in_batch(&mut ctx.g, BudgetCategory::Construction, &mut budget),
+                None,
+            );
+        }
+        let transit = ctx.g.read::<Transit>();
+        assert!(transit.revision > before);
+        assert_eq!(transit.lines.len(), 2);
+        assert_eq!(transit.lines[line].stops, reversed);
+    }
+
+    #[test]
     fn scale_s3_bus_edit_reserves_nearby_egress_geometry() {
         use crate::world_command::{PrepareBudget, Rejection};
 
