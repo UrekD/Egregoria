@@ -899,13 +899,17 @@ fn stage_connection(
     let src = graph.resolve(from)?;
     let dst = graph.resolve(to)?;
     let mut id = graph.add_road(src, dst, profile.clone(), pattern, elevated, 0)?;
-    if check_clearance {
+    // Railways keep the rail safety checks, as for the roads they cross.
+    if check_clearance && !pattern.lanes().all(|(kind, _, _)| kind.is_rail()) {
         let attached: BTreeSet<_> = [src, dst]
             .into_iter()
             .flat_map(|joint| graph.junctions[joint].roads.iter().copied())
             .filter(|&road| road != id)
             .collect();
         for arm in attached {
+            if is_track(&graph.roads[arm], graph.work.remaining)? {
+                continue;
+            }
             check_attached_road_clearance(
                 &graph.roads[id],
                 &graph.roads[arm],

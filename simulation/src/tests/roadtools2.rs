@@ -2523,3 +2523,32 @@ fn road_preview_distinguishes_same_level_conflict_from_a_grade_separated_crossin
     assert_eq!(sim.read::<CommandOutcomes>().accepted, [0]);
     assert_eq!(sim.map().roads().len(), 2);
 }
+
+/// A rail spur that leaves a junction and crosses one of its arms is not refused for overlapping
+/// it: railways keep their own safety checks, as at an unattached crossing.
+#[test]
+fn a_rail_spur_may_cross_the_rail_arm_of_its_junction() {
+    use crate::map::{LanePatternBuilder, ProjectFilter};
+    use geom::vec2;
+
+    let mut ctx = TestCtx::new();
+    let rail = LanePatternBuilder::new().rail(true).build();
+    let mut link = |ctx: &mut TestCtx, from: MapProject, to: MapProject, inter| {
+        ctx.g.apply_commands([&WorldCommand::MapMakeConnection {
+            from,
+            to,
+            inter,
+            pat: rail.clone(),
+        }]);
+        ctx.g.read::<CommandOutcomes>().last.clone()
+    };
+    assert!(link(&mut ctx, ground(100., 100.), ground(300., 100.), None).is_empty());
+    let junction = ctx
+        .g
+        .map()
+        .project(vec3(300., 100., 0.), 5., ProjectFilter::INTER);
+    assert!(matches!(junction.kind, ProjectKind::Intersection(_)));
+    // North, then back across the arm that comes from the west.
+    let spur = link(&mut ctx, junction, ground(200., 20.), Some(vec2(320., 260.)));
+    assert!(spur.is_empty(), "{spur:?}");
+}
