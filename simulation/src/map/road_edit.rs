@@ -1205,9 +1205,11 @@ fn prepare_same_width_directions(
         // stand afterwards.
         let intersection = map.get(id).ok_or(Rejection::MissingReference)?;
         let mut lanes = MAX_LANES;
+        // TRAM-AUDIT: This turn budget covers stock road vehicles. Meter tram turns separately.
         let mut vehicle_lanes = 0usize;
         for &id in &intersection.roads {
             let neighbor = map.get(id).ok_or(Rejection::MissingReference)?;
+            // TRAM-AUDIT: Include tram track when deciding whether to defer this edit to projection.
             if neighbor.lanes_iter().any(|(_, kind)| kind.is_rail()) {
                 return Ok(None);
             }

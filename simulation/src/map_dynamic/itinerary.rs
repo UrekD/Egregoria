@@ -235,6 +235,14 @@ impl<'de> Deserialize<'de> for Itinerary {
                 ItineraryKind::PedestrianEgress(egress)
             }
         };
+        if matches!(
+            kind,
+            ItineraryKind::Route(_, PathKind::Tram)
+                | ItineraryKind::WaitForReroute { kind: PathKind::Tram, .. }
+        ) || matches!(road_approach, RoadApproach::Joining { kind: PathKind::Tram, .. })
+        {
+            return Err(serde::de::Error::custom("disabled tram itinerary mode"));
+        }
         Ok(Self {
             kind,
             reversed_local_path,
@@ -2447,6 +2455,57 @@ mod tests {
     fn update_at(sim: &mut Simulation, tick: u64) {
         *sim.write::<GameTime>() = GameTime::new(Tick(tick));
         itinerary_update(&mut sim.world, &mut sim.resources);
+    }
+
+    #[test]
+    fn tram_a0_slot_rejects_tram_modes_in_an_active_stock_route() {
+        use crate::transportation::spawn_driving_vehicle;
+        use crate::SaveLoadError;
+        use common::saveload::SnapshotRevision;
+        use geom::Transform;
+
+        let mut ctx = TestCtx::new_fast();
+        ctx.build_roads(&[vec3(100., 100., 0.), vec3(200., 100., 0.)]);
+        let (lane, road, start, route) = {
+            let map = ctx.g.map();
+            let lane = map.lanes().values().find(|lane| lane.kind == LaneKind::Driving).unwrap();
+            (
+                lane.id,
+                lane.parent,
+                lane.points.point_along(10.),
+                Itinerary::route_between_lanes(Tick(0), &map, (lane.id, 10.), (lane.id, 30.))
+                    .unwrap(),
+            )
+        };
+        let sim = &mut ctx.g;
+        let car = spawn_driving_vehicle(sim, VehicleKind::Car, Transform::new(start)).unwrap();
+        for (route_kind, approach_kind) in [
+            (PathKind::Tram, PathKind::Vehicle),
+            (PathKind::Vehicle, PathKind::Tram),
+        ] {
+            let mut itinerary = route.clone();
+            let ItineraryKind::Route(_, kind) = &mut itinerary.kind else {
+                panic!("expected a driving route");
+            };
+            *kind = route_kind;
+            itinerary.road_approach = RoadApproach::Joining {
+                lane,
+                kind: approach_kind,
+                previous: Some(road),
+            };
+            sim.world.vehicles[car].it = itinerary;
+            let bytes = sim
+                .encode_slot(SnapshotRevision::new(1))
+                .unwrap()
+                .into_snapshot_bytes();
+            match Simulation::load_compressed_snapshot(&bytes, crate::MAX_SNAPSHOT_BYTES) {
+                Ok(_) => panic!("snapshot accepted a tram mode in a stock route"),
+                Err(SaveLoadError::Corrupt { reason, .. }) => {
+                    assert!(reason.contains("tram itinerary"), "{reason}");
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
     }
 
     #[test]

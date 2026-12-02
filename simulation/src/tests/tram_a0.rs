@@ -1,13 +1,15 @@
 use crate::map::road_edit::{preview_road_upgrade, road_edit_stamp, RoadUpgrade};
-use crate::map::{LaneKind, LanePatternBuilder, MapProject, PathKind, TurnKind};
+use crate::map::{Intersection, LaneKind, LanePatternBuilder, MapProject, PathKind, TurnKind};
+use crate::map_dynamic::Itinerary;
 use crate::transportation::{
-    spawn_driving_vehicle, spawn_parked_vehicle, TransportState, VehicleKind,
+    make_vehicle_entity, spawn_driving_vehicle, spawn_parked_vehicle, TransportGrid,
+    TransportState, Vehicle, VehicleKind, VehicleState,
 };
 use crate::utils::replay::{replay_version, ReplayJson};
 use crate::world_command::{CommandOutcomes, PrepareBudget, Rejection, WorldCommand};
 use crate::{Replay, SaveLoadError, Simulation, SimulationDeser, SnapshotSchema};
 use common::saveload::{Bincode, Encoder, SnapshotRevision, JSON};
-use geom::{vec3, Transform};
+use geom::{vec3, Color, Transform};
 
 const PRE_TRAM_RELEASE: &str = "0.15.0";
 const ARCHIVES: [(&str, &str, bool); 4] = [
@@ -137,6 +139,89 @@ fn tram_a0_commands_are_inert() {
     }
 }
 
+#[test]
+fn tram_a0_slot_rejects_a_tram_turn_between_driving_lanes() {
+    super::init_test_simulation();
+    let mut sim = Simulation::new_authored_flat(2, 6042).unwrap();
+    let stock = LanePatternBuilder::new().parking(false).build();
+    sim.apply_commands([&WorldCommand::MapMakeMultipleConnections(
+        [100., 200., 300.]
+            .map(|x| MapProject::ground(vec3(x, 100., 0.)))
+            .into(),
+        vec![(0, 1, None, stock.clone()), (1, 2, None, stock)],
+    )]);
+    {
+        let mut map = sim.map_mut();
+        let (id, junction) = map
+            .intersections()
+            .iter()
+            .find(|(_, junction)| {
+                junction.raw_turns().any(|turn| {
+                    turn.kind == TurnKind::Driving
+                        && map.lanes()[turn.id.src].kind == LaneKind::Driving
+                        && map.lanes()[turn.id.dst].kind == LaneKind::Driving
+                })
+            })
+            .unwrap();
+        let wire = String::from_utf8(JSON::encode(junction).unwrap()).unwrap();
+        let tram = wire.replacen(r#""kind":"Driving""#, r#""kind":"Tram""#, 1);
+        assert_ne!(wire, tram);
+        map.intersections[id] = JSON::decode::<Intersection>(tram.as_bytes()).unwrap();
+    }
+    assert_corrupt_slot(&sim, "tram turn");
+}
+
+#[test]
+fn tram_a0_slot_rejects_a_stock_car_with_a_tram_retry() {
+    super::init_test_simulation();
+    let mut sim = Simulation::new_authored_flat(2, 6042).unwrap();
+    let car = spawn_driving_vehicle(
+        &mut sim,
+        VehicleKind::Car,
+        Transform::new(vec3(100., 100., 0.)),
+    )
+    .unwrap();
+    sim.world.vehicles[car].it = Itinerary::wait_for_reroute(PathKind::Tram, vec3(200., 100., 0.));
+    assert_corrupt_slot(&sim, "tram itinerary");
+}
+
+fn assert_corrupt_slot(sim: &Simulation, expected: &str) {
+    let bytes = sim
+        .encode_slot(SnapshotRevision::new(1))
+        .unwrap()
+        .into_snapshot_bytes();
+    match Simulation::load_compressed_snapshot(&bytes, crate::MAX_SNAPSHOT_BYTES) {
+        Ok(_) => panic!("snapshot accepted a {expected}"),
+        Err(SaveLoadError::Corrupt { reason, .. }) => {
+            assert!(reason.contains(expected), "{reason}");
+        }
+        Err(error) => panic!("{error}"),
+    }
+}
+
+#[test]
+fn tram_a0_vehicle_factory_rejects_trams_before_mutating_the_world() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    super::init_test_simulation();
+    let mut sim = Simulation::new_authored_flat(2, 6042).unwrap();
+    let trans = Transform::new(vec3(100., 100., 0.));
+    let vehicle = Vehicle::with_state(
+        VehicleKind::Tram,
+        VehicleState::Driving,
+        Color::WHITE,
+        &mut sim.write::<crate::utils::rand_provider::RandProvider>(),
+    );
+    let before = sim.hashes();
+    let colliders = sim.read::<TransportGrid>().len();
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        make_vehicle_entity(&mut sim, trans, vehicle, Itinerary::NONE, true)
+    }));
+    assert_eq!(sim.read::<TransportGrid>().len(), colliders);
+    assert_eq!(sim.hashes(), before);
+    assert!(result.is_err());
+}
+
 fn assert_migrated(sim: &Simulation, recorded: bool) {
     {
         let replay = sim.read::<Replay>();
@@ -196,14 +281,37 @@ fn tram_a0_migrates_embedded_recordings() {
             }
         }
     }
+}
 
-    for (variable, _, recorded) in ARCHIVES {
-        if let Some(path) = std::env::var_os(variable) {
-            let bytes = std::fs::read(path).unwrap();
-            let migrated =
-                Simulation::load_compressed_snapshot(&bytes, crate::MAX_SNAPSHOT_BYTES).unwrap();
-            assert_migrated(&migrated, recorded);
-        }
+#[test]
+#[ignore = "requires the four external TR0 save archives"]
+fn tram_a0_archived_save_gate() {
+    #[derive(serde::Deserialize)]
+    struct ArchivedReplayHeader {
+        version: String,
+        enabled: bool,
+    }
+
+    super::init_test_simulation();
+    for (variable, identity, recorded) in ARCHIVES {
+        let path = std::env::var_os(variable).unwrap_or_else(|| {
+            panic!("set {variable} to the {identity} archive (recording enabled: {recorded})")
+        });
+        let bytes = std::fs::read(&path).unwrap_or_else(|error| panic!("{path:?}: {error}"));
+        let replay = {
+            let plain = crate::decompress_snapshot(&bytes, crate::MAX_SNAPSHOT_BYTES).unwrap();
+            let (_, payload) = crate::snapshot_header(&plain).unwrap();
+            let snapshot: SimulationDeser = Bincode::decode(payload).unwrap();
+            JSON::decode::<ArchivedReplayHeader>(&snapshot.res[ReplayJson::RESOURCE_NAME]).unwrap()
+        };
+        assert_eq!(
+            (replay.version.as_str(), replay.enabled),
+            (identity, recorded),
+            "{variable}"
+        );
+        let migrated = Simulation::load_compressed_snapshot(&bytes, crate::MAX_SNAPSHOT_BYTES)
+            .unwrap_or_else(|error| panic!("{variable}: {error}"));
+        assert_migrated(&migrated, recorded);
     }
 }
 
@@ -222,21 +330,29 @@ fn tram_a0_overlay_is_required_only_by_current_schema() {
 }
 
 #[test]
-fn tram_a0_legacy_schemas_forbid_the_overlay() {
+fn tram_a0_legacy_schemas_accept_saves_only_without_the_overlay() {
     use SnapshotSchema::*;
 
     super::init_test_simulation();
-    let sim = Simulation::new_authored_flat(2, 6042).unwrap();
+    let sim = Simulation::new_authored_town(crate::AuthoredTownOptions::default()).unwrap();
     let bytes = Bincode::encode(&sim).unwrap();
-    for (schema, version) in [
-        (PreTram, crate::PRE_TRAM_VERSION),
-        (PrePassenger, crate::PRE_PASSENGER_VERSION),
-        (P9Wave1, crate::PRE_FLEET_VERSION),
-        (PathPark, crate::PATHPARK_SNAPSHOT_VERSION),
-        (P7P8, "0.12.0"),
-        (P6, crate::PRE_P7_VERSION),
-        (PreOrigin, crate::PRE_ORIGIN_VERSION),
-        (PreScale, crate::PRE_SCALE_VERSION),
+    for (schema, version, replay_version) in [
+        (PreTram, crate::PRE_TRAM_VERSION, "0.15.0+commands.9"),
+        (
+            PrePassenger,
+            crate::PRE_PASSENGER_VERSION,
+            "0.14.0+commands.7",
+        ),
+        (P9Wave1, crate::PRE_FLEET_VERSION, "0.13.0+commands.3"),
+        (
+            PathPark,
+            crate::PATHPARK_SNAPSHOT_VERSION,
+            "0.12.0+commands.6",
+        ),
+        (P7P8, "0.12.0", "0.12.0+commands.2"),
+        (P6, crate::PRE_P7_VERSION, "0.11.1+commands.2"),
+        (PreOrigin, crate::PRE_ORIGIN_VERSION, "0.11.1-scale-p1"),
+        (PreScale, crate::PRE_SCALE_VERSION, "0.11.0+commands.2"),
     ] {
         let mut old = Bincode::decode::<SimulationDeser>(&bytes).unwrap();
         old._header.version = version.into();
@@ -264,12 +380,35 @@ fn tram_a0_legacy_schemas_forbid_the_overlay() {
                 old.res.remove(name);
             }
         }
+        if matches!(schema, PreOrigin | PreScale) {
+            old.res.remove("map_origin");
+        }
+        let mut replay = Replay::default();
+        replay.version = replay_version.into();
+        old.res
+            .insert("replay".into(), JSON::encode(&replay).unwrap());
+
+        let with_overlay = Bincode::encode(&crate::SimulationSer {
+            header: old._header,
+            world: &old.world,
+            res: old.res,
+        })
+        .unwrap();
+        let mut old: SimulationDeser = Bincode::decode(&with_overlay).unwrap();
+        assert!(old.res.remove("passenger_tram").is_some());
         assert!(
             matches!(
-                old.into_sim(),
+                Bincode::decode::<SimulationDeser>(&with_overlay).unwrap().into_sim(),
                 Err(SaveLoadError::Corrupt { reason, .. }) if reason.contains("passenger_tram")
             ),
             "{version}"
         );
+        let migrated = old
+            .into_sim()
+            .unwrap_or_else(|error| panic!("{version}: {error}"));
+        assert!(migrated
+            .read::<crate::map_dynamic::transit::TramTransit>()
+            .is_empty());
+        assert_migrated(&migrated, false);
     }
 }

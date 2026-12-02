@@ -998,13 +998,17 @@ pub(crate) fn spawn_truck_at_depot(sim: &mut Simulation, door: Vec3) -> VehicleI
 }
 
 // TRAM-AUDIT: tram dispatch requires an articulated footprint before allocating a live collider.
-pub fn make_vehicle_entity(
+pub(crate) fn make_vehicle_entity(
     sim: &mut Simulation,
     trans: Transform,
     vehicle: Vehicle,
     it: Itinerary,
     mk_collider: bool,
 ) -> VehicleID {
+    assert!(
+        !matches!(vehicle.kind, VehicleKind::Tram),
+        "tram vehicles are disabled"
+    );
     let w = vehicle.kind.width();
 
     let mut collider = None;

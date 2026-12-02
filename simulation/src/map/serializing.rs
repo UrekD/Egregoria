@@ -7,7 +7,7 @@ use slotmapd::Key;
 
 use crate::map::{
     BuildingID, Buildings, ElectricityCache, Environment, Intersections, Lanes, LotOrigin, Lots,
-    Map, ParkingSpots, Roads, SpatialMap, TraverseKind,
+    Map, ParkingSpots, Roads, SpatialMap, TraverseKind, TurnKind,
 };
 
 #[derive(Serialize, Deserialize)]
@@ -239,6 +239,9 @@ impl SerializedMap {
                 }
             }
             for turn in intersection.raw_turns() {
+                if turn.kind == TurnKind::Tram {
+                    return Err(format!("intersection {id:?} has a disabled tram turn"));
+                }
                 // The routing graph skips dangling endpoints in legacy snapshots.
                 if turn.id.parent != id
                     || ![turn.id.src, turn.id.dst].into_iter().all(|key| {

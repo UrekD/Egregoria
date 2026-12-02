@@ -513,6 +513,7 @@ impl<'a> TransitPaths<'a> {
                     Some(departures),
                 )
             } else {
+                // TRAM-AUDIT: Select tram leg times and departure forecasts by line mode.
                 match transit.directed_leg_times(id) {
                     Some((times, dwell)) => {
                         let active_runs = runs
@@ -736,7 +737,6 @@ impl<'a> TransitPaths<'a> {
                 2,
                 car,
                 destination,
-                // TRAM-AUDIT: select the path kind from the line mode when routing tram legs.
                 PathKind::Vehicle,
             )?;
             // A car nobody can walk to, or that cannot be driven to the

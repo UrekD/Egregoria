@@ -3445,6 +3445,7 @@ pub(in crate::map) fn check_roundabout_rail(
         }
         let road = &map.roads[id];
         work.charge(road.n_lanes() + 1)?;
+        // TRAM-AUDIT: This ring clearance covers rail. Check tram sweeps separately.
         for (lane, _) in road.lanes_iter().filter(|(_, kind)| kind.is_rail()) {
             for track in map.lanes[lane].points.segments() {
                 work.charge(1)?;

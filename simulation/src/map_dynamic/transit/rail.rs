@@ -2888,6 +2888,7 @@ mod tests {
         let ctx = crate::tests::TestCtx::new_fast();
         let bytes = Bincode::encode(&ctx.g).unwrap();
         let mut older: crate::SimulationDeser = Bincode::decode(&bytes).unwrap();
+        older.res.remove("passenger_tram").unwrap();
         if !keep_passenger_state {
             for name in ["passenger_rail", "passenger_journey_stats", "passenger_rail_refresh"] {
                 older.res.remove(name).unwrap();
@@ -2920,7 +2921,9 @@ mod tests {
         // The stock registry never came with passenger state.
         assert!(matches!(
             stock_pre_passenger_snapshot(true).into_sim().err(),
-            Some(crate::SaveLoadError::Corrupt { .. })
+            Some(crate::SaveLoadError::Corrupt { reason, .. })
+                if reason.contains("resource passenger_journey_stats")
+                    || reason.contains("resource passenger_rail")
         ));
     }
 

@@ -253,6 +253,7 @@ impl RoundaboutGeometry {
         // any excursions between tessellation vertices.
         let mut entries = BTreeSet::new();
         let mut exits = BTreeSet::new();
+        // TRAM-AUDIT: Ring transitions cover stock driving turns. Check tram geometry separately.
         for turn in turns.iter().filter(|turn| turn.kind == TurnKind::Driving) {
             let points = turn.points.as_slice();
             for (unique, transition, mouth) in [
@@ -308,6 +309,7 @@ impl RoundaboutGeometry {
                 })
                 .collect::<Vec<_>>()
         };
+        // TRAM-AUDIT: Ring path clearance measures stock driving turns.
         for turn in turns.filter(|turn| turn.kind == TurnKind::Driving) {
             let points = turn.points.as_slice();
             if points.len() <= TRANSITION_STEPS {
