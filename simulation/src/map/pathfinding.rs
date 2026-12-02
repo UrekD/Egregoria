@@ -258,8 +258,8 @@ impl Pathfinder for PedestrianPath {
     }
 }
 
-/// Lane, intersection and turn records processed per miss while warming the
-/// index. The quantum limits work per miss without limiting map size.
+/// Junctions and turns processed per miss while warming the index. Each turn
+/// can introduce up to two walking lanes.
 // TODO-M: Measure cold slices on a generated city with 130k+ lanes.
 const WALK_INDEX_WORK_PER_MISS: usize = 16 * 1024;
 
@@ -283,8 +283,8 @@ struct WalkEdges {
 
 struct WalkGraphBuilder {
     revision: (u64, u64),
-    lanes: Vec<LaneID>,
-    junctions: Vec<IntersectionID>,
+    junction: Option<IntersectionID>,
+    junction_count: usize,
     after: Option<TurnID>,
     groups: FastMap<(IntersectionID, LaneID), usize>,
     graph: WalkGraph,
@@ -292,11 +292,10 @@ struct WalkGraphBuilder {
 
 impl WalkGraphBuilder {
     fn new(map: &Map) -> Self {
-        // Own compact ID snapshots so slices never keep a borrow of the map.
         Self {
             revision: map.directed_route_revision(),
-            lanes: map.lanes.keys().collect(),
-            junctions: map.intersections.keys().collect(),
+            junction: None,
+            junction_count: 0,
             after: None,
             groups: FastMap::default(),
             graph: WalkGraph::default(),
@@ -306,22 +305,23 @@ impl WalkGraphBuilder {
     /// `Ok(true)` when complete, or `Err(())` for maps requiring the live search.
     fn advance(&mut self, map: &Map, budget: usize) -> Result<bool, ()> {
         for _ in 0..budget {
-            if let Some(lane) = self.lanes.pop() {
-                if map.lanes[lane].kind == LaneKind::Walking {
-                    self.add_nodes(map, TraverseKind::Lane(lane))?;
+            if let Some(junction) = self.junction {
+                let intersection = map.intersections.get(junction).ok_or(())?;
+                if let Some(turn) = intersection.next_turn(self.after) {
+                    self.after = Some(turn.id);
+                    self.add_turn(map, junction, turn.id)?;
+                    continue;
                 }
-                continue;
             }
-            let Some(&junction) = self.junctions.last() else {
-                return Ok(true);
+            let Some(junction) = map.spatial_map.next_intersection(self.junction) else {
+                // Incomplete spatial membership requires the live search.
+                return (self.junction_count == map.intersections.len())
+                    .then_some(true)
+                    .ok_or(());
             };
-            if let Some(turn) = map.intersections[junction].next_turn(self.after) {
-                self.after = Some(turn.id);
-                self.add_turn(map, junction, turn.id)?;
-            } else {
-                self.junctions.pop();
-                self.after = None;
-            }
+            self.junction = Some(junction);
+            self.junction_count += 1;
+            self.after = None;
         }
         Ok(false)
     }
@@ -337,6 +337,17 @@ impl WalkGraphBuilder {
             (true, true) => {}
             // A mixed or dangling turn can lead outside the indexed states.
             _ => return Err(()),
+        }
+        if turn.parent != junction {
+            return Err(());
+        }
+        // Every route between distinct walking lanes uses a turn. Add its
+        // lanes on first encounter, including both directions of each lane.
+        for lane in [turn.src, turn.dst] {
+            let kind = TraverseKind::Lane(lane);
+            if !self.graph.indices.contains_key(&(kind, true)) {
+                self.add_nodes(map, kind)?;
+            }
         }
         let forward = self.add_nodes(map, TraverseKind::Turn(turn))?;
         // Match turns_from: a self-turn is emitted only in the forward direction.
@@ -1578,17 +1589,66 @@ mod tests {
     }
 
     #[test]
+    fn scale_s5c_cold_walk_skips_lanes_without_turns() {
+        let (mut map, start, end) = tied_driving_map(false, LaneKind::Walking);
+        let lane = map.lanes[start].clone();
+        for _ in 0..2 * WALK_INDEX_WORK_PER_MISS {
+            map.lanes.insert_with_key(|id| Lane { id, ..lane.clone() });
+        }
+
+        let start = forward_lane(start);
+        let backward = Traversable::new(start.kind, TraverseDirection::Backward);
+        let expected = search_walk(&map, backward, end, None).unwrap();
+        PathKind::Pedestrian.path(&map, Tick(0), start, end).unwrap();
+        LIVE_WALK_SEARCHES.with(|n| n.set(0));
+        assert_eq!(
+            PathKind::Pedestrian.path(&map, Tick(0), backward, end),
+            Some(expected)
+        );
+        assert_eq!(
+            LIVE_WALK_SEARCHES.with(|n| n.get()),
+            0,
+            "lanes without turns delayed the index for a small connected component"
+        );
+    }
+
+    #[test]
     fn scale_s5_walk_index_is_not_capped_by_lane_count() {
-        // The index used to stop at 192 * 1024 lanes; past it every walking
-        // route fell back to the unindexed search.
+        // A separate synthetic hub takes the map past the old directional
+        // node limit. Requests in the small component stay cheap while warming.
         let (mut map, start, end) = tied_driving_map(false, LaneKind::Walking);
         let template = map.lanes[start].clone();
+        let hub = map.add_intersection(Vec3::Y * 100.0);
+        let arms: Vec<_> = (0..448)
+            .map(|_| {
+                map.lanes.insert_with_key(|id| Lane {
+                    id,
+                    src: hub,
+                    dst: hub,
+                    ..template.clone()
+                })
+            })
+            .collect();
+        let turns = arms
+            .iter()
+            .enumerate()
+            .flat_map(|(i, &from)| {
+                arms[i + 1..].iter().map(move |&to| {
+                    Turn::new(TurnID::new(hub, from, to, true), TurnKind::WalkingCorner)
+                })
+            })
+            .collect();
+        set_fixture_turns(&mut map, hub, turns);
+
         let mut warm = Vec::new();
         while map.lanes.len() <= 192 * 1024 {
-            warm.push(map.lanes.insert_with_key(|id| Lane {
+            let lane = map.lanes.insert_with_key(|id| Lane {
                 id,
                 ..template.clone()
-            }));
+            });
+            if warm.len() < 32 {
+                warm.push(lane);
+            }
         }
         let start = forward_lane(start);
         let expected = search_walk(&map, start, end, None).unwrap();
@@ -1611,7 +1671,8 @@ mod tests {
                 .path(&map, Tick(0), forward_lane(lane), end)
                 .is_none());
         }
-        assert!(routes.graph.get().unwrap().is_some());
+        let graph = routes.graph.get().unwrap().as_ref().unwrap();
+        assert!(graph.nodes.len() > 192 * 1024);
         LIVE_WALK_SEARCHES.with(|n| n.set(0));
         assert_eq!(
             PathKind::Pedestrian.path(&map, Tick(0), start, end),

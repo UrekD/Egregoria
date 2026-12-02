@@ -705,6 +705,17 @@ impl SpatialMap {
     pub fn objects(&self) -> impl Iterator<Item = &ProjectKind> + '_ {
         self.ids.keys()
     }
+
+    pub(super) fn next_intersection(&self, after: Option<IntersectionID>) -> Option<IntersectionID> {
+        use std::ops::Bound::{Excluded, Unbounded};
+
+        // Intersection keys are the first variant in ProjectKind order.
+        let lower = after.map_or(Unbounded, |id| Excluded(ProjectKind::Intersection(id)));
+        match self.ids.range((lower, Unbounded)).next()?.0 {
+            ProjectKind::Intersection(id) => Some(*id),
+            _ => None,
+        }
+    }
 }
 
 impl SpatialMapObject for Intersection {
