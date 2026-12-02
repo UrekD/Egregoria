@@ -98,6 +98,8 @@ pub use lane_scoring::{LaneScoringError, LaneScoringPilot};
 pub use light_policy::*;
 pub use map::*;
 pub(crate) use pathpark::PreparedWalkingPath;
+#[cfg(test)]
+pub(crate) use pathpark::refuse_final_walking_leg;
 pub use pathpark::{CurbAnchor, PathCrossings, PathEndpoint, RoadSide};
 pub use spatial_map::*;
 pub use terrain::*;
@@ -161,6 +163,24 @@ mod pathpark {
     use geom::{vec2, PolyLine3, Segment, Vec2, Vec3};
     use serde::{Deserialize, Serialize};
     use std::collections::{BTreeMap, BTreeSet};
+
+    #[cfg(test)]
+    thread_local! {
+        static REFUSE_FINAL_LEG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[cfg(test)]
+    pub(crate) fn refuse_final_walking_leg<T>(apply: impl FnOnce() -> T) -> T {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                REFUSE_FINAL_LEG.set(false);
+            }
+        }
+        assert!(!REFUSE_FINAL_LEG.replace(true));
+        let _reset = Reset;
+        apply()
+    }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
     pub enum RoadSide {
@@ -993,6 +1013,10 @@ mod pathpark {
             let mut crossing: Option<IntersectionID> = None;
             let count = legs.len();
             for (index, mut leg) in legs.into_iter().enumerate() {
+                #[cfg(test)]
+                if count > 1 && index + 1 == count && REFUSE_FINAL_LEG.get() {
+                    return Err(ConnectionError::Stale);
+                }
                 approaches.extend(std::mem::take(
                     &mut leg
                         .topology

@@ -738,7 +738,7 @@ mod crossings {
         );
     }
 
-    fn second_road(sim: &mut Simulation, y: f32) {
+    pub(super) fn second_road(sim: &mut Simulation, y: f32) {
         sim.apply_commands([&WorldCommand::MapMakeConnection {
             from: crate::map::MapProject::ground(geom::vec3(100.0, y, 0.0)),
             to: crate::map::MapProject::ground(geom::vec3(500.0, y, 0.0)),
@@ -1224,7 +1224,7 @@ mod junction_attachment {
     use geom::{vec2, vec3};
     use prototypes::Tick;
 
-    fn t_junction() -> (crate::Simulation, crate::map::IntersectionID) {
+    pub(super) fn t_junction() -> (crate::Simulation, crate::map::IntersectionID) {
         let (mut sim, _) = fixture();
         let onto = sim.map().project(
             vec3(300.0, 200.0, 0.0),
@@ -2552,3 +2552,6 @@ fn a_rail_spur_may_cross_the_rail_arm_of_its_junction() {
     let spur = link(&mut ctx, junction, ground(200., 20.), Some(vec2(320., 260.)));
     assert!(spur.is_empty(), "{spur:?}");
 }
+#[path = "p11_walking.rs"]
+mod p11_walking;
+
