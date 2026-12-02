@@ -211,6 +211,7 @@ fn remove_site_inner(sim: &mut Simulation, id: BuildingID) -> bool {
         .remove_empty(id, &mut sim.write::<ParkingManagement>());
     residence::on_building_removed(sim, id);
     if !sim.read::<ClosureSweeps>().pending_site(id) {
+        sim.read::<crate::service_demand::ServiceDemand>().site_settled(id);
         remove_building(sim, building, was_external_target, None);
     }
     true
@@ -386,6 +387,7 @@ fn stage_closure(
 }
 
 pub(crate) fn human_dropped(sim: &mut Simulation, id: HumanID, human: &mut HumanEnt) {
+    sim.read::<crate::service_demand::ServiceDemand>().human_departed(id);
     crate::services::fire::human_dropped(sim, id, human.work.as_ref().map(|work| work.workplace));
     // Found through the cargo index: what a departing driver carried, and the shipments of the
     // single-truck company they drove for.
@@ -2335,8 +2337,11 @@ pub fn closure_update(sim: &mut Simulation) {
         .into_iter()
         .any(|class| has_work(&pass, cargo_left, class));
     if done {
-        for site in pass.batch.sites.keys() {
-            sim.world.company_departures.removed_sites.remove(site);
+        for &site in pass.batch.sites.keys() {
+            sim.world.company_departures.removed_sites.remove(&site);
+            if sim.map().get(site).is_none() {
+                sim.read::<crate::service_demand::ServiceDemand>().site_settled(site);
+            }
         }
     }
     let mut sweeps = sim.write::<ClosureSweeps>();
@@ -2801,4 +2806,45 @@ fn settle_companies(
         pass.company_cursor += 1;
     }
     used
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::service_demand::ServiceDemand;
+    use crate::souls::human::spawn_human;
+    use crate::tests::TestCtx;
+    use crate::SnapshotRevision;
+    use geom::{vec2, vec3};
+
+    #[test]
+    fn p9b_1a_lifecycle_retires_queued_injury_before_reopen() {
+        let mut city = TestCtx::new_fast();
+        city.build_roads(&[vec3(65., 115., 0.), vec3(325., 115., 0.)]);
+        let home = city.build_house_near(vec2(120., 90.));
+        let collapse = city.build_house_near(vec2(245., 90.));
+        let resident = spawn_human(&mut city.g, home).unwrap();
+        ServiceDemand::enable(&city.g);
+        city.g
+            .read::<ServiceDemand>()
+            .queue_injuries(&city.g, collapse, [resident].into());
+
+        despawn_human(&mut city.g, resident);
+        city.tick_fast();
+        assert!(!city.g.world.humans.contains_key(resident));
+
+        let snapshot = city.g.encode_slot(SnapshotRevision::new(1)).unwrap();
+        let reopened = Simulation::load_compressed_snapshot(
+            &snapshot.into_snapshot_bytes(),
+            256 * 1024 * 1024,
+        )
+        .expect("a save made after a resident despawns should reopen");
+        let counters = reopened.read::<ServiceDemand>().counters();
+        assert_eq!(counters, (0, 1));
+        assert_eq!(
+            city.g.read::<ServiceDemand>().counters(),
+            counters,
+            "the lifecycle should retire the injury before saving"
+        );
+    }
 }
