@@ -10,7 +10,9 @@ use flat_spatial::AABBGrid;
 use geom::{Circle, Intersect, Shape, ShapeEnum, Vec2, AABB};
 use itertools::Either;
 use serde::{Deserialize, Serialize};
+use slotmapd::Key;
 use std::collections::BTreeMap;
+use std::ops::Bound::Excluded;
 use std::ops::{BitOr, Neg, Sub};
 
 // A generated lot is at most 40 m square and can span at most 3x3 cells.
@@ -747,6 +749,24 @@ impl SpatialMap {
 
     pub fn objects(&self) -> impl Iterator<Item = &ProjectKind> + '_ {
         self.ids.keys()
+    }
+
+    pub(crate) fn buildings_after(
+        &self,
+        after: Option<BuildingID>,
+    ) -> impl Iterator<Item = BuildingID> + '_ {
+        let lower = after.map_or(ProjectKind::Road(RoadID::null()), ProjectKind::Building);
+        let upper = ProjectKind::Building(BuildingID::null());
+        self.ids
+            .range((Excluded(lower), Excluded(upper)))
+            .filter_map(|(&kind, _)| kind.as_building())
+    }
+
+    pub(crate) fn lots_after(&self, after: Option<LotID>) -> impl Iterator<Item = LotID> + '_ {
+        let lower = after.map_or(ProjectKind::Building(BuildingID::null()), ProjectKind::Lot);
+        self.ids
+            .range((Excluded(lower), Excluded(ProjectKind::Ground)))
+            .filter_map(|(&kind, _)| kind.to_lot())
     }
 
     pub(super) fn next_intersection(&self, after: Option<IntersectionID>) -> Option<IntersectionID> {

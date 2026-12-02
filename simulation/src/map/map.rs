@@ -3844,8 +3844,12 @@ impl Map {
             frontage_work,
         } = edit;
         for lane in remove {
-            if self.lanes[lane].kind == LaneKind::Parking {
-                self.parking.remove_spots(lane);
+            match self.lanes[lane].kind {
+                LaneKind::Parking => self.parking.remove_spots(lane),
+                LaneKind::Walking => self.record_walking_edit(|edits| {
+                    edits.lanes.insert(lane);
+                }),
+                _ => (),
             }
             self.lanes.remove(lane);
         }

@@ -14,13 +14,13 @@ use crate::map_dynamic::{BuildingInfos, EnvGrid};
 use crate::souls::{lifecycle, residence};
 use crate::{GrowablePlan, Simulation};
 use common::FastMap;
-use std::collections::hash_map::Entry;
-use geom::{Vec2, OBB};
+use geom::{Vec2, AABB, OBB};
 use ordered_float::OrderedFloat;
 use prototypes::{
     BuildingGen, GrowableChainKey, GrowableCompanyPrototype, GrowableMassing, GrowableMassingStyle,
     GrowableZoneKind, ResidencePrototype, Tick,
 };
+use std::collections::hash_map::Entry;
 
 pub(crate) const GROWTH_INTERVAL: u64 = CITY_UPDATE_INTERVAL_TICKS;
 const COHORTS: u8 = 14;
@@ -28,17 +28,12 @@ const COHORTS: u8 = 14;
 #[derive(Default)]
 pub(crate) struct GrowthCache {
     map_identity: u64,
-    zone_generation: u64,
-    zones: FastMap<LotID, Option<ZoneCell>>,
-    buildings: Vec<(BuildingID, Vec2)>,
-    distances: FastMap<LotID, OrderedFloat<f32>>,
+    zones: FastMap<LotID, (u64, Option<ZoneCell>)>,
+    distances: FastMap<LotID, (u64, OrderedFloat<f32>)>,
     zoned_lots: Vec<(LotID, ZoneCell)>,
-    center_index: Vec<(BuildingID, Vec2)>,
+    center_index: CenterIndex,
     forms: FastMap<LotID, CachedForm>,
     candidates: Vec<GrowthCandidate>,
-    /// `(map identity, buildings revision)` at which `buildings` and `center_index`
-    /// were last seen to hold the buildings of the map.
-    index_checked: Option<(u64, u64)>,
     warm: GrowthWarm,
     /// Forms built by the warm-up and by the pass, for tests.
     #[cfg(test)]
@@ -50,10 +45,10 @@ pub(crate) struct GrowthCache {
 /// The lots still to be looked at ahead of the next growth pass.
 #[derive(Default)]
 struct GrowthWarm {
-    /// `(map identity, lots revision, zone generation)` the list was made at.
-    listed: Option<(u64, u64, u64)>,
-    /// In reverse order, so that the next lot is the last.
-    pending: Vec<LotID>,
+    /// Lot revision, zone generation and center generation for this walk.
+    key: Option<(u64, u64, u64)>,
+    after: Option<LotID>,
+    done: bool,
 }
 
 impl GrowthCache {
@@ -63,32 +58,27 @@ impl GrowthCache {
             self.zones.clear();
             self.distances.clear();
             self.forms.clear();
-            self.index_checked = None;
+            self.center_index = CenterIndex::default();
             self.warm = GrowthWarm::default();
         }
     }
+}
 
-    /// Drops the zone votes of lots when the zones were painted since.
-    fn sync_zones(&mut self, zones: &ZoneGrid) {
-        if self.zone_generation != zones.generation() {
-            self.zone_generation = zones.generation();
-            self.zones.clear();
-        }
+fn cached_for_generation<T: Copy>(
+    entry: Entry<'_, LotID, (u64, T)>,
+    generation: u64,
+    compute: impl FnOnce() -> T,
+) -> (T, bool) {
+    let (cached_generation, value) = match entry {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => return (entry.insert((generation, compute())).1, true),
+    };
+    if *cached_generation == generation {
+        return (*value, false);
     }
-
-    /// Makes `buildings`, `center_index` and `distances` those of the map's buildings.
-    fn sync_building_index(&mut self, map: &Map) {
-        let building_centers = || map.buildings().iter().map(|(id, b)| (id, b.obb.center()));
-        if !building_centers().eq(self.buildings.iter().copied()) {
-            self.buildings.clear();
-            self.buildings.extend(building_centers());
-            self.center_index.clear();
-            self.center_index.extend(building_centers());
-            index_building_centers(&mut self.center_index, 0);
-            self.distances.clear();
-        }
-        self.index_checked = Some((map.identity(), map.buildings_revision()));
-    }
+    *value = compute();
+    *cached_generation = generation;
+    (*value, true)
 }
 
 struct CachedForm {
@@ -229,7 +219,6 @@ pub fn growth_update(sim: &mut Simulation) {
         let zones = resources.read::<ZoneGrid>();
         let mut cache = resources.write::<GrowthCache>();
         cache.bind_map(&map);
-        cache.sync_zones(&zones);
         // A lot's shape is immutable for its ID, even when frontage changes.
         cache.zones.retain(|&id, _| map.get(id).is_some());
         cache.distances.retain(|&id, _| map.get(id).is_some());
@@ -239,10 +228,10 @@ pub fn growth_update(sim: &mut Simulation) {
             ..
         } = &mut *cache;
         zoned_lots.extend(map.lots().iter().filter_map(|(id, lot)| {
-            lot_zones
-                .entry(id)
-                .or_insert_with(|| zones.lot_zone(&lot.shape))
-                .map(|zone| (id, zone))
+            let (zone, _) = cached_for_generation(lot_zones.entry(id), zones.generation(), || {
+                zones.lot_zone(&lot.shape)
+            });
+            zone.map(|zone| (id, zone))
         }));
         std::mem::take(zoned_lots)
     };
@@ -250,11 +239,11 @@ pub fn growth_update(sim: &mut Simulation) {
     sim.write::<GrowthCache>().zoned_lots = zoned_lots;
 }
 
-/// Lots looked at per tick ahead of a growth pass, besides the cached ones.
+/// Cache entries rebuilt per tick ahead of a growth pass.
 const WARM_LOTS_PER_TICK: usize = 32;
 /// Lots looked at per tick, cached or not.
 const WARM_VISITS_PER_TICK: usize = 2048;
-/// A map with more lots than `WARM_LOTS_PER_TICK` times this gets more per tick.
+/// Scale the warm-up budget when a large city cannot be covered in this many ticks.
 const WARM_PASS_TICKS: usize = 256;
 
 /// Fills the caches the growth pass reads, a few lots per tick, so that the
@@ -270,18 +259,26 @@ fn warm_growth_caches(sim: &Simulation) {
     }
     let mut cache = resources.write::<GrowthCache>();
     cache.bind_map(&map);
-    cache.sync_zones(&zones);
-    if cache.index_checked != Some((map.identity(), map.buildings_revision())) {
-        cache.sync_building_index(&map);
+    let center_budget = map
+        .buildings()
+        .len()
+        .div_ceil(CENTER_CHUNK_SIZE * WARM_PASS_TICKS)
+        .max(1);
+    if !cache.center_index.sync(&map, center_budget) {
+        return;
     }
-    let listed = (map.identity(), map.lots_revision(), zones.generation());
-    if cache.warm.listed != Some(listed) {
-        cache.warm.listed = Some(listed);
-        cache.warm.pending.clear();
-        cache.warm.pending.extend(map.lots().keys());
-        cache.warm.pending.reverse();
+    let key = (
+        map.lots_revision(),
+        zones.generation(),
+        cache.center_index.generation,
+    );
+    if cache.warm.key != Some(key) {
+        cache.warm = GrowthWarm {
+            key: Some(key),
+            ..GrowthWarm::default()
+        };
     }
-    if cache.warm.pending.is_empty() {
+    if cache.warm.done {
         return;
     }
     let budget = WARM_LOTS_PER_TICK.max(map.lots().len().div_ceil(WARM_PASS_TICKS));
@@ -296,24 +293,23 @@ fn warm_growth_caches(sim: &Simulation) {
         warmed_forms,
         ..
     } = &mut *cache;
+    let mut lots = map.spatial_map().lots_after(warm.after);
     let (mut built, mut visited) = (0, 0);
     while built < budget && visited < WARM_VISITS_PER_TICK {
-        let Some(id) = warm.pending.pop() else {
+        let Some(id) = lots.next() else {
+            warm.done = true;
             break;
         };
+        warm.after = Some(id);
         visited += 1;
-        let Some(lot) = map.get(id) else {
+        let lot = &map.lots()[id];
+        let (cell, voted) = cached_for_generation(lot_zones.entry(id), zones.generation(), || {
+            zones.lot_zone(&lot.shape)
+        });
+        built += usize::from(voted);
+        let Some(cell) = cell else {
             continue;
         };
-        let voted = lot_zones.contains_key(&id);
-        let Some(cell) = *lot_zones
-            .entry(id)
-            .or_insert_with(|| zones.lot_zone(&lot.shape))
-        else {
-            built += usize::from(!voted);
-            continue;
-        };
-        built += usize::from(!voted);
         let form = forms.entry(id);
         let needs_form = match &form {
             Entry::Vacant(_) => true,
@@ -331,15 +327,8 @@ fn warm_growth_caches(sim: &Simulation) {
                 }
             }
         }
-        if let Entry::Vacant(distance) = distances.entry(id) {
-            distance.insert(OrderedFloat(nearest_building_distance(
-                center_index,
-                lot.shape.center(),
-                0,
-                f32::INFINITY,
-            )));
-            built += 1;
-        }
+        let (_, measured) = center_index.distance(distances.entry(id), &lot.shape);
+        built += usize::from(measured);
     }
 }
 
@@ -353,7 +342,7 @@ fn grow_zoned_lots(
         let map = sim.map();
         let mut cache = sim.write::<GrowthCache>();
         cache.bind_map(&map);
-        cache.sync_building_index(&map);
+        cache.center_index.sync(&map, usize::MAX);
         let revision = growable_shell::grade_revision(&map);
         let GrowthCache {
             distances,
@@ -390,14 +379,7 @@ fn grow_zoned_lots(
                     continue;
                 }
             }
-            let distance = *distances.entry(id).or_insert_with(|| {
-                OrderedFloat(nearest_building_distance(
-                    center_index,
-                    lot.shape.center(),
-                    0,
-                    f32::INFINITY,
-                ))
-            });
+            let (distance, _) = center_index.distance(distances.entry(id), &lot.shape);
             candidates.push(GrowthCandidate {
                 cohort: cohort(cell),
                 distance,
@@ -484,6 +466,123 @@ fn arbitrate(
             }
             mixed_placed |= mixed;
         }
+    }
+}
+
+const CENTER_CHUNK_SIZE: usize = 256;
+type Center = (BuildingID, Vec2);
+
+#[derive(Default)]
+struct CenterIndex {
+    chunks: Vec<CenterChunk>,
+    checked_revision: Option<u64>,
+    generation: u64,
+    refresh: CenterRefresh,
+    staged: Vec<Center>,
+}
+
+#[derive(Default)]
+struct CenterRefresh {
+    revision: Option<u64>,
+    after: Option<BuildingID>,
+    cursor: usize,
+}
+
+struct CenterChunk {
+    ordered: Vec<Center>,
+    tree: Vec<Center>,
+    bounds: AABB,
+}
+
+impl CenterChunk {
+    fn new(centers: &[Center]) -> Self {
+        let first = centers[0].1;
+        let (ll, ur) = centers.iter().fold((first, first), |(ll, ur), &(_, pos)| {
+            (ll.min(pos), ur.max(pos))
+        });
+        let mut tree = centers.to_vec();
+        index_building_centers(&mut tree, 0);
+        Self {
+            ordered: centers.to_vec(),
+            tree,
+            bounds: AABB::new_ll_ur(ll, ur),
+        }
+    }
+}
+
+impl CenterIndex {
+    /// Checks and rebuilds fixed-size trees in building ID order. A metadata
+    /// edit with identical centers can finish without expiring any distances.
+    /// Callers may query only after the current revision is fully indexed.
+    fn sync(&mut self, map: &Map, budget: usize) -> bool {
+        let revision = Some(map.buildings_revision());
+        if self.checked_revision == revision {
+            return true;
+        }
+        if self.refresh.revision != revision {
+            self.refresh = CenterRefresh {
+                revision,
+                ..CenterRefresh::default()
+            };
+        }
+        let mut buildings = map
+            .spatial_map()
+            .buildings_after(self.refresh.after)
+            .peekable();
+        for _ in 0..budget {
+            self.staged.clear();
+            self.staged.extend(
+                buildings
+                    .by_ref()
+                    .take(CENTER_CHUNK_SIZE)
+                    .map(|id| (id, map.buildings()[id].obb.center())),
+            );
+            let cursor = self.refresh.cursor;
+            let Some(&(last, _)) = self.staged.last() else {
+                if self.chunks.len() == cursor {
+                    break;
+                }
+                self.chunks.pop();
+                self.generation += 1;
+                continue;
+            };
+            if let Some(chunk) = self.chunks.get_mut(cursor) {
+                if chunk.ordered != self.staged {
+                    *chunk = CenterChunk::new(&self.staged);
+                    self.generation += 1;
+                }
+            } else {
+                self.chunks.push(CenterChunk::new(&self.staged));
+                self.generation += 1;
+            }
+            self.refresh.after = Some(last);
+            self.refresh.cursor += 1;
+        }
+        if buildings.peek().is_some() || self.chunks.len() != self.refresh.cursor {
+            return false;
+        }
+        self.checked_revision = revision;
+        true
+    }
+
+    fn distance(
+        &self,
+        entry: Entry<'_, LotID, (u64, OrderedFloat<f32>)>,
+        lot: &OBB,
+    ) -> (OrderedFloat<f32>, bool) {
+        cached_for_generation(entry, self.generation, || {
+            let target = lot.center();
+            let mut best = f32::INFINITY;
+            for chunk in &self.chunks {
+                let delta = (chunk.bounds.ll - target)
+                    .max(target - chunk.bounds.ur)
+                    .max(Vec2::ZERO);
+                if delta.mag2() < best {
+                    best = nearest_building_distance(&chunk.tree, target, 0, best);
+                }
+            }
+            OrderedFloat(best)
+        })
     }
 }
 
@@ -1496,6 +1595,123 @@ mod tests {
                 "{name}: the warm-up changed what the pass decided"
             );
         }
+    }
+
+    #[test]
+    fn scale16b_building_only_edit_warms_distances_again() {
+        let mut test = TestCtx::new_fast();
+        test.g = Simulation::new_authored_flat(1, 0).unwrap();
+        test.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(400.0, 100.0, 0.0)]);
+        let sim = &test.g;
+        paint_growth_area(
+            sim,
+            ZoneCell {
+                kind: ZoneKind::Residential,
+                density: Density::Low,
+            },
+        );
+        let building = sim
+            .map_mut()
+            .build_special_building(
+                &OBB::new(vec2(250.0, 230.0), Vec2::X, 12.0, 12.0),
+                BuildingKind::House,
+                BuildingGen::House,
+                None,
+                None,
+            )
+            .unwrap();
+        for _ in 0..10 {
+            warm_growth_caches(sim);
+        }
+        let before = sim.read::<GrowthCache>().distances.clone();
+        assert!(!before.is_empty() && before.values().all(|(_, distance)| distance.is_finite()));
+        let lots_revision = sim.map().lots_revision();
+        assert!(sim.map_mut().remove_building(building).is_some());
+        assert_eq!(sim.map().lots_revision(), lots_revision);
+        for _ in 0..10 {
+            warm_growth_caches(sim);
+        }
+        let cache = sim.read::<GrowthCache>();
+        assert_eq!(cache.distances.len(), before.len());
+        assert!(cache
+            .distances
+            .values()
+            .all(
+                |&(generation, distance)| generation == cache.center_index.generation
+                    && *distance == f32::INFINITY
+            ));
+    }
+
+    #[test]
+    fn scale16b_building_index_warmup_spans_ticks_on_a_large_map() {
+        let mut test = TestCtx::new_fast();
+        test.g = Simulation::new_authored_flat(4, 0).unwrap();
+        test.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(400.0, 100.0, 0.0)]);
+        let sim = &test.g;
+        paint_growth_area(
+            sim,
+            ZoneCell {
+                kind: ZoneKind::Residential,
+                density: Density::Low,
+            },
+        );
+        {
+            let mut map = sim.map_mut();
+            for y in 0..10 {
+                for x in 0..32 {
+                    let center = vec2(80.0 + x as f32 * 25.0, 250.0 + y as f32 * 25.0);
+                    map.build_special_building(
+                        &OBB::new(center, Vec2::X, 12.0, 12.0),
+                        BuildingKind::House,
+                        BuildingGen::House,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        let before = sim.map().buildings_revision();
+        warm_growth_caches(sim);
+        assert_ne!(
+            sim.read::<GrowthCache>().center_index.checked_revision,
+            Some(before)
+        );
+        for _ in 0..10 {
+            warm_growth_caches(sim);
+        }
+        assert_eq!(
+            sim.read::<GrowthCache>().center_index.checked_revision,
+            Some(before)
+        );
+        let generation = {
+            let map = sim.map();
+            let cache = sim.read::<GrowthCache>();
+            assert!(!cache.distances.is_empty());
+            for (&lot, &(_, distance)) in &cache.distances {
+                let center = map.lots()[lot].shape.center();
+                let direct = map
+                    .buildings()
+                    .values()
+                    .map(|building| building.obb.center().distance2(center))
+                    .fold(f32::INFINITY, f32::min);
+                assert_eq!(*distance, direct);
+            }
+            cache.center_index.generation
+        };
+
+        let last = sim.map().buildings().keys().last().unwrap();
+        sim.map_mut().close_building(last).unwrap();
+        let revision = sim.map().buildings_revision();
+        warm_growth_caches(sim);
+        assert_ne!(
+            sim.read::<GrowthCache>().center_index.checked_revision,
+            Some(revision)
+        );
+        warm_growth_caches(sim);
+        let cache = sim.read::<GrowthCache>();
+        assert_eq!(cache.center_index.checked_revision, Some(revision));
+        assert_eq!(cache.center_index.generation, generation);
     }
 
     #[test]

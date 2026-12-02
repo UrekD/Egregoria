@@ -136,7 +136,7 @@ impl SpatialGrid {
         let obj = self.objects.get_mut(handle)?;
         obj.state = ObjectState::Removed;
         let (id, state) = (obj.cell_id, obj.obj);
-        // Keep the legacy order of lazy deletions and slot-map reuse.
+        // Lazy deletions can affect the order of slots on the free list.
         self.scan_cells = true;
         Self::mark_dirty(&mut self.storage, &mut self.dirty_cells, id);
         Some(state)
@@ -201,12 +201,23 @@ impl SpatialGrid {
             emptied_cells,
             ..
         } = self;
-        if !deterministic || std::mem::take(scan_cells) {
+        if !deterministic {
             storage.modify(|cell| update(cell, objects, to_relocate));
             dirty_cells.clear();
             emptied_cells.clear();
             *scan_cells = false;
         } else {
+            if std::mem::take(scan_cells) {
+                // Saves retain dirty cells, but omit the edit queue. Visit
+                // these cells in the same order before and after a reload.
+                dirty_cells.clear();
+                dirty_cells.extend(
+                    storage.cells.iter().filter_map(|(&id, cell)| {
+                        (cell.dirty || cell.objs.is_empty()).then_some(id)
+                    }),
+                );
+                dirty_cells.sort_unstable();
+            }
             for id in dirty_cells.drain(..) {
                 if storage
                     .cells
@@ -306,6 +317,38 @@ mod tests {
     use super::*;
     use common::saveload::{Bincode, Encoder};
     use geom::vec2;
+
+    #[test]
+    fn scale16b_lazy_removal_reuses_the_same_handles_after_loading() {
+        let mut grid = SpatialGrid::new(100);
+        let handles: Vec<_> = (0..128)
+            .map(|x| {
+                grid.insert(
+                    vec2(x as f32 * 100.0 + 30.0, 5.0),
+                    TransportState::default(),
+                )
+            })
+            .collect();
+        let removed = [17, 74, 95];
+        for i in removed.into_iter().rev() {
+            grid.remove(handles[i]).unwrap();
+        }
+        let mut expected = grid.clone();
+        for i in removed {
+            expected.remove_maintain(handles[i]).unwrap();
+        }
+        let mut loaded: SpatialGrid = Bincode::decode(&Bincode::encode(&grid).unwrap()).unwrap();
+        grid.maintain(true);
+        loaded.maintain(true);
+
+        // The free list reuses the most recently deleted slot first.
+        for _ in removed {
+            let pos = vec2(30.0, 60.0);
+            let live = grid.insert(pos, TransportState::default());
+            assert_eq!(live, loaded.insert(pos, TransportState::default()));
+            assert_eq!(live, expected.insert(pos, TransportState::default()));
+        }
+    }
 
     #[test]
     fn s4_dirty_cell_maintenance_matches_legacy_grid_and_saves() {

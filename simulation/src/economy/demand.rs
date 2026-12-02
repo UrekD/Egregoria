@@ -1648,6 +1648,82 @@ mod tests {
     }
 
     #[test]
+    fn scale16b_curb_upgrade_refreshes_the_occupied_street_before_sampling() {
+        use crate::map::road_edit::{
+            preview_road_edit, road_edit_stamp, RoadEditPreview, RoadEditRequest, RoadUpgrade,
+        };
+        use crate::map::{LanePatternBuilder, MapProject, RoadSides};
+        use crate::world_command::{CommandOutcomes, PrepareBudget, WorldCommand};
+
+        let mut ctx = TestCtx::new_fast();
+        let pattern = LanePatternBuilder::new().sidewalk_sides(RoadSides::Left);
+        ctx.g.apply_commands([&WorldCommand::MapMakeConnection {
+            from: MapProject::ground(vec3(100.0, 100.0, 0.0)),
+            to: MapProject::ground(vec3(300.0, 100.0, 0.0)),
+            inter: None,
+            pat: pattern.build(),
+        }]);
+        let road = road_at(&ctx, vec3(200.0, 100.0, 0.0));
+        let house = ctx.build_house_near(vec2(190.0, 120.0));
+        spawn_human(&mut ctx.g, house).unwrap();
+        ctx.build_roads(&[vec3(100.0, 200.0, 0.0), vec3(300.0, 200.0, 0.0)]);
+        let shop_road = road_at(&ctx, vec3(200.0, 200.0, 0.0));
+        let shop = company_at(
+            &mut ctx,
+            "commercial-l1",
+            12,
+            vec2(200.0, 225.0),
+            Some(shop_road),
+        );
+        let seller = SoulID::GoodsCompany(shop);
+        let groceries = ItemID::new("groceries");
+        {
+            let mut market = ctx.g.write::<Market>();
+            market.produce(seller, groceries, 432);
+            market.sell(seller, vec2(200.0, 225.0), groceries, 432, 432);
+        }
+
+        warm_up(&mut ctx, 4);
+        sample(&mut ctx.g, 1);
+        let sidewalk = ctx.g.read::<WalkingComponents>().doors[&house]
+            .lane
+            .unwrap();
+        assert_eq!(ctx.g.map().lanes()[sidewalk].parent, road);
+
+        let mut budget = PrepareBudget::for_preview(4_194_304);
+        let expected = road_edit_stamp(&ctx.g, road, &mut budget).unwrap();
+        let change = RoadUpgrade::Replace(pattern.sidewalks(false).build());
+        let request = RoadEditRequest::Upgrade {
+            road,
+            expected,
+            change: change.clone(),
+        };
+        let RoadEditPreview::Upgrade(preview) =
+            preview_road_edit(&ctx.g, &request, &mut budget).unwrap()
+        else {
+            panic!("expected a curb upgrade");
+        };
+        assert!(preview.projected_topology.is_none());
+        ctx.g.apply_commands([&WorldCommand::MapUpgradeRoad {
+            road,
+            expected,
+            change,
+            quote: preview.quote,
+        }]);
+        assert_eq!(ctx.g.read::<CommandOutcomes>().accepted, [0]);
+        assert!(ctx.g.map().get(sidewalk).is_none());
+        let fresh = fresh_doors(&ctx, &[house])[0].0.unwrap();
+        assert_eq!(ctx.g.map().lanes()[fresh].parent, shop_road);
+
+        let mut loaded: Simulation = Bincode::decode(&Bincode::encode(&ctx.g).unwrap()).unwrap();
+        let resumed = sample(&mut loaded, 2);
+        assert_eq!(sample(&mut ctx.g, 2), resumed);
+        assert_eq!(drivers_of(&ctx.g), drivers_of(&loaded));
+        assert_doors_match_fresh(&mut ctx, &[house], "sidewalk removed");
+        assert_eq!(ctx.g.hashes(), loaded.hashes());
+    }
+
+    #[test]
     fn scale_s2b_a_sample_right_after_a_load_resolves_nothing_and_matches_the_uninterrupted_run() {
         let (mut ctx, homes, _) = walking_city(1);
         warm_up(&mut ctx, 4);
