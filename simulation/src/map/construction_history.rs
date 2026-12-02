@@ -279,6 +279,12 @@ impl<K: Key, V> From<HopSlotMap<K, V>> for ConstructionStore<K, V> {
     }
 }
 
+impl<K: Key, V> ConstructionStore<K, V> {
+    pub(super) fn revision(&self) -> u64 {
+        self.live.revision()
+    }
+}
+
 impl<K: Key, V: Serialize> Serialize for ConstructionStore<K, V> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         self.live.serialize(serializer)

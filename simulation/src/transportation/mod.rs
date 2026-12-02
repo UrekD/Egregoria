@@ -374,18 +374,27 @@ impl TransportGrid {
         self.traversal_users = Some(snapshot);
     }
 
-    pub(crate) fn refresh_admission_colliders(&mut self, world: &mut World) {
-        if !self.initialized
+    fn needs_admission_refresh(&self) -> bool {
+        !self.initialized
             || self.admission_refresh
             || self.external_positions_pending
             || self.untracked_positions
-        {
+    }
+
+    pub(crate) fn refresh_admission_colliders(&mut self, world: &World) {
+        if self.needs_admission_refresh() {
+            self.synchronize_snapshot(world);
+        }
+    }
+
+    pub(crate) fn refresh_admission_collider_changes(&mut self, world: &mut World) {
+        if self.needs_admission_refresh() {
             self.synchronize_owners(world);
         }
     }
 
-    /// A diagnostic grid cloned from the simulation has no independent world
-    /// change queue. Build its own view without consuming the live queue.
+    /// Builds a current view for diagnostics or a read-only world borrow
+    /// without consuming the simulation's change queue.
     pub(crate) fn synchronize_snapshot(&mut self, world: &World) {
         self.rebuild_vehicle_owners(world);
         self.synchronize_humans(world);

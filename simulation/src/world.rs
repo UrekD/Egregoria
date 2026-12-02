@@ -207,34 +207,34 @@ pub enum HumanWork {
 impl HumanWork {
     const COUNT: usize = 7;
 
-    const ITINERARY_MEMBERSHIP: u8 =
+    const ITINERARY_MEMBERSHIP: u16 =
         (1 << Self::Pedestrian as usize) | (1 << Self::Itinerary as usize);
 
-    fn movement_membership(human: &HumanEnt) -> u8 {
+    fn movement_membership(human: &HumanEnt) -> u16 {
         if human.it.get_point().is_some() {
             return Self::ITINERARY_MEMBERSHIP;
         }
         let needs_itinerary_update = !human.it.is_inert()
             || (human.location == Location::Outside && human.collider.is_some());
-        (u8::from(!human.pedestrian.is_still(human)) << Self::Pedestrian as usize)
-            | (u8::from(needs_itinerary_update) << Self::Itinerary as usize)
+        (u16::from(!human.pedestrian.is_still(human)) << Self::Pedestrian as usize)
+            | (u16::from(needs_itinerary_update) << Self::Itinerary as usize)
     }
 
-    fn membership(human: &HumanEnt) -> u8 {
+    fn membership(human: &HumanEnt) -> u16 {
         let mut mask = Self::movement_membership(human);
-        mask |= u8::from(human.collider.is_some()) << Self::Collider as usize;
-        mask |= u8::from(human.router.needs_route_change(&human.location))
+        mask |= u16::from(human.collider.is_some()) << Self::Collider as usize;
+        mask |= u16::from(human.router.needs_route_change(&human.location))
             << Self::RouteChanged as usize;
-        mask |= u8::from(human.router.has_route_step()) << Self::RouteStep as usize;
-        const OUTSIDE: u8 = 1 << HumanWork::Outside as usize;
-        const TRANSIT: u8 = 1 << HumanWork::Transit as usize;
+        mask |= u16::from(human.router.has_route_step()) << Self::RouteStep as usize;
+        const OUTSIDE: u16 = 1 << HumanWork::Outside as usize;
+        const TRANSIT: u16 = 1 << HumanWork::Transit as usize;
         mask | match human.location {
             Location::Outside => {
                 let waiting = matches!(
                     human.router.cur_step(),
                     Some(crate::map_dynamic::RoutingStep::WaitAtStop { .. })
                 );
-                OUTSIDE | u8::from(waiting) * TRANSIT
+                OUTSIDE | u16::from(waiting) * TRANSIT
             }
             Location::Transit(_) => OUTSIDE | TRANSIT,
             Location::RailTransit(_) => TRANSIT,
@@ -298,6 +298,27 @@ impl ActivitySet {
                 })
             })
     }
+}
+
+/// The employment state of a human that the market reads without visiting it
+/// is kept in the two bits of a slot's mask above its `HumanWork` sets.
+const ENGAGED_WORK: u16 = 1 << HumanWork::COUNT;
+const ENGAGED_HIRE: u16 = 1 << (HumanWork::COUNT + 1);
+const ENGAGED: u16 = ENGAGED_WORK | ENGAGED_HIRE;
+const _: () = assert!(HumanWork::COUNT + 2 <= u16::BITS as usize);
+
+fn engagement(human: &HumanEnt) -> u16 {
+    // Most humans have bought nothing pending, which the first test settles.
+    let hire = !human.bought.0.is_empty() && {
+        static JOB: std::sync::OnceLock<prototypes::ItemID> = std::sync::OnceLock::new();
+        let job = JOB.get_or_init(|| prototypes::ItemID::new("job-opening"));
+        human
+            .bought
+            .0
+            .get(job)
+            .is_some_and(|trades| !trades.is_empty())
+    };
+    (u16::from(human.work.is_some()) * ENGAGED_WORK) | (u16::from(hire) * ENGAGED_HIRE)
 }
 
 #[derive(Default)]
@@ -374,10 +395,16 @@ impl HumanTransportIndex {
 
 #[derive(Default)]
 struct HumanActivity {
-    slots: Vec<(HumanID, u8)>,
+    slots: Vec<(HumanID, u16)>,
     sets: [ActivitySet; HumanWork::COUNT],
     transport: HumanTransportIndex,
     dirty: bool,
+    /// Humans holding `Work`; only meaningful while not dirty.
+    employed: usize,
+    /// Advances when a human may have lost `Work` or left the world.
+    released: u64,
+    /// Advances when a human may have gained `Work` or a pending hire, or left the world.
+    engaged: u64,
     #[cfg(test)]
     full_scan: bool,
 }
@@ -389,6 +416,14 @@ impl HumanActivity {
         id.data().as_ffi() as u32 as usize
     }
 
+    /// The state of the humans is no longer known: whoever cached a fact
+    /// about their employment must look again.
+    fn invalidate(&mut self) {
+        self.dirty = true;
+        self.released += 1;
+        self.engaged += 1;
+    }
+
     fn register(&mut self, id: HumanID, human: &HumanEnt) {
         let slot = Self::slot(id);
         if slot >= self.slots.len() {
@@ -396,25 +431,51 @@ impl HumanActivity {
         }
         self.slots[slot].0 = id;
         self.transport.update(id, Some(human));
-        self.set(slot, HumanWork::membership(human));
+        self.set(slot, HumanWork::membership(human) | engagement(human));
     }
 
-    fn set(&mut self, slot: usize, mask: u8) {
+    fn forget(&mut self, slot: usize) {
+        self.set(slot, 0);
+        self.engaged += 1;
+    }
+
+    fn set(&mut self, slot: usize, mask: u16) {
         let previous = &mut self.slots[slot].1;
         let changed = *previous ^ mask;
         if changed == 0 {
             return;
         }
+        let before = *previous;
         *previous = mask;
-        for kind in set_bits(u64::from(changed)) {
+        for kind in set_bits(u64::from(changed & !ENGAGED)) {
             self.sets[kind].toggle(slot);
+        }
+        if changed & ENGAGED == 0 {
+            return;
+        }
+        match (before & ENGAGED_WORK != 0, mask & ENGAGED_WORK != 0) {
+            (false, true) => self.employed += 1,
+            (true, false) => {
+                self.employed -= 1;
+                self.released += 1;
+            }
+            _ => {}
+        }
+        if mask & !before & ENGAGED != 0 {
+            self.engaged += 1;
         }
     }
 
     fn refresh(&mut self, id: HumanID, human: &HumanEnt) {
-        if !self.dirty {
+        if self.dirty {
+            self.released += 1;
+            self.engaged += 1;
+        } else {
             self.transport.update(id, Some(human));
-            self.set(Self::slot(id), HumanWork::membership(human));
+            self.set(
+                Self::slot(id),
+                HumanWork::membership(human) | engagement(human),
+            );
         }
     }
 
@@ -439,6 +500,7 @@ impl HumanActivity {
         if self.dirty {
             self.slots.clear();
             self.transport = HumanTransportIndex::default();
+            self.employed = 0;
             for set in &mut self.sets {
                 set.clear();
             }
@@ -446,6 +508,8 @@ impl HumanActivity {
                 self.register(id, human);
             }
             self.dirty = false;
+            self.released += 1;
+            self.engaged += 1;
         }
     }
 
@@ -510,7 +574,7 @@ impl Deref for HumanStorage {
 /// the work sets, including writes through indexing, iterators and generic storage.
 impl DerefMut for HumanStorage {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.activity.dirty = true;
+        self.activity.invalidate();
         &mut self.entities
     }
 }
@@ -635,6 +699,32 @@ impl HumanStorage {
         self.activity.settled(kind)
     }
 
+    #[cfg(test)]
+    pub(crate) fn activity_is_stale(&self) -> bool {
+        self.activity.dirty
+    }
+
+    /// Humans holding `Work`. Kept per edit, so it costs nothing to read; storage
+    /// that was edited without the edit API is counted.
+    pub(crate) fn employed(&self) -> usize {
+        if self.activity.dirty {
+            return self.entities.values().filter(|h| h.work.is_some()).count();
+        }
+        self.activity.employed
+    }
+
+    /// Changes whenever a human may have lost `Work` or left the world, and
+    /// otherwise stays put. An unchanged value means everyone who held `Work` still does.
+    pub(crate) fn work_released(&self) -> u64 {
+        self.activity.released
+    }
+
+    /// Changes whenever a human may have gained `Work` or a pending hire, or left
+    /// the world. An unchanged value means nobody became unable to apply for a job.
+    pub(crate) fn work_engaged(&self) -> u64 {
+        self.activity.engaged
+    }
+
     pub(crate) fn has_active(&self, kind: HumanWork) -> bool {
         self.activity.dirty || !self.activity.sets[kind as usize].nonempty.is_empty()
     }
@@ -706,9 +796,11 @@ impl HumanStorage {
 
     fn remove_indexed(&mut self, id: HumanID) -> Option<HumanEnt> {
         let human = self.entities.remove(id)?;
-        if !self.activity.dirty {
+        if self.activity.dirty {
+            self.activity.invalidate();
+        } else {
             self.activity.transport.update(id, None);
-            self.activity.set(HumanActivity::slot(id), 0);
+            self.activity.forget(HumanActivity::slot(id));
         }
         Some(human)
     }
@@ -1198,7 +1290,7 @@ impl World {
     }
 
     pub fn invalidate_derived(&mut self, _reason: &'static str) {
-        self.humans.activity.dirty = true;
+        self.humans.activity.invalidate();
         self.vehicles.invalidate_index();
     }
 
@@ -1607,7 +1699,155 @@ impl Display for AnyEntity {
 
 #[cfg(test)]
 mod tests {
-    use super::ActivitySet;
+    use super::*;
+    use crate::economy::{Trade, TradeTarget};
+    use crate::map::Density;
+    use crate::souls::desire::WorkKind;
+    use crate::souls::human::spawn_human;
+    use crate::tests::TestCtx;
+    use crate::SoulID;
+    use common::saveload::{Bincode, Encoder};
+    use geom::vec3;
+    use prototypes::{Money, ResidencePrototypeID};
+
+    fn city() -> (TestCtx, Vec<HumanID>) {
+        let mut ctx = TestCtx::new_fast();
+        ctx.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(500.0, 100.0, 0.0)]);
+        let house = ctx.build_house_near(Vec2::new(150.0, 125.0));
+        ctx.g.write::<Residences>().by_building.insert(
+            house,
+            Residence {
+                prototype: ResidencePrototypeID::new("residence-low-l1"),
+                density: Density::Low,
+                level: 1,
+                capacity: 6,
+            },
+        );
+        let humans = (0..4)
+            .map(|_| spawn_human(&mut ctx.g, house).unwrap())
+            .collect();
+        ctx.g.world.reconcile_derived("test");
+        (ctx, humans)
+    }
+
+    fn work(ctx: &TestCtx) -> Work {
+        let building = *ctx.g.read::<Residences>().by_building.keys().next().unwrap();
+        Work::new(building, WorkKind::Worker, 0.0)
+    }
+
+    #[test]
+    fn scale16_human_collider_and_employment_remain_independent() {
+        let (mut ctx, humans) = city();
+        let id = humans[0];
+        let work = work(&ctx);
+        let pos = ctx.g.world.humans[id].trans.pos;
+        let collider = crate::transportation::put_pedestrian_in_transport_grid(
+            &mut ctx.g.write::<TransportGrid>(),
+            pos,
+        );
+        let job = prototypes::ItemID::new("job-opening");
+        let trade = Trade {
+            buyer: TradeTarget(SoulID::Human(id)),
+            seller: TradeTarget(SoulID::Human(humans[1])),
+            qty: 1,
+            kind: job,
+            money_delta: Money::ZERO,
+        };
+        let world = &mut ctx.g.world;
+        world.edit_human(id, |human| {
+            human.location = Location::Outside;
+            human.collider = Some(collider);
+            human.work = Some(work);
+        });
+        let engaged = world.humans.work_engaged();
+        world.edit_human(id, |human| human.bought.0.entry(job).or_default().push(trade));
+        assert_ne!(world.humans.work_engaged(), engaged);
+
+        world.invalidate_derived("test");
+        world.reconcile_derived("test");
+        let mut active = Vec::new();
+        world.collect_active(HumanWork::Collider, &mut active);
+        assert_eq!(active, [id]);
+        assert_eq!(world.humans.employed(), 1);
+
+        let released = world.humans.work_released();
+        world.edit_human(id, |human| human.collider = None);
+        world.collect_active(HumanWork::Collider, &mut active);
+        assert!(active.is_empty());
+        assert_eq!(world.humans.employed(), 1);
+        assert_eq!(world.humans.work_released(), released);
+    }
+
+    #[test]
+    fn scale_s2b_employed_count_and_work_revisions_follow_every_edit() {
+        let (mut ctx, h) = city();
+        let w = work(&ctx);
+        let job = prototypes::ItemID::new("job-opening");
+        let world = &mut ctx.g.world;
+        assert_eq!(world.humans.employed(), 0);
+
+        // An edit that touches neither Work nor a hire moves no counter.
+        let (released, engaged) = (world.humans.work_released(), world.humans.work_engaged());
+        world.edit_human(h[3], |human| human.trans.pos.x += 1.0);
+        assert_eq!((world.humans.work_released(), world.humans.work_engaged()), (released, engaged));
+
+        // Gaining Work engages, and releases nobody.
+        for id in [h[0], h[1]] {
+            let w = Work::new(w.workplace, WorkKind::Worker, 0.0);
+            world.edit_human(id, |human| human.work = Some(w));
+        }
+        assert_eq!(world.humans.employed(), 2);
+        assert_eq!(world.humans.work_released(), released);
+        assert_ne!(world.humans.work_engaged(), engaged);
+
+        // A pending hire engages without employing.
+        let engaged = world.humans.work_engaged();
+        let trade = Trade {
+            buyer: TradeTarget(SoulID::Human(h[2])),
+            seller: TradeTarget(SoulID::Human(h[3])),
+            qty: 1,
+            kind: job,
+            money_delta: Money::ZERO,
+        };
+        world.edit_human(h[2], |human| human.bought.0.entry(job).or_default().push(trade));
+        assert_eq!(world.humans.employed(), 2);
+        assert_ne!(world.humans.work_engaged(), engaged);
+
+        // Losing Work releases.
+        world.edit_human(h[1], |human| human.work = None);
+        assert_eq!(world.humans.employed(), 1);
+        assert_ne!(world.humans.work_released(), released);
+
+        // Leaving the world releases and engages.
+        let (released, engaged) = (world.humans.work_released(), world.humans.work_engaged());
+        <HumanEnt as Entity>::remove(world, h[0]).unwrap();
+        assert_eq!(world.humans.employed(), 0);
+        assert_ne!(world.humans.work_released(), released);
+        assert_ne!(world.humans.work_engaged(), engaged);
+
+        // Storage edited behind the index is counted and never trusted.
+        let (released, engaged) = (world.humans.work_released(), world.humans.work_engaged());
+        world.humans[h[3]].work = Some(w);
+        assert_ne!(world.humans.work_released(), released);
+        assert_ne!(world.humans.work_engaged(), engaged);
+        assert_eq!(world.humans.employed(), 1);
+        world.reconcile_derived("test");
+        assert_eq!(world.humans.activity.employed, 1);
+        assert_eq!(world.humans.employed(), 1);
+    }
+
+    #[test]
+    fn scale_s2b_employed_count_matches_a_scan_after_a_load() {
+        let (mut ctx, h) = city();
+        let w = work(&ctx);
+        for id in &h[..3] {
+            let w = Work::new(w.workplace, WorkKind::Worker, 0.0);
+            ctx.g.world.edit_human(*id, |human| human.work = Some(w));
+        }
+        let saved = Bincode::encode(&ctx.g.world.humans).unwrap();
+        let loaded: HumanStorage = Bincode::decode(&saved).unwrap();
+        assert_eq!(loaded.employed(), 3);
+    }
 
     #[test]
     fn l1_activity_sparse_words_preserve_slot_order_after_mass_removal() {

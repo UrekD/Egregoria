@@ -2542,6 +2542,10 @@ impl SimulationDeser {
         sim.write::<ParkingManagement>()
             .restore_vehicle_claims(&sim.world);
         sim.world.reconcile_derived("after resource decode");
+        {
+            let (world, resources) = sim.world_res();
+            crate::economy::warm_walking_components(world, resources);
+        }
 
         log::info!(
             "took {}s to deserialize in total",

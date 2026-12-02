@@ -1051,11 +1051,14 @@ mod pathpark {
                     .expect("prepared lane ordinal");
                 touched.extend([road.src, road.dst]);
                 self.lanes[lane].points = patch.points;
+                self.note_walking_road(id);
             }
             for joint in touched {
+                let walking = self.walking_turns(joint);
                 self.intersections[joint].update_turns(&self.lanes, &self.roads);
                 let rules = self.junction_rules(joint).cloned();
                 self.intersections[joint].apply_turn_mask(rules.as_ref());
+                self.note_walking_turns(joint, walking);
             }
             // The prepared comparison has already verified the full movement set.
             // Translate both pieces together when two roads share a ruled junction.

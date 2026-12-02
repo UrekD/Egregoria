@@ -10,8 +10,8 @@ use crate::map::{
     LaneScoringPilot, Lot, LotID, LotKind, LotLayout, MapSubscriber, MapSubscribers, ParkingSpotID,
     ParkingSpots, PreparedBuilding, PreparedEffects, PreparedGrowableAppearance,
     PreparedTopologyEdit, ProjectFilter, ProjectKind, Road, RoadID, RoadSegmentKind, SpatialMap,
-    SpatialMapObject, TerraformKind, TerrainChunkID, UpdateType, WaterEditError, Zone, ZoneCell,
-    MAX_DECK_TILE_TESTS, ROAD_Z_OFFSET,
+    SpatialMapObject, TerraformKind, TerrainChunkID, TurnID, TurnKind, UpdateType, WaterEditError,
+    Zone, ZoneCell, MAX_DECK_TILE_TESTS, ROAD_Z_OFFSET,
 };
 use geom::OBB;
 use geom::{Intersect, PolyLine3, Shape, Vec2, Vec3, AABB};
@@ -22,7 +22,7 @@ use slotmapd::{new_key_type, HopSlotMap, Key, SlotMap};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 #[path = "construction_history.rs"]
 mod construction_history;
@@ -37,6 +37,13 @@ pub type Lanes = HopSlotMap<LaneID, Lane>;
 pub type Intersections = HopSlotMap<IntersectionID, Intersection>;
 pub type Buildings = HopSlotMap<BuildingID, Building>;
 pub type Lots = HopSlotMap<LotID, Lot>;
+
+fn walking_turn_ids(intersection: &Intersection) -> impl Iterator<Item = TurnID> + '_ {
+    intersection
+        .turns()
+        .filter(|turn| matches!(turn.kind, TurnKind::Crosswalk | TurnKind::WalkingCorner))
+        .map(|turn| turn.id)
+}
 
 pub(crate) const MAX_CONFIGURED_JUNCTIONS: usize = 1024;
 
@@ -185,12 +192,20 @@ impl PreparedSpecialBuilding {
 
 // Geometry is shared with the native renderer. A write detaches only the
 // affected store, so a published source can outlive the simulation boundary.
+// Every mutable access advances the revision, whether or not it changes anything,
+// so an unchanged revision proves the store is unchanged.
 #[derive(Clone, Default)]
-pub(crate) struct SharedGeometry<T>(Arc<T>);
+pub(crate) struct SharedGeometry<T>(Arc<T>, u64);
+
+impl<T> SharedGeometry<T> {
+    pub(crate) fn revision(&self) -> u64 {
+        self.1
+    }
+}
 
 impl<T> From<T> for SharedGeometry<T> {
     fn from(value: T) -> Self {
-        Self(Arc::new(value))
+        Self(Arc::new(value), 0)
     }
 }
 
@@ -210,8 +225,18 @@ impl<T> Deref for SharedGeometry<T> {
 
 impl<T: Clone> DerefMut for SharedGeometry<T> {
     fn deref_mut(&mut self) -> &mut T {
+        self.1 += 1;
         Arc::make_mut(&mut self.0)
     }
+}
+
+/// Coalesced changes since a walking cache last read this map. A new map or
+/// cache registers its own inbox, so previews and saves carry no edit history.
+#[derive(Default)]
+pub(crate) struct WalkingEdits {
+    pub(crate) roads: BTreeSet<RoadID>,
+    pub(crate) lanes: BTreeSet<LaneID>,
+    pub(crate) reset: bool,
 }
 
 pub struct Map {
@@ -236,6 +261,8 @@ pub struct Map {
     // Derived identity for caches whose lifetime can exceed this map's.
     pub(super) identity: u64,
     pub(crate) walking_topology_generation: u64,
+    pub(super) walking_edit_revision: u64,
+    pub(super) walking_watchers: Mutex<Vec<Weak<Mutex<WalkingEdits>>>>,
     pub(crate) driving_policy_generation: u64,
     pub(super) junction_policy_revision: u64,
     pub(super) roundabouts: BTreeSet<IntersectionID>,
@@ -431,6 +458,8 @@ impl Map {
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
                 .expect("map identities exhausted"),
             walking_topology_generation: 0,
+            walking_edit_revision: 0,
+            walking_watchers: Mutex::default(),
             service_frontages: BTreeMap::new(),
             active_service_frontages: BTreeSet::new(),
             driving_policy_generation: 0,
@@ -470,6 +499,17 @@ impl Map {
             ruins: self.ruins.clone(),
             ..Self::empty()
         }, BTreeMap::new())
+    }
+
+    /// Advances whenever the buildings are borrowed mutably; unchanged means the
+    /// buildings are unchanged. Meaningful only together with `identity`.
+    pub(crate) fn buildings_revision(&self) -> u64 {
+        self.buildings.revision()
+    }
+
+    /// Like `buildings_revision`, for the lots.
+    pub(crate) fn lots_revision(&self) -> u64 {
+        self.lots.revision()
     }
 
     pub(crate) fn identity(&self) -> u64 {
@@ -1318,7 +1358,7 @@ impl Map {
     fn remove_intersection_inner(&mut self, src: IntersectionID) {
         let inter = unwrap_ret!(self.intersections.remove(src));
         self.roundabouts.remove(&src);
-        self.lane_topology_changed();
+        self.invalidate_lane_routes();
         queue_construction_cut(
             &mut self.pending_construction_cuts,
             &self.environment,
@@ -3659,11 +3699,86 @@ impl Map {
         )
     }
 
+    /// Marks a bulk topology replacement whose individual edits were not tracked.
     pub(super) fn lane_topology_changed(&mut self) {
+        self.invalidate_lane_routes();
+        self.record_walking_edit(|edits| {
+            *edits = WalkingEdits {
+                reset: true,
+                ..WalkingEdits::default()
+            };
+        });
+    }
+
+    fn invalidate_lane_routes(&mut self) {
         self.walking_topology_generation += 1;
         self.driving_reachability.take();
         self.walking_routes.take();
         self.lane_scoring = None;
+    }
+
+    pub(crate) fn walking_edit_revision(&self) -> u64 {
+        self.walking_edit_revision
+    }
+
+    pub(crate) fn watch_walking_edits(&self) -> Arc<Mutex<WalkingEdits>> {
+        let inbox = Arc::new(Mutex::new(WalkingEdits::default()));
+        let mut watchers = self.walking_watchers.lock().unwrap();
+        watchers.retain(|watcher| watcher.strong_count() != 0);
+        watchers.push(Arc::downgrade(&inbox));
+        inbox
+    }
+
+    fn record_walking_edit(&mut self, change: impl Fn(&mut WalkingEdits)) {
+        self.walking_edit_revision += 1;
+        self.walking_watchers.get_mut().unwrap().retain(|watcher| {
+            let Some(inbox) = watcher.upgrade() else {
+                return false;
+            };
+            change(&mut inbox.lock().unwrap());
+            true
+        });
+    }
+
+    /// Records changes to the candidate geometry for door searches. Removed
+    /// walking lanes are recorded separately before their road is discarded.
+    pub(super) fn note_walking_road(&mut self, road: RoadID) {
+        if self.roads[road]
+            .lanes_iter()
+            .any(|(_, kind)| kind == LaneKind::Walking)
+        {
+            self.record_walking_edit(|edits| {
+                edits.roads.insert(road);
+            });
+        }
+    }
+
+    pub(super) fn walking_turns(&mut self, id: IntersectionID) -> Option<Vec<TurnID>> {
+        if self.walking_watchers.get_mut().unwrap().is_empty() {
+            return None;
+        }
+        Some(walking_turn_ids(&self.intersections[id]).collect())
+    }
+
+    pub(super) fn note_walking_turns(&mut self, id: IntersectionID, before: Option<Vec<TurnID>>) {
+        let Some(before) = before else {
+            return;
+        };
+        let after: Vec<_> = walking_turn_ids(&self.intersections[id]).collect();
+        if before == after {
+            return;
+        }
+        self.record_walking_edit(|edits| {
+            let removed = before
+                .iter()
+                .filter(|turn| after.binary_search(turn).is_err());
+            let added = after
+                .iter()
+                .filter(|turn| before.binary_search(turn).is_err());
+            edits
+                .lanes
+                .extend(removed.chain(added).flat_map(|edge| [edge.src, edge.dst]));
+        });
     }
 
     pub(crate) fn driving_graph_changed(&mut self) {
@@ -3672,6 +3787,7 @@ impl Map {
     }
 
     pub(super) fn refresh_junction_paths(&mut self, id: IntersectionID, update_signals: bool) {
+        let walking = self.walking_turns(id);
         self.intersections[id].update_turns(&self.lanes, &self.roads);
         if self.intersections[id].roundabout_geometry().is_some() {
             let mut work = WaterTopologyWork::new();
@@ -3699,6 +3815,7 @@ impl Map {
         } else {
             self.roundabouts.remove(&id);
         }
+        self.note_walking_turns(id, walking);
     }
 
     pub(crate) fn refresh_driving_road(&mut self, id: RoadID) {
@@ -3835,7 +3952,7 @@ impl Map {
         if !self.intersections.contains_key(id) {
             return;
         }
-        self.lane_topology_changed();
+        self.invalidate_lane_routes();
         let inter = &mut self.intersections[id];
         queue_construction_cut(
             &mut self.pending_construction_cuts,
@@ -3903,6 +4020,7 @@ impl Map {
                 oend_id.into(),
                 super::junction_support_bounds(other_end, &self.roads),
             );
+            self.note_walking_road(x);
         }
 
         for neighbor in nearby_junctions {
@@ -3988,6 +4106,9 @@ impl Map {
             if changed {
                 turns.extend([road.src, road.dst]);
             }
+            if changed || direct.contains(&road_id) {
+                self.note_walking_road(road_id);
+            }
         }
         for junction in turns {
             self.refresh_junction_paths(junction, junction == id);
@@ -4011,7 +4132,14 @@ impl Map {
     fn remove_raw_road(&mut self, road_id: RoadID) -> Option<Road> {
         let road = self.roads.remove(road_id)?;
         self.retire_land_frontage(road_id);
-        self.lane_topology_changed();
+        self.invalidate_lane_routes();
+        self.record_walking_edit(|edits| {
+            edits.lanes.extend(
+                road.lanes_iter()
+                    .filter(|&(_, kind)| kind == LaneKind::Walking)
+                    .map(|(lane, _)| lane),
+            );
+        });
 
         self.spatial_map.remove(road_id);
         self.electricity.remove_object(road_id);
@@ -4455,7 +4583,8 @@ impl Map {
         for (id, _) in self.roads[rid].lanes_iter() {
             self.lanes.record_inserted(id);
         }
-        self.lane_topology_changed();
+        self.invalidate_lane_routes();
+        self.note_walking_road(rid);
 
         self.electricity.add_object(rid);
         if !pattern.is_walking_path() {
@@ -4814,7 +4943,18 @@ impl Map {
         None
     }
 
+    pub(crate) const NEAREST_LANE_RINGS: [f32; 2] = [20.0, 100.0];
+
     pub fn nearest_lane(&self, p: Vec3, kind: LaneKind, cutoff: Option<f32>) -> Option<LaneID> {
+        self.nearest_lane_with_ring(p, kind, cutoff).0
+    }
+
+    pub(crate) fn nearest_lane_with_ring(
+        &self,
+        p: Vec3,
+        kind: LaneKind,
+        cutoff: Option<f32>,
+    ) -> (Option<LaneID>, usize) {
         let tryfind = |radius| {
             self.spatial_map()
                 .query_around(p.xy(), radius, ProjectFilter::ROAD)
@@ -4834,22 +4974,22 @@ impl Map {
         };
 
         if let Some(cutoff) = cutoff {
-            return tryfind(cutoff).map(|v| v.id);
+            return (tryfind(cutoff).map(|v| v.id), 0);
         }
 
-        if let Some(lane) = tryfind(20.0) {
-            return Some(lane.id);
+        for (ring, radius) in Self::NEAREST_LANE_RINGS.into_iter().enumerate() {
+            if let Some(lane) = tryfind(radius) {
+                return (Some(lane.id), ring);
+            }
         }
 
-        if let Some(lane) = tryfind(100.0) {
-            return Some(lane.id);
-        }
-
-        self.lanes
+        let lane = self
+            .lanes
             .iter()
             .filter(|(_, x)| x.kind == kind)
             .min_by_key(|(id, lane)| (OrderedFloat(lane.points.project_dist2(p)), *id))
-            .map(|(id, _)| id)
+            .map(|(id, _)| id);
+        (lane, Self::NEAREST_LANE_RINGS.len())
     }
 
     pub(crate) fn apron_spots(&self, lane: LaneID) -> impl Iterator<Item = ParkingSpotID> + '_ {

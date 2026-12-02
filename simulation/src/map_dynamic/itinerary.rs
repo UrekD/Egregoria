@@ -2142,7 +2142,7 @@ fn update_itineraries<const DRIVEWAYS: bool>(
     let mut junction_frame = if map.has_junction_controller() {
         world.reconcile_derived("junction admission");
         let mut grid = resources.write::<TransportGrid>();
-        grid.refresh_admission_colliders(world);
+        grid.refresh_admission_collider_changes(world);
         let incidents = (fleet.has_outbound()
             && resources.read::<crate::souls::events::FireScenarioRules>().emergency_junction_preference)
             .then(|| resources.read::<crate::souls::events::ServiceIncidents>());

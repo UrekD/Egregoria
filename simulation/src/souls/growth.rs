@@ -14,6 +14,7 @@ use crate::map_dynamic::{BuildingInfos, EnvGrid};
 use crate::souls::{lifecycle, residence};
 use crate::{GrowablePlan, Simulation};
 use common::FastMap;
+use std::collections::hash_map::Entry;
 use geom::{Vec2, OBB};
 use ordered_float::OrderedFloat;
 use prototypes::{
@@ -35,6 +36,24 @@ pub(crate) struct GrowthCache {
     center_index: Vec<(BuildingID, Vec2)>,
     forms: FastMap<LotID, CachedForm>,
     candidates: Vec<GrowthCandidate>,
+    /// `(map identity, buildings revision)` at which `buildings` and `center_index`
+    /// were last seen to hold the buildings of the map.
+    index_checked: Option<(u64, u64)>,
+    warm: GrowthWarm,
+    /// Forms built by the warm-up and by the pass, for tests.
+    #[cfg(test)]
+    pub(crate) warmed_forms: u64,
+    #[cfg(test)]
+    pub(crate) cold_forms: u64,
+}
+
+/// The lots still to be looked at ahead of the next growth pass.
+#[derive(Default)]
+struct GrowthWarm {
+    /// `(map identity, lots revision, zone generation)` the list was made at.
+    listed: Option<(u64, u64, u64)>,
+    /// In reverse order, so that the next lot is the last.
+    pending: Vec<LotID>,
 }
 
 impl GrowthCache {
@@ -44,7 +63,31 @@ impl GrowthCache {
             self.zones.clear();
             self.distances.clear();
             self.forms.clear();
+            self.index_checked = None;
+            self.warm = GrowthWarm::default();
         }
+    }
+
+    /// Drops the zone votes of lots when the zones were painted since.
+    fn sync_zones(&mut self, zones: &ZoneGrid) {
+        if self.zone_generation != zones.generation() {
+            self.zone_generation = zones.generation();
+            self.zones.clear();
+        }
+    }
+
+    /// Makes `buildings`, `center_index` and `distances` those of the map's buildings.
+    fn sync_building_index(&mut self, map: &Map) {
+        let building_centers = || map.buildings().iter().map(|(id, b)| (id, b.obb.center()));
+        if !building_centers().eq(self.buildings.iter().copied()) {
+            self.buildings.clear();
+            self.buildings.extend(building_centers());
+            self.center_index.clear();
+            self.center_index.extend(building_centers());
+            index_building_centers(&mut self.center_index, 0);
+            self.distances.clear();
+        }
+        self.index_checked = Some((map.identity(), map.buildings_revision()));
     }
 }
 
@@ -58,6 +101,22 @@ struct CachedForm {
 }
 
 impl CachedForm {
+    fn for_site(
+        entry: Entry<'_, LotID, Self>,
+        map: &Map,
+        site: GrowableSite,
+        profile: GrowableMassing,
+        revision: (u64, u64, u64),
+    ) -> (Result<GrowableFormFit, GrowableLotError>, bool) {
+        match entry {
+            Entry::Occupied(mut form) => form.get_mut().check(map, site, profile, revision),
+            Entry::Vacant(form) => (
+                form.insert(Self::new(map, site, profile, revision)).fit,
+                true,
+            ),
+        }
+    }
+
     fn new(
         map: &Map,
         site: GrowableSite,
@@ -80,9 +139,11 @@ impl CachedForm {
         site: GrowableSite,
         profile: GrowableMassing,
         revision: (u64, u64, u64),
-    ) -> Result<GrowableFormFit, GrowableLotError> {
+    ) -> (Result<GrowableFormFit, GrowableLotError>, bool) {
+        let mut rebuilt = false;
         if (self.zone, self.frontage, self.style) != (site.zone, site.frontage, profile.style) {
             *self = Self::new(map, site, profile, revision);
+            rebuilt = true;
         } else if self.revision != revision {
             self.revision = revision;
             let nodes = growable_shell::grade_nodes(map.environment(), site.shape);
@@ -91,9 +152,10 @@ impl CachedForm {
                 self.nodes
                     .extend(growable_shell::grade_nodes(map.environment(), site.shape));
                 self.fit = initial_form(map, site, profile, 0);
+                rebuilt = true;
             }
         }
-        self.fit
+        (self.fit, rebuilt)
     }
 }
 
@@ -111,6 +173,7 @@ pub(crate) const fn due(tick: u64) -> bool {
 pub fn growth_update(sim: &mut Simulation) {
     let tick = periodic_tick(&sim.read::<Budget>(), Tick(sim.get_tick()));
     if !due(tick) {
+        warm_growth_caches(sim);
         return;
     }
     profiling::scope!("souls::growth_pass");
@@ -166,10 +229,7 @@ pub fn growth_update(sim: &mut Simulation) {
         let zones = resources.read::<ZoneGrid>();
         let mut cache = resources.write::<GrowthCache>();
         cache.bind_map(&map);
-        if cache.zone_generation != zones.generation() {
-            cache.zone_generation = zones.generation();
-            cache.zones.clear();
-        }
+        cache.sync_zones(&zones);
         // A lot's shape is immutable for its ID, even when frontage changes.
         cache.zones.retain(|&id, _| map.get(id).is_some());
         cache.distances.retain(|&id, _| map.get(id).is_some());
@@ -190,6 +250,99 @@ pub fn growth_update(sim: &mut Simulation) {
     sim.write::<GrowthCache>().zoned_lots = zoned_lots;
 }
 
+/// Lots looked at per tick ahead of a growth pass, besides the cached ones.
+const WARM_LOTS_PER_TICK: usize = 32;
+/// Lots looked at per tick, cached or not.
+const WARM_VISITS_PER_TICK: usize = 2048;
+/// A map with more lots than `WARM_LOTS_PER_TICK` times this gets more per tick.
+const WARM_PASS_TICKS: usize = 256;
+
+/// Fills the caches the growth pass reads, a few lots per tick, so that the
+/// pass finds them filled instead of building them for every lot at once. The
+/// pass checks every cached value against the lot and the map when it uses it,
+/// and builds what is missing, so what is filled here changes nothing it decides.
+fn warm_growth_caches(sim: &Simulation) {
+    let resources = &sim.resources;
+    let map = resources.read::<Map>();
+    let zones = resources.read::<ZoneGrid>();
+    if zones.cells().is_empty() {
+        return;
+    }
+    let mut cache = resources.write::<GrowthCache>();
+    cache.bind_map(&map);
+    cache.sync_zones(&zones);
+    if cache.index_checked != Some((map.identity(), map.buildings_revision())) {
+        cache.sync_building_index(&map);
+    }
+    let listed = (map.identity(), map.lots_revision(), zones.generation());
+    if cache.warm.listed != Some(listed) {
+        cache.warm.listed = Some(listed);
+        cache.warm.pending.clear();
+        cache.warm.pending.extend(map.lots().keys());
+        cache.warm.pending.reverse();
+    }
+    if cache.warm.pending.is_empty() {
+        return;
+    }
+    let budget = WARM_LOTS_PER_TICK.max(map.lots().len().div_ceil(WARM_PASS_TICKS));
+    let revision = growable_shell::grade_revision(&map);
+    let GrowthCache {
+        zones: lot_zones,
+        forms,
+        distances,
+        center_index,
+        warm,
+        #[cfg(test)]
+        warmed_forms,
+        ..
+    } = &mut *cache;
+    let (mut built, mut visited) = (0, 0);
+    while built < budget && visited < WARM_VISITS_PER_TICK {
+        let Some(id) = warm.pending.pop() else {
+            break;
+        };
+        visited += 1;
+        let Some(lot) = map.get(id) else {
+            continue;
+        };
+        let voted = lot_zones.contains_key(&id);
+        let Some(cell) = *lot_zones
+            .entry(id)
+            .or_insert_with(|| zones.lot_zone(&lot.shape))
+        else {
+            built += usize::from(!voted);
+            continue;
+        };
+        built += usize::from(!voted);
+        let form = forms.entry(id);
+        let needs_form = match &form {
+            Entry::Vacant(_) => true,
+            Entry::Occupied(form) => (form.get().zone, form.get().frontage) != (cell, lot.parent),
+        };
+        if needs_form {
+            if let Ok(site) = check_site(&map, lot, cell) {
+                if let Some(profile) = site.profile {
+                    let (_, rebuilt) = CachedForm::for_site(form, &map, site, profile, revision);
+                    built += usize::from(rebuilt);
+                    #[cfg(test)]
+                    {
+                        *warmed_forms += u64::from(rebuilt);
+                    }
+                }
+            }
+        }
+        if let Entry::Vacant(distance) = distances.entry(id) {
+            distance.insert(OrderedFloat(nearest_building_distance(
+                center_index,
+                lot.shape.center(),
+                0,
+                f32::INFINITY,
+            )));
+            built += 1;
+        }
+    }
+}
+
 fn grow_zoned_lots(
     sim: &mut Simulation,
     cursor: u8,
@@ -200,21 +353,15 @@ fn grow_zoned_lots(
         let map = sim.map();
         let mut cache = sim.write::<GrowthCache>();
         cache.bind_map(&map);
-        let building_centers = || map.buildings().iter().map(|(id, b)| (id, b.obb.center()));
-        if !building_centers().eq(cache.buildings.iter().copied()) {
-            cache.buildings.clear();
-            cache.buildings.extend(building_centers());
-            cache.center_index.clear();
-            cache.center_index.extend(building_centers());
-            index_building_centers(&mut cache.center_index, 0);
-            cache.distances.clear();
-        }
+        cache.sync_building_index(&map);
         let revision = growable_shell::grade_revision(&map);
         let GrowthCache {
             distances,
             center_index,
             candidates,
             forms,
+            #[cfg(test)]
+            cold_forms,
             ..
         } = &mut *cache;
         forms.retain(|&id, _| map.get(id).is_some());
@@ -233,10 +380,13 @@ fn grow_zoned_lots(
                 continue;
             };
             if let Some(profile) = site.profile {
-                let form = forms
-                    .entry(id)
-                    .or_insert_with(|| CachedForm::new(&map, site, profile, revision));
-                if form.check(&map, site, profile, revision).is_err() {
+                let (fit, _rebuilt) =
+                    CachedForm::for_site(forms.entry(id), &map, site, profile, revision);
+                #[cfg(test)]
+                {
+                    *cold_forms += u64::from(_rebuilt);
+                }
+                if fit.is_err() {
                     continue;
                 }
             }
@@ -921,7 +1071,7 @@ mod tests {
             let map = test.g.map();
             let next_revision = growable_shell::grade_revision(&map);
             assert_ne!(next_revision, revision);
-            assert!(cached.check(&map, site, profile, next_revision).is_err());
+            assert!(cached.check(&map, site, profile, next_revision).0.is_err());
             assert_eq!(cached.revision, next_revision);
         }
 
@@ -931,7 +1081,7 @@ mod tests {
             map.environment_mut_for_test()
                 .terrain_apply(site.shape.bbox().expand(32.0), |_| -1.0);
             let next_revision = growable_shell::grade_revision(&map);
-            assert!(cached.check(&map, site, profile, next_revision).is_ok());
+            assert!(cached.check(&map, site, profile, next_revision).0.is_ok());
         }
     }
 
@@ -1265,6 +1415,100 @@ mod tests {
             });
         }
         sim.world.companies[company].workers.0 = workers;
+    }
+
+    /// A street with zones painted, demand sampled and a growth pass due; `ahead`
+    /// says how the ticks before the pass are spent, and `edit` what happens to the
+    /// city between them.
+    fn growth_after(warm_ticks: u64, edit: impl Fn(&mut TestCtx)) -> (TestCtx, u64, u64) {
+        let mut test = street();
+        let zone = ZoneCell {
+            kind: ZoneKind::Residential,
+            density: Density::High,
+        };
+        paint_growth_area(&test.g, zone);
+        for tick in 1..=warm_ticks {
+            test.g.write::<GameTime>().tick.0 = tick;
+            growth_update(&mut test.g);
+        }
+        // Zones painted and the city edited after the lots were looked at.
+        test.g
+            .write::<ZoneGrid>()
+            .paint_on_map(
+                &test.g.map(),
+                &OBB::new(vec2(180.0, 100.0), Vec2::X, 120.0, 180.0),
+                Some(ZoneKind::Commercial),
+                Density::High,
+            )
+            .unwrap();
+        for tick in warm_ticks + 1..=2 * warm_ticks {
+            test.g.write::<GameTime>().tick.0 = tick;
+            growth_update(&mut test.g);
+        }
+        edit(&mut test);
+        for tick in 2 * warm_ticks + 1..=3 * warm_ticks {
+            test.g.write::<GameTime>().tick.0 = tick;
+            growth_update(&mut test.g);
+        }
+        test.g.write::<GameTime>().tick.0 = GROWTH_INTERVAL - 1;
+        let (world, resources) = test.g.world_res();
+        crate::economy::demand_update(world, resources);
+        residential_demand(&test.g, 40.0);
+        test.g.write::<ZoneDemand>().values.insert(ZoneKind::Commercial, 40.0);
+        let (warmed, before) = {
+            let cache = test.g.read::<GrowthCache>();
+            (cache.warmed_forms, cache.cold_forms)
+        };
+        test.g.write::<GameTime>().tick.0 = GROWTH_INTERVAL;
+        growth_update(&mut test.g);
+        let built_by_the_pass = test.g.read::<GrowthCache>().cold_forms - before;
+        (test, warmed, built_by_the_pass)
+    }
+
+    #[test]
+    fn scale_s2b_warm_growth_caches_leave_the_pass_with_nothing_to_build_and_decide_the_same() {
+        let edits: [(&str, fn(&mut TestCtx)); 3] = [
+            ("nothing", |_| {}),
+            ("a house between the warm-up and the pass", |test| {
+                test.build_house_near(vec2(250.0, 125.0));
+            }),
+            ("a second street", |test| {
+                test.build_roads(&[vec3(100.0, 300.0, 0.0), vec3(400.0, 300.0, 0.0)]);
+            }),
+        ];
+        for (name, edit) in edits {
+            let (cold, cold_warmed, cold_built) = growth_after(0, edit);
+            let (warm, warmed, warm_built) = growth_after(40, edit);
+            assert_eq!(cold_warmed, 0, "{name}: no warm-up, no warmed forms");
+            assert!(cold_built > 0, "{name}: the pass builds the forms itself");
+            assert!(warmed > 0, "{name}: the warm-up builds forms");
+            assert!(
+                warm_built < cold_built,
+                "{name}: the pass built {warm_built} of the {cold_built} forms"
+            );
+            assert!(
+                warm.g.map().buildings().len() > 0,
+                "{name}: the pass grew nothing, so it decided nothing"
+            );
+            assert_eq!(
+                cold.g.hashes(),
+                warm.g.hashes(),
+                "{name}: the warm-up changed what the pass decided"
+            );
+        }
+    }
+
+    #[test]
+    fn scale_s2c_repaint_refreshes_warmed_forms_before_the_growth_pass() {
+        let (cold, _, cold_built) = growth_after(0, |_| {});
+        let (test, warmed, built_by_the_pass) = growth_after(40, |_| {});
+        let lots = test.g.map().lots().len();
+        assert!(cold_built > 0 && warmed > 0 && lots > 0);
+        assert_eq!(cold.g.hashes(), test.g.hashes());
+        assert_eq!(
+            built_by_the_pass, 0,
+            "rebuilt forms on a street with {lots} lots"
+        );
     }
 
     #[test]
