@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
-use common::saveload::{Bincode, Encoder};
-use simulation::{SaveLoadError, Simulation, SlotId, World};
+use common::saveload::{Bincode, CompressedBincode, Encoder};
+use simulation::{SaveLoadError, Simulation, SlotId, SnapshotKind, World};
 use std::fs;
 
 struct TestAllocator;
@@ -123,6 +123,39 @@ fn p9b_dispatch_decode_is_bounded_against_the_parent_allocation_ceiling() {
         current_resources.insert(name.into(), old);
         bytes
     });
+    let zip = root.join("decode.zip");
+    let sample = |read: &dyn Fn() -> Result<(), SaveLoadError>| {
+        ALLOCATIONS.set(Some(AllocationSample::default()));
+        let result = read();
+        let peak = ALLOCATIONS.replace(None).unwrap().peak;
+        (result, peak)
+    };
+    for (index, magic) in [*b"\xffEGREGORIA\0\x01", *b"\xffEGREGORIA\0\x02"]
+        .into_iter()
+        .enumerate()
+    {
+        let header = Bincode::encode(&(magic, 8 * 1024 * 1024u64)).unwrap();
+        fs::write(&path, &header).unwrap();
+        for (result, peak) in [
+            sample(&|| Simulation::read_slot_snapshot_header(&path, SnapshotKind::Bc).map(|_| ())),
+            sample(&|| Simulation::load_from_slot(&root, &id).map(|_| ())),
+        ] {
+            assert!(matches!(result, Err(SaveLoadError::Corrupt { .. })));
+            assert!(peak <= ceiling * header.len(), "bounded decoding of save headers: {peak}");
+            eprintln!("bounded decoding of save headers v{} used {peak} peak bytes", index + 1);
+        }
+        let compressed = CompressedBincode::encode(&(magic, 8 * 1024 * 1024u64)).unwrap();
+        fs::write(&zip, &compressed).unwrap();
+        assert!(matches!(
+            Simulation::read_slot_snapshot_header(&zip, SnapshotKind::Zip),
+            Err(SaveLoadError::Corrupt { .. })
+        ));
+        assert!(matches!(
+            Simulation::load_from_slot(&root, &id),
+            Err(SaveLoadError::Corrupt { .. })
+        ));
+        fs::remove_file(&zip).unwrap();
+    }
     for (name, bytes) in [
         ("resource_count", missing_resource.as_slice()),
         ("resource_bytes", incomplete_resource.as_slice()),

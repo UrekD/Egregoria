@@ -1,21 +1,23 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::ops::Bound::{Excluded, Included};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use common::saveload::{Bincode, DecodeLimits, Encoder};
 use prototypes::{Tick, TICKS_PER_MINUTE};
-use serde::de::{Error, MapAccess, Visitor};
+use serde::de::{DeserializeSeed, Error, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use slotmapd::Key;
 
-use crate::map::{Building, BuildingID, Map};
+use crate::map::{Building, BuildingID};
+use crate::souls::events::elapsed_tick;
 use crate::souls::lifecycle::ClosureSweeps;
 use crate::{HumanID, PopulationScale, Simulation};
 
 pub const SITES_PER_TICK: usize = 256;
 pub const PERSON_ROLLS_PER_TICK: usize = 1024;
 const MINUTES_PER_HOUR: u64 = 60;
+const ELAPSED_CLOCK: u8 = 1;
 const ONE: u128 = 1 << 64;
 const HEALTH_ONSET: u64 = 0x6845_414c_5448_4f4e;
 const HEALTH_PICK: u64 = 0x6845_414c_5448_504b;
@@ -32,9 +34,6 @@ pub struct PoliceFleet;
 #[derive(Default)]
 pub struct ServiceDemand {
     state: Arc<Mutex<State>>,
-    // The disabled resource has a canonical empty encoding. This clock supplies
-    // the initial lower bound when a later service first enables the walker.
-    origin: Tick,
 }
 
 /// The map holds a weak observing handle. The cohort and its clock belong to
@@ -44,12 +43,14 @@ pub(crate) struct SiteObserver(Weak<Mutex<State>>);
 
 impl SiteObserver {
     pub(crate) fn inserted(&self, building: &Building) {
-        if let Some(state) = self.0.upgrade() {
-            if is_cohort_member(building) {
-                let mut state = state.lock().unwrap();
-                if state.cohorts.insert(cohort_key(building.id)) {
-                    let now = state.now;
-                    state.saved.inserted.insert(building.id, now);
+        if let Some(state) = self.0.upgrade().filter(|_| is_cohort_member(building)) {
+            let mut state = state.lock().unwrap();
+            let key = cohort_key(building.id);
+            if state.cohorts.insert(key) && state.saved.origin.is_some() {
+                let now = state.now;
+                state.saved.inserted.insert(building.id, now);
+                if state.saved.owes_in_current_bucket(key) {
+                    state.unstarted += 1;
                 }
             }
         }
@@ -58,7 +59,13 @@ impl SiteObserver {
     pub(crate) fn removed(&self, site: BuildingID) {
         if let Some(state) = self.0.upgrade() {
             let mut state = state.lock().unwrap();
-            state.cohorts.remove(&cohort_key(site));
+            let key = cohort_key(site);
+            if state.cohorts.remove(key)
+                && state.saved.origin.is_some()
+                && state.saved.owes_in_current_bucket(key)
+            {
+                state.unstarted -= 1;
+            }
             state.saved.inserted.remove(&site);
             if state.saved.active.is_some_and(|visit| visit.site == site) {
                 state.saved.active = None;
@@ -70,11 +77,13 @@ impl SiteObserver {
 #[derive(Default)]
 struct State {
     saved: DemandSnapshot,
-    cohorts: BTreeSet<CohortKey>,
+    cohorts: Cohorts,
+    unstarted: usize,
+    injury_sites: BTreeMap<HumanID, BuildingID>,
     now: Tick,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct DemandSnapshot {
     origin: Option<Tick>,
     next_minute: u64,
@@ -88,10 +97,157 @@ struct DemandSnapshot {
     injury_skipped: u64,
 }
 
-#[derive(Serialize, Deserialize)]
+impl DemandSnapshot {
+    fn owes_in_current_bucket(&self, (bucket, site): CohortKey) -> bool {
+        u64::from(bucket) == self.next_minute % MINUTES_PER_HOUR && Some(site) > self.after
+    }
+
+    fn skip_injuries(&mut self, count: usize) {
+        self.injury_skipped = self.injury_skipped.saturating_add(count as u64);
+    }
+
+    fn encode(&self, output: &mut impl io::Write) -> io::Result<()> {
+        Bincode::encode_writer(self, &mut *output)?;
+        if self.origin.is_some() {
+            Bincode::encode_writer(&ELAPSED_CLOCK, output)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Serialize)]
 struct Injuries {
     hour: u64,
-    people: VecDeque<HumanID>,
+    people: BTreeSet<HumanID>,
+}
+
+// Restore supplies compact ordered chunks during the existing prototype
+// validation pass. Keep them queryable until maintenance incorporates them
+// into the mutable index so even the first tick after restore sees all sites.
+struct Cohorts {
+    ready: BTreeSet<CohortKey>,
+    pending: BTreeMap<CohortKey, Vec<BuildingID>>,
+    counts: [usize; MINUTES_PER_HOUR as usize],
+}
+
+impl Default for Cohorts {
+    fn default() -> Self {
+        Self {
+            ready: BTreeSet::new(),
+            pending: BTreeMap::new(),
+            counts: [0; MINUTES_PER_HOUR as usize],
+        }
+    }
+}
+
+impl Cohorts {
+    fn insert(&mut self, key: CohortKey) -> bool {
+        if self
+            .pending_chunk(key)
+            .is_some_and(|(_, sites)| sites.binary_search(&key.1).is_ok())
+            || !self.ready.insert(key)
+        {
+            return false;
+        }
+        self.counts[usize::from(key.0)] += 1;
+        true
+    }
+
+    fn pending_chunk(&self, key: CohortKey) -> Option<(&CohortKey, &Vec<BuildingID>)> {
+        self.pending
+            .range(key..)
+            .next()
+            .filter(|(end, _)| end.0 == key.0)
+    }
+
+    fn remove(&mut self, key: CohortKey) -> bool {
+        if !self.ready.remove(&key) {
+            let Some((&end, sites)) = self.pending_chunk(key) else {
+                return false;
+            };
+            let Ok(index) = sites.binary_search(&key.1) else {
+                return false;
+            };
+            let mut sites = self.pending.remove(&end).unwrap();
+            sites.remove(index);
+            if let Some(&last) = sites.last() {
+                self.pending.insert((key.0, last), sites);
+            }
+        }
+        self.counts[usize::from(key.0)] -= 1;
+        true
+    }
+
+    fn next(&self, bucket: u8, after: Option<BuildingID>) -> Option<BuildingID> {
+        let sentinel = BuildingID::from(slotmapd::KeyData::from_ffi(0));
+        let start = after.map_or(Included((bucket, sentinel)), |id| Excluded((bucket, id)));
+        let end = Excluded((bucket + 1, sentinel));
+        let ready = self.ready.range((start, end)).next().map(|&(_, site)| site);
+        let pending = self
+            .pending
+            .range((start, end))
+            .next()
+            .map(|(_, sites)| sites[sites.partition_point(|&site| Some(site) <= after)]);
+        ready.into_iter().chain(pending).min()
+    }
+
+    fn rebuild(&mut self) {
+        let mut left = SITES_PER_TICK;
+        while left > 0 {
+            let Some((end, mut sites)) = self.pending.pop_first() else {
+                break;
+            };
+            let take = left.min(sites.len());
+            self.ready
+                .extend(sites.drain(..take).map(|site| (end.0, site)));
+            left -= take;
+            if !sites.is_empty() {
+                self.pending.insert(end, sites);
+            }
+        }
+    }
+}
+
+pub(crate) struct RestoredSites<'a> {
+    state: MutexGuard<'a, State>,
+    chunks: [Vec<BuildingID>; MINUTES_PER_HOUR as usize],
+}
+
+impl RestoredSites<'_> {
+    pub(crate) fn push(&mut self, building: &Building) {
+        if !is_cohort_member(building) {
+            return;
+        }
+        let key = cohort_key(building.id);
+        let bucket = usize::from(key.0);
+        let sites = &mut self.chunks[bucket];
+        // HopSlotMap iterates by slot, the first ordering field of BuildingID.
+        debug_assert!(sites.last().is_none_or(|&last| last < key.1));
+        sites.push(key.1);
+        self.state.cohorts.counts[bucket] += 1;
+        if self.state.saved.owes_in_current_bucket(key) {
+            self.state.unstarted += 1;
+        }
+        if sites.len() == SITES_PER_TICK {
+            self.flush(bucket);
+        }
+    }
+
+    fn flush(&mut self, bucket: usize) {
+        let sites = &mut self.chunks[bucket];
+        if let Some(&last) = sites.last() {
+            self.state
+                .cohorts
+                .pending
+                .insert((bucket as u8, last), std::mem::take(sites));
+        }
+    }
+
+    pub(crate) fn finish(mut self) {
+        for bucket in 0..self.chunks.len() {
+            self.flush(bucket);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,46 +279,123 @@ impl PersonBudget {
 }
 
 impl ServiceDemand {
-    pub(crate) fn set_origin(&mut self, now: Tick) {
-        self.origin = now;
+    pub(crate) fn observe_map(&self, sim: &Simulation) {
+        sim.map_mut().service_site_observer = SiteObserver(Arc::downgrade(&self.state));
     }
 
-    /// Starts this resource at the current clock. Call this only once, when a
-    /// service domain begins consuming visits.
+    pub(crate) fn restored_sites(&self) -> RestoredSites<'_> {
+        RestoredSites {
+            state: self.state.lock().unwrap(),
+            chunks: std::array::from_fn(|_| Vec::new()),
+        }
+    }
+
+    /// Start demand when a service domain is ready to consume visits.
     pub fn enable(sim: &Simulation) {
-        let now = Tick(sim.get_tick());
+        let now = elapsed_tick(sim);
         let demand = sim.read::<Self>();
-        let mut map = sim.map_mut();
+        let mut state = demand.state.lock().unwrap();
+        if state.saved.origin.is_none() {
+            state.now = now;
+            state.saved.origin = Some(now);
+            state.start_minute(now.0 / TICKS_PER_MINUTE + 1);
+        }
+    }
+
+    pub(crate) fn advance_clock(sim: &Simulation) {
+        let demand = sim.read::<Self>();
         let mut state = demand.state.lock().unwrap();
         if state.saved.origin.is_some() {
-            return;
-        }
-        let origin = now.max(demand.origin);
-        state.now = now;
-        state.saved.origin = Some(origin);
-        state.saved.next_minute = origin.0 / TICKS_PER_MINUTE + 1;
-        state.rebuild(&map);
-        map.service_site_observer = SiteObserver(Arc::downgrade(&demand.state));
-    }
-
-    pub(crate) fn advance_clock(sim: &Simulation, now: Tick) {
-        let demand = sim.read::<Self>();
-        if Arc::weak_count(&demand.state) != 0 {
-            demand.state.lock().unwrap().now = now;
+            state.now = elapsed_tick(sim);
+            let minute = state.now.0 / TICKS_PER_MINUTE;
+            state.expire(minute.saturating_sub(MINUTES_PER_HOUR - 1));
+            state.cohorts.rebuild();
         }
     }
 
-    pub(crate) fn encode(&self, output: &mut impl io::Write) -> io::Result<()> {
-        Bincode::encode_writer(&self.state.lock().unwrap().saved, output)
+    pub(crate) fn encode(&self, sim: &Simulation, output: &mut impl io::Write) -> io::Result<()> {
+        let state = self.state.lock().unwrap();
+        let needs_cleanup = state
+            .saved
+            .active
+            .is_some_and(|visit| visit.person_position > sim.world.humans.len())
+            || state.saved.injuries.iter().any(|(&site, batch)| {
+                !known_site(sim, site)
+                    || batch
+                        .people
+                        .iter()
+                        .any(|&person| !sim.world.humans.contains_key(person))
+            });
+        if !needs_cleanup {
+            return state.saved.encode(output);
+        }
+        // A save boundary can fall immediately after an entity or a closure
+        // has been removed. Encode the surviving queue without changing the city.
+        let mut saved = state.saved.clone();
+        let mut skipped = 0;
+        saved.injuries.retain(|&site, batch| {
+            let queued = batch.people.len();
+            if known_site(sim, site) {
+                batch
+                    .people
+                    .retain(|&person| sim.world.humans.contains_key(person));
+            } else {
+                batch.people.clear();
+            }
+            skipped += queued - batch.people.len();
+            !batch.people.is_empty()
+        });
+        saved.skip_injuries(skipped);
+        if let Some(visit) = &mut saved.active {
+            visit.person_position = visit.person_position.min(sim.world.humans.len());
+        }
+        saved.encode(output)
     }
 
-    pub(crate) fn decode(bytes: &[u8], sim: &Simulation) -> io::Result<Self> {
-        let saved: DemandSnapshot = Bincode::decode_bounded(bytes)?;
-        let now = Tick(sim.get_tick());
-        let mut map = sim.map_mut();
-        let sweeps = sim.read::<ClosureSweeps>();
-        let known_site = |site| map.get(site).is_some() || sweeps.pending_site(site);
+    pub(crate) fn decode(mut bytes: &[u8], sim: &Simulation) -> io::Result<Self> {
+        let mut saved: DemandSnapshot = Bincode::decode_bounded_prefix(&mut bytes)?;
+        let now = elapsed_tick(sim);
         let invalid = |reason| io::Error::new(io::ErrorKind::InvalidData, reason);
+        if saved.origin.is_some() && bytes.is_empty() {
+            // The unreleased walker used calendar dates. Preserve injury work
+            // and restart hourly demand at the load boundary if dates changed.
+            let wall = sim.get_tick();
+            let rebase = |tick: Tick| Tick(now.0.saturating_sub(wall.saturating_sub(tick.0)));
+            if wall.abs_diff(now.0) > 1 || saved.next_minute > now.0 / TICKS_PER_MINUTE + 1 {
+                saved.origin = Some(now);
+                saved.next_minute = now.0 / TICKS_PER_MINUTE + 1;
+                saved.after = None;
+                saved.active = None;
+            } else {
+                let before_bucket = Tick(
+                    saved
+                        .next_minute
+                        .saturating_mul(TICKS_PER_MINUTE)
+                        .saturating_sub(1),
+                );
+                saved.origin = saved.origin.map(|tick| rebase(tick).min(before_bucket));
+                if let Some(visit) = &mut saved.active {
+                    visit.accrued_from = rebase(visit.accrued_from);
+                }
+            }
+            for tick in saved.inserted.values_mut() {
+                *tick = rebase(*tick);
+            }
+            for batch in saved.injuries.values_mut() {
+                if batch.hour > now.0 / TICKS_PER_MINUTE / MINUTES_PER_HOUR {
+                    let tick = Tick(
+                        batch
+                            .hour
+                            .saturating_mul(MINUTES_PER_HOUR * TICKS_PER_MINUTE),
+                    );
+                    batch.hour = rebase(tick).0 / TICKS_PER_MINUTE / MINUTES_PER_HOUR;
+                }
+            }
+        } else if (saved.origin.is_some() && bytes != [ELAPSED_CLOCK])
+            || (saved.origin.is_none() && !bytes.is_empty())
+        {
+            return Err(invalid("invalid service demand clock encoding"));
+        }
         match saved.origin {
             None if saved.next_minute != 0
                 || saved.after.is_some()
@@ -189,60 +422,102 @@ impl ServiceDemand {
             visit.minute != saved.next_minute
                 || saved.after != Some(visit.site)
                 || visit.accrued_from > now
-                || !known_site(visit.site)
+                || visit.person_position > sim.world.humans.len()
+                || !sim.map().get(visit.site).is_some_and(is_cohort_member)
         }) || saved
             .inserted
             .iter()
-            .any(|(&site, &at)| !known_site(site) || at > now)
+            .any(|(&site, &at)| !known_site(sim, site) || at > now)
         {
             return Err(invalid("invalid service demand cursor or site"));
         }
+        let mut injury_sites = BTreeMap::new();
         for (&site, batch) in &saved.injuries {
-            if !known_site(site)
+            if !known_site(sim, site)
                 || batch.hour > now.0 / TICKS_PER_MINUTE / MINUTES_PER_HOUR
                 || batch.people.is_empty()
-                || batch
-                    .people
-                    .iter()
-                    .any(|&person| !sim.world.humans.contains_key(person))
-                || batch
-                    .people
-                    .iter()
-                    .zip(batch.people.iter().skip(1))
-                    .any(|(a, b)| a >= b)
+                || batch.people.iter().any(|&person| {
+                    !sim.world.humans.contains_key(person)
+                        || injury_sites.insert(person, site).is_some()
+                })
             {
                 return Err(invalid("invalid service injury batch"));
             }
         }
-        let mut state = State {
-            saved,
-            now,
-            ..State::default()
-        };
-        let enabled = state.saved.origin.is_some();
-        if enabled {
-            state.rebuild(&map);
-        }
-        let state = Arc::new(Mutex::new(state));
-        if enabled {
-            map.service_site_observer = SiteObserver(Arc::downgrade(&state));
-        }
-        Ok(Self { state, origin: now })
+        Ok(Self {
+            state: Arc::new(Mutex::new(State {
+                saved,
+                now,
+                injury_sites,
+                ..State::default()
+            })),
+        })
     }
 
-    /// Queue the distinct people present at collapse. The caller collects them
-    /// on the loss tick; processing can resume in a later tick.
-    pub fn queue_injuries(&self, site: BuildingID, people: BTreeSet<HumanID>, now: Tick) {
+    /// Queue the distinct people present at collapse. The first pending roll
+    /// for each live person owns their place in the queue until it fires.
+    pub fn queue_injuries(&self, sim: &Simulation, site: BuildingID, people: BTreeSet<HumanID>) {
+        let now = elapsed_tick(sim);
         let mut state = self.state.lock().unwrap();
-        if state.saved.origin.is_some() && !people.is_empty() {
-            state
+        if state.saved.origin.is_none()
+            || state.saved.injuries.contains_key(&site)
+            || !known_site(sim, site)
+        {
+            return;
+        }
+        let queued = people.len();
+        let people: BTreeSet<_> = people
+            .into_iter()
+            .filter(|&person| {
+                if !sim.world.humans.contains_key(person) {
+                    return false;
+                }
+                if let std::collections::btree_map::Entry::Vacant(entry) =
+                    state.injury_sites.entry(person)
+                {
+                    entry.insert(site);
+                    return true;
+                }
+                false
+            })
+            .collect();
+        state.saved.skip_injuries(queued - people.len());
+        if !people.is_empty() {
+            state.saved.injuries.insert(
+                site,
+                Injuries {
+                    hour: now.0 / TICKS_PER_MINUTE / MINUTES_PER_HOUR,
+                    people,
+                },
+            );
+        }
+    }
+
+    /// Retire pending work for a departing resident at the lifecycle boundary.
+    pub fn human_departed(&self, person: HumanID) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(site) = state.injury_sites.remove(&person) {
+            let batch = state
                 .saved
                 .injuries
-                .entry(site)
-                .or_insert_with(|| Injuries {
-                    hour: now.0 / TICKS_PER_MINUTE / MINUTES_PER_HOUR,
-                    people: people.into_iter().collect(),
-                });
+                .get_mut(&site)
+                .expect("indexed injury batch");
+            batch.people.remove(&person);
+            if batch.people.is_empty() {
+                state.saved.injuries.remove(&site);
+            }
+            state.saved.skip_injuries(1);
+        }
+    }
+
+    /// Retire pending work for a physically absent site whose closure settled.
+    pub fn site_settled(&self, site: BuildingID) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(batch) = state.saved.injuries.remove(&site) {
+            state.saved.skip_injuries(batch.people.len());
+            for person in batch.people {
+                state.injury_sites.remove(&person);
+            }
         }
     }
 
@@ -252,131 +527,174 @@ impl ServiceDemand {
     }
 
     /// Run one shared pass. The injury callback returns false for a person who
-    /// is dead or already has a case. The hourly callback retains its position
-    /// by returning false after using the remaining person budget. Callbacks
-    /// should update their own domain's records and leave cohort edits to the map.
+    /// already has a case. The hourly callback retains its position by
+    /// returning false after using the remaining person budget. Callbacks
+    /// may update domain records; cohort edits run outside this pass.
     pub fn advance(
         &self,
-        now: Tick,
+        sim: &Simulation,
         seed: u64,
-        injury: impl FnMut(HumanID, u64) -> bool,
+        mut injury: impl FnMut(HumanID, u64) -> bool,
         visit: impl FnMut(&mut Visit, &mut PersonBudget) -> bool,
     ) -> DemandWork {
-        self.state.lock().unwrap().advance(
-            now,
+        let mut state = self.state.lock().unwrap();
+        if let Some(active) = &mut state.saved.active {
+            active.person_position = active.person_position.min(sim.world.humans.len());
+        }
+        let mut people = PersonBudget(PERSON_ROLLS_PER_TICK);
+        state.drain_injuries(
             seed,
-            SITES_PER_TICK,
-            PERSON_ROLLS_PER_TICK,
-            injury,
-            visit,
-        )
+            &mut people,
+            |site, person| sim.world.humans.contains_key(person) && known_site(sim, site),
+            &mut injury,
+        );
+        let mut work = state.advance_visits(elapsed_tick(sim), SITES_PER_TICK, &mut people, visit);
+        work.person_rolls = PERSON_ROLLS_PER_TICK - people.0;
+        work
     }
 }
 
+fn known_site(sim: &Simulation, site: BuildingID) -> bool {
+    sim.map().get(site).is_some() || sim.read::<ClosureSweeps>().pending_site(site)
+}
+
 impl State {
-    fn rebuild(&mut self, map: &Map) {
-        let mut sites = map.buildings().values();
-        while sites.len() != 0 {
-            self.cohorts.extend(
-                sites
-                    .by_ref()
-                    .take(SITES_PER_TICK)
-                    .filter(|building| is_cohort_member(building))
-                    .map(|building| cohort_key(building.id)),
-            );
+    fn start_minute(&mut self, minute: u64) {
+        self.saved.next_minute = minute;
+        self.saved.after = None;
+        self.unstarted = self.cohorts.counts[(minute % MINUTES_PER_HOUR) as usize];
+    }
+
+    fn drain_injuries(
+        &mut self,
+        seed: u64,
+        people: &mut PersonBudget,
+        mut eligible: impl FnMut(BuildingID, HumanID) -> bool,
+        mut injury: impl FnMut(HumanID, u64) -> bool,
+    ) {
+        while let Some(mut entry) = self.saved.injuries.first_entry() {
+            let site = *entry.key();
+            let batch = entry.get_mut();
+            let person = *batch.people.first().expect("nonempty injury batch");
+            let live = eligible(site, person);
+            if live && !people.take() {
+                break;
+            }
+            let hour = batch.hour;
+            batch.people.pop_first();
+            if batch.people.is_empty() {
+                entry.remove_entry();
+            }
+            self.injury_sites.remove(&person);
+            if !live
+                || !injury(
+                    person,
+                    keyed_roll(seed, hour, site, HEALTH_ONSET, person.data().as_ffi()),
+                )
+            {
+                self.saved.skip_injuries(1);
+            }
         }
     }
 
-    fn advance(
+    fn expire(&mut self, cutoff: u64) {
+        let current = self.saved.next_minute;
+        if current >= cutoff {
+            return;
+        }
+        let first_full = current + 1;
+        let full_hours = (cutoff - first_full) / MINUTES_PER_HOUR;
+        let tail = first_full + full_hours * MINUTES_PER_HOUR;
+        let through_hours = self
+            .cohorts
+            .counts
+            .iter()
+            .map(|&n| n as u64)
+            .sum::<u64>()
+            .saturating_mul(full_hours);
+        let through_tail = (tail..cutoff)
+            .map(|minute| self.cohorts.counts[(minute % MINUTES_PER_HOUR) as usize] as u64)
+            .sum::<u64>();
+        let partial = self.unstarted as u64 + u64::from(self.saved.active.take().is_some());
+        self.saved.rolls_dropped = self
+            .saved
+            .rolls_dropped
+            .saturating_add(partial)
+            .saturating_add(through_hours)
+            .saturating_add(through_tail);
+        self.start_minute(cutoff);
+    }
+
+    fn advance_visits(
         &mut self,
         now: Tick,
-        seed: u64,
         site_budget: usize,
-        person_budget: usize,
-        mut injury: impl FnMut(HumanID, u64) -> bool,
+        people: &mut PersonBudget,
         mut visit: impl FnMut(&mut Visit, &mut PersonBudget) -> bool,
     ) -> DemandWork {
         let Some(origin) = self.saved.origin else {
             return DemandWork::default();
         };
         self.now = now;
-        let mut work = DemandWork::default();
-        let mut people = PersonBudget(person_budget);
-        while let Some(mut entry) = self.saved.injuries.first_entry() {
-            if !people.take() {
-                break;
-            }
-            let site = *entry.key();
-            let batch = entry.get_mut();
-            let person = batch.people.pop_front().expect("nonempty injury batch");
-            let roll = keyed_roll(seed, batch.hour, site, HEALTH_ONSET, person.data().as_ffi());
-            if !injury(person, roll) {
-                self.saved.injury_skipped = self.saved.injury_skipped.saturating_add(1);
-            }
-            if batch.people.is_empty() {
-                entry.remove_entry();
-            }
-        }
-
         let minute = now.0 / TICKS_PER_MINUTE;
-        let cutoff = minute.saturating_sub(MINUTES_PER_HOUR - 1);
-        // A visit continued from a previous tick consumes one site unit too.
+        self.expire(minute.saturating_sub(MINUTES_PER_HOUR - 1));
+        let mut work = DemandWork::default();
         if self.saved.active.is_some() {
             if site_budget == 0 {
-                work.person_rolls = person_budget - people.0;
                 return work;
             }
             work.sites = 1;
         }
-        let mut completed_minutes = 0;
-        while self.saved.next_minute <= minute && completed_minutes < MINUTES_PER_HOUR {
+        while self.saved.next_minute <= minute {
             if let Some(active) = &mut self.saved.active {
-                if self.saved.next_minute < cutoff {
-                    self.saved.rolls_dropped = self.saved.rolls_dropped.saturating_add(1);
-                } else if !visit(active, &mut people) {
+                if !visit(active, people) {
                     break;
                 }
                 self.saved.active = None;
             }
-
             let next_minute = self.saved.next_minute;
-            let cohort = (next_minute % MINUTES_PER_HOUR) as u8;
-            let sentinel = BuildingID::from(slotmapd::KeyData::from_ffi(0));
-            let start = self
-                .saved
-                .after
-                .map_or(Included((cohort, sentinel)), |id| Excluded((cohort, id)));
-            let end = Excluded((cohort + 1, sentinel));
-            let Some(&(_, site)) = self.cohorts.range((start, end)).next() else {
-                self.saved.next_minute += 1;
-                self.saved.after = None;
-                completed_minutes += 1;
+            let bucket = (next_minute % MINUTES_PER_HOUR) as u8;
+            let Some(site) = self.cohorts.next(bucket, self.saved.after) else {
+                debug_assert_eq!(self.unstarted, 0);
+                self.start_minute(next_minute + 1);
                 continue;
             };
             if work.sites == site_budget {
                 break;
             }
             work.sites += 1;
+            self.unstarted -= 1;
             self.saved.after = Some(site);
             let inserted = self.saved.inserted.get(&site).copied().unwrap_or(origin);
-            if inserted.0 / TICKS_PER_MINUTE > next_minute {
-                // A site added while the walker was behind starts with a live
-                // visit, instead of drawing in a bucket before its insertion.
-                continue;
-            }
-            if next_minute < cutoff {
-                self.saved.rolls_dropped = self.saved.rolls_dropped.saturating_add(1);
-                continue;
-            }
-            self.saved.inserted.remove(&site);
             let previous = Tick(next_minute.saturating_sub(MINUTES_PER_HOUR) * TICKS_PER_MINUTE);
+            // A lagging bucket may be dated before the site was built. Keep
+            // its accrual floor for the following visit too.
+            if inserted.0 <= next_minute * TICKS_PER_MINUTE {
+                self.saved.inserted.remove(&site);
+            }
             self.saved.active = Some(Visit {
                 site,
                 minute: next_minute,
-                accrued_from: previous.max(inserted),
+                accrued_from: previous.max(origin).max(inserted),
                 person_position: 0,
             });
         }
+        work
+    }
+
+    #[cfg(test)]
+    fn advance(
+        &mut self,
+        now: Tick,
+        seed: u64,
+        sites: usize,
+        person_budget: usize,
+        injury: impl FnMut(HumanID, u64) -> bool,
+        visit: impl FnMut(&mut Visit, &mut PersonBudget) -> bool,
+    ) -> DemandWork {
+        let mut people = PersonBudget(person_budget);
+        self.drain_injuries(seed, &mut people, |_, _| true, injury);
+        let mut work = self.advance_visits(now, sites, &mut people, visit);
         work.person_rolls = person_budget - people.0;
         work
     }
@@ -435,8 +753,94 @@ fn decode_site_map<'de, D: Deserializer<'de>>(
 fn decode_injury_map<'de, D: Deserializer<'de>>(
     d: D,
 ) -> Result<BTreeMap<BuildingID, Injuries>, D::Error> {
-    let limits = DecodeLimits::current();
-    decode_unique_map(d, limits.humans.min(limits.input_bytes))
+    struct Batches;
+    struct Batch<'a>(&'a mut usize);
+    struct People<'a>(&'a mut usize);
+
+    impl<'de> Visitor<'de> for Batches {
+        type Value = BTreeMap<BuildingID, Injuries>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("injury batches with a shared person limit")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut input: A) -> Result<Self::Value, A::Error> {
+            let mut left = DecodeLimits::current().humans;
+            let mut batches = BTreeMap::new();
+            while let Some(site) = input.next_key()? {
+                if left == 0 || batches.contains_key(&site) {
+                    return Err(A::Error::custom("excess or duplicate injury batches"));
+                }
+                batches.insert(site, input.next_value_seed(Batch(&mut left))?);
+            }
+            Ok(batches)
+        }
+    }
+
+    impl<'de> DeserializeSeed<'de> for Batch<'_> {
+        type Value = Injuries;
+
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            d.deserialize_tuple(2, self)
+        }
+    }
+
+    impl<'de> Visitor<'de> for Batch<'_> {
+        type Value = Injuries;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a collapse hour and ordered people")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut input: A) -> Result<Self::Value, A::Error> {
+            let hour = input
+                .next_element()?
+                .ok_or_else(|| A::Error::invalid_length(0, &self))?;
+            let people = input
+                .next_element_seed(People(self.0))?
+                .ok_or_else(|| A::Error::custom("missing injury people"))?;
+            Ok(Injuries { hour, people })
+        }
+    }
+
+    impl<'de> DeserializeSeed<'de> for People<'_> {
+        type Value = BTreeSet<HumanID>;
+
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            d.deserialize_seq(self)
+        }
+    }
+
+    impl<'de> Visitor<'de> for People<'_> {
+        type Value = BTreeSet<HumanID>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an ordered sequence within the remaining human quota")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut input: A) -> Result<Self::Value, A::Error> {
+            if input.size_hint().is_some_and(|count| count > *self.0) {
+                return Err(A::Error::custom("injury people exceed the human quota"));
+            }
+            let mut people = BTreeSet::new();
+            while let Some(person) = input.next_element()? {
+                *self.0 = self
+                    .0
+                    .checked_sub(1)
+                    .ok_or_else(|| A::Error::custom("injury people exceed the human quota"))?;
+                if people.last().is_some_and(|&last| last >= person) {
+                    return Err(A::Error::custom("unordered or duplicate injury people"));
+                }
+                people.insert(person);
+            }
+            if people.is_empty() {
+                return Err(A::Error::custom("empty injury batch"));
+            }
+            Ok(people)
+        }
+    }
+
+    d.deserialize_map(Batches)
 }
 
 fn decode_unique_map<'de, D, V>(d: D, limit: usize) -> Result<BTreeMap<BuildingID, V>, D::Error>
@@ -622,14 +1026,447 @@ mod tests {
     }
 
     fn state(minute: u64, cohorts: impl IntoIterator<Item = CohortKey>) -> State {
-        State {
-            cohorts: cohorts.into_iter().collect(),
-            saved: DemandSnapshot {
-                origin: Some(clock(minute - 1)),
-                next_minute: minute,
-                ..DemandSnapshot::default()
+        let mut state = State::default();
+        for key in cohorts {
+            state.cohorts.insert(key);
+        }
+        state.saved.origin = Some(clock(minute - 1));
+        state.start_minute(minute);
+        state
+    }
+
+    fn authored_city(scale: u16) -> Simulation {
+        use crate::{
+            MapConstructor, MapOrigin, MapPreset, NewGameOptions, SimulationOptions, WorldCommand,
+        };
+
+        crate::tests::init_test_simulation();
+        let mut sim = Simulation::with_initial_resources();
+        let (constructor, terrain_size) = if scale == 1 {
+            (MapConstructor::AuthoredFlat, 1)
+        } else {
+            (MapConstructor::NewGame, NewGameOptions::MIN_TERRAIN_CHUNKS)
+        };
+        WorldCommand::bootstrap(
+            &mut sim,
+            SimulationOptions {
+                terrain_size,
+                save_replay: false,
+                preset: MapPreset::Flat,
+                persons_per_agent: scale,
+                ..SimulationOptions::LEGACY
             },
-            ..State::default()
+            MapOrigin::new(constructor, Default::default()),
+        )
+        .unwrap();
+        sim.apply_commands([&WorldCommand::MapMakeConnection {
+            from: crate::map::MapProject::ground(geom::vec3(30., 490., 0.)),
+            to: crate::map::MapProject::ground(geom::vec3(475., 490., 0.)),
+            inter: None,
+            pat: crate::map::LanePatternBuilder::default().build(),
+        }]);
+        sim
+    }
+
+    fn authored_house(sim: &Simulation, index: usize) -> BuildingID {
+        use crate::map::BuildingKind;
+        use crate::map_dynamic::BuildingInfos;
+        use geom::{vec2, Vec2, OBB};
+        use prototypes::BuildingGen;
+
+        let pos = vec2(
+            20. + (index % 32) as f32 * 14.,
+            20. + (index / 32) as f32 * 14.,
+        );
+        let road = sim.map().roads().keys().next().unwrap();
+        let site = sim
+            .map_mut()
+            .build_special_building(
+                &OBB::new(pos, Vec2::X, 5., 5.),
+                BuildingKind::House,
+                BuildingGen::NoWalkway {
+                    door_pos: Vec2::ZERO,
+                },
+                None,
+                Some(road),
+            )
+            .unwrap();
+        sim.write::<BuildingInfos>().insert(site);
+        crate::souls::residence::on_house_built(sim, site);
+        site
+    }
+
+    #[test]
+    fn p9b_1a_fix_clock_edits_keep_demand_elapsed() {
+        use crate::souls::events::elapsed_tick;
+        use crate::world_command::WorldCommand;
+        use prototypes::GameTime;
+
+        let mut city = crate::tests::TestCtx::new_fast();
+        let tick = city.g.get_tick() + 2 * TICKS_PER_MINUTE;
+        *city.g.write::<GameTime>() = GameTime::new(Tick(tick));
+        ServiceDemand::enable(&city.g);
+        let before = city
+            .g
+            .read::<ServiceDemand>()
+            .state
+            .lock()
+            .unwrap()
+            .saved
+            .next_minute;
+        assert_eq!(before, elapsed_tick(&city.g).0 / TICKS_PER_MINUTE + 1);
+        for edit in [tick - TICKS_PER_MINUTE, tick + 24 * 60 * TICKS_PER_MINUTE] {
+            city.g
+                .apply_commands([&WorldCommand::SetGameTime(GameTime::new(Tick(edit)))]);
+            let mut resumed = Simulation::decode_snapshot(&Bincode::encode(&city.g).unwrap())
+                .expect("the enabled save should reopen immediately after a clock edit");
+            let mut schedule = Simulation::schedule();
+            resumed.tick(&mut schedule, []);
+            let now = elapsed_tick(&resumed);
+            let demand = resumed.read::<ServiceDemand>();
+            assert_eq!(now.0 / TICKS_PER_MINUTE + 1, before);
+            demand.advance(&resumed, 7, |_, _| unreachable!(), |_, _| true);
+            assert_eq!(demand.state.lock().unwrap().saved.next_minute, before);
+            assert_eq!(demand.counters(), (0, 0));
+        }
+    }
+
+    #[test]
+    fn p9b_1a_fix_insertion_ahead_of_lagging_bucket_is_owed_a_visit() {
+        let site = (1..=1000)
+            .map(id)
+            .find(|&site| cohort_key(site).0 == 35)
+            .unwrap();
+        let mut state = state(214, [cohort_key(site)]);
+        state.saved.inserted.insert(site, clock(216));
+        let mut observed = Vec::new();
+        state.advance(
+            clock(216),
+            7,
+            SITES_PER_TICK,
+            0,
+            |_, _| unreachable!(),
+            |visit, _| {
+                observed.push(*visit);
+                true
+            },
+        );
+        assert_eq!(observed.len(), 1);
+        assert_eq!(observed[0].minute, 215);
+        assert_eq!(observed[0].accrued_from, clock(216));
+        state.advance(
+            clock(275),
+            7,
+            SITES_PER_TICK,
+            0,
+            |_, _| unreachable!(),
+            |visit, _| {
+                observed.push(*visit);
+                true
+            },
+        );
+        assert_eq!(observed[1].accrued_from, clock(216));
+    }
+
+    #[test]
+    fn p9b_1a_map_insertion_ahead_of_lagging_bucket_keeps_its_accrual_floor() {
+        let mut city = authored_city(1);
+        let due = 60 + u64::from(cohort_key(id(1)).0);
+        *city.write::<prototypes::GameTime>() =
+            prototypes::GameTime::new(Tick(crate::INITIAL_TICK + clock(due - 2).0));
+        ServiceDemand::enable(&city);
+        *city.write::<prototypes::GameTime>() = prototypes::GameTime::new(clock(due + 1));
+        city.tick(&mut crate::utils::scheduler::SeqSchedule::default(), []);
+        let site = authored_house(&city, 0);
+        assert_eq!(site, id(1));
+        let mut visits = Vec::new();
+        city.read::<ServiceDemand>().advance(
+            &city,
+            7,
+            |_, _| unreachable!(),
+            |visit, _| {
+                visits.push(*visit);
+                true
+            },
+        );
+        assert_eq!(visits.len(), 1);
+        assert_eq!(
+            (visits[0].site, visits[0].minute, visits[0].accrued_from),
+            (site, due, clock(due + 1))
+        );
+    }
+
+    #[test]
+    fn p9b_1a_fix_expired_hours_spend_no_live_visit_units() {
+        let sites = (1..=2048).map(id).map(cohort_key).collect::<Vec<_>>();
+        let mut state = state(60, sites.iter().copied());
+        let now = 60 + 24 * 60;
+        let cutoff = now - 59;
+        let mut actual = Vec::new();
+        let mut collect = |visit: &mut Visit, _: &mut PersonBudget| {
+            actual.push((visit.minute, visit.site));
+            true
+        };
+        let work = state.advance(clock(now), 7, 1, 0, |_, _| unreachable!(), &mut collect);
+        assert_eq!(work.sites, 1);
+        assert!(state.saved.next_minute >= cutoff);
+        assert_eq!(
+            state.saved.rolls_dropped,
+            (60..cutoff)
+                .map(|minute| sites
+                    .iter()
+                    .filter(|site| u64::from(site.0) == minute % 60)
+                    .count() as u64)
+                .sum::<u64>()
+        );
+        for minute in now + 1..=now + 5 {
+            state.advance(
+                clock(minute),
+                7,
+                SITES_PER_TICK,
+                0,
+                |_, _| unreachable!(),
+                &mut collect,
+            );
+        }
+        assert!(actual.len() > 5 * SITES_PER_TICK / 2);
+        assert!(actual.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn p9b_1a_fix_queued_injury_survives_departure_and_demolition_save_cuts() {
+        use crate::souls::{events::elapsed_tick, human::spawn_human, lifecycle};
+        use geom::{vec2, vec3};
+
+        let mut city = crate::tests::TestCtx::new_fast();
+        city.build_roads(&[vec3(65., 115., 0.), vec3(325., 115., 0.)]);
+        let home = city.build_house_near(vec2(120., 90.));
+        let collapse = city.build_house_near(vec2(245., 90.));
+        let departed = spawn_human(&mut city.g, home).unwrap();
+        let survivor = spawn_human(&mut city.g, home).unwrap();
+        ServiceDemand::enable(&city.g);
+        let now = elapsed_tick(&city.g);
+        city.g.read::<ServiceDemand>().queue_injuries(
+            &city.g,
+            collapse,
+            [departed, survivor].into(),
+        );
+        lifecycle::despawn_human(&mut city.g, departed);
+        crate::utils::scheduler::drain_commands(&mut city.g);
+        let reopen =
+            |sim: &Simulation| Simulation::decode_snapshot(&Bincode::encode(sim).unwrap()).unwrap();
+        let resumed = reopen(&city.g);
+        assert_eq!(resumed.read::<ServiceDemand>().counters(), (0, 1));
+        let mut seen = Vec::new();
+        resumed.read::<ServiceDemand>().advance(
+            &resumed,
+            7,
+            |person, roll| {
+                seen.push((person, roll));
+                true
+            },
+            |_, _| true,
+        );
+        assert_eq!(
+            seen,
+            [(
+                survivor,
+                keyed_roll(
+                    7,
+                    now.0 / TICKS_PER_MINUTE / 60,
+                    collapse,
+                    HEALTH_ONSET,
+                    survivor.data().as_ffi()
+                )
+            )]
+        );
+
+        assert!(lifecycle::close_site(
+            &mut city.g,
+            collapse,
+            crate::souls::demolition::SiteRemnantCause::PlayerDemolition
+        ));
+        assert!(lifecycle::remove_site(&mut city.g, collapse));
+        assert!(city.g.read::<ClosureSweeps>().pending_site(collapse));
+        assert_eq!(reopen(&city.g).hashes(), city.g.hashes());
+        city.tick_fast();
+        assert!(!city.g.read::<ClosureSweeps>().pending_site(collapse));
+        assert_eq!(reopen(&city.g).read::<ServiceDemand>().counters(), (0, 2));
+    }
+
+    #[test]
+    fn p9b_1a_fix_enabled_cohort_rebuild_continues_across_ticks() {
+        const SITES: usize = 1024;
+        let mut city = authored_city(16);
+        for index in 0..SITES {
+            let home = authored_house(&city, index);
+            crate::souls::human::spawn_human(&mut city, home).unwrap();
+        }
+        assert_eq!(
+            city.population_scale().persons(city.world.humans.len()),
+            16 * SITES as u64
+        );
+        *city.write::<prototypes::GameTime>() =
+            prototypes::GameTime::new(Tick(crate::INITIAL_TICK + clock(44).0));
+        ServiceDemand::enable(&city);
+        let indexed = |sim: &Simulation| {
+            sim.read::<ServiceDemand>()
+                .state
+                .lock()
+                .unwrap()
+                .cohorts
+                .ready
+                .len()
+        };
+        assert_eq!(indexed(&city), SITES);
+        // Cut immediately before the first due bucket, so the first resumed
+        // tick needs sites from both portions of the rebuilding index.
+        *city.write::<prototypes::GameTime>() = prototypes::GameTime::new(clock(45));
+        let encoded = Bincode::encode(&city).unwrap();
+        let start = std::time::Instant::now();
+        let mut resumed = Simulation::decode_snapshot(&encoded).unwrap();
+        let load = start.elapsed();
+        assert_eq!(indexed(&resumed), 0);
+        let mut schedule = Simulation::schedule();
+        schedule.retain_systems(|name| name == "closure_update");
+        let mut visits = BTreeSet::new();
+        let mut resume_us = Vec::new();
+        for tick in 1..=MINUTES_PER_HOUR * TICKS_PER_MINUTE {
+            let start = std::time::Instant::now();
+            let mut step = |sim: &mut Simulation| {
+                let mut output = Vec::new();
+                sim.tick(&mut schedule, []);
+                sim.read::<ServiceDemand>().advance(
+                    sim,
+                    7,
+                    |_, _| unreachable!(),
+                    |visit, _| {
+                        output.push(*visit);
+                        true
+                    },
+                );
+                output
+            };
+            let observed = step(&mut resumed);
+            if tick <= 4 {
+                resume_us.push(start.elapsed().as_micros());
+            }
+            assert_eq!(observed, step(&mut city));
+            for visit in observed {
+                assert!(visits.insert(visit.site), "site visited twice in one hour");
+            }
+            if tick <= (SITES / SITES_PER_TICK) as u64 {
+                assert_eq!(indexed(&resumed), tick as usize * SITES_PER_TICK);
+                assert_eq!(resumed.hashes(), city.hashes());
+            }
+        }
+        assert_eq!(visits.len(), SITES);
+        assert_eq!(resumed.read::<ServiceDemand>().counters(), (0, 0));
+        assert_eq!(resumed.hashes(), city.hashes());
+        let compressed = common::saveload::CompressedBincode::encode(&city).unwrap();
+        let resources = city.snapshot_resources(true, usize::MAX).unwrap();
+        let service_sizes: Vec<_> = crate::NEW_SERVICE_RESOURCES
+            .iter()
+            .map(|&name| (name, resources[name].len()))
+            .collect();
+        eprintln!("enabled 16x: {SITES} sites, {} plain bytes, {} compressed bytes, service bytes {:?}, load {load:?}, first rebuild ticks {:?} us", encoded.len(), compressed.len(), service_sizes, &resume_us[..4]);
+    }
+
+    #[test]
+    fn p9b_1a_fix_injury_quota_counts_people_across_batches() {
+        let sites = [id(1), id(2)];
+        let people =
+            [1, 2].map(|index| HumanID::from(slotmapd::KeyData::from_ffi((1 << 32) | index)));
+        let mut saved = state(60, []).saved;
+        saved.injuries = sites
+            .into_iter()
+            .map(|site| {
+                (
+                    site,
+                    Injuries {
+                        hour: 0,
+                        people: people.into_iter().collect(),
+                    },
+                )
+            })
+            .collect();
+        let bytes = Bincode::encode(&saved).unwrap();
+        let limits = DecodeLimits {
+            humans: 2,
+            buildings: 2,
+            ..DecodeLimits::default()
+        };
+        assert!(limits
+            .scope(|| Bincode::decode_bounded::<DemandSnapshot>(&bytes))
+            .is_err());
+    }
+
+    #[test]
+    fn p9b_1a_fix_invalid_person_continuation_is_rejected() {
+        let city = authored_city(1);
+        let site = authored_house(&city, 0);
+        let minute = 60 + u64::from(cohort_key(site).0);
+        *city.write::<prototypes::GameTime>() =
+            prototypes::GameTime::new(Tick(crate::INITIAL_TICK + clock(minute).0));
+        let snapshot = DemandSnapshot {
+            origin: Some(clock(minute - 1)),
+            next_minute: minute,
+            after: Some(site),
+            active: Some(Visit {
+                site,
+                minute,
+                accrued_from: clock(minute - 1),
+                person_position: usize::MAX,
+            }),
+            ..DemandSnapshot::default()
+        };
+        let mut bytes = Vec::new();
+        snapshot.encode(&mut bytes).unwrap();
+        let error = ServiceDemand::decode(&bytes, &city).err().unwrap();
+        assert_eq!(error.to_string(), "invalid service demand cursor or site");
+    }
+
+    #[test]
+    fn p9b_1a_runtime_injury_quota_round_trips_at_three_population_scales() {
+        for scale in [1, 4, 16] {
+            let mut city = authored_city(scale);
+            let people: BTreeSet<_> = (0..usize::from(scale) * 2)
+                .map(|index| {
+                    let home = authored_house(&city, index);
+                    crate::souls::human::spawn_human(&mut city, home).unwrap()
+                })
+                .collect();
+            let sites: Vec<_> = (64..67).map(|index| authored_house(&city, index)).collect();
+            ServiceDemand::enable(&city);
+            let demand = city.read::<ServiceDemand>();
+            demand.queue_injuries(
+                &city,
+                sites[0],
+                people.iter().copied().take(people.len() / 2).collect(),
+            );
+            demand.queue_injuries(&city, sites[1], people.clone());
+            demand.queue_injuries(&city, sites[2], people.clone());
+            let state = demand.state.lock().unwrap();
+            assert_eq!(state.injury_sites.len(), city.world.humans.len());
+            assert_eq!(state.saved.injuries.len(), 2);
+            assert_eq!(state.saved.injury_skipped, (people.len() * 3 / 2) as u64);
+            drop(state);
+            drop(demand);
+            let reopened = Simulation::decode_snapshot(&Bincode::encode(&city).unwrap()).unwrap();
+            assert_eq!(reopened.hashes(), city.hashes());
+            let demand = reopened.read::<ServiceDemand>();
+            let mut seen = BTreeSet::new();
+            let work = demand.advance(
+                &reopened,
+                7,
+                |person, _| {
+                    assert!(seen.insert(person));
+                    true
+                },
+                |_, _| true,
+            );
+            assert_eq!(seen, people);
+            assert_eq!(work.person_rolls, people.len());
         }
     }
 
@@ -658,7 +1495,11 @@ mod tests {
         assert_eq!(work.sites, 1);
 
         for site in [behind, ahead] {
-            state.cohorts.insert(cohort_key(site));
+            let key = cohort_key(site);
+            state.cohorts.insert(key);
+            if state.saved.owes_in_current_bucket(key) {
+                state.unstarted += 1;
+            }
             state.saved.inserted.insert(site, clock(61));
         }
         let mut collect = |visit: &mut Visit, _: &mut PersonBudget| {
@@ -754,24 +1595,25 @@ mod tests {
         let mut city = TestCtx::new_fast();
         city.build_roads(&[vec3(65., 115., 0.), vec3(325., 115., 0.)]);
         let first = city.build_house_near(vec2(120., 90.));
+        crate::souls::human::spawn_human(&mut city.g, first).unwrap();
         let minute = u64::from(cohort_key(first).0) + 60;
-        *city.g.write::<GameTime>() = GameTime::new(clock(minute - 1));
+        *city.g.write::<GameTime>() =
+            GameTime::new(Tick(crate::INITIAL_TICK + clock(minute - 1).0));
         ServiceDemand::enable(&city.g);
-        *city.g.write::<GameTime>() = GameTime::new(clock(minute));
+        *city.g.write::<GameTime>() = GameTime::new(Tick(crate::INITIAL_TICK + clock(minute).0));
         let demand = city.g.read::<ServiceDemand>();
         let work = demand.advance(
-            clock(minute),
+            &city.g,
             69,
             |_, _| unreachable!(),
             |visit, people| {
                 assert_eq!(visit.site, first);
-                while people.take() {
-                    visit.person_position += 1;
-                }
+                assert!(people.take());
+                visit.person_position += 1;
                 false
             },
         );
-        assert_eq!(work.person_rolls, PERSON_ROLLS_PER_TICK);
+        assert_eq!(work.person_rolls, 1);
         drop(demand);
 
         let encoded = Bincode::encode(&city.g).unwrap();
@@ -782,7 +1624,7 @@ mod tests {
             let mut observed = None;
             let demand = sim.read::<ServiceDemand>();
             demand.advance(
-                clock(minute),
+                sim,
                 69,
                 |_, _| unreachable!(),
                 |visit, _| {
@@ -794,7 +1636,7 @@ mod tests {
         };
         let observed = advance(&resumed);
         assert_eq!(observed, advance(&city.g));
-        assert_eq!(observed.person_position, PERSON_ROLLS_PER_TICK);
+        assert_eq!(observed.person_position, 1);
         assert_eq!(resumed.hashes(), city.g.hashes());
 
         let second = city.build_house_near(vec2(245., 90.));
@@ -805,6 +1647,7 @@ mod tests {
             .lock()
             .unwrap()
             .cohorts
+            .ready
             .contains(&cohort_key(second)));
         drop(demand);
         city.g.map_mut().close_building(first).unwrap();
@@ -815,6 +1658,7 @@ mod tests {
             .lock()
             .unwrap()
             .cohorts
+            .ready
             .contains(&cohort_key(first)));
     }
 
@@ -866,6 +1710,133 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn p9b_1a_authored_residential_rates_and_unstaffed_retail_follow_domain_eligibility() {
+        use crate::economy::Market;
+        use crate::map::{BuildingKind, Density, ZoneCell, ZoneKind};
+        use crate::map_dynamic::BuildingInfos;
+        use crate::souls::{goods_company, growth::check_growable_lot, human};
+        use crate::{SoulID, WorldCommand};
+        use geom::{vec2, vec3, Vec2, OBB};
+        use prototypes::{GameTime, GoodsCompanyID, ItemID};
+
+        let mut sim = authored_city(1);
+        sim.apply_commands([&WorldCommand::MapMakeConnection {
+            from: crate::map::MapProject::ground(vec3(50., 180., 0.)),
+            to: crate::map::MapProject::ground(vec3(460., 180., 0.)),
+            inter: None,
+            pat: crate::map::LanePatternBuilder::default().build(),
+        }]);
+        let house = authored_house(&sim, 1);
+        let mut place = |kind| {
+            let cell = ZoneCell {
+                kind,
+                density: Density::High,
+            };
+            let lot = {
+                let map = sim.map();
+                map.lots()
+                    .values()
+                    .find(|lot| check_growable_lot(&map, lot, cell).is_ok())
+                    .unwrap()
+                    .id
+            };
+            sim.place_zoned_growable(lot, cell).unwrap().building
+        };
+        let tower = place(ZoneKind::Residential);
+        let mixed = place(ZoneKind::MixedUse);
+        for home in [house, tower, mixed] {
+            for _ in 0..2 {
+                human::spawn_human(&mut sim, home).unwrap();
+            }
+        }
+
+        let retailer = GoodsCompanyID::new("supermarket");
+        let site = sim
+            .map_mut()
+            .build_special_building(
+                &OBB::new(vec2(90., 90.), Vec2::X, 15., 15.),
+                BuildingKind::GoodsCompany(retailer),
+                retailer.prototype().bgen,
+                None,
+                None,
+            )
+            .unwrap();
+        let Some(SoulID::GoodsCompany(company)) =
+            goods_company::company_soul(&mut sim, site, retailer)
+        else {
+            panic!("retail fixture company did not open");
+        };
+        assert!(sim.world.companies[company].workers.0.is_empty());
+        let retail = ItemID::new("retail-goods");
+        let seller = SoulID::GoodsCompany(company);
+        sim.write::<Market>().produce(seller, retail, 25);
+        let has_stock = sim.read::<Market>().capital(seller, retail) > 0;
+        assert!(has_stock);
+
+        ServiceDemand::enable(&sim);
+        let demand = sim.read::<ServiceDemand>();
+        let mut eligible = BTreeMap::new();
+        for minute in 1..=MINUTES_PER_HOUR {
+            *sim.write::<GameTime>() = GameTime::new(Tick(crate::INITIAL_TICK + clock(minute).0));
+            demand.advance(
+                &sim,
+                7,
+                |_, _| unreachable!(),
+                |visit, _| {
+                    let map = sim.map();
+                    let building = map.get(visit.site).unwrap();
+                    let residents = sim
+                        .read::<BuildingInfos>()
+                        .get(visit.site)
+                        .unwrap()
+                        .residents
+                        .len();
+                    assert!(eligible
+                        .insert(
+                            visit.site,
+                            (
+                                eligible_for_health(building).then_some(residents as u32),
+                                eligible_for_crime(building, visit.site == site && has_stock),
+                            )
+                        )
+                        .is_none());
+                    true
+                },
+            );
+        }
+        assert_eq!(eligible[&site], (None, true));
+        assert_eq!(demand.counters(), (0, 0));
+        // Raise the onset rate to collect enough cases on these physical sites.
+        const SEEDS: u32 = 65_536;
+        const CRIME: u64 = 0x4352_494d_455f_5445;
+        let probability = rate_threshold(12, NonZeroU64::new(1_000).unwrap());
+        for home in [house, tower, mixed] {
+            assert_eq!(eligible[&home], (Some(2), true));
+            let residents = eligible[&home].0.unwrap();
+            let cases = Binomial::new(residents, probability);
+            let count: u32 = (0..u64::from(SEEDS))
+                .map(|seed| cases.cases(seed, 1, home))
+                .sum();
+            let per_resident = f64::from(count) / f64::from(SEEDS * residents);
+            assert!(
+                (0.0108..=0.0132).contains(&per_resident),
+                "{home:?}: {per_resident}"
+            );
+        }
+        for (site, (_, crime)) in eligible {
+            assert!(crime);
+            let attempts = (0..u64::from(SEEDS))
+                .filter(|&seed| u128::from(keyed_roll(seed, 1, site, CRIME, 0)) < probability)
+                .count();
+            let per_site = attempts as f64 / f64::from(SEEDS);
+            assert!(
+                (0.0108..=0.0132).contains(&per_site),
+                "{site:?}: {per_site}"
+            );
+        }
     }
 
     #[test]

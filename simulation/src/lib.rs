@@ -791,6 +791,8 @@ impl Simulation {
             }
         }
         services::init(&mut sim);
+        sim.read::<service_demand::ServiceDemand>()
+            .observe_map(&sim);
         sim
     }
 
@@ -940,7 +942,7 @@ impl Simulation {
             *time = GameTime::new(Tick(time.tick.0 + 1));
         }
 
-        services::demand::ServiceDemand::advance_clock(self, Tick(self.get_tick()));
+        service_demand::ServiceDemand::advance_clock(self);
         game_schedule.execute(self);
 
         self.write::<Replay>().record_step(Tick(self.get_tick()));
@@ -1328,6 +1330,7 @@ impl Simulation {
                 reason: "snapshot payload version does not match the slot header".into(),
             });
         }
+        data.check_header_registry(header.registry)?;
         let sim = data.into_sim()?;
         if sim
             .resources
@@ -1701,11 +1704,11 @@ fn check_prototype_registry(fingerprint: Option<u64>) -> Result<(), SaveLoadErro
 fn snapshot_header(mut bytes: &[u8]) -> Result<(SnapshotHeader, &[u8]), SaveLoadError> {
     let slot = if bytes.starts_with(&REGISTRY_SLOT_MAGIC) {
         let header: RegistrySlotSnapshotHeader =
-            Bincode::decode_reader(&mut bytes).map_err(corrupt_header)?;
+            Bincode::decode_bounded_prefix(&mut bytes).map_err(corrupt_header)?;
         Some((header.slot, Some(header.registry)))
     } else if bytes.starts_with(&SLOT_SNAPSHOT_MAGIC) {
         let header: SlotSnapshotHeader =
-            Bincode::decode_reader(&mut bytes).map_err(corrupt_header)?;
+            Bincode::decode_bounded_prefix(&mut bytes).map_err(corrupt_header)?;
         Some((header, None))
     } else {
         None
@@ -1720,7 +1723,9 @@ fn snapshot_header(mut bytes: &[u8]) -> Result<(SnapshotHeader, &[u8]), SaveLoad
             bytes,
         ));
     }
-    let SaveHeader { version } = Bincode::decode_prefix(bytes).map_err(corrupt_header)?;
+    let mut prefix = bytes;
+    let SaveHeader { version } =
+        Bincode::decode_bounded_prefix(&mut prefix).map_err(corrupt_header)?;
     Ok((
         SnapshotHeader {
             version,
@@ -2170,14 +2175,14 @@ fn current_snapshot_file(mut file: fs::File, kind: SnapshotKind) -> Result<bool,
     if header.version != VERSION {
         return Ok(false);
     }
-    if header.registry.is_some() {
-        return Ok(check_prototype_registry(header.registry).is_ok());
+    if header.registry.is_some() && check_prototype_registry(header.registry).is_err() {
+        return Ok(false);
     }
-    // Unenveloped debug files have no registry in their header.
     file.rewind().map_err(SaveLoadError::Io)?;
     let bytes = read_snapshot(file, kind)?;
     let (_, payload) = snapshot_header(&bytes)?;
     let snapshot: SimulationDeser = Bincode::decode_bounded(payload).map_err(corrupt_header)?;
+    snapshot.check_header_registry(header.registry)?;
     Ok(snapshot.schema()? == SnapshotSchema::Current)
 }
 
@@ -2349,15 +2354,26 @@ const NEW_SERVICE_RESOURCES: [&str; 5] = [
 ];
 
 impl SimulationDeser {
-    fn schema(&self) -> Result<SnapshotSchema, SaveLoadError> {
-        let registry = self.res.get("prototype_registry")
+    fn registry(&self) -> Result<Option<u64>, SaveLoadError> {
+        self.res
+            .get("prototype_registry")
             .map(|bytes| Bincode::decode::<u64>(bytes))
             .transpose()
             .map_err(|error| SaveLoadError::Corrupt {
                 version: Some(self._header.version.clone()),
                 reason: error.to_string(),
-            })?;
-        SnapshotSchema::for_registry(&self._header.version, registry)
+            })
+    }
+
+    fn check_header_registry(&self, registry: Option<u64>) -> Result<(), SaveLoadError> {
+        if registry.is_some() && self.registry()? != registry {
+            return Err(SaveLoadError::PrototypeRegistry);
+        }
+        Ok(())
+    }
+
+    fn schema(&self) -> Result<SnapshotSchema, SaveLoadError> {
+        SnapshotSchema::for_registry(&self._header.version, self.registry()?)
     }
 
     fn into_sim(self) -> Result<Simulation, SaveLoadError> {
@@ -2492,10 +2508,6 @@ impl SimulationDeser {
             Ok(())
         })?;
 
-        if !self.res.contains_key("service_demand") {
-            sim.write::<services::demand::ServiceDemand>().set_origin(Tick(sim.get_tick()));
-        }
-
         if !self.res.contains_key("surface_lots") {
             sim.map_mut().restore_legacy_parking_lot_ids();
         }
@@ -2529,7 +2541,10 @@ impl SimulationDeser {
             return Err(corrupt("Recorded city contains fire scenario overrides".into()));
         }
         validate_loaded_prototypes(&sim).map_err(&corrupt)?;
-        crate::souls::demolition::restore_remnants(&mut sim).map_err(|reason| corrupt(reason.into()))?;
+        sim.read::<service_demand::ServiceDemand>()
+            .observe_map(&sim);
+        crate::souls::demolition::restore_remnants(&mut sim)
+            .map_err(|reason| corrupt(reason.into()))?;
         crate::souls::events::restore_incidents(&sim, !has_incidents)
             .map_err(|reason| corrupt(reason.into()))?;
         services::restore_services(&sim)
@@ -2619,6 +2634,8 @@ impl SimulationDeser {
 
 fn validate_loaded_prototypes(sim: &Simulation) -> Result<(), String> {
     use crate::souls::residence::Residences;
+    let demand = sim.read::<service_demand::ServiceDemand>();
+    let mut sites = demand.restored_sites();
     for (id, building) in sim.map().buildings() {
         if !building_kind_prototype_exists(building.kind) {
             return Err(format!(
@@ -2629,7 +2646,9 @@ fn validate_loaded_prototypes(sim: &Simulation) -> Result<(), String> {
         if let Some(home) = building.development().and_then(|site| site.home) {
             require_prototype(home)?;
         }
+        sites.push(building);
     }
+    sites.finish();
     for home in sim.read::<Residences>().by_building.values() {
         require_prototype(home.prototype)?;
     }
@@ -2755,6 +2774,138 @@ mod p4_fix_ac_tests {
             city.g.apply_commands([command]);
             assert_eq!(city.g.hashes(), before);
         }
+    }
+
+    #[test]
+    fn p9b_1a_fix_bounded_decoding_of_save_headers_checks_payload_registry() {
+        let city = crate::tests::TestCtx::new_fast();
+        let registry = prototypes::prototypes();
+        let mut bytes = Bincode::encode(&RegistrySlotSnapshotHeader {
+            slot: SlotSnapshotHeader {
+                magic: REGISTRY_SLOT_MAGIC,
+                version: VERSION.to_owned(),
+                revision: SnapshotRevision::new(1),
+            },
+            registry: registry.fire_fingerprint(),
+        })
+        .unwrap();
+        Bincode::encode_writer(&city.g, &mut bytes).unwrap();
+        assert!(matches!(
+            Simulation::decode_snapshot(&bytes),
+            Err(SaveLoadError::PrototypeRegistry)
+        ));
+    }
+
+    #[test]
+    fn p9b_1a_fix_retrofit_checks_live_quote_before_applying_a_mixed_batch() {
+        use crate::economy::Government;
+        use crate::map::road_edit::{
+            preview_road_edit, road_edit_stamp, RoadEditPreview, RoadEditRequest, RoadUpgrade,
+        };
+        use crate::map::{BuildingKind, LanePatternBuilder};
+        use crate::services::fire::commissioned_apron;
+        use crate::world_command::WorldCommands;
+        use geom::{vec2, Vec2, OBB};
+        use prototypes::{BuildingGen, GoodsCompanyID};
+
+        let (mut city, original) = crate::tests::p9_fire::fire_station_on_parking_loop();
+        let road = city.g.map().get(original).unwrap().connected_road.unwrap();
+        let site = city
+            .g
+            .map_mut()
+            .build_special_building(
+                &OBB::new(vec2(338.0, 127.0), Vec2::Y, 20.0, 20.0),
+                BuildingKind::GoodsCompany(GoodsCompanyID::new("fire-station")),
+                BuildingGen::NoWalkway {
+                    door_pos: vec2(0.0, -9.0),
+                },
+                None,
+                Some(road),
+            )
+            .unwrap();
+        city.g
+            .write::<crate::map_dynamic::BuildingInfos>()
+            .insert(site);
+        let stale = WorldCommand::quote_service_access(&city.g, site).unwrap();
+        assert!(stale.validate_and_price(&city.g).is_ok());
+
+        let mut budget = PrepareBudget::for_preview(map::MAX_WATER_BATCH_WORK);
+        let expected = road_edit_stamp(&city.g, road, &mut budget).unwrap();
+        let change = RoadUpgrade::Replace(LanePatternBuilder::new().speed_limit(13.).build());
+        let request = RoadEditRequest::Upgrade {
+            road,
+            expected,
+            change: change.clone(),
+        };
+        let RoadEditPreview::Upgrade(upgrade) =
+            preview_road_edit(&city.g, &request, &mut budget).unwrap()
+        else {
+            unreachable!()
+        };
+        city.g.apply_commands([&WorldCommand::MapUpgradeRoad {
+            road,
+            expected,
+            change,
+            quote: upgrade.quote,
+        }]);
+        assert_eq!(city.g.read::<CommandOutcomes>().accepted, [0]);
+
+        let live = WorldCommand::quote_service_access(&city.g, site).unwrap();
+        let cost = live.validate_and_price(&city.g).unwrap();
+        let WorldCommand::MapRetrofitServiceAccess { anchor, quote, .. } = live else {
+            unreachable!()
+        };
+        let malformed = WorldCommand::MapRetrofitServiceAccess {
+            site,
+            anchor,
+            quote: quote ^ 1,
+        };
+        let now = *city.g.read::<GameTime>();
+        let tax = WorldCommand::SetTaxRate {
+            zone: map::ZoneKind::Residential,
+            rate_permille: 91,
+        };
+        let other_tax = WorldCommand::SetTaxRate {
+            zone: map::ZoneKind::Commercial,
+            rate_permille: 93,
+        };
+        let baseline = Bincode::encode(&city.g).unwrap();
+        let mut control = Simulation::decode_snapshot(&baseline).unwrap();
+        control.apply_commands([&tax, &other_tax]);
+        for request in [stale, malformed] {
+            assert_eq!(
+                request.validate_and_price(&city.g),
+                Err(Rejection::StaleFireApronQuote)
+            );
+            let commands = WorldCommands {
+                commands: vec![tax.clone(), other_tax.clone(), request],
+            };
+            // Multiplayer decodes this batch using CompressedBincode before admission.
+            let received: WorldCommands = CompressedBincode::decode_limited(
+                &CompressedBincode::encode(&commands).unwrap(),
+                512 * 1024,
+            )
+            .unwrap();
+            city.g.apply_commands(&received.commands);
+            assert_eq!(city.g.read::<CommandOutcomes>().accepted, [0, 1]);
+            assert_eq!(city.g.hashes(), control.hashes());
+
+            let mut replayed = Simulation::decode_snapshot(&baseline).unwrap();
+            let mut loader = SimulationReplayLoader::checkpoint_playback(
+                now.tick,
+                SnapshotRevision::new(9),
+                0,
+                [(0, false, commands.commands.as_slice())],
+            )
+            .unwrap();
+            assert!(loader.advance_tick(&mut replayed, &mut Simulation::schedule()));
+            assert_eq!(replayed.hashes(), control.hashes());
+        }
+        let balance = city.g.read::<Government>().money;
+        city.g.apply_commands([&live]);
+        assert_eq!(city.g.read::<CommandOutcomes>().accepted, [0]);
+        assert!(commissioned_apron(&city.g, site).is_some());
+        assert_eq!(city.g.read::<Government>().money, balance - cost);
     }
 
     #[test]

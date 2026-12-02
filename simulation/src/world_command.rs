@@ -33,9 +33,16 @@ use crate::map::{
 use crate::map_dynamic::{transit, BuildingInfos, LineID, ParkingManagement, StopID};
 use crate::multiplayer::chat::Message;
 use crate::multiplayer::MultiplayerState;
-use crate::services::access::{AccessError, FireApronPreview};
-use crate::services::fire::{commission, is_fire_station, prepare_new_apron, prepare_retrofit, FireApronQuote};
-use crate::souls::demolition::{prepare_demolition, start_demolition, DemolitionQuote, DemolitionReceipt};
+use crate::services::access::{
+    check_apron, AccessBudget, AccessError, FireApronPreview, APRON_WORK,
+};
+use crate::services::fire::{
+    commission, commissioned_apron, is_fire_station, prepare_new_apron, prepare_retrofit,
+    FireApronQuote,
+};
+use crate::souls::demolition::{
+    prepare_demolition, start_demolition, DemolitionQuote, DemolitionReceipt,
+};
 use crate::souls::residence;
 use crate::transportation::testing_vehicles::RandomVehicles;
 use crate::transportation::train::{spawn_train, RailWagonKind};
@@ -2158,6 +2165,61 @@ impl WorldCommand {
         }
     }
 
+    /// Quote the live curb and price for retrofitting an existing fire station.
+    pub fn quote_service_access(sim: &Simulation, site: BuildingID) -> Result<Self, Rejection> {
+        let mut remaining = APRON_WORK;
+        let (anchor, quote, _) = Self::live_service_access(sim, site, &mut remaining)?;
+        Ok(MapRetrofitServiceAccess {
+            site,
+            anchor,
+            quote,
+        })
+    }
+
+    fn live_service_access(
+        sim: &Simulation,
+        site: BuildingID,
+        remaining: &mut usize,
+    ) -> Result<(crate::map::CurbAnchor, u64, FireApronQuote), Rejection> {
+        use common::saveload::{Bincode, Encoder};
+
+        let map = sim.map();
+        let building = map
+            .get(site)
+            .filter(|site| is_fire_station(site.kind))
+            .ok_or(Rejection::ServiceAccess(AccessError::MissingStation))?;
+        if commissioned_apron(sim, site).is_some() {
+            return Err(Rejection::ServiceAccess(AccessError::AlreadyCommissioned));
+        }
+        let allowance = (*remaining).min(APRON_WORK);
+        let mut work = AccessBudget(allowance);
+        let apron = check_apron(
+            sim,
+            building.connected_road,
+            building.door_pos,
+            None,
+            &mut work,
+        );
+        *remaining -= allowance - work.0;
+        let apron = apron.map_err(Rejection::ServiceAccess)?;
+        let Some(PathEndpoint::Sidewalk(anchor)) =
+            map.pick_path_attachment(apron.road.into(), apron.bay.pos)
+        else {
+            return Err(Rejection::ServiceAccess(AccessError::MissingSidewalk));
+        };
+        let signature = common::hash_iter(Bincode::encode(&apron).expect("serializable apron"));
+        let curb_spaces = apron.parking_displacements.len() as u16;
+        let quote = FireApronQuote {
+            signature,
+            curb_spaces,
+            price: Money::new_bucks(20 * i64::from(curb_spaces)),
+        };
+        let digest = common::hash_iter(
+            Bincode::encode(&(site, anchor, signature)).expect("serializable access quote"),
+        );
+        Ok((anchor, digest, quote))
+    }
+
     /// New roads and footpaths may split a road that has parking entrances, as long as the
     /// entrances are clear of the new junction and nothing is driving into them.
     fn guard_connection(
@@ -2725,9 +2787,24 @@ impl WorldCommand {
                 .and_then(|base| base.inner().checked_add(extra.inner()).map(Money::new_inner)))?;
             return Ok(PreparedAction::SpecialBuilding(building, apron, cost));
         }
-        if matches!(self, MapRetrofitServiceAccess { .. }) {
-            // The new fleet domains supply the live preview and commit path.
-            return Err(Rejection::ServiceAccess(AccessError::MissingStation));
+        if let MapRetrofitServiceAccess {
+            site,
+            anchor,
+            quote,
+        } = *self
+        {
+            let (live_anchor, live_quote, fire_quote) =
+                Self::live_service_access(sim, site, &mut budget.remaining)?;
+            if anchor != live_anchor || quote != live_quote {
+                return Err(Rejection::StaleFireApronQuote);
+            }
+            let apron = prepare_retrofit(sim, site, fire_quote, &mut budget.remaining)?;
+            let cost = Self::affordable_cost(sim, Some(fire_quote.price))?;
+            return Ok(PreparedAction::RetrofitFireApron(
+                site,
+                Box::new(apron),
+                cost,
+            ));
         }
         if let MapRetrofitFireApron { site, quote } = *self {
             let apron = prepare_retrofit(sim, site, quote, &mut budget.remaining)?;

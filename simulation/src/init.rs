@@ -707,9 +707,7 @@ fn register_service_demand() {
         SAVELOAD_FUNCS.push(SaveLoadFunc {
             name: "service_demand",
             optional: true,
-            save: Box::new(|sim, output| {
-                sim.read::<ServiceDemand>().encode(output)
-            }),
+            save: Box::new(|sim, output| sim.read::<ServiceDemand>().encode(sim, output)),
             load: Box::new(|sim, data| {
                 sim.insert(ServiceDemand::decode(data, sim)?);
                 Ok(())

@@ -1064,7 +1064,7 @@ fn hotfix_release_rejects_old_replays_and_loads_their_snapshots() {
 #[test]
 fn v0_14_0_snapshots_load_and_their_replays_are_discarded() {
     let sim = crate::tests::TestCtx::new().g;
-    let registry = prototypes::prototypes().fingerprint();
+    let registry = prototypes::prototypes().fire_fingerprint();
     assert_eq!(replay_version(), "0.14.1+commands.7");
     let mut prior = Replay {
         version: "0.14.0+commands.7".to_owned(),
@@ -1088,6 +1088,13 @@ fn v0_14_0_snapshots_load_and_their_replays_are_discarded() {
         registry,
     };
     let mut resources = sim.snapshot_resources(true, usize::MAX).unwrap();
+    for resource in crate::NEW_SERVICE_RESOURCES {
+        resources.remove(resource).unwrap();
+    }
+    resources.insert(
+        "prototype_registry".into(),
+        common::saveload::Bincode::encode(&registry).unwrap(),
+    );
     resources.insert("replay".to_owned(), bytes);
     let payload = crate::SimulationSer {
         header: crate::SaveHeader {
