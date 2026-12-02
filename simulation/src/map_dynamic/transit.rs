@@ -10,7 +10,7 @@ use slotmapd::{new_key_type, HopSlotMap, Key};
 
 use crate::economy::{Budget, Government};
 use crate::map::{
-    spend_water_work, ConnectionError, LaneID, LaneKind, Map, PathKind, ProjectFilter, ProjectKind,
+    spend_water_work, ConnectionError, Lane, LaneID, LaneKind, Map, PathKind, ProjectFilter, ProjectKind,
     Road, RoadID, WaterTopologyWork,
 };
 use crate::map_dynamic::itinerary::ItineraryTarget;
@@ -805,11 +805,25 @@ fn bus_stop_with_work(
     spend_bus_work(work, 1)?;
     let stop = transit.stops.get(id).ok_or(Rejection::MissingReference)?;
     let mut roads = Vec::new();
-    for road in stop_roads(map, stop.pos) {
-        spend_bus_work(work, 1)?;
-        for (lane, _) in road.lanes_iter() {
-            if let Some(lane) = map.get(lane) {
-                spend_bus_work(work, lane.points.len())?;
+    let candidates = map
+        .spatial_map()
+        .roads_around_with_work(stop.pos.xy(), BERTH_REACH, work)
+        .map_err(|_| Rejection::RoadWorkLimit)?;
+    for id in candidates {
+        let Some(road) = map.get(id) else {
+            continue;
+        };
+        // Cover the preflight enumeration and the driving and sidewalk lookups.
+        spend_bus_work(work, road.n_lanes().saturating_mul(4))?;
+        for (id, kind) in road.lanes_iter() {
+            let passes = match kind {
+                // Projection, prefix length, and interpolation at the offset.
+                LaneKind::Driving => 3,
+                LaneKind::Walking => 1,
+                _ => continue,
+            };
+            if let Some(lane) = map.get(id) {
+                spend_bus_work(work, lane.points.len().saturating_mul(passes))?;
             }
         }
         roads.push(road);
@@ -827,15 +841,28 @@ fn bus_route_with_work(
     to: Berth,
     work: &mut usize,
 ) -> Result<Option<Itinerary>, Rejection> {
-    let source_work = match start {
-        Some(id) => map.get(id).map_or(0, |lane| lane.points.len()),
-        // Nearest-lane lookup can fall back to the full lane table.
-        None => map.lanes().len(),
+    let start = match start {
+        Some(id) => id,
+        None => match map
+            .nearest_lane_with_work(position, LaneKind::Driving, work)
+            .map_err(|_| Rejection::RoadWorkLimit)?
+        {
+            Some(id) => id,
+            None => return Ok(None),
+        },
     };
+    let source_work = map.get(start).map_or(0, |lane| lane.points.len());
     let target_work = map.get(to.lane).map_or(0, |lane| lane.points.len());
     spend_bus_work(work, source_work.saturating_add(target_work))?;
     let route = match Itinerary::route_with_work(
-        tick, position, start, to.target(), map, PathKind::Vehicle, &mut None, work,
+        tick,
+        position,
+        Some(start),
+        to.target(),
+        map,
+        PathKind::Vehicle,
+        &mut None,
+        work,
     ) {
         Poll::Pending => return Err(Rejection::RoadWorkLimit),
         Poll::Ready(route) => route,
@@ -891,8 +918,15 @@ fn prepare_bus_line_edit(
             }
             spend_bus_work(work, removed.len())?;
             if removed.iter().any(|&stop| human.router.references_stop(stop)) {
-                spend_bus_work(work, map.lanes().len())?;
-                detach.push((id, walkable_egress(map, human.trans.pos)));
+                let position = human.trans.pos;
+                let lane = map
+                    .nearest_lane_with_work(position, LaneKind::Walking, work)
+                    .map_err(|_| Rejection::RoadWorkLimit)?
+                    .and_then(|id| map.get(id));
+                if let Some(lane) = lane {
+                    spend_bus_work(work, lane.points.len())?;
+                }
+                detach.push((id, egress_from_lane(map, position, lane)));
             }
         }
     }
@@ -1253,9 +1287,14 @@ pub fn on_route_cancelled(human: &mut HumanEnt, resources: &Resources) -> bool {
 }
 
 fn walkable_egress(map: &Map, position: Vec3) -> Vec3 {
-    map.nearest_lane(position, LaneKind::Walking, None)
-        .and_then(|lane| map.get(lane))
-        .map(|lane| lane.points.project_segment(position).0)
+    let lane = map
+        .nearest_lane(position, LaneKind::Walking, None)
+        .and_then(|lane| map.get(lane));
+    egress_from_lane(map, position, lane)
+}
+
+fn egress_from_lane(map: &Map, position: Vec3, lane: Option<&Lane>) -> Vec3 {
+    lane.map(|lane| lane.points.project_segment(position).0)
         .unwrap_or_else(|| {
             let z = map
                 .environment()

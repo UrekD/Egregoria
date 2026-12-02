@@ -4025,6 +4025,45 @@ impl Map {
             .map(|(id, _)| id)
     }
 
+    /// The same widening search as `nearest_lane` without a cutoff, charging
+    /// each candidate polyline before projecting onto it.
+    pub(crate) fn nearest_lane_with_work(
+        &self,
+        p: Vec3,
+        kind: LaneKind,
+        work: &mut usize,
+    ) -> Result<Option<LaneID>, WaterEditError> {
+        let consider = |best: &mut Option<_>, lane: &Lane, work: &mut usize| {
+            spend_water_work(work, lane.points.len())?;
+            let key = (OrderedFloat(lane.points.project_dist2(p)), lane.id);
+            if best.is_none_or(|other| key < other) {
+                *best = Some(key);
+            }
+            Ok::<(), WaterEditError>(())
+        };
+        let mut best = None;
+        for radius in [20.0, 100.0] {
+            for id in self.spatial_map.roads_around_with_work(p.xy(), radius, work)? {
+                let Some(road) = self.roads.get(id) else {
+                    continue;
+                };
+                spend_water_work(work, road.n_lanes())?;
+                for (id, _) in road.lanes_iter().filter(|&(_, candidate)| candidate == kind) {
+                    consider(&mut best, &self.lanes[id], work)?;
+                }
+            }
+            if let Some((_, id)) = best {
+                return Ok(Some(id));
+            }
+        }
+
+        spend_water_work(work, self.lanes.len())?;
+        for lane in self.lanes.values().filter(|lane| lane.kind == kind) {
+            consider(&mut best, lane, work)?;
+        }
+        Ok(best.map(|(_, id)| id))
+    }
+
     pub(crate) fn apron_spots(&self, lane: LaneID) -> impl Iterator<Item = ParkingSpotID> + '_ {
         self.parking.lane_spots.get(lane).into_iter().flatten().copied()
     }

@@ -969,6 +969,109 @@ pub(in crate::map_dynamic) mod tests {
     }
 
     #[test]
+    fn scale_s3_bus_command_reserves_the_first_berth_query() {
+        use crate::map::Lot;
+        use crate::world_command::{PrepareBudget, Rejection};
+        use geom::OBB;
+
+        let (mut ctx, line) = loop_fixture();
+        let (stops, first, parent) = {
+            let transit = ctx.g.read::<Transit>();
+            let stops = transit.lines[line].stops.clone();
+            let first = transit.stops[stops[0]].pos;
+            let parent = ctx.g.map().lanes()[transit.berths[&stops[0]].lane].parent;
+            (stops, first, parent)
+        };
+        let create = WorldCommand::TransitCreateLine { stops: stops.clone() };
+        let mut budget = PrepareBudget::for_preview(10_000);
+        assert_eq!(create.apply_in_batch(&mut ctx.g, BudgetCategory::Construction, &mut budget), None);
+        let clean_cost = 10_000 - *budget.road_work_remaining();
+        {
+            let mut map = ctx.g.map_mut();
+            let shape = OBB::new(first.xy(), vec2(1.0, 0.0), 1.0, 1.0);
+            // These lots share the query cells but never reach the road filter.
+            for _ in 0..=clean_cost {
+                Lot::insert(&mut map, parent, shape, first.z);
+            }
+        }
+
+        let before = ctx.g.read::<Transit>().revision;
+        let edit = WorldCommand::TransitEditLine { line, stops: stops.clone() };
+        for command in [create, edit] {
+            let mut budget = PrepareBudget::for_preview(clean_cost);
+            assert_eq!(
+                command.apply_in_batch(&mut ctx.g, BudgetCategory::Construction, &mut budget),
+                Some(Rejection::RoadWorkLimit),
+            );
+            assert_eq!(*budget.road_work_remaining(), 0);
+        }
+        let transit = ctx.g.read::<Transit>();
+        assert_eq!(transit.revision, before);
+        assert_eq!(transit.lines[line].stops, stops);
+        let mut work = clean_cost;
+        assert!(matches!(
+            super::super::bus_stop_with_work(&ctx.g.map(), &transit, stops[0], &mut work),
+            Err(Rejection::RoadWorkLimit)
+        ));
+    }
+
+    #[test]
+    fn scale_s3_bus_edit_reserves_nearby_egress_geometry() {
+        use crate::world_command::{PrepareBudget, Rejection};
+
+        let (mut ctx, line) = scale_s3_long_bus_line();
+        let original = ctx.g.read::<Transit>().lines[line].stops.clone();
+        let stops = original[..2].to_vec();
+        let edit = WorldCommand::TransitEditLine { line, stops: stops.clone() };
+        let mut work = 10_000;
+        assert!(super::super::prepare_with_work(&ctx.g, &edit, &mut work).is_ok());
+        let edit_cost = 10_000 - work;
+
+        let home = ctx.build_house_near(vec2(200.0, 300.0));
+        let rider = spawn_human(&mut ctx.g, home).unwrap();
+        ctx.g.write::<BuildingInfos>().get_out(home, SoulID::Human(rider));
+        let (position, expected, allowance) = {
+            let mut map = ctx.g.map_mut();
+            let position = vec3(200.0, 300.0, 0.0);
+            let lane = map.nearest_lane(position, LaneKind::Walking, None).unwrap();
+            let allowance = edit_cost + 2 + map.lanes().len();
+            let points = &mut map.lanes[lane].points;
+            let (start, end) = (points.first(), points.last());
+            // Densify a sidewalk across the loop from the retained berths.
+            let segments = allowance + 1;
+            *points = geom::PolyLine3::new(
+                (0..=segments)
+                    .map(|index| start.lerp(end, index as f32 / segments as f32))
+                    .collect(),
+            );
+            let expected = super::super::walkable_egress(&map, position);
+            (position, expected, allowance)
+        };
+        ctx.g.world.edit_human(rider, |human| {
+            human.location = Location::Outside;
+            human.trans.pos = position;
+            human.router.set_test_route(
+                Destination::Outside(position),
+                vec![RoutingStep::WaitAtStop { stop: original[2], line, since: Tick(0) }],
+            );
+        });
+
+        let mut budget = PrepareBudget::for_preview(allowance);
+        assert_eq!(
+            edit.apply_in_batch(&mut ctx.g, BudgetCategory::Construction, &mut budget),
+            Some(Rejection::RoadWorkLimit),
+        );
+        assert_eq!(*budget.road_work_remaining(), 0);
+        assert_eq!(ctx.g.read::<Transit>().lines[line].stops, original);
+        assert_eq!(ctx.g.get(rider).unwrap().trans.pos, position);
+
+        let mut budget = PrepareBudget::for_preview(10_000);
+        assert_eq!(edit.apply_in_batch(&mut ctx.g, BudgetCategory::Construction, &mut budget), None);
+        assert_eq!(ctx.g.read::<Transit>().lines[line].stops, stops);
+        assert_eq!(ctx.g.get(rider).unwrap().trans.pos, expected);
+    }
+
+    #[test]
     fn scale_s3_bus_edits_reject_when_human_scan_cannot_be_paid() {
         let (mut ctx, line) = scale_s3_long_bus_line();
         let home = ctx.build_house_near(vec2(200.0, 100.0));

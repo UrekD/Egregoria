@@ -526,12 +526,45 @@ impl SpatialMap {
 
     pub(crate) fn reserve_apron_query(&self, bounds: AABB, work: &mut usize) -> Result<(), WaterEditError> {
         let cells = CellRange::checked(bounds).ok_or(WaterEditError::Limit)?;
+        self.reserve_broad_query(cells, work)
+    }
+
+    fn reserve_broad_query(&self, cells: CellRange, work: &mut usize) -> Result<(), WaterEditError> {
         spend_water_work(work, cells.len())?;
         for cell in cells.iter().filter_map(|id| self.broad.storage.cell(id)) {
             // Charge raw memberships before deduplication or exact testing.
             spend_water_work(work, cell.entries.len().saturating_mul(2))?;
         }
         Ok(())
+    }
+
+    /// The road results of a circle query, charging the broad phase and each
+    /// road outline before running their respective tests.
+    pub(crate) fn roads_around_with_work(
+        &self,
+        center: Vec2,
+        radius: f32,
+        work: &mut usize,
+    ) -> Result<Vec<RoadID>, WaterEditError> {
+        let circle = Circle { center, radius };
+        let bounds = circle.bbox();
+        self.reserve_broad_query(self.broad.cell_range(bounds), work)?;
+        let mut roads = Vec::new();
+        for (_, _, project) in self.broad.query(bounds, false) {
+            let ProjectKind::Road(id) = *project else {
+                continue;
+            };
+            let Some(ShapeEnum::BoldLine(outline)) =
+                self.near.get(project).map(|shape| shape.as_ref())
+            else {
+                continue;
+            };
+            spend_water_work(work, outline.line.n_points())?;
+            if circle.intersects(outline) {
+                roads.push(id);
+            }
+        }
+        Ok(roads)
     }
 
     pub(super) fn reserve_lot_query(
