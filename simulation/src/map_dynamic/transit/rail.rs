@@ -1199,7 +1199,7 @@ pub(crate) fn station_closed(resources: &crate::utils::resources::Resources, sta
     }
 }
 
-pub(super) fn revalidate_rail(resources: &crate::utils::resources::Resources) {
+pub(crate) fn revalidate_rail(resources: &crate::utils::resources::Resources) {
     let mut rail = resources.write::<RailTransit>();
     if rail.platforms.is_empty() {
         return;
@@ -1575,6 +1575,24 @@ impl RailTransit {
                 self.platform_area(stop)
             })
             .collect()
+    }
+
+    /// Proves whether a changed water tile touches a platform before the edit commits.
+    pub(crate) fn water_edit_touches_platforms(
+        &self,
+        transit: &Transit,
+        prepared: &crate::map::PreparedWaterEdit,
+        remaining: &mut usize,
+    ) -> Result<bool, crate::map::WaterEditError> {
+        if prepared.changed() {
+            crate::map::spend_water_work(remaining, self.platforms.len())?;
+            for area in self.platform_areas(transit) {
+                if prepared.intersects_affected(area, remaining)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Rejects a water edit that would disturb the exit of a train with riders.
@@ -2901,6 +2919,39 @@ mod tests {
             Err(Rejection::OccupiedTrack)
         );
         assert_eq!(rail.guard_terrain(&transit, around(geom::vec2(130.0, 130.0))), Ok(()));
+    }
+
+    #[test]
+    fn scale_s3_water_edit_pays_for_platform_invalidation_before_commit() {
+        use crate::economy::BudgetCategory;
+        use crate::map::{WaterBasin, WaterEdit};
+        use crate::world_command::PrepareBudget;
+        use geom::vec2;
+
+        let (mut sim, _) = passenger_rail_loop();
+        let mut no_platforms = reloads(&sim).unwrap();
+        no_platforms.write::<RailTransit>().platforms.clear();
+        let edit = WorldCommand::EditWater(WaterEdit::FillLake {
+            basin: WaterBasin::new(&[
+                vec2(128.0, 128.0), vec2(320.0, 128.0),
+                vec2(320.0, 320.0), vec2(128.0, 320.0),
+            ]).unwrap(),
+            level_dm: 0,
+            depth_m: 5.0,
+        });
+        let mut budget = PrepareBudget::for_preview(1_000_000);
+        assert_eq!(edit.apply_in_batch(&mut no_platforms, BudgetCategory::Construction, &mut budget), None);
+        let edit_work = 1_000_000 - *budget.road_work_remaining();
+        let mut budget = PrepareBudget::for_preview(edit_work);
+        assert_eq!(
+            edit.apply_in_batch(&mut sim, BudgetCategory::Construction, &mut budget),
+            Some(Rejection::WaterWorkLimit),
+        );
+        assert!(!sim.map().environment().has_water_configuration());
+        let mut budget = PrepareBudget::for_preview(1_000_000);
+        assert_eq!(edit.apply_in_batch(&mut sim, BudgetCategory::Construction, &mut budget), None);
+        assert!(sim.map().environment().has_water_configuration());
+        assert!(!sim.read::<RailTransit>().topology_dirty);
     }
 
     #[test]

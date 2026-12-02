@@ -8,7 +8,7 @@ use prototypes::Money;
 use simulation::economy::TransitStats;
 use simulation::map_dynamic::transit::{
     simulation_elapsed_ticks, JourneyStats, LineJourneyStats, PassengerRailLine, RailSchedule,
-    RailTransit,
+    RailTransit, MAX_LINE_VEHICLES,
 };
 use simulation::map_dynamic::{LineID, Transit, TransitLine};
 use simulation::world_command::WorldCommand;
@@ -275,7 +275,7 @@ fn render_line(details: &LineDetails, commands: &mut Vec<WorldCommand>, can_auth
                 "buses"
             };
             textc(color, format!("Target {fleet}  {}", line.target_vehicles));
-            let mut slider = Slider::new(f64::from(line.target_vehicles), 0.0, 10.0);
+            let mut slider = Slider::new(f64::from(line.target_vehicles), 0.0, f64::from(MAX_LINE_VEHICLES));
             slider.step = Some(1.0);
             if let Some(value) = slider.show().value.filter(|_| can_author) {
                 commands.push(WorldCommand::TransitSetVehicles {

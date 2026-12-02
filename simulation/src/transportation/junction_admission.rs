@@ -765,21 +765,42 @@ impl JunctionFrame {
                 request,
             ));
         }
-        if eligible.len() > REQUESTS_PER_JUNCTION {
-            // Keep every claimant's wait clock, and spend the sweep budget on
-            // the oldest ones that can reach the hold point on this tick.
+        let saturated = eligible.len() > REQUESTS_PER_JUNCTION;
+        if saturated {
+            // Keep every wait clock. Only successful claims occupy admission slots.
             eligible.retain(|(_, _, _, _, _, request)| {
                 request.boundary.reached_by(request.speed * DELTA)
             });
             eligible.sort_unstable_by_key(|&(_, _, _, since, owner, _)| (since, owner));
-            eligible.truncate(REQUESTS_PER_JUNCTION);
         } else {
             eligible.sort_unstable_by_key(|&(unaged, role, emergency, since, owner, _)| {
                 (unaged, role, emergency, since, owner)
             });
         }
         let mut aged_holds = Sweeps::default();
+        let mut grants = 0;
+        let mut blocked_walks = BTreeSet::new();
+        let occupied_walkers: BTreeSet<_> = if saturated {
+            occupied.walkers.iter().map(|sweep| sweep.owner.owner).collect()
+        } else {
+            BTreeSet::new()
+        };
         for (unaged, _, _, _, owner, request) in eligible {
+            if saturated && (grants == REQUESTS_PER_JUNCTION || work == 0) {
+                break;
+            }
+            let walking_turn = match owner {
+                EntryOwner::Human(_) if saturated && !occupied_walkers.contains(&owner) => {
+                    Some((request.crossing.turn, request.crossing.backwards))
+                }
+                _ => None,
+            };
+            // All walkers have the same footprint and reserved sweeps only
+            // accumulate. A blocked walking movement stays blocked this frame.
+            if walking_turn.is_some_and(|turn| blocked_walks.contains(&turn)) {
+                self.denied.insert(owner, HoldReason::Conflict);
+                continue;
+            }
             let sweep = Sweep {
                 owner: request.user,
                 crossing: request.crossing,
@@ -803,6 +824,7 @@ impl JunctionFrame {
             }
             if aged_holds.conflicts(map, sweep, roundabout, &mut work) {
                 self.denied.insert(owner, HoldReason::Conflict);
+                blocked_walks.extend(walking_turn);
                 continue;
             }
             let recovery_conflict = matches!(owner, EntryOwner::Vehicle(_))
@@ -811,12 +833,14 @@ impl JunctionFrame {
                     .any(|recovery| recovery_conflicts(map, sweep, recovery, &mut work));
             if recovery_conflict || occupied.conflicts(map, sweep, roundabout, &mut work) {
                 self.denied.insert(owner, HoldReason::Conflict);
+                blocked_walks.extend(walking_turn);
                 if !unaged {
                     aged_holds.insert(sweep, roundabout);
                 }
             } else {
                 occupied.insert(sweep, roundabout);
                 self.grants.insert(owner, sweep.crossing);
+                grants += 1;
             }
         }
     }
@@ -1230,4 +1254,62 @@ impl JunctionAdmission {
             },
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn scale_s3_blocked_oldest_claims_leave_room_for_an_independent_crossing() {
+    use crate::map::{LanePatternBuilder, RoadSegmentKind};
+    use geom::vec3;
+
+    let mut map = Map::empty();
+    let junction = map.add_intersection(vec3(500.0, 500.0, 0.3));
+    let pattern = LanePatternBuilder::new().build();
+    for end in [(200.0, 500.0), (800.0, 500.0), (500.0, 200.0), (500.0, 800.0)] {
+        let end = map.add_intersection(vec3(end.0, end.1, 0.3));
+        map.connect(junction, end, &pattern, RoadSegmentKind::Straight).unwrap();
+    }
+    map.update_intersection(junction, |_| {});
+    let mut humans = slotmapd::HopSlotMap::<HumanID, ()>::with_key();
+    let mut user = || MovingOwner { owner: EntryOwner::Human(humans.insert(())), half_extent: 0.3 };
+    let blocker = user();
+    let younger = user();
+    let turns = map.get(junction).unwrap().crosswalks().map(|turn| Crossing {
+        turn: turn.id,
+        backwards: false,
+    }).collect::<Vec<_>>();
+    let sweep = |owner, crossing| Sweep { owner, crossing, remaining: None };
+    let blocked = turns[0];
+    let clear = turns.iter().copied().find(|&turn| {
+        let mut work = MAX_TURN_SEGMENT_PAIRS;
+        !conflicts(&map, sweep(younger, turn), sweep(blocker, blocked), &mut work)
+    }).expect("junction has an independent crosswalk");
+    let request = |user, crossing| EntryRequest {
+        user, crossing, role: ApproachRole::Yield, speed: 1.0,
+        boundary: EntryBoundary {
+            crossing, distance: 0.0, valid: true, controlled: true, bounded: true, overlaps: false,
+        },
+    };
+    let mut older = Vec::new();
+    let mut previous = BTreeMap::new();
+    let tick = AGE_PRIORITY + 1;
+    for _ in 0..REQUESTS_PER_JUNCTION {
+        let claimant = user();
+        older.push(request(claimant, blocked));
+        previous.insert(claimant.owner, WaitClock {
+            crossing: blocked, seen: tick - 1, eligible_since: 0, stopped_since: None,
+        });
+    }
+    older.push(request(younger, clear));
+    let mut occupied = Sweeps::default();
+    occupied.insert(sweep(blocker, blocked), false);
+    let mut frame = JunctionFrame::default();
+    let mut waiting = BTreeMap::new();
+    frame.reserve(
+        &map, &previous, &mut waiting, tick, &mut occupied,
+        &[], &[], older, junction, &|_| false,
+    );
+    assert_eq!(waiting.len(), REQUESTS_PER_JUNCTION + 1);
+    assert_eq!(frame.grants.len(), 1);
+    assert_eq!(frame.grants.get(&younger.owner), Some(&clear));
 }

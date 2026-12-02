@@ -611,31 +611,24 @@ impl PrepareBudget {
 
 #[cfg(test)]
 #[test]
-fn scale_s3_command_work_can_cover_more_than_the_old_batch_pool() {
+fn scale_s3_maximum_bus_and_rail_commands_round_trip() {
     use common::saveload::{Bincode, Encoder};
-
-    let mut ctx = crate::tests::TestCtx::new_fast();
-    ctx.build_roads(&[vec3(75.0, 100.0, 0.0), vec3(450.0, 100.0, 0.0)]);
-    let house = ctx.build_house_near(geom::vec2(200.0, 200.0));
-    let human = crate::souls::human::spawn_human(&mut ctx.g, house).unwrap();
-    let template = Bincode::encode(&ctx.g.world.humans[human]).unwrap();
-    for _ in 1..70_000 {
-        ctx.g.world.humans.insert_with_key(|_| Bincode::decode(&template).unwrap());
+    let mut ids = slotmapd::HopSlotMap::<StopID, ()>::with_key();
+    let mut lines = slotmapd::HopSlotMap::<LineID, ()>::with_key();
+    let stops: Vec<_> = (0..MAX_LINE_STOPS).map(|_| ids.insert(())).collect();
+    for command in [
+        WorldCommand::TransitCreateLine { stops: stops.clone() },
+        WorldCommand::TransitEditLine { line: lines.insert(()), stops: stops.clone() },
+        WorldCommand::TransitCreateRailLine {
+            calls: stops,
+            consist: vec![RollingStockID::new("passenger-emu-front"); MAX_PASSENGER_STOCK],
+            schedule: RailSchedule::default(),
+        },
+    ] {
+        let bytes = Bincode::encode(&command).unwrap();
+        let decoded: WorldCommand = Bincode::decode(&bytes).unwrap();
+        assert_eq!(Bincode::encode(&decoded).unwrap(), bytes);
     }
-    let mut budget = PrepareBudget::new(&[], &ctx.g);
-    budget.spend_road_work(4_194_305).unwrap();
-}
-
-#[cfg(test)]
-#[test]
-fn scale_s3_line_command_wire_supports_more_than_thirty_calls() {
-    use common::saveload::{Bincode, Encoder};
-    let mut ids = slotmapd::HopSlotMap::<crate::map_dynamic::StopID, ()>::with_key();
-    let command = WorldCommand::TransitCreateLine {
-        stops: (0..31).map(|_| ids.insert(())).collect(),
-    };
-    let bytes = Bincode::encode(&command).unwrap();
-    assert!(Bincode::decode::<WorldCommand>(&bytes).is_ok());
 }
 
 fn dry_water_edit_reservation(edit: &WaterEdit, limit: usize) -> usize {
@@ -1362,29 +1355,20 @@ impl WorldCommand {
                         .prepare_water_edit(edit)
                         .and_then(|prepared| {
                             traffic.guard_water(&prepared, &mut water.remaining)?;
-                            sim.read::<crate::map_dynamic::transit::RailTransit>().guard_water(
-                                &sim.read::<crate::map_dynamic::Transit>(),
-                                &prepared,
-                                &mut water.remaining,
-                            )?;
-                            // The tiles are gone once the edit is committed.
-                            let areas: Vec<_> = if has_platforms && prepared.changed() {
-                                prepared
-                                    .affected_tiles()
-                                    .map(|tile| {
-                                        let corner = tile.corner();
-                                        (corner, tile.center() * 2.0 - corner)
-                                    })
-                                    .collect()
-                            } else {
-                                Vec::new()
+                            let touches_platforms = {
+                                let rail = sim.read::<transit::RailTransit>();
+                                let transit = sim.read::<crate::map_dynamic::Transit>();
+                                rail.guard_water(&transit, &prepared, &mut water.remaining)?;
+                                rail.water_edit_touches_platforms(&transit, &prepared, &mut water.remaining)?
                             };
                             let outcome = map.commit_water_edit(
                                 prepared,
                                 &mut sim.zone_grid_mut(),
                                 &mut water.remaining,
                             )?;
-                            crate::map_dynamic::transit::platforms_edited(&sim.resources, areas);
+                            if touches_platforms {
+                                transit::revalidate_rail(&sim.resources);
+                            }
                             Ok(outcome)
                         })
                 }

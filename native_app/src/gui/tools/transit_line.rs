@@ -1,6 +1,6 @@
 use geom::Color;
 use prototypes::RollingStockID;
-use simulation::map_dynamic::transit::{RailSchedule, RailTransit};
+use simulation::map_dynamic::transit::{RailSchedule, RailTransit, MAX_LINE_STOPS};
 use simulation::map_dynamic::{LineID, StopID, Transit};
 use simulation::world_command::WorldCommand;
 use simulation::Simulation;
@@ -11,8 +11,6 @@ use crate::rendering::immediate::ImmediateDraw;
 use crate::uiworld::UiWorld;
 
 use super::transit_stop::draw_stops;
-
-const MAX_STOPS: usize = 30;
 
 #[derive(Default)]
 pub(super) struct LineDraft {
@@ -59,7 +57,7 @@ impl LineDraft {
         if let Some(command) = self.close_command(stop) {
             return Some(command);
         }
-        if self.stops.len() < MAX_STOPS && !self.stops.contains(&stop) {
+        if self.stops.len() < MAX_LINE_STOPS && !self.stops.contains(&stop) {
             self.stops.push(stop);
         }
         None

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use super::{LineID, RoutingStep, StopID, Transit};
 use crate::map::{Map, PathKind, Pathfinder, RouteSearch, TraverseDirection};
 use crate::map_dynamic::transit::{
-    RailSchedule, RailTransit, TransitLine, TransitStop, GIVE_UP_TICKS, WAIT_NOT_STARTED,
+    RailSchedule, RailTransit, TransitLine, TransitStop, GIVE_UP_TICKS, MAX_LINE_STOPS, WAIT_NOT_STARTED,
 };
 use crate::map_dynamic::{BusRun, Itinerary, ItineraryTarget};
 use crate::transportation::Location;
@@ -123,14 +123,14 @@ impl PendingSearch {
             })
             && self.work.valid()
             && self.transfer.position.access < TRANSFER_STOPS
-            && self.transfer.position.call < 30
+            && self.transfer.position.call < MAX_LINE_STOPS
             && self.transfer.reachable < TRANSFER_STOPS
             && self.best_transfer.as_ref().is_none_or(|best| {
                 [best.ticks, best.first.ticks, best.second.ticks]
                     .into_iter().all(|ticks| ticks.is_finite() && ticks >= 0.0)
                     && [best.first.board_ordinal, best.first.alight_ordinal,
                         best.second.board_ordinal, best.second.alight_ordinal]
-                        .into_iter().all(|ordinal| ordinal < 30)
+                        .into_iter().all(|ordinal| ordinal < MAX_LINE_STOPS)
             })
     }
 
@@ -260,7 +260,7 @@ impl SearchWork {
         neighborhoods().all(|progress| {
             progress.ordered.iter().collect::<BTreeSet<_>>().len() == progress.ordered.len()
         }) && self.interchange.as_ref().is_none_or(|(key, _)| {
-            key.access < TRANSFER_STOPS && key.call < 30
+            key.access < TRANSFER_STOPS && key.call < MAX_LINE_STOPS
         }) && self.route.as_ref().is_none_or(|((from, to, _), _)| {
             from.is_finite() && to.is_finite()
         }) && self.comparisons.as_ref().is_none_or(|(car, distances)| {
@@ -1945,6 +1945,38 @@ mod tests {
     use crate::map_dynamic::transit::recovery_leg_fixture;
     use crate::tests::TestCtx;
     use geom::{vec3, Color};
+
+    #[test]
+    fn scale_s3_maximum_bus_search_frontier_round_trips() {
+        use crate::map_dynamic::transit::{scale_s3_long_bus_line, JourneyStats};
+        use crate::souls::human::spawn_human;
+
+        let (mut ctx, line) = scale_s3_long_bus_line();
+        let home = ctx.build_house_near(geom::vec2(200.0, 100.0));
+        let human = spawn_human(&mut ctx.g, home).unwrap();
+        let transit = ctx.g.read::<Transit>();
+        let calls = &transit.lines[line].stops;
+        let (first, last) = (calls[253], calls[254]);
+        let origin = transit.stops[first].walk_pos;
+        let destination = transit.stops[last].walk_pos;
+        let mut journeys = ctx.g.write::<JourneyStats>();
+        let (mut pending, _) = journeys.take_search(human, Tick(0), transit.revision, origin, destination);
+        let position = TransferPosition { access: 0, line: 0, call: 254, neighbor: 0 };
+        pending.transfer.position = position;
+        pending.work.interchange = Some((position, Neighborhood::default()));
+        pending.best_transfer = Some(StoredTransfer {
+            first: StoredRide { line, board: last, board_ordinal: 254, alight: first, alight_ordinal: 253, ticks: 1.0 },
+            second: StoredRide { line, board: last, board_ordinal: 254, alight: first, alight_ordinal: 253, ticks: 1.0 },
+            ticks: 3.0,
+            walk: ValidatedWalk::route(Tick(0), origin, destination, &ctx.g.map(), 1.0).unwrap().1,
+        });
+        journeys.defer_search(human, pending);
+        let fingerprint = journeys.search_fingerprint(human);
+        drop((journeys, transit));
+        let bytes = ctx.g.encode_slot(crate::SnapshotRevision::new(1)).unwrap().into_snapshot_bytes();
+        let loaded = crate::Simulation::load_compressed_snapshot(&bytes, 16 * 1024 * 1024).unwrap();
+        assert_eq!(loaded.read::<JourneyStats>().search_fingerprint(human), fingerprint);
+    }
 
     #[test]
     fn p8_w2_reachable_ninth_stop_survives_disconnected_closer_stops() {

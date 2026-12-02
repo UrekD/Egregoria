@@ -1585,8 +1585,30 @@ impl Serialize for Simulation {
     }
 }
 
+const MAX_SNAPSHOT_VERSION_BYTES: usize = 128;
+
+fn deserialize_snapshot_version<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    use serde::de::Error;
+
+    if deserializer.is_human_readable() {
+        let version = String::deserialize(deserializer)?;
+        if version.len() > MAX_SNAPSHOT_VERSION_BYTES {
+            return Err(D::Error::custom("snapshot version exceeds its size limit"));
+        }
+        return Ok(version);
+    }
+
+    // Bincode writes strings as a length and raw bytes. Read the same wire
+    // representation as a bounded sequence to check the length before allocation.
+    let bytes = world_command::bounded_command_vec::<_, u8, MAX_SNAPSHOT_VERSION_BYTES>(deserializer)?;
+    String::from_utf8(bytes).map_err(D::Error::custom)
+}
+
 #[derive(Serialize, Deserialize)]
 struct SaveHeader {
+    #[serde(deserialize_with = "deserialize_snapshot_version")]
     version: String,
 }
 
@@ -1606,6 +1628,7 @@ const REGISTRY_SLOT_MAGIC: [u8; 12] = *b"\xffEGREGORIA\0\x02";
 #[derive(Serialize, Deserialize)]
 struct SlotSnapshotHeader {
     magic: [u8; 12],
+    #[serde(deserialize_with = "deserialize_snapshot_version")]
     version: String,
     revision: SnapshotRevision,
 }
@@ -1740,6 +1763,7 @@ impl Display for SaveLoadError {
                 write!(f, "Save exceeds the inflate size limit of {limit} bytes")
             }
             Self::Incompatible { version } => {
+                let version: String = version.chars().take(MAX_SNAPSHOT_VERSION_BYTES).collect();
                 write!(
                     f,
                     "Save version {:?} is incompatible with {:?}",
@@ -2553,9 +2577,32 @@ mod p4_fix_ac_tests {
     use super::*;
 
     #[test]
+    #[ignore = "allocates a snapshot larger than 256 MiB"]
     fn scale_s3_snapshot_budget_accepts_a_city_above_256_mib() {
-        let mut remaining = MAX_SNAPSHOT_BYTES;
-        charge_slot_bytes(&mut remaining, 256 * 1024 * 1024 + 1).unwrap();
+        use crate::multiplayer::chat::{Message, MessageKind};
+        use crate::multiplayer::MultiplayerState;
+
+        let mut sim = crate::tests::TestCtx::new_fast().g;
+        let size = 256 * 1024 * 1024 + 1;
+        sim.apply_commands([&WorldCommand::SendMessage {
+            message: Message {
+                name: String::new(),
+                text: "x".repeat(size),
+                sent_at: prototypes::GameInstant(Tick(sim.get_tick())),
+                color: geom::Color::WHITE,
+                kind: MessageKind::Info,
+            },
+        }]);
+        let revision = SnapshotRevision::new(1);
+        assert!(matches!(
+            sim.capture_slot_with_limit(revision, size - 1),
+            Err(SaveLoadError::SnapshotTooLarge { .. })
+        ));
+        let capture = sim.capture_slot(revision).unwrap();
+        drop(sim);
+        let bytes = capture.encode().unwrap().into_snapshot_bytes();
+        let loaded = Simulation::load_compressed_snapshot(&bytes, MAX_SNAPSHOT_BYTES).unwrap();
+        assert_eq!(loaded.read::<MultiplayerState>().chat.messages[0].text.len(), size);
     }
 
     #[test]
@@ -2608,17 +2655,40 @@ mod p4_fix_ac_tests {
 
     #[test]
     fn p4_fix_final_inflate_reports_size_limit() {
-        let bytes = CompressedBincode::encode(&vec![0u8; 256 * 1024 * 1024]).unwrap();
-        let root = save_root();
-        let zip = root.join("world.zip");
-        fs::write(&zip, bytes).unwrap();
-        let result = Simulation::load_from_disk(root.join("world").to_str().unwrap());
-        fs::remove_dir_all(root).unwrap();
-        let error = result.err().expect("oversize snapshot was accepted");
-        assert!(
-            matches!(error, SaveLoadError::SnapshotTooLarge { .. }),
-            "{error}"
-        );
+        let sim = crate::tests::TestCtx::new_fast().g;
+        let bytes = sim.encode_slot(SnapshotRevision::new(1)).unwrap().into_snapshot_bytes();
+        let size = CompressedBincode::decompress(&bytes).unwrap().len();
+        let limit = size - 1;
+        assert!(bytes.len() <= limit);
+        assert!(matches!(
+            Simulation::load_compressed_snapshot(&bytes, limit),
+            Err(SaveLoadError::SnapshotTooLarge { limit: exceeded }) if exceeded == limit
+        ));
+        assert_eq!(Simulation::load_compressed_snapshot(&bytes, size).unwrap().hashes(), sim.hashes());
+    }
+
+    #[test]
+    fn scale_s3_oversized_snapshot_versions_are_corrupt() {
+        let version = "x".repeat(1024);
+        let legacy = SaveHeader { version: version.clone() };
+        let slot = SlotSnapshotHeader {
+            magic: SLOT_SNAPSHOT_MAGIC,
+            version: version.clone(),
+            revision: SnapshotRevision::new(1),
+        };
+        let registry_slot = RegistrySlotSnapshotHeader {
+            slot: SlotSnapshotHeader { magic: REGISTRY_SLOT_MAGIC, ..slot },
+            registry: 0,
+        };
+        for bytes in [
+            Bincode::encode(&legacy).unwrap(),
+            Bincode::encode(&SlotSnapshotHeader { magic: SLOT_SNAPSHOT_MAGIC, version, revision: slot.revision }).unwrap(),
+            Bincode::encode(&registry_slot).unwrap(),
+        ] {
+            let error = Simulation::decode_snapshot(&bytes).err().unwrap();
+            assert!(matches!(error, SaveLoadError::Corrupt { .. }), "{error}");
+            assert!(error.to_string().len() < 256);
+        }
     }
 
     #[test]

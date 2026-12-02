@@ -27,8 +27,8 @@ mod service;
 pub(crate) use journey::{validate_journey_snapshot, PENDING_DEADLINE_TICKS};
 pub use journey::{JourneyStats, LineJourneyStats};
 pub(crate) use rail::{
-    forget_rail_rider, platforms_edited, rail_train_dropped, station_closed, validate_rail_snapshot,
-    RailRefresh, MAX_PASSENGER_STOCK,
+    forget_rail_rider, platforms_edited, rail_train_dropped, revalidate_rail, station_closed,
+    validate_rail_snapshot, RailRefresh, MAX_PASSENGER_STOCK,
 };
 pub use rail::{
     rail_service_update, PassengerRailLine, PassengerRailRun, RailPlatformSpec, RailSchedule,
@@ -36,7 +36,7 @@ pub use rail::{
 };
 
 #[cfg(test)]
-pub(super) use service::tests::recovery_leg_fixture;
+pub(super) use service::tests::{recovery_leg_fixture, scale_s3_long_bus_line};
 pub use service::{transit_board_update, transit_dispatch_update, BUS_CAPACITY};
 
 pub(crate) const WAIT_NOT_STARTED: Tick = Tick(u64::MAX);

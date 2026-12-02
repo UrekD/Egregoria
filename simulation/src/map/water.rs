@@ -1704,6 +1704,32 @@ impl PreparedWaterEdit {
         self.affected.tiles()
     }
 
+    /// Checks the affected-tile mask only under a ground rectangle.
+    pub(crate) fn intersects_affected(
+        &self,
+        (low, high): (Vec2, Vec2),
+        remaining: &mut usize,
+    ) -> Result<bool, WaterEditError> {
+        // Include tiles whose edges merely touch the rectangle, like the
+        // platform overlap check. Clip first so off-map extent costs nothing.
+        let axis = |min: f32, max: f32, size: i16| {
+            let pitch = CELL_SIZE;
+            let start = ((min / pitch).ceil() as i16).saturating_sub(1).clamp(0, size);
+            let end = ((max / pitch).floor() as i16).saturating_add(1).clamp(0, size);
+            start..end
+        };
+        let xs = axis(low.x, high.x, self.bounds.w);
+        for y in axis(low.y, high.y, self.bounds.h) {
+            for x in xs.clone() {
+                super::spend_water_work(remaining, 1)?;
+                if self.affected.contains(WaterTileCoord(x, y)) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     pub fn surface_changed_tiles(&self) -> impl Iterator<Item = WaterTileCoord> + '_ {
         self.surface_changes.tiles()
     }
