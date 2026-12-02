@@ -976,6 +976,25 @@ fn validate_households_rejects_each_negative_fixture() {
         demo.due.insert(senior, LifeEvent::SeniorCheck(parent));
         demo.next_event = 2;
     });
+    for (fixture, stage) in [
+        ("due retirement left after events", SliceStage::Visits),
+        ("due retirement left before flush", SliceStage::Flush),
+    ] {
+        check_demo(fixture, "event is past its processing stage", &|demo| {
+            let retire = (0, EventId(1));
+            demo.stage = stage;
+            demo.lives.get_mut(&parent).unwrap().retire_event = Some(retire);
+            demo.due.insert(retire, LifeEvent::Retire(parent));
+            demo.next_event = 2;
+        });
+    }
+    let mut demo = fresh();
+    let senior = (0, EventId(1));
+    demo.lives.get_mut(&parent).unwrap().senior_event = Some(senior);
+    demo.due.insert(senior, LifeEvent::SeniorCheck(parent));
+    demo.next_event = 2;
+    *sim.write::<Demography>() = demo;
+    validate_households(sim).unwrap(); // Events due on the current slice can still be drained.
     for (fixture, pos) in [
         ("nonfinite last position", vec2(f32::NAN, 1.0)),
         ("off-map last position", vec2(-1.0, 1.0)),

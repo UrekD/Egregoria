@@ -577,7 +577,6 @@ impl Demography {
                 || self.due.get(&key) != Some(&LifeEvent::ComeOfAge(id))
                 || due_day != Some(life_day(key.0))
                 || cohort.edu != EduLevel::None
-                || (key.0 <= self.slice && self.stage != SliceStage::Events)
                 || key.0 < self.slice
             {
                 return Err(format!("invalid ComeOfAge event for cohort {id:?}"));
@@ -597,6 +596,9 @@ impl Demography {
                 return Err(format!(
                     "invalid or repeated event identifier or date for {key:?}"
                 ));
+            }
+            if due_slice <= self.slice && self.stage != SliceStage::Events {
+                return Err(format!("event is past its processing stage: {key:?}"));
             }
             let reciprocal = match event {
                 LifeEvent::ComeOfAge(cohort) => {
