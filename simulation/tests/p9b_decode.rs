@@ -72,10 +72,14 @@ fn p9b_dispatch_decode_is_bounded_against_the_parent_allocation_ceiling() {
     let nested_station = Bincode::encode(&HUGE).unwrap();
     let nested_alarms = Bincode::encode(&(0u64, 0u64, HUGE)).unwrap();
     let nested_trailer = Bincode::encode(&(0u64, 0u64, 0u64, 0u64, 0u64, 0u64, HUGE)).unwrap();
+    let valid_fleet = resources["fire_fleet"].clone();
     let malformed = [nested_station, nested_alarms, nested_trailer].map(|fleet| {
         resources.insert("fire_fleet".to_owned(), fleet);
         Bincode::encode(&(&version, &world, &resources)).unwrap()
     });
+    resources.insert("fire_fleet".to_owned(), valid_fleet);
+    resources.insert("fire_maintenance".to_owned(), Bincode::encode(&HUGE).unwrap());
+    let malformed_maintenance = Bincode::encode(&(&version, &world, &resources)).unwrap();
 
     #[derive(serde::Deserialize)]
     struct DecodeGate {
@@ -103,6 +107,7 @@ fn p9b_dispatch_decode_is_bounded_against_the_parent_allocation_ceiling() {
         ("fleet_stations", malformed[0].as_slice()),
         ("fleet_alarms", malformed[1].as_slice()),
         ("fleet_dispatch", malformed[2].as_slice()),
+        ("fleet_maintenance", malformed_maintenance.as_slice()),
     ] {
         fs::write(&path, bytes).unwrap();
         ALLOCATIONS.set(Some(AllocationSample::default()));

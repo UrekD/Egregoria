@@ -176,6 +176,8 @@ pub struct FireFleet {
     #[serde(skip)]
     station_scan_after: BTreeMap<AlarmKey, StationScanCursor>,
     #[serde(skip)]
+    station_scan_rank: BTreeMap<AlarmKey, StationScanRank>,
+    #[serde(skip)]
     epoch_changed: bool,
     #[serde(skip)]
     maintenance_loaded: bool,
@@ -217,6 +219,7 @@ pub struct FireFleet {
 
 type AlarmKey = (Tick, BuildingID, u64);
 type StationScanCursor = ((i32, i32), Option<BuildingID>);
+type StationScanRank = (f32, BuildingID);
 
 #[derive(Default, Serialize, Deserialize)]
 struct FireMaintenance {
@@ -309,21 +312,25 @@ impl StationGrid {
         sim: &Simulation,
         target: Vec3,
         after: Option<StationScanCursor>,
+        after_rank: Option<StationScanRank>,
         budget: &mut DispatchBudget,
     ) -> (
         Result<Vec<BuildingID>, FireResponseBlocker>,
         Option<StationScanCursor>,
+        Option<StationScanRank>,
     ) {
         let Some((&radius, _)) = self.radii.last_key_value() else {
-            return (Err(FireResponseBlocker::Staffing), None);
+            return (Err(FireResponseBlocker::Staffing), None, None);
         };
         let min = station_cell(target.xy() - Vec2::splat(f32::from(radius)));
         let max = station_cell(target.xy() + Vec2::splat(f32::from(radius)));
         let after = after.filter(|&(cell, _)| (min.0..=max.0).contains(&cell.0));
+        let after_rank = after_rank.map(|(distance, site)| (OrderedFloat(distance), site));
         let mut best = BTreeSet::new();
         let mut blocker = FireResponseBlocker::Staffing;
         let mut cursor = after;
         let mut exhausted = false;
+        let mut more_candidates = false;
         let first = after.map_or(Included((min.0, i32::MIN)), |(cell, site)| {
             if site.is_some() {
                 Included(cell)
@@ -356,11 +363,16 @@ impl StationGrid {
                     if distance_sq > f32::from(radius).powi(2) {
                         continue;
                     }
+                    let rank = (OrderedFloat(distance_sq), site);
+                    if after_rank.is_some_and(|after| rank <= after) {
+                        continue;
+                    }
                     match dispatch_crew(sim, fleet, site, station) {
                         Ok(_) => {
-                            best.insert((OrderedFloat(distance_sq), site));
+                            best.insert(rank);
                             if best.len() > STATION_CANDIDATES {
                                 best.pop_last();
+                                more_candidates = true;
                             }
                         }
                         Err(FireResponseBlocker::Power) => blocker = FireResponseBlocker::Power,
@@ -371,12 +383,16 @@ impl StationGrid {
             cursor = Some((cell, None));
         }
 
+        let next_rank = more_candidates.then(|| {
+            let &(distance, site) = best.last().unwrap();
+            (distance.into_inner(), site)
+        });
         let result = if best.is_empty() {
             Err(blocker)
         } else {
             Ok(best.into_iter().rev().map(|(_, site)| site).collect())
         };
-        (result, cursor.filter(|_| exhausted))
+        (result, cursor.filter(|_| exhausted), next_rank)
     }
 }
 
@@ -454,14 +470,15 @@ fn decode_stations<'de, D: serde::Deserializer<'de>>(
 
 fn decode_alarms<'de, D: serde::Deserializer<'de>>(
     d: D,
-) -> Result<BTreeMap<(Tick, BuildingID, u64), Alarm>, D::Error> {
-    decode_map(d, DecodeLimits::current().buildings)
+) -> Result<BTreeMap<AlarmKey, Alarm>, D::Error> {
+    // Older dispatchers kept ended incidents in these maps until their next poll.
+    decode_map(d, DecodeLimits::current().input_bytes)
 }
 
 fn decode_dispatch_searches<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<BTreeMap<AlarmKey, DispatchSearch>, D::Error> {
-    decode_map(d, DecodeLimits::current().buildings)
+    decode_map(d, DecodeLimits::current().input_bytes)
 }
 
 fn decode_recovery_searches<'de, D: serde::Deserializer<'de>>(
@@ -684,18 +701,28 @@ impl FireFleet {
                 (due != trip_wake_time(trip, active)).then_some((site, due))
             }).collect(),
         };
-        if state.is_empty() && state.apron_meter.1 == 0 {
+        if state.is_empty() && state.apron_meter.1 == 0 && fleet.station_scan_rank.is_empty() {
             return Ok(());
         }
-        Bincode::encode_writer(&state, output)
+        Bincode::encode_writer(&state, &mut *output)?;
+        // Keep the existing maintenance prefix for snapshots without a ranked continuation.
+        if !fleet.station_scan_rank.is_empty() {
+            Bincode::encode_writer(&fleet.station_scan_rank, output)?;
+        }
+        Ok(())
     }
 
-    pub(crate) fn load_maintenance(sim: &Simulation, input: &[u8]) -> std::io::Result<()> {
+    pub(crate) fn load_maintenance(sim: &Simulation, mut input: &[u8]) -> std::io::Result<()> {
         if input.is_empty() {
             sim.write::<Self>().maintenance_loaded = true;
             return Ok(());
         }
-        let state: FireMaintenance = Bincode::decode_bounded(input)?;
+        let state: FireMaintenance = Bincode::decode_bounded_prefix(&mut input)?;
+        let ranks: BTreeMap<AlarmKey, StationScanRank> = if input.is_empty() {
+            BTreeMap::new()
+        } else {
+            Bincode::decode_bounded(input)?
+        };
         let mut fleet = sim.write::<Self>();
         let buildings = DecodeLimits::current().buildings;
         let roads = DecodeLimits::current().roads;
@@ -721,6 +748,9 @@ impl FireFleet {
                 .station_scan_after
                 .keys()
                 .any(|key| !fleet.alarms.contains_key(key))
+            || ranks.iter().any(|(key, &(distance, _))| {
+                !fleet.alarms.contains_key(key) || !distance.is_finite() || distance < 0.0
+            })
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -735,6 +765,7 @@ impl FireFleet {
         fleet.alarm_wake_cursor = state.alarm_wake_cursor;
         fleet.alarm_wakes = state.alarm_wakes;
         fleet.station_scan_after = state.station_scan_after;
+        fleet.station_scan_rank = ranks;
         fleet.epoch_changed = state.epoch_changed;
         fleet.maintenance_loaded = true;
         fleet.wake_overrides = state.wake_overrides;
@@ -799,6 +830,7 @@ impl FireFleet {
         }
         self.alarm_wakes.remove(&key);
         self.station_scan_after.remove(&key);
+        self.station_scan_rank.remove(&key);
         if let Some(search) = self.routes.dispatch.remove(&key) {
             let mut work = RouteWork::default();
             work.dispatch.insert(key, search);
@@ -2010,12 +2042,20 @@ fn acquire_response(
 }
 
 fn retry_alarm(sim: &Simulation, key: AlarmKey, now: Tick, reason: FireResponseBlocker) {
-    let delay = if reason == FireResponseBlocker::Route(AccessError::WorkLimit) {
-        1
-    } else {
-        RETRY_TICKS
+    let mut fleet = sim.write::<FireFleet>();
+    let delay = match reason {
+        FireResponseBlocker::Route(AccessError::WorkLimit) => 1,
+        FireResponseBlocker::Route(AccessError::NoReturnLoop)
+            if fleet.station_scan_rank.contains_key(&key) =>
+        {
+            1
+        }
+        _ => {
+            fleet.station_scan_rank.remove(&key);
+            RETRY_TICKS
+        }
     };
-    sim.write::<FireFleet>().enqueue(
+    fleet.enqueue(
         key,
         Alarm {
             due: Tick(now.0 + delay),
@@ -2047,21 +2087,32 @@ fn prepare_trip(
     let mut search = match pending {
         Some(search) => search,
         None => {
-            let (stations, after) = {
+            let (stations, after, next_rank) = {
                 let fleet = sim.read::<FireFleet>();
+                let rank = fleet.station_scan_rank.get(&key).copied().filter(|_| {
+                    fleet.alarms.get(&key).and_then(|alarm| alarm.blocker)
+                        == Some(FireResponseBlocker::Route(AccessError::NoReturnLoop))
+                });
                 fleet.station_grid.scan(
                     &fleet,
                     sim,
                     target.door_pos,
                     fleet.station_scan_after.get(&key).copied(),
+                    rank,
                     budget,
                 )
             };
             let mut fleet = sim.write::<FireFleet>();
-            if let Some(after) = after {
-                fleet.station_scan_after.insert(key, after);
+            if let Some(rank) = next_rank {
+                // Retry the same spatial page after this batch's last ranked candidate.
+                fleet.station_scan_rank.insert(key, rank);
             } else {
-                fleet.station_scan_after.remove(&key);
+                fleet.station_scan_rank.remove(&key);
+                if let Some(after) = after {
+                    fleet.station_scan_after.insert(key, after);
+                } else {
+                    fleet.station_scan_after.remove(&key);
+                }
             }
             drop(fleet);
             let stations = stations?;
@@ -2101,6 +2152,10 @@ fn prepare_trip(
             return Err(FireResponseBlocker::Route(AccessError::WorkLimit));
         }
         fleet.retire_search(search.search.take());
+        if result.is_err() {
+            // A previously preferred crew became unavailable while the search yielded.
+            fleet.station_scan_rank.remove(&key);
+        }
     }
     result.map_err(FireResponseBlocker::Route)?;
     let best = search
@@ -3249,14 +3304,22 @@ impl FireFleet {
             return Err("orphaned fire route work");
         }
         let horizon = now.0.saturating_add(HOLD_DEADLINE);
+        let incidents = sim.read::<ServiceIncidents>();
+        let mut live_alarms = 0;
         for (&(alarm_tick, site, id), alarm) in &self.alarms {
+            let active = incidents.incident(site).filter(|fire| fire.id == id);
             if alarm.due.0 > horizon
                 || alarm.due < alarm_tick
-                || fire_incident(sim, site)
-                    .is_some_and(|fire| fire.id == id && fire.alarm_tick != alarm_tick)
+                || active.is_some_and(|fire| fire.alarm_tick != alarm_tick)
             {
                 return Err("invalid persisted fire alarm");
             }
+            live_alarms += usize::from(active.is_some() && !assignments.contains_key(&id));
+        }
+        // Every live dispatch search must have a matching alarm. Stale records
+        // are discarded by restore_indexes and count only against the decode budget.
+        if live_alarms > map.buildings().len() {
+            return Err("too many live fire alarms");
         }
         if self.routes.dispatch.iter().any(|(&(alarm_tick, site, id), search)| {
             if assignments.contains_key(&id)
@@ -3355,6 +3418,8 @@ impl FireFleet {
         self.alarm_wakes
             .retain(|key, _| self.alarms.contains_key(key));
         self.station_scan_after
+            .retain(|key, _| self.alarms.contains_key(key));
+        self.station_scan_rank
             .retain(|key, _| self.alarms.contains_key(key));
         let mut grid = StationGrid::default();
         let mut ranges = BTreeMap::new();
@@ -3519,6 +3584,243 @@ mod tests {
     }
 
     #[test]
+    fn p9b_fix2_legacy_bulldoze_leaves_more_records_than_buildings() {
+        use crate::souls::events::force_ignite;
+
+        let (mut test, station) = fire_station_on_parking_loop();
+        let (road, scene) = {
+            let map = test.g.map();
+            let road = map.get(station).unwrap().connected_road.unwrap();
+            let scene = commissioned_apron(&test.g, station).unwrap();
+            (road, scene)
+        };
+        let mut alarms = BTreeMap::new();
+        let mut searches = BTreeMap::new();
+        for x in [125.0, 330.0] {
+            let target = test
+                .g
+                .map_mut()
+                .build_special_building(
+                    &OBB::new(vec2(x, 129.0), Vec2::Y, 20.0, 20.0),
+                    BuildingKind::House,
+                    BuildingGen::NoWalkway {
+                        door_pos: vec2(0.0, -9.0),
+                    },
+                    None,
+                    Some(road),
+                )
+                .unwrap();
+            force_ignite(&mut test.g, target);
+            let fire = fire_incident(&test.g, target).unwrap();
+            let key = (fire.alarm_tick, target, fire.id);
+            alarms.insert(
+                key,
+                Alarm {
+                    due: fire.alarm_tick,
+                    blocker: None,
+                },
+            );
+            searches.insert(
+                key,
+                DispatchSearch {
+                    scene: scene.clone(),
+                    stations: vec![station],
+                    search: None,
+                    outgoing: None,
+                    best: None,
+                },
+            );
+            test.remove_fixture_building(target);
+            assert!(test.g.map().get(target).is_none());
+            assert!(fire_incident(&test.g, target).is_none());
+        }
+        assert_eq!(test.g.map().buildings().len(), 1);
+        assert!(alarms.len() > test.g.map().buildings().len());
+        let mut snapshot: crate::SimulationDeser =
+            Bincode::decode(&Bincode::encode(&test.g).unwrap()).unwrap();
+        assert_eq!(snapshot._header.version, "0.14.1");
+        snapshot.res.remove("fire_maintenance");
+        // The v0.14.1 dispatcher only removed these records on its next poll.
+        let fleet = test.g.read::<FireFleet>();
+        let mut wire = Bincode::encode(&(
+            &fleet.stations,
+            &fleet.history,
+            &alarms,
+            fleet.dispatch_at,
+            fleet.roster_at,
+        ))
+        .unwrap();
+        Bincode::encode_writer(
+            &(&fleet.routes.current, &searches, &fleet.routes.recoveries),
+            &mut wire,
+        )
+        .unwrap();
+        snapshot.res.insert("fire_fleet".into(), wire);
+        let wire = Bincode::encode(&crate::SimulationSer {
+            header: snapshot._header,
+            world: &snapshot.world,
+            res: snapshot.res,
+        })
+        .unwrap();
+        let restored = Simulation::decode_snapshot(&wire).unwrap();
+        let fleet = restored.read::<FireFleet>();
+        assert!(fleet.alarms.is_empty());
+        assert!(fleet.routes.dispatch.is_empty());
+        assert_eq!(fleet.station_ids().collect::<Vec<_>>(), [station]);
+    }
+
+    #[test]
+    fn p9b_fix2_dispatch_reaches_the_seventeenth_station_after_reload() {
+        use crate::souls::events::{force_ignite, remove_incident};
+        use crate::world_command::WorldCommand;
+        use slotmapd::Key;
+
+        let (mut test, reachable, original_target, _) =
+            crate::tests::p9_fire::staffed_fire_at_alarm_in(4);
+        remove_incident(&test.g, original_target);
+        let road = |test: &crate::tests::TestCtx, y| {
+            test.g
+                .map()
+                .roads()
+                .values()
+                .find(|road| road.points().first().y == y && road.points().last().y == y)
+                .unwrap()
+                .id
+        };
+        let scene_road = road(&test, 410.0);
+        let target = test
+            .g
+            .map_mut()
+            .build_special_building(
+                &OBB::new(vec2(365.0, 377.0), -Vec2::Y, 20.0, 20.0),
+                BuildingKind::House,
+                BuildingGen::NoWalkway {
+                    door_pos: vec2(0.0, -9.0),
+                },
+                None,
+                Some(scene_road),
+            )
+            .unwrap();
+        test.build_roads(&[
+            vec3(113.0, 500.0, 0.0),
+            vec3(700.0, 500.0, 0.0),
+            vec3(700.0, 625.0, 0.0),
+            vec3(113.0, 625.0, 0.0),
+            vec3(113.0, 500.0, 0.0),
+        ]);
+        test.build_roads(&[vec3(65.0, 835.0, 0.0), vec3(800.0, 835.0, 0.0)]);
+        let home_road = road(&test, 835.0);
+        let isolated_roads = [road(&test, 500.0), road(&test, 625.0)];
+        for (power_road, center) in [
+            (isolated_roads[0], vec2(635.0, 464.0)),
+            (isolated_roads[1], vec2(635.0, 660.0)),
+            (isolated_roads[1], vec2(125.0, 660.0)),
+        ] {
+            add_dispatch_generator(&mut test, power_road, center);
+        }
+        let kind = prototypes::GoodsCompanyID::new("fire-station");
+        for index in 0..STATION_CANDIDATES {
+            let side = index / 8;
+            let x = 155.0 + (index % 8) as f32 * 60.0;
+            let (y, inward) = [(532.0, Vec2::Y), (593.0, -Vec2::Y)][side];
+            let isolated_road = isolated_roads[side];
+            test.g
+                .apply_commands([&WorldCommand::MapBuildSpecialBuilding {
+                    pos: OBB::new(vec2(x, y), inward, 20.0, 20.0),
+                    kind: BuildingKind::GoodsCompany(kind),
+                    gen: BuildingGen::NoWalkway {
+                        door_pos: vec2(0.0, -9.0),
+                    },
+                    zone: None,
+                    connected_road: Some(isolated_road),
+                }]);
+            assert_eq!(
+                test.g.read::<FireFleet>().stations.len(),
+                index + 2,
+                "{:?}",
+                test.g.read::<crate::world_command::CommandOutcomes>().last
+            );
+            let station = test.g.read::<FireFleet>().road_stations[&isolated_road]
+                .iter()
+                .copied()
+                .max_by_key(|id| id.data().as_ffi())
+                .unwrap();
+            let home =
+                add_dispatch_home(&test, home_road, vec2(100.0 + index as f32 * 40.0, 875.0));
+            staff_dispatch_station(&mut test, station, [home; 2]);
+        }
+        force_ignite(&mut test.g, target);
+        let (world, resources) = test.g.world_res();
+        crate::map_dynamic::refresh_electricity_flow_system(world, resources);
+        update_rosters(&mut test.g, Tick(0));
+        {
+            let fleet = test.g.read::<FireFleet>();
+            let map = test.g.map();
+            let door = map.get(target).unwrap().door_pos;
+            let mut candidates: Vec<_> = fleet
+                .stations
+                .iter()
+                .filter(|&(&id, station)| dispatch_crew(&test.g, &fleet, id, station).is_ok())
+                .map(|(&id, station)| (OrderedFloat(station.apron.door.distance2(door)), id))
+                .collect();
+            candidates.sort_unstable();
+            assert_eq!(candidates.len(), STATION_CANDIDATES + 1);
+            assert_eq!(candidates.last().unwrap().1, reachable);
+            assert!(candidates.iter().all(|&(distance, id)| {
+                distance.0 <= f32::from(fleet.station_ranges[&id]).powi(2)
+            }));
+            let scene = check_scene_apron(
+                &test.g,
+                Some(scene_road),
+                door,
+                &mut AccessBudget(APRON_WORK),
+            )
+            .unwrap();
+            for &(_, station) in &candidates {
+                let apron = &fleet.stations[&station].apron;
+                let mut budget = AccessBudget(DISPATCH_ROUTE_WORK);
+                let outbound =
+                    DriveSearch::new(apron.departure, scene.arrival).advance(&map, &mut budget);
+                assert_eq!(
+                    outbound.is_ok(),
+                    station == reachable,
+                    "outbound from {station:?}"
+                );
+                if station == reachable {
+                    DriveSearch::new(scene.departure, apron.arrival)
+                        .advance(&map, &mut budget)
+                        .unwrap();
+                }
+            }
+        }
+        let no_loop = Some(FireResponseBlocker::Route(AccessError::NoReturnLoop));
+        for _ in 0..STATION_CANDIDATES {
+            test.tick_fast();
+            if fire_response_blocker(&test.g, target) == no_loop {
+                break;
+            }
+        }
+        assert_eq!(fire_response_blocker(&test.g, target), no_loop);
+        let bytes = Bincode::encode(&test.g).unwrap();
+        let mut reloaded = Simulation::decode_snapshot(&bytes).unwrap();
+        let mut schedule = Simulation::schedule();
+        for _ in 0..=2 * RETRY_TICKS {
+            test.tick_fast();
+            reloaded.tick(&mut schedule, []);
+            if service_station(&test.g, reachable).unwrap().phase.is_some() {
+                break;
+            }
+        }
+        assert_eq!(
+            service_station(&test.g, reachable).unwrap().phase,
+            Some(ServiceTripPhase::Boarding),
+            "remaining blocker: {:?}",
+            fire_response_blocker(&test.g, target)
+        );
+        assert_eq!(test.g.hashes(), reloaded.hashes());
+    }
+
+    #[test]
     fn p9b_fix_invalidation_rekeys_due_continuations() {
         let mut fleet = FireFleet::default();
         let (test, site) = fire_station_on_parking_loop();
@@ -3545,6 +3847,153 @@ mod tests {
         fleet.invalidate_routes();
         assert_eq!(fleet.pop_due(0, now), None);
         assert_eq!(fleet.pop_due(2, now), Some(key));
+    }
+
+    #[test]
+    fn p9b_fix2_saturated_invalidation_preserves_attempt_order_after_reload() {
+        let mut test = geometry_burst(false);
+        let now = elapsed_tick(&test.g);
+        let scene = test
+            .g
+            .read::<FireFleet>()
+            .stations
+            .values()
+            .next()
+            .unwrap()
+            .apron
+            .clone();
+        let keys: Vec<_> = test.g.read::<FireFleet>().alarms.keys().copied().collect();
+        let search = || DispatchSearch {
+            scene: scene.clone(),
+            stations: Vec::new(),
+            search: None,
+            outgoing: None,
+            best: None,
+        };
+        let retry = Alarm {
+            due: now,
+            blocker: Some(FireResponseBlocker::Route(AccessError::WorkLimit)),
+        };
+        let revision = access_revision(&test.g.map());
+        {
+            let mut fleet = test.g.write::<FireFleet>();
+            fleet.routes.graph = Some(revision);
+            for &key in &keys[..16] {
+                fleet.routes.dispatch.insert(key, search());
+                fleet.enqueue(key, retry);
+            }
+        }
+        test.build_roads(&[vec3(500.0, 500.0, 0.0), vec3(500.0, 650.0, 0.0)]);
+        let edited = access_revision(&test.g.map());
+        assert_ne!(revision, edited);
+        {
+            let mut fleet = test.g.write::<FireFleet>();
+            fleet.sync_routes(edited);
+            for &key in &keys[16..32] {
+                fleet.routes.dispatch.insert(key, search());
+                fleet.enqueue(key, retry);
+            }
+        }
+        let bytes = Bincode::encode(&test.g).unwrap();
+        let resumed = Simulation::decode_snapshot(&bytes).unwrap();
+        let mut live = test.g.write::<FireFleet>();
+        let mut restored = resumed.write::<FireFleet>();
+        for batch in 0..8 {
+            let attempts = live.take_due_attempts(now);
+            assert_eq!(attempts, restored.take_due_attempts(now));
+            let mut shares = [0; 3];
+            for key in attempts {
+                shares[live.alarm_class(key, live.alarms[&key])] += 1;
+            }
+            assert_eq!(shares, DISPATCH_SHARES, "batch {batch}");
+        }
+    }
+
+    #[test]
+    fn p9b_fix2_terminal_search_retires_a_large_graph_over_multiple_ticks() {
+        use crate::map::{LanePatternBuilder, MapProject, ProjectKind};
+
+        let (mut test, station, target, _) = crate::tests::p9_fire::staffed_fire_at_alarm_in(4);
+        let segments = CLEANUP_WORK_PER_TICK + 2;
+        let departure = {
+            let mut map = test.g.map_mut();
+            let pattern = LanePatternBuilder::default().parking(false).build();
+            let point = |index: usize| {
+                let row = index / 14;
+                let column = if row % 2 == 0 {
+                    index % 14
+                } else {
+                    13 - index % 14
+                };
+                vec3(600.0 + 65.0 * column as f32, 100.0 + 65.0 * row as f32, 0.0)
+            };
+            let mut joint = ProjectKind::Ground;
+            let mut roads = Vec::new();
+            for index in 0..segments {
+                let from = map
+                    .resolve_connection_endpoint(MapProject {
+                        pos: point(index),
+                        kind: joint,
+                    })
+                    .unwrap();
+                let to = map
+                    .resolve_connection_endpoint(MapProject::ground(point(index + 1)))
+                    .unwrap();
+                let placed = map.connect_projects(from, to, None, &pattern);
+                joint = ProjectKind::Intersection(placed.dst);
+                roads.push(placed.road);
+            }
+            let road = map.get(roads[0]).unwrap();
+            let (lane, _) = road
+                .lanes_iter()
+                .find(|&(id, kind)| {
+                    kind == crate::map::LaneKind::Driving && map.get(id).unwrap().src == road.src
+                })
+                .unwrap();
+            DirectedLaneAnchor { lane, offset_cm: 0 }
+        };
+        let (world, resources) = test.g.world_res();
+        crate::map_dynamic::refresh_electricity_flow_system(world, resources);
+        let now = elapsed_tick(&test.g);
+        update_rosters(&mut test.g, now);
+        test.g
+            .write::<FireFleet>()
+            .stations
+            .get_mut(&station)
+            .unwrap()
+            .apron
+            .departure = departure;
+        crate::souls::events::events_update(&mut test.g);
+        let fire = fire_incident(&test.g, target).unwrap();
+        let key = (fire.alarm_tick, target, fire.id);
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            assert!(attempts <= segments, "finite road search");
+            let blocker = prepare_trip(&test.g, key, &mut DispatchBudget::new()).unwrap_err();
+            if blocker == FireResponseBlocker::Route(AccessError::WorkLimit) {
+                continue;
+            }
+            assert_eq!(
+                blocker,
+                FireResponseBlocker::Route(AccessError::NoReturnLoop)
+            );
+            break;
+        }
+        let mut fleet = test.g.write::<FireFleet>();
+        assert!(fleet.routes.dispatch.is_empty());
+        assert_eq!(fleet.retired_searches.len(), 1);
+        fleet.cleanup_routes();
+        assert_eq!(fleet.dispatch_work.cleanup_units, CLEANUP_WORK_PER_TICK);
+        assert_eq!(fleet.retired_searches.len(), 1);
+        let mut cleanup_ticks = 1;
+        while !fleet.retired_searches.is_empty() {
+            cleanup_ticks += 1;
+            assert!(cleanup_ticks <= segments, "finite cleanup");
+            fleet.dispatch_work.cleanup_units = 0;
+            fleet.cleanup_routes();
+            assert!(fleet.dispatch_work.cleanup_units <= CLEANUP_WORK_PER_TICK);
+        }
     }
 
     #[test]
@@ -3647,16 +4096,25 @@ mod tests {
         }
         let fleet = test.g.read::<FireFleet>();
         assert_eq!(test.g.map().get(target).unwrap().door_pos, door);
-        let (first, cursor) =
-            fleet
-                .station_grid
-                .scan(&fleet, &test.g, door, None, &mut DispatchBudget::new());
+        let (first, cursor, rank) = fleet.station_grid.scan(
+            &fleet,
+            &test.g,
+            door,
+            None,
+            None,
+            &mut DispatchBudget::new(),
+        );
         assert!(first.is_err());
         assert!(cursor.is_some());
-        let (second, tail) =
-            fleet
-                .station_grid
-                .scan(&fleet, &test.g, door, cursor, &mut DispatchBudget::new());
+        assert!(rank.is_none());
+        let (second, tail, rank) = fleet.station_grid.scan(
+            &fleet,
+            &test.g,
+            door,
+            cursor,
+            None,
+            &mut DispatchBudget::new(),
+        );
         let brute_force: Vec<_> = fleet
             .stations
             .iter()
@@ -3664,6 +4122,7 @@ mod tests {
             .collect();
         assert_eq!(second, Ok(brute_force));
         assert_eq!(tail, None);
+        assert!(rank.is_none());
     }
 
     #[test]
@@ -4061,6 +4520,250 @@ mod tests {
         }
     }
 
+    fn staff_dispatch_station(
+        test: &mut crate::tests::TestCtx,
+        station: BuildingID,
+        homes: [BuildingID; 2],
+    ) -> [HumanID; 2] {
+        use crate::souls::desire::{Work, WorkKind};
+        use crate::souls::goods_company::company_soul;
+        use crate::souls::human::spawn_human;
+
+        let kind = prototypes::GoodsCompanyID::new("fire-station");
+        let existing = test.g.read::<BuildingInfos>().owner(station);
+        let Some(crate::SoulID::GoodsCompany(company)) =
+            existing.or_else(|| company_soul(&mut test.g, station, kind))
+        else {
+            panic!("fixture station needs a company");
+        };
+        let crew = homes.map(|home| {
+            let id = spawn_human(&mut test.g, home).unwrap();
+            test.g.world.edit_human(id, |human| {
+                human.location = Location::Building(station);
+                human.work = Some(Work::new(station, WorkKind::Worker, 0.0));
+                human.decision.wait = 100;
+            });
+            id
+        });
+        test.g.world.companies[company].workers.0 = crew.to_vec();
+        staffing_changed(&test.g, station);
+        crew
+    }
+
+    fn add_dispatch_generator(test: &mut crate::tests::TestCtx, road: RoadID, center: Vec2) {
+        let power = prototypes::GoodsCompanyID::new("solar-panel");
+        let generator = test
+            .g
+            .map_mut()
+            .build_special_building(
+                &OBB::new(center, Vec2::Y, 20.0, 20.0),
+                BuildingKind::GoodsCompany(power),
+                BuildingGen::NoWalkway {
+                    door_pos: Vec2::ZERO,
+                },
+                None,
+                Some(road),
+            )
+            .unwrap();
+        crate::souls::goods_company::company_soul(&mut test.g, generator, power).unwrap();
+    }
+
+    fn add_dispatch_home(test: &crate::tests::TestCtx, road: RoadID, center: Vec2) -> BuildingID {
+        let mut map = test.g.map_mut();
+        let prepared = map
+            .prepare_special_building(
+                OBB::new(center, Vec2::Y, 20.0, 20.0),
+                BuildingKind::House,
+                BuildingGen::NoWalkway {
+                    door_pos: Vec2::ZERO,
+                },
+                None,
+                Some(road),
+            )
+            .unwrap_or_else(|reason| panic!("home at {center:?}: {reason:?}"));
+        let home = map.commit_special_building(prepared);
+        drop(map);
+        test.g.write::<BuildingInfos>().insert(home);
+        crate::souls::residence::on_house_built(&test.g, home);
+        home
+    }
+
+    #[test]
+    fn p9b_fix_dense_dispatch_sustains_assignment_during_edits_and_crew_churn() {
+        use crate::souls::events::{force_ignite, remove_incident};
+        use crate::utils::scheduler::drain_commands;
+        use crate::world_command::WorldCommand;
+
+        const WAVES: usize = 5;
+        // Offers arrive in pairs while earlier crews are still out on calls.
+        const TICKS_PER_WAVE: usize = 16;
+        let (mut test, _, original_target, _) = crate::tests::p9_fire::staffed_fire_at_alarm_in(4);
+        remove_incident(&test.g, original_target);
+        crate::souls::events::FireScenarioRules {
+            suppress_incidental_offers: true,
+            ..Default::default()
+        }
+        .apply(&mut test.g)
+        .unwrap();
+        add_station_circuits(&mut test, WAVES * 2, 4);
+        assert_eq!(test.g.read::<FireFleet>().stations.len(), 1 + WAVES * 8);
+
+        let origin = |index: usize| vec2((index % 4) as f32 * 420.0, (index / 4) as f32 * 430.0);
+        let circuit = |test: &crate::tests::TestCtx, index| {
+            let origin = origin(index);
+            let corners = [
+                origin + vec2(70.0, 95.0),
+                origin + vec2(420.0, 95.0),
+                origin + vec2(420.0, 410.0),
+                origin + vec2(70.0, 410.0),
+            ];
+            let map = test.g.map();
+            std::array::from_fn::<_, 4, _>(|side| {
+                let from = corners[side];
+                let to = corners[(side + 1) % corners.len()];
+                map.roads()
+                    .values()
+                    .find(|road| {
+                        road.points().first().xy().is_close(from, 1.0)
+                            && road.points().last().xy().is_close(to, 1.0)
+                    })
+                    .unwrap()
+                    .id
+            })
+        };
+        let mut latency = Vec::new();
+        let mut samples = Vec::new();
+        let mut peak_backlog_age = 0;
+        let mut peak_active = 0;
+        let mut schedule = Simulation::schedule();
+        for wave in 1..=WAVES {
+            let [south, east, north, west] = circuit(&test, wave);
+            add_dispatch_generator(&mut test, west, origin(wave) + vec2(115.0, 175.0));
+            let stations = [south, east, north].map(|road| {
+                *test.g.read::<FireFleet>().road_stations[&road]
+                    .first()
+                    .unwrap()
+            });
+            let home_centers = [vec2(245.0, 57.0), vec2(457.0, 252.0), vec2(245.0, 450.0)];
+            let crews = std::array::from_fn::<_, 3, _>(|index| {
+                let station = stations[index];
+                let road = test.g.map().get(station).unwrap().connected_road.unwrap();
+                let home = add_dispatch_home(&test, road, origin(wave) + home_centers[index]);
+                staff_dispatch_station(&mut test, station, [home; 2])
+            });
+            let sites = [
+                (south, vec2(145.0, 128.0), Vec2::Y),
+                (north, vec2(345.0, 377.0), -Vec2::Y),
+            ]
+            .map(|(road, center, inward)| {
+                test.g
+                    .map_mut()
+                    .build_special_building(
+                        &OBB::new(origin(wave) + center, inward, 20.0, 20.0),
+                        BuildingKind::House,
+                        BuildingGen::NoWalkway {
+                            door_pos: vec2(0.0, -9.0),
+                        },
+                        None,
+                        Some(road),
+                    )
+                    .unwrap()
+            });
+            let spare_road = circuit(&test, wave + WAVES)[0];
+            test.g
+                .apply_commands([&WorldCommand::MapRemoveRoad(spare_road)]);
+            assert!(test.g.map().get(spare_road).is_none());
+            test.g
+                .read::<crate::ParCommandBuffer<crate::HumanEnt>>()
+                .kill(crews[1][0]);
+            drain_commands(&mut test.g);
+            let (world, resources) = test.g.world_res();
+            crate::map_dynamic::refresh_electricity_flow_system(world, resources);
+            let offered_at = elapsed_tick(&test.g);
+            update_rosters(&mut test.g, offered_at);
+            update_rosters(&mut test.g, offered_at);
+            {
+                let fleet = test.g.read::<FireFleet>();
+                assert!(
+                    dispatch_crew(&test.g, &fleet, stations[1], &fleet.stations[&stations[1]])
+                        .is_err()
+                );
+                let map = test.g.map();
+                for site in sites {
+                    let target = map.get(site).unwrap();
+                    let scene = check_scene_apron(
+                        &test.g,
+                        target.connected_road,
+                        target.door_pos,
+                        &mut AccessBudget(APRON_WORK),
+                    )
+                    .unwrap();
+                    for station in [stations[0], stations[2]] {
+                        let station_record = &fleet.stations[&station];
+                        assert_eq!(
+                            dispatch_crew(&test.g, &fleet, station, station_record).map(|_| ()),
+                            Ok(()),
+                            "station {station:?} wave {wave}"
+                        );
+                        let apron = &station_record.apron;
+                        let mut budget = AccessBudget(DISPATCH_ROUTE_WORK);
+                        assert!(DriveSearch::new(apron.departure, scene.arrival)
+                            .advance(&map, &mut budget)
+                            .is_ok());
+                        assert!(DriveSearch::new(scene.departure, apron.arrival)
+                            .advance(&map, &mut budget)
+                            .is_ok());
+                    }
+                }
+            }
+            for site in sites {
+                force_ignite(&mut test.g, site);
+            }
+            for _ in 0..TICKS_PER_WAVE {
+                let ns = test.g.tick(&mut schedule, []).as_nanos();
+                let now = elapsed_tick(&test.g);
+                let fleet = test.g.read::<FireFleet>();
+                let work = fleet.dispatch_work();
+                assert!(work.attempts <= DISPATCH_ATTEMPTS);
+                assert!(
+                    work.units
+                        <= work.attempts
+                            * (1 + STATION_SCAN_WORK
+                                + STATION_CELL_WORK
+                                + APRON_WORK
+                                + DISPATCH_ROUTE_WORK)
+                );
+                samples.push(ns);
+                peak_active = peak_active.max(fleet.active_stations.len());
+                for &(alarm, _, _) in fleet.alarms.keys() {
+                    peak_backlog_age = peak_backlog_age.max(now.0 - alarm.0);
+                }
+            }
+            let fleet = test.g.read::<FireFleet>();
+            for site in sites {
+                let assigned = fleet
+                    .history
+                    .iter()
+                    .find(|event| {
+                        event.site == site && event.kind == FireResponseEventKind::Assigned
+                    })
+                    .expect("each offered fire must receive an engine");
+                assert!(stations.contains(&assigned.station));
+                latency.push(assigned.tick.0 - offered_at.0);
+            }
+        }
+        assert_eq!(latency.len(), 2 * WAVES);
+        assert_eq!(peak_active, latency.len());
+        latency.sort_unstable();
+        samples.sort_unstable();
+        eprintln!(
+            "Dense dispatch: {} offers and assignments, {peak_active} concurrent, latency p50/p95/max {}/{}/{}, peak backlog age {peak_backlog_age}, tick p99/peak {}/{} ns",
+            latency.len(), latency[latency.len().div_ceil(2) - 1],
+            latency[(latency.len() * 95).div_ceil(100) - 1], latency.last().unwrap(),
+            samples[(samples.len() * 99).div_ceil(100) - 1], samples.last().unwrap(),
+        );
+    }
+
     #[test]
     fn p9b_fix_dense_dispatch_assigns_during_edits_and_crew_churn() {
         use crate::souls::desire::{Work, WorkKind};
@@ -4106,12 +4809,13 @@ mod tests {
         {
             let door = test.g.map().get(target).unwrap().door_pos;
             let fleet = test.g.read::<FireFleet>();
-            let (candidates, cursor) = fleet.station_grid.scan(
-                &fleet, &test.g, door, None, &mut DispatchBudget::new(),
+            let (candidates, cursor, rank) = fleet.station_grid.scan(
+                &fleet, &test.g, door, None, None, &mut DispatchBudget::new(),
             );
             let candidates = candidates.unwrap();
             assert!(candidates.contains(&first) && candidates.contains(&second));
             assert!(cursor.is_none());
+            assert!(rank.is_none());
             assert!(fleet.stations.len() >= 40);
         }
         test.g.apply_commands([&WorldCommand::MapRemoveRoad(spare_road)]);

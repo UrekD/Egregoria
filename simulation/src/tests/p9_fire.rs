@@ -493,13 +493,26 @@ fn p9_working_requires_both_responders_at_the_door() {
     let incident = fire_incident(&test.g, target).unwrap().id;
     let now = crate::souls::events::elapsed_tick(&test.g);
     test.g.write::<FireFleet>().wake_working_response(incident, now);
-    let mut restored: Simulation = Bincode::decode(&Bincode::encode(&test.g).unwrap()).unwrap();
+    let bytes = Bincode::encode(&test.g).unwrap();
+    let mut restored: Simulation = Bincode::decode(&bytes).unwrap();
+    let mut legacy: SimulationDeser = Bincode::decode(&bytes).unwrap();
+    legacy.res.remove("fire_maintenance").unwrap();
+    let legacy_bytes = Bincode::encode(&SimulationSer {
+        header: legacy._header,
+        world: &legacy.world,
+        res: legacy.res,
+    })
+    .unwrap();
+    let mut legacy = Simulation::decode_snapshot(&legacy_bytes).unwrap();
     let mut schedule = Simulation::schedule();
+    let mut legacy_schedule = Simulation::schedule();
     for _ in 0..(7 * TICKS_PER_MINUTE) {
         test.tick_fast();
         restored.tick(&mut schedule, []);
+        legacy.tick(&mut legacy_schedule, []);
     }
     assert_eq!(restored.hashes(), test.g.hashes());
+    assert_eq!(legacy.hashes(), test.g.hashes());
     assert!(!test.g.read::<Fires>().events_since(0).any(|event|
         event.building == target && event.kind == crate::souls::events::FireEventKind::Extinguished
     ));
