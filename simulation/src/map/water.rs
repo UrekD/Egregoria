@@ -689,15 +689,15 @@ mod tests {
     use common::saveload::{Bincode, Encoder};
 
     #[test]
-    fn scale_s3_water_authoring_accepts_a_lake_above_the_old_span_and_node_budgets() {
+    fn scale_s3_water_authoring_round_trips_the_maximum_lake() {
         crate::tests::init_test_simulation();
-        let mut sim = crate::Simulation::new_authored_flat(25, 0).unwrap();
+        let mut sim = crate::Simulation::new_authored_flat(48, 0).unwrap();
         let edit = WaterEdit::FillLake {
             basin: WaterBasin::new(&[
                 vec2(16.0, 16.0),
-                vec2(7_696.0, 16.0),
-                vec2(7_696.0, 7_696.0),
-                vec2(16.0, 7_696.0),
+                vec2(16_400.0, 16.0),
+                vec2(16_400.0, 12_816.0),
+                vec2(16.0, 12_816.0),
             ])
             .unwrap(),
             level_dm: 0,
@@ -706,10 +706,10 @@ mod tests {
         assert!(sim.preview_water_edit(&edit).unwrap().changed);
         let body = sim.edit_water(edit).unwrap().body.unwrap();
         let map = sim.map();
-        assert_eq!(map.environment.water.bodies[&body].cells, 480 * 480);
+        assert_eq!(map.environment.water.bodies[&body].cells, MAX_FRESHWATER_CANDIDATES);
         let bytes = Bincode::encode(&*map).unwrap();
         let map: crate::map::Map = Bincode::decode(&bytes).unwrap();
-        assert_eq!(map.environment.water.bodies[&body].cells, 480 * 480);
+        assert_eq!(map.environment.water.bodies[&body].cells, MAX_FRESHWATER_CANDIDATES);
     }
 
     #[test]

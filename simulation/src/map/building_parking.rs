@@ -2284,14 +2284,14 @@ mod tests {
     use geom::vec3;
 
     #[test]
-    fn scale_s3_property_sites_round_trip_above_the_old_limit() {
+    fn scale_s3_property_sites_round_trip_at_the_limit() {
         use common::saveload::{Bincode, Encoder};
 
         #[derive(Serialize, Deserialize)]
         struct Sites(#[serde(deserialize_with = "bounded_parking_map::<_, _, _, MAX_SITES>")] BTreeMap<BuildingID, ()>);
 
         let mut ids = slotmapd::HopSlotMap::<BuildingID, ()>::with_key();
-        let sites = Sites((0..65_537).map(|_| (ids.insert(()), ())).collect());
+        let sites = Sites((0..MAX_SITES).map(|_| (ids.insert(()), ())).collect());
         let bytes = Bincode::encode(&sites).unwrap();
         assert_eq!(Bincode::decode::<Sites>(&bytes).unwrap().0.len(), sites.0.len());
     }

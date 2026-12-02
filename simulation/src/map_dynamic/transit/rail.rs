@@ -25,7 +25,7 @@ pub(crate) const MAX_PASSENGER_STOCK: usize = MAX_PLATFORM_LENGTH_M / 16;
 // Envelope for one line and four distinct platforms per 512 m map chunk.
 pub(super) const MAX_RAIL_PLATFORMS: usize = 4 * crate::map::MAX_MAP_CHUNKS;
 pub(super) const MAX_RAIL_LINES: usize = crate::map::MAX_MAP_CHUNKS;
-const MAX_RAIL_RUNS: usize = MAX_RAIL_LINES * u8::MAX as usize;
+const MAX_RAIL_RUNS: usize = MAX_RAIL_LINES * super::MAX_LINE_VEHICLES as usize;
 const MAX_HELD_RIDERS: usize = super::journey::MAX_SAVED_PASSENGERS;
 // The old loop allowance provided roughly 136 traversals per call.
 const MAX_LOOP_TRAVERSALS: usize = MAX_LINE_STOPS * (4096usize.div_ceil(30));
@@ -2016,32 +2016,103 @@ mod tests {
     use common::saveload::{Bincode, Encoder};
 
     #[test]
-    fn scale_s3_rail_supports_more_platforms_lines_and_vehicles() {
+    fn scale_s3_rail_round_trips_the_maximum_fleet_target() {
         let (mut sim, line) = passenger_rail_loop();
-        let set_fleet = WorldCommand::TransitSetVehicles { line, n: 11 };
-        sim.apply_commands([&set_fleet]);
-        assert_eq!(sim.read::<Transit>().lines[line].target_vehicles, 11);
-        assert!(reloads(&sim).is_ok());
+        let n = super::super::MAX_LINE_VEHICLES;
+        sim.apply_commands([&WorldCommand::TransitSetVehicles { line, n }]);
+        assert_eq!(rejections(&sim), []);
+        let loaded = reloads(&sim).unwrap();
+        assert_eq!(loaded.read::<Transit>().lines[line].target_vehicles, n);
+    }
 
+    #[test]
+    fn scale_s3_rail_platform_table_round_trips_at_the_limit() {
+        let (sim, _) = passenger_rail_loop();
+        let spec = *sim.read::<RailTransit>().platforms.values().next().unwrap();
         let mut rail = RailTransit::default();
-        let sim_rail = sim.read::<RailTransit>();
-        let spec = *sim_rail.platforms.values().next().unwrap();
-        let config = &sim_rail.lines[&line];
         let mut stop_ids = slotmapd::HopSlotMap::<StopID, ()>::with_key();
-        let mut line_ids = slotmapd::HopSlotMap::<LineID, ()>::with_key();
-        for _ in 0..1_025 {
+        for _ in 0..MAX_RAIL_PLATFORMS {
             rail.platforms.insert(stop_ids.insert(()), spec);
         }
-        for _ in 0..257 {
+        let loaded: RailTransit = Bincode::decode(&Bincode::encode(&rail).unwrap()).unwrap();
+        assert_eq!(loaded.platforms.len(), MAX_RAIL_PLATFORMS);
+    }
+
+    #[test]
+    fn scale_s3_rail_line_table_round_trips_at_the_limit() {
+        let (sim, line) = passenger_rail_loop();
+        let config = sim.read::<RailTransit>().lines[&line].clone();
+        let mut rail = RailTransit::default();
+        let mut line_ids = slotmapd::HopSlotMap::<LineID, ()>::with_key();
+        for _ in 0..MAX_RAIL_LINES {
             rail.lines.insert(line_ids.insert(()), config.clone());
         }
-        let bytes = Bincode::encode(&rail).unwrap();
-        let loaded: RailTransit = Bincode::decode(&bytes).unwrap();
-        assert_eq!(loaded.platforms.len(), 1_025);
-        assert_eq!(loaded.lines.len(), 257);
+        let loaded: RailTransit = Bincode::decode(&Bincode::encode(&rail).unwrap()).unwrap();
+        assert_eq!(loaded.lines.len(), MAX_RAIL_LINES);
+    }
+
+    #[test]
+    fn scale_s3_rail_starts_the_eleventh_train() {
+        let (mut sim, line) = passenger_rail_loop();
+        let (platform, consist) = {
+            let transit = sim.read::<Transit>();
+            let rail = sim.read::<RailTransit>();
+            let platform = rail.platforms[&transit.lines[line].stops[1]];
+            (platform, rail.lines[&line].consist.clone())
+        };
+        let staging = {
+            let map = sim.map();
+            let first = sim.read::<Transit>().lines[line].stops[0];
+            let entry = sim.read::<RailTransit>().platforms[&first].lane;
+            map.lanes().values()
+                .filter(|lane| lane.kind == LaneKind::Rail && lane.id != entry)
+                .flat_map(|lane| (1..).map(move |i| (lane.id, i as f32 * 45.0))
+                    .take_while(|&(_, offset)| offset + 45.0 < lane.points.length()))
+                .filter(|&(lane, offset)| lane != platform.lane || offset != platform.offset)
+                .take(10)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(staging.len(), 10);
+        let now = elapsed_ticks(&sim.resources);
+        for (i, (lane, offset)) in staging.into_iter().enumerate() {
+            let train = spawn_train(&mut sim, &consist, RailWagonKind::Passenger, lane, offset).unwrap();
+            let position = sim.world.trains[train].trans.pos;
+            let it = Itinerary::route_rail(Tick(0), &sim.map(), position, lane, platform.lane, platform.offset).unwrap();
+            sim.world.trains[train].it = it;
+            sim.write::<RailTransit>().runs.insert(train, PassengerRailRun {
+                line,
+                next_call: 1,
+                close_at: None,
+                braking_at_berth: false,
+                leg_started: now,
+                call_sequence: 0,
+                slot: Some(i as u64 + 100),
+            });
+        }
+        sim.apply_commands([&WorldCommand::TransitSetVehicles { line, n: 11 }]);
+        tick_while(&mut sim, 1_000, |sim| sim.read::<RailTransit>().runs.len() < 11);
+        assert_eq!(sim.read::<RailTransit>().runs.len(), 11);
+        assert_eq!(reloads(&sim).unwrap().read::<RailTransit>().runs.len(), 11);
+    }
+
+    #[test]
+    fn scale_s3_rail_round_trips_the_longest_stock_consist() {
+        let front = RollingStockID::new("locomotive");
+        let wagon = RollingStockID::new("passenger-wagon");
+        let count = MAX_PLATFORM_LENGTH_M as f32 / try_prototype(wagon).unwrap().length;
+        let mut consist = vec![wagon; count as usize];
+        consist[0] = front;
+        let (sim, line) = passenger_rail_loop_with_stock(MAX_PLATFORM_LENGTH_M as f32, consist.clone());
+        assert_eq!(reloads(&sim).unwrap().read::<RailTransit>().lines[&line].consist, consist);
     }
 
     fn passenger_rail_loop() -> (Simulation, LineID) {
+        passenger_rail_loop_with_stock(50.0, vec![RollingStockID::new("passenger-emu-front")])
+    }
+
+    fn passenger_rail_loop_with_stock(
+        platform_length: f32, consist: Vec<RollingStockID>,
+    ) -> (Simulation, LineID) {
         use crate::map::LanePatternBuilder;
         use crate::world_command::WorldCommand;
         use geom::{vec2, Vec2, OBB};
@@ -2120,7 +2191,7 @@ mod tests {
                 RailPlatformSpec {
                     station,
                     lane,
-                    length: 50.0,
+                    length: platform_length,
                     offset: track
                         .points
                         .length_at_proj(track.points.project(vec2(x, track_y).z0())),
@@ -2133,7 +2204,7 @@ mod tests {
             &mut sim,
             WorldCommand::TransitCreateRailLine {
                 calls: platforms,
-                consist: vec![RollingStockID::new("passenger-emu-front")],
+                consist,
                 schedule: RailSchedule::default(),
             },
         );

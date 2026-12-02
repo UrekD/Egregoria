@@ -51,15 +51,15 @@ pub(crate) struct SavedJunctionPolicies {
 
 #[cfg(test)]
 #[test]
-fn scale_s3_configured_junctions_round_trip_above_the_old_limit() {
+fn scale_s3_configured_junctions_round_trip_at_the_limit() {
     use common::saveload::{Bincode, Encoder};
     let mut ids = slotmapd::HopSlotMap::<IntersectionID, ()>::with_key();
-    let rules = (0..1_025)
+    let rules = (0..MAX_CONFIGURED_JUNCTIONS)
         .map(|_| (ids.insert(()), JunctionRules::default()))
         .collect();
     let saved = SavedJunctionPolicies { rules, ..Default::default() };
     let bytes = Bincode::encode(&saved).unwrap();
-    assert_eq!(Bincode::decode::<SavedJunctionPolicies>(&bytes).unwrap().rules.len(), 1_025);
+    assert_eq!(Bincode::decode::<SavedJunctionPolicies>(&bytes).unwrap().rules.len(), MAX_CONFIGURED_JUNCTIONS);
 }
 
 #[derive(Copy, Clone, Debug, Serialize, Deserialize)]

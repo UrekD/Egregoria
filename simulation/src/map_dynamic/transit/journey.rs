@@ -8,7 +8,7 @@ use crate::utils::resources::Resources;
 use crate::world::HumanID;
 
 use super::service::ServiceVehicle;
-use super::{LineID, Router, StopID, Transit};
+use super::{LineID, Router, StopID, Transit, MAX_LINE_STOPS};
 use crate::map_dynamic::RoutingStep;
 use crate::map_dynamic::router::PendingSearch;
 
@@ -413,7 +413,9 @@ pub(crate) fn validate_journey_snapshot(sim: &crate::Simulation) -> Result<(), &
         if !world.humans.contains_key(id)
             || fare.first_board > now
             || !(Money::ZERO..=Money::new_bucks(10)).contains(&fare.highest_paid)
-            || fare.last_board.is_some_and(|key| key.trip > now || key.leg >= 2 || key.arrival.ordinal >= 30)
+            || fare.last_board.is_some_and(|key| {
+                key.trip > now || key.leg >= 2 || usize::from(key.arrival.ordinal) >= MAX_LINE_STOPS
+            })
         {
             return Err("Invalid saved passenger fare");
         }
@@ -422,7 +424,7 @@ pub(crate) fn validate_journey_snapshot(sim: &crate::Simulation) -> Result<(), &
         let human = world.humans.get(id).ok_or("Missing saved passenger journey owner")?;
         if plan.trip > now || plan.ride().is_none() || plan.rides[0].is_none()
             || plan.rides.iter().flatten().any(|ride| {
-                !(2..=30).contains(&ride.calls)
+                !(2..=MAX_LINE_STOPS).contains(&usize::from(ride.calls))
                     || ride.board.line != ride.alight.line
                     || ride.board.pattern != ride.alight.pattern
                     || ride.board.ordinal >= ride.calls

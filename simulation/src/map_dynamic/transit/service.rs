@@ -77,6 +77,20 @@ pub(super) fn begin_leg(
     } else {
         Itinerary::route_to_lane(now, vehicle.trans.pos, map, berth.lane, berth.offset)
     };
+    install_bus_route(transit, map, bus, vehicle, now, from, berth, it);
+}
+
+pub(super) fn install_bus_route(
+    transit: &mut Transit,
+    map: &Map,
+    bus: VehicleID,
+    vehicle: &mut VehicleEnt,
+    now: Tick,
+    from: Option<StopID>,
+    berth: Berth,
+    it: Option<Itinerary>,
+) {
+    let run = &transit.runs[&bus];
     let expected = it.as_ref().map_or_else(
         || nominal_leg_ticks(transit, run, vehicle.trans.pos, berth.pos),
         |it| route_ticks(map, it, vehicle.trans.pos, berth),
@@ -865,6 +879,167 @@ pub(in crate::map_dynamic) mod tests {
         ctx.apply(&[WorldCommand::TransitCreateLine { stops }]);
         let line = ctx.g.read::<Transit>().lines.keys().next().unwrap();
         (ctx, line)
+    }
+
+    pub(in crate::map_dynamic) fn scale_s3_long_bus_line() -> (TestCtx, LineID) {
+        let (mut ctx, line) = loop_fixture();
+        let extra = {
+            let transit = ctx.g.read::<Transit>();
+            let first = transit.lines[line].stops[0];
+            let Berth { lane, offset, .. } = transit.berths[&first];
+            let map = ctx.g.map();
+            let (pos, dir) = map.get(lane).unwrap().points.point_dir_along(offset + 10.0);
+            WorldCommand::TransitAddStop { pos, dir: dir.xy() }
+        };
+        ctx.apply(&[extra]);
+        let calls = ctx.g.read::<Transit>().stops.keys().collect::<Vec<_>>();
+        assert_eq!(calls.len(), 3);
+        let stops = calls.into_iter().cycle().take(super::super::MAX_LINE_STOPS).collect();
+        ctx.apply(&[WorldCommand::TransitEditLine { line, stops }]);
+        assert_eq!(ctx.g.read::<CommandOutcomes>().accepted, [0]);
+        assert_eq!(ctx.g.read::<Transit>().lines[line].stops.len(), super::super::MAX_LINE_STOPS);
+        (ctx, line)
+    }
+
+    fn long_bus_rider(board: u8, alight: u8, keep_plan: bool) {
+        let (mut ctx, line) = scale_s3_long_bus_line();
+        let home = ctx.build_house_near(vec2(200.0, 100.0));
+        let rider = spawn_human(&mut ctx.g, home).unwrap();
+        ctx.g.write::<BuildingInfos>().get_out(home, SoulID::Human(rider));
+        let (bus, _) = start_routed_bus(&mut ctx, line, true);
+        let (world, resources) = ctx.g.world_res();
+        let now = elapsed_ticks(resources);
+        let steps = {
+            let transit = resources.read::<Transit>();
+            let calls = &transit.lines[line].stops;
+            let (stop, target) = (calls[usize::from(board)], calls[usize::from(alight)]);
+            let steps = [
+                RoutingStep::WaitAtStop { stop, line, since: now },
+                RoutingStep::RideTransit { line, alight: target },
+            ];
+            resources.write::<super::super::JourneyStats>()
+                .install_plan(rider, now, &steps, &transit, [Some((board, alight)), None]);
+            steps
+        };
+        world.edit_human(rider, |human| {
+            human.location = Location::Outside;
+            human.router.set_test_route(Destination::Outside(vec3(200.0, 100.0, 0.0)), Vec::from(steps));
+            assert!(Router::board(human, bus, resources));
+            super::super::journey::record_board(
+                resources, rider, &human.router, line, Money::new_bucks(1), now, Tick(0),
+                super::super::journey::ServiceOccurrence {
+                    vehicle: ServiceVehicle::Bus(bus), sequence: now.0, ordinal: board, scheduled_slot: None,
+                },
+            );
+        });
+        if !keep_plan {
+            resources.write::<super::super::JourneyStats>().discard_plan(rider);
+        }
+        let bytes = ctx.g.encode_slot(crate::SnapshotRevision::new(1)).unwrap().into_snapshot_bytes();
+        let loaded = Simulation::load_compressed_snapshot(&bytes, 16 * 1024 * 1024).unwrap();
+        assert_eq!(loaded.get(rider).unwrap().location, Location::Transit(bus));
+        assert_eq!(loaded.read::<super::super::JourneyStats>().line(line).boardings, 1);
+    }
+
+    #[test]
+    fn scale_s3_maximum_bus_ride_round_trips() {
+        long_bus_rider(0, 254, true);
+    }
+
+    #[test]
+    fn scale_s3_maximum_bus_fare_ordinal_round_trips() {
+        long_bus_rider(254, 253, false);
+    }
+
+    #[test]
+    fn scale_s3_bus_routes_reject_when_shared_work_runs_out() {
+        let (mut ctx, line) = scale_s3_long_bus_line();
+        let stops = ctx.g.read::<Transit>().lines[line].stops.clone();
+        let command = WorldCommand::TransitCreateLine { stops };
+        let mut budget = crate::world_command::PrepareBudget::for_preview(1_000_000);
+        assert_eq!(command.apply_in_batch(&mut ctx.g, BudgetCategory::Construction, &mut budget), None);
+        let cost = 1_000_000 - *budget.road_work_remaining();
+        let mut budget = crate::world_command::PrepareBudget::for_preview(cost.saturating_sub(1));
+        let before = ctx.g.read::<Transit>().lines.len();
+        assert_eq!(
+            command.apply_in_batch(&mut ctx.g, BudgetCategory::Construction, &mut budget),
+            Some(crate::world_command::Rejection::RoadWorkLimit),
+        );
+        assert_eq!(ctx.g.read::<Transit>().lines.len(), before);
+    }
+
+    #[test]
+    fn scale_s3_bus_edits_reject_when_human_scan_cannot_be_paid() {
+        let (mut ctx, line) = scale_s3_long_bus_line();
+        let home = ctx.build_house_near(vec2(200.0, 100.0));
+        spawn_human(&mut ctx.g, home).unwrap();
+        let original = ctx.g.read::<Transit>().lines[line].stops.clone();
+        let stops = vec![original[0], original[1]];
+        let create = WorldCommand::TransitCreateLine { stops: stops.clone() };
+        let mut budget = crate::world_command::PrepareBudget::for_preview(10_000);
+        assert_eq!(create.apply_in_batch(&mut ctx.g, BudgetCategory::Construction, &mut budget), None);
+        let spent = 10_000 - *budget.road_work_remaining();
+        let mut budget = crate::world_command::PrepareBudget::for_preview(spent);
+        let edit = WorldCommand::TransitEditLine { line, stops };
+        assert_eq!(
+            edit.apply_in_batch(&mut ctx.g, BudgetCategory::Construction, &mut budget),
+            Some(crate::world_command::Rejection::RoadWorkLimit),
+        );
+        assert_eq!(ctx.g.read::<Transit>().lines[line].stops, original);
+    }
+
+    #[test]
+    fn scale_s3_bus_edit_installs_the_replacement_route() {
+        let (mut ctx, line) = scale_s3_long_bus_line();
+        let (bus, _) = start_routed_bus(&mut ctx, line, true);
+        let stops = {
+            let transit = ctx.g.read::<Transit>();
+            let calls = &transit.lines[line].stops;
+            vec![calls[0], calls[2]]
+        };
+        ctx.apply(&[WorldCommand::TransitEditLine { line, stops: stops.clone() }]);
+        assert_eq!(ctx.g.read::<CommandOutcomes>().accepted, [0]);
+        let transit = ctx.g.read::<Transit>();
+        let run = &transit.runs[&bus];
+        assert_eq!(run.next_stop_idx, 1);
+        assert!(run.dwell_until.is_none());
+        let target = transit.berths[&stops[1]].target();
+        assert_eq!(ctx.g.world.vehicles[bus].it.target(), Some(target));
+        assert!(ctx.g.world.vehicles[bus].it.get_route().is_some());
+    }
+
+    #[test]
+    fn scale_s3_real_command_batch_uses_the_expanded_pool() {
+        let (mut ctx, line) = scale_s3_long_bus_line();
+        let home = ctx.build_house_near(vec2(200.0, 100.0));
+        let resident = spawn_human(&mut ctx.g, home).unwrap();
+        let template = Bincode::encode(ctx.g.get(resident).unwrap()).unwrap();
+        for _ in 1..70_000 {
+            ctx.g.world.humans.insert_with_key(|_| Bincode::decode(&template).unwrap());
+        }
+        let stops = ctx.g.read::<Transit>().lines[line].stops[..3].to_vec();
+        ctx.apply(&[WorldCommand::TransitEditLine { line, stops: stops[..2].to_vec() }]);
+
+        // Each edit removes a different call and must scan all 70,000
+        // residents. Sixty scans alone exceed the former 4,194,304-unit pool.
+        let commands = (0..60).map(|i| WorldCommand::TransitEditLine {
+            line,
+            stops: vec![stops[0], stops[if i % 2 == 0 { 2 } else { 1 }]],
+        }).collect::<Vec<_>>();
+        let mut old_pool = crate::world_command::PrepareBudget::for_preview(4_194_304);
+        for command in &commands[..59] {
+            assert_eq!(command.apply_in_batch(&mut ctx.g, BudgetCategory::Construction, &mut old_pool), None);
+        }
+        assert_eq!(
+            commands[59].apply_in_batch(&mut ctx.g, BudgetCategory::Construction, &mut old_pool),
+            Some(crate::world_command::Rejection::RoadWorkLimit),
+        );
+        ctx.apply(&[WorldCommand::TransitEditLine { line, stops: stops[..2].to_vec() }]);
+
+        ctx.g.apply_commands(&commands);
+        let outcomes = ctx.g.read::<CommandOutcomes>();
+        assert!(outcomes.last.is_empty(), "{:?}", outcomes.last);
+        assert_eq!(outcomes.accepted.len(), commands.len());
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 
 use geom::{Color, Vec2, Vec3, AABB};
 use ordered_float::OrderedFloat;
@@ -9,8 +10,8 @@ use slotmapd::{new_key_type, HopSlotMap, Key};
 
 use crate::economy::{Budget, Government};
 use crate::map::{
-    spend_water_work, ConnectionError, LaneID, LaneKind, Map, ProjectFilter, ProjectKind, Road,
-    RoadID, WaterTopologyWork,
+    spend_water_work, ConnectionError, LaneID, LaneKind, Map, PathKind, ProjectFilter, ProjectKind,
+    Road, RoadID, WaterTopologyWork,
 };
 use crate::map_dynamic::itinerary::ItineraryTarget;
 use crate::map_dynamic::{Destination, Itinerary, Router, RoutingStep};
@@ -46,7 +47,8 @@ const STOP_RECHECK_TICKS: u64 = 600;
 const BERTH_REACH: f32 = 4.0;
 const SUSPENSION_HISTORY_LIMIT: usize = 256;
 // Journey plans store both call ordinals and the call count in a byte.
-pub(crate) const MAX_LINE_STOPS: usize = u8::MAX as usize;
+pub const MAX_LINE_STOPS: usize = u8::MAX as usize;
+pub const MAX_LINE_VEHICLES: u8 = u8::MAX;
 const PASSENGER_BUDGET_BASE_AGENTS: usize = 8_192;
 
 /// Preserve the established tick budgets for small cities and the same
@@ -405,7 +407,7 @@ pub fn validate(sim: &Simulation, command: &WorldCommand) -> Result<(), Rejectio
 /// A transit command that passed its checks, with what they worked out.
 pub(crate) struct PreparedTransit(Prepared);
 
-/// Prepares against the work left to the command batch, which rail routing spends.
+/// Prepares transit changes against the work left to the command batch.
 /// Committing the result repeats none of it.
 pub(crate) fn prepare_with_work(
     sim: &Simulation,
@@ -417,10 +419,24 @@ pub(crate) fn prepare_with_work(
 
 enum Prepared {
     Stop(Vec2, Vec3, Berth),
-    Line(Vec<u64>),
+    Line(Vec<u64>, Option<BusLineEdit>),
     RailPlatform(rail::PlatformPose),
     RailLine(rail::RailLoop, usize),
     Edit,
+}
+
+struct BusLineEdit {
+    retargets: BTreeMap<VehicleID, BusLeg>,
+    detach: Vec<(HumanID, Vec3)>,
+}
+
+struct BusLeg {
+    berth: Berth,
+    route: Option<Itinerary>,
+}
+
+fn spend_bus_work(remaining: &mut usize, work: usize) -> Result<(), Rejection> {
+    spend_water_work(remaining, work).map_err(|_| Rejection::RoadWorkLimit)
 }
 
 fn prepare_command(
@@ -540,18 +556,32 @@ fn prepare_command(
             let map = sim.map();
             let berths = stops
                 .iter()
-                .map(|id| {
-                    let stop = transit.stops.get(*id).ok_or(Rejection::MissingReference)?;
-                    resolve_stop_checked(&map, stop.pos, stop.dir)?
-                        .map(|(_, berth)| berth)
-                        .ok_or(Rejection::InvalidConnection)
+                .map(|&id| bus_stop_with_work(&map, &transit, id, work))
+                .collect::<Result<Vec<_>, _>>()?;
+            let times = berths
+                .iter()
+                .zip(berths.iter().cycle().skip(1))
+                .map(|(from, to)| -> Result<_, Rejection> {
+                    let route =
+                        bus_route_with_work(&map, Tick(0), from.pos, Some(from.lane), *to, work)?
+                            .ok_or(Rejection::InvalidConnection)?;
+                    Ok(service::route_ticks(&map, &route, from.pos, *to))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            Prepared::Line(
-                line_times(&map, &berths)
-                    .collect::<Option<Vec<_>>>()
-                    .ok_or(Rejection::InvalidConnection)?,
-            )
+            let edit = match command {
+                TransitEditLine { line, .. } => Some(prepare_bus_line_edit(
+                    sim, &map, &transit, *line, stops, &berths, work,
+                )?),
+                _ => None,
+            };
+            Prepared::Line(times, edit)
+        }
+        TransitRemoveLine { line } if !rail.lines.contains_key(line) => {
+            spend_bus_work(
+                work,
+                sim.world().humans.len().saturating_add(transit.runs.len()),
+            )?;
+            Prepared::Edit
         }
         TransitSetVehicles { line, .. }
             if rail.lines.get(line).is_some_and(|line| line.is_retiring()) =>
@@ -766,6 +796,129 @@ pub(crate) fn validate_saved_land_stops(sim: &Simulation) -> Result<(), String> 
     Ok(())
 }
 
+fn bus_stop_with_work(
+    map: &Map,
+    transit: &Transit,
+    id: StopID,
+    work: &mut usize,
+) -> Result<Berth, Rejection> {
+    spend_bus_work(work, 1)?;
+    let stop = transit.stops.get(id).ok_or(Rejection::MissingReference)?;
+    let mut roads = Vec::new();
+    for road in stop_roads(map, stop.pos) {
+        spend_bus_work(work, 1)?;
+        for (lane, _) in road.lanes_iter() {
+            if let Some(lane) = map.get(lane) {
+                spend_bus_work(work, lane.points.len())?;
+            }
+        }
+        roads.push(road);
+    }
+    resolve_stop_on_roads(map, stop.pos, stop.dir, roads.into_iter(), None)?
+        .map(|(_, berth)| berth)
+        .ok_or(Rejection::InvalidConnection)
+}
+
+fn bus_route_with_work(
+    map: &Map,
+    tick: Tick,
+    position: Vec3,
+    start: Option<LaneID>,
+    to: Berth,
+    work: &mut usize,
+) -> Result<Option<Itinerary>, Rejection> {
+    let source_work = match start {
+        Some(id) => map.get(id).map_or(0, |lane| lane.points.len()),
+        // Nearest-lane lookup can fall back to the full lane table.
+        None => map.lanes().len(),
+    };
+    let target_work = map.get(to.lane).map_or(0, |lane| lane.points.len());
+    spend_bus_work(work, source_work.saturating_add(target_work))?;
+    let route = match Itinerary::route_with_work(
+        tick, position, start, to.target(), map, PathKind::Vehicle, &mut None, work,
+    ) {
+        Poll::Pending => return Err(Rejection::RoadWorkLimit),
+        Poll::Ready(route) => route,
+    };
+    if let Some(route) = &route {
+        let path_work = route.get_route().map_or(0, |path| path.reversed_route.len());
+        spend_bus_work(work, route.local_path().len().saturating_add(path_work))?;
+    }
+    Ok(route)
+}
+
+fn prepare_bus_line_edit(
+    sim: &Simulation,
+    map: &Map,
+    transit: &Transit,
+    line: LineID,
+    stops: &[StopID],
+    berths: &[Berth],
+    work: &mut usize,
+) -> Result<BusLineEdit, Rejection> {
+    let old = &transit.lines[line].stops;
+    let calls = first_calls(stops);
+    let removed: BTreeSet<_> = old
+        .iter()
+        .copied()
+        .filter(|stop| !calls.contains_key(stop))
+        .collect();
+    let mut retargets = BTreeMap::new();
+    let now = simulation_elapsed_ticks(sim);
+    spend_bus_work(work, transit.runs.len())?;
+    for (&bus, run) in transit.runs.iter().filter(|(_, run)| run.line == line) {
+        spend_bus_work(work, removed.len())?;
+        let index = run.next_stop_idx;
+        if old.get(index).is_some_and(|stop| calls.contains_key(stop)) {
+            continue;
+        }
+        spend_bus_work(work, old.len())?;
+        let next = next_retained_call(old, index, &calls);
+        let berth = transit.berths.get(&stops[next]).copied().unwrap_or(berths[next]);
+        if let Some(vehicle) = sim.world().vehicles.get(bus) {
+            let route = bus_route_with_work(map, now, vehicle.trans.pos, None, berth, work)?;
+            retargets.insert(bus, BusLeg { berth, route });
+        }
+    }
+
+    let mut detach = Vec::new();
+    if !removed.is_empty() {
+        let humans = &sim.world().humans;
+        spend_bus_work(work, humans.len())?;
+        for (id, human) in humans.iter() {
+            if !matches!(human.router.cur_step(), Some(RoutingStep::WaitAtStop { line: waiting, .. }) if *waiting == line) {
+                continue;
+            }
+            spend_bus_work(work, removed.len())?;
+            if removed.iter().any(|&stop| human.router.references_stop(stop)) {
+                spend_bus_work(work, map.lanes().len())?;
+                detach.push((id, walkable_egress(map, human.trans.pos)));
+            }
+        }
+    }
+    Ok(BusLineEdit { retargets, detach })
+}
+
+fn first_calls(stops: &[StopID]) -> BTreeMap<StopID, usize> {
+    let mut calls = BTreeMap::new();
+    for (index, &stop) in stops.iter().enumerate() {
+        calls.entry(stop).or_insert(index);
+    }
+    calls
+}
+
+fn next_retained_call(old: &[StopID], index: usize, calls: &BTreeMap<StopID, usize>) -> usize {
+    if old.is_empty() {
+        return 0;
+    }
+    old.iter()
+        .cycle()
+        .skip(index % old.len())
+        .take(old.len())
+        .find_map(|stop| calls.get(stop).copied())
+        .unwrap_or(0)
+}
+
 fn line_times<'a>(map: &'a Map, berths: &'a [Berth]) -> impl Iterator<Item = Option<u64>> + 'a {
     berths
         .iter()
@@ -883,30 +1036,36 @@ pub(crate) fn apply(
                 now,
             );
         }
-        (TransitCreateLine { stops }, Prepared::Line(times)) => {
+        (TransitCreateLine { stops }, Prepared::Line(times, None)) => {
             let id = insert_line(&mut transit, stops.clone(), 0);
             transit.leg_times.insert(id, LineTimes::new(times));
         }
-        (TransitEditLine { line, stops }, Prepared::Line(times)) => {
-            let map = resources.read::<Map>();
+        (TransitEditLine { line, stops }, Prepared::Line(times, Some(edit))) => {
+            let transit = &mut *transit;
             if transit.lines[*line].stops == *stops {
                 transit.leg_times.entry(*line).or_default().refresh(times);
             } else {
                 resources.write::<JourneyStats>().pattern_changed(*line);
                 transit.leg_times.insert(*line, LineTimes::new(times));
             }
-            let removed = replace_stops(world, &map, &mut transit, *line, stops.clone(), now);
-            transit.lines[*line].suspended = false;
-            world.humans.edit_each(|id, human| {
-                if matches!(human.router.cur_step(), Some(RoutingStep::WaitAtStop { line: waiting, .. }) if waiting == line)
-                    && removed
-                        .iter()
-                        .any(|&stop| human.router.references_stop(stop))
+            let retargets = replace_stops(transit, *line, stops.clone());
+            let map = resources.read::<Map>();
+            let mut prepared = edit.retargets;
+            for bus in retargets {
+                if let (Some(vehicle), Some(leg)) =
+                    (world.vehicles.get_mut(bus), prepared.remove(&bus))
                 {
-                    let pos = walkable_egress(&map, human.trans.pos);
-                    detach_for_replan(&mut transit, id, human, pos, resources, Some(*line));
+                    service::install_bus_route(
+                        transit, &map, bus, vehicle, now, None, leg.berth, leg.route,
+                    );
                 }
-            });
+            }
+            transit.lines[*line].suspended = false;
+            for (id, pos) in edit.detach {
+                world.edit_human(id, |human| {
+                    detach_for_replan(transit, id, human, pos, resources, Some(*line));
+                });
+            }
         }
         (TransitRemoveLine { line }, _) => {
             let map = resources.read::<Map>();
@@ -938,20 +1097,14 @@ fn insert_line(transit: &mut Transit, stops: Vec<StopID>, target_vehicles: u8) -
     })
 }
 
-fn replace_stops(
-    world: &mut World,
-    map: &Map,
-    transit: &mut Transit,
-    line: LineID,
-    new_stops: Vec<StopID>,
-    now: Tick,
-) -> BTreeSet<StopID> {
+fn replace_stops(transit: &mut Transit, line: LineID, new_stops: Vec<StopID>) -> Vec<VehicleID> {
+    let calls = first_calls(&new_stops);
     let old = std::mem::replace(&mut transit.lines[line].stops, new_stops);
     let new = &transit.lines[line].stops;
     let removed: BTreeSet<_> = old
         .iter()
         .copied()
-        .filter(|stop| !new.contains(stop))
+        .filter(|stop| !calls.contains_key(stop))
         .collect();
 
     let mut retarget = Vec::new();
@@ -959,38 +1112,19 @@ fn replace_stops(
         let index = run.next_stop_idx;
         if new.get(index) == old.get(index) && new.get(index).is_some() {
             // Preserve the same occurrence when a loop visits this stop more than once.
-        } else if let Some(next) = old
-            .get(index)
-            .and_then(|stop| new.iter().position(|s| s == stop))
-        {
+        } else if let Some(&next) = old.get(index).and_then(|stop| calls.get(stop)) {
             run.next_stop_idx = next;
         } else {
-            run.next_stop_idx = old
-                .iter()
-                .cycle()
-                .skip(index)
-                .take(old.len())
-                .find_map(|stop| new.iter().position(|s| s == stop))
-                .unwrap_or(0);
+            run.next_stop_idx = next_retained_call(&old, index, &calls);
             run.dwell_until = None;
             retarget.push(bus);
         }
         run.failures = 0;
         if !removed.is_empty() {
-            transit
-                .legs
-                .entry(bus)
-                .or_default()
-                .skipped
-                .extend(&removed);
+            transit.legs.entry(bus).or_default().skipped.extend(&removed);
         }
     }
-    for bus in retarget {
-        if let Some(vehicle) = world.vehicles.get_mut(bus) {
-            service::begin_leg(transit, map, bus, vehicle, now, None);
-        }
-    }
-    removed
+    retarget
 }
 
 fn remove_stops(
@@ -1031,7 +1165,11 @@ fn remove_stops(
             remove_line(world, resources, map, transit, line);
         } else {
             resources.write::<JourneyStats>().pattern_changed(line);
-            replace_stops(world, map, transit, line, kept, now);
+            for bus in replace_stops(transit, line, kept) {
+                if let Some(vehicle) = world.vehicles.get_mut(bus) {
+                    service::begin_leg(transit, map, bus, vehicle, now, None);
+                }
+            }
             refresh_line_times(map, transit, line);
         }
     }
