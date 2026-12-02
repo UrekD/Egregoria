@@ -2676,7 +2676,7 @@ impl Router {
         if source.is_none()
             && matches!(
                 actor.vehicle.state,
-                VehicleState::Parked(_) | VehicleState::RoadToPark(..)
+                VehicleState::Parked(_) | VehicleState::RoadToPark(..) | VehicleState::ParkedOffRoad
             )
         {
             steps.push(RoutingStep::Unpark(car));

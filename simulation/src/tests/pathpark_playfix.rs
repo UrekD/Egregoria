@@ -1328,3 +1328,40 @@ fn the_driveway_guard_pays_for_crossing_detection() {
         Err(Rejection::WaterConnection(crate::map::ConnectionError::OutOfBounds))
     );
 }
+
+/// A car an edit left beside the road is unparked before its owner drives it to a property.
+#[test]
+fn a_car_left_off_the_road_is_unparked_before_a_property_trip() {
+    use crate::map_dynamic::Destination;
+    use crate::tests::pathpark_growables::property_trip;
+    use crate::transportation::{evacuate_site_parking, park_edited_vehicle, VehicleState};
+
+    let (mut ctx, home, human, car, garage) = property_trip();
+    evacuate_site_parking(&mut ctx.g, home);
+    let at = ctx.g.world.vehicles[car].trans;
+    park_edited_vehicle(&mut ctx.g, car, at, VehicleState::ParkedOffRoad);
+    ctx.g.world.edit_human(human, |human| {
+        human.router.go_to(Destination::Building(garage));
+    });
+    for _ in 0..4_000 {
+        ctx.g
+            .world
+            .edit_human(human, |human| human.decision.wait = u8::MAX);
+        ctx.tick_fast();
+        let actor = &ctx.g.world.vehicles[car];
+        assert!(
+            !matches!(actor.vehicle.state, VehicleState::ParkedOffRoad)
+                || actor.it.is_missing(),
+            "a parked car was given a route"
+        );
+    }
+    assert!(
+        !matches!(
+            ctx.g.world.vehicles[car].vehicle.state,
+            VehicleState::ParkedOffRoad
+        ),
+        "the owner never took the car: {:?} {:?}",
+        ctx.g.world.humans[human].location,
+        ctx.g.world.humans[human].router.last_error,
+    );
+}
