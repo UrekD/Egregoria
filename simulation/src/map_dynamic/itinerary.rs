@@ -275,25 +275,33 @@ impl Route {
 
 pub const OBJECTIVE_OK_DIST: f32 = 3.0;
 const REROUTE_WAIT_TICKS: u16 = 200;
+/// The failed endpoints remembered on any map; larger maps remember one per lane.
 const MAX_REROUTE_FAILURES: usize = 8_192;
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct RerouteKey {
     kind: PathKind,
     start: [u32; 3],
     end: RerouteTarget,
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum RerouteTarget {
     Position([u32; 3]),
     DirectedLane(LaneID, u32),
 }
 
+/// Endpoints whose search failed on this map revision, evicted least recently
+/// asked for first. Not serialized: whether a search is skipped never changes
+/// its answer, only the work spent on it.
 #[derive(Default)]
 pub(crate) struct RerouteFailures {
     map_revision: (u64, u64, u64),
-    entries: BTreeSet<RerouteKey>,
+    /// Each failure with the `clock` value of the last time it was asked for.
+    entries: BTreeMap<RerouteKey, u64>,
+    /// The same failures by that value, so the oldest is the first.
+    recency: BTreeMap<u64, RerouteKey>,
+    clock: u64,
 }
 
 impl RerouteFailures {
@@ -305,12 +313,28 @@ impl RerouteFailures {
         );
         if self.map_revision != revision {
             if (self.map_revision.0, self.map_revision.1) == (revision.0, revision.1) {
-                self.entries.retain(|key| key.kind != PathKind::Vehicle);
+                self.entries.retain(|key, _| key.kind != PathKind::Vehicle);
+                self.recency.retain(|_, key| key.kind != PathKind::Vehicle);
             } else {
                 self.entries.clear();
+                self.recency.clear();
             }
             self.map_revision = revision;
         }
+    }
+
+    /// Distinct failing endpoints grow with the map, so does what is remembered.
+    fn capacity(map: &Map) -> usize {
+        map.lanes().len().max(MAX_REROUTE_FAILURES)
+    }
+
+    /// Records `key` as asked for now.
+    fn touch(&mut self, key: RerouteKey) {
+        self.clock += 1;
+        if let Some(previous) = self.entries.insert(key.clone(), self.clock) {
+            self.recency.remove(&previous);
+        }
+        self.recency.insert(self.clock, key);
     }
 
     fn route(
@@ -334,7 +358,8 @@ impl RerouteFailures {
                 }
             },
         };
-        if self.entries.contains(&key) {
+        if self.entries.contains_key(&key) {
+            self.touch(key);
             return None;
         }
 
@@ -342,10 +367,14 @@ impl RerouteFailures {
         // endpoints depends on the lane geometry and turns in this map revision.
         let result = Itinerary::route_to_target(tick, start, target, map, kind);
         if result.is_none() {
-            if self.entries.len() == MAX_REROUTE_FAILURES {
-                self.entries.pop_first();
+            let capacity = Self::capacity(map);
+            while self.entries.len() >= capacity {
+                let Some((_, oldest)) = self.recency.pop_first() else {
+                    break;
+                };
+                self.entries.remove(&oldest);
             }
-            self.entries.insert(key);
+            self.touch(key);
         }
         result
     }
@@ -4353,5 +4382,72 @@ mod pathpark_route {
                 Deferred
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod scale_s5_tests {
+    use super::*;
+    use slotmapd::Key;
+
+    const ENDPOINT: ItineraryTarget = ItineraryTarget::Position(Vec3::ZERO);
+
+    fn attempts() -> usize {
+        ROUTE_ATTEMPTS.with(|attempts| attempts.get())
+    }
+
+    /// Fails without a search for every start: the map has no walking lane.
+    fn fail(failures: &mut RerouteFailures, map: &Map, i: usize) {
+        let start = geom::vec3(i as f32, 0.0, 0.0);
+        assert!(failures
+            .route(Tick(0), start, ENDPOINT, map, PathKind::Pedestrian)
+            .is_none());
+    }
+
+    #[test]
+    fn scale_s5_reroute_failures_evict_the_least_recently_used() {
+        let map = Map::empty();
+        let mut failures = RerouteFailures::default();
+        for i in 0..MAX_REROUTE_FAILURES {
+            fail(&mut failures, &map, i);
+        }
+        // Using the oldest entry makes it the newest.
+        ROUTE_ATTEMPTS.with(|attempts| attempts.set(0));
+        fail(&mut failures, &map, 0);
+        assert_eq!(attempts(), 0, "a remembered failure is not searched again");
+        fail(&mut failures, &map, MAX_REROUTE_FAILURES);
+        assert_eq!(attempts(), 1);
+
+        fail(&mut failures, &map, 0);
+        assert_eq!(attempts(), 1, "the recently used failure was evicted");
+        fail(&mut failures, &map, 1);
+        assert_eq!(attempts(), 2, "the least recently used failure stayed");
+    }
+
+    #[test]
+    fn scale_s5_reroute_failures_scale_with_the_map() {
+        let mut map = Map::empty();
+        let junction = map.add_intersection(Vec3::ZERO);
+        let lanes = MAX_REROUTE_FAILURES + 808;
+        for _ in 0..lanes {
+            map.lanes.insert_with_key(|id| crate::map::Lane {
+                id,
+                parent: crate::map::RoadID::null(),
+                src: junction,
+                dst: junction,
+                kind: crate::map::LaneKind::Rail,
+                control: crate::map::TrafficControl::Always,
+                speed_limit: 10.0,
+                points: geom::PolyLine3::new(vec![Vec3::ZERO, Vec3::X * 10.0]),
+                dist_from_bottom: 0.0,
+            });
+        }
+        let mut failures = RerouteFailures::default();
+        for i in 0..lanes {
+            fail(&mut failures, &map, i);
+        }
+        ROUTE_ATTEMPTS.with(|attempts| attempts.set(0));
+        fail(&mut failures, &map, 0);
+        assert_eq!(attempts(), 0, "more failures than the old fixed cap fit");
     }
 }
