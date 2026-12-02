@@ -13,11 +13,8 @@ use prototypes::{game_secs_to_ticks, DELTA};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-const MAX_LOCAL_OWNERS: usize = 256;
-// Include sidewalk traffic in the discovery budget, separate from the
-// entries and occupied movements that can participate in arbitration.
-const MAX_ROUNDABOUT_CANDIDATES: usize = 512;
-const MAX_REQUESTS: usize = crate::map::MAX_CONFIGURED_JUNCTIONS * MAX_LOCAL_OWNERS;
+const REQUESTS_PER_JUNCTION: usize = 256;
+const MAX_REQUESTS: usize = crate::map::MAX_CONFIGURED_JUNCTIONS * REQUESTS_PER_JUNCTION;
 const LOCAL_MARGIN: f32 = 36.0;
 const MAX_PATH_POINTS: usize = 256;
 const MAX_TURN_SEGMENT_PAIRS: usize = 16_384;
@@ -540,17 +537,10 @@ impl JunctionFrame {
             let reach = Vec2::splat(inter.radius + LOCAL_MARGIN);
             let center = inter.pos.xy();
             let mut owners = BTreeSet::new();
-            let candidate_limit = if roundabout {
-                MAX_ROUNDABOUT_CANDIDATES
-            } else {
-                MAX_LOCAL_OWNERS
-            };
+            // Observe every potential blocker before granting entry. Only the
+            // claimants considered for a new grant are bounded below.
             let mut complete = true;
-            for (i, (handle, position)) in grid.query(center - reach, center + reach).enumerate() {
-                if i == candidate_limit {
-                    complete = false;
-                    break;
-                }
+            for (handle, position) in grid.query(center - reach, center + reach) {
                 if roundabout && !position.is_close(center, reach.x) {
                     continue;
                 }
@@ -584,13 +574,11 @@ impl JunctionFrame {
                 .iter()
                 .filter(|actor| matches!(actor.owner.owner, EntryOwner::Vehicle(_)))
                 .collect::<Vec<_>>();
-            let mut active_owners = vehicles.len();
             let mut requests = Vec::new();
             let mut recoveries = Vec::new();
             for actor in &actors {
                 if actor.itinerary.egress_junction(map) == Some(junction) {
                     if let Some(path) = actor.itinerary.recovery_path(map, actor.position) {
-                        active_owners += 1;
                         recoveries.push(Recovery {
                             owner: actor.owner,
                             position: actor.position,
@@ -623,11 +611,6 @@ impl JunctionFrame {
                             })
                             .map(|b| b.crossing)
                     });
-                if matches!(actor.owner.owner, EntryOwner::Human(_))
-                    && (active.is_some() || boundary.is_some())
-                {
-                    active_owners += 1;
-                }
                 if let Some(crossing) = active {
                     let owner = actor.owner.owner;
                     if retained.len() >= MAX_REQUESTS && !retained.contains_key(&owner) {
@@ -666,7 +649,7 @@ impl JunctionFrame {
                     speed: actor.speed,
                 });
             }
-            if !complete || active_owners > MAX_LOCAL_OWNERS {
+            if !complete {
                 deferred.insert(junction);
                 continue;
             }
@@ -683,8 +666,8 @@ impl JunctionFrame {
                 outbound_fire,
             );
         }
-        // Keep the arbitration age across a dense sample. A Stop claimant
-        // must establish uninterrupted dwell again after the deferral.
+        // Keep arbitration age if collider ownership was incomplete. A Stop
+        // claimant must establish uninterrupted dwell again after that gap.
         for (&owner, &clock) in &state.waiting {
             if waiting.len() >= MAX_REQUESTS {
                 break;
@@ -716,7 +699,10 @@ impl JunctionFrame {
         outbound_fire: &impl Fn(VehicleID) -> bool,
     ) {
         let roundabout = map.is_yield_roundabout(junction);
-        let mut work = MAX_TURN_SEGMENT_PAIRS;
+        // Allow for the cost of checking all nearby vehicles instead of
+        // dropping the entire junction when the old discovery cap was reached.
+        let work_per_vehicle = MAX_TURN_SEGMENT_PAIRS / REQUESTS_PER_JUNCTION;
+        let mut work = MAX_TURN_SEGMENT_PAIRS.max(vehicles.len().saturating_mul(work_per_vehicle));
         for recovery in recoveries {
             if recovery_can_move(map, junction, recovery, vehicles, &mut work) {
                 self.recoveries.insert(recovery.owner.owner, junction);
@@ -779,10 +765,19 @@ impl JunctionFrame {
                 request,
             ));
         }
-        eligible
-            .sort_unstable_by_key(|&(unaged, role, emergency, since, owner, _)| {
+        if eligible.len() > REQUESTS_PER_JUNCTION {
+            // Keep every claimant's wait clock, and spend the sweep budget on
+            // the oldest ones that can reach the hold point on this tick.
+            eligible.retain(|(_, _, _, _, _, request)| {
+                request.boundary.reached_by(request.speed * DELTA)
+            });
+            eligible.sort_unstable_by_key(|&(_, _, _, since, owner, _)| (since, owner));
+            eligible.truncate(REQUESTS_PER_JUNCTION);
+        } else {
+            eligible.sort_unstable_by_key(|&(unaged, role, emergency, since, owner, _)| {
                 (unaged, role, emergency, since, owner)
             });
+        }
         let mut aged_holds = Sweeps::default();
         for (unaged, _, _, _, owner, request) in eligible {
             let sweep = Sweep {

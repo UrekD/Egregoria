@@ -35,7 +35,9 @@ pub type Intersections = HopSlotMap<IntersectionID, Intersection>;
 pub type Buildings = HopSlotMap<BuildingID, Building>;
 pub type Lots = HopSlotMap<LotID, Lot>;
 
-pub(crate) const MAX_CONFIGURED_JUNCTIONS: usize = 1024;
+pub(crate) const MAX_MAP_CHUNKS: usize = super::water::MAX_WATER_CHUNKS;
+// Room for four independently configured junctions per 512 m map chunk.
+pub(crate) const MAX_CONFIGURED_JUNCTIONS: usize = 4 * MAX_MAP_CHUNKS;
 
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct SavedJunctionPolicies {
@@ -45,6 +47,19 @@ pub(crate) struct SavedJunctionPolicies {
         deserialize_with = "crate::world_command::bounded_command_vec::<_, _, MAX_CONFIGURED_JUNCTIONS>"
     )]
     pub(crate) rules: Vec<(IntersectionID, JunctionRules)>,
+}
+
+#[cfg(test)]
+#[test]
+fn scale_s3_configured_junctions_round_trip_above_the_old_limit() {
+    use common::saveload::{Bincode, Encoder};
+    let mut ids = slotmapd::HopSlotMap::<IntersectionID, ()>::with_key();
+    let rules = (0..1_025)
+        .map(|_| (ids.insert(()), JunctionRules::default()))
+        .collect();
+    let saved = SavedJunctionPolicies { rules, ..Default::default() };
+    let bytes = Bincode::encode(&saved).unwrap();
+    assert_eq!(Bincode::decode::<SavedJunctionPolicies>(&bytes).unwrap().rules.len(), 1_025);
 }
 
 #[derive(Copy, Clone, Debug, Serialize, Deserialize)]

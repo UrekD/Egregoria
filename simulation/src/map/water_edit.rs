@@ -7,7 +7,7 @@ use crate::map::{
     DeckTriangle, ExistingJunctionCrossing, Lot, LotLayout, PreparedWaterEdit, PreparedWaterProviders,
     Road, RoadID, TerrainChunkID, UpdateType, WaterDirtyChunks, WaterEdit, WaterEditError,
     WaterEditOutcome, WaterFootprint, WaterProviderImpact, WaterTileCoord, ZoneCellCoord, ZoneGrid,
-    FRONTAGE_HEIGHT_TOLERANCE_M, MAX_DECK_TILE_TESTS, MAX_LOT_SIZE, MAX_SLOPE, MAX_WATER_BATCH_WORK,
+    FRONTAGE_HEIGHT_TOLERANCE_M, MAX_DECK_TILE_TESTS, MAX_LOT_SIZE, MAX_SLOPE,
     MIN_LOT_SIZE, ROAD_Z_OFFSET, UNIFORM_LOT_SIZE, WATER_BRIDGE_CLEARANCE,
 };
 use flat_spatial::grid::GridHandle;
@@ -61,7 +61,7 @@ impl Map {
         prepared: &PreparedWaterEdit,
         zones: &ZoneGrid,
     ) -> Result<WaterEditPreview, WaterEditError> {
-        let mut remaining = MAX_WATER_BATCH_WORK;
+        let mut remaining = self.environment.water_edit_work_limit();
         let effects = self.prepare_water_effects(prepared, zones, &mut remaining)?;
         Ok(WaterEditPreview {
             changed: prepared.changed(),
@@ -1188,10 +1188,10 @@ mod tests {
                 .prepare_water_edit(&WaterEdit::RemoveFreshWater { body })
                 .unwrap();
             let mut zones = sim.zone_grid_mut();
-            let mut remaining = MAX_WATER_BATCH_WORK;
+            let mut remaining = crate::map::MAX_WATER_BATCH_WORK;
             map.prepare_water_effects(&prepared, &zones, &mut remaining)
                 .unwrap();
-            let used = MAX_WATER_BATCH_WORK - remaining;
+            let used = crate::map::MAX_WATER_BATCH_WORK - remaining;
             let before = (map.lots.len(), map.environment.water_revision());
             assert!(matches!(
                 map.commit_water_edit(prepared, &mut zones, &mut (used - 1)),

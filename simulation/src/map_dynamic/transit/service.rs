@@ -601,7 +601,8 @@ pub fn transit_board_update(world: &mut World, resources: &mut Resources) {
     // part of the tick's passenger work: routing gets what is left. Each stop's
     // cohort is split by the call its riders board, so a vehicle only ever looks
     // at riders it can take.
-    resources.write::<super::RailRefresh>().boarding = admit_boarders(&mut queues, BOARDING_WORK_PER_TICK);
+    resources.write::<super::RailRefresh>().boarding =
+        admit_boarders(&mut queues, boarding_work_per_tick(world.humans.len()), now);
     let mut queues: BTreeMap<_, BoardingQueue> = {
         let stats = resources.read::<super::JourneyStats>();
         queues
@@ -675,16 +676,40 @@ pub fn transit_board_update(world: &mut World, resources: &mut Resources) {
 /// The most waiting riders one tick of boarding looks at, over every stop.
 const BOARDING_WORK_PER_TICK: usize = 2_048;
 
+fn boarding_work_per_tick(agents: usize) -> usize {
+    super::scale_passenger_budget(agents, BOARDING_WORK_PER_TICK)
+}
+
 /// Admits the riders waiting at the stops, one unit of work each, and leaves
-/// the rest waiting for a later tick. Stops are served in key order; a stop
-/// with more riders than the work left keeps its longest-waiting ones.
+/// the rest waiting for a later tick. A saturated tick rotates the first
+/// line served using saved elapsed time. Each stop keeps its longest waiters.
 /// Returns the work spent.
 fn admit_boarders(
     queues: &mut BTreeMap<(LineID, StopID), Vec<(Tick, HumanID)>>,
     work: usize,
+    now: Tick,
 ) -> usize {
+    let total = queues.values().map(Vec::len).sum::<usize>();
+    if total <= work {
+        return total;
+    }
+
+    let mut stops = Vec::<(LineID, StopID)>::new();
+    let mut line_starts = Vec::new();
+    for (&key, waiting) in queues.iter() {
+        if waiting.is_empty() {
+            continue;
+        }
+        if stops.last().is_none_or(|&(line, _)| line != key.0) {
+            line_starts.push(stops.len());
+        }
+        stops.push(key);
+    }
+    let line = (now.0 % line_starts.len() as u64) as usize;
+    stops.rotate_left(line_starts[line]);
     let mut remaining = work;
-    for waiting in queues.values_mut() {
+    for stop in stops {
+        let waiting = queues.get_mut(&stop).unwrap();
         if waiting.len() > remaining {
             if remaining != 0 {
                 waiting.select_nth_unstable(remaining - 1);
@@ -1245,6 +1270,24 @@ pub(in crate::map_dynamic) mod tests {
         assert_eq!(ctx.g.hashes(), loaded.hashes());
     }
     #[test]
+    fn scale_s3_boarding_serves_the_last_line_even_when_earlier_lines_fill_the_budget() {
+        let mut humans = slotmapd::SlotMap::<crate::HumanID, ()>::with_key();
+        let mut lines = slotmapd::SlotMap::<LineID, ()>::with_key();
+        let mut stops = slotmapd::SlotMap::<StopID, ()>::with_key();
+        let stop = stops.insert(());
+        let first = lines.insert(());
+        let last = lines.insert(());
+        let work = boarding_work_per_tick(100_000);
+        let mut queues = BTreeMap::from([
+            ((first, stop), (0..work).map(|_| (Tick(0), humans.insert(()))).collect()),
+            ((last, stop), vec![(Tick(0), humans.insert(()))]),
+        ]);
+        assert_eq!(admit_boarders(&mut queues, work, Tick(1)), work);
+        assert_eq!(queues[&(last, stop)].len(), 1);
+        assert!(work > 2_048);
+    }
+
+    #[test]
     fn p8_rail_boarding_work_is_capped_and_keeps_the_longest_waiting() {
         let mut humans = slotmapd::SlotMap::<crate::HumanID, ()>::with_key();
         let mut lines = slotmapd::SlotMap::<LineID, ()>::with_key();
@@ -1257,19 +1300,19 @@ pub(in crate::map_dynamic) mod tests {
         let waiting = BTreeMap::from([((line, first), cohort(100)), ((line, second), cohort(50))]);
 
         let mut queues = waiting.clone();
-        assert_eq!(admit_boarders(&mut queues, 60), 60, "boarding spent more than its work");
+        assert_eq!(admit_boarders(&mut queues, 60, Tick(0)), 60, "boarding spent more than its work");
         let mut kept: Vec<_> = queues[&(line, first)].iter().map(|&(since, _)| since.0).collect();
         kept.sort_unstable();
         assert_eq!(kept, (0..60).collect::<Vec<_>>(), "a cap kept riders who waited less");
         assert!(queues[&(line, second)].is_empty(), "the work ran out, but another stop was served");
 
         let mut queues = waiting.clone();
-        assert_eq!(admit_boarders(&mut queues, 0), 0);
+        assert_eq!(admit_boarders(&mut queues, 0, Tick(0)), 0);
         assert!(queues.values().all(Vec::is_empty));
 
         // Within the work, every waiter is admitted and charged for once.
         let mut queues = waiting;
-        assert_eq!(admit_boarders(&mut queues, 1_000), 150);
+        assert_eq!(admit_boarders(&mut queues, 1_000, Tick(0)), 150);
         assert_eq!(queues[&(line, first)].len() + queues[&(line, second)].len(), 150);
     }
 

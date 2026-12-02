@@ -25,7 +25,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 const CAR_RADIUS: f32 = 2.25;
-const MAX_SITES: usize = 65_536;
+// Allow one property site per 64 m square across the largest map.
+const MAX_SITES: usize = crate::map::MAX_MAP_CHUNKS * (super::TerrainChunkID::SIZE as usize / 64).pow(2);
 const MAX_LIVE_CLAIMS: usize = 262_144;
 const MOUTH_SPACING_CM: u32 = 1_500;
 /// Land and spatial-cell work one property parking layout or proof driveway
@@ -2281,6 +2282,19 @@ mod tests {
     use crate::transportation::DrivewayTraffic;
     use crate::world_command::{CommandOutcomes, WorldCommand};
     use geom::vec3;
+
+    #[test]
+    fn scale_s3_property_sites_round_trip_above_the_old_limit() {
+        use common::saveload::{Bincode, Encoder};
+
+        #[derive(Serialize, Deserialize)]
+        struct Sites(#[serde(deserialize_with = "bounded_parking_map::<_, _, _, MAX_SITES>")] BTreeMap<BuildingID, ()>);
+
+        let mut ids = slotmapd::HopSlotMap::<BuildingID, ()>::with_key();
+        let sites = Sites((0..65_537).map(|_| (ids.insert(()), ())).collect());
+        let bytes = Bincode::encode(&sites).unwrap();
+        assert_eq!(Bincode::decode::<Sites>(&bytes).unwrap().0.len(), sites.0.len());
+    }
 
     #[test]
     fn property_parking_pad_work_is_pooled_and_its_exhaustion_is_reported() {

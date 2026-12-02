@@ -30,6 +30,7 @@ use crate::map::{
     WaterEditError, WaterEditOutcome, WaterTopologyWork, Zone, ZoneGrid, ZoneKind, ZonePaintError,
     MAX_WATER_BATCH_WORK,
 };
+use crate::map_dynamic::transit::MAX_LINE_STOPS;
 use crate::map_dynamic::{transit, BuildingInfos, LineID, ParkingManagement, StopID};
 use crate::multiplayer::chat::Message;
 use crate::multiplayer::MultiplayerState;
@@ -50,7 +51,6 @@ pub(crate) const MAX_WIRE_COMMANDS: usize = 65_536;
 use crate::map_dynamic::transit::{RailPlatformSpec, RailSchedule, MAX_PASSENGER_STOCK};
 
 const MAX_WAGONS: usize = 256;
-const MAX_LINE_STOPS: usize = 30;
 const MAX_ZONE_VERTICES: usize = 256;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -484,6 +484,23 @@ impl Rejection {
     }
 }
 
+/// Covers repeated city-wide scans in one command batch. Retain the old
+/// minimum and allow up to a quarter of the tiled batch to scan the whole city.
+pub(crate) fn command_work_limit(sim: &Simulation) -> usize {
+    let world = sim.world();
+    let map = sim.map();
+    let scanned = world
+        .humans
+        .len()
+        .saturating_add(world.vehicles.len())
+        .saturating_add(world.companies.len())
+        .saturating_add(world.freight_stations.len())
+        .saturating_add(map.lanes().len());
+    map.environment()
+        .water_edit_work_limit()
+        .max(scanned.saturating_mul(MAX_TILED_COMMANDS / 4))
+}
+
 pub struct PrepareBudget {
     guard_terraform: bool,
     reject_surface: bool,
@@ -514,7 +531,10 @@ impl PrepareBudget {
         &mut self.remaining
     }
 
-    pub(crate) fn new(commands: &[&WorldCommand], environment: &Environment) -> Self {
+    pub(crate) fn new(commands: &[&WorldCommand], sim: &Simulation) -> Self {
+        let map = sim.map();
+        let environment = map.environment();
+        let surface_budget = environment.water_edit_work_limit();
         let guard_terraform = environment.has_water_configuration()
             || commands.iter().any(|command| {
                 matches!(
@@ -537,7 +557,7 @@ impl PrepareBudget {
             }),
             authored_connections: false,
             demolition_preparations: 32,
-            remaining: MAX_WATER_BATCH_WORK,
+            remaining: command_work_limit(sim),
         };
         if !guard_terraform || commands.len() < 2 {
             return batch;
@@ -558,20 +578,20 @@ impl PrepareBudget {
                     possibly_configured_sea |= level_dm.is_some();
                     sea_rebuilds += 1;
                     // A full rebuild may also re-evaluate every river's sea contacts.
-                    MAX_WATER_BATCH_WORK
+                    surface_budget
                 }
                 EditWater(edit) => {
                     sea_rebuilds += usize::from(possibly_configured_sea);
                     if possibly_configured_sea {
-                        MAX_WATER_BATCH_WORK
+                        surface_budget
                     } else {
-                        dry_water_edit_reservation(edit)
+                        dry_water_edit_reservation(edit, surface_budget)
                     }
                 }
                 Terraform { kind, radius, .. } => {
                     sea_rebuilds += usize::from(possibly_configured_sea);
                     if possibly_configured_sea || *kind == TerraformKind::Erode {
-                        MAX_WATER_BATCH_WORK
+                        surface_budget
                     } else {
                         let side = (radius.clamp(0.0, 2_000.0) / 256.0).ceil() as usize + 2;
                         side * side * 1024 * 18
@@ -580,7 +600,7 @@ impl PrepareBudget {
                 _ => continue,
             };
             reserved = reserved.saturating_add(work);
-            if sea_rebuilds > 1 || reserved > MAX_WATER_BATCH_WORK {
+            if sea_rebuilds > 1 || reserved > surface_budget {
                 batch.reject_surface = true;
                 break;
             }
@@ -589,7 +609,36 @@ impl PrepareBudget {
     }
 }
 
-fn dry_water_edit_reservation(edit: &WaterEdit) -> usize {
+#[cfg(test)]
+#[test]
+fn scale_s3_command_work_can_cover_more_than_the_old_batch_pool() {
+    use common::saveload::{Bincode, Encoder};
+
+    let mut ctx = crate::tests::TestCtx::new_fast();
+    ctx.build_roads(&[vec3(75.0, 100.0, 0.0), vec3(450.0, 100.0, 0.0)]);
+    let house = ctx.build_house_near(geom::vec2(200.0, 200.0));
+    let human = crate::souls::human::spawn_human(&mut ctx.g, house).unwrap();
+    let template = Bincode::encode(&ctx.g.world.humans[human]).unwrap();
+    for _ in 1..70_000 {
+        ctx.g.world.humans.insert_with_key(|_| Bincode::decode(&template).unwrap());
+    }
+    let mut budget = PrepareBudget::new(&[], &ctx.g);
+    budget.spend_road_work(4_194_305).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn scale_s3_line_command_wire_supports_more_than_thirty_calls() {
+    use common::saveload::{Bincode, Encoder};
+    let mut ids = slotmapd::HopSlotMap::<crate::map_dynamic::StopID, ()>::with_key();
+    let command = WorldCommand::TransitCreateLine {
+        stops: (0..31).map(|_| ids.insert(())).collect(),
+    };
+    let bytes = Bincode::encode(&command).unwrap();
+    assert!(Bincode::decode::<WorldCommand>(&bytes).is_ok());
+}
+
+fn dry_water_edit_reservation(edit: &WaterEdit, limit: usize) -> usize {
     // The per-tile allowance covers base writes, contact checks and both river
     // banks at a contact, even beside an existing river at the vertex cap.
     const PER_TILE: usize = 2_100;
@@ -625,12 +674,12 @@ fn dry_water_edit_reservation(edit: &WaterEdit) -> usize {
                 coverage.saturating_mul(basin.points().len()),
             )
         }
-        _ => return MAX_WATER_BATCH_WORK,
+        _ => return limit,
     };
     (vertices * vertices)
         .saturating_add(coverage.min(crate::map::MAX_FRESHWATER_CANDIDATES) * PER_TILE)
         .saturating_add(tests)
-        .min(MAX_WATER_BATCH_WORK)
+        .min(limit)
 }
 
 #[derive(Clone, Debug)]
@@ -2123,7 +2172,7 @@ impl WorldCommand {
             return Err(error.unwrap_or_else(|error| Rejection::water_error(&error)));
         }
         let map = sim.map();
-        let mut budget = PrepareBudget::new(&[self], map.environment());
+        let mut budget = PrepareBudget::new(&[self], sim);
         self.guard_driveways(sim, &mut budget.remaining)?;
         self.admitted(map.land_ownership().is_tiled(), &budget)?;
         drop(map);
@@ -3413,7 +3462,7 @@ fn p7_mixed_dry_connections_share_remaining_work_at_each_index() {
     let projects = [project(100.0, 500.0), project(600.0, 500.0)];
     let links = [(0, 1, None, pattern.clone()), (0, 1, None, pattern)];
     let multiple = MapMakeMultipleConnections(projects.to_vec(), links.to_vec());
-    let mut budget = PrepareBudget::new(&[&edit, &single, &multiple], sim.map().environment());
+    let mut budget = PrepareBudget::new(&[&edit, &single, &multiple], &sim);
     assert!(!sim.map().needs_topology_preparation());
     budget.remaining = 1;
     let before = sim.hashes();

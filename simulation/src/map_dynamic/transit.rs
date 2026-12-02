@@ -45,6 +45,15 @@ pub const GIVE_UP_TICKS: u64 = 12 * 60 * prototypes::TICKS_PER_REALTIME_SECOND;
 const STOP_RECHECK_TICKS: u64 = 600;
 const BERTH_REACH: f32 = 4.0;
 const SUSPENSION_HISTORY_LIMIT: usize = 256;
+// Journey plans store both call ordinals and the call count in a byte.
+pub(crate) const MAX_LINE_STOPS: usize = u8::MAX as usize;
+const PASSENGER_BUDGET_BASE_AGENTS: usize = 8_192;
+
+/// Preserve the established tick budgets for small cities and the same
+/// work per simulated resident above that size.
+pub(super) fn scale_passenger_budget(agents: usize, minimum: usize) -> usize {
+    minimum.max(agents.saturating_mul(minimum).div_ceil(PASSENGER_BUDGET_BASE_AGENTS))
+}
 
 new_key_type! {
     pub struct StopID;
@@ -386,8 +395,8 @@ pub(crate) fn is_command(command: &WorldCommand) -> bool {
 }
 
 pub fn validate(sim: &Simulation, command: &WorldCommand) -> Result<(), Rejection> {
-    let mut work = crate::map::MAX_WATER_BATCH_WORK;
     if is_command(command) {
+        let mut work = crate::world_command::command_work_limit(sim);
         prepare_command(sim, command, &mut work)?;
     }
     Ok(())
@@ -441,7 +450,7 @@ fn prepare_command(
             consist,
             schedule,
         } => {
-            if rail.lines.len() == rail::MAX_RAIL_LINES {
+            if rail.lines.len() >= rail::MAX_RAIL_LINES {
                 return Err(Rejection::RoadWorkLimit);
             }
             if !schedule.valid() {
@@ -525,7 +534,7 @@ fn prepare_command(
             return Err(Rejection::MissingReference);
         }
         TransitCreateLine { stops } | TransitEditLine { stops, .. } => {
-            if !(2..=30).contains(&stops.len()) {
+            if !(2..=MAX_LINE_STOPS).contains(&stops.len()) {
                 return Err(Rejection::InvalidConnection);
             }
             let map = sim.map();
@@ -544,8 +553,8 @@ fn prepare_command(
                     .ok_or(Rejection::InvalidConnection)?,
             )
         }
-        TransitSetVehicles { line, n }
-            if *n > 10 || rail.lines.get(line).is_some_and(|line| line.is_retiring()) =>
+        TransitSetVehicles { line, .. }
+            if rail.lines.get(line).is_some_and(|line| line.is_retiring()) =>
         {
             return Err(Rejection::InvalidConnection);
         }

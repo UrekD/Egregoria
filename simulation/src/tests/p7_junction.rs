@@ -1556,8 +1556,8 @@ fn roundabout_hotfix_dense_sidewalk_does_not_close_entries() {
 }
 
 #[test]
-fn roundabout_hotfix_overfull_sample_defers_entry() {
-    assert!(!roundabout_dense_sidewalk_allows_entry(520));
+fn scale_s3_roundabout_overfull_sample_still_grants_entry() {
+    assert!(roundabout_dense_sidewalk_allows_entry(520));
 }
 
 fn roundabout_dense_sidewalk_allows_entry(count: u32) -> bool {

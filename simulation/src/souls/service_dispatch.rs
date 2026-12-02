@@ -22,7 +22,9 @@ use crate::transportation::{
 use crate::world_command::Rejection;
 use crate::{HumanID, Simulation, VehicleID};
 
-const STATION_LIMIT: usize = 128;
+// Allow one station per 2 × 2 block of 512 m chunks. Stock stations
+// each cover up to 400 people, so 128 stations cannot serve a 100k city.
+const STATION_LIMIT: usize = crate::map::MAX_MAP_CHUNKS / 4;
 const DISPATCH_ROUTE_WORK: usize = 768;
 const RECOVERY_ROUTE_WORK: usize = 768;
 const CANDIDATE_ROUTE_WORK: usize = 192;
@@ -1965,6 +1967,21 @@ mod tests {
     use crate::transportation::road::{vehicle_decision_system, vehicle_state_update_system};
     use geom::{vec2, vec3, Vec2, OBB};
     use prototypes::{BuildingGen, DELTA};
+
+    #[test]
+    fn scale_s3_fire_fleet_can_load_more_than_128_stations() {
+        let (test, station) = fire_station_on_parking_loop();
+        let template = Bincode::encode(&test.g.read::<FireFleet>().stations[&station]).unwrap();
+        let mut ids = slotmapd::HopSlotMap::<BuildingID, ()>::with_key();
+        let fleet = FireFleet {
+            stations: (0..129)
+                .map(|_| (ids.insert(()), Bincode::decode(&template).unwrap()))
+                .collect(),
+            ..Default::default()
+        };
+        let bytes = Bincode::encode(&fleet).unwrap();
+        assert_eq!(Bincode::decode::<FireFleet>(&bytes).unwrap().stations.len(), 129);
+    }
 
     #[test]
     fn p9_round2_stock_parking_yields_to_an_active_sweep() {

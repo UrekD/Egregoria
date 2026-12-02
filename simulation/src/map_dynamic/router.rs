@@ -1,6 +1,7 @@
 use super::property_walk::{
     LegacyWalkPlan, LegacyWalkSearch, ParkingWalkPlan, ParkingWalkSearch, WalkResult,
 };
+use super::transit::scale_passenger_budget;
 use crate::economy::{on_arrival, on_cancel, on_start, TripMode, TripProgress, TripPurpose};
 use crate::map::building_parking::BuildingParking;
 use crate::map::{BuildingID, Map, ParkingSpotID, PathKind, Pathfinder, TraverseDirection};
@@ -33,8 +34,32 @@ use transit_path::{SearchSlice, TransitPaths, ValidatedWalk};
 
 const PERSONAL_CAR_ACCESS_RADIUS: f32 = 4.0 * NEAR_PARKING_RADIUS;
 
-const PASSENGER_WORK_PER_TICK: usize = 8192;
+const PASSENGER_WORK_PER_TICK: usize = 8_192;
 const RESUMED_REQUESTS_PER_TICK: usize = 40;
+const NEW_REQUESTS_PER_TICK: usize = 24;
+
+fn passenger_request_limits(agents: usize) -> (usize, usize) {
+    (
+        scale_passenger_budget(agents, NEW_REQUESTS_PER_TICK),
+        scale_passenger_budget(agents, RESUMED_REQUESTS_PER_TICK),
+    )
+}
+
+fn property_requests_per_tick(vehicles: usize) -> usize {
+    PROPERTY_REQUESTS_PER_TICK.max(vehicles.div_ceil(VEHICLES_PER_PROPERTY_REQUEST))
+}
+
+#[cfg(test)]
+#[test]
+fn scale_s3_routing_admits_more_requests_in_a_large_city() {
+    assert_eq!(passenger_work_per_tick(1_000), 8_192);
+    assert_eq!(passenger_request_limits(1_000), (24, 40));
+    assert_eq!(property_requests_per_tick(500), 32);
+    let (fresh, resumed) = passenger_request_limits(100_000);
+    assert!(passenger_work_per_tick(100_000) > 8_192);
+    assert!(fresh > 24 && resumed > 40);
+    assert!(property_requests_per_tick(50_000) > 32);
+}
 
 #[cfg(test)]
 thread_local! {
@@ -42,16 +67,18 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-fn passenger_work_per_tick() -> usize {
+fn passenger_work_per_tick(agents: usize) -> usize {
     #[cfg(test)]
     if let Some(work) = PASSENGER_WORK_OVERRIDE.with(std::cell::Cell::get) {
         return work;
     }
-    PASSENGER_WORK_PER_TICK
+    scale_passenger_budget(agents, PASSENGER_WORK_PER_TICK)
 }
 const PROPERTY_REQUESTS_PER_TICK: usize = 32;
+// Allow one slice per 256 vehicles per tick, keeping the small-city floor.
+const VEHICLES_PER_PROPERTY_REQUEST: usize = 256;
 const PROPERTY_FEASIBILITY_CHECKS: usize = 8;
-// Thirty-two admitted requests can spend at most 32,768 route work units.
+// Bound the work on an individual intent independently of the tick budget.
 const PROPERTY_WORK_PER_SLICE: usize = 1_024;
 const PROPERTY_WORK_PER_INTENT: usize = 2_048;
 const PROPERTY_SEARCH_DEADLINE: u64 = 64;
@@ -668,6 +695,7 @@ fn routing_changed(
     } else {
         Tick(0)
     };
+    let property_request_limit = property_requests_per_tick(world.vehicles.len());
     let mut property_requests = 0;
     let has_searches = driveways.properties.has_searches();
     let mut pending_requests = if has_searches {
@@ -676,7 +704,8 @@ fn routing_changed(
         0
     };
     let has_public_parking = driveways.properties.has_public_parking();
-    let mut passenger_work = passenger_work_per_tick();
+    let agents = world.humans.len();
+    let mut passenger_work = passenger_work_per_tick(agents);
     if !transit.lines.is_empty() {
         // Rail's refresh and the riders boarding were paid for first.
         passenger_work = passenger_work.saturating_sub(
@@ -685,7 +714,7 @@ fn routing_changed(
                 .work_spent(),
         );
     }
-    let mut new_requests = 24;
+    let (mut new_requests, resumed_requests) = passenger_request_limits(agents);
     // Most of the work goes to the waiting trips, split between the oldest by
     // age and then ID. Which of them the entity traversal reaches first decides
     // nothing, and a quarter stays with new requests so that they are not starved.
@@ -696,7 +725,7 @@ fn routing_changed(
     } else {
         resources
             .read::<crate::map_dynamic::transit::JourneyStats>()
-            .resume_allotments(RESUMED_REQUESTS_PER_TICK, resumed_work)
+            .resume_allotments(resumed_requests, resumed_work)
     };
     // The share no waiting trip is allotted goes to the new requests.
     passenger_work += resumed_work - resumed_allotments.values().sum::<usize>();
@@ -764,7 +793,7 @@ fn routing_changed(
                 if checked_property {
                     if pending {
                         pending_requests -= 1;
-                    } else if property_requests + pending_requests >= PROPERTY_REQUESTS_PER_TICK {
+                    } else if property_requests + pending_requests >= property_request_limit {
                         return;
                     }
                     property_requests += 1;

@@ -16,14 +16,19 @@ use crate::world::{HumanID, TrainEnt, TrainID};
 use crate::world_command::{PrepareBudget, Rejection};
 use crate::{ParCommandBuffer, Simulation};
 
-use super::{elapsed_ticks, BusRun, LineID, Router, StopID, Transit};
+use super::{elapsed_ticks, BusRun, LineID, Router, StopID, Transit, MAX_LINE_STOPS};
 
-pub(crate) const MAX_PASSENGER_STOCK: usize = 8;
-pub(super) const MAX_RAIL_PLATFORMS: usize = 1_024;
-pub(super) const MAX_RAIL_LINES: usize = 256;
-const MAX_RAIL_RUNS: usize = MAX_RAIL_LINES * 10;
+const MAX_PLATFORM_LENGTH_M: usize = 250;
+// A 250 m platform fits 14 of the shortest stock wagons (16.75 m).
+// Leave room for shorter vehicles; the measured platform length still applies.
+pub(crate) const MAX_PASSENGER_STOCK: usize = MAX_PLATFORM_LENGTH_M / 16;
+// Envelope for one line and four distinct platforms per 512 m map chunk.
+pub(super) const MAX_RAIL_PLATFORMS: usize = 4 * crate::map::MAX_MAP_CHUNKS;
+pub(super) const MAX_RAIL_LINES: usize = crate::map::MAX_MAP_CHUNKS;
+const MAX_RAIL_RUNS: usize = MAX_RAIL_LINES * u8::MAX as usize;
 const MAX_HELD_RIDERS: usize = super::journey::MAX_SAVED_PASSENGERS;
-const MAX_LOOP_TRAVERSALS: usize = 4096;
+// The old loop allowance provided roughly 136 traversals per call.
+const MAX_LOOP_TRAVERSALS: usize = MAX_LINE_STOPS * (4096usize.div_ceil(30));
 const MAX_CONNECTOR_M: f32 = 60.0;
 /// How far from the berth a platform's boarding point lies, across the track.
 const PLATFORM_SETBACK: f32 = 0.5 * LaneKind::Rail.width() + 1.0;
@@ -105,7 +110,7 @@ pub struct PassengerRailLine {
     daily_upkeep: Money,
     #[serde(deserialize_with = "crate::world_command::bounded_command_vec::<_, _, MAX_PASSENGER_STOCK>")]
     pub(crate) consist: Vec<RollingStockID>,
-    #[serde(deserialize_with = "crate::world_command::bounded_command_vec::<_, _, 30>")]
+    #[serde(deserialize_with = "crate::world_command::bounded_command_vec::<_, _, MAX_LINE_STOPS>")]
     pub(crate) leg_ticks: Vec<u64>,
     pub(crate) next_slot: u64,
     removing: bool,
@@ -292,7 +297,7 @@ pub(super) fn platform_pose(map: &Map, spec: RailPlatformSpec) -> Result<Platfor
         || track.kind != LaneKind::Rail
         || !spec.offset.is_finite()
         || !spec.length.is_finite()
-        || !(10.0..=250.0).contains(&spec.length)
+        || !(10.0..=MAX_PLATFORM_LENGTH_M as f32).contains(&spec.length)
         || spec.offset < spec.length
         || spec.offset + BERTH_TOLERANCE > track.points.length()
     {
@@ -465,7 +470,7 @@ pub(super) fn validate_loop(
     let spend = |work: &mut usize, units: usize| {
         crate::map::spend_water_work(work, units).map_err(|_| Rejection::RoadWorkLimit)
     };
-    if !(2..=30).contains(&calls.len())
+    if !(2..=MAX_LINE_STOPS).contains(&calls.len())
         || calls.iter().copied().collect::<BTreeSet<_>>().len() != calls.len()
     {
         return Err(Rejection::InvalidConnection);
@@ -648,7 +653,7 @@ pub fn rail_service_update(sim: &mut Simulation) {
         }
     }
     let now = elapsed_ticks(&sim.resources);
-    let budget = rail_refresh_work_per_tick();
+    let budget = rail_refresh_work_per_tick(sim.world().humans.len());
     let starts = {
         let (world, resources) = sim.world_res();
         let map = resources.read::<Map>();
@@ -1007,12 +1012,12 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-fn rail_refresh_work_per_tick() -> usize {
+fn rail_refresh_work_per_tick(agents: usize) -> usize {
     #[cfg(test)]
     if let Some(work) = RAIL_REFRESH_WORK_OVERRIDE.with(std::cell::Cell::get) {
         return work;
     }
-    RAIL_REFRESH_WORK_PER_TICK
+    super::scale_passenger_budget(agents, RAIL_REFRESH_WORK_PER_TICK)
 }
 const PLATFORM_REFRESH_WORK: usize = 32;
 
@@ -1062,7 +1067,7 @@ struct DependencyScan {
 
 #[derive(Default, Serialize, Deserialize)]
 struct LoopRefresh {
-    #[serde(deserialize_with = "crate::world_command::bounded_command_vec::<_, _, 30>")]
+    #[serde(deserialize_with = "crate::world_command::bounded_command_vec::<_, _, MAX_LINE_STOPS>")]
     times: Vec<u64>,
     #[serde(
         deserialize_with = "crate::world_command::bounded_command_vec::<_, _, MAX_LOOP_TRAVERSALS>"
@@ -1804,7 +1809,7 @@ pub(crate) fn validate_rail_snapshot(sim: &Simulation) -> Result<(), &'static st
             || !platform.offset.is_finite()
             || !platform.length.is_finite()
             || platform.offset < platform.length
-            || !(10.0..=250.0).contains(&platform.length)
+            || !(10.0..=MAX_PLATFORM_LENGTH_M as f32).contains(&platform.length)
         {
             return Err("Invalid saved passenger rail platform");
         }
@@ -1851,9 +1856,8 @@ pub(crate) fn validate_rail_snapshot(sim: &Simulation) -> Result<(), &'static st
             return Err("Missing saved passenger rail line");
         };
         if line.id != id
-            || !(2..=30).contains(&line.stops.len())
+            || !(2..=MAX_LINE_STOPS).contains(&line.stops.len())
             || line.stops.iter().copied().collect::<BTreeSet<_>>().len() != line.stops.len()
-            || line.target_vehicles > 10
             || (config.removing && line.target_vehicles != 0)
             || !(Money::ZERO..=Money::new_bucks(10)).contains(&line.fare)
             || !config.schedule.valid()
@@ -1903,7 +1907,7 @@ pub(crate) fn validate_rail_snapshot(sim: &Simulation) -> Result<(), &'static st
         let mut actual: Vec<_> = wagons.iter().map(|&(_, stock)| stock).collect();
         actual.sort_unstable();
         if line.stops.get(run.next_call).is_none()
-            || *count > 10
+            || *count > usize::from(u8::MAX)
             || run.leg_started > now
             || run.braking_at_berth && run.close_at.is_some()
             || run.call_sequence > now.0
@@ -2010,6 +2014,32 @@ mod tests {
     use super::*;
     use crate::world_command::WorldCommand;
     use common::saveload::{Bincode, Encoder};
+
+    #[test]
+    fn scale_s3_rail_supports_more_platforms_lines_and_vehicles() {
+        let (mut sim, line) = passenger_rail_loop();
+        let set_fleet = WorldCommand::TransitSetVehicles { line, n: 11 };
+        sim.apply_commands([&set_fleet]);
+        assert_eq!(sim.read::<Transit>().lines[line].target_vehicles, 11);
+        assert!(reloads(&sim).is_ok());
+
+        let mut rail = RailTransit::default();
+        let sim_rail = sim.read::<RailTransit>();
+        let spec = *sim_rail.platforms.values().next().unwrap();
+        let config = &sim_rail.lines[&line];
+        let mut stop_ids = slotmapd::HopSlotMap::<StopID, ()>::with_key();
+        let mut line_ids = slotmapd::HopSlotMap::<LineID, ()>::with_key();
+        for _ in 0..1_025 {
+            rail.platforms.insert(stop_ids.insert(()), spec);
+        }
+        for _ in 0..257 {
+            rail.lines.insert(line_ids.insert(()), config.clone());
+        }
+        let bytes = Bincode::encode(&rail).unwrap();
+        let loaded: RailTransit = Bincode::decode(&bytes).unwrap();
+        assert_eq!(loaded.platforms.len(), 1_025);
+        assert_eq!(loaded.lines.len(), 257);
+    }
 
     fn passenger_rail_loop() -> (Simulation, LineID) {
         use crate::map::LanePatternBuilder;

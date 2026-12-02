@@ -19,11 +19,16 @@ pub const MAX_WATER_EDIT_BYTES: usize = 8 * 1024;
 // A binary Vec2 is a packed u64. Both its varint and readable integer
 // formats, plus the fixed command fields, fit in the edit envelope.
 const _: () = assert!(MAX_WATER_VERTICES * 22 + 256 <= MAX_WATER_EDIT_BYTES);
-pub const MAX_FRESHWATER_CANDIDATES: usize = 65_536;
-pub const MAX_WATER_TILE_TESTS: usize = 2_097_152;
-pub const MAX_WATER_BASE_WRITES: usize = 131_072;
+// One body may cover an eighth of the largest supported map.
+pub const MAX_FRESHWATER_CANDIDATES: usize = MAX_FRESHWATER_CELLS / 8;
+pub const MAX_WATER_TILE_TESTS: usize = 32 * MAX_FRESHWATER_CANDIDATES;
+// Four corner writes per tile before shared nodes are deduplicated.
+pub const MAX_WATER_BASE_WRITES: usize = 4 * MAX_FRESHWATER_CANDIDATES;
 pub const MAX_WATER_BATCH_WORK: usize = 4_194_304;
-pub(super) const MAX_WATER_RIVER_VALIDATION_WORK: usize = MAX_WATER_BATCH_WORK;
+// Preserve the old allowance on maps of up to 16 × 16 chunks.
+const WATER_WORK_PER_CHUNK: usize = MAX_WATER_BATCH_WORK / (16 * 16);
+pub(super) const MAX_WATER_RIVER_VALIDATION_WORK: usize =
+    MAX_WATER_CHUNKS * WATER_WORK_PER_CHUNK;
 pub const MAX_WATER_RIVER_VERTICES: usize = 262_144;
 pub(super) const MAX_FRESHWATER_BODIES: usize = u16::MAX as usize;
 pub(super) const MAX_WATER_CHUNKS: usize = (MAX_WATER_CHUNKS_PER_AXIS as usize).pow(2);
@@ -684,14 +689,38 @@ mod tests {
     use common::saveload::{Bincode, Encoder};
 
     #[test]
+    fn scale_s3_water_authoring_accepts_a_lake_above_the_old_span_and_node_budgets() {
+        crate::tests::init_test_simulation();
+        let mut sim = crate::Simulation::new_authored_flat(25, 0).unwrap();
+        let edit = WaterEdit::FillLake {
+            basin: WaterBasin::new(&[
+                vec2(16.0, 16.0),
+                vec2(7_696.0, 16.0),
+                vec2(7_696.0, 7_696.0),
+                vec2(16.0, 7_696.0),
+            ])
+            .unwrap(),
+            level_dm: 0,
+            depth_m: 2.0,
+        };
+        assert!(sim.preview_water_edit(&edit).unwrap().changed);
+        let body = sim.edit_water(edit).unwrap().body.unwrap();
+        let map = sim.map();
+        assert_eq!(map.environment.water.bodies[&body].cells, 480 * 480);
+        let bytes = Bincode::encode(&*map).unwrap();
+        let map: crate::map::Map = Bincode::decode(&bytes).unwrap();
+        assert_eq!(map.environment.water.bodies[&body].cells, 480 * 480);
+    }
+
+    #[test]
     fn w1_water_collinear_raster_reuses_candidate_work() {
         let dense: Vec<_> = (0..256)
             .map(|i| vec2(240.0 + i as f32 / 64.0, 248.0))
             .collect();
         let sparse = [dense[0], *dense.last().unwrap()];
         let bounds = TileBounds::new(&Heightmap::new(1, 1));
-        let mut dense_work = Work(0);
-        let mut sparse_work = Work(0);
+        let mut dense_work = Work::new(0, MAX_WATER_BATCH_WORK);
+        let mut sparse_work = Work::new(0, MAX_WATER_BATCH_WORK);
         let dense_raster = RiverGeometry::new(&dense)
             .rasterize(bounds, 512.0, &mut dense_work)
             .unwrap();
@@ -699,7 +728,7 @@ mod tests {
             .rasterize(bounds, 512.0, &mut sparse_work)
             .unwrap();
         assert_eq!(dense_raster, sparse_raster);
-        assert_eq!(dense_work.0, sparse_work.0);
+        assert_eq!(dense_work.spent, sparse_work.spent);
     }
 
     #[test]
@@ -737,7 +766,7 @@ mod tests {
         }
         assert!(accepted < 121, "accepted the over-budget map");
         let work = map.environment.water.river_validation_work;
-        assert!(work > MAX_WATER_RIVER_VALIDATION_WORK * 99 / 100, "{work}");
+        assert!(work > map.environment.water_edit_work_limit() * 99 / 100, "{work}");
         let bytes = Bincode::encode(&map).unwrap();
         let start = Instant::now();
         let loaded: Map = Bincode::decode(&bytes).unwrap();
@@ -1248,17 +1277,29 @@ fn validate_connected(mut cells: TileSet, count: usize) -> Result<(), WaterEditE
     Ok(())
 }
 
-struct Work(usize);
+struct Work {
+    spent: usize,
+    limit: usize,
+}
 
 impl Work {
+    fn new(spent: usize, limit: usize) -> Self {
+        Self { spent, limit }
+    }
+
     fn charge(&mut self, amount: usize) -> Result<(), WaterEditError> {
-        self.0 = self
-            .0
+        self.spent = self
+            .spent
             .checked_add(amount)
-            .filter(|&work| work <= MAX_WATER_BATCH_WORK)
+            .filter(|&work| work <= self.limit)
             .ok_or(WaterEditError::Limit)?;
         Ok(())
     }
+}
+
+fn water_edit_work_limit(map: &Heightmap) -> usize {
+    let chunks = usize::from(map.w) * usize::from(map.h);
+    MAX_WATER_BATCH_WORK.max(chunks * WATER_WORK_PER_CHUNK)
 }
 
 pub(super) fn validate_map_dimensions(map: &Heightmap) -> Result<(), WaterEditError> {
@@ -1944,13 +1985,17 @@ impl Environment {
         self.commit_prepared_water(prepared)
     }
 
+    pub(crate) fn water_edit_work_limit(&self) -> usize {
+        water_edit_work_limit(&self.heightmap)
+    }
+
     pub(crate) fn prepare_water_edit(
         &self,
         edit: &WaterEdit,
     ) -> Result<PreparedWaterEdit, WaterEditError> {
         validate_map_dimensions(&self.heightmap)?;
         let bounds = TileBounds::new(&self.heightmap);
-        let mut work = Work(0);
+        let mut work = Work::new(0, self.water_edit_work_limit());
         let mut fresh = FreshDelta::default();
         let mut coverage = TileSet::default();
         let mut patch = BaseNodePatch::new(MAX_WATER_BASE_WRITES);
@@ -1991,13 +2036,13 @@ impl Environment {
                 );
                 let river = record.river.as_ref().unwrap();
                 let old_validation_work = self.water.river_validation_work;
-                let mut validation = Work(old_validation_work);
-                validation.charge(work.0)?;
-                let before_raster = validation.0;
+                let mut validation = Work::new(old_validation_work, work.limit);
+                validation.charge(work.spent)?;
+                let before_raster = validation.spent;
                 let raster = river.rasterize(bounds, *width_m, &mut validation)?;
-                work.charge(validation.0 - before_raster + raster.len() * 12)?;
+                work.charge(validation.spent - before_raster + raster.len() * 12)?;
                 river.reserve_raster_validation(&raster, &mut validation)?;
-                record.validation_work = validation.0 - old_validation_work;
+                record.validation_work = validation.spent - old_validation_work;
                 fresh = FreshDelta::insert(&self.water, record, raster, &mut coverage)?;
                 packed_carve(&self.heightmap, &mut patch, &coverage, level, *depth_m)?;
                 (
@@ -2063,7 +2108,7 @@ impl Environment {
             self.water.sea_level_dm,
             None,
             None,
-            Work(work),
+            Work::new(work, self.water_edit_work_limit()),
         )
     }
 
@@ -2197,7 +2242,7 @@ impl Environment {
             work: 0,
         };
         candidate.bank_changes = candidate.prepare_contacts(self, &mut work)?;
-        candidate.work = work.0;
+        candidate.work = work.spent;
         Ok(candidate)
     }
 
@@ -2571,7 +2616,7 @@ impl WaterState {
         }
 
         // Scratch is per body. The river work budget is shared across the map.
-        let mut validation = Work(0);
+        let mut validation = Work::new(0, water_edit_work_limit(map));
         let fresh = &self.fresh;
         let fresh_cell = |tile: WaterTileCoord| {
             fresh
@@ -2583,12 +2628,12 @@ impl WaterState {
             let cells = body.cells;
             match &body.shape {
                 BodyShape::River { stroke, width_m } => {
-                    let previous = validation.0;
+                    let previous = validation.spent;
                     validation.charge(stroke.validation_work())?;
                     let river = body.river.as_ref().unwrap();
                     let raster = river.rasterize(bounds, *width_m, &mut validation)?;
                     river.reserve_raster_validation(&raster, &mut validation)?;
-                    body.validation_work = validation.0 - previous;
+                    body.validation_work = validation.spent - previous;
                     if raster.len() != cells {
                         return Err(WaterEditError::Disconnected(first_tile));
                     }
@@ -2638,7 +2683,7 @@ impl WaterState {
                 }
             }
         }
-        self.river_validation_work = validation.0;
+        self.river_validation_work = validation.spent;
         self.finish_loaded_bodies(bounds);
 
         let prospective =

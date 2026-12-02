@@ -964,7 +964,7 @@ impl Simulation {
             return map.preview_water_edit(edit, &zones);
         }
         let prepared = map.environment().prepare_water_edit(edit)?;
-        let mut remaining = crate::map::MAX_WATER_BATCH_WORK;
+        let mut remaining = map.environment().water_edit_work_limit();
         traffic.guard_water(&prepared, &mut remaining)?;
         map.preview_prepared_water(&prepared, &zones)
     }
@@ -1065,7 +1065,7 @@ impl Simulation {
             self.reject_command_batch(commands, std::iter::empty(), tiled);
             return;
         }
-        let mut water = PrepareBudget::new(admitted, self.map().environment());
+        let mut water = PrepareBudget::new(admitted, self);
         water.authored_connections = authored_connections;
         let topology_generation = self.map().walking_topology_generation;
         let driving_generation = self.map().driving_policy_generation;
@@ -2128,7 +2128,9 @@ fn read_snapshot_header(
     snapshot_header(&prefix[..len]).map(|(header, _)| header)
 }
 
-const MAX_SNAPSHOT_BYTES: usize = 256 * 1024 * 1024;
+// Zoned captures use less than 5 KiB per agent at 5k–20k. Twice that
+// at 100k agents, rounded up to a power of two, leaves room for replay and growth.
+const MAX_SNAPSHOT_BYTES: usize = 1024 * 1024 * 1024;
 
 fn read_snapshot(mut file: fs::File, kind: SnapshotKind) -> Result<Vec<u8>, SaveLoadError> {
     let mut bytes = Vec::new();
@@ -2549,6 +2551,12 @@ const START_COMMANDS: &str = r#"
 #[cfg(test)]
 mod p4_fix_ac_tests {
     use super::*;
+
+    #[test]
+    fn scale_s3_snapshot_budget_accepts_a_city_above_256_mib() {
+        let mut remaining = MAX_SNAPSHOT_BYTES;
+        charge_slot_bytes(&mut remaining, 256 * 1024 * 1024 + 1).unwrap();
+    }
 
     #[test]
     fn p8_w2_current_snapshot_requires_passenger_resources() {

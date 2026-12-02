@@ -15,6 +15,8 @@ use crate::map_dynamic::router::PendingSearch;
 /// The decode limit of the per-passenger maps. Each entry belongs to a live
 /// human, which the snapshot checks, so this only bounds allocation.
 pub(super) const MAX_SAVED_PASSENGERS: usize = 1 << 20;
+// Reserve additional line records for buses alongside the rail envelope.
+const MAX_SAVED_LINES: usize = 4 * super::rail::MAX_RAIL_LINES;
 /// A pending search that is still unresolved this many ticks after it was
 /// first deferred gives up on transit and the trip is planned without it.
 pub(crate) const PENDING_DEADLINE_TICKS: u64 = 2_000;
@@ -30,11 +32,11 @@ pub struct LineJourneyStats {
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct JourneyStats {
-    #[serde(deserialize_with = "super::rail::bounded_map::<_, _, _, 16384>")]
+    #[serde(deserialize_with = "super::rail::bounded_map::<_, _, _, MAX_SAVED_LINES>")]
     lines: BTreeMap<LineID, LineJourneyStats>,
     #[serde(deserialize_with = "super::rail::bounded_map::<_, _, _, MAX_SAVED_PASSENGERS>")]
     fares: BTreeMap<HumanID, FareWindow>,
-    #[serde(deserialize_with = "super::rail::bounded_map::<_, _, _, 16384>")]
+    #[serde(deserialize_with = "super::rail::bounded_map::<_, _, _, MAX_SAVED_LINES>")]
     patterns: BTreeMap<LineID, u64>,
     #[serde(deserialize_with = "super::rail::bounded_map::<_, _, _, MAX_SAVED_PASSENGERS>")]
     plans: BTreeMap<HumanID, JourneyPlan>,
