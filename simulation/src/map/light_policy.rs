@@ -22,6 +22,28 @@ impl LightPolicy {
         }
     }
 
+    fn incoming_signal_lane(kind: crate::map::LaneKind) -> bool {
+        kind.needs_light() || kind.is_tram()
+    }
+
+    pub(super) fn resolve_at(self, inter: &Intersection, roads: &Roads) -> Self {
+        if super::traffic_control::tram_requires_lights(inter, roads) {
+            return Self::Lights;
+        }
+        let groups = inter
+            .roads
+            .iter()
+            .filter(|&&id| {
+                roads.get(id).is_some_and(|road| {
+                    road.incoming_lanes_to(inter.id)
+                        .iter()
+                        .any(|&(_, kind)| Self::incoming_signal_lane(kind))
+                })
+            })
+            .count();
+        self.resolve(groups, inter.turn_policy.left_turns)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::NoLights => "No lights",
@@ -42,8 +64,7 @@ impl LightPolicy {
                     .flat_map(|r| {
                         r.incoming_lanes_to(inter.id)
                             .iter()
-                            // TRAM-AUDIT: tram signal participation must use the shared control-mode decision.
-                            .filter(|(_, kind)| kind.needs_light())
+                            .filter(|(_, kind)| Self::incoming_signal_lane(*kind))
                             .map(|&(id, _)| id)
                     })
                     .collect::<Vec<_>>()
@@ -57,7 +78,7 @@ impl LightPolicy {
             }
         }
 
-        match self.resolve(in_road_lanes.len(), inter.turn_policy.left_turns) {
+        match self.resolve_at(inter, roads) {
             LightPolicy::NoLights => {}
             LightPolicy::StopSigns => {
                 Self::stop_signs(in_road_lanes, lanes);

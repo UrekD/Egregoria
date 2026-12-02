@@ -1,4 +1,6 @@
 //! Transient, source-independent network import contracts.
+use super::traffic_control::repair_tram_policy;
+use super::turn_policy::{validate_tram_network, validate_tram_options};
 use crate::economy::{Budget, BudgetCategory, Government};
 use crate::init::INIT_FUNCS;
 use crate::map::{
@@ -232,16 +234,17 @@ fn import_network(map: &mut Map, city: &ImportedCity) -> Result<ImportedNetwork,
             .height(point)
             .ok_or_else(|| format!("road sample {point:?} outside the terrain"))
     };
-    let mut used = BTreeMap::<usize, (Vec3, usize, bool)>::new();
+    let mut used = BTreeMap::<usize, (Vec3, usize, bool, bool)>::new();
     let mut profiles = Vec::with_capacity(city.links.len());
     for (index, link) in city.links.iter().enumerate() {
         let lanes = link.pattern.lanes().count();
-        // TRAM-AUDIT: tram import will use the road-deck profile and its own layout checks.
         let rail = link
             .pattern
             .lanes()
             .any(|(kind, _, _)| kind == LaneKind::Rail);
-        if link.pattern.has_tram() || !(1..=16).contains(&lanes)
+        validate_tram_options(&link.pattern)
+            .map_err(|error| format!("invalid imported tram link {index}: {error:?}"))?;
+        if !(1..=16).contains(&lanes)
             || link.pattern.lanes().any(|(kind, _, limit)| {
                 !limit.is_finite() || limit <= 0.0 || kind.is_rail() != rail
             })
@@ -258,8 +261,13 @@ fn import_network(map: &mut Map, city: &ImportedCity) -> Result<ImportedNetwork,
                 junction.position.z(height(junction.position)?),
                 0,
                 rail,
+                link.pattern.has_tram(),
             ));
             entry.1 += lanes;
+            if (rail && entry.3) || (entry.2 && link.pattern.has_tram()) {
+                return Err(format!("invalid junction {id}: RailTramConflict"));
+            }
+            entry.3 |= link.pattern.has_tram();
             if entry.1 > MAX_LANES_AT_JUNCTION || entry.2 != rail {
                 return Err(format!("mixed-mode or over-capacity junction {id}"));
             }
@@ -283,7 +291,7 @@ fn import_network(map: &mut Map, city: &ImportedCity) -> Result<ImportedNetwork,
     }
 
     let mut junctions = BTreeMap::new();
-    for (&key, &(position, _, _)) in &used {
+    for (&key, &(position, _, _, _)) in &used {
         let id = map.add_intersection(position);
         let junction = &mut map.intersections[id];
         junction.light_policy = supplied[&key].light_policy;
@@ -306,6 +314,9 @@ fn import_network(map: &mut Map, city: &ImportedCity) -> Result<ImportedNetwork,
         roads.insert(index, road);
     }
     keep_lights_where_auto_would(map, &junctions);
+    for &id in junctions.values() {
+        repair_tram_policy(&mut map.intersections[id], &map.roads);
+    }
     map.finalize_import(
         &junctions.values().copied().collect::<Vec<_>>(),
         &roads.values().copied().collect::<Vec<_>>(),
@@ -317,6 +328,15 @@ fn import_network(map: &mut Map, city: &ImportedCity) -> Result<ImportedNetwork,
             map.try_update_intersection(id, |junction| junction.turn_policy.roundabout = None)
                 .map_err(|error| format!("could not drop undersized ring {key}: {error:?}"))?;
         }
+    }
+    if city.links.iter().any(|link| link.pattern.has_tram()) {
+        validate_tram_network(
+            map,
+            roads.values().copied(),
+            junctions.values().copied(),
+            &mut super::MAX_WATER_BATCH_WORK.clone(),
+        )
+        .map_err(|error| format!("invalid imported tram geometry: {error:?}"))?;
     }
     let short_lanes = validate_geometry(map, &roads, &junctions)?;
     for (&index, &road) in &roads {
@@ -390,7 +410,7 @@ fn validate_geometry(
                     lane.kind, lane.points.length(), road.length(), road.points().first()
                 ));
             }
-            if matches!(lane.kind, LaneKind::Driving | LaneKind::Rail) {
+            if lane.kind == LaneKind::Driving || lane.kind.is_track() {
                 shortest = shortest.min(lane.points.length());
             }
         }
