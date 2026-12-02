@@ -426,7 +426,7 @@ struct RouteWork {
     graph: Option<(u64, u64)>,
     #[serde(deserialize_with = "decode_current_routes")]
     current: BTreeSet<BuildingID>,
-    #[serde(deserialize_with = "decode_dispatch_searches")]
+    #[serde(deserialize_with = "decode_payload_map")]
     dispatch: BTreeMap<AlarmKey, DispatchSearch>,
     #[serde(deserialize_with = "decode_recovery_searches")]
     recoveries: BTreeMap<VehicleID, DriveSearch>,
@@ -472,12 +472,15 @@ fn decode_alarms<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<BTreeMap<AlarmKey, Alarm>, D::Error> {
     // Older dispatchers kept ended incidents in these maps until their next poll.
-    decode_map(d, DecodeLimits::current().input_bytes)
+    decode_payload_map(d)
 }
 
-fn decode_dispatch_searches<'de, D: serde::Deserializer<'de>>(
-    d: D,
-) -> Result<BTreeMap<AlarmKey, DispatchSearch>, D::Error> {
+fn decode_payload_map<'de, D, K, V>(d: D) -> Result<BTreeMap<K, V>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    K: Ord + Deserialize<'de>,
+    V: Deserialize<'de>,
+{
     decode_map(d, DecodeLimits::current().input_bytes)
 }
 
@@ -528,17 +531,21 @@ where
 fn decode_station_candidates<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Vec<BuildingID>, D::Error> {
-    decode_station_sites(d)
+    // Legacy searches can contain candidates cleared before the save.
+    decode_station_sites(d, DecodeLimits::current().input_bytes)
 }
 
 fn decode_current_routes<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<BTreeSet<BuildingID>, D::Error> {
-    Ok(decode_station_sites(d)?.into_iter().collect())
+    Ok(decode_station_sites(d, DecodeLimits::current().buildings)?
+        .into_iter()
+        .collect())
 }
 
 fn decode_station_sites<'de, D: serde::Deserializer<'de>>(
     d: D,
+    limit: usize,
 ) -> Result<Vec<BuildingID>, D::Error> {
     struct Sites(usize);
     impl<'de> serde::de::Visitor<'de> for Sites {
@@ -564,7 +571,7 @@ fn decode_station_sites<'de, D: serde::Deserializer<'de>>(
             Ok(sites)
         }
     }
-    d.deserialize_seq(Sites(DecodeLimits::current().buildings))
+    d.deserialize_seq(Sites(limit))
 }
 
 fn decode_outgoing<'de, D: serde::Deserializer<'de>>(
@@ -718,10 +725,14 @@ impl FireFleet {
             return Ok(());
         }
         let state: FireMaintenance = Bincode::decode_bounded_prefix(&mut input)?;
-        let ranks: BTreeMap<AlarmKey, StationScanRank> = if input.is_empty() {
+        #[derive(Deserialize)]
+        struct RankedCursors(
+            #[serde(deserialize_with = "decode_payload_map")] BTreeMap<AlarmKey, StationScanRank>,
+        );
+        let ranks = if input.is_empty() {
             BTreeMap::new()
         } else {
-            Bincode::decode_bounded(input)?
+            Bincode::decode_bounded::<RankedCursors>(input)?.0
         };
         let mut fleet = sim.write::<Self>();
         let buildings = DecodeLimits::current().buildings;
@@ -3321,6 +3332,11 @@ impl FireFleet {
         if live_alarms > map.buildings().len() {
             return Err("too many live fire alarms");
         }
+        // Stock v0.14.1 could retain station candidates after their buildings were cleared.
+        // Require station ownership for candidate buildings that still exist.
+        let invalid_candidate = |site: &BuildingID| {
+            !self.stations.contains_key(site) && map.get(*site).is_some()
+        };
         if self.routes.dispatch.iter().any(|(&(alarm_tick, site, id), search)| {
             if assignments.contains_key(&id)
                 || fire_incident(sim, site).is_none_or(|fire| fire.id != id || fire.alarm_tick != alarm_tick)
@@ -3328,10 +3344,7 @@ impl FireFleet {
                 return false;
             }
             validate_apron(&map, &search.scene, false).is_err()
-                || search
-                    .stations
-                    .iter()
-                    .any(|site| !self.stations.contains_key(site))
+                || search.stations.iter().any(invalid_candidate)
                 || search
                     .search
                     .as_ref()
@@ -3341,7 +3354,7 @@ impl FireFleet {
                     .as_ref()
                     .is_some_and(|(_, legs)| legs.iter().any(|leg| leg.raw_points(&map).is_none()))
                 || search.best.as_ref().is_some_and(|best| {
-                    !self.stations.contains_key(&best.rank.1)
+                    invalid_candidate(&best.rank.1)
                         || best
                             .outbound
                             .iter()
@@ -3412,9 +3425,27 @@ impl FireFleet {
                 && fire_incident(sim, site)
                     .is_some_and(|fire| fire.id == id && fire.alarm_tick == alarm)
         });
-        self.routes
-            .dispatch
-            .retain(|key, _| self.alarms.contains_key(key));
+        self.routes.dispatch.retain(|key, search| {
+            // Restart the search if a cleared winner may have ruled out other candidates.
+            if !self.alarms.contains_key(key)
+                || search
+                    .best
+                    .as_ref()
+                    .is_some_and(|best| !self.stations.contains_key(&best.rank.1))
+            {
+                return false;
+            }
+            if search
+                .stations
+                .last()
+                .is_some_and(|site| !self.stations.contains_key(site))
+            {
+                search.search = None;
+                search.outgoing = None;
+            }
+            search.stations.retain(|site| self.stations.contains_key(site));
+            true
+        });
         self.alarm_wakes
             .retain(|key, _| self.alarms.contains_key(key));
         self.station_scan_after
@@ -3581,6 +3612,206 @@ mod tests {
         let bytes = Bincode::encode(&test.g).unwrap();
         let restored = Simulation::decode_snapshot(&bytes).unwrap();
         assert!(restored.read::<FireFleet>().alarms.is_empty());
+    }
+
+    fn legacy_dispatch_snapshot(
+        sim: &Simulation,
+        key: AlarmKey,
+        alarm: Alarm,
+        search: DispatchSearch,
+    ) -> Vec<u8> {
+        let mut snapshot: crate::SimulationDeser =
+            Bincode::decode(&Bincode::encode(sim).unwrap()).unwrap();
+        assert_eq!(snapshot._header.version, "0.14.1");
+        snapshot.res.remove("fire_maintenance");
+        let fleet = sim.read::<FireFleet>();
+        let mut wire = Bincode::encode(&(
+            &fleet.stations,
+            &fleet.history,
+            BTreeMap::from([(key, alarm)]),
+            fleet.dispatch_at,
+            fleet.roster_at,
+        ))
+        .unwrap();
+        Bincode::encode_writer(
+            &(
+                &fleet.routes.current,
+                BTreeMap::from([(key, search)]),
+                &fleet.routes.recoveries,
+            ),
+            &mut wire,
+        )
+        .unwrap();
+        snapshot.res.insert("fire_fleet".into(), wire);
+        Bincode::encode(&crate::SimulationSer {
+            header: snapshot._header,
+            world: &snapshot.world,
+            res: snapshot.res,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn p9b_fix3_legacy_live_search_survives_candidate_clearance() {
+        use crate::souls::demolition::{demolition_quote, demolition_update};
+        use crate::souls::events::events_update;
+        use crate::world_command::WorldCommand;
+        use prototypes::{GameTime, TICKS_PER_MINUTE};
+
+        let (mut test, station, target, _) = staffed_fire_at_alarm();
+        events_update(&mut test.g);
+        let road = test.g.map().get(station).unwrap().connected_road.unwrap();
+        test.g
+            .apply_commands([&WorldCommand::MapBuildSpecialBuilding {
+                pos: OBB::new(vec2(331.0, 127.0), Vec2::Y, 20.0, 20.0),
+                kind: BuildingKind::GoodsCompany(prototypes::GoodsCompanyID::new("fire-station")),
+                gen: BuildingGen::NoWalkway {
+                    door_pos: vec2(0.0, -9.0),
+                },
+                zone: None,
+                connected_road: Some(road),
+            }]);
+        let cleared = *test.g.read::<FireFleet>().road_stations[&road]
+            .iter()
+            .find(|&&site| site != station)
+            .unwrap();
+        let quote = demolition_quote(&test.g, cleared).unwrap().quote;
+        test.g.apply_commands([&WorldCommand::MapStartDemolition {
+            site: cleared,
+            quote,
+        }]);
+        test.g.write::<GameTime>().tick.0 += u64::from(quote.minutes) * TICKS_PER_MINUTE;
+
+        let fire = fire_incident(&test.g, target).unwrap();
+        let key = (fire.alarm_tick, target, fire.id);
+        let door = test.g.map().get(target).unwrap().door_pos;
+        let scene =
+            check_scene_apron(&test.g, Some(road), door, &mut AccessBudget(APRON_WORK)).unwrap();
+        let mut search = DispatchSearch {
+            scene,
+            stations: vec![cleared, station],
+            search: None,
+            outgoing: None,
+            best: None,
+        };
+        assert_eq!(
+            search.advance_candidate(
+                &test.g.map(),
+                station,
+                &test.g.read::<FireFleet>().stations[&station],
+                &mut AccessBudget(1),
+                &mut Vec::new(),
+            ),
+            Err(AccessError::WorkLimit)
+        );
+        let due = elapsed_tick(&test.g);
+        let alarm = Alarm {
+            due,
+            blocker: Some(FireResponseBlocker::Route(AccessError::WorkLimit)),
+        };
+        let revision = access_revision(&test.g.map());
+        demolition_update(&mut test.g);
+        assert!(test.g.map().get(cleared).is_none());
+        assert!(!test.g.read::<FireFleet>().stations.contains_key(&cleared));
+        assert_eq!(access_revision(&test.g.map()), revision);
+        // Stock v0.14.1 retained this in-flight search over the clearance.
+        let bytes = legacy_dispatch_snapshot(&test.g, key, alarm, search);
+        let mut restored = Simulation::decode_snapshot(&bytes).unwrap();
+        {
+            let fleet = restored.read::<FireFleet>();
+            assert_eq!(fleet.alarms[&key].due, due);
+            assert_eq!(fleet.routes.dispatch[&key].stations, [station]);
+            assert!(fleet.routes.dispatch[&key].search.is_some());
+        }
+        let (world, resources) = restored.world_res();
+        crate::map_dynamic::refresh_electricity_flow_system(world, resources);
+        dispatch_fire(&mut restored);
+        assert_eq!(restored.read::<FireFleet>().assignments[&fire.id], station);
+    }
+
+    #[test]
+    fn p9b_fix3_legacy_stale_search_loads_with_no_surviving_buildings() {
+        use crate::souls::events::force_ignite;
+
+        let (mut test, station) = fire_station_on_parking_loop();
+        let road = test.g.map().get(station).unwrap().connected_road.unwrap();
+        let target = test
+            .g
+            .map_mut()
+            .build_special_building(
+                &OBB::new(vec2(121.0, 129.0), Vec2::Y, 20.0, 20.0),
+                BuildingKind::House,
+                BuildingGen::NoWalkway {
+                    door_pos: vec2(0.0, -9.0),
+                },
+                None,
+                Some(road),
+            )
+            .unwrap();
+        force_ignite(&mut test.g, target);
+        let fire = fire_incident(&test.g, target).unwrap();
+        let key = (fire.alarm_tick, target, fire.id);
+        let door = test.g.map().get(target).unwrap().door_pos;
+        let scene =
+            check_scene_apron(&test.g, Some(road), door, &mut AccessBudget(APRON_WORK)).unwrap();
+        let search = DispatchSearch {
+            scene,
+            stations: vec![station],
+            search: None,
+            outgoing: None,
+            best: None,
+        };
+        test.remove_fixture_building(target);
+        test.remove_fixture_building(station);
+        assert!(test.g.map().buildings().is_empty());
+        assert!(fire_incident(&test.g, target).is_none());
+        let alarm = Alarm {
+            due: fire.alarm_tick,
+            blocker: Some(FireResponseBlocker::Route(AccessError::WorkLimit)),
+        };
+        let bytes = legacy_dispatch_snapshot(&test.g, key, alarm, search);
+        let restored = Simulation::decode_snapshot(&bytes).unwrap();
+        let fleet = restored.read::<FireFleet>();
+        assert!(fleet.alarms.is_empty());
+        assert!(fleet.routes.dispatch.is_empty());
+    }
+
+    #[test]
+    fn p9b_fix3_decode_rejects_duplicate_ranked_cursors() {
+        let (mut test, station, target, _) = staffed_fire_at_alarm();
+        crate::souls::events::events_update(&mut test.g);
+        let fire = fire_incident(&test.g, target).unwrap();
+        let key = (fire.alarm_tick, target, fire.id);
+        let mut snapshot: crate::SimulationDeser =
+            Bincode::decode(&Bincode::encode(&test.g).unwrap()).unwrap();
+        let prefix = Bincode::encode(&FireMaintenance::default()).unwrap();
+        let valid_rank = (1.0_f32, station);
+        let mut maintenance = prefix.clone();
+        Bincode::encode_writer(&BTreeMap::from([(key, valid_rank)]), &mut maintenance).unwrap();
+        snapshot.res.insert("fire_maintenance".into(), maintenance);
+        let restored = Simulation::decode_snapshot(
+            &Bincode::encode(&(&snapshot._header, &snapshot.world, &snapshot.res)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            restored.read::<FireFleet>().station_scan_rank[&key],
+            valid_rank
+        );
+
+        let mut maintenance = prefix;
+        // A map's count is followed by alternating keys and values.
+        Bincode::encode_writer(
+            &(2_u64, key, (-1.0_f32, station), key, valid_rank),
+            &mut maintenance,
+        )
+        .unwrap();
+        snapshot.res.insert("fire_maintenance".into(), maintenance);
+        let bytes = Bincode::encode(&(&snapshot._header, &snapshot.world, &snapshot.res)).unwrap();
+        assert!(matches!(
+            Simulation::decode_snapshot(&bytes),
+            Err(crate::SaveLoadError::Corrupt { reason, .. })
+                if reason.contains("invalid fire fleet map")
+        ));
     }
 
     #[test]
