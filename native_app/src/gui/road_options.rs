@@ -41,13 +41,21 @@ pub(crate) fn sides_picker(
     picked.filter(|&sides| sides != current)
 }
 
-/// The parking and sidewalk summary of a pattern, for quotes.
-pub(crate) fn curb_summary(pattern: &LanePattern) -> String {
-    let (parking, sidewalks) = pattern.curb_sides();
+/// Names the proposed curb masks and which masks the edit retains.
+pub(crate) fn curb_change_summary(current: &LanePattern, proposed: &LanePattern) -> String {
+    let (parking_before, sidewalks_before) = current.curb_sides();
+    let (parking, sidewalks) = proposed.curb_sides();
+    let describe = |label, before, after| {
+        if before == after {
+            format!("{label} {} retained", side_label(after))
+        } else {
+            format!("{label} {} (was {})", side_label(after), side_label(before))
+        }
+    };
     format!(
-        "Parking {} · Sidewalks {}",
-        side_label(parking),
-        side_label(sidewalks)
+        "{} · {}",
+        describe("Parking", parking_before, parking),
+        describe("Sidewalks", sidewalks_before, sidewalks),
     )
 }
 
@@ -72,12 +80,7 @@ pub(crate) struct LaneStripe {
 /// from `LanePattern::lane_offsets`, which is what builds the lanes, and are laid out along the
 /// left of the direction of travel, `-perp_up()`.
 pub(crate) fn lane_stripes(pattern: &LanePattern, deck: &PolyLine3) -> Vec<LaneStripe> {
-    // At most 128 vertices per stripe, including both endpoints.
-    let stride = deck.len().div_ceil(127).max(1);
-    let mut spine: Vec<Vec3> = deck.iter().step_by(stride).copied().collect();
-    if spine.last().copied() != Some(deck.last()) {
-        spine.push(deck.last());
-    }
+    let spine = sampled_deck(deck);
     if spine.len() < 2 {
         return Vec::new();
     }
@@ -102,6 +105,35 @@ pub(crate) fn lane_stripes(pattern: &LanePattern, deck: &PolyLine3) -> Vec<LaneS
                 .collect(),
         })
         .collect()
+}
+
+fn sampled_deck(deck: &PolyLine3) -> Vec<Vec3> {
+    // At most 128 vertices, including both endpoints.
+    let stride = deck.len().div_ceil(127).max(1);
+    let mut spine: Vec<Vec3> = deck.iter().step_by(stride).copied().collect();
+    if spine.last().copied() != Some(deck.last()) {
+        spine.push(deck.last());
+    }
+    spine
+}
+
+/// Draws the projected deck with the lane stripes at their physical offsets.
+pub(crate) fn draw_curb_preview(
+    draw: &mut ImmediateDraw,
+    pattern: &LanePattern,
+    deck: &PolyLine3,
+    color: Color,
+) {
+    draw.polyline(
+        sampled_deck(deck)
+            .into_iter()
+            .map(|point| point.up(0.12))
+            .collect::<Vec<_>>(),
+        pattern.width(),
+        false,
+    )
+    .color(color.a(0.35));
+    draw_lane_stripes(draw, pattern, deck);
 }
 
 /// Draws each lane of `pattern` along `deck`, so a preview shows the sidewalks and parking

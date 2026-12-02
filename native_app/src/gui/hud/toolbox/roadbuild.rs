@@ -5,7 +5,7 @@ use yakui::{
 };
 
 use goryak::{image_button, mincolumn, minrow, on_secondary_container, padxy, primary, textc};
-use simulation::map::{LanePatternBuilder, RoadSides};
+use simulation::map::LanePatternBuilder;
 
 use crate::gui::hud::toolbox::updown_value;
 use crate::gui::road_options::sides_picker;
@@ -192,7 +192,7 @@ pub fn roadbuild_properties(uiw: &UiWorld) {
                 (
                     "roadedit_crosswalk",
                     "Pedestrian street",
-                    LanePatternBuilder::new().n_lanes(0).speed_limit(4.0),
+                    LanePatternBuilder::new().n_lanes(0),
                 ),
                 (
                     "roadtypes_rail",
@@ -266,14 +266,14 @@ fn curb_options(builder: &mut LanePatternBuilder) {
     }
     padxy(12.0, 4.0, || {
         minrow(24.0, || {
-            let one_way = builder.one_way;
-            // A one-way road parks along the side its traffic drives on.
-            if let Some(sides) = sides_picker("Parking", builder.parking, |sides| {
-                !one_way || matches!(sides, RoadSides::None | RoadSides::Right)
+            let pattern = builder.build();
+            let (parking, sidewalks) = pattern.curb_sides();
+            if let Some(sides) = sides_picker("Parking", parking, |sides| {
+                pattern.allows_curb_parking(sides)
             }) {
                 builder.parking = sides;
             }
-            if let Some(sides) = sides_picker("Sidewalks", builder.sidewalks, |_| true) {
+            if let Some(sides) = sides_picker("Sidewalks", sidewalks, |_| true) {
                 builder.sidewalks = sides;
             }
             textc(

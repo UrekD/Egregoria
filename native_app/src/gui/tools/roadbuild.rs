@@ -5,7 +5,7 @@ use itertools::Itertools;
 use ordered_float::OrderedFloat;
 use simulation::map::{
     LanePattern, LanePatternBuilder, Map, MapProject, ProjectFilter, ProjectKind, PylonPosition,
-    RoadDrawnSpan, ROAD_Z_OFFSET, ZONE_CELL_SIZE,
+    RoadDrawnSpan, SmallRoadPreset, ROAD_Z_OFFSET, ZONE_CELL_SIZE,
 };
 use simulation::world_command::{ActionPreview, Rejection, WorldCommand, WorldCommands};
 use simulation::Simulation;
@@ -242,16 +242,7 @@ pub fn roadbuild(sim: &Simulation, uiworld: &UiWorld) {
     if let Some(reason) = local_refusal {
         *uiworld.write::<ErrorTooltip>() = ErrorTooltip::new(reason);
     }
-    let build_pattern = || {
-        if tool == Tool::LocalOneWay {
-            simulation::map::SmallRoadPreset::LocalOneWay {
-                curb_parking: state.local_curb_parking,
-            }
-            .lane_pattern()
-        } else {
-            builder.build()
-        }
-    };
+    let build_pattern = || state.lane_pattern(tool);
     let build_args = match state.build_state {
         StartCurved(selected_proj) if !cur_proj.is_ground() => {
             Some((selected_proj, cur_proj, None, build_pattern()))
@@ -794,6 +785,20 @@ pub(super) fn placement_refusal(
 }
 
 impl RoadBuildResource {
+    fn lane_pattern(&self, tool: Tool) -> LanePattern {
+        if tool == Tool::LocalOneWay {
+            return SmallRoadPreset::LocalOneWay {
+                curb_parking: self.local_curb_parking,
+            }
+            .lane_pattern();
+        }
+        let builder = self.pattern_builder;
+        if builder.n_lanes == 0 && !builder.rail {
+            return SmallRoadPreset::PedestrianStreet.lane_pattern();
+        }
+        builder.build()
+    }
+
     fn preview(
         &mut self,
         sim: &Simulation,
@@ -1196,6 +1201,21 @@ mod tests {
     use super::*;
     use geom::{vec2, vec3};
     use simulation::map::Environment;
+
+    #[test]
+    fn p11_road_options_use_the_wide_preset_for_straight_and_curved_roads() {
+        let state = RoadBuildResource {
+            pattern_builder: LanePatternBuilder::new().n_lanes(0),
+            ..Default::default()
+        };
+        let wide = SmallRoadPreset::PedestrianStreet.lane_pattern();
+        for tool in [Tool::RoadbuildStraight, Tool::RoadbuildCurved] {
+            assert_eq!(state.lane_pattern(tool), wide);
+        }
+        let local = state.lane_pattern(Tool::LocalOneWay);
+        assert!(local.local_one_way);
+        assert_eq!(local.curb_sides().1, simulation::map::RoadSides::Both);
+    }
 
     #[test]
     fn roadtools_preview_keeps_the_curved_quote_between_refreshes() {

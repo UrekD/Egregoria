@@ -112,8 +112,8 @@ impl SmallRoadPreset {
                 local_one_way: false,
             },
             Self::PedestrianStreet => LanePattern {
-                lanes_forward: vec![(LaneKind::Walking, 1.4)],
-                lanes_backward: vec![(LaneKind::Walking, 1.4)],
+                lanes_forward: vec![(LaneKind::Walking, 4.0)],
+                lanes_backward: vec![(LaneKind::Walking, 4.0)],
                 local_one_way: false,
             },
             Self::LocalOneWay { curb_parking } => {
@@ -155,6 +155,19 @@ impl LanePattern {
             && matches!(self.lanes_backward.as_slice(), [(LaneKind::Walking, _)])
     }
 
+    /// Whether every stored lane speed is finite and strictly positive.
+    pub fn has_finite_positive_speeds(&self) -> bool {
+        self.lanes()
+            .all(|(_, _, speed)| speed.is_finite() && speed > 0.0)
+    }
+
+    /// The ordinary player road tool requires one walking lane in each direction
+    /// on walking-only roads. Other road patterns use the general connection checks.
+    pub fn has_valid_player_walking_layout(&self) -> bool {
+        !self.is_walking_only()
+            || (self.is_pedestrian_street() && self.has_finite_positive_speeds())
+    }
+
     pub(crate) fn is_walking_path(&self) -> bool {
         matches!(self.lanes_forward.as_slice(), [(LaneKind::Walking, _)])
             && self.lanes_backward.is_empty()
@@ -170,9 +183,12 @@ impl LanePattern {
 
     /// This pattern with curb parking and sidewalks on the given sides. Traffic lanes, their
     /// speeds and the speeds of curb lanes that stay are kept. `None` for a rail pattern, or
-    /// where parking is asked for beside a side without a driving lane.
+    /// where parking is asked for beside a side without a driving lane. Local
+    /// one-way streets always have a sidewalk on both sides.
     pub fn with_curbs(&self, parking: RoadSides, sidewalks: RoadSides) -> Option<LanePattern> {
-        if self.lanes().any(|(kind, _, _)| kind.is_rail()) {
+        if (self.local_one_way && sidewalks != RoadSides::Both)
+            || self.lanes().any(|(kind, _, _)| kind.is_rail())
+        {
             return None;
         }
         let rebuild = |side: &[(LaneKind, f32)], park: bool, walk: bool| {
@@ -250,6 +266,10 @@ impl LanePattern {
 pub fn lane_centre_offset(kind: LaneKind, dist_from_bottom: f32, road_width: f32) -> f32 {
     kind.width() * 0.5 + dist_from_bottom - road_width * 0.5
 }
+
+#[cfg(test)]
+#[path = "../../tests/p11_wide_patterns.rs"]
+mod p11_wide_patterns;
 
 /// The sides of a road that carry a curb feature such as parking or a sidewalk.
 /// Left and right face the direction of travel from source to destination, like `RoadSide`.
