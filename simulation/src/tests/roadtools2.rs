@@ -794,18 +794,28 @@ mod crossings {
     }
 
     #[test]
-    fn a_footpath_over_more_roads_than_it_may_cross_is_refused() {
+    fn a_footpath_crosses_at_most_three_carriageways() {
         let (mut sim, _) = fixture();
         for y in [250.0, 300.0, 350.0] {
             second_road(&mut sim, y);
         }
         let command = path(&sim, (30_000, 17_000), (30_000, 38_000));
+        let before = sim.hashes();
+        let refusal = Rejection::WaterConnection(crate::map::ConnectionError::PathOverlapsRoad);
         assert!(matches!(
             command.preview(&sim),
-            Err(Rejection::WaterConnection(
-                crate::map::ConnectionError::PathOverlapsRoad
-            ))
+            Err(reason) if reason == refusal
         ));
+        sim.apply_commands([&command]);
+        assert_eq!(sim.read::<CommandOutcomes>().walking_path(0), Some(Err(refusal)));
+        assert_eq!(sim.hashes(), before);
+
+        let command = path(&sim, (30_000, 17_000), (30_000, 32_500));
+        let preview = command.preview(&sim).unwrap().road.unwrap();
+        assert_eq!(preview.topology.splits.len(), 3);
+        sim.apply_commands([&command]);
+        assert_eq!(sim.read::<CommandOutcomes>().accepted, [0]);
+        assert_eq!(crossing_paths(&sim).len(), 4);
     }
 
     #[test]
@@ -2552,6 +2562,6 @@ fn a_rail_spur_may_cross_the_rail_arm_of_its_junction() {
     let spur = link(&mut ctx, junction, ground(200., 20.), Some(vec2(320., 260.)));
     assert!(spur.is_empty(), "{spur:?}");
 }
+
 #[path = "p11_walking.rs"]
 mod p11_walking;
-

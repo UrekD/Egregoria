@@ -100,7 +100,9 @@ pub use map::*;
 pub(crate) use pathpark::PreparedWalkingPath;
 #[cfg(test)]
 pub(crate) use pathpark::refuse_final_walking_leg;
-pub use pathpark::{CurbAnchor, PathCrossings, PathEndpoint, RoadSide};
+pub use pathpark::{
+    CurbAnchor, PathCrossings, PathEndpoint, RoadSide, WalkingPathAttachment, WalkingPathSummary,
+};
 pub use spatial_map::*;
 pub use terrain::*;
 pub use traffic_control::*;
@@ -156,9 +158,10 @@ pub(crate) fn validate_loaded_land(sim: &crate::Simulation) -> Result<(), String
 mod pathpark {
     use super::{
         road_edit::{stamp, RoadEditStamp},
-        ConnectionEndpoint, ConnectionError, IntersectionID, JunctionRules, LaneID, Map,
-        PreparedTopologyEdit, ProjectFilter, ProjectKind, Road, RoadID, SmallRoadPreset, TurnID,
-        WaterEditError, WaterTopologyWork, ROAD_Z_OFFSET,
+        ConnectionEndpoint, ConnectionError, Intersection, IntersectionID, JunctionRules, LaneID,
+        Map, PreparedTopologyEdit, ProjectFilter, ProjectKind, Road, RoadID, RoadPreview,
+        RoadSplitPreview, SmallRoadPreset, TurnID, WaterEditError, WaterTopologyWork,
+        ROAD_Z_OFFSET,
     };
     use geom::{vec2, PolyLine3, Segment, Vec2, Vec3};
     use serde::{Deserialize, Serialize};
@@ -236,7 +239,7 @@ mod pathpark {
     #[derive(Clone)]
     pub(crate) struct PreparedWalkingPath {
         legs: Vec<PathLeg>,
-        mids: Vec<ConnectionEndpoint>,
+        summary: WalkingPathSummary,
         rules: Vec<SplitRules>,
     }
 
@@ -266,6 +269,99 @@ mod pathpark {
     pub struct PathCrossings {
         pub roads: Vec<(RoadID, Vec2)>,
         pub legs: Vec<PolyLine3>,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum WalkingPathAttachment {
+        Ground,
+        PathSplit {
+            road: RoadID,
+            station_cm: u32,
+        },
+        Curb {
+            road: RoadID,
+            side: RoadSide,
+            station_cm: u32,
+        },
+        PathEnd {
+            road: RoadID,
+            joint: IntersectionID,
+        },
+        Junction {
+            joint: IntersectionID,
+        },
+    }
+
+    impl From<PathEndpoint> for WalkingPathAttachment {
+        fn from(endpoint: PathEndpoint) -> Self {
+            match endpoint {
+                PathEndpoint::Ground { .. } => Self::Ground,
+                PathEndpoint::Path {
+                    road, station_cm, ..
+                } => Self::PathSplit { road, station_cm },
+                PathEndpoint::Sidewalk(CurbAnchor {
+                    road,
+                    side,
+                    station_cm,
+                    ..
+                }) => Self::Curb {
+                    road,
+                    side,
+                    station_cm,
+                },
+                PathEndpoint::PathEnd { road, joint, .. } => Self::PathEnd { road, joint },
+                PathEndpoint::Junction { joint, .. } => Self::Junction { joint },
+            }
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct WalkingPathSummary {
+        /// Physical through crossings, in travel order.
+        pub crossings: Vec<RoadSplitPreview>,
+        /// All physical splits, including endpoint attachments, in travel order.
+        pub splits: Vec<RoadSplitPreview>,
+        pub endpoints: [(WalkingPathAttachment, Vec3); 2],
+    }
+
+    impl WalkingPathSummary {
+        fn new(endpoints: [(PathEndpoint, Vec3); 2], crossings: Vec<RoadSplitPreview>) -> Self {
+            let endpoint_split = |(endpoint, position)| match endpoint {
+                PathEndpoint::Path { road, .. }
+                | PathEndpoint::Sidewalk(CurbAnchor { road, .. }) => {
+                    Some(RoadSplitPreview { road, position })
+                }
+                _ => None,
+            };
+            let splits = endpoint_split(endpoints[0])
+                .into_iter()
+                .chain(crossings.iter().copied())
+                .chain(endpoint_split(endpoints[1]))
+                .collect();
+            Self {
+                crossings,
+                splits,
+                endpoints: endpoints.map(|(endpoint, position)| (endpoint.into(), position)),
+            }
+        }
+    }
+
+    impl RoadPreview {
+        /// Reads the ordered walking-path splits through the current action preview.
+        pub fn walking_path_summary(
+            &self,
+            endpoints: [(PathEndpoint, Vec3); 2],
+        ) -> WalkingPathSummary {
+            let endpoint_roads = endpoints.map(|(endpoint, _)| endpoint.road());
+            let crossings = self
+                .topology
+                .splits
+                .iter()
+                .copied()
+                .filter(|split| !endpoint_roads.contains(&Some(split.road)))
+                .collect();
+            WalkingPathSummary::new(endpoints, crossings)
+        }
     }
 
     #[derive(Clone, PartialEq, Eq)]
@@ -339,6 +435,9 @@ mod pathpark {
             side: RoadSide,
             station_cm: u32,
         ) -> Option<PathEndpoint> {
+            if !motor_curb(self.get(road)?) {
+                return None;
+            }
             self.pick_curb(road, side, station_cm)
                 .map(PathEndpoint::Sidewalk)
         }
@@ -430,7 +529,7 @@ mod pathpark {
                             };
                             self.pick_path_end(id, joint)
                         })
-                    } else if road.allows_motor_access() {
+                    } else if motor_curb(road) {
                         let side = if forward.perpendicular().dot(pointer.xy() - center.xy()) > 0.0
                         {
                             RoadSide::Right
@@ -455,37 +554,86 @@ mod pathpark {
         /// around it and no movement rules, ring or rail to disturb.
         pub fn pick_path_junction(&self, joint: IntersectionID) -> Option<PathEndpoint> {
             let junction = self.get(joint)?;
-            let motor = junction
-                .roads
-                .iter()
-                .filter(|&&id| !self.roads()[id].is_walking_path())
-                .count();
-            if motor < 2
-                || junction.roads.len() > 8
-                || junction.is_roundabout()
-                || junction.has_rail_arm(self.roads())
-                || self.junction_rules(joint).is_some()
-                || junction.roads.iter().any(|&id| {
-                    let road = &self.roads()[id];
-                    road.elevated_span() || (!road.is_walking_path() && !road.has_sidewalks())
-                })
-            {
+            if !self.path_junction_eligible(junction) {
                 return None;
             }
             Some(PathEndpoint::Junction {
                 joint,
-                expected: self.path_junction_stamp(joint)?,
+                expected: self.path_junction_stamp(junction)?,
             })
         }
 
-        fn path_junction_stamp(&self, joint: IntersectionID) -> Option<u64> {
-            let junction = self.get(joint)?;
+        fn path_junction_eligible(&self, junction: &Intersection) -> bool {
+            if junction.roads.len() > 8
+                || junction.is_roundabout()
+                || self.junction_rules(junction.id).is_some()
+            {
+                return false;
+            }
+            let mut motor = 0;
+            for &id in &junction.roads {
+                let Some(road) = self.get(id) else {
+                    return false;
+                };
+                if road.is_walking_path() && !road.elevated_span() {
+                    continue;
+                }
+                if !motor_curb(road) {
+                    return false;
+                }
+                motor += 1;
+            }
+            motor >= 2
+        }
+
+        fn path_junction_stamp(&self, junction: &Intersection) -> Option<u64> {
+            let joint = junction.id;
+            let mut arms = Vec::with_capacity(junction.roads.len());
+            for &id in &junction.roads {
+                let road = self.get(id)?;
+                let points = road.interfaced_points();
+                let (mouth, grade) = if road.src == joint {
+                    (points.first(), points.first_dir())
+                } else {
+                    (points.last(), points.last_dir().map(|dir| -dir))
+                };
+                let direction = road.dir_from(joint);
+                let mut lanes = Vec::with_capacity(road.n_lanes());
+                for (id, kind) in road.lanes_iter() {
+                    let lane = self.get(id)?;
+                    let direction = lane.orientation_from(joint);
+                    lanes.push((
+                        id,
+                        kind as u8,
+                        lane.src,
+                        lane.dst,
+                        xyz_bits(lane.get_inter_node_pos(joint)),
+                        (direction.x.to_bits(), direction.y.to_bits()),
+                    ));
+                }
+                arms.push(common::hash_u64((
+                    id,
+                    road.width.to_bits(),
+                    road.elevated_span(),
+                    road.interface_from(joint).to_bits(),
+                    xyz_bits(mouth),
+                    grade.map(xyz_bits),
+                    (direction.x.to_bits(), direction.y.to_bits()),
+                    [
+                        road.sidewalk_on(RoadSide::Left),
+                        road.sidewalk_on(RoadSide::Right),
+                    ],
+                    lanes,
+                )));
+            }
             Some(common::hash_u64((
                 joint,
-                junction.pos.x.to_bits(),
-                junction.pos.y.to_bits(),
-                junction.pos.z.to_bits(),
-                &junction.roads,
+                xyz_bits(junction.pos),
+                junction.radius.to_bits(),
+                junction.turn_policy.back_turns,
+                junction.turn_policy.left_turns,
+                junction.turn_policy.crosswalks,
+                arms,
             )))
         }
 
@@ -548,14 +696,15 @@ mod pathpark {
                     });
                 }
                 PathEndpoint::Junction { joint, expected } => {
-                    if self.path_junction_stamp(joint) != Some(expected) {
-                        return Err(ConnectionError::Stale);
-                    }
-                    if self.pick_path_junction(joint) != Some(endpoint) {
+                    let junction = self.get(joint).ok_or(ConnectionError::Stale)?;
+                    if !self.path_junction_eligible(junction) {
                         return Err(ConnectionError::InvalidEndpoint);
                     }
+                    if self.path_junction_stamp(junction) != Some(expected) {
+                        return Err(ConnectionError::Stale);
+                    }
                     return Ok(ConnectionEndpoint {
-                        pos: self.get(joint).ok_or(ConnectionError::Stale)?.pos,
+                        pos: junction.pos,
                         kind: ProjectKind::Intersection(joint),
                         split_point: None,
                     });
@@ -570,7 +719,7 @@ mod pathpark {
             }
             match side {
                 None if road.is_walking_path() => (),
-                Some(side) if road.sidewalk_on(side).is_some() && road.allows_motor_access() => (),
+                Some(side) if motor_curb(road) && road.sidewalk_on(side).is_some() => (),
                 _ => return Err(ConnectionError::InvalidEndpoint),
             }
             point.z = road.split_surface_height(point, self.environment());
@@ -589,22 +738,54 @@ mod pathpark {
             admission: &crate::transportation::junction_admission::JunctionAdmission,
             work: &mut WaterTopologyWork,
         ) -> Result<PreparedWalkingPath, ConnectionError> {
-            for id in [from, to].into_iter().filter_map(PathEndpoint::road) {
-                let road = self.get(id).ok_or(ConnectionError::Stale)?;
-                let work_units = road
-                    .points()
-                    .len()
-                    .saturating_add(road.interfaced_points().len())
-                    .saturating_add(road.n_lanes())
-                    .saturating_add(admission.crossing_count() * 2);
-                super::spend_water_work(&mut work.remaining, work_units)?;
+            let prepared = self.prepare_walking_path_geometry(from, to, control, work)?;
+            // Until the junction claim index is available, retain the stock
+            // occupancy check and charge for each possible visit.
+            if admission.crossing_count() != 0 {
+                for joint in prepared.affected_junctions(self, &mut work.remaining)? {
+                    super::spend_water_work(&mut work.remaining, admission.crossing_count())?;
+                    if admission.crossing_junction(joint) {
+                        return Err(ConnectionError::Stale);
+                    }
+                }
             }
-            let sides = [from, to].map(|endpoint| match endpoint {
+            Ok(prepared)
+        }
+
+        /// Stages the entire geometry. The caller must validate live use and
+        /// access effects before installing the result.
+        pub(crate) fn prepare_walking_path_geometry(
+            &self,
+            start: PathEndpoint,
+            end: PathEndpoint,
+            control: Option<[i32; 2]>,
+            work: &mut WaterTopologyWork,
+        ) -> Result<PreparedWalkingPath, ConnectionError> {
+            for endpoint in [start, end] {
+                if let Some(id) = endpoint.road() {
+                    let road = self.get(id).ok_or(ConnectionError::Stale)?;
+                    super::spend_water_work(
+                        &mut work.remaining,
+                        road.points().len() + road.interfaced_points().len() + road.n_lanes(),
+                    )?;
+                } else if let PathEndpoint::Junction { joint, .. } = endpoint {
+                    let junction = self.get(joint).ok_or(ConnectionError::Stale)?;
+                    if junction.roads.len() <= 8 {
+                        for &id in &junction.roads {
+                            let road = self.get(id).ok_or(ConnectionError::Stale)?;
+                            super::spend_water_work(&mut work.remaining, 1 + road.n_lanes())?;
+                        }
+                    }
+                }
+            }
+            let (from, to) = (
+                self.resolve_path_endpoint(start)?,
+                self.resolve_path_endpoint(end)?,
+            );
+            let sides = [start, end].map(|endpoint| match endpoint {
                 PathEndpoint::Sidewalk(anchor) => Some(anchor.side),
                 _ => None,
             });
-            let from = self.resolve_path_endpoint(from)?;
-            let to = self.resolve_path_endpoint(to)?;
             let elbow = control.map(point_at);
             let pattern = SmallRoadPreset::WalkingPath.lane_pattern();
             if !Self::can_connect(from, to, elbow, &pattern) {
@@ -613,24 +794,30 @@ mod pathpark {
             let crossing = self.path_crossing(from, to, elbow, &mut work.remaining)?;
             let mids = crossing
                 .as_ref()
-                .map_or_else(Vec::new, |crossing| crossing.mids.clone());
+                .map_or(&[][..], |crossing| crossing.mids.as_slice());
+            let summary = WalkingPathSummary::new(
+                [(start, from.pos), (end, to.pos)],
+                mids.iter()
+                    .map(|mid| {
+                        let ProjectKind::Road(road) = mid.kind else {
+                            unreachable!("a through crossing splits a road");
+                        };
+                        RoadSplitPreview {
+                            road,
+                            position: mid.pos,
+                        }
+                    })
+                    .collect(),
+            );
 
             let mut rules = Vec::new();
             for endpoint in std::iter::once(from)
                 .chain(mids.iter().copied())
                 .chain(std::iter::once(to))
             {
-                if let ProjectKind::Intersection(joint) = endpoint.kind {
-                    if admission.crossing_junction(joint) {
-                        return Err(ConnectionError::Stale);
-                    }
-                }
                 if let ProjectKind::Road(id) = endpoint.kind {
                     let road = &self.roads()[id];
                     for (child, joint) in [road.src, road.dst].into_iter().enumerate() {
-                        if admission.crossing_junction(joint) {
-                            return Err(ConnectionError::Stale);
-                        }
                         if let Some(existing) = self.junction_rules(joint) {
                             rules.push(SplitRules {
                                 road: road.id,
@@ -677,7 +864,11 @@ mod pathpark {
                         topology,
                     });
                 }
-                return Ok(PreparedWalkingPath { legs, mids, rules });
+                return Ok(PreparedWalkingPath {
+                    legs,
+                    summary,
+                    rules,
+                });
             }
 
             let (samples, topology) =
@@ -697,7 +888,7 @@ mod pathpark {
                     elbow,
                     topology,
                 }],
-                mids: Vec::new(),
+                summary,
                 rules,
             })
         }
@@ -780,8 +971,7 @@ mod pathpark {
             let mut meets = Vec::with_capacity(crossed.len());
             for id in crossed {
                 let road = self.get(id).ok_or(ConnectionError::Stale)?;
-                if road.elevated_span()
-                    || !road.allows_motor_access()
+                if !motor_curb(road)
                     || [RoadSide::Left, RoadSide::Right]
                         .into_iter()
                         .any(|side| road.sidewalk_on(side).is_none())
@@ -1003,7 +1193,12 @@ mod pathpark {
             &mut self,
             path: PreparedWalkingPath,
         ) -> Result<WalkingConnection, ConnectionError> {
-            let PreparedWalkingPath { legs, mids, rules } = path;
+            path.validate_install(self)?;
+            let PreparedWalkingPath {
+                legs,
+                summary,
+                rules,
+            } = path;
             let pattern = SmallRoadPreset::WalkingPath.lane_pattern();
             let mut approaches = Vec::new();
             let mut splits = Vec::new();
@@ -1013,10 +1208,6 @@ mod pathpark {
             let mut crossing: Option<IntersectionID> = None;
             let count = legs.len();
             for (index, mut leg) in legs.into_iter().enumerate() {
-                #[cfg(test)]
-                if count > 1 && index + 1 == count && REFUSE_FINAL_LEG.get() {
-                    return Err(ConnectionError::Stale);
-                }
                 approaches.extend(std::mem::take(
                     &mut leg
                         .topology
@@ -1038,16 +1229,15 @@ mod pathpark {
                         }
                     }
                 };
-                let connected =
-                    self.commit_prepared_connection(from, leg.to, leg.elbow, &pattern, Some(leg.topology));
-                // Only the first stretch is checked against the map the preparation saw. The
-                // others were staged with it in one graph and are rebased onto what it leaves, so
-                // their commits cannot fail; a failure there would leave an uncharged partial edit.
-                let connected = if index == 0 {
-                    connected?
-                } else {
-                    connected.expect("a staged stretch commits after the one before it")
-                };
+                let connected = self
+                    .commit_prepared_connection(
+                        from,
+                        leg.to,
+                        leg.elbow,
+                        &pattern,
+                        Some(leg.topology),
+                    )
+                    .expect("all walking legs validated before installation");
                 if index + 1 < count {
                     crossing = Some(connected.dst);
                 }
@@ -1055,7 +1245,7 @@ mod pathpark {
                 junctions.extend([connected.src, connected.dst]);
                 splits.extend(connected.splits.into_iter().flatten());
             }
-            debug_assert_eq!(roads.len(), mids.len() + 1);
+            debug_assert_eq!(roads.len(), summary.crossings.len() + 1);
             let child_road = |road, child: usize| {
                 splits
                     .iter()
@@ -1123,24 +1313,60 @@ mod pathpark {
     }
 
     impl PreparedWalkingPath {
+        pub(crate) fn summary(&self) -> &WalkingPathSummary {
+            &self.summary
+        }
+
+        pub(crate) fn validate_install(&self, map: &Map) -> Result<(), ConnectionError> {
+            for leg in &self.legs {
+                if !leg.topology.matches(map) {
+                    return Err(ConnectionError::Stale);
+                }
+                if leg.topology.walking.is_none() {
+                    return Err(ConnectionError::InvalidEndpoint);
+                }
+            }
+            #[cfg(test)]
+            if self.legs.len() > 1 && REFUSE_FINAL_LEG.get() {
+                return Err(ConnectionError::Stale);
+            }
+            Ok(())
+        }
+
         pub(crate) fn affected_projects(&self) -> impl Iterator<Item = ProjectKind> + '_ {
-            self.legs
-                .iter()
-                .flat_map(|leg| [leg.from.kind, leg.to.kind])
+            std::iter::once(self.legs[0].from.kind).chain(self.legs.iter().map(|leg| leg.to.kind))
         }
 
         pub(crate) fn split_roads(&self) -> impl Iterator<Item = RoadID> {
             let roads: Vec<_> = self
-                .affected_projects()
-                .filter_map(|kind| {
-                    if let ProjectKind::Road(road) = kind {
-                        Some(road)
-                    } else {
-                        None
-                    }
-                })
+                .summary()
+                .splits
+                .iter()
+                .map(|split| split.road)
                 .collect();
             roads.into_iter()
+        }
+
+        /// Conservative live junction scope until the local projection supplies
+        /// the exact replaced and retrimmed turns.
+        pub(crate) fn affected_junctions(
+            &self,
+            map: &Map,
+            remaining: &mut usize,
+        ) -> Result<BTreeSet<IntersectionID>, ConnectionError> {
+            let mut joints = self
+                .affected_projects()
+                .filter_map(|kind| match kind {
+                    ProjectKind::Intersection(joint) => Some(joint),
+                    _ => None,
+                })
+                .collect::<BTreeSet<_>>();
+            for id in self.reach(map, remaining)? {
+                super::spend_water_work(remaining, 1)?;
+                let road = map.get(id).ok_or(ConnectionError::Stale)?;
+                joints.extend([road.src, road.dst]);
+            }
+            Ok(joints)
         }
 
         /// The roads the path can split or retrim.
@@ -1172,11 +1398,6 @@ mod pathpark {
             }
         }
 
-        pub(crate) fn positions(&self) -> (Vec3, Vec3) {
-            let (first, last) = (&self.legs[0], &self.legs[self.legs.len() - 1]);
-            (first.from.pos, last.to.pos)
-        }
-
         /// The length construction is paid by: the straight run of each stretch.
         pub(crate) fn priced_length(&self) -> f32 {
             self.legs
@@ -1188,11 +1409,16 @@ mod pathpark {
         pub(crate) fn preview(self) -> super::RoadPreview {
             let mut legs = self.legs.into_iter();
             let mut preview = legs.next().expect("a footpath has a leg").topology.preview;
+            let mut deck = preview.deck.into_vec();
             for leg in legs {
                 let next = leg.topology.preview;
-                let mut deck = preview.deck.into_vec();
-                deck.extend(next.deck.into_vec().into_iter().skip(1));
-                preview.deck = PolyLine3::new(deck);
+                let shared_end = deck.last() == Some(&next.deck.first());
+                deck.extend(
+                    next.deck
+                        .into_vec()
+                        .into_iter()
+                        .skip(usize::from(shared_end)),
+                );
                 // The stretches of a crossing are staged together and share their junctions.
                 for junction in next.junctions {
                     if !preview.junctions.contains(&junction) {
@@ -1200,9 +1426,50 @@ mod pathpark {
                     }
                 }
                 preview.crosses_water |= next.crosses_water;
+                let into = &mut preview.topology;
+                let from = next.topology;
+                for junction in from.junctions {
+                    if !into.junctions.iter().any(|existing| {
+                        existing.existing == junction.existing
+                            && existing.position == junction.position
+                    }) {
+                        into.junctions.push(junction);
+                    }
+                }
+                for crosswalk in from.crosswalks {
+                    if !into
+                        .crosswalks
+                        .iter()
+                        .any(|existing| existing.as_slice() == crosswalk.as_slice())
+                    {
+                        into.crosswalks.push(crosswalk);
+                    }
+                }
+                into.removed_lots.extend(from.removed_lots);
+                into.building_frontages.extend(from.building_frontages);
+                into.building_zones.extend(from.building_zones);
+                into.zoned_lots.extend(from.zoned_lots);
+                into.parking_entrances.extend(from.parking_entrances);
+                into.changed_roads.extend(from.changed_roads);
+                into.limited |= from.limited;
+                into.work_used = into.work_used.saturating_add(from.work_used);
             }
+            preview.deck = PolyLine3::new(deck);
+            preview.topology.splits = self.summary.splits;
             preview
         }
+    }
+
+    fn motor_curb(road: &Road) -> bool {
+        !road.elevated_span()
+            && road.allows_motor_access()
+            && !road.lanes_iter().any(|(_, kind)| kind.is_rail())
+            && (road.sidewalk_on(RoadSide::Left).is_some()
+                || road.sidewalk_on(RoadSide::Right).is_some())
+    }
+
+    fn xyz_bits(point: Vec3) -> [u32; 3] {
+        [point.x.to_bits(), point.y.to_bits(), point.z.to_bits()]
     }
 
     fn point_at([x, y]: [i32; 2]) -> Vec2 {
