@@ -1960,6 +1960,26 @@ impl ClosureSweeps {
                 .is_some_and(|pass| pass.batch.sites.contains_key(&site))
     }
 
+    pub(crate) fn owes_human_site_visit(&self, site: BuildingID, person: HumanID) -> bool {
+        if self.next.sites.contains_key(&site) {
+            return true;
+        }
+        let Some(pass) = self
+            .pass
+            .as_ref()
+            .filter(|pass| pass.batch.sites.contains_key(&site))
+        else {
+            return false;
+        };
+        // A partial slot has already run site settlement. Only its trade ledger remains.
+        let first = (pass.human_cursor as usize).saturating_add(usize::from(pass.human_partial));
+        pass.humans.get(first..).is_some_and(|remaining| {
+            remaining
+                .binary_search_by_key(&slot_of(person), |&id| slot_of(id))
+                .is_ok_and(|index| remaining[index] == person)
+        })
+    }
+
     /// The car belonged to a soul that left with a closure whose settlement is not finished.
     pub(crate) fn is_departed_car(&self, car: VehicleID) -> bool {
         self.next.cars.contains(&car)
