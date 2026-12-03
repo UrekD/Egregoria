@@ -215,14 +215,8 @@ impl WorkMeter {
         self.spent
     }
 
-    fn set_limit(&mut self, limit: Work) {
-        debug_assert!(self
-            .spent
-            .0
-            .iter()
-            .zip(limit.0)
-            .all(|(&spent, limit)| spent <= limit));
-        self.limit = limit;
+    fn remaining(&self, kind: WorkKind) -> u32 {
+        self.limit.count(kind) - self.spent.count(kind)
     }
 }
 
