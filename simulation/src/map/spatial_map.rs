@@ -405,6 +405,23 @@ impl Default for SpatialMap {
 }
 
 impl SpatialMap {
+    pub(crate) fn next_road(&self, after: Option<RoadID>) -> Option<RoadID> {
+        use std::ops::Bound::{Excluded, Included};
+
+        let first = RoadID::from(slotmapd::KeyData::from_ffi(0));
+        let start = after.map_or(Included(ProjectKind::Road(first)), |road| {
+            Excluded(ProjectKind::Road(road))
+        });
+        match self
+            .ids
+            .range((start, Included(ProjectKind::Road(RoadID::default()))))
+            .next()
+        {
+            Some((ProjectKind::Road(id), _)) => Some(*id),
+            _ => None,
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn removal_scan_entries(&self) -> usize {
         self.broad.removal_scan_entries

@@ -265,6 +265,18 @@ pub struct Map {
     pub(super) water_services: super::WaterServiceCache,
 }
 
+/// Immutable road records for a yielded traffic lookup.
+pub(crate) struct TrafficNetwork {
+    roads: ConstructionStore<RoadID, Road>,
+    lanes: ConstructionStore<LaneID, Lane>,
+}
+
+impl TrafficNetwork {
+    pub(crate) fn stores(&self) -> (&Roads, &Lanes) {
+        (&self.roads, &self.lanes)
+    }
+}
+
 /// A detached, read-only source for presentation geometry.
 pub struct RenderMap {
     map: Map,
@@ -467,6 +479,13 @@ impl Map {
             subscribers: MapSubscribers::default(),
             construction_subscriber: None,
             construction_journal: None,
+        }
+    }
+
+    pub(crate) fn traffic_network(&self) -> TrafficNetwork {
+        TrafficNetwork {
+            roads: self.roads.clone(),
+            lanes: self.lanes.clone(),
         }
     }
 

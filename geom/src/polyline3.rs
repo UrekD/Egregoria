@@ -4,12 +4,32 @@ use serde::{Deserialize, Serialize};
 use std::hint::unreachable_unchecked;
 use std::ops::{Index, Range};
 use std::slice::{Iter, IterMut, SliceIndex, Windows};
+use std::sync::Arc;
 
 /// An ordered list of at least one point forming a broken line
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PolyLine3 {
-    points: Vec<Vec3>,
+    #[serde(with = "shared_points")]
+    points: Arc<Vec<Vec3>>,
     l: f32,
+}
+
+mod shared_points {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        points: &Arc<Vec<Vec3>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        points.as_ref().serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Arc<Vec<Vec3>>, D::Error> {
+        Vec::deserialize(deserializer).map(Arc::new)
+    }
 }
 
 impl From<Vec<Vec3>> for PolyLine3 {
@@ -26,7 +46,7 @@ impl PolyLine3 {
         }
         Self {
             l: length(&x),
-            points: x,
+            points: Arc::new(x),
         }
     }
 
@@ -36,7 +56,7 @@ impl PolyLine3 {
     pub unsafe fn new_unchecked(x: Vec<Vec3>) -> Self {
         Self {
             l: length(&x),
-            points: x,
+            points: Arc::new(x),
         }
     }
 
@@ -46,8 +66,12 @@ impl PolyLine3 {
 
     #[inline]
     pub fn clear_push(&mut self, x: Vec3) {
-        self.points.clear();
-        self.points.push(x);
+        if let Some(points) = Arc::get_mut(&mut self.points) {
+            points.clear();
+            points.push(x);
+        } else {
+            self.points = Arc::new(vec![x]);
+        }
         self.l = 0.0;
     }
 
@@ -61,17 +85,21 @@ impl PolyLine3 {
         T: IntoIterator<Item = A>,
         Vec<Vec3>: Extend<A>,
     {
-        self.points.clear();
-        self.points.extend(s);
-        self.l = length(&self.points);
-        if self.points.is_empty() {
+        if Arc::get_mut(&mut self.points).is_none() {
+            self.points = Arc::new(Vec::new());
+        }
+        let points = Arc::get_mut(&mut self.points).unwrap();
+        points.clear();
+        points.extend(s);
+        self.l = length(points);
+        if points.is_empty() {
             panic!("cannot have empty polyline3");
         }
     }
 
     pub fn merge_close(&mut self, dist: f64) {
         let mut last = vec3(f32::INFINITY, f32::INFINITY, f32::INFINITY);
-        self.points.retain(|x| {
+        Arc::make_mut(&mut self.points).retain(|x| {
             let v = last.distance(*x) >= dist as f32;
             if v {
                 last = *x;
@@ -99,7 +127,8 @@ impl PolyLine3 {
 
         while i < self.len() {
             if i != j {
-                self.points[j] = self[i];
+                let point = self[i];
+                Arc::make_mut(&mut self.points)[j] = point;
             }
             i += 1;
 
@@ -143,7 +172,7 @@ impl PolyLine3 {
         }
 
         if j != i {
-            self.points.truncate(j);
+            Arc::make_mut(&mut self.points).truncate(j);
             self.l = length(&self.points);
         }
     }
@@ -154,13 +183,13 @@ impl PolyLine3 {
         Vec<Vec3>: Extend<A>,
     {
         let old_l = self.points.len();
-        self.points.extend(s);
+        Arc::make_mut(&mut self.points).extend(s);
         self.l += length(&self.points[old_l - 1..]);
     }
 
     #[inline]
     pub fn pop(&mut self) -> Vec3 {
-        let v = match self.points.pop() {
+        let v = match Arc::make_mut(&mut self.points).pop() {
             Some(x) => x,
             None => unsafe { unreachable_unchecked() },
         };
@@ -172,19 +201,19 @@ impl PolyLine3 {
     #[inline]
     pub fn push(&mut self, item: Vec3) {
         self.l += (self.last() - item).mag();
-        self.points.push(item);
+        Arc::make_mut(&mut self.points).push(item);
     }
 
     #[inline]
     pub fn pop_first(&mut self) -> Vec3 {
-        let v = self.points.remove(0);
+        let v = Arc::make_mut(&mut self.points).remove(0);
         self.check_empty();
         self.l -= (self.first() - v).mag();
         v
     }
 
     pub fn reverse(&mut self) {
-        self.points.reverse()
+        Arc::make_mut(&mut self.points).reverse()
     }
 
     fn check_empty(&self) {
@@ -194,7 +223,7 @@ impl PolyLine3 {
     }
 
     pub fn into_vec(self) -> Vec<Vec3> {
-        self.points
+        Arc::unwrap_or_clone(self.points)
     }
 
     /// Distance squared from the projection to p
@@ -233,7 +262,7 @@ impl PolyLine3 {
     /// Returns the id of the point right after the projection along with the projection
     /// None if polyline is empty
     pub fn project_segment(&self, p: Vec3) -> (Vec3, usize) {
-        match *self.points {
+        match **self.points {
             [] => unsafe { unreachable_unchecked() },
             [p] => (p, 0),
             [src, dst] => (Segment3 { src, dst }.project(p), 1),
@@ -255,7 +284,7 @@ impl PolyLine3 {
     /// Returns the id of the point right after the projection along with the projection
     /// None if polyline is empty
     pub fn project_segment_2d(&self, p: Vec2) -> (Vec3, usize) {
-        match *self.points {
+        match **self.points {
             [] => unsafe { unreachable_unchecked() },
             [p] => (p, 0),
             _ => self
@@ -381,8 +410,9 @@ impl PolyLine3 {
     /// ([start ... cut], [cut ... end])
     pub fn split(mut self, dst_from_start: f32) -> (Self, Self) {
         let end = self.cut_start(dst_from_start);
-        self.points.truncate(self.points.len() - end.n_points() + 1);
-        self.points.push(end.first());
+        let keep = self.points.len() - end.n_points() + 1;
+        Arc::make_mut(&mut self.points).truncate(keep);
+        Arc::make_mut(&mut self.points).push(end.first());
         self.l -= end.length();
         (self, end)
     }
@@ -393,7 +423,7 @@ impl PolyLine3 {
         if dst == 0.0 {
             return self.clone();
         }
-        match *self.points {
+        match **self.points {
             [] => unsafe { unreachable_unchecked() },
             [x] => Self::new(vec![x]),
             [f, l] => {
@@ -500,6 +530,10 @@ impl PolyLine3 {
         unsafe { *self.points.get_unchecked(self.points.len() - 1) }
     }
 
+    pub fn shares_points(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.points, &other.points)
+    }
+
     pub fn as_slice(&self) -> &[Vec3] {
         self.points.as_slice()
     }
@@ -510,7 +544,7 @@ impl PolyLine3 {
 
     /// Length must be recalculated after using this function
     pub fn iter_mut_unchecked(&mut self) -> IterMut<'_, Vec3> {
-        self.points.iter_mut()
+        Arc::make_mut(&mut self.points).iter_mut()
     }
 
     pub fn recalculate_length(&mut self) {
@@ -522,7 +556,7 @@ impl PolyLine3 {
     }
 
     pub fn reserve(&mut self, additional: usize) {
-        self.points.reserve(additional);
+        Arc::make_mut(&mut self.points).reserve(additional);
     }
 }
 

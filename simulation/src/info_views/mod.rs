@@ -267,6 +267,11 @@ impl<T> ChangeJournal<T> {
         self.sequence
     }
 
+    pub(crate) fn mark_gap(&mut self) {
+        self.sequence += 1;
+        self.changes.clear();
+    }
+
     pub fn read_after(&self, sequence: u64) -> JournalRead<'_, T> {
         let first = self.sequence - self.changes.len() as u64;
         if sequence < first || sequence > self.sequence {

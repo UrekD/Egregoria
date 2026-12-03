@@ -618,12 +618,29 @@ mod tests {
             sim.set_info_observation(true);
         }
         let narrow = || WorkMeter::new(Work::uniform(1));
-        for _ in 0..8 {
+        // Geometry and owner membership both advance under the supplied grant.
+        let mut a_cursor = RoadReadCursor::default();
+        let mut b_cursor = RoadReadCursor::default();
+        assert_eq!(
+            read(&ordinary.g, road, &mut a_cursor).status,
+            ReadStatus::Loading
+        );
+        assert_eq!(
+            read(&loaded, road, &mut b_cursor).status,
+            ReadStatus::Loading
+        );
+        for _ in 0..128 {
             let mut a = narrow();
             let mut b = narrow();
             ordinary.g.maintain_info_views(&mut a);
             loaded.maintain_info_views(&mut b);
             assert_eq!(a.work(), b.work());
+            let a = read(&ordinary.g, road, &mut a_cursor);
+            let b = read(&loaded, road, &mut b_cursor);
+            assert_eq!((a.rows, a.work, a.status), (b.rows, b.work, b.status));
+            if a.status == ReadStatus::Ready {
+                break;
+            }
         }
         let a = read(&ordinary.g, road, &mut RoadReadCursor::default());
         let b = read(&loaded, road, &mut RoadReadCursor::default());
