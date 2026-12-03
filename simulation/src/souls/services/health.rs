@@ -23,7 +23,6 @@ use crate::souls::events::elapsed_tick;
 use crate::transportation::Location;
 use crate::{HumanID, Simulation, SimulationOptions, SoulID, VehicleID};
 
-const HEALTH_ILLNESS: u64 = 0x6845_414c_5448_494c;
 const HEALTH_SEVERITY: u64 = 0x6845_414c_5448_5356;
 const PERSON_HOURLY_ONSET: u64 = 6;
 const RATE_DENOMINATOR: NonZeroU64 = NonZeroU64::new(10_000).unwrap();
@@ -173,11 +172,25 @@ pub struct Conditions {
     waits: [u64; WAIT_BINS],
     onset_cursor: Option<OnsetCursor>,
     #[serde(skip)]
+    pub(super) progress: HealthProgress,
+    #[serde(skip)]
     beds: BTreeMap<BuildingID, ClinicBeds>,
     #[serde(skip)]
     due: BTreeSet<(Tick, HumanID)>,
     #[serde(skip)]
     pub(super) closing: BTreeMap<BuildingID, ServiceID>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct HealthProgress {
+    onset: Option<OnsetProgress>,
+    stalled_clinics: BTreeMap<HumanID, BTreeSet<BuildingID>>,
+}
+
+impl HealthProgress {
+    pub(super) fn is_empty(&self) -> bool {
+        self.onset.is_none() && self.stalled_clinics.is_empty()
+    }
 }
 
 /// Contiguous occupied slot ranges, with an exclusive end. The first free
@@ -294,6 +307,9 @@ impl Conditions {
     }
 
     fn write_case(&mut self, person: HumanID, case: Case) {
+        if case.status != CaseStatus::Waiting {
+            self.progress.stalled_clinics.remove(&person);
+        }
         if let Some(old) = self.cases.insert(person, case) {
             if let Some(wake) = old.wake {
                 self.due.remove(&(wake, person));
@@ -497,6 +513,7 @@ impl Conditions {
     }
 
     fn requeue_waiting(&mut self, person: HumanID, mut case: Case, now: Tick) {
+        self.progress.stalled_clinics.remove(&person);
         case.status = CaseStatus::Waiting;
         case.walk_in = None;
         case.clinic_after = None;
@@ -512,6 +529,7 @@ impl Conditions {
         if let Some(wake) = case.wake {
             self.due.remove(&(wake, person));
         }
+        self.progress.stalled_clinics.remove(&person);
         self.release_bed(sim, person, case.status);
         if lost {
             self.ledger.lost += 1;
@@ -531,6 +549,32 @@ impl Conditions {
                 && active
                     .is_none_or(|visit| visit.site == cursor.site && visit.minute == cursor.minute)
         })
+    }
+
+    pub(super) fn restore_progress(
+        &mut self,
+        progress: HealthProgress,
+    ) -> Result<(), &'static str> {
+        if progress.onset.as_ref().is_some_and(|onset| {
+            self.onset_cursor
+                .is_none_or(|cursor| !onset.valid(cursor.after))
+        }) || progress.stalled_clinics.iter().any(|(person, clinics)| {
+            clinics.is_empty()
+                || clinics.iter().any(|site| site.is_null())
+                || self.cases.get(person).is_none_or(|case| {
+                    case.status != CaseStatus::Waiting
+                        || case
+                            .clinic_after
+                            .is_none_or(|after| clinics.last() > Some(&after))
+                        || case
+                            .walk_in
+                            .is_some_and(|walk| clinics.contains(&walk.clinic))
+                })
+        }) {
+            return Err("invalid health search progress");
+        }
+        self.progress = progress;
+        Ok(())
     }
 
     pub(super) fn restore(
@@ -802,7 +846,38 @@ struct OnsetCursor {
     site: BuildingID,
     minute: u64,
     after: SoulID,
+    // Kept in the original cursor layout so partially consumed older saves load.
     group: u64,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct OnsetProgress {
+    eligible: Vec<HumanID>,
+    picks: Option<OnsetPicks>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct OnsetPicks {
+    next: u32,
+    remaining: u32,
+}
+
+impl OnsetProgress {
+    fn valid(&self, after: SoulID) -> bool {
+        let Ok(eligible) = u32::try_from(self.eligible.len()) else {
+            return false;
+        };
+        self.eligible.windows(2).all(|pair| pair[0] < pair[1])
+            && self.eligible.iter().all(|person| !person.is_null())
+            && self
+                .eligible
+                .last()
+                .is_none_or(|&person| SoulID::Human(person) <= after)
+            && self.picks.as_ref().is_none_or(|picks| {
+                (1..=eligible).contains(&picks.remaining)
+                    && picks.next.checked_add(eligible).is_some()
+            })
+    }
 }
 
 fn hourly_onset(
@@ -818,6 +893,12 @@ fn hourly_onset(
         .onset_cursor
         .take()
         .filter(|cursor| cursor.site == visit.site && cursor.minute == visit.minute);
+    let mut progress = cases
+        .progress
+        .onset
+        .take()
+        .filter(|_| cursor.is_some())
+        .unwrap_or_default();
     let map = sim.map();
     let Some(site) = map
         .get(visit.site)
@@ -837,51 +918,76 @@ fn hourly_onset(
     if elapsed == 0 {
         return true;
     }
-    let inputs = history.site(visit);
-    let lower = cursor.map_or(Unbounded, |cursor| Excluded(cursor.after));
-    let live = info.residents.range((lower, Unbounded));
-    let changes = inputs
-        .into_iter()
-        .flat_map(|inputs| inputs.residents.range((lower, Unbounded)));
-    let mut residents = live
-        .merge_join_by(changes, |live, (changed, _)| live.cmp(changed))
-        .peekable();
-    let pollution = history.pollution(due, site.obb.center(), &sim.read::<EnvGrid>());
-    let pollution_bp = (pollution.clamp(0.0, 100.0) * 100.0) as u64 + 10_000;
-    let overflow = inputs
-        .and_then(|inputs| inputs.overflow)
-        .unwrap_or_else(|| waste.overflow(site.id));
-    let overflow_multiplier = if overflow { 3 } else { 2 };
-    let person_threshold = demand::rate_threshold(
-        PERSON_HOURLY_ONSET * elapsed * pollution_bp * overflow_multiplier,
-        NonZeroU64::new(RATE_DENOMINATOR.get() * TICKS_PER_HOUR * 10_000 * 2).unwrap(),
-    );
-    let threshold = demand::per_agent_threshold(person_threshold, sim.population_scale());
     let hour = visit.minute / 60;
     let mut last = cursor.map(|cursor| cursor.after);
-    while residents.peek().is_some() && budget.take() {
-        let (&soul, present) = match residents.next().unwrap() {
-            EitherOrBoth::Left(soul) => (soul, true),
-            EitherOrBoth::Both(_, (soul, present)) | EitherOrBoth::Right((soul, present)) => {
-                (soul, *present)
+    if progress.picks.is_none() {
+        let inputs = history.site(visit);
+        let lower = last.map_or(Unbounded, Excluded);
+        let live = info.residents.range((lower, Unbounded));
+        let changes = inputs
+            .into_iter()
+            .flat_map(|inputs| inputs.residents.range((lower, Unbounded)));
+        let mut residents = live
+            .merge_join_by(changes, |live, (changed, _)| live.cmp(changed))
+            .peekable();
+        while residents.peek().is_some() && budget.take() {
+            let (&soul, present) = match residents.next().unwrap() {
+                EitherOrBoth::Left(soul) => (soul, true),
+                EitherOrBoth::Both(_, (soul, present)) | EitherOrBoth::Right((soul, present)) => {
+                    (soul, *present)
+                }
+            };
+            last = Some(soul);
+            let SoulID::Human(person) = soul else {
+                continue;
+            };
+            if present
+                && sim.world.humans.contains_key(person)
+                && !cases.case(person).is_some_and(|case| case.since <= due)
+                && !history.sick_at(due, person)
+            {
+                progress.eligible.push(person);
             }
-        };
-        last = Some(soul);
-        let SoulID::Human(person) = soul else {
-            continue;
-        };
-        if present
-            && sim.world.humans.contains_key(person)
-            && !cases.case(person).is_some_and(|case| case.since <= due)
-            && !history.sick_at(due, person)
-            && u128::from(demand::keyed_roll(
-                seed,
-                hour,
-                site.id,
-                HEALTH_ILLNESS,
-                person.data().as_ffi(),
-            )) < threshold
-        {
+        }
+        if residents.peek().is_some() {
+            cases.pause_onset(visit, last, progress);
+            return false;
+        }
+        if progress.eligible.is_empty() {
+            return true;
+        }
+        let pollution = history.pollution(due, site.obb.center(), &sim.read::<EnvGrid>());
+        let pollution_bp = (pollution.clamp(0.0, 100.0) * 100.0) as u64 + 10_000;
+        let overflow = inputs
+            .and_then(|inputs| inputs.overflow)
+            .unwrap_or_else(|| waste.overflow(site.id));
+        let overflow_multiplier = if overflow { 3 } else { 2 };
+        let person_threshold = demand::rate_threshold(
+            PERSON_HOURLY_ONSET * elapsed * pollution_bp * overflow_multiplier,
+            NonZeroU64::new(RATE_DENOMINATOR.get() * TICKS_PER_HOUR * 10_000 * 2).unwrap(),
+        );
+        let threshold = demand::per_agent_threshold(person_threshold, sim.population_scale());
+        let count = demand::Binomial::new(progress.eligible.len() as u32, threshold)
+            .cases(seed, hour, site.id);
+        progress.picks = Some(OnsetPicks {
+            next: 0,
+            remaining: count,
+        });
+    }
+    let picks = progress.picks.as_mut().unwrap();
+    while picks.remaining != 0 && budget.take() {
+        let rank = demand::selected_resident(
+            seed,
+            hour,
+            site.id,
+            picks.next,
+            progress.eligible.len() as u32,
+        )
+        .expect("a pending pick has an eligible resident");
+        let person = progress.eligible.remove(rank);
+        picks.next += 1;
+        picks.remaining -= 1;
+        if sim.world.humans.contains_key(person) {
             cases.start(
                 person,
                 severity(seed, hour, site.id, person),
@@ -890,17 +996,25 @@ fn hourly_onset(
             );
         }
     }
-    if residents.peek().is_some() {
-        cases.onset_cursor = last.map(|after| OnsetCursor {
-            site: site.id,
-            minute: visit.minute,
-            after,
-            // Older saves used this field as the binomial group number.
-            group: 1,
-        });
+    if picks.remaining != 0 {
+        cases.pause_onset(visit, last, progress);
         false
     } else {
         true
+    }
+}
+
+impl Conditions {
+    fn pause_onset(&mut self, visit: &Visit, last: Option<SoulID>, progress: OnsetProgress) {
+        if let Some(after) = last {
+            self.onset_cursor = Some(OnsetCursor {
+                site: visit.site,
+                minute: visit.minute,
+                after,
+                group: 1,
+            });
+            self.progress.onset = Some(progress);
+        }
     }
 }
 
@@ -947,7 +1061,6 @@ fn step_waiting(
 ) -> bool {
     let human = &sim.world.humans[person];
     let origin = route_position(sim, person);
-    let mut stalled_clinic = None;
     if let Some(mut walk) = case.walk_in {
         if let Some((_, _, spec)) = clinic_at(sim, walk.clinic) {
             let bed = cases.available_bed(walk.clinic, spec);
@@ -963,7 +1076,14 @@ fn step_waiting(
                         .is_some_and(|spec| cases.available_bed(clinic, spec).is_some())
                         .then_some(clinic)
                 } else {
-                    retry_vacant_clinic(sim, cases, origin, case.clinic_after, Some(walk.clinic))
+                    retry_vacant_clinic(
+                        sim,
+                        cases,
+                        person,
+                        origin,
+                        case.clinic_after,
+                        Some(walk.clinic),
+                    )
                 };
                 if next.is_some() || vacant.is_some() {
                     case.walk_in =
@@ -1025,7 +1145,12 @@ fn step_waiting(
                     cases.write_case(person, case);
                     return false;
                 }
-                stalled_clinic = Some(walk.clinic);
+                cases
+                    .progress
+                    .stalled_clinics
+                    .entry(person)
+                    .or_default()
+                    .insert(walk.clinic);
             }
         }
         case.walk_in = None;
@@ -1034,12 +1159,18 @@ fn step_waiting(
     // owns the case by the deadline, the same ordinary walk-in path takes over.
     if case.severity == Severity::Severe && now.0.saturating_sub(case.stage_since.0) < BED_WAIT {
         case.wake = Some(deadline(case.stage_since, BED_WAIT));
-    } else if let Some(clinic) = sim
-        .read::<ServiceDemand>()
-        .next_clinic(origin.xy(), case.clinic_after)
-        .or_else(|| retry_vacant_clinic(sim, cases, origin, case.clinic_after, stalled_clinic))
-    {
-        case.clinic_after = Some(clinic);
+    } else {
+        let next = sim
+            .read::<ServiceDemand>()
+            .next_clinic(origin.xy(), case.clinic_after);
+        let Some(clinic) = next
+            .or_else(|| retry_vacant_clinic(sim, cases, person, origin, case.clinic_after, None))
+        else {
+            recover(person, case, cases, now, false);
+            return false;
+        };
+        // A retry behind the cursor never restarts the forward scan.
+        case.clinic_after = next.or(case.clinic_after);
         if let Some(spec) = in_catchment(sim, clinic, origin) {
             case.walk_in = Some(start_walk(clinic, origin, now));
             let delay = if cases.available_bed(clinic, spec).is_some() {
@@ -1051,9 +1182,6 @@ fn step_waiting(
         } else {
             case.wake = Some(deadline(now, 1));
         }
-    } else {
-        recover(person, case, cases, now, false);
-        return false;
     }
     cases.write_case(person, case);
     false
@@ -1062,15 +1190,17 @@ fn step_waiting(
 fn retry_vacant_clinic(
     sim: &Simulation,
     cases: &Conditions,
+    person: HumanID,
     origin: geom::Vec3,
     through: Option<BuildingID>,
     exclude: Option<BuildingID>,
 ) -> Option<BuildingID> {
-    // The forward scan is exhausted. Revisit the old prefix once for beds
-    // that became available, without restarting travel to a stalled clinic.
+    // Revisit beds that freed behind the cursor, omitting every failed route.
+    let stalled = cases.progress.stalled_clinics.get(&person);
     sim.read::<ServiceDemand>()
         .retry_clinic(origin.xy(), through?, |clinic| {
             Some(clinic) != exclude
+                && !stalled.is_some_and(|stalled| stalled.contains(&clinic))
                 && in_catchment(sim, clinic, origin)
                     .is_some_and(|spec| cases.available_bed(clinic, spec).is_some())
         })
@@ -1608,7 +1738,9 @@ mod tests {
 
     #[test]
     fn p9b_2a_hourly_onset_keeps_the_same_resident_and_severity_after_reload() {
-        let (city, home, patient) = city();
+        let (mut city, home, first) = city();
+        let patient = spawn_human(&mut city.g, home).unwrap();
+        assert!(first < patient);
         let bucket = u64::from(crate::souls::events::cohort_key(home).0);
         let minute = if bucket == 0 { 60 } else { bucket };
         let tick = Tick(minute * TICKS_PER_MINUTE);
@@ -1616,20 +1748,23 @@ mod tests {
             PERSON_HOURLY_ONSET * tick.0,
             NonZeroU64::new(RATE_DENOMINATOR.get() * TICKS_PER_HOUR).unwrap(),
         );
+        let hour = minute / 60;
+        let count = demand::Binomial::new(2, threshold);
         let seed = (0..)
             .find(|&seed| {
-                u128::from(demand::keyed_roll(
-                    seed,
-                    minute / 60,
-                    home,
-                    HEALTH_ILLNESS,
-                    patient.data().as_ffi(),
-                )) < threshold
+                count.cases(seed, hour, home) == 1
+                    && demand::selected_resident(seed, hour, home, 0, 2) == Some(1)
             })
             .unwrap();
         ServiceDemand::enable(&city.g);
         let resumed = reopen(&city.g);
-        for sim in [&city.g, &resumed] {
+        let metered = reopen(&city.g);
+        set_elapsed(&metered, tick);
+        metered.read::<ServiceDemand>().limit_person_rolls(2);
+        accrue_with_seed(&metered, &mut WasteBook::default(), seed, |_, _| {});
+        assert!(metered.read::<Conditions>().is_empty());
+        let metered = reopen(&metered);
+        for sim in [&city.g, &resumed, &metered] {
             set_elapsed(sim, tick);
             accrue_with_seed(sim, &mut WasteBook::default(), seed, |_, _| {});
             let conditions = sim.read::<Conditions>();
@@ -1640,6 +1775,7 @@ mod tests {
             assert_eq!(conditions.cases.len(), 1);
         }
         assert_eq!(city.g.hashes(), resumed.hashes());
+        assert_eq!(city.g.hashes(), metered.hashes());
     }
 
     #[test]
@@ -1926,16 +2062,9 @@ mod tests {
             PERSON_HOURLY_ONSET * due.0,
             NonZeroU64::new(RATE_DENOMINATOR.get() * TICKS_PER_HOUR).unwrap(),
         );
+        let count = demand::Binomial::new(1, threshold);
         let seed = (0..)
-            .find(|&seed| {
-                u128::from(demand::keyed_roll(
-                    seed,
-                    minute / 60,
-                    home,
-                    HEALTH_ILLNESS,
-                    patient.data().as_ffi(),
-                )) < threshold
-            })
+            .find(|&seed| count.cases(seed, minute / 60, home) == 1)
             .unwrap();
         Conditions::register_case(
             &city.g,
@@ -1971,10 +2100,76 @@ mod tests {
     }
 
     #[test]
+    fn p9b_2a_queued_injury_observes_recovery_boundary_in_both_cursor_states() {
+        let (city, home, patient) = city();
+        let minute = u64::from(crate::souls::events::cohort_key(home).0).max(1);
+        let recovery = Tick(minute * TICKS_PER_MINUTE);
+        assert!(Conditions::register_case(
+            &city.g,
+            patient,
+            Severity::Mild,
+            CaseOrigin::Illness { site: home },
+        ));
+        let mut cases = city.g.write::<Conditions>();
+        let mut case = cases.cases[&patient];
+        case.status = CaseStatus::Recovering { until: recovery };
+        case.wake = Some(recovery);
+        cases.write_case(patient, case);
+        drop(cases);
+
+        for owed in [true, false] {
+            for after_recovery in [false, true] {
+                let mut sim = reopen(&city.g);
+                let collapse = Tick(recovery.0 + u64::from(after_recovery));
+                let hour = collapse.0 / TICKS_PER_HOUR;
+                let seed = (0..)
+                    .find(|&seed| {
+                        u128::from(demand::keyed_roll(
+                            seed,
+                            hour,
+                            home,
+                            demand::HEALTH_ONSET,
+                            patient.data().as_ffi(),
+                        )) < demand::rate_threshold(INJURY_CHANCE, RATE_DENOMINATOR)
+                    })
+                    .unwrap();
+                set_elapsed(&sim, recovery);
+                if !owed {
+                    accrue_with_seed(&sim, &mut WasteBook::default(), seed, |_, _| {});
+                }
+                if !after_recovery {
+                    sim.read::<ServiceDemand>()
+                        .queue_injuries(&sim, home, [patient].into());
+                }
+                update(&mut sim);
+                assert!(sim.read::<Conditions>().case(patient).is_none());
+                if after_recovery {
+                    set_elapsed(&sim, collapse);
+                    sim.read::<ServiceDemand>()
+                        .queue_injuries(&sim, home, [patient].into());
+                }
+                sim = reopen(&sim);
+                set_elapsed(&sim, Tick(recovery.0 + 2));
+                accrue_with_seed(&sim, &mut WasteBook::default(), seed, |_, _| {});
+                assert_eq!(
+                    sim.read::<Conditions>()
+                        .case(patient)
+                        .map(|case| (case.origin, case.since)),
+                    after_recovery.then_some((CaseOrigin::Injury { site: home }, collapse)),
+                    "owed={owed}, after_recovery={after_recovery}"
+                );
+                assert_eq!(
+                    sim.read::<ServiceDemand>().counters(),
+                    (0, u64::from(!after_recovery))
+                );
+            }
+        }
+    }
+
+    #[test]
     fn p9b_2a_owed_illness_precedes_a_later_collapse_after_reload() {
-        let seed = 32559;
         let mut city = TestCtx::new_fast();
-        city.g = Simulation::new_authored_flat(2, seed).unwrap();
+        city.g = Simulation::new_authored_flat(2, 32559).unwrap();
         city.build_roads(&[vec3(85., 115., 0.), vec3(390., 115., 0.)]);
         let home = city.build_house_near(vec2(130., 90.));
         let collapse = city.build_house_near(vec2(300., 90.));
@@ -1984,15 +2179,23 @@ mod tests {
         let minute = u64::from(crate::souls::events::cohort_key(home).0);
         let due = Tick(minute * TICKS_PER_MINUTE);
         assert_eq!(due, Tick(700));
-        assert!(
-            u128::from(demand::keyed_roll(
-                seed,
-                minute / 60,
-                collapse,
-                demand::HEALTH_ONSET,
-                patient.data().as_ffi(),
-            )) < demand::rate_threshold(INJURY_CHANCE, RATE_DENOMINATOR)
+        let threshold = demand::rate_threshold(
+            PERSON_HOURLY_ONSET * due.0,
+            NonZeroU64::new(RATE_DENOMINATOR.get() * TICKS_PER_HOUR).unwrap(),
         );
+        let count = demand::Binomial::new(1, threshold);
+        let seed = (0..)
+            .find(|&seed| {
+                count.cases(seed, minute / 60, home) == 1
+                    && u128::from(demand::keyed_roll(
+                        seed,
+                        minute / 60,
+                        collapse,
+                        demand::HEALTH_ONSET,
+                        patient.data().as_ffi(),
+                    )) < demand::rate_threshold(INJURY_CHANCE, RATE_DENOMINATOR)
+            })
+            .unwrap();
 
         let delayed = reopen(&reference);
         for sim in [&reference, &delayed] {
@@ -2045,16 +2248,13 @@ mod tests {
             NonZeroU64::new(RATE_DENOMINATOR.get() * TICKS_PER_HOUR).unwrap(),
         );
         // Both pollution (2×) and overflow (1.5×) must be present for this roll.
+        let without_overflow = demand::Binomial::new(2, low * 2);
+        let with_both = demand::Binomial::new(2, low * 3);
         let seed = (0..)
             .find(|&seed| {
-                let roll = u128::from(demand::keyed_roll(
-                    seed,
-                    minute / 60,
-                    home,
-                    HEALTH_ILLNESS,
-                    patient.data().as_ffi(),
-                ));
-                (low * 2..low * 3).contains(&roll)
+                without_overflow.cases(seed, minute / 60, home) == 0
+                    && with_both.cases(seed, minute / 60, home) == 1
+                    && demand::selected_resident(seed, minute / 60, home, 0, 2) == Some(1)
             })
             .unwrap();
         city.g
@@ -2271,6 +2471,40 @@ mod tests {
             }),
             Some(patient),
         );
+    }
+
+    #[test]
+    fn p9b_2a_unreachable_clinics_exhaust_the_search_across_reload() {
+        let (mut city, home, patient) = city();
+        let (first, _) = company(&mut city.g, 195., "clinic");
+        let (second, _) = company(&mut city.g, 285., "clinic");
+        assert!(first < second);
+        assert!(Conditions::register_case(
+            &city.g,
+            patient,
+            Severity::Mild,
+            CaseOrigin::Illness { site: home },
+        ));
+        let target = |sim: &Simulation| {
+            sim.read::<Conditions>()
+                .case(patient)
+                .unwrap()
+                .walk_in_clinic()
+        };
+        // Run only care callbacks, so the patient cannot make route progress.
+        update(&mut city.g);
+        assert_eq!(target(&city.g), Some(first));
+        set_elapsed(&city.g, Tick(ROUTE_STALL));
+        update(&mut city.g);
+        assert_eq!(target(&city.g), Some(second));
+
+        let mut sim = reopen(&city.g);
+        set_elapsed(&sim, Tick(2 * ROUTE_STALL));
+        update(&mut sim);
+        assert!(matches!(
+            sim.read::<Conditions>().case(patient).unwrap().status,
+            CaseStatus::Recovering { .. }
+        ));
     }
 
     #[test]

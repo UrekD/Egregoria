@@ -30,6 +30,7 @@ const HEALTH_CASES: u8 = 3;
 const CLOSING_CLINICS: u8 = 4;
 const ONSET_HISTORY: u8 = 5;
 const INJURY_TIMES: u8 = 6;
+const HEALTH_PROGRESS: u8 = 7;
 const ONE: u128 = 1 << 64;
 pub(super) const HEALTH_ONSET: u64 = 0x6845_414c_5448_4f4e;
 const HEALTH_PICK: u64 = 0x6845_414c_5448_504b;
@@ -128,8 +129,7 @@ struct State {
     person_budget: Option<usize>,
 }
 
-/// Before-images of inputs changed while their logical visit was owed. They
-/// expire with the shared walker's one-hour backlog and are absent at steady state.
+/// Before-images for owed hourly visits and exact-tick collapse rolls.
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct OnsetHistory {
     site: BTreeMap<(u64, BuildingID), SiteInputs>,
@@ -166,7 +166,10 @@ impl OnsetHistory {
         {
             self.pollution.pop_first();
         }
-        while self.ended_at.first().is_some_and(|&(at, _)| at <= due) {
+    }
+
+    fn expire_recoveries(&mut self, through: Tick) {
+        while self.ended_at.first().is_some_and(|&(at, _)| at <= through) {
             let (_, person) = self.ended_at.pop_first().unwrap();
             self.ended_cases.remove(&person);
         }
@@ -218,7 +221,7 @@ impl OnsetHistory {
                     .values()
                     .all(|value| value.is_finite() && *value >= 0.0)
         }) && self.ended_cases.iter().all(|(&person, &(since, end))| {
-            !person.is_null() && since < end && end > due && end.0 <= now.0.saturating_add(1)
+            !person.is_null() && since < end && end.0 <= now.0.saturating_add(1)
         })
     }
 }
@@ -617,14 +620,10 @@ impl ServiceDemand {
         let mut state = self.state.lock().unwrap();
         // Treatment and recovery run after onset in the stock schedule.
         let effective = Tick(now.0.saturating_add(1));
-        if state.has_owed_visits_before(effective) {
-            // The shortest recovery takes an hour, so a person cannot finish two
-            // recoveries during the retained backlog. Keep one indexed interval.
-            if let Some((_, end)) = state.history.ended_cases.insert(person, (since, effective)) {
-                state.history.ended_at.remove(&(end, person));
-            }
-            state.history.ended_at.insert((effective, person));
+        if let Some((_, end)) = state.history.ended_cases.insert(person, (since, effective)) {
+            state.history.ended_at.remove(&(end, person));
         }
+        state.history.ended_at.insert((effective, person));
     }
 
     pub(crate) fn encode(&self, sim: &Simulation, output: &mut impl io::Write) -> io::Result<()> {
@@ -695,6 +694,10 @@ impl ServiceDemand {
         if !injury_times.is_empty() {
             Bincode::encode_writer(&INJURY_TIMES, &mut *output)?;
             Bincode::encode_writer(&injury_times, &mut *output)?;
+        }
+        if !cases.progress.is_empty() {
+            Bincode::encode_writer(&HEALTH_PROGRESS, &mut *output)?;
+            Bincode::encode_writer(&cases.progress, &mut *output)?;
         }
         let waste = sim.read::<WasteBook>();
         if waste.wire_empty() {
@@ -787,6 +790,14 @@ impl ServiceDemand {
                 }
                 batch.at = Some(at);
             }
+        }
+        if let Some(rest) = bytes.strip_prefix(&[HEALTH_PROGRESS]) {
+            bytes = rest;
+            let cases = cases
+                .as_mut()
+                .ok_or_else(|| invalid("health progress has no case state"))?;
+            let progress = Bincode::decode_bounded_prefix(&mut bytes)?;
+            cases.restore_progress(progress).map_err(invalid)?;
         }
         let waste = if bytes.is_empty() {
             None
@@ -1091,8 +1102,16 @@ impl State {
     fn start_minute(&mut self, minute: u64) {
         self.saved.next_minute = minute;
         self.history.expire(minute);
+        self.expire_recoveries();
         self.saved.after = None;
         self.unstarted = self.cohorts.counts[(minute % MINUTES_PER_HOUR) as usize];
+    }
+
+    fn expire_recoveries(&mut self) {
+        let next_visit = Tick(self.saved.next_minute.saturating_mul(TICKS_PER_MINUTE));
+        let next_injury = self.injury_order.first().map_or(self.now, |&(at, _)| at);
+        self.history
+            .expire_recoveries(next_visit.min(next_injury).min(self.now));
     }
 
     fn drain_injuries(
@@ -1239,6 +1258,7 @@ impl State {
                 break;
             }
         }
+        self.expire_recoveries();
         work
     }
 
