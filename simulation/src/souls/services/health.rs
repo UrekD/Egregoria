@@ -1444,6 +1444,8 @@ const HANDOVER_TICKS: u64 = 1;
 // One shared tick meter scales with the number of cases and moving trips
 // scheduled for inspection. Each callback gets an equal, resumable quantum.
 const SEARCH_SLICE: usize = 256;
+// Roster maintenance must make progress even without any cases or trips.
+const ROSTER_REFRESH_SLICE: usize = 256;
 
 fn ambulance_search_slice(sim: &Simulation) -> usize {
     #[cfg(test)]
@@ -1522,10 +1524,19 @@ struct AmbulanceDepot {
     bays: Vec<AmbulanceBay>,
     next_serial: u64,
     roster_at: Tick,
+    #[serde(skip)]
+    roster_cursor: usize,
     // Hired workers in seat order. The current shift and each worker's
     // presence, health and deployment are checked during dispatch.
     #[serde(skip)]
     roster: Vec<HumanID>,
+}
+
+impl AmbulanceDepot {
+    fn filled_seats(&self, spec: CareServiceSpec) -> usize {
+        let capacity = spec.ambulance_bays * spec.crew_per_trip * spec.shift_count;
+        self.roster.len().min(capacity as usize)
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -1565,8 +1576,15 @@ impl HealthFleet {
         output: &mut impl std::io::Write,
     ) -> std::io::Result<()> {
         Bincode::encode_writer(self, &mut *output)?;
+        let roster_progress: Vec<_> = self
+            .depots
+            .iter()
+            .filter(|(_, depot)| depot.roster_cursor != 0)
+            .map(|(&site, depot)| (site, depot.roster_cursor))
+            .collect();
         let current = self.searches.graph == Some(sim.map().directed_route_revision());
-        if self.searches.commission_after.is_some()
+        if !roster_progress.is_empty()
+            || self.searches.commission_after.is_some()
             || current && (!self.searches.dispatch.is_empty() || !self.searches.journeys.is_empty())
         {
             let empty = AmbulanceSearches::default();
@@ -1577,8 +1595,13 @@ impl HealthFleet {
                     &searches.journeys,
                     self.searches.commission_after,
                 ),
-                output,
+                &mut *output,
             )?;
+        }
+        // Append only active cursors so older snapshots and idle fleets
+        // retain their original encoding.
+        if !roster_progress.is_empty() {
+            Bincode::encode_writer(&roster_progress, output)?;
         }
         Ok(())
     }
@@ -1586,7 +1609,22 @@ impl HealthFleet {
     pub(crate) fn decode(mut data: &[u8]) -> std::io::Result<Self> {
         let mut fleet: Self = Bincode::decode_bounded_prefix(&mut data)?;
         if !data.is_empty() {
-            fleet.searches = Bincode::decode_bounded(data)?;
+            fleet.searches = Bincode::decode_bounded_prefix(&mut data)?;
+        }
+        if !data.is_empty() {
+            let progress: Vec<(BuildingID, usize)> = Bincode::decode_bounded(data)?;
+            let invalid =
+                || std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid roster progress");
+            if progress.is_empty() || progress.len() > fleet.depots.len() {
+                return Err(invalid());
+            }
+            for (site, cursor) in progress {
+                let depot = fleet.depots.get_mut(&site).ok_or_else(invalid)?;
+                if cursor == 0 || depot.roster_cursor != 0 {
+                    return Err(invalid());
+                }
+                depot.roster_cursor = cursor;
+            }
         }
         Ok(fleet)
     }
@@ -1767,6 +1805,7 @@ pub fn commission_ambulances(sim: &mut Simulation, site: BuildingID) -> Result<(
             bays,
             next_serial: 0,
             roster_at: now,
+            roster_cursor: 0,
             roster,
         },
     );
@@ -1813,7 +1852,11 @@ fn eligible_inside(sim: &Simulation, person: HumanID) -> Option<BuildingID> {
     }
     sim.read::<BuildingInfos>()
         .get(site)
-        .is_some_and(|info| info.inside.contains(&SoulID::Human(person)))
+        .is_some_and(|info| {
+            #[cfg(test)]
+            tests::OCCUPANT_PROBES.set(tests::OCCUPANT_PROBES.get() + 1);
+            info.inside.contains(&SoulID::Human(person))
+        })
         .then_some(site)
 }
 
@@ -1865,10 +1908,15 @@ pub(crate) fn set_ambulance_worker(
     let Some(depot) = fleet.depots.get_mut(&site) else {
         return;
     };
+    // A changed seat shifts the assignments of every worker that follows it.
     match (depot.roster.binary_search(&person), hired) {
-        (Err(index), true) => depot.roster.insert(index, person),
+        (Err(index), true) => {
+            depot.roster.insert(index, person);
+            depot.roster_cursor = depot.roster_cursor.min(index);
+        }
         (Ok(index), false) => {
             depot.roster.remove(index);
+            depot.roster_cursor = depot.roster_cursor.min(index);
         }
         _ => {}
     }
@@ -1877,31 +1925,47 @@ pub(crate) fn set_ambulance_worker(
 pub(crate) fn clear_ambulance_roster(sim: &Simulation, site: BuildingID) {
     if let Some(depot) = sim.write::<HealthFleet>().depots.get_mut(&site) {
         depot.roster.clear();
+        depot.roster_cursor = 0;
     }
 }
 
-fn refresh_ambulance_rosters(sim: &mut Simulation, now: Tick) {
+fn refresh_ambulance_rosters(sim: &mut Simulation, now: Tick, allowance: usize) {
+    // Each clinic visit gets its own worker slice within the per-tick clinic quota.
     let budget = sim
         .read::<HealthFleet>()
         .depots
         .len()
         .div_ceil(TICKS_PER_MINUTE as usize);
     for _ in 0..budget {
-        let site = {
-            let mut fleet = sim.write::<HealthFleet>();
-            let Some(&(wake, site)) = fleet.roster_due.first().filter(|(wake, _)| *wake <= now)
-            else {
-                break;
-            };
-            let next = deadline(now, TICKS_PER_MINUTE);
-            fleet.roster_due.remove(&(wake, site));
-            fleet.roster_due.insert((next, site));
-            fleet.depots.get_mut(&site).unwrap().roster_at = next;
-            site
+        let due = sim.read::<HealthFleet>().roster_due.first().copied();
+        let Some((wake, site)) = due.filter(|(wake, _)| *wake <= now) else {
+            break;
         };
-        let Some((_, _, spec)) = clinic_at(sim, site) else {
-            continue;
+        let cursor = clinic_at(sim, site).map_or(0, |(_, _, spec)| {
+            refresh_ambulance_roster(sim, site, spec, &mut AccessBudget(allowance))
+        });
+        let next = if cursor == 0 {
+            deadline(now, TICKS_PER_MINUTE)
+        } else {
+            deadline(now, 1)
         };
+        let mut fleet = sim.write::<HealthFleet>();
+        fleet.roster_due.remove(&(wake, site));
+        fleet.roster_due.insert((next, site));
+        let depot = fleet.depots.get_mut(&site).unwrap();
+        depot.roster_at = next;
+        depot.roster_cursor = cursor;
+    }
+}
+
+fn refresh_ambulance_roster(
+    sim: &mut Simulation,
+    site: BuildingID,
+    spec: CareServiceSpec,
+    work: &mut AccessBudget,
+) -> usize {
+    let start = sim.read::<HealthFleet>().depots[&site].roster_cursor;
+    if start == 0 {
         let empty: Vec<_> = sim.read::<HealthFleet>().depots[&site]
             .bays
             .iter()
@@ -1914,24 +1978,32 @@ fn refresh_ambulance_rosters(sim: &mut Simulation, now: Tick) {
             let vehicle = spawn_ambulance(sim, &apron, ambulance_owner(key, None));
             sim.write::<HealthFleet>().bay_mut(key).vehicle = Some(vehicle);
         }
-        let seats = (spec.ambulance_bays * spec.crew_per_trip) as usize;
-        let (world, resources) = sim.world_res();
-        let fleet = resources.read::<HealthFleet>();
-        for (seat, &person) in fleet.depots[&site]
-            .roster
-            .iter()
-            .enumerate()
-            .take(seats * spec.shift_count as usize)
-        {
-            let shift = (seat / seats) as u64;
-            let shifts = u64::from(spec.shift_count);
-            let start = (86400 * shift / shifts) as i32;
-            let end = (86400 * (shift + 1) / shifts) as i32;
-            let interval = prototypes::RecTimeInterval::new_daysec(start, end);
-            world.edit_human(person, |human| {
-                human.work.as_mut().unwrap().work_inter = interval
-            });
-        }
+    }
+    let (world, resources) = sim.world_res();
+    let fleet = resources.read::<HealthFleet>();
+    let depot = &fleet.depots[&site];
+    let seats_per_shift = (spec.ambulance_bays * spec.crew_per_trip) as usize;
+    let filled = depot.filled_seats(spec);
+    let count = (filled - start).min(work.0);
+    work.charge(count).expect("roster slice fits its allowance");
+    let end = start + count;
+    for (offset, &person) in depot.roster[start..end].iter().enumerate() {
+        let shift = ((start + offset) / seats_per_shift) as u64;
+        let shifts = u64::from(spec.shift_count);
+        let interval = prototypes::RecTimeInterval::new_daysec(
+            (86400 * shift / shifts) as i32,
+            (86400 * (shift + 1) / shifts) as i32,
+        );
+        #[cfg(test)]
+        tests::REFRESH_PROBES.set(tests::REFRESH_PROBES.get() + 1);
+        world.edit_human(person, |human| {
+            human.work.as_mut().unwrap().work_inter = interval
+        });
+    }
+    if end == filled {
+        0
+    } else {
+        end
     }
 }
 
@@ -3093,7 +3165,7 @@ fn finish_ambulance(
 
 fn advance_ambulances(sim: &mut Simulation, budget: usize, slice: usize, work: &mut AccessBudget) {
     let now = elapsed_tick(sim);
-    refresh_ambulance_rosters(sim, now);
+    refresh_ambulance_rosters(sim, now, ROSTER_REFRESH_SLICE);
     for _ in 0..budget {
         let (key, vehicle, apron, mut trip) = {
             let mut fleet = sim.write::<HealthFleet>();
@@ -3377,7 +3449,7 @@ impl HealthFleet {
         let map = sim.map();
         let now = elapsed_tick(sim);
         let mut patients = BTreeSet::new();
-        for (&site, depot) in &self.depots {
+        for (&site, depot) in &mut self.depots {
             let building = map
                 .get(site)
                 .filter(|_| map.is_open_site(site))
@@ -3388,6 +3460,10 @@ impl HealthFleet {
                 || depot.roster_at > deadline(now, TICKS_PER_MINUTE)
             {
                 return Err("invalid ambulance bays");
+            }
+            depot.roster = hired_workers(sim, site);
+            if depot.roster_cursor > depot.filled_seats(spec) {
+                return Err("invalid ambulance roster cursor");
             }
             let mut serials = BTreeSet::new();
             for (index, bay) in depot.bays.iter().enumerate() {
@@ -3605,9 +3681,6 @@ impl HealthFleet {
         }
         self.searches.graph = Some(map.directed_route_revision());
         drop(map);
-        for (&site, depot) in &mut self.depots {
-            depot.roster = hired_workers(sim, site);
-        }
         self.rebuild_indexes();
         Ok(())
     }
@@ -3632,6 +3705,8 @@ mod tests {
 
     thread_local! {
         pub(super) static CREW_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static OCCUPANT_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static REFRESH_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     fn city() -> (TestCtx, BuildingID, HumanID) {
@@ -3724,10 +3799,9 @@ mod tests {
         recover(person, case, &mut cases, elapsed_tick(sim), true);
     }
 
-    fn ambulance_city() -> (TestCtx, BuildingID, BuildingID, HumanID, [HumanID; 2]) {
+    fn ambulance_depot(mut test: TestCtx) -> (TestCtx, BuildingID, CompanyID) {
         use crate::world_command::WorldCommand;
 
-        let mut test = TestCtx::new_fast();
         test.g = Simulation::new_authored_flat(1, 0).unwrap();
         test.build_roads(&[
             vec3(70., 115., 0.),
@@ -3772,6 +3846,13 @@ mod tests {
         let Some(SoulID::GoodsCompany(company)) = company_soul(&mut test.g, clinic, proto) else {
             panic!("fixture clinic");
         };
+        (test, clinic, company)
+    }
+
+    fn ambulance_city() -> (TestCtx, BuildingID, BuildingID, HumanID, [HumanID; 2]) {
+        use crate::world_command::WorldCommand;
+
+        let (mut test, clinic, company) = ambulance_depot(TestCtx::new_fast());
         let home = test.build_house_near(vec2(328., 90.));
         let patient = spawn_human(&mut test.g, home).unwrap();
         let crew = [185., 255.].map(|x| {
@@ -3871,6 +3952,94 @@ mod tests {
         );
     }
 
+    fn worker_home(city: &TestCtx, capacity: u32) -> BuildingID {
+        use crate::souls::residence::{Residence, Residences};
+
+        let site = city.build_house_near(vec2(300., 435.));
+        let mut residences = city.g.write::<Residences>();
+        let home = &residences.by_building[&site];
+        let expanded = Residence {
+            prototype: home.prototype,
+            density: home.density,
+            level: home.level,
+            capacity,
+        };
+        residences.insert(site, expanded);
+        site
+    }
+
+    #[test]
+    fn p9b_2b_r3_scheduled_roster_refresh_is_metered_and_resumes_after_reload() {
+        if !crate::tests::in_prototype_fixture_process(
+            module_path!(),
+            "p9b_2b_r3_scheduled_roster_refresh_is_metered_and_resumes_after_reload",
+        ) {
+            return;
+        }
+        let test = TestCtx::new_fast();
+        prototypes::test_prototypes(
+            r#"
+            package.path = "../base_mod/?.lua"
+            require("data")
+            for _, prototype in ipairs(data) do
+                if prototype.name == "clinic" then
+                    prototype.n_workers = 765
+                    prototype.care.crew_per_trip = 255
+                    prototype.care.shift_count = 3
+                end
+            end
+            "#,
+        );
+        let (mut city, clinic, company) = ambulance_depot(test);
+        let seats: usize = 255 * 3;
+        let home = worker_home(&city, seats as u32);
+        let workers: Vec<_> = (0..seats)
+            .map(|_| spawn_human(&mut city.g, home).unwrap())
+            .collect();
+        city.g.world.companies[company].workers.0 = workers.clone();
+        let (world, resources) = city.g.world_res();
+        company_system(world, resources);
+        assert_eq!(city.g.read::<HealthFleet>().depots[&clinic].roster, workers);
+        assert!(city.g.read::<Conditions>().cases.is_empty());
+        assert!(city.g.read::<HealthFleet>().due.is_empty());
+
+        let mut schedule = Simulation::schedule();
+        schedule.retain_systems(|name| name == "health_update");
+        let mut tick = |sim: &mut Simulation| {
+            REFRESH_PROBES.set(0);
+            sim.tick(&mut schedule, &[]);
+            let refreshed = REFRESH_PROBES.get();
+            assert!(
+                refreshed <= ROSTER_REFRESH_SLICE,
+                "refreshed {refreshed} workers"
+            );
+            refreshed
+        };
+        let mut refreshed = tick(&mut city.g);
+        assert!((1..=ROSTER_REFRESH_SLICE).contains(&refreshed));
+        let mut resumed = reopen(&city.g);
+        for _ in 1..seats.div_ceil(ROSTER_REFRESH_SLICE) {
+            let updated = tick(&mut city.g);
+            assert_eq!(tick(&mut resumed), updated);
+            assert_eq!(city.g.hashes(), resumed.hashes());
+            refreshed += updated;
+        }
+        assert_eq!(refreshed, seats);
+        assert_eq!(tick(&mut city.g), 0);
+        assert_eq!(tick(&mut resumed), 0);
+        assert_eq!(city.g.hashes(), resumed.hashes());
+        for (seat, person) in workers.into_iter().enumerate() {
+            let start = (seat / 255) as i32 * 28_800;
+            let expected = prototypes::RecTimeInterval::new_daysec(start, start + 28_800);
+            let actual = city.g.world.humans[person]
+                .work
+                .as_ref()
+                .unwrap()
+                .work_inter;
+            assert_eq!(actual, expected);
+        }
+    }
+
     #[test]
     fn p9b_2b_r2_large_roster_dispatch_stays_within_the_allowance() {
         let (mut city, _, clinic, patient, crew) = ambulance_city();
@@ -3886,23 +4055,28 @@ mod tests {
         else {
             panic!("fixture clinic company");
         };
-        let worker_home = city.build_house_near(vec2(300., 435.));
-        {
-            use crate::souls::residence::{Residence, Residences};
-            let mut residences = city.g.write::<Residences>();
-            let home = &residences.by_building[&worker_home];
-            let expanded = Residence {
-                prototype: home.prototype,
-                density: home.density,
-                level: home.level,
-                capacity: 300,
-            };
-            residences.insert(worker_home, expanded);
+        let worker_home = worker_home(&city, 300);
+        for person in crew {
+            city.g
+                .write::<BuildingInfos>()
+                .get_out(clinic, SoulID::Human(person));
         }
         let mut workers = crew.to_vec();
         for _ in 0..300 {
-            workers.push(spawn_human(&mut city.g, worker_home).unwrap());
+            let person = spawn_human(&mut city.g, worker_home).unwrap();
+            city.g
+                .write::<BuildingInfos>()
+                .get_out(worker_home, SoulID::Human(person));
+            kernel::enter_building(&mut city.g, clinic, person);
+            workers.push(person);
         }
+        for person in crew {
+            kernel::enter_building(&mut city.g, clinic, person);
+        }
+        assert_eq!(
+            &city.g.read::<BuildingInfos>().get(clinic).unwrap().inside[300..],
+            &crew.map(SoulID::Human)
+        );
         workers.reverse();
         city.g.world.companies[company].workers.0 = workers;
         let (world, resources) = city.g.world_res();
@@ -3924,8 +4098,15 @@ mod tests {
         let callback = |sim: &mut Simulation| {
             let mut work = AccessBudget(8);
             CREW_PROBES.set(0);
+            OCCUPANT_PROBES.set(0);
             let result = dispatch(sim, patient, now, &mut work);
             assert!(CREW_PROBES.get() <= 8 - work.0, "unmetered roster work");
+            assert!(
+                OCCUPANT_PROBES.get() <= CREW_PROBES.get() + 1,
+                "dispatch performed {} occupant probes for {} crew seats",
+                OCCUPANT_PROBES.get(),
+                CREW_PROBES.get()
+            );
             result
         };
         assert_eq!(callback(&mut city.g), Err(AccessError::WorkLimit));

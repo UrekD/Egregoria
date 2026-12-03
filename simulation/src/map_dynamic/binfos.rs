@@ -1,18 +1,106 @@
 use crate::map::{BuildingID, BuildingKind, Map};
 use crate::souls::residence::Residences;
 use crate::SoulID;
+use common::FastMap;
 use geom::Vec2;
 use ordered_float::OrderedFloat;
 use prototypes::{FreightStationPrototypeID, GoodsCompanyID};
 use serde::{Deserialize, Serialize};
 use slotmapd::SecondaryMap;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Deref;
 
 #[derive(Clone, Default, Serialize, Deserialize, Debug)]
 pub struct BuildingInfo {
     pub owner: Option<SoulID>,
-    pub inside: Vec<SoulID>,
+    pub inside: BuildingOccupants,
     pub residents: BTreeSet<SoulID>,
+}
+
+/// Keep the occupant order used by enumeration and snapshots alongside a
+/// membership index for attendance checks.
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(transparent)]
+pub struct BuildingOccupants {
+    ordered: Vec<SoulID>,
+    #[serde(skip)]
+    counts: FastMap<SoulID, usize>,
+}
+
+impl BuildingOccupants {
+    pub fn contains(&self, soul: &SoulID) -> bool {
+        self.counts.contains_key(soul)
+    }
+
+    fn push(&mut self, soul: SoulID) {
+        *self.counts.entry(soul).or_default() += 1;
+        self.ordered.push(soul);
+    }
+
+    fn swap_remove(&mut self, index: usize) {
+        let soul = self.ordered.swap_remove(index);
+        Self::remove_one(&mut self.counts, &soul);
+    }
+
+    fn remove_one(counts: &mut FastMap<SoulID, usize>, soul: &SoulID) {
+        let count = counts.get_mut(soul).unwrap();
+        *count -= 1;
+        if *count == 0 {
+            counts.remove(soul);
+        }
+    }
+
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&SoulID) -> bool) {
+        self.ordered.retain(|soul| {
+            let retained = keep(soul);
+            if !retained {
+                Self::remove_one(&mut self.counts, soul);
+            }
+            retained
+        });
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.ordered.clear();
+        self.counts.clear();
+    }
+}
+
+impl Deref for BuildingOccupants {
+    type Target = [SoulID];
+
+    fn deref(&self) -> &Self::Target {
+        &self.ordered
+    }
+}
+
+impl IntoIterator for BuildingOccupants {
+    type Item = SoulID;
+    type IntoIter = std::vec::IntoIter<SoulID>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.ordered.into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a BuildingOccupants {
+    type Item = &'a SoulID;
+    type IntoIter = std::slice::Iter<'a, SoulID>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.ordered.iter()
+    }
+}
+
+impl<'de> Deserialize<'de> for BuildingOccupants {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let ordered = Vec::deserialize(d)?;
+        let mut counts = FastMap::default();
+        for &soul in &ordered {
+            *counts.entry(soul).or_default() += 1;
+        }
+        Ok(Self { ordered, counts })
+    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize, Debug)]
