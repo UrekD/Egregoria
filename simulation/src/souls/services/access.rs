@@ -464,6 +464,8 @@ pub(crate) struct DriveSearch {
     scan: Option<(u64, SearchNode, usize)>,
     route: Option<(u64, LaneID, Vec<Traversable>)>,
     started: bool,
+    #[serde(skip)]
+    reconstructed_metres: f32,
 }
 
 impl DriveSearch {
@@ -476,6 +478,7 @@ impl DriveSearch {
             scan: None,
             route: None,
             started: false,
+            reconstructed_metres: 0.0,
         }
     }
 
@@ -542,6 +545,43 @@ impl DriveSearch {
         map: &Map,
         work: &mut AccessBudget,
     ) -> Result<(u64, Vec<Traversable>), AccessError> {
+        self.advance_route(map, work, false)
+    }
+
+    pub(super) fn advance_measured(
+        &mut self,
+        map: &Map,
+        work: &mut AccessBudget,
+    ) -> Result<(u64, f32, Vec<Traversable>), AccessError> {
+        let (ms, reversed) = self.advance_route(map, work, true)?;
+        let start = self.from.offset_cm as f32 / 100.0;
+        let end = self.to.offset_cm as f32 / 100.0;
+        let metres = if reversed.is_empty() {
+            end - start
+        } else {
+            let lane = map.get(self.from.lane).ok_or(AccessError::NoReturnLoop)?;
+            lane.points.length() - start + end + self.reconstructed_metres
+        };
+        Ok((ms, metres, reversed))
+    }
+
+    pub(super) fn restore_distance(&mut self, map: &Map) {
+        // The serialized reconstruction already contains the measured pieces.
+        if let Some((_, _, route)) = &self.route {
+            self.reconstructed_metres = route
+                .iter()
+                .skip(1)
+                .map(|piece| piece_length(map, piece))
+                .sum();
+        }
+    }
+
+    fn advance_route(
+        &mut self,
+        map: &Map,
+        work: &mut AccessBudget,
+        measure_distance: bool,
+    ) -> Result<(u64, Vec<Traversable>), AccessError> {
         let start = map.get(self.from.lane).ok_or(AccessError::NoReturnLoop)?;
         let end = map.get(self.to.lane).ok_or(AccessError::NoReturnLoop)?;
         let from_m = self.from.offset_cm as f32 / 100.0;
@@ -567,14 +607,29 @@ impl DriveSearch {
         }
         loop {
             if let Some((ms, cursor, route)) = &mut self.route {
-                work.charge(1)?;
+                let include_lane = !route.is_empty();
+                let distance_work = if measure_distance {
+                    1 + usize::from(include_lane)
+                } else {
+                    0
+                };
+                work.charge(1 + distance_work)?;
                 if route.len() >= MAX_FIRE_ROUTE {
                     return Err(AccessError::NoReturnLoop);
                 }
                 let &(_, previous, turn) =
                     self.costs.get(cursor).ok_or(AccessError::NoReturnLoop)?;
-                route.push(driving(TraverseKind::Lane(*cursor)));
-                route.push(driving(TraverseKind::Turn(turn)));
+                let lane = driving(TraverseKind::Lane(*cursor));
+                let turn = driving(TraverseKind::Turn(turn));
+                if measure_distance {
+                    // The destination lane contributes only its anchor offset.
+                    if include_lane {
+                        self.reconstructed_metres += piece_length(map, &lane);
+                    }
+                    self.reconstructed_metres += piece_length(map, &turn);
+                }
+                route.push(lane);
+                route.push(turn);
                 if previous == initial {
                     return Ok((*ms, std::mem::take(route)));
                 }
@@ -631,6 +686,10 @@ impl DriveSearch {
             }
         }
     }
+}
+
+fn piece_length(map: &Map, piece: &Traversable) -> f32 {
+    piece.raw_points(map).map_or(0.0, |points| points.length())
 }
 
 pub(crate) fn current_anchor(

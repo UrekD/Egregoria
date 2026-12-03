@@ -16,7 +16,7 @@ use crate::map::{
 };
 use crate::services::garbage::AccessDependency;
 use geom::OBB;
-use geom::{Intersect, PolyLine3, Shape, Vec2, Vec3, AABB};
+use geom::{Circle, Intersect, PolyLine3, Shape, Vec2, Vec3, AABB};
 use ordered_float::OrderedFloat;
 use prototypes::{BuildingGen, GrowableCompanyID, Tick};
 use serde::{Deserialize, Serialize};
@@ -2258,13 +2258,20 @@ impl Map {
         const RADIUS: f32 = 50.0;
         let building = &self.buildings[site];
         let center = building.door_pos.xy();
-        self.spatial_map
-            .reserve_apron_query(AABB::centered(center, Vec2::splat(2.0 * RADIUS)), work)?;
+        let circle = Circle {
+            center,
+            radius: RADIUS,
+        };
+        let candidates = self.spatial_map.query_retrofit_roads(circle, work)?;
         let mut roads = Vec::new();
-        for kind in self.spatial_map.query_around(center, RADIUS, ProjectFilter::ROAD) {
-            let ProjectKind::Road(id) = kind else { continue };
+        // Tiled frontage authorization also projects the building frontage onto the road.
+        let projections = 1 + usize::from(self.land_ownership().is_tiled());
+        for id in candidates {
             let road = &self.roads[id];
-            spend_water_work(work, road.points().len() + 1)?;
+            spend_water_work(
+                work,
+                road.points().len().saturating_mul(projections).saturating_add(1),
+            )?;
             if road.is_walking_path() || self.authorize_frontage(id, &building.obb, None).is_err() {
                 continue;
             }

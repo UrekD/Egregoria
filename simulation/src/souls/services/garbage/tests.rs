@@ -722,6 +722,207 @@ fn assert_same_fleet(live: &Simulation, resumed: &Simulation) {
 }
 
 #[test]
+fn p9b_1c_r3_retrofit_reserves_missed_road_projection() {
+    use crate::map::{RoadSegmentKind, WaterEditError};
+    use geom::{Circle, Intersect, PolyLine3, Shape};
+
+    let mut city = TestCtx::new_fast();
+    city.g = Simulation::new_authored_flat(1, 21).unwrap();
+    let (site, frontage, bounds, point_work) = {
+        let mut map = city.g.map_mut();
+        let site = map
+            .build_special_building(
+                &OBB::new(vec2(256.0, 256.0), Vec2::Y, 20.0, 20.0),
+                BuildingKind::House,
+                BuildingGen::NoWalkway { door_pos: Vec2::ZERO },
+                None,
+                None,
+            )
+            .unwrap();
+        let pattern = LanePatternBuilder::new().build();
+        let src = map.add_intersection(vec3(160.0, 222.0, 0.0));
+        let dst = map.add_intersection(vec3(350.0, 222.0, 0.0));
+        let frontage = map
+            .connect(src, dst, &pattern, RoadSegmentKind::Straight)
+            .unwrap();
+
+        let points = (0..75)
+            .map(|i| vec3(60.0, 300.0 + 2.0 * i as f32, 0.0))
+            .chain((0..=170).map(|i| vec3(60.0 + 2.0 * i as f32, 450.0, 0.0)))
+            .collect::<Vec<_>>();
+        let src = map.add_intersection(points[0]);
+        let dst = map.add_intersection(*points.last().unwrap());
+        let road = map
+            .connect(
+                src,
+                dst,
+                &pattern,
+                RoadSegmentKind::Arbitrary(PolyLine3::new(points)),
+            )
+            .unwrap();
+        let road = map.get(road).unwrap();
+        let circle = Circle {
+            center: map.get(site).unwrap().door_pos.xy(),
+            radius: 50.0,
+        };
+        let line = road.boldline();
+        assert!(circle.bbox().intersects(&line.bbox()));
+        assert!(!circle.intersects(&line));
+        assert!(road.points().len() > 200);
+        (site, frontage, circle.bbox(), road.points().len())
+    };
+
+    let discover = |sim: &Simulation| {
+        let map = sim.map();
+        let mut broad_remaining = point_work;
+        map.spatial_map()
+            .reserve_apron_query(bounds, &mut broad_remaining)
+            .unwrap();
+        let mut short = point_work;
+        assert!(matches!(
+            map.service_retrofit_roads(site, &mut short),
+            Err(WaterEditError::Limit)
+        ));
+        assert_eq!(short, 0);
+        let mut remaining = APRON_WORK;
+        assert_eq!(
+            map.service_retrofit_roads(site, &mut remaining).unwrap(),
+            [frontage]
+        );
+        assert!(APRON_WORK - remaining >= point_work - broad_remaining + point_work);
+        remaining
+    };
+    let remaining = discover(&city.g);
+    assert_eq!(discover(&city.g), remaining);
+    assert_eq!(discover(&reopen(&city.g)), remaining);
+}
+
+#[test]
+fn p9b_1c_r3_dispatch_yields_before_unpaid_route_distance() {
+    let mut town = town(&[220.0]);
+    let depot = town.depots[0];
+    let pickup = town.pickup;
+    seed_pickup(&town.city.g, pickup, 12 * Q8);
+    let now = elapsed_ticks(&town.city.g);
+    let plan = |sim: &mut Simulation, work: &mut AccessBudget| {
+        let mut offer = None;
+        with_state(sim, |sim, fleet, waste| {
+            let map = sim.map();
+            let building = map.get(depot).unwrap();
+            let bay = &fleet.depots[&depot].bays[0];
+            let search = fleet.routes.departures.entry((depot, 0)).or_default();
+            search.revision = fleet.access_changes.revision;
+            offer = plan_route(
+                &map,
+                waste,
+                building,
+                prototype(building).unwrap().1,
+                &bay.apron,
+                (0, bay.truck.unwrap()),
+                now,
+                search,
+                work,
+                &mut fleet.routes.cleanup,
+            );
+        });
+        offer
+    };
+    let mut probe = reopen(&town.city.g);
+    let mut work = AccessBudget(ROUTE_WORK);
+    let offer = plan(&mut probe, &mut work).unwrap();
+    assert!(offer.returning.reversed.len() > 2);
+    // One less than the full proof stops just before the last return turn.
+    let mut cut = AccessBudget(ROUTE_WORK - work.0 - 1);
+    assert!(plan(&mut town.city.g, &mut cut).is_none());
+    assert!(
+        town.city.g.read::<GarbageFleet>().routes.departures[&(depot, 0)]
+            .pending
+            .is_some()
+    );
+    let mut resumed = reopen(&town.city.g);
+    for sim in [&mut town.city.g, &mut resumed] {
+        // Pay the round-trip entry and leave one unit for reconstruction.
+        let mut work = AccessBudget(2);
+        assert!(
+            plan(sim, &mut work).is_none(),
+            "final turn exceeded the dispatch allowance"
+        );
+        assert_eq!(work.0, 1);
+    }
+    assert_same_fleet(&town.city.g, &resumed);
+
+    // Reopen with partial outbound distance, then finish the distance while
+    // keeping the proof pending so the fleet bytes include the finished value.
+    let outbound = &offer.stops[0].leg;
+    assert!(outbound.reversed.len() > 2);
+    let mut outbound_work = AccessBudget(ROUTE_WORK);
+    assert!(leg(&probe.map(), outbound.from, outbound.to, &mut outbound_work).is_some());
+    let mut cut = AccessBudget(ROUTE_WORK - outbound_work.0 - 1);
+    let mut partial = reopen(&probe);
+    assert!(plan(&mut partial, &mut cut).is_none());
+    let mut partial_resumed = reopen(&partial);
+    for sim in [&mut partial, &mut partial_resumed] {
+        let mut work = AccessBudget(cut.0 + 1 + 2);
+        assert!(plan(sim, &mut work).is_none());
+        assert_eq!(work.0, 0);
+    }
+    assert_same_fleet(&partial, &partial_resumed);
+    for sim in [
+        &mut town.city.g,
+        &mut resumed,
+        &mut probe,
+        &mut partial_resumed,
+    ] {
+        with_state(sim, |sim, fleet, waste| {
+            dispatch(sim, fleet, waste, now);
+            assert_eq!(waste.stop_claim(pickup).unwrap().depot, depot);
+        });
+    }
+    assert_same_fleet(&town.city.g, &resumed);
+    assert_same_fleet(&probe, &resumed);
+    assert_same_fleet(&partial_resumed, &resumed);
+}
+
+#[test]
+fn p9b_1c_r3_attribution_yields_before_unpaid_route_distance() {
+    let mut town = town(&[220.0]);
+    let depot = town.depots[0];
+    let site = town.pickup;
+    seed_pickup(&town.city.g, site, 12 * Q8);
+    let key = (elapsed_ticks(&town.city.g), site);
+    town.city.g.write::<GarbageFleet>().routes.requests.insert(key, ());
+
+    let attribute = |sim: &mut Simulation, work: &mut AccessBudget| {
+        with_state(sim, |sim, fleet, waste| attribute_requests(&sim.map(), fleet, waste, work));
+        sim.read::<GarbageFleet>().routes.requests.contains_key(&key)
+    };
+    let mut probe = reopen(&town.city.g);
+    let mut work = AccessBudget(ROUTE_WORK);
+    assert!(!attribute(&mut probe, &mut work));
+    let mut cut = AccessBudget(ROUTE_WORK - work.0 - 1);
+    assert!(attribute(&mut town.city.g, &mut cut));
+    let mut resumed = reopen(&town.city.g);
+    for sim in [&mut town.city.g, &mut resumed] {
+        // Pay the request, provider and round-trip entries, then offer one unit.
+        let mut work = AccessBudget(4);
+        assert!(
+            attribute(sim, &mut work),
+            "final turn exceeded the attribution allowance"
+        );
+        assert_eq!(work.0, 1);
+    }
+    assert_same_fleet(&town.city.g, &resumed);
+    for sim in [&mut town.city.g, &mut resumed] {
+        assert!(!attribute(sim, &mut AccessBudget(ROUTE_WORK)));
+        let request = sim.read::<WasteBook>().site(site).unwrap().request.unwrap();
+        assert_eq!(request.provider, Some(depot));
+        assert!(request.reachable);
+    }
+    assert_same_fleet(&town.city.g, &resumed);
+    assert_same_fleet(&probe, &resumed);
+}
+
+#[test]
 fn p9b_1c_r2_recommissions_after_last_depot_removal() {
     for assignments in [0, 1] {
         let mut town = town(&[220.0]);

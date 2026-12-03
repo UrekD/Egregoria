@@ -507,6 +507,31 @@ impl SpatialMap {
         self.query(Circle { center, radius }, filter)
     }
 
+    pub(super) fn query_retrofit_roads(
+        &self,
+        circle: Circle,
+        work: &mut usize,
+    ) -> Result<impl Iterator<Item = RoadID> + '_, WaterEditError> {
+        let bounds = circle.bbox();
+        self.reserve_apron_query(bounds, work)?;
+        let mut candidates = Vec::new();
+        let mut point_work = 0usize;
+        for (_, _, kind) in self.broad.query(bounds, false) {
+            let ProjectKind::Road(road) = *kind else {
+                continue;
+            };
+            if let Some(ShapeEnum::BoldLine(line)) = self.near.get(kind).map(AsRef::as_ref) {
+                point_work = point_work.saturating_add(line.line.n_points());
+                candidates.push((road, line));
+            }
+        }
+        // Every broad-phase candidate may require a full projection.
+        spend_water_work(work, point_work)?;
+        Ok(candidates
+            .into_iter()
+            .filter_map(move |(road, line)| circle.intersects(line).then_some(road)))
+    }
+
     /// Find buildings whose zone or physical footprint bounds intersect the query.
     pub fn building_candidates(&self, bounds: AABB) -> impl Iterator<Item = BuildingID> + '_ {
         self.construction_candidates(bounds, ProjectFilter::BUILDING)

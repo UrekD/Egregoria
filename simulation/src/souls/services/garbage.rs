@@ -32,7 +32,7 @@ use crate::transportation::{Location, VehicleKind, VehicleState};
 use crate::{HumanID, Simulation, VehicleID};
 
 use super::access::{
-    drive_route, AccessBudget, AccessError, DirectedLaneAnchor, FireApronPreview, APRON_WORK,
+    AccessBudget, AccessError, DirectedLaneAnchor, DriveSearch, FireApronPreview, APRON_WORK,
 };
 use super::claims::{
     ClaimConflict, ClaimKey, ClaimOwner, ClaimRegistry, ClaimSet, ClaimTicket, GeoClaim,
@@ -1022,35 +1022,20 @@ fn leg(
     to: DirectedLaneAnchor,
     work: &mut AccessBudget,
 ) -> Option<(u64, f32, DriveLeg)> {
-    work.0 = work.0.checked_sub(1)?;
-    let (ms, reversed) = drive_route(map, from, to, work).ok()?;
-    finish_leg(map, from, to, ms, reversed)
+    work.charge(1).ok()?;
+    let route = DriveSearch::new(from, to).advance_measured(map, work).ok()?;
+    finish_leg(from, to, route).ok()
 }
 
 fn finish_leg(
-    map: &Map,
     from: DirectedLaneAnchor,
     to: DirectedLaneAnchor,
-    ms: u64,
-    reversed: Vec<Traversable>,
-) -> Option<(u64, f32, DriveLeg)> {
+    (ms, metres, reversed): (u64, f32, Vec<Traversable>),
+) -> Result<(u64, f32, DriveLeg), AccessError> {
     if reversed.len() > MAX_ROUTE_LEGS {
-        return None;
+        return Err(AccessError::NoReturnLoop);
     }
-    let start = from.offset_cm as f32 / 100.0;
-    let end = to.offset_cm as f32 / 100.0;
-    let metres = if reversed.is_empty() {
-        end - start
-    } else {
-        map.get(from.lane)?.points.length() - start
-            + end
-            + reversed
-                .iter()
-                .skip(1)
-                .map(|piece| piece.raw_points(map).map_or(0.0, |p| p.length()))
-                .sum::<f32>()
-    };
-    Some((estimate_ticks(ms), metres, DriveLeg { from, to, reversed }))
+    Ok((estimate_ticks(ms), metres, DriveLeg { from, to, reversed }))
 }
 
 fn capacity_q8(spec: WasteServiceSpec) -> u64 {
@@ -2712,6 +2697,7 @@ impl GarbageFleet {
     pub(super) fn restore_indexes(&mut self, sim: &Simulation) {
         self.sync_access_tracking(sim);
         let map = sim.map();
+        self.routes.restore_distances(&map, self.access_changes.revision);
         let mut waste = sim.write::<WasteBook>();
         for (&site, depot) in &self.depots {
             if !depot.has_access() {

@@ -1,4 +1,3 @@
-use super::super::access::DriveSearch;
 use super::*;
 use std::collections::VecDeque;
 
@@ -144,6 +143,26 @@ impl RouteWork {
                     .is_none_or(|proof| search.revision != revision || proof.valid_on(map))
         })
     }
+
+    pub(super) fn restore_distances(&mut self, map: &Map, revision: u64) {
+        for search in self
+            .departures
+            .values_mut()
+            .filter(|search| search.revision == revision)
+        {
+            if let Some((_, proof)) = &mut search.pending {
+                proof.search.restore_distance(map);
+            }
+        }
+        if let Some(proof) = self
+            .attribution
+            .as_mut()
+            .filter(|search| search.revision == revision)
+            .and_then(|search| search.proof.as_mut())
+        {
+            proof.search.restore_distance(map);
+        }
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -260,8 +279,8 @@ impl RoundTrip {
         if self.going.is_none() {
             work.charge(1)?;
             let from = self.search.departure();
-            let (ms, reversed) = self.search.advance(map, work)?;
-            let going = finish_leg(map, from, to, ms, reversed).ok_or(AccessError::NoReturnLoop)?;
+            let route = self.search.advance_measured(map, work)?;
+            let going = finish_leg(from, to, route)?;
             if going.1 > radius {
                 return Err(AccessError::NoReturnLoop);
             }
@@ -273,9 +292,8 @@ impl RoundTrip {
         }
 
         work.charge(1)?;
-        let (ms, reversed) = self.search.advance(map, work)?;
-        let (ticks, _, returning) =
-            finish_leg(map, to, back, ms, reversed).ok_or(AccessError::NoReturnLoop)?;
+        let route = self.search.advance_measured(map, work)?;
+        let (ticks, _, returning) = finish_leg(to, back, route)?;
         Ok((self.going.take().unwrap(), (ticks, returning)))
     }
 
