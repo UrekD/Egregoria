@@ -6,18 +6,21 @@ use geom::{vec2, OBB};
 use prototypes::{
     try_prototype, GameTime, GoodsCompanyID, GoodsCompanyPrototype, Money, Tick, TICKS_PER_MINUTE,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use simulation::economy::population::PopulationScale;
 use simulation::economy::ZoneDemand;
 use simulation::map::{
-    BuildingKind, LanePatternBuilder, LotLayout, MapProject, ProjectKind, ZoneKind,
+    BuildingKind, IntersectionID, LanePatternBuilder, LotLayout, MapProject, ProjectKind, ZoneKind,
 };
 use simulation::map_dynamic::BuildingInfos;
+use simulation::transportation::junction_work::{self, JunctionWork};
 use simulation::transportation::Location;
 use simulation::world_command::{CommandOutcomes, WorldCommand};
 use simulation::{HumanEnt, MapPreset, Simulation, SimulationOptions, SlotId, SnapshotRevision};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -26,6 +29,85 @@ pub struct PerfCase {
     pub warmup_ticks: u64,
     pub measured_ticks: u64,
     pub workers: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BenchmarkArm {
+    #[default]
+    ZeroTram,
+    ControlBus,
+    Tram,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TramArm {
+    pub arm: BenchmarkArm,
+    pub corridor_spec: Vec<geom::Vec3>,
+    pub fleet: u8,
+    pub junctions: Vec<IntersectionID>,
+    pub tape: Vec<Vec<WorldCommand>>,
+}
+
+#[derive(Default, Serialize)]
+pub struct TramArmReport {
+    arm: BenchmarkArm,
+    corridor_spec: Vec<geom::Vec3>,
+    fleet: u8,
+    junctions: Vec<IntersectionID>,
+    tape_digests: Vec<String>,
+}
+
+/// Apply ordered setup batches to the city shared by all arms of the benchmark.
+pub fn configure_tram_arm(sim: &mut Simulation, config: &TramArm) -> Result<TramArmReport, String> {
+    run_tram_arm(config.arm, || {
+        if config.arm != BenchmarkArm::ZeroTram
+            && (config.corridor_spec.len() < 2 || config.fleet == 0 || config.junctions.is_empty()
+                || config.corridor_spec.iter().any(|position| !position.is_finite()))
+        {
+            return Err("matched transit arms require a corridor, fleet and measured junctions".into());
+        }
+        let mut tape_digests = Vec::new();
+        for batch in &config.tape {
+            let bytes = serde_json::to_vec(batch).map_err(|error| error.to_string())?;
+            tape_digests.push(sha256(bytes.as_slice())?);
+            sim.apply_commands(batch.iter());
+            let outcomes = sim.read::<CommandOutcomes>();
+            for index in 0..batch.len() {
+                if !outcomes.accepted.contains(&index)
+                    || !outcomes.rejections_for(index).is_empty()
+                    || outcomes.link_outcomes(index).iter().any(|(_, outcome)| outcome.is_err())
+                {
+                    return Err(format!("benchmark arm command {index} was refused: {:?}", outcomes.rejections_for(index)));
+                }
+            }
+        }
+        let map = sim.map();
+        if config.junctions.iter().any(|&id| map.get(id).is_none()) {
+            return Err("benchmark arm references a missing measured junction".into());
+        }
+        if map.lanes().values().any(|lane| lane.kind.is_tram()) != (config.arm == BenchmarkArm::Tram) {
+            return Err("benchmark arm does not match the city's tram tracks".into());
+        }
+        Ok(TramArmReport {
+            arm: config.arm,
+            corridor_spec: config.corridor_spec.clone(),
+            fleet: config.fleet,
+            junctions: config.junctions.clone(),
+            tape_digests,
+        })
+    })
+}
+
+fn run_tram_arm<T>(arm: BenchmarkArm, run: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    if arm == BenchmarkArm::Tram {
+        #[cfg(feature = "tram-benchmark")]
+        return simulation::map_dynamic::transit::with_tram_benchmark(run);
+        #[cfg(not(feature = "tram-benchmark"))]
+        return Err("tram arm requires the tram-benchmark feature".into());
+    }
+    run()
 }
 
 /// Set up the Paris commute in a fresh context using `perf::OPTIONS` and record
@@ -45,6 +127,7 @@ fn run_paris(ctx: &mut ScenarioCtx, case: PerfCase) -> Result<MeasuredWindow, St
         false,
         false,
         None,
+        &[],
     )
 }
 
@@ -89,6 +172,32 @@ pub fn bench_slot_with_fire_profile(
     workers: usize,
     background_fire: bool,
 ) -> Result<BenchmarkReport, String> {
+    bench_slot_with_tram_arm(root, id, warmup_ticks, measured_ticks, workers, background_fire, &TramArm::default())
+}
+
+pub fn bench_slot_with_tram_arm(
+    root: &Path,
+    id: &SlotId,
+    warmup_ticks: u64,
+    measured_ticks: u64,
+    workers: usize,
+    background_fire: bool,
+    config: &TramArm,
+) -> Result<BenchmarkReport, String> {
+    run_tram_arm(config.arm, || {
+        run_slot(root, id, warmup_ticks, measured_ticks, workers, background_fire, config)
+    })
+}
+
+fn run_slot(
+    root: &Path,
+    id: &SlotId,
+    warmup_ticks: u64,
+    measured_ticks: u64,
+    workers: usize,
+    background_fire: bool,
+    config: &TramArm,
+) -> Result<BenchmarkReport, String> {
     validate_workers(workers)?;
     validate_window(measured_ticks)?;
     // Resolve paths before initialization changes the current working directory.
@@ -101,9 +210,15 @@ pub fn bench_slot_with_fire_profile(
         configure_background_fire(&mut sim)?;
     }
     let load_ms = milliseconds(start.elapsed());
+    let paths = simulation::slot_paths(&root, id).map_err(|error| error.to_string())?;
+    let slot_digest = match std::fs::File::open(&paths.zip) {
+        Ok(file) => Some(sha256(file)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && config.arm == BenchmarkArm::ZeroTram => None,
+        Err(error) => return Err(format!("{}: {error}", paths.zip.display())),
+    };
+    let arm = configure_tram_arm(&mut sim, config)?;
     let opening = crate::runner::ParkingOpening::capture(&sim);
     let slot_revision = if opening.is_some() {
-        let paths = simulation::slot_paths(&root, id).map_err(|error| error.to_string())?;
         let header =
             Simulation::read_slot_snapshot_header(&paths.zip, simulation::SnapshotKind::Zip)
                 .map_err(|error| error.to_string())?;
@@ -128,6 +243,7 @@ pub fn bench_slot_with_fire_profile(
         false,
         id.as_str() == "lesce_osm",
         opening.zip(slot_revision),
+        &config.junctions,
     )?;
 
     let start = Instant::now();
@@ -147,8 +263,9 @@ pub fn bench_slot_with_fire_profile(
             workers,
             load_ms,
             save_encode_ms,
+            slot_digest,
         },
-        window,
+        MeasuredWindow { arm, ..window },
     )
 }
 
@@ -261,6 +378,10 @@ struct MeasuredWindow {
     peak_agents: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     peak_active_vehicles: Option<usize>,
+    rss_after_warmup_kib: Option<u64>,
+    junction_work: Option<JunctionWork>,
+    #[serde(flatten)]
+    arm: TramArmReport,
 }
 
 fn measure_windows(
@@ -271,6 +392,7 @@ fn measure_windows(
     track_traffic: bool,
     track_parking_work: bool,
     opening: Option<(crate::runner::ParkingOpening, u128)>,
+    work_junctions: &[IntersectionID],
 ) -> Result<MeasuredWindow, String> {
     let start_tick = ctx.sim.get_tick();
     if start_tick
@@ -285,6 +407,7 @@ fn measure_windows(
     ctx.run_ticks_observed(warmup_ticks, |sim| {
         peak_agents = peak_agents.max(sim.world().humans.len())
     });
+    let rss_after_warmup_kib = memory_kib("VmRSS");
     sample_workload(ctx, "warmup", expected_agents)?;
     if let Some((opening, revision)) = opening {
         let world = ctx.sim.world_mut_unchecked();
@@ -307,6 +430,7 @@ fn measure_windows(
     let mut parking_work =
         track_parking_work.then(|| crate::runner::ParkingWorkload::new(&ctx.sim));
     ctx.enable_perf_timings();
+    junction_work::begin(work_junctions);
     let start = Instant::now();
     let completed_steps = ctx.run_ticks_observed(measured_ticks, |sim| {
         peak_agents = peak_agents.max(sim.world().humans.len());
@@ -318,6 +442,7 @@ fn measure_windows(
         }
     });
     let measured_wall_seconds = start.elapsed().as_secs_f64();
+    let junction_work = junction_work::finish();
     sample_workload(ctx, "measured", expected_agents)?;
     if let Some(workload) = parking_work {
         ctx.samples
@@ -331,6 +456,9 @@ fn measure_windows(
         measured_wall_seconds,
         peak_agents,
         peak_active_vehicles,
+        rss_after_warmup_kib,
+        junction_work,
+        arm: TramArmReport::default(),
     })
 }
 
@@ -462,6 +590,24 @@ pub fn benchmark_layout_with_scale(
     layout: PerfLayout,
     scale: PopulationScale,
 ) -> Result<BenchmarkReport, String> {
+    benchmark_layout_with_tram_arm(case, layout, scale, &TramArm::default())
+}
+
+pub fn benchmark_layout_with_tram_arm(
+    case: PerfCase,
+    layout: PerfLayout,
+    scale: PopulationScale,
+    config: &TramArm,
+) -> Result<BenchmarkReport, String> {
+    run_tram_arm(config.arm, || run_layout(case, layout, scale, config))
+}
+
+fn run_layout(
+    case: PerfCase,
+    layout: PerfLayout,
+    scale: PopulationScale,
+    config: &TramArm,
+) -> Result<BenchmarkReport, String> {
     validate_case(case)?;
     if case.agents > MAX_LAYOUT_AGENTS {
         return Err(format!("--agents must be at most {MAX_LAYOUT_AGENTS}"));
@@ -474,6 +620,7 @@ pub fn benchmark_layout_with_scale(
         ..perf::OPTIONS
     });
     setup_grid(&mut ctx, fixture.grid_side, case.agents)?;
+    let arm = configure_tram_arm(&mut ctx.sim, config)?;
     let window = measure_windows(
         &mut ctx,
         case.warmup_ticks,
@@ -482,11 +629,12 @@ pub fn benchmark_layout_with_scale(
         true,
         false,
         None,
+        &config.junctions,
     )?;
     if fixture.activity_floors_checked {
         validate_activity(&ctx.samples, &fixture, window.peak_active_vehicles.unwrap())?;
     }
-    report(ctx, Workload::Grid { case, fixture }, window)
+    report(ctx, Workload::Grid { case, fixture }, MeasuredWindow { arm, ..window })
 }
 
 fn setup_grid(ctx: &mut ScenarioCtx, side: usize, agents: usize) -> Result<(), String> {
@@ -683,6 +831,8 @@ enum Workload {
         workers: usize,
         load_ms: f64,
         save_encode_ms: f64,
+        #[serde(skip)]
+        slot_digest: Option<String>,
     },
 }
 
@@ -693,6 +843,12 @@ pub struct BenchmarkReport {
     human_entity_bytes: usize,
     simulation_options: SimulationOptions,
     lot_layout: LotLayout,
+    generator_version: Option<u32>,
+    seed: u64,
+    slot_digest: Option<String>,
+    peak_rss_kib: Option<u64>,
+    work_units: Option<f64>,
+    capped_query_rate: Option<f64>,
     initial_agents: usize,
     actual_agents: usize,
     persons_per_agent: u16,
@@ -727,6 +883,18 @@ fn report(
         .map_err(|_| "missing benchmark samples")?;
     let tick_duration_ticks_per_sec = measured.ticks_per_sec;
     let scale = ctx.sim.population_scale();
+    let simulation_options = *ctx.sim.read::<SimulationOptions>();
+    let generator_version = match &workload {
+        Workload::Grid { fixture, .. } => Some(fixture.workload_revision),
+        Workload::Paris { .. } | Workload::Slot { .. } => None,
+    };
+    let slot_digest = match &workload {
+        Workload::Slot { slot_digest, .. } => slot_digest.clone(),
+        _ => None,
+    };
+    let work_units = window.junction_work.map(|work| work.units() as f64 / window.completed_steps as f64);
+    let capped_query_rate = window.junction_work.filter(|work| work.queries != 0)
+        .map(|work| work.capped_queries as f64 / work.queries as f64);
     let employed = ctx
         .sim
         .world()
@@ -741,7 +909,13 @@ fn report(
     };
     Ok(BenchmarkReport {
         workload,
-        simulation_options: *ctx.sim.read::<SimulationOptions>(),
+        simulation_options,
+        generator_version,
+        seed: simulation_options.seed,
+        slot_digest,
+        peak_rss_kib: memory_kib("VmHWM"),
+        work_units,
+        capped_query_rate,
         lot_layout: ctx.sim.map().lot_layout(),
         initial_agents: setup.humans,
         actual_agents: measured.humans,
@@ -772,6 +946,43 @@ fn milliseconds(duration: std::time::Duration) -> f64 {
     duration.as_secs_f64() * 1_000.0
 }
 
+fn memory_kib(_field: &str) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        status.lines().find_map(|line| {
+            let (field, value) = line.split_once(':')?;
+            if field == _field {
+                value.split_whitespace().next()?.parse().ok()
+            } else {
+                None
+            }
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
+fn sha256(mut input: impl Read) -> Result<String, String> {
+    let mut child = Command::new("sha256sum")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("start sha256sum: {error}"))?;
+    let mut stdin = child.stdin.take().ok_or("missing sha256sum input")?;
+    let written = std::io::copy(&mut input, &mut stdin);
+    drop(stdin);
+    let output = child.wait_with_output().map_err(|error| error.to_string())?;
+    written.map_err(|error| error.to_string())?;
+    let digest = String::from_utf8_lossy(&output.stdout)
+        .split_whitespace().next().unwrap_or_default().to_owned();
+    if output.status.success() && digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Ok(digest)
+    } else {
+        Err("sha256sum failed to record the benchmark input".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -799,7 +1010,7 @@ mod tests {
         let mut ctx = ScenarioCtx::new(smoke::OPTIONS);
         ctx.run_ticks(3);
         let setup_tick = ctx.sim.get_tick();
-        let window = measure_windows(&mut ctx, 2, 1, None, false, false, None).unwrap();
+        let window = measure_windows(&mut ctx, 2, 1, None, false, false, None, &[]).unwrap();
         let case = PerfCase {
             agents: 1,
             warmup_ticks: 2,
@@ -809,6 +1020,16 @@ mod tests {
         let report =
             serde_json::to_value(report(ctx, Workload::Paris { case }, window).unwrap()).unwrap();
         assert_eq!(report["benchmark"], "perf_scale");
+        assert_eq!(report["arm"], "zero-tram");
+        assert!(report.get("work_units").is_some());
+        assert!(report.get("slot_digest").is_some());
+        #[cfg(feature = "junction-work")]
+        assert!(report["work_units"].as_f64().unwrap() >= 0.0);
+        #[cfg(target_os = "linux")]
+        {
+            assert!(report["rss_after_warmup_kib"].as_u64().unwrap() > 0);
+            assert!(report["peak_rss_kib"].as_u64().unwrap() > 0);
+        }
         assert_eq!(report["agents"], 1);
         assert_eq!(report["setup"]["tick"], setup_tick);
         assert_eq!(report["warmup"]["tick"], setup_tick + 2);
@@ -827,6 +1048,33 @@ mod tests {
     }
 
     #[test]
+    fn scale_m0_staged_slot_records_its_digest_and_tape() {
+        let ctx = ScenarioCtx::new(smoke::OPTIONS);
+        let root = std::env::temp_dir().join(format!("tram-benchmark-slot-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let slot = SlotId::new("bench-arm").unwrap();
+        let result = (|| {
+            ctx.sim.save_to_slot(&root, &slot, SnapshotRevision::new(1)).unwrap();
+            let path = simulation::slot_paths(&root, &slot).unwrap().zip;
+            let expected = Command::new("sha256sum").arg(path).output().unwrap();
+            assert!(expected.status.success());
+            let expected = std::str::from_utf8(&expected.stdout).unwrap().split_whitespace().next().unwrap();
+            let config = TramArm {
+                tape: vec![vec![WorldCommand::SetGameTime(GameTime::new(Tick(100)))]],
+                ..TramArm::default()
+            };
+            let report = bench_slot_with_tram_arm(&root, &slot, 0, 1, 1, false, &config)?;
+            let report = serde_json::to_value(report).unwrap();
+            assert_eq!(report["slot_digest"], expected);
+            assert_eq!(report["arm"], "zero-tram");
+            assert_eq!(report["tape_digests"].as_array().unwrap().len(), 1);
+            Ok::<_, String>(())
+        })();
+        std::fs::remove_dir_all(&root).unwrap();
+        result.unwrap();
+    }
+
+    #[test]
     fn scale_m0_reports_options_and_peak_agents() {
         let mut ctx = ScenarioCtx::new(SimulationOptions {
             persons_per_agent: 4,
@@ -834,7 +1082,7 @@ mod tests {
         });
         grid_city(&mut ctx, vec2(700.0, 700.0), 2, 2, 160.0);
         setup_houses(&mut ctx, 4).unwrap();
-        let window = measure_windows(&mut ctx, 1, 1, None, false, false, None).unwrap();
+        let window = measure_windows(&mut ctx, 1, 1, None, false, false, None, &[]).unwrap();
         let case = PerfCase {
             agents: 4,
             warmup_ticks: 1,

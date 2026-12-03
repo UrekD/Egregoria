@@ -3,6 +3,10 @@ name = "scenarios"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+junction-work = ["simulation/junction-work"]
+tram-benchmark = ["simulation/tram-benchmark"]
+
 [dependencies]
 geom = { path = "../geom" }
 prototypes = { path = "../prototypes" }
