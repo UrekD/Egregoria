@@ -265,7 +265,10 @@ pub(crate) fn check_new_rail_sweeps(
         let scale = |p: Vec3| p.xy().z(p.z * clearance / 3.0);
         Segment3::new(scale(segment.src), scale(segment.dst))
     };
-    for id in map.configured_junctions() {
+    let minis = map
+        .runtime_mini_candidates(bounds.expand(clearance), budget.road_work_remaining())
+        .map_err(|_| Rejection::RoadWorkLimit)?;
+    for id in map.configured_junctions().chain(minis) {
         budget.spend_road_work(1)?;
         let junction = &map.intersections()[id];
         if !bounds

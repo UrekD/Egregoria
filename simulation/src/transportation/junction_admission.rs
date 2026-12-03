@@ -8,10 +8,11 @@ use crate::transportation::{
 };
 use crate::world_command::bounded_command_vec;
 use crate::{HumanID, VehicleID, World};
-use geom::{Segment3, Vec2, Vec3};
+use geom::{Segment3, Vec2, Vec3, AABB};
 use prototypes::{game_secs_to_ticks, DELTA};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 const MAX_LOCAL_OWNERS: usize = 256;
 // Include sidewalk traffic in the discovery budget, separate from the
@@ -44,7 +45,7 @@ pub(crate) struct MovingOwner {
     pub half_extent: f32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 struct Crossing {
     turn: TurnID,
     backwards: bool,
@@ -94,6 +95,7 @@ pub(crate) struct JunctionAdmission {
     waiting_owners: BTreeMap<IntersectionID, BTreeSet<EntryOwner>>,
     crossings: BTreeMap<EntryOwner, Crossing>,
     crossing_owners: BTreeMap<IntersectionID, BTreeSet<EntryOwner>>,
+    mini: MiniAdmission,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -148,6 +150,7 @@ impl JunctionAdmission {
         self.waiting_owners.clear();
         self.crossings.clear();
         self.crossing_owners.clear();
+        self.mini = MiniAdmission::default();
     }
 
     fn insert_crossing(&mut self, owner: EntryOwner, crossing: Crossing) {
@@ -183,8 +186,11 @@ impl JunctionAdmission {
     /// How many ticks `vehicle` has been eligible to enter its junction at `tick`, by the
     /// wait clock the world saves; zero for a vehicle that has none.
     pub(crate) fn vehicle_wait(&self, vehicle: VehicleID, tick: u64) -> u64 {
-        self.waiting
-            .get(&EntryOwner::Vehicle(vehicle))
+        let owner = EntryOwner::Vehicle(vehicle);
+        self.mini
+            .waiting
+            .get(&owner)
+            .or_else(|| self.waiting.get(&owner))
             .map_or(0, |clock| tick.saturating_sub(clock.eligible_since))
     }
 
@@ -202,7 +208,8 @@ impl JunctionAdmission {
     }
 
     pub(crate) fn crossing_turn(&self, turn: TurnID) -> bool {
-        self.crossing_owners
+        self.mini.claims_at(turn.parent).any(|claim| claim.crossing.turn == turn)
+            || self.crossing_owners
             .get(&turn.parent)
             .is_some_and(|owners| {
                 owners
@@ -252,10 +259,15 @@ impl JunctionAdmission {
 
     pub(crate) fn junction_crossing_count(&self, junction: IntersectionID) -> usize {
         self.crossing_owners.get(&junction).map_or(0, BTreeSet::len)
+            + self
+                .mini
+                .by_junction
+                .get(&junction)
+                .map_or(0, BTreeSet::len)
     }
 
     pub(crate) fn crossing_count(&self) -> usize {
-        self.crossings.len()
+        self.crossings.len() + self.mini.claims.len()
     }
 
     pub(crate) fn restore_migrated_crossing(
@@ -321,6 +333,7 @@ fn crossing_valid(map: &Map, crossing: Crossing) -> bool {
     (!crossing.backwards || crossing.turn.bidirectional)
         && map.allows_turn(crossing.turn)
         && configured(map, crossing.turn.parent).is_some()
+        && !map.has_mini(crossing.turn.parent)
 }
 
 fn actor_on_grid<'a>(
@@ -645,6 +658,7 @@ pub(crate) struct JunctionFrame {
     grants: BTreeMap<EntryOwner, Crossing>,
     denied: BTreeMap<EntryOwner, HoldReason>,
     recoveries: BTreeMap<EntryOwner, IntersectionID>,
+    mini: MiniFrame,
 }
 
 pub(crate) fn configured(map: &Map, junction: IntersectionID) -> Option<LightPolicy> {
@@ -766,6 +780,9 @@ impl JunctionFrame {
         outbound_fire: &impl Fn(VehicleID) -> bool,
     ) -> Self {
         let mut frame = Self::default();
+        if map.has_mini_roundabouts() {
+            frame.prepare_minis(world, map, grid, &mut state.mini, tick);
+        }
         let mut waiting = BTreeMap::new();
         let mut retained = BTreeMap::new();
         let mut deferred = BTreeSet::new();
@@ -1185,6 +1202,28 @@ impl JunctionFrame {
         }
         if !boundary.bounded {
             return Err(HoldReason::Conflict);
+        }
+        if map.has_mini(boundary.crossing.turn.parent) {
+            if state.mini.claims.get(&owner).is_some_and(|claim| {
+                self.mini.valid_claims.contains(&owner)
+                    && claim.crossing == boundary.crossing
+                    && claim.phase == MiniPhase::Entry
+            }) {
+                return Ok(());
+            }
+            let Some(claim) = self.mini.grants.remove(&owner) else {
+                return Err(self
+                    .denied
+                    .get(&owner)
+                    .copied()
+                    .unwrap_or(HoldReason::Conflict));
+            };
+            if claim.crossing != boundary.crossing || state.mini.claims.contains_key(&owner) {
+                return Err(HoldReason::Conflict);
+            }
+            state.mini.waiting.remove(&owner);
+            state.mini.insert(claim);
+            return Ok(());
         }
         if on_initial_approach && state.crossings.get(&owner) == Some(&boundary.crossing) {
             return Ok(());
@@ -1883,5 +1922,1125 @@ impl JunctionAdmission {
         };
         self.insert_crossing(owner, crossing);
         self.seed_vehicle_wait(vehicle, turn, tick);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+enum MiniPhase {
+    Entry,
+    Merge,
+    Circulating,
+    LeavingTurn,
+    Crosswalk,
+    Exit,
+    Recovery,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct MiniClaim {
+    owner: EntryOwner,
+    crossing: Crossing,
+    phase: MiniPhase,
+    geometry: u64,
+    receiving: Option<[f32; 2]>,
+    granted_at: u64,
+    eligible_since: u64,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct MiniContinuation {
+    pub(crate) owner: EntryOwner,
+    claim: Option<MiniClaim>,
+    wait: Option<WaitClock>,
+}
+
+#[derive(Clone, Default)]
+struct MiniAdmission {
+    claims: BTreeMap<EntryOwner, MiniClaim>,
+    by_junction: BTreeMap<IntersectionID, BTreeSet<EntryOwner>>,
+    by_exit: BTreeMap<LaneID, BTreeSet<EntryOwner>>,
+    waiting: BTreeMap<EntryOwner, WaitClock>,
+    work: MiniWork,
+    geometry: MiniSweepCache,
+}
+
+impl MiniAdmission {
+    fn insert(&mut self, claim: MiniClaim) {
+        self.by_junction
+            .entry(claim.crossing.turn.parent)
+            .or_default()
+            .insert(claim.owner);
+        if claim.receiving.is_some() {
+            self.by_exit
+                .entry(claim.crossing.to_lane())
+                .or_default()
+                .insert(claim.owner);
+        }
+        self.claims.insert(claim.owner, claim);
+    }
+
+    fn claims_at(&self, junction: IntersectionID) -> impl Iterator<Item = &MiniClaim> {
+        self.by_junction
+            .get(&junction)
+            .into_iter()
+            .flatten()
+            .map(|owner| &self.claims[owner])
+    }
+}
+
+#[derive(Clone, Default)]
+struct MiniSweepCache {
+    revision: Option<(u64, (u64, u64))>,
+    sweeps: BTreeMap<(Crossing, u32, bool), Arc<MiniSweep>>,
+}
+
+impl MiniSweepCache {
+    fn begin(&mut self, map: &Map, active: &BTreeSet<IntersectionID>) {
+        let revision = (map.identity(), map.directed_route_revision());
+        if self.revision.replace(revision) != Some(revision) {
+            self.sweeps.clear();
+        } else {
+            self.sweeps
+                .retain(|(crossing, _, _), _| active.contains(&crossing.turn.parent));
+        }
+    }
+
+    fn sweep(
+        &mut self,
+        map: &Map,
+        crossing: Crossing,
+        mover: MovingOwner,
+    ) -> Option<Arc<MiniSweep>> {
+        use std::collections::btree_map::Entry;
+        let key = (
+            crossing,
+            mover.half_extent.to_bits(),
+            matches!(mover.owner, EntryOwner::Vehicle(_)),
+        );
+        match self.sweeps.entry(key) {
+            Entry::Occupied(entry) => Some(Arc::clone(entry.get())),
+            Entry::Vacant(entry) => Some(Arc::clone(
+                entry.insert(Arc::new(MiniSweep::new(map, crossing, mover)?)),
+            )),
+        }
+    }
+}
+
+/// A sweep uses the body axes along fitted segments and the receiving storage.
+/// Extending every segment also covers the swing at polyline vertices.
+struct MiniSweep {
+    axes: Vec<Segment3>,
+    radius: f32,
+    geometry: u64,
+    receiving: Option<[f32; 2]>,
+    turn_axes: usize,
+}
+
+impl MiniSweep {
+    fn new(map: &Map, crossing: Crossing, mover: MovingOwner) -> Option<Self> {
+        let junction = map.get(crossing.turn.parent)?;
+        let ring = junction
+            .roundabout_geometry()
+            .filter(|ring| ring.is_mini())?;
+        let turn = junction.raw_turn(crossing.turn)?;
+        if !map.allows_turn(crossing.turn) || crossing.backwards && !crossing.turn.bidirectional {
+            return None;
+        }
+        let radius = match (mover.owner, turn.kind) {
+            (EntryOwner::Vehicle(_), TurnKind::Driving) => VEHICLE_BODY_RADIUS,
+            (EntryOwner::Human(_), TurnKind::Crosswalk) => mover.half_extent,
+            _ => return None,
+        };
+        let [from, to] = [map.get(crossing.from_lane())?, map.get(crossing.to_lane())?];
+        if turn.points.len() > MAX_PATH_POINTS
+            || from.points.len() > MAX_PATH_POINTS
+            || to.points.len() > MAX_PATH_POINTS
+        {
+            return None;
+        }
+        let extension = mover.half_extent - radius;
+        let mut axes = Vec::new();
+        for segment in turn.points.segments() {
+            let dir = segment.vec().try_normalize()?;
+            axes.push(Segment3::new(
+                segment.src - dir * extension,
+                segment.dst + dir * extension,
+            ));
+        }
+        let turn_axes = axes.len();
+        let mut geometry = Vec::new();
+        geometry.extend_from_slice(&ring.radius.to_le_bytes());
+        let receiving = if matches!(mover.owner, EntryOwner::Vehicle(_)) {
+            let fitted = ring.mini_movement(turn)?;
+            let needed = mover.half_extent * 2.0 + GAP;
+            if needed > fitted.receiving[1] || needed > to.points.length() {
+                return None;
+            }
+            let mut remaining = needed;
+            for segment in to.points.segments() {
+                let length = segment.vec().mag();
+                let dir = segment.vec().try_normalize()?;
+                axes.push(Segment3::new(
+                    segment.src,
+                    segment.src + dir * remaining.min(length),
+                ));
+                remaining -= length;
+                if remaining <= 0.0 {
+                    break;
+                }
+            }
+            Some([0.0, needed])
+        } else {
+            None
+        };
+        for axis in &axes {
+            for p in [axis.src, axis.dst] {
+                if !p.is_finite() {
+                    return None;
+                }
+                for v in [p.x, p.y, p.z] {
+                    geometry.extend_from_slice(&(v + 0.0).to_le_bytes());
+                }
+            }
+        }
+        Some(Self {
+            axes,
+            radius,
+            geometry: common::hash_u64(geometry),
+            receiving,
+            turn_axes,
+        })
+    }
+
+    fn matches(&self, claim: MiniClaim) -> bool {
+        self.geometry == claim.geometry && self.receiving == claim.receiving
+    }
+
+    fn conflicts(&self, other: &Self, work: &mut usize) -> bool {
+        sweep_conflicts(
+            self.axes.iter().copied(),
+            || other.axes.iter().copied(),
+            (self.radius + other.radius + GAP).powi(2),
+            work,
+        )
+    }
+
+    fn hits_body(&self, body: MiniBody, receiving_only: bool, work: &mut usize) -> bool {
+        let start = if receiving_only { self.turn_axes } else { 0 };
+        sweep_conflicts(
+            self.axes[start..].iter().copied(),
+            || std::iter::once(body.axis),
+            (self.radius + body.radius + GAP).powi(2),
+            work,
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MiniBody {
+    owner: Option<EntryOwner>,
+    axis: Segment3,
+    radius: f32,
+}
+
+impl MiniBody {
+    fn new(owner: Option<EntryOwner>, position: Vec3, dir: Vec3, half: f32, radius: f32) -> Self {
+        let axis = dir
+            .try_normalize_to((half - radius).max(0.0))
+            .unwrap_or(Vec3::ZERO);
+        Self {
+            owner,
+            axis: Segment3::new(position - axis, position + axis),
+            radius,
+        }
+    }
+
+    fn actor(actor: &Actor<'_>) -> Self {
+        let radius = match actor.owner.owner {
+            EntryOwner::Vehicle(_) => VEHICLE_BODY_RADIUS,
+            EntryOwner::Human(_) => actor.owner.half_extent,
+        };
+        Self::new(
+            Some(actor.owner.owner),
+            actor.position,
+            actor.direction,
+            actor.owner.half_extent,
+            radius,
+        )
+    }
+}
+
+#[derive(Default)]
+struct MiniFrame {
+    grants: BTreeMap<EntryOwner, MiniClaim>,
+    areas: BTreeMap<IntersectionID, MiniArea>,
+    continuing: BTreeMap<EntryOwner, Vec<MiniBody>>,
+    valid_claims: BTreeSet<EntryOwner>,
+    work: MiniWork,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct MiniWork {
+    pub(crate) active: usize,
+    pub(crate) candidates: usize,
+    pub(crate) segment_checks: usize,
+    pub(crate) deferred: usize,
+}
+
+#[derive(Default)]
+struct MiniArea {
+    bodies: Vec<MiniBody>,
+    complete: bool,
+}
+
+struct MiniRequest {
+    claim: MiniClaim,
+    sweep: Arc<MiniSweep>,
+    distance: f32,
+    ready: bool,
+}
+
+fn sample_mini_bodies(
+    world: &World,
+    grid: &TransportGrid,
+    bounds: AABB,
+    work: &mut MiniWork,
+) -> MiniArea {
+    let mut area = MiniArea {
+        bodies: Vec::new(),
+        complete: true,
+    };
+    for (count, (handle, _)) in grid.query(bounds.ll, bounds.ur).enumerate() {
+        work.candidates += 1;
+        if count == MAX_ROUNDABOUT_CANDIDATES {
+            area.complete = false;
+            break;
+        }
+        let Some((pos, obj)) = grid.get(handle) else {
+            area.complete = false;
+            continue;
+        };
+        if !bounds.contains(pos) {
+            continue;
+        }
+        let owner = match grid.collider_owner(world, handle) {
+            ColliderOwnerLookup::Owned(TraversalOwner::Vehicle(id)) => {
+                Some(EntryOwner::Vehicle(id))
+            }
+            ColliderOwnerLookup::Owned(TraversalOwner::Human(id)) => Some(EntryOwner::Human(id)),
+            _ => {
+                area.complete = false;
+                None
+            }
+        };
+        let actor = owner.and_then(|owner| Actor::get(world, owner));
+        let body = actor.as_ref().map(MiniBody::actor).unwrap_or_else(|| {
+            MiniBody::new(
+                owner,
+                pos.z(obj.height),
+                obj.dir.z0(),
+                obj.radius,
+                obj.radius,
+            )
+        });
+        area.bodies.push(body);
+    }
+    area
+}
+
+fn mini_phase(map: &Map, crossing: Crossing, actor: &Actor<'_>) -> Option<MiniPhase> {
+    let turn = map.get(crossing.turn.parent)?.raw_turn(crossing.turn)?;
+    let position = actor.position;
+    let body = MiniBody::actor(actor);
+    let touches = turn
+        .points
+        .segments()
+        .any(|segment| segments_close(segment, body.axis, (body.radius + GAP).powi(2)));
+    let current = actor
+        .itinerary
+        .get_travers()
+        .copied()
+        .and_then(Crossing::from_traversal);
+    if actor.itinerary.is_pedestrian_egress() && current == Some(crossing) && touches {
+        return Some(MiniPhase::Recovery);
+    }
+    if current == Some(crossing)
+        && (touches
+            || turn.points.project_dist2(position) <= (actor.owner.half_extent + GAP).powi(2))
+    {
+        let ring = map.get(crossing.turn.parent)?.roundabout_geometry()?;
+        let Some(movement) = ring.mini_movement(turn) else {
+            return Some(MiniPhase::Crosswalk);
+        };
+        let progress = turn.points.length_at_proj(turn.points.project(position));
+        return Some(if progress < movement.merge_at {
+            MiniPhase::Merge
+        } else if progress < movement.exit_at {
+            MiniPhase::Circulating
+        } else {
+            MiniPhase::LeavingTurn
+        });
+    }
+    let entry = if crossing.backwards {
+        turn.points.last()
+    } else {
+        turn.points.first()
+    };
+    if position.is_close(entry, actor.owner.half_extent + GAP)
+        && actor.boundary(map).is_some_and(|boundary| {
+            boundary.crossing == crossing
+                && boundary.valid
+                && boundary.distance <= HOLD_TOLERANCE
+                && at_directed_approach(map, crossing, actor)
+        })
+    {
+        return Some(MiniPhase::Entry);
+    }
+    // A changed itinerary cannot remove space still occupied by the body.
+    touches.then_some(MiniPhase::Exit)
+}
+
+impl JunctionFrame {
+    fn prepare_minis(
+        &mut self,
+        world: &World,
+        map: &Map,
+        grid: &TransportGrid,
+        state: &mut MiniAdmission,
+        tick: u64,
+    ) {
+        let mut previous = std::mem::take(state);
+        let mut active = grid.active_minis().clone();
+        active.extend(previous.by_junction.keys().copied());
+        state.geometry = std::mem::take(&mut previous.geometry);
+        state.geometry.begin(map, &active);
+
+        let mut reserved = BTreeMap::<EntryOwner, (MiniClaim, Arc<MiniSweep>)>::new();
+        let mut incomplete = BTreeSet::new();
+        for (&owner, &claim) in &previous.claims {
+            let Some(actor) = actor_on_grid(world, grid, owner) else {
+                continue;
+            };
+            let Some(phase) = mini_phase(map, claim.crossing, &actor) else {
+                continue;
+            };
+            let claim = MiniClaim { phase, ..claim };
+            state.insert(claim);
+            if let Some(sweep) = state
+                .geometry
+                .sweep(map, claim.crossing, actor.owner)
+                .filter(|s| s.matches(claim))
+            {
+                self.mini.valid_claims.insert(owner);
+                reserved.insert(owner, (claim, sweep));
+            } else {
+                incomplete.insert(claim.crossing.turn.parent);
+            }
+        }
+
+        // Snapshot all local occupancies before selecting any new grant.
+        let mut requests = Vec::new();
+        let mut remaining = BTreeMap::new();
+        for junction in active {
+            let Some(bounds) = map.mini_runtime_bounds(junction) else {
+                continue;
+            };
+            self.mini.work.active += 1;
+            let bounds = bounds.expand(VEHICLE_LOOKUP_MARGIN);
+            let mut area = sample_mini_bodies(world, grid, bounds, &mut self.mini.work);
+            area.complete &= !incomplete.contains(&junction);
+            if !area.complete {
+                self.mini.work.deferred += 1;
+            }
+            for body in &area.bodies {
+                let actor = body.owner.and_then(|owner| Actor::get(world, owner));
+                let Some(actor) = actor else { continue };
+                let owner = actor.owner.owner;
+                if state.claims.contains_key(&owner) {
+                    continue;
+                }
+                if actor.itinerary.egress_junction(map) == Some(junction)
+                    && actor.itinerary.recovery_path(map, actor.position).is_some()
+                {
+                    if let Some(crossing) = actor
+                        .itinerary
+                        .get_travers()
+                        .copied()
+                        .and_then(Crossing::from_traversal)
+                    {
+                        if let Some(sweep) = state.geometry.sweep(map, crossing, actor.owner) {
+                            let claim = MiniClaim {
+                                owner,
+                                crossing,
+                                phase: MiniPhase::Recovery,
+                                receiving: None,
+                                geometry: sweep.geometry,
+                                granted_at: tick,
+                                eligible_since: tick,
+                            };
+                            // Recovery starts from occupied space and is selected with the same sweeps.
+                            requests.push(MiniRequest {
+                                claim,
+                                sweep,
+                                distance: 0.0,
+                                ready: true,
+                            });
+                        }
+                    }
+                    continue;
+                }
+                let Some(boundary) = actor.boundary(map).filter(|boundary| {
+                    boundary.crossing.turn.parent == junction && boundary.valid && boundary.bounded
+                }) else {
+                    continue;
+                };
+                if !boundary.controlled || !at_directed_approach(map, boundary.crossing, &actor) {
+                    continue;
+                }
+                let Some(sweep) = state.geometry.sweep(map, boundary.crossing, actor.owner) else {
+                    self.denied.insert(owner, HoldReason::InvalidTraversal);
+                    continue;
+                };
+                let claim = MiniClaim {
+                    owner,
+                    crossing: boundary.crossing,
+                    phase: MiniPhase::Entry,
+                    receiving: sweep.receiving,
+                    geometry: sweep.geometry,
+                    granted_at: tick,
+                    eligible_since: tick,
+                };
+                requests.push(MiniRequest {
+                    claim,
+                    sweep,
+                    distance: boundary.distance,
+                    ready: boundary.reached_by(actor.speed.min(crate::map::MINI_SPEED_MPS) * DELTA),
+                });
+            }
+            remaining.insert(junction, MAX_TURN_SEGMENT_PAIRS);
+            self.mini.areas.insert(junction, area);
+        }
+
+        for (&owner, (claim, _)) in &reserved {
+            if self
+                .mini
+                .areas
+                .get(&claim.crossing.turn.parent)
+                .is_some_and(|area| !area.complete)
+            {
+                let Some(actor) = Actor::get(world, owner) else {
+                    continue;
+                };
+                let position = actor.position.xy();
+                let reach = Vec2::splat(actor.owner.half_extent + VEHICLE_LOOKUP_MARGIN);
+                let body_sample = sample_mini_bodies(
+                    world,
+                    grid,
+                    AABB::new_ll_ur(position - reach, position + reach),
+                    &mut self.mini.work,
+                );
+                if body_sample.complete {
+                    self.mini.continuing.insert(owner, body_sample.bodies);
+                }
+            }
+        }
+
+        // One head per directed approach. Requests may age while the controller
+        // holds them, including when a whole clear interval has yet to open.
+        let mut heads = BTreeMap::new();
+        for request in &requests {
+            let claim = request.claim;
+            if claim.phase == MiniPhase::Entry {
+                let head = (ordered_float::OrderedFloat(request.distance), claim.owner);
+                let best = heads
+                    .entry((claim.crossing.turn.parent, claim.crossing.from_lane()))
+                    .or_insert(head);
+                *best = (*best).min(head);
+            }
+        }
+        requests.retain_mut(|request| {
+            let claim = &mut request.claim;
+            if claim.phase == MiniPhase::Recovery {
+                return true;
+            }
+            let junction = claim.crossing.turn.parent;
+            if heads[&(junction, claim.crossing.from_lane())].1 != claim.owner {
+                return false;
+            }
+            let previous_wait = previous.waiting.get(&claim.owner).filter(|wait| {
+                wait.crossing == claim.crossing && wait.seen.saturating_add(1) >= tick
+            });
+            let area = &self.mini.areas[&junction];
+            let work = remaining.get_mut(&junction).unwrap();
+            let exit_full = area.complete
+                && request.sweep.receiving.is_some()
+                && area.bodies.iter().any(|&body| {
+                    body.owner != Some(claim.owner) && request.sweep.hits_body(body, true, work)
+                });
+            let eligible_since = previous_wait.map_or(tick, |wait| {
+                if exit_full {
+                    wait.eligible_since
+                        .saturating_add(tick - wait.seen)
+                        .min(tick)
+                } else {
+                    wait.eligible_since
+                }
+            });
+            state.waiting.insert(
+                claim.owner,
+                WaitClock {
+                    crossing: claim.crossing,
+                    seen: tick,
+                    eligible_since,
+                    stopped_since: None,
+                },
+            );
+            claim.eligible_since = eligible_since;
+            if exit_full {
+                self.denied.insert(claim.owner, HoldReason::ExitFull);
+            }
+            request.ready && !exit_full
+        });
+
+        let mut grants_by_junction = BTreeMap::<IntersectionID, Vec<EntryOwner>>::new();
+        let mut grants_by_lane = BTreeMap::<LaneID, Vec<EntryOwner>>::new();
+        let mut priority_holds = BTreeMap::<IntersectionID, Vec<Arc<MiniSweep>>>::new();
+        requests.sort_unstable_by_key(|request| {
+            let claim = request.claim;
+            (
+                claim.phase == MiniPhase::Entry,
+                claim.eligible_since,
+                claim.owner,
+                claim.crossing.turn,
+            )
+        });
+        for MiniRequest { claim, sweep, .. } in requests {
+            let junction = claim.crossing.turn.parent;
+            let owner = claim.owner;
+            let work = remaining.get_mut(&junction).unwrap();
+            let area = &self.mini.areas[&junction];
+            if *work == 0 || !area.complete {
+                self.denied.insert(owner, HoldReason::Conflict);
+                continue;
+            }
+            if priority_holds
+                .get(&junction)
+                .is_some_and(|older| older.iter().any(|other| sweep.conflicts(other, work)))
+            {
+                self.denied.insert(owner, HoldReason::Conflict);
+                continue;
+            }
+            let lanes = [claim.crossing.from_lane(), claim.crossing.to_lane()];
+            let neighbours = lanes.map(|id| {
+                map.get(id)
+                    .and_then(|lane| map.get(lane.parent)?.other_end(junction))
+            });
+            let local = std::iter::once(junction).chain(neighbours.into_iter().flatten());
+            let mut conflicts = BTreeSet::new();
+            for joint in local {
+                conflicts.extend(state.mini_owners_at(joint));
+                conflicts.extend(
+                    grants_by_junction
+                        .get(&joint)
+                        .into_iter()
+                        .flatten()
+                        .copied(),
+                );
+            }
+            for lane in lanes {
+                conflicts.extend(state.by_exit.get(&lane).into_iter().flatten().copied());
+                conflicts.extend(grants_by_lane.get(&lane).into_iter().flatten().copied());
+            }
+            let blocked = conflicts.into_iter().any(|other| {
+                reserved.get(&other).is_none_or(|(other, other_sweep)| {
+                    shared_receiving(claim, *other) || sweep.conflicts(other_sweep, work)
+                })
+            }) || area
+                .bodies
+                .iter()
+                .any(|&body| body.owner != Some(owner) && sweep.hits_body(body, false, work));
+            if blocked {
+                self.denied.insert(owner, HoldReason::Conflict);
+                priority_holds.entry(junction).or_default().push(sweep);
+                continue;
+            }
+            if claim.phase == MiniPhase::Recovery {
+                state.insert(claim);
+                state.waiting.remove(&owner);
+            } else {
+                self.mini.grants.insert(owner, claim);
+            }
+            grants_by_junction.entry(junction).or_default().push(owner);
+            if claim.receiving.is_some() {
+                grants_by_lane
+                    .entry(claim.crossing.to_lane())
+                    .or_default()
+                    .push(owner);
+            }
+            self.mini.valid_claims.insert(owner);
+            reserved.insert(owner, (claim, sweep));
+        }
+        for (&owner, claim) in &state.claims {
+            if claim.phase == MiniPhase::Recovery {
+                self.recoveries.insert(owner, claim.crossing.turn.parent);
+            }
+        }
+        self.mini.work.segment_checks = remaining
+            .values()
+            .map(|&work| MAX_TURN_SEGMENT_PAIRS - work)
+            .sum();
+        state.work = self.mini.work;
+    }
+
+    pub(crate) fn mini_step_clear(
+        &self,
+        map: &Map,
+        admission: &JunctionAdmission,
+        mover: MovingOwner,
+        traversal: Option<&Traversable>,
+        from: Vec3,
+        to: Vec3,
+    ) -> bool {
+        if from == to || !map.has_mini_roundabouts() {
+            return true;
+        }
+        let claim = admission.mini.claims.get(&mover.owner);
+        let kind = traversal.map(|step| step.kind);
+        if let Some(claim) = claim {
+            if !self.mini.valid_claims.contains(&mover.owner) {
+                return false;
+            }
+            let Some(area) = self.mini.areas.get(&claim.crossing.turn.parent) else {
+                return false;
+            };
+            let from_lane = TraverseKind::Lane(claim.crossing.from_lane());
+            let to_lane = TraverseKind::Lane(claim.crossing.to_lane());
+            let turn = TraverseKind::Turn(claim.crossing.turn);
+            if claim.phase == MiniPhase::Recovery
+                || kind.is_some_and(|kind| {
+                    kind == from_lane
+                        || kind == to_lane
+                        || kind == turn
+                        || matches!(mover.owner, EntryOwner::Human(_))
+                            && traversal.is_some_and(|step| {
+                                follows_crosswalk_onto_corner(map, claim.crossing, *step)
+                            })
+                })
+            {
+                if kind == Some(turn)
+                    && to.distance(from) > crate::map::MINI_SPEED_MPS * DELTA + 0.01
+                    && matches!(mover.owner, EntryOwner::Vehicle(_))
+                {
+                    return false;
+                }
+                // Continuation checks use their own bounded sample and do not draw from the
+                // new-grant budget. An incomplete sample cannot authorize movement.
+                let bodies = if area.complete {
+                    Some(area.bodies.as_slice())
+                } else {
+                    self.mini.continuing.get(&mover.owner).map(Vec::as_slice)
+                };
+                return bodies
+                    .is_some_and(|bodies| mini_step_clear_of_bodies(bodies, mover, from, to));
+            }
+        }
+        if let Some(TraverseKind::Turn(turn)) = kind {
+            if map.has_mini(turn.parent) && turn_kind(map, turn) != Some(TurnKind::WalkingCorner) {
+                return false;
+            }
+        }
+        if let Some(TraverseKind::Lane(lane)) = kind {
+            if map.get(lane).is_some_and(|lane| {
+                lane.points
+                    .project_dist2(from)
+                    .max(lane.points.project_dist2(to))
+                    <= 0.1
+            }) {
+                return true; // Directed approach overflow has its own hold boundary.
+            }
+        }
+        mini_unreserved_step_clear(map, from, to, mover.half_extent)
+    }
+}
+
+impl MiniAdmission {
+    fn mini_owners_at(&self, junction: IntersectionID) -> impl Iterator<Item = EntryOwner> + '_ {
+        self.by_junction
+            .get(&junction)
+            .into_iter()
+            .flatten()
+            .copied()
+    }
+}
+
+const VEHICLE_LOOKUP_MARGIN: f32 = 8.0;
+
+fn shared_receiving(a: MiniClaim, b: MiniClaim) -> bool {
+    a.receiving.is_some() && b.receiving.is_some() && a.crossing.to_lane() == b.crossing.to_lane()
+}
+
+fn mini_step_clear_of_bodies(
+    bodies: &[MiniBody],
+    mover: MovingOwner,
+    from: Vec3,
+    to: Vec3,
+) -> bool {
+    let radius = match mover.owner {
+        EntryOwner::Vehicle(_) => VEHICLE_BODY_RADIUS,
+        EntryOwner::Human(_) => mover.half_extent,
+    };
+    let extent = mover.half_extent - radius;
+    let axis = (to - from).try_normalize_to(extent).unwrap_or(Vec3::ZERO);
+    let old_axis = bodies
+        .iter()
+        .find(|body| body.owner == Some(mover.owner))
+        .map_or(axis, |body| body.axis.vec() * 0.5);
+    let swept = [
+        Segment3::new(from - axis, to + axis),
+        Segment3::new(from - old_axis, to - axis),
+        Segment3::new(from + old_axis, to + axis),
+    ];
+    !bodies.iter().any(|body| {
+        body.owner != Some(mover.owner)
+            && swept.iter().any(|&segment| {
+                let clearance = radius + body.radius - super::road::BODY_OVERLAP_TOLERANCE;
+                segments_close(segment, body.axis, clearance.powi(2))
+            })
+    })
+}
+
+/// Direct placements and undirected steps have no turn grant. Use the same
+/// fitted paths to exclude them from the protected space.
+pub(crate) fn mini_unreserved_step_clear(map: &Map, from: Vec3, to: Vec3, half: f32) -> bool {
+    if !map.has_mini_roundabouts() {
+        return true;
+    }
+    let step = Segment3::new(from, to);
+    let bounds = AABB::new_ll_ur(from.xy().min(to.xy()), from.xy().max(to.xy())).expand(half);
+    let mut work = MAX_TURN_SEGMENT_PAIRS;
+    let Ok(junctions) = map.runtime_mini_candidates(bounds, &mut work) else {
+        return false;
+    };
+    for joint in junctions {
+        let Some(junction) = map.get(joint) else {
+            return false;
+        };
+        for turn in junction
+            .turns()
+            .filter(|turn| matches!(turn.kind, TurnKind::Driving | TurnKind::Crosswalk))
+        {
+            if sweep_conflicts(
+                std::iter::once(step),
+                || turn.points.segments(),
+                (half + VEHICLE_BODY_RADIUS).powi(2),
+                &mut work,
+            ) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+impl JunctionAdmission {
+    pub(crate) fn mini_wait(&self, owner: EntryOwner, tick: u64) -> Option<u64> {
+        self.mini
+            .waiting
+            .get(&owner)
+            .map(|wait| tick.saturating_sub(wait.eligible_since))
+    }
+
+    pub(crate) fn mini_work(&self) -> MiniWork {
+        self.mini.work
+    }
+
+    pub(crate) fn standard_claims_at(
+        &self,
+        junction: IntersectionID,
+    ) -> impl Iterator<Item = TurnID> + '_ {
+        self.crossing_owners
+            .get(&junction)
+            .into_iter()
+            .flatten()
+            .map(|owner| self.crossings[owner].turn)
+    }
+
+    pub(crate) fn mini_claims_at(
+        &self,
+        junction: IntersectionID,
+    ) -> impl Iterator<Item = &MiniClaim> {
+        self.mini.claims_at(junction)
+    }
+
+    /// S consumes the records in owner order after capturing the map and actors.
+    pub(crate) fn unreserved_placement_clear(
+        &self,
+        map: &Map,
+        from: Vec3,
+        to: Vec3,
+        half: f32,
+    ) -> bool {
+        if !mini_unreserved_step_clear(map, from, to, half) {
+            return false;
+        }
+        if self.mini.claims.is_empty() {
+            return true;
+        }
+        let bounds = AABB::new_ll_ur(from.xy().min(to.xy()), from.xy().max(to.xy())).expand(half);
+        let mut work = MAX_TURN_SEGMENT_PAIRS;
+        let Ok(joints) = map.runtime_mini_candidates(bounds, &mut work) else {
+            return false;
+        };
+        let movement = Segment3::new(from, to);
+        for joint in joints {
+            for claim in self.mini.claims_at(joint) {
+                let Some([_, end]) = claim.receiving else {
+                    continue;
+                };
+                let Some(lane) = map.get(claim.crossing.to_lane()) else {
+                    return false;
+                };
+                let mut length = 0.0;
+                for segment in lane.points.segments() {
+                    let distance = segment.vec().mag();
+                    let Some(remaining) = work.checked_sub(1) else {
+                        return false;
+                    };
+                    work = remaining;
+                    let fraction = ((end - length) / distance).clamp(0.0, 1.0);
+                    let storage =
+                        Segment3::new(segment.src, segment.src.lerp(segment.dst, fraction));
+                    if segments_close(movement, storage, (half + VEHICLE_BODY_RADIUS).powi(2)) {
+                        return false;
+                    }
+                    length += distance;
+                    if length >= end {
+                        break;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    pub(crate) fn mini_continuations(
+        &self,
+        map: &Map,
+        world: &World,
+        work: &mut usize,
+    ) -> Result<Vec<MiniContinuation>, &'static str> {
+        let mut records = BTreeMap::new();
+        for (&owner, &claim) in &self.mini.claims {
+            let Some(actor) = Actor::get(world, owner) else {
+                continue;
+            };
+            let Some(phase) = mini_phase(map, claim.crossing, &actor) else {
+                continue;
+            };
+            charge_mini_claim(map, claim.crossing, work)?;
+            records.insert(
+                owner,
+                MiniContinuation {
+                    owner,
+                    claim: Some(MiniClaim { phase, ..claim }),
+                    wait: None,
+                },
+            );
+        }
+        for (&owner, &wait) in &self.mini.waiting {
+            let Some(actor) = Actor::get(world, owner) else {
+                continue;
+            };
+            charge_mini_claim(map, wait.crossing, work)?;
+            if mini_waiting(map, &actor, wait) {
+                records.entry(owner).or_insert(MiniContinuation {
+                    owner,
+                    claim: None,
+                    wait: Some(wait),
+                });
+            }
+        }
+        Ok(records.into_values().collect())
+    }
+
+    /// Validate against unpublished map paths, including all current users of
+    /// fitted turns. Publish the claim partition only after the entire check.
+    pub(crate) fn restore_mini_continuations(
+        &mut self,
+        map: &Map,
+        world: &World,
+        grid: &TransportGrid,
+        tick: u64,
+        records: &[MiniContinuation],
+        work: &mut usize,
+    ) -> Result<(), &'static str> {
+        if records.len() > world.humans.len() + world.vehicles.len()
+            || !records.windows(2).all(|pair| pair[0].owner < pair[1].owner)
+        {
+            return Err("invalid mini continuation order or count");
+        }
+        let mut candidate = MiniAdmission::default();
+        let mut sweeps = BTreeMap::<EntryOwner, MiniSweep>::new();
+        for record in records {
+            let actor = actor_on_grid(world, grid, record.owner).ok_or("missing mini owner")?;
+            if !actor.position.is_finite()
+                || !actor.direction.is_finite()
+                || !actor.speed.is_finite()
+                || actor.speed < 0.0
+            {
+                return Err("invalid mini owner pose");
+            }
+            match (record.claim, record.wait) {
+                (Some(claim), None) => {
+                    charge_mini_claim(map, claim.crossing, work)?;
+                    let sweep = MiniSweep::new(map, claim.crossing, actor.owner)
+                        .filter(|sweep| sweep.matches(claim))
+                        .ok_or("invalid mini movement geometry")?;
+                    if claim.owner != record.owner
+                        || claim.eligible_since > claim.granted_at
+                        || claim.granted_at > tick
+                        || mini_phase(map, claim.crossing, &actor) != Some(claim.phase)
+                    {
+                        return Err("invalid mini claim phase or clock");
+                    }
+                    if matches!(record.owner, EntryOwner::Vehicle(_))
+                        && matches!(
+                            claim.phase,
+                            MiniPhase::Merge | MiniPhase::Circulating | MiniPhase::LeavingTurn
+                        )
+                        && actor.speed > crate::map::MINI_SPEED_MPS + 0.01
+                    {
+                        return Err("invalid mini turn speed");
+                    }
+                    let joint = claim.crossing.turn.parent;
+                    let lanes = [claim.crossing.from_lane(), claim.crossing.to_lane()];
+                    let related = lanes
+                        .into_iter()
+                        .filter_map(|lane| map.get(map.get(lane)?.parent)?.other_end(joint));
+                    for joint in std::iter::once(joint).chain(related) {
+                        for other in candidate.claims_at(joint) {
+                            if shared_receiving(claim, *other)
+                                || sweep.conflicts(&sweeps[&other.owner], work)
+                            {
+                                return Err("overlapping or unproved mini reservations");
+                            }
+                        }
+                    }
+                    candidate.insert(claim);
+                    sweeps.insert(record.owner, sweep);
+                }
+                (None, Some(wait)) => {
+                    charge_mini_claim(map, wait.crossing, work)?;
+                    if wait.stopped_since.is_some()
+                        || wait.eligible_since > wait.seen
+                        || wait.seen > tick
+                        || tick.saturating_sub(wait.seen) > 1
+                        || !mini_waiting(map, &actor, wait)
+                    {
+                        return Err("invalid mini wait clock");
+                    }
+                    candidate.waiting.insert(record.owner, wait);
+                }
+                _ => return Err("invalid mini continuation"),
+            }
+        }
+        if map.has_mini_roundabouts() {
+            let owners = world
+                .vehicles
+                .keys()
+                .map(EntryOwner::Vehicle)
+                .chain(world.humans.keys().map(EntryOwner::Human));
+            for owner in owners {
+                *work = work
+                    .checked_sub(1)
+                    .ok_or("mini validation work exhausted")?;
+                let Some(actor) = Actor::get(world, owner) else {
+                    continue;
+                };
+                let Some(step) = actor.itinerary.get_travers() else {
+                    continue;
+                };
+                match step.kind {
+                    TraverseKind::Turn(turn)
+                        if map.has_mini(turn.parent)
+                            && turn_kind(map, turn) != Some(TurnKind::WalkingCorner) =>
+                    {
+                        let crossing = Crossing::from_traversal(*step).unwrap();
+                        if candidate
+                            .claims
+                            .get(&owner)
+                            .is_none_or(|claim| claim.crossing != crossing)
+                        {
+                            return Err("missing mini turn continuation");
+                        }
+                    }
+                    TraverseKind::Lane(lane) if matches!(owner, EntryOwner::Vehicle(_)) => {
+                        let Some(lane) = map.get(lane) else { continue };
+                        if !map.has_mini(lane.src)
+                            || actor.position.distance(lane.points.first())
+                                > actor.owner.half_extent + GAP
+                        {
+                            continue;
+                        }
+                        let joint = map.get(lane.src).ok_or("missing mini exit junction")?;
+                        for turn in joint
+                            .turns()
+                            .filter(|turn| turn.kind == TurnKind::Driving && turn.id.dst == lane.id)
+                        {
+                            let crossing = Crossing {
+                                turn: turn.id,
+                                backwards: false,
+                            };
+                            charge_mini_claim(map, crossing, work)?;
+                            if mini_phase(map, crossing, &actor) == Some(MiniPhase::Exit)
+                                && candidate
+                                    .claims
+                                    .get(&owner)
+                                    .is_none_or(|claim| claim.crossing.to_lane() != lane.id)
+                            {
+                                return Err("missing mini exit continuation");
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.mini = candidate;
+        Ok(())
+    }
+}
+
+fn charge_mini_claim(map: &Map, crossing: Crossing, work: &mut usize) -> Result<(), &'static str> {
+    let turn = map
+        .get(crossing.turn.parent)
+        .and_then(|junction| junction.raw_turn(crossing.turn))
+        .ok_or("missing mini turn")?;
+    let lengths = [crossing.from_lane(), crossing.to_lane()]
+        .into_iter()
+        .map(|lane| map.get(lane).map_or(0, |lane| lane.points.len()))
+        .sum::<usize>();
+    *work = work
+        .checked_sub(1 + lengths + turn.points.len())
+        .ok_or("mini validation work exhausted")?;
+    Ok(())
+}
+
+fn mini_waiting(map: &Map, actor: &Actor<'_>, wait: WaitClock) -> bool {
+    map.has_mini(wait.crossing.turn.parent)
+        && actor.boundary(map).is_some_and(|boundary| {
+            boundary.crossing == wait.crossing
+                && boundary.valid
+                && boundary.bounded
+                && at_directed_approach(map, wait.crossing, actor)
+        })
+}
+
+impl MiniClaim {
+    pub(crate) fn traversals(&self) -> (TurnID, [LaneID; 2]) {
+        (
+            self.crossing.turn,
+            [self.crossing.from_lane(), self.crossing.to_lane()],
+        )
     }
 }

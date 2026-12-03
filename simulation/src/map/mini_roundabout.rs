@@ -528,8 +528,100 @@ impl Map {
         self.prove_construction_cuts(&removed, &added, Some(record.inter), work)?;
         self.intersections[record.inter] = fitted;
         self.mini_roundabouts.insert(record.inter);
-        self.roundabouts.insert(record.inter);
+        self.refresh_mini_runtime_region(record.inter);
         Ok(())
+    }
+}
+
+const MINI_REGION_CELL: f32 = 32.0;
+
+#[derive(Clone, Default)]
+pub(super) struct MiniRegions {
+    bounds: BTreeMap<IntersectionID, AABB>,
+    cells: BTreeMap<(i32, i32), BTreeSet<IntersectionID>>,
+}
+
+fn region_cell(pos: Vec2) -> (i32, i32) {
+    (
+        (pos.x / MINI_REGION_CELL).floor() as i32,
+        (pos.y / MINI_REGION_CELL).floor() as i32,
+    )
+}
+
+fn region_cells(area: AABB) -> impl Iterator<Item = (i32, i32)> {
+    let (left, bottom) = region_cell(area.ll);
+    let (right, top) = region_cell(area.ur);
+    (left..=right).flat_map(move |x| (bottom..=top).map(move |y| (x, y)))
+}
+
+impl MiniRegions {
+    fn set(&mut self, junction: IntersectionID, area: Option<AABB>) {
+        if let Some(old) = self.bounds.remove(&junction) {
+            for cell in region_cells(old) {
+                if let Some(ids) = self.cells.get_mut(&cell) {
+                    ids.remove(&junction);
+                    if ids.is_empty() {
+                        self.cells.remove(&cell);
+                    }
+                }
+            }
+        }
+        if let Some(area) = area {
+            for cell in region_cells(area) {
+                self.cells.entry(cell).or_default().insert(junction);
+            }
+            self.bounds.insert(junction, area);
+        }
+    }
+
+    fn query(
+        &self,
+        area: AABB,
+        work: &mut usize,
+    ) -> Result<BTreeSet<IntersectionID>, ConnectionError> {
+        if self.bounds.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        if !area.ll.is_finite() || !area.ur.is_finite() {
+            return Err(ConnectionError::InvalidEndpoint);
+        }
+        let (left, bottom) = region_cell(area.ll);
+        let (right, top) = region_cell(area.ur);
+        spend_water_work(
+            work,
+            (left.abs_diff(right) as usize + 1).saturating_mul(bottom.abs_diff(top) as usize + 1),
+        )?;
+        let mut candidates = BTreeSet::new();
+        for cell in region_cells(area) {
+            if let Some(ids) = self.cells.get(&cell) {
+                spend_water_work(work, ids.len())?;
+                candidates.extend(
+                    ids.iter()
+                        .copied()
+                        .filter(|id| self.bounds[id].intersects(&area)),
+                );
+            }
+        }
+        Ok(candidates)
+    }
+}
+
+impl Map {
+    pub(super) fn refresh_mini_runtime_region(&mut self, id: IntersectionID) {
+        let area = self.has_mini(id).then(|| mini_bounds(self, id)).flatten();
+        self.mini_regions.set(id, area);
+    }
+
+    pub(crate) fn runtime_mini_candidates(
+        &self,
+        bounds: AABB,
+        work: &mut usize,
+    ) -> Result<BTreeSet<IntersectionID>, ConnectionError> {
+        self.mini_regions.query(bounds, work)
+    }
+
+    pub(crate) fn mini_runtime_bounds(&self, id: IntersectionID) -> Option<AABB> {
+        self.mini_regions.bounds.get(&id).copied()
     }
 }
 

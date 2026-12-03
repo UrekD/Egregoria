@@ -401,6 +401,8 @@ fn remove_building(
 }
 
 pub(crate) fn human_dropped(sim: &mut Simulation, id: HumanID, human: &mut HumanEnt) {
+    sim.write::<TransportGrid>()
+        .forget_remaining_route(crate::transportation::TraversalOwner::Human(id));
     cancel_removed(sim, CargoRemoval::Driver(id));
     crate::map_dynamic::transit::forget_rail_rider(sim, id, &human.location);
     sim.write::<crate::map_dynamic::transit::JourneyStats>()
@@ -690,6 +692,8 @@ pub(crate) fn freight_station_dropped(
 }
 
 pub(crate) fn vehicle_dropped(sim: &mut Simulation, id: VehicleID, position: Vec3) {
+    sim.write::<TransportGrid>()
+        .forget_remaining_route(crate::transportation::TraversalOwner::Vehicle(id));
     cancel_removed(sim, CargoRemoval::Truck(id));
     detach_transit_vehicle(sim, id, position);
     let (world, resources) = sim.world_res();
@@ -780,6 +784,8 @@ pub(crate) fn vehicle_dropped(sim: &mut Simulation, id: VehicleID, position: Vec
 }
 
 pub(crate) fn train_dropped(sim: &mut Simulation, id: TrainID) {
+    sim.write::<TransportGrid>()
+        .forget_remaining_route(crate::transportation::TraversalOwner::Train(id));
     let (world, resources) = sim.world_res();
     resources
         .write::<Dispatcher>()

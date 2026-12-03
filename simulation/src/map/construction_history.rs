@@ -948,13 +948,26 @@ impl MapPatch {
             }
         }
         for id in self.junction_keys() {
-            if map
+            let was_mini = map.has_mini(id);
+            match map
                 .get(id)
-                .is_some_and(|junction| junction.roundabout_geometry().is_some())
+                .and_then(|junction| junction.roundabout_geometry())
             {
-                map.roundabouts.insert(id);
-            } else {
-                map.roundabouts.remove(&id);
+                Some(ring) if ring.is_mini() => {
+                    map.roundabouts.remove(&id);
+                    map.mini_roundabouts.insert(id);
+                }
+                Some(_) => {
+                    map.mini_roundabouts.remove(&id);
+                    map.roundabouts.insert(id);
+                }
+                None => {
+                    map.mini_roundabouts.remove(&id);
+                    map.roundabouts.remove(&id);
+                }
+            }
+            if was_mini || map.has_mini(id) {
+                map.refresh_mini_runtime_region(id);
             }
         }
         for (&id, sides) in &self.buildings.0 {

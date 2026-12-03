@@ -2202,3 +2202,131 @@ mod tests {
             Some(FireResponseBlocker::SceneAccess(AccessError::NoTruckFit)));
     }
 }
+
+pub(crate) struct ScopedAprons(
+    Vec<(
+        BuildingID,
+        crate::souls::service_access::DirectedLaneAnchor,
+        crate::souls::service_access::DirectedLaneAnchor,
+    )>,
+);
+
+pub(crate) fn prepare_scoped_aprons(
+    sim: &Simulation,
+    before: &Map,
+    projected: &Map,
+    roads: &BTreeSet<RoadID>,
+    sites: &BTreeSet<BuildingID>,
+    work: &mut usize,
+) -> Result<ScopedAprons, Rejection> {
+    let charge = |work: &mut usize, amount: usize| {
+        crate::map::spend_water_work(work, amount).map_err(|_| Rejection::RoadWorkLimit)
+    };
+    let fleet = sim.read::<FireFleet>();
+    if fleet.stations.is_empty() {
+        return Ok(ScopedAprons(Vec::new()));
+    }
+    let mut ids = sites.clone();
+    for road in roads {
+        charge(work, 1)?;
+        if let Some(frontages) = before.service_frontages.get(road) {
+            charge(work, frontages.len())?;
+            ids.extend(frontages.iter().map(|(site, _)| *site));
+        }
+    }
+    let mut patches = Vec::new();
+    for id in ids {
+        charge(work, 1)?;
+        let Some(station) = fleet.stations.get(&id) else {
+            continue;
+        };
+        let apron = &station.apron;
+        let blocked = Rejection::BusyConflict;
+        let site = projected.get(id).ok_or(blocked)?;
+        let road = site
+            .connected_road
+            .filter(|&road| road == apron.road)
+            .ok_or(blocked)?;
+        for &spot in &apron.parking_displacements {
+            charge(work, 1)?;
+            let (Some(a), Some(b)) = (before.parking.get(spot), projected.parking.get(spot)) else {
+                return Err(blocked);
+            };
+            if a.trans != b.trans {
+                return Err(blocked);
+            }
+        }
+        let bounds = geom::Shape::bbox(&apron.envelope);
+        projected
+            .spatial_map()
+            .reserve_construction_query(bounds, work)
+            .map_err(|_| Rejection::RoadWorkLimit)?;
+        for object in projected
+            .spatial_map()
+            .query(apron.envelope, crate::map::ProjectFilter::ALL)
+        {
+            charge(work, 1)?;
+            if matches!(object, crate::map::ProjectKind::Road(id) if id != road)
+                || matches!(
+                    object,
+                    crate::map::ProjectKind::Intersection(_) | crate::map::ProjectKind::Building(_)
+                )
+            {
+                return Err(blocked);
+            }
+        }
+        let corridor = walking_corridor(apron.bay, apron.pocket, apron.door);
+        projected
+            .spatial_map()
+            .reserve_construction_query(geom::Shape::bbox(&corridor), work)
+            .map_err(|_| Rejection::RoadWorkLimit)?;
+        if !corridor_clear(projected, Some(id), corridor) {
+            return Err(blocked);
+        }
+        let mut reanchor = |anchor: crate::souls::service_access::DirectedLaneAnchor, p| {
+            let lane = projected
+                .get(anchor.lane)
+                .filter(|lane| lane.parent == road && lane.kind == crate::map::LaneKind::Driving)
+                .ok_or(blocked)?;
+            charge(work, lane.points.len())?;
+            let next = current_anchor(projected, anchor.lane, p).ok_or(blocked)?;
+            if !lane
+                .points
+                .point_along(next.offset_cm as f32 * 0.01)
+                .is_close(p, 0.04)
+            {
+                return Err(blocked);
+            }
+            Ok(next)
+        };
+        let arrival = reanchor(apron.arrival, apron.arrival_sweep[0])?;
+        let departure = reanchor(
+            apron.departure,
+            *apron.departure_sweep.last().ok_or(blocked)?,
+        )?;
+        if arrival.offset_cm >= departure.offset_cm {
+            return Err(blocked);
+        }
+        if arrival != apron.arrival || departure != apron.departure {
+            if station.trip.is_some() {
+                return Err(blocked);
+            }
+            patches.push((id, arrival, departure));
+        }
+    }
+    Ok(ScopedAprons(patches))
+}
+
+pub(crate) fn apply_scoped_aprons(sim: &Simulation, ScopedAprons(patches): ScopedAprons) {
+    let mut fleet = sim.write::<FireFleet>();
+    for (site, arrival, departure) in patches {
+        fleet.track_construction_apron(site);
+        let apron = &mut fleet
+            .stations
+            .get_mut(&site)
+            .expect("prepared service station")
+            .apron;
+        apron.arrival = arrival;
+        apron.departure = departure;
+    }
+}

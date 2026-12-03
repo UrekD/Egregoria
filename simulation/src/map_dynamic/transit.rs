@@ -186,6 +186,7 @@ struct Leg {
 struct LineTimes {
     learned: Vec<u64>,
     nominal: Vec<u64>,
+    epoch: u64,
 }
 
 impl LineTimes {
@@ -193,6 +194,7 @@ impl LineTimes {
         Self {
             learned: nominal.clone(),
             nominal,
+            epoch: 0,
         }
     }
 
@@ -219,30 +221,99 @@ const LINE_TIMES_WITH_NOMINAL: u64 = 0;
 
 impl From<Vec<u64>> for LineTimes {
     fn from(mut ticks: Vec<u64>) -> Self {
+        let mut epoch = 0;
         let nominal = if ticks.first() == Some(&LINE_TIMES_WITH_NOMINAL) {
-            let nominal = ticks.split_off(ticks.len().div_ceil(2));
             ticks.remove(0);
-            nominal
+            if ticks.len() % 2 == 1 {
+                epoch = ticks.remove(0);
+            }
+            ticks.split_off(ticks.len().div_ceil(2))
         } else {
             Vec::new()
         };
         Self {
             learned: ticks,
             nominal,
+            epoch,
         }
     }
 }
 
 impl From<LineTimes> for Vec<u64> {
     fn from(times: LineTimes) -> Self {
-        if times.nominal.is_empty() {
+        if times.epoch == 0 && times.nominal.is_empty() {
             return times.learned;
         }
-        let mut ticks = Vec::with_capacity(1 + times.learned.len() + times.nominal.len());
+        let mut ticks = Vec::with_capacity(2 + times.learned.len() + times.nominal.len());
         ticks.push(LINE_TIMES_WITH_NOMINAL);
+        if times.epoch != 0 {
+            ticks.push(times.epoch);
+        }
         ticks.extend(times.learned);
         ticks.extend(times.nominal);
         ticks
+    }
+}
+
+/// The null key is unavailable to live lines. It stores the scoped graph epoch
+/// and refresh cursor in the existing timing map, so cold loads preserve which
+/// estimates are ready while stock cities keep their original representation.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(
+    from = "BTreeMap<LineID, LineTimes>",
+    into = "BTreeMap<LineID, LineTimes>"
+)]
+struct LineTimeBook {
+    times: BTreeMap<LineID, LineTimes>,
+    epoch: u64,
+    next: Option<LineID>,
+}
+
+impl From<BTreeMap<LineID, LineTimes>> for LineTimeBook {
+    fn from(mut times: BTreeMap<LineID, LineTimes>) -> Self {
+        let marker = times.remove(&LineID::null());
+        let next = marker
+            .as_ref()
+            .and_then(|marker| marker.learned.first())
+            .map(|&raw| LineID::from(slotmapd::KeyData::from_ffi(raw)));
+        let epoch = marker.map_or(0, |marker| marker.epoch);
+        Self { times, epoch, next }
+    }
+}
+
+impl From<LineTimeBook> for BTreeMap<LineID, LineTimes> {
+    fn from(book: LineTimeBook) -> Self {
+        let mut times = book.times;
+        if book.epoch != 0 {
+            let cursor = book
+                .next
+                .map(|line| line.data().as_ffi())
+                .unwrap_or_default();
+            let values = book.next.map_or_else(Vec::new, |_| vec![cursor]);
+            times.insert(
+                LineID::null(),
+                LineTimes {
+                    learned: values.clone(),
+                    nominal: values,
+                    epoch: book.epoch,
+                },
+            );
+        }
+        times
+    }
+}
+
+impl std::ops::Deref for LineTimeBook {
+    type Target = BTreeMap<LineID, LineTimes>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.times
+    }
+}
+
+impl std::ops::DerefMut for LineTimeBook {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.times
     }
 }
 
@@ -275,7 +346,9 @@ pub struct Transit {
     // Only stops using a removed or reclipped lane can lose their current berth.
     #[serde(skip)]
     stops_by_lane: BTreeMap<LaneID, BTreeSet<StopID>>,
-    leg_times: BTreeMap<LineID, LineTimes>,
+    #[serde(skip)]
+    stops_by_cell: BTreeMap<(i32, i32), BTreeSet<StopID>>,
+    leg_times: LineTimeBook,
     legs: BTreeMap<VehicleID, Leg>,
     trip_exclusions: BTreeMap<HumanID, TripExclusions>,
     suspensions: VecDeque<LineSuspension>,
@@ -337,6 +410,30 @@ impl Transit {
                 .or_default()
                 .insert(stop);
         }
+        self.stops_by_cell.clear();
+        for (id, stop) in &self.stops {
+            self.stops_by_cell
+                .entry(stop_cell(stop.pos.xy()))
+                .or_default()
+                .insert(id);
+        }
+    }
+
+    fn index_stop(&mut self, stop: StopID) {
+        let cell = stop_cell(self.stops[stop].pos.xy());
+        self.stops_by_cell.entry(cell).or_default().insert(stop);
+    }
+
+    fn unindex_stop(&mut self, stop: StopID) {
+        if let Some(record) = self.stops.get(stop) {
+            let cell = stop_cell(record.pos.xy());
+            if let Some(stops) = self.stops_by_cell.get_mut(&cell) {
+                stops.remove(&stop);
+                if stops.is_empty() {
+                    self.stops_by_cell.remove(&cell);
+                }
+            }
+        }
     }
 
     /// Estimated interval between buses, in elapsed ticks.
@@ -378,11 +475,16 @@ impl Transit {
     }
 
     /// Estimated elapsed ticks for the directed legs in stop order, and the stop dwell.
+    fn timing_ready(&self, line: LineID) -> bool {
+        self.leg_times.epoch == 0 || self.directed_leg_times(line).is_some()
+    }
+
     pub fn directed_leg_times(&self, line: LineID) -> Option<(&[u64], u64)> {
         let count = self.lines.get(line)?.stops.len();
         let times = self
             .leg_times
             .get(&line)
+            .filter(|times| times.epoch == self.leg_times.epoch)
             .map(|times| times.learned.as_slice())
             .filter(|times| times.len() == count)?;
         Some((times, service::DWELL_TICKS))
@@ -877,6 +979,7 @@ pub(crate) fn apply(
                 walk_pos: pose.sidewalk,
                 berth: pose.berth,
             });
+            transit.index_stop(id);
             rail.platforms.insert(id, *platform);
             rail.poses.insert(id, pose);
         }
@@ -932,6 +1035,7 @@ pub(crate) fn apply(
         }
         (TransitRemoveStop { stop }, _) if rail.platforms.remove(stop).is_some() => {
             rail.poses.remove(stop);
+            transit.unindex_stop(*stop);
             transit.stops.remove(*stop);
         }
         (TransitAddStop { pos, .. }, Prepared::Stop(dir, walk_pos, berth)) => {
@@ -942,6 +1046,7 @@ pub(crate) fn apply(
                 walk_pos,
                 berth: berth.pos,
             });
+            transit.index_stop(id);
             transit.berths.insert(id, berth);
             transit
                 .stops_by_lane
@@ -962,15 +1067,16 @@ pub(crate) fn apply(
         }
         (TransitCreateLine { stops }, Prepared::Line(times)) => {
             let id = insert_line(&mut transit, stops.clone(), 0);
-            transit.leg_times.insert(id, LineTimes::new(times));
+            publish_line_times(&mut transit, id, times);
         }
         (TransitEditLine { line, stops }, Prepared::Line(times)) => {
             let map = resources.read::<Map>();
             if transit.lines[*line].stops == *stops {
-                transit.leg_times.entry(*line).or_default().refresh(times);
+                publish_line_times(&mut transit, *line, times);
             } else {
                 resources.write::<JourneyStats>().pattern_changed(*line);
-                transit.leg_times.insert(*line, LineTimes::new(times));
+                transit.leg_times.remove(line);
+                publish_line_times(&mut transit, *line, times);
             }
             let removed = replace_stops(world, &map, &mut transit, *line, stops.clone(), now);
             transit.lines[*line].suspended = false;
@@ -1088,6 +1194,7 @@ fn remove_stops(
     now: Tick,
 ) {
     for stop in removed {
+        transit.unindex_stop(*stop);
         transit.stops.remove(*stop);
         if let Some(berth) = transit.berths.remove(stop) {
             if let Some(stops) = transit.stops_by_lane.get_mut(&berth.lane) {
@@ -1184,7 +1291,120 @@ fn refresh_line_times(map: &Map, transit: &mut Transit, line: LineID) {
             time.unwrap_or_else(|| service::direct_travel_ticks(from.pos, to.pos))
         })
         .collect();
-    transit.leg_times.entry(line).or_default().refresh(nominal);
+    publish_line_times(transit, line, nominal);
+}
+
+fn publish_line_times(transit: &mut Transit, line: LineID, nominal: Vec<u64>) {
+    let epoch = transit.leg_times.epoch;
+    let times = transit.leg_times.entry(line).or_default();
+    times.refresh(nominal);
+    times.epoch = epoch;
+}
+
+/// A new link can improve a leg which did not use any of the changed lanes.
+/// Invalidate the graph epoch in constant time and defer route work to queries
+/// or the metered transit update.
+pub(crate) fn scoped_transit_revision(resources: &Resources, driving_changed: bool) {
+    resources.write::<JourneyStats>().topology_changed();
+    if driving_changed {
+        let mut transit = resources.write::<Transit>();
+        if !transit.leg_times.is_empty() {
+            transit.leg_times.epoch += 1;
+            transit.leg_times.next = transit.leg_times.first_key_value().map(|(&id, _)| id);
+        }
+    }
+}
+
+impl Transit {
+    pub(crate) fn refresh_scoped_leg_times(
+        &mut self,
+        map: &Map,
+        line: LineID,
+        work: &mut usize,
+    ) -> Result<bool, ConnectionError> {
+        use crate::map::{PathKind, RouteSearch, Traversable, TraverseDirection, TraverseKind};
+        use std::task::Poll;
+
+        if self.directed_leg_times(line).is_some() {
+            return Ok(true);
+        }
+        let Some(info) = self.lines.get(line) else {
+            return Ok(false);
+        };
+        let mut berths = Vec::new();
+        for &stop in &info.stops {
+            spend_water_work(work, 1)?;
+            let Some(berth) = self.berth(map, stop) else {
+                return Ok(false);
+            };
+            berths.push(berth);
+        }
+        let mut nominal = Vec::new();
+        for (&from, &to) in berths.iter().zip(berths.iter().cycle().skip(1)) {
+            spend_water_work(work, 1)?;
+            let from_lane = map.get(from.lane).ok_or(ConnectionError::InvalidEndpoint)?;
+            let direct = from.lane == to.lane && from.offset <= to.offset;
+            let distance = if direct {
+                to.offset - from.offset
+            } else {
+                let start =
+                    Traversable::new(TraverseKind::Lane(from.lane), TraverseDirection::Forward);
+                let mut search = RouteSearch::new(map, Tick(0), PathKind::Vehicle, start, to.lane)
+                    .ok_or(ConnectionError::InvalidEndpoint)?;
+                match search.advance(map, work) {
+                    Poll::Pending => return Err(ConnectionError::WorkLimit),
+                    Poll::Ready(None) => {
+                        nominal.push(service::direct_travel_ticks(from.pos, to.pos));
+                        continue;
+                    }
+                    Poll::Ready(Some(path)) => {
+                        spend_water_work(work, path.len())?;
+                        from_lane.points.length() - from.offset
+                            + to.offset
+                            + path
+                                .iter()
+                                .skip(1)
+                                .take(path.len().saturating_sub(2))
+                                .filter_map(|step| step.raw_points(map))
+                                .map(|points| points.length())
+                                .sum::<f32>()
+                    }
+                }
+            };
+            nominal.push(service::travel_ticks(distance).saturating_add(50));
+        }
+        publish_line_times(self, line, nominal);
+        Ok(true)
+    }
+}
+
+const SCOPED_TIMING_WORK_PER_UPDATE: usize = 16_384;
+
+fn update_scoped_leg_times(map: &Map, transit: &mut Transit) {
+    use std::ops::Bound::{Excluded, Included, Unbounded};
+    let mut work = SCOPED_TIMING_WORK_PER_UPDATE;
+    while let Some(start) = transit.leg_times.next {
+        if spend_water_work(&mut work, 1).is_err() {
+            break;
+        }
+        let Some((&line, _)) = transit.leg_times.range((Included(start), Unbounded)).next() else {
+            transit.leg_times.next = None;
+            break;
+        };
+        // If another line consumed part of the window, try this one with a
+        // full window on the next tick.
+        let started_with = work;
+        if transit.refresh_scoped_leg_times(map, line, &mut work) == Err(ConnectionError::WorkLimit)
+            && started_with < SCOPED_TIMING_WORK_PER_UPDATE - 1
+        {
+            break;
+        }
+        transit.leg_times.next = transit
+            .leg_times
+            .range((Excluded(line), Unbounded))
+            .next()
+            .map(|(&line, _)| line);
+    }
 }
 
 /// Returns whether transit took over cancellation. An onboard rider keeps the
@@ -1299,6 +1519,9 @@ pub fn on_driving_policy_changed(sim: &mut Simulation) {
 }
 
 pub fn transit_stop_update(world: &mut World, resources: &mut Resources) {
+    if resources.read::<Transit>().leg_times.next.is_some() {
+        update_scoped_leg_times(&resources.read::<Map>(), &mut resources.write::<Transit>());
+    }
     if !resources.read::<Transit>().stops.is_empty()
         && elapsed_ticks(resources).0 % STOP_RECHECK_TICKS == 0
     {
@@ -1404,4 +1627,226 @@ fn revalidate_stops(world: &mut World, resources: &Resources, topology_edited: b
         transit.runs.get_mut(&id).unwrap().dwell_until = None;
         service::begin_leg(&mut transit, &map, id, &mut world.vehicles[id], now, None);
     }
+}
+
+#[cfg(test)]
+mod scoped_timing_tests {
+    use super::*;
+    use crate::tests::TestCtx;
+    use common::saveload::{Bincode, Encoder};
+    use geom::vec3;
+
+    #[test]
+    fn p11_mini_idle_line_picks_up_a_shortcut_without_moving_either_berth() {
+        let mut ctx = TestCtx::new();
+        let west = vec3(130.0, 130.0, 0.0);
+        let east = vec3(330.0, 130.0, 0.0);
+        ctx.build_roads(&[west, vec3(130.0, 350.0, 0.0), vec3(330.0, 350.0, 0.0), east]);
+        ctx.build_roads(&[vec3(60.0, 130.0, 0.0), west]);
+        ctx.build_roads(&[east, vec3(420.0, 130.0, 0.0)]);
+        let add_stops = {
+            let map = ctx.g.map();
+            [90.0, 390.0].map(|x| {
+                let lane = map
+                    .lanes()
+                    .values()
+                    .find(|lane| {
+                        lane.kind == LaneKind::Driving
+                            && lane.points.first().x < lane.points.last().x
+                            && lane.points.first().x < x
+                            && lane.points.last().x > x
+                            && (lane.points.first().y - west.y).abs() < 5.0
+                    })
+                    .unwrap();
+                let (pos, dir) = lane.points.point_dir_along(lane.points.length() * 0.5);
+                WorldCommand::TransitAddStop { pos, dir: dir.xy() }
+            })
+        };
+        ctx.apply(&add_stops);
+        let stops = ctx.g.read::<Transit>().stops.keys().collect::<Vec<_>>();
+        assert_eq!(stops.len(), 2);
+        ctx.apply(&[WorldCommand::TransitCreateLine {
+            stops: stops.clone(),
+        }]);
+        let (line, previous, berths) = {
+            let transit = ctx.g.read::<Transit>();
+            let line = transit.lines.keys().next().unwrap();
+            let previous = transit.directed_leg_times(line).unwrap().0.to_vec();
+            (
+                line,
+                previous,
+                stops
+                    .iter()
+                    .map(|stop| transit.berths[stop])
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let shortcut = {
+            let mut map = ctx.g.map_mut();
+            let from = map.project(west, 0.0, ProjectFilter::INTER);
+            let to = map.project(east, 0.0, ProjectFilter::INTER);
+            let (_, road) = map
+                .make_connection(
+                    from,
+                    to,
+                    None,
+                    &crate::map::LanePatternBuilder::new().build(),
+                )
+                .unwrap();
+            road
+        };
+        let fresh = line_times(&ctx.g.map(), &berths).next().flatten().unwrap();
+        assert!(fresh < previous[0]);
+        scoped_transit_revision(&ctx.g.resources, true);
+        assert!(ctx.g.read::<Transit>().directed_leg_times(line).is_none());
+        let pending: Simulation = Bincode::decode(&Bincode::encode(&ctx.g).unwrap()).unwrap();
+        assert!(pending.read::<Transit>().directed_leg_times(line).is_none());
+        for sim in [&ctx.g, &pending] {
+            assert!(sim
+                .write::<Transit>()
+                .refresh_scoped_leg_times(&sim.map(), line, &mut 1)
+                .is_err());
+            assert!(sim
+                .write::<Transit>()
+                .refresh_scoped_leg_times(&sim.map(), line, &mut 10_000)
+                .unwrap());
+        }
+        let timings = |sim: &Simulation| {
+            let transit = sim.read::<Transit>();
+            assert!(stops
+                .iter()
+                .map(|stop| transit.berths[stop])
+                .eq(berths.iter().copied()));
+            transit.directed_leg_times(line).unwrap().0[0]
+        };
+        assert_eq!(timings(&ctx.g), fresh);
+        assert_eq!(timings(&pending), fresh);
+        let resumed: Simulation = Bincode::decode(&Bincode::encode(&ctx.g).unwrap()).unwrap();
+        assert_eq!(timings(&resumed), fresh);
+        ctx.g.map_mut().remove_road(shortcut);
+        scoped_transit_revision(&ctx.g.resources, true);
+        assert!(ctx
+            .g
+            .write::<Transit>()
+            .refresh_scoped_leg_times(&ctx.g.map(), line, &mut 10_000)
+            .unwrap());
+        assert_eq!(timings(&ctx.g), previous[0]);
+    }
+}
+
+pub(crate) const STOP_ACCESS_REACH: f32 = 12.0;
+const STOP_INDEX_CELL: f32 = 32.0;
+
+fn stop_cell(pos: Vec2) -> (i32, i32) {
+    (
+        (pos.x / STOP_INDEX_CELL).floor() as i32,
+        (pos.y / STOP_INDEX_CELL).floor() as i32,
+    )
+}
+
+pub(crate) struct ScopedStops(Vec<(StopID, Vec3, Berth)>);
+
+pub(crate) fn prepare_scoped_stops(
+    sim: &Simulation,
+    projected: &Map,
+    lanes: &BTreeSet<LaneID>,
+    areas: &[AABB],
+    work: &mut usize,
+) -> Result<ScopedStops, Rejection> {
+    let charge = |work: &mut usize, amount: usize| {
+        spend_water_work(work, amount).map_err(|_| Rejection::RoadWorkLimit)
+    };
+    let transit = sim.read::<Transit>();
+    let rail = sim.read::<RailTransit>();
+    let mut ids = BTreeSet::new();
+    for lane in lanes {
+        charge(work, 1)?;
+        if let Some(stops) = transit.stops_by_lane.get(lane) {
+            charge(work, stops.len())?;
+            ids.extend(stops);
+        }
+    }
+    for bounds in areas {
+        let bounds = bounds.expand(STOP_ACCESS_REACH.max(rail::SCOPED_EGRESS_REACH));
+        let (left, bottom) = stop_cell(bounds.ll);
+        let (right, top) = stop_cell(bounds.ur);
+        charge(
+            work,
+            (left.abs_diff(right) as usize + 1).saturating_mul(bottom.abs_diff(top) as usize + 1),
+        )?;
+        for x in left..=right {
+            for y in bottom..=top {
+                if let Some(stops) = transit.stops_by_cell.get(&(x, y)) {
+                    charge(work, stops.len())?;
+                    ids.extend(stops);
+                }
+            }
+        }
+    }
+    let mut patches = Vec::new();
+    for id in ids {
+        charge(work, 1)?;
+        if rail.platforms.contains_key(&id) {
+            rail.check_scoped_egress(projected, id, work)?;
+            continue;
+        }
+        let stop = transit.stops.get(id).ok_or(Rejection::MissingReference)?;
+        let current = transit.berths.get(&id).ok_or(Rejection::BusyConflict)?;
+        let bounds = AABB::centered(stop.pos.xy(), Vec2::splat(2.0 * BERTH_REACH));
+        projected
+            .spatial_map()
+            .reserve_construction_query(bounds, work)
+            .map_err(|_| Rejection::RoadWorkLimit)?;
+        let mut roads = Vec::new();
+        for road in stop_roads(projected, stop.pos) {
+            charge(work, 1 + road.n_lanes())?;
+            for (lane, _) in road.lanes_iter() {
+                if let Some(lane) = projected.get(lane) {
+                    charge(work, lane.points.len())?;
+                }
+            }
+            roads.push(road);
+        }
+        let (walk, berth) =
+            resolve_stop_on_roads(projected, stop.pos, stop.dir, roads.into_iter(), None)
+                .map_err(Rejection::LandDenied)?
+                .ok_or(Rejection::BusyConflict)?;
+        // An existing rider or active run may depend on the exact bay and
+        // egress. Offset changes on the same physical approach are admissible.
+        if !walk.is_close(stop.walk_pos, 0.01)
+            || !berth.pos.is_close(current.pos, 0.01)
+            || berth.dir.dot(current.dir) < 0.999
+        {
+            return Err(Rejection::BusyConflict);
+        }
+        if *current != berth || stop.walk_pos != walk {
+            patches.push((id, walk, berth));
+        }
+    }
+    Ok(ScopedStops(patches))
+}
+
+pub(crate) fn apply_scoped_stops(sim: &Simulation, ScopedStops(patches): ScopedStops) {
+    if patches.is_empty() {
+        return;
+    }
+    let mut transit = sim.write::<Transit>();
+    for (id, walk, berth) in patches {
+        let old = transit
+            .berths
+            .insert(id, berth)
+            .expect("prepared transit berth");
+        if let Some(stops) = transit.stops_by_lane.get_mut(&old.lane) {
+            stops.remove(&id);
+        }
+        transit
+            .stops_by_lane
+            .entry(berth.lane)
+            .or_default()
+            .insert(id);
+        let stop = &mut transit.stops[id];
+        stop.walk_pos = walk;
+        stop.berth = berth.pos;
+    }
+    transit.revision += 1;
 }

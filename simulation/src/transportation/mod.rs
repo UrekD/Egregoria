@@ -6,11 +6,11 @@ use flat_spatial::grid::GridHandle;
 use serde::{Deserialize, Serialize};
 
 use egui_inspect::InspectVec2Rotation;
-use geom::{Transform, Vec2};
+use geom::{Transform, Vec2, AABB};
 pub use pedestrian::*;
 pub use vehicle::*;
 
-use crate::map::{BuildingID, Map, Traversable, TraverseDirection, TraverseKind};
+use crate::map::{BuildingID, IntersectionID, Map, Traversable, TraverseDirection, TraverseKind};
 use crate::map_dynamic::Itinerary;
 use crate::utils::resources::Resources;
 use crate::world::{HumanID, TrainID, VehicleID};
@@ -104,6 +104,12 @@ pub struct TransportGrid {
     traversal_users: Option<TraversalUsers>,
     #[serde(skip)]
     explicit_traversal_watch: bool,
+    #[serde(skip)]
+    mini_activity: MiniActivity,
+    #[serde(skip)]
+    remaining_routes: RemainingItineraries,
+    #[serde(skip)]
+    edit_epoch: u64,
     #[serde(skip, default = "positions_may_be_pending")]
     pending_positions: bool,
 }
@@ -163,6 +169,9 @@ impl Clone for TransportGrid {
                 .as_ref()
                 .map(|_| TraversalUsers::default()),
             explicit_traversal_watch: self.explicit_traversal_watch,
+            mini_activity: MiniActivity::default(),
+            remaining_routes: self.remaining_routes.clone(),
+            edit_epoch: self.edit_epoch,
             pending_positions: self.pending_positions,
         }
     }
@@ -176,11 +185,15 @@ impl TransportGrid {
             vehicles: ActiveColliders::default(),
             traversal_users: None,
             explicit_traversal_watch: false,
+            mini_activity: MiniActivity::default(),
+            remaining_routes: RemainingItineraries::default(),
+            edit_epoch: 0,
             pending_positions: false,
         }
     }
 
     pub fn insert(&mut self, pos: Vec2, state: TransportState) -> GridHandle {
+        self.edit_epoch = self.edit_epoch.wrapping_add(1);
         match state.group {
             TransportationGroup::Pedestrians => self.humans.refresh = true,
             TransportationGroup::Vehicles => self.vehicles.refresh = true,
@@ -193,11 +206,13 @@ impl TransportGrid {
     }
 
     pub fn set_position(&mut self, handle: GridHandle, pos: Vec2) {
+        self.edit_epoch = self.edit_epoch.wrapping_add(1);
         self.pending_positions = true;
         self.grid.set_position(handle, pos);
     }
 
     pub fn get_mut(&mut self, handle: GridHandle) -> Option<(Vec2, &mut TransportState)> {
+        self.edit_epoch = self.edit_epoch.wrapping_add(1);
         self.grid.get_mut(handle)
     }
 
@@ -212,6 +227,7 @@ impl TransportGrid {
     }
 
     pub fn clear(&mut self) -> impl Iterator<Item = (Vec2, TransportState)> {
+        self.edit_epoch = self.edit_epoch.wrapping_add(1);
         self.humans.refresh = true;
         self.vehicles.refresh = true;
         self.humans.by_handle.clear();
@@ -221,20 +237,25 @@ impl TransportGrid {
             .as_ref()
             .map(|_| TraversalUsers::default());
         self.pending_positions = false;
+        self.mini_activity = MiniActivity::default();
+        self.remaining_routes = RemainingItineraries::default();
         self.grid.clear()
     }
 
     pub fn maintain(&mut self) {
+        self.edit_epoch = self.edit_epoch.wrapping_add(1);
         self.pending_positions = false;
         self.grid.maintain();
     }
 
     pub fn maintain_deterministic(&mut self) {
+        self.edit_epoch = self.edit_epoch.wrapping_add(1);
         self.pending_positions = false;
         self.grid.maintain_deterministic();
     }
 
     fn forget_collider(&mut self, handle: GridHandle) {
+        self.edit_epoch = self.edit_epoch.wrapping_add(1);
         self.humans.by_handle.remove(&handle);
         self.vehicles.by_handle.remove(&handle);
     }
@@ -346,17 +367,81 @@ impl TransportGrid {
 
     pub(crate) fn refresh_admission_colliders(&mut self, world: &World) {
         if self.humans.refresh || self.vehicles.refresh || self.pending_positions {
-            self.synchronize_owners(world);
+            self.synchronize_owners(world, None);
             self.maintain_deterministic();
         }
     }
 
-    fn synchronize_owners(&mut self, world: &World) {
+    pub(crate) fn take_remaining_routes(&mut self) -> RemainingItineraries {
+        std::mem::take(&mut self.remaining_routes)
+    }
+
+    pub(crate) fn publish_remaining_routes(&mut self, routes: RemainingItineraries) {
+        self.edit_epoch = self.edit_epoch.wrapping_add(1);
+        self.remaining_routes = routes;
+    }
+
+    pub(crate) fn edit_epoch(&self) -> u64 {
+        self.edit_epoch
+    }
+
+    pub(crate) fn refresh_remaining_route(
+        &mut self,
+        owner: TraversalOwner,
+        itinerary: &mut Itinerary,
+    ) {
+        self.edit_epoch = self.edit_epoch.wrapping_add(1);
+        self.remaining_routes.record(owner, itinerary);
+    }
+
+    pub(crate) fn forget_remaining_route(&mut self, owner: TraversalOwner) {
+        self.edit_epoch = self.edit_epoch.wrapping_add(1);
+        self.remaining_routes.forget(owner);
+    }
+
+    pub(crate) fn remaining_routes(&self) -> &RemainingItineraries {
+        &self.remaining_routes
+    }
+
+    pub(crate) fn rebuild_remaining_routes(&mut self, world: &mut World) {
+        let mut routes = RemainingItineraries::default();
+        world.humans.edit_each(|id, human| {
+            if human.location == Location::Outside {
+                routes.record(TraversalOwner::Human(id), &mut human.it);
+            }
+        });
+        for (id, actor) in world.vehicles.iter_mut() {
+            routes.record(TraversalOwner::Vehicle(id), &mut actor.it);
+        }
+        for (id, actor) in world.trains.iter_mut() {
+            routes.record(TraversalOwner::Train(id), &mut actor.it);
+        }
+        self.publish_remaining_routes(routes);
+    }
+
+    pub(crate) fn active_minis(&self) -> &BTreeSet<IntersectionID> {
+        &self.mini_activity.active
+    }
+
+    pub(crate) fn refresh_mini_colliders(&mut self, map: &Map, world: &World) {
+        if map.has_mini_roundabouts()
+            && (!self.has_current_collider_index()
+                || self.mini_activity.revision != Some(traversal_map_revision(map)))
+        {
+            self.synchronize_owners(world, Some(map));
+            self.maintain_deterministic();
+        } else {
+            self.refresh_admission_colliders(world);
+        }
+    }
+
+    fn synchronize_owners(&mut self, world: &World, map: Option<&Map>) {
         let Self {
             grid,
             humans,
             vehicles,
             pending_positions,
+            mini_activity,
             ..
         } = self;
         vehicles.refresh_from(
@@ -372,6 +457,8 @@ impl TransportGrid {
                 .filter_map(|(id, h)| Some((id, h.collider?))),
         );
 
+        let mini_map = map.filter(|map| map.has_mini_roundabouts());
+        mini_activity.begin(mini_map);
         // Cell maintenance sorts relocations by handle independently of the owner index.
         vehicles.entries.retain(|&(id, coll)| {
             let Some(v) = world.vehicles.get(id).filter(|v| v.collider == Some(coll)) else {
@@ -386,6 +473,9 @@ impl TransportGrid {
                 Some(v.vehicle.flag),
                 *pending_positions,
             );
+            if let Some(map) = mini_map {
+                mini_activity.observe(map, v.trans.pos.xy());
+            }
             true
         });
         humans.entries.retain(|&(id, coll)| {
@@ -394,8 +484,55 @@ impl TransportGrid {
                 return false;
             };
             synchronize_collider(grid, coll, &h.trans, &h.speed, None, *pending_positions);
+            if let Some(map) = mini_map {
+                mini_activity.observe(map, h.trans.pos.xy());
+            }
             true
         });
+        mini_activity.finish();
+    }
+}
+
+#[derive(Default)]
+struct MiniActivity {
+    revision: Option<TraversalMapRevision>,
+    active: BTreeSet<IntersectionID>,
+    cells: FastMap<(i32, i32), (bool, BTreeSet<IntersectionID>)>,
+}
+
+impl MiniActivity {
+    fn begin(&mut self, map: Option<&Map>) {
+        self.active.clear();
+        let revision = map.map(traversal_map_revision);
+        if self.revision != revision {
+            self.cells.clear();
+            self.revision = revision;
+        }
+        for (visited, _) in self.cells.values_mut() {
+            *visited = false;
+        }
+    }
+
+    fn observe(&mut self, map: &Map, position: Vec2) {
+        const CELL: f32 = 16.0;
+        let x = (position.x / CELL).floor() as i32;
+        let y = (position.y / CELL).floor() as i32;
+        let (visited, minis) = self.cells.entry((x, y)).or_insert_with(|| {
+            let origin = Vec2::new(x as f32 * CELL, y as f32 * CELL);
+            let area = AABB::new_ll_ur(origin, origin + Vec2::splat(CELL)).expand(8.0);
+            let candidates = map
+                .runtime_mini_candidates(area, &mut 2048)
+                .unwrap_or_default();
+            (false, candidates)
+        });
+        if !*visited {
+            *visited = true;
+            self.active.extend(minis.iter().copied());
+        }
+    }
+
+    fn finish(&mut self) {
+        self.cells.retain(|_, (visited, _)| *visited);
     }
 }
 
@@ -495,6 +632,110 @@ impl TraversalUsers {
     }
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct RemainingItineraries {
+    owners: BTreeMap<TraverseKind, BTreeSet<TraversalOwner>>,
+    routes: BTreeMap<TraversalOwner, IndexedRoute>,
+    next_key: u64,
+}
+
+#[derive(Clone)]
+struct IndexedRoute {
+    key: u64,
+    current: TraverseKind,
+    remaining: Vec<TraverseKind>,
+    uses: BTreeMap<TraverseKind, usize>,
+}
+
+impl RemainingItineraries {
+    pub(crate) fn owners(
+        &self,
+        traversal: TraverseKind,
+    ) -> impl Iterator<Item = TraversalOwner> + '_ {
+        self.owners.get(&traversal).into_iter().flatten().copied()
+    }
+
+    pub(crate) fn forget(&mut self, owner: TraversalOwner) {
+        if let Some(route) = self.routes.remove(&owner) {
+            for traversal in route.uses.into_keys() {
+                Self::remove(&mut self.owners, owner, traversal);
+            }
+        }
+    }
+
+    fn remove(
+        owners: &mut BTreeMap<TraverseKind, BTreeSet<TraversalOwner>>,
+        owner: TraversalOwner,
+        traversal: TraverseKind,
+    ) {
+        if let Some(entries) = owners.get_mut(&traversal) {
+            entries.remove(&owner);
+            if entries.is_empty() {
+                owners.remove(&traversal);
+            }
+        }
+    }
+
+    pub(crate) fn record(&mut self, owner: TraversalOwner, itinerary: &mut Itinerary) {
+        let key = itinerary.route_index_key;
+        let Some(&current) = itinerary.get_travers() else {
+            if key != 0 || !self.routes.is_empty() {
+                self.forget(owner);
+                itinerary.route_index_key = 0;
+            }
+            return;
+        };
+        let future = itinerary
+            .get_route()
+            .map_or(&[][..], |route| route.reversed_route.as_slice());
+        if let Some(indexed) = self.routes.get_mut(&owner).filter(|route| {
+            route.key == key
+                && future.len() <= route.remaining.len()
+                && future.last().map(|step| step.kind)
+                    == future.len().checked_sub(1).map(|i| route.remaining[i])
+        }) {
+            if indexed.current == current.kind && indexed.remaining.len() == future.len() {
+                return;
+            }
+            *indexed.uses.entry(current.kind).or_default() += 1;
+            self.owners.entry(current.kind).or_default().insert(owner);
+            let dropped =
+                std::iter::once(indexed.current).chain(indexed.remaining.drain(future.len()..));
+            for traversal in dropped {
+                let count = indexed.uses.get_mut(&traversal).unwrap();
+                *count -= 1;
+                if *count == 0 {
+                    indexed.uses.remove(&traversal);
+                    Self::remove(&mut self.owners, owner, traversal);
+                }
+            }
+            indexed.current = current.kind;
+            return;
+        }
+
+        let remaining: Vec<_> = future.iter().map(|step| step.kind).collect();
+        let mut uses = BTreeMap::new();
+        for traversal in std::iter::once(current.kind).chain(remaining.iter().copied()) {
+            *uses.entry(traversal).or_default() += 1;
+        }
+        self.forget(owner);
+        for &traversal in uses.keys() {
+            self.owners.entry(traversal).or_default().insert(owner);
+        }
+        self.next_key = self.next_key.checked_add(1).expect("route index key");
+        itinerary.route_index_key = self.next_key;
+        self.routes.insert(
+            owner,
+            IndexedRoute {
+                key: self.next_key,
+                current: current.kind,
+                remaining,
+                uses,
+            },
+        );
+    }
+}
+
 fn traversal_key(traversal: Traversable) -> TraversalKey {
     (traversal.kind, traversal.dir == TraverseDirection::Backward)
 }
@@ -517,7 +758,8 @@ pub fn transport_grid_synchronize(world: &mut World, resources: &mut Resources) 
     let mut transport_grid = resources.write::<TransportGrid>();
 
     let freshly_indexed = transport_grid.humans.refresh && transport_grid.vehicles.refresh;
-    transport_grid.synchronize_owners(world);
+    let map = resources.read::<Map>();
+    transport_grid.synchronize_owners(world, Some(&map));
     // Replacing a world can reassign existing handles without an insert. After
     // pruning, every unaccounted handle may have an owner in the new world.
     if !freshly_indexed
@@ -526,7 +768,7 @@ pub fn transport_grid_synchronize(world: &mut World, resources: &mut Resources) 
     {
         transport_grid.humans.refresh = true;
         transport_grid.vehicles.refresh = true;
-        transport_grid.synchronize_owners(world);
+        transport_grid.synchronize_owners(world, Some(&map));
     }
 
     transport_grid.maintain_deterministic();

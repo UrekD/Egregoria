@@ -240,6 +240,7 @@ pub struct Map {
     pub(super) junction_policy_revision: u64,
     pub(super) roundabouts: BTreeSet<IntersectionID>,
     pub(super) mini_roundabouts: BTreeSet<IntersectionID>,
+    pub(super) mini_regions: super::mini_roundabout::MiniRegions,
     // Old paths changed during map decoding, consumed at the full snapshot boundary.
     pub(crate) migrated_roundabout_paths: BTreeMap<super::TraverseKind, Vec<Vec3>>,
     pub(super) junction_rules: BTreeMap<IntersectionID, JunctionRules>,
@@ -393,6 +394,7 @@ impl Map {
             static_edit_revision: self.static_edit_revision,
             roundabouts: self.roundabouts.clone(),
             mini_roundabouts: self.mini_roundabouts.clone(),
+            mini_regions: self.mini_regions.clone(),
             junction_rules: self.junction_rules.clone(),
             lane_scoring: self.lane_scoring.clone(),
             import_lane_reserve: self.import_lane_reserve,
@@ -441,6 +443,7 @@ impl Map {
             junction_policy_revision: 0,
             roundabouts: BTreeSet::new(),
             mini_roundabouts: BTreeSet::new(),
+            mini_regions: Default::default(),
             migrated_roundabout_paths: BTreeMap::new(),
             junction_rules: BTreeMap::new(),
             lane_scoring: None,
@@ -691,7 +694,7 @@ impl Map {
         !self.mini_roundabouts.is_empty()
     }
 
-    pub(super) fn has_mini(&self, id: IntersectionID) -> bool {
+    pub(crate) fn has_mini(&self, id: IntersectionID) -> bool {
         self.mini_roundabouts.contains(&id)
     }
 
@@ -743,11 +746,11 @@ impl Map {
         self.pending_construction_cuts.extend(edit.cut_chunks);
         if matches!(edit.after, Some(RingPolicy::Mini(_))) {
             self.mini_roundabouts.insert(edit.junction);
-            self.roundabouts.insert(edit.junction);
         } else {
             self.mini_roundabouts.remove(&edit.junction);
             self.roundabouts.remove(&edit.junction);
         }
+        self.refresh_mini_runtime_region(edit.junction);
         self.junction_policy_revision += 1;
         self.lane_topology_changed();
         self.driving_graph_changed();
@@ -786,7 +789,7 @@ impl Map {
     }
 
     pub(crate) fn needs_junction_entry_checks(&self) -> bool {
-        self.has_junction_rules() || !self.roundabouts.is_empty()
+        self.has_junction_rules() || !self.roundabouts.is_empty() || self.has_mini_roundabouts()
     }
 
     pub(crate) fn junction_rules_near(&self, position: Vec3, margin: f32) -> bool {
@@ -799,7 +802,8 @@ impl Map {
     }
 
     pub(crate) fn has_junction_controller(&self) -> bool {
-        !self.roundabouts.is_empty()
+        self.has_mini_roundabouts()
+            || !self.roundabouts.is_empty()
             || self
                 .junction_rules
                 .values()
@@ -807,7 +811,7 @@ impl Map {
     }
 
     pub(crate) fn is_yield_roundabout(&self, junction: IntersectionID) -> bool {
-        self.roundabouts.contains(&junction)
+        self.roundabouts.contains(&junction) || self.has_mini(junction)
     }
 
     pub(crate) fn configured_junctions(&self) -> impl Iterator<Item = IntersectionID> + '_ {
@@ -815,7 +819,7 @@ impl Map {
             .iter()
             .copied()
             .chain(self.junction_rules.iter().filter_map(|(&id, rules)| {
-                (!rules.approaches().is_empty() && !self.roundabouts.contains(&id)).then_some(id)
+                (!rules.approaches().is_empty() && !self.is_yield_roundabout(id)).then_some(id)
             }))
     }
 
@@ -1419,7 +1423,9 @@ impl Map {
     fn remove_intersection_inner(&mut self, src: IntersectionID) {
         let inter = unwrap_ret!(self.intersections.remove(src));
         self.roundabouts.remove(&src);
-        self.mini_roundabouts.remove(&src);
+        if self.mini_roundabouts.remove(&src) {
+            self.refresh_mini_runtime_region(src);
+        }
         self.lane_topology_changed();
         queue_construction_cut(
             &mut self.pending_construction_cuts,
@@ -2351,18 +2357,20 @@ impl Map {
         width: f32,
         budget: &mut crate::world_command::PrepareBudget,
     ) -> Result<(), ConnectionError> {
-        if self.roundabouts.is_empty() {
+        if self.roundabouts.is_empty() && !self.has_mini_roundabouts() {
             return Ok(());
         }
+        let bounds = deck.bbox().flatten();
+        let half_width = width * std::f32::consts::FRAC_1_SQRT_2;
+        let minis =
+            self.runtime_mini_candidates(bounds.expand(half_width), budget.road_work_remaining())?;
         let mut spend = |work| {
             budget
                 .spend_road_work(work)
                 .map_err(|_| ConnectionError::WorkLimit)
         };
         spend(deck.len())?;
-        let bounds = deck.bbox().flatten();
-        let half_width = width * std::f32::consts::FRAC_1_SQRT_2;
-        for &id in &self.roundabouts {
+        for &id in self.roundabouts.iter().chain(&minis) {
             spend(1)?;
             let Some(ring) = self.intersections[id].roundabout_geometry() else {
                 continue;
@@ -2644,7 +2652,9 @@ impl Map {
 
     pub(in crate::map) fn publish_projected_junction(&mut self, id: IntersectionID, support: Option<AABB>) {
         let joint = &self.intersections[id];
-        let installed = joint.roundabout_geometry().is_some();
+        let installed = joint
+            .roundabout_geometry()
+            .is_some_and(|ring| !ring.is_mini());
         let changed = if installed {
             self.roundabouts.insert(id)
         } else {
@@ -2657,8 +2667,13 @@ impl Map {
         }
         queue_construction_cut(&mut self.pending_construction_cuts, &self.environment, joint);
         self.spatial_map.update(joint);
-        self.spatial_map.set_additional_occupancy(id.into(), support);
-        self.subscribers.dispatch(UpdateType::Road | UpdateType::RoadSupport, joint);
+        self.spatial_map
+            .set_additional_occupancy(id.into(), support);
+        self.subscribers
+            .dispatch(UpdateType::Road | UpdateType::RoadSupport, joint);
+        if self.has_mini(id) {
+            self.refresh_mini_runtime_region(id);
+        }
     }
 
     pub(crate) fn merge_shallow_junction(

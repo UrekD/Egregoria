@@ -25,7 +25,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "road_edit_lifecycle.rs"]
-mod road_edit_lifecycle;
+pub(crate) mod road_edit_lifecycle;
 use road_edit_lifecycle::{
     exit_path_still_valid, needs_local_recovery, pedestrian_clearance, PedestrianClearance,
 };
@@ -55,6 +55,8 @@ pub struct Itinerary {
     reversed_local_path: Vec<Vec3>,
     #[inspect(skip)]
     road_approach: RoadApproach,
+    #[inspect(skip)]
+    pub(crate) route_index_key: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
@@ -239,6 +241,7 @@ impl<'de> Deserialize<'de> for Itinerary {
             kind,
             reversed_local_path,
             road_approach,
+            route_index_key: 0,
         })
     }
 }
@@ -356,6 +359,7 @@ impl Itinerary {
         kind: ItineraryKind::None,
         reversed_local_path: Vec::new(),
         road_approach: RoadApproach::Unchecked,
+        route_index_key: 0,
     };
 
     pub fn simple(mut path: Vec<Vec3>) -> Self {
@@ -655,6 +659,14 @@ impl Itinerary {
 
         let points = cur.points(map)?;
         let (proj, segid, dir) = points.project_segment_dir(start);
+        let join_point = if cur
+            .destination_intersection(map.lanes())
+            .is_some_and(|id| map.has_mini(id))
+        {
+            points.point_along((points.length_at_proj(proj) + 3.5).min(points.length()))
+        } else {
+            proj + dir * 3.5
+        };
 
         let mut points = points.into_vec();
         points.drain(..segid);
@@ -669,7 +681,7 @@ impl Itinerary {
             return Some(it);
         }
 
-        it.prepend_local_path([proj + dir * 3.5].iter().copied());
+        it.prepend_local_path([join_point]);
         Some(it)
     }
 
@@ -953,7 +965,7 @@ impl Itinerary {
         mut driveway: Option<DrivewayMovement<'_>>,
     ) -> Vec3 {
         if self.is_pedestrian_egress() {
-            if let Some(admission) = admission {
+            if let Some(admission) = &mut admission {
                 if self.egress_junction(map).is_some_and(|junction| {
                     !admission
                         .frame
@@ -969,17 +981,28 @@ impl Itinerary {
                 position,
                 dist_to_move,
                 |from, to| {
+                    if let Some(admission) = &mut admission {
+                        if !admission.mini_step_clear(map, None, from, to) {
+                            return false;
+                        }
+                    }
                     !guard_local || move_on.as_mut().is_none_or(|guard| guard(None, from, to))
                 },
                 driveway.as_mut(),
             );
         }
-        let mut segment_clear = |it: &Self, from, to| {
-            move_on.as_mut().is_none_or(|guard| {
+        let mut segment_clear =
+            |it: &Self, admission: &mut Option<&mut MovementAdmission<'_>>, from, to| {
                 let traversal = it.get_travers();
-                (!guard_local && traversal.is_none()) || guard(traversal, from, to)
-            })
-        };
+                if let Some(admission) = admission {
+                    if !admission.mini_step_clear(map, traversal, from, to) {
+                        return false;
+                    }
+                }
+                move_on.as_mut().is_none_or(|guard| {
+                    (!guard_local && traversal.is_none()) || guard(traversal, from, to)
+                })
+            };
         if on_road_entry.is_some()
             && matches!(self.road_approach, RoadApproach::Unchecked)
             && !self.reversed_local_path.is_empty()
@@ -1024,7 +1047,7 @@ impl Itinerary {
                                 {
                                     return position;
                                 }
-                                if !segment_clear(self, position, next) {
+                                if !segment_clear(self, &mut None, position, next) {
                                     return position;
                                 }
                                 self.observe_road_entry(position, next, map, &mut on_road_entry);
@@ -1056,7 +1079,7 @@ impl Itinerary {
             }
             // Coincident waypoints still advance after a tolerance snap.
             if dist <= (dist_to_move + snap).max(0.0) {
-                if !segment_clear(self, position, p) {
+                if !segment_clear(self, &mut admission, position, p) {
                     return position;
                 }
                 self.observe_road_entry(position, p, map, &mut on_road_entry);
@@ -1093,7 +1116,7 @@ impl Itinerary {
             }
 
             let next = position + (p - position).normalize_to(dist_to_move.max(0.0));
-            if !segment_clear(self, position, next) {
+            if !segment_clear(self, &mut admission, position, next) {
                 return position;
             }
             self.observe_road_entry(position, next, map, &mut on_road_entry);
@@ -2234,6 +2257,24 @@ struct MovementAdmission<'a> {
     discharged: Option<crate::map::TurnID>,
 }
 
+impl MovementAdmission<'_> {
+    fn mini_step_clear(
+        &mut self,
+        map: &Map,
+        traversal: Option<&Traversable>,
+        from: Vec3,
+        to: Vec3,
+    ) -> bool {
+        let clear = self
+            .frame
+            .mini_step_clear(map, self.state, self.user, traversal, from, to);
+        if !clear {
+            self.hold = Some(HoldReason::Conflict);
+        }
+        clear
+    }
+}
+
 pub fn itinerary_update(world: &mut World, resources: &mut Resources) {
     profiling::scope!("map_dynamic::itinerary_update");
     let driveways = resources.read::<crate::transportation::DrivewayTraffic>();
@@ -2287,7 +2328,7 @@ fn update_itineraries<const DRIVEWAYS: bool>(
     let mut sweep_elapsed = std::time::Duration::ZERO;
     let mut junction_frame = if map.has_junction_controller() {
         let mut grid = resources.write::<TransportGrid>();
-        grid.refresh_admission_colliders(world);
+        grid.refresh_mini_colliders(map, world);
         let incidents = (fleet.has_outbound()
             && resources.read::<crate::souls::events::FireScenarioRules>().emergency_junction_preference)
             .then(|| resources.read::<crate::souls::events::ServiceIncidents>());
@@ -2305,9 +2346,13 @@ fn update_itineraries<const DRIVEWAYS: bool>(
 
     // Observe transitions during the ordinary movement pass. Indoor idle
     // humans are already excluded by the itinerary activity set.
-    let mut observed = resources
-        .write::<TransportGrid>()
-        .begin_traversal_update(map, tick);
+    let (mut observed, mut remaining) = {
+        let mut grid = resources.write::<TransportGrid>();
+        (
+            grid.begin_traversal_update(map, tick),
+            grid.take_remaining_routes(),
+        )
+    };
 
     let mut freight = resources.write::<crate::economy::cargo::FreightTrace>();
     let mut update = |it: &mut Itinerary,
@@ -2431,8 +2476,10 @@ fn update_itineraries<const DRIVEWAYS: bool>(
             outside.then_some(MovingOwner { owner: EntryOwner::Human(id), half_extent: 0.3 }),
         );
         if !outside {
+            remaining.forget(TraversalOwner::Human(id));
             return;
         }
+        remaining.record(TraversalOwner::Human(id), itinerary);
         if let Some(index) = &mut observed {
             index.record(map, TraversalOwner::Human(id), itinerary);
         }
@@ -2457,7 +2504,13 @@ fn update_itineraries<const DRIVEWAYS: bool>(
                         return;
                     }
                 }
-                resources.write::<TransportGrid>().remove_maintain(collider.0);
+                if !crate::transportation::mini_pedestrian_release_clear(map, human.trans.pos) {
+                    human.speed.0 = 0.0;
+                    return;
+                }
+                resources
+                    .write::<TransportGrid>()
+                    .remove_maintain(collider.0);
                 human.collider = None;
                 human.speed.0 = 0.0;
             }
@@ -2473,6 +2526,7 @@ fn update_itineraries<const DRIVEWAYS: bool>(
     });
     for (id, vehicle) in world.vehicles.iter_mut() {
         if vehicle.it.is_inert() {
+            remaining.record(TraversalOwner::Vehicle(id), &mut vehicle.it);
             if let Some(index) = &mut observed {
                 index.record(map, TraversalOwner::Vehicle(id), &vehicle.it);
             }
@@ -2511,6 +2565,7 @@ fn update_itineraries<const DRIVEWAYS: bool>(
         if let Some(turn) = discharged {
             diagnostics.record_discharge(turn, tick);
         }
+        remaining.record(TraversalOwner::Vehicle(id), &mut vehicle.it);
         if let Some(index) = &mut observed {
             index.record(map, TraversalOwner::Vehicle(id), &vehicle.it);
         }
@@ -2571,14 +2626,17 @@ fn update_itineraries<const DRIVEWAYS: bool>(
                 None,
             );
         }
+        remaining.record(TraversalOwner::Train(id), &mut train.it);
         if let Some(index) = &mut observed {
             index.record(map, TraversalOwner::Train(id), &train.it);
         }
     }
-    if let Some(snapshot) = observed {
-        resources
-            .write::<TransportGrid>()
-            .publish_traversal_users(snapshot);
+    {
+        let mut grid = resources.write::<TransportGrid>();
+        grid.publish_remaining_routes(remaining);
+        if let Some(snapshot) = observed {
+            grid.publish_traversal_users(snapshot);
+        }
     }
 
     world.wagons.values_mut().for_each(|wagon| {
@@ -3322,6 +3380,7 @@ mod tests {
                 ),
                 reversed_local_path: vec![turn.points.last()],
                 road_approach: RoadApproach::Tracking(Some(from.parent)),
+                ..Itinerary::default()
             };
             (
                 itinerary,

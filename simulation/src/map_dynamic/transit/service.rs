@@ -28,7 +28,7 @@ const ARRIVAL_SPEED: f32 = 0.5;
 const BRAKING_GRACE_TICKS: u64 = 3 * TICKS_PER_REALTIME_SECOND;
 const BUS_SPEED: f32 = 8.0;
 
-fn travel_ticks(distance: f32) -> u64 {
+pub(super) fn travel_ticks(distance: f32) -> u64 {
     // DELTA is the physics step in real seconds.
     ((distance / (BUS_SPEED * DELTA)).ceil() as u64).max(1)
 }
@@ -99,6 +99,7 @@ fn nominal_leg_ticks(transit: &Transit, run: &BusRun, position: Vec3, berth: Vec
     transit
         .leg_times
         .get(&run.line)
+        .filter(|times| times.epoch == transit.leg_times.epoch)
         .and_then(|times| times.nominal.get(previous))
         .copied()
         .unwrap_or(0)
@@ -142,7 +143,7 @@ fn scheduled_leg(transit: &Transit, bus: VehicleID, run: &BusRun) -> Option<usiz
 
 fn scheduled_leg_ticks(transit: &Transit, bus: VehicleID, run: &BusRun, expected: u64) -> u64 {
     scheduled_leg(transit, bus, run)
-        .and_then(|previous| transit.leg_times.get(&run.line)?.learned.get(previous))
+        .and_then(|previous| transit.directed_leg_times(run.line)?.0.get(previous))
         .map_or(expected, |&learned| expected.max(learned))
 }
 
@@ -425,7 +426,10 @@ pub fn transit_dispatch_update(world: &mut World, resources: &mut Resources) {
         .lines
         .iter()
         .filter_map(|(id, line)| {
-            if line.target_vehicles == 0 || rail.lines.contains_key(&id) {
+            if line.target_vehicles == 0
+                || rail.lines.contains_key(&id)
+                || !transit.timing_ready(id)
+            {
                 return None;
             }
             let running = counts.get(&id).copied().unwrap_or(0);

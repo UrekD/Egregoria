@@ -1116,3 +1116,79 @@ impl SpotReservation {
         map.parking_to_drive_pos(self.0)
     }
 }
+
+pub(crate) struct ScopedBays(Vec<(BuildingID, ParkingSpotID)>);
+
+impl ParkingManagement {
+    pub(crate) fn prepare_scoped_bays(
+        &self,
+        before: &Map,
+        projected: &Map,
+        roads: &BTreeSet<RoadID>,
+        sites: &BTreeSet<BuildingID>,
+        work: &mut usize,
+    ) -> Result<ScopedBays, crate::world_command::Rejection> {
+        use crate::world_command::Rejection;
+        let charge = |work: &mut usize, amount: usize| {
+            crate::map::spend_water_work(work, amount).map_err(|_| Rejection::RoadWorkLimit)
+        };
+        let mut spots = BTreeSet::new();
+        for &site in sites {
+            let bays = self.bays_of(site);
+            charge(work, 1 + bays.len())?;
+            spots.extend(bays);
+        }
+        for &road in roads {
+            charge(work, 1)?;
+            let Some(road) = before.get(road) else {
+                continue;
+            };
+            for (lane, kind) in road.lanes_iter() {
+                charge(work, 1)?;
+                if kind != crate::map::LaneKind::Parking {
+                    continue;
+                }
+                if let Some(ids) = before.parking.lane_spots.get(lane) {
+                    charge(work, ids.len())?;
+                    spots.extend(ids);
+                }
+            }
+        }
+        let mut released = Vec::new();
+        for spot in spots {
+            let same = before
+                .parking
+                .get(spot)
+                .zip(projected.parking.get(spot))
+                .is_some_and(|(old, new)| old.trans == new.trans);
+            let held = !self.is_unreserved(spot)
+                || self.truck_reservations.contains(&spot)
+                || self.is_service_reserved(spot);
+            let owner = self.bay_owner.get(&spot).copied();
+            let usable = owner.is_none_or(|site| {
+                projected
+                    .get(site)
+                    .is_some_and(|site| self.bay_usable(projected, site, spot))
+            });
+            if held && (!same || !usable) {
+                return Err(Rejection::BusyConflict);
+            }
+            if let Some(site) = owner.filter(|_| !usable) {
+                released.push((site, spot));
+            }
+        }
+        Ok(ScopedBays(released))
+    }
+
+    pub(crate) fn apply_scoped_bays(&mut self, ScopedBays(released): ScopedBays) {
+        for (site, spot) in released {
+            let spots = self.bays.get_mut(&site).expect("prepared freight bay");
+            spots.retain(|&id| id != spot);
+            if spots.is_empty() {
+                self.bays.remove(&site);
+            }
+            self.bay_owner.remove(&spot);
+            self.idle_bays.remove(&spot);
+        }
+    }
+}

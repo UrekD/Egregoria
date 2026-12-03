@@ -3027,3 +3027,52 @@ mod tests {
         assert!(Simulation::load_compressed_snapshot(&bytes, 32 * 1024 * 1024).is_err());
     }
 }
+
+pub(super) const SCOPED_EGRESS_REACH: f32 = 2.0 * MAX_CONNECTOR_M;
+
+impl RailTransit {
+    pub(super) fn check_scoped_egress(
+        &self,
+        map: &Map,
+        stop: StopID,
+        work: &mut usize,
+    ) -> Result<(), Rejection> {
+        let spec = self.platforms[&stop];
+        let Some(old) = self.poses.get(&stop) else {
+            return Ok(());
+        };
+        let track = map.get(spec.lane).ok_or(Rejection::OccupiedTrack)?;
+        let site = map.get(spec.station).ok_or(Rejection::OccupiedTrack)?;
+        crate::map::spend_water_work(work, 1 + track.points.len())
+            .map_err(|_| Rejection::RoadWorkLimit)?;
+        if let Some(road) = site.connected_road.and_then(|id| map.get(id)) {
+            for (lane, _) in road.lanes_iter() {
+                let lane = map.get(lane).ok_or(Rejection::OccupiedTrack)?;
+                crate::map::spend_water_work(work, 1 + lane.points.len())
+                    .map_err(|_| Rejection::RoadWorkLimit)?;
+            }
+        }
+        let next = platform_pose(map, spec).map_err(|_| Rejection::OccupiedTrack)?;
+        if [
+            old.sidewalk,
+            old.door,
+            old.boarding,
+            old.berth,
+            old.direction,
+        ]
+        .into_iter()
+        .zip([
+            next.sidewalk,
+            next.door,
+            next.boarding,
+            next.berth,
+            next.direction,
+        ])
+        .all(|(a, b)| a.is_close(b, 0.01))
+        {
+            Ok(())
+        } else {
+            Err(Rejection::OccupiedTrack)
+        }
+    }
+}

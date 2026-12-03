@@ -1011,7 +1011,9 @@ pub fn vehicle_decision_system(world: &mut World, resources: &mut Resources) {
         let Some(collider) = entity.collider else {
             continue;
         };
-        if sweeps && !parking_step_clear(&fleet, map, id, entity, 0.0, timing.then_some(&mut elapsed)) {
+        if (sweeps || map.has_mini_roundabouts())
+            && !parking_step_clear(&fleet, map, id, entity, 0.0, timing.then_some(&mut elapsed))
+        {
             entity.speed.0 = 0.0;
             continue;
         }
@@ -1143,6 +1145,13 @@ fn vehicle_decision_traced<const OBSERVE: bool>(
         ((0.0, Vec3::ZERO), None)
     };
 
+    let desired_speed = desired_speed.min(mini_speed_target(
+        map,
+        it,
+        trans.pos,
+        own_state.speed,
+        vehicle.kind,
+    ));
     physics(
         trans,
         speed,
@@ -1216,8 +1225,16 @@ pub fn vehicle_state_update_system(world: &mut World, resources: &mut Resources)
             return;
         }
         let was_parking = matches!(v.vehicle.state, VehicleState::RoadToPark(..));
-        if sweeps && was_parking
-            && !parking_step_clear(&fleet, map, ent, v, DELTA / TIME_TO_PARK, timing.then_some(&mut elapsed))
+        if (sweeps || map.has_mini_roundabouts())
+            && was_parking
+            && !parking_step_clear(
+                &fleet,
+                map,
+                ent,
+                v,
+                DELTA / TIME_TO_PARK,
+                timing.then_some(&mut elapsed),
+            )
         {
             return;
         }
@@ -1257,12 +1274,14 @@ fn parking_step_clear(
     } else {
         spline.get(progress)
     };
-    let clear = fleet.sweep_allows(
-        junction_admission::EntryOwner::Vehicle(id),
-        entity.trans.pos,
-        next,
-        entity.vehicle.kind.width() * 0.5,
-    );
+    let half = entity.vehicle.kind.width() * 0.5;
+    let clear = junction_admission::mini_unreserved_step_clear(map, entity.trans.pos, next, half)
+        && fleet.sweep_allows(
+            junction_admission::EntryOwner::Vehicle(id),
+            entity.trans.pos,
+            next,
+            half,
+        );
     if let Some((elapsed, start)) = elapsed.zip(start) {
         *elapsed += start.elapsed();
     }
@@ -1317,6 +1336,65 @@ pub fn vehicle_state_update(
 }
 
 /// Handles actually moving the vehicles around, including acceleration and other physics stuff.
+fn mini_speed_target(
+    map: &Map,
+    it: &Itinerary,
+    position: Vec3,
+    speed: f32,
+    kind: VehicleKind,
+) -> f32 {
+    use crate::map::MINI_SPEED_MPS;
+
+    if !map.has_mini_roundabouts() {
+        return f32::INFINITY;
+    }
+    let Some(step) = it.get_travers() else {
+        return if junction_admission::mini_unreserved_step_clear(
+            map,
+            position,
+            position,
+            kind.width() * 0.5,
+        ) {
+            f32::INFINITY
+        } else {
+            MINI_SPEED_MPS
+        };
+    };
+    match step.kind {
+        TraverseKind::Turn(turn) if map.has_mini(turn.parent) => MINI_SPEED_MPS,
+        TraverseKind::Lane(id) => {
+            let Some(lane) = map.get(id) else {
+                return f32::INFINITY;
+            };
+            let half = kind.width() * 0.5;
+            if map.has_mini(lane.src) && position.is_close(lane.points.first(), half + GAP) {
+                return MINI_SPEED_MPS;
+            }
+            let Some(ring) = map
+                .get(lane.dst)
+                .and_then(|joint| joint.roundabout_geometry())
+            else {
+                return f32::INFINITY;
+            };
+            let Some(approach) = ring.mini_approach(lane) else {
+                return f32::INFINITY;
+            };
+            let next_step = speed.max(MINI_SPEED_MPS) * DELTA;
+            let remaining = lane.points.length() - position.distance(lane.points.last());
+            let braking =
+                (speed.powi(2) - MINI_SPEED_MPS.powi(2)).max(0.0) / (2.0 * kind.deceleration());
+            let hold = approach.hold_at + VehicleKind::Bus.width() * 0.5 - half;
+            if remaining + braking + next_step >= hold || remaining + next_step >= approach.brake_at
+            {
+                MINI_SPEED_MPS
+            } else {
+                f32::INFINITY
+            }
+        }
+        _ => f32::INFINITY,
+    }
+}
+
 fn physics(
     trans: &mut Transform,
     kin: &mut Speed,
@@ -1649,8 +1727,9 @@ impl RoundaboutAreas {
                         RoundaboutArea::Arm {
                             start: lane.points.first(),
                             end: lane.points.last(),
-                            near_start: map.is_yield_roundabout(lane.src),
-                            near_end: map.is_yield_roundabout(lane.dst),
+                            near_start: map.is_yield_roundabout(lane.src)
+                                && !map.has_mini(lane.src),
+                            near_end: map.is_yield_roundabout(lane.dst) && !map.has_mini(lane.dst),
                         },
                     );
                 }
@@ -1686,10 +1765,13 @@ impl RoundaboutArea {
             return Self::Ordinary;
         }
         match step.kind {
-            TraverseKind::Turn(turn) if map.is_yield_roundabout(turn.parent) => map
-                .get(turn.parent)
-                .and_then(|junction| junction.roundabout_geometry())
-                .map_or(Self::Ordinary, Self::Ring),
+            TraverseKind::Turn(turn)
+                if map.is_yield_roundabout(turn.parent) && !map.has_mini(turn.parent) =>
+            {
+                map.get(turn.parent)
+                    .and_then(|junction| junction.roundabout_geometry())
+                    .map_or(Self::Ordinary, Self::Ring)
+            }
             TraverseKind::Lane(id) => {
                 let Some(lane) = map.get(id) else {
                     return Self::Ordinary;
@@ -1697,9 +1779,11 @@ impl RoundaboutArea {
                 let start = lane.points.first();
                 let end = lane.points.last();
                 let near_start = start.is_close(position, ROUNDABOUT_ARM_REACH)
-                    && map.is_yield_roundabout(lane.src);
+                    && map.is_yield_roundabout(lane.src)
+                    && !map.has_mini(lane.src);
                 let near_end = end.is_close(position, ROUNDABOUT_ARM_REACH)
-                    && map.is_yield_roundabout(lane.dst);
+                    && map.is_yield_roundabout(lane.dst)
+                    && !map.has_mini(lane.dst);
                 if near_start || near_end {
                     Self::Arm {
                         start,

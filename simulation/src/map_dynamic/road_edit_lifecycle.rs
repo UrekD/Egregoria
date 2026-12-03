@@ -1,8 +1,13 @@
 use crate::map::{
-    LaneKind, Map, ProjectFilter, ProjectKind, Road, RoundaboutGeometry, Traversable,
+    BuildingID, IntersectionID, LaneID, LaneKind, Map, ProjectFilter, ProjectKind, Road, RoadID,
+    RoundaboutGeometry, StaticEditRevision, StaticTopologyProjection, Traversable,
     TraverseDirection, TraverseKind, Turn, TurnKind,
 };
-use geom::{Segment3, Vec2, Vec3, AABB};
+use crate::map_dynamic::transit::{self, ScopedStops};
+use crate::transportation::{train::TrainReservations, TransportGrid, TraversalOwner, VehicleKind};
+use crate::world_command::Rejection;
+use crate::Simulation;
+use geom::{Segment3, Shape, Vec2, Vec3, AABB};
 use ordered_float::OrderedFloat;
 use std::collections::BTreeSet;
 
@@ -409,4 +414,330 @@ fn p7_life_dense_junction_can_clear_a_cancelled_walker() {
         PedestrianClearance::Crosswalk { traversal, .. }
             if traversal.kind == TraverseKind::Turn(crosswalk.id)
     ), "{clearance:?}");
+}
+
+fn debit(work: &mut usize, amount: usize) -> Result<(), Rejection> {
+    crate::map::spend_water_work(work, amount).map_err(|_| Rejection::RoadWorkLimit)
+}
+
+/// The C projection is the source of changed paths. The old and projected
+/// records share a coordinate system, even when their allocation keys differ.
+#[derive(Default)]
+pub(crate) struct LocalUseProof {
+    pub(crate) junctions: BTreeSet<IntersectionID>,
+    pub(crate) lanes: BTreeSet<LaneID>,
+    pub(crate) traversals: BTreeSet<TraverseKind>,
+    pub(crate) roads: BTreeSet<RoadID>,
+    pub(crate) areas: Vec<AABB>,
+    pub(crate) covered_owners: BTreeSet<TraversalOwner>,
+    edit_epoch: u64,
+}
+
+impl LocalUseProof {
+    pub(crate) fn prepare(
+        sim: &Simulation,
+        map: &Map,
+        projection: &StaticTopologyProjection,
+        work: &mut usize,
+    ) -> Result<Self, Rejection> {
+        use crate::transportation::junction_admission::{segments_close, JunctionAdmission};
+
+        if StaticEditRevision::new(map) != projection.revision {
+            return Err(Rejection::ConstructionChanged);
+        }
+        let mut proof = Self::default();
+        let mut paths = Vec::new();
+        let mut add_path = |path: &geom::PolyLine3, work: &mut usize| -> Result<(), Rejection> {
+            debit(work, path.len())?;
+            paths.extend(path.segments());
+            Ok(())
+        };
+
+        for (&id, old) in &projection.before_lanes {
+            debit(work, 1)?;
+            let changed = projection.lanes.get(&id).is_none_or(|new| {
+                new.kind != old.kind
+                    || new.src != old.src
+                    || new.dst != old.dst
+                    || !new.points.iter().eq(old.points.iter())
+            });
+            if changed {
+                proof.lanes.insert(id);
+                proof.traversals.insert(TraverseKind::Lane(id));
+                proof.roads.insert(old.parent);
+                add_path(&old.points, work)?;
+            }
+        }
+        for (&id, new) in &projection.lanes {
+            debit(work, 1)?;
+            if proof.lanes.contains(&id) || !projection.before_lanes.contains_key(&id) {
+                add_path(&new.points, work)?;
+            }
+            proof.roads.insert(new.parent);
+        }
+        for (&id, [before, after]) in &projection.junctions {
+            debit(work, 1)?;
+            let same_path = |turn: &Turn, other: Option<&crate::map::Intersection>| {
+                other
+                    .and_then(|joint| joint.find_turn(turn.id))
+                    .is_some_and(|other| {
+                        other.kind == turn.kind && other.points.iter().eq(turn.points.iter())
+                    })
+            };
+            for (record, other) in [
+                (before.as_ref(), after.as_ref()),
+                (after.as_ref(), before.as_ref()),
+            ] {
+                for turn in record.into_iter().flat_map(|joint| joint.turns()) {
+                    debit(work, 1 + turn.points.len())?;
+                    if !same_path(turn, other) {
+                        proof.traversals.insert(TraverseKind::Turn(turn.id));
+                        add_path(&turn.points, work)?;
+                    }
+                }
+            }
+            proof.junctions.insert(id);
+        }
+        proof.roads.extend(projection.roads.keys().copied());
+        for bounds in projection
+            .support
+            .values()
+            .chain(projection.deck_support.values())
+        {
+            debit(work, 1)?;
+            proof.areas.extend(bounds.iter().flatten().copied());
+        }
+
+        let claims = sim.read::<JunctionAdmission>();
+        let trains = sim.read::<TrainReservations>();
+        let grid = sim.read::<TransportGrid>();
+        proof.edit_epoch = grid.edit_epoch();
+        for &joint in &proof.junctions {
+            debit(work, 1)?;
+            if trains.reservations.contains_key(&joint)
+                && proof
+                    .traversals
+                    .iter()
+                    .any(|kind| matches!(kind, TraverseKind::Turn(turn) if turn.parent == joint))
+            {
+                return Err(Rejection::OccupiedTrack);
+            }
+            for turn in claims.standard_claims_at(joint) {
+                debit(work, 1)?;
+                if proof.traversals.contains(&TraverseKind::Turn(turn)) {
+                    return Err(Rejection::BusyConflict);
+                }
+            }
+            for claim in claims.mini_claims_at(joint) {
+                debit(work, 1)?;
+                let (turn, lanes) = claim.traversals();
+                if proof.traversals.contains(&TraverseKind::Turn(turn))
+                    || lanes.iter().any(|lane| proof.lanes.contains(lane))
+                {
+                    return Err(Rejection::BusyConflict);
+                }
+            }
+        }
+        for &traversal in &proof.traversals {
+            debit(work, 1)?;
+            if trains
+                .localisations
+                .get(&traversal)
+                .is_some_and(|owners| !owners.is_empty())
+            {
+                return Err(Rejection::OccupiedTrack);
+            }
+            for owner in grid.remaining_routes().owners(traversal) {
+                debit(work, 1)?;
+                let itinerary = match owner {
+                    TraversalOwner::Human(id) => sim
+                        .world()
+                        .humans
+                        .get(id)
+                        .filter(|human| human.location == crate::transportation::Location::Outside)
+                        .map(|human| &human.it),
+                    TraversalOwner::Vehicle(id) => sim
+                        .world()
+                        .vehicles
+                        .get(id)
+                        .filter(|vehicle| !vehicle.vehicle.state.is_parked())
+                        .map(|vehicle| &vehicle.it),
+                    TraversalOwner::Train(id) => sim.world().trains.get(id).map(|train| &train.it),
+                };
+                if let Some(itinerary) = itinerary {
+                    let uses = itinerary
+                        .get_travers()
+                        .is_some_and(|step| step.kind == traversal);
+                    let route = itinerary.get_route();
+                    debit(work, route.map_or(0, |route| route.reversed_route.len()))?;
+                    if uses
+                        || route.is_some_and(|route| {
+                            route
+                                .reversed_route
+                                .iter()
+                                .any(|step| step.kind == traversal)
+                        })
+                    {
+                        return Err(if matches!(owner, TraversalOwner::Train(_)) {
+                            Rejection::OccupiedTrack
+                        } else {
+                            Rejection::BusyConflict
+                        });
+                    }
+                    proof.covered_owners.insert(owner);
+                }
+            }
+        }
+
+        // Query stored collider coordinates in both cold and warm grids. The
+        // spatial proof neither rebuilds the owner cache nor trusts its epoch.
+        let margin = VehicleKind::Bus.width() * 0.5 + 0.5;
+        let cells = grid.storage();
+        for path in paths {
+            let area = path.flatten().bbox().expand(margin);
+            let (left, bottom) = cells.cell_id(area.ll);
+            let (right, top) = cells.cell_id(area.ur);
+            let width = left.abs_diff(right) as usize + 1;
+            let height = bottom.abs_diff(top) as usize + 1;
+            debit(work, width.saturating_mul(height))?;
+            let mut candidates = BTreeSet::new();
+            for (handle, _) in grid.query(area.ll, area.ur) {
+                debit(work, 1)?;
+                candidates.insert(handle);
+            }
+            for handle in candidates {
+                let Some((pos, body)) = grid.get(handle) else {
+                    continue;
+                };
+                if !area.contains(pos) {
+                    continue;
+                }
+                let radius = body.radius.min(1.0);
+                let half_axis = body
+                    .dir
+                    .try_normalize_to((body.radius - radius).max(0.0))
+                    .unwrap_or(Vec2::ZERO);
+                let axis = Segment3::new(
+                    (pos - half_axis).z(body.height),
+                    (pos + half_axis).z(body.height),
+                );
+                if segments_close(path, axis, (radius + 0.5).powi(2)) {
+                    return Err(Rejection::BusyConflict);
+                }
+            }
+        }
+        Ok(proof)
+    }
+
+    pub(crate) fn matches(&self, sim: &Simulation) -> bool {
+        self.edit_epoch == sim.read::<TransportGrid>().edit_epoch()
+    }
+}
+
+/// A scoped commit publishes these resource effects before the next subedit.
+/// The caller binds the staged map records and checks this plan before writes.
+pub(crate) struct PreparedAccessEffects {
+    before: StaticEditRevision,
+    edit_epoch: u64,
+    aprons: crate::souls::service_dispatch::ScopedAprons,
+    stops: ScopedStops,
+    bays: crate::map_dynamic::parking::ScopedBays,
+    driving_changed: bool,
+    walking_changed: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CoveredAccessRevisions {
+    pub(crate) walking: u64,
+    pub(crate) driving: u64,
+}
+
+impl PreparedAccessEffects {
+    pub(crate) fn prepare(
+        sim: &Simulation,
+        map: &Map,
+        projected: &Map,
+        projection: &StaticTopologyProjection,
+        proof: &LocalUseProof,
+        work: &mut usize,
+    ) -> Result<Self, Rejection> {
+        if !proof.matches(sim) || StaticEditRevision::new(map) != projection.revision {
+            return Err(Rejection::ConstructionChanged);
+        }
+        let mut roads = proof.roads.clone();
+        let mut sites: BTreeSet<BuildingID> = projection
+            .sites
+            .iter()
+            .filter_map(|site| match site {
+                ProjectKind::Building(site) => Some(*site),
+                _ => None,
+            })
+            .collect();
+
+        for &area in &proof.areas {
+            let area = area.expand(transit::STOP_ACCESS_REACH);
+            map.spatial_map()
+                .reserve_construction_query(area, work)
+                .map_err(|_| Rejection::RoadWorkLimit)?;
+            for item in map
+                .spatial_map()
+                .query(area, ProjectFilter::ROAD | ProjectFilter::BUILDING)
+            {
+                debit(work, 1)?;
+                match item {
+                    ProjectKind::Road(road) => {
+                        roads.insert(road);
+                    }
+                    ProjectKind::Building(site) => {
+                        sites.insert(site);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let aprons = crate::souls::service_dispatch::prepare_scoped_aprons(
+            sim, map, projected, &roads, &sites, work,
+        )?;
+        let stops =
+            transit::prepare_scoped_stops(sim, projected, &proof.lanes, &proof.areas, work)?;
+        let bays = sim
+            .read::<crate::map_dynamic::parking::ParkingManagement>()
+            .prepare_scoped_bays(map, projected, &roads, &sites, work)?;
+        let (old_walking, old_driving) = map.directed_route_revision();
+        let (new_walking, new_driving) = projected.directed_route_revision();
+        let walking_changed = old_walking != new_walking;
+        let driving_changed = walking_changed || old_driving != new_driving;
+        if driving_changed && !crate::economy::cargo::scoped_route_revision_available(sim) {
+            return Err(Rejection::RoadWorkLimit);
+        }
+        Ok(Self {
+            before: StaticEditRevision::new(map),
+            edit_epoch: proof.edit_epoch,
+            aprons,
+            stops,
+            bays,
+            driving_changed,
+            walking_changed,
+        })
+    }
+
+    pub(crate) fn matches(&self, sim: &Simulation, before: &Map) -> bool {
+        self.before == StaticEditRevision::new(before)
+            && self.edit_epoch == sim.read::<TransportGrid>().edit_epoch()
+    }
+
+    pub(crate) fn apply(self, sim: &mut Simulation) -> CoveredAccessRevisions {
+        crate::souls::service_dispatch::apply_scoped_aprons(sim, self.aprons);
+        transit::apply_scoped_stops(sim, self.stops);
+        sim.write::<crate::map_dynamic::parking::ParkingManagement>()
+            .apply_scoped_bays(self.bays);
+        if self.walking_changed || self.driving_changed {
+            transit::scoped_transit_revision(&sim.resources, self.driving_changed);
+        }
+        if self.driving_changed {
+            crate::economy::cargo::scoped_route_revision(sim);
+        }
+        let (walking, driving) = sim.map().directed_route_revision();
+        CoveredAccessRevisions { walking, driving }
+    }
 }

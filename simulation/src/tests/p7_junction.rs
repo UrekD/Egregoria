@@ -5557,3 +5557,100 @@ fn removals_beside_a_ring_keep_it_a_ring_after_a_save_and_load() {
 fn staged_removals_beside_a_ring_keep_it_a_ring_after_a_save_and_load() {
     removals_beside_a_ring(true);
 }
+
+#[test]
+fn p11_mini_movement_a_turn_position_alone_grants_no_continuation() {
+    let mut ctx = TestCtx::new();
+    let junction = crate::tests::p11_mini_movement::mini(&ctx);
+    let (turn, position, direction, next) = {
+        let map = ctx.g.map();
+        let turn = map
+            .get(junction)
+            .unwrap()
+            .turns()
+            .find(|turn| turn.kind == TurnKind::Driving)
+            .unwrap();
+        let (position, direction) = turn.points.point_dir_along(turn.points.length() * 0.5);
+        (turn.id, position, direction, turn.points.last())
+    };
+    assert!(spawn_driving_vehicle(
+        &mut ctx.g,
+        VehicleKind::Car,
+        Transform::new_dir(position, direction)
+    )
+    .is_none());
+
+    // Restore an actor with a route whose current turn is plausible but whose
+    // movement was never granted by the mini controller.
+    let car = staged_vehicle(&mut ctx.g, VehicleKind::Car, turn.src, turn.dst, 12.0);
+    let entity = &mut ctx.g.world.vehicles[car];
+    entity.trans = Transform::new_dir(position, direction);
+    let ItineraryKind::Route(route, _) = &mut entity.it.kind else {
+        panic!("staged route")
+    };
+    route.cur = route.reversed_route.pop().unwrap();
+    entity.it.reversed_local_path = vec![next];
+    entity.speed.0 = 2.0;
+    let tick = ctx.g.get_tick();
+    update_at(&mut ctx.g, tick + 1);
+    assert_eq!(ctx.g.world.vehicles[car].trans.pos, position);
+    assert_eq!(
+        ctx.g
+            .read::<JunctionAdmission>()
+            .junction_crossing_count(junction),
+        0
+    );
+}
+
+#[test]
+fn p11_mini_movement_crosswalk_has_a_grant_and_clears_its_tail() {
+    let mut ctx = TestCtx::new();
+    let junction = crate::tests::p11_mini_movement::mini(&ctx);
+    let house = ctx.build_house_near(geom::vec2(330.0, 260.0));
+    let (crossing, start, destination, route) = {
+        let map = ctx.g.map();
+        let crossing = map.get(junction).unwrap().crosswalks().next().unwrap().id;
+        let sidewalk = |lane, distance| {
+            let lane: &crate::map::Lane = map.get(lane).unwrap();
+            let offset = if lane.src == junction {
+                distance
+            } else {
+                lane.points.length() - distance
+            };
+            lane.points.point_along(offset)
+        };
+        let start = sidewalk(crossing.src, 2.0);
+        let destination = sidewalk(crossing.dst, 7.0);
+        let route =
+            Itinerary::route(Tick(0), start, destination, &map, PathKind::Pedestrian).unwrap();
+        assert!(route
+            .get_route()
+            .unwrap()
+            .reversed_route
+            .iter()
+            .any(|step| step.kind == TraverseKind::Turn(crossing)));
+        (crossing, start, destination, route)
+    };
+    let walker = roundabout_hotfix_walker(&mut ctx.g, house, start, route);
+    let mut schedule = roundabout_hotfix_movement_only();
+    let mut crossed = false;
+    for _ in 0..1800 {
+        ctx.g.tick(&mut schedule, []);
+        let human = &ctx.g.world.humans[walker];
+        if human
+            .it
+            .get_travers()
+            .is_some_and(|step| step.kind == TraverseKind::Turn(crossing))
+        {
+            assert!(ctx.g.read::<JunctionAdmission>().crossing_turn(crossing));
+            crossed = true;
+        }
+        if crossed && human.trans.pos.is_close(destination, 0.06) {
+            assert!(!ctx.g.read::<JunctionAdmission>().crossing_turn(crossing));
+            return;
+        }
+    }
+    let human = &ctx.g.world.humans[walker];
+    panic!("walker did not complete the crosswalk: crossed={crossed}, start={start:?}, destination={destination:?}, position={:?}, speed={:?}, itinerary={:?}",
+        human.trans.pos, human.speed, human.it);
+}

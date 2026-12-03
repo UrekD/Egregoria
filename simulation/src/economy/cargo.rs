@@ -60,7 +60,7 @@
 //! on foot, and sets out ahead of the shift by that long, so that a truck is not
 //! waiting for a driver still on the road.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use ordered_float::OrderedFloat;
 use prototypes::{
@@ -634,6 +634,8 @@ pub struct CargoBook {
     #[serde(skip)]
     topology_edited: bool,
     #[serde(skip)]
+    retired_suspensions: VecDeque<BTreeMap<(Endpoint, Endpoint), SuspendedRoute>>,
+    #[serde(skip)]
     no_import_route: BTreeSet<Endpoint>,
     #[serde(skip)]
     import_blockers: BTreeMap<(Endpoint, ItemID), ImportBlocker>,
@@ -672,6 +674,7 @@ impl Default for CargoBook {
             activity: BTreeMap::new(),
             progress: BTreeMap::new(),
             topology_edited: false,
+            retired_suspensions: VecDeque::new(),
             no_import_route: BTreeSet::new(),
             import_blockers: BTreeMap::new(),
             road_deadlines: None,
@@ -1497,8 +1500,26 @@ impl CargoBook {
     }
 }
 
-/// A road edit may reopen any route. Suspended routes are matched again, and
-/// queued shipments are checked on this tick's update instead of the next match.
+const SUSPENSION_RETIRE_WORK: usize = 64;
+const SUSPENSION_RETIRE_BATCHES: usize = 16;
+
+pub(crate) fn scoped_route_revision_available(sim: &Simulation) -> bool {
+    let book = sim.read::<CargoBook>();
+    book.suspended.is_empty() || book.retired_suspensions.len() < SUSPENSION_RETIRE_BATCHES
+}
+
+/// Retire the obsolete lookup immediately. Its records are dropped in small
+/// batches by normal cargo work, outside the edit and history transaction.
+pub(crate) fn scoped_route_revision(sim: &Simulation) {
+    let mut book = sim.write::<CargoBook>();
+    if !book.suspended.is_empty() {
+        let retired = std::mem::take(&mut book.suspended);
+        book.retired_suspensions.push_back(retired);
+    }
+}
+
+/// A legacy road edit reopens suspended routes and checks queued shipments
+/// on this tick instead of the next match.
 pub(crate) fn on_topology_changed(sim: &mut Simulation) {
     {
         let mut book = sim.write::<CargoBook>();
@@ -4452,6 +4473,15 @@ pub fn cargo_update(world: &mut World, resources: &mut Resources) {
     profiling::scope!("economy::cargo_update");
     let now = elapsed_ticks(resources).0;
     let mut book = resources.write::<CargoBook>();
+    for _ in 0..SUSPENSION_RETIRE_WORK {
+        let Some(retired) = book.retired_suspensions.front_mut() else {
+            break;
+        };
+        retired.pop_first();
+        if retired.is_empty() {
+            book.retired_suspensions.pop_front();
+        }
+    }
     let match_due = now % FREIGHT_MATCH_INTERVAL == 0;
     // Taken before any early return: the flag is not saved, so it must not outlive the tick.
     let topology_edited = std::mem::take(&mut book.topology_edited);

@@ -162,9 +162,16 @@ pub fn unpark(sim: &mut Simulation, vehicle: VehicleID) {
     if sim.read::<DrivewayTraffic>().owns(vehicle) {
         return;
     }
-    let v = unwrap_ret!(sim.world.vehicles.get_mut(vehicle));
+    let v = unwrap_ret!(sim.world.vehicles.get(vehicle));
     let w = v.vehicle.kind.width();
     let trans = v.trans;
+    if !sim
+        .read::<super::junction_admission::JunctionAdmission>()
+        .unreserved_placement_clear(&sim.map(), trans.pos, trans.pos, w * 0.5)
+    {
+        return;
+    }
+    let v = &mut sim.world.vehicles[vehicle];
 
     match std::mem::replace(&mut v.vehicle.state, VehicleState::Driving) {
         VehicleState::Parked(spot) => sim.write::<ParkingManagement>().free(spot),
@@ -548,7 +555,12 @@ pub(crate) fn edit_lane_pose(
                 }
             }
             let pose = Transform::new_dir(pos, dir);
-            if !occupied && fits(pose, remaining)? {
+            if !occupied
+                && super::junction_admission::mini_unreserved_step_clear(
+                    map, trans.pos, pos, radius,
+                )
+                && fits(pose, remaining)?
+            {
                 return Some(pose);
             }
         }
@@ -921,6 +933,12 @@ pub fn spawn_driving_vehicle(
     trans.dir /= length_sq.sqrt();
 
     let radius = kind.width() * 0.5;
+    if !sim
+        .read::<super::junction_admission::JunctionAdmission>()
+        .unreserved_placement_clear(&sim.map(), trans.pos, trans.pos, radius)
+    {
+        return None;
+    }
     {
         let grid = sim.read::<TransportGrid>();
         let center = trans.pos.xy();

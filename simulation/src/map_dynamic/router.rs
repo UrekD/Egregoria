@@ -2103,7 +2103,13 @@ impl Router {
         resources: &Resources,
     ) -> bool {
         let router = &mut human.router;
-        if human.location != Location::Outside || !router.allows_transit(&human.household) {
+        if human.location != Location::Outside
+            || !router.allows_transit(&human.household)
+            || !crate::transportation::mini_pedestrian_release_clear(
+                &resources.read::<Map>(),
+                human.trans.pos,
+            )
+        {
             return false;
         }
         let Some(RoutingStep::WaitAtStop { line, .. }) = router.cur_step else {
