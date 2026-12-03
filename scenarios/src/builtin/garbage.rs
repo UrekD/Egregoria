@@ -79,6 +79,7 @@ fn prepare(ctx: &mut ScenarioCtx, depots: &[f32]) -> Result<Town, String> {
                 | "itinerary_update"
                 | "road_throughput_update"
                 | "budget_update"
+                | "service_demand_update"
                 | "garbage_update"
                 | "update_map"
         )

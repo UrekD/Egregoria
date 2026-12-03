@@ -90,7 +90,7 @@ impl EnvGrid {
         value.clamp(0.0, 100.0) as u8
     }
 
-    fn cell_at(pos: Vec2) -> (i32, i32) {
+    pub(crate) fn cell_at(pos: Vec2) -> (i32, i32) {
         let cell = (pos / Self::CELL_SIZE).floor();
         (cell.x as i32, cell.y as i32)
     }
@@ -133,6 +133,8 @@ pub fn env_update(sim: &mut Simulation) {
     let utilities = sim.read::<UtilityFlow>();
     let waste = sim.read::<WasteBook>();
     let mut env = sim.write::<EnvGrid>();
+    sim.read::<crate::service_demand::ServiceDemand>()
+        .before_pollution_update(crate::souls::events::elapsed_tick(sim), &env);
 
     // The building slot map iterates in slot order, including after reload.
     for building in map.buildings().values() {

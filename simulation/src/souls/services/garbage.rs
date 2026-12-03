@@ -18,7 +18,7 @@ use common::FastSet;
 use geom::{Vec2, Vec3};
 use ordered_float::OrderedFloat;
 use prototypes::{
-    try_prototype, GameTime, RecTimeInterval, ServiceID, ServiceKind, WasteServiceSpec,
+    try_prototype, GameTime, RecTimeInterval, ServiceID, ServiceKind, Tick, WasteServiceSpec,
     TICKS_PER_HOUR, TICKS_PER_MINUTE,
 };
 use serde::{Deserialize, Deserializer, Serialize};
@@ -190,6 +190,13 @@ impl WasteBook {
 
     pub fn stop_claim(&self, site: BuildingID) -> Option<&StopClaim> {
         self.claims.get(&site)
+    }
+
+    #[cfg(test)]
+    pub(super) fn overflow_fixture(site: BuildingID) -> Self {
+        let mut waste = Self::default();
+        waste.credit(site, u64::from(OVERFLOW_THRESHOLD_Q8) + 1);
+        waste
     }
 
     pub fn overflow(&self, site: BuildingID) -> bool {
@@ -1965,6 +1972,10 @@ fn pickup(
         if overflow && !waste.overflow(claim.site) {
             let map = sim.map();
             if let Some(building) = map.get(claim.site) {
+                if super::demand::eligible_for_health(building) {
+                    sim.read::<super::demand::ServiceDemand>()
+                        .overflow_ended(claim.site, Tick(now));
+                }
                 waste.update_pile(building, false);
             }
         }
@@ -2397,11 +2408,16 @@ fn with_state(
     *sim.write::<WasteBook>() = waste;
 }
 
-pub(crate) fn update(sim: &mut Simulation) {
+pub(super) fn accrue_demand(sim: &mut Simulation) {
     reconcile_access(sim);
-    let now = elapsed_tick(sim).0;
     with_state(sim, |sim, fleet, waste| {
         super::health::accrue(sim, waste, |waste, visit| accrue(sim, fleet, waste, visit));
+    });
+}
+
+pub(crate) fn update(sim: &mut Simulation) {
+    let now = elapsed_tick(sim).0;
+    with_state(sim, |sim, fleet, waste| {
         attribute_requests(&sim.map(), fleet, waste, &mut AccessBudget(ROUTE_WORK));
         process_depots(sim, fleet, waste, now);
         // Arrival at the deadline is on time. Expiry runs after servicing.

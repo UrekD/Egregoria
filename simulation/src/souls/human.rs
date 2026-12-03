@@ -596,13 +596,51 @@ pub fn update_decision_system(world: &mut World, resources: &mut Resources) {
         if h.goods.has_pickup() {
             BuyGoods::update_pickup(h, time, map, vehicles, resources);
         }
+        let sick_decision = conditions
+            .case(id)
+            .map(|case| SeekCare::decision(h, *case, map));
+        let interrupt = sick_decision.as_ref().is_some_and(|decision| {
+            let target = match *decision {
+                HumanDecisionKind::SeekCare { clinic } => Some(Destination::Building(clinic)),
+                HumanDecisionKind::GoHome(home) => Some(Destination::Building(home)),
+                _ => None,
+            };
+            h.household.reservation.is_some()
+                || h.household.leisure_visit.is_some()
+                || h.household.homebound_until.is_some()
+                || !matches!(
+                    h.decision.kind,
+                    HumanDecisionKind::SeekCare { .. }
+                        | HumanDecisionKind::GoHome(_)
+                        | HumanDecisionKind::Yield
+                )
+                || h.router
+                    .target_dest
+                    .is_some_and(|dest| Some(dest) != target)
+                || (h.router.target_dest.is_none()
+                    && target.is_some()
+                    && matches!(decision, HumanDecisionKind::SeekCare { .. }))
+        });
+        if interrupt {
+            let h: &mut HumanEnt = h;
+            h.household
+                .cancel(resources, BasketFailure::RouteInterrupted);
+            cancel_visit(id, h, resources);
+            h.household.homebound_until = None;
+            h.router.walk_only_pickup = false;
+            if matches!(h.location, Location::Transit(_)) {
+                h.router.cancel_at_alight();
+            } else {
+                h.stop_route(resources);
+            }
+        }
         if h.decision_mut().wait_one_tick() {
             let pickup_interrupted = matches!(h.decision.kind, HumanDecisionKind::PickupBasket(_))
                 && h.household
                     .reservation
                     .as_ref()
                     .is_some_and(|basket| now >= basket.expires || h.router.last_error.is_some());
-            if !pickup_interrupted {
+            if !interrupt && !pickup_interrupted {
                 return;
             }
         }
@@ -616,11 +654,11 @@ pub fn update_decision_system(world: &mut World, resources: &mut Resources) {
         let origin = h.ground_position(map);
         h.decision.wait = (30.0 + common::rand::rand2(origin.x, origin.y) * 50.0) as u8;
 
-        if let Some(case) = conditions.case(id) {
+        if let Some(decision) = sick_decision {
             if let Some(work) = &mut h.work {
                 work.record_sick_absence();
             }
-            h.decision.kind = SeekCare::decision(h, *case, map);
+            h.decision.kind = decision;
             h.decision.kind.update(
                 &mut h.router,
                 infos,

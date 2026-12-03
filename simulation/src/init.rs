@@ -252,8 +252,12 @@ fn register_systems_and_resources() {
     register_system_sim("env_update", env_update);
     register_system_sim("happiness_update", happiness_update);
     register_system_sim("dispatch_fire", dispatch_fire);
+    register_system_sim(
+        "service_demand_update",
+        crate::services::demand::ServiceDemand::update,
+    );
     register_system_sim("garbage_update", crate::services::garbage::update);
-    register_system_sim("health_update", crate::services::health::update);
+    register_system_sim("health_update", crate::services::health::scheduled_update);
     register_system("train_reservations_update", train_reservations_update);
     register_system("freight_station", freight_station_system);
     register_system("random_vehicles", random_vehicles_update);

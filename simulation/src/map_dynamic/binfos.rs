@@ -22,6 +22,8 @@ pub struct BuildingInfos {
     residences: BTreeMap<SoulID, BuildingID>,
     business_addresses: BTreeSet<BuildingID>,
     #[serde(skip)]
+    pub(crate) service_site_observer: crate::service_demand::SiteObserver,
+    #[serde(skip)]
     vacancies: Option<Vacancies>,
     #[serde(skip)]
     vacancy_changes: BTreeSet<BuildingID>,
@@ -175,6 +177,8 @@ impl BuildingInfos {
             return;
         }
         self.remove_resident(soul);
+        self.service_site_observer
+            .resident_changed(building, soul, false);
         self.residences.insert(soul, building);
         let info = self.get_mut(building).expect("registered residence");
         info.residents.insert(soul);
@@ -193,6 +197,8 @@ impl BuildingInfos {
             self.clear_owner(building);
         }
         for &resident in &residents {
+            self.service_site_observer
+                .resident_changed(building, resident, true);
             self.residences.remove(&resident);
         }
         self.mark_vacancy_changed(building);
@@ -203,6 +209,8 @@ impl BuildingInfos {
         let Some(building) = self.residences.remove(&soul) else {
             return;
         };
+        self.service_site_observer
+            .resident_changed(building, soul, true);
         let Some(info) = self.get_mut(building) else {
             return;
         };

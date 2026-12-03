@@ -33,8 +33,15 @@ pub const RESUME: (Scenario, SimulationOptions) = (
 );
 
 // These fixtures retain the accepted fire and closure checkpoint schedule.
+fn fire_only(name: &str) -> bool {
+    !matches!(
+        name,
+        "service_demand_update" | "garbage_update" | "health_update"
+    )
+}
+
 fn retain_fire_systems(ctx: &mut ScenarioCtx) {
-    ctx.retain_systems(|name| name != "garbage_update");
+    ctx.retain_systems(fire_only);
 }
 
 fn fire_context(sim: Simulation) -> ScenarioCtx {
@@ -45,12 +52,12 @@ fn fire_context(sim: Simulation) -> ScenarioCtx {
 
 fn fire_schedule() -> simulation::utils::scheduler::SeqSchedule {
     let mut schedule = Simulation::schedule();
-    schedule.retain_systems(|name| name != "garbage_update");
+    schedule.retain_systems(fire_only);
     schedule
 }
 
 fn run_ruins(ctx: &mut ScenarioCtx) -> Result<(), String> {
-    retain_fire_systems(ctx);
+    ctx.retain_systems(|name| !matches!(name, "service_demand_update" | "garbage_update"));
     grid_city(ctx, vec2(150.0, 150.0), 2, 2, 160.0);
     let house = *fill_houses(ctx, 1).first().ok_or("missing fixture house")?;
     let center = ctx.sim.map().get(house).unwrap().obb.center();

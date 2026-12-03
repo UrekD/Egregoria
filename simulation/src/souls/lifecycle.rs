@@ -204,7 +204,6 @@ fn remove_site_inner(sim: &mut Simulation, id: BuildingID) -> bool {
         return false;
     };
     crate::services::garbage::site_closed(sim, &building);
-    crate::health::clinic_closed(sim, &building);
     super::service_dispatch::release_station(sim, id);
     super::events::remove_incident(sim, id);
     super::demolition::forget_site(sim, id);
@@ -228,10 +227,10 @@ fn remove_building(
     let id = building.id;
     if cause.is_some() {
         crate::services::garbage::site_closed(sim, &building);
-        crate::health::clinic_closed(sim, &building);
     }
+    let clinic = crate::health::stage_clinic_closure(sim, &building);
     // A closure only locates its cargo here; the sweep releases it (§3.2 indexed class).
-    let staged = cause.is_some();
+    let staged = cause.is_some() || clinic;
     let owner = if staged {
         sim.read::<BuildingInfos>().owner(id)
     } else {
@@ -274,7 +273,7 @@ fn remove_building(
     if staged {
         // A completed route is idle and the routing pass would not visit it. Invalidate the
         // site's occupants before a repeat request can reuse the recorded arrival.
-        if let Some(info) = removed_info {
+        if let Some(info) = removed_info.filter(|_| !clinic) {
             local_bound += info.inside.len() as u32;
             for occupant in info.inside {
                 local_units += 1;
@@ -1682,18 +1681,23 @@ pub(crate) fn discharge_health_patient(
     patient: HumanID,
     clinic: BuildingID,
     door: Vec3,
+    boarded: bool,
 ) {
     let (world, resources) = sim.world_res();
     world.humans.edit_guarded(patient, |human| {
         let position = match human.location {
-            Location::Building(site) if site == clinic => {
-                resources.write::<BuildingInfos>().get_out(clinic, SoulID::Human(patient));
-                door
+            Location::Building(site) if site == clinic => Some(door),
+            Location::Vehicle(vehicle) if boarded => {
+                Some(world.vehicles.get(vehicle).map_or(door, |v| v.trans.pos))
             }
-            Location::Vehicle(vehicle) => world.vehicles.get(vehicle).map_or(door, |v| v.trans.pos),
-            _ => return,
+            _ => None,
         };
-        move_outside(human, position, resources);
+        if let Some(position) = position {
+            move_outside(human, position, resources);
+        }
+        if matches!(human.location, Location::Transit(_)) {
+            human.router.cancel_at_alight();
+        }
         cancel_trip(patient, human, resources, &mut resources.write::<ParkingManagement>());
     });
 }
@@ -1892,6 +1896,8 @@ pub struct SettleMeter {
     /// Records tested, including surviving trades and roster entries.
     pub entity_records_examined: [u32; 2],
     pub cargo_records_released: u32,
+    /// Closed-clinic bed claims released within the human slot visits.
+    pub health_beds_released: u32,
     /// Most records inspected in one entity's settlement slice.
     pub max_entity_records: u32,
     /// Units spent per class (humans, companies, cargo).
@@ -2539,6 +2545,9 @@ fn settle_humans(
             meter.max_human_slot = meter.max_human_slot.max(Some(slot));
             if sim.world.humans.contains_key(id) {
                 if !doors.is_empty() {
+                    if crate::health::settle_closed_clinic_patient(sim, id, &pass.batch.sites) {
+                        meter.health_beds_released += 1;
+                    }
                     clear_references(sim, &doors, Some(vec![id]), true);
                 }
                 scrub_departed_cars(sim, id, &pass.batch.cars);
