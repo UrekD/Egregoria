@@ -233,6 +233,7 @@ fn register_systems_and_resources() {
     register_system("road_throughput_update", road_throughput_update);
     register_system("market_update", market_update);
     register_system("cargo_update", cargo_update);
+    register_system_sim("districts_removal_update", crate::map::districts::districts_removal_update);
     register_system("budget_update", crate::economy::budget_update);
     register_system("accrue_transit_upkeep", |world, resources| {
         crate::economy::accrue_transit_upkeep(world, resources);

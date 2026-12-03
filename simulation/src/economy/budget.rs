@@ -1,6 +1,8 @@
 pub use crate::economy::balance::DEFAULT_TAX_RATE_PERMILLE;
+use crate::economy::income::DemandP10;
 use crate::economy::Government;
-use crate::map::{BuildingKind, Map, ZoneKind};
+use crate::map::districts::Districts;
+use crate::map::{Building, BuildingKind, Map, ZoneKind};
 use crate::map_dynamic::{active_business, BuildingInfos};
 use crate::souls::residence::Residences;
 use crate::{utils::resources::Resources, World, INITIAL_TICK};
@@ -236,7 +238,26 @@ pub fn budget_update(world: &mut World, resources: &mut Resources) {
     let map = resources.read::<Map>();
     let residences = resources.read::<Residences>();
     let infos = resources.read::<BuildingInfos>();
-    let mut taxable_levels = BTreeMap::<ZoneKind, i128>::new();
+    let districts = resources.read::<Districts>();
+    let use_local_rates = !districts.cells.is_empty();
+    let publish_local_rates = districts.next_id != 0;
+    let budget = resources.read::<Budget>();
+    let mut rates_by_building = BTreeMap::new();
+    let mut taxable_levels = BTreeMap::<ZoneKind, (i128, i128)>::new();
+    let mut add_tax_base = |building: &Building, zone, levels| {
+        let (total, weighted) = taxable_levels.entry(zone).or_default();
+        *total += levels;
+        if use_local_rates {
+            let rates: &mut [u16; 4] = rates_by_building.entry(building.id).or_insert_with(|| {
+                let policy = districts
+                    .at_building(building)
+                    .map_or_else(Default::default, |id| districts.defs[&id].policy);
+                std::array::from_fn(|i| policy.rate_at_index(budget.tax_rate(ZoneKind::TAXABLE[i]), i))
+            });
+            let index = ZoneKind::TAXABLE.iter().position(|&kind| kind == zone).unwrap();
+            *weighted += levels * i128::from(rates[index]);
+        }
+    };
     for human in world.humans.values().filter(|human| human.work.is_some()) {
         let house = human.home.house;
         let Some(building) = map
@@ -254,7 +275,7 @@ pub fn budget_update(world: &mut World, resources: &mut Resources) {
             },
             |site| site.level,
         );
-        *taxable_levels.entry(ZoneKind::Residential).or_default() += i128::from(level);
+        add_tax_base(building, ZoneKind::Residential, i128::from(level));
     }
     for (id, company) in world.companies.iter() {
         let Some(building) = map.get(company.comp.building) else {
@@ -279,9 +300,10 @@ pub fn budget_update(world: &mut World, resources: &mut Resources) {
                 }
             });
         if zone.is_taxable() {
-            *taxable_levels.entry(zone).or_default() += business.filled as i128 * i128::from(level);
+            add_tax_base(building, zone, business.filled as i128 * i128::from(level));
         }
     }
+    drop(budget);
 
     let lane_metres: f64 = map
         .roads()
@@ -323,13 +345,22 @@ pub fn budget_update(world: &mut World, resources: &mut Resources) {
     let mut government = resources.write::<Government>();
     let mut budget = resources.write::<Budget>();
     let day = budget_day(hour * TICKS_PER_HOUR);
-    for (zone, levels) in taxable_levels {
-        let rate = i128::from(budget.tax_rate(zone));
+    let mut effective_tax_permille = [None; 4];
+    for (zone, (levels, weighted)) in taxable_levels {
+        let weighted = if use_local_rates {
+            weighted
+        } else {
+            levels * i128::from(budget.tax_rate(zone))
+        };
+        if publish_local_rates && levels > 0 {
+            let index = ZoneKind::TAXABLE.iter().position(|&kind| kind == zone).unwrap();
+            effective_tax_permille[index] = Some((weighted / levels) as u16);
+        }
         budget.accrue_hour(
             &mut government,
             day,
             BudgetCategory::Tax(zone),
-            levels * rate * i128::from(TAX_BASE_PER_LEVEL_DAY.inner()),
+            weighted * i128::from(TAX_BASE_PER_LEVEL_DAY.inner()),
             1000,
         );
     }
@@ -352,6 +383,10 @@ pub fn budget_update(world: &mut World, resources: &mut Resources) {
     drop(budget);
     drop(government);
     Budget::apply(resources, BudgetCategory::ServiceUpkeep, service_delta);
+    // Keep an unedited city's optional resource at its hash-neutral default.
+    if publish_local_rates {
+        resources.write::<DemandP10>().effective_tax_permille = effective_tax_permille;
+    }
 }
 
 #[cfg(test)]
