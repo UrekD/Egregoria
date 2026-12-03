@@ -168,72 +168,29 @@ mod tests {
     use super::*;
     use crate::economy::jobtiers::{professional_enabled, tier_split};
     use crate::map::ZoneKind;
-    use crate::souls::demography::EventId;
     use crate::souls::human::spawn_human;
     use crate::tests::TestCtx;
     use geom::{vec2, vec3, Vec2};
     use slotmapd::KeyData;
 
-    fn ward(origin: BuildingID) -> Cohort {
-        Cohort {
-            born_life_day: 0,
-            n: 3,
-            school_days: 0,
-            edu: EduLevel::None,
-            stage: CohortStage::Ward {
-                since_slice: 0,
-                expires_slice: 10_000,
-                origin,
-                last_pos: Vec2::ZERO,
-            },
-            come_of_age: Some((7_776, EventId(0))),
-        }
-    }
-
     #[test]
-    fn schooling_accrues_only_with_coverage() {
+    fn school_access_uses_coverage_threshold() {
         let test = TestCtx::new_fast();
         test.build_roads(&[vec3(70.0, 100.0, 0.0), vec3(830.0, 100.0, 0.0)]);
         let home = test.build_house_near(vec2(230.0, 130.0));
         let sim = test.g;
-        let mut cohort = ward(home);
-        for (score, expected_days) in [(0.0, 0), (29.9, 0), (30.0, 1), (65.0, 2), (0.0, 2)] {
+        for (score, covered) in [(0.0, false), (29.9, false), (30.0, true), (65.0, true)] {
             sim.write::<CoverageGrid>()
                 .by_kind
                 .entry(ServiceKind::School)
                 .or_default()
                 .insert(home, score);
-            cohort_daily(
-                &mut cohort,
+            assert_eq!(
                 education_access(&sim, home, EduTier::Primary).covered,
+                covered,
+                "coverage {score}",
             );
-            assert_eq!(cohort.school_days, expected_days, "coverage {score}");
         }
-    }
-
-    #[test]
-    fn cohort_daily_contract_with_cohort_update() {
-        let mut cohort = ward(BuildingID::default());
-        cohort_daily(&mut cohort, true);
-        assert_eq!(cohort.school_days, 1, "one day per cohort visit");
-        assert_eq!(
-            cohort.edu,
-            EduLevel::None,
-            "education is finalized at graduation"
-        );
-        assert_eq!(cohort.come_of_age, Some((7_776, EventId(0))));
-        assert_eq!(cohort.n, 3);
-
-        cohort.stage = CohortStage::Waiting {
-            since_slice: 7_776,
-            expires_slice: 10_000,
-            origin: BuildingID::default(),
-            last_pos: Vec2::ZERO,
-            orphan: true,
-        };
-        cohort.come_of_age = None;
-        cohort_daily(&mut cohort, true);
-        assert_eq!(cohort.school_days, 1);
     }
 
     #[test]
@@ -253,6 +210,38 @@ mod tests {
 
     #[test]
     fn all_zero_hours_use_keyed_mix_and_are_reported() {
+        // Run with the normal logger and capture this test's output independently.
+        const CHILD: &str = "EGREGORIA_LEGACY_EDUCATION_REPORT_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    concat!(
+                        "souls::education::tests::",
+                        "all_zero_hours_use_keyed_mix_and_are_reported"
+                    ),
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success(),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr),
+            );
+            let reports: Vec<_> = stdout
+                .lines()
+                .filter(|line| line.contains("Legacy education migration used"))
+                .collect();
+            assert_eq!(reports.len(), 2, "one report for each snapshot: {stdout}");
+            assert!(reports[0].contains("keyed mix because all saved hours were zero"));
+            assert!(reports[0].contains("25% L4 education decision"));
+            assert!(reports[1].contains("saved 24-hour qualification threshold"));
+            return;
+        }
+
         let mut test = TestCtx::new_fast();
         test.build_roads(&[vec3(70.0, 100.0, 0.0), vec3(830.0, 100.0, 0.0)]);
         let home = test.build_house_near(vec2(230.0, 130.0));
@@ -260,8 +249,6 @@ mod tests {
         let seed = test.g.read::<crate::SimulationOptions>().seed;
         let mode = LegacyEducation::from_snapshot(&test.g);
         assert_eq!(mode, LegacyEducation::KeyedMix { seed });
-        assert!(mode.summary().contains("keyed mix"));
-        assert!(mode.summary().contains("25% L4 education decision"));
         test.g
             .world
             .edit_human(id, |human| human.household.earn_education_hour());

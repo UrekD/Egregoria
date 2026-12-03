@@ -1,10 +1,12 @@
 use crate::economy::balance::{periodic_tick, RETAIL_ACCESS_RADIUS_M};
+use crate::economy::labor;
 use crate::economy::Budget;
 use crate::map::{BuildingID, BuildingKind, Density, Map};
 use crate::map_dynamic::{
     connected_site_network, ActiveRetailIndex, BuildingInfos, CoverageGrid, ElectricityFlow,
     EnvGrid, NetworkLoad, SiteUtilityReader, UtilityFlow, UtilityTotals,
 };
+use crate::souls::demography::Demography;
 use crate::souls::happiness::Happiness;
 use crate::souls::{development, lifecycle};
 use crate::{Simulation, SoulID};
@@ -412,6 +414,12 @@ impl Requirement {
             threshold: threshold as f32,
         }
     }
+
+    pub(super) fn employment(occupied: usize, workforce: usize, employed: usize) -> Option<Self> {
+        // An occupied home without eligible workers has no employment requirement.
+        // Vacant homes still report failed occupancy and employment requirements.
+        (occupied == 0 || workforce > 0).then(|| Self::percent("Employment", employed, workforce, 70))
+    }
 }
 
 struct Progression<'a> {
@@ -467,8 +475,7 @@ impl Progression<'_> {
         &self,
         building: &crate::map::Building,
         next_level: u8,
-        occupied: usize,
-        employed: usize,
+        residents: ResidentCounts,
         capacity: usize,
         retail_access: bool,
         pipes: UtilityTotals,
@@ -483,25 +490,53 @@ impl Progression<'_> {
             UPGRADE_LAND_VALUE,
         );
         [
-            Requirement::available("Power", has_power(self.map, self.electricity, id)),
-            Requirement::available("Water", pipes.has_water()),
-            Requirement::available("Sewage", pipes.has_site_sewage()),
-            Requirement::percent("Occupancy", occupied, capacity, 80),
-            Requirement::percent("Employment", employed, occupied, 70),
-            Requirement::available("Retail access", retail_access),
+            Some(Requirement::available(
+                "Power",
+                has_power(self.map, self.electricity, id),
+            )),
+            Some(Requirement::available("Water", pipes.has_water())),
+            Some(Requirement::available("Sewage", pipes.has_site_sewage())),
+            Some(Requirement::percent(
+                "Occupancy",
+                residents.occupied,
+                capacity,
+                80,
+            )),
+            Requirement::employment(residents.occupied, residents.workforce, residents.employed),
+            Some(Requirement::available("Retail access", retail_access)),
         ]
         .into_iter()
-        .chain(amenities.into_iter().flatten())
+        .chain(amenities)
+        .flatten()
     }
 }
 
-fn employed_residents(sim: &Simulation, residents: &BTreeSet<SoulID>) -> usize {
-    residents
-        .iter()
-        .filter(|&&soul| {
-            matches!(soul, SoulID::Human(human) if sim.get(human).is_some_and(|h| h.work.is_some()))
-        })
-        .count()
+struct ResidentCounts {
+    occupied: usize,
+    workforce: usize,
+    employed: usize,
+}
+
+fn resident_counts(
+    sim: &Simulation,
+    demography: &Demography,
+    residents: &BTreeSet<SoulID>,
+) -> ResidentCounts {
+    let occupied = residents.len();
+    let mut counts = ResidentCounts {
+        occupied,
+        workforce: occupied,
+        employed: 0,
+    };
+    for &soul in residents {
+        let SoulID::Human(id) = soul else { continue };
+        if labor::is_workforce(demography.lives.get(&id)) {
+            counts.employed += usize::from(sim.get(id).is_some_and(|human| human.work.is_some()));
+        } else {
+            counts.workforce -= 1;
+        }
+    }
+    counts
 }
 
 fn next_prototype(residence: &Residence) -> Option<&'static ResidencePrototype> {
@@ -561,8 +596,7 @@ pub(crate) fn requirements_with_stores(
     .requirements(
         building,
         next.level,
-        info.residents.len(),
-        employed_residents(sim, &info.residents),
+        resident_counts(sim, &sim.read::<Demography>(), &info.residents),
         residence.capacity as usize,
         retail_access,
         pipes,
@@ -597,6 +631,7 @@ pub fn residence_update(sim: &mut Simulation) {
         let map = sim.map();
         let infos = sim.read::<BuildingInfos>();
         let utilities = sim.read::<UtilityFlow>();
+        let demography = sim.read::<Demography>();
         let mut network_pipes = BTreeMap::new();
         let mut residences = sim.write::<Residences>();
         let Residences {
@@ -619,12 +654,11 @@ pub fn residence_update(sim: &mut Simulation) {
                 continue;
             }
 
-            let occupied = info.residents.len();
-            let employed = employed_residents(sim, &info.residents);
+            let count = resident_counts(sim, &demography, &info.residents);
             let capacity = residence.capacity as usize;
             let poor = map.lot_origin(id).is_some()
-                && occupied * 5 < capacity
-                && (occupied == 0 || employed * 10 < occupied * 3);
+                && count.occupied * 5 < capacity
+                && (count.occupied == 0 || count.employed * 10 < count.workforce * 3);
             checks.poor = if poor {
                 checks.poor.saturating_add(1)
             } else {
@@ -671,6 +705,7 @@ pub fn residence_update(sim: &mut Simulation) {
     {
         let map = sim.map();
         let infos = sim.read::<BuildingInfos>();
+        let demography = sim.read::<Demography>();
         let mut residences = sim.write::<Residences>();
         let progression = Progression {
             map: &map,
@@ -686,8 +721,7 @@ pub fn residence_update(sim: &mut Simulation) {
                 .requirements(
                     building,
                     next.level,
-                    info.residents.len(),
-                    employed_residents(sim, &info.residents),
+                    resident_counts(sim, &demography, &info.residents),
                     residences.by_building[&id].capacity as usize,
                     retail.has_access(building.door_pos.xy()),
                     pipes,
@@ -719,9 +753,80 @@ pub fn residence_update(sim: &mut Simulation) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::souls::demography::{EduLevel, Life, RETIRED, RETIRE_PENDING};
+    use crate::souls::desire::{Work, WorkKind};
+    use crate::souls::human::spawn_human;
     use crate::tests::TestCtx;
     use geom::{vec2, vec3};
     use prototypes::GameTime;
+
+    #[test]
+    fn legacy_employment_gates_use_the_workforce() {
+        let mut test = TestCtx::new();
+        test.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(400.0, 100.0, 0.0)]);
+        let lot = test.g.map().lots().values().next().unwrap().id;
+        let home = test
+            .g
+            .map_mut()
+            .place_growable(lot, BuildingKind::House)
+            .unwrap();
+        test.g.write::<BuildingInfos>().insert(home);
+        on_house_built(&test.g, home);
+        assert!(test.g.map().get(home).unwrap().development().is_none());
+        assert!(test.g.map().lot_origin(home).is_some());
+        let vacant = requirements(&test.g, home);
+        assert!(vacant.iter().any(|r| r.name == "Occupancy" && !r.met));
+        assert!(vacant.iter().any(|r| r.name == "Employment" && !r.met));
+
+        test.g
+            .write::<Residences>()
+            .by_building
+            .get_mut(&home)
+            .unwrap()
+            .capacity = 12;
+        let worker = spawn_human(&mut test.g, home).unwrap();
+        let retiree = spawn_human(&mut test.g, home).unwrap();
+        let life = |flags| Life {
+            born_life_day: -65 * i64::from(crate::souls::demography::LIFE_YEAR_DAYS),
+            edu: EduLevel::Primary,
+            adult_edu_days: 0,
+            flags,
+            cohorts: [None; 3],
+            retire_event: None,
+            senior_event: None,
+            home_pos: Vec2::ZERO,
+        };
+        test.g
+            .write::<Demography>()
+            .lives
+            .extend([(worker, life(RETIRE_PENDING)), (retiree, life(RETIRED))]);
+        test.g.world.edit_human(worker, |human| {
+            human.work = Some(Work::new(home, WorkKind::Worker, 0.0))
+        });
+        assert_eq!(
+            requirements(&test.g, home)
+                .into_iter()
+                .find(|r| r.name == "Employment"),
+            Some(Requirement::percent("Employment", 1, 1, 70)),
+        );
+
+        *test.g.write::<GameTime>() = GameTime::new(Tick(UPDATE_OFFSET));
+        test.g.world.edit_human(worker, |human| human.work = None);
+        residence_update(&mut test.g);
+        assert_eq!(test.g.read::<Residences>().checks[&home].poor, 1);
+
+        test.g
+            .write::<Demography>()
+            .lives
+            .get_mut(&worker)
+            .unwrap()
+            .flags = RETIRED;
+        let occupied = requirements(&test.g, home);
+        assert!(occupied.iter().any(|r| r.name == "Occupancy" && !r.met));
+        assert!(occupied.iter().all(|r| r.name != "Employment"));
+        residence_update(&mut test.g);
+        assert_eq!(test.g.read::<Residences>().checks[&home].poor, 0);
+    }
 
     #[test]
     fn qw1_residence_progress_reads_the_streak_and_hides_unavailable_upgrades() {

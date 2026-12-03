@@ -245,11 +245,18 @@ impl Assessment<'_> {
         let check_education = level >= 4;
         let (educated, members) = if let Some(home) = self.residences.by_building.get(&id) {
             let count = self.housing_counts(id, check_education);
-            requirements.extend([
-                Requirement::percent("Occupancy", count.occupied, home.capacity as usize, 80),
-                Requirement::percent("Employment", count.employed, count.workforce, 70),
-                Requirement::available("Retail access", retail),
-            ]);
+            requirements.push(Requirement::percent(
+                "Occupancy",
+                count.occupied,
+                home.capacity as usize,
+                80,
+            ));
+            requirements.extend(Requirement::employment(
+                count.occupied,
+                count.workforce,
+                count.employed,
+            ));
+            requirements.push(Requirement::available("Retail access", retail));
             if building.is_mixed_use() {
                 requirements.push(Requirement::available(
                     "Staffed storefront",
@@ -1038,6 +1045,43 @@ mod tests {
                 assert_employment(population - 1);
                 sim.write::<Demography>().lives.clear();
                 assert_employment(population);
+            },
+        );
+    }
+
+    #[test]
+    fn profiled_employment_gate_skips_occupied_home_without_workforce() {
+        with_profiles(
+            concat!(
+                module_path!(),
+                "::profiled_employment_gate_skips_occupied_home_without_workforce"
+            ),
+            || {
+                let (mut test, _) = street();
+                let sim = &mut test.g;
+                let home = place(sim, ZoneKind::Residential, 240.0);
+                let requirements =
+                    |sim: &Simulation| super::requirements(sim, home).unwrap().requirements;
+                let vacant = requirements(sim);
+                assert!(vacant.iter().any(|r| r.name == "Occupancy" && !r.met));
+                assert!(vacant.iter().any(|r| r.name == "Employment" && !r.met));
+
+                let id = spawn_human(sim, home).unwrap();
+                sim.write::<Demography>()
+                    .lives
+                    .insert(id, life(EduLevel::Primary, RETIRED));
+                let occupied = requirements(sim);
+                assert!(occupied.iter().any(|r| r.name == "Occupancy" && !r.met));
+                assert!(occupied.iter().all(|r| r.name != "Employment"));
+
+                sim.write::<residence::Residences>()
+                    .by_building
+                    .get_mut(&home)
+                    .unwrap()
+                    .capacity = 1;
+                let full = requirements(sim);
+                assert!(full.iter().any(|r| r.name == "Occupancy" && r.met));
+                assert!(full.iter().all(|r| r.name != "Employment"));
             },
         );
     }
