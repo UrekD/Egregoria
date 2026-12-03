@@ -2588,3 +2588,100 @@ fn int015h_coincident_rail_spans_are_refused() {
         .apply_commands([&link(ground(200., 40.), ground(200., 180.))]);
     assert_eq!(ctx.g.read::<CommandOutcomes>().accepted, [0]);
 }
+
+fn rail_deck_fixture() -> (Simulation, LanePattern) {
+    super::init_test_simulation();
+    let mut sim = Simulation::new_authored_flat(2, 6042).unwrap();
+    let rail = crate::map::LanePatternBuilder::new().rail(true).build();
+    sim.apply_commands([&WorldCommand::MapMakeConnection {
+        from: ground(100., 100.),
+        to: ground(300., 100.),
+        inter: None,
+        pat: rail.clone(),
+    }]);
+    assert_eq!(sim.read::<CommandOutcomes>().accepted, [0]);
+    (sim, rail)
+}
+
+#[test]
+fn int015h_parallel_rail_decks_are_refused_in_preview_and_commit() {
+    use crate::map::ConnectionError;
+
+    let mut results = Vec::new();
+    for near_edge in [false, true] {
+        let (mut sim, rail) = rail_deck_fixture();
+        let offset = if near_edge { rail.width() - 0.01 } else { 0.10 };
+        let command = WorldCommand::MapMakeConnection {
+            from: ground(350., 100. + offset),
+            to: ground(60., 100. + offset),
+            inter: None,
+            pat: rail,
+        };
+        let before = sim.hashes();
+        let preview = command.preview(&sim).map(|_| ());
+        sim.apply_commands([&command]);
+        let commit = sim.read::<CommandOutcomes>().rejections_for(0).to_vec();
+        results.push((offset, preview, commit, sim.hashes() == before));
+    }
+    let overlap = Rejection::WaterConnection(ConnectionError::RoadOverlap);
+    for (offset, preview, commit, unchanged) in &results {
+        assert_eq!(*preview, Err(overlap), "{results:?}");
+        assert_eq!(commit, &[("MapMakeConnection", overlap)], "offset {offset}");
+        assert!(unchanged, "offset {offset} changed the simulation");
+    }
+}
+
+#[test]
+fn int015h_rail_decks_accept_clear_offsets_crossings_and_shared_junctions() {
+    use crate::map::ProjectFilter;
+
+    let (mut sim, rail) = rail_deck_fixture();
+    let junction = sim
+        .map()
+        .project(vec3(300., 100., 0.), 5., ProjectFilter::INTER);
+    assert!(matches!(junction.kind, ProjectKind::Intersection(_)));
+    let clear_y = 100. + rail.width() + 0.01;
+    for (from, to) in [
+        (ground(350., clear_y), ground(60., clear_y)),
+        (ground(200., 40.), ground(200., 180.)),
+        (junction, ground(350., 100.)),
+        (
+            MapProject::ground(vec3(350., 100., 18.)),
+            MapProject::ground(vec3(60., 100., 18.)),
+        ),
+    ] {
+        let command = WorldCommand::MapMakeConnection {
+            from,
+            to,
+            inter: None,
+            pat: rail.clone(),
+        };
+        let preview = command.preview(&sim);
+        assert!(preview.is_ok(), "{from:?} to {to:?}: {:?}", preview.err());
+        sim.apply_commands([&command]);
+        assert_eq!(sim.read::<CommandOutcomes>().accepted, [0]);
+    }
+}
+
+#[test]
+fn int015h_batch_refuses_coincident_and_offset_rail_decks() {
+    use crate::map::ConnectionError;
+
+    let (mut sim, rail) = rail_deck_fixture();
+    let before = sim.hashes();
+    sim.apply_commands([&WorldCommand::MapMakeMultipleConnections(
+        vec![
+            ground(350., 100.),
+            ground(60., 100.),
+            ground(350., 100.10),
+            ground(60., 100.10),
+        ],
+        vec![(0, 1, None, rail.clone()), (2, 3, None, rail)],
+    )]);
+    let outcomes = sim.read::<CommandOutcomes>();
+    let batch = outcomes.connection_batch(0).expect("attempted links");
+    let overlap = Rejection::WaterConnection(ConnectionError::RoadOverlap);
+    assert_eq!(batch.links, [Err(overlap), Err(overlap)]);
+    assert!(outcomes.accepted.is_empty());
+    assert_eq!(sim.hashes(), before);
+}

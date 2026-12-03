@@ -524,16 +524,19 @@ impl Map {
     fn check_rail_overlap(
         &self,
         profile: &PolyLine3,
+        width: f32,
         remaining: &mut usize,
     ) -> Result<(), ConnectionError> {
+        let half_width = width * 0.5;
         for span in construction_spans(profile) {
             let bounds = AABB::new_ll_ur(
                 span.src.xy().min(span.dst.xy()),
                 span.src.xy().max(span.dst.xy()),
             );
+            // The index already expands each existing road by its own half width.
             for kind in self
                 .spatial_map
-                .road_placement_candidates(bounds.expand(TRACK_ALIGNMENT_TOLERANCE), remaining)?
+                .road_placement_candidates(bounds.expand(half_width), remaining)?
             {
                 let ProjectKind::Road(id) = kind else {
                     continue;
@@ -541,10 +544,13 @@ impl Map {
                 let road = &self.roads[id];
                 if is_track(road, remaining)? {
                     spend_water_work(remaining, road.points().len())?;
+                    // Each deck extends half its width from its centerline. The decks
+                    // overlap when the centerline gap is smaller than those halves added together.
+                    let clearance = half_width + road.width * 0.5;
                     if road
                         .points()
                         .segments()
-                        .any(|other| coincident_track_spans(span, other))
+                        .any(|other| overlapping_track_spans(span, other, clearance))
                     {
                         return Err(ConnectionError::RoadOverlap);
                     }
@@ -613,9 +619,10 @@ impl Map {
     }
 }
 
-const TRACK_ALIGNMENT_TOLERANCE: f32 = 0.02;
+// Ignore endpoint contact and rounding noise in the projected length of the overlap.
+const MIN_TRACK_OVERLAP_LENGTH: f32 = 0.02;
 
-fn coincident_track_spans(a: geom::Segment3, b: geom::Segment3) -> bool {
+fn overlapping_track_spans(a: geom::Segment3, b: geom::Segment3, clearance: f32) -> bool {
     let a_delta = a.dst - a.src;
     let b_delta = b.dst - b.src;
     let Some(axis) = a_delta.xy().try_normalize() else {
@@ -633,7 +640,8 @@ fn coincident_track_spans(a: geom::Segment3, b: geom::Segment3) -> bool {
     let a_length = a_delta.xy().mag();
     let start = b_start.min(b_end).max(0.0);
     let end = b_start.max(b_end).min(a_length);
-    if end - start <= TRACK_ALIGNMENT_TOLERANCE {
+    let length = end - start;
+    if length <= MIN_TRACK_OVERLAP_LENGTH {
         return false;
     }
 
@@ -644,11 +652,30 @@ fn coincident_track_spans(a: geom::Segment3, b: geom::Segment3) -> bool {
     };
     let first = separation(start);
     let last = separation(end);
-    [first, last]
-        .into_iter()
-        .all(|delta| axis.perp_dot(delta.xy()).abs() <= TRACK_ALIGNMENT_TOLERANCE)
-        // Use the same one-metre vertical clearance as the road centerline check.
-        && (first.z.abs().min(last.z.abs()) <= 1.0 || first.z.signum() != last.z.signum())
+    let lateral_start = axis.perp_dot(first.xy());
+    let lateral_end = axis.perp_dot(last.xy());
+    if lateral_start == lateral_end && lateral_start.abs() >= clearance {
+        return false;
+    }
+
+    // Both separations vary linearly along the common span. Clip to the portion
+    // where the decks overlap and are within the usual one-metre vertical clearance.
+    let within = |first: f32, last: f32, limit: f32| {
+        if first == last {
+            return (first.abs() <= limit).then_some((0.0, 1.0));
+        }
+        let enter = (-limit - first) / (last - first);
+        let exit = (limit - first) / (last - first);
+        Some((enter.min(exit), enter.max(exit)))
+    };
+    let (Some((xy_start, xy_end)), Some((z_start, z_end))) = (
+        within(lateral_start, lateral_end, clearance),
+        within(first.z, last.z, 1.0),
+    ) else {
+        return false;
+    };
+    let overlap = xy_end.min(z_end).min(1.0) - xy_start.max(z_start).max(0.0);
+    overlap * length > MIN_TRACK_OVERLAP_LENGTH
 }
 
 fn is_track(road: &Road, remaining: &mut usize) -> Result<bool, ConnectionError> {
@@ -871,6 +898,7 @@ pub(crate) fn prepare_topology(
     stage_merges: bool,
     road_preview: bool,
     check_clearance: bool,
+    check_rail_overlap: bool,
     work: &mut CrossingWork<'_>,
 ) -> Result<PreparedTopologyEdit, ConnectionError> {
     let env = map.environment();
@@ -928,12 +956,12 @@ pub(crate) fn prepare_topology(
     if check_clearance && !check_water {
         check_profile_error(error)?;
     }
-    if check_clearance {
-        if pattern.lanes().all(|(kind, _, _)| kind.is_rail()) {
-            map.check_rail_overlap(&profile, work.remaining)?;
-        } else {
-            map.check_unattached_road_clearance(&profile, pattern.width(), ends, work.remaining)?;
-        }
+    let rail_clearance = (check_clearance || check_rail_overlap)
+        && pattern.lanes().all(|(kind, _, _)| kind.is_rail());
+    if rail_clearance {
+        map.check_rail_overlap(&profile, pattern.width(), work.remaining)?;
+    } else if check_clearance {
+        map.check_unattached_road_clearance(&profile, pattern.width(), ends, work.remaining)?;
     }
     let elevated = (elevated || lifted) && error != Some(PointGenerateError::OutsideOfMap);
     let mut prepared = stage_connection(
@@ -3287,7 +3315,7 @@ pub(crate) fn prepare_direct_road(
                 split: None,
             };
             prepare_topology(
-                map, from, to, None, pattern, true, false, false, false, work,
+                map, from, to, None, pattern, true, false, false, false, false, work,
             )
         }
         explicit => {

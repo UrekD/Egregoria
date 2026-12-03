@@ -4154,15 +4154,20 @@ impl WorldCommand {
             .read::<crate::transportation::DrivewayTraffic>()
             .properties
             .is_empty();
+        let check_rail_overlap = !batch.authored_connections;
         let shared_topology = tiled
             || parking_present
             || batch.shared_topology
             || occupied_rail
-            || links
-                .iter()
-                .any(|(_, _, _, pattern)| map.checks_rail_sweeps(pattern));
-        let mut water_work =
-            (shared_topology || map.needs_topology_preparation()).then(WaterTopologyWork::new);
+            || links.iter().any(|(_, _, _, pattern)| {
+                map.checks_rail_sweeps(pattern)
+                    || (check_rail_overlap && pattern.lanes().all(|(kind, _, _)| kind.is_rail()))
+            });
+        let mut water_work = (shared_topology || map.needs_topology_preparation()).then(|| {
+            let mut work = WaterTopologyWork::new();
+            work.check_rail_overlap = check_rail_overlap;
+            work
+        });
         if shared_topology {
             if let Some(work) = &mut water_work {
                 work.remaining = batch.remaining;
