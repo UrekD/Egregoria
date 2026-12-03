@@ -124,3 +124,128 @@ fn p8_tram_service_upkeep_samples_tram_only_ticks() {
     accrue_transit_upkeep(sim.world(), &sim.resources);
     assert_eq!(sim.read::<TramTransit>().tram_pending, 1);
 }
+
+#[test]
+fn p8_tram_service_stop_validation_is_metered_and_atomic() {
+    let (sim, _, tram) = street();
+    let (pos, dir) = sim.map().lanes()[tram].points.point_dir_along(80.);
+    let before = sim.hashes();
+    let command = WorldCommand::TransitAddTramStop { pos, dir };
+    assert!(matches!(
+        prepare_with_work(&sim, &command, &mut 0),
+        Err(Rejection::TransitWorkLimit)
+    ));
+    for command in [
+        WorldCommand::TransitAddTramStop {
+            pos,
+            dir: Vec3::ZERO,
+        },
+        WorldCommand::TransitAddTramStop {
+            pos: pos + vec3(0., 0., 3.),
+            dir,
+        },
+    ] {
+        assert!(prepare_with_work(&sim, &command, &mut 100_000).is_err());
+    }
+    assert_eq!(sim.hashes(), before);
+}
+
+#[test]
+fn p8_tram_service_stop_limit_matches_the_overlay_limit() {
+    let (mut sim, _, tram) = street();
+    let (pos, dir) = sim.map().lanes()[tram].points.point_dir_along(80.);
+    let mut ids = slotmapd::HopSlotMap::<StopID, ()>::default();
+    sim.write::<TramTransit>().stops = (0..tram::MAX_TRAM_STOPS).map(|_| ids.insert(())).collect();
+    let before = sim.hashes();
+    assert!(matches!(
+        prepare_with_work(
+            &sim,
+            &WorldCommand::TransitAddTramStop { pos, dir },
+            &mut 100_000,
+        ),
+        Err(Rejection::TransitWorkLimit)
+    ));
+    assert_eq!(sim.hashes(), before);
+}
+
+#[test]
+fn p8_tram_service_guard_refuses_a_berth_edit_without_mutation() {
+    use crate::world_command::PrepareBudget;
+
+    let (mut sim, driving, tram) = street();
+    stop(&mut sim, tram, 80., true).unwrap();
+    let map = sim.map();
+    let before = sim.hashes();
+    let check = |retained, work| {
+        guard_tram_effects(
+            &sim,
+            &map,
+            &TramProjection {
+                projected: &map,
+                removed_lanes: &[],
+                added_lanes: &[],
+                retained,
+                changed_junctions: &[],
+                walking_changed: false,
+                deck_changed: false,
+            },
+            &mut PrepareBudget::for_preview(work),
+        )
+    };
+    let tram_frontier = [(tram, tram)];
+    let driving_frontier = [(driving, driving)];
+    assert!(matches!(
+        check(&tram_frontier, 0),
+        Err(Rejection::TransitWorkLimit)
+    ));
+    assert!(matches!(
+        check(&tram_frontier, 100_000),
+        Err(Rejection::BusyConflict)
+    ));
+    check(&driving_frontier, 100_000).unwrap();
+    assert_eq!(sim.hashes(), before);
+}
+
+#[test]
+fn p8_tram_service_upkeep_settles_one_mixed_numerator() {
+    use crate::economy::{accrue_transit_upkeep, BudgetCategory};
+    use crate::GameTime;
+    use prototypes::TICKS_PER_HOUR;
+
+    let (mut sim, _, _) = street();
+    let line = insert_line(&mut sim.write::<Transit>(), Vec::new(), 0);
+    for (x, kind) in [(200., VehicleKind::Bus), (250., VehicleKind::Tram)] {
+        let vehicle = spawn_driving_vehicle(
+            &mut sim,
+            VehicleKind::Bus,
+            Transform::new(vec3(x, 180., 0.)),
+        )
+        .unwrap();
+        sim.world.vehicles[vehicle].vehicle.kind = kind;
+        sim.write::<Transit>().runs.insert(
+            vehicle,
+            BusRun {
+                line,
+                next_stop_idx: 0,
+                dwell_until: None,
+                leg_started: Tick(0),
+                failures: 0,
+            },
+        );
+    }
+    let balance = sim.read::<Government>().money;
+    // A one-hour sample of a bus and one of a tram settles a combined 85 bucks
+    // per in-game day, with the same signed rounding as a single fleet.
+    let initial = sim.read::<GameTime>().tick.0;
+    for tick in 1..=TICKS_PER_HOUR {
+        sim.write::<GameTime>().tick = Tick(initial + tick);
+        accrue_transit_upkeep(sim.world(), &sim.resources);
+    }
+    let expected = Money::new_inner(Money::new_bucks(85).inner() / 24);
+    assert_eq!(sim.read::<Government>().money, balance - expected);
+    assert_eq!(sim.read::<TramTransit>().tram_pending, 0);
+    assert_eq!(
+        sim.read::<Budget>().total(BudgetCategory::TransitUpkeep),
+        -i128::from(expected.inner())
+    );
+}
