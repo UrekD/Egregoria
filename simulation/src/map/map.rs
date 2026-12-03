@@ -2264,18 +2264,21 @@ impl Map {
         };
         let candidates = self.spatial_map.query_retrofit_roads(circle, work)?;
         let mut roads = Vec::new();
-        // Tiled frontage authorization also projects the building frontage onto the road.
-        let projections = 1 + usize::from(self.land_ownership().is_tiled());
         for id in candidates {
             let road = &self.roads[id];
-            spend_water_work(
-                work,
-                road.points().len().saturating_mul(projections).saturating_add(1),
-            )?;
-            if road.is_walking_path() || self.authorize_frontage(id, &building.obb, None).is_err() {
+            spend_water_work(work, road.points().len().saturating_add(1))?;
+            if road.is_walking_path() {
                 continue;
             }
-            roads.push((ordered_float::OrderedFloat(road.points().project_dist2(building.door_pos)), id));
+            match self.authorize_frontage_with_work(id, &building.obb, None, Some(work)) {
+                Ok(()) => {}
+                Err(super::LandDenial::WorkLimit) => return Err(WaterEditError::Limit),
+                Err(_) => continue,
+            }
+            roads.push((
+                ordered_float::OrderedFloat(road.points().project_dist2(building.door_pos)),
+                id,
+            ));
         }
         roads.sort_unstable();
         Ok(roads.into_iter().map(|(_, road)| road).collect())

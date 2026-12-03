@@ -573,6 +573,17 @@ struct DriveLeg {
 }
 
 impl DriveLeg {
+    fn new(
+        from: DirectedLaneAnchor,
+        to: DirectedLaneAnchor,
+        reversed: Vec<Traversable>,
+    ) -> Result<Self, AccessError> {
+        if reversed.len() > MAX_ROUTE_LEGS {
+            return Err(AccessError::NoReturnLoop);
+        }
+        Ok(Self { from, to, reversed })
+    }
+
     fn dependencies(&self) -> impl Iterator<Item = AccessDependency> + '_ {
         [self.from.lane, self.to.lane]
             .into_iter()
@@ -1032,10 +1043,7 @@ fn finish_leg(
     to: DirectedLaneAnchor,
     (ms, metres, reversed): (u64, f32, Vec<Traversable>),
 ) -> Result<(u64, f32, DriveLeg), AccessError> {
-    if reversed.len() > MAX_ROUTE_LEGS {
-        return Err(AccessError::NoReturnLoop);
-    }
-    Ok((estimate_ticks(ms), metres, DriveLeg { from, to, reversed }))
+    Ok((estimate_ticks(ms), metres, DriveLeg::new(from, to, reversed)?))
 }
 
 fn capacity_q8(spec: WasteServiceSpec) -> u64 {
@@ -1932,8 +1940,12 @@ fn step_trip(
             let next = if trip.recover {
                 let map = sim.map();
                 current_anchor(&map, &sim.world.vehicles[truck]).and_then(|from| {
-                    leg(&map, from, apron.arrival, &mut AccessBudget(ROUTE_WORK))
-                        .map(|(_, _, leg)| leg)
+                    let mut work = AccessBudget(ROUTE_WORK);
+                    work.charge(1).ok()?;
+                    let (_, reversed) = DriveSearch::new(from, apron.arrival)
+                        .advance(&map, &mut work)
+                        .ok()?;
+                    DriveLeg::new(from, apron.arrival, reversed).ok()
                 })
             } else {
                 trip.return_leg.take()

@@ -512,24 +512,44 @@ impl SpatialMap {
         circle: Circle,
         work: &mut usize,
     ) -> Result<impl Iterator<Item = RoadID> + '_, WaterEditError> {
-        let bounds = circle.bbox();
+        Ok(self
+            .query_with_projection_work(circle, ProjectFilter::ROAD, work)?
+            .filter_map(|kind| match kind {
+                ProjectKind::Road(road) => Some(road),
+                _ => None,
+            }))
+    }
+
+    pub(super) fn query_with_projection_work<'a>(
+        &'a self,
+        shape: impl Intersect<ShapeEnum> + 'a,
+        filter: ProjectFilter,
+        work: &mut usize,
+    ) -> Result<impl Iterator<Item = ProjectKind> + 'a, WaterEditError> {
+        let bounds = shape.bbox();
         self.reserve_apron_query(bounds, work)?;
         let mut candidates = Vec::new();
         let mut point_work = 0usize;
-        for (_, _, kind) in self.broad.query(bounds, false) {
-            let ProjectKind::Road(road) = *kind else {
+        for (_, _, kind) in self.broad.query(bounds, filter.0 == ProjectFilter::LOT.0) {
+            if !filter.test(kind) {
+                continue;
+            }
+            let Some(candidate) = self.near.get(kind).map(AsRef::as_ref) else {
                 continue;
             };
-            if let Some(ShapeEnum::BoldLine(line)) = self.near.get(kind).map(AsRef::as_ref) {
-                point_work = point_work.saturating_add(line.line.n_points());
-                candidates.push((road, line));
-            }
+            let points = match candidate {
+                ShapeEnum::BoldLine(line) => line.line.n_points(),
+                ShapeEnum::Polygon(polygon) => polygon.len(),
+                _ => 0,
+            };
+            point_work = point_work.saturating_add(points);
+            candidates.push((*kind, candidate));
         }
         // Every broad-phase candidate may require a full projection.
         spend_water_work(work, point_work)?;
         Ok(candidates
             .into_iter()
-            .filter_map(move |(road, line)| circle.intersects(line).then_some(road)))
+            .filter_map(move |(kind, candidate)| shape.intersects(candidate).then_some(kind)))
     }
 
     /// Find buildings whose zone or physical footprint bounds intersect the query.

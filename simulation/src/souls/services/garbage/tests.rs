@@ -487,6 +487,130 @@ fn p9b_1c_reopens_after_the_dwell_road_is_removed() {
 }
 
 #[test]
+fn p9b_1c_f_recovery_delivers_cargo_at_the_route_work_limit() {
+    use crate::map::RoadSegmentKind;
+    use geom::PolyLine3;
+
+    let mut town = town(&[220.0]);
+    let depot = town.depots[0];
+    let (to, arrival_src) = {
+        let fleet = town.city.g.read::<GarbageFleet>();
+        let to = fleet.depot(depot).unwrap().bays[0].apron.arrival;
+        (to, town.city.g.map().get(to.lane).unwrap().src)
+    };
+    let from = {
+        let mut map = town.city.g.map_mut();
+        let pattern = LanePatternBuilder::local_one_way(false)
+            .sidewalks(false)
+            .speed_limit(18.0)
+            .build();
+        let mut points = (0..11)
+            .flat_map(|row| {
+                (0..16).map(move |col| {
+                    let col = if row % 2 == 0 { col } else { 15 - col };
+                    vec3(120.0 + 16.0 * col as f32, 160.0 + 18.0 * row as f32, 0.0)
+                })
+            })
+            .collect::<Vec<_>>();
+        points.push(map.get(arrival_src).unwrap().pos);
+        let mut src = map.add_intersection(points[0]);
+        let mut junctions = vec![src];
+        let mut first_lane = None;
+        for (i, pair) in points.windows(2).enumerate() {
+            let dst = if i + 2 == points.len() {
+                arrival_src
+            } else {
+                map.add_intersection(pair[1])
+            };
+            let road = map
+                .connect(
+                    src,
+                    dst,
+                    &pattern,
+                    RoadSegmentKind::Arbitrary(PolyLine3::new(
+                        pair.iter()
+                            .map(|pos| pos.up(crate::map::ROAD_Z_OFFSET))
+                            .collect(),
+                    )),
+                )
+                .unwrap();
+            first_lane
+                .get_or_insert_with(|| map.get(road).unwrap().lanes_iter().next().unwrap().0);
+            junctions.push(dst);
+            src = dst;
+        }
+        for junction in junctions {
+            map.update_intersection(junction, |_| {});
+        }
+        DirectedLaneAnchor {
+            lane: first_lane.unwrap(),
+            offset_cm: 100,
+        }
+    };
+    let (start_position, travel_ticks) = {
+        let map = town.city.g.map();
+        let mut work = AccessBudget(ROUTE_WORK - 1);
+        let (ms, pieces) = DriveSearch::new(from, to)
+            .advance(&map, &mut work)
+            .unwrap();
+        assert!(pieces.len() <= MAX_ROUTE_LEGS);
+        assert!(matches!(
+            DriveSearch::new(from, to).advance_measured(&map, &mut AccessBudget(ROUTE_WORK - 1)),
+            Err(AccessError::WorkLimit)
+        ));
+        (anchor_position(&map, from).unwrap(), estimate_ticks(ms))
+    };
+
+    let cargo = 19 * Q8;
+    seed_pickup(&town.city.g, town.pickup, cargo);
+    until(&mut town, ServiceTripPhase::Returning);
+    let (truck, person) = {
+        let fleet = town.city.g.read::<GarbageFleet>();
+        let bay = &fleet.depot(depot).unwrap().bays[0];
+        let trip = bay.trip.as_ref().unwrap();
+        assert_eq!(trip.onboard_q8, cargo);
+        (bay.truck.unwrap(), trip.crew[0].unwrap())
+    };
+    let vehicle = &mut town.city.g.world.vehicles[truck];
+    vehicle.trans.pos = start_position;
+    vehicle.trans.dir = Vec3::X;
+    vehicle.speed.0 = 0.0;
+    vehicle.it = Itinerary::NONE;
+    town.city
+        .g
+        .read::<crate::ParCommandBuffer<crate::HumanEnt>>()
+        .kill(person);
+    crate::utils::scheduler::drain_commands(&mut town.city.g);
+    town.city.tick_fast();
+    {
+        let fleet = town.city.g.read::<GarbageFleet>();
+        let trip = fleet.depot(depot).unwrap().bays[0].trip.as_ref().unwrap();
+        assert!(
+            trip.returning_routed,
+            "the reachable recovery route must be installed before the movement deadline"
+        );
+    }
+    for _ in 0..2 * travel_ticks + MOTION_TIMEOUT {
+        if phase(&town.city.g, depot) == Some(ServiceTripPhase::LeavingTruck) {
+            break;
+        }
+        assert!(town.city.g.get(truck).is_some());
+        town.city.tick_fast();
+    }
+    assert_eq!(
+        phase(&town.city.g, depot),
+        Some(ServiceTripPhase::LeavingTruck)
+    );
+    assert!(town.city.g.get(truck).is_some());
+    let fleet = town.city.g.read::<GarbageFleet>();
+    let waste = town.city.g.read::<WasteBook>();
+    assert_eq!(fleet.depot(depot).unwrap().stored_q8(), cargo);
+    assert_eq!(waste.counters.truck_loss_q8, 0);
+    assert_eq!(waste.lost, 0);
+    assert!(waste.ledger(&fleet).is_balanced());
+}
+
+#[test]
 fn p9b_1c_crew_loss_recovers_cargo_and_depot_loss_retires_each_balance() {
     let mut town = town(&[220.0]);
     let depot = town.depots[0];
@@ -719,6 +843,112 @@ fn assert_same_fleet(live: &Simulation, resumed: &Simulation) {
     };
     assert_eq!(bytes(live), bytes(resumed), "fleet_garbage bytes");
     assert_eq!(live.hashes(), resumed.hashes());
+}
+
+#[test]
+fn p9b_1c_f_tiled_retrofit_reserves_frontage_point_projection() {
+    use crate::map::{
+        LandMode, MapProject, OwnedTileRect, TileExtent, WaterEditError, LAND_TILE_SIZE,
+    };
+    use crate::{MapPreset, NewGameOptions};
+    use geom::{Circle, Intersect, Shape};
+
+    crate::tests::init_test_simulation();
+    let chunks = NewGameOptions::MIN_TERRAIN_CHUNKS;
+    let sim = Simulation::new_game(&NewGameOptions {
+        terrain_chunks: chunks,
+        preset: MapPreset::Flat,
+        land_mode: LandMode::Tiled,
+        ..NewGameOptions::default()
+    })
+    .unwrap();
+    let (site, frontage, missed) = {
+        let mut map = sim.map_mut();
+        let tile = OwnedTileRect::centered(TileExtent {
+            width: chunks,
+            height: chunks,
+        })
+        .origin;
+        let origin = vec2(f32::from(tile.x), f32::from(tile.y)) * LAND_TILE_SIZE;
+        let z = map.environment().height(origin).unwrap();
+        let pos = |x, y| (origin + vec2(x, y)).z(z);
+        let frontage = map
+            .roads()
+            .values()
+            .find(|road| road.points().first().y == origin.y + 240.0)
+            .unwrap()
+            .id;
+        let site = map
+            .build_special_building(
+                &OBB::new(pos(256.0, 279.0).xy(), Vec2::Y, 20.0, 20.0),
+                BuildingKind::House,
+                BuildingGen::NoWalkway {
+                    door_pos: Vec2::ZERO,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let pattern = LanePatternBuilder::new()
+            .sidewalks(false)
+            .parking(false)
+            .build();
+        let missed = map
+            .try_connect(
+                MapProject::ground(pos(60.0, 90.0)),
+                MapProject::ground(pos(420.0, 450.0)),
+                Some(pos(60.0, 450.0).xy()),
+                &pattern,
+            )
+            .unwrap()
+            .road;
+        (site, frontage, missed)
+    };
+
+    let discover = |sim: &Simulation| {
+        let map = sim.map();
+        assert!(map.land_ownership().is_tiled());
+        let building = map.get(site).unwrap();
+        let front = (building.obb.corners[0] + building.obb.corners[1]) * 0.5;
+        let circle = Circle {
+            center: building.door_pos.xy(),
+            radius: 50.0,
+        };
+        let missed = map.get(missed).unwrap().boldline();
+        assert!(missed.bbox().intersects(&front));
+        assert!(!missed.intersects(&front));
+        assert!(!missed.intersects(&circle));
+
+        let mut broad_work = APRON_WORK;
+        map.spatial_map()
+            .reserve_apron_query(circle.bbox(), &mut broad_work)
+            .unwrap();
+        let missed_points = missed.line.n_points();
+        let frontage_points = map.get(frontage).unwrap().points().len();
+        // Cover discovery, ranking and projection onto the chosen road, then leave
+        // one unit fewer than the missed road needs for the frontage point check.
+        let discovery = APRON_WORK - broad_work + missed_points + 3 * frontage_points + 1;
+        let mut short = discovery + missed_points - 1;
+        assert!(
+            matches!(
+                map.service_retrofit_roads(site, &mut short),
+                Err(WaterEditError::Limit)
+            ),
+            "the frontage point projection must exhaust the shared allowance"
+        );
+        assert_eq!(short, 0);
+
+        let mut remaining = APRON_WORK;
+        assert_eq!(
+            map.service_retrofit_roads(site, &mut remaining).unwrap(),
+            [frontage]
+        );
+        assert!(APRON_WORK - remaining >= discovery + missed_points);
+        remaining
+    };
+    let remaining = discover(&sim);
+    assert_eq!(discover(&sim), remaining);
+    assert_eq!(discover(&reopen(&sim)), remaining);
 }
 
 #[test]
