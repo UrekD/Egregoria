@@ -1,4 +1,5 @@
 use geom::{vec2, BaseNode, Polygon, Shape, Vec2, Vec3, AABB, OBB};
+use itertools::Either;
 use prototypes::BuildingGen;
 
 use super::{
@@ -154,13 +155,22 @@ impl Map {
                 .reserve_construction_query(bounds, work)
                 .map_err(|_| LandDenial::WorkLimit)?;
         }
-        for object in self.spatial_map.construction_candidates(
-            bounds,
-            ProjectFilter::ROAD | ProjectFilter::INTER | ProjectFilter::BUILDING,
-        ) {
-            if !self.land_ownership().is_protected(object) {
-                continue;
-            }
+        let candidates = self
+            .spatial_map
+            .construction_candidates(
+                bounds,
+                ProjectFilter::ROAD | ProjectFilter::INTER | ProjectFilter::BUILDING,
+            )
+            .filter(|&object| self.land_ownership().is_protected(object));
+        // A hit ends the scan, so metered geometry needs a stable order across reloads.
+        let candidates = if work.is_some() {
+            let mut candidates: Vec<_> = candidates.collect();
+            candidates.sort_unstable();
+            Either::Left(candidates.into_iter())
+        } else {
+            Either::Right(candidates)
+        };
+        for object in candidates {
             let overlaps = match object {
                 ProjectKind::Road(id) => {
                     let road = &self.roads[id];
@@ -581,6 +591,72 @@ fn polygons_overlap(a: &[Vec2], b: &[Vec2]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scale_s3_protected_footprint_work_survives_reload() {
+        use crate::map::{BuildingKind, GatewayRole, LandMode, ProtectedRoot};
+        use crate::{MapPreset, NewGameOptions, Simulation};
+        use common::saveload::{Bincode, Encoder};
+
+        crate::tests::init_test_simulation();
+        let sim = Simulation::new_game(&NewGameOptions {
+            preset: MapPreset::Flat,
+            terrain_chunks: 16,
+            land_mode: LandMode::Tiled,
+            ..NewGameOptions::default()
+        })
+        .unwrap();
+        let loaded: Simulation = Bincode::decode(&Bincode::encode(&sim).unwrap()).unwrap();
+        let map = sim.map();
+        let loaded = loaded.map();
+        let land = map.land_ownership();
+        let rail = land
+            .reserves()
+            .find_map(|root| match root {
+                ProtectedRoot::Road(GatewayRole::Rail, id) => Some(id),
+                _ => None,
+            })
+            .unwrap();
+        let station = map
+            .buildings()
+            .values()
+            .find(|b| matches!(b.kind, BuildingKind::RailFreightStation(_)))
+            .unwrap();
+        let edge = vec2(station.obb.bbox().ur.x, station.obb.center().y);
+        // The diagonal reaches the rail just beyond the station's east edge.
+        let footprint = OBB::new(
+            edge + vec2(11.5, 12.0),
+            vec2(1.0, -1.0).normalize(),
+            30.0,
+            4.0,
+        );
+        assert!(!polygons_overlap(&footprint.corners, &station.obb.corners));
+        for map in [&*map, &*loaded] {
+            let mut candidates: Vec<_> = map
+                .spatial_map
+                .construction_candidates(
+                    footprint.bbox(),
+                    ProjectFilter::ROAD | ProjectFilter::BUILDING,
+                )
+                .filter(|&object| land.is_protected(object))
+                .collect();
+            candidates.sort_unstable();
+            assert_eq!(candidates, [rail.into(), station.id.into()]);
+        }
+
+        let check = |map: &Map, mut work| {
+            let result = map.authorize_surface_footprint(&footprint.corners, &mut work);
+            (result, work)
+        };
+        let (result, remaining) = check(&map, usize::MAX);
+        assert_eq!(result, Err(LandDenial::ProtectedGateway));
+        let tight = usize::MAX - remaining;
+        let allowances = [tight, tight + 1];
+        assert_eq!(
+            allowances.map(|work| check(&loaded, work)),
+            allowances.map(|work| check(&map, work)),
+        );
+    }
 
     #[test]
     fn pathpark_wave3_dense_pad_authority_spends_raw_cell_work() {

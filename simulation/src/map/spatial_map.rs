@@ -548,11 +548,21 @@ impl SpatialMap {
         if let Some(work) = work.as_deref_mut() {
             self.reserve_broad_query(self.broad.cell_range(bounds), work)?;
         }
-        for (_, _, project) in self.broad.query(bounds, false) {
-            if !land.is_protected(*project) {
-                continue;
-            }
-            let Some(shape) = self.near.get(project).map(|shape| shape.as_ref()) else {
+        let candidates = self
+            .broad
+            .query(bounds, false)
+            .map(|(_, _, &project)| project)
+            .filter(|&project| land.is_protected(project));
+        // Spatial cell order can change when the index is rebuilt on load.
+        let candidates = if work.is_some() {
+            let mut candidates: Vec<_> = candidates.collect();
+            candidates.sort_unstable();
+            Either::Left(candidates.into_iter())
+        } else {
+            Either::Right(candidates)
+        };
+        for project in candidates {
+            let Some(shape) = self.near.get(&project).map(|shape| shape.as_ref()) else {
                 continue;
             };
             if let Some(work) = work.as_deref_mut() {
