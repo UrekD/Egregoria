@@ -32,9 +32,7 @@ impl Government {
             | WorldCommand::DistrictSetPolicy { .. }
             | WorldCommand::DistrictEdit { .. }
             | WorldCommand::DistrictRemove { .. } => {
-                Self::prepare_district_edit(action, sim, &mut DistrictMeter::default())
-                    .ok()
-                    .map(|edit| edit.cost())
+                Self::quote_district_edit(action, sim).ok()
             }
             WorldCommand::MapMakeWalkingPath { .. } => {
                 action.preview(sim).ok().map(|quote| quote.cost)
@@ -88,6 +86,12 @@ impl Government {
         }
     }
 
+    /// Price a staged district edit against the current map and districts.
+    pub fn quote_district_edit(action: &WorldCommand, sim: &Simulation) -> Result<Money, Rejection> {
+        Self::prepare_district_edit(action, sim, &mut DistrictMeter::default())
+            .map(|edit| edit.cost())
+    }
+
     pub(crate) fn prepare_district_edit(
         action: &WorldCommand,
         sim: &Simulation,
@@ -103,7 +107,7 @@ impl Government {
             WorldCommand::DistrictSetPolicy { id, policy } => districts.quote_policy(*id, *policy),
             WorldCommand::DistrictEdit { id, name, color } => districts.quote_edit(*id, name, *color),
             WorldCommand::DistrictRemove { id } => districts.quote_remove(*id),
-            _ => unreachable!("district preparation requires a district command"),
+            _ => Err(Rejection::MutationFailed),
         }
     }
 

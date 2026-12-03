@@ -1062,6 +1062,7 @@ mod tests {
             panic!("expected prepared paint");
         };
         assert_eq!(edit.cost(), local.cost);
+        assert_eq!(Government::quote_district_edit(&paint, &sim), Ok(local.cost));
         assert_eq!(Government::action_cost(&paint, &sim), local.cost);
         let before = sim.read::<Government>().money;
         assert_eq!(paint.apply_in_batch(&mut sim, BudgetCategory::Construction, &mut frame), None);
@@ -1714,8 +1715,7 @@ impl WorldCommand {
                 && zone.poly.as_slice().iter().all(|point| point.is_finite())
                 && zone.area.is_finite()
         };
-        // Until command application lands, keep valid district shapes out of
-        // live batches and commands.8 recordings.
+        // Live batches keep district edits inactive until P10-A.
         let inactive_district = |shape: Result<(), Rejection>| {
             Some(Ok(shape.err().unwrap_or(Rejection::MutationFailed)))
         };

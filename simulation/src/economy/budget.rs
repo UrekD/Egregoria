@@ -423,6 +423,122 @@ mod tests {
     }
 
     #[test]
+    fn district_mixed_use_taxes_and_demand_resume_at_the_hour_boundary() {
+        use crate::map::districts::{DistrictID, DistrictMeter, Policy, DISTRICT_CELL_M};
+        use crate::map_dynamic::accounting_site;
+
+        let (mut ctx, mixed, company) = accounting_site(true);
+        let house = ctx.build_house_near(vec2(385.0, 130.0));
+        ctx.g
+            .write::<Residences>()
+            .by_building
+            .get_mut(&house)
+            .unwrap()
+            .level = 2;
+        let mixed_center = ctx.g.map().get(mixed).unwrap().obb.center();
+        let house_center = ctx.g.map().get(house).unwrap().obb.center();
+        for home in [mixed, house] {
+            let worker = spawn_human(&mut ctx.g, home).unwrap();
+            let world = ctx.g.world_mut_unchecked();
+            world.humans[worker].work = Some(Work::new(mixed, WorkKind::Worker, 0.0));
+            world.companies[company].workers.0.push(worker);
+        }
+
+        let hour = |sim: &mut Simulation| {
+            sim.write::<GameTime>().tick.0 += TICKS_PER_HOUR;
+            let (world, res) = sim.world_res();
+            budget_update(world, res);
+        };
+        let restore = |sim: &Simulation| -> Simulation {
+            Bincode::decode(&Bincode::encode(sim).unwrap()).unwrap()
+        };
+        let mut stock = restore(&ctx.g);
+        let id = DistrictID(0);
+        {
+            let mut districts = ctx.g.write::<Districts>();
+            districts
+                .quote_create("Mixed quarter", 2)
+                .unwrap()
+                .commit(&mut districts);
+        }
+        let center =
+            ((mixed_center / DISTRICT_CELL_M).floor() + Vec2::splat(0.5)) * DISTRICT_CELL_M;
+        let area = OBB::new(center, Vec2::X, DISTRICT_CELL_M, DISTRICT_CELL_M);
+        let command = WorldCommand::DistrictPaint {
+            area,
+            district: Some(id),
+        };
+        Government::prepare_district_edit(&command, &ctx.g, &mut DistrictMeter::default())
+            .unwrap()
+            .commit(&mut ctx.g.write::<Districts>());
+        {
+            let mut building = ctx.g.map().get(mixed).unwrap().clone();
+            building.door_pos = house_center.z(building.door_pos.z);
+            let districts = ctx.g.read::<Districts>();
+            assert_eq!(districts.at(building.door_pos.xy()), None);
+            assert_eq!(districts.at_building(&building), Some(id));
+        }
+
+        hour(&mut stock);
+        hour(&mut ctx.g);
+        assert_eq!(
+            Bincode::encode(&*ctx.g.read::<Budget>()).unwrap(),
+            Bincode::encode(&*stock.read::<Budget>()).unwrap(),
+        );
+        assert_eq!(
+            ctx.g.read::<Government>().money,
+            stock.read::<Government>().money
+        );
+        assert!(!stock.hashes().contains_key("demand_p10"));
+
+        let policy = Policy {
+            tax_delta_permille: [17, -29, 0, 0],
+            ..Policy::default()
+        };
+        {
+            let mut districts = ctx.g.write::<Districts>();
+            districts
+                .quote_policy(id, policy)
+                .unwrap()
+                .commit(&mut districts);
+        }
+        hour(&mut ctx.g);
+
+        let base = i128::from(DEFAULT_TAX_RATE_PERMILLE);
+        let residential = BudgetCategory::Tax(ZoneKind::Residential);
+        let commercial = BudgetCategory::Tax(ZoneKind::Commercial);
+        let divisor = 1000 * i128::from(HOURS_PER_DAY);
+        let daily_base = i128::from(TAX_BASE_PER_LEVEL_DAY.inner());
+        let residential_weight = 3 * base + 17;
+        let commercial_weight = 2 * (base - 29);
+        for (category, first, second) in [
+            (residential, 3 * base, residential_weight),
+            (commercial, 2 * base, commercial_weight),
+        ] {
+            let numerator = (first + second) * daily_base;
+            let budget = ctx.g.read::<Budget>();
+            assert_eq!(budget.total(category), numerator / divisor);
+            assert_eq!(budget.hourly_remainders[&category], numerator % divisor);
+        }
+        let published = [
+            Some((residential_weight / 3) as u16),
+            Some((commercial_weight / 2) as u16),
+            None,
+            None,
+        ];
+        assert_eq!(ctx.g.read::<DemandP10>().effective_tax_permille, published);
+        let mut resumed = restore(&ctx.g);
+        assert_eq!(
+            resumed.read::<DemandP10>().effective_tax_permille,
+            published
+        );
+        assert_eq!(resumed.hashes(), ctx.g.hashes());
+        hour(&mut resumed);
+        hour(&mut ctx.g);
+        assert_eq!(resumed.hashes(), ctx.g.hashes());
+    }
+
+    #[test]
     fn z3_accounting_tax_at_the_low_commercial_slot_cap() {
         use crate::economy::Market;
         use crate::map::{GrowableBusinessState, PreparedGrowableAppearance};

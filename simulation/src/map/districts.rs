@@ -532,6 +532,24 @@ mod tests {
     }
 
     #[test]
+    fn rotated_and_nonfinite_geometry_rejected_before_charging() {
+        let sim = TestCtx::new().g;
+        let districts = Districts::default();
+        let mut meter = DistrictMeter::default();
+        let mut nonfinite = paint_at((1, 1));
+        nonfinite.corners[0].x = f32::NAN;
+        let rotated = OBB::new(Vec2::splat(48.0), Vec2::XY.normalize(), 32.0, 32.0);
+
+        for area in [rotated, nonfinite] {
+            assert_eq!(
+                districts.prepare_paint(&sim.map(), &area, None, &mut meter).err(),
+                Some(Rejection::InvalidZone)
+            );
+            assert_eq!(meter.spent, 0);
+        }
+    }
+
+    #[test]
     fn empty_and_rejected_paint_are_charged_to_the_frame_meter() {
         let sim = TestCtx::new().g;
         let districts = Districts::default();
@@ -556,24 +574,29 @@ mod tests {
     fn remove_is_amortized_by_cells_per_tick() {
         let mut sim = TestCtx::new().g;
         let id = DistrictID(0);
-        let count = REMOVE_CELLS_PER_TICK + 1;
+        let count = MAX_DISTRICT_PAINT_CELLS + 1;
         let cells = (0..count as i32).map(|x| (x, 0));
         {
             let mut districts = sim.write::<Districts>();
-            districts.defs.insert(id, District { state: DistrictState::Removing, ..district() });
+            districts.defs.insert(id, district());
             districts.next_id = 1;
             districts.cells.extend(cells.map(|cell| (cell, id)));
             districts.rebuild_indexes();
+            assert_eq!(districts.at(vec2(16.0, 16.0)), Some(id));
+            districts.quote_remove(id).unwrap().commit(&mut districts);
         }
 
         assert_eq!(sim.read::<Districts>().at(vec2(16.0, 16.0)), None);
-        districts_removal_update(&mut sim);
-        assert_eq!(sim.read::<Districts>().cells.len(), 1);
-        assert_eq!(sim.read::<Districts>().removed_last_tick, REMOVE_CELLS_PER_TICK);
-        assert!(sim.read::<Districts>().defs.contains_key(&id));
-        districts_removal_update(&mut sim);
-        assert!(sim.read::<Districts>().cells.is_empty());
-        assert!(!sim.read::<Districts>().defs.contains_key(&id));
+        let mut remaining = count;
+        while remaining != 0 {
+            districts_removal_update(&mut sim);
+            let removed = remaining.min(REMOVE_CELLS_PER_TICK);
+            remaining -= removed;
+            let districts = sim.read::<Districts>();
+            assert_eq!(districts.cells.len(), remaining);
+            assert_eq!(districts.removed_last_tick, removed);
+            assert_eq!(districts.defs.contains_key(&id), remaining != 0);
+        }
     }
 
     #[test]
