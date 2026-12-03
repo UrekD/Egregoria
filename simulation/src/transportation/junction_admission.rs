@@ -91,6 +91,7 @@ struct WaitClock {
 #[derive(Clone)]
 pub(crate) struct JunctionAdmission {
     waiting: BTreeMap<EntryOwner, WaitClock>,
+    waiting_owners: BTreeMap<IntersectionID, BTreeSet<EntryOwner>>,
     crossings: BTreeMap<EntryOwner, Crossing>,
     crossing_owners: BTreeMap<IntersectionID, BTreeSet<EntryOwner>>,
 }
@@ -127,10 +128,8 @@ impl TryFrom<SavedAdmission> for JunctionAdmission {
         {
             return Err("invalid junction admission state");
         }
-        let mut admission = Self {
-            waiting: state.waiting.into_iter().collect(),
-            ..Self::default()
-        };
+        let mut admission = Self::default();
+        admission.replace_waiting(state.waiting.into_iter().collect());
         for (owner, crossing) in state.crossings {
             admission.insert_crossing(owner, crossing);
         }
@@ -138,9 +137,15 @@ impl TryFrom<SavedAdmission> for JunctionAdmission {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static WAIT_RESET_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl JunctionAdmission {
     pub(crate) fn clear(&mut self) {
         self.waiting.clear();
+        self.waiting_owners.clear();
         self.crossings.clear();
         self.crossing_owners.clear();
     }
@@ -206,9 +211,39 @@ impl JunctionAdmission {
             })
     }
 
+    fn replace_waiting(&mut self, waiting: BTreeMap<EntryOwner, WaitClock>) {
+        self.waiting_owners.clear();
+        for (&owner, clock) in &waiting {
+            self.waiting_owners
+                .entry(clock.crossing.turn.parent)
+                .or_default()
+                .insert(owner);
+        }
+        self.waiting = waiting;
+    }
+
+    fn remove_waiting(&mut self, owner: EntryOwner) {
+        if let Some(clock) = self.waiting.remove(&owner) {
+            let junction = clock.crossing.turn.parent;
+            let owners = self
+                .waiting_owners
+                .get_mut(&junction)
+                .expect("clock is indexed");
+            owners.remove(&owner);
+            if owners.is_empty() {
+                self.waiting_owners.remove(&junction);
+            }
+        }
+    }
+
     pub(crate) fn reset_junction(&mut self, junction: IntersectionID) {
-        self.waiting
-            .retain(|_, clock| clock.crossing.turn.parent != junction);
+        if let Some(owners) = self.waiting_owners.remove(&junction) {
+            #[cfg(test)]
+            WAIT_RESET_VISITS.set(WAIT_RESET_VISITS.get() + owners.len());
+            for owner in owners {
+                self.waiting.remove(&owner);
+            }
+        }
     }
 
     pub(crate) fn crossing_junction(&self, junction: IntersectionID) -> bool {
@@ -262,7 +297,8 @@ impl JunctionAdmission {
             owners.retain(|owner| self.crossings.contains_key(owner));
             !owners.is_empty()
         });
-        self.waiting.retain(|&owner, clock| {
+        let mut waiting = std::mem::take(&mut self.waiting);
+        waiting.retain(|&owner, clock| {
             if tick.saturating_sub(clock.seen) > 1 {
                 return false;
             }
@@ -276,6 +312,7 @@ impl JunctionAdmission {
             }
             true
         });
+        self.replace_waiting(waiting);
         Ok(())
     }
 }
@@ -933,7 +970,7 @@ impl JunctionFrame {
                 );
             }
         }
-        state.waiting = waiting;
+        state.replace_waiting(waiting);
         state.replace_crossings(retained);
         frame
     }
@@ -1168,7 +1205,7 @@ impl JunctionFrame {
         if !matches!(owner, EntryOwner::Vehicle(_))
             || !map.is_yield_roundabout(boundary.crossing.turn.parent)
         {
-            state.waiting.remove(&owner);
+            state.remove_waiting(owner);
         }
         state.insert_crossing(owner, boundary.crossing);
         Ok(())
@@ -1813,6 +1850,31 @@ fn p7_junction_conflict_respects_crossing_decks_and_segment_interiors() {
 
 #[cfg(test)]
 impl JunctionAdmission {
+    pub(crate) fn take_wait_reset_visits() -> usize {
+        WAIT_RESET_VISITS.take()
+    }
+
+    pub(crate) fn seed_vehicle_wait(&mut self, vehicle: VehicleID, turn: TurnID, tick: u64) {
+        let owner = EntryOwner::Vehicle(vehicle);
+        self.remove_waiting(owner);
+        self.waiting_owners
+            .entry(turn.parent)
+            .or_default()
+            .insert(owner);
+        self.waiting.insert(
+            owner,
+            WaitClock {
+                crossing: Crossing {
+                    turn,
+                    backwards: false,
+                },
+                seen: tick,
+                eligible_since: 0,
+                stopped_since: Some(0),
+            },
+        );
+    }
+
     pub(crate) fn seed_saved_vehicle_claim(&mut self, vehicle: VehicleID, turn: TurnID, tick: u64) {
         let owner = EntryOwner::Vehicle(vehicle);
         let crossing = Crossing {
@@ -1820,14 +1882,6 @@ impl JunctionAdmission {
             backwards: false,
         };
         self.insert_crossing(owner, crossing);
-        self.waiting.insert(
-            owner,
-            WaitClock {
-                crossing,
-                seen: tick,
-                eligible_since: 0,
-                stopped_since: Some(0),
-            },
-        );
+        self.seed_vehicle_wait(vehicle, turn, tick);
     }
 }

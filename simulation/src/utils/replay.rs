@@ -151,6 +151,12 @@ pub struct Replay {
     pub last_tick_recorded: Tick,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     timeline: Option<ReplayTimeline>,
+    // First batch recorded with contact checks against low elevated roads.
+    // Older recordings and the prefix of a resumed recording use the old rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    walking_clearance_from: Option<usize>,
+    #[serde(skip)]
+    pub(crate) legacy_walking_clearance: bool,
     #[serde(skip)]
     obsolete_recording_discarded: bool,
     #[serde(default)]
@@ -200,6 +206,8 @@ impl Default for Replay {
             commands: ReplayCommands::Recording(ReplayLog::default()),
             last_tick_recorded: Tick::default(),
             timeline: None,
+            walking_clearance_from: None,
+            legacy_walking_clearance: false,
             obsolete_recording_discarded: false,
             migrated_city: false,
             migrated_from_legacy_slot: false,
@@ -395,6 +403,10 @@ impl Replay {
             });
             self.last_tick_recorded = tick;
         }
+    }
+
+    pub(crate) fn record_walking_clearance(&mut self, batch_start: usize) {
+        self.walking_clearance_from.get_or_insert(batch_start);
     }
 
     pub(crate) fn record_batch(&mut self, start: usize, steps_systems: bool, tick: Tick) {
@@ -680,6 +692,12 @@ impl SimulationReplayLoader {
             let tick = start.0.checked_add(step)
                 .map(Tick).ok_or_else(|| replay_corrupt(invalid_replay("Replay clock overflow")))?;
             let first = replay.command_count();
+            if commands
+                .iter()
+                .any(|command| matches!(command, WorldCommand::MapMakeWalkingPath { .. }))
+            {
+                replay.record_walking_clearance(first);
+            }
             for command in commands {
                 replay.push(tick, command.clone());
             }
@@ -708,8 +726,9 @@ impl SimulationReplayLoader {
                 .windows(2)
                 .enumerate()
             {
-                if pair[0].0 != pair[1].0 {
-                    legacy_groups.push(idx + offset + 1);
+                let next = idx + offset + 1;
+                if pair[0].0 != pair[1].0 || replay.walking_clearance_from == Some(next) {
+                    legacy_groups.push(next);
                 }
             }
             if idx < replay.commands.len() {
@@ -799,11 +818,7 @@ impl SimulationReplayLoader {
             .commands_for(operation)
             .iter()
             .map(|(_, command)| command);
-        if operation.advances() {
-            sim.tick(schedule, commands);
-        } else {
-            sim.apply_commands(commands);
-        }
+        operation.apply(sim, schedule, commands);
         self.commit_operation(operation, Tick(sim.get_tick()), budget)
     }
 
@@ -843,6 +858,10 @@ impl SimulationReplayLoader {
             start: self.idx,
             end,
             advanced,
+            legacy_walking_clearance: self
+                .replay
+                .walking_clearance_from
+                .is_none_or(|first| self.idx < first),
         })
     }
 
@@ -890,11 +909,33 @@ pub struct ReplayOperation {
     start: usize,
     end: Option<usize>,
     advanced: bool,
+    legacy_walking_clearance: bool,
 }
 
 impl ReplayOperation {
     pub fn advances(self) -> bool {
         self.advanced
+    }
+
+    /// Apply this batch with the walking clearance rule used by its recording.
+    pub fn apply<'a>(
+        self,
+        sim: &mut Simulation,
+        schedule: &mut SeqSchedule,
+        commands: impl IntoIterator<Item = &'a WorldCommand>,
+    ) -> std::time::Duration {
+        let previous = std::mem::replace(
+            &mut sim.write::<Replay>().legacy_walking_clearance,
+            self.legacy_walking_clearance,
+        );
+        let elapsed = if self.advanced {
+            sim.tick(schedule, commands)
+        } else {
+            sim.apply_commands(commands);
+            std::time::Duration::ZERO
+        };
+        sim.write::<Replay>().legacy_walking_clearance = previous;
+        elapsed
     }
 }
 

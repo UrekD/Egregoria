@@ -1084,6 +1084,7 @@ impl Simulation {
         }
         let mut water = PrepareBudget::new(admitted, self.map().environment());
         water.authored_connections = authored_connections;
+        water.legacy_walking_clearance = self.read::<Replay>().legacy_walking_clearance;
         let topology_generation = self.map().walking_topology_generation;
         let driving_generation = self.map().driving_policy_generation;
         let recording_start = self.read::<Replay>().command_count();
@@ -1115,7 +1116,13 @@ impl Simulation {
                 // Preserve admitted positions, including preparation rejections and no-ops.
                 if record {
                     let tick = self.read::<GameTime>().tick;
-                    self.write::<Replay>().push(tick, (*command).clone());
+                    let mut replay = self.write::<Replay>();
+                    if !water.legacy_walking_clearance
+                        && matches!(command, WorldCommand::MapMakeWalkingPath { .. })
+                    {
+                        replay.record_walking_clearance(recording_start);
+                    }
+                    replay.push(tick, (*command).clone());
                 }
                 match command.admitted(tiled, &water) {
                     Ok(()) => {

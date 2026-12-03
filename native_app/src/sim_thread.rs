@@ -1262,9 +1262,9 @@ impl Worker {
     }
 
     fn start_import(view: &WorldView, commands: WorldCommands, kind: ImportKind) -> PendingImport {
-        let advanced = match kind {
-            ImportKind::Live { .. } => true,
-            ImportKind::Replay(operation) => operation.advances(),
+        let replay_operation = match kind {
+            ImportKind::Live { .. } => None,
+            ImportKind::Replay(operation) => Some(operation),
         };
         let source = view.world.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -1297,11 +1297,12 @@ impl Worker {
                     }
                     let traffic = restore_traffic(&sim.map());
                     sim.insert(traffic);
-                    let elapsed = if advanced {
-                        sim.tick(&mut Simulation::schedule(), commands.as_ref())
-                    } else {
-                        sim.apply_commands(commands.as_ref());
-                        Duration::ZERO
+                    let mut schedule = Simulation::schedule();
+                    let elapsed = match replay_operation {
+                        Some(operation) => {
+                            operation.apply(&mut sim, &mut schedule, commands.as_ref())
+                        }
+                        None => sim.tick(&mut schedule, commands.as_ref()),
                     };
                     Ok((sim, elapsed))
                 };

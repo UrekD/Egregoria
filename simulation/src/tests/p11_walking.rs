@@ -854,3 +854,341 @@ fn p11_walking_remote_garages_and_itineraries_keep_crossing_work_local() {
     accepted(&sim);
     assert_eq!(crossings::crossing_paths(&sim).len(), 2);
 }
+
+#[test]
+fn p11_walking_round_two_replays_the_old_low_approach_outcome() {
+    use common::saveload::{Bincode, Encoder, JSON};
+
+    super::super::init_test_simulation();
+    let mut sim = Simulation::new_game_with_replay(&crate::NewGameOptions {
+        terrain_chunks: 16,
+        preset: crate::MapPreset::Flat,
+        land_mode: crate::map::LandMode::Unrestricted,
+        ..crate::NewGameOptions::default()
+    })
+    .unwrap();
+    let raised = |x, clearance| {
+        let xy = geom::vec2(x, 250.0);
+        MapProject::ground(xy.z(sim.map().environment().height(xy).unwrap() + clearance))
+    };
+    let approach = WorldCommand::MapMakeConnection {
+        from: raised(100.0, 0.6),
+        to: raised(500.0, 6.0),
+        inter: None,
+        pat: LanePatternBuilder::new().build(),
+    };
+    sim.apply_commands([&approach]);
+    accepted(&sim);
+    let command = crossings::path(&sim, (12_500, 21_000), (12_500, 29_000));
+
+    // Reconstruct the prior recording: it admitted this path under commands.9.
+    let mut tape = sim.read::<crate::Replay>().clone();
+    assert_eq!(tape.version, "0.15.0+commands.9");
+    let start = tape.command_count();
+    let tick = tape.last_tick_recorded;
+    tape.push(tick, command.clone());
+    tape.record_batch(start, false, tick);
+    let replay = |tape: &crate::Replay| {
+        let bytes = JSON::encode(tape).unwrap();
+        let (mut replayed, mut loader) =
+            Simulation::try_from_replay(JSON::decode(&bytes).unwrap()).unwrap();
+        assert!(loader.advance_tick(&mut replayed, &mut Simulation::schedule()));
+        replayed
+    };
+    let legacy = replay(&tape);
+    assert_eq!(crossings::crossing_paths(&legacy).len(), 1);
+
+    // A current recording must preserve the live refusal too.
+    sim.apply_commands([&command]);
+    assert_eq!(
+        sim.read::<CommandOutcomes>().walking_path(0),
+        Some(Err(Rejection::WaterConnection(
+            ConnectionError::PathOverlapsRoad
+        )))
+    );
+    assert_eq!(sim.hashes(), replay(&sim.read::<crate::Replay>()).hashes());
+
+    // A snapshot can resume recording after replaying a legacy prefix.
+    let mut continued: Simulation = Bincode::decode(&Bincode::encode(&legacy).unwrap()).unwrap();
+    let nearby = crossings::path(&continued, (12_000, 21_000), (12_000, 29_000));
+    continued.apply_commands([&nearby]);
+    assert_eq!(
+        continued.read::<CommandOutcomes>().walking_path(0),
+        Some(Err(Rejection::WaterConnection(
+            ConnectionError::PathOverlapsRoad
+        )))
+    );
+    assert_eq!(
+        continued.hashes(),
+        replay(&continued.read::<crate::Replay>()).hashes()
+    );
+}
+
+#[test]
+fn p11_walking_round_two_split_work_survives_reload() {
+    use crate::world_command::PrepareBudget;
+    use common::saveload::{Bincode, Encoder};
+
+    let (sim, _) = road_options::fixture();
+    let command = crossings::path(&sim, (30_000, 16_000), (30_000, 24_000));
+    let bytes = Bincode::encode(&sim).unwrap();
+    let comparison = |limit| {
+        let mut results = Vec::new();
+        for warm in [false, true] {
+            let mut sim: Simulation = Bincode::decode(&bytes).unwrap();
+            if warm {
+                sim.write::<TransportGrid>()
+                    .refresh_admission_colliders(sim.world());
+            }
+            let mut budget = PrepareBudget::for_preview(limit);
+            let reason = command.apply_in_batch(
+                &mut sim,
+                crate::economy::BudgetCategory::Construction,
+                &mut budget,
+            );
+            results.push((reason, *budget.road_work_remaining()));
+        }
+        results
+    };
+    let full = crate::map::MAX_WATER_BATCH_WORK;
+    let loose = comparison(full);
+    let tight = full - loose[0].1;
+    assert_eq!(comparison(tight), [(None, 0); 2], "apply at {tight}");
+    assert_eq!(loose[0], loose[1]);
+
+    let loaded: Simulation = Bincode::decode(&bytes).unwrap();
+    sim.write::<TransportGrid>()
+        .refresh_admission_colliders(sim.world());
+    let mut low = 0;
+    let mut high = full;
+    while high - low > 1 {
+        let mid = low + (high - low) / 2;
+        if command.preview_with_work_limit(&loaded, mid).is_ok() {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    assert!(
+        command.preview_with_work_limit(&sim, high).is_ok(),
+        "preview at {high}"
+    );
+    for city in [&sim, &loaded] {
+        assert_eq!(
+            command.preview_with_work_limit(city, low).unwrap_err(),
+            Rejection::WaterWorkLimit
+        );
+    }
+}
+
+#[test]
+fn p11_walking_round_two_shallow_turn_blocks_a_split_with_either_grid() {
+    use crate::map::{LaneKind, RoadSegmentKind, TraverseKind, TurnKind};
+    use crate::map_dynamic::Itinerary;
+    use prototypes::Tick;
+
+    super::super::init_test_simulation();
+    let mut sim = Simulation::new_authored_flat(2, 6042).unwrap();
+    let turn = {
+        let mut map = sim.map_mut();
+        let center = vec3(300.0, 300.0, 0.0);
+        let joint = map.add_intersection(center);
+        let pattern = LanePatternBuilder::new().build();
+        let mut arms = Vec::new();
+        for angle in [180.0_f32, 0.0, 14.0] {
+            let (y, x) = angle.to_radians().sin_cos();
+            let end = map.add_intersection(center + vec3(x, y, 0.0) * 190.0);
+            arms.push(
+                map.connect(joint, end, &pattern, RoadSegmentKind::Straight)
+                    .unwrap(),
+            );
+            map.update_intersection(end, |_| {});
+        }
+        map.update_intersection(joint, |_| {});
+        let junction = &map.intersections()[joint];
+        let turn = junction
+            .turns()
+            .find(|turn| {
+                turn.kind == TurnKind::Driving
+                    && map.lanes()[turn.id.src].parent == arms[0]
+                    && map.lanes()[turn.id.dst].parent == arms[1]
+            })
+            .unwrap();
+        assert_eq!(map.lanes()[turn.id.src].kind, LaneKind::Driving);
+        assert!(turn.points.last().x > center.x + junction.radius + 8.0);
+        turn.id
+    };
+    let (pos, route) = {
+        let map = sim.map();
+        let source = &map.lanes()[turn.src].points;
+        let start = source.length() - 0.5;
+        let mut route =
+            Itinerary::route_between_lanes(Tick(0), &map, (turn.src, start), (turn.dst, 50.0))
+                .unwrap();
+        let points = &map.intersections()[turn.parent]
+            .find_turn(turn)
+            .unwrap()
+            .points;
+        let pos = route.update(
+            source.point_along(start),
+            points.length() - 0.5,
+            Tick(0),
+            0,
+            &map,
+        );
+        assert_eq!(route.get_travers().unwrap().kind, TraverseKind::Turn(turn));
+        let joint = &map.intersections()[turn.parent];
+        assert!(pos.x > joint.pos.x + joint.radius + 8.0, "{pos:?}");
+        (pos, route)
+    };
+    let actor = spawn_driving_vehicle(
+        &mut sim,
+        VehicleKind::Car,
+        Transform::new_dir(pos, geom::Vec3::X),
+    )
+    .unwrap();
+    sim.world.vehicles[actor].it = route;
+    let command = crossings::path(&sim, (19_000, 26_000), (19_000, 34_000));
+    for warm in [false, true] {
+        if warm {
+            sim.write::<TransportGrid>()
+                .refresh_admission_colliders(sim.world());
+        }
+        assert_eq!(
+            command.preview(&sim).err(),
+            Some(Rejection::BusyConflict),
+            "warm={warm}"
+        );
+        sim.apply_commands([&command]);
+        assert_eq!(
+            sim.read::<CommandOutcomes>().walking_path(0),
+            Some(Err(Rejection::BusyConflict)),
+            "warm={warm}"
+        );
+    }
+}
+
+#[test]
+fn p11_walking_round_two_apply_only_visits_local_departures_and_waits() {
+    use crate::map::building_parking::BuildingParking;
+    use crate::map_dynamic::{DirectedEndpoint, DirectedSearch, DirectedSearchResult};
+
+    let apply = |remote_sites: usize| {
+        let (mut sim, joint) = junction_attachment::t_junction();
+        crossings::second_road(&mut sim, 620.0);
+        let (local_turn, remote_turn, command) = {
+            let map = sim.map();
+            let remote = map
+                .intersections()
+                .values()
+                .find(|j| j.pos.y == 620.0)
+                .unwrap();
+            let local_turn = map.intersections()[joint].turns().next().unwrap().id;
+            let remote_turn = remote.turns().next().unwrap().id;
+            (
+                local_turn,
+                remote_turn,
+                WorldCommand::MapMakeWalkingPath {
+                    from: map.pick_path_ground(34_000, 26_000).unwrap(),
+                    to: map.pick_path_junction(joint).unwrap(),
+                    control: None,
+                },
+            )
+        };
+        let mut owners = slotmapd::SlotMap::<crate::VehicleID, ()>::with_key();
+        let local = owners.insert(());
+        let mut departures = Vec::new();
+        for x in [150.0, 240.0, 330.0, 420.0].into_iter().take(remote_sites) {
+            let entrance = parking_entrance_near(&sim.map(), vec3(x, 639.0, 0.0)).unwrap();
+            sim.apply_commands([&WorldCommand::MapPlaceParkingGarage {
+                kind: GarageKind::MultiStorey,
+                entrance,
+            }]);
+            accepted(&sim);
+            let site = sim
+                .read::<CommandOutcomes>()
+                .parking_garage(0)
+                .unwrap()
+                .unwrap();
+            let (slot, approach) = {
+                let traffic = sim.read::<DrivewayTraffic>();
+                let (slot, from, _) = traffic
+                    .properties
+                    .arrival_target(site, crate::VehicleID::default(), None)
+                    .unwrap();
+                (slot, from.transform(&sim.map()).unwrap())
+            };
+            let car = spawn_driving_vehicle(&mut sim, VehicleKind::Car, approach).unwrap();
+            let mut traffic = sim.resources.write::<DrivewayTraffic>();
+            let mut grid = sim.resources.write::<TransportGrid>();
+            let map = sim.resources.read::<crate::map::Map>();
+            let properties = &mut traffic.properties;
+            assert!(properties.hold(site, slot, crate::HumanID::default(), car));
+            assert!(properties.start_arrival(&map, &mut grid, car, &mut sim.world.vehicles[car]));
+            for _ in 0..400 {
+                if properties.parked_at(car).is_some() {
+                    break;
+                }
+                properties.update(&mut sim.world, &mut grid, |_, _| {});
+            }
+            let from = properties.stored_access(car).unwrap();
+            let to = DirectedEndpoint {
+                offset_cm: from.offset_cm + 200,
+                ..from
+            };
+            let DirectedSearchResult::Feasible(route) =
+                DirectedSearch::new(from, to).advance(&map, &mut 100_000)
+            else {
+                panic!("a departure route on the remote garage lane");
+            };
+            departures.push((car, route));
+        }
+        {
+            let mut traffic = sim.resources.write::<DrivewayTraffic>();
+            let mut grid = sim.resources.write::<TransportGrid>();
+            // Synchronize removal of the arrival colliders before testing exit sweeps.
+            grid.maintain_deterministic();
+            for (car, route) in departures {
+                assert!(traffic.properties.start_departure(
+                    &mut grid,
+                    car,
+                    &mut sim.world.vehicles[car],
+                    route,
+                ));
+            }
+        }
+        let remote_waits: Vec<_> = (0..32 * remote_sites).map(|_| owners.insert(())).collect();
+        {
+            let mut admission = sim.write::<JunctionAdmission>();
+            admission.seed_vehicle_wait(local, local_turn, 1);
+            for &owner in &remote_waits {
+                admission.seed_vehicle_wait(owner, remote_turn, 1);
+            }
+        }
+        sim.write::<TransportGrid>()
+            .refresh_admission_colliders(sim.world());
+        BuildingParking::take_departure_reconcile_visits();
+        JunctionAdmission::take_wait_reset_visits();
+        sim.apply_commands([&command]);
+        accepted(&sim);
+        let admission = sim.read::<JunctionAdmission>();
+        assert_eq!(admission.vehicle_wait(local, 1), 0);
+        for owner in remote_waits {
+            assert_eq!(admission.vehicle_wait(owner, 1), 1);
+        }
+        assert_eq!(
+            sim.read::<DrivewayTraffic>()
+                .properties
+                .active_sweeps()
+                .count(),
+            remote_sites
+        );
+        (
+            BuildingParking::take_departure_reconcile_visits(),
+            JunctionAdmission::take_wait_reset_visits(),
+        )
+    };
+    let sparse = apply(0);
+    assert_eq!(apply(1), sparse);
+    assert_eq!(apply(4), sparse);
+}

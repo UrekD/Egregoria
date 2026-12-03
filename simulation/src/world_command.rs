@@ -546,6 +546,7 @@ pub struct PrepareBudget {
     shared_topology: bool,
     preview_topology: bool,
     pub(crate) authored_connections: bool,
+    pub(crate) legacy_walking_clearance: bool,
     demolition_preparations: u8,
     remaining: usize,
 }
@@ -558,6 +559,7 @@ impl PrepareBudget {
             shared_topology: false,
             preview_topology: false,
             authored_connections: false,
+            legacy_walking_clearance: false,
             demolition_preparations: 32,
             remaining: work_units.min(MAX_WATER_BATCH_WORK),
         }
@@ -595,6 +597,7 @@ impl PrepareBudget {
             }),
             preview_topology: false,
             authored_connections: false,
+            legacy_walking_clearance: false,
             demolition_preparations: 32,
             remaining: MAX_WATER_BATCH_WORK,
         };
@@ -1036,7 +1039,7 @@ impl PreparedAction<'_> {
                         Ok(())
                     },
                 )?;
-                let traffic = crate::map_dynamic::RoadEditTraffic::capture(
+                let traffic = crate::map_dynamic::RoadEditTraffic::capture_walking(
                     sim,
                     &sim.map(),
                     prepared.affected_projects(),
@@ -3790,6 +3793,7 @@ impl WorldCommand {
                 let mut work = WaterTopologyWork::new();
                 work.remaining = budget.remaining;
                 work.road_preview = budget.preview_topology;
+                work.legacy_walking_clearance = budget.legacy_walking_clearance;
                 let before_geometry = work.remaining;
                 let prepared =
                     map.prepare_walking_path(*from, *to, *control, &admission, &mut work);

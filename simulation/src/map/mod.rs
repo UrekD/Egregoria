@@ -796,7 +796,13 @@ mod pathpark {
             if !Self::can_connect(from, to, elbow, &pattern) {
                 return Err(ConnectionError::InvalidEndpoint);
             }
-            let crossing = self.path_crossing(from, to, elbow, &mut work.remaining)?;
+            let crossing = self.path_crossing(
+                from,
+                to,
+                elbow,
+                work.legacy_walking_clearance,
+                &mut work.remaining,
+            )?;
             let mids = crossing
                 .as_ref()
                 .map_or(&[][..], |crossing| crossing.mids.as_slice());
@@ -850,6 +856,7 @@ mod pathpark {
                         &topology.preview.deck,
                         start,
                         end,
+                        work.legacy_walking_clearance,
                         &mut work.remaining,
                     )? {
                         return Err(ConnectionError::PathOverlapsRoad);
@@ -881,7 +888,13 @@ mod pathpark {
                 self.prepare_resolved_connection_inner(from, to, elbow, &pattern, false, work)?;
             work.spend_profile_samples(samples);
             let topology = topology.expect("WATER stages a walking path");
-            if self.walking_path_overlaps_road(&topology.preview.deck, from, to, &mut work.remaining)? {
+            if self.walking_path_overlaps_road(
+                &topology.preview.deck,
+                from,
+                to,
+                work.legacy_walking_clearance,
+                &mut work.remaining,
+            )? {
                 return Err(ConnectionError::PathOverlapsRoad);
             }
             if topology.walking.as_ref().map(|edit| edit.sides) != Some(sides) {
@@ -916,7 +929,7 @@ mod pathpark {
                 return Err(ConnectionError::InvalidEndpoint);
             }
             Ok(self
-                .path_crossing(from, to, elbow, remaining)?
+                .path_crossing(from, to, elbow, false, remaining)?
                 .map(|crossing| PathCrossings {
                     roads: crossing
                         .mids
@@ -938,6 +951,7 @@ mod pathpark {
             from: ConnectionEndpoint,
             to: ConnectionEndpoint,
             elbow: Option<Vec2>,
+            legacy_walking_clearance: bool,
             work: &mut usize,
         ) -> Result<Option<PathCrossing>, ConnectionError> {
             // Nothing is sampled before the footpath is known to lie on the map and to be of a
@@ -968,7 +982,13 @@ mod pathpark {
             if error.is_some() {
                 return Ok(None);
             }
-            let crossed = match self.walking_path_conflict(&profile, from, to, work)? {
+            let crossed = match self.walking_path_conflict(
+                &profile,
+                from,
+                to,
+                legacy_walking_clearance,
+                work,
+            )? {
                 PathConflict::Clear => return Ok(None),
                 PathConflict::Overlap => return Err(ConnectionError::PathOverlapsRoad),
                 PathConflict::Crosses(roads) => roads,
@@ -1080,9 +1100,13 @@ mod pathpark {
             deck: &PolyLine3,
             from: ConnectionEndpoint,
             to: ConnectionEndpoint,
+            legacy_walking_clearance: bool,
             work: &mut usize,
         ) -> Result<bool, ConnectionError> {
-            Ok(self.walking_path_conflict(deck, from, to, work)? != PathConflict::Clear)
+            Ok(
+                self.walking_path_conflict(deck, from, to, legacy_walking_clearance, work)?
+                    != PathConflict::Clear,
+            )
         }
 
         /// How a footpath deck meets the roads it does not attach to: not at all, across
@@ -1092,6 +1116,7 @@ mod pathpark {
             deck: &PolyLine3,
             from: ConnectionEndpoint,
             to: ConnectionEndpoint,
+            legacy_walking_clearance: bool,
             work: &mut usize,
         ) -> Result<PathConflict, ConnectionError> {
             const STEP: f32 = 0.5;
@@ -1119,6 +1144,9 @@ mod pathpark {
                 ) {
                     match hit {
                         ProjectKind::Road(id) if self.roads()[id].elevated_span() => {
+                            if legacy_walking_clearance {
+                                continue;
+                            }
                             let road = &self.roads()[id];
                             super::spend_water_work(work, road.points().len())?;
                             let reach = road.width * 0.5 + HALF_WIDTH;
@@ -1134,7 +1162,7 @@ mod pathpark {
                                 contacts.push(hit);
                             }
                         }
-                        ProjectKind::Intersection(id) => {
+                        ProjectKind::Intersection(id) if !legacy_walking_clearance => {
                             let joint = &self.intersections()[id];
                             let elevated = !joint.roads.is_empty()
                                 && joint

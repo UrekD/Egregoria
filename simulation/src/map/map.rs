@@ -5086,6 +5086,7 @@ pub(crate) struct WaterTopologyWork {
     pub(crate) remaining: usize,
     pub(crate) road_preview: bool,
     pub(crate) check_road_clearance: bool,
+    pub(crate) legacy_walking_clearance: bool,
     profile_samples: usize,
     deck_tiles: usize,
 }
@@ -5096,6 +5097,7 @@ impl WaterTopologyWork {
             remaining: super::MAX_WATER_BATCH_WORK,
             road_preview: false,
             check_road_clearance: false,
+            legacy_walking_clearance: false,
             profile_samples: MAX_WATER_PROFILE_SAMPLES,
             deck_tiles: MAX_DECK_TILE_TESTS,
         }
