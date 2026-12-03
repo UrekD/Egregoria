@@ -1,6 +1,6 @@
 use crate::economy::population::PopulationScale;
 use crate::utils::scheduler::SeqSchedule;
-use crate::world_command::{ReplayWorldCommand, WorldCommand};
+use crate::world_command::{CommandGuard, ReplayWorldCommand, WorldCommand};
 use crate::{SaveLoadError, Simulation, SimulationOptions, INITIAL_TICK, START_COMMANDS};
 use common::saveload::{Encoder, JSONPretty, SnapshotRevision, COMMAND_PROTOCOL_REVISION, JSON};
 use prototypes::Tick;
@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, Write};
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::Duration;
 
 // Captures share the old blocks. Recording after a capture copies at most
 // one partial block. Playback flattens once to keep its borrowed batch API.
@@ -189,6 +190,9 @@ struct ReplayBatch {
     step: u64,
     end: usize,
     steps_systems: bool,
+    // A repair that passed its live guard starts sharing work at this input index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deferred_topology: Option<usize>,
 }
 
 impl Default for Replay {
@@ -352,6 +356,16 @@ impl Replay {
             {
                 return Err(invalid_replay("Invalid replay batch boundary"));
             }
+            if let Some(index) = batch.deferred_topology {
+                if index >= batch.end - previous_end
+                    || !self
+                        .commands
+                        .get(previous_end + index)
+                        .is_some_and(|(_, command)| command.shares_topology_work())
+                {
+                    return Err(invalid_replay("Invalid deferred topology command"));
+                }
+            }
             previous_end = batch.end;
             first_step = batch.step + u64::from(batch.steps_systems);
         }
@@ -397,7 +411,13 @@ impl Replay {
         }
     }
 
-    pub(crate) fn record_batch(&mut self, start: usize, steps_systems: bool, tick: Tick) {
+    pub(crate) fn record_batch(
+        &mut self,
+        start: usize,
+        steps_systems: bool,
+        tick: Tick,
+        deferred_topology: Option<usize>,
+    ) {
         if let Some(timeline) = &mut self.timeline {
             let end = self.commands.len();
             if start != end {
@@ -405,6 +425,7 @@ impl Replay {
                     step: timeline.steps,
                     end,
                     steps_systems,
+                    deferred_topology,
                 });
                 self.last_tick_recorded = tick;
             }
@@ -684,7 +705,7 @@ impl SimulationReplayLoader {
                 replay.push(tick, command.clone());
             }
             replay.timeline.as_mut().unwrap().steps = step;
-            replay.record_batch(first, advances, tick);
+            replay.record_batch(first, advances, tick, None);
             earliest = step + u64::from(advances);
         }
         replay.timeline.as_mut().unwrap().steps = steps;
@@ -799,27 +820,27 @@ impl SimulationReplayLoader {
             .commands_for(operation)
             .iter()
             .map(|(_, command)| command);
-        if operation.advances() {
-            sim.tick(schedule, commands);
-        } else {
-            sim.apply_commands(commands);
-        }
+        operation.apply(sim, schedule, commands);
         self.commit_operation(operation, Tick(sim.get_tick()), budget)
     }
 
     /// Plan the next operation without consuming the cursor or its step budget.
     pub fn next_operation(&self, tick: Tick, budget: &ReplayBudget) -> ReplayNext {
-        let (end, advanced) = if let Some(timeline) = &self.replay.timeline {
+        let (end, advanced, deferred_topology) = if let Some(timeline) = &self.replay.timeline {
             let next = timeline.batches.get(self.batch);
             let ready = next.filter(|batch| batch.step == self.steps);
             if let Some(batch) = ready.filter(|batch| budget.started && !batch.steps_systems) {
-                (Some(batch.end), false)
+                (Some(batch.end), false, batch.deferred_topology)
             } else if self.steps == timeline.steps || budget.remaining == 0 {
                 return ReplayNext::Settled {
                     complete: self.steps == timeline.steps && next.is_none(),
                 };
             } else {
-                (ready.map(|batch| batch.end), true)
+                (
+                    ready.map(|batch| batch.end),
+                    true,
+                    ready.and_then(|batch| batch.deferred_topology),
+                )
             }
         } else {
             let next = self.legacy_groups.get(self.batch).copied();
@@ -827,7 +848,7 @@ impl SimulationReplayLoader {
                 && next.is_some()
                 && tick >= self.replay.commands.contiguous()[self.idx].0
             {
-                (next, false)
+                (next, false, None)
             } else if budget.remaining == 0
                 || (next.is_none() && tick >= self.replay.last_tick_recorded)
             {
@@ -835,7 +856,7 @@ impl SimulationReplayLoader {
                     complete: next.is_none() && tick >= self.replay.last_tick_recorded,
                 };
             } else {
-                (None, true)
+                (None, true, None)
             }
         };
 
@@ -843,6 +864,7 @@ impl SimulationReplayLoader {
             start: self.idx,
             end,
             advanced,
+            deferred_topology,
         })
     }
 
@@ -890,11 +912,32 @@ pub struct ReplayOperation {
     start: usize,
     end: Option<usize>,
     advanced: bool,
+    deferred_topology: Option<usize>,
 }
 
 impl ReplayOperation {
     pub fn advances(self) -> bool {
         self.advanced
+    }
+
+    /// Apply the commands returned by the cursor for this operation.
+    pub fn apply<'a>(
+        self,
+        sim: &mut Simulation,
+        schedule: &mut SeqSchedule,
+        commands: impl IntoIterator<Item = &'a WorldCommand>,
+    ) -> Duration {
+        // The live guard already passed. Keep the same preparation order on playback.
+        let guard = self.deferred_topology.map(|index| CommandGuard {
+            index,
+            check: &|_, _| true,
+        });
+        if self.advanced {
+            sim.tick_with_command_guard(schedule, commands, guard.as_ref())
+        } else {
+            sim.apply_commands_with_guard(commands, guard.as_ref());
+            Duration::ZERO
+        }
     }
 }
 
@@ -949,6 +992,7 @@ fn scale_t1_replay_boundary_keeps_legacy_edit_pending() {
             step: 1,
             end: 1,
             steps_systems: false,
+            deferred_topology: None,
         });
     let mut legacy = SimulationReplayLoader::new(legacy, Tick(initial), 0);
     let mut timeline = SimulationReplayLoader::new(timeline, Tick(initial), 0);

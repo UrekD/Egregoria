@@ -1483,39 +1483,205 @@ mod tests {
 
     #[test]
     fn p12_r2_valid_guard_keeps_one_construction_undo() {
-        check_guarded_construction_undo(true);
+        check_guarded_construction_undo(true, false);
     }
 
     #[test]
     fn p12_r2_expired_guard_keeps_one_construction_undo() {
-        check_guarded_construction_undo(false);
+        check_guarded_construction_undo(false, false);
     }
 
-    fn check_guarded_construction_undo(valid: bool) {
+    #[test]
+    fn p12_r3_guarded_construction_undo_keeps_prefix_preflight() {
+        check_guarded_construction_undo(true, true);
+    }
+
+    fn p12_construction_world() -> Simulation {
+        crate::tests::init_test_simulation();
+        Simulation::new_with_options(crate::SimulationOptions {
+            terrain_size: 16,
+            preset: crate::MapPreset::Flat,
+            seed: 41,
+            ..crate::SimulationOptions::LEGACY
+        })
+    }
+
+    fn p12_ground(sim: &Simulation, x: f32, y: f32) -> MapProject {
+        let xy = geom::vec2(x, y);
+        MapProject::ground(xy.z(sim.map().environment().height(xy).unwrap()))
+    }
+
+    fn p12_wide_connection(sim: &Simulation) -> WorldCommand {
+        let pattern = LanePattern {
+            lanes_forward: vec![(LaneKind::Driving, 9.0); 17],
+            lanes_backward: vec![(LaneKind::Driving, 9.0); 16],
+            local_one_way: false,
+        };
+        MapMakeMultipleConnections(
+            vec![p12_ground(sim, 120.0, 360.0), p12_ground(sim, 280.0, 360.0)],
+            vec![(0, 1, None, pattern)],
+        )
+    }
+
+    fn p12_quoted_upgrade(sim: &Simulation, road: RoadID) -> WorldCommand {
         use crate::map::road_edit::{preview_road_upgrade, road_edit_stamp};
 
-        crate::tests::init_test_simulation();
-        let world = || {
-            Simulation::new_with_options(crate::SimulationOptions {
-                terrain_size: 16,
-                preset: crate::MapPreset::Flat,
-                seed: 41,
-                ..crate::SimulationOptions::LEGACY
-            })
-        };
-        let mut sim = world();
-        let mut ordinary = world();
-        let endpoint = |x, y| {
-            let xy = geom::vec2(x, y);
-            MapProject::ground(xy.z(sim.map().environment().height(xy).unwrap()))
-        };
-        let pattern = LanePatternBuilder::default().build();
-        let build_target = MapMakeConnection {
-            from: endpoint(120.0, 180.0),
-            to: endpoint(280.0, 180.0),
+        let mut budget = PrepareBudget::for_preview(65_536);
+        let expected = road_edit_stamp(sim, road, &mut budget).unwrap();
+        let change = RoadUpgrade::Replace(LanePatternBuilder::new().speed_limit(13.0).build());
+        let quote = preview_road_upgrade(sim, road, expected, &change, &mut budget)
+            .unwrap()
+            .quote;
+        MapUpgradeRoad {
+            road,
+            expected,
+            change,
+            quote,
+        }
+    }
+
+    fn p12_build_repair_target(sim: &mut Simulation, y: f32) -> RoadID {
+        let existing: BTreeSet<_> = sim.map().roads().keys().collect();
+        sim.apply_commands([&MapMakeConnection {
+            from: p12_ground(sim, 120.0, y),
+            to: p12_ground(sim, 280.0, y),
             inter: None,
-            pat: pattern.clone(),
+            pat: LanePatternBuilder::default().build(),
+        }]);
+        sim.map()
+            .roads()
+            .keys()
+            .find(|road| !existing.contains(road))
+            .expect("repair target built")
+    }
+
+    fn assert_p12_wide_connection_rejected(sim: &Simulation) {
+        let outcomes = sim.read::<CommandOutcomes>();
+        assert_eq!(
+            outcomes.rejections_for(0),
+            &[("MapMakeMultipleConnections", Rejection::WaterWorkLimit)]
+        );
+        assert_eq!(
+            outcomes.connection_batch(0).unwrap().links,
+            [Err(Rejection::WaterWorkLimit)]
+        );
+    }
+
+    #[test]
+    fn p12_r3_ordinary_batch_prepares_a_connection_before_a_quoted_upgrade() {
+        let mut sim = p12_construction_world();
+        let road = p12_build_repair_target(&mut sim, 180.0);
+        let connection = p12_wide_connection(&sim);
+        let upgrade = p12_quoted_upgrade(&sim, road);
+
+        sim.tick(&mut Simulation::schedule(), [&connection, &upgrade]);
+
+        assert_p12_wide_connection_rejected(&sim);
+        let outcomes = sim.read::<CommandOutcomes>();
+        assert_eq!(outcomes.accepted, [1]);
+        assert!(matches!(outcomes.road_edit(1), Some(Ok(_))));
+        assert_eq!(sim.map().roads().len(), 5);
+    }
+
+    #[test]
+    fn p12_r3_replays_the_ordinary_batch_recorded_before_round_two() {
+        let mut snapshot = p12_construction_world();
+        let road = p12_build_repair_target(&mut snapshot, 180.0);
+        let connection = p12_wide_connection(&snapshot);
+        let upgrade = p12_quoted_upgrade(&snapshot, road);
+
+        // b0b13ff1 recorded both commands in one advancing batch, even though
+        // the connection was rejected and only the upgrade changed the city.
+        let mut recording = snapshot.read::<Replay>().clone();
+        let tick = Tick(snapshot.get_tick());
+        let start = recording.command_count();
+        recording.push(tick, connection);
+        recording.push(tick, upgrade.clone());
+        recording.record_batch(start, true, tick, None);
+
+        snapshot.tick(&mut Simulation::schedule(), [&upgrade]);
+        assert_eq!(snapshot.read::<CommandOutcomes>().accepted, [0]);
+        assert_eq!(snapshot.map().roads().len(), 5);
+        recording.record_step(Tick(snapshot.get_tick()));
+        *snapshot.write::<Replay>() = recording.clone();
+
+        let revision = crate::SnapshotRevision::new(1);
+        let sidecar = crate::ReplayJson::encode_sidecar(&recording, revision).unwrap();
+        let recording = Simulation::decode_replay_sidecar(&sidecar, Some(revision)).unwrap();
+        let (mut replayed, mut cursor) = Simulation::from_replay(recording);
+        let mut schedule = Simulation::schedule();
+        while !cursor.advance_tick(&mut replayed, &mut schedule) {}
+
+        assert_eq!(replayed.map().roads().len(), 5);
+        assert_p12_wide_connection_rejected(&replayed);
+        assert_eq!(replayed.hashes(), snapshot.hashes());
+    }
+
+    #[test]
+    fn p12_r3_replays_topology_enabled_at_the_guarded_repair() {
+        use crate::map::road_edit::road_edit_stamp;
+
+        let mut sim = p12_construction_world();
+        let road = p12_build_repair_target(&mut sim, 180.0);
+        let original_roads = sim.map().roads().len();
+        let original_stamp = road_edit_stamp(&sim, road, &mut PrepareBudget::for_preview(65_536));
+        let invalid = SetGameTime(GameTime::new(Tick(u64::MAX)));
+        let connection = p12_wide_connection(&sim);
+        let upgrade = p12_quoted_upgrade(&sim, road);
+        let mut batch = WorldCommands::from(vec![invalid, connection, upgrade]);
+        batch.track_construction(&sim);
+        let guard = CommandGuard {
+            index: 2,
+            check: &|_, _| true,
         };
+
+        sim.tick_with_command_guard(&mut Simulation::schedule(), batch.iter(), Some(&guard));
+        assert_eq!(sim.read::<CommandOutcomes>().accepted, [1, 2]);
+        assert_eq!(sim.map().roads().len(), original_roads + 1);
+
+        // The rejected clock edit is omitted from replay, moving the repair to index 1.
+        let revision = crate::SnapshotRevision::new(1);
+        let sidecar = crate::ReplayJson::encode_sidecar(&sim.read::<Replay>(), revision).unwrap();
+        let recording = Simulation::decode_replay_sidecar(&sidecar, Some(revision)).unwrap();
+        let (mut replayed, mut cursor) = Simulation::from_replay(recording);
+        let mut schedule = Simulation::schedule();
+        while !cursor.advance_tick(&mut replayed, &mut schedule) {}
+        assert_eq!(replayed.read::<CommandOutcomes>().accepted, [0, 1]);
+        assert_eq!(replayed.hashes(), sim.hashes());
+
+        for world in [&mut sim, &mut replayed] {
+            world.apply_commands([&UndoConstruction]);
+            assert_eq!(world.read::<CommandOutcomes>().accepted, [0]);
+            assert_eq!(world.map().roads().len(), original_roads);
+            assert_eq!(
+                road_edit_stamp(world, road, &mut PrepareBudget::for_preview(65_536)),
+                original_stamp,
+            );
+        }
+        assert_eq!(replayed.hashes(), sim.hashes());
+    }
+
+    fn p12_gameplay_hashes(sim: &Simulation) -> BTreeMap<String, u64> {
+        let mut hashes = sim.hashes();
+        hashes.remove(crate::ReplayJson::RESOURCE_NAME);
+        hashes
+    }
+
+    fn check_guarded_construction_undo(valid: bool, preflight: bool) {
+        use crate::map::road_edit::road_edit_stamp;
+
+        let mut sim = p12_construction_world();
+        let mut ordinary = p12_construction_world();
+        let existing_road_count = sim.map().roads().len();
+        let road = p12_build_repair_target(&mut sim, 180.0);
+        p12_build_repair_target(&mut ordinary, 180.0);
+        let later_repair = preflight.then(|| {
+            let later_road = p12_build_repair_target(&mut sim, 760.0);
+            p12_build_repair_target(&mut ordinary, 760.0);
+            p12_quoted_upgrade(&sim, later_road)
+        });
+        let endpoint = |x, y| p12_ground(&sim, x, y);
+        let pattern = LanePatternBuilder::default().build();
         let independent = MapMakeMultipleConnections(
             vec![endpoint(120.0, 360.0), endpoint(280.0, 360.0)],
             vec![(0, 1, None, pattern.clone())],
@@ -1526,32 +1692,18 @@ mod tests {
             inter: None,
             pat: pattern,
         };
-        let existing_roads: BTreeSet<_> = sim.map().roads().keys().collect();
-        sim.apply_commands([&build_target]);
-        ordinary.apply_commands([&build_target]);
-        let (road, junction, turn) = {
+        let (junction, turn) = {
             let map = sim.map();
-            let (road, target) = map
-                .roads()
-                .iter()
-                .find(|(id, _)| !existing_roads.contains(id))
-                .expect("target road built");
-            let junction = map.get(target.src).unwrap();
-            (road, junction.id, junction.turn_policy)
+            let junction = map.get(map.get(road).unwrap().src).unwrap();
+            (junction.id, junction.turn_policy)
         };
-        let mut budget = PrepareBudget::for_preview(65_536);
-        let expected = road_edit_stamp(&sim, road, &mut budget).unwrap();
-        let change = RoadUpgrade::Replace(LanePatternBuilder::new().speed_limit(13.0).build());
-        let quote = preview_road_upgrade(&sim, road, expected, &change, &mut budget)
-            .unwrap()
-            .quote;
-        let repair = MapUpgradeRoad {
-            road,
-            expected,
-            change,
-            quote,
+        let repair = p12_quoted_upgrade(&sim, road);
+        let MapUpgradeRoad { expected, .. } = repair else {
+            unreachable!()
         };
-        let prefix = if valid {
+        let prefix = if preflight {
+            p12_wide_connection(&sim)
+        } else if valid {
             independent
         } else {
             MapUpdateIntersectionPolicy {
@@ -1565,8 +1717,12 @@ mod tests {
             ordinary_batch.push(repair.clone());
         }
         ordinary_batch.push(connection.clone());
-        ordinary_batch.track_construction(&ordinary);
         let mut batch = WorldCommands::from(vec![prefix, repair, connection]);
+        if let Some(later_repair) = later_repair {
+            ordinary_batch.push(later_repair.clone());
+            batch.push(later_repair);
+        }
+        ordinary_batch.track_construction(&ordinary);
         batch.track_construction(&sim);
         let world_token = if valid {
             sim.info_world_token()
@@ -1586,21 +1742,33 @@ mod tests {
             (map.roads().len(), map.get(junction).unwrap().light_policy)
         };
         let initial = state(&sim);
-        assert_eq!(initial, (existing_roads.len() + 1, LightPolicy::Auto));
+        assert_eq!(
+            initial,
+            (
+                existing_road_count + 1 + usize::from(preflight),
+                LightPolicy::Auto,
+            )
+        );
         let start = sim.get_tick();
         sim.tick_with_command_guard(&mut Simulation::schedule(), batch.iter(), Some(&guard));
         ordinary.tick(&mut Simulation::schedule(), ordinary_batch.iter());
         assert_eq!(sim.get_tick(), start + 1);
         assert_eq!(state(&sim), state(&ordinary));
-        assert_eq!(state(&sim).0, initial.0 + if valid { 2 } else { 1 });
-        if valid {
+        assert_eq!(
+            state(&sim).0,
+            initial.0 + if valid && !preflight { 2 } else { 1 }
+        );
+        if preflight {
+            assert_p12_wide_connection_rejected(&sim);
+            assert_eq!(sim.read::<CommandOutcomes>().accepted, [1, 2, 3]);
+        } else if valid {
             assert_eq!(sim.read::<CommandOutcomes>().accepted, [0, 1, 2]);
         } else {
             assert_eq!(state(&sim).1, LightPolicy::StopSigns);
             assert_eq!(sim.read::<CommandOutcomes>().accepted, [0, 2]);
             assert_eq!(sim.read::<CommandOutcomes>().expired_guards(), [1]);
         }
-        assert_eq!(sim.hashes(), ordinary.hashes());
+        assert_eq!(p12_gameplay_hashes(&sim), p12_gameplay_hashes(&ordinary));
 
         sim.apply_commands([&UndoConstruction]);
         ordinary.apply_commands([&UndoConstruction]);
@@ -1615,7 +1783,7 @@ mod tests {
         let mut schedule = Simulation::schedule();
         while !cursor.advance_tick(&mut replayed, &mut schedule) {}
         assert_eq!(sim.hashes(), replayed.hashes());
-        assert_eq!(sim.hashes(), ordinary.hashes());
+        assert_eq!(p12_gameplay_hashes(&sim), p12_gameplay_hashes(&ordinary));
     }
 
     #[test]
@@ -1913,6 +2081,13 @@ impl WorldCommand {
         matches!(
             self,
             MapUpgradeRoad { .. } | MapSetJunctionRules { .. } | MapMakeWalkingPath { .. }
+        )
+    }
+
+    pub(crate) fn uses_optional_shared_topology(&self) -> bool {
+        matches!(
+            self,
+            MapUpdateIntersectionPolicy { .. } | MapMakeMultipleConnections(..)
         )
     }
 

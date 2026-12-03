@@ -1185,11 +1185,9 @@ impl Simulation {
             return;
         }
         let mut water = PrepareBudget::new(admitted, self.map().environment());
-        // Quoted repairs enable shared topology work at their command index.
-        // Live and replay can then use one preparation budget and one checkpoint.
-        water.shared_topology = unguarded
-            .clone()
-            .any(|command| matches!(command, WorldCommand::MapMakeWalkingPath { .. }));
+        // All unconditional edits contribute batch metadata. A guarded repair
+        // contributes only after its check at the command's original position.
+        water.shared_topology = unguarded.clone().any(WorldCommand::shares_topology_work);
         water.authored_connections = authored_connections;
         let topology_generation = self.map().walking_topology_generation;
         let driving_generation = self.map().driving_policy_generation;
@@ -1211,6 +1209,8 @@ impl Simulation {
         let mut world_replaced = false;
         let mut changed_chunks = std::collections::BTreeSet::new();
         let mut attempted = false;
+        let mut deferred_topology = None;
+        let mut prefix_uses_topology = false;
         for (index, (command, wire_error)) in commands.iter().zip(wire_errors).enumerate() {
             if guard.is_some_and(|guard| guard.index == index && !(guard.check)(self, command)) {
                 self.write::<CommandOutcomes>().expire_guard(index);
@@ -1228,12 +1228,23 @@ impl Simulation {
                 command.reject_wire(self, error);
             } else {
                 has_construction |= command.is_tracked_construction();
-                water.shared_topology |= command.shares_topology_work();
+                let shares_topology = command.shares_topology_work();
                 // Preserve admitted positions, including preparation rejections and no-ops.
                 if record {
                     let tick = self.read::<GameTime>().tick;
-                    self.write::<Replay>().push(tick, (*command).clone());
+                    let mut replay = self.write::<Replay>();
+                    if prefix_uses_topology
+                        && shares_topology
+                        && !water.shared_topology
+                        && guard.is_some_and(|guard| guard.index == index)
+                    {
+                        // The recording omits wire rejections and expired guards.
+                        deferred_topology = Some(replay.command_count() - recording_start);
+                    }
+                    prefix_uses_topology |= command.uses_optional_shared_topology();
+                    replay.push(tick, (*command).clone());
                 }
+                water.shared_topology |= shares_topology;
                 match command.admitted(tiled, &water) {
                     Ok(()) => {
                         if command.is_construction_step() && (has_construction || parent.is_some())
@@ -1305,6 +1316,7 @@ impl Simulation {
                 recording_start,
                 steps_systems,
                 Tick(self.get_tick()),
+                deferred_topology,
             );
         }
         if parent.is_none() && !steps_systems && attempted {

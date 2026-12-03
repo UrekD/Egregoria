@@ -425,10 +425,8 @@ fn playback(
                         let step = before - elapsed_start;
                         return Err(format!("calendar cannot advance at tape step {step}"));
                     }
-                    sim.tick(&mut schedule, commands.iter().copied());
-                } else {
-                    sim.apply_commands(commands.iter().copied());
                 }
+                operation.apply(sim, &mut schedule, commands.iter().copied());
                 if simulation_elapsed_ticks(sim).0.checked_sub(before)
                     != Some(u64::from(operation.advances()))
                 {

@@ -2118,7 +2118,7 @@ mod tiles_fix_regressions {
             // The pre-TILES dispatcher recorded the command before checking the building ID.
             let mut replay = sim.write::<Replay>();
             replay.push(tick, command);
-            replay.record_batch(start, false, tick);
+            replay.record_batch(start, false, tick, None);
         }
         let bytes = Bincode::encode(&sim).unwrap();
         let mut legacy: SimulationDeser = Bincode::decode(&bytes).unwrap();
