@@ -2057,7 +2057,6 @@ impl Map {
             stage_merges,
             work.road_preview,
             work.check_road_clearance,
-            work.check_rail_overlap,
             &mut work.geometry(),
         );
         work.profile_samples += profile_samples;
@@ -5069,7 +5068,6 @@ pub(crate) struct WaterTopologyWork {
     pub(crate) remaining: usize,
     pub(crate) road_preview: bool,
     pub(crate) check_road_clearance: bool,
-    pub(crate) check_rail_overlap: bool,
     profile_samples: usize,
     deck_tiles: usize,
 }
@@ -5080,7 +5078,6 @@ impl WaterTopologyWork {
             remaining: super::MAX_WATER_BATCH_WORK,
             road_preview: false,
             check_road_clearance: false,
-            check_rail_overlap: false,
             profile_samples: MAX_WATER_PROFILE_SAMPLES,
             deck_tiles: MAX_DECK_TILE_TESTS,
         }

@@ -4154,20 +4154,20 @@ impl WorldCommand {
             .read::<crate::transportation::DrivewayTraffic>()
             .properties
             .is_empty();
-        let check_rail_overlap = !batch.authored_connections;
+        // The recorded starter layout is also replayed during bootstrap.
+        let player_placement =
+            !batch.authored_connections && construction != BudgetCategory::StarterInfrastructure;
+        let checks_rail_overlap =
+            |pattern: &LanePattern| player_placement && pattern.lanes().all(|(kind, _, _)| kind.is_rail());
         let shared_topology = tiled
             || parking_present
             || batch.shared_topology
             || occupied_rail
-            || links.iter().any(|(_, _, _, pattern)| {
-                map.checks_rail_sweeps(pattern)
-                    || (check_rail_overlap && pattern.lanes().all(|(kind, _, _)| kind.is_rail()))
-            });
-        let mut water_work = (shared_topology || map.needs_topology_preparation()).then(|| {
-            let mut work = WaterTopologyWork::new();
-            work.check_rail_overlap = check_rail_overlap;
-            work
-        });
+            || links
+                .iter()
+                .any(|(_, _, _, pattern)| map.checks_rail_sweeps(pattern) || checks_rail_overlap(pattern));
+        let mut water_work =
+            (shared_topology || map.needs_topology_preparation()).then(WaterTopologyWork::new);
         if shared_topology {
             if let Some(work) = &mut water_work {
                 work.remaining = batch.remaining;
@@ -4226,7 +4226,18 @@ impl WorldCommand {
                 continue;
             }
             let (profile_samples, prepared) = if let Some(work) = &mut water_work {
-                match map.prepare_resolved_connection(fromproj, toproj, interpoint, pat, work) {
+                let prepared = map
+                    .prepare_resolved_connection(fromproj, toproj, interpoint, pat, work)
+                    .and_then(|(samples, topology)| {
+                        if checks_rail_overlap(pat) {
+                            let edit = topology
+                                .as_ref()
+                                .expect("batch rail placement stages topology");
+                            map.check_rail_overlap(&edit.profile, pat.width(), &mut work.remaining)?;
+                        }
+                        Ok((samples, topology))
+                    });
+                match prepared {
                     Ok(prepared) => prepared,
                     Err(error) => {
                         let reason = Rejection::water_connection_error(error);

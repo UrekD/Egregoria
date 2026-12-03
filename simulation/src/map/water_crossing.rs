@@ -521,7 +521,7 @@ fn construction_spans(profile: &PolyLine3) -> impl Iterator<Item = geom::Segment
 }
 
 impl Map {
-    fn check_rail_overlap(
+    pub(crate) fn check_rail_overlap(
         &self,
         profile: &PolyLine3,
         width: f32,
@@ -898,7 +898,6 @@ pub(crate) fn prepare_topology(
     stage_merges: bool,
     road_preview: bool,
     check_clearance: bool,
-    check_rail_overlap: bool,
     work: &mut CrossingWork<'_>,
 ) -> Result<PreparedTopologyEdit, ConnectionError> {
     let env = map.environment();
@@ -956,12 +955,12 @@ pub(crate) fn prepare_topology(
     if check_clearance && !check_water {
         check_profile_error(error)?;
     }
-    let rail_clearance = (check_clearance || check_rail_overlap)
-        && pattern.lanes().all(|(kind, _, _)| kind.is_rail());
-    if rail_clearance {
-        map.check_rail_overlap(&profile, pattern.width(), work.remaining)?;
-    } else if check_clearance {
-        map.check_unattached_road_clearance(&profile, pattern.width(), ends, work.remaining)?;
+    if check_clearance {
+        if pattern.lanes().all(|(kind, _, _)| kind.is_rail()) {
+            map.check_rail_overlap(&profile, pattern.width(), work.remaining)?;
+        } else {
+            map.check_unattached_road_clearance(&profile, pattern.width(), ends, work.remaining)?;
+        }
     }
     let elevated = (elevated || lifted) && error != Some(PointGenerateError::OutsideOfMap);
     let mut prepared = stage_connection(
@@ -3315,7 +3314,7 @@ pub(crate) fn prepare_direct_road(
                 split: None,
             };
             prepare_topology(
-                map, from, to, None, pattern, true, false, false, false, false, work,
+                map, from, to, None, pattern, true, false, false, false, work,
             )
         }
         explicit => {
