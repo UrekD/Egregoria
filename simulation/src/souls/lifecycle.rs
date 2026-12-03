@@ -399,7 +399,7 @@ fn stage_closure(
 pub(crate) fn human_dropped(sim: &mut Simulation, id: HumanID, human: &mut HumanEnt) {
     sim.read::<crate::service_demand::ServiceDemand>()
         .human_departed(id, sim.world.humans.len());
-    crate::health::human_dropped(sim, id);
+    crate::health::human_dropped(sim, id, human.home.house);
     crate::services::fire::human_dropped(sim, id, human.work.as_ref().map(|work| work.workplace));
     crate::services::garbage::human_dropped(sim, id, human.work.as_ref().map(|work| work.workplace));
     // Found through the cargo index: what a departing driver carried, and the shipments of the
@@ -752,6 +752,7 @@ pub(crate) fn freight_station_dropped(
 pub(crate) fn vehicle_dropped(sim: &mut Simulation, id: VehicleID, position: Vec3) {
     crate::services::fire::vehicle_dropped(sim, id);
     crate::services::garbage::vehicle_dropped(sim, id);
+    super::service_dispatch::ambulance_vehicle_dropped(sim, id, position);
     let import_truck = sim
         .write::<ClosureSweeps>()
         .dropping_import_trucks

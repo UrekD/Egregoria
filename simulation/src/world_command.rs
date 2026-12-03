@@ -747,6 +747,7 @@ impl PreparedAction<'_> {
                     commission(sim, id, *apron).expect("prepared frontage is still available");
                 } else {
                     crate::services::garbage::commission_new(sim, id);
+                    crate::souls::service_dispatch::commission_new_clinic(sim, id);
                 }
                 WorldCommand::charge_construction(sim, cost, construction);
             }

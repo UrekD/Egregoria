@@ -31,14 +31,13 @@ const CLOSING_CLINICS: u8 = 4;
 const ONSET_HISTORY: u8 = 5;
 const INJURY_TIMES: u8 = 6;
 const HEALTH_PROGRESS: u8 = 7;
+const ONSET_DEPARTURES: u8 = 8;
 const ONE: u128 = 1 << 64;
 pub(super) const HEALTH_ONSET: u64 = 0x6845_414c_5448_4f4e;
 const HEALTH_PICK: u64 = 0x6845_414c_5448_504b;
 
 type CohortKey = (u8, BuildingID);
 
-#[derive(Default)]
-pub struct HealthFleet;
 #[derive(Default)]
 pub struct PoliceFleet;
 
@@ -82,12 +81,7 @@ impl SiteObserver {
             {
                 state
                     .history
-                    .site
-                    .entry((minute, site))
-                    .or_default()
-                    .residents
-                    .entry(resident)
-                    .or_insert(was_present);
+                    .record_resident((minute, site), resident, was_present);
             }
         }
     }
@@ -105,7 +99,7 @@ impl SiteObserver {
             }
             state.saved.inserted.remove(&site);
             if let Some(minute) = state.pending_site_minute(site, state.now, true) {
-                state.history.site.remove(&(minute, site));
+                state.history.remove_site((minute, site));
             }
             if state.saved.active.is_some_and(|visit| visit.site == site) {
                 state.saved.active = None;
@@ -137,6 +131,12 @@ pub(super) struct OnsetHistory {
     ended_cases: BTreeMap<HumanID, (Tick, Tick)>,
     #[serde(skip)]
     ended_at: BTreeSet<(Tick, HumanID)>,
+    #[serde(skip)]
+    departures: BTreeMap<HumanID, Tick>,
+    #[serde(skip)]
+    departures_at: BTreeSet<(Tick, HumanID)>,
+    #[serde(skip)]
+    owed_residents: BTreeMap<HumanID, usize>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -150,14 +150,43 @@ impl OnsetHistory {
         self.site.is_empty() && self.pollution.is_empty() && self.ended_cases.is_empty()
     }
 
+    fn record_resident(&mut self, site: (u64, BuildingID), resident: SoulID, was_present: bool) {
+        use std::collections::btree_map::Entry;
+        if let Entry::Vacant(entry) = self.site.entry(site).or_default().residents.entry(resident) {
+            entry.insert(was_present);
+            if let SoulID::Human(person) = resident {
+                if was_present {
+                    *self.owed_residents.entry(person).or_default() += 1;
+                }
+            }
+        }
+    }
+
+    fn remove_site(&mut self, site: (u64, BuildingID)) {
+        let Some(inputs) = self.site.remove(&site) else {
+            return;
+        };
+        for (resident, present) in inputs.residents {
+            if let SoulID::Human(person) = resident {
+                if present {
+                    let count = self.owed_residents.get_mut(&person).unwrap();
+                    *count -= 1;
+                    if *count == 0 {
+                        self.owed_residents.remove(&person);
+                    }
+                }
+            }
+        }
+    }
+
     fn expire(&mut self, minute: u64) {
         let due = Tick(minute.saturating_mul(TICKS_PER_MINUTE));
-        while self
+        while let Some((&site, _)) = self
             .site
             .first_key_value()
-            .is_some_and(|(&(at, _), _)| at < minute)
+            .filter(|((at, _), _)| *at < minute)
         {
-            self.site.pop_first();
+            self.remove_site(site);
         }
         while self
             .pollution
@@ -169,6 +198,14 @@ impl OnsetHistory {
     }
 
     fn expire_recoveries(&mut self, through: Tick) {
+        while self
+            .departures_at
+            .first()
+            .is_some_and(|&(at, _)| at <= through)
+        {
+            let (_, person) = self.departures_at.pop_first().unwrap();
+            self.departures.remove(&person);
+        }
         while self.ended_at.first().is_some_and(|&(at, _)| at <= through) {
             let (_, person) = self.ended_at.pop_first().unwrap();
             self.ended_cases.remove(&person);
@@ -180,6 +217,16 @@ impl OnsetHistory {
             self.ended_at.remove(&(previous_end, person));
         }
         self.ended_at.insert((end, person));
+    }
+
+    pub(super) fn record_departed_pick(&mut self, person: HumanID, since: Tick) -> bool {
+        let Some(&end) = self.departures.get(&person).filter(|&&end| since < end) else {
+            return false;
+        };
+        self.departures.remove(&person);
+        self.departures_at.remove(&(end, person));
+        self.record_case_end(person, since, end);
+        true
     }
 
     pub(super) fn site(&self, visit: &Visit) -> Option<&SiteInputs> {
@@ -530,7 +577,7 @@ pub(super) enum DemandStep<'a> {
         roll: u64,
         history: &'a OnsetHistory,
     },
-    Visit(&'a mut Visit, &'a mut PersonBudget, &'a OnsetHistory),
+    Visit(&'a mut Visit, &'a mut PersonBudget, &'a mut OnsetHistory),
 }
 
 impl ServiceDemand {
@@ -631,7 +678,13 @@ impl ServiceDemand {
             .record_case_end(person, since, Tick(now.0.saturating_add(1)));
     }
 
-    pub(super) fn case_departed(&self, person: HumanID, since: Tick, now: Tick) {
+    pub(super) fn case_departed(
+        &self,
+        person: HumanID,
+        home: BuildingID,
+        since: Option<Tick>,
+        now: Tick,
+    ) {
         let mut state = self.state.lock().unwrap();
         // Match the roster's boundary: the current minute's visit includes
         // a departure at its due tick only when the walker has run.
@@ -640,13 +693,19 @@ impl ServiceDemand {
             .saturating_sub(u64::from(state.walked_at != Some(now)));
         let last_minute = before_departure / TICKS_PER_MINUTE;
         let last_due = Tick(last_minute * TICKS_PER_MINUTE);
-        if state.saved.origin.is_some()
-            && state.saved.next_minute <= last_minute
-            && since <= last_due
-        {
-            state
-                .history
-                .record_case_end(person, since, Tick(last_due.0.saturating_add(1)));
+        if state.saved.origin.is_some() && state.saved.next_minute <= last_minute {
+            let end = Tick(last_due.0.saturating_add(1));
+            if let Some(since) = since.filter(|&since| since <= last_due) {
+                state.history.record_case_end(person, since, end);
+            } else if state.history.owed_residents.contains_key(&person)
+                || (state.cohorts.contains(cohort_key(home))
+                    && state
+                        .pending_site_minute(home, now, state.walked_at == Some(now))
+                        .is_some())
+            {
+                state.history.departures.insert(person, end);
+                state.history.departures_at.insert((end, person));
+            }
         }
     }
 
@@ -722,6 +781,10 @@ impl ServiceDemand {
         if !cases.progress.is_empty() {
             Bincode::encode_writer(&HEALTH_PROGRESS, &mut *output)?;
             Bincode::encode_writer(&cases.progress, &mut *output)?;
+        }
+        if !history.departures.is_empty() {
+            Bincode::encode_writer(&ONSET_DEPARTURES, &mut *output)?;
+            Bincode::encode_writer(&history.departures, &mut *output)?;
         }
         let waste = sim.read::<WasteBook>();
         if waste.wire_empty() {
@@ -823,6 +886,22 @@ impl ServiceDemand {
             let progress = Bincode::decode_bounded_prefix(&mut bytes)?;
             cases.restore_progress(progress).map_err(invalid)?;
         }
+        if let Some(rest) = bytes.strip_prefix(&[ONSET_DEPARTURES]) {
+            bytes = rest;
+            let OnsetDepartures(departures) = Bincode::decode_bounded_prefix(&mut bytes)?;
+            for (&person, &end) in &departures {
+                if saved.origin.is_none()
+                    || person.is_null()
+                    || sim.world.humans.contains_key(person)
+                    || end.0 > now.0.saturating_add(1)
+                    || end.0 % TICKS_PER_MINUTE != 1
+                {
+                    return Err(invalid("invalid illness departure history"));
+                }
+                history.departures_at.insert((end, person));
+            }
+            history.departures = departures;
+        }
         let waste = if bytes.is_empty() {
             None
         } else if let Some(data) = bytes.strip_prefix(&[WASTE_BOOK]).filter(|_| saved.origin.is_some()) {
@@ -869,6 +948,15 @@ impl ServiceDemand {
         }
         if !history.is_empty() && (saved.origin.is_none() || !history.valid(&saved, sim, now)) {
             return Err(invalid("invalid health onset history"));
+        }
+        for inputs in history.site.values() {
+            for (&resident, &present) in &inputs.residents {
+                if let SoulID::Human(person) = resident {
+                    if present {
+                        *history.owed_residents.entry(person).or_default() += 1;
+                    }
+                }
+            }
         }
         history.ended_at = history
             .ended_cases
@@ -1271,10 +1359,10 @@ impl State {
                 break;
             }
             if let Some(active) = &mut self.saved.active {
-                if site_budget == 0 || !step(DemandStep::Visit(active, people, &self.history)) {
+                if site_budget == 0 || !step(DemandStep::Visit(active, people, &mut self.history)) {
                     break;
                 }
-                self.history.site.remove(&(active.minute, active.site));
+                self.history.remove_site((active.minute, active.site));
                 self.saved.active = None;
             } else if self.unstarted == 0 {
                 self.start_minute(next_minute + 1);
@@ -1354,6 +1442,17 @@ pub fn eligible_for_health(building: &Building) -> bool {
 
 pub fn eligible_for_crime(building: &Building, has_retail_stock: bool) -> bool {
     building.has_residential_use() || (is_firm(building) && has_retail_stock)
+}
+
+#[derive(Deserialize)]
+struct OnsetDepartures(
+    #[serde(deserialize_with = "decode_onset_departures")] BTreeMap<HumanID, Tick>,
+);
+
+fn decode_onset_departures<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<HumanID, Tick>, D::Error> {
+    decode_unique_map(d, DecodeLimits::current().input_bytes)
 }
 
 #[derive(Deserialize)]

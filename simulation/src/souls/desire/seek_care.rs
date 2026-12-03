@@ -17,6 +17,7 @@ impl SeekCare {
             CaseStatus::Recovering { .. } => human.go_home(),
             CaseStatus::Assigned { .. }
             | CaseStatus::Boarded { .. }
+            | CaseStatus::ReturningAboard { .. }
             | CaseStatus::InCare { .. } => HumanDecisionKind::Yield,
         }
     }

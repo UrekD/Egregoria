@@ -21,8 +21,13 @@ pub(crate) fn init(sim: &mut Simulation) {
 pub(crate) fn restore_services(sim: &Simulation) -> Result<(), &'static str> {
     let mut claims = ClaimSet::default();
     let indexes = sim.read::<FireFleet>().collect_claims(sim, &mut claims)?;
-    sim.read::<garbage::GarbageFleet>().collect_claims(sim, &mut claims)?;
-    sim.write::<health::Conditions>().restore(sim, &mut claims)?;
+    sim.read::<garbage::GarbageFleet>()
+        .collect_claims(sim, &mut claims)?;
+    let mut cases = sim.write::<health::Conditions>();
+    cases.restore(sim, &mut claims)?;
+    sim.write::<health::HealthFleet>()
+        .restore(sim, &cases, &mut claims)?;
+    drop(cases);
     claims.restore(sim)?;
     sim.write::<garbage::GarbageFleet>().restore_indexes(sim);
     let mut fire = sim.write::<FireFleet>();

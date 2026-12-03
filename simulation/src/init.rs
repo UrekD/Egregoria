@@ -703,8 +703,9 @@ fn register_closure_sweeps() {
 }
 
 fn register_service_demand() {
-    use crate::services::demand::{HealthFleet, PoliceFleet, ServiceDemand};
+    use crate::services::demand::{PoliceFleet, ServiceDemand};
     use crate::services::garbage::{GarbageFleet, WasteBook};
+    use crate::souls::service_dispatch::HealthFleet;
 
     register_resource_noserialize::<WasteBook>();
     register_resource_noserialize::<crate::health::Conditions>();
@@ -720,7 +721,20 @@ fn register_service_demand() {
             }),
         });
     }
-    register_empty_service_fleet::<HealthFleet>("fleet_health");
+    register_resource_noserialize::<HealthFleet>();
+    unsafe {
+        SAVELOAD_FUNCS.push(SaveLoadFunc {
+            name: "fleet_health",
+            optional: true,
+            save: Box::new(|sim, output| {
+                Bincode::encode_writer(&*sim.read::<HealthFleet>(), output)
+            }),
+            load: Box::new(|sim, data| {
+                sim.insert(Bincode::decode_bounded::<HealthFleet>(data)?);
+                Ok(())
+            }),
+        });
+    }
     register_empty_service_fleet::<PoliceFleet>("fleet_police");
     register_resource_noserialize::<ServiceDemand>();
     unsafe {

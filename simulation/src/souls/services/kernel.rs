@@ -299,3 +299,126 @@ pub(super) fn sweep_clear<const N: usize>(
     }
     true
 }
+
+pub(super) fn board_from_building(
+    sim: &mut Simulation,
+    site: crate::map::BuildingID,
+    vehicle: VehicleID,
+    person: HumanID,
+) {
+    sim.write::<crate::map_dynamic::BuildingInfos>()
+        .get_out(site, crate::SoulID::Human(person));
+    crate::souls::lifecycle::hold_health_patient(sim, person);
+    board(sim, vehicle, person);
+}
+
+pub(super) fn enter_building(sim: &mut Simulation, site: crate::map::BuildingID, person: HumanID) {
+    let position = sim.map().get(site).unwrap().door_pos;
+    sim.write::<crate::map_dynamic::BuildingInfos>()
+        .get_in(site, crate::SoulID::Human(person));
+    sim.world.edit_human(person, |human| {
+        human.location = Location::Building(site);
+        human.trans.pos = position;
+    });
+}
+
+pub(super) fn detach_service_person(
+    sim: &mut Simulation,
+    vehicle: VehicleID,
+    person: HumanID,
+    position: Vec3,
+) {
+    if sim
+        .get(person)
+        .is_some_and(|human| human.location == Location::Vehicle(vehicle))
+    {
+        exit_truck(sim, person, position, position);
+        sim.world
+            .edit_human(person, |human| human.it = Itinerary::NONE);
+    }
+}
+
+use super::access::{self, AccessBudget, DirectedLaneAnchor};
+use crate::map::{LaneKind, Map, TraverseKind};
+use crate::VehicleEnt;
+
+pub(super) fn road_stops(map: &Map, door: Vec3) -> Vec<DirectedLaneAnchor> {
+    let Some(road) = map
+        .nearest_lane(door, LaneKind::Driving, Some(40.0))
+        .and_then(|lane| map.get(map.get(lane)?.parent))
+    else {
+        return Vec::new();
+    };
+    // Preserve normal junction clearance in either direction. A two-way
+    // frontage may have only one approach that can complete the round trip.
+    let margin = VehicleKind::Truck.width() + 8.0;
+    road.lanes_iter()
+        .filter(|&(_, kind)| kind == LaneKind::Driving)
+        .filter_map(|(id, _)| {
+            let points = &map.get(id)?.points;
+            if points.length() < 2.0 * margin {
+                return None;
+            }
+            let offset = points
+                .length_at_proj(points.project(door))
+                .clamp(margin, points.length() - margin);
+            if door.distance2(points.point_along(offset)) > 40.0 * 40.0 {
+                return None;
+            }
+            Some(DirectedLaneAnchor {
+                lane: id,
+                offset_cm: (offset * 100.0).round() as u32,
+            })
+        })
+        .collect()
+}
+
+pub(super) fn plan_drive(
+    map: &Map,
+    from: DirectedLaneAnchor,
+    to: DirectedLaneAnchor,
+    work: &mut AccessBudget,
+) -> Option<(u64, Itinerary)> {
+    work.charge(1).ok()?;
+    let (score, route) = access::drive_route(map, from, to, work).ok()?;
+    let itinerary = Itinerary::service_drive(map, from, to, route)?;
+    Some((score, itinerary))
+}
+
+pub(super) fn anchor_position(map: &Map, anchor: DirectedLaneAnchor) -> Option<Vec3> {
+    let lane = map.get(anchor.lane)?;
+    let offset = anchor.offset_cm as f32 / 100.0;
+    (lane.kind == LaneKind::Driving && offset <= lane.points.length() + 0.01)
+        .then(|| lane.points.point_along(offset))
+}
+
+pub(super) fn arrived(sim: &Simulation, vehicle: VehicleID, anchor: DirectedLaneAnchor) -> bool {
+    let vehicle = &sim.world.vehicles[vehicle];
+    vehicle
+        .it
+        .has_ended(sim.read::<prototypes::GameTime>().timestamp)
+        && anchor_position(&sim.map(), anchor)
+            .is_some_and(|end| vehicle.trans.pos.is_close(end, 1.0))
+        && vehicle.speed.0 < 0.2
+}
+
+pub(super) fn vehicle_anchor(map: &Map, vehicle: &VehicleEnt) -> Option<DirectedLaneAnchor> {
+    if let Some(traversable) = vehicle.it.get_travers() {
+        if let TraverseKind::Lane(lane) = traversable.kind {
+            if let Some(anchor) = access::current_anchor(map, lane, vehicle.trans.pos) {
+                return Some(anchor);
+            }
+        } else if traversable.raw_points(map).is_some() && !vehicle.it.has_ended(0.0) {
+            return None;
+        }
+    }
+    let lane = map.nearest_lane(vehicle.trans.pos, LaneKind::Driving, Some(2.0))?;
+    access::current_anchor(map, lane, vehicle.trans.pos)
+}
+
+pub(super) fn install_drive(sim: &mut Simulation, id: VehicleID, itinerary: Itinerary) {
+    let vehicle = &mut sim.world.vehicles[id];
+    vehicle.vehicle.state = VehicleState::Driving;
+    vehicle.vehicle.wait_time = 0.0;
+    vehicle.it = itinerary;
+}

@@ -12,15 +12,18 @@ use prototypes::{
 use serde::{Deserialize, Deserializer, Serialize};
 use slotmapd::Key;
 
+use super::access::{self, AccessBudget, AccessError, DirectedLaneAnchor, FireApronPreview};
 use super::claims::{
-    ClaimConflict, ClaimKey, ClaimOwner, ClaimRegistry, ClaimSet, ClaimTicket, GeoClaim, TripId,
+    ClaimConflict, ClaimKey, ClaimOwner, ClaimRegistry, ClaimSet, ClaimTicket, GeoClaim,
+    PatientTransport, PersonRole, ServiceCurbOwner, TripClaim, TripId,
 };
 use super::demand::{self, DemandStep, OnsetHistory, PersonBudget, ServiceDemand, Visit};
 use super::garbage::WasteBook;
-use crate::map::{Building, BuildingID, BuildingKind};
-use crate::map_dynamic::{BuildingInfos, EnvGrid};
+use super::kernel::{self, ServiceTripPhase, SweepClaim};
+use crate::map::{Building, BuildingID, BuildingKind, RoadID};
+use crate::map_dynamic::{BuildingInfos, EnvGrid, ParkingManagement};
 use crate::souls::events::elapsed_tick;
-use crate::transportation::Location;
+use crate::transportation::{Location, VehicleKind, VehicleState};
 use crate::{HumanID, Simulation, SimulationOptions, SoulID, VehicleID};
 
 const HEALTH_SEVERITY: u64 = 0x6845_414c_5448_5356;
@@ -106,6 +109,9 @@ pub enum CaseStatus {
     Recovering {
         until: Tick,
     },
+    ReturningAboard {
+        trip: TripId,
+    },
 }
 
 impl CaseStatus {
@@ -114,7 +120,7 @@ impl CaseStatus {
             Self::Assigned { bed, .. } | Self::Boarded { bed, .. } | Self::InCare { bed, .. } => {
                 Some(bed)
             }
-            Self::Waiting | Self::Recovering { .. } => None,
+            Self::Waiting | Self::Recovering { .. } | Self::ReturningAboard { .. } => None,
         }
     }
 }
@@ -372,7 +378,7 @@ impl Conditions {
     /// Reserve a bed together with the caller's vehicle, crew and geometry claims.
     /// A rejected reservation leaves the case and all claims untouched. The
     /// returned ticket owns the trip claims. The case retains its own bed claim.
-    pub fn try_assign(
+    fn try_assign(
         sim: &Simulation,
         person: HumanID,
         trip: TripId,
@@ -414,53 +420,13 @@ impl Conditions {
         Ok(ticket)
     }
 
-    /// Commit the case transition once the caller has physically boarded the patient.
-    pub fn record_boarding(sim: &Simulation, person: HumanID, expected_trip: TripId) -> bool {
-        let mut conditions = sim.write::<Self>();
-        let Some(mut case) = conditions.case(person).copied() else {
-            return false;
-        };
-        let CaseStatus::Assigned { trip, bed } = case.status else {
-            return false;
-        };
-        if trip != expected_trip
-            || !matches!(sim.world.humans[person].location, Location::Vehicle(_))
-        {
-            return false;
-        }
-        case.status = CaseStatus::Boarded { trip, bed };
-        conditions.write_case(person, case);
-        true
-    }
-
-    /// Commit the handover after the caller puts the patient inside the reserved clinic.
-    pub fn record_handover(sim: &Simulation, person: HumanID, expected_trip: TripId) -> bool {
-        let mut conditions = sim.write::<Self>();
-        let Some(case) = conditions.case(person).copied() else {
-            return false;
-        };
-        let CaseStatus::Boarded { trip, bed } = case.status else {
-            return false;
-        };
-        if trip != expected_trip
-            || sim.world.humans[person].location != Location::Building(bed.clinic)
-        {
-            return false;
-        }
-        let Some((_, _, spec)) = clinic_at(sim, bed.clinic) else {
-            return false;
-        };
-        conditions.admit(person, case, bed, spec, elapsed_tick(sim));
-        true
-    }
-
     /// Release a reservation after the vehicle workflow has safely detached the patient.
-    pub fn requeue(sim: &Simulation, person: HumanID, expected_trip: TripId) -> bool {
+    fn requeue(sim: &Simulation, person: HumanID, expected_trip: TripId) -> bool {
         let mut conditions = sim.write::<Self>();
         let Some(case) = conditions.case(person).copied() else {
             return false;
         };
-        if !matches!(case.status, CaseStatus::Assigned { trip, .. } | CaseStatus::Boarded { trip, .. } if trip == expected_trip)
+        if !matches!(case.status, CaseStatus::Assigned { trip, .. } | CaseStatus::Boarded { trip, .. } | CaseStatus::ReturningAboard { trip } if trip == expected_trip)
         {
             return false;
         }
@@ -497,7 +463,10 @@ impl Conditions {
     }
 
     fn release_bed(&mut self, sim: &Simulation, person: HumanID, status: CaseStatus) {
-        if let Some(bed) = status.bed() {
+        if let Some(bed) = status
+            .bed()
+            .filter(|&bed| self.bed_owner(bed) == Some(person))
+        {
             let beds = self.beds.get_mut(&bed.clinic).expect("indexed clinic");
             let removed = beds.remove(bed.slot);
             debug_assert_eq!(removed, Some(person));
@@ -681,13 +650,17 @@ impl Conditions {
                                 .get(clinic)
                                 .is_some_and(|info| info.inside.contains(&SoulID::Human(person))))
                 }
-                CaseStatus::Assigned { trip, .. } | CaseStatus::Boarded { trip, .. } => {
+                CaseStatus::Assigned { trip, .. }
+                | CaseStatus::Boarded { trip, .. }
+                | CaseStatus::ReturningAboard { trip } => {
                     case.wake.is_none()
                         && case.severity == Severity::Severe
                         && !trip.site.is_null()
                         && trip.serial != 0
-                        && (!matches!(case.status, CaseStatus::Boarded { .. })
-                            || matches!(human.location, Location::Vehicle(v) if sim.world.vehicles.contains_key(v)))
+                        && (!matches!(
+                            case.status,
+                            CaseStatus::Boarded { .. } | CaseStatus::ReturningAboard { .. }
+                        ) || matches!(human.location, Location::Vehicle(v) if sim.world.vehicles.contains_key(v)))
                 }
             };
             if !valid {
@@ -887,7 +860,7 @@ fn hourly_onset(
     seed: u64,
     visit: &Visit,
     budget: &mut PersonBudget,
-    history: &OnsetHistory,
+    history: &mut OnsetHistory,
 ) -> bool {
     let cursor = cases
         .onset_cursor
@@ -995,6 +968,9 @@ fn hourly_onset(
                 CaseOrigin::Illness { site: site.id },
                 due,
             );
+        } else if cases.ledger.cases != u64::MAX && history.record_departed_pick(person, due) {
+            cases.ledger.cases += 1;
+            cases.ledger.lost += 1;
         }
     }
     if picks.remaining != 0 {
@@ -1234,26 +1210,48 @@ pub(crate) fn scheduled_update(sim: &mut Simulation) {
     if !sim.read::<ServiceDemand>().walked_at(elapsed_tick(sim)) {
         accrue(sim, &mut sim.write::<WasteBook>(), |_, _| {});
     }
+    advance_ambulances(sim);
     update(sim);
 }
 
 fn update(sim: &mut Simulation) {
-    let mut cases = sim.write::<Conditions>();
     let now = elapsed_tick(sim);
-    // One full pass of the sparse active set per game minute, even when all
-    // callbacks wake together. Forward clinic scans resume at each patient's
-    // cursor, with one pass over earlier candidates when the search exhausts.
-    let budget = cases.cases.len().div_ceil(TICKS_PER_MINUTE as usize);
-    let mut admitted = Vec::new();
+    let budget = sim
+        .read::<Conditions>()
+        .cases
+        .len()
+        .div_ceil(TICKS_PER_MINUTE as usize);
+    let ambulance_service = !sim.read::<HealthFleet>().depots.is_empty();
     for _ in 0..budget {
-        let Some(&(wake, person)) = cases.due.first().filter(|(wake, _)| *wake <= now) else {
-            break;
+        let due = {
+            let cases = sim.read::<Conditions>();
+            cases
+                .due
+                .first()
+                .filter(|(wake, _)| *wake <= now)
+                .map(|&(_, person)| (person, cases.cases[&person]))
         };
-        let case = cases.cases[&person];
+        let Some((person, case)) = due else { break };
+        let request = ambulance_service
+            && case.status == CaseStatus::Waiting
+            && case.severity == Severity::Severe
+            && case.walk_in.is_none()
+            && now < deadline(case.stage_since, BED_WAIT);
+        if request && try_dispatch(sim, person, now) {
+            continue;
+        }
+        let mut cases = sim.write::<Conditions>();
         match case.status {
             CaseStatus::Waiting => {
-                if step_waiting(sim, &mut cases, person, case, now) {
-                    admitted.push(person);
+                if request {
+                    let mut case = case;
+                    case.wake = Some(
+                        deadline(now, AMBULANCE_RETRY).min(deadline(case.stage_since, BED_WAIT)),
+                    );
+                    cases.write_case(person, case);
+                } else if step_waiting(sim, &mut cases, person, case, now) {
+                    drop(cases);
+                    crate::souls::lifecycle::hold_health_patient(sim, person);
                 }
             }
             CaseStatus::InCare { clinic, .. } => {
@@ -1271,31 +1269,36 @@ fn update(sim: &mut Simulation) {
                     .case_ended(person, case.since, now);
                 cases.remove(sim, person, false);
             }
-            CaseStatus::Assigned { .. } | CaseStatus::Boarded { .. } => {
+            CaseStatus::Assigned { .. }
+            | CaseStatus::Boarded { .. }
+            | CaseStatus::ReturningAboard { .. } => {
                 unreachable!("vehicle cases never enter the care wake queue")
             }
         }
-        debug_assert!(wake.0 == u64::MAX || !cases.due.contains(&(wake, person)));
-    }
-    drop(cases);
-    for person in admitted {
-        crate::souls::lifecycle::hold_health_patient(sim, person);
     }
 }
 
-pub(crate) fn human_dropped(sim: &Simulation, person: HumanID) {
-    let mut cases = sim.write::<Conditions>();
-    if let Some(case) = cases.case(person) {
-        sim.read::<ServiceDemand>()
-            .case_departed(person, case.since, elapsed_tick(sim));
-    }
-    cases.remove(sim, person, true);
+pub(crate) fn human_dropped(sim: &mut Simulation, person: HumanID, home: BuildingID) {
+    let case = {
+        let mut cases = sim.write::<Conditions>();
+        let case = cases.case(person).copied();
+        sim.read::<ServiceDemand>().case_departed(
+            person,
+            home,
+            case.map(|case| case.since),
+            elapsed_tick(sim),
+        );
+        cases.remove(sim, person, true);
+        case
+    };
+    ambulance_human_dropped(sim, person, case.map(|case| case.status));
 }
 
-pub(crate) fn stage_clinic_closure(sim: &Simulation, building: &Building) -> bool {
+pub(crate) fn stage_clinic_closure(sim: &mut Simulation, building: &Building) -> bool {
     let Some((proto, _, _)) = clinic_spec(building) else {
         return false;
     };
+    release_ambulance_depot(sim, building.id);
     let mut cases = sim.write::<Conditions>();
     if cases.beds.contains_key(&building.id) {
         cases.closing.insert(building.id, proto);
@@ -1318,7 +1321,13 @@ pub(crate) fn settle_closed_clinic_patient(
     let Some(&door) = sites.get(&bed.clinic) else {
         return false;
     };
-    // A fleet may have already diverted an assigned or boarded patient.
+    if let CaseStatus::Assigned { trip, .. } | CaseStatus::Boarded { trip, .. } = case.status {
+        drop(cases);
+        if redirect_closed_clinic(sim, trip) {
+            return true;
+        }
+        cases = sim.write::<Conditions>();
+    }
     cases.release_bed(sim, person, case.status);
     cases.requeue_waiting(person, case, elapsed_tick(sim));
     drop(cases);
@@ -1330,6 +1339,1453 @@ pub(crate) fn settle_closed_clinic_patient(
         matches!(case.status, CaseStatus::Boarded { .. }),
     );
     true
+}
+
+const AMBULANCE_RETRY: u64 = TICKS_PER_MINUTE;
+const UNLOAD_TIMEOUT: u64 = TICKS_PER_MINUTE;
+const MOVEMENT_TIMEOUT: u64 = 15 * TICKS_PER_MINUTE;
+const HANDOVER_TICKS: u64 = 1;
+const ROUTE_WORK: usize = 4096;
+
+type BayKey = (BuildingID, u8);
+
+/// The bed is stored only in the patient's case. The vehicle's itinerary owns
+/// the current road path; a later leg is planned from its actual position.
+#[derive(Serialize, Deserialize)]
+pub struct AmbulanceTrip {
+    serial: u64,
+    patient: Option<HumanID>,
+    #[serde(deserialize_with = "crate::world_command::bounded_command_vec::<_, _, 255>")]
+    crew: Vec<Option<HumanID>>,
+    phase: ServiceTripPhase,
+    stop: Option<AmbulanceStop>,
+    returning_routed: bool,
+    wake_at: Tick,
+    timeout: Tick,
+}
+
+impl AmbulanceTrip {
+    pub fn phase(&self) -> ServiceTripPhase {
+        self.phase
+    }
+
+    pub fn patient(&self) -> Option<HumanID> {
+        self.patient
+    }
+
+    pub fn crew(&self) -> impl Iterator<Item = HumanID> + '_ {
+        self.crew.iter().flatten().copied()
+    }
+
+    fn set_phase(&mut self, phase: ServiceTripPhase, now: Tick, duration: u64) {
+        self.phase = phase;
+        self.wake_at = deadline(now, 1);
+        self.timeout = deadline(now, duration);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct AmbulanceStop {
+    site: BuildingID,
+    anchor: DirectedLaneAnchor,
+}
+
+#[derive(Serialize, Deserialize)]
+struct AmbulanceBay {
+    apron: FireApronPreview,
+    vehicle: Option<VehicleID>,
+    trip: Option<AmbulanceTrip>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct AmbulanceDepot {
+    #[serde(deserialize_with = "crate::world_command::bounded_command_vec::<_, _, 256>")]
+    bays: Vec<AmbulanceBay>,
+    next_serial: u64,
+    roster_at: Tick,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct HealthFleet {
+    #[serde(deserialize_with = "decode_ambulance_depots")]
+    depots: BTreeMap<BuildingID, AmbulanceDepot>,
+    #[serde(skip)]
+    due: BTreeSet<(Tick, BayKey)>,
+    #[serde(skip)]
+    by_road: BTreeMap<RoadID, BTreeSet<BuildingID>>,
+    #[serde(skip)]
+    roster_due: BTreeSet<(Tick, BuildingID)>,
+}
+
+fn decode_ambulance_depots<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<BuildingID, AmbulanceDepot>, D::Error> {
+    demand::decode_unique_map(d, DecodeLimits::current().buildings)
+}
+
+impl HealthFleet {
+    pub fn is_commissioned(&self, site: BuildingID) -> bool {
+        self.depots.contains_key(&site)
+    }
+
+    pub fn ambulances(
+        &self,
+        site: BuildingID,
+    ) -> impl Iterator<Item = (u8, Option<VehicleID>, Option<&AmbulanceTrip>)> + '_ {
+        self.depots.get(&site).into_iter().flat_map(|depot| {
+            depot
+                .bays
+                .iter()
+                .enumerate()
+                .map(|(index, bay)| (index as u8, bay.vehicle, bay.trip.as_ref()))
+        })
+    }
+
+    fn bay_mut(&mut self, (site, index): BayKey) -> &mut AmbulanceBay {
+        &mut self.depots.get_mut(&site).unwrap().bays[usize::from(index)]
+    }
+
+    fn take_trip(&mut self, key: BayKey) -> Option<AmbulanceTrip> {
+        let trip = self.bay_mut(key).trip.take()?;
+        self.due.remove(&(trip.wake_at, key));
+        Some(trip)
+    }
+
+    fn put_trip(&mut self, key: BayKey, trip: AmbulanceTrip) {
+        self.due.insert((trip.wake_at, key));
+        self.bay_mut(key).trip = Some(trip);
+    }
+
+    fn rebuild_indexes(&mut self) {
+        for (&site, depot) in &self.depots {
+            self.by_road
+                .entry(depot.bays[0].apron.road)
+                .or_default()
+                .insert(site);
+            self.roster_due.insert((depot.roster_at, site));
+            for (index, bay) in depot.bays.iter().enumerate() {
+                if let Some(trip) = &bay.trip {
+                    self.due.insert((trip.wake_at, (site, index as u8)));
+                }
+            }
+        }
+    }
+}
+
+fn ambulance_owner((site, bay): BayKey, serial: Option<u64>) -> ClaimOwner {
+    ClaimOwner {
+        fleet: ServiceKind::Health,
+        site,
+        bay,
+        trip: serial.map(|serial| TripId { site, serial }),
+        role: None,
+    }
+}
+
+fn crew_key(owner: ClaimOwner, seat: usize, person: HumanID) -> (ClaimKey, ClaimOwner) {
+    (
+        ClaimKey::Person(person),
+        ClaimOwner {
+            role: Some(PersonRole::Crew { seat: seat as u8 }),
+            ..owner
+        },
+    )
+}
+
+fn patient_key(owner: ClaimOwner, person: HumanID) -> (ClaimKey, ClaimOwner) {
+    (
+        ClaimKey::Person(person),
+        ClaimOwner {
+            role: Some(PersonRole::Patient),
+            ..owner
+        },
+    )
+}
+
+fn curb_keys(apron: &FireApronPreview, owner: ClaimOwner) -> Vec<(ClaimKey, ClaimOwner)> {
+    apron
+        .parking_displacements
+        .iter()
+        .map(|&spot| (ClaimKey::Curb(spot), owner))
+        .collect()
+}
+
+fn apron_key(apron: &FireApronPreview, owner: ClaimOwner) -> (RoadID, BuildingID, u8) {
+    (apron.road, owner.site, owner.bay)
+}
+
+/// Commission a new clinic or explicitly retrofit an existing clinic.
+pub fn commission_ambulances(sim: &mut Simulation, site: BuildingID) -> Result<(), AccessError> {
+    if sim.read::<HealthFleet>().is_commissioned(site) {
+        return Err(AccessError::AlreadyCommissioned);
+    }
+    let (road, door, spec) = {
+        let map = sim.map();
+        let building = map
+            .get(site)
+            .filter(|_| map.is_open_site(site))
+            .ok_or(AccessError::MissingStation)?;
+        let (_, _, spec) = clinic_spec(building).ok_or(AccessError::MissingStation)?;
+        (building.connected_road, building.door_pos, spec)
+    };
+    if spec.ambulance_bays > 256 || spec.crew_per_trip > 255 {
+        return Err(AccessError::MissingStation);
+    }
+    let mut work = AccessBudget(ROUTE_WORK);
+    let mut aprons = Vec::new();
+    let mut footprints = Vec::new();
+    let mut geometry = Vec::new();
+    let mut keys = Vec::new();
+    for index in 0..spec.ambulance_bays {
+        let apron = access::check_garbage_apron(sim, road, door, &footprints, &mut work)?;
+        let owner = ambulance_owner((site, index as u8), None);
+        let shapes = apron.protected_footprints();
+        geometry.extend(shapes.map(|shape| GeoClaim::Frontage { owner, shape }));
+        footprints.extend(shapes);
+        keys.extend(curb_keys(&apron, owner));
+        aprons.push(apron);
+    }
+    let road = aprons.first().ok_or(AccessError::MissingStation)?.road;
+    sim.read::<ClaimRegistry>()
+        .write()
+        .unwrap()
+        .try_claim_all(&keys, &geometry)
+        .map_err(|_| AccessError::OccupiedCurb)?;
+    let mut bays = Vec::new();
+    for (index, apron) in aprons.into_iter().enumerate() {
+        let bay = index as u8;
+        let owner = ambulance_owner((site, bay), None);
+        let vehicle = spawn_ambulance(sim, &apron, owner);
+        sim.write::<ParkingManagement>().install_service_curb(
+            ServiceCurbOwner::Bay { site, bay },
+            &apron.parking_displacements,
+        );
+        sim.map_mut()
+            .guard_service_frontage(apron_key(&apron, owner), apron.protected_footprints());
+        bays.push(AmbulanceBay {
+            apron,
+            vehicle: Some(vehicle),
+            trip: None,
+        });
+    }
+    let now = elapsed_tick(sim);
+    let mut fleet = sim.write::<HealthFleet>();
+    fleet.depots.insert(
+        site,
+        AmbulanceDepot {
+            bays,
+            next_serial: 0,
+            roster_at: now,
+        },
+    );
+    fleet.roster_due.insert((now, site));
+    fleet.by_road.entry(road).or_default().insert(site);
+    Ok(())
+}
+
+pub(crate) fn commission_new(sim: &mut Simulation, site: BuildingID) {
+    if sim.map().get(site).and_then(clinic_spec).is_some() {
+        let _ = commission_ambulances(sim, site);
+    }
+}
+
+fn spawn_ambulance(sim: &mut Simulation, apron: &FireApronPreview, owner: ClaimOwner) -> VehicleID {
+    let vehicle = crate::transportation::spawn_fire_truck(sim, apron.bay);
+    sim.world.vehicles[vehicle].vehicle.tint = geom::Color::from_hex(0xf1_ee_e5);
+    sim.read::<ClaimRegistry>()
+        .write()
+        .unwrap()
+        .try_claim_all(&[(ClaimKey::Vehicle(vehicle), owner)], &[])
+        .expect("new ambulance vehicle");
+    vehicle
+}
+
+fn eligible_inside(sim: &Simulation, person: HumanID) -> Option<BuildingID> {
+    let human = sim.get(person)?;
+    let Location::Building(site) = human.location else {
+        return None;
+    };
+    let driveways = sim.read::<crate::transportation::DrivewayTraffic>();
+    if human.router.has_route_step()
+        || !sim.map().is_open_site(site)
+        || driveways.properties.has_search(person)
+        || [human.router.selected_vehicle(), human.router.personal_car]
+            .into_iter()
+            .flatten()
+            .any(|vehicle| driveways.properties.is_moving(vehicle))
+    {
+        return None;
+    }
+    sim.read::<BuildingInfos>()
+        .get(site)
+        .is_some_and(|info| info.inside.contains(&SoulID::Human(person)))
+        .then_some(site)
+}
+
+fn stops_at(sim: &Simulation, site: BuildingID) -> Vec<AmbulanceStop> {
+    let map = sim.map();
+    let Some(building) = map.get(site).filter(|_| map.is_open_site(site)) else {
+        return Vec::new();
+    };
+    kernel::road_stops(&map, building.door_pos)
+        .into_iter()
+        .map(|anchor| AmbulanceStop { site, anchor })
+        .collect()
+}
+
+fn valid_stop(sim: &Simulation, stop: AmbulanceStop) -> bool {
+    stops_at(sim, stop.site).contains(&stop)
+}
+
+fn drive_to(
+    map: &crate::map::Map,
+    from: DirectedLaneAnchor,
+    to: DirectedLaneAnchor,
+) -> Option<(u64, crate::map_dynamic::Itinerary)> {
+    kernel::plan_drive(map, from, to, &mut AccessBudget(ROUTE_WORK))
+}
+
+fn can_return(map: &crate::map::Map, from: DirectedLaneAnchor, depot: DirectedLaneAnchor) -> bool {
+    access::drive_route(map, from, depot, &mut AccessBudget(ROUTE_WORK)).is_ok()
+}
+
+fn route_to_stop(
+    sim: &Simulation,
+    from: DirectedLaneAnchor,
+    site: BuildingID,
+    depot: DirectedLaneAnchor,
+) -> Option<(u64, AmbulanceStop, crate::map_dynamic::Itinerary)> {
+    let stops = stops_at(sim, site);
+    let map = sim.map();
+    stops
+        .into_iter()
+        .filter_map(|stop| {
+            let (score, itinerary) = drive_to(&map, from, stop.anchor)?;
+            can_return(&map, stop.anchor, depot).then_some((score, stop, itinerary))
+        })
+        .min_by_key(|&(score, stop, _)| (score, stop.anchor.lane))
+}
+
+fn hired_workers(sim: &Simulation, site: BuildingID) -> Vec<HumanID> {
+    let Some(SoulID::GoodsCompany(company)) = sim.read::<BuildingInfos>().owner(site) else {
+        return Vec::new();
+    };
+    let Some(company) = sim.get(company) else {
+        return Vec::new();
+    };
+    let mut workers: Vec<_> = company
+        .workers
+        .0
+        .iter()
+        .copied()
+        .filter(|&person| {
+            sim.get(person)
+                .and_then(|human| human.work.as_ref())
+                .is_some_and(|work| work.workplace == site)
+        })
+        .collect();
+    workers.sort_unstable();
+    workers.dedup();
+    workers
+}
+
+fn refresh_ambulance_rosters(sim: &mut Simulation, now: Tick) {
+    let budget = sim
+        .read::<HealthFleet>()
+        .depots
+        .len()
+        .div_ceil(TICKS_PER_MINUTE as usize);
+    for _ in 0..budget {
+        let site = {
+            let mut fleet = sim.write::<HealthFleet>();
+            let Some(&(wake, site)) = fleet.roster_due.first().filter(|(wake, _)| *wake <= now)
+            else {
+                break;
+            };
+            let next = deadline(now, TICKS_PER_MINUTE);
+            fleet.roster_due.remove(&(wake, site));
+            fleet.roster_due.insert((next, site));
+            fleet.depots.get_mut(&site).unwrap().roster_at = next;
+            site
+        };
+        let Some((_, _, spec)) = clinic_at(sim, site) else {
+            continue;
+        };
+        let empty: Vec<_> = sim.read::<HealthFleet>().depots[&site]
+            .bays
+            .iter()
+            .enumerate()
+            .filter(|(_, bay)| bay.vehicle.is_none())
+            .map(|(index, bay)| (index as u8, bay.apron.clone()))
+            .collect();
+        for (index, apron) in empty {
+            let key = (site, index);
+            let vehicle = spawn_ambulance(sim, &apron, ambulance_owner(key, None));
+            sim.write::<HealthFleet>().bay_mut(key).vehicle = Some(vehicle);
+        }
+        let seats = (spec.ambulance_bays * spec.crew_per_trip) as usize;
+        let workers = hired_workers(sim, site);
+        for (seat, person) in workers
+            .into_iter()
+            .enumerate()
+            .take(seats * spec.shift_count as usize)
+        {
+            let shift = (seat / seats) as u64;
+            let shifts = u64::from(spec.shift_count);
+            let start = (86400 * shift / shifts) as i32;
+            let end = (86400 * (shift + 1) / shifts) as i32;
+            let interval = prototypes::RecTimeInterval::new_daysec(start, end);
+            sim.world.edit_human(person, |human| {
+                human.work.as_mut().unwrap().work_inter = interval
+            });
+        }
+    }
+}
+
+fn available_crew(
+    sim: &Simulation,
+    site: BuildingID,
+    spec: CareServiceSpec,
+    bay: u8,
+) -> Option<Vec<Option<HumanID>>> {
+    let workers = hired_workers(sim, site);
+    let seconds = sim.read::<prototypes::GameTime>().daytime.daysec() as u64;
+    let shift = ((seconds + 1) * u64::from(spec.shift_count) - 1) / (24 * 3600);
+    let offset =
+        (shift * u64::from(spec.ambulance_bays) + u64::from(bay)) * u64::from(spec.crew_per_trip);
+    // The first workers fill the first shift. Only physically present staff
+    // assigned to this bay's shift participate, including during shift turnover.
+    let crew = workers.get(offset as usize..(offset + u64::from(spec.crew_per_trip)) as usize)?;
+    let registry = sim.read::<ClaimRegistry>();
+    let claims = registry.read().unwrap();
+    let cases = sim.read::<Conditions>();
+    crew.iter()
+        .map(|&person| {
+            (eligible_inside(sim, person) == Some(site)
+                && !cases.is_sick(person)
+                && !claims.deployed(person)
+                && sim.world.humans[person]
+                    .work
+                    .as_ref()
+                    .is_some_and(|work| work.workplace == site))
+            .then_some(Some(person))
+        })
+        .collect()
+}
+
+fn best_bed(
+    sim: &Simulation,
+    from: DirectedLaneAnchor,
+    origin: geom::Vec3,
+    skip: Option<BuildingID>,
+    depot: DirectedLaneAnchor,
+) -> Option<(BedRef, AmbulanceStop, crate::map_dynamic::Itinerary)> {
+    let mut after = None;
+    let mut best = None;
+    let cases = sim.read::<Conditions>();
+    let registry = sim.read::<ClaimRegistry>();
+    let claims = registry.read().unwrap();
+    let demand = sim.read::<ServiceDemand>();
+    while let Some(site) = demand.next_clinic(origin.xy(), after) {
+        after = Some(site);
+        if skip == Some(site) || claims.owner(ClaimKey::Stop(site)).is_some() {
+            continue;
+        }
+        let Some(bed) =
+            in_catchment(sim, site, origin).and_then(|spec| cases.available_bed(site, spec))
+        else {
+            continue;
+        };
+        let Some((score, stop, itinerary)) = route_to_stop(sim, from, site, depot) else {
+            continue;
+        };
+        let rank = (score, bed);
+        if best.as_ref().is_none_or(|(old, _, _)| rank < *old) {
+            best = Some((rank, stop, itinerary));
+        }
+    }
+    best.map(|((_, bed), stop, itinerary)| (bed, stop, itinerary))
+}
+
+fn try_dispatch(sim: &mut Simulation, person: HumanID, now: Tick) -> bool {
+    let Some(site) = eligible_inside(sim, person) else {
+        return false;
+    };
+    let pickups = stops_at(sim, site);
+    if pickups.is_empty() {
+        return false;
+    }
+    let mut best: Option<_> = None;
+    {
+        let fleet = sim.read::<HealthFleet>();
+        let origin = route_position(sim, person);
+        let mut after = None;
+        let demand = sim.read::<ServiceDemand>();
+        while let Some(site) = demand.next_clinic(origin.xy(), after) {
+            after = Some(site);
+            let Some(depot) = fleet.depots.get(&site) else {
+                continue;
+            };
+            let Some(spec) = in_catchment(sim, site, origin) else {
+                continue;
+            };
+            for (index, bay) in depot.bays.iter().enumerate() {
+                let key = (site, index as u8);
+                let Some(vehicle) = bay.vehicle.filter(|_| bay.trip.is_none()) else {
+                    continue;
+                };
+                let Some(crew) = available_crew(sim, site, spec, key.1) else {
+                    continue;
+                };
+                let sweep = SweepClaim::new(bay.apron.departure_sweep, None);
+                if !kernel::sweep_clear(sim, vehicle, &sweep, [None; 0]) {
+                    continue;
+                }
+                for &pickup in &pickups {
+                    let Some((score, _)) = drive_to(&sim.map(), bay.apron.departure, pickup.anchor)
+                    else {
+                        continue;
+                    };
+                    let rank = (score, key, pickup.anchor.lane);
+                    if best
+                        .as_ref()
+                        .is_some_and(|(old, _, _, _, _, _, _)| rank >= *old)
+                        || !can_return(&sim.map(), pickup.anchor, bay.apron.arrival)
+                    {
+                        continue;
+                    }
+                    if let Some((bed, _, _)) =
+                        best_bed(sim, pickup.anchor, origin, None, bay.apron.arrival)
+                    {
+                        best = Some((
+                            rank,
+                            vehicle,
+                            crew.clone(),
+                            sweep,
+                            depot.next_serial,
+                            pickup,
+                            bed,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    let Some(((_, key, _), vehicle, crew, sweep, serial, pickup, bed)) = best else {
+        return false;
+    };
+    let Some(serial) = serial.checked_add(1) else {
+        return false;
+    };
+    let owner = ambulance_owner(key, Some(serial));
+    let idle = ambulance_owner(key, None);
+    let mut keys = vec![
+        (ClaimKey::Vehicle(vehicle), owner),
+        (ClaimKey::Stop(site), owner),
+    ];
+    keys.extend(
+        crew.iter()
+            .enumerate()
+            .map(|(seat, person)| crew_key(owner, seat, person.unwrap())),
+    );
+    if Conditions::try_assign(
+        sim,
+        person,
+        owner.trip.unwrap(),
+        bed,
+        &keys,
+        &[GeoClaim::Sweep {
+            vehicle,
+            claim: sweep,
+        }],
+        Some((vehicle, idle)),
+    )
+    .is_err()
+    {
+        return false;
+    }
+    for worker in crew.iter().flatten().copied() {
+        kernel::board_from_building(sim, key.0, vehicle, worker);
+    }
+    let mut fleet = sim.write::<HealthFleet>();
+    let depot = fleet.depots.get_mut(&key.0).unwrap();
+    depot.next_serial = serial;
+    sim.map_mut()
+        .active_service_frontages
+        .insert(apron_key(&depot.bays[usize::from(key.1)].apron, owner));
+    fleet.put_trip(
+        key,
+        AmbulanceTrip {
+            serial,
+            patient: Some(person),
+            crew,
+            phase: ServiceTripPhase::Boarding,
+            stop: Some(pickup),
+            returning_routed: false,
+            wake_at: deadline(now, 1),
+            timeout: deadline(now, MOVEMENT_TIMEOUT),
+        },
+    );
+    true
+}
+
+fn release_keys(sim: &Simulation, keys: Vec<(ClaimKey, ClaimOwner)>) {
+    sim.read::<ClaimRegistry>()
+        .write()
+        .unwrap()
+        .release_all(ClaimTicket::keys(keys));
+}
+
+fn release_stop(sim: &Simulation, trip: &mut AmbulanceTrip, owner: ClaimOwner) {
+    if let Some(stop) = trip.stop.take() {
+        release_keys(sim, vec![(ClaimKey::Stop(stop.site), owner)]);
+    }
+}
+
+fn patient_status(sim: &Simulation, trip: &AmbulanceTrip) -> Option<(HumanID, CaseStatus)> {
+    let person = trip.patient?;
+    Some((person, sim.read::<Conditions>().case(person)?.status))
+}
+
+fn owned_bed(sim: &Simulation, person: HumanID, bed: BedRef) -> bool {
+    valid_bed(sim, bed)
+        && sim.read::<Conditions>().bed_owner(bed) == Some(person)
+        && sim
+            .read::<ClaimRegistry>()
+            .read()
+            .unwrap()
+            .owner(bed.claim().0)
+            == Some(&bed.claim().1)
+}
+
+fn board_patient(
+    sim: &mut Simulation,
+    vehicle: VehicleID,
+    trip: &AmbulanceTrip,
+    owner: ClaimOwner,
+) -> bool {
+    let Some(patient) = trip.patient else {
+        return false;
+    };
+    let Some(mut case) = sim.read::<Conditions>().case(patient).copied() else {
+        return false;
+    };
+    let CaseStatus::Assigned { bed, trip: id } = case.status else {
+        return false;
+    };
+    let Some(stop) = trip.stop else { return false };
+    if owner.trip != Some(id)
+        || eligible_inside(sim, patient) != Some(stop.site)
+        || !valid_stop(sim, stop)
+        || !owned_bed(sim, patient, bed)
+    {
+        return false;
+    }
+    if sim
+        .read::<ClaimRegistry>()
+        .write()
+        .unwrap()
+        .try_claim_all(&[patient_key(owner, patient)], &[])
+        .is_err()
+    {
+        return false;
+    }
+    kernel::board_from_building(sim, stop.site, vehicle, patient);
+    case.status = CaseStatus::Boarded { trip: id, bed };
+    sim.write::<Conditions>().write_case(patient, case);
+    true
+}
+
+fn unload_patient(
+    sim: &mut Simulation,
+    vehicle: VehicleID,
+    trip: &mut AmbulanceTrip,
+    owner: ClaimOwner,
+    now: Tick,
+) -> bool {
+    let Some(patient) = trip.patient else {
+        return false;
+    };
+    let Some(case) = sim.read::<Conditions>().case(patient).copied() else {
+        return false;
+    };
+    let CaseStatus::Boarded { bed, trip: id } = case.status else {
+        return false;
+    };
+    let Some((_, _, spec)) = clinic_at(sim, bed.clinic) else {
+        return false;
+    };
+    if owner.trip != Some(id)
+        || !owned_bed(sim, patient, bed)
+        || !trip
+            .stop
+            .is_some_and(|stop| stop.site == bed.clinic && valid_stop(sim, stop))
+        || sim.world.humans[patient].location != Location::Vehicle(vehicle)
+    {
+        return false;
+    }
+    kernel::enter_building(sim, bed.clinic, patient);
+    sim.write::<Conditions>()
+        .admit(patient, case, bed, spec, now);
+    release_keys(sim, vec![patient_key(owner, patient)]);
+    trip.patient = None;
+    true
+}
+
+fn abort_transport(sim: &Simulation, trip: &mut AmbulanceTrip, owner: ClaimOwner) {
+    release_stop(sim, trip, owner);
+    let Some((person, status)) = patient_status(sim, trip) else {
+        trip.patient = None;
+        return;
+    };
+    match status {
+        CaseStatus::Boarded { trip: id, .. } => {
+            let mut cases = sim.write::<Conditions>();
+            let mut case = cases.cases[&person];
+            cases.release_bed(sim, person, status);
+            case.status = CaseStatus::ReturningAboard { trip: id };
+            cases.write_case(person, case);
+        }
+        CaseStatus::Assigned { trip: id, .. } => {
+            Conditions::requeue(sim, person, id);
+            trip.patient = None;
+        }
+        _ => {}
+    }
+}
+
+fn start_return(sim: &Simulation, trip: &mut AmbulanceTrip, owner: ClaimOwner, now: Tick) {
+    abort_transport(sim, trip, owner);
+    if !matches!(
+        trip.phase,
+        ServiceTripPhase::Merging | ServiceTripPhase::Returning | ServiceTripPhase::Docking
+    ) {
+        trip.returning_routed = false;
+        trip.set_phase(ServiceTripPhase::Returning, now, MOVEMENT_TIMEOUT);
+    }
+}
+
+fn route_to_clinic(
+    sim: &mut Simulation,
+    vehicle: VehicleID,
+    trip: &mut AmbulanceTrip,
+    owner: ClaimOwner,
+    now: Tick,
+    divert: bool,
+) -> bool {
+    let Some((patient, status)) = patient_status(sim, trip) else {
+        return false;
+    };
+    let (id, bed) = match status {
+        CaseStatus::Boarded { bed, trip } => (trip, Some(bed)),
+        CaseStatus::ReturningAboard { trip } => (trip, None),
+        _ => return false,
+    };
+    let Some(from) = kernel::vehicle_anchor(&sim.map(), &sim.world.vehicles[vehicle]) else {
+        return false;
+    };
+    let home = sim.read::<HealthFleet>().depots[&owner.site].bays[usize::from(owner.bay)]
+        .apron
+        .arrival;
+    let reserved = bed
+        .filter(|&bed| !divert && owned_bed(sim, patient, bed))
+        .and_then(|bed| {
+            if sim
+                .read::<ClaimRegistry>()
+                .read()
+                .unwrap()
+                .owner(ClaimKey::Stop(bed.clinic))
+                .is_some()
+            {
+                return None;
+            }
+            let (_, stop, itinerary) = route_to_stop(sim, from, bed.clinic, home)?;
+            Some((bed, stop, itinerary))
+        });
+    let offer = reserved.or_else(|| {
+        best_bed(
+            sim,
+            from,
+            sim.world.vehicles[vehicle].trans.pos,
+            bed.map(|bed| bed.clinic),
+            home,
+        )
+    });
+    let Some((destination, stop, itinerary)) = offer else {
+        return false;
+    };
+    let mut keys = vec![(ClaimKey::Stop(stop.site), owner)];
+    if Some(destination) != bed {
+        keys.push(destination.claim());
+    }
+    if sim
+        .read::<ClaimRegistry>()
+        .write()
+        .unwrap()
+        .try_claim_all(&keys, &[])
+        .is_err()
+    {
+        return false;
+    }
+    if Some(destination) != bed {
+        let mut cases = sim.write::<Conditions>();
+        let mut case = cases.cases[&patient];
+        cases.release_bed(sim, patient, case.status);
+        cases.index_bed(destination, patient);
+        case.status = CaseStatus::Boarded {
+            trip: id,
+            bed: destination,
+        };
+        cases.write_case(patient, case);
+    }
+    trip.stop = Some(stop);
+    kernel::install_drive(sim, vehicle, itinerary);
+    trip.set_phase(ServiceTripPhase::LeavingScene, now, MOVEMENT_TIMEOUT);
+    true
+}
+
+fn divert_patient(
+    sim: &mut Simulation,
+    vehicle: VehicleID,
+    trip: &mut AmbulanceTrip,
+    owner: ClaimOwner,
+    now: Tick,
+) {
+    release_stop(sim, trip, owner);
+    if route_to_clinic(sim, vehicle, trip, owner, now, true) {
+        return;
+    }
+    abort_transport(sim, trip, owner);
+    if trip.patient.is_some() {
+        trip.set_phase(ServiceTripPhase::Unloading, now, UNLOAD_TIMEOUT);
+    } else {
+        start_return(sim, trip, owner, now);
+    }
+}
+
+enum AmbulanceStep {
+    Continue,
+    Docked,
+    Lost,
+}
+
+fn step_ambulance(
+    sim: &mut Simulation,
+    key: BayKey,
+    apron: &FireApronPreview,
+    vehicle: VehicleID,
+    trip: &mut AmbulanceTrip,
+    now: Tick,
+) -> AmbulanceStep {
+    use ServiceTripPhase::*;
+    let owner = ambulance_owner(key, Some(trip.serial));
+    trip.wake_at = deadline(now, 1);
+    let entity = &sim.world.vehicles[vehicle];
+    let ended = entity
+        .it
+        .has_ended(sim.read::<prototypes::GameTime>().timestamp);
+    if matches!(trip.phase, Merging | Outbound | LeavingScene | Docking)
+        || (trip.phase == Returning && trip.returning_routed)
+    {
+        if entity.speed.0 > 0.1 {
+            trip.timeout = deadline(now, MOVEMENT_TIMEOUT);
+        }
+        if now >= trip.timeout {
+            if matches!(trip.phase, Merging | Returning | Docking) {
+                return AmbulanceStep::Lost;
+            }
+            start_return(sim, trip, owner, now);
+            return AmbulanceStep::Continue;
+        }
+    }
+    match trip.phase {
+        Boarding => {
+            kernel::start_sweep(sim, vehicle, &apron.departure_sweep[1..]);
+            trip.set_phase(Merging, now, MOVEMENT_TIMEOUT);
+        }
+        Merging if ended => {
+            sim.read::<ClaimRegistry>()
+                .write()
+                .unwrap()
+                .release_sweep(vehicle, owner);
+            let pickup = trip.stop.and_then(|stop| {
+                kernel::plan_drive(
+                    &sim.map(),
+                    apron.departure,
+                    stop.anchor,
+                    &mut AccessBudget(ROUTE_WORK),
+                )
+            });
+            if let Some((_, itinerary)) = pickup {
+                kernel::install_drive(sim, vehicle, itinerary);
+                trip.set_phase(Outbound, now, MOVEMENT_TIMEOUT);
+            } else {
+                abort_transport(sim, trip, owner);
+                trip.set_phase(Returning, now, MOVEMENT_TIMEOUT);
+            }
+        }
+        Outbound => {
+            let Some((patient, CaseStatus::Assigned { bed, .. })) = patient_status(sim, trip)
+            else {
+                start_return(sim, trip, owner, now);
+                return AmbulanceStep::Continue;
+            };
+            let stop = trip.stop.unwrap();
+            if !owned_bed(sim, patient, bed) || !valid_stop(sim, stop) {
+                start_return(sim, trip, owner, now);
+            } else if kernel::arrived(sim, vehicle, stop.anchor) {
+                trip.set_phase(Servicing, now, UNLOAD_TIMEOUT);
+            }
+        }
+        Servicing => {
+            if now <= trip.timeout && board_patient(sim, vehicle, trip, owner) {
+                release_stop(sim, trip, owner);
+                if !route_to_clinic(sim, vehicle, trip, owner, now, false) {
+                    divert_patient(sim, vehicle, trip, owner, now);
+                }
+            } else {
+                start_return(sim, trip, owner, now);
+            }
+        }
+        LeavingScene => {
+            let valid = patient_status(sim, trip).is_some_and(|(patient, status)| {
+                status.bed().is_some_and(|bed| owned_bed(sim, patient, bed))
+            });
+            let stop = trip.stop.unwrap();
+            if !valid || !valid_stop(sim, stop) {
+                divert_patient(sim, vehicle, trip, owner, now);
+            } else if kernel::arrived(sim, vehicle, stop.anchor) {
+                trip.set_phase(Handover, now, UNLOAD_TIMEOUT);
+                trip.wake_at = deadline(now, HANDOVER_TICKS);
+            }
+        }
+        Handover => {
+            if now <= trip.timeout && unload_patient(sim, vehicle, trip, owner, now) {
+                start_return(sim, trip, owner, now);
+            } else {
+                divert_patient(sim, vehicle, trip, owner, now);
+            }
+        }
+        Unloading => {
+            if now >= trip.timeout {
+                start_return(sim, trip, owner, now);
+            } else if !route_to_clinic(sim, vehicle, trip, owner, now, true) {
+                trip.wake_at = deadline(now, TICKS_PER_MINUTE / 60).min(trip.timeout);
+            }
+        }
+        Returning => {
+            if kernel::arrived(sim, vehicle, apron.arrival) {
+                let sweep = SweepClaim::new(apron.arrival_sweep, None);
+                if kernel::sweep_clear(sim, vehicle, &sweep, [None; 0])
+                    && sim
+                        .read::<ClaimRegistry>()
+                        .write()
+                        .unwrap()
+                        .activate_sweep(vehicle, sweep)
+                {
+                    kernel::start_sweep(sim, vehicle, &apron.arrival_sweep[1..]);
+                    trip.returning_routed = false;
+                    trip.set_phase(Docking, now, MOVEMENT_TIMEOUT);
+                }
+            } else if !trip.returning_routed || ended {
+                trip.returning_routed = false;
+                let homeward = {
+                    let map = sim.map();
+                    kernel::vehicle_anchor(&map, &sim.world.vehicles[vehicle]).and_then(|from| {
+                        kernel::plan_drive(&map, from, apron.arrival, &mut AccessBudget(ROUTE_WORK))
+                    })
+                };
+                if let Some((_, itinerary)) = homeward {
+                    kernel::install_drive(sim, vehicle, itinerary);
+                    trip.returning_routed = true;
+                } else {
+                    trip.wake_at = deadline(now, AMBULANCE_RETRY).min(trip.timeout);
+                }
+            }
+            if now >= trip.timeout && trip.phase == Returning {
+                return AmbulanceStep::Lost;
+            }
+        }
+        Docking if ended => return AmbulanceStep::Docked,
+        _ => {}
+    }
+    AmbulanceStep::Continue
+}
+
+fn finish_ambulance(
+    sim: &mut Simulation,
+    key: BayKey,
+    apron: &FireApronPreview,
+    vehicle: VehicleID,
+    trip: &mut AmbulanceTrip,
+    position: geom::Vec3,
+    docked: bool,
+) {
+    let owner = ambulance_owner(key, Some(trip.serial));
+    let mut keys = Vec::new();
+    if let Some((person, status)) = patient_status(sim, trip) {
+        if !matches!(status, CaseStatus::Assigned { .. }) {
+            kernel::detach_service_person(sim, vehicle, person, position);
+            keys.push(patient_key(owner, person));
+        }
+        Conditions::requeue(sim, person, owner.trip.unwrap());
+    }
+    for (seat, person) in trip
+        .crew
+        .iter()
+        .enumerate()
+        .filter_map(|(i, person)| Some((i, (*person)?)))
+    {
+        if docked {
+            kernel::enter_building(sim, key.0, person);
+        } else {
+            kernel::detach_service_person(sim, vehicle, person, position);
+        }
+        keys.push(crew_key(owner, seat, person));
+    }
+    release_stop(sim, trip, owner);
+    let registry = sim.read::<ClaimRegistry>();
+    let mut claims = registry.write().unwrap();
+    claims.release_all(ClaimTicket::keys(keys));
+    claims.finish_vehicle(vehicle, owner, ambulance_owner(key, None));
+    drop(claims);
+    sim.map_mut()
+        .active_service_frontages
+        .remove(&apron_key(apron, owner));
+}
+
+fn advance_ambulances(sim: &mut Simulation) {
+    let now = elapsed_tick(sim);
+    refresh_ambulance_rosters(sim, now);
+    let count = sim.read::<HealthFleet>().due.len();
+    // Visit every active movement once per second at design scale; stagger
+    // the work in logical wake order without a city-wide vehicle cap.
+    let budget = count.div_ceil((TICKS_PER_MINUTE / 60) as usize);
+    for _ in 0..budget {
+        let (key, vehicle, apron, mut trip) = {
+            let mut fleet = sim.write::<HealthFleet>();
+            let Some(&(_, key)) = fleet.due.first().filter(|(wake, _)| *wake <= now) else {
+                break;
+            };
+            let bay = fleet.bay_mut(key);
+            let (vehicle, apron) = (bay.vehicle.unwrap(), bay.apron.clone());
+            (key, vehicle, apron, fleet.take_trip(key).unwrap())
+        };
+        match step_ambulance(sim, key, &apron, vehicle, &mut trip, now) {
+            AmbulanceStep::Continue => sim.write::<HealthFleet>().put_trip(key, trip),
+            AmbulanceStep::Docked => {
+                kernel::park_at(sim, vehicle, apron.bay);
+                finish_ambulance(sim, key, &apron, vehicle, &mut trip, apron.door, true);
+            }
+            AmbulanceStep::Lost => {
+                let position = sim.world.vehicles[vehicle].trans.pos;
+                finish_ambulance(sim, key, &apron, vehicle, &mut trip, position, false);
+                ambulance_vehicle_dropped(sim, vehicle, position);
+                sim.read::<crate::ParCommandBuffer<crate::VehicleEnt>>()
+                    .kill(vehicle);
+            }
+        }
+    }
+}
+
+pub(crate) fn ambulance_vehicle_dropped(
+    sim: &mut Simulation,
+    vehicle: VehicleID,
+    position: geom::Vec3,
+) {
+    let owner = sim
+        .read::<ClaimRegistry>()
+        .read()
+        .unwrap()
+        .owner(ClaimKey::Vehicle(vehicle))
+        .copied();
+    let Some(owner) = owner.filter(|owner| owner.fleet == ServiceKind::Health) else {
+        return;
+    };
+    let key = (owner.site, owner.bay);
+    let (apron, trip) = {
+        let mut fleet = sim.write::<HealthFleet>();
+        let apron = fleet.bay_mut(key).apron.clone();
+        let trip = fleet.take_trip(key);
+        fleet.bay_mut(key).vehicle = None;
+        (apron, trip)
+    };
+    if let Some(mut trip) = trip {
+        finish_ambulance(sim, key, &apron, vehicle, &mut trip, position, false);
+    }
+    release_keys(
+        sim,
+        vec![(ClaimKey::Vehicle(vehicle), ambulance_owner(key, None))],
+    );
+}
+
+fn ambulance_human_dropped(sim: &mut Simulation, person: HumanID, status: Option<CaseStatus>) {
+    let owner = sim
+        .read::<ClaimRegistry>()
+        .read()
+        .unwrap()
+        .owner(ClaimKey::Person(person))
+        .copied();
+    let own = owner.filter(|owner| owner.fleet == ServiceKind::Health);
+    let Some(id) = own.and_then(|owner| owner.trip).or_else(|| match status {
+        Some(CaseStatus::Assigned { trip, .. }) => Some(trip),
+        _ => None,
+    }) else {
+        return;
+    };
+    let key = own.map(|owner| (owner.site, owner.bay)).or_else(|| {
+        let fleet = sim.read::<HealthFleet>();
+        let key = fleet
+            .ambulances(id.site)
+            .find_map(|(bay, _, trip)| (trip?.serial == id.serial).then_some((id.site, bay)));
+        key
+    });
+    let Some(key) = key else { return };
+    let Some(mut trip) = sim.write::<HealthFleet>().take_trip(key) else {
+        return;
+    };
+    if let Some(owner) = own {
+        release_keys(sim, vec![(ClaimKey::Person(person), owner)]);
+        if let Some(PersonRole::Crew { seat }) = owner.role {
+            trip.crew[usize::from(seat)] = None;
+        }
+    }
+    if trip.patient == Some(person) {
+        trip.patient = None;
+    }
+    let now = elapsed_tick(sim);
+    if trip.phase == ServiceTripPhase::Boarding {
+        let (vehicle, apron) = {
+            let mut fleet = sim.write::<HealthFleet>();
+            let bay = fleet.bay_mut(key);
+            (bay.vehicle.unwrap(), bay.apron.clone())
+        };
+        finish_ambulance(sim, key, &apron, vehicle, &mut trip, apron.door, true);
+        return;
+    }
+    start_return(sim, &mut trip, ambulance_owner(key, Some(id.serial)), now);
+    trip.wake_at = deadline(now, 1);
+    sim.write::<HealthFleet>().put_trip(key, trip);
+}
+
+fn redirect_closed_clinic(sim: &mut Simulation, id: TripId) -> bool {
+    let candidate = {
+        let fleet = sim.read::<HealthFleet>();
+        let candidate = fleet.ambulances(id.site).find_map(|(bay, vehicle, trip)| {
+            (trip?.serial == id.serial).then_some(((id.site, bay), vehicle?))
+        });
+        candidate
+    };
+    let Some((key, vehicle)) = candidate else {
+        return false;
+    };
+    let mut trip = sim.write::<HealthFleet>().take_trip(key).unwrap();
+    let owner = ambulance_owner(key, Some(id.serial));
+    let now = elapsed_tick(sim);
+    if trip.phase == ServiceTripPhase::Boarding {
+        let apron = sim.write::<HealthFleet>().bay_mut(key).apron.clone();
+        finish_ambulance(sim, key, &apron, vehicle, &mut trip, apron.door, true);
+        return true;
+    }
+    divert_patient(sim, vehicle, &mut trip, owner, now);
+    sim.write::<HealthFleet>().put_trip(key, trip);
+    true
+}
+
+fn release_ambulance_depot(sim: &mut Simulation, site: BuildingID) {
+    let Some(depot) = sim.write::<HealthFleet>().depots.remove(&site) else {
+        return;
+    };
+    sim.write::<HealthFleet>()
+        .roster_due
+        .remove(&(depot.roster_at, site));
+    for (index, bay) in depot.bays.into_iter().enumerate() {
+        let key = (site, index as u8);
+        let idle = ambulance_owner(key, None);
+        if let Some(vehicle) = bay.vehicle {
+            if let Some(mut trip) = bay.trip {
+                sim.write::<HealthFleet>().due.remove(&(trip.wake_at, key));
+                let position = sim.world.vehicles[vehicle].trans.pos;
+                finish_ambulance(sim, key, &bay.apron, vehicle, &mut trip, position, false);
+            }
+            release_keys(sim, vec![(ClaimKey::Vehicle(vehicle), idle)]);
+            sim.read::<crate::ParCommandBuffer<crate::VehicleEnt>>()
+                .kill(vehicle);
+        }
+        sim.read::<ClaimRegistry>()
+            .write()
+            .unwrap()
+            .release_all(ClaimTicket::frontage(idle, curb_keys(&bay.apron, idle)));
+        sim.write::<ParkingManagement>().release_service_curb(
+            ServiceCurbOwner::Bay { site, bay: key.1 },
+            &bay.apron.parking_displacements,
+        );
+        sim.map_mut()
+            .release_service_frontage(apron_key(&bay.apron, idle));
+        let mut fleet = sim.write::<HealthFleet>();
+        if let Some(sites) = fleet.by_road.get_mut(&bay.apron.road) {
+            sites.remove(&site);
+            if sites.is_empty() {
+                fleet.by_road.remove(&bay.apron.road);
+            }
+        }
+    }
+}
+
+pub(crate) fn reconcile_ambulances(sim: &mut Simulation) {
+    let affected: BTreeSet<_> = {
+        let fleet = sim.read::<HealthFleet>();
+        sim.map()
+            .changed_service_roads()
+            .filter_map(|road| fleet.by_road.get(&road))
+            .flatten()
+            .copied()
+            .collect()
+    };
+    for site in affected {
+        let valid = {
+            let fleet = sim.read::<HealthFleet>();
+            let map = sim.map();
+            fleet.depots[&site]
+                .bays
+                .iter()
+                .all(|bay| super::fire::validate_apron(&map, &bay.apron, false).is_ok())
+        };
+        if !valid {
+            release_ambulance_depot(sim, site);
+        }
+    }
+}
+
+fn valid_occupant(sim: &Simulation, person: HumanID, vehicle: VehicleID) -> bool {
+    sim.get(person).is_some_and(|human| {
+        human.location == Location::Vehicle(vehicle)
+            && human.collider.is_none()
+            && !human.router.has_route_step()
+    })
+}
+
+impl HealthFleet {
+    pub(super) fn restore(
+        &mut self,
+        sim: &Simulation,
+        cases: &Conditions,
+        claims: &mut ClaimSet,
+    ) -> Result<(), &'static str> {
+        use ServiceTripPhase::*;
+        let map = sim.map();
+        let now = elapsed_tick(sim);
+        let mut patients = BTreeSet::new();
+        for (&site, depot) in &self.depots {
+            let building = map
+                .get(site)
+                .filter(|_| map.is_open_site(site))
+                .ok_or("missing ambulance depot")?;
+            let (_, _, spec) = clinic_spec(building).ok_or("invalid ambulance depot")?;
+            if depot.bays.is_empty()
+                || depot.bays.len() != spec.ambulance_bays as usize
+                || depot.roster_at > deadline(now, TICKS_PER_MINUTE)
+            {
+                return Err("invalid ambulance bays");
+            }
+            let mut serials = BTreeSet::new();
+            for (index, bay) in depot.bays.iter().enumerate() {
+                let key = (site, index as u8);
+                let idle = ambulance_owner(key, None);
+                let apron = &bay.apron;
+                super::fire::validate_apron(&map, apron, false)?;
+                if Some(apron.road) != building.connected_road || apron.door != building.door_pos {
+                    return Err("invalid ambulance frontage");
+                }
+                claims
+                    .frontage(
+                        apron.road,
+                        site,
+                        idle,
+                        apron.protected_footprints(),
+                        bay.trip.is_some(),
+                    )
+                    .map_err(ClaimConflict::reason)?;
+                for &spot in &apron.parking_displacements {
+                    claims
+                        .curb(spot, idle, ServiceCurbOwner::Bay { site, bay: key.1 })
+                        .map_err(ClaimConflict::reason)?;
+                }
+                let Some(vehicle) = bay.vehicle else {
+                    if bay.trip.is_some() {
+                        return Err("ambulance trip has no vehicle");
+                    }
+                    continue;
+                };
+                let entity = sim
+                    .get(vehicle)
+                    .filter(|entity| matches!(entity.vehicle.kind, VehicleKind::Truck))
+                    .ok_or("missing ambulance vehicle")?;
+                let parked = matches!(entity.vehicle.state, VehicleState::ParkedAtDepot)
+                    && entity.trans == apron.bay
+                    && entity.collider.is_none()
+                    && entity.it.is_missing();
+                let Some(trip) = &bay.trip else {
+                    if !parked {
+                        return Err("invalid idle ambulance");
+                    }
+                    claims
+                        .insert(ClaimKey::Vehicle(vehicle), idle)
+                        .map_err(ClaimConflict::reason)?;
+                    continue;
+                };
+                let owner = ambulance_owner(key, Some(trip.serial));
+                let id = owner.trip.unwrap();
+                if trip.serial == 0
+                    || trip.serial > depot.next_serial
+                    || !serials.insert(trip.serial)
+                    || trip.crew.len() != spec.crew_per_trip as usize
+                    || trip.wake_at > deadline(now, AMBULANCE_RETRY)
+                    || trip.timeout > deadline(now, MOVEMENT_TIMEOUT)
+                    || trip.wake_at.0 == u64::MAX
+                    || trip.timeout.0 == u64::MAX
+                    || (trip.returning_routed && trip.phase != Returning)
+                    || if trip.phase == Boarding {
+                        !parked
+                    } else {
+                        entity.collider.is_none()
+                            || !matches!(
+                                entity.vehicle.state,
+                                VehicleState::Driving | VehicleState::Panicking(_)
+                            )
+                    }
+                {
+                    return Err("invalid ambulance trip metadata");
+                }
+                let expected_stop =
+                    matches!(trip.phase, Outbound | Servicing | LeavingScene | Handover)
+                        || matches!(trip.phase, Boarding | Merging) && trip.patient.is_some();
+                if trip.stop.is_some() != expected_stop {
+                    return Err("invalid ambulance stop phase");
+                }
+                if let Some(stop) = trip.stop {
+                    // A stored stop can be closing or its lane can have been
+                    // removed since the last movement callback.
+                    if stop.site.is_null() || stop.anchor.lane.is_null() {
+                        return Err("invalid ambulance stop");
+                    }
+                    claims
+                        .insert(ClaimKey::Stop(stop.site), owner)
+                        .map_err(ClaimConflict::reason)?;
+                }
+                let pre_pickup = matches!(trip.phase, Boarding | Merging | Outbound | Servicing);
+                let transport = match trip.patient {
+                    Some(patient) => {
+                        if !patients.insert(patient) {
+                            return Err("patient in multiple ambulance trips");
+                        }
+                        let status = cases
+                            .case(patient)
+                            .ok_or("ambulance patient has no case")?
+                            .status;
+                        match status {
+                            CaseStatus::Assigned { trip, .. } if trip == id && pre_pickup => None,
+                            CaseStatus::Boarded {
+                                trip: case_trip,
+                                bed,
+                            } if case_trip == id
+                                && matches!(trip.phase, LeavingScene | Handover)
+                                && trip.stop.is_some_and(|stop| stop.site == bed.clinic) =>
+                            {
+                                Some(PatientTransport::Aboard)
+                            }
+                            CaseStatus::ReturningAboard { trip: case_trip }
+                                if case_trip == id
+                                    && matches!(trip.phase, Returning | Docking | Unloading) =>
+                            {
+                                Some(PatientTransport::Aboard)
+                            }
+                            _ => return Err("ambulance and case disagree on patient transport"),
+                        }
+                    }
+                    None if matches!(trip.phase, Merging | Returning | Docking) => None,
+                    None => return Err("ambulance phase requires a patient"),
+                };
+                if !matches!(
+                    trip.phase,
+                    Boarding
+                        | Merging
+                        | Outbound
+                        | Servicing
+                        | LeavingScene
+                        | Handover
+                        | Returning
+                        | Docking
+                        | Unloading
+                ) || (trip.patient.is_some()
+                    && !matches!(trip.phase, Returning | Docking)
+                    && trip.crew.iter().any(Option::is_none))
+                {
+                    return Err("invalid ambulance phase or crew");
+                }
+                if pre_pickup
+                    && trip.patient.is_some_and(|patient| {
+                        sim.get(patient)
+                            .is_none_or(|human| human.location == Location::Vehicle(vehicle))
+                    })
+                {
+                    return Err("assigned patient already aboard");
+                }
+                if transport.is_some() {
+                    let patient = trip.patient.unwrap();
+                    if !valid_occupant(sim, patient, vehicle) {
+                        return Err("invalid ambulance patient occupancy");
+                    }
+                    let (key, owner) = patient_key(owner, patient);
+                    claims.insert(key, owner).map_err(ClaimConflict::reason)?;
+                }
+                claims
+                    .insert(ClaimKey::Vehicle(vehicle), owner)
+                    .map_err(ClaimConflict::reason)?;
+                claims
+                    .trip(TripClaim {
+                        owner,
+                        vehicle,
+                        boarded: true,
+                        patient_transport: transport,
+                        crew_seats: trip.crew.len() as u8,
+                    })
+                    .map_err(ClaimConflict::reason)?;
+                for (seat, person) in trip
+                    .crew
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, person)| Some((i, (*person)?)))
+                {
+                    if !valid_occupant(sim, person, vehicle) {
+                        return Err("invalid ambulance crew occupancy");
+                    }
+                    let (key, owner) = crew_key(owner, seat, person);
+                    claims.insert(key, owner).map_err(ClaimConflict::reason)?;
+                }
+                match trip.phase {
+                    Boarding | Merging => {
+                        claims.sweep(vehicle, SweepClaim::new(apron.departure_sweep, None))
+                    }
+                    Docking => claims.sweep(vehicle, SweepClaim::new(apron.arrival_sweep, None)),
+                    _ => {}
+                }
+            }
+        }
+        if cases.cases().any(|(person, case)| {
+            matches!(
+                case.status,
+                CaseStatus::Assigned { .. }
+                    | CaseStatus::Boarded { .. }
+                    | CaseStatus::ReturningAboard { .. }
+            ) && !patients.contains(&person)
+        }) {
+            return Err("health case has no ambulance trip");
+        }
+        drop(map);
+        self.rebuild_indexes();
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1414,6 +2870,503 @@ mod tests {
         assert!(conditions.ledger().is_balanced(conditions.cases.len()));
     }
 
+    fn occupy_bed(sim: &mut Simulation, person: HumanID, bed: BedRef) {
+        let Location::Building(previous) = sim.world.humans[person].location else {
+            panic!("fixture patient must be indoors");
+        };
+        sim.write::<BuildingInfos>()
+            .get_out(previous, SoulID::Human(person));
+        kernel::enter_building(sim, bed.clinic, person);
+        let spec = clinic_at(sim, bed.clinic).unwrap().2;
+        sim.read::<ClaimRegistry>()
+            .write()
+            .unwrap()
+            .try_claim_all(&[bed.claim()], &[])
+            .unwrap();
+        let mut cases = sim.write::<Conditions>();
+        let case = cases.cases[&person];
+        cases.admit(person, case, bed, spec, elapsed_tick(sim));
+    }
+
+    fn free_fixture_bed(sim: &Simulation, person: HumanID) {
+        let mut cases = sim.write::<Conditions>();
+        let case = cases.cases[&person];
+        cases.release_bed(sim, person, case.status);
+        recover(person, case, &mut cases, elapsed_tick(sim), true);
+    }
+
+    fn ambulance_city() -> (TestCtx, BuildingID, BuildingID, HumanID, [HumanID; 2]) {
+        use crate::world_command::WorldCommand;
+
+        let mut test = TestCtx::new_fast();
+        test.g = Simulation::new_authored_flat(1, 0).unwrap();
+        test.build_roads(&[
+            vec3(70., 115., 0.),
+            vec3(420., 115., 0.),
+            vec3(420., 410., 0.),
+            vec3(70., 410., 0.),
+            vec3(70., 115., 0.),
+        ]);
+        let road = test
+            .g
+            .map()
+            .roads()
+            .values()
+            .find(|road| road.points().first().y == 115. && road.points().last().y == 115.)
+            .unwrap()
+            .id;
+        let proto = GoodsCompanyID::new("clinic");
+        test.g
+            .apply_commands([&WorldCommand::MapBuildSpecialBuilding {
+                pos: OBB::new(vec2(220., 147.), Vec2::Y, 20., 20.),
+                kind: BuildingKind::GoodsCompany(proto),
+                gen: BuildingGen::NoWalkway {
+                    door_pos: vec2(0., -9.),
+                },
+                zone: None,
+                connected_road: Some(road),
+            }]);
+        let clinic = test
+            .g
+            .map()
+            .buildings()
+            .values()
+            .find(|building| building.kind == BuildingKind::GoodsCompany(proto))
+            .unwrap()
+            .id;
+        if !test.g.read::<HealthFleet>().is_commissioned(clinic) {
+            panic!(
+                "new clinic was not commissioned: {:?}",
+                commission_ambulances(&mut test.g, clinic)
+            );
+        }
+        let Some(SoulID::GoodsCompany(company)) = company_soul(&mut test.g, clinic, proto) else {
+            panic!("fixture clinic");
+        };
+        let home = test.build_house_near(vec2(328., 90.));
+        let patient = spawn_human(&mut test.g, home).unwrap();
+        let crew = [185., 255.].map(|x| {
+            let home = test.build_house_near(vec2(x, 435.));
+            let person = spawn_human(&mut test.g, home).unwrap();
+            let door = test.g.map().get(clinic).unwrap().door_pos;
+            test.g.world.edit_human(person, |human| {
+                human.location = Location::Building(clinic);
+                human.trans.pos = door;
+                human.work = Some(Work::new(clinic, WorkKind::Worker, 0.));
+            });
+            let mut infos = test.g.write::<BuildingInfos>();
+            infos.get_out(home, SoulID::Human(person));
+            infos.get_in(clinic, SoulID::Human(person));
+            person
+        });
+        test.g.world.companies[company].workers.0 = crew.to_vec();
+        test.g
+            .apply_commands([&WorldCommand::SetGameTime(GameTime::new(Tick(
+                16 * TICKS_PER_HOUR + 1,
+            )))]);
+        assert!(Conditions::register_case(
+            &test.g,
+            patient,
+            Severity::Severe,
+            CaseOrigin::Illness { site: home },
+        ));
+        assert_eq!(eligible_inside(&test.g, patient), Some(home));
+        let (_, _, spec) = clinic_at(&test.g, clinic).unwrap();
+        assert_eq!(
+            available_crew(&test.g, clinic, spec, 0),
+            Some(crew.map(Some).to_vec())
+        );
+        (test, home, clinic, patient, crew)
+    }
+
+    #[test]
+    fn p9b_2b_dispatch_reserves_a_bed_and_boards_the_crew() {
+        let (mut city, _, clinic, patient, crew) = ambulance_city();
+        scheduled_update(&mut city.g);
+        let status = city.g.read::<Conditions>().case(patient).unwrap().status;
+        let CaseStatus::Assigned { bed, .. } = status else {
+            panic!("expected ambulance assignment, got {status:?}");
+        };
+        assert_eq!(bed.clinic, clinic);
+        let Location::Vehicle(vehicle) = city.g.world.humans[crew[0]].location else {
+            panic!("crew must be in the ambulance");
+        };
+        assert_eq!(
+            city.g.world.humans[crew[1]].location,
+            Location::Vehicle(vehicle)
+        );
+        assert_bed(&reopen(&city.g), patient, bed, status);
+    }
+
+    const TRIP_FIXTURE_TICKS: u64 = 10 * BED_WAIT;
+
+    #[test]
+    fn p9b_2b_pickup_requires_an_idle_building_and_falls_back_to_walk_in() {
+        use crate::map_dynamic::{Destination, RoutingStep};
+
+        let (mut city, home, clinic, patient, crew) = ambulance_city();
+        let now = elapsed_tick(&city.g);
+        let vehicle = city
+            .g
+            .read::<HealthFleet>()
+            .ambulances(clinic)
+            .next()
+            .unwrap()
+            .1
+            .unwrap();
+        for location in [
+            Location::Vehicle(vehicle),
+            Location::Transit(vehicle),
+            Location::Outside,
+        ] {
+            city.g
+                .world
+                .edit_human(patient, |human| human.location = location);
+            assert!(!try_dispatch(&mut city.g, patient, now));
+        }
+        let work = city.build_house_near(vec2(300., 139.));
+        city.g
+            .write::<BuildingInfos>()
+            .get_out(home, SoulID::Human(patient));
+        kernel::enter_building(&mut city.g, work, patient);
+        city.g.world.edit_human(patient, |human| {
+            human.work = Some(Work::new(work, WorkKind::Worker, 0.));
+            human.router.set_test_route(
+                Destination::Building(home),
+                vec![RoutingStep::GetOutBuilding(work)],
+            );
+        });
+        assert!(!try_dispatch(&mut city.g, patient, now));
+        assert_eq!(city.g.read::<Conditions>().occupied_beds(clinic), 0);
+        assert!(crew
+            .into_iter()
+            .all(|person| city.g.world.humans[person].location == Location::Building(clinic)));
+
+        set_elapsed(&city.g, deadline(now, BED_WAIT));
+        update(&mut city.g);
+        assert_eq!(
+            city.g
+                .read::<Conditions>()
+                .case(patient)
+                .unwrap()
+                .walk_in_clinic(),
+            Some(clinic)
+        );
+    }
+
+    fn trip_phase(sim: &Simulation, depot: BuildingID) -> Option<ServiceTripPhase> {
+        sim.read::<HealthFleet>()
+            .ambulances(depot)
+            .next()?
+            .2
+            .map(AmbulanceTrip::phase)
+    }
+
+    fn ambulance_schedule() -> crate::utils::scheduler::SeqSchedule {
+        let mut schedule = Simulation::schedule();
+        schedule.retain_systems(|name| {
+            matches!(
+                name,
+                "health_update"
+                    | "transport_grid_synchronize"
+                    | "vehicle_decision_system"
+                    | "vehicle_state_update_system"
+                    | "itinerary_update"
+                    | "lane_scoring_update"
+            )
+        });
+        schedule
+    }
+
+    #[test]
+    fn p9b_2b_reload_trip_cuts_and_recover_from_crew_loss() {
+        use ServiceTripPhase::*;
+        let (mut city, _, depot, patient, crew) = ambulance_city();
+        let mut schedule = ambulance_schedule();
+        let mut cuts = Vec::new();
+        let mut treatment = None;
+        let phases = [
+            Boarding,
+            Merging,
+            Outbound,
+            Servicing,
+            LeavingScene,
+            Handover,
+            Returning,
+            Docking,
+        ];
+        for phase in phases {
+            for _ in 0..TRIP_FIXTURE_TICKS {
+                if trip_phase(&city.g, depot) == Some(phase) {
+                    break;
+                }
+                city.g.tick(&mut schedule, &[]);
+            }
+            assert_eq!(trip_phase(&city.g, depot), Some(phase));
+            cuts.push((phase, reopen(&city.g)));
+            if phase == Returning {
+                let status = city.g.read::<Conditions>().case(patient).unwrap().status;
+                let CaseStatus::InCare { clinic, bed, until } = status else {
+                    panic!("expected treatment after handover: {status:?}");
+                };
+                assert_eq!(clinic, depot);
+                assert_bed(&city.g, patient, bed, status);
+                treatment = Some((reopen(&city.g), until));
+            }
+        }
+        let (mut treatment, until) = treatment.unwrap();
+        let return_by = deadline(elapsed_tick(&city.g), TRIP_FIXTURE_TICKS);
+        while trip_phase(&city.g, depot).is_some() {
+            city.g.tick(&mut schedule, &[]);
+            assert!(elapsed_tick(&city.g) < return_by);
+        }
+        let end = elapsed_tick(&city.g);
+        let expected = city.g.hashes();
+        for (phase, mut cut) in cuts {
+            if phase == Boarding {
+                let mut closure = reopen(&cut);
+                assert!(remove_site(&mut closure, depot));
+                drain_commands(&mut closure);
+                let closure = reopen(&closure);
+                assert!(!closure.read::<HealthFleet>().is_commissioned(depot));
+                assert_eq!(
+                    closure.read::<Conditions>().case(patient).unwrap().status,
+                    CaseStatus::Waiting
+                );
+                assert_eq!(closure.read::<Conditions>().occupied_beds(depot), 0);
+            }
+            if phase == LeavingScene {
+                let mut loss = reopen(&cut);
+                let vehicle = loss
+                    .read::<HealthFleet>()
+                    .ambulances(depot)
+                    .next()
+                    .unwrap()
+                    .1
+                    .unwrap();
+                let position = loss.world.vehicles[vehicle].trans.pos;
+                loss.read::<crate::ParCommandBuffer<crate::VehicleEnt>>()
+                    .kill(vehicle);
+                drain_commands(&mut loss);
+                let loss = reopen(&loss);
+                assert_eq!(loss.world.humans[patient].location, Location::Outside);
+                assert_eq!(loss.world.humans[patient].trans.pos, position);
+                assert_eq!(
+                    loss.read::<Conditions>().case(patient).unwrap().status,
+                    CaseStatus::Waiting
+                );
+                assert_eq!(loss.read::<Conditions>().occupied_beds(depot), 0);
+            }
+            let mut lost = reopen(&cut);
+            while elapsed_tick(&cut) < end {
+                cut.tick(&mut schedule, &[]);
+            }
+            assert_eq!(cut.hashes(), expected, "resume from {phase:?}");
+
+            despawn_human(&mut lost, crew[0]);
+            drain_commands(&mut lost);
+            let mut lost = reopen(&lost);
+            let mut schedule = ambulance_schedule();
+            let phases_with_patient = [LeavingScene, Handover];
+            if phases_with_patient.contains(&phase) {
+                let cases = lost.read::<Conditions>();
+                assert!(matches!(
+                    cases.case(patient).unwrap().status,
+                    CaseStatus::ReturningAboard { .. }
+                ));
+                assert_eq!(cases.occupied_beds(depot), 0);
+            }
+            for _ in 0..TRIP_FIXTURE_TICKS {
+                if trip_phase(&lost, depot).is_none() {
+                    break;
+                }
+                lost.tick(&mut schedule, &[]);
+            }
+            assert!(trip_phase(&lost, depot).is_none(), "crew loss at {phase:?}");
+            assert_eq!(
+                lost.world.humans[crew[1]].location,
+                Location::Building(depot)
+            );
+            if phases_with_patient.contains(&phase) {
+                assert_eq!(lost.world.humans[patient].location, Location::Outside);
+                assert_eq!(
+                    lost.world.humans[patient].trans.pos,
+                    lost.map().get(depot).unwrap().door_pos
+                );
+                assert_eq!(
+                    lost.read::<Conditions>().case(patient).unwrap().status,
+                    CaseStatus::Waiting
+                );
+            }
+        }
+        while elapsed_tick(&treatment) <= until {
+            treatment.tick(&mut schedule, &[]);
+        }
+        assert!(matches!(
+            treatment.read::<Conditions>().case(patient).unwrap().status,
+            CaseStatus::Recovering { .. }
+        ));
+        assert_eq!(treatment.read::<Conditions>().occupied_beds(depot), 0);
+    }
+
+    #[test]
+    fn p9b_2b_full_handover_diverts_to_another_clinic() {
+        use ServiceTripPhase::Handover;
+        let (mut city, _, depot, patient, _) = ambulance_city();
+        let mut schedule = ambulance_schedule();
+        for _ in 0..TRIP_FIXTURE_TICKS {
+            if trip_phase(&city.g, depot) == Some(Handover) {
+                break;
+            }
+            city.g.tick(&mut schedule, &[]);
+        }
+        assert_eq!(trip_phase(&city.g, depot), Some(Handover));
+        let status = city.g.read::<Conditions>().case(patient).unwrap().status;
+        let old_bed = status.bed().unwrap();
+        assert_eq!(old_bed.clinic, depot);
+        let road = city.g.map().get(depot).unwrap().connected_road;
+        let alternate = city
+            .g
+            .map_mut()
+            .build_special_building(
+                &OBB::new(vec2(320., 147.), Vec2::Y, 20., 20.),
+                BuildingKind::GoodsCompany(GoodsCompanyID::new("clinic")),
+                BuildingGen::NoWalkway {
+                    door_pos: vec2(0., -9.),
+                },
+                None,
+                road,
+            )
+            .unwrap();
+        city.g.write::<BuildingInfos>().insert(alternate);
+        let home = city.g.world.humans[patient].home.house;
+        let spec = clinic_at(&city.g, depot).unwrap().2;
+        // Transfer the indexed reservation to model a bed lost at handover.
+        city.g
+            .write::<Conditions>()
+            .release_bed(&city.g, patient, status);
+        for slot in 0..spec.beds as u16 {
+            let house = city.build_house_near(vec2(110. + f32::from(slot) * 28., 386.));
+            let holder = spawn_human(&mut city.g, house).unwrap();
+            Conditions::register_case(
+                &city.g,
+                holder,
+                Severity::Mild,
+                CaseOrigin::Illness { site: home },
+            );
+            occupy_bed(
+                &mut city.g,
+                holder,
+                BedRef {
+                    clinic: depot,
+                    slot,
+                },
+            );
+        }
+        city.g.tick(&mut schedule, &[]);
+        assert_eq!(
+            city.g.read::<Conditions>().occupied_beds(depot),
+            spec.beds as usize
+        );
+        assert!(matches!(
+            city.g.read::<Conditions>().case(patient).unwrap().status,
+            CaseStatus::Boarded { bed, .. } if bed.clinic == alternate
+        ));
+        let mut sim = reopen(&city.g);
+        for _ in 0..TRIP_FIXTURE_TICKS {
+            if matches!(
+                sim.read::<Conditions>().case(patient).unwrap().status,
+                CaseStatus::InCare { .. }
+            ) {
+                break;
+            }
+            sim.tick(&mut schedule, &[]);
+        }
+        let status = sim.read::<Conditions>().case(patient).unwrap().status;
+        assert!(
+            matches!(status, CaseStatus::InCare { clinic, .. } if clinic == alternate),
+            "{status:?}"
+        );
+        assert_eq!(
+            sim.world.humans[patient].location,
+            Location::Building(alternate)
+        );
+    }
+
+    #[test]
+    fn p9b_2b_move_then_departure_preserves_both_owed_illness_draws() {
+        let (mut city, first, departed) = city();
+        let second = city.build_house_near(vec2(300., 90.));
+        let survivor = spawn_human(&mut city.g, second).unwrap();
+        let minute = |site| {
+            let bucket = u64::from(crate::souls::events::cohort_key(site).0);
+            if bucket == 0 {
+                60
+            } else {
+                bucket
+            }
+        };
+        let (a, b) = (minute(first), minute(second));
+        assert!(a < b);
+        let binomial = |count, minute| {
+            demand::Binomial::new(
+                count,
+                demand::rate_threshold(
+                    PERSON_HOURLY_ONSET * minute * TICKS_PER_MINUTE,
+                    NonZeroU64::new(RATE_DENOMINATOR.get() * TICKS_PER_HOUR).unwrap(),
+                ),
+            )
+        };
+        let origin_single = binomial(1, a);
+        let destination_single = binomial(1, b);
+        let destination_pair = binomial(2, b);
+        let seed = (0..)
+            .find(|&seed| {
+                origin_single.cases(seed, a / 60, first) == 1
+                    && destination_single.cases(seed, b / 60, second) == 0
+                    && destination_pair.cases(seed, b / 60, second) == 1
+                    && demand::selected_resident(seed, b / 60, second, 0, 2) == Some(1)
+            })
+            .unwrap();
+        let accrue = |sim: &Simulation| {
+            accrue_with_seed(sim, &mut WasteBook::default(), seed, |_, _| {});
+        };
+        let at = |sim: &Simulation, tick| {
+            set_elapsed(sim, Tick(tick));
+            ServiceDemand::advance_clock(sim);
+        };
+        ServiceDemand::enable(&city.g);
+        let mut reference = reopen(&city.g);
+        for (sim, on_time) in [(&mut reference, true), (&mut city.g, false)] {
+            at(sim, a * TICKS_PER_MINUTE);
+            if on_time {
+                accrue(sim);
+                assert!(sim.read::<Conditions>().is_sick(departed));
+            }
+            at(sim, a * TICKS_PER_MINUTE + 1);
+            sim.write::<BuildingInfos>()
+                .add_resident(second, SoulID::Human(departed));
+            sim.world
+                .edit_human(departed, |human| human.home.house = second);
+            at(sim, b * TICKS_PER_MINUTE);
+            if on_time {
+                accrue(sim);
+            }
+            at(sim, b * TICKS_PER_MINUTE + 1);
+            despawn_human(sim, departed);
+            drain_commands(sim);
+        }
+        let resumed = reopen(&city.g);
+        for sim in [&reference, &city.g, &resumed] {
+            accrue(sim);
+            let cases = sim.read::<Conditions>();
+            assert!(!cases.is_sick(survivor));
+            assert_eq!(cases.ledger().lost, 1);
+        }
+        assert_eq!(reference.hashes(), city.g.hashes());
+        assert_eq!(reference.hashes(), resumed.hashes());
+    }
+
     #[test]
     fn p9b_2a_bed_round_trips_at_assignment_boarding_and_treatment() {
         let (mut city, home, patient) = city();
@@ -1486,26 +3439,14 @@ mod tests {
             None,
         )
         .is_err());
-        sim = reopen(&sim);
-        assert_bed(&sim, patient, bed, CaseStatus::Assigned { trip, bed });
-
-        let door = sim.map().get(clinic).unwrap().door_pos;
-        let vehicle = crate::transportation::spawn_truck_at_depot(&mut sim, door);
-        sim.write::<BuildingInfos>()
-            .get_out(home, SoulID::Human(patient));
-        sim.world.humans.edit_guarded(patient, |person| {
-            person.location = Location::Vehicle(vehicle)
-        });
-        assert!(Conditions::record_boarding(&sim, patient, trip));
-        sim = reopen(&sim);
-        assert_bed(&sim, patient, bed, CaseStatus::Boarded { trip, bed });
-
-        sim.write::<BuildingInfos>()
-            .get_in(clinic, SoulID::Human(patient));
-        sim.world.humans.edit_guarded(patient, |person| {
-            person.location = Location::Building(clinic)
-        });
-        assert!(Conditions::record_handover(&sim, patient, trip));
+        let save = Bincode::encode(&sim).unwrap();
+        assert!(Simulation::decode_snapshot(&save)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("health case has no ambulance trip"));
+        assert!(Conditions::requeue(&sim, patient, trip));
+        occupy_bed(&mut sim, patient, bed);
         sim = reopen(&sim);
         let until = deadline(elapsed_tick(&sim), 30 * TICKS_PER_MINUTE);
         assert_bed(
@@ -1879,27 +3820,14 @@ mod tests {
         for slot in 0..spec.beds as u16 {
             let house = city.build_house_near(vec2(110. + f32::from(slot) * 28., 92.));
             let occupant = spawn_human(&mut city.g, house).unwrap();
-            let trip = TripId {
-                site: clinic,
-                serial: 1 + u64::from(slot),
-            };
             assert!(Conditions::register_case(
                 &city.g,
                 occupant,
                 Severity::Severe,
                 CaseOrigin::Illness { site: house }
             ));
-            Conditions::try_assign(
-                &city.g,
-                occupant,
-                trip,
-                BedRef { clinic, slot },
-                &[],
-                &[],
-                None,
-            )
-            .unwrap();
-            assigned.push((occupant, trip));
+            occupy_bed(&mut city.g, occupant, BedRef { clinic, slot });
+            assigned.push(occupant);
         }
         city.g
             .write::<BuildingInfos>()
@@ -1931,8 +3859,7 @@ mod tests {
             sim.read::<Conditions>().case(patient).unwrap().status,
             CaseStatus::Waiting
         );
-        let (occupant, trip) = assigned[3];
-        assert!(Conditions::requeue(&sim, occupant, trip));
+        free_fixture_bed(&sim, assigned[3]);
         set_elapsed(&sim, Tick(ROUTE_POLL + BED_WAIT + 1));
         update(&mut sim);
         // Both cases wake at the same tick. The second update lets the other
@@ -2428,19 +4355,7 @@ mod tests {
                 Severity::Severe,
                 CaseOrigin::Illness { site: crew_home },
             );
-            Conditions::try_assign(
-                &city.g,
-                holder,
-                TripId {
-                    site: full,
-                    serial: u64::from(slot) + 1,
-                },
-                BedRef { clinic: full, slot },
-                &[],
-                &[],
-                None,
-            )
-            .unwrap();
+            occupy_bed(&mut city.g, holder, BedRef { clinic: full, slot });
         }
         city.g
             .write::<BuildingInfos>()
@@ -2491,22 +4406,9 @@ mod tests {
                     Severity::Severe,
                     CaseOrigin::Illness { site: holder_home },
                 ));
-                let trip = TripId {
-                    site: clinic,
-                    serial: u64::from(slot) + 1,
-                };
-                Conditions::try_assign(
-                    &city.g,
-                    holder,
-                    trip,
-                    BedRef { clinic, slot },
-                    &[],
-                    &[],
-                    None,
-                )
-                .unwrap();
+                occupy_bed(&mut city.g, holder, BedRef { clinic, slot });
                 if clinic == second && slot == 0 {
-                    release = Some((holder, trip));
+                    release = Some(holder);
                 }
             }
         }
@@ -2537,8 +4439,8 @@ mod tests {
             assert_eq!(case.clinic_after, Some(second));
             assert_eq!(case.walk_in.unwrap().arrived_at, Some(Tick(2)));
         }
-        let (holder, trip) = release.unwrap();
-        assert!(Conditions::requeue(&city.g, holder, trip));
+        let holder = release.unwrap();
+        free_fixture_bed(&city.g, holder);
         let mut sim = reopen(&city.g);
         for tick in 3..=2 + BED_RETRY + ROUTE_POLL {
             set_elapsed(&sim, Tick(tick));
@@ -2614,17 +4516,13 @@ mod tests {
                 spawn_human(&mut city.g, house).unwrap()
             };
             let bed = BedRef { clinic, slot };
-            let trip = TripId {
-                site: clinic,
-                serial: u64::from(slot) + 1,
-            };
             assert!(Conditions::register_case(
                 &city.g,
                 person,
                 Severity::Severe,
                 CaseOrigin::Illness { site: home }
             ));
-            Conditions::try_assign(&city.g, person, trip, bed, &[], &[], None).unwrap();
+            occupy_bed(&mut city.g, person, bed);
         }
         assert!(remove_site(&mut city.g, clinic));
         drain_commands(&mut city.g);

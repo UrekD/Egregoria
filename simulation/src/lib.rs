@@ -1134,6 +1134,7 @@ impl Simulation {
             };
             let topology_changed = generation != apron_revision;
             if topology_changed {
+                souls::service_dispatch::reconcile_ambulances(self);
                 services::fire::reconcile_idle_aprons(self);
                 apron_revision = generation;
             }
