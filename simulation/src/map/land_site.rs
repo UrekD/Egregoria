@@ -28,20 +28,7 @@ impl Map {
         }
         use PreparedEffects::*;
         match effects {
-            Point(point) => {
-                self.land_ownership().check_point(point)?;
-                if self
-                    .spatial_map
-                    .query(
-                        point,
-                        ProjectFilter::ROAD | ProjectFilter::INTER | ProjectFilter::BUILDING,
-                    )
-                    .any(|object| self.land_ownership().is_protected(object))
-                {
-                    return Err(LandDenial::ProtectedGateway);
-                }
-                Ok(())
-            }
+            Point(point) => self.authorize_land_point(point, None),
             Footprint(points) => self.authorize_land_footprint(points, None),
             BaseNode(node) => {
                 let bounds = base_node_support(node, self);
@@ -80,6 +67,22 @@ impl Map {
 
     pub(super) fn mutable_object(&self, object: ProjectKind) -> Result<(), LandDenial> {
         if self.land_ownership().is_protected(object) {
+            return Err(LandDenial::ProtectedGateway);
+        }
+        Ok(())
+    }
+
+    fn authorize_land_point(&self, point: Vec2, work: Option<&mut usize>) -> Result<(), LandDenial> {
+        let land = self.land_ownership();
+        if !land.is_tiled() {
+            return Ok(());
+        }
+        land.check_point(point)?;
+        if self
+            .spatial_map
+            .protected_at_point(point, land, work)
+            .map_err(|_| LandDenial::WorkLimit)?
+        {
             return Err(LandDenial::ProtectedGateway);
         }
         Ok(())
@@ -259,12 +262,23 @@ impl Map {
         radius: f32,
         purchased: Option<LandTileId>,
     ) -> Result<(), LandDenial> {
+        self.authorize_connector_with_work(from, to, radius, purchased, None)
+    }
+
+    fn authorize_connector_with_work(
+        &self,
+        from: Vec2,
+        to: Vec2,
+        radius: f32,
+        purchased: Option<LandTileId>,
+        work: Option<&mut usize>,
+    ) -> Result<(), LandDenial> {
         let segment = to - from;
         let Some(axis) = segment.try_normalize() else {
-            return self.authorize_land_effects(PreparedEffects::Point(from));
+            return self.authorize_land_point(from, work);
         };
         let path = OBB::new((from + to) * 0.5, axis, segment.mag(), radius * 2.0);
-        self.authorize_land_footprint(&path.corners, purchased)
+        self.authorize_land_footprint_with_deck(&path.corners, purchased, None, work)
     }
 
     pub(in crate::map) fn authorize_frontage(
@@ -392,14 +406,26 @@ impl Map {
         axis: Vec2,
         road: RoadID,
     ) -> Result<(), LandDenial> {
+        self.authorize_transit_site_with_work(anchor, walk, berth, axis, road, None)
+    }
+
+    pub(crate) fn authorize_transit_site_with_work(
+        &self,
+        anchor: Vec3,
+        walk: Vec3,
+        berth: Vec3,
+        axis: Vec2,
+        road: RoadID,
+        mut work: Option<&mut usize>,
+    ) -> Result<(), LandDenial> {
         if !self.land_ownership().is_tiled() {
             return Ok(());
         }
         self.mutable_object(road.into())?;
-        self.authorize_land_effects(PreparedEffects::Point(anchor.xy()))?;
-        self.authorize_connector(walk.xy(), berth.xy(), 1.5, None)?;
+        self.authorize_land_point(anchor.xy(), work.as_deref_mut())?;
+        self.authorize_connector_with_work(walk.xy(), berth.xy(), 1.5, None, work.as_deref_mut())?;
         let footprint = OBB::new(berth.xy(), axis, 30.0, 4.0);
-        self.authorize_land_effects(PreparedEffects::Footprint(&footprint.corners))
+        self.authorize_land_footprint_with_deck(&footprint.corners, None, None, work)
     }
 }
 

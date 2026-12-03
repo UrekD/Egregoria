@@ -10,8 +10,8 @@ use slotmapd::{new_key_type, HopSlotMap, Key};
 
 use crate::economy::{Budget, Government};
 use crate::map::{
-    spend_water_work, ConnectionError, Lane, LaneID, LaneKind, Map, PathKind, ProjectFilter, ProjectKind,
-    Road, RoadID, WaterTopologyWork,
+    spend_water_work, ConnectionError, LandDenial, Lane, LaneID, LaneKind, Map, PathKind,
+    ProjectFilter, ProjectKind, Road, RoadID, WaterTopologyWork,
 };
 use crate::map_dynamic::itinerary::ItineraryTarget;
 use crate::map_dynamic::{Destination, Itinerary, Router, RoutingStep};
@@ -670,7 +670,7 @@ pub fn stops_removed_by_demolition(
             spend_water_work(remaining, units)?;
             roads.push(road);
         }
-        if resolve_stop_on_roads(&map, stop.pos, stop.dir, roads.drain(..), Some(&clips))
+        if resolve_stop_on_roads(&map, stop.pos, stop.dir, roads.drain(..), Some(&clips), None)
             .ok()
             .flatten()
             .is_none()
@@ -685,8 +685,8 @@ fn resolve_stop_checked(
     map: &Map,
     pos: Vec3,
     dir: Vec2,
-) -> Result<Option<(Vec3, Berth)>, crate::map::LandDenial> {
-    resolve_stop_on_roads(map, pos, dir, stop_roads(map, pos), None)
+) -> Result<Option<(Vec3, Berth)>, LandDenial> {
+    resolve_stop_on_roads(map, pos, dir, stop_roads(map, pos), None, None)
 }
 
 fn stop_roads(map: &Map, pos: Vec3) -> impl Iterator<Item = &Road> {
@@ -704,8 +704,9 @@ fn resolve_stop_on_roads<'a>(
     dir: Vec2,
     roads: impl Iterator<Item = &'a Road>,
     clips: Option<&BTreeMap<RoadID, Option<geom::PolyLine3>>>,
-) -> Result<Option<(Vec3, Berth)>, crate::map::LandDenial> {
-    roads
+    mut work: Option<&mut usize>,
+) -> Result<Option<(Vec3, Berth)>, LandDenial> {
+    let candidates = roads
         .flat_map(|road| {
             [road.src, road.dst].into_iter().filter_map(move |src| {
                 // Lane order runs from the center line toward the curb.
@@ -761,14 +762,31 @@ fn resolve_stop_on_roads<'a>(
                 pos: vehicle_pos,
                 dir,
             };
-            let resolved = map
-                .authorize_transit_site(pos, walk, berth.pos, berth.dir.xy(), lane.parent)
-                .map(|()| (walk, berth));
-            Some(((resolved.is_err(), OrderedFloat(distance), id), resolved))
-        })
-        .min_by_key(|(key, _)| *key)
-        .map(|(_, resolved)| resolved)
-        .transpose()
+            Some((walk, berth, OrderedFloat(distance), lane.parent))
+        });
+
+    let mut best = None;
+    for (walk, berth, distance, road) in candidates {
+        let resolved = map
+            .authorize_transit_site_with_work(
+                pos,
+                walk,
+                berth.pos,
+                berth.dir.xy(),
+                road,
+                work.as_deref_mut(),
+            )
+            .map(|()| (walk, berth));
+        // A later candidate could outrank the current best.
+        if work.is_some() && matches!(resolved, Err(LandDenial::WorkLimit)) {
+            return Err(LandDenial::WorkLimit);
+        }
+        let key = (resolved.is_err(), distance, berth.lane);
+        if best.as_ref().is_none_or(|(previous, _)| key < *previous) {
+            best = Some((key, resolved));
+        }
+    }
+    best.map(|(_, resolved)| resolved).transpose()
 }
 
 pub(crate) fn validate_saved_land_stops(sim: &Simulation) -> Result<(), String> {
@@ -828,7 +846,11 @@ fn bus_stop_with_work(
         }
         roads.push(road);
     }
-    resolve_stop_on_roads(map, stop.pos, stop.dir, roads.into_iter(), None)?
+    resolve_stop_on_roads(map, stop.pos, stop.dir, roads.into_iter(), None, Some(work))
+        .map_err(|reason| match reason {
+            LandDenial::WorkLimit => Rejection::RoadWorkLimit,
+            denial => denial.into(),
+        })?
         .map(|(_, berth)| berth)
         .ok_or(Rejection::InvalidConnection)
 }

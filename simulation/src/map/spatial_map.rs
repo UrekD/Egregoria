@@ -1,6 +1,6 @@
 use crate::map::{
     spend_water_work, Building, BuildingID, CanonicalPosition, Intersection, IntersectionID, Lot,
-    LotID, Map, Road, RoadID, WaterEditError,
+    LandOwnership, LotID, Map, Road, RoadID, WaterEditError,
 };
 use common::{FastMap, FastSet};
 use derive_more::From;
@@ -536,6 +536,38 @@ impl SpatialMap {
             spend_water_work(work, cell.entries.len().saturating_mul(2))?;
         }
         Ok(())
+    }
+
+    pub(super) fn protected_at_point(
+        &self,
+        point: Vec2,
+        land: &LandOwnership,
+        mut work: Option<&mut usize>,
+    ) -> Result<bool, WaterEditError> {
+        let bounds = point.bbox();
+        if let Some(work) = work.as_deref_mut() {
+            self.reserve_broad_query(self.broad.cell_range(bounds), work)?;
+        }
+        for (_, _, project) in self.broad.query(bounds, false) {
+            if !land.is_protected(*project) {
+                continue;
+            }
+            let Some(shape) = self.near.get(project).map(|shape| shape.as_ref()) else {
+                continue;
+            };
+            if let Some(work) = work.as_deref_mut() {
+                let units = match shape {
+                    ShapeEnum::BoldLine(outline) => outline.line.n_points(),
+                    ShapeEnum::Polygon(zone) => zone.len(),
+                    _ => 1,
+                };
+                spend_water_work(work, units)?;
+            }
+            if point.intersects(shape) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The road results of a circle query, charging the broad phase and each

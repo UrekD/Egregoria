@@ -850,14 +850,20 @@ pub(in crate::map_dynamic) mod tests {
     use crate::SoulID;
 
     fn loop_fixture() -> (TestCtx, LineID) {
-        let mut ctx = TestCtx::new_fast();
-        ctx.build_roads(&[
-            vec3(100.0, 100.0, 0.0),
-            vec3(300.0, 100.0, 0.0),
-            vec3(300.0, 300.0, 0.0),
-            vec3(100.0, 300.0, 0.0),
-            vec3(100.0, 100.0, 0.0),
-        ]);
+        loop_fixture_at(TestCtx::new_fast(), Vec3::ZERO)
+    }
+
+    fn loop_fixture_at(mut ctx: TestCtx, offset: Vec3) -> (TestCtx, LineID) {
+        ctx.build_roads(
+            &[
+                vec3(100.0, 100.0, 0.0),
+                vec3(300.0, 100.0, 0.0),
+                vec3(300.0, 300.0, 0.0),
+                vec3(100.0, 300.0, 0.0),
+                vec3(100.0, 100.0, 0.0),
+            ]
+            .map(|point| point + offset),
+        );
         let stops = {
             let map = ctx.g.map();
             let lane = map
@@ -865,7 +871,11 @@ pub(in crate::map_dynamic) mod tests {
                 .values()
                 .find(|lane| {
                     lane.kind == LaneKind::Driving
-                        && lane.points.middle().xy().is_close(vec2(200.0, 100.0), 20.0)
+                        && lane
+                            .points
+                            .middle()
+                            .xy()
+                            .is_close(vec2(200.0, 100.0) + offset.xy(), 20.0)
                 })
                 .unwrap();
             [0.3, 0.7].map(|fraction| {
@@ -1017,10 +1027,12 @@ pub(in crate::map_dynamic) mod tests {
 
     #[test]
     fn scale_s3_bus_line_commands_reserve_tiled_berth_validation() {
-        use crate::map::{LandOwnership, LandTileId, OwnedTileRect, TileExtent};
+        use crate::map::{LandOwnership, LandTileId, OwnedTileRect, TileExtent, LAND_TILE_SIZE};
         use crate::world_command::{PrepareBudget, Rejection};
 
-        let (mut ctx, line) = loop_fixture();
+        let mut ctx = TestCtx::new_fast();
+        ctx.g = Simulation::new_authored_flat(3, 0).unwrap();
+        let (mut ctx, line) = loop_fixture_at(ctx, vec3(LAND_TILE_SIZE, LAND_TILE_SIZE, 0.0));
         let original = ctx.g.read::<Transit>().lines[line].stops.clone();
         let mut reversed = original.clone();
         reversed.reverse();
@@ -1052,9 +1064,9 @@ pub(in crate::map_dynamic) mod tests {
         };
         ctx.g.map_mut().install_land_ownership(
             LandOwnership::tiled(
-                TileExtent { width: 1, height: 1 },
+                TileExtent { width: 3, height: 3 },
                 OwnedTileRect {
-                    origin: LandTileId { x: 0, y: 0 },
+                    origin: LandTileId { x: 1, y: 1 },
                     width: 1,
                     height: 1,
                 },
