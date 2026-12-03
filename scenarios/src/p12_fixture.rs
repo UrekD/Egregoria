@@ -5,7 +5,7 @@ use std::io::{BufReader, Read};
 use std::path::Path;
 use std::time::Instant;
 
-use prototypes::{Tick, ZoneKind};
+use prototypes::{GameTime, Tick, ZoneKind};
 use serde::{Deserialize, Serialize};
 use simulation::economy::Budget;
 use simulation::map::{BuildingID, LandOwnership, LandTileId, RoadID, WaterBodyId};
@@ -314,6 +314,14 @@ impl Tape {
             if batch.commands.len() > sim.command_batch_limit() + 1 {
                 return Err(format!("tape batch {index} exceeds the command limit"));
             }
+            for (input, command) in batch.commands.iter().enumerate() {
+                if matches!(command, WorldCommand::SetGameTime(time) if !time.is_valid_calendar_edit())
+                {
+                    return Err(format!(
+                        "invalid calendar data in tape batch {index}, input {input}"
+                    ));
+                }
+            }
         }
         let replay = SimulationReplayLoader::checkpoint_playback(
             Tick(self.start_tick),
@@ -405,6 +413,18 @@ fn playback(
                     ));
                 }
                 if operation.advances() {
+                    let calendar_tick = commands
+                        .iter()
+                        .rev()
+                        .find_map(|command| match command {
+                            WorldCommand::SetGameTime(time) => Some(time.tick),
+                            _ => None,
+                        })
+                        .unwrap_or(Tick(sim.get_tick()));
+                    if calendar_tick >= GameTime::MAX_CALENDAR_TICK {
+                        let step = before - elapsed_start;
+                        return Err(format!("calendar cannot advance at tape step {step}"));
+                    }
                     sim.tick(&mut schedule, commands.iter().copied());
                 } else {
                     sim.apply_commands(commands.iter().copied());

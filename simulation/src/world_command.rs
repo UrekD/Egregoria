@@ -1482,6 +1482,161 @@ mod tests {
     use crate::{ParCommandBuffer, VehicleEnt, VehicleID};
 
     #[test]
+    fn p12_r2_valid_guard_keeps_one_construction_undo() {
+        check_guarded_construction_undo(true);
+    }
+
+    #[test]
+    fn p12_r2_expired_guard_keeps_one_construction_undo() {
+        check_guarded_construction_undo(false);
+    }
+
+    fn check_guarded_construction_undo(valid: bool) {
+        use crate::map::road_edit::{preview_road_upgrade, road_edit_stamp};
+
+        crate::tests::init_test_simulation();
+        let world = || {
+            Simulation::new_with_options(crate::SimulationOptions {
+                terrain_size: 16,
+                preset: crate::MapPreset::Flat,
+                seed: 41,
+                ..crate::SimulationOptions::LEGACY
+            })
+        };
+        let mut sim = world();
+        let mut ordinary = world();
+        let endpoint = |x, y| {
+            let xy = geom::vec2(x, y);
+            MapProject::ground(xy.z(sim.map().environment().height(xy).unwrap()))
+        };
+        let pattern = LanePatternBuilder::default().build();
+        let build_target = MapMakeConnection {
+            from: endpoint(120.0, 180.0),
+            to: endpoint(280.0, 180.0),
+            inter: None,
+            pat: pattern.clone(),
+        };
+        let independent = MapMakeMultipleConnections(
+            vec![endpoint(120.0, 360.0), endpoint(280.0, 360.0)],
+            vec![(0, 1, None, pattern.clone())],
+        );
+        let connection = MapMakeConnection {
+            from: endpoint(120.0, 560.0),
+            to: endpoint(280.0, 560.0),
+            inter: None,
+            pat: pattern,
+        };
+        let existing_roads: BTreeSet<_> = sim.map().roads().keys().collect();
+        sim.apply_commands([&build_target]);
+        ordinary.apply_commands([&build_target]);
+        let (road, junction, turn) = {
+            let map = sim.map();
+            let (road, target) = map
+                .roads()
+                .iter()
+                .find(|(id, _)| !existing_roads.contains(id))
+                .expect("target road built");
+            let junction = map.get(target.src).unwrap();
+            (road, junction.id, junction.turn_policy)
+        };
+        let mut budget = PrepareBudget::for_preview(65_536);
+        let expected = road_edit_stamp(&sim, road, &mut budget).unwrap();
+        let change = RoadUpgrade::Replace(LanePatternBuilder::new().speed_limit(13.0).build());
+        let quote = preview_road_upgrade(&sim, road, expected, &change, &mut budget)
+            .unwrap()
+            .quote;
+        let repair = MapUpgradeRoad {
+            road,
+            expected,
+            change,
+            quote,
+        };
+        let prefix = if valid {
+            independent
+        } else {
+            MapUpdateIntersectionPolicy {
+                inter: junction,
+                turn,
+                light: LightPolicy::StopSigns,
+            }
+        };
+        let mut ordinary_batch = WorldCommands::from(vec![prefix.clone()]);
+        if valid {
+            ordinary_batch.push(repair.clone());
+        }
+        ordinary_batch.push(connection.clone());
+        ordinary_batch.track_construction(&ordinary);
+        let mut batch = WorldCommands::from(vec![prefix, repair, connection]);
+        batch.track_construction(&sim);
+        let world_token = if valid {
+            sim.info_world_token()
+        } else {
+            ordinary.info_world_token()
+        };
+        let guard = CommandGuard {
+            index: 1,
+            check: &|sim, _| {
+                sim.info_world_token() == world_token
+                    && road_edit_stamp(sim, road, &mut PrepareBudget::for_preview(65_536))
+                        == Ok(expected)
+            },
+        };
+        let state = |sim: &Simulation| {
+            let map = sim.map();
+            (map.roads().len(), map.get(junction).unwrap().light_policy)
+        };
+        let initial = state(&sim);
+        assert_eq!(initial, (existing_roads.len() + 1, LightPolicy::Auto));
+        let start = sim.get_tick();
+        sim.tick_with_command_guard(&mut Simulation::schedule(), batch.iter(), Some(&guard));
+        ordinary.tick(&mut Simulation::schedule(), ordinary_batch.iter());
+        assert_eq!(sim.get_tick(), start + 1);
+        assert_eq!(state(&sim), state(&ordinary));
+        assert_eq!(state(&sim).0, initial.0 + if valid { 2 } else { 1 });
+        if valid {
+            assert_eq!(sim.read::<CommandOutcomes>().accepted, [0, 1, 2]);
+        } else {
+            assert_eq!(state(&sim).1, LightPolicy::StopSigns);
+            assert_eq!(sim.read::<CommandOutcomes>().accepted, [0, 2]);
+            assert_eq!(sim.read::<CommandOutcomes>().expired_guards(), [1]);
+        }
+        assert_eq!(sim.hashes(), ordinary.hashes());
+
+        sim.apply_commands([&UndoConstruction]);
+        ordinary.apply_commands([&UndoConstruction]);
+        assert_eq!(state(&ordinary), initial);
+        assert_eq!(
+            state(&sim),
+            state(&ordinary),
+            "one Undo should restore the full frame"
+        );
+
+        let (mut replayed, mut cursor) = Simulation::from_replay(sim.read::<crate::Replay>().clone());
+        let mut schedule = Simulation::schedule();
+        while !cursor.advance_tick(&mut replayed, &mut schedule) {}
+        assert_eq!(sim.hashes(), replayed.hashes());
+        assert_eq!(sim.hashes(), ordinary.hashes());
+    }
+
+    #[test]
+    fn p12_r2_live_refuses_an_out_of_range_calendar_edit() {
+        let mut sim = TestCtx::new().g;
+        let original = *sim.read::<GameTime>();
+        let command = SetGameTime(GameTime {
+            tick: Tick(u64::MAX - 1),
+            ..original
+        });
+        sim.apply_commands([&command]);
+        assert_eq!(sim.get_tick(), original.tick.0);
+        assert_eq!(
+            sim.read::<CommandOutcomes>().rejections_for(0),
+            &[("SetGameTime", Rejection::InvalidCommandEncoding)],
+        );
+        sim.tick(&mut Simulation::schedule(), [&command]);
+        assert_eq!(sim.get_tick(), original.tick.0 + 1);
+    }
+
+    #[test]
     fn scale_t0_rejections_follow_batch_input_indices() {
         let mut sim = TestCtx::new().g;
         let accepted = WorldCommand::SetGameTime(*sim.read::<GameTime>());
@@ -1758,13 +1913,6 @@ impl WorldCommand {
         matches!(
             self,
             MapUpgradeRoad { .. } | MapSetJunctionRules { .. } | MapMakeWalkingPath { .. }
-        )
-    }
-
-    pub(crate) fn uses_optional_shared_topology(&self) -> bool {
-        matches!(
-            self,
-            MapUpdateIntersectionPolicy { .. } | MapMakeMultipleConnections(..)
         )
     }
 
@@ -2194,7 +2342,7 @@ impl WorldCommand {
             }
             MapLoadTestField { pos, spacing, .. } => pos.is_finite() && spacing.is_finite(),
             UpdateZone { zone, .. } => finite_zone(zone),
-            SetGameTime(time) => time.timestamp.is_finite(),
+            SetGameTime(time) => time.is_valid_calendar_edit(),
             ZonePaint {
                 area,
                 kind,
@@ -4717,7 +4865,7 @@ impl WorldCommand {
             SetGameTime(gt) => {
                 let mut time = sim.write::<GameTime>();
                 sim.write::<Budget>().shift_clock(time.tick, gt.tick);
-                *time = gt;
+                *time = GameTime::new(gt.tick);
             }
             SetTaxRate {
                 zone,

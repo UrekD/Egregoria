@@ -109,6 +109,24 @@ fn p12_tape_checks_slot_identity_and_indexed_receipts() {
     assert_eq!(report["end_tick"].as_u64(), Some(calendar_tick + 2));
     assert_eq!(report["steps"], 2);
 
+    calendar["batches"][0]["commands"][2]["SetGameTime"]["tick"] = (u64::MAX - 1).into();
+    std::fs::write(&manifest, serde_json::to_vec(&calendar).unwrap()).unwrap();
+    let rejected = run("p12-tape", &[]);
+    assert!(!rejected.status.success());
+    let stderr = String::from_utf8_lossy(&rejected.stderr);
+    assert!(
+        stderr.contains("invalid calendar data in tape batch 0, input 2"),
+        "{stderr}"
+    );
+
+    calendar["batches"][0]["commands"][2]["SetGameTime"]["tick"] =
+        (prototypes::GameTime::MAX_CALENDAR_TICK.0 - 1).into();
+    std::fs::write(&manifest, serde_json::to_vec(&calendar).unwrap()).unwrap();
+    let rejected = run("p12-tape", &[]);
+    assert!(!rejected.status.success());
+    let stderr = String::from_utf8_lossy(&rejected.stderr);
+    assert!(stderr.contains("calendar cannot advance at tape step 1"), "{stderr}");
+
     let mut wrong_state = tape.clone();
     wrong_state["batches"][0]["state"] = serde_json::json!([
         {"TaxRate": {"zone": "Residential", "rate_permille": 78}}

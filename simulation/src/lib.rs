@@ -989,7 +989,7 @@ impl Simulation {
 
         {
             let mut time = self.write::<GameTime>();
-            *time = GameTime::new(Tick(time.tick.0 + 1));
+            *time = GameTime::new(Tick(time.tick.0.saturating_add(1)));
         }
 
         game_schedule.execute(self);
@@ -1166,9 +1166,7 @@ impl Simulation {
             })
             .map(|(_, (command, _))| *command);
         let mut has_construction = unguarded.clone().any(WorldCommand::is_tracked_construction);
-        let shares_topology = unguarded.clone().any(WorldCommand::shares_topology_work);
-        // Earlier operations cannot use a future repair as batch metadata.
-        // When the prefix needs its own admission decision, replay it separately.
+        // A history step before a conditional repair needs its own admission decision.
         if let Some(guard) = guard.filter(|guard| {
             let Some(repair) = commands
                 .get(guard.index)
@@ -1176,22 +1174,22 @@ impl Simulation {
             else {
                 return false;
             };
-            let prefix = &commands[..guard.index];
-            let has_prior_step = !has_construction
+            !has_construction
                 && repair.is_tracked_construction()
-                && prefix.iter().any(|command| command.is_construction_step());
-            let shares_prior_work = !shares_topology
-                && repair.shares_topology_work()
-                && prefix
+                && commands[..guard.index]
                     .iter()
-                    .any(|command| command.uses_optional_shared_topology());
-            (has_prior_step || shares_prior_work) && !self.read::<CommandOutcomes>().in_batch()
+                    .any(|command| command.is_construction_step())
+                && !self.read::<CommandOutcomes>().in_batch()
         }) {
             self.apply_before_guard(commands, checkpoint, steps_systems, construction, guard);
             return;
         }
         let mut water = PrepareBudget::new(admitted, self.map().environment());
-        water.shared_topology = shares_topology;
+        // Quoted repairs enable shared topology work at their command index.
+        // Live and replay can then use one preparation budget and one checkpoint.
+        water.shared_topology = unguarded
+            .clone()
+            .any(|command| matches!(command, WorldCommand::MapMakeWalkingPath { .. }));
         water.authored_connections = authored_connections;
         let topology_generation = self.map().walking_topology_generation;
         let driving_generation = self.map().driving_policy_generation;
