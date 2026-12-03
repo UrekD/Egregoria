@@ -3,11 +3,10 @@ use std::collections::BTreeMap;
 use geom::Vec3;
 
 use prototypes::{
-    try_prototype, GrowableChainKey, GrowableCompanyID, GrowableZoneKind, ItemID, ServiceKind,
-    TICKS_PER_HOUR,
+    try_prototype, GrowableChainKey, GrowableCompanyID, GrowableZoneKind, ItemID, TICKS_PER_HOUR,
 };
 
-use crate::economy::Market;
+use crate::economy::{jobtiers, labor, Market};
 use crate::map::import::growable_shell::{housing_slots, job_slots, realized_floors};
 use crate::map::{
     Building, BuildingID, BuildingKind, ElectricityNetworkID, GrowableBusinessState, GrowableSiteState, Map,
@@ -18,8 +17,10 @@ use crate::map_dynamic::{
     ActiveRetailIndex, BuildingInfos, CoverageGrid, EnvGrid, NetworkLoad, NetworkReservations,
     SiteLoad, UtilityAdmission, UtilityFlow,
 };
-use crate::{CompanyID, Simulation, SoulID, World};
+use crate::{CompanyID, HumanID, Simulation, SoulID, World};
 
+use super::demography::{Demography, EduLevel};
+use super::education::SCHOOL_COVERAGE;
 use super::lifecycle;
 use super::residence::{self, Requirement, Residence, Residences, UPGRADE_CHECKS};
 
@@ -27,8 +28,6 @@ const OUTAGE_HOURS: u8 = 24;
 const STAFFING_LOSS_HOURS: u8 = 24;
 const BUSINESS_RETRY_TICKS: u64 = 24 * TICKS_PER_HOUR;
 const COLLAPSE_TICKS: u64 = 12 * TICKS_PER_HOUR;
-const EDUCATED_HOURS: u8 = 24;
-const SCHOOL_COVERAGE: f32 = 30.0;
 
 // Profiled L4/L5 and pure firm upgrades are gated independently for Wave D.
 pub(super) const MAX_HOUSING_LEVEL: u8 = 3;
@@ -82,6 +81,7 @@ pub(crate) fn requirements_with_retail(
         infos: &infos,
         residences: &residences,
         world: sim.world(),
+        demography: &sim.read::<Demography>(),
         coverage: &sim.read::<CoverageGrid>(),
         environment: &sim.read::<EnvGrid>(),
     };
@@ -169,14 +169,23 @@ struct Assessment<'a> {
     infos: &'a BuildingInfos,
     residences: &'a Residences,
     world: &'a World,
+    demography: &'a Demography,
     coverage: &'a CoverageGrid,
     environment: &'a EnvGrid,
+}
+
+#[derive(Default)]
+struct HousingCounts {
+    occupied: usize,
+    workforce: usize,
+    employed: usize,
+    educated: usize,
 }
 
 fn member_ids<'a>(
     infos: &'a BuildingInfos,
     id: BuildingID,
-) -> impl Iterator<Item = crate::HumanID> + 'a {
+) -> impl Iterator<Item = HumanID> + 'a {
     infos
         .get(id)
         .into_iter()
@@ -190,21 +199,30 @@ fn member_ids<'a>(
 }
 
 impl Assessment<'_> {
-    fn housing_counts(&self, id: BuildingID) -> (usize, usize, usize) {
-        let mut count = (0, 0, 0);
-        for resident in member_ids(self.infos, id).filter_map(|id| self.world.get(id)) {
-            if resident.home.house != id {
+    fn housing_counts(&self, home: BuildingID, check_education: bool) -> HousingCounts {
+        let mut count = HousingCounts::default();
+        for id in member_ids(self.infos, home) {
+            let Some(resident) = self.world.get(id).filter(|human| human.home.house == home)
+            else {
+                continue;
+            };
+            count.occupied += 1;
+            let life = self.demography.lives.get(&id);
+            if check_education {
+                count.educated +=
+                    usize::from(life.is_some_and(|life| life.edu >= EduLevel::Secondary));
+            }
+            if !labor::is_workforce(life) {
                 continue;
             }
-            count.0 += 1;
-            count.1 += usize::from(resident.work.as_ref().is_some_and(|work| {
+            count.workforce += 1;
+            count.employed += usize::from(resident.work.as_ref().is_some_and(|work| {
                 let Some(workplace) = self.map.get(work.workplace) else {
                     return false;
                 };
                 active_business(workplace, self.infos, self.world)
                     .is_some_and(|employer| work.employer.is_none_or(|id| id == employer.company))
             }));
-            count.2 += usize::from(resident.household.education_hours() >= EDUCATED_HOURS);
         }
         count
     }
@@ -224,11 +242,12 @@ impl Assessment<'_> {
             Requirement::available("Water", services.water),
             Requirement::available("Sewage", services.sewage),
         ];
+        let check_education = level >= 4;
         let (educated, members) = if let Some(home) = self.residences.by_building.get(&id) {
-            let (occupied, employed, educated) = self.housing_counts(id);
+            let count = self.housing_counts(id, check_education);
             requirements.extend([
-                Requirement::percent("Occupancy", occupied, home.capacity as usize, 80),
-                Requirement::percent("Employment", employed, occupied, 70),
+                Requirement::percent("Occupancy", count.occupied, home.capacity as usize, 80),
+                Requirement::percent("Employment", count.employed, count.workforce, 70),
                 Requirement::available("Retail access", retail),
             ]);
             if building.is_mixed_use() {
@@ -237,19 +256,25 @@ impl Assessment<'_> {
                     business.is_some_and(|role| role.filled > 0),
                 ));
             }
-            (educated, occupied)
+            (count.educated, count.occupied)
         } else {
-            let (filled, slots, educated) = business.map_or((0, 0, 0), |role| {
-                let educated = self.world.companies[role.company]
+            let (filled, slots) =
+                business.map_or((0, 0), |role| (role.filled, role.slots as usize));
+            requirements.push(Requirement::percent("Staffing", filled, slots, 80));
+            let educated = business.filter(|_| check_education).map_or(0, |role| {
+                self.world.companies[role.company]
                     .workers
                     .0
                     .iter()
-                    .filter_map(|&id| self.world.get(id))
-                    .filter(|worker| worker.household.education_hours() >= EDUCATED_HOURS)
-                    .count();
-                (role.filled, role.slots as usize, educated)
+                    .filter(|&&id| {
+                        self.world.get(id).is_some()
+                            && self.demography
+                                .lives
+                                .get(&id)
+                                .is_some_and(|life| life.edu >= EduLevel::Secondary)
+                    })
+                    .count()
             });
-            requirements.push(Requirement::percent("Staffing", filled, slots, 80));
             (educated, filled)
         };
 
@@ -277,7 +302,7 @@ impl Assessment<'_> {
             .into_iter()
             .flatten(),
         );
-        if level >= 4 {
+        if check_education {
             requirements.push(Requirement::percent(
                 "Education",
                 educated,
@@ -452,31 +477,7 @@ impl Upgrade {
                 market.produce(seller, item, delta);
                 market.sell_all(seller, door.xy(), item, 0);
             }
-        }
-    }
-}
-
-fn accrue_education(sim: &mut Simulation) {
-    let (world, resources) = sim.world_res();
-    let map = resources.read::<Map>();
-    let infos = resources.read::<BuildingInfos>();
-    let homes = resources.read::<Residences>();
-    let coverage = resources.read::<CoverageGrid>();
-    for &id in homes.by_building.keys() {
-        if homes.is_abandoned(id)
-            || coverage.coverage(id, ServiceKind::School) < SCHOOL_COVERAGE
-            || !map
-                .get(id)
-                .is_some_and(|home| !home.is_orphaned() && !home.is_abandoned_growable())
-        {
-            continue;
-        }
-        for member in member_ids(&infos, id) {
-            world.edit_human(member, |human| {
-                if human.home.house == id {
-                    human.household.earn_education_hour();
-                }
-            });
+            jobtiers::on_slots_changed(sim, company, slots);
         }
     }
 }
@@ -526,9 +527,6 @@ fn update_with_limits(
             .replace(hour)
             .is_some_and(|previous| previous + 1 == hour)
     };
-    if housing_limit >= 4 || firm_limit >= 4 {
-        accrue_education(sim);
-    }
     let now = crate::map_dynamic::transit::elapsed_ticks(&sim.resources).0;
     let mut abandoned = Vec::new();
     let mut close = Vec::new();
@@ -542,6 +540,7 @@ fn update_with_limits(
             infos: &infos,
             residences: &homes,
             world: sim.world(),
+            demography: &sim.read::<Demography>(),
             coverage: &sim.read::<CoverageGrid>(),
             environment: &sim.read::<EnvGrid>(),
         };
@@ -581,9 +580,9 @@ fn update_with_limits(
                 OUTAGE_HOURS
             };
             let poor = residence.is_some_and(|home| {
-                let (occupied, employed, _) = context.housing_counts(id);
-                occupied * 5 < home.capacity as usize
-                    && (occupied == 0 || employed * 10 < occupied * 3)
+                let count = context.housing_counts(id, false);
+                count.occupied * 5 < home.capacity as usize
+                    && (count.occupied == 0 || count.employed * 10 < count.workforce * 3)
             });
             checks.poor = if poor {
                 checks.poor.saturating_add(1)
@@ -669,6 +668,7 @@ fn update_with_limits(
             infos: &infos,
             residences: &homes,
             world: sim.world(),
+            demography: &sim.read::<Demography>(),
             coverage: &sim.read::<CoverageGrid>(),
             environment: &sim.read::<EnvGrid>(),
         };
@@ -735,12 +735,17 @@ fn update_with_limits(
 #[cfg(test)]
 mod tests {
     use crate::economy::balance::CITY_UPDATE_INTERVAL_TICKS;
+    use crate::economy::jobtiers::{natural_tier, JobTier};
     use crate::map::{BuildingID, BuildingKind, Density, Lot, RoadID, ZoneCell, ZoneKind};
     use crate::map_dynamic::{
         electricity_flow_system, env_update, utility_flow_update, BuildingInfos, CoverageGrid,
         EnvGrid, UtilityFlow,
     };
+    use crate::souls::demography::{Demography, EduLevel, Life, RETIRED, RETIRE_PENDING};
     use crate::souls::desire::{Work, WorkKind};
+    use crate::souls::education::{
+        adult_daily, education_access, EduTier, LegacyEducation, ADULT_SEC_DAYS,
+    };
     use crate::souls::goods_company::company_soul;
     use crate::souls::human::spawn_human;
     use crate::souls::{add_souls_to_empty_buildings, residence};
@@ -849,6 +854,192 @@ mod tests {
             panic!("could not spawn {name}");
         };
         company
+    }
+
+    fn life(edu: EduLevel, flags: u8) -> Life {
+        Life {
+            born_life_day: -54,
+            edu,
+            adult_edu_days: 0,
+            flags,
+            cohorts: [None; 3],
+            retire_event: None,
+            senior_event: None,
+            home_pos: geom::Vec2::ZERO,
+        }
+    }
+
+    fn fixture_requirements(
+        sim: &Simulation,
+        id: BuildingID,
+        next_level: u8,
+    ) -> Vec<super::Requirement> {
+        let map = sim.map();
+        let infos = sim.read::<BuildingInfos>();
+        let building = map.get(id).unwrap();
+        super::Assessment {
+            map: &map,
+            infos: &infos,
+            residences: &sim.read::<residence::Residences>(),
+            world: sim.world(),
+            demography: &sim.read::<Demography>(),
+            coverage: &sim.read::<CoverageGrid>(),
+            environment: &sim.read::<EnvGrid>(),
+        }
+        .requirements(
+            building,
+            super::active_business(building, &infos, sim.world()),
+            next_level,
+            super::Services::default(),
+            true,
+        )
+    }
+
+    #[test]
+    fn l4_mixed_hours_boundary_decision_preserved() {
+        with_profiles(
+            concat!(
+                module_path!(),
+                "::l4_mixed_hours_boundary_decision_preserved"
+            ),
+            || {
+                for hours in [[23, 23, 0, 0], [24, 23, 0, 0]] {
+                    let (mut test, _) = street();
+                    let sim = &mut test.g;
+                    let home = place(sim, ZoneKind::Residential, 240.0);
+                    let firm = place(sim, ZoneKind::Commercial, 320.0);
+                    add_souls_to_empty_buildings(sim);
+                    let Some(SoulID::GoodsCompany(company)) =
+                        sim.read::<BuildingInfos>().owner(firm)
+                    else {
+                        panic!("expected an active firm");
+                    };
+                    let mut residents: Vec<_> =
+                        super::member_ids(&sim.read::<BuildingInfos>(), home).collect();
+                    while residents.len() < hours.len() {
+                        residents.push(spawn_human(sim, home).unwrap());
+                    }
+                    assert_eq!(residents.len(), hours.len());
+                    sim.world.companies[company]
+                        .workers
+                        .0
+                        .clone_from(&residents);
+                    for (&id, hours) in residents.iter().zip(hours) {
+                        sim.world.edit_human(id, |human| {
+                            for _ in 0..hours {
+                                human.household.earn_education_hour();
+                            }
+                        });
+                    }
+                    let legacy = LegacyEducation::from_snapshot(sim);
+                    for (&id, hours) in residents.iter().zip(hours) {
+                        sim.write::<Demography>()
+                            .lives
+                            .insert(id, life(legacy.level(id, hours), 0));
+                        // Legacy hours become independent of the migrated education.
+                        sim.world.edit_human(id, |human| {
+                            for _ in 0..24 {
+                                human.household.earn_education_hour();
+                            }
+                        });
+                    }
+                    let legacy_educated = hours.into_iter().filter(|&hours| hours >= 24).count();
+                    let expected = super::Requirement::percent(
+                        "Education",
+                        legacy_educated,
+                        residents.len(),
+                        25,
+                    );
+                    for id in [home, firm] {
+                        let requirements = fixture_requirements(sim, id, 4);
+                        assert_eq!(
+                            *requirements.iter().find(|r| r.name == "Education").unwrap(),
+                            expected
+                        );
+                    }
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn migration_assumes_stock_limits() {
+        const { assert!(super::MAX_HOUSING_LEVEL < 4 && super::MAX_FIRM_LEVEL < 4) };
+    }
+
+    #[test]
+    fn stock_config_education_affects_tiers_not_levelups() {
+        with_profiles(
+            concat!(
+                module_path!(),
+                "::stock_config_education_affects_tiers_not_levelups"
+            ),
+            || {
+                let (mut test, _) = street();
+                let sim = &mut test.g;
+                let home = place(sim, ZoneKind::Residential, 240.0);
+                let resident = spawn_human(sim, home).unwrap();
+                let stock = super::requirements(sim, home).unwrap().requirements;
+                sim.write::<Demography>()
+                    .lives
+                    .insert(resident, life(EduLevel::Secondary, 0));
+                let tier = natural_tier(sim.read::<Demography>().lives[&resident].edu);
+                assert_eq!(tier, JobTier::Skilled);
+                assert_eq!(super::requirements(sim, home).unwrap().requirements, stock);
+                assert!(stock.iter().all(|r| r.name != "Education"));
+                assert!(fixture_requirements(sim, home, 4)
+                    .iter()
+                    .any(|r| r.name == "Education" && r.met));
+            },
+        );
+    }
+
+    #[test]
+    fn development_employment_excludes_retired_residents() {
+        with_profiles(
+            concat!(
+                module_path!(),
+                "::development_employment_excludes_retired_residents"
+            ),
+            || {
+                let (mut test, _) = street();
+                let sim = &mut test.g;
+                let home = place(sim, ZoneKind::Residential, 240.0);
+                let firm = place(sim, ZoneKind::Commercial, 320.0);
+                add_souls_to_empty_buildings(sim);
+                let eligible = spawn_human(sim, home).unwrap();
+                let retired = spawn_human(sim, home).unwrap();
+                let mut work = Work::new(firm, WorkKind::Worker, 0.0);
+                work.employer =
+                    sim.read::<BuildingInfos>()
+                        .owner(firm)
+                        .and_then(|owner| match owner {
+                            SoulID::GoodsCompany(company) => Some(company),
+                            _ => None,
+                        });
+                assert!(work.employer.is_some());
+                sim.world
+                    .edit_human(eligible, |human| human.work = Some(work));
+                sim.write::<Demography>().lives.extend([
+                    (eligible, life(EduLevel::Primary, RETIRE_PENDING)),
+                    (retired, life(EduLevel::Primary, RETIRED)),
+                ]);
+                let assert_employment = |workforce| {
+                    let requirements = fixture_requirements(sim, home, 2);
+                    assert_eq!(
+                        *requirements
+                            .iter()
+                            .find(|r| r.name == "Employment")
+                            .unwrap(),
+                        super::Requirement::percent("Employment", 1, workforce, 70)
+                    );
+                };
+                let population = super::member_ids(&sim.read::<BuildingInfos>(), home).count();
+                assert_employment(population - 1);
+                sim.write::<Demography>().lives.clear();
+                assert_employment(population);
+            },
+        );
     }
 
     #[test]
@@ -1545,6 +1736,7 @@ mod tests {
                             infos: &infos,
                             residences: &homes,
                             world: sim.world(),
+                            demography: &sim.read::<Demography>(),
                             coverage: &sim.read::<CoverageGrid>(),
                             environment: &sim.read::<EnvGrid>(),
                         };
@@ -1705,8 +1897,25 @@ mod tests {
                 for hour in 13..=35 {
                     run_hour(sim, hour, true);
                 }
-                assert_eq!(sim.get(resident).unwrap().household.education_hours(), 23);
+                let mut demography = sim.write::<Demography>();
+                for &home in &homes {
+                    for id in super::member_ids(&sim.read::<BuildingInfos>(), home) {
+                        let mut learner = life(EduLevel::Primary, 0);
+                        learner.adult_edu_days = ADULT_SEC_DAYS - 1;
+                        demography.lives.insert(id, learner);
+                    }
+                }
+                assert_eq!(sim.get(resident).unwrap().household.education_hours(), 0);
+                assert_eq!(demography.lives[&resident].edu, EduLevel::Primary);
                 assert_eq!(sim.growable_summary(pure).unwrap().level, 3);
+                for &home in &homes {
+                    let covered = education_access(sim, home, EduTier::Secondary).covered;
+                    for id in super::member_ids(&sim.read::<BuildingInfos>(), home) {
+                        adult_daily(demography.lives.get_mut(&id).unwrap(), covered);
+                    }
+                }
+                assert_eq!(demography.lives[&resident].edu, EduLevel::Secondary);
+                drop(demography);
                 for hour in 36..=48 {
                     run_hour(sim, hour, true);
                 }
@@ -1926,6 +2135,7 @@ mod tests {
                         infos: &sim.read::<BuildingInfos>(),
                         residences: &sim.read::<super::Residences>(),
                         world: sim.world(),
+                        demography: &sim.read::<Demography>(),
                         coverage: &sim.read::<CoverageGrid>(),
                         environment: &sim.read::<EnvGrid>(),
                     };
@@ -1993,6 +2203,7 @@ mod tests {
                         infos: &sim.read::<BuildingInfos>(),
                         residences: &sim.read::<super::Residences>(),
                         world: sim.world(),
+                        demography: &sim.read::<Demography>(),
                         coverage: &sim.read::<CoverageGrid>(),
                         environment: &sim.read::<EnvGrid>(),
                     };
