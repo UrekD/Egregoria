@@ -1106,6 +1106,9 @@ impl Map {
         }
         let original = building.clone();
         building.kind = BuildingKind::SiteRemnant;
+        if let Some(disconnected) = &mut self.disconnected_homes {
+            disconnected.remove(&id);
+        }
         self.fire_cohorts.remove(&crate::souls::events::cohort_key(id));
         self.water_services.building_removed(&self.environment, id);
         self.electricity.remove_object(id);

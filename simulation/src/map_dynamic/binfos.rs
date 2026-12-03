@@ -261,6 +261,7 @@ impl BuildingInfos {
     pub fn remove(&mut self, building: BuildingID) -> Option<BuildingInfo> {
         let info = self.assignment.remove(building)?;
         self.business_addresses.remove(&building);
+        self.spatial_homes.remove(building);
         self.mark_vacancy_changed(building);
         if let Some(owner) = info.owner {
             if self.owners.get(&owner) == Some(&building) {
@@ -431,7 +432,7 @@ impl BuildingInfos {
         self.home_index_progress == HomeIndexProgress::Ready
     }
 
-    /// Returns whether the index is current enough to rule out vacancies.
+    /// Returns whether initial indexing and all queued refreshes are complete.
     /// Indexing and pending changes each cost one inspection per visited home.
     pub(crate) fn prepare_vacant_home_search(
         &mut self,
@@ -539,18 +540,38 @@ impl BuildingInfos {
                 _ => HomeIndexProgress::Ready,
             };
             let home_changes = reader.set_entries(MIN_SLOT_KEY_BYTES, slot_key)?;
-            let disconnected = reader.set_entries(MIN_SLOT_KEY_BYTES, slot_key)?;
+            let disconnected = reader.set_entries(MIN_SLOT_KEY_BYTES, slot_key::<BuildingID>)?;
+            if disconnected.iter().any(|&id| {
+                map.get(id)
+                    .is_none_or(|building| !building.has_residential_use())
+            }) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid disconnected home",
+                ));
+            }
             let continuation = if reader.remaining() > 0 {
                 let cursor = reader.option(slot_key)?;
                 let pending_cells = reader.map_entries(MIN_SLOT_KEY_BYTES + 2, |reader| {
-                    let id = slot_key(reader)?;
+                    let id = slot_key::<BuildingID>(reader)?;
                     if !home_changes.contains(&id) && !disconnected.contains(&id) {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "vacancy cell without a pending change",
                         ));
                     }
-                    Ok((id, (reader.i32()?, reader.i32()?)))
+                    let cell = (reader.i32()?, reader.i32()?);
+                    let expected = map
+                        .get(id)
+                        .filter(|building| building.has_residential_use())
+                        .map(|building| home_search_cell(building.door_pos.xy()));
+                    if expected != Some(cell) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid pending vacancy cell",
+                        ));
+                    }
+                    Ok((id, cell))
                 })?;
                 Some((cursor, pending_cells))
             } else {
@@ -607,10 +628,26 @@ impl BuildingInfos {
             .then(|| building.door_pos.xy())
     }
 
-    /// Each lookup covers a column of indexed cells. Only a current index
-    /// can answer whether the area has no vacancies.
+    /// Each lookup covers a column of indexed cells. An absence check also
+    /// needs a completed initial scan and no nearby pending changes.
     pub(crate) fn has_vacant_home_near(&self, pos: Vec2) -> bool {
         has_home_cell_near(&self.spatial_homes.homes_by_cell, pos)
+    }
+
+    pub(crate) fn has_pending_home_near(&self, map: &Map, pos: Vec2) -> bool {
+        if !pos.is_finite() {
+            return false;
+        }
+        let (x, y) = home_search_cell(pos);
+        self.home_changes
+            .iter()
+            .chain(map.disconnected_homes.iter().flatten())
+            .filter_map(|&id| map.get(id))
+            .filter(|building| building.has_residential_use())
+            .any(|building| {
+                let (home_x, home_y) = home_search_cell(building.door_pos.xy());
+                x.abs_diff(home_x).max(y.abs_diff(home_y)) <= PLACEMENT_RING_MAX as u32
+            })
     }
 
     /// Rank eligible homes in the inspected part of the bounded ring, with ID
@@ -728,11 +765,96 @@ fn home_is_open(building: &Building, residences: &Residences) -> bool {
 #[cfg(test)]
 mod placement_tests {
     use super::*;
-    use geom::vec2;
+    use crate::souls::demography::{demography_update, Demography};
+    use crate::souls::demolition::{ruin_site, SiteRemnantCause};
+    use crate::tests::TestCtx;
+    use crate::{SaveLoadError, Simulation, SnapshotRevision};
+    use common::saveload::SlotId;
+    use geom::{vec2, vec3};
     use slotmapd::KeyData;
 
     fn building_id(index: u32) -> BuildingID {
         BuildingID::from(KeyData::from_ffi(1_u64 << 32 | u64::from(index)))
+    }
+
+    fn vacancy_slot_city() -> (TestCtx, BuildingID) {
+        let mut ctx = TestCtx::new();
+        ctx.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(440.0, 100.0, 0.0)]);
+        let home = ctx.build_house_near(vec2(250.0, 130.0));
+        ctx.g.write::<Demography>().start_at(0);
+        demography_update(&mut ctx.g);
+        (ctx, home)
+    }
+
+    fn roundtrip_vacancy_slot(sim: &Simulation, name: &str) -> Result<Simulation, SaveLoadError> {
+        let root = std::env::temp_dir().join(format!("egr-{name}-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let slot = SlotId::new(name).unwrap();
+        sim.save_to_slot(&root, &slot, SnapshotRevision::new(1))
+            .unwrap();
+        let loaded = Simulation::load_from_slot(&root, &slot);
+        std::fs::remove_dir_all(&root).unwrap();
+        loaded
+    }
+
+    #[test]
+    fn p10_followup2_slot_refuses_missing_disconnected_home() {
+        let (ctx, _) = vacancy_slot_city();
+        let missing = building_id(10_000);
+        assert!(ctx.g.map().get(missing).is_none());
+        ctx.g
+            .map_mut()
+            .disconnected_homes
+            .as_mut()
+            .unwrap()
+            .insert(missing);
+        let result = roundtrip_vacancy_slot(&ctx.g, "p10-missing-frontage-home");
+        assert!(
+            matches!(result, Err(SaveLoadError::Corrupt { reason, .. })
+                if reason.contains("invalid disconnected home")),
+            "slot accepted a missing home in the frontage queue"
+        );
+    }
+
+    #[test]
+    fn p10_followup2_slot_refuses_pending_cell_away_from_home() {
+        let (ctx, home) = vacancy_slot_city();
+        let cell = home_search_cell(ctx.g.map().get(home).unwrap().door_pos.xy());
+        {
+            let mut infos = ctx.g.write::<BuildingInfos>();
+            assert_eq!(infos.spatial_homes.home_cells.get(&home), Some(&cell));
+            infos.spatial_homes.remove(home);
+            infos
+                .spatial_homes
+                .insert_in_cell(home, (cell.0 + PLACEMENT_RING_MAX + 1, cell.1));
+        }
+        ctx.g
+            .map_mut()
+            .disconnected_homes
+            .as_mut()
+            .unwrap()
+            .insert(home);
+        let result = roundtrip_vacancy_slot(&ctx.g, "p10-misplaced-pending-cell");
+        assert!(
+            matches!(result, Err(SaveLoadError::Corrupt { reason, .. })
+                if reason.contains("invalid pending vacancy cell")),
+            "slot accepted a pending cell away from its home's door"
+        );
+    }
+
+    #[test]
+    fn p10_followup2_slot_roundtrips_home_closed_while_frontage_is_pending() {
+        let (mut ctx, home) = vacancy_slot_city();
+        let road = ctx.g.map().get(home).unwrap().connected_road.unwrap();
+        ctx.g.map_mut().remove_road(road).unwrap();
+        assert!(ctx.g.map().disconnected_homes.as_ref().unwrap().contains(&home));
+        ruin_site(&mut ctx.g, home, SiteRemnantCause::Decline).unwrap();
+
+        let mut resumed = roundtrip_vacancy_slot(&ctx.g, "p10-closed-frontage-home").unwrap();
+        assert_eq!(resumed.hashes(), ctx.g.hashes());
+        demography_update(&mut ctx.g);
+        demography_update(&mut resumed);
+        assert_eq!(resumed.hashes(), ctx.g.hashes());
     }
 
     #[test]

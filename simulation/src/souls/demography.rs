@@ -870,15 +870,17 @@ fn advance_slices(sim: &mut Simulation, target: u64, inspect_budget: &mut Vacanc
                             // With no indexed home nearby, spend the full allowance
                             // confirming expiry instead of reserving a search there.
                             let can_search = infos.has_vacant_home_near(pos);
-                            let ready = inspect_budget.prepare(
+                            let queues_drained = inspect_budget.prepare(
                                 &mut infos,
                                 &mut map,
                                 &residences,
                                 can_search,
                             );
-                            if !ready || infos.has_vacant_home_near(pos) {
-                                // Keep Events open while the index catches up
-                                // or placement can still use a vacancy.
+                            if !infos.home_search_initialized()
+                                || infos.has_vacant_home_near(pos)
+                                || (!queues_drained && infos.has_pending_home_near(&map, pos))
+                            {
+                                // Keep Events open until the index can rule out a local vacancy.
                                 return;
                             }
                         }
@@ -2181,6 +2183,86 @@ mod life_course_tests {
             assert_eq!(sim.read::<Demography>().slice, expires + 2);
         }
         assert!(search_in_progress);
+        assert_eq!(resumed.hashes(), ctx.g.hashes());
+    }
+
+    #[test]
+    fn p10_followup2_expiry_progresses_during_sustained_distant_edits() {
+        let mut ctx = TestCtx::new();
+        ctx.g = Simulation::new_with_options(SimulationOptions {
+            terrain_size: crate::NewGameOptions::MIN_TERRAIN_CHUNKS,
+            preset: crate::MapPreset::Flat,
+            persons_per_agent: 16,
+            save_replay: false,
+            ..SimulationOptions::LEGACY
+        });
+        ctx.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(900.0, 100.0, 0.0)]);
+        let road = ctx.g.map().roads().keys().next().unwrap();
+        let origin = ctx.build_house_near(vec2(150.0, 125.0));
+        set_capacity(&ctx.g, origin, 0);
+        let cap = placement_inspect_budget(&ctx.g);
+        assert_eq!(cap, 16);
+        ctx.build_roads(&[vec3(100.0, 1700.0, 0.0), vec3(900.0, 1700.0, 0.0)]);
+        let edit_road = ctx.g.map().roads().keys().find(|&id| id != road).unwrap();
+        let edited = dense_homes(&ctx, edit_road, vec2(150.0, 1750.0), cap * 2 + 1);
+        for &home in &edited {
+            set_capacity(&ctx.g, home, 1);
+        }
+        activate(&ctx.g);
+        for _ in 0..(edited.len() + 1).div_ceil(cap) {
+            demography_update(&mut ctx.g);
+        }
+        let pos = ctx.g.map().get(origin).unwrap().door_pos.xy();
+        {
+            let infos = ctx.g.read::<BuildingInfos>();
+            assert!(infos.home_search_initialized());
+            assert!(!infos.has_vacant_home_near(pos));
+        }
+
+        let expires = expiry_slice(0, EMIGRATE_DAYS);
+        let cohort = waiting_graduate(&ctx.g, origin, expires);
+        let lead = 2 * DEMOGRAPHY_RUN_TICKS;
+        ctx.g.write::<Demography>().slice = expires - 1;
+        ctx.g.write::<GameTime>().tick = Tick(crate::INITIAL_TICK + expires * TICKS_PER_SLICE - lead);
+        let edit_and_update = |sim: &mut Simulation, update: u64| {
+            let start = (update % 2) as usize * cap;
+            let capacity = u32::from(update / 2 % 2 != 0);
+            for &home in &edited[start..start + cap] {
+                set_capacity(sim, home, capacity);
+            }
+            if update == 0 {
+                set_capacity(sim, edited[cap * 2], 0);
+            }
+            sim.write::<BuildingInfos>().vacancy_refresh_inspections = 0;
+            demography_update(sim);
+            assert!(sim.read::<BuildingInfos>().vacancy_refresh_inspections <= cap);
+            sim.write::<GameTime>().tick.0 += 1;
+        };
+
+        edit_and_update(&mut ctx.g, 0);
+        let mut resumed = roundtrip_slot(&ctx.g, "p10-distant-edits-expiry").unwrap();
+        assert_eq!(resumed.hashes(), ctx.g.hashes());
+        // Give the due cohort two scheduled advances while edits continue.
+        let deadline = lead + DEMOGRAPHY_RUN_TICKS;
+        for update in 1..=deadline {
+            edit_and_update(&mut ctx.g, update);
+            edit_and_update(&mut resumed, update);
+        }
+        for sim in [&ctx.g, &resumed] {
+            let demography = sim.read::<Demography>();
+            assert!(
+                !demography.cohorts.contains_key(&cohort),
+                "distant edits deferred emigration beyond two scheduled advances"
+            );
+            assert_eq!(demography.ledger.days[&life_day(expires)].emigrated, 1);
+        }
+        assert_eq!(resumed.hashes(), ctx.g.hashes());
+
+        for update in deadline + 1..=lead + TICKS_PER_SLICE {
+            edit_and_update(&mut ctx.g, update);
+            edit_and_update(&mut resumed, update);
+        }
+        assert_eq!(ctx.g.read::<Demography>().slice, expires + 2);
         assert_eq!(resumed.hashes(), ctx.g.hashes());
     }
 
