@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 
 use common::saveload::{WireDecode, WireError, WireReader};
 use geom::{Shape, Vec2, AABB, OBB};
@@ -17,7 +18,6 @@ pub const MAX_DISTRICT_NAME_BYTES: usize = 64;
 const MAX_DISTRICT_NAME_CHARS: usize = 32;
 pub const PALETTE_LEN: u8 = 16;
 pub const MAX_TAX_DELTA: i16 = MAX_TAX_RATE_PERMILLE as i16;
-pub const REMOVE_CELLS_PER_TICK: usize = 512;
 pub const MAX_DISTRICT_PAINT_CELLS: usize = 2500;
 const PAINT_PRICE: Money = Money::new_bucks(1);
 const CREATE_FLAT: Money = Money::new_bucks(100);
@@ -26,6 +26,11 @@ const POLICY_FLAT: Money = Money::new_bucks(25);
 const REMOVE_FLAT: Money = Money::new_bucks(50);
 
 pub type DCell = (i32, i32);
+
+#[cfg(test)]
+thread_local! {
+    static PAINT_RASTER_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct DistrictID(pub u32);
@@ -74,8 +79,11 @@ pub struct Districts {
     pub cells: BTreeMap<DCell, DistrictID>,
     #[serde(skip)]
     pub cells_by_district: BTreeMap<DistrictID, BTreeSet<DCell>>,
+    // Only populated districts compete for the cell budget.
     #[serde(skip)]
     pub(crate) removing: BTreeSet<DistrictID>,
+    #[serde(skip)]
+    pub(crate) empty_removing: BTreeSet<DistrictID>,
     #[serde(skip)]
     pub revision: u64,
     #[serde(skip)]
@@ -166,7 +174,11 @@ impl PreparedDistrictEdit {
             }
             Self::Remove(id) => {
                 districts.defs.get_mut(&id).unwrap().state = DistrictState::Removing;
-                districts.removing.insert(id);
+                if districts.cells_by_district.contains_key(&id) {
+                    districts.removing.insert(id);
+                } else {
+                    districts.empty_removing.insert(id);
+                }
             }
         }
         districts.bump_revision();
@@ -303,6 +315,8 @@ impl Districts {
 
         let (min_x, min_y) = district_cell(bbox.ll);
         let (max_x, max_y) = district_cell(bbox.ur);
+        #[cfg(test)]
+        PAINT_RASTER_PASSES.with(|passes| passes.set(passes.get() + 1));
         let cells: Vec<_> = (min_x..=max_x)
             .flat_map(|x| (min_y..=max_y).map(move |y| (x, y)))
             .filter(|&(x, y)| {
@@ -329,8 +343,13 @@ impl Districts {
                 continue;
             }
             match current {
-                Some(id) if self.defs[&id].state == DistrictState::Removing => freed += 1,
-                Some(_) => replaced += 1,
+                Some(id) => {
+                    let district = self.defs.get(&id).ok_or(Rejection::UnknownDistrict)?;
+                    match district.state {
+                        DistrictState::Active => replaced += 1,
+                        DistrictState::Removing => freed += 1,
+                    }
+                }
                 None => selected_new += 1,
             }
         }
@@ -353,6 +372,9 @@ impl Districts {
             indexed.remove(&cell);
             if indexed.is_empty() {
                 self.cells_by_district.remove(&id);
+                if self.removing.remove(&id) {
+                    self.empty_removing.insert(id);
+                }
             }
         }
     }
@@ -362,9 +384,18 @@ impl Districts {
         for (&cell, &id) in &self.cells {
             self.cells_by_district.entry(id).or_default().insert(cell);
         }
-        self.removing = self.defs.iter().filter_map(|(&id, district)| {
-            (district.state == DistrictState::Removing).then_some(id)
-        }).collect();
+        (self.empty_removing, self.removing) = self
+            .defs
+            .iter()
+            .filter_map(|(&id, district)| (district.state == DistrictState::Removing).then_some(id))
+            .partition(|id| !self.cells_by_district.contains_key(id));
+    }
+
+    pub(crate) fn restore(&mut self, map: &Map) -> io::Result<()> {
+        self.validate(map)
+            .map_err(|reason| io::Error::new(io::ErrorKind::InvalidData, reason))?;
+        self.rebuild_indexes();
+        Ok(())
     }
 
     pub(crate) fn validate(&self, map: &Map) -> Result<(), String> {
@@ -409,26 +440,46 @@ fn authorize_district_cell(map: &Map, bounds: AABB, cell: DCell) -> Result<(), R
         .map_err(|_| Rejection::DistrictCellUnowned(cell))
 }
 
+/// Maximum painted cells cleared by one simulation tick.
+pub fn district_removal_cell_budget(map: &Map) -> usize {
+    let extent = map.environment().bounds().size() / DISTRICT_CELL_M;
+    let cells = extent.x as usize * extent.y as usize;
+    // Keep the original 512 cells/tick pace on the 256 × 256 district grid of
+    // a 16-chunk-wide map, allowing any full grid to clear within 128 ticks.
+    cells.div_ceil(128).max(1)
+}
+
 pub fn districts_removal_update(sim: &mut Simulation) {
     if {
         let districts = sim.read::<Districts>();
-        districts.removing.is_empty() && districts.removed_last_tick == 0
+        districts.removing.is_empty()
+            && districts.empty_removing.is_empty()
+            && districts.removed_last_tick == 0
     } {
         return;
     }
+    let budget = district_removal_cell_budget(&sim.map());
     let mut districts = sim.write::<Districts>();
+    // Any already-empty district finishes on this tick, regardless of the cell queue.
+    for id in std::mem::take(&mut districts.empty_removing) {
+        districts.defs.remove(&id);
+        districts.bump_revision();
+    }
+
     let mut removed = 0;
-    // An empty definition also consumes one unit, bounding frames with only empty districts.
-    for _ in 0..REMOVE_CELLS_PER_TICK {
+    for _ in 0..budget {
         let Some(&id) = districts.removing.first() else {
             break;
         };
-        if let Some(cells) = districts.cells_by_district.get_mut(&id) {
-            let cell = cells.pop_first().expect("nonempty district cell index");
-            districts.cells.remove(&cell);
-            removed += 1;
-        }
-        if districts.cells_by_district.get(&id).is_none_or(BTreeSet::is_empty) {
+        let cells = districts
+            .cells_by_district
+            .get_mut(&id)
+            .expect("queued district cell index");
+        let cell = cells.pop_first().expect("nonempty district cell index");
+        let finished = cells.is_empty();
+        districts.cells.remove(&cell);
+        removed += 1;
+        if finished {
             districts.cells_by_district.remove(&id);
             districts.removing.remove(&id);
             districts.defs.remove(&id);
@@ -452,7 +503,7 @@ pub(crate) const MIN_DISTRICT_CELL_ENTRY_BYTES: usize = 3;
 
 impl WireDecode for Districts {
     fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        let mut districts = Self {
+        Ok(Self {
             next_id: r.u32()?,
             defs: r.map_entries(MIN_DISTRICT_ENTRY_BYTES, |r| {
                 let id = DistrictID(r.u32()?);
@@ -475,18 +526,20 @@ impl WireDecode for Districts {
                 Ok(((r.i32()?, r.i32()?), DistrictID(r.u32()?)))
             })?,
             ..Self::default()
-        };
-        districts.rebuild_indexes();
-        Ok(districts)
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::economy::{BudgetCategory, Government};
     use crate::map::{LandMode, OwnedTileRect};
     use crate::tests::TestCtx;
-    use crate::{MapPreset, NewGameOptions};
+    use crate::world_command::PrepareBudget;
+    use crate::{
+        MapPreset, NewGameOptions, SaveLoadError, SimulationOptions, SnapshotRevision, WorldCommand,
+    };
     use geom::vec2;
 
     fn district() -> District {
@@ -512,6 +565,91 @@ mod tests {
     fn paint_at(cell: DCell) -> OBB {
         let center = (Vec2::new(cell.0 as f32, cell.1 as f32) + Vec2::splat(0.5)) * DISTRICT_CELL_M;
         OBB::new(center, Vec2::X, DISTRICT_CELL_M, DISTRICT_CELL_M)
+    }
+
+    fn assert_slot_rejects_districts(sim: &Simulation, expected: &str) {
+        let bytes = sim
+            .encode_slot(SnapshotRevision::new(1))
+            .unwrap()
+            .into_snapshot_bytes();
+        match Simulation::load_compressed_snapshot(&bytes, usize::MAX) {
+            Err(SaveLoadError::Corrupt { reason, .. }) => {
+                assert!(reason.contains(expected), "{reason}");
+            }
+            Err(error) => panic!("expected invalid district save data, got {error}"),
+            Ok(_) => panic!("slot accepted invalid district save data: {expected}"),
+        }
+    }
+
+    #[test]
+    fn district_restore_rejects_cell_with_missing_definition() {
+        let sim = TestCtx::new().g;
+        sim.write::<Districts>().cells.insert((1, 1), DistrictID(0));
+        assert_slot_rejects_districts(&sim, "names a missing district");
+    }
+
+    #[test]
+    fn district_restore_rejects_out_of_range_policy() {
+        let sim = TestCtx::new().g;
+        let mut def = district();
+        def.policy.tax_delta_permille[0] = MAX_TAX_DELTA + 1;
+        {
+            let mut districts = sim.write::<Districts>();
+            districts.next_id = 1;
+            districts.defs.insert(DistrictID(0), def);
+            districts.cells.insert((1, 1), DistrictID(0));
+        }
+        assert_slot_rejects_districts(&sim, "DistrictPolicyOutOfRange");
+    }
+
+    #[test]
+    fn district_restore_rejects_unowned_cell() {
+        let sim = tiled_sim();
+        {
+            let mut districts = sim.write::<Districts>();
+            districts.next_id = 1;
+            districts.defs.insert(DistrictID(0), district());
+            districts.cells.insert((1, 1), DistrictID(0));
+        }
+        assert_slot_rejects_districts(&sim, "DistrictCellUnowned((1, 1))");
+    }
+
+    #[test]
+    fn district_quote_rejects_cell_with_missing_definition() {
+        let sim = TestCtx::new().g;
+        sim.write::<Districts>().cells.insert((1, 1), DistrictID(0));
+        let unpaint = WorldCommand::DistrictPaint {
+            area: paint_at((1, 1)),
+            district: None,
+        };
+        assert_eq!(
+            Government::quote_district_edit(&unpaint, &sim),
+            Err(Rejection::UnknownDistrict)
+        );
+    }
+
+    #[test]
+    fn district_apply_rasterizes_once() {
+        let mut sim = TestCtx::new().g;
+        let id = DistrictID(0);
+        {
+            let mut districts = sim.write::<Districts>();
+            districts.next_id = 1;
+            districts.defs.insert(id, district());
+        }
+        let paint = WorldCommand::DistrictPaint {
+            area: paint_at((1, 1)),
+            district: Some(id),
+        };
+        let mut budget = PrepareBudget::for_preview(0);
+        PAINT_RASTER_PASSES.with(|passes| passes.set(0));
+
+        assert_eq!(
+            paint.apply_in_batch(&mut sim, BudgetCategory::Construction, &mut budget),
+            None
+        );
+        assert_eq!(sim.read::<Districts>().cells.get(&(1, 1)), Some(&id));
+        assert_eq!(PAINT_RASTER_PASSES.with(std::cell::Cell::get), 1);
     }
 
     #[test]
@@ -572,10 +710,18 @@ mod tests {
 
     #[test]
     fn remove_is_amortized_by_cells_per_tick() {
-        let mut sim = TestCtx::new().g;
+        crate::tests::init_test_simulation();
+        let mut sim = Simulation::new_game(&NewGameOptions {
+            preset: MapPreset::Flat,
+            terrain_chunks: NewGameOptions::MIN_TERRAIN_CHUNKS,
+            ..NewGameOptions::default()
+        })
+        .unwrap();
         let id = DistrictID(0);
+        let budget = district_removal_cell_budget(&sim.map());
         let count = MAX_DISTRICT_PAINT_CELLS + 1;
-        let cells = (0..count as i32).map(|x| (x, 0));
+        let height = (sim.map().environment().bounds().size().y / DISTRICT_CELL_M) as usize;
+        let cells = (0..count).map(|index| ((index / height) as i32, (index % height) as i32));
         {
             let mut districts = sim.write::<Districts>();
             districts.defs.insert(id, district());
@@ -590,13 +736,27 @@ mod tests {
         let mut remaining = count;
         while remaining != 0 {
             districts_removal_update(&mut sim);
-            let removed = remaining.min(REMOVE_CELLS_PER_TICK);
+            let removed = remaining.min(budget);
             remaining -= removed;
             let districts = sim.read::<Districts>();
             assert_eq!(districts.cells.len(), remaining);
             assert_eq!(districts.removed_last_tick, removed);
             assert_eq!(districts.defs.contains_key(&id), remaining != 0);
         }
+    }
+
+    #[test]
+    fn district_removal_budget_scales_with_map_area() {
+        let small = TestCtx::new().g;
+        let large = Simulation::new_with_options(SimulationOptions {
+            terrain_size: 2,
+            save_replay: false,
+            ..SimulationOptions::LEGACY
+        });
+        assert_eq!(
+            district_removal_cell_budget(&large.map()),
+            4 * district_removal_cell_budget(&small.map())
+        );
     }
 
     #[test]

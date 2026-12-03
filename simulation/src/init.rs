@@ -382,7 +382,11 @@ fn register_systems_and_resources() {
     );
     register_optional_wire_resource::<crate::souls::demography::Demography>("demography");
     register_optional_wire_resource::<crate::economy::jobtiers::JobTiers>("job_tiers");
-    register_optional_wire_resource::<crate::map::districts::Districts>("districts");
+    // Both the map and its land ownership have been restored before this entry.
+    register_optional_wire_resource_with_restore::<crate::map::districts::Districts>(
+        "districts",
+        |sim, districts| districts.restore(&sim.map()),
+    );
     register_optional_wire_resource::<crate::economy::goals::Goals>("goals");
     register_optional_wire_resource::<crate::economy::income::DemandP10>("demand_p10");
     register_optional_wire_resource::<crate::economy::goals::CityStatsP10>("citystats_p10");
@@ -950,6 +954,15 @@ fn register_optional_resource<T: 'static + Default + Send + Sync + Serialize + D
 fn register_optional_wire_resource<T: 'static + Default + Send + Sync + Serialize + WireDecode>(
     name: &'static str,
 ) {
+    register_optional_wire_resource_with_restore::<T>(name, |_, _| Ok(()));
+}
+
+fn register_optional_wire_resource_with_restore<
+    T: 'static + Default + Send + Sync + Serialize + WireDecode,
+>(
+    name: &'static str,
+    restore: fn(&Simulation, &mut T) -> io::Result<()>,
+) {
     register_resource_noserialize::<T>();
     unsafe {
         SAVELOAD_FUNCS.push(SaveLoadFunc {
@@ -957,8 +970,10 @@ fn register_optional_wire_resource<T: 'static + Default + Send + Sync + Serializ
             optional: true,
             hash_default: Some(Bincode::encode(&T::default()).unwrap()),
             save: Box::new(|sim, output| Bincode::encode_writer(&*sim.read::<T>(), output)),
-            load: Box::new(|sim, data| {
-                sim.resources.insert(WireReader::decode::<T>(data)?);
+            load: Box::new(move |sim, data| {
+                let mut resource = WireReader::decode::<T>(data)?;
+                restore(sim, &mut resource)?;
+                sim.resources.insert(resource);
                 Ok(())
             }),
         });

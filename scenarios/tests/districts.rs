@@ -1,7 +1,7 @@
 use geom::Vec2;
 use simulation::map::districts::{
-    District, DistrictID, DistrictState, Districts, Policy, DISTRICT_CELL_M,
-    MAX_DISTRICT_PAINT_CELLS, REMOVE_CELLS_PER_TICK,
+    district_removal_cell_budget, District, DistrictID, DistrictState, Districts, Policy,
+    DISTRICT_CELL_M, MAX_DISTRICT_PAINT_CELLS,
 };
 use simulation::{MapPreset, NewGameOptions, Simulation, SnapshotRevision};
 
@@ -25,23 +25,25 @@ fn district_removal_resumes_after_reload_mid_cleanup() {
     .unwrap();
     let id = DistrictID(0);
     let other = DistrictID(1);
+    let empty = DistrictID(2);
     let policy = Policy {
         tax_delta_permille: [30, 0, 0, 0],
         ..Policy::default()
     };
     let extent = sim.map().environment().bounds().size() / DISTRICT_CELL_M;
     let height = extent.y as usize;
+    let budget = district_removal_cell_budget(&sim.map());
     let primary_cells = MAX_DISTRICT_PAINT_CELLS + 1;
-    let other_cells = REMOVE_CELLS_PER_TICK / 2;
+    let other_cells = budget / 2;
     let count = primary_cells + other_cells;
     assert!(extent.x as usize * height >= count);
     {
         // Seed the slot through the saved representation while edits are staged.
         let mut districts: Districts = serde_json::from_value(serde_json::json!({
-            "next_id": 2, "defs": {}, "cells": {}
+            "next_id": 3, "defs": {}, "cells": {}
         }))
         .unwrap();
-        for (id, name) in [(id, "Riverside"), (other, "Market")] {
+        for (id, name) in [(id, "Riverside"), (other, "Market"), (empty, "Empty")] {
             districts.defs.insert(
                 id,
                 District {
@@ -63,12 +65,17 @@ fn district_removal_resumes_after_reload_mid_cleanup() {
     let mut continuous = reopen(&sim, 1);
     assert_eq!(continuous.hashes(), sim.hashes());
     assert_eq!(continuous.read::<Districts>().cells.len(), count);
+    assert!(continuous.read::<Districts>().defs.contains_key(&empty));
     let mut schedule = Simulation::schedule();
     continuous.tick(&mut schedule, []);
     {
         let districts = continuous.read::<Districts>();
-        assert_eq!(districts.cells.len(), count - REMOVE_CELLS_PER_TICK);
-        assert_eq!(districts.removed_last_tick, REMOVE_CELLS_PER_TICK);
+        assert_eq!(districts.cells.len(), count - budget);
+        assert_eq!(districts.removed_last_tick, budget);
+        assert!(
+            !districts.defs.contains_key(&empty),
+            "empty district must be deleted on the first tick"
+        );
         let (&(x, y), &owner) = districts.cells.first_key_value().unwrap();
         assert_eq!(owner, id);
         assert_eq!(districts.cells_by_district[&other].len(), other_cells);
@@ -80,7 +87,7 @@ fn district_removal_resumes_after_reload_mid_cleanup() {
     let mut resumed = reopen(&continuous, 2);
     assert_eq!(resumed.hashes(), continuous.hashes());
     let mut resumed_schedule = Simulation::schedule();
-    for _ in 1..count.div_ceil(REMOVE_CELLS_PER_TICK) {
+    for _ in 1..count.div_ceil(budget) {
         for (sim, schedule) in [
             (&mut continuous, &mut schedule),
             (&mut resumed, &mut resumed_schedule),
@@ -88,14 +95,8 @@ fn district_removal_resumes_after_reload_mid_cleanup() {
             let before = sim.read::<Districts>().cells.len();
             sim.tick(schedule, []);
             let districts = sim.read::<Districts>();
-            assert_eq!(
-                districts.removed_last_tick,
-                before.min(REMOVE_CELLS_PER_TICK)
-            );
-            assert_eq!(
-                districts.cells.len(),
-                before.saturating_sub(REMOVE_CELLS_PER_TICK)
-            );
+            assert_eq!(districts.removed_last_tick, before.min(budget));
+            assert_eq!(districts.cells.len(), before.saturating_sub(budget));
         }
         assert_eq!(resumed.hashes(), continuous.hashes());
     }
