@@ -2,10 +2,14 @@ use super::super::access::DriveSearch;
 use super::*;
 use std::collections::VecDeque;
 
+// 0xff is reserved by bincode's varint encoding and cannot start a legacy map length.
+const BAY_ROUTE_WORK: &[u8] = b"\xff\x01";
+
 #[derive(Default, Serialize, Deserialize)]
-pub(super) struct RouteWork {
-    #[serde(deserialize_with = "decode_site_work")]
-    pub(super) departures: BTreeMap<BuildingID, DepartureSearch>,
+#[serde(bound(deserialize = "K: Ord + Deserialize<'de>"))]
+pub(super) struct RouteWork<K: Ord = BayKey> {
+    #[serde(deserialize_with = "decode_departures")]
+    pub(super) departures: BTreeMap<K, DepartureSearch>,
     #[serde(deserialize_with = "decode_request_work")]
     pub(super) requests: BTreeMap<RequestKey, ()>,
     attribution: Option<AttributionSearch>,
@@ -38,10 +42,13 @@ impl SearchCleanup {
     }
 }
 
-fn decode_site_work<'de, D: Deserializer<'de>>(
+fn decode_departures<'de, K: Ord + Deserialize<'de>, D: Deserializer<'de>>(
     d: D,
-) -> Result<BTreeMap<BuildingID, DepartureSearch>, D::Error> {
-    decode_unique_map(d, DecodeLimits::current().buildings)
+) -> Result<BTreeMap<K, DepartureSearch>, D::Error> {
+    decode_unique_map(
+        d,
+        DecodeLimits::current().buildings.saturating_mul(MAX_LIST),
+    )
 }
 
 fn decode_request_work<'de, D: Deserializer<'de>>(
@@ -51,6 +58,36 @@ fn decode_request_work<'de, D: Deserializer<'de>>(
 }
 
 impl RouteWork {
+    pub(super) fn encode(&self, output: &mut impl io::Write) -> io::Result<()> {
+        output.write_all(BAY_ROUTE_WORK)?;
+        Bincode::encode_writer(self, output)
+    }
+
+    pub(super) fn decode(
+        bytes: &[u8],
+        depots: &BTreeMap<BuildingID, GarbageDepot>,
+    ) -> io::Result<Self> {
+        if let Some(bytes) = bytes.strip_prefix(BAY_ROUTE_WORK) {
+            return Bincode::decode_bounded(bytes);
+        }
+        let legacy: RouteWork<BuildingID> = Bincode::decode_bounded(bytes)?;
+        // A shared cursor could include rejections from any bay. Keep it
+        // only when the old record identifies its owner unambiguously.
+        let departures = legacy
+            .departures
+            .into_iter()
+            .filter(|(site, _)| depots.get(site).is_none_or(|depot| depot.bays.len() <= 1))
+            .map(|(site, search)| ((site, 0), search))
+            .collect();
+        Ok(Self {
+            departures,
+            requests: legacy.requests,
+            attribution: legacy.attribution,
+            contested_assignments: legacy.contested_assignments,
+            cleanup: legacy.cleanup,
+        })
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.departures.is_empty()
             && self.requests.is_empty()
@@ -71,20 +108,29 @@ impl RouteWork {
         }
     }
 
-    pub(super) fn discard_departure(&mut self, site: BuildingID) {
+    pub(super) fn discard_departure(&mut self, bay: BayKey) {
         if let Some((_, proof)) = self
             .departures
-            .remove(&site)
+            .remove(&bay)
             .and_then(|search| search.pending)
         {
             proof.retire(&mut self.cleanup);
         }
     }
 
+    pub(super) fn restart_attribution(&mut self) {
+        if let Some(mut search) = self.attribution.take() {
+            search.retire_proof(&mut self.cleanup);
+        }
+    }
+
     pub(super) fn validate(&self, fleet: &GarbageFleet, map: &Map) -> bool {
         let revision = fleet.access_changes.revision;
-        self.departures.iter().all(|(site, search)| {
-            fleet.depots.get(site).is_some_and(GarbageDepot::has_access)
+        self.departures.iter().all(|(&(site, bay), search)| {
+            fleet
+                .depots
+                .get(&site)
+                .is_some_and(|depot| usize::from(bay) < depot.bays.len())
                 && search
                     .pending
                     .as_ref()

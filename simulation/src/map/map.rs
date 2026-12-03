@@ -2249,27 +2249,29 @@ impl Map {
         Some(self.commit_special_building(prepared))
     }
 
-    /// Find a replacement frontage next to a disconnected service building.
-    pub(crate) fn service_retrofit_road(
+    /// Rank authorized replacement frontage by distance to a disconnected service building.
+    pub(crate) fn service_retrofit_roads(
         &self,
         site: BuildingID,
         work: &mut usize,
-    ) -> Result<Option<RoadID>, WaterEditError> {
+    ) -> Result<Vec<RoadID>, WaterEditError> {
+        const RADIUS: f32 = 50.0;
         let building = &self.buildings[site];
-        let mut best = None;
-        for kind in self.spatial_map.query_around(building.door_pos.xy(), 50.0, ProjectFilter::ROAD) {
+        let center = building.door_pos.xy();
+        self.spatial_map
+            .reserve_apron_query(AABB::centered(center, Vec2::splat(2.0 * RADIUS)), work)?;
+        let mut roads = Vec::new();
+        for kind in self.spatial_map.query_around(center, RADIUS, ProjectFilter::ROAD) {
             let ProjectKind::Road(id) = kind else { continue };
             let road = &self.roads[id];
             spend_water_work(work, road.points().len() + 1)?;
             if road.is_walking_path() || self.authorize_frontage(id, &building.obb, None).is_err() {
                 continue;
             }
-            let rank = (ordered_float::OrderedFloat(road.points().project_dist2(building.door_pos)), id);
-            if best.is_none_or(|previous| rank < previous) {
-                best = Some(rank);
-            }
+            roads.push((ordered_float::OrderedFloat(road.points().project_dist2(building.door_pos)), id));
         }
-        Ok(best.map(|(_, road)| road))
+        roads.sort_unstable();
+        Ok(roads.into_iter().map(|(_, road)| road).collect())
     }
 
     pub(crate) fn connect_service_frontage(&mut self, site: BuildingID, road: RoadID) {

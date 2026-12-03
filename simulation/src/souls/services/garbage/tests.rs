@@ -43,7 +43,7 @@ fn p9b_1c_paused_processing_preserves_storage_and_work_remainder() {
     assert_eq!(storage.stored, 150 * Q8 - 1);
 }
 
-use crate::map::{BuildingKind, RoadID};
+use crate::map::{BuildingKind, LanePatternBuilder, ProjectFilter, RoadID};
 use crate::souls::desire::{Work, WorkKind};
 use crate::souls::goods_company::company_soul;
 use crate::souls::human::spawn_human;
@@ -69,10 +69,23 @@ fn loop_road(sim: &Simulation, y: f32) -> RoadID {
 }
 
 fn town(positions: &[f32]) -> Town {
-    let mut city = TestCtx::new_fast();
+    town_with_ctx(TestCtx::new_fast(), positions, 2, LanePatternBuilder::new())
+}
+
+fn town_with_ctx(
+    mut city: TestCtx,
+    positions: &[f32],
+    workers: usize,
+    frontage: LanePatternBuilder,
+) -> Town {
     city.g = Simulation::new_authored_flat(1, 21).unwrap();
+    {
+        let mut map = city.g.map_mut();
+        let from = map.project(vec3(70.0, 95.0, 0.0), 0.0, ProjectFilter::ALL);
+        let to = map.project(vec3(420.0, 95.0, 0.0), 0.0, ProjectFilter::ALL);
+        map.try_connect(from, to, None, &frontage.build()).unwrap();
+    }
     city.build_roads(&[
-        vec3(70.0, 95.0, 0.0),
         vec3(420.0, 95.0, 0.0),
         vec3(420.0, 410.0, 0.0),
         vec3(70.0, 410.0, 0.0),
@@ -114,7 +127,7 @@ fn town(positions: &[f32]) -> Town {
             panic!("garbage company");
         };
         let mut crew = Vec::new();
-        for worker in 0..2 {
+        for worker in 0..workers {
             let home = city.build_house_near(vec2(x + 25.0 * worker as f32, 435.0));
             let human = spawn_human(&mut city.g, home).unwrap();
             city.g.world.edit_human(human, |human| {
@@ -648,6 +661,119 @@ fn p9b_1c_fix_stock_survives_frontage_loss_and_retrofit() {
 }
 
 #[test]
+fn p9b_1c_r2_retrofit_tries_farther_frontage() {
+    let mut town = town(&[220.0]);
+    let depot = town.depots[0];
+    town.city.remove_fixture_building(town.generator);
+    seed_fixture_storage(&town.city.g, depot, 17 * Q8).unwrap();
+    let road = loop_road(&town.city.g, 95.0);
+    town.city.g.apply_commands([&WorldCommand::MapRemoveRoad(road)]);
+    town.city.g = reopen(&town.city.g);
+
+    town.city.build_roads(&[vec3(70.0, 95.0, 0.0), vec3(420.0, 95.0, 0.0)]);
+    let road = loop_road(&town.city.g, 95.0);
+    let (near, door) = {
+        let mut map = town.city.g.map_mut();
+        let filter = ProjectFilter::ROAD | ProjectFilter::INTER;
+        let from = map.project(vec3(110.0, 123.0, 0.0), 0.0, filter);
+        let to = map.project(vec3(200.0, 123.0, 0.0), 0.0, filter);
+        let near = map
+            .try_connect(from, to, None, &LanePatternBuilder::new().sidewalks(false).build())
+            .unwrap()
+            .road;
+        let door = map.get(depot).unwrap().door_pos;
+        assert!(map.get(near).unwrap().points().project_dist2(door)
+            < map.get(road).unwrap().points().project_dist2(door));
+        (near, door)
+    };
+    assert!(matches!(
+        super::super::access::check_garbage_apron(
+            &town.city.g, Some(near), door, &[], &mut AccessBudget(APRON_WORK),
+        ),
+        Err(AccessError::MissingSidewalk)
+    ));
+    let remaining = || {
+        let mut work = AccessBudget(APRON_WORK);
+        let access = prepare_access(&town.city.g, depot, &mut work).unwrap();
+        assert_eq!(access.bays[0].1.road, road);
+        work.0
+    };
+    let spent = APRON_WORK - remaining();
+    assert_eq!(APRON_WORK - remaining(), spent);
+    assert!(matches!(
+        prepare_access(&town.city.g, depot, &mut AccessBudget(spent - 1)),
+        Err(AccessError::WorkLimit)
+    ));
+    let retrofit = WorldCommand::quote_service_access(&town.city.g, depot).unwrap();
+    town.city.g.apply_commands([&retrofit]);
+    assert_eq!(town.city.g.map().get(depot).unwrap().connected_road, Some(road));
+    let resumed = reopen(&town.city.g);
+    assert_eq!(resumed.read::<GarbageFleet>().depot(depot).unwrap().stored_q8(), 17 * Q8);
+}
+
+fn assert_same_fleet(live: &Simulation, resumed: &Simulation) {
+    let bytes = |sim: &Simulation| {
+        let mut bytes = Vec::new();
+        sim.read::<GarbageFleet>().encode(sim, &mut bytes).unwrap();
+        bytes
+    };
+    assert_eq!(bytes(live), bytes(resumed), "fleet_garbage bytes");
+    assert_eq!(live.hashes(), resumed.hashes());
+}
+
+#[test]
+fn p9b_1c_r2_recommissions_after_last_depot_removal() {
+    for assignments in [0, 1] {
+        let mut town = town(&[220.0]);
+        let depot = town.depots[0];
+        let commission = {
+            let map = town.city.g.map();
+            let depot = map.get(depot).unwrap();
+            WorldCommand::MapBuildSpecialBuilding {
+                pos: depot.obb,
+                kind: depot.kind,
+                gen: BuildingGen::NoWalkway { door_pos: vec2(0.0, -9.0) },
+                zone: None,
+                connected_road: depot.connected_road,
+            }
+        };
+        town.city.build_roads(&[vec3(500.0, 55.0, 0.0), vec3(670.0, 55.0, 0.0)]);
+        let road = loop_road(&town.city.g, 55.0);
+        town.city.g.apply_commands([&WorldCommand::MapRemoveRoad(road)]);
+        town.city.tick_fast();
+        {
+            let mut fleet = town.city.g.write::<GarbageFleet>();
+            assert!(fleet.access_changes.revision > 0);
+            assert!(!fleet.access_changes.has_pending());
+            assert!(fleet.routes.is_empty());
+            fleet.routes.contested_assignments = assignments;
+        }
+        town.city.remove_fixture_building(depot);
+        assert!(town.city.g.read::<GarbageFleet>().depots.is_empty());
+        let mut resumed = reopen(&town.city.g);
+        assert_same_fleet(&town.city.g, &resumed);
+        for sim in [&town.city.g, &resumed] {
+            assert!(!sim.map().garbage_access_tracking);
+            assert_eq!(sim.read::<GarbageFleet>().access_changes.revision, 0);
+        }
+        let mut schedule = Simulation::schedule();
+
+        for sim in [&mut town.city.g, &mut resumed] {
+            sim.apply_commands([&commission]);
+            let fleet = sim.read::<GarbageFleet>();
+            assert_eq!(fleet.depots.len(), 1);
+            assert_eq!(fleet.contested_assignments(), assignments);
+        }
+        assert_same_fleet(&town.city.g, &resumed);
+        for _ in 0..3 {
+            town.city.tick_fast();
+            resumed.tick(&mut schedule, []);
+            assert_same_fleet(&town.city.g, &resumed);
+        }
+    }
+}
+
+#[test]
 fn p9b_1c_fix_reject_cargo_in_parked_leaving_trip() {
     let mut town = town(&[220.0]);
     let depot = town.depots[0];
@@ -758,6 +884,94 @@ fn p9b_1c_fix_unusable_shortlist_does_not_hide_reachable_pickup() {
         offer.is_some_and(|offer| offer.stops[0].claim.site == town.pickup)
     }));
     assert!(yielded);
+}
+
+#[test]
+fn p9b_1c_r2_keeps_candidate_progress_per_bay() {
+    if !crate::tests::in_prototype_fixture_process(
+        module_path!(),
+        "p9b_1c_r2_keeps_candidate_progress_per_bay",
+    ) {
+        return;
+    }
+    let load_two_bay_depot = |radius| {
+        prototypes::test_prototypes(&format!(
+            r#"
+            package.path = "../base_mod/?.lua"
+            require("data")
+            for _, prototype in ipairs(data) do
+                if prototype.name == "garbage-depot" then
+                    prototype.waste.vehicles = 2
+                    prototype.n_workers = 12
+                    prototype.radius_m = {radius}
+                end
+            end
+            "#
+        ));
+    };
+    let city = TestCtx::new_fast();
+    load_two_bay_depot(1200.0);
+    let mut town = town_with_ctx(
+        city,
+        &[220.0],
+        4,
+        LanePatternBuilder::new().n_lanes(2).parking(false),
+    );
+    let depot = town.depots[0];
+    let (longer, shorter, radius) = {
+        let sim = &town.city.g;
+        let map = sim.map();
+        let fleet = sim.read::<GarbageFleet>();
+        let spec = prototype(map.get(depot).unwrap()).unwrap().1;
+        let stop = dwell_anchor(&map, map.get(town.pickup).unwrap().door_pos, spec.max_stop_dwell_s)
+            .unwrap();
+        let [a, b] = fleet.depot(depot).unwrap().bays.as_slice() else {
+            panic!("expected two bays");
+        };
+        let metres = |bay: &Bay| {
+            let mut work = AccessBudget(ROUTE_WORK);
+            assert!(leg(&map, stop, bay.apron.arrival, &mut work).is_some());
+            leg(&map, bay.apron.departure, stop, &mut work).unwrap().1
+        };
+        let (a, b) = (metres(a), metres(b));
+        assert_ne!(a, b);
+        let radius = (a + b) / 2.0;
+        assert!(map.get(town.pickup).unwrap().door_pos.xy()
+            .distance2(map.get(depot).unwrap().door_pos.xy()) < radius * radius);
+        if a > b { (0, 1, radius) } else { (1, 0, radius) }
+    };
+    load_two_bay_depot(radius);
+    town.city.g.write::<GarbageFleet>().depots.get_mut(&depot).unwrap().next_bay = longer;
+    seed_pickup(&town.city.g, town.pickup, 12 * Q8);
+    for index in 0..STOP_CANDIDATES {
+        let x = 25.0 + 10.0 * (index % 24) as f32;
+        let y = 520.0 + 10.0 * (index / 24) as f32;
+        let site = town.city.g.map_mut().build_special_building(
+            &OBB::new(vec2(x, y), Vec2::Y, 8.0, 8.0),
+            BuildingKind::House,
+            BuildingGen::NoWalkway { door_pos: Vec2::ZERO },
+            None,
+            None,
+        ).unwrap();
+        seed_pickup(&town.city.g, site, 12 * Q8);
+    }
+
+    let now = elapsed_ticks(&town.city.g);
+    with_state(&mut town.city.g, |sim, fleet, waste| {
+        dispatch(sim, fleet, waste, now);
+        assert!(waste.stop_claim(town.pickup).is_none());
+        assert_eq!(fleet.depot(depot).unwrap().next_bay, shorter);
+    });
+    let mut resumed = reopen(&town.city.g);
+    let mut schedule = Simulation::schedule();
+    for _ in 0..=TICKS_PER_MINUTE {
+        town.city.tick_fast();
+        resumed.tick(&mut schedule, []);
+    }
+    assert_same_fleet(&town.city.g, &resumed);
+    let waste = resumed.read::<WasteBook>();
+    let claim = waste.stop_claim(town.pickup).expect("the next bay can serve the first batch");
+    assert_eq!(claim.bay, shorter);
 }
 
 #[test]

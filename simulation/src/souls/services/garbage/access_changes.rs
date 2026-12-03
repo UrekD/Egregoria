@@ -101,7 +101,7 @@ impl AccessIndex {
 
 pub(crate) fn reconcile_access(sim: &mut Simulation) {
     if sim.map().changed_garbage_access.is_empty()
-        && sim.read::<GarbageFleet>().access_changes.pending.is_empty()
+        && !sim.read::<GarbageFleet>().access_changes.has_pending()
     {
         return;
     }

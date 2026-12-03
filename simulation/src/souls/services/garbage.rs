@@ -679,7 +679,11 @@ impl GarbageFleet {
     }
 
     pub(crate) fn encode(&self, sim: &Simulation, output: &mut impl io::Write) -> io::Result<()> {
-        if self.depots.is_empty() && self.routes.is_empty() && !self.access_changes.has_pending() {
+        if self.depots.is_empty()
+            && self.routes.is_empty()
+            && self.access_changes.is_empty()
+            && self.ledger_day == 0
+        {
             return Bincode::encode_writer(&0usize, output);
         }
         let map = sim.map();
@@ -692,7 +696,7 @@ impl GarbageFleet {
         Bincode::encode_writer(self, &mut *output)?;
         if !changes.is_empty() || !self.routes.is_empty() {
             Bincode::encode_writer(changes, &mut *output)?;
-            Bincode::encode_writer(&self.routes, output)?;
+            self.routes.encode(output)?;
         }
         Ok(())
     }
@@ -704,9 +708,21 @@ impl GarbageFleet {
         let mut fleet: Self = Bincode::decode_bounded_prefix(&mut bytes)?;
         if !bytes.is_empty() {
             fleet.access_changes = Bincode::decode_bounded_prefix(&mut bytes)?;
-            fleet.routes = Bincode::decode_bounded(bytes)?;
+            fleet.routes = RouteWork::decode(bytes, &fleet.depots)?;
         }
         Ok(fleet)
+    }
+
+    fn sync_access_tracking(&mut self, sim: &Simulation) {
+        let mut map = sim.map_mut();
+        map.garbage_access_tracking = !self.depots.is_empty();
+        if self.depots.is_empty() {
+            self.depot_cursor = None;
+            self.trip_cursor = None;
+            self.access_changes = AccessChanges::default();
+            map.changed_garbage_access.clear();
+            self.routes.restart_attribution();
+        }
     }
 }
 
@@ -796,14 +812,34 @@ pub(crate) fn prepare_access(
             replacement: true,
         });
     }
-    let road = match road {
-        Some(road) => road,
-        None => sim
-            .map()
-            .service_retrofit_road(site, &mut work.0)
-            .map_err(|_| AccessError::WorkLimit)?
-            .ok_or(AccessError::MissingFrontage)?,
-    };
+    if let Some(road) = road {
+        return prepare_frontage(sim, site, road, door, spec, work);
+    }
+    let roads = sim
+        .map()
+        .service_retrofit_roads(site, &mut work.0)
+        .map_err(|_| AccessError::WorkLimit)?;
+    let mut nearest_error = None;
+    for road in roads {
+        match prepare_frontage(sim, site, road, door, spec, work) {
+            Ok(access) => return Ok(access),
+            Err(AccessError::WorkLimit) => return Err(AccessError::WorkLimit),
+            Err(error) => {
+                nearest_error.get_or_insert(error);
+            }
+        }
+    }
+    Err(nearest_error.unwrap_or(AccessError::MissingFrontage))
+}
+
+fn prepare_frontage(
+    sim: &Simulation,
+    site: BuildingID,
+    road: RoadID,
+    door: Vec3,
+    spec: WasteServiceSpec,
+    work: &mut AccessBudget,
+) -> Result<GarbageAccess, AccessError> {
     let mut aprons = Vec::new();
     let mut footprints = Vec::new();
     let mut geometry = Vec::new();
@@ -1489,7 +1525,7 @@ fn dispatch(sim: &mut Simulation, fleet: &mut GarbageFleet, waste: &mut WasteBoo
                     continue;
                 };
                 blocker = GarbageBlocker::NoReachableStop;
-                let search = fleet.routes.departures.entry(site).or_default();
+                let search = fleet.routes.departures.entry((site, index)).or_default();
                 if search.revision != fleet.access_changes.revision {
                     search.revision = fleet.access_changes.revision;
                     if let Some((_, proof)) = search.pending.take() {
@@ -1534,7 +1570,7 @@ fn dispatch(sim: &mut Simulation, fleet: &mut GarbageFleet, waste: &mut WasteBoo
                     blocker = GarbageBlocker::DepotFull;
                     break;
                 }
-                fleet.routes.discard_departure(site);
+                fleet.routes.discard_departure((site, index));
                 assignments.push(Assignment {
                     site,
                     bay: index,
@@ -2330,7 +2366,6 @@ fn disable_depot(
     depot.next_bay = 0;
     let bays = std::mem::take(&mut depot.bays);
     fleet.access_index.refresh(site, None);
-    fleet.routes.discard_departure(site);
     let position = cell(door.xy(), CELL);
     if let Some(sites) = fleet.provider_cells.get_mut(&position) {
         sites.remove(&site);
@@ -2341,6 +2376,7 @@ fn disable_depot(
     fleet.attempts.remove(&(depot.next_attempt, site));
     for (index, mut bay) in bays.into_iter().enumerate() {
         let index = index as u8;
+        fleet.routes.discard_departure((site, index));
         let idle = owner(site, index, None);
         fleet.active.remove(&(site, index));
         if let Some(truck) = bay.truck {
@@ -2409,8 +2445,7 @@ pub(crate) fn site_closed(sim: &mut Simulation, building: &Building) {
             waste.lost += stored;
             waste.counters.depot_loss_q8 += stored;
             if fleet.depots.is_empty() {
-                fleet.depot_cursor = None;
-                fleet.trip_cursor = None;
+                fleet.sync_access_tracking(sim);
             }
         }
     });
@@ -2675,7 +2710,7 @@ impl GarbageFleet {
     }
 
     pub(super) fn restore_indexes(&mut self, sim: &Simulation) {
-        sim.map_mut().garbage_access_tracking = !self.depots.is_empty();
+        self.sync_access_tracking(sim);
         let map = sim.map();
         let mut waste = sim.write::<WasteBook>();
         for (&site, depot) in &self.depots {
