@@ -1,14 +1,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use common::saveload::{WireDecode, WireError, WireReader};
+use common::saveload::{Bincode, Encoder, WireDecode, WireError, WireReader};
 use geom::Vec2;
 use prototypes::{try_prototype, GrowableCompanyID};
 use serde::de::{Error as _, SeqAccess, Visitor};
 use serde::ser::SerializeTuple;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use super::market::{PipeMatching, PipeNetwork};
 use crate::economy::{HiringPriority, Market};
-use crate::map::{Building, Map, ZoneKind};
+use crate::map::{Building, BuildingID, Map, ZoneKind};
+use crate::map_dynamic::BuildingInfos;
 use crate::souls::demography::{slot_key, Demography, EduLevel, MIN_SLOT_KEY_BYTES};
 use crate::world::CompanyEnt;
 use crate::{CompanyID, HumanID, Simulation, SoulID, World};
@@ -78,6 +80,8 @@ pub struct JobTiers {
     pub assign: BTreeMap<HumanID, JobAssign>,
     pub match_cursor: Option<CompanyID>,
     pub(crate) continuation: Option<MatchContinuation>,
+    pub(crate) reverse_due: bool,
+    pub(crate) pipes: PipeMatching,
     pub occupied: BTreeMap<CompanyID, [u32; 3]>,
     pub slots: BTreeMap<CompanyID, [u32; 3]>,
     pub matched: BTreeMap<HumanID, JobAssign>,
@@ -117,17 +121,47 @@ pub(crate) struct ApplicantSearch {
 
 impl Serialize for JobTiers {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        JobTiersSave {
+            tiers: self,
+            pipes: self.pipes.checkpoint(),
+        }
+        .serialize(serializer)
+    }
+}
+
+struct JobTiersSave<'a> {
+    tiers: &'a JobTiers,
+    pipes: BTreeMap<BuildingID, PipeNetwork>,
+}
+
+impl Serialize for JobTiersSave<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let tiers = self.tiers;
+        let extended = tiers.reverse_due || !self.pipes.is_empty();
         // A null company marks the extended record. Stock and older staged
         // records retain the original two fields and their exact bytes.
-        let mut tuple =
-            serializer.serialize_tuple(if self.continuation.is_some() { 4 } else { 2 })?;
-        tuple.serialize_element(&self.assign)?;
-        if let Some(continuation) = &self.continuation {
-            tuple.serialize_element(&Some(CompanyID::default()))?;
-            tuple.serialize_element(&self.match_cursor)?;
-            tuple.serialize_element(continuation)?;
+        // A second null company distinguishes the new continuation fields.
+        let mut tuple = serializer.serialize_tuple(if extended {
+            7
+        } else if tiers.continuation.is_some() {
+            4
         } else {
-            tuple.serialize_element(&self.match_cursor)?;
+            2
+        })?;
+        tuple.serialize_element(&tiers.assign)?;
+        if let Some(continuation) = &tiers.continuation {
+            tuple.serialize_element(&Some(CompanyID::default()))?;
+            if extended {
+                tuple.serialize_element(&Some(CompanyID::default()))?;
+            }
+            tuple.serialize_element(&tiers.match_cursor)?;
+            tuple.serialize_element(continuation)?;
+            if extended {
+                tuple.serialize_element(&tiers.reverse_due)?;
+                tuple.serialize_element(&self.pipes)?;
+            }
+        } else {
+            tuple.serialize_element(&tiers.match_cursor)?;
         }
         tuple.end()
     }
@@ -156,16 +190,34 @@ impl<'de> Deserialize<'de> for JobTiers {
                     tiers.match_cursor = seq
                         .next_element()?
                         .ok_or_else(|| A::Error::invalid_length(2, &self))?;
+                    let extended = tiers.match_cursor == Some(CompanyID::default());
+                    if extended {
+                        tiers.match_cursor = seq
+                            .next_element()?
+                            .ok_or_else(|| A::Error::invalid_length(3, &self))?;
+                    }
                     tiers.continuation = seq.next_element()?;
                     if tiers.continuation.is_none() {
-                        return Err(A::Error::invalid_length(3, &self));
+                        return Err(A::Error::invalid_length(
+                            if extended { 4 } else { 3 },
+                            &self,
+                        ));
+                    }
+                    if extended {
+                        tiers.reverse_due = seq
+                            .next_element()?
+                            .ok_or_else(|| A::Error::invalid_length(5, &self))?;
+                        let pipes = seq
+                            .next_element()?
+                            .ok_or_else(|| A::Error::invalid_length(6, &self))?;
+                        tiers.pipes = PipeMatching::from_checkpoint(pipes);
                     }
                 }
                 Ok(tiers)
             }
         }
 
-        deserializer.deserialize_tuple(4, JobTiersVisitor)
+        deserializer.deserialize_tuple(7, JobTiersVisitor)
     }
 }
 
@@ -176,6 +228,7 @@ pub struct JobMatchWork {
     pub scan_budget: usize,
     pub applicant_inspections: usize,
     pub network_buildings: usize,
+    pub network_budget: usize,
     pub donor_companies: usize,
     pub donor_workers: usize,
     pub donor_comparisons: usize,
@@ -203,6 +256,7 @@ pub fn on_hired(tiers: &mut JobTiers, company: CompanyID, human: HumanID) {
     decrement(&mut tiers.reserved, assignment);
     assert!(tiers.assign.insert(human, assignment).is_none());
     tiers.occupied.entry(company).or_default()[assignment.tier as usize] += 1;
+    tiers.pipes.on_workers_changed(company, 1);
 }
 
 pub fn transfer_reserve(tiers: &mut JobTiers, human: HumanID, to: CompanyID, tier: JobTier) {
@@ -214,6 +268,7 @@ pub fn transfer_reserve(tiers: &mut JobTiers, human: HumanID, to: CompanyID, tie
 pub fn on_released(tiers: &mut JobTiers, human: HumanID) {
     if let Some(assignment) = tiers.assign.remove(&human) {
         decrement(&mut tiers.occupied, assignment);
+        tiers.pipes.on_workers_changed(assignment.company, -1);
     }
 }
 
@@ -240,6 +295,9 @@ pub fn on_slots_changed(sim: &Simulation, company: CompanyID, max_workers: u32) 
     };
     debug_assert_eq!(max_workers, entity.comp.max_workers);
     tiers.set_company(company, entity, building);
+    tiers
+        .pipes
+        .sync_provider(&map, &sim.read::<BuildingInfos>(), company, entity);
     let offered = tiers.offered(company, entity).into_iter().sum();
     sync_openings(
         &mut sim.write::<Market>(),
@@ -261,6 +319,7 @@ pub fn on_company_removed(tiers: &mut JobTiers, company: CompanyID) {
     });
     tiers.utility_companies.remove(&company);
     tiers.standard_companies.remove(&company);
+    tiers.pipes.remove_provider(company);
 }
 
 pub fn sync_openings(market: &mut Market, company: CompanyID, door: Vec2, offered: u32) {
@@ -347,8 +406,13 @@ impl WireDecode for JobTiers {
             Ok((human, JobAssign { company, tier }))
         })?;
         let mut match_cursor = r.option(slot_key)?;
+        let mut extended = false;
         let continuation = if match_cursor == Some(CompanyID::default()) {
             match_cursor = r.option(slot_key)?;
+            extended = match_cursor == Some(CompanyID::default());
+            if extended {
+                match_cursor = r.option(slot_key)?;
+            }
             let mut priority = [None; 5];
             for cursor in &mut priority {
                 *cursor = r.option(slot_key)?;
@@ -377,10 +441,29 @@ impl WireDecode for JobTiers {
         } else {
             None
         };
+        let (reverse_due, pipes) = if extended {
+            let due = r.bool()?;
+            let networks = r.map_entries(MIN_SLOT_KEY_BYTES + 6, |r| {
+                Ok((
+                    slot_key(r)?,
+                    PipeNetwork {
+                        last: r.option(slot_key)?,
+                        demand: r.u64()?,
+                        supply: [r.u64()?, r.u64()?],
+                        producing: [r.u32()?, r.u32()?],
+                    },
+                ))
+            })?;
+            (due, PipeMatching::from_checkpoint(networks))
+        } else {
+            (false, PipeMatching::default())
+        };
         Ok(Self {
             assign,
             match_cursor,
             continuation,
+            reverse_due,
+            pipes,
             ..Self::default()
         })
     }
@@ -396,14 +479,29 @@ impl DonorCursor {
 }
 
 impl JobTiers {
+    pub(crate) fn save_staged(
+        sim: &Simulation,
+        output: &mut crate::SlotBuffer,
+    ) -> std::io::Result<()> {
+        let tiers = sim.read::<Self>();
+        Bincode::encode_writer(
+            &JobTiersSave {
+                pipes: tiers.pipes.saved(sim),
+                tiers: &tiers,
+            },
+            output,
+        )
+    }
+
     pub(crate) fn load_staged(sim: &Simulation, data: &[u8]) -> std::io::Result<Self> {
-        let tiers = WireReader::decode::<Self>(data)?;
+        let mut tiers = WireReader::decode::<Self>(data)?;
         if tiers.continuation.is_some() || !tiers.assign.is_empty() || tiers.match_cursor.is_some()
         {
             tiers
                 .validate(sim, &sim.read::<Demography>())
                 .map_err(|reason| std::io::Error::new(std::io::ErrorKind::InvalidData, reason))?;
         }
+        tiers.pipes.restore(sim)?;
         Ok(tiers)
     }
 
@@ -435,7 +533,11 @@ impl JobTiers {
         self.index_openings(company, entity);
         match HiringPriority::for_company(entity.comp.proto) {
             HiringPriority::Power | HiringPriority::Water | HiringPriority::Sewage => {
-                self.utility_companies.insert(company);
+                if building.is_orphaned() {
+                    self.utility_companies.remove(&company);
+                } else {
+                    self.utility_companies.insert(company);
+                }
             }
             HiringPriority::Standard => {
                 self.standard_companies.insert(company);
@@ -629,6 +731,26 @@ mod tests {
         let bytes = Bincode::encode(&active).unwrap();
         assert_eq!(Bincode::decode::<JobTiers>(&bytes).unwrap(), active);
         assert_eq!(WireReader::decode::<JobTiers>(&bytes).unwrap(), active);
+        for end in 0..bytes.len() {
+            assert!(WireReader::decode::<JobTiers>(&bytes[..end]).is_err());
+        }
+
+        let building = BuildingID::from(KeyData::from_ffi(1 << 32 | 3));
+        let extended = JobTiers {
+            reverse_due: true,
+            pipes: PipeMatching::from_checkpoint(BTreeMap::from([(
+                building,
+                PipeNetwork {
+                    last: Some(building),
+                    demand: 30.0_f64.to_bits(),
+                    ..PipeNetwork::default()
+                },
+            )])),
+            ..active
+        };
+        let bytes = Bincode::encode(&extended).unwrap();
+        assert_eq!(Bincode::decode::<JobTiers>(&bytes).unwrap(), extended);
+        assert_eq!(WireReader::decode::<JobTiers>(&bytes).unwrap(), extended);
         for end in 0..bytes.len() {
             assert!(WireReader::decode::<JobTiers>(&bytes[..end]).is_err());
         }

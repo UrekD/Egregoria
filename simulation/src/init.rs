@@ -388,9 +388,7 @@ fn register_systems_and_resources() {
     register_optional_wire_resource::<crate::economy::income::IncomeSnapshot>("income_snapshot");
     register_optional_wire_resource_with::<crate::economy::jobtiers::JobTiers>(
         "job_tiers",
-        |sim, output| {
-            Bincode::encode_writer(&*sim.read::<crate::economy::jobtiers::JobTiers>(), output)
-        },
+        crate::economy::jobtiers::JobTiers::save_staged,
         crate::economy::jobtiers::JobTiers::load_staged,
     );
 }

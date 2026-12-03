@@ -7,6 +7,7 @@ use ordered_float::OrderedFloat;
 use serde::{Deserialize, Serialize};
 
 use geom::{Vec2, Vec3};
+use itertools::Itertools;
 use prototypes::{
     prototypes_iter, try_prototype, GoodsCompanyID, GoodsCompanyPrototype, ItemPrototype, Money,
     Power, ServiceID, ServiceKind, Tick, TICKS_PER_HOUR,
@@ -131,60 +132,296 @@ impl WalkingComponents {
     }
 }
 
-#[derive(Default)]
-struct PipeDemandIndex {
-    revision: Option<(u64, u64, u64, usize)>,
-    networks: BTreeMap<ElectricityNetworkID, PipeNetworkDemand>,
+type PipeRevision = (u64, u64, u64, usize);
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct PipeMatching {
+    revision: Option<PipeRevision>,
+    epoch: u64,
+    networks: BTreeMap<(u64, BuildingID), PipeNetwork>,
+    providers: BTreeMap<(u64, CompanyID), PipeProvider>,
 }
 
-struct PipeNetworkDemand {
-    demand: f64,
-    providers: Vec<BuildingID>,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct PipeNetwork {
+    pub last: Option<BuildingID>,
+    pub demand: u64,
+    pub supply: [u64; 2],
+    pub producing: [u32; 2],
 }
 
-impl PipeDemandIndex {
-    fn network(
-        &mut self,
-        map: &Map,
-        residences: &Residences,
-        network: ElectricityNetworkID,
-        work: &mut JobMatchWork,
-    ) -> &PipeNetworkDemand {
-        let revision = (
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PipeProvider {
+    network: BuildingID,
+    kind: usize,
+    rate: u64,
+    workers: usize,
+}
+
+impl PipeProvider {
+    fn new(network: BuildingID, building: &Building, entity: &CompanyEnt) -> Option<Self> {
+        let priority = HiringPriority::for_company(entity.comp.proto);
+        let kind = match priority {
+            HiringPriority::Water => 0,
+            HiringPriority::Sewage => 1,
+            _ => return None,
+        };
+        Some(Self {
+            network,
+            kind,
+            rate: Market::utility_rate(entity, building, priority)
+                .max(0.0)
+                .to_bits(),
+            workers: entity.workers.0.len(),
+        })
+    }
+}
+
+impl PipeMatching {
+    fn revision(map: &Map, residences: &Residences) -> PipeRevision {
+        (
             map.identity(),
             map.electricity.generation(),
             residences.generation(),
             std::ptr::from_ref(prototypes::prototypes()).addr(),
-        );
+        )
+    }
+
+    fn begin(&mut self, map: &Map, residences: &Residences, work: &mut JobMatchWork) {
+        let revision = Self::revision(map, residences);
         if self.revision != Some(revision) {
             self.revision = Some(revision);
-            work.inspections += self.networks.len();
-            self.networks.clear();
+            self.epoch += 1;
         }
-        self.networks.entry(network).or_insert_with(|| {
-            let buildings = &map.electricity.networks[&network].buildings;
-            work.network_buildings += buildings.len();
-            work.inspections += buildings.len();
-            let mut demand = 0.0;
-            let mut providers = Vec::new();
-            for &id in buildings {
-                let building = &map.buildings()[id];
-                if building.is_orphaned() {
-                    continue;
-                }
-                demand += Market::pipe_demand(building, residences);
-                if matches!(
-                    building
-                        .kind
-                        .as_goods_company()
-                        .map(HiringPriority::for_company),
-                    Some(HiringPriority::Water | HiringPriority::Sewage)
-                ) {
-                    providers.push(id);
+        // Retire stale entries at the same scale as new entries can be prepared.
+        for _ in 0..work.network_budget {
+            if self
+                .networks
+                .first_key_value()
+                .is_some_and(|(&(epoch, _), _)| epoch < self.epoch)
+            {
+                self.networks.pop_first();
+                work.inspections += 1;
+            } else {
+                break;
+            }
+        }
+        for _ in 0..work.network_budget {
+            if self
+                .providers
+                .first_key_value()
+                .is_some_and(|(&(epoch, _), _)| epoch < self.epoch)
+            {
+                self.providers.pop_first();
+                work.inspections += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn prepare(
+        &mut self,
+        buildings: &BTreeSet<BuildingID>,
+        map: &Map,
+        world: &World,
+        infos: &BuildingInfos,
+        residences: &Residences,
+        work: &mut JobMatchWork,
+    ) -> Result<UtilityTotals, ()> {
+        let first = *buildings.first().expect("utility belongs to its network");
+        let key = (self.epoch, first);
+        let last = self.networks.get(&key).and_then(|sample| sample.last);
+        for &id in buildings.range((last.map_or(Unbounded, Excluded), Unbounded)) {
+            if work.network_buildings == work.network_budget {
+                return Err(());
+            }
+            work.network_buildings += 1;
+            work.inspections += 1;
+            let building = &map.buildings()[id];
+            let sample = self.networks.entry(key).or_default();
+            sample.last = Some(id);
+            if building.is_orphaned() {
+                continue;
+            }
+            sample.demand = (f64::from_bits(sample.demand)
+                + Market::pipe_demand(building, residences))
+            .to_bits();
+            if let Some(SoulID::GoodsCompany(company)) = infos.owner(id) {
+                if let Some(entity) = world.companies.get(company).filter(|entity| {
+                    entity.comp.building == id
+                        && building.kind.as_goods_company() == Some(entity.comp.proto)
+                }) {
+                    if let Some(provider) = PipeProvider::new(first, building, entity) {
+                        self.set_provider(company, Some(provider));
+                    }
                 }
             }
-            PipeNetworkDemand { demand, providers }
+        }
+        let sample = &self.networks[&key];
+        Ok(UtilityTotals {
+            water_demand: f64::from_bits(sample.demand),
+            water_production: f64::from_bits(sample.supply[0]),
+            sewage_capacity: f64::from_bits(sample.supply[1]),
+            ..UtilityTotals::default()
         })
+    }
+
+    pub(super) fn saved(&self, sim: &crate::Simulation) -> BTreeMap<BuildingID, PipeNetwork> {
+        if self.networks.is_empty()
+            || self.revision != Some(Self::revision(&sim.map(), &sim.read::<Residences>()))
+        {
+            return BTreeMap::new();
+        }
+        self.checkpoint()
+    }
+
+    pub(super) fn checkpoint(&self) -> BTreeMap<BuildingID, PipeNetwork> {
+        self.networks
+            .iter()
+            .rev()
+            .take_while(|((epoch, _), _)| *epoch == self.epoch)
+            .map(|(&(_, id), &sample)| (id, sample))
+            .collect()
+    }
+
+    pub(super) fn from_checkpoint(saved: BTreeMap<BuildingID, PipeNetwork>) -> Self {
+        Self {
+            networks: saved
+                .into_iter()
+                .map(|(id, sample)| ((0, id), sample))
+                .collect(),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn restore(&mut self, sim: &crate::Simulation) -> std::io::Result<()> {
+        if self.networks.is_empty() {
+            return Ok(());
+        }
+        let map = sim.map();
+        let infos = sim.read::<BuildingInfos>();
+        self.revision = Some(Self::revision(&map, &sim.read::<Residences>()));
+        let invalid = || {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid pipe matching continuation",
+            )
+        };
+        for (&(_, first), sample) in &self.networks {
+            let valid = map
+                .electricity
+                .net_id(first)
+                .map(|id| &map.electricity.networks[&id].buildings)
+                .is_some_and(|buildings| {
+                    buildings.first() == Some(&first)
+                        && sample.last.is_some_and(|last| buildings.contains(&last))
+                });
+            let valid_rate = |bits| {
+                let rate = f64::from_bits(bits);
+                rate.is_finite() && rate >= 0.0
+            };
+            if !valid || !valid_rate(sample.demand) || !sample.supply.into_iter().all(valid_rate) {
+                return Err(invalid());
+            }
+        }
+        let mut producing = BTreeMap::<_, [u32; 2]>::new();
+        for (company, entity) in &sim.world().companies {
+            if let Some(provider) = self.provider(&map, &infos, company, entity) {
+                if provider.workers > 0 && f64::from_bits(provider.rate) > 0.0 {
+                    producing.entry(provider.network).or_default()[provider.kind] += 1;
+                }
+                self.providers.insert((self.epoch, company), provider);
+            }
+        }
+        if self.networks.iter().any(|(&(_, id), sample)| {
+            sample.producing != producing.get(&id).copied().unwrap_or_default()
+        }) {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    fn provider(
+        &self,
+        map: &Map,
+        infos: &BuildingInfos,
+        company: CompanyID,
+        entity: &CompanyEnt,
+    ) -> Option<PipeProvider> {
+        let building = map.get(entity.comp.building)?;
+        if building.is_orphaned()
+            || building.kind.as_goods_company() != Some(entity.comp.proto)
+            || infos.owner(building.id) != Some(SoulID::GoodsCompany(company))
+        {
+            return None;
+        }
+        let network = map.electricity.net_id(building.id)?;
+        let first = *map.electricity.networks[&network].buildings.first()?;
+        let sample = self.networks.get(&(self.epoch, first))?;
+        if sample.last.is_none_or(|last| last < building.id) {
+            return None;
+        }
+        PipeProvider::new(first, building, entity)
+    }
+
+    fn change_supply(&mut self, provider: PipeProvider, old: usize, new: usize) {
+        let network = self
+            .networks
+            .get_mut(&(self.epoch, provider.network))
+            .unwrap();
+        let rate = f64::from_bits(provider.rate);
+        if rate == 0.0 {
+            return;
+        }
+        let kind = provider.kind;
+        let producing = &mut network.producing[kind];
+        *producing -= u32::from(old > 0);
+        *producing += u32::from(new > 0);
+        let supply = if *producing > 0 {
+            (f64::from_bits(network.supply[kind]) + (rate * new as f64 - rate * old as f64))
+                .max(0.0)
+        } else {
+            0.0
+        };
+        network.supply[kind] = supply.to_bits();
+    }
+
+    pub(super) fn on_workers_changed(&mut self, company: CompanyID, delta: isize) {
+        if let Some(provider) = self.providers.get_mut(&(self.epoch, company)) {
+            let old = provider.workers;
+            provider.workers = old.saturating_add_signed(delta);
+            let provider = *provider;
+            self.change_supply(provider, old, provider.workers);
+        }
+    }
+
+    pub(super) fn remove_provider(&mut self, company: CompanyID) {
+        if let Some(provider) = self.providers.remove(&(self.epoch, company)) {
+            self.change_supply(provider, provider.workers, 0);
+        }
+    }
+
+    pub(super) fn sync_provider(
+        &mut self,
+        map: &Map,
+        infos: &BuildingInfos,
+        company: CompanyID,
+        entity: &CompanyEnt,
+    ) {
+        let provider = self.provider(map, infos, company, entity);
+        self.set_provider(company, provider);
+    }
+
+    fn set_provider(&mut self, company: CompanyID, provider: Option<PipeProvider>) {
+        if self.providers.get(&(self.epoch, company)) == provider.as_ref() {
+            return;
+        }
+        self.remove_provider(company);
+        if let Some(provider) = provider {
+            self.change_supply(provider, 0, provider.workers);
+            self.providers.insert((self.epoch, company), provider);
+        }
     }
 }
 
@@ -198,8 +435,6 @@ pub struct SingleMarket {
     optout_exttrade: bool,
     #[serde(skip)]
     applicants: Option<ApplicantPools>,
-    #[serde(skip)]
-    pipe_demand: PipeDemandIndex,
 }
 
 impl SingleMarket {
@@ -211,7 +446,6 @@ impl SingleMarket {
             ext_value,
             optout_exttrade,
             applicants: None,
-            pipe_demand: PipeDemandIndex::default(),
         }
     }
 
@@ -388,7 +622,8 @@ type ApplicantPosition = (JobTier, OrderedFloat<f32>, OrderedFloat<f32>);
 struct ApplicantPools {
     entries: BTreeMap<HumanID, ApplicantPosition>,
     by_tier: [BTreeMap<OrderedFloat<f32>, ApplicantRow>; 3],
-    book: u64,
+    ids_by_tier: [BTreeSet<HumanID>; 3],
+    books: [u64; 3],
 }
 
 impl ApplicantPools {
@@ -406,7 +641,8 @@ impl ApplicantPools {
             .entry(y)
             .or_default()
             .insert(human);
-        self.book ^= Self::entry_hash(human, position);
+        self.ids_by_tier[tier as usize].insert(human);
+        self.books[tier as usize] ^= Self::entry_hash(human, position);
     }
 
     fn remove(&mut self, human: HumanID) {
@@ -421,7 +657,8 @@ impl ApplicantPools {
             if row.is_empty() {
                 pool.remove(&x);
             }
-            self.book ^= Self::entry_hash(human, position);
+            self.ids_by_tier[tier as usize].remove(&human);
+            self.books[tier as usize] ^= Self::entry_hash(human, position);
         }
     }
 
@@ -434,6 +671,12 @@ impl ApplicantPools {
         self.by_tier[minimum as usize..]
             .iter()
             .any(|pool| !pool.is_empty())
+    }
+
+    fn book(&self, minimum: JobTier) -> u64 {
+        self.books[minimum as usize..]
+            .iter()
+            .fold(0, |book, tier| book ^ tier)
     }
 
     /// Err means the scan was interrupted before the winner was known.
@@ -497,18 +740,23 @@ impl ApplicantPools {
             search.last = None;
             search.best = None;
         }
-        for (&human, &(tier, _, _)) in self
-            .entries
-            .range((search.last.map_or(Unbounded, Excluded), Unbounded))
-        {
+        let range = (search.last.map_or(Unbounded, Excluded), Unbounded);
+        let [basic, skilled, professional] = &self.ids_by_tier;
+        let basic = (search.minimum == JobTier::Basic)
+            .then(|| basic.range(range))
+            .into_iter()
+            .flatten();
+        let skilled = (search.minimum <= JobTier::Skilled)
+            .then(|| skilled.range(range))
+            .into_iter()
+            .flatten();
+        for &human in basic.merge(skilled).merge(professional.range(range)) {
             work.inspect_applicant()?;
             search.last = Some(human);
-            if tier >= search.minimum {
-                if let Some(home) = eligible_position(human) {
-                    let candidate = score(human, home);
-                    best = Some(best.map_or(candidate, |best| best.min(candidate)));
-                    search.best = best.map(|(_, _, human)| human);
-                }
+            if let Some(home) = eligible_position(human) {
+                let candidate = score(human, home);
+                best = Some(best.map_or(candidate, |best| best.min(candidate)));
+                search.best = best.map(|(_, _, human)| human);
             }
         }
         Ok(search.best)
@@ -574,52 +822,18 @@ struct Donor {
 
 impl TieredMatcher<'_> {
     fn run(&mut self, hourly: bool, daily: bool) {
-        let mut donors = None;
-        for (index, priority) in [
-            HiringPriority::Power,
-            HiringPriority::Water,
-            HiringPriority::Sewage,
-            HiringPriority::Civic,
-            HiringPriority::Freight,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if self.out_of_hires() || (!hourly && !self.has_applicants(JobTier::Basic)) {
-                break;
-            }
-            let cursor = self.tiers.continuation.as_ref().unwrap().priority[index];
-            let mut candidates = self.tiers.priority_openings[index]
-                .range((cursor.map_or(Unbounded, Excluded), Unbounded));
-            let companies: Vec<_> = candidates
-                .by_ref()
-                .take(self.employer_budget)
-                .copied()
-                .collect();
-            let more = candidates.next().is_some();
-            self.work.inspections += companies.len() + usize::from(more);
-            for company in companies {
-                if self.out_of_hires()
-                    || self
-                        .match_priority(company, priority, hourly, &mut donors)
-                        .is_err()
-                {
-                    return;
-                }
-                self.tiers.continuation.as_mut().unwrap().priority[index] = Some(company);
-            }
-            if !more {
-                self.tiers.continuation.as_mut().unwrap().priority[index] = None;
-            } else if self.has_applicants(JobTier::Basic) {
-                // Finish the higher priority sweep before consuming applications at lower priorities.
-                return;
-            }
+        let carried = self.tiers.reverse_due;
+        self.tiers.reverse_due |= daily;
+        // A deferred daily check gets a fresh pass before the priority window
+        // can spend the applicant or hire allowance again.
+        if carried {
+            self.tiers.reverse_due = self.reverse_transfer().is_err();
         }
-
-        if self.out_of_hires() {
-            return;
+        let priority_complete = self.run_priority(hourly);
+        if !carried && self.tiers.reverse_due && self.trades.is_empty() {
+            self.tiers.reverse_due = self.reverse_transfer().is_err();
         }
-        if daily && self.trades.is_empty() && self.reverse_transfer().is_err() {
+        if !priority_complete || self.tiers.reverse_due || self.out_of_hires() {
             return;
         }
         // Visit higher-tier openings first across the city, so a lower ID
@@ -646,6 +860,65 @@ impl TieredMatcher<'_> {
                 }
             }
         }
+    }
+
+    fn run_priority(&mut self, hourly: bool) -> bool {
+        let mut donors = None;
+        for (index, priority) in [
+            HiringPriority::Power,
+            HiringPriority::Water,
+            HiringPriority::Sewage,
+            HiringPriority::Civic,
+            HiringPriority::Freight,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if self.out_of_hires() || (!hourly && !self.has_applicants(JobTier::Basic)) {
+                break;
+            }
+            let mut cursor = self.tiers.continuation.as_ref().unwrap().priority[index];
+            let mut eligible = 0;
+            // Allow two extra inspections per slot for stale or ineligible
+            // entries. They advance the cursor without taking a place.
+            for _ in 0..3 * self.employer_budget {
+                if eligible == self.employer_budget || self.out_of_hires() {
+                    break;
+                }
+                let company = self.tiers.priority_openings[index]
+                    .range((cursor.map_or(Unbounded, Excluded), Unbounded))
+                    .next()
+                    .copied();
+                let Some(company) = company else {
+                    break;
+                };
+                self.work.inspections += 1;
+                if let Some(opening) = self
+                    .openings(company)
+                    .filter(|(_, _, offered)| offered[JobTier::Basic as usize] > 0)
+                {
+                    match self.match_priority(company, opening, priority, hourly, &mut donors) {
+                        Ok(wanted_staff) => eligible += usize::from(wanted_staff),
+                        Err(()) => return false,
+                    }
+                }
+                cursor = Some(company);
+                self.tiers.continuation.as_mut().unwrap().priority[index] = cursor;
+            }
+            let more = self.tiers.priority_openings[index]
+                .range((cursor.map_or(Unbounded, Excluded), Unbounded))
+                .next()
+                .is_some();
+            self.work.inspections += usize::from(more);
+            if more && self.has_applicants(JobTier::Basic) {
+                // Finish the higher priority sweep before consuming applications at lower priorities.
+                return false;
+            }
+            if !more {
+                self.tiers.continuation.as_mut().unwrap().priority[index] = None;
+            }
+        }
+        true
     }
 
     fn has_applicants(&self, tier: JobTier) -> bool {
@@ -694,13 +967,11 @@ impl TieredMatcher<'_> {
     fn match_priority(
         &mut self,
         company: CompanyID,
+        (pos, workplace, offered): (Vec2, BuildingID, [u32; 3]),
         priority: HiringPriority,
         hourly: bool,
         donors: &mut Option<Vec<Donor>>,
-    ) -> Result<(), ()> {
-        let Some((pos, workplace, offered)) = self.openings(company) else {
-            return Ok(());
-        };
+    ) -> Result<bool, ()> {
         let mut seats = offered[JobTier::Basic as usize] as usize;
         let network_rate = match priority {
             HiringPriority::Civic | HiringPriority::Freight => {
@@ -714,20 +985,20 @@ impl TieredMatcher<'_> {
                     priority,
                 );
                 let Some(network) = self.map.electricity.net_id(workplace) else {
-                    return Ok(());
+                    return Ok(false);
                 };
-                let Some((supply, demand)) = self.network(network, priority).balance(priority)
+                if rate <= 0.0 {
+                    return Ok(false);
+                }
+                let Some((supply, demand)) = self.network(network, priority)?.balance(priority)
                 else {
-                    return Ok(());
+                    return Ok(false);
                 };
                 let tolerance = if priority == HiringPriority::Power {
                     0.0
                 } else {
                     demand * 1e-6
                 };
-                if rate <= 0.0 {
-                    return Ok(());
-                }
                 seats = seats.min(((demand - supply - tolerance) / rate).ceil() as usize);
                 Some((network, rate))
             }
@@ -760,10 +1031,10 @@ impl TieredMatcher<'_> {
                 break;
             }
             if let Some((network, rate)) = network_rate {
-                self.network(network, priority).add_supply(priority, rate);
+                self.network(network, priority)?.add_supply(priority, rate);
             }
         }
-        Ok(())
+        Ok(seats > 0)
     }
 
     fn applicant(
@@ -781,7 +1052,7 @@ impl TieredMatcher<'_> {
             minimum: tier,
             x: pos.x.to_bits(),
             y: pos.y.to_bits(),
-            book: pools.book,
+            book: pools.book(tier),
             last: None,
             best: None,
         };
@@ -830,7 +1101,7 @@ impl TieredMatcher<'_> {
             *pending = None;
         } else if applicant.is_err() && (resume.is_some() || start == 0) {
             let mut search = resume.unwrap_or(query);
-            search.book = self.market.applicants.as_ref().unwrap().book;
+            search.book = self.market.applicants.as_ref().unwrap().book(tier);
             *pending = Some(search);
         }
         applicant
@@ -860,29 +1131,28 @@ impl TieredMatcher<'_> {
         &mut self,
         network: ElectricityNetworkID,
         priority: HiringPriority,
-    ) -> &mut NetworkStaffing {
+    ) -> Result<&mut NetworkStaffing, ()> {
         let staffing = self
             .staffing
             .entry(network)
             .or_insert_with(|| NetworkStaffing::from_power(self.electricity, network));
-        if priority != HiringPriority::Power && self.sampled_pipes.insert(network) {
-            let pipes =
-                self.market
-                    .pipe_demand
-                    .network(self.map, self.residences, network, self.work);
-            staffing.pipes.water_demand = pipes.demand;
-            self.work.network_buildings += pipes.providers.len();
-            self.work.inspections += pipes.providers.len();
-            for &provider in &pipes.providers {
-                Market::add_pipe_provider(
-                    staffing,
-                    &self.map.buildings()[provider],
-                    self.world,
-                    self.infos,
-                );
-            }
+        if priority != HiringPriority::Power
+            && staffing.power_supply > 0.0
+            && staffing.power_supply >= staffing.power_demand
+            && !self.sampled_pipes.contains(&network)
+        {
+            let buildings = &self.map.electricity.networks[&network].buildings;
+            staffing.pipes = self.tiers.pipes.prepare(
+                buildings,
+                self.map,
+                self.world,
+                self.infos,
+                self.residences,
+                self.work,
+            )?;
+            self.sampled_pipes.insert(network);
         }
-        staffing
+        Ok(staffing)
     }
 
     fn inspect_donors(&mut self, candidates: usize) -> bool {
@@ -918,6 +1188,7 @@ impl TieredMatcher<'_> {
         let (previous, companies) = self.donor_window(false);
         let mut cursor = previous;
         let mut donors = Vec::new();
+        let worker_limit = self.work.donor_workers + self.donor_budget;
         for company in companies {
             cursor = DonorCursor {
                 company: Some(company),
@@ -934,7 +1205,7 @@ impl TieredMatcher<'_> {
             let door = building.door_pos.xy();
             let start = Self::donor_offset(previous, company);
             for (index, &worker) in entity.workers.0.iter().enumerate().skip(start) {
-                if self.work.donor_workers >= self.donor_budget {
+                if self.work.donor_workers >= worker_limit {
                     cursor.worker_offset = index as u32 + 1;
                     break;
                 }
@@ -1017,7 +1288,7 @@ impl TieredMatcher<'_> {
             };
             if rate <= 0.0
                 || self
-                    .network(network, priority)
+                    .network(network, priority)?
                     .balance(priority)
                     .is_none_or(|(supply, demand)| supply - rate < 1.25 * demand)
             {
@@ -1069,8 +1340,6 @@ impl TieredMatcher<'_> {
                 break;
             }
         }
-        self.tiers.continuation.as_mut().unwrap().reverse_donor = cursor;
-
         for tier in JobTier::DESCENDING {
             let index = tier as usize;
             let Some((_, donor)) = skilled_donors[index] else {
@@ -1088,7 +1357,9 @@ impl TieredMatcher<'_> {
                         && self.tiers.standard_companies.contains(&company)
                         && self.applicant(company, tier, pos)?.is_none()
                     {
-                        self.tiers.continuation.as_mut().unwrap().reverse[index] = Some(company);
+                        let continuation = self.tiers.continuation.as_mut().unwrap();
+                        continuation.reverse[index] = Some(company);
+                        continuation.reverse_donor = cursor;
                         self.transfer(donor, company, workplace, tier);
                         return Ok(());
                     }
@@ -1096,6 +1367,7 @@ impl TieredMatcher<'_> {
                 self.tiers.continuation.as_mut().unwrap().reverse[index] = Some(company);
             }
         }
+        self.tiers.continuation.as_mut().unwrap().reverse_donor = cursor;
         Ok(())
     }
 
@@ -1103,6 +1375,21 @@ impl TieredMatcher<'_> {
         jobtiers::transfer_reserve(self.tiers, donor.worker, company, tier);
         let entity = &mut self.world.companies[donor.company];
         let previous = entity.comp.building;
+        let priority = HiringPriority::for_company(entity.comp.proto);
+        if matches!(
+            priority,
+            HiringPriority::Power | HiringPriority::Water | HiringPriority::Sewage
+        ) {
+            if let Some(staffing) = self
+                .map
+                .electricity
+                .net_id(previous)
+                .and_then(|id| self.staffing.get_mut(&id))
+            {
+                let rate = Market::utility_rate(entity, &self.map.buildings()[previous], priority);
+                staffing.add_supply(priority, -rate);
+            }
+        }
         debug_assert_eq!(entity.workers.0[donor.roster_index], donor.worker);
         self.work.inspections += entity.workers.0.len() - donor.roster_index - 1;
         entity.workers.0.remove(donor.roster_index);
@@ -1674,14 +1961,23 @@ impl Market {
         let companies = world.companies.len();
         // Inspect one sixteenth of each population per pass. The applicant
         // floor covers a row and candidate at each of the three education tiers.
-        let employer_budget = companies.div_ceil(16).max(1);
-        let donor_budget = world.humans.len().div_ceil(16).max(employer_budget);
+        // P10 §9 caps matching at 128 hires and 16,384 applicant inspections.
+        const MATCH_HIRES: usize = 128;
+        const MATCH_SCAN: usize = 16_384;
+        let employer_budget = companies.div_ceil(16).clamp(1, MATCH_HIRES);
+        let donor_budget = world
+            .humans
+            .len()
+            .div_ceil(16)
+            .clamp(employer_budget, MATCH_SCAN);
         work.scan_budget = market
             .buy_orders
             .len()
             .div_ceil(16)
-            .max(2 * JobTier::ASCENDING.len());
+            .clamp(2 * JobTier::ASCENDING.len(), MATCH_SCAN);
         work.hire_budget = employer_budget;
+        work.network_budget = map.buildings().len().div_ceil(16).clamp(1, MATCH_SCAN);
+        tiers.pipes.begin(&map, &residences, &mut work);
         let mut matcher = TieredMatcher {
             world,
             market,
