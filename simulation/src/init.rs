@@ -726,11 +726,9 @@ fn register_service_demand() {
         SAVELOAD_FUNCS.push(SaveLoadFunc {
             name: "fleet_health",
             optional: true,
-            save: Box::new(|sim, output| {
-                Bincode::encode_writer(&*sim.read::<HealthFleet>(), output)
-            }),
+            save: Box::new(|sim, output| sim.read::<HealthFleet>().encode(sim, output)),
             load: Box::new(|sim, data| {
-                sim.insert(Bincode::decode_bounded::<HealthFleet>(data)?);
+                sim.insert(HealthFleet::decode(data)?);
                 Ok(())
             }),
         });

@@ -338,15 +338,16 @@ pub(super) fn detach_service_person(
     }
 }
 
-use super::access::{self, AccessBudget, DirectedLaneAnchor};
+use super::access::{self, DirectedLaneAnchor};
 use crate::map::{LaneKind, Map, TraverseKind};
 use crate::VehicleEnt;
 
-pub(super) fn road_stops(map: &Map, door: Vec3) -> Vec<DirectedLaneAnchor> {
-    let Some(road) = map
-        .nearest_lane(door, LaneKind::Driving, Some(40.0))
-        .and_then(|lane| map.get(map.get(lane)?.parent))
-    else {
+pub(super) fn road_stops(
+    map: &Map,
+    frontage: Option<crate::map::RoadID>,
+    door: Vec3,
+) -> Vec<DirectedLaneAnchor> {
+    let Some(road) = frontage.and_then(|road| map.get(road)) else {
         return Vec::new();
     };
     // Preserve normal junction clearance in either direction. A two-way
@@ -371,18 +372,6 @@ pub(super) fn road_stops(map: &Map, door: Vec3) -> Vec<DirectedLaneAnchor> {
             })
         })
         .collect()
-}
-
-pub(super) fn plan_drive(
-    map: &Map,
-    from: DirectedLaneAnchor,
-    to: DirectedLaneAnchor,
-    work: &mut AccessBudget,
-) -> Option<(u64, Itinerary)> {
-    work.charge(1).ok()?;
-    let (score, route) = access::drive_route(map, from, to, work).ok()?;
-    let itinerary = Itinerary::service_drive(map, from, to, route)?;
-    Some((score, itinerary))
 }
 
 pub(super) fn anchor_position(map: &Map, anchor: DirectedLaneAnchor) -> Option<Vec3> {

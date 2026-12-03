@@ -146,7 +146,14 @@ impl CareServiceSpec {
             shift_count: service_integer(table, "shift_count", Some(3))?,
         };
         if spec.beds > u32::from(u16::MAX) + 1 {
-            return Err(mlua::Error::external("clinic beds exceed the addressable slot range"));
+            return Err(mlua::Error::external(
+                "clinic beds exceed the addressable slot range",
+            ));
+        }
+        if spec.ambulance_bays > 256 || spec.crew_per_trip > 255 {
+            return Err(mlua::Error::external(
+                "clinic ambulance bays or crew exceed the service record range",
+            ));
         }
         validate_staffing(spec.ambulance_bays, spec.crew_per_trip, spec.shift_count, workers)?;
         Ok(spec)
@@ -310,6 +317,28 @@ impl Deref for ServicePrototype {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn p9b_2b_fix_clinic_ambulances_fit_wire_seats_and_bays() {
+        let lua = Lua::new();
+        let care = lua.create_table().unwrap();
+        care.set("beds", 2).unwrap();
+        care.set("treat_minutes", 30).unwrap();
+        care.set("crew_per_trip", 255).unwrap();
+        care.set("ambulance_bays", 256).unwrap();
+        assert!(CareServiceSpec::from_lua(&care, 200_000).is_ok());
+        care.set("crew_per_trip", 256).unwrap();
+        let crew_rejected = CareServiceSpec::from_lua(&care, 200_000).is_err();
+        care.set("crew_per_trip", 2).unwrap();
+        care.set("ambulance_bays", 257).unwrap();
+        assert_eq!(
+            (
+                crew_rejected,
+                CareServiceSpec::from_lua(&care, 200_000).is_err()
+            ),
+            (true, true)
+        );
+    }
 
     #[test]
     fn p9b_2a_clinic_beds_fit_wire_slots() {

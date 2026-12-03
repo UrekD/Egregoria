@@ -32,6 +32,7 @@ const ONSET_HISTORY: u8 = 5;
 const INJURY_TIMES: u8 = 6;
 const HEALTH_PROGRESS: u8 = 7;
 const ONSET_DEPARTURES: u8 = 8;
+const ONSET_CLEANUP: u8 = 9;
 const ONE: u128 = 1 << 64;
 pub(super) const HEALTH_ONSET: u64 = 0x6845_414c_5448_4f4e;
 const HEALTH_PICK: u64 = 0x6845_414c_5448_504b;
@@ -99,9 +100,10 @@ impl SiteObserver {
             }
             state.saved.inserted.remove(&site);
             if let Some(minute) = state.pending_site_minute(site, state.now, true) {
-                state.history.remove_site((minute, site));
+                state.history.retire_site((minute, site));
             }
-            if state.saved.active.is_some_and(|visit| visit.site == site) {
+            if let Some(visit) = state.saved.active.filter(|visit| visit.site == site) {
+                state.history.retire_site((visit.minute, site));
                 state.saved.active = None;
             }
         }
@@ -136,6 +138,8 @@ pub(super) struct OnsetHistory {
     #[serde(skip)]
     departures_at: BTreeSet<(Tick, HumanID)>,
     #[serde(skip)]
+    cleanup: std::collections::VecDeque<BTreeMap<SoulID, bool>>,
+    #[serde(skip)]
     owed_residents: BTreeMap<HumanID, usize>,
 }
 
@@ -162,32 +166,54 @@ impl OnsetHistory {
         }
     }
 
-    fn remove_site(&mut self, site: (u64, BuildingID)) {
-        let Some(inputs) = self.site.remove(&site) else {
-            return;
-        };
-        for (resident, present) in inputs.residents {
-            if let SoulID::Human(person) = resident {
-                if present {
-                    let count = self.owed_residents.get_mut(&person).unwrap();
-                    *count -= 1;
-                    if *count == 0 {
-                        self.owed_residents.remove(&person);
-                    }
+    fn retire_site(&mut self, site: (u64, BuildingID)) {
+        if let Some(inputs) = self.site.remove(&site) {
+            if !inputs.residents.is_empty() {
+                self.cleanup.push_back(inputs.residents);
+            }
+        }
+    }
+
+    fn clean_residents(&mut self, minute: u64, budget: &mut PersonBudget) {
+        loop {
+            let resident = if let Some(residents) = self.cleanup.front_mut() {
+                if !budget.take() {
+                    break;
+                }
+                let resident = residents.pop_first().unwrap();
+                if residents.is_empty() {
+                    self.cleanup.pop_front();
+                }
+                resident
+            } else if let Some(mut inputs) = self
+                .site
+                .first_entry()
+                .filter(|entry| entry.key().0 < minute)
+            {
+                if !budget.take() {
+                    break;
+                }
+                let resident = inputs.get_mut().residents.pop_first();
+                if inputs.get().residents.is_empty() {
+                    inputs.remove();
+                }
+                let Some(resident) = resident else { continue };
+                resident
+            } else {
+                break;
+            };
+            if let (SoulID::Human(person), true) = resident {
+                let count = self.owed_residents.get_mut(&person).unwrap();
+                *count -= 1;
+                if *count == 0 {
+                    self.owed_residents.remove(&person);
                 }
             }
         }
     }
 
-    fn expire(&mut self, minute: u64) {
+    fn expire_pollution(&mut self, minute: u64) {
         let due = Tick(minute.saturating_mul(TICKS_PER_MINUTE));
-        while let Some((&site, _)) = self
-            .site
-            .first_key_value()
-            .filter(|((at, _), _)| *at < minute)
-        {
-            self.remove_site(site);
-        }
         while self
             .pollution
             .first_key_value()
@@ -256,13 +282,14 @@ impl OnsetHistory {
     fn valid(&self, saved: &DemandSnapshot, sim: &Simulation, now: Tick) -> bool {
         let due = Tick(saved.next_minute.saturating_mul(TICKS_PER_MINUTE));
         self.site.iter().all(|(&(minute, site), inputs)| {
-            minute >= saved.next_minute
+            !site.is_null()
                 && minute <= now.0 / TICKS_PER_MINUTE
                 && cohort_key(site).0 as u64 == minute % MINUTES_PER_HOUR
-                && sim.map().get(site).is_some_and(eligible_for_health)
-                && (minute > saved.next_minute
-                    || Some(site) > saved.after
-                    || saved.active.is_some_and(|visit| visit.site == site))
+                && (minute < saved.next_minute
+                    || sim.map().get(site).is_some_and(eligible_for_health)
+                        && (minute > saved.next_minute
+                            || Some(site) > saved.after
+                            || saved.active.is_some_and(|visit| visit.site == site)))
                 && (inputs.overflow.is_some() || !inputs.residents.is_empty())
                 && inputs
                     .residents
@@ -786,6 +813,10 @@ impl ServiceDemand {
             Bincode::encode_writer(&ONSET_DEPARTURES, &mut *output)?;
             Bincode::encode_writer(&history.departures, &mut *output)?;
         }
+        if !history.cleanup.is_empty() {
+            Bincode::encode_writer(&ONSET_CLEANUP, &mut *output)?;
+            Bincode::encode_writer(&history.cleanup, &mut *output)?;
+        }
         let waste = sim.read::<WasteBook>();
         if waste.wire_empty() {
             return Ok(());
@@ -902,6 +933,19 @@ impl ServiceDemand {
             }
             history.departures = departures;
         }
+        if let Some(rest) = bytes.strip_prefix(&[ONSET_CLEANUP]) {
+            bytes = rest;
+            history.cleanup = Bincode::decode_bounded_prefix(&mut bytes)?;
+            if saved.origin.is_none()
+                || history.cleanup.iter().any(|residents| {
+                    residents.is_empty() || residents.keys().any(|resident| {
+                        !matches!(resident, SoulID::Human(person) if !person.is_null())
+                    })
+                })
+            {
+                return Err(invalid("invalid illness roster cleanup"));
+            }
+        }
         let waste = if bytes.is_empty() {
             None
         } else if let Some(data) = bytes.strip_prefix(&[WASTE_BOOK]).filter(|_| saved.origin.is_some()) {
@@ -949,8 +993,9 @@ impl ServiceDemand {
         if !history.is_empty() && (saved.origin.is_none() || !history.valid(&saved, sim, now)) {
             return Err(invalid("invalid health onset history"));
         }
-        for inputs in history.site.values() {
-            for (&resident, &present) in &inputs.residents {
+        let resident_history = history.site.values().map(|inputs| &inputs.residents);
+        for residents in resident_history.chain(&history.cleanup) {
+            for (&resident, &present) in residents {
                 if let SoulID::Human(person) = resident {
                     if present {
                         *history.owed_residents.entry(person).or_default() += 1;
@@ -1213,7 +1258,7 @@ impl State {
 
     fn start_minute(&mut self, minute: u64) {
         self.saved.next_minute = minute;
-        self.history.expire(minute);
+        self.history.expire_pollution(minute);
         self.expire_recoveries();
         self.saved.after = None;
         self.unstarted = self.cohorts.counts[(minute % MINUTES_PER_HOUR) as usize];
@@ -1353,17 +1398,20 @@ impl State {
                     .saturating_mul(TICKS_PER_MINUTE)
                     .saturating_sub(1)
             };
-            if !self.drain_injuries(Tick(through.min(now.0)), seed, people, &eligible, &mut step)
-                || next_minute > minute
-            {
+            if !self.drain_injuries(Tick(through.min(now.0)), seed, people, &eligible, &mut step) {
+                break;
+            }
+            self.history.clean_residents(next_minute, people);
+            if next_minute > minute {
                 break;
             }
             if let Some(active) = &mut self.saved.active {
                 if site_budget == 0 || !step(DemandStep::Visit(active, people, &mut self.history)) {
                     break;
                 }
-                self.history.remove_site((active.minute, active.site));
+                self.history.retire_site((active.minute, active.site));
                 self.saved.active = None;
+                self.history.clean_residents(next_minute, people);
             } else if self.unstarted == 0 {
                 self.start_minute(next_minute + 1);
             } else {
@@ -1931,6 +1979,34 @@ mod tests {
             (visits[0].site, visits[0].minute, visits[0].accrued_from),
             (site, due, clock(due + 1))
         );
+    }
+
+    #[test]
+    fn p9b_2b_fix_roster_cleanup_spends_the_person_slice() {
+        let site = id(1);
+        let key = cohort_key(site);
+        let minute = 60 + u64::from(key.0);
+        let people = (1..=4).map(|id| HumanID::from(slotmapd::KeyData::from_ffi((1 << 32) | id)));
+        for expired in [false, true] {
+            let mut state = state(minute, [key]);
+            for person in people.clone() {
+                state
+                    .history
+                    .record_resident((minute, site), SoulID::Human(person), true);
+            }
+            let now = if expired {
+                minute + MINUTES_PER_HOUR
+            } else {
+                minute
+            };
+            let work = state.advance(clock(now), 7, 1, 1, |_, _| unreachable!(), |_, _| true);
+            assert_eq!(work.person_rolls, 1, "expired={expired}");
+            assert_eq!(state.history.owed_residents.len(), 3);
+            for _ in 0..3 {
+                state.advance(clock(now), 7, 1, 1, |_, _| unreachable!(), |_, _| true);
+            }
+            assert!(state.history.owed_residents.is_empty());
+        }
     }
 
     #[test]
