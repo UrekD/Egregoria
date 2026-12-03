@@ -2272,13 +2272,15 @@ impl MovementAdmission<'_> {
         from: Vec3,
         to: Vec3,
     ) -> bool {
-        let clear = self
-            .frame
-            .mini_step_clear(map, self.state, self.user, self.speed, traversal, from, to);
-        if !clear {
-            self.hold = Some(HoldReason::Conflict);
+        use std::task::Poll;
+        match self.frame.mini_step_clear(map, self.state, self.user, self.speed, traversal, from, to) {
+            Poll::Ready(true) => true,
+            Poll::Ready(false) => {
+                self.hold = Some(HoldReason::Conflict);
+                false
+            }
+            Poll::Pending => false,
         }
-        clear
     }
 }
 
@@ -2437,9 +2439,12 @@ fn update_itineraries<const DRIVEWAYS: bool>(
                 true
             },
         );
+        let travel = admission.as_ref().map_or(speed * DELTA, |guard| {
+            guard.frame.mini_step_travel(guard.user.owner, *pos, speed * DELTA)
+        });
         *pos = it.update_guarded::<DRIVEWAYS>(
             *pos,
-            speed * DELTA,
+            travel,
             time.seconds,
             map,
             |start, target, kind| {

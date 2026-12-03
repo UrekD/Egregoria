@@ -964,6 +964,21 @@ fn has_parent_cycle(visits: &std::collections::BTreeMap<WalkState, (f32, Option<
 }
 
 impl RouteSearch {
+    pub(crate) fn same_frontier(&self, other: &Self) -> bool {
+        self.debt == other.debt
+            && self.open.len() == other.open.len()
+            && self.visits.len() == other.visits.len()
+            && self.kind == other.kind
+            && self.start == other.start
+            && self.end == other.end
+            && self.end_pos == other.end_pos
+            && self.seed == other.seed
+            && self.open.as_slice().iter().zip(other.open.as_slice()).all(|(a, b)| {
+                a.step == b.step && a.cost == b.cost && a.estimate == b.estimate
+            })
+            && self.visits == other.visits
+    }
+
     /// Whether this frontier was built on `map`, so that expanding it only
     /// reads lanes that still exist.
     pub(crate) fn belongs_to(&self, map: &Map) -> bool {

@@ -111,7 +111,7 @@ pub struct TransportGrid {
     #[serde(skip)]
     unbound_colliders: BTreeSet<GridHandle>,
     #[serde(skip)]
-    mini_cell_versions: FastMap<(i32, i32), u64>,
+    mini_cells: MiniColliderCells,
     #[serde(skip)]
     edit_pose_drift: f32,
     #[serde(skip)]
@@ -197,7 +197,7 @@ impl Clone for TransportGrid {
             mini_activity: MiniActivity::default(),
             mini_dirty_handles: BTreeSet::new(),
             unbound_colliders: BTreeSet::new(),
-            mini_cell_versions: FastMap::default(),
+            mini_cells: MiniColliderCells::default(),
             edit_pose_drift: self.edit_pose_drift,
             remaining_routes: self.remaining_routes.clone(),
             #[cfg(test)]
@@ -219,7 +219,7 @@ impl TransportGrid {
             mini_activity: MiniActivity::default(),
             mini_dirty_handles: BTreeSet::new(),
             unbound_colliders: BTreeSet::new(),
-            mini_cell_versions: FastMap::default(),
+            mini_cells: MiniColliderCells::default(),
             edit_pose_drift: 0.0,
             remaining_routes: RemainingItineraries::default(),
             #[cfg(test)]
@@ -235,7 +235,7 @@ impl TransportGrid {
         if self.mini_activity.revision.is_some() {
             self.unbound_colliders.insert(handle);
             self.mini_dirty_handles.insert(handle);
-            self.touch_mini_cell(pos);
+            self.mini_cells.place(handle, self.grid.storage().cell_id(pos));
         } else {
             // Keep the ordinary controller's synchronization order for stock maps.
             match state.group {
@@ -256,6 +256,7 @@ impl TransportGrid {
         self.note_collider_pose(handle, pos);
         self.grid.set_position(handle, pos);
         if self.mini_activity.revision.is_some() {
+            self.mini_cells.place(handle, self.grid.storage().cell_id(pos));
             self.mini_dirty_handles.insert(handle);
         }
     }
@@ -272,7 +273,7 @@ impl TransportGrid {
     pub fn get_mut(&mut self, handle: GridHandle) -> Option<(Vec2, &mut TransportState)> {
         self.edit_epoch = self.edit_epoch.wrapping_add(1);
         if let Some((pos, _)) = self.grid.get(handle) {
-            self.touch_mini_cell(pos);
+            self.touch_mini_cell(handle, pos);
         }
         self.grid.get_mut(handle)
     }
@@ -301,7 +302,7 @@ impl TransportGrid {
         self.mini_activity = MiniActivity::default();
         self.mini_dirty_handles.clear();
         self.unbound_colliders.clear();
-        self.mini_cell_versions.clear();
+        self.mini_cells = MiniColliderCells::default();
         self.edit_pose_drift = 0.0;
         self.remaining_routes = RemainingItineraries::default();
         self.grid.clear()
@@ -311,6 +312,7 @@ impl TransportGrid {
         self.edit_epoch = self.edit_epoch.wrapping_add(1);
         self.pending_positions = false;
         self.grid.maintain();
+        self.index_mini_cells();
     }
 
     pub fn maintain_deterministic(&mut self) {
@@ -321,13 +323,23 @@ impl TransportGrid {
             self.admission_work.0 += self.grid.storage().cells.len();
         }
         self.grid.maintain_deterministic();
+        self.index_mini_cells();
+    }
+
+    fn index_mini_cells(&mut self) {
+        if self.mini_activity.revision.is_some() && !self.mini_cells.indexed {
+            for handle in self.grid.handles() {
+                let (pos, _) = self.grid.get(handle).unwrap();
+                self.mini_cells.place(handle, self.grid.storage().cell_id(pos));
+            }
+            self.mini_cells.current.clear();
+            self.mini_cells.indexed = true;
+        }
     }
 
     fn forget_collider(&mut self, handle: GridHandle) {
         self.edit_epoch = self.edit_epoch.wrapping_add(1);
-        if let Some((pos, _)) = self.grid.get(handle) {
-            self.touch_mini_cell(pos);
-        }
+        self.mini_cells.remove(handle);
         self.humans.by_handle.remove(&handle);
         self.vehicles.by_handle.remove(&handle);
         self.mini_dirty_handles.remove(&handle);
@@ -397,24 +409,29 @@ impl TransportGrid {
     pub(crate) fn note_collider_pose(&mut self, handle: GridHandle, pos: Vec2) {
         if let Some((previous, _)) = self.grid.get(handle) {
             self.edit_pose_drift = self.edit_pose_drift.max(pos.distance(previous));
-            self.touch_mini_cell(previous);
-            self.touch_mini_cell(pos);
+            self.touch_mini_cell(handle, previous);
         }
     }
 
-    fn touch_mini_cell(&mut self, pos: Vec2) {
+    fn touch_mini_cell(&mut self, handle: GridHandle, pos: Vec2) {
         if self.mini_activity.revision.is_some() {
-            self.mini_cell_versions
-                .insert(self.grid.storage().cell_id(pos), self.edit_epoch);
+            self.mini_cells.changed(self.grid.storage().cell_id(pos), handle);
         }
     }
 
-    pub(crate) fn mini_cell_version(&self, cell: (i32, i32)) -> u64 {
-        // Empty cells can expire after ordinary grid maintenance.
-        self.mini_cell_versions
-            .get(&cell)
+    pub(crate) fn mini_cell_handles(&self, cell: (i32, i32)) -> Option<&BTreeSet<GridHandle>> {
+        self.mini_cells.occupants.get(&cell)
+    }
+
+    pub(crate) fn mini_cell_changes(
+        &self,
+        cell: (i32, i32),
+    ) -> impl Iterator<Item = GridHandle> + '_ {
+        [&self.mini_cells.previous, &self.mini_cells.current]
+            .into_iter()
+            .filter_map(move |changes| changes.get(&cell))
+            .flatten()
             .copied()
-            .unwrap_or_default()
     }
 
     pub(crate) fn record_decision_poses(&mut self, changed: &[(GridHandle, Vec2)]) {
@@ -617,14 +634,17 @@ impl TransportGrid {
             vehicles,
             pending_positions,
             mini_activity,
-            mini_cell_versions,
-            edit_epoch,
+            mini_cells,
             ..
         } = self;
 
         let mini_map = map.filter(|map| map.has_mini_roundabouts());
         if map.is_some() {
+            let was_active = mini_activity.revision.is_some();
             mini_activity.begin(mini_map);
+            if was_active && mini_activity.revision.is_none() {
+                *mini_cells = MiniColliderCells::default();
+            }
         }
         // Cell maintenance sorts relocations by handle independently of the owner index.
         vehicles.entries.retain(|&(id, coll)| {
@@ -640,9 +660,8 @@ impl TransportGrid {
                 Some(v.vehicle.flag),
                 *pending_positions,
             );
-            if let Some(pos) = changed.filter(|_| mini_activity.revision.is_some()) {
-                mini_cell_versions.insert(grid.storage().cell_id(pos), *edit_epoch);
-                mini_cell_versions.insert(grid.storage().cell_id(v.trans.pos.xy()), *edit_epoch);
+            if changed.is_some() && mini_activity.revision.is_some() {
+                mini_cells.place(coll.0, grid.storage().cell_id(v.trans.pos.xy()));
             }
             if let Some(map) = mini_map {
                 mini_activity.observe(map, v.trans.pos.xy());
@@ -656,9 +675,8 @@ impl TransportGrid {
             };
             let changed =
                 synchronize_collider(grid, coll, &h.trans, &h.speed, None, *pending_positions);
-            if let Some(pos) = changed.filter(|_| mini_activity.revision.is_some()) {
-                mini_cell_versions.insert(grid.storage().cell_id(pos), *edit_epoch);
-                mini_cell_versions.insert(grid.storage().cell_id(h.trans.pos.xy()), *edit_epoch);
+            if changed.is_some() && mini_activity.revision.is_some() {
+                mini_cells.place(coll.0, grid.storage().cell_id(h.trans.pos.xy()));
             }
             if let Some(map) = mini_map {
                 mini_activity.observe(map, h.trans.pos.xy());
@@ -683,6 +701,51 @@ impl TransportGrid {
                 .iter()
                 .filter_map(|(id, h)| Some((id, h.collider?))),
         );
+    }
+}
+
+/// A handle cursor survives reordering of the spatial grid's cell vectors.
+#[derive(Default)]
+struct MiniColliderCells {
+    indexed: bool,
+    locations: FastMap<GridHandle, (i32, i32)>,
+    occupants: FastMap<(i32, i32), BTreeSet<GridHandle>>,
+    current: FastMap<(i32, i32), BTreeSet<GridHandle>>,
+    previous: FastMap<(i32, i32), BTreeSet<GridHandle>>,
+}
+
+impl MiniColliderCells {
+    fn changed(&mut self, cell: (i32, i32), handle: GridHandle) {
+        self.current.entry(cell).or_default().insert(handle);
+    }
+
+    fn place(&mut self, handle: GridHandle, cell: (i32, i32)) {
+        if let Some(old) = self.locations.insert(handle, cell) {
+            if old != cell {
+                self.erase(old, handle);
+            }
+        }
+        self.occupants.entry(cell).or_default().insert(handle);
+        self.changed(cell, handle);
+    }
+
+    fn erase(&mut self, cell: (i32, i32), handle: GridHandle) {
+        let occupants = self.occupants.get_mut(&cell).unwrap();
+        occupants.remove(&handle);
+        if occupants.is_empty() {
+            self.occupants.remove(&cell);
+        }
+    }
+
+    fn remove(&mut self, handle: GridHandle) {
+        if let Some(cell) = self.locations.remove(&handle) {
+            self.erase(cell, handle);
+        }
+    }
+
+    fn begin_tick(&mut self) {
+        self.previous.clear();
+        std::mem::swap(&mut self.current, &mut self.previous);
     }
 }
 
@@ -962,6 +1025,7 @@ pub fn transport_grid_synchronize(world: &mut World, resources: &mut Resources) 
     profiling::scope!("physics::transport_grid_synchronize");
     let mut transport_grid = resources.write::<TransportGrid>();
 
+    transport_grid.mini_cells.begin_tick();
     let freshly_indexed = transport_grid.humans.refresh && transport_grid.vehicles.refresh;
     let map = resources.read::<Map>();
     transport_grid.synchronize_owners(world, Some(&map));
@@ -978,12 +1042,7 @@ pub fn transport_grid_synchronize(world: &mut World, resources: &mut Resources) 
 
     transport_grid.maintain_deterministic();
     transport_grid.edit_pose_drift = 0.0;
-    let TransportGrid {
-        grid,
-        mini_cell_versions,
-        ..
-    } = &mut *transport_grid;
-    mini_cell_versions.retain(|&cell, _| grid.storage().cell(cell).is_some());
+
 }
 
 fn synchronize_collider(

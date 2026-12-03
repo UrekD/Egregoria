@@ -270,7 +270,7 @@ struct ScopedLineTiming {
 /// estimates are ready while stock cities keep their original representation.
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(
-    from = "BTreeMap<LineID, LineTimes>",
+    try_from = "BTreeMap<LineID, LineTimes>",
     into = "BTreeMap<LineID, LineTimes>"
 )]
 struct LineTimeBook {
@@ -279,30 +279,56 @@ struct LineTimeBook {
     next: Option<LineID>,
     progress: Option<(LineID, ScopedLineTiming)>,
     progress_revision: Option<(u64, (u64, u64))>,
+    progress_work: usize,
 }
 
-impl From<BTreeMap<LineID, LineTimes>> for LineTimeBook {
-    fn from(mut times: BTreeMap<LineID, LineTimes>) -> Self {
-        let epoch = times
-            .remove(&LineID::null())
-            .map_or(0, |marker| marker.epoch);
-        // Recreate pending work from the saved epochs. The loaded stop pattern,
-        // berth and graph will determine the estimates and search frontier.
-        let next = if epoch == 0 {
-            None
-        } else {
-            times
-                .iter()
-                .find(|(_, times)| times.epoch != epoch)
-                .map(|(&id, _)| id)
+impl TryFrom<BTreeMap<LineID, LineTimes>> for LineTimeBook {
+    type Error = &'static str;
+
+    fn try_from(mut times: BTreeMap<LineID, LineTimes>) -> Result<Self, Self::Error> {
+        use common::saveload::{Bincode, Encoder};
+        use slotmapd::KeyData;
+
+        let Some(marker) = times.remove(&LineID::null()) else {
+            return Ok(Self { times, ..Self::default() });
         };
-        Self {
-            times,
-            epoch,
-            next,
-            progress: None,
-            progress_revision: None,
+        let invalid = "invalid saved bus timing marker";
+        if marker.epoch == 0 || marker.learned != marker.nominal {
+            return Err(invalid);
         }
+        let mut book = Self {
+            times,
+            epoch: marker.epoch,
+            ..Self::default()
+        };
+        match marker.nominal.as_slice() {
+            [] => {}
+            [cursor] => book.next = Some(LineID::from(KeyData::from_ffi(*cursor))),
+            [cursor, len, data @ ..] => {
+                let len = usize::try_from(*len).map_err(|_| invalid)?;
+                let words = len.div_ceil(8);
+                let payload = data.get(..words).ok_or(invalid)?;
+                let bytes: Vec<_> = payload.iter().flat_map(|word| word.to_le_bytes()).collect();
+                if bytes[len..].iter().any(|&byte| byte != 0) {
+                    return Err(invalid);
+                }
+                book.next = Some(LineID::from(KeyData::from_ffi(*cursor)));
+                book.progress = Some(Bincode::decode(&bytes[..len]).map_err(|_| invalid)?);
+                match &data[words..] {
+                    // Round 2 wrote the frontier without its revision and work count.
+                    [] => {}
+                    [work, transit, topology, policy] => {
+                        book.progress_work = usize::try_from(*work).map_err(|_| invalid)?;
+                        book.progress_revision = Some((*transit, (*topology, *policy)));
+                    }
+                    _ => return Err(invalid),
+                }
+            }
+        }
+        if book.next == Some(LineID::null()) {
+            return Err(invalid);
+        }
+        Ok(book)
     }
 }
 
@@ -323,6 +349,11 @@ impl From<LineTimeBook> for BTreeMap<LineID, LineTimes> {
                     let mut word = [0; 8];
                     word[..chunk.len()].copy_from_slice(chunk);
                     values.push(u64::from_le_bytes(word));
+                }
+            }
+            if values.len() > 1 {
+                if let Some((transit, (topology, policy))) = book.progress_revision {
+                    values.extend([book.progress_work as u64, transit, topology, policy]);
                 }
             }
             times.insert(
@@ -1300,6 +1331,9 @@ fn remove_line(
     resources.write::<BusRecovery>().forget(line);
     resources.write::<JourneyStats>().remove_line(line);
     transit.leg_times.remove(&line);
+    if transit.leg_times.progress.as_ref().is_some_and(|(id, _)| *id == line) {
+        transit.leg_times.progress = None;
+    }
     let vehicles = resources.read::<ParCommandBuffer<VehicleEnt>>();
     for (&id, _) in transit.runs.iter().filter(|(_, run)| run.line == line) {
         vehicles.kill(id);
@@ -1330,6 +1364,9 @@ fn refresh_line_times(map: &Map, transit: &mut Transit, line: LineID) {
 }
 
 fn publish_line_times(transit: &mut Transit, line: LineID, nominal: Vec<u64>) {
+    if transit.leg_times.progress.as_ref().is_some_and(|(id, _)| *id == line) {
+        transit.leg_times.progress = None;
+    }
     let epoch = transit.leg_times.epoch;
     let times = transit.leg_times.entry(line).or_default();
     times.refresh(nominal);
@@ -1358,9 +1395,6 @@ impl Transit {
         line: LineID,
         work: &mut usize,
     ) -> Result<bool, ConnectionError> {
-        use crate::map::{PathKind, RouteSearch, Traversable, TraverseDirection, TraverseKind};
-        use std::task::Poll;
-
         if self.directed_leg_times(line).is_some() {
             return Ok(true);
         }
@@ -1368,122 +1402,212 @@ impl Transit {
             return Ok(false);
         };
         let revision = (self.revision, map.directed_route_revision());
-        let mut progress = self
+        let saved = self
             .leg_times
             .progress
             .take()
-            .filter(|(id, _)| *id == line && self.leg_times.progress_revision == Some(revision))
-            .map_or_else(ScopedLineTiming::default, |(_, progress)| progress);
-
-        let result = (|| {
-            while progress.nominal.len() < info.stops.len() {
-                let leg = progress.nominal.len();
-                let Some(from) = self.berth(map, info.stops[leg]) else {
-                    return Ok(false);
-                };
-                let Some(to) = self.berth(map, info.stops[(leg + 1) % info.stops.len()]) else {
-                    return Ok(false);
-                };
-                if progress.search.is_none() && progress.path.is_empty() {
-                    spend_water_work(work, 1)?;
-                    if from.lane == to.lane && from.offset <= to.offset {
-                        progress.nominal.push(
-                            service::travel_ticks(to.offset - from.offset).saturating_add(50),
-                        );
-                        continue;
-                    }
-                    let start =
-                        Traversable::new(TraverseKind::Lane(from.lane), TraverseDirection::Forward);
-                    progress.search = Some(
-                        RouteSearch::new(map, Tick(0), PathKind::Vehicle, start, to.lane)
-                            .ok_or(ConnectionError::InvalidEndpoint)?,
-                    );
-                }
-                if let Some(search) = &mut progress.search {
-                    if search.kind() != PathKind::Vehicle
-                        || search.start_lane() != from.lane
-                        || search.end_lane() != to.lane
-                    {
-                        return Err(ConnectionError::InvalidEndpoint);
-                    }
-                    if progress.goal.is_none() {
-                        match search.advance_goal(map, work) {
-                            Poll::Pending => return Err(ConnectionError::WorkLimit),
-                            Poll::Ready(None) => {
-                                progress.search = None;
-                                progress
-                                    .nominal
-                                    .push(service::direct_travel_ticks(from.pos, to.pos));
-                                continue;
-                            }
-                            Poll::Ready(Some(goal)) => {
-                                progress.goal = Some(goal);
-                                progress.path.push(goal);
-                            }
-                        }
-                    }
-                    while let Some(step) = progress.goal {
-                        spend_water_work(work, 1)?;
-                        let lane = step.destination_lane();
-                        let prev = search
-                            .predecessor(step)
-                            .ok_or(ConnectionError::InvalidEndpoint)?;
-                        let root = prev.destination_lane().is_null();
-                        let incoming = if root {
-                            from.lane
-                        } else {
-                            prev.destination_lane()
-                        };
-                        let joint = map.get(lane).ok_or(ConnectionError::InvalidEndpoint)?.src;
-                        let turn = crate::map::TurnID::new(joint, incoming, lane, false);
-                        let turn =
-                            Traversable::new(TraverseKind::Turn(turn), TraverseDirection::Forward);
-                        if turn.raw_points(map).is_none() {
-                            return Err(ConnectionError::InvalidEndpoint);
-                        }
-                        progress.path.push(turn);
-                        if root {
-                            progress.goal = None;
-                            progress.path.push(prev);
-                        } else {
-                            progress.goal = Some(prev);
-                            progress.path.push(prev);
-                        }
-                    }
-                    progress.search = None;
-                    progress.segment = 1;
-                    progress.distance = 0.0;
-                }
-                while progress.segment + 1 < progress.path.len() {
-                    spend_water_work(work, 1)?;
-                    let step = progress.path[progress.path.len() - 1 - progress.segment];
-                    let points = step
-                        .raw_points(map)
-                        .ok_or(ConnectionError::InvalidEndpoint)?;
-                    progress.distance += points.length();
-                    progress.segment += 1;
-                }
-                let from_lane = map.get(from.lane).ok_or(ConnectionError::InvalidEndpoint)?;
-                let distance =
-                    from_lane.points.length() - from.offset + to.offset + progress.distance;
-                progress
-                    .nominal
-                    .push(service::travel_ticks(distance).saturating_add(50));
-                progress.path.clear();
-                progress.segment = 0;
-            }
-            Ok(true)
-        })();
-
+            .filter(|(id, _)| *id == line && self.leg_times.progress_revision == Some(revision));
+        let spent = if saved.is_some() { self.leg_times.progress_work } else { 0 };
+        let mut progress = saved.map_or_else(ScopedLineTiming::default, |(_, progress)| progress);
+        let before = *work;
+        let result = self.advance_scoped_timing(map, info, &mut progress, work);
         match result {
             Ok(true) => publish_line_times(self, line, progress.nominal),
             Err(ConnectionError::WorkLimit) => {
                 self.leg_times.progress = Some((line, progress));
                 self.leg_times.progress_revision = Some(revision);
+                self.leg_times.progress_work = spent + (before - *work);
             }
             _ => {}
         }
         result
+    }
+
+    fn advance_scoped_timing(
+        &self,
+        map: &Map,
+        info: &TransitLine,
+        progress: &mut ScopedLineTiming,
+        work: &mut usize,
+    ) -> Result<bool, ConnectionError> {
+        use crate::map::{PathKind, RouteSearch, Traversable, TraverseDirection, TraverseKind};
+        use std::task::Poll;
+
+        while progress.nominal.len() < info.stops.len() {
+            let leg = progress.nominal.len();
+            let Some(from) = self.berth(map, info.stops[leg]) else {
+                return Ok(false);
+            };
+            let Some(to) = self.berth(map, info.stops[(leg + 1) % info.stops.len()]) else {
+                return Ok(false);
+            };
+            if progress.search.is_none() && progress.path.is_empty() {
+                spend_water_work(work, 1)?;
+                if from.lane == to.lane && from.offset <= to.offset {
+                    progress.nominal.push(
+                        service::travel_ticks(to.offset - from.offset).saturating_add(50),
+                    );
+                    continue;
+                }
+                let start =
+                    Traversable::new(TraverseKind::Lane(from.lane), TraverseDirection::Forward);
+                progress.search = Some(
+                    RouteSearch::new(map, Tick(0), PathKind::Vehicle, start, to.lane)
+                        .ok_or(ConnectionError::InvalidEndpoint)?,
+                );
+            }
+            if let Some(search) = &mut progress.search {
+                if search.kind() != PathKind::Vehicle
+                    || search.start_lane() != from.lane
+                    || search.end_lane() != to.lane
+                {
+                    return Err(ConnectionError::InvalidEndpoint);
+                }
+                if progress.goal.is_none() {
+                    match search.advance_goal(map, work) {
+                        Poll::Pending => return Err(ConnectionError::WorkLimit),
+                        Poll::Ready(None) => {
+                            progress.search = None;
+                            progress
+                                .nominal
+                                .push(service::direct_travel_ticks(from.pos, to.pos));
+                            continue;
+                        }
+                        Poll::Ready(Some(goal)) => {
+                            progress.goal = Some(goal);
+                            progress.path.push(goal);
+                        }
+                    }
+                }
+                while let Some(step) = progress.goal {
+                    spend_water_work(work, 1)?;
+                    let lane = step.destination_lane();
+                    let prev = search
+                        .predecessor(step)
+                        .ok_or(ConnectionError::InvalidEndpoint)?;
+                    let root = prev.destination_lane().is_null();
+                    let incoming = if root {
+                        from.lane
+                    } else {
+                        prev.destination_lane()
+                    };
+                    let joint = map.get(lane).ok_or(ConnectionError::InvalidEndpoint)?.src;
+                    let turn = crate::map::TurnID::new(joint, incoming, lane, false);
+                    let turn =
+                        Traversable::new(TraverseKind::Turn(turn), TraverseDirection::Forward);
+                    if turn.raw_points(map).is_none() {
+                        return Err(ConnectionError::InvalidEndpoint);
+                    }
+                    progress.path.push(turn);
+                    if root {
+                        progress.goal = None;
+                        progress.path.push(prev);
+                    } else {
+                        progress.goal = Some(prev);
+                        progress.path.push(prev);
+                    }
+                }
+                progress.search = None;
+                progress.segment = 1;
+                progress.distance = 0.0;
+            }
+            while progress.segment + 1 < progress.path.len() {
+                spend_water_work(work, 1)?;
+                let step = progress.path[progress.path.len() - 1 - progress.segment];
+                let points = step
+                    .raw_points(map)
+                    .ok_or(ConnectionError::InvalidEndpoint)?;
+                progress.distance += points.length();
+                progress.segment += 1;
+            }
+            let from_lane = map.get(from.lane).ok_or(ConnectionError::InvalidEndpoint)?;
+            let distance =
+                from_lane.points.length() - from.offset + to.offset + progress.distance;
+            progress
+                .nominal
+                .push(service::travel_ticks(distance).saturating_add(50));
+            progress.path.clear();
+            progress.segment = 0;
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn restore_scoped_timing(&mut self, map: &Map) -> Result<(), &'static str> {
+        let invalid = "invalid saved bus timing work";
+        let cursor = self.leg_times.next;
+        let skipped = self.leg_times.iter()
+            .take_while(|(id, _)| cursor.is_none_or(|cursor| **id < cursor));
+        for (&line, _) in skipped {
+            if !self.timing_ready(line) && self.lines.get(line).is_some_and(|info| {
+                !info.stops.is_empty() && info.stops.iter().all(|&stop| self.berth(map, stop).is_some())
+            }) {
+                return Err(invalid);
+            }
+        }
+        let Some((line, saved)) = self.leg_times.progress.take() else {
+            return Ok(());
+        };
+        let revision = (self.revision, map.directed_route_revision());
+        let info = self.lines.get(line).ok_or(invalid)?;
+        let cursor = cursor.ok_or(invalid)?;
+        if self.leg_times.range(cursor..).next().map(|(&id, _)| id) != Some(line)
+            || saved.nominal.len() >= info.stops.len()
+        {
+            return Err(invalid);
+        }
+        if self.leg_times.progress_revision.is_some_and(|saved| saved != revision) {
+            // Edits can supersede an unfinished line before the next timing update.
+            return Ok(());
+        }
+        if self.timing_ready(line) {
+            return Err(invalid);
+        }
+
+        // Independently verify the saved prefix against the current graph and
+        // berths. A matching prefix includes the heap order, partial trace,
+        // distance and all completed legs. Keep the saved work for the next tick.
+        let mut expected = ScopedLineTiming::default();
+        let same = |expected: &ScopedLineTiming| {
+            saved.nominal == expected.nominal
+                && saved.goal == expected.goal
+                && saved.path == expected.path
+                && saved.segment == expected.segment
+                && saved.distance.to_bits() == expected.distance.to_bits()
+                && match (&saved.search, &expected.search) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => a.same_frontier(b),
+                    _ => false,
+                }
+        };
+        if self.leg_times.progress_revision.is_some() {
+            let mut work = self.leg_times.progress_work;
+            if self.advance_scoped_timing(map, info, &mut expected, &mut work)
+                != Err(ConnectionError::WorkLimit)
+                || !same(&expected)
+            {
+                return Err(invalid);
+            }
+        } else {
+            // Older markers have no work count. Find the checkpoint by advancing
+            // the trusted search one unit at a time until it matches or finishes.
+            let mut spent = 0;
+            loop {
+                let mut work = usize::from(spent != 0);
+                if self.advance_scoped_timing(map, info, &mut expected, &mut work)
+                    != Err(ConnectionError::WorkLimit)
+                {
+                    return Err(invalid);
+                }
+                if same(&expected) {
+                    self.leg_times.progress_work = spent;
+                    break;
+                }
+                spent += 1;
+            }
+        }
+        self.leg_times.progress_revision = Some(revision);
+        self.leg_times.progress = Some((line, saved));
+        Ok(())
     }
 }
 
@@ -1851,28 +1975,50 @@ mod scoped_timing_tests {
                 pending.write::<Transit>().leg_times.progress = progress;
                 bytes
             };
-            let invalid: Simulation = Bincode::decode(&saved).unwrap();
             assert!(
-                (0..10_000).any(|_| refresh(&invalid)),
-                "line stayed pending"
-            );
-            assert_eq!(
-                invalid
-                    .read::<Transit>()
-                    .directed_leg_times(line)
-                    .unwrap()
-                    .0[0],
-                fresh
+                Bincode::decode::<Simulation>(&saved).is_err(),
+                "invalid saved bus timing work reopened"
             );
         }
-        for sim in [&ctx.g, &pending] {
-            assert!(
-                (0..10_000).any(|_| refresh(sim)),
-                "bounded timing never finished"
-            );
+        let mut last_pending = Bincode::encode(&ctx.g).unwrap();
+        let mut completed_legs = false;
+        let mut dispatch_tick = 0;
+        let start = ctx.g.get_tick();
+        for tick in start + 1..=start + 10_000 {
+            *ctx.g.write::<crate::GameTime>() = crate::GameTime::new(Tick(tick));
+            let ready = refresh(&ctx.g);
+            dispatch(&mut ctx.g);
+            if ready {
+                dispatch_tick = tick;
+                break;
+            }
+            completed_legs |= ctx.g.read::<Transit>().leg_times.progress.as_ref()
+                .is_some_and(|(_, progress)| !progress.nominal.is_empty());
+            last_pending = Bincode::encode(&ctx.g).unwrap();
         }
-        for sim in [&mut ctx.g, &mut pending] {
-            dispatch(sim);
+        assert!(completed_legs && dispatch_tick > start + 1);
+        assert_eq!(ctx.g.read::<Transit>().runs.len(), 1);
+        pending = Bincode::decode(&last_pending).unwrap();
+        let mut legacy: Simulation = {
+            pending.write::<Transit>().leg_times.progress_revision = None;
+            let bytes = Bincode::encode(&pending).unwrap();
+            Bincode::decode(&bytes).unwrap()
+        };
+        pending = Bincode::decode(&last_pending).unwrap();
+        {
+            let mut transit = pending.write::<Transit>();
+            let (_, progress) = transit.leg_times.progress.as_mut().unwrap();
+            progress.nominal[0] = 1;
+        }
+        assert!(Bincode::decode::<Simulation>(&Bincode::encode(&pending).unwrap()).is_err());
+        pending = Bincode::decode(&last_pending).unwrap();
+        *legacy.write::<crate::GameTime>() = crate::GameTime::new(Tick(dispatch_tick));
+        assert!(refresh(&legacy), "reloading an older valid marker delayed publication");
+        dispatch(&mut legacy);
+        *pending.write::<crate::GameTime>() = crate::GameTime::new(Tick(dispatch_tick));
+        assert!(refresh(&pending), "reloading delayed timing publication");
+        dispatch(&mut pending);
+        for sim in [&ctx.g, &pending, &legacy] {
             let transit = sim.read::<Transit>();
             assert_eq!(transit.runs.len(), 1);
             assert!(transit.headway(line).is_some());

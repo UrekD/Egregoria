@@ -2424,6 +2424,11 @@ mod pathpark_driveway {
                             actor.vehicle.state = VehicleState::Driving;
                             actor.it = Itinerary::at_driveway(DrivewayPhase::Exiting);
                             claim.motion = Motion::Exiting { tick: 0, route };
+                            if map.has_mini_roundabouts() {
+                                // The collider was inserted at its final pose for this tick.
+                                actor.speed.0 = 0.0;
+                                return false;
+                            }
                         }
                         _ if request.search.exhausted() => {
                             *exit = None;
@@ -2611,6 +2616,59 @@ mod pathpark_driveway {
                 );
                 assert!(ctx.g.world.vehicles[truck].collider.is_some());
             }
+        }
+
+        #[test]
+        fn p11_mini_movement_remote_facility_departure_visits_no_maintenance_cells() {
+            let (mut ctx, roads, portal) = road_chain(1);
+            crate::tests::p11_mini_movement::mini(&ctx);
+            let car = super::super::spawn_truck_at_depot(&mut ctx.g, Vec3::ZERO);
+            let target = {
+                let (world, resources) = ctx.g.world_res();
+                let mut traffic = resources.write::<DrivewayTraffic>();
+                let index = traffic.index(portal).unwrap();
+                let facility = &mut traffic.facilities[index];
+                let actor = &mut world.vehicles[car];
+                actor.trans = facility.geometry.out.pose(0);
+                actor.vehicle.kind = VehicleKind::Car;
+                actor.it = Itinerary::at_driveway(DrivewayPhase::Stored);
+                facility.claim = Some(Claim {
+                    vehicle: car,
+                    motion: Motion::Stored {
+                        exit: None,
+                        blocker: None,
+                    },
+                });
+                DirectedEndpoint {
+                    lane: facility.geometry.release.lane,
+                    offset_cm: facility.geometry.release.offset_cm + 500,
+                }
+            };
+            let approach = ctx.g.map().get(roads[0]).unwrap().src;
+            ctx.g.map_mut().install_junction_rules(
+                approach,
+                crate::map::JunctionRules::new(vec![(roads[0], crate::map::ApproachRole::Stop)], vec![])
+                    .unwrap(),
+            );
+            super::super::spawn_driving_vehicle(
+                &mut ctx.g,
+                VehicleKind::Car,
+                Transform::new(Vec3::new(800.0, 800.0, 0.0)),
+            )
+            .unwrap();
+            portal.depart(&mut ctx.g, car, target).unwrap();
+            let (world, resources) = ctx.g.world_res();
+            crate::transportation::transport_grid_synchronize(world, resources);
+            resources.write::<TransportGrid>().take_admission_work();
+            DrivewayTraffic::update(world, resources);
+            assert_eq!(
+                resources.read::<DrivewayTraffic>().phase(portal),
+                Some(DrivewayPhase::Exiting)
+            );
+            let mut grid = resources.write::<TransportGrid>();
+            grid.refresh_mini_colliders(&resources.read::<Map>(), world);
+            assert_eq!(grid.take_admission_work(), (0, 0, 1));
+            assert!(grid.active_minis().is_empty());
         }
 
         #[test]

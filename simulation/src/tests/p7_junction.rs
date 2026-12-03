@@ -5948,13 +5948,17 @@ fn p11_mini_movement_progresses_past_a_crowded_remote_cell() {
 
 #[test]
 fn p11_mini_movement_progresses_past_a_local_crowding() {
+    use crate::map::MAX_WATER_BATCH_WORK;
     use crate::transportation::{TransportState, TransportationGroup};
 
-    const CROWD: usize = 16_500;
-    // At most a full discovery rotation, followed by receiving, movement,
-    // and continuation scans. The runtime rectangle spans at most four cells.
-    let passes = CROWD.div_ceil(512 / 4) + 32;
-    for crowd_first in [true, false] {
+    // Allow a full discovery rotation and the slices for each clearance probe.
+    // The test mini's runtime rectangle spans at most four grid cells.
+    for (count, crowd_first, motion) in [
+        (500_usize, false, false),
+        (16_385, true, false),
+        (16_385, true, true),
+    ] {
+        let passes = count.div_ceil(512 / 4) + 32;
         let mut ctx = TestCtx::new();
         let junction = crate::tests::p11_mini_movement::mini(&ctx);
         let (turn, crowd) = {
@@ -5969,11 +5973,11 @@ fn p11_mini_movement_progresses_past_a_local_crowding() {
         };
         let add_crowd = |sim: &Simulation| {
             let mut grid = sim.write::<TransportGrid>();
-            for _ in 0..CROWD {
+            for _ in 0..count {
                 grid.insert(
                     crowd,
                     TransportState {
-                        height: 80.0,
+                        height: 5.0,
                         radius: 0.3,
                         group: TransportationGroup::Pedestrians,
                         ..Default::default()
@@ -5996,26 +6000,82 @@ fn p11_mini_movement_progresses_past_a_local_crowding() {
         };
         let actor = &mut ctx.g.world.vehicles[car];
         actor.trans = Transform::new_dir(pos, heading);
-        let tick = ctx.g.get_tick();
+        let sim_tick = ctx.g.get_tick();
+        let moving = motion.then(|| {
+            ctx.g.write::<TransportGrid>().insert(
+                crowd,
+                TransportState {
+                    height: 5.0,
+                    radius: 0.3,
+                    group: TransportationGroup::Pedestrians,
+                    ..Default::default()
+                },
+            )
+        });
+        let advance = |sim: &mut Simulation, offset| {
+            if let Some(handle) = moving {
+                let pos = crowd + geom::Vec2::Y * if offset % 2 == 0 { 0.25 } else { 0.0 };
+                sim.write::<TransportGrid>().set_position(handle, pos);
+            }
+            sim.world.vehicles[car].speed.0 = 2.0;
+            update_at(sim, sim_tick + offset);
+            (
+                sim.world.vehicles[car].trans.pos,
+                sim.read::<JunctionAdmission>().crossing_turn(turn),
+            )
+        };
+        let reload = |sim: &Simulation| {
+            let mut work = MAX_WATER_BATCH_WORK;
+            let geometry = sim.map().mini_geometry_record(junction, &mut work).unwrap();
+            let records = sim.read::<JunctionAdmission>()
+                .mini_continuations(&sim.map(), sim.world(), &mut work)
+                .unwrap();
+            assert_eq!(records.len(), 1);
+            let records = Bincode::decode::<Vec<_>>(&Bincode::encode(&records).unwrap()).unwrap();
+            let mut loaded: Simulation = Bincode::decode(&Bincode::encode(sim).unwrap()).unwrap();
+            loaded.map_mut().restore_mini_geometry(geometry, &mut work).unwrap();
+            loaded.write::<JunctionAdmission>().restore_mini_continuations(
+                &loaded.map(),
+                loaded.world(),
+                &loaded.read::<TransportGrid>(),
+                crate::map_dynamic::transit::simulation_elapsed_ticks(&loaded).0,
+                &records,
+                &mut work,
+            ).unwrap();
+            loaded
+        };
+        let mut reopened = None;
+        let mut reopened_claim = None;
         let mut granted = false;
         let mut advanced = false;
         for offset in 1..=passes as u64 {
-            ctx.g.world.vehicles[car].speed.0 = 2.0;
-            update_at(&mut ctx.g, tick + offset);
-            let actor = &ctx.g.world.vehicles[car];
-            advanced |= actor.trans.pos.distance(pos) > 0.1;
-            let admission = ctx.g.read::<JunctionAdmission>();
-            assert!(admission.mini_work().deferred > 0);
-            if admission.crossing_turn(turn) {
-                granted = true;
+            let (position, crossing) = advance(&mut ctx.g, offset);
+            let waiting = ctx.g.read::<JunctionAdmission>()
+                .mini_wait(EntryOwner::Vehicle(car), sim_tick + offset)
+                .is_some();
+            for reload in [&mut reopened, &mut reopened_claim].into_iter().flatten() {
+                assert_eq!(
+                    (position, crossing),
+                    advance(reload, offset),
+                    "{count} bodies, update {offset}, moving bystander {motion}"
+                );
             }
+            if reopened.is_none() && !crossing && waiting {
+                reopened = Some(reload(&ctx.g));
+            }
+            if reopened_claim.is_none() && crossing && !granted {
+                reopened_claim = Some(reload(&ctx.g));
+            }
+            advanced |= position.distance(pos) > 0.1;
+            granted |= crossing;
             if granted && advanced {
                 break;
             }
         }
+        assert!(reopened.is_some() && reopened_claim.is_some());
         assert!(
             granted,
-            "unrelated crowd prevented a clear grant (crowd first {crowd_first})"
+            "unrelated crowd prevented a clear grant ({count} bodies)"
         );
         assert!(
             advanced,
