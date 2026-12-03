@@ -2459,8 +2459,8 @@ impl SimulationDeser {
         sim.world.reconcile_derived("after resource decode");
         if sim.read::<souls::demography::Demography>().is_active() {
             // Restore vacancy eligibility before a saved placement search resumes.
-            sim.write::<map_dynamic::BuildingInfos>().prepare_vacant_home_search(
-                &mut sim.map_mut(),
+            sim.write::<map_dynamic::BuildingInfos>().rebuild_vacant_home_search(
+                &sim.map(),
                 &sim.read::<souls::residence::Residences>(),
             );
         }

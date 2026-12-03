@@ -385,6 +385,7 @@ fn register_systems_and_resources() {
     );
     register_optional_wire_resource_with(
         "demography",
+        crate::souls::demography::Demography::save_staged,
         crate::souls::demography::Demography::load_staged,
     );
     register_optional_wire_resource::<crate::economy::jobtiers::JobTiers>("job_tiers");
@@ -956,11 +957,16 @@ fn register_optional_resource<T: 'static + Default + Send + Sync + Serialize + D
 fn register_optional_wire_resource<T: 'static + Default + Send + Sync + Serialize + WireDecode>(
     name: &'static str,
 ) {
-    register_optional_wire_resource_with::<T>(name, |_, data| WireReader::decode::<T>(data));
+    register_optional_wire_resource_with::<T>(
+        name,
+        |sim, output| Bincode::encode_writer(&*sim.read::<T>(), output),
+        |_, data| WireReader::decode::<T>(data),
+    );
 }
 
 fn register_optional_wire_resource_with<T: 'static + Default + Send + Sync + Serialize>(
     name: &'static str,
+    save: fn(&Simulation, &mut crate::SlotBuffer) -> io::Result<()>,
     decode: fn(&Simulation, &[u8]) -> io::Result<T>,
 ) {
     register_resource_noserialize::<T>();
@@ -969,7 +975,7 @@ fn register_optional_wire_resource_with<T: 'static + Default + Send + Sync + Ser
             name,
             optional: true,
             hash_default: Some(Bincode::encode(&T::default()).unwrap()),
-            save: Box::new(|sim, output| Bincode::encode_writer(&*sim.read::<T>(), output)),
+            save: Box::new(save),
             load: Box::new(move |sim, data| {
                 let value = decode(sim, data)?;
                 sim.resources.insert(value);

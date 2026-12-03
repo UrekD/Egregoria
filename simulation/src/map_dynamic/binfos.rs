@@ -1,13 +1,16 @@
 use crate::map::{Building, BuildingID, BuildingKind, Map};
+use crate::souls::demography::{slot_key, MIN_SLOT_KEY_BYTES};
 use crate::souls::residence::Residences;
-use crate::SoulID;
+use crate::{SlotBuffer, SoulID};
+use common::saveload::{Bincode, Encoder, WireReader};
 use geom::Vec2;
 use ordered_float::OrderedFloat;
 use prototypes::{FreightStationPrototypeID, GoodsCompanyID};
 use serde::{Deserialize, Serialize};
 use slotmapd::SecondaryMap;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
-use std::ops::Bound::{Included, Unbounded};
+use std::io;
+use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::sync::LazyLock;
 
 #[derive(Clone, Default, Serialize, Deserialize, Debug)]
@@ -28,12 +31,22 @@ pub struct BuildingInfos {
     #[serde(skip)]
     vacancy_changes: BTreeSet<BuildingID>,
     #[serde(skip)]
-    spatial_homes: Option<VacantHomeIndex>,
+    spatial_homes: VacantHomeIndex,
+    #[serde(skip)]
+    home_index_progress: HomeIndexProgress,
     #[serde(skip)]
     home_changes: BTreeSet<BuildingID>,
     #[cfg(test)]
     #[serde(skip)]
     pub(crate) vacancy_refresh_inspections: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+enum HomeIndexProgress {
+    #[default]
+    New,
+    Building(BuildingID),
+    Ready,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -370,7 +383,7 @@ impl BuildingInfos {
 
     pub(crate) fn mark_vacancy_changed(&mut self, building: BuildingID) {
         self.vacancy_changes.insert(building);
-        if self.spatial_homes.is_some() {
+        if self.home_index_progress != HomeIndexProgress::New {
             self.home_changes.insert(building);
         }
     }
@@ -409,26 +422,111 @@ impl BuildingInfos {
         self.vacancies.iter().flat_map(|vacancies| vacancies.homes.iter().copied())
     }
 
-    /// Initialize from the current buildings, then apply occupancy and frontage changes.
-    pub(crate) fn prepare_vacant_home_search(&mut self, map: &mut Map, residences: &Residences) {
-        if self.spatial_homes.is_none() {
-            self.home_changes.extend(self.assignment.keys());
-        }
-        let mut spatial = self.spatial_homes.take().unwrap_or_default();
-        for id in map.take_disconnected_homes() {
-            spatial.remove(id);
-        }
-        for id in std::mem::take(&mut self.home_changes) {
-            #[cfg(test)]
-            {
-                self.vacancy_refresh_inspections += 1;
+    /// An incomplete index cannot answer placement or expiry queries. Initial
+    /// indexing and queued changes each cost one inspection per visited home.
+    pub(crate) fn prepare_vacant_home_search(
+        &mut self,
+        map: &mut Map,
+        residences: &Residences,
+        budget: &mut usize,
+    ) -> bool {
+        if self.home_index_progress != HomeIndexProgress::Ready {
+            let after = match self.home_index_progress {
+                HomeIndexProgress::Building(id) => Excluded(id),
+                _ => Unbounded,
+            };
+            for (&id, _) in residences.by_building.range((after, Unbounded)) {
+                if *budget == 0 {
+                    return false;
+                }
+                *budget -= 1;
+                self.home_changes.remove(&id);
+                self.refresh_spatial_home(map, residences, id);
+                self.home_index_progress = HomeIndexProgress::Building(id);
             }
-            spatial.remove(id);
+            self.home_index_progress = HomeIndexProgress::Ready;
+        }
+        while *budget > 0 {
+            let id = if let Some(id) = map.disconnected_homes.pop_first() {
+                self.home_changes.remove(&id);
+                id
+            } else if let Some(id) = self.home_changes.pop_first() {
+                id
+            } else {
+                return true;
+            };
+            *budget -= 1;
+            self.refresh_spatial_home(map, residences, id);
+        }
+        map.disconnected_homes.is_empty() && self.home_changes.is_empty()
+    }
+
+    fn refresh_spatial_home(&mut self, map: &Map, residences: &Residences, id: BuildingID) {
+        #[cfg(test)]
+        {
+            self.vacancy_refresh_inspections += 1;
+        }
+        self.spatial_homes.remove(id);
+        if let Some(pos) = self.vacant_home_position(map, residences, id) {
+            self.spatial_homes.insert(id, pos);
+        }
+    }
+
+    /// Save only the pending work. A ready index with empty queues uses the
+    /// original checkpoint layout.
+    pub(crate) fn save_vacant_home_work(&self, map: &Map, output: &mut SlotBuffer) -> io::Result<()> {
+        if self.home_index_progress != HomeIndexProgress::Ready
+            || !self.home_changes.is_empty()
+            || !map.disconnected_homes.is_empty()
+        {
+            Bincode::encode_writer(
+                &(
+                    self.home_index_progress,
+                    &self.home_changes,
+                    &map.disconnected_homes,
+                ),
+                output,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn load_vacant_home_work(
+        &mut self,
+        map: &mut Map,
+        mut reader: WireReader<'_>,
+    ) -> io::Result<()> {
+        if reader.remaining() == 0 {
+            self.home_index_progress = HomeIndexProgress::Ready;
+        } else {
+            let progress = match reader.enum_tag(3)? {
+                0 => HomeIndexProgress::New,
+                1 => HomeIndexProgress::Building(slot_key(&mut reader)?),
+                _ => HomeIndexProgress::Ready,
+            };
+            let home_changes = reader.set_entries(MIN_SLOT_KEY_BYTES, slot_key)?;
+            let disconnected = reader.set_entries(MIN_SLOT_KEY_BYTES, slot_key)?;
+            reader.finish()?;
+            self.home_index_progress = progress;
+            self.home_changes = home_changes;
+            map.disconnected_homes = disconnected;
+        }
+        Ok(())
+    }
+
+    /// Rebuild the visited portion from loaded buildings and occupancy. Pending
+    /// work still consumes the same budget on the same ticks after reload.
+    pub(crate) fn rebuild_vacant_home_search(&mut self, map: &Map, residences: &Residences) {
+        let last = match self.home_index_progress {
+            HomeIndexProgress::New => return,
+            HomeIndexProgress::Building(id) => Included(id),
+            HomeIndexProgress::Ready => Unbounded,
+        };
+        for (&id, _) in residences.by_building.range((Unbounded, last)) {
             if let Some(pos) = self.vacant_home_position(map, residences, id) {
-                spatial.insert(id, pos);
+                self.spatial_homes.insert(id, pos);
             }
         }
-        self.spatial_homes = Some(spatial);
     }
 
     fn vacant_home_position(
@@ -444,9 +542,7 @@ impl BuildingInfos {
 
     /// Requires a prepared index. Each lookup covers a column of cells.
     pub(crate) fn has_vacant_home_near(&self, pos: Vec2) -> bool {
-        self.spatial_homes
-            .as_ref()
-            .is_some_and(|index| has_home_cell_near(&index.homes_by_cell, pos))
+        has_home_cell_near(&self.spatial_homes.homes_by_cell, pos)
     }
 
     /// Rank eligible homes in the inspected part of the bounded ring, with ID
@@ -463,11 +559,7 @@ impl BuildingInfos {
         if k == 0 || *inspect_budget == 0 || !pos.is_finite() {
             return Vec::new();
         }
-        let Some(index) = &self.spatial_homes else {
-            *progress = None;
-            return Vec::new();
-        };
-        index.nearest(pos, k, inspect_budget, progress, |id| {
+        self.spatial_homes.nearest(pos, k, inspect_budget, progress, |id| {
             self.vacant_home_position(map, residences, id)
         })
     }

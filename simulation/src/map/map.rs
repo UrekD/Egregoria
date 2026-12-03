@@ -211,7 +211,7 @@ pub struct Map {
     pub(crate) walking_topology_generation: u64,
     // Consumed by the derived residential vacancy index. Splits and merges
     // keep their buildings connected, so only removals can orphan these homes.
-    pub(super) disconnected_homes: BTreeSet<BuildingID>,
+    pub(crate) disconnected_homes: BTreeSet<BuildingID>,
     pub(crate) driving_policy_generation: u64,
     pub(super) junction_policy_revision: u64,
     pub(super) roundabouts: BTreeSet<IntersectionID>,
@@ -2898,10 +2898,6 @@ impl Map {
         }
 
         Some(road)
-    }
-
-    pub(crate) fn take_disconnected_homes(&mut self) -> BTreeSet<BuildingID> {
-        std::mem::take(&mut self.disconnected_homes)
     }
 
     pub fn lot_layout(&self) -> LotLayout {
