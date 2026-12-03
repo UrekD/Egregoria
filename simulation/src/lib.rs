@@ -17,6 +17,7 @@ use common::saveload::{
 };
 use common::FastMap;
 use derive_more::{From, TryInto};
+use economy::jobtiers::{self, JobTiers};
 use economy::progression::ProgressionMode;
 use economy::BudgetCategory;
 use geom::{Polygon, Vec2, Vec3};
@@ -2382,6 +2383,10 @@ impl SimulationDeser {
             return Err(corrupt("Recorded city contains fire scenario overrides".into()));
         }
         validate_loaded_prototypes(&sim).map_err(&corrupt)?;
+        // Rebuilding job slots requires the company prototypes to exist.
+        if sim.read::<JobTiers>().continuation.is_some() {
+            jobtiers::rebuild_after_load(&sim);
+        }
         crate::souls::demolition::restore_remnants(&mut sim).map_err(|reason| corrupt(reason.into()))?;
         crate::souls::events::restore_incidents(&sim, !has_incidents)
             .map_err(|reason| corrupt(reason.into()))?;

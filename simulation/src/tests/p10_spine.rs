@@ -518,6 +518,77 @@ fn p10_stage_roundtrip() {
 }
 
 #[test]
+fn p10_stage_load_rejects_unknown_company_prototype() {
+    use crate::map::BuildingKind;
+    use crate::souls::goods_company::GoodsCompanyState;
+    use crate::world::CompanyEnt;
+    use crate::SaveLoadError;
+    use common::saveload::SlotId;
+    use geom::Transform;
+    use prototypes::{BuildingGen, GoodsCompanyID};
+
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    init_test_simulation();
+    let mut sim = Simulation::new_authored_flat(1, 0).unwrap();
+    sim.write::<JobTiers>().continuation = Some(MatchContinuation::default());
+    let position = vec2(128.0, 128.0);
+    let building = sim
+        .map_mut()
+        .build_special_building(
+            &OBB::new(position, Vec2::X, 16.0, 16.0),
+            BuildingKind::ExternalTrading,
+            BuildingGen::NoWalkway {
+                door_pos: Vec2::ZERO,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    let proto = GoodsCompanyID::new("p10-test-unknown-company");
+    let company = sim.world.insert(CompanyEnt {
+        trans: Transform::new(position.z(0.0)),
+        comp: GoodsCompanyState {
+            proto,
+            building,
+            max_workers: 1,
+            progress: 0.0,
+            driver: None,
+            trucks: Vec::new(),
+        },
+        workers: Default::default(),
+        sold: Default::default(),
+        bought: Default::default(),
+    });
+
+    let root = Scratch(std::env::temp_dir().join(format!("egr-p10-company-{}", std::process::id())));
+    std::fs::create_dir(&root.0).unwrap();
+    // Neither address is an open employer, but the rebuild indexes existing buildings.
+    for (name, site) in [
+        ("non-employer", building),
+        ("missing-building", BuildingID::default()),
+    ] {
+        sim.world.companies[company].comp.building = site;
+        let slot = SlotId::new(name).unwrap();
+        sim.save_to_slot(&root.0, &slot, SnapshotRevision::new(1))
+            .unwrap();
+        let error = Simulation::load_from_slot(&root.0, &slot)
+            .err()
+            .expect("unknown company prototype loaded");
+        assert!(
+            matches!(&error, SaveLoadError::Corrupt { reason, .. }
+                if reason == &format!("missing prototype {proto:?}")),
+            "{name}: {error}"
+        );
+    }
+}
+
+#[test]
 fn command_variant_discriminants_pinned() {
     use crate::economy::cargo::{DepotRestock, Endpoint, FreightTerminalPolicy, WarehousePolicy};
     use crate::map::building_parking::{GarageKind, LotFrame, SurfaceLotDraft};

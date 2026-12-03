@@ -439,7 +439,7 @@ pub fn migrate_filled_jobs(sim: &Simulation) {
     }
 }
 
-/// Call after validating an active checkpoint and before any system or edit uses its job indexes.
+/// Call after validating the active checkpoint and company prototypes.
 pub fn rebuild_after_load(sim: &Simulation) {
     sim.write::<JobTiers>().rebuild_indexes(sim);
 }
@@ -562,9 +562,6 @@ impl JobTiers {
                 .map_err(|reason| std::io::Error::new(std::io::ErrorKind::InvalidData, reason))?;
         }
         tiers.pipes.restore(sim)?;
-        if tiers.continuation.is_some() {
-            tiers.rebuild_indexes(sim);
-        }
         Ok(tiers)
     }
 
