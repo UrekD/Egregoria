@@ -364,8 +364,7 @@ pub fn transit_dispatch_update(world: &mut World, resources: &mut Resources) {
             if now < until
                 || (line.suspended && !testing)
                 || line.target_vehicles == 0
-                || (mode == ServiceMode::Tram
-                    && !tram::platform_access_clear(resources, stop.walk_pos))
+                || mode == ServiceMode::Tram
             {
                 continue;
             }
@@ -792,7 +791,8 @@ struct StopService {
     closed: bool,
     remaining: usize,
     capacity: usize,
-    tram: bool,
+    access_clear: bool,
+    depart: bool,
     boarding: bool,
     platform: Option<super::rail::PlatformPose>,
     occurrence: super::journey::ServiceOccurrence,
@@ -845,6 +845,12 @@ pub fn transit_board_update(world: &mut World, resources: &mut Resources) {
         let testing =
             line.suspended && matches!(recovery.phase(run.line), Some(RetryPhase::Testing { .. }));
         let retiring = (force_alight && !testing) || *count > line.target_vehicles as usize;
+        let mode = vehicle_mode(vehicle);
+        let tram = mode == ServiceMode::Tram;
+        let access_clear = !tram || tram::platform_access_clear(resources, stop.walk_pos);
+        let depart = tram && access_clear && !retiring
+            && (!line.suspended || testing)
+            && run.dwell_until.is_some_and(|until| now >= until);
         service.insert(
             ServiceVehicle::Bus(bus),
             StopService {
@@ -854,9 +860,10 @@ pub fn transit_board_update(world: &mut World, resources: &mut Resources) {
                 force_alight,
                 closed: false,
                 remaining: 0,
-                capacity: vehicle_mode(vehicle).spec().capacity as usize,
-                tram: vehicle_mode(vehicle) == ServiceMode::Tram,
-                boarding: !retiring && !line.suspended,
+                capacity: mode.spec().capacity as usize,
+                access_clear,
+                depart,
+                boarding: access_clear && !retiring && !line.suspended,
                 platform: None,
                 occurrence: super::journey::ServiceOccurrence {
                     vehicle: ServiceVehicle::Bus(bus),
@@ -866,7 +873,7 @@ pub fn transit_board_update(world: &mut World, resources: &mut Resources) {
                 },
             },
         );
-        if !retiring && !line.suspended {
+        if access_clear && !retiring && !line.suspended {
             queues.entry((run.line, stop.id)).or_default();
         }
     }
@@ -908,7 +915,8 @@ pub fn transit_board_update(world: &mut World, resources: &mut Resources) {
                 closed,
                 remaining: 0,
                 capacity: config.capacity,
-                tram: false,
+                access_clear: true,
+                depart: false,
                 boarding,
                 platform: rail.poses.get(&stop.id).copied(),
                 occurrence: super::journey::ServiceOccurrence {
@@ -1048,7 +1056,11 @@ pub fn transit_board_update(world: &mut World, resources: &mut Resources) {
             .map(|(stop, waiting)| (stop, BoardingQueue::new(waiting, |id| stats.boarding_ordinal(id))))
             .collect()
     };
+    let mut departures = Vec::new();
     for (vehicle, at) in service {
+        if !at.access_clear {
+            continue;
+        }
         if let ServiceVehicle::Bus(bus) = vehicle {
             if let Some(leg) = transit.legs.get_mut(&bus) {
                 leg.skipped.clear();
@@ -1056,10 +1068,11 @@ pub fn transit_board_update(world: &mut World, resources: &mut Resources) {
             if at.retiring && at.remaining == 0 {
                 vehicles.kill(bus);
             }
+            if at.depart {
+                departures.push((bus, at.stop));
+            }
         }
-        if !at.boarding
-            || (at.tram && !tram::platform_access_clear(resources, transit.stops[at.stop].walk_pos))
-        {
+        if !at.boarding {
             continue;
         }
         let queue = queues.get_mut(&(at.line, at.stop)).unwrap();
@@ -1110,6 +1123,16 @@ pub fn transit_board_update(world: &mut World, resources: &mut Resources) {
                 human.router.trip_mode = TripProgress::RodeTransit;
             });
         }
+    }
+    for (id, stop) in departures {
+        let run = &transit.runs[&id];
+        let line = &transit.lines[run.line];
+        let next = (run.next_stop_idx + 1) % line.stops.len();
+        if !line.suspended {
+            crate::diagnostics::record_service_offer();
+        }
+        transit.runs.get_mut(&id).unwrap().next_stop_idx = next;
+        begin_leg(&mut transit, &map, id, &mut world.vehicles[id], now, Some(stop));
     }
 }
 
@@ -1188,7 +1211,7 @@ fn alight_passenger(
     let walk_pos = at
         .platform
         .map_or(transit.stops[at.stop].walk_pos, |pose| pose.boarding);
-    if at.tram && !tram::platform_access_clear(resources, walk_pos) {
+    if !at.access_clear {
         at.remaining += 1;
         return;
     }

@@ -24,6 +24,10 @@ const MAX_TURN_SEGMENT_PAIRS: usize = 16_384;
 const STOP_DWELL: u64 = game_secs_to_ticks(1);
 const AGE_PRIORITY: u64 = game_secs_to_ticks(60);
 pub(crate) const GAP: f32 = 0.8;
+
+pub(crate) const fn receiving_storage(length: f32) -> f32 {
+    length + GAP
+}
 pub(crate) const VEHICLE_BODY_RADIUS: f32 = 1.0;
 pub(crate) fn roundabout_exit_storage() -> f32 {
     super::VehicleKind::Bus.width() + GAP
@@ -1203,7 +1207,7 @@ pub(super) fn tram_receiving_room(
         speed: 0.0,
     };
     let start = lane.points.first().xy();
-    let reach = half_extent * 2.0 + GAP + grid.max_radius() + 3.0;
+    let reach = receiving_storage(half_extent * 2.0) + grid.max_radius() + 3.0;
     let mut actors = Vec::new();
     for (index, (handle, _)) in grid.query_around(start, reach).enumerate() {
         if index >= 256 {
@@ -1235,7 +1239,7 @@ fn receiving_room(
     work: &mut usize,
 ) -> Option<bool> {
     let lane = map.get(request.crossing.to_lane())?;
-    let needed = request.user.half_extent * 2.0 + GAP;
+    let needed = receiving_storage(request.user.half_extent * 2.0);
     if lane.points.length() < needed {
         return Some(false);
     }

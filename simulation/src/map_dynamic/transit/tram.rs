@@ -354,8 +354,15 @@ pub(crate) fn validate_tram_service_snapshot(sim: &Simulation) -> Result<(), Str
         if tram != (vehicle.it.road_path_kind() == Some(PathKind::Tram)) {
             return Err("Invalid saved tram itinerary mode".into());
         }
-        if tram && !transit.runs.contains_key(&id) {
-            return Err("Missing saved tram run".into());
+        if tram {
+            let run = transit.runs.get(&id).ok_or("Missing saved tram run")?;
+            let stop = transit.lines[run.line].stops[run.next_stop_idx];
+            let berth = transit.berth(&map, stop).ok_or("Missing saved tram berth")?;
+            if !vehicle.it.tram_itinerary_matches_berth(
+                &map, vehicle.trans.pos, berth.lane, berth.offset,
+            ) {
+                return Err("Invalid saved tram route or berth target".into());
+            }
         }
         let on_track = |id| {
             map.get(id)

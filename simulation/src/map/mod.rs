@@ -1101,6 +1101,10 @@ mod pathpark {
     }
 
     impl PreparedWalkingPath {
+        pub(crate) fn tram_effects(&self) -> &super::TramEditEffects {
+            &self.legs[0].topology.tram_effects
+        }
+
         pub(crate) fn affected_projects(&self) -> impl Iterator<Item = ProjectKind> + '_ {
             self.legs
                 .iter()

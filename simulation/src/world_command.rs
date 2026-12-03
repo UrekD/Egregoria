@@ -14,6 +14,23 @@ use prototypes::BuildingGen;
 use prototypes::GameTime;
 use WorldCommand::*;
 
+#[cfg(test)]
+thread_local! {
+    static TEST_TRAM_COMMANDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_tram_commands_fixture<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_TRAM_COMMANDS.set(self.0);
+        }
+    }
+    let _reset = Reset(TEST_TRAM_COMMANDS.replace(true));
+    f()
+}
+
 use crate::economy::cargo::{
     CargoBook, DepotRestock, Endpoint, FreightTerminalPolicy, WarehousePolicy,
 };
@@ -2349,7 +2366,10 @@ impl WorldCommand {
         if !tram {
             return Ok(());
         }
-        if !TRAM_ENABLED {
+        let enabled = TRAM_ENABLED;
+        #[cfg(test)]
+        let enabled = enabled || TEST_TRAM_COMMANDS.get();
+        if !enabled {
             return Err(Rejection::TransitNotImplemented);
         }
         can_build(sim, BuildCapability::BusService).map_err(|lock| Rejection::Locked {
@@ -3797,12 +3817,9 @@ impl WorldCommand {
             } => [ProjectKind::Intersection(*inter), ProjectKind::Ground],
             _ => [ProjectKind::Ground; 2],
         };
-        if !matches!(self, MapUpgradeRoad { change: RoadUpgrade::TramEdit(_), .. }) {
+        if matches!(self, MapUpdateIntersectionPolicy { .. } | MapConvertRoundabout { .. } | MapSetJunctionRules { .. }) {
             let map = sim.map();
             let unchanged = match self {
-                MapUpgradeRoad { road, change: RoadUpgrade::Replace(pattern), .. } => map
-                    .get(*road)
-                    .is_some_and(|road| road.pattern(map.lanes()) == *pattern),
                 MapUpdateIntersectionPolicy { inter, turn, light } => map
                     .get(*inter)
                     .is_some_and(|joint| joint.turn_policy == *turn && joint.light_policy == *light),
@@ -3810,11 +3827,13 @@ impl WorldCommand {
                 _ => false,
             };
             if !unchanged {
-                let removed_arms = match self {
-                    MapRemoveIntersection(id) => map.get(*id).into_iter(),
-                    _ => None.into_iter(),
-                }.flat_map(|joint| joint.roads.iter().copied().map(ProjectKind::Road));
-                Self::guard_tram_frontier(sim, &map, affected.into_iter().chain(removed_arms), budget).map_err(|error| {
+                let mut effects = crate::map::TramEditEffects::default();
+                if let ProjectKind::Intersection(id) = affected[0] {
+                    if map.junction_has_tram(id) {
+                        effects.junctions.insert(id);
+                    }
+                }
+                transit::guard_prepared_tram_edit(sim, &effects, false, budget).map_err(|error| {
                     if !matches!(error, Rejection::TramClearance) {
                         return error;
                     }
@@ -3950,15 +3969,7 @@ impl WorldCommand {
                     map.prepare_walking_path(*from, *to, *control, &admission, &mut work);
                 budget.remaining = work.remaining;
                 let prepared = prepared.map_err(Rejection::water_connection_error)?;
-                Self::guard_tram_frontier(
-                    sim, &map,
-                    [*from, *to].into_iter().filter_map(|endpoint| match endpoint {
-                        crate::map::PathEndpoint::Junction { joint, .. }
-                        | crate::map::PathEndpoint::PathEnd { joint, .. } => Some(ProjectKind::Intersection(joint)),
-                        _ => endpoint.road().map(ProjectKind::Road),
-                    }).chain(prepared.split_roads().map(ProjectKind::Road)),
-                    budget,
-                )?;
+                transit::guard_prepared_tram_edit(sim, prepared.tram_effects(), false, budget)?;
                 let mut split_roads = prepared.split_roads().peekable();
                 if split_roads.peek().is_some() {
                     use crate::map::TraverseKind;
@@ -4042,8 +4053,9 @@ impl WorldCommand {
                     }
                 }
                 let (from, to, topology) = prepared.map_err(Rejection::water_connection_error)?;
-                Self::guard_tram_frontier(sim, &map, [from.kind, to.kind], budget)?;
                 let topology = topology.expect("player road placement stages topology");
+                let effects = &topology.tram_effects;
+                transit::guard_prepared_tram_edit(sim, effects, pat.has_tram() && !effects.removes_track, budget)?;
                 topology
                     .validate_profile()
                     .map_err(Rejection::water_connection_error)?;
@@ -4152,6 +4164,18 @@ impl WorldCommand {
             return Ok(PreparedAction::RetrofitFireApron(site, Box::new(apron), cost));
         }
         match self {
+            MapRemoveRoad(_) | MapRemoveIntersection(_) if map.has_tram_tracks() => {
+                let mut work = WaterTopologyWork::new();
+                work.remaining = budget.remaining;
+                let effects = match *self {
+                    MapRemoveRoad(id) => map.stage_remove_road(id, &mut work),
+                    MapRemoveIntersection(id) => map.stage_remove_intersection(id, &mut work),
+                    _ => unreachable!(),
+                };
+                budget.remaining = work.remaining;
+                let effects = effects.map_err(Rejection::water_connection_error)?;
+                transit::guard_prepared_tram_edit(sim, &effects, false, budget)?;
+            }
             MapRemoveRoad(id) => map
                 .prepare_remove_road(*id)
                 .map_err(Rejection::water_connection_error)?,
@@ -4211,39 +4235,6 @@ impl WorldCommand {
         }
         let cost = Self::affordable_cost(sim, Government::checked_action_cost(self, sim))?;
         Ok(PreparedAction::Command(self, cost))
-    }
-
-    fn guard_tram_frontier(
-        sim: &Simulation, map: &Map, endpoints: impl IntoIterator<Item = ProjectKind>,
-        budget: &mut PrepareBudget,
-    ) -> Result<(), Rejection> {
-        if !map.has_tram_tracks() {
-            return Ok(());
-        }
-        let mut lanes = Vec::new();
-        let mut joints = Vec::new();
-        for endpoint in endpoints {
-            budget.spend_road_work(1).map_err(|_| Rejection::TransitWorkLimit)?;
-            match endpoint {
-                ProjectKind::Road(id) => {
-                    if let Some(road) = map.get(id) {
-                        budget.spend_road_work(road.n_lanes()).map_err(|_| Rejection::TransitWorkLimit)?;
-                        lanes.extend(road.lanes_iter().map(|(lane, _)| (lane, lane)));
-                    }
-                }
-                ProjectKind::Intersection(id) => joints.push(id),
-                _ => {}
-            }
-        }
-        transit::guard_tram_effects(sim, map, &transit::TramProjection {
-            projected: map,
-            removed_lanes: &[],
-            added_lanes: &[],
-            retained: &lanes,
-            changed_junctions: &joints,
-            walking_changed: false,
-            deck_changed: true,
-        }, budget)
     }
 
     pub(crate) fn affordable_cost(
@@ -4409,10 +4400,12 @@ impl WorldCommand {
             } else {
                 (0, None)
             };
-            if map.has_tram_tracks() {
-                let work = water_work.as_mut().expect("tram batches use shared topology work");
+            if let Some((topology, work)) = prepared.as_ref().zip(water_work.as_mut()) {
                 batch.remaining = work.remaining;
-                let guarded = Self::guard_tram_frontier(sim, &map, [fromproj.kind, toproj.kind], batch);
+                let effects = &topology.tram_effects;
+                let guarded = transit::guard_prepared_tram_edit(
+                    sim, effects, pat.has_tram() && !effects.removes_track, batch,
+                );
                 work.remaining = batch.remaining;
                 if let Err(reason) = guarded {
                     record_link(index, Err(reason));

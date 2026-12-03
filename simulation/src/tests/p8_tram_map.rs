@@ -150,6 +150,57 @@ fn p8_tram_map_rail_crossing_checks_both_import_orders() {
 }
 
 #[test]
+fn p8_tram_spine_single_and_batch_commands_extend_existing_track() {
+    use crate::world_command::{with_tram_commands_fixture, CommandOutcomes};
+
+    init_test_simulation();
+    for batch in [false, true] {
+        let mut sim = Simulation::new_authored_flat(2, 55).unwrap();
+        let pattern = LanePatternBuilder::tram(1).unwrap();
+        let a = MapProject::ground(vec2(100.0, 100.0).z(10.0));
+        let b = MapProject::ground(vec2(250.0, 100.0).z(10.0));
+        let c = MapProject::ground(vec2(400.0, 100.0).z(10.0));
+        with_tram_commands_fixture(|| {
+            if batch {
+                WorldCommand::MapMakeMultipleConnections(
+                    vec![a, b, c],
+                    vec![(0, 1, None, pattern.clone()), (1, 2, None, pattern.clone())],
+                ).apply(&mut sim);
+                let outcomes = sim.read::<CommandOutcomes>();
+                assert_eq!(outcomes.link_outcomes(0).len(), 2);
+                assert!(outcomes.rejections_for(0).is_empty(), "{:?}", outcomes.rejections_for(0));
+            } else {
+                WorldCommand::MapMakeConnection { from: a, to: b, inter: None, pat: pattern.clone() }.apply(&mut sim);
+                let joint = sim.map().intersections().values().find(|joint| joint.pos.x == b.pos.x).unwrap().id;
+                let from = MapProject { kind: crate::map::ProjectKind::Intersection(joint), pos: b.pos };
+                WorldCommand::MapMakeConnection { from, to: c, inter: None, pat: pattern.clone() }.apply(&mut sim);
+                let outcomes = sim.read::<CommandOutcomes>();
+                assert!(outcomes.rejections_for(0).is_empty(), "{:?}", outcomes.rejections_for(0));
+            }
+        });
+        let map = sim.map();
+        assert_eq!(map.roads().len(), 2);
+        assert_eq!(map.intersections().values().flat_map(|joint| joint.turns())
+            .filter(|turn| turn.kind == TurnKind::Tram).count(), 2);
+    }
+}
+
+#[test]
+fn p8_tram_spine_track_length_includes_the_receiving_gap() {
+    init_test_simulation();
+    let track = tram_pattern(0);
+    let trim = 2.0 * crate::map::Intersection::empty_interface(track.width());
+    for (storage, valid) in [(22.65, false), (22.95, true)] {
+        let city = network(&[(Vec2::X * (storage + trim), track.clone())]);
+        let outcome = import(&city);
+        assert_eq!(outcome.is_ok(), valid, "track storage {storage}: {:?}", outcome.as_ref().err());
+        if let Err(error) = outcome {
+            assert!(error.contains("TramClearance"), "{error}");
+        }
+    }
+}
+
+#[test]
 fn p8_tram_spine_rail_turn_crossing_checks_both_import_orders() {
     init_test_simulation();
     let rail = LanePatternBuilder::new().rail(true).build();

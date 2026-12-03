@@ -1672,11 +1672,17 @@ fn step_trip(
                 trip.failed = true;
                 release_scene(sim, trip);
                 transition(trip, now, LeavingTruck);
-            } else if crew
-                .iter()
-                .enumerate()
-                .all(|(seat, id)| id.is_some_and(|id| at(sim, id, pocket(apron, seat))))
-            {
+                return false;
+            }
+            for (seat, id) in crew.into_iter().enumerate() {
+                if let Some(id) = id.filter(|&id| {
+                    sim.get(id).is_some_and(|human| human.location == Location::Building(station))
+                }) {
+                    walk_to_pocket(sim, id, apron, seat);
+                }
+            }
+            if crew.iter().enumerate()
+                .all(|(seat, id)| id.is_some_and(|id| at(sim, id, pocket(apron, seat)))) {
                 // Leave the current crew on the pocket until a swept merge is clear.
                 if !claim_sweep(sim, truck, apron.departure_sweep, None, trip, now, work.sweep_checks) {
                     return false;
@@ -1863,7 +1869,18 @@ fn step_trip(
             }
         }
         LeavingTruck => {
-            if crew.into_iter().flatten().all(|id| at(sim, id, apron.door)) {
+            for (seat, id) in crew.into_iter().enumerate() {
+                if let Some(id) = id.filter(|&id| {
+                    sim.get(id).is_some_and(|human| human.location == Location::Vehicle(truck))
+                }) {
+                    exit_truck(sim, id, apron, seat);
+                }
+            }
+            if crew.into_iter().flatten().all(|id| {
+                at(sim, id, apron.door) || sim.get(id).is_some_and(|human| {
+                    human.location == Location::Building(station)
+                })
+            }) {
                 let still_open = sim
                     .map()
                     .get(station)
@@ -2180,6 +2197,56 @@ mod tests {
     use crate::transportation::road::{vehicle_decision_system, vehicle_state_update_system};
     use geom::{vec2, vec3, Vec2, OBB};
     use prototypes::{BuildingGen, DELTA};
+
+    #[test]
+    fn p8_tram_spine_fire_crew_retries_blocked_dispatch_and_edit_recovery() {
+        use crate::map::{LanePatternBuilder, RoadSegmentKind, TurnKind};
+        use crate::map_dynamic::transit::TramTransit;
+        use crate::transportation::tram_grant::{pedestrian_placement_clear, pedestrian_recovery_position};
+
+        let (mut test, station, _, _) = staffed_fire_at_alarm();
+        let sim = &mut test.g;
+        let (turn, blocked) = {
+            let mut map = sim.map_mut();
+            let [a, b, c] = [120.0, 250.0, 380.0].map(|x| map.add_intersection(vec3(x, 220.0, 10.0)));
+            let pattern = LanePatternBuilder::tram(0).unwrap();
+            let west = map.connect(a, b, &pattern, RoadSegmentKind::Straight).unwrap();
+            let east = map.connect(b, c, &pattern, RoadSegmentKind::Straight).unwrap();
+            map.finalize_import(&[a, b, c], &[west, east]);
+            let turn = map.intersections()[b].turns().find(|turn| turn.kind == TurnKind::Tram).unwrap();
+            (turn.id, turn.points.first() + Vec3::Z * 3.5)
+        };
+        let truck = {
+            let mut fleet = sim.write::<FireFleet>();
+            let station = fleet.stations.get_mut(&station).unwrap();
+            station.apron.door = blocked;
+            station.truck
+        };
+        let claim = VehicleID::default();
+        sim.write::<TramTransit>().grants.reserve_fixture(&sim.map(), claim, turn, 0);
+        assert!(!pedestrian_placement_clear(&sim.resources, blocked));
+        crate::souls::events::events_update(sim);
+        dispatch_fire(sim);
+        let crew = sim.read::<FireFleet>().stations[&station].trip.as_ref().unwrap().crew;
+        assert!(crew.into_iter().flatten().all(|id| sim.get(id).unwrap().location == Location::Building(station)));
+
+        sim.write::<TramTransit>().grants.release_all(claim);
+        advance_fire_trips(sim);
+        assert!(crew.into_iter().flatten().all(|id| sim.get(id).unwrap().location == Location::Outside));
+
+        for id in crew.into_iter().flatten() {
+            board(sim, truck, id);
+        }
+        sim.write::<FireFleet>().stations.get_mut(&station).unwrap().apron.pocket = blocked;
+        sim.write::<TramTransit>().grants.reserve_fixture(&sim.map(), claim, turn, 0);
+        let apron = commissioned_apron(sim, station).unwrap();
+        assert!((0..2).all(|seat| pedestrian_recovery_position(&sim.resources, pocket(&apron, seat)).is_none()));
+        assert!(recover_edited_truck(sim, truck));
+        assert!(crew.into_iter().flatten().all(|id| sim.get(id).unwrap().location == Location::Vehicle(truck)));
+        sim.write::<TramTransit>().grants.release_all(claim);
+        advance_fire_trips(sim);
+        assert!(crew.into_iter().flatten().all(|id| sim.get(id).unwrap().location == Location::Outside));
+    }
 
     #[test]
     fn p9_round2_stock_parking_yields_to_an_active_sweep() {

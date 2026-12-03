@@ -172,28 +172,16 @@ fn p8_tram_service_stop_limit_matches_the_overlay_limit() {
 fn p8_tram_service_guard_refuses_a_berth_edit_without_mutation() {
     use crate::world_command::PrepareBudget;
 
-    let (mut sim, driving, tram) = street();
+    let (mut sim, _, tram) = street();
     stop(&mut sim, tram, 80., true).unwrap();
-    let map = sim.map();
     let before = sim.hashes();
-    let check = |retained, work| {
-        guard_tram_effects(
-            &sim,
-            &map,
-            &TramProjection {
-                projected: &map,
-                removed_lanes: &[],
-                added_lanes: &[],
-                retained,
-                changed_junctions: &[],
-                walking_changed: false,
-                deck_changed: false,
-            },
-            &mut PrepareBudget::for_preview(work),
-        )
+    let check = |effects, work| {
+        guard_prepared_tram_edit(&sim, effects, false, &mut PrepareBudget::for_preview(work))
     };
-    let tram_frontier = [(tram, tram)];
-    let driving_frontier = [(driving, driving)];
+    let tram_frontier = crate::map::TramEditEffects {
+        lanes: [tram].into_iter().collect(),
+        ..Default::default()
+    };
     assert!(matches!(
         check(&tram_frontier, 0),
         Err(Rejection::TransitWorkLimit)
@@ -202,7 +190,7 @@ fn p8_tram_service_guard_refuses_a_berth_edit_without_mutation() {
         check(&tram_frontier, 100_000),
         Err(Rejection::BusyConflict)
     ));
-    check(&driving_frontier, 100_000).unwrap();
+    check(&crate::map::TramEditEffects::default(), 100_000).unwrap();
     assert_eq!(sim.hashes(), before);
 }
 
@@ -548,6 +536,104 @@ fn p8_tram_spine_load_rejects_an_omitted_stop_overlay() {
     let failure = with_tram_snapshot_fixture(|| Simulation::load_compressed_snapshot(&invalid, MAX_SNAPSHOT_BYTES))
         .err().expect("unmarked tram berth must be refused");
     assert!(failure.to_string().contains("tram"), "{failure}");
+}
+
+#[test]
+fn p8_tram_spine_blocked_platform_keeps_the_call_and_skipped_stop() {
+    use crate::map_dynamic::BuildingInfos;
+    use crate::souls::human::{spawn_human, HumanDecisionKind};
+    use crate::souls::residence::Residences;
+    use crate::SoulID;
+
+    let (mut sim, lanes) = service_loop();
+    WorldCommand::MapMakeConnection {
+        from: MapProject::ground(vec3(100.0, 100.0, 10.0)),
+        to: MapProject::ground(vec3(450.0, 100.0, 10.0)),
+        inter: None,
+        pat: LanePatternBuilder::new().build(),
+    }.apply(&mut sim);
+    let lot = sim.map().lots().keys().next().unwrap();
+    WorldCommand::MapBuildHouse(lot).apply(&mut sim);
+    let home = *sim.read::<Residences>().by_building.keys().next().unwrap();
+    let line = service_line(&mut sim, lanes[0], lanes[1]);
+    service_dispatch(&mut sim);
+    let (id, current, skipped) = {
+        let transit = sim.read::<Transit>();
+        let id = *transit.runs.keys().next().unwrap();
+        (id, transit.lines[line].stops[0], transit.lines[line].stops[1])
+    };
+    let (turn, walk) = {
+        let map = sim.map();
+        let turn = map.intersections()[map.lanes()[lanes[0]].dst].turns()
+            .find(|turn| turn.kind == crate::map::TurnKind::Tram && turn.id.src == lanes[0])
+            .unwrap();
+        (turn.id, turn.points.first())
+    };
+    let rider = spawn_human(&mut sim, home).unwrap();
+    sim.write::<BuildingInfos>().get_out(home, SoulID::Human(rider));
+    sim.world.edit_human(rider, |human| {
+        human.location = Location::Transit(id);
+        let dest = Destination::Outside(walk);
+        human.router.set_test_route(dest, vec![RoutingStep::RideTransit { line, alight: skipped }]);
+        human.decision.kind = HumanDecisionKind::GoTo(dest);
+    });
+    {
+        let mut transit = sim.write::<Transit>();
+        transit.stops[current].walk_pos = walk;
+        transit.runs.get_mut(&id).unwrap().dwell_until = Some(Tick(0));
+        transit.legs.entry(id).or_default().skipped.insert(skipped);
+    }
+
+    let claim = VehicleID::default();
+    sim.write::<TramTransit>().grants.reserve_fixture(&sim.map(), claim, turn, 0);
+    assert!(!tram::platform_access_clear(&sim.resources, walk));
+    service_dispatch(&mut sim);
+    let (world, resources) = sim.world_res();
+    transit_board_update(world, resources);
+    assert_eq!(sim.world.humans[rider].location, Location::Transit(id));
+    assert!(sim.read::<Transit>().legs[&id].skipped.contains(&skipped));
+
+    sim.write::<TramTransit>().grants.release_all(claim);
+    service_dispatch(&mut sim);
+    let (world, resources) = sim.world_res();
+    transit_board_update(world, resources);
+    assert_eq!(sim.world.humans[rider].location, Location::Outside);
+    assert_eq!(sim.read::<Transit>().runs[&id].next_stop_idx, 1);
+}
+
+#[test]
+fn p8_tram_spine_load_requires_the_service_target_and_track_aligned_waypoints() {
+    use crate::transportation::tram_grant::with_tram_snapshot_fixture;
+    use crate::{SnapshotRevision, MAX_SNAPSHOT_BYTES};
+
+    let (mut sim, lanes) = service_loop();
+    service_line(&mut sim, lanes[0], lanes[1]);
+    service_dispatch(&mut sim);
+    let id = *sim.read::<Transit>().runs.keys().next().unwrap();
+    let load = |sim: &Simulation| {
+        let snapshot = sim.encode_slot(SnapshotRevision::new(1)).unwrap().into_snapshot_bytes();
+        with_tram_snapshot_fixture(|| Simulation::load_compressed_snapshot(&snapshot, MAX_SNAPSHOT_BYTES))
+    };
+    assert_eq!(load(&sim).unwrap().hashes(), sim.hashes());
+    let initial = sim.world.vehicles[id].it.clone();
+    sim.world.vehicles[id].it = Itinerary::wait_for_tram_berth(lanes[2], 80.0);
+    assert!(load(&sim).is_err(), "retry target on an unrelated track");
+
+    sim.world.vehicles[id].it = initial.clone();
+    let off_track = sim.world.vehicles[id].trans.pos + geom::Vec3::Z * 40.0;
+    sim.world.vehicles[id].it.prepend_local_path(std::iter::once(off_track));
+    assert!(load(&sim).is_err(), "local waypoint outside the installed track");
+
+    let disconnected = {
+        let map = sim.map();
+        let source = &map.lanes()[lanes[2]];
+        let turn = map.intersections()[source.dst].turns()
+            .find(|turn| turn.kind == crate::map::TurnKind::Tram && turn.id.src == source.id)
+            .unwrap().id;
+        Itinerary::tram_fixture_route(&map, source.id, 80.0, Some(turn), lanes[0], 80.0).unwrap()
+    };
+    sim.world.vehicles[id].it = disconnected;
+    assert!(load(&sim).is_err(), "turn attached to a disconnected receiving lane");
 }
 
 #[test]

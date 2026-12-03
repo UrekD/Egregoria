@@ -7,7 +7,7 @@ use geom::{Intersect, PolyLine3, Polygon, Shape, Vec2, Vec3, AABB};
 
 use crate::map::{
     profile_height, spend_water_work, BuildingID, Environment, Intersection, IntersectionID, Intersections,
-    LaneKind, LanePattern, Lanes, Lot, LotID, Map, MapProject, PointGenerateError, ProjectFilter,
+    LaneID, LaneKind, LanePattern, Lanes, Lot, LotID, Map, MapProject, PointGenerateError, ProjectFilter,
     ProjectKind, Road, RoadID, RoadSegmentKind, Roads, SpatialMap, Turn, WaterEditError,
     WaterFootprint, WaterTileCoord, WaterTopologyWork, MAX_SLOPE, ROAD_Z_OFFSET,
 };
@@ -292,8 +292,16 @@ pub(crate) struct PreparedTopologyEdit {
     pub(crate) frontage_work: usize,
     pub(crate) walking: Option<PreparedWalkingTopology>,
     pub(crate) merge_frontage_work: [usize; 2],
+    pub(crate) tram_effects: TramEditEffects,
     #[cfg(test)]
     merge_lot_allowances: [usize; 2],
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct TramEditEffects {
+    pub(crate) lanes: BTreeSet<LaneID>,
+    pub(crate) junctions: BTreeSet<IntersectionID>,
+    pub(crate) removes_track: bool,
 }
 
 #[derive(Clone)]
@@ -405,6 +413,7 @@ pub(crate) fn prepare_crossing(
     } else {
         Vec::new()
     };
+    let tram_effects = graph.tram_effects()?;
     let (topology, outlines) = graph.finish_preview(&[], &strips);
     let junctions = if junctions.is_empty() {
         outlines
@@ -439,6 +448,7 @@ pub(crate) fn prepare_crossing(
                 },
             }),
             merge_frontage_work: [0; 2],
+            tram_effects: if index == 0 { tram_effects.clone() } else { TramEditEffects::default() },
             #[cfg(test)]
             merge_lot_allowances: [0; 2],
             preview: RoadPreview {
@@ -1049,6 +1059,7 @@ fn stage_connection(
     } else {
         &[src, dst]
     };
+    let tram_effects = graph.tram_effects()?;
     let (topology, outlines) =
         graph.finish_preview(preview_invalidations, &[(&profile, pattern.width())]);
     let drawn_span = road_preview.then(|| RoadDrawnSpan::from_profile(&profile));
@@ -1070,6 +1081,7 @@ fn stage_connection(
         frontage_work,
         walking,
         merge_frontage_work,
+        tram_effects,
         #[cfg(test)]
         merge_lot_allowances,
         preview: RoadPreview {
@@ -2327,12 +2339,74 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
             .unwrap_or_else(|| self.map.roads[self.live_roads[&id]].pattern(&self.map.lanes))
     }
 
+    fn tram_effects(&mut self) -> Result<TramEditEffects, ConnectionError> {
+        let mut effects = TramEditEffects::default();
+        if !self.map.has_tram_tracks() {
+            return Ok(effects);
+        }
+        let mut changed_arms = BTreeSet::new();
+        for (&local, &live) in &self.live_roads {
+            self.work.charge(1)?;
+            let before = &self.map.roads[live];
+            let after = self.roads.get(local);
+            if after.is_some() && !self.changed_roads.contains(&local) {
+                continue;
+            }
+            if let Some(after) = after {
+                self.work.charge(before.n_lanes() + before.interfaced_points().len()
+                    + after.interfaced_points().len())?;
+                if before.width == after.width
+                    && before.interfaced_points().iter().eq(after.interfaced_points().iter())
+                    && self.patterns.get(&local).is_none_or(|pattern| *pattern == before.pattern(&self.map.lanes))
+                {
+                    continue;
+                }
+            }
+            self.work.charge(before.n_lanes())?;
+            changed_arms.extend([before.src, before.dst]);
+            let tracks = before.lanes_iter().filter_map(|(id, kind)| kind.is_tram().then_some(id));
+            let before_count = effects.lanes.len();
+            effects.lanes.extend(tracks);
+            if effects.lanes.len() != before_count
+                && (after.is_none() || self.patterns.get(&local).is_some_and(|pattern| !pattern.has_tram()))
+            {
+                effects.removes_track = true;
+            }
+        }
+        for &local in &self.changed_junctions {
+            self.work.charge(1)?;
+            let Some(&live) = self.live_junctions.get(&local) else { continue };
+            let before = &self.map.intersections[live];
+            let after = &self.junctions[local];
+            self.work.charge(before.roads.len() + after.roads.len())?;
+            let changed = before.turn_policy != after.turn_policy
+                || before.light_policy != after.light_policy
+                || before.radius != after.radius
+                || before.roads.len() != after.roads.len()
+                || after.roads.iter().any(|arm| !self.live_roads.contains_key(arm));
+            if changed {
+                changed_arms.insert(live);
+            }
+        }
+        for joint in changed_arms {
+            let before = &self.map.intersections[joint];
+            self.work.charge(before.roads.len())?;
+            if crate::map::turn_policy::tram_arm_count(before, &self.map.roads) != 0 {
+                effects.junctions.insert(joint);
+            }
+        }
+        Ok(effects)
+    }
+
     fn shallow_merge_roads(&self, joint: IntersectionID) -> Option<[RoadID; 2]> {
         let [first, second] = *self.junctions.get(joint)?.roads else {
             return None;
         };
         let a = &self.roads[first];
         let b = &self.roads[second];
+        if [a, b].iter().any(|road| road.lanes_iter().any(|(_, kind)| kind.is_tram())) {
+            return None;
+        }
         let no_frontage = |id| {
             self.live_roads
                 .get(&id)
@@ -2842,7 +2916,7 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
             for (id, kind) in road.lanes_iter() {
                 let lane = &mut lanes[id];
                 lane.gen_pos(road);
-                if kind.is_tram() && (lane.points.length() < TRAM_BODY_LENGTH + crate::map::TRAM_CLEAR_MARGIN
+                if kind.is_tram() && (lane.points.length() < crate::map::TRAM_TRACK_MIN_LENGTH
                     || !grade_fits(&lane.points))
                 {
                     return Err(ConnectionError::TramClearance);
@@ -2974,6 +3048,7 @@ pub(crate) struct RoadReplacementProjection {
     pub(crate) material: u64,
     /// The work to lay out the road's frontage again on owned land, reserved from the budget.
     pub(crate) frontage_work: usize,
+    pub(crate) tram_effects: TramEditEffects,
 }
 
 /// Projects the replacement through the same junction interfaces and land/cut
@@ -3006,6 +3081,7 @@ pub(crate) fn prepare_road_replacement(
     graph.validate_land()?;
     graph.check_ring_minimum()?;
     let (wet, junctions) = graph.validate()?;
+    let tram_effects = graph.tram_effects()?;
     for id in &graph.changed_roads {
         graph
             .work
@@ -3056,6 +3132,7 @@ pub(crate) fn prepare_road_replacement(
         reclipped_roads,
         material,
         frontage_work: graph.frontage_work,
+        tram_effects,
     })
 }
 
@@ -3518,7 +3595,7 @@ pub(crate) fn prepare_road_removal(
     map: &Map,
     id: RoadID,
     work: &mut CrossingWork<'_>,
-) -> Result<(), ConnectionError> {
+) -> Result<TramEditEffects, ConnectionError> {
     let mut graph = LocalTopology::new(map, work);
     let src = graph.load_junction(map.roads[id].src)?;
     let dst = graph.load_junction(map.roads[id].dst)?;
@@ -3537,14 +3614,14 @@ pub(crate) fn prepare_road_removal(
     if map.environment().strict_water_siting() {
         graph.validate()?;
     }
-    Ok(())
+    graph.tram_effects()
 }
 
 pub(crate) fn prepare_junction_removal(
     map: &Map,
     id: IntersectionID,
     work: &mut CrossingWork<'_>,
-) -> Result<(), ConnectionError> {
+) -> Result<TramEditEffects, ConnectionError> {
     let mut graph = LocalTopology::new(map, work);
     let junction = graph.load_junction(id)?;
     graph.validate_removed_junction(junction)?;
@@ -3567,7 +3644,7 @@ pub(crate) fn prepare_junction_removal(
     if map.environment().strict_water_siting() {
         graph.validate()?;
     }
-    Ok(())
+    graph.tram_effects()
 }
 
 pub(in crate::map) fn roundabout_changed_clips(

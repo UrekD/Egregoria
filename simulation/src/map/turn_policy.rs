@@ -501,6 +501,8 @@ pub const MAX_TRAM_CONFLICTS: usize = 64;
 pub const TRAM_BODY_LENGTH: f32 = 22.0;
 pub const TRAM_HALF_WIDTH: f32 = 1.5;
 pub const TRAM_CLEAR_MARGIN: f32 = 0.5;
+pub(crate) const TRAM_TRACK_MIN_LENGTH: f32 =
+    crate::transportation::junction_admission::receiving_storage(TRAM_BODY_LENGTH);
 const SWEEP_STEP: f32 = 0.25;
 const SWEEP_PAD: f32 = 0.25;
 const MAX_SWEEP_STEPS: usize = 2048;
@@ -559,7 +561,7 @@ fn tram_curve_fits(id: TurnID, lanes: &Lanes) -> bool {
         return false;
     }
     // Place the cubic near the origin to preserve precision on large maps.
-    let spline = Turn::spline(Vec2::ZERO, to - from, entry, exit);
+    let spline = Turn::tram_spline(Vec2::ZERO, to - from, entry, exit);
     (0..=64).all(|i| {
         let t = i as f32 / 64.0;
         let velocity = spline.derivative(t);
@@ -1015,7 +1017,7 @@ pub(super) fn validate_tram_network(
             if path.len() < 2
                 || lane.dist_from_bottom != expected_offset
                 || !path.iter().eq(canonical.points.iter())
-                || path.length() < TRAM_BODY_LENGTH + TRAM_CLEAR_MARGIN
+                || path.length() < TRAM_TRACK_MIN_LENGTH
                 || path.segments().any(|segment| {
                     let delta = segment.dst - segment.src;
                     delta.z.abs() > delta.xy().mag() * crate::map::MAX_SLOPE

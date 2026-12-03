@@ -28,7 +28,7 @@ mod tram_guard;
 pub(crate) use rail::bounded_map;
 pub(crate) use tram::{validate_tram_service_snapshot, MAX_TRAM_RUNS, TRAM_ENABLED};
 pub use tram::{LineMode, ModeSpec, ServiceMode, TramTransit};
-pub(crate) use tram_guard::{guard_tram_effects, TramProjection};
+pub(crate) use tram_guard::guard_prepared_tram_edit;
 
 pub(crate) use journey::{validate_journey_snapshot, PENDING_DEADLINE_TICKS};
 pub use journey::{JourneyStats, LineJourneyStats};

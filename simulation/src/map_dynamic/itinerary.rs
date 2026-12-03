@@ -725,7 +725,7 @@ impl Itinerary {
             ..Self::default()
         };
         // TRAM-AUDIT: keep the rail reservation path separate from tram admission.
-        if matches!(pathkind, PathKind::Rail) {
+        if matches!(pathkind, PathKind::Rail | PathKind::Tram) {
             return Some(it);
         }
 
@@ -1438,6 +1438,75 @@ impl Itinerary {
 
     pub(crate) fn is_tram_route(&self) -> bool {
         matches!(self.kind, ItineraryKind::Route(_, PathKind::Tram))
+    }
+
+    pub(crate) fn tram_itinerary_matches_berth(
+        &self, map: &Map, position: Vec3, lane: LaneID, offset: f32,
+    ) -> bool {
+        const TOLERANCE_SQ: f32 = 0.05 * 0.05;
+        if self.target() != Some(ItineraryTarget::DirectedLane(lane, offset)) {
+            return false;
+        }
+        let Some(route) = self.get_route() else {
+            return self.reversed_local_path.is_empty();
+        };
+        let Some(berth) = directed_lane_points(map, lane, offset, PathKind::Tram) else {
+            return false;
+        };
+        if route.end_pos != berth.point_along(offset) {
+            return false;
+        }
+        let mut previous = route.cur.kind;
+        for step in route.reversed_route.iter().rev() {
+            if !match (previous, step.kind) {
+                (TraverseKind::Lane(lane), TraverseKind::Turn(turn)) => lane == turn.src,
+                (TraverseKind::Turn(turn), TraverseKind::Lane(lane)) => lane == turn.dst,
+                _ => false,
+            } {
+                return false;
+            }
+            previous = step.kind;
+        }
+        if previous != TraverseKind::Lane(lane) {
+            return false;
+        }
+        let Some(points) = route.cur.raw_points(map) else {
+            return false;
+        };
+        let final_leg = route.reversed_route.is_empty();
+        let final_points;
+        let path = if final_leg {
+            let Some(points) = directed_local_path(points, points.first(), offset, route.end_pos) else {
+                return false;
+            };
+            final_points = points;
+            final_points.as_slice()
+        } else {
+            points.as_slice()
+        };
+        let Some((&first, rest)) = self.reversed_local_path.split_last() else {
+            return final_leg && position.is_close(route.end_pos, TOLERANCE_SQ.sqrt());
+        };
+        let mut expected = path.iter().rev().copied();
+        if !rest.iter().all(|&point| expected.next() == Some(point)) {
+            return false;
+        }
+        let Some(previous) = expected.next() else {
+            return false;
+        };
+        let start = if first == previous {
+            expected.next().unwrap_or(first)
+        } else {
+            let Some(&next) = rest.last().filter(|_| final_leg) else {
+                return false;
+            };
+            if Segment3::new(previous, next).project(first).distance2(first) > TOLERANCE_SQ {
+                return false;
+            }
+            previous
+        };
+        first.is_finite() && position.is_finite()
+            && Segment3::new(start, first).project(position).distance2(position) <= TOLERANCE_SQ
     }
 
     pub fn get_travers(&self) -> Option<&Traversable> {

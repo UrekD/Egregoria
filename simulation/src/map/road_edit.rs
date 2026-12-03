@@ -719,6 +719,9 @@ pub(crate) fn prepare_upgrade(
     } else {
         prepare_same_width_directions(sim, &map, road, pattern, local_reversal, budget)?
     } {
+        let mut effects = super::TramEditEffects::default();
+        effects.junctions.extend([road.src, road.dst].into_iter().filter(|&id| map.junction_has_tram(id)));
+        crate::map_dynamic::transit::guard_prepared_tram_edit(sim, &effects, false, budget)?;
         let material = common::hash_iter(
             pattern
                 .lanes()
@@ -755,6 +758,9 @@ pub(crate) fn prepare_upgrade(
                     ConnectionError::LandDenied(reason) => Rejection::LandDenied(reason),
                     error => Rejection::WaterConnection(error),
                 })?;
+        crate::map_dynamic::transit::guard_prepared_tram_edit(
+            sim, &projection.tram_effects, false, budget,
+        )?;
         if projection
             .reclipped_roads
             .iter()
@@ -886,10 +892,11 @@ fn check_tram_conversion(
         }
         affected_roads.extend(junction.roads.iter().copied());
     }
-    if !tram.grants.is_empty() && affected_roads.iter().any(|&id| {
-        map.roads()[id].lanes_iter().any(|(_, k)| k.is_tram())
-    }) {
-        return Err(Rejection::TramOccupied);
+    for joint in tram.grants.occupied_junctions() {
+        budget.spend_road_work(1)?;
+        if [road.src, road.dst].contains(&joint) {
+            return Err(Rejection::TramOccupied);
+        }
     }
     if map.active_service_road(road.id) || !road.connected_buildings.is_empty() {
         return Err(Rejection::BusyConflict);
@@ -1046,6 +1053,9 @@ fn prepare_curb_edit(
                 ConnectionError::LandDenied(reason) => Rejection::LandDenied(reason),
                 error => Rejection::water_connection_error(error),
             })?;
+    crate::map_dynamic::transit::guard_prepared_tram_edit(
+        sim, &projection.tram_effects, tram_edit, budget,
+    )?;
     verify_curb_handoff(
         sim,
         map,

@@ -1294,6 +1294,14 @@ impl Map {
         &self,
         src: IntersectionID,
     ) -> Result<(), ConnectionError> {
+        self.stage_remove_intersection(src, &mut WaterTopologyWork::new()).map(|_| ())
+    }
+
+    pub(crate) fn stage_remove_intersection(
+        &self,
+        src: IntersectionID,
+        work: &mut WaterTopologyWork,
+    ) -> Result<super::TramEditEffects, ConnectionError> {
         if !self.intersections.contains_key(src) {
             return Err(ConnectionError::InvalidEndpoint);
         }
@@ -1310,12 +1318,13 @@ impl Map {
             || self.intersections[src].roads.iter().any(|&road| {
                 self.get(road).is_some_and(|road| {
                     self.beside_working_ring(road.src) || self.beside_working_ring(road.dst)
+                        || self.junction_has_tram(road.src) || self.junction_has_tram(road.dst)
                 })
             })
         {
-            super::prepare_junction_removal(self, src, &mut WaterTopologyWork::new().geometry())?;
+            return super::prepare_junction_removal(self, src, &mut work.geometry());
         }
-        Ok(())
+        Ok(super::TramEditEffects::default())
     }
 
     pub(crate) fn try_remove_intersection(
@@ -2229,6 +2238,12 @@ impl Map {
         self.tram_road_count != 0
     }
 
+    pub(crate) fn junction_has_tram(&self, id: IntersectionID) -> bool {
+        self.has_tram_tracks() && self.get(id).is_some_and(|junction| {
+            super::turn_policy::tram_arm_count(junction, &self.roads) != 0
+        })
+    }
+
     pub(super) fn count_tram_roads(&mut self) {
         self.tram_road_count = self.roads.values().filter(|road| {
             road.lanes_iter().any(|(_, kind)| kind.is_tram())
@@ -2513,6 +2528,9 @@ impl Map {
             return Ok(None);
         };
         if let [first, second] = *intersection.roads {
+            if self.junction_has_tram(id) {
+                return Ok(None);
+            }
             let angle = self.roads[first]
                 .dir_from(id)
                 .dot(self.roads[second].dir_from(id));
@@ -3484,6 +3502,14 @@ impl Map {
     }
 
     pub(crate) fn prepare_remove_road(&self, road_id: RoadID) -> Result<(), ConnectionError> {
+        self.stage_remove_road(road_id, &mut WaterTopologyWork::new()).map(|_| ())
+    }
+
+    pub(crate) fn stage_remove_road(
+        &self,
+        road_id: RoadID,
+        work: &mut WaterTopologyWork,
+    ) -> Result<super::TramEditEffects, ConnectionError> {
         let road = self.get(road_id).ok_or(ConnectionError::InvalidEndpoint)?;
         if !road.is_walking_path() {
             self.check_junction_topology_edit(road.src)?;
@@ -3493,10 +3519,12 @@ impl Map {
             || self.land_ownership.is_tiled()
             || self.beside_working_ring(road.src)
             || self.beside_working_ring(road.dst)
+            || self.junction_has_tram(road.src)
+            || self.junction_has_tram(road.dst)
         {
-            super::prepare_road_removal(self, road_id, &mut WaterTopologyWork::new().geometry())?;
+            return super::prepare_road_removal(self, road_id, &mut work.geometry());
         }
-        Ok(())
+        Ok(super::TramEditEffects::default())
     }
 
     pub(crate) fn try_remove_road(&mut self, road_id: RoadID) -> Result<Road, ConnectionError> {

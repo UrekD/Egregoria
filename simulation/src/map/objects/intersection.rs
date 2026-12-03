@@ -280,8 +280,18 @@ impl Intersection {
                 let elbow = (dir1 + dir2) * 0.5;
 
                 if elbow.mag() < 0.001 {
-                    roads[r1_id].set_interface(id, 1.0);
-                    roads[r2_id].set_interface(id, 1.0);
+                    let track = [r1, r2].map(|road| {
+                        road.lanes_iter().any(|(_, kind)| kind.is_tram())
+                    });
+                    let lateral = (r1w - r2w).abs() * 0.5;
+                    let setback = if track == [true, true] && lateral > 0.0 {
+                        // A straight taper has peak curvature 6 * lateral / span².
+                        (6.0 * crate::map::TRAM_MIN_TURN_RADIUS * lateral).sqrt() * 0.5 + 1.0
+                    } else {
+                        1.0
+                    };
+                    roads[r1_id].set_interface(id, setback);
+                    roads[r2_id].set_interface(id, setback);
                     return;
                 }
 
