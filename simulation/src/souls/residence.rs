@@ -310,7 +310,10 @@ fn evict_from_homes(
             }
             if let Some(&home) = destinations.peek() {
                 world.edit_human(id, |human| human.home.house = home);
-                let (_, free, mixed) = vacancies.get_mut(&home).unwrap();
+                let (position, free, mixed) = vacancies.get_mut(&home).unwrap();
+                resources
+                    .write::<super::demography::Demography>()
+                    .refresh_home(id, position.xy());
                 if *mixed {
                     infos.mark_business_address(home);
                 }

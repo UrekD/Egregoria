@@ -1,10 +1,12 @@
 use crate::map::{BuildingID, BuildingKind, Map};
 use crate::souls::residence::Residences;
 use crate::SoulID;
+use geom::Vec2;
+use ordered_float::OrderedFloat;
 use prototypes::{FreightStationPrototypeID, GoodsCompanyID};
 use serde::{Deserialize, Serialize};
 use slotmapd::SecondaryMap;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 #[derive(Clone, Default, Serialize, Deserialize, Debug)]
 pub struct BuildingInfo {
@@ -29,6 +31,120 @@ pub struct BuildingInfos {
 struct Vacancies {
     homes: BTreeSet<BuildingID>,
     unowned: BTreeSet<BuildingID>,
+    spatial_homes: Option<VacantHomeIndex>,
+}
+
+const VACANCY_CELL_SIZE: f32 = 128.0;
+const PLACEMENT_RING_MAX: i64 = 8;
+type HomeCell = (i32, i32);
+
+#[derive(Clone, Debug, Default)]
+struct VacantHomeIndex {
+    homes_by_cell: BTreeMap<HomeCell, BTreeSet<BuildingID>>,
+    home_cells: BTreeMap<BuildingID, HomeCell>,
+}
+
+impl VacantHomeIndex {
+    fn cell(pos: Vec2) -> HomeCell {
+        (
+            (pos.x / VACANCY_CELL_SIZE).floor() as i32,
+            (pos.y / VACANCY_CELL_SIZE).floor() as i32,
+        )
+    }
+
+    fn insert(&mut self, home: BuildingID, pos: Vec2) {
+        let cell = Self::cell(pos);
+        self.home_cells.insert(home, cell);
+        self.homes_by_cell.entry(cell).or_default().insert(home);
+    }
+
+    fn remove(&mut self, home: BuildingID) {
+        let Some(cell) = self.home_cells.remove(&home) else {
+            return;
+        };
+        let homes = self
+            .homes_by_cell
+            .get_mut(&cell)
+            .expect("indexed home cell");
+        homes.remove(&home);
+        if homes.is_empty() {
+            self.homes_by_cell.remove(&cell);
+        }
+    }
+
+    fn nearest(
+        &self,
+        pos: Vec2,
+        k: usize,
+        inspect_budget: &mut usize,
+        mut eligible_position: impl FnMut(BuildingID) -> Option<Vec2>,
+    ) -> Vec<BuildingID> {
+        if k == 0 || !pos.is_finite() || self.homes_by_cell.is_empty() {
+            return Vec::new();
+        }
+
+        let (x, y) = Self::cell(pos);
+        let (x, y) = (i64::from(x), i64::from(y));
+        let mut nearest = BinaryHeap::new();
+        'rings: for radius in 0..=PLACEMENT_RING_MAX {
+            for dx in -radius..=radius {
+                let step = if dx.abs() == radius {
+                    1
+                } else {
+                    (2 * radius) as usize
+                };
+                for dy in (-radius..=radius).step_by(step) {
+                    if *inspect_budget == 0 {
+                        break 'rings;
+                    }
+                    *inspect_budget -= 1;
+                    let (Ok(cx), Ok(cy)) = ((x + dx).try_into(), (y + dy).try_into()) else {
+                        continue;
+                    };
+                    let Some(homes) = self.homes_by_cell.get(&(cx, cy)) else {
+                        continue;
+                    };
+                    for &home in homes {
+                        if *inspect_budget == 0 {
+                            break 'rings;
+                        }
+                        *inspect_budget -= 1;
+                        let Some(door) = eligible_position(home) else {
+                            continue;
+                        };
+                        let candidate = (OrderedFloat(door.distance2(pos)), home);
+                        if nearest.len() < k {
+                            nearest.push(candidate);
+                        } else if let Some(mut worst) = nearest.peek_mut() {
+                            if candidate < *worst {
+                                *worst = candidate;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if nearest.len() == k {
+                let outside = (pos.x - (x - radius) as f32 * VACANCY_CELL_SIZE)
+                    .min((x + radius + 1) as f32 * VACANCY_CELL_SIZE - pos.x)
+                    .min(pos.y - (y - radius) as f32 * VACANCY_CELL_SIZE)
+                    .min((y + radius + 1) as f32 * VACANCY_CELL_SIZE - pos.y);
+                // A tie can still be resolved by a smaller ID in the next ring.
+                if outside > 0.0
+                    && nearest
+                        .peek()
+                        .is_some_and(|(dist, _)| dist.0 < outside * outside)
+                {
+                    break;
+                }
+            }
+        }
+        nearest
+            .into_sorted_vec()
+            .into_iter()
+            .map(|(_, home)| home)
+            .collect()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,7 +324,11 @@ impl BuildingInfos {
                 self.mark_business_address(id);
             }
             let vacancies = self.vacancies.get_or_insert_with(Vacancies::default);
-            vacancies.homes.remove(&id);
+            if vacancies.homes.remove(&id) {
+                if let Some(spatial) = &mut vacancies.spatial_homes {
+                    spatial.remove(id);
+                }
+            }
             vacancies.unowned.remove(&id);
             let Some((building, info)) = map.get(id).zip(self.assignment.get(id)) else {
                 continue;
@@ -220,6 +340,9 @@ impl BuildingInfos {
                     .is_some_and(|home| info.residents.len() < home.capacity as usize)
             {
                 vacancies.homes.insert(id);
+                if let Some(spatial) = &mut vacancies.spatial_homes {
+                    spatial.insert(id, building.door_pos.xy());
+                }
             }
             if matches!(
                 building.kind,
@@ -234,6 +357,54 @@ impl BuildingInfos {
     pub(crate) fn vacant_homes(&mut self, map: &Map, residences: &Residences) -> impl Iterator<Item = BuildingID> + '_ {
         self.refresh_vacancies(map, residences);
         self.vacancies.iter().flat_map(|vacancies| vacancies.homes.iter().copied())
+    }
+
+    /// Restore the derived vacancy index before the first active placement tick.
+    pub(crate) fn prepare_vacant_home_search(&mut self, map: &Map, residences: &Residences) {
+        self.refresh_vacancies(map, residences);
+        if let Some(vacancies) = &mut self.vacancies {
+            if vacancies.spatial_homes.is_none() {
+                let mut spatial = VacantHomeIndex::default();
+                for &id in &vacancies.homes {
+                    if let Some(building) = map.get(id) {
+                        spatial.insert(id, building.door_pos.xy());
+                    }
+                }
+                vacancies.spatial_homes = Some(spatial);
+            }
+        }
+    }
+
+    /// Rank eligible homes in the inspected part of the bounded ring, with ID
+    /// breaking distance ties. Both a cell and each visited home cost one unit.
+    pub(crate) fn nearest_vacant_homes(
+        &self,
+        map: &Map,
+        residences: &Residences,
+        pos: Vec2,
+        k: usize,
+        inspect_budget: &mut usize,
+    ) -> Vec<BuildingID> {
+        if k == 0 || *inspect_budget == 0 || !pos.is_finite() {
+            return Vec::new();
+        }
+        let Some(index) = self
+            .vacancies
+            .as_ref()
+            .and_then(|vacancies| vacancies.spatial_homes.as_ref())
+        else {
+            return Vec::new();
+        };
+        index.nearest(pos, k, inspect_budget, |id| {
+            let building = map.get(id)?;
+            let residence = residences.by_building.get(&id)?;
+            let info = self.get(id)?;
+            (!building.is_orphaned()
+                && !building.is_abandoned_growable()
+                && !residences.is_abandoned(id)
+                && info.residents.len() < residence.capacity as usize)
+                .then(|| building.door_pos.xy())
+        })
     }
 
     pub(crate) fn vacant_buildings(
@@ -312,5 +483,87 @@ impl BuildingInfos {
                 e
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+    use geom::vec2;
+    use slotmapd::KeyData;
+
+    fn building_id(index: u32) -> BuildingID {
+        BuildingID::from(KeyData::from_ffi(1_u64 << 32 | u64::from(index)))
+    }
+
+    #[test]
+    fn placement_ring_bounded() {
+        let mut index = VacantHomeIndex::default();
+        let boundary = building_id(1);
+        let beyond = building_id(2);
+        let edge = vec2(VACANCY_CELL_SIZE * PLACEMENT_RING_MAX as f32, 0.0);
+        index.insert(boundary, edge);
+        index.insert(beyond, vec2(edge.x + VACANCY_CELL_SIZE, 0.0));
+
+        let mut budget = 1_000;
+        let found = index.nearest(Vec2::ZERO, 2, &mut budget, |_| Some(edge));
+        assert_eq!(found, [boundary]);
+        assert_eq!(
+            1_000 - budget,
+            ((2 * PLACEMENT_RING_MAX + 1).pow(2) + 1) as usize
+        );
+    }
+
+    #[test]
+    fn no_vacancy_waiting_queue_costs_at_most_the_inspect_budget() {
+        let mut index = VacantHomeIndex::default();
+        index.insert(building_id(1), vec2(20_000.0, 0.0));
+        let mut budget = 256;
+        let mut inspected = 0;
+        assert!(index
+            .nearest(Vec2::ZERO, 1, &mut budget, |_| {
+                inspected += 1;
+                None
+            })
+            .is_empty());
+        assert_eq!(budget, 0);
+        assert_eq!(inspected, 0);
+    }
+
+    #[test]
+    fn dense_vacancy_cell_respects_the_inspect_budget() {
+        let mut index = VacantHomeIndex::default();
+        for id in (1..=1_000).rev() {
+            index.insert(building_id(id), Vec2::ZERO);
+        }
+        let mut budget = 256;
+        let mut inspected = 0;
+        let nearest = index.nearest(Vec2::ZERO, 2, &mut budget, |_| {
+            inspected += 1;
+            Some(Vec2::ZERO)
+        });
+        assert_eq!(nearest, [building_id(1), building_id(2)]);
+        assert_eq!(budget, 0);
+        assert_eq!(inspected, 255);
+    }
+
+    #[test]
+    fn ranks_across_cell_boundaries_and_removes_empty_cells() {
+        let mut index = VacantHomeIndex::default();
+        let homes = BTreeMap::from([
+            (building_id(1), vec2(120.0, 30.0)),
+            (building_id(2), vec2(128.0, 30.0)),
+        ]);
+        for (&home, &pos) in &homes {
+            index.insert(home, pos);
+        }
+        let mut budget = 256;
+        let nearest = index.nearest(vec2(127.0, 30.0), 2, &mut budget, |id| {
+            homes.get(&id).copied()
+        });
+        assert_eq!(nearest, [building_id(2), building_id(1)]);
+
+        index.remove(building_id(2));
+        assert!(!index.homes_by_cell.contains_key(&(1, 0)));
     }
 }

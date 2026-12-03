@@ -242,6 +242,7 @@ fn register_systems_and_resources() {
         "residence_update",
         crate::souls::residence::residence_update,
     );
+    register_system_sim("demography_update", crate::souls::demography::demography_update);
     register_system_sim("advance_fire_trips", advance_fire_trips);
     register_system_sim("events_update", events_update);
     register_system_sim("growth_update", crate::souls::growth::growth_update);
