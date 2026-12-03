@@ -674,7 +674,7 @@ mod tests {
                 None,
                 road,
             )
-            .unwrap();
+            .unwrap_or_else(|| panic!("could not place {name} at {center:?}"));
         let company = ctx.g.world_mut_unchecked().insert(CompanyEnt {
             trans: Transform::new(Vec3::ZERO),
             comp: GoodsCompanyState {
@@ -938,19 +938,29 @@ mod tests {
     }
 
     fn set_fixture_power(ctx: &TestCtx, company: CompanyID, demand: i64, supply: i64) {
+        set_fixture_power_for(ctx, &[company], demand, supply);
+    }
+
+    fn set_fixture_power_for(ctx: &TestCtx, companies: &[CompanyID], demand: i64, supply: i64) {
         use crate::map_dynamic::{ElectricityFlow, NetworkFlow};
         use prototypes::Power;
 
-        let building = ctx.g.world.companies[company].comp.building;
-        let network = ctx.g.map().electricity.net_id(building).unwrap();
-        let stats = BTreeMap::from([(
-            network,
-            NetworkFlow {
-                consumed_power: Power::new(demand),
-                produced_power: Power::new(supply),
-                blackout: demand > supply,
-            },
-        )]);
+        let map = ctx.g.map();
+        let stats = companies
+            .iter()
+            .map(|&company| {
+                let building = ctx.g.world.companies[company].comp.building;
+                let network = map.electricity.net_id(building).unwrap();
+                (
+                    network,
+                    NetworkFlow {
+                        consumed_power: Power::new(demand),
+                        produced_power: Power::new(supply),
+                        blackout: demand > supply,
+                    },
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
         *ctx.g.write::<ElectricityFlow>() =
             Bincode::decode(&Bincode::encode(&stats).unwrap()).unwrap();
     }
@@ -1199,9 +1209,14 @@ mod tests {
         ctx.build_roads(&[vec3(100.0, 340.0, 0.0), vec3(300.0, 340.0, 0.0)]);
         let other_road = road_at(&ctx, vec3(220.0, 340.0, 0.0));
         let other_house = ctx.build_house_near(vec2(150.0, 365.0));
-        let office = company_at(&mut ctx, "office-l1", 1, vec2(240.0, 285.0), Some(other_road));
+        let office = company_at(
+            &mut ctx,
+            "office-l1",
+            1,
+            vec2(240.0, 285.0),
+            Some(other_road),
+        );
         let pump = company_at(&mut ctx, "water-pump", 3, vec2(240.0, 55.0), Some(road));
-        let school = company_at(&mut ctx, "school", 3, vec2(195.0, 55.0), Some(road));
         for index in 0..24 {
             let center = vec2(
                 100.0 + 26.0 * (index % 8) as f32,
@@ -1220,12 +1235,12 @@ mod tests {
         };
         let allowance = ctx.g.map().buildings().len().div_ceil(16);
         set_fixture_power(&ctx, pump, 1, 1);
-        spawn_human(&mut ctx.g, house).unwrap();
+        let worker = spawn_human(&mut ctx.g, house).unwrap();
         let graduate = spawn_human(&mut ctx.g, other_house).unwrap();
         set_education(&ctx, graduate, EduLevel::Secondary, vec2(240.0, 340.0));
 
-        let mut office_hired_on_first_pass = false;
-        for pass in 0..size.div_ceil(allowance) {
+        let passes = size.div_ceil(allowance);
+        for pass in 0..passes {
             ctx.g.write::<Residences>().insert(
                 other_house,
                 Residence {
@@ -1237,18 +1252,137 @@ mod tests {
             );
             tiered_pass(&mut ctx.g);
             assert!(ctx.g.read::<JobMatchWork>().network_buildings <= allowance);
-            if pass == 0 {
-                office_hired_on_first_pass = ctx.g.world.companies[office].workers.0 == [graduate];
+            if pass + 1 < passes {
+                assert!(ctx.g.world.companies[pump].workers.0.is_empty());
+                assert!(ctx.g.world.companies[office].workers.0.is_empty());
             }
+        }
+        assert_eq!(ctx.g.world.companies[pump].workers.0, [worker]);
+        assert_eq!(ctx.g.world.companies[office].workers.0, [graduate]);
+    }
+
+    #[test]
+    fn p10_jobs_competing_pipe_scans_share_the_building_allowance() {
+        use crate::economy::jobtiers::JobMatchWork;
+
+        let mut ctx = TestCtx::new_fast();
+        let house = home(&ctx, 2);
+        ctx.g
+            .write::<Demography>()
+            .ledger
+            .days
+            .insert(0, Default::default());
+        let road = road_at(&ctx, vec3(220.0, 100.0, 0.0));
+        ctx.build_roads(&[vec3(100.0, 340.0, 0.0), vec3(300.0, 340.0, 0.0)]);
+        let other_road = road_at(&ctx, vec3(220.0, 340.0, 0.0));
+        let first = company_at(&mut ctx, "water-pump", 3, vec2(240.0, 55.0), Some(road));
+        let second = company_at(
+            &mut ctx,
+            "water-pump",
+            3,
+            vec2(240.0, 285.0),
+            Some(other_road),
+        );
+        let other_house = ctx.build_house_near(vec2(150.0, 365.0));
+        for (road, y, columns, count) in [(road, 180.0, 8, 24), (other_road, 285.0, 5, 10)] {
+            for index in 0..count {
+                let center = vec2(
+                    100.0 + 26.0 * (index % columns) as f32,
+                    y + 26.0 * (index / columns) as f32,
+                );
+                company_at(&mut ctx, "commercial-l1", 0, center, Some(road));
+            }
+        }
+        assert!(first < second);
+        let (first_size, second_size, allowance) = {
+            let map = ctx.g.map();
+            let a = map
+                .electricity
+                .net_id(ctx.g.world.companies[first].comp.building)
+                .unwrap();
+            let b = map
+                .electricity
+                .net_id(ctx.g.world.companies[second].comp.building)
+                .unwrap();
+            assert_ne!(a, b);
+            assert_eq!(map.electricity.net_id(house), Some(a));
+            assert_eq!(map.electricity.net_id(other_house), Some(b));
+            (
+                map.electricity.networks[&a].buildings.len(),
+                map.electricity.networks[&b].buildings.len(),
+                map.buildings().len().div_ceil(16),
+            )
+        };
+        assert!(first_size > allowance && second_size > allowance);
+        set_fixture_power_for(&ctx, &[first, second], 1, 1);
+        let worker = spawn_human(&mut ctx.g, other_house).unwrap();
+        tiered_pass(&mut ctx.g);
+        let mut resumed = reopen(&ctx.g);
+        for pass in 0..second_size.div_ceil(allowance / 2) {
+            for sim in [&mut ctx.g, &mut resumed] {
+                sim.write::<Residences>().insert(
+                    house,
+                    Residence {
+                        prototype: ResidencePrototypeID::new("residence-low-l1"),
+                        density: Density::Low,
+                        level: 1,
+                        capacity: 2 + pass as u32,
+                    },
+                );
+                tiered_pass(sim);
+                assert!(sim.read::<JobMatchWork>().network_buildings <= allowance);
+            }
+            assert_eq!(ctx.g.hashes(), resumed.hashes());
+            if !ctx.g.world.companies[second].workers.0.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(ctx.g.world.companies[second].workers.0, [worker]);
+        assert!(ctx.g.world.companies[first].workers.0.is_empty());
+    }
+
+    #[test]
+    fn p10_jobs_cold_pump_precedes_a_shop_on_another_network() {
+        let mut ctx = TestCtx::new_fast();
+        let house = home(&ctx, 1);
+        let road = road_at(&ctx, vec3(220.0, 100.0, 0.0));
+        ctx.build_roads(&[vec3(100.0, 340.0, 0.0), vec3(300.0, 340.0, 0.0)]);
+        let other_road = road_at(&ctx, vec3(220.0, 340.0, 0.0));
+        let shop = company_at(
+            &mut ctx,
+            "commercial-l1",
+            1,
+            vec2(240.0, 285.0),
+            Some(other_road),
+        );
+        let pump = company_at(&mut ctx, "water-pump", 3, vec2(240.0, 55.0), Some(road));
+        let size = {
+            let map = ctx.g.map();
+            let a = map
+                .electricity
+                .net_id(ctx.g.world.companies[pump].comp.building)
+                .unwrap();
+            let b = map
+                .electricity
+                .net_id(ctx.g.world.companies[shop].comp.building)
+                .unwrap();
+            assert_ne!(a, b);
+            map.electricity.networks[&a].buildings.len()
+        };
+        let allowance = ctx.g.map().buildings().len().div_ceil(16);
+        assert!(size > allowance);
+        set_fixture_power(&ctx, pump, 1, 1);
+        let worker = spawn_human(&mut ctx.g, house).unwrap();
+        for _ in 0..size.div_ceil(allowance) {
+            tiered_pass(&mut ctx.g);
         }
         assert_eq!(
             (
-                ctx.g.world.companies[pump].workers.0.len(),
-                office_hired_on_first_pass,
+                &ctx.g.world.companies[pump].workers.0[..],
+                &ctx.g.world.companies[shop].workers.0[..]
             ),
-            (1, true),
+            (&[worker][..], &[][..]),
         );
-        assert!(ctx.g.world.companies[school].workers.0.is_empty());
     }
 
     fn warm_zoned_pump() -> (TestCtx, BuildingID, CompanyID, CompanyID) {
@@ -1341,6 +1475,66 @@ mod tests {
             .expect("invalid save data loaded")
             .to_string()
             .contains("invalid pipe matching continuation"));
+    }
+
+    #[test]
+    fn p10_jobs_slot_rebuilds_pipe_supply_at_the_transfer_reserve() {
+        use crate::souls::desire::{Work, WorkKind};
+
+        let mut ctx = TestCtx::new_fast();
+        let house = home(&ctx, 3);
+        ctx.g
+            .write::<Demography>()
+            .ledger
+            .days
+            .insert(0, Default::default());
+        let road = road_at(&ctx, vec3(220.0, 100.0, 0.0));
+        let pump = company_at(&mut ctx, "water-pump", 3, vec2(240.0, 55.0), Some(road));
+        let office = company_at(&mut ctx, "office-l1", 1, vec2(190.0, 55.0), Some(road));
+        for index in 0..49 {
+            let center = vec2(
+                100.0 + 26.0 * (index % 8) as f32,
+                180.0 + 26.0 * (index / 8) as f32,
+            );
+            company_at(&mut ctx, "commercial-l1", 0, center, Some(road));
+        }
+        let workplace = ctx.g.world.companies[pump].comp.building;
+        for _ in 0..2 {
+            let worker = spawn_human(&mut ctx.g, house).unwrap();
+            set_education(&ctx, worker, EduLevel::Secondary, vec2(240.0, 100.0));
+            labor::withdraw_application(&ctx.g.resources, worker);
+            ctx.g.world.companies[pump].workers.0.push(worker);
+            ctx.g.world.edit_human(worker, |human| {
+                human.work = Some(Work::new(workplace, WorkKind::Worker, 0.0));
+            });
+        }
+        set_fixture_power(&ctx, pump, 1, 1);
+        crate::economy::jobtiers::migrate_filled_jobs(&ctx.g);
+        // The hourly priority pass warms the pipe balance with no applicants.
+        ctx.g.write::<GameTime>().tick.0 = crate::INITIAL_TICK + TICKS_PER_HOUR + 1;
+        let buildings = ctx.g.map().buildings().len();
+        for _ in 0..buildings.div_ceil(buildings.div_ceil(16)) {
+            tiered_pass(&mut ctx.g);
+        }
+        let checkpoint = reopen(&ctx.g);
+        checkpoint
+            .write::<JobTiers>()
+            .pipes
+            .lower_test_water_supply();
+        let mut resumed = reopen(&checkpoint);
+        for sim in [&mut ctx.g, &mut resumed] {
+            sim.write::<GameTime>().tick.0 =
+                crate::INITIAL_TICK + crate::economy::TICKS_PER_BUDGET_DAY + 1;
+            tiered_pass(sim);
+        }
+        assert_eq!(
+            (
+                ctx.g.world.companies[office].workers.0.len(),
+                resumed.world.companies[office].workers.0.len(),
+            ),
+            (1, 1),
+        );
+        assert_eq!(ctx.g.hashes(), resumed.hashes());
     }
 
     #[test]

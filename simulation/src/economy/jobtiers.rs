@@ -7,7 +7,7 @@ use serde::de::{Error as _, SeqAccess, Visitor};
 use serde::ser::SerializeTuple;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::market::{PipeMatching, PipeNetwork};
+use super::market::{PipeMatching, PipeNetwork, PipeScanQueue};
 use crate::economy::{HiringPriority, Market};
 use crate::map::{Building, BuildingID, Map, ZoneKind};
 use crate::map_dynamic::BuildingInfos;
@@ -137,11 +137,13 @@ struct JobTiersSave<'a> {
 impl Serialize for JobTiersSave<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let tiers = self.tiers;
-        let extended = tiers.reverse_due || !self.pipes.is_empty();
-        // A null company marks the extended record. Stock and older staged
-        // records retain the original two fields and their exact bytes.
-        // A second null company distinguishes the new continuation fields.
-        let mut tuple = serializer.serialize_tuple(if extended {
+        let queued = !tiers.pipes.queue.pending.is_empty();
+        let extended = tiers.reverse_due || !self.pipes.is_empty() || queued;
+        // Null company IDs mark the staged continuation, the extended pipe
+        // fields, and the scan queue, in that order.
+        let mut tuple = serializer.serialize_tuple(if queued {
+            9
+        } else if extended {
             7
         } else if tiers.continuation.is_some() {
             4
@@ -154,11 +156,17 @@ impl Serialize for JobTiersSave<'_> {
             if extended {
                 tuple.serialize_element(&Some(CompanyID::default()))?;
             }
+            if queued {
+                tuple.serialize_element(&Some(CompanyID::default()))?;
+            }
             tuple.serialize_element(&tiers.match_cursor)?;
             tuple.serialize_element(continuation)?;
             if extended {
                 tuple.serialize_element(&tiers.reverse_due)?;
                 tuple.serialize_element(&self.pipes)?;
+            }
+            if queued {
+                tuple.serialize_element(&tiers.pipes.queue)?;
             }
         } else {
             tuple.serialize_element(&tiers.match_cursor)?;
@@ -191,33 +199,45 @@ impl<'de> Deserialize<'de> for JobTiers {
                         .next_element()?
                         .ok_or_else(|| A::Error::invalid_length(2, &self))?;
                     let extended = tiers.match_cursor == Some(CompanyID::default());
+                    let mut queued = false;
                     if extended {
                         tiers.match_cursor = seq
                             .next_element()?
                             .ok_or_else(|| A::Error::invalid_length(3, &self))?;
+                        queued = tiers.match_cursor == Some(CompanyID::default());
+                        if queued {
+                            tiers.match_cursor = seq
+                                .next_element()?
+                                .ok_or_else(|| A::Error::invalid_length(4, &self))?;
+                        }
                     }
                     tiers.continuation = seq.next_element()?;
                     if tiers.continuation.is_none() {
                         return Err(A::Error::invalid_length(
-                            if extended { 4 } else { 3 },
+                            3 + usize::from(extended) + usize::from(queued),
                             &self,
                         ));
                     }
                     if extended {
-                        tiers.reverse_due = seq
-                            .next_element()?
-                            .ok_or_else(|| A::Error::invalid_length(5, &self))?;
-                        let pipes = seq
-                            .next_element()?
-                            .ok_or_else(|| A::Error::invalid_length(6, &self))?;
+                        tiers.reverse_due = seq.next_element()?.ok_or_else(|| {
+                            A::Error::invalid_length(5 + usize::from(queued), &self)
+                        })?;
+                        let pipes = seq.next_element()?.ok_or_else(|| {
+                            A::Error::invalid_length(6 + usize::from(queued), &self)
+                        })?;
                         tiers.pipes = PipeMatching::from_checkpoint(pipes);
+                    }
+                    if queued {
+                        tiers.pipes.queue = seq
+                            .next_element()?
+                            .ok_or_else(|| A::Error::invalid_length(8, &self))?;
                     }
                 }
                 Ok(tiers)
             }
         }
 
-        deserializer.deserialize_tuple(7, JobTiersVisitor)
+        deserializer.deserialize_tuple(9, JobTiersVisitor)
     }
 }
 
@@ -407,11 +427,16 @@ impl WireDecode for JobTiers {
         })?;
         let mut match_cursor = r.option(slot_key)?;
         let mut extended = false;
+        let mut queued = false;
         let continuation = if match_cursor == Some(CompanyID::default()) {
             match_cursor = r.option(slot_key)?;
             extended = match_cursor == Some(CompanyID::default());
             if extended {
                 match_cursor = r.option(slot_key)?;
+                queued = match_cursor == Some(CompanyID::default());
+                if queued {
+                    match_cursor = r.option(slot_key)?;
+                }
             }
             let mut priority = [None; 5];
             for cursor in &mut priority {
@@ -441,7 +466,7 @@ impl WireDecode for JobTiers {
         } else {
             None
         };
-        let (reverse_due, pipes) = if extended {
+        let (reverse_due, mut pipes) = if extended {
             let due = r.bool()?;
             let networks = r.map_entries(MIN_SLOT_KEY_BYTES + 6, |r| {
                 Ok((
@@ -458,6 +483,12 @@ impl WireDecode for JobTiers {
         } else {
             (false, PipeMatching::default())
         };
+        if queued {
+            pipes.queue = PipeScanQueue {
+                pending: r.set_entries(MIN_SLOT_KEY_BYTES, slot_key)?,
+                after: r.option(slot_key)?,
+            };
+        }
         Ok(Self {
             assign,
             match_cursor,
@@ -736,7 +767,7 @@ mod tests {
         }
 
         let building = BuildingID::from(KeyData::from_ffi(1 << 32 | 3));
-        let extended = JobTiers {
+        let mut extended = JobTiers {
             reverse_due: true,
             pipes: PipeMatching::from_checkpoint(BTreeMap::from([(
                 building,
@@ -747,6 +778,17 @@ mod tests {
                 },
             )])),
             ..active
+        };
+        let bytes = Bincode::encode(&extended).unwrap();
+        assert_eq!(Bincode::decode::<JobTiers>(&bytes).unwrap(), extended);
+        assert_eq!(WireReader::decode::<JobTiers>(&bytes).unwrap(), extended);
+        for end in 0..bytes.len() {
+            assert!(WireReader::decode::<JobTiers>(&bytes[..end]).is_err());
+        }
+
+        extended.pipes.queue = PipeScanQueue {
+            pending: BTreeSet::from([building]),
+            after: Some(building),
         };
         let bytes = Bincode::encode(&extended).unwrap();
         assert_eq!(Bincode::decode::<JobTiers>(&bytes).unwrap(), extended);
