@@ -1,11 +1,11 @@
 use crate::economy::balance::{
     periodic_tick, shelf_delivery_item, shelf_delivery_units, DEFAULT_TAX_RATE_PERMILLE,
     DEMAND_EMA_ALPHA, DEMAND_INTERVAL_TICKS, DEMAND_OFFSET_TICKS, FOOD_UNIT_TICKS,
-    GOODS_UNIT_TICKS, I_BASE, I_BOOTSTRAP_COMPANIES, K_GOODS, K_HAPPY, K_JOBS, K_RET, K_TAX,
+    GOODS_UNIT_TICKS, I_BASE, I_BOOTSTRAP_COMPANIES, K_AFFORDABILITY, K_GOODS, K_HAPPY, K_JOBS, K_RET, K_TAX,
     K_UNEMP, K_VAC, MIN_DEMAND_POPULATION, NEUTRAL_HAPPINESS, R_BASE, R_BOOTSTRAP_POPULATION,
     SHELF_TARGET_UTILIZATION,
 };
-use crate::economy::income::DemandP10;
+use crate::economy::income::{affordability_penalty, DemandP10, IncomeSnapshot};
 use crate::economy::jobtiers::{natural_tier, JobTier, JobTiers};
 use crate::economy::labor;
 use crate::economy::{Budget, Market, WalkingComponents};
@@ -203,6 +203,15 @@ pub fn demand_update(world: &mut World, resources: &mut Resources) {
     let per_capita = 100.0 / population.max(MIN_DEMAND_POPULATION) as f32;
     let mut jobs = K_JOBS * (rates.open_jobs as f32 - unemployed as f32) * per_capita;
     let unemployed_norm = unemployed as f32 * per_capita;
+    let mut published = resources.write::<DemandP10>();
+    let affordability = {
+        let income = resources.read::<IncomeSnapshot>();
+        income
+            .published_hour
+            .and(income.median_burden)
+            .map_or(0.0, |burden| 0.0 - K_AFFORDABILITY * affordability_penalty(burden))
+    };
+    published.affordability = affordability;
     let tier_unemployment = tiered.map(|_| {
         let (shortage, leftover) = allocate_jobs(rates.open_tiers, unemployed_by_tier);
         jobs = K_JOBS
@@ -210,7 +219,6 @@ pub fn demand_update(world: &mut World, resources: &mut Resources) {
             * per_capita;
         let uneducated = K_UNEMP * leftover[0] as f32 * per_capita;
         let educated = K_UNEMP / 3.0 * (leftover[1] + leftover[2]) as f32 * per_capita;
-        let mut published = resources.write::<DemandP10>();
         published.uneducated_unemployed = uneducated;
         published.educated_unemployed = educated;
         published.skilled_shortage = shortage.map(|count| count.min(u64::from(u32::MAX)) as u32);
@@ -278,7 +286,12 @@ pub fn demand_update(world: &mut World, resources: &mut Resources) {
             },
         ),
     ] {
-        let tax = f32::from(budget.tax_rate(zone)) - f32::from(DEFAULT_TAX_RATE_PERMILLE);
+        let rate = ZoneKind::TAXABLE
+            .iter()
+            .position(|&taxable| taxable == zone)
+            .and_then(|index| published.effective_tax_permille[index])
+            .unwrap_or_else(|| budget.tax_rate(zone));
+        let tax = f32::from(rate) - f32::from(DEFAULT_TAX_RATE_PERMILLE);
         drivers.tax = -K_TAX * tax / 10.0;
         let unemployment =
             tier_unemployment.map_or(drivers.unemployment, |(uneducated, educated)| match zone {
@@ -286,13 +299,19 @@ pub fn demand_update(world: &mut World, resources: &mut Resources) {
                 ZoneKind::Office => educated,
                 _ => 0.0,
             });
+        let affordability = if zone == ZoneKind::Residential {
+            affordability
+        } else {
+            0.0
+        };
         let raw = (drivers.base
             + drivers.jobs
             + drivers.vacancies
             + drivers.shortfall
             + unemployment
             + drivers.happiness
-            + drivers.tax)
+            + drivers.tax
+            + affordability)
             .clamp(-100.0, 100.0);
         demand
             .values

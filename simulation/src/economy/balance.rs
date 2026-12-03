@@ -39,6 +39,16 @@ pub const K_RET: f32 = 0.6;
 pub const K_GOODS: f32 = 0.2;
 pub const K_UNEMP: f32 = 1.0;
 pub const K_HAPPY: f32 = 0.8;
+pub(crate) const K_AFFORDABILITY: f32 = 10.0;
+
+// Initial P10 balance values. Wages and rents are indexes in permille units.
+pub(crate) const EDU_WAGE_BONUS: [u32; 4] = [0, 50, 100, 150];
+pub(crate) const PENSION_PERMILLE: u32 = 400;
+pub(crate) const RENT_BASE: u16 = 200;
+pub(crate) const RENT_PER_LAND_VALUE: u16 = 3;
+pub(crate) const RENT_PER_LEVEL: u16 = 40;
+pub(crate) const RENT_PER_DENSITY: u16 = 40;
+pub(crate) const AFFORDABLE_BURDEN: u16 = 350;
 
 // Weights are points at maximum satisfaction and sum to 100.
 pub(crate) const HAPPINESS_POWER: f32 = 5.0;
@@ -58,6 +68,11 @@ pub(crate) const HAPPINESS_TAX: f32 = 3.0;
 pub(crate) const HAPPINESS_RETAIL: f32 = 4.0;
 pub(crate) const HAPPINESS_EMPLOYMENT: f32 = 8.0;
 pub(crate) const HAPPINESS_COMMUTE: f32 = 4.0;
+// Replace five points of the stock weights when a home's burden is available.
+pub(crate) const HAPPINESS_AFFORDABILITY: f32 = 5.0;
+pub(crate) const P10_HAPPINESS_LAND_VALUE: f32 = HAPPINESS_LAND_VALUE - 2.0;
+pub(crate) const P10_HAPPINESS_EMPLOYMENT: f32 = HAPPINESS_EMPLOYMENT - 2.0;
+pub(crate) const P10_HAPPINESS_COMMUTE: f32 = HAPPINESS_COMMUTE - 1.0;
 pub(crate) const HAPPINESS_COMMUTE_LIMIT_M: f32 = 1_500.0;
 pub(crate) const RETAIL_ACCESS_RADIUS_M: f32 = 1_500.0;
 
