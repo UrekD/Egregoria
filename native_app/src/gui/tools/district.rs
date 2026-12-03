@@ -1,6 +1,6 @@
 use crate::gui::notifications::command_message;
 use crate::gui::{ErrorTooltip, GuiState, Tool};
-use crate::inputmap::{InputAction, InputMap};
+use crate::inputmap::{InputAction, InputMap, UnitInput};
 use crate::rendering::immediate::ImmediateDraw;
 use crate::uiworld::UiWorld;
 use geom::{vec2, LinearColor, Vec2, OBB};
@@ -60,11 +60,16 @@ enum Brush {
     Unpaint,
 }
 
+struct Drag {
+    start: Vec2,
+    primary: UnitInput,
+}
+
 #[derive(Default)]
 pub(crate) struct DistrictTool {
     pub(crate) selected: Option<DistrictID>,
     brush: Option<Brush>,
-    drag_start: Option<Vec2>,
+    drag: Option<Drag>,
 }
 
 impl DistrictTool {
@@ -99,7 +104,7 @@ impl DistrictTool {
 
     fn arm(&mut self, brush: Option<Brush>) {
         self.brush = brush;
-        self.drag_start = None;
+        self.drag = None;
     }
 }
 
@@ -159,13 +164,16 @@ pub(crate) fn update(sim: &Simulation, uiw: &UiWorld) {
 
 fn update_brush(sim: &Simulation, uiw: &UiWorld, districts: &Districts, state: &mut DistrictTool) {
     let input = uiw.read::<InputMap>();
-    let blocked = input.act.contains(&InputAction::CameraRotate)
+    let pointer = engine::pointer_frame();
+    if pointer.blocked
+        || pointer.interrupted
+        || input.act.contains(&InputAction::CameraRotate)
         || goryak::pointer_over_ui(input.screen.x, input.screen.y)
-        || engine::pointer_over_egui(input.screen);
-    let Some(pointer) = input.unprojected.filter(|p| p.is_finite() && !blocked) else {
-        state.drag_start = None;
+        || engine::pointer_over_egui(input.screen)
+    {
+        state.drag = None;
         return;
-    };
+    }
 
     let target = match state.brush {
         Some(Brush::Paint) => {
@@ -177,15 +185,48 @@ fn update_brush(sim: &Simulation, uiw: &UiWorld, districts: &Districts, state: &
         Some(Brush::Unpaint) => None,
         None => return,
     };
-    let cell = (pointer.xy() / DISTRICT_CELL_M).floor();
-    let can_author = uiw.can_author();
-    if input.just_act.contains(&InputAction::Select) && can_author {
-        state.drag_start = Some(cell);
-    }
-    let area = paint_area(state.drag_start.unwrap_or(cell), cell);
-    let commit = !input.act.contains(&InputAction::Select) && state.drag_start.take().is_some();
-
     let map = sim.map();
+    let env = map.environment();
+    let hit = input
+        .surface_hits(env)
+        .water
+        .map(|hit| hit.point)
+        .or(input.unprojected);
+    let Some(hit) = hit.filter(|p| p.is_finite()) else {
+        state.drag = None;
+        return;
+    };
+    let cell = (hit.xy() / DISTRICT_CELL_M).floor();
+    let can_author = uiw.can_author();
+    let (start, commit) = match state.drag.take() {
+        Some(drag) if can_author && input.select_input_allowed(&drag.primary) => {
+            let (held, released) = match &drag.primary {
+                UnitInput::Mouse(button) => (
+                    pointer.held_buttons.contains(button),
+                    pointer.released_buttons.contains(button),
+                ),
+                primary => {
+                    let held = input.select_input_held(primary);
+                    (held, !held)
+                }
+            };
+            let start = if held || released { drag.start } else { cell };
+            if held && !released {
+                state.drag = Some(drag);
+            }
+            (start, released)
+        }
+        None if can_author => {
+            state.drag = input.select_press().map(|primary| Drag {
+                start: cell,
+                primary,
+            });
+            (cell, false)
+        }
+        _ => (cell, false),
+    };
+    let area = paint_area(start, cell);
+
     let treasury = sim.read::<Government>().money;
     let mut draw = uiw.write::<ImmediateDraw>();
     let tooltip = match districts.prepare_paint(&map, &area, target, &mut DistrictMeter::default())
@@ -204,9 +245,9 @@ fn update_brush(sim: &Simulation, uiw: &UiWorld, districts: &Districts, state: &
                 } else {
                     linear_color(brush_color)
                 };
-                draw_cell(&mut draw, map.environment(), cell, color);
+                draw_cell(&mut draw, env, cell, color);
             }
-            if commit && can_author && refusal.is_none() && !prepared.cells.is_empty() {
+            if commit && refusal.is_none() && !prepared.cells.is_empty() {
                 uiw.commands().push(WorldCommand::DistrictPaint {
                     area,
                     district: target,
@@ -233,7 +274,13 @@ fn update_brush(sim: &Simulation, uiw: &UiWorld, districts: &Districts, state: &
             }
         }
         Err(reason) => {
-            draw_outline(&mut draw, map.environment(), &area, refused_color());
+            draw_outline(
+                &mut draw,
+                env,
+                &area,
+                water_floor(env, &area),
+                refused_color(),
+            );
             ErrorTooltip::new(command_message("DistrictPaint", reason))
         }
     };
@@ -270,43 +317,65 @@ fn draw_cell(draw: &mut ImmediateDraw, env: &Environment, (x, y): DCell, color: 
     let center = vec2(x as f32 + 0.5, y as f32 + 0.5) * DISTRICT_CELL_M;
     let side = DISTRICT_CELL_M - 1.0;
     let area = OBB::new(center, Vec2::X, side, side);
-    draw.obb(area, env.height(center).unwrap_or_default() + 0.55)
-        .color(color.a(0.38));
-    draw_outline(draw, env, &area, color);
+    let water = water_floor(env, &area);
+    let height = env.true_height(center).unwrap_or_default().max(water);
+    draw.obb(area, height + 0.55).color(color.a(0.38));
+    draw_outline(draw, env, &area, water, color);
 }
 
-fn draw_outline(draw: &mut ImmediateDraw, env: &Environment, area: &OBB, color: LinearColor) {
+fn water_floor(env: &Environment, area: &OBB) -> f32 {
+    // The inset corners of a district cell sample its four water tiles.
+    area.corners
+        .iter()
+        .filter_map(|&p| env.water_surface_elevation(p))
+        .fold(f32::NEG_INFINITY, f32::max)
+}
+
+fn draw_outline(
+    draw: &mut ImmediateDraw,
+    env: &Environment,
+    area: &OBB,
+    water: f32,
+    color: LinearColor,
+) {
     let points = area
         .corners
-        .map(|p| p.z(env.height(p).unwrap_or_default() + 0.8));
+        .map(|p| p.z(env.true_height(p).unwrap_or_default().max(water) + 0.8));
     draw.polyline(Vec::from(points), 1.3, true).color(color);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::inputmap::Bindings;
+    use crate::rendering::immediate::OrderKind;
+    use engine::{InputContext, Key, MouseButton};
+    use geom::Polygon;
     use simulation::map::districts::District;
 
     fn fixture() -> (UiWorld, Simulation) {
         scenarios::ensure_repo_root_cwd();
         crate::init::init();
-        (
-            UiWorld::with_defaults(),
-            Simulation::new_authored_flat(1, 0).unwrap(),
-        )
+        let uiw = UiWorld::with_defaults();
+        uiw.write::<InputMap>()
+            .build_input_tree(&mut Bindings::default());
+        (uiw, Simulation::new_authored_flat(1, 0).unwrap())
     }
 
-    fn set_pointer(uiw: &UiWorld, x: f32, held: bool, pressed: bool) {
-        let mut input = uiw.write::<InputMap>();
-        input.unprojected = Some(vec2(x, 48.0).z0());
-        input.act.clear();
-        input.just_act.clear();
+    fn set_pointer(uiw: &UiWorld, x: f32, held: bool) {
+        let mut raw = InputContext::default();
+        raw.observe_mouse_button(MouseButton::Left, held);
         if held {
-            input.act.insert(InputAction::Select);
+            raw.mouse.pressed.insert(MouseButton::Left);
         }
-        if pressed {
-            input.just_act.insert(InputAction::Select);
-        }
+        pointer_frame(uiw, &raw, x, false);
+    }
+
+    fn pointer_frame(uiw: &UiWorld, raw: &InputContext, x: f32, captured: bool) {
+        let mut input = uiw.write::<InputMap>();
+        input.prepare_frame(raw, true, !captured);
+        input.unprojected = Some(vec2(x, 48.0).z0());
+        raw.pointer_frame(captured).publish();
     }
 
     fn district(state: DistrictState) -> District {
@@ -316,6 +385,145 @@ mod tests {
             policy: Default::default(),
             state,
         }
+    }
+
+    #[test]
+    fn p10_7a_ctrl_changes_keep_the_original_drag_until_release() {
+        let (uiw, sim) = fixture();
+        let id = DistrictID(0);
+        sim.write::<Districts>()
+            .defs
+            .insert(id, district(DistrictState::Active));
+        let districts = sim.read::<Districts>();
+        let mut state = DistrictTool::default();
+        state.select(id);
+        let mut raw = InputContext::default();
+        raw.observe_mouse_button(MouseButton::Left, true);
+        raw.mouse.pressed.insert(MouseButton::Left);
+        pointer_frame(&uiw, &raw, 48.0, false);
+        update_brush(&sim, &uiw, &districts, &mut state);
+        assert!(uiw.commands().is_empty());
+
+        raw.keyboard.pressed.insert(Key::Control);
+        pointer_frame(&uiw, &raw, 80.0, false);
+        assert!(uiw
+            .read::<InputMap>()
+            .act
+            .contains(&InputAction::SecondarySelect));
+        update_brush(&sim, &uiw, &districts, &mut state);
+        assert!(uiw.commands().is_empty(), "Ctrl pressed during drag");
+
+        raw.keyboard.pressed.remove(&Key::Control);
+        pointer_frame(&uiw, &raw, 112.0, false);
+        update_brush(&sim, &uiw, &districts, &mut state);
+        assert!(uiw.commands().is_empty(), "Ctrl released during drag");
+
+        raw.observe_mouse_button(MouseButton::Left, false);
+        pointer_frame(&uiw, &raw, 144.0, false);
+        update_brush(&sim, &uiw, &districts, &mut state);
+        raw.end_frame();
+        pointer_frame(&uiw, &raw, 144.0, false);
+        update_brush(&sim, &uiw, &districts, &mut state);
+        let commands = uiw.commands();
+        let [WorldCommand::DistrictPaint { area, district }] = commands.as_ref() else {
+            panic!("expected exactly one paint on release");
+        };
+        assert_eq!(*district, Some(id));
+        assert_eq!(area.corners, paint_area(Vec2::XY, vec2(4.0, 1.0)).corners);
+    }
+
+    #[test]
+    fn p10_7a_interrupted_drag_is_cancelled_even_with_a_release() {
+        let (uiw, sim) = fixture();
+        let id = DistrictID(0);
+        sim.write::<Districts>()
+            .defs
+            .insert(id, district(DistrictState::Active));
+        let districts = sim.read::<Districts>();
+        let mut state = DistrictTool::default();
+        state.select(id);
+        set_pointer(&uiw, 48.0, true);
+        update_brush(&sim, &uiw, &districts, &mut state);
+        assert!(state.drag.is_some());
+        let mut raw = InputContext::default();
+        raw.focus_lost = true;
+        raw.observe_mouse_button(MouseButton::Left, false);
+        pointer_frame(&uiw, &raw, 80.0, false);
+        update_brush(&sim, &uiw, &districts, &mut state);
+        assert!(state.drag.is_none());
+        assert!(uiw.commands().is_empty(), "committed an interrupted drag");
+        raw.end_frame();
+        pointer_frame(&uiw, &raw, 80.0, false);
+        update_brush(&sim, &uiw, &districts, &mut state);
+        assert!(uiw.commands().is_empty());
+    }
+
+    #[test]
+    fn p10_7a_captured_release_is_cancelled() {
+        let (uiw, sim) = fixture();
+        let id = DistrictID(0);
+        sim.write::<Districts>()
+            .defs
+            .insert(id, district(DistrictState::Active));
+        let districts = sim.read::<Districts>();
+        let mut state = DistrictTool::default();
+        state.select(id);
+        set_pointer(&uiw, 48.0, true);
+        update_brush(&sim, &uiw, &districts, &mut state);
+        let mut raw = InputContext::default();
+        raw.observe_mouse_button(MouseButton::Left, false);
+        pointer_frame(&uiw, &raw, 80.0, true);
+        update_brush(&sim, &uiw, &districts, &mut state);
+        assert!(state.drag.is_none());
+        assert!(uiw.commands().is_empty(), "committed a captured release");
+    }
+
+    #[test]
+    fn p10_7a_preview_fill_and_outline_clear_lake_surface() {
+        let mut env = Environment::new(1, 1);
+        env.terrain_apply(env.bounds(), |_| 0.0);
+        let center = vec2(80.0, 80.0);
+        env.fill_lake(&Polygon::centered_rect(center, 64.0, 64.0), 60, 4.0)
+            .unwrap();
+        let surface = env.water_surface_elevation(center).unwrap();
+        assert!(surface > env.height(center).unwrap());
+        let mut draw = ImmediateDraw::default();
+        draw_cell(&mut draw, &env, (2, 2), LinearColor::gray(0.65));
+        let [fill, outline] = draw.orders.as_slice() else {
+            panic!("expected a cell fill and outline");
+        };
+        assert!(matches!(fill.kind, OrderKind::OBB { z, .. } if z > surface));
+        assert!(matches!(&outline.kind, OrderKind::PolyLine { points, .. }
+            if points.iter().all(|p| p.z > surface)));
+    }
+
+    #[test]
+    fn p10_7a_missing_district_clears_selection_and_reports_why() {
+        let (uiw, sim) = fixture();
+        let id = DistrictID(0);
+        let mut districts = sim.write::<Districts>();
+        districts.defs.insert(id, district(DistrictState::Active));
+        let mut gui = uiw.write::<GuiState>();
+        let panel = &mut gui.windows.districts;
+        panel.tool.select(id);
+        panel.tool.drag = Some(Drag {
+            start: Vec2::XY,
+            primary: UnitInput::Mouse(MouseButton::Left),
+        });
+        panel.refresh(&uiw, &districts);
+        assert_eq!(panel.tool.selected, Some(id));
+        assert!(panel.tool.drag.is_some());
+        districts.defs.remove(&id);
+        districts.revision += 1;
+        panel.refresh(&uiw, &districts);
+        assert!(panel.tool.selected.is_none());
+        assert!(panel.tool.brush.is_none());
+        assert!(panel.tool.drag.is_none());
+        let io = uiw.read::<crate::uiworld::SaveLoadState>();
+        assert_eq!(
+            io.notice.as_ref().map(|(_, text)| text.as_str()),
+            Some("The selected district no longer exists")
+        );
     }
 
     #[test]
@@ -359,7 +567,7 @@ mod tests {
         let mut state = DistrictTool::default();
         state.select(target);
 
-        set_pointer(&uiw, 48.0, false, false);
+        set_pointer(&uiw, 48.0, false);
         update_brush(&sim, &uiw, &districts, &mut state);
         assert_eq!(
             uiw.read::<ErrorTooltip>().detail.as_deref(),
@@ -368,9 +576,9 @@ mod tests {
         assert!(!uiw.read::<ImmediateDraw>().orders.is_empty());
         assert!(uiw.commands().is_empty());
 
-        set_pointer(&uiw, 48.0, true, true);
+        set_pointer(&uiw, 48.0, true);
         update_brush(&sim, &uiw, &districts, &mut state);
-        set_pointer(&uiw, 112.0, true, false);
+        set_pointer(&uiw, 112.0, true);
         update_brush(&sim, &uiw, &districts, &mut state);
         assert_eq!(
             uiw.read::<ErrorTooltip>().detail.as_deref(),
@@ -378,7 +586,7 @@ mod tests {
         );
         assert!(uiw.commands().is_empty());
 
-        set_pointer(&uiw, 112.0, false, false);
+        set_pointer(&uiw, 112.0, false);
         update_brush(&sim, &uiw, &districts, &mut state);
         let commands = uiw.commands();
         let mut commands = commands.iter();
@@ -422,9 +630,9 @@ mod tests {
         sim.write::<Government>().money = Money::ZERO;
         let mut state = DistrictTool::default();
         state.arm(Some(Brush::Unpaint));
-        set_pointer(&uiw, 48.0, true, true);
+        set_pointer(&uiw, 48.0, true);
         update_brush(&sim, &uiw, &districts, &mut state);
-        set_pointer(&uiw, 48.0, false, false);
+        set_pointer(&uiw, 48.0, false);
         update_brush(&sim, &uiw, &districts, &mut state);
         assert_eq!(
             uiw.read::<ErrorTooltip>().detail.as_deref(),
@@ -448,7 +656,10 @@ mod tests {
             let mut gui = uiw.write::<GuiState>();
             let tool = &mut gui.windows.districts.tool;
             tool.select(id);
-            tool.drag_start = Some(Vec2::splat(1.0));
+            tool.drag = Some(Drag {
+                start: Vec2::XY,
+                primary: UnitInput::Mouse(MouseButton::Left),
+            });
         }
         *uiw.write::<Tool>() = Tool::District;
         assert!(super::super::cancel_interaction(&uiw));
@@ -456,9 +667,12 @@ mod tests {
             let mut gui = uiw.write::<GuiState>();
             let tool = &mut gui.windows.districts.tool;
             assert!(tool.brush.is_none());
-            assert!(tool.drag_start.is_none());
+            assert!(tool.drag.is_none());
             tool.activate();
-            tool.drag_start = Some(Vec2::splat(1.0));
+            tool.drag = Some(Drag {
+                start: Vec2::XY,
+                primary: UnitInput::Mouse(MouseButton::Left),
+            });
         }
         sim.write::<Districts>().defs.get_mut(&id).unwrap().state = DistrictState::Removing;
         let mut gui = uiw.write::<GuiState>();
@@ -466,7 +680,7 @@ mod tests {
         panel.refresh(&uiw, &sim.read::<Districts>());
         assert!(panel.tool.selected.is_none());
         assert!(panel.tool.brush.is_none());
-        assert!(panel.tool.drag_start.is_none());
+        assert!(panel.tool.drag.is_none());
         let io = uiw.read::<crate::uiworld::SaveLoadState>();
         assert_eq!(
             io.notice.as_ref().map(|(_, text)| text.as_str()),
