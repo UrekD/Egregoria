@@ -858,6 +858,8 @@ impl Simulation {
         let mut observation = self.resources.write::<info_views::Observation>();
         if observation.enabled != enabled {
             observation.reset(transit::elapsed_ticks(&self.resources).0, enabled, false);
+            self.world.humans.poses.lock().unwrap().enabled = enabled;
+            self.world.vehicles.poses.lock().unwrap().enabled = enabled;
         }
     }
 
@@ -900,10 +902,20 @@ impl Simulation {
         }
     }
 
-    /// Bounded paused maintenance entry point. Producers attach through this
-    /// boundary once they have a resumable bootstrap.
-    pub fn maintain_info_views(&self, _budget: &mut info_views::WorkMeter) -> info_views::BoundaryStamp {
-        self.info_boundary()
+    /// Advance runtime observation bootstrap without stepping gameplay.
+    pub fn maintain_info_views(
+        &self,
+        budget: &mut info_views::WorkMeter,
+    ) -> info_views::BoundaryStamp {
+        let stamp = self.info_view_stamp();
+        let changed = self.info_observation_enabled()
+            && self
+                .write::<info_views::traffic::TrafficObservation>()
+                .maintain(&self.world, stamp, budget);
+        if changed {
+            self.write::<info_views::Observation>().publication_seq += 1;
+        }
+        stamp.boundary()
     }
 
     fn reset_info_epoch(&self) {
@@ -921,6 +933,13 @@ impl Simulation {
             observation.edit_seq += 1;
         }
         observation.publication_seq += 1;
+        let enabled = observation.enabled;
+        drop(observation);
+        if enabled {
+            self.maintain_info_views(&mut info_views::WorkMeter::new(info_views::Work::uniform(
+                256,
+            )));
+        }
     }
 
     /// Raw resource access for unrestricted authoring and fixtures.

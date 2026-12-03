@@ -31,7 +31,8 @@ use slotmapd::__impl::Serialize;
 use slotmapd::{new_key_type, HopSlotMap, Key};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Formatter};
-use std::ops::{Deref, DerefMut};
+use std::ops::{Deref, DerefMut, IndexMut};
+use std::sync::Mutex;
 
 new_key_type! {
     pub struct VehicleID;
@@ -42,7 +43,7 @@ new_key_type! {
     pub struct CompanyID;
 }
 
-impl_entity!(VehicleID, VehicleEnt, vehicles);
+debug_inspect_impl!(VehicleID);
 debug_inspect_impl!(HumanID);
 impl_entity!(TrainID, TrainEnt, trains);
 impl_entity!(WagonID, WagonEnt, wagons);
@@ -472,14 +473,179 @@ fn unindexed_humans() -> HumanActivity {
     }
 }
 
+/// The roster makes owner bootstrap seekable without replaying a slot-map
+/// iterator from its start. The dirty set coalesces writes until publication.
+pub(crate) struct PoseJournal<K> {
+    pub(crate) roster: BTreeSet<K>,
+    pub(crate) changed: BTreeSet<K>,
+    pub(crate) last_serviced: Option<K>,
+    pub(crate) revision: u64,
+    pub(crate) lost: bool,
+    pub(crate) enabled: bool,
+}
+
+impl<K> Default for PoseJournal<K> {
+    fn default() -> Self {
+        Self {
+            roster: BTreeSet::new(),
+            changed: BTreeSet::new(),
+            last_serviced: None,
+            revision: 0,
+            lost: false,
+            enabled: false,
+        }
+    }
+}
+
+impl<K: Ord + Copy> PoseJournal<K> {
+    pub(crate) fn touch(&mut self, id: K) {
+        if self.enabled {
+            if self.changed.len() == crate::info_views::traffic::POSE_NOTICE_CAPACITY
+                && !self.changed.contains(&id)
+            {
+                self.changed.clear();
+                self.lost = true;
+            }
+            self.changed.insert(id);
+            self.revision += 1;
+        }
+    }
+}
+
+fn pose_roster<K: Ord>(keys: impl Iterator<Item = K>) -> Mutex<PoseJournal<K>> {
+    Mutex::new(PoseJournal {
+        roster: keys.collect(),
+        ..Default::default()
+    })
+}
+
+#[derive(Default, Serialize)]
+#[serde(transparent)]
+pub struct VehicleStorage {
+    entities: HopSlotMap<VehicleID, VehicleEnt>,
+    #[serde(skip)]
+    pub(crate) poses: Mutex<PoseJournal<VehicleID>>,
+}
+
+impl Deref for VehicleStorage {
+    type Target = HopSlotMap<VehicleID, VehicleEnt>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.entities
+    }
+}
+
+impl<'de> Deserialize<'de> for VehicleStorage {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let entities = HopSlotMap::deserialize(deserializer)?;
+        let poses = pose_roster(entities.keys());
+        Ok(Self { entities, poses })
+    }
+}
+
+impl IndexMut<VehicleID> for VehicleStorage {
+    fn index_mut(&mut self, id: VehicleID) -> &mut VehicleEnt {
+        self.get_mut(id).expect("invalid vehicle ID")
+    }
+}
+
+impl std::ops::Index<VehicleID> for VehicleStorage {
+    type Output = VehicleEnt;
+
+    fn index(&self, id: VehicleID) -> &VehicleEnt {
+        &self.entities[id]
+    }
+}
+
+impl VehicleStorage {
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (VehicleID, &mut VehicleEnt)> {
+        let poses = self.poses.get_mut().unwrap();
+        self.entities.iter_mut().map(|(id, entity)| {
+            poses.touch(id);
+            (id, entity)
+        })
+    }
+
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut VehicleEnt> {
+        self.iter_mut().map(|(_, entity)| entity)
+    }
+
+    pub fn get_mut(&mut self, id: VehicleID) -> Option<&mut VehicleEnt> {
+        let entity = self.entities.get_mut(id)?;
+        self.poses.get_mut().unwrap().touch(id);
+        Some(entity)
+    }
+
+    pub fn insert(&mut self, entity: VehicleEnt) -> VehicleID {
+        let id = self.entities.insert(entity);
+        let poses = self.poses.get_mut().unwrap();
+        poses.roster.insert(id);
+        poses.touch(id);
+        id
+    }
+
+    pub fn remove(&mut self, id: VehicleID) -> Option<VehicleEnt> {
+        let entity = self.entities.remove(id)?;
+        let poses = self.poses.get_mut().unwrap();
+        poses.roster.remove(&id);
+        poses.touch(id);
+        Some(entity)
+    }
+
+    pub(crate) fn edit_each(&mut self, mut edit: impl FnMut(VehicleID, &mut VehicleEnt)) {
+        let poses = self.poses.get_mut().unwrap();
+        if !poses.enabled {
+            for (id, entity) in &mut self.entities {
+                edit(id, entity);
+            }
+            return;
+        }
+        for (id, entity) in &mut self.entities {
+            let before = crate::info_views::traffic::vehicle_pose(entity);
+            edit(id, entity);
+            if before != crate::info_views::traffic::vehicle_pose(entity) {
+                poses.touch(id);
+            }
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a VehicleStorage {
+    type Item = (VehicleID, &'a VehicleEnt);
+    type IntoIter = slotmapd::hop::Iter<'a, VehicleID, VehicleEnt>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entities.iter()
+    }
+}
+
+impl Entity for VehicleEnt {
+    type ID = VehicleID;
+    type Storage = VehicleStorage;
+
+    fn storage(w: &World) -> &HopSlotMap<VehicleID, Self> {
+        &w.vehicles
+    }
+
+    fn storage_mut(w: &mut World) -> &mut Self::Storage {
+        &mut w.vehicles
+    }
+}
+
+impl EntityID for VehicleID {
+    type Entity = VehicleEnt;
+}
+
 /// Ordered human storage with derived work sets. The serialized representation
 /// is the underlying slot map, including its slot generations.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Serialize)]
 #[serde(transparent)]
 pub struct HumanStorage {
     entities: HopSlotMap<HumanID, HumanEnt>,
-    #[serde(skip, default = "unindexed_humans")]
+    #[serde(skip)]
     activity: HumanActivity,
+    #[serde(skip)]
+    pub(crate) poses: Mutex<PoseJournal<HumanID>>,
 }
 
 impl Deref for HumanStorage {
@@ -490,12 +656,29 @@ impl Deref for HumanStorage {
     }
 }
 
-/// Compatibility for raw fixture editing. Any mutable slot-map access dirties
-/// the work sets, including writes through indexing, iterators and generic storage.
-impl DerefMut for HumanStorage {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.activity.dirty = true;
-        &mut self.entities
+impl<'de> Deserialize<'de> for HumanStorage {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let entities = HopSlotMap::deserialize(deserializer)?;
+        let poses = pose_roster(entities.keys());
+        Ok(Self {
+            entities,
+            poses,
+            activity: unindexed_humans(),
+        })
+    }
+}
+
+impl std::ops::Index<HumanID> for HumanStorage {
+    type Output = HumanEnt;
+
+    fn index(&self, id: HumanID) -> &HumanEnt {
+        &self.entities[id]
+    }
+}
+
+impl IndexMut<HumanID> for HumanStorage {
+    fn index_mut(&mut self, id: HumanID) -> &mut HumanEnt {
+        self.get_mut(id).expect("invalid human ID")
     }
 }
 
@@ -521,6 +704,8 @@ pub(crate) struct HumanEdit<'a> {
     id: HumanID,
     human: &'a mut HumanEnt,
     activity: &'a mut HumanActivity,
+    poses: &'a mut PoseJournal<HumanID>,
+    before: Option<crate::info_views::traffic::OwnerPose>,
     refresh: HumanRefresh,
 }
 
@@ -561,10 +746,44 @@ impl Drop for HumanEdit<'_> {
             HumanRefresh::Itinerary => self.activity.refresh_itinerary(self.id, self.human),
             HumanRefresh::All => self.activity.refresh(self.id, self.human),
         }
+        if self.poses.enabled
+            && !matches!(self.refresh, HumanRefresh::None)
+            && self.before != crate::info_views::traffic::human_pose(self.human)
+        {
+            self.poses.touch(self.id);
+        }
     }
 }
 
 impl HumanStorage {
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (HumanID, &mut HumanEnt)> {
+        self.activity.dirty = true;
+        let poses = self.poses.get_mut().unwrap();
+        self.entities.iter_mut().map(|(id, human)| {
+            poses.touch(id);
+            (id, human)
+        })
+    }
+
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut HumanEnt> {
+        self.iter_mut().map(|(_, human)| human)
+    }
+
+    pub fn get_mut(&mut self, id: HumanID) -> Option<&mut HumanEnt> {
+        let human = self.entities.get_mut(id)?;
+        self.activity.dirty = true;
+        self.poses.get_mut().unwrap().touch(id);
+        Some(human)
+    }
+
+    pub fn insert(&mut self, human: HumanEnt) -> HumanID {
+        self.insert_indexed(human)
+    }
+
+    pub fn remove(&mut self, id: HumanID) -> Option<HumanEnt> {
+        self.remove_indexed(id)
+    }
+
     pub(crate) fn edit<R>(
         &mut self,
         id: HumanID,
@@ -578,10 +797,17 @@ impl HumanStorage {
         id: HumanID,
         edit: impl FnOnce(&mut HumanEdit<'_>) -> R,
     ) -> Option<R> {
+        let entity = self.entities.get_mut(id)?;
+        let poses = self.poses.get_mut().unwrap();
         let mut human = HumanEdit {
             id,
-            human: self.entities.get_mut(id)?,
+            before: poses
+                .enabled
+                .then(|| crate::info_views::traffic::human_pose(entity))
+                .flatten(),
+            human: entity,
             activity: &mut self.activity,
+            poses,
             refresh: HumanRefresh::None,
         };
         Some(edit(&mut human))
@@ -592,11 +818,17 @@ impl HumanStorage {
     }
 
     pub(crate) fn edit_each_split(&mut self, mut edit: impl FnMut(HumanID, &mut HumanEdit<'_>)) {
+        let poses = self.poses.get_mut().unwrap();
         for (id, human) in &mut self.entities {
             let mut human = HumanEdit {
                 id,
+                before: poses
+                    .enabled
+                    .then(|| crate::info_views::traffic::human_pose(human))
+                    .flatten(),
                 human,
                 activity: &mut self.activity,
+                poses,
                 refresh: HumanRefresh::None,
             };
             edit(id, &mut human);
@@ -676,6 +908,9 @@ impl HumanStorage {
 
     fn insert_indexed(&mut self, human: HumanEnt) -> HumanID {
         let id = self.entities.insert(human);
+        let poses = self.poses.get_mut().unwrap();
+        poses.roster.insert(id);
+        poses.touch(id);
         if !self.activity.dirty {
             self.activity.register(id, &self.entities[id]);
         }
@@ -684,6 +919,9 @@ impl HumanStorage {
 
     fn remove_indexed(&mut self, id: HumanID) -> Option<HumanEnt> {
         let human = self.entities.remove(id)?;
+        let poses = self.poses.get_mut().unwrap();
+        poses.roster.remove(&id);
+        poses.touch(id);
         if !self.activity.dirty {
             self.activity.transport.update(id, None);
             self.activity.set(HumanActivity::slot(id), 0);
@@ -694,21 +932,14 @@ impl HumanStorage {
 
 impl Entity for HumanEnt {
     type ID = HumanID;
+    type Storage = HumanStorage;
 
     fn storage(w: &World) -> &HopSlotMap<HumanID, Self> {
         &w.humans
     }
 
-    fn storage_mut(w: &mut World) -> &mut HopSlotMap<HumanID, Self> {
+    fn storage_mut(w: &mut World) -> &mut Self::Storage {
         &mut w.humans
-    }
-
-    fn insert(w: &mut World, human: Self) -> HumanID {
-        w.humans.insert_indexed(human)
-    }
-
-    fn remove(w: &mut World, id: HumanID) -> Option<Self> {
-        w.humans.remove_indexed(id)
     }
 }
 
@@ -718,7 +949,7 @@ impl EntityID for HumanID {
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct World {
-    pub vehicles: HopSlotMap<VehicleID, VehicleEnt>,
+    pub vehicles: VehicleStorage,
     pub humans: HumanStorage,
     pub trains: HopSlotMap<TrainID, TrainEnt>,
     pub wagons: HopSlotMap<WagonID, WagonEnt>,
@@ -1077,11 +1308,49 @@ impl Simulation {
 }
 
 /// A trait that describes an entity, therefore having storage within the world
+/// Mutation entry points for an entity store. Human and vehicle stores
+/// retain their owner keys and point notices even through generic callers.
+pub trait EntityStorage<K: Key, V> {
+    fn insert(&mut self, entity: V) -> K;
+    fn remove(&mut self, id: K) -> Option<V>;
+}
+
+impl<K: Key, V> EntityStorage<K, V> for HopSlotMap<K, V> {
+    fn insert(&mut self, entity: V) -> K {
+        self.insert(entity)
+    }
+
+    fn remove(&mut self, id: K) -> Option<V> {
+        self.remove(id)
+    }
+}
+
+impl EntityStorage<HumanID, HumanEnt> for HumanStorage {
+    fn insert(&mut self, entity: HumanEnt) -> HumanID {
+        self.insert(entity)
+    }
+
+    fn remove(&mut self, id: HumanID) -> Option<HumanEnt> {
+        self.remove(id)
+    }
+}
+
+impl EntityStorage<VehicleID, VehicleEnt> for VehicleStorage {
+    fn insert(&mut self, entity: VehicleEnt) -> VehicleID {
+        self.insert(entity)
+    }
+
+    fn remove(&mut self, id: VehicleID) -> Option<VehicleEnt> {
+        self.remove(id)
+    }
+}
+
 pub trait Entity: 'static + Sized + Send {
     type ID: EntityID<Entity = Self>;
+    type Storage: EntityStorage<Self::ID, Self>;
 
     fn storage(w: &World) -> &HopSlotMap<Self::ID, Self>;
-    fn storage_mut(w: &mut World) -> &mut HopSlotMap<Self::ID, Self>;
+    fn storage_mut(w: &mut World) -> &mut Self::Storage;
 
     fn insert(w: &mut World, entity: Self) -> Self::ID {
         Self::storage_mut(w).insert(entity)
@@ -1121,12 +1390,13 @@ mod macros {
 
             impl Entity for $obj {
                 type ID = $id;
+                type Storage = HopSlotMap<Self::ID, Self>;
 
                 fn storage(w: &World) -> &HopSlotMap<Self::ID, Self> {
                     &w.$s
                 }
 
-                fn storage_mut(w: &mut World) -> &mut HopSlotMap<Self::ID, Self> {
+                fn storage_mut(w: &mut World) -> &mut Self::Storage {
                     &mut w.$s
                 }
             }

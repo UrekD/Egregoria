@@ -55,6 +55,10 @@ pub struct Itinerary {
     reversed_local_path: Vec<Vec3>,
     #[inspect(skip)]
     road_approach: RoadApproach,
+    #[inspect(skip)]
+    accepted_motion: bool,
+    #[inspect(skip)]
+    departing_parking: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
@@ -239,6 +243,10 @@ impl<'de> Deserialize<'de> for Itinerary {
             kind,
             reversed_local_path,
             road_approach,
+            // A loaded route may already have departed. The next installed
+            // itinerary is eligible for a new departure observation.
+            accepted_motion: true,
+            departing_parking: false,
         })
     }
 }
@@ -356,7 +364,13 @@ impl Itinerary {
         kind: ItineraryKind::None,
         reversed_local_path: Vec::new(),
         road_approach: RoadApproach::Unchecked,
+        accepted_motion: false,
+        departing_parking: false,
     };
+
+    pub(crate) fn arm_parking_departure(&mut self) {
+        self.departing_parking = true;
+    }
 
     pub fn simple(mut path: Vec<Vec3>) -> Self {
         path.reverse();
@@ -1553,6 +1567,7 @@ pub(crate) struct RoadEditTraffic {
     vehicles: BTreeMap<crate::VehicleID, Option<LaneID>>,
     walkers: BTreeSet<crate::HumanID>,
     curb_claims: BTreeSet<crate::map::ParkingSpotID>,
+    roads: BTreeSet<RoadID>,
 }
 
 impl RoadEditTraffic {
@@ -1609,6 +1624,7 @@ impl RoadEditTraffic {
         let world = sim.world();
         let mut grid = sim.write::<TransportGrid>();
         if grid.len() == 0 {
+            captured.roads = roads;
             return captured;
         }
         grid.refresh_admission_colliders(world);
@@ -1661,6 +1677,7 @@ impl RoadEditTraffic {
                 TraversalOwner::Train(_) => {}
             }
         }
+        captured.roads = roads;
         captured
     }
 
@@ -1692,6 +1709,13 @@ impl RoadEditTraffic {
 
         let (world, resources) = sim.world_res();
         let map = resources.read::<Map>();
+        let mut history = resources.write::<RoadThroughput>();
+        for road in self.roads {
+            if map.get(road).is_none() {
+                history.retire_road(road);
+            }
+        }
+        drop(history);
         let mut admission = resources.write::<JunctionAdmission>();
         for &junction in rebuilt {
             admission.reset_junction(junction);
@@ -1825,7 +1849,7 @@ pub(crate) fn reconcile_roundabout_snapshot(sim: &mut crate::Simulation) {
     }
     let mut state = resources.write::<JunctionAdmission>();
     let mut grid = resources.write::<TransportGrid>();
-    for (id, vehicle) in world.vehicles.iter_mut() {
+    world.vehicles.edit_each(|id, vehicle| {
         if !vehicle.vehicle.state.is_parked()
             && vehicle.it.reconcile_migrated_path(
                 &map,
@@ -1842,7 +1866,7 @@ pub(crate) fn reconcile_roundabout_snapshot(sim: &mut crate::Simulation) {
             vehicle.speed.0 = 0.0;
             relocate_migrated_collider(&mut grid, vehicle.collider, &vehicle.trans);
         }
-    }
+    });
     world.humans.edit_each(|id, human| {
         if human.location == Location::Outside
             && human
@@ -1988,7 +2012,7 @@ impl Inspect<ItineraryKind> for ItineraryKind {
     }
 }
 
-fn movement_reaches_lane(lane: &Lane, from: Vec3, to: Vec3) -> bool {
+pub(crate) fn movement_reaches_lane(lane: &Lane, from: Vec3, to: Vec3) -> bool {
     let half_width = lane.kind.width() * 0.5;
     let from_dist2 = lane.points.project_dist2(from);
     if from_dist2 <= half_width * half_width {
@@ -2133,12 +2157,22 @@ fn update_itineraries<const DRIVEWAYS: bool>(
         .write::<TransportGrid>()
         .begin_traversal_update(map, tick);
 
+    use crate::info_views::traffic::{MovementObservation, PassengerRun, TrafficObservation};
+    let mut movement = TrafficObservation::begin_step(resources, map, tick);
+    let transit = movement
+        .as_ref()
+        .map(|_| resources.read::<crate::map_dynamic::Transit>());
+    let rail = movement
+        .as_ref()
+        .map(|_| resources.read::<crate::map_dynamic::transit::RailTransit>());
     let mut freight = resources.write::<crate::economy::cargo::FreightTrace>();
     let mut update = |it: &mut Itinerary,
                       pos: &mut Vec3,
                       speed: f32,
                       kind: Option<RoadUserKind>,
-                      user: Option<MovingOwner>| {
+                      user: Option<MovingOwner>,
+                      mut movement: Option<&mut MovementObservation>,
+                      passenger_run: Option<PassengerRun>| {
         if it.is_inert() {
             return (None, None, None);
         }
@@ -2179,7 +2213,11 @@ fn update_itineraries<const DRIVEWAYS: bool>(
             held: &mut driveway_held,
         });
         let sweep_owner = if sweeps { user } else { None };
-        let move_on = (sweep_owner.is_some() || truck.is_some()).then_some(
+        let observe_motion = movement.is_some() && user.is_some() && kind.is_some() && speed > 0.0;
+        let mut departure = passenger_run.filter(|_| !it.accepted_motion);
+        let mut substep = 0;
+        let start_pos = *pos;
+        let move_on = (sweep_owner.is_some() || truck.is_some() || observe_motion).then_some(
             |traversal: Option<&Traversable>, from, to| {
                 if let Some(user) = sweep_owner {
                     let start = timing.then(std::time::Instant::now);
@@ -2193,6 +2231,27 @@ fn update_itineraries<const DRIVEWAYS: bool>(
                 }
                 if let (Some(truck), Some(traversal)) = (truck, traversal) {
                     freight.observe_truck_motion(truck, traversal.kind, from, to);
+                }
+                if let (true, Some(movement), Some(user), Some(kind)) =
+                    (observe_motion, movement.as_deref_mut(), user, kind)
+                {
+                    let owner = match user.owner {
+                        EntryOwner::Vehicle(id) => id.into(),
+                        EntryOwner::Human(id) => id.into(),
+                    };
+                    if from != to {
+                        movement.road_motion(
+                            map,
+                            owner,
+                            kind,
+                            traversal.copied(),
+                            from,
+                            to,
+                            substep,
+                            departure.take(),
+                        );
+                        substep += 1;
+                    }
                 }
                 true
             },
@@ -2210,10 +2269,11 @@ fn update_itineraries<const DRIVEWAYS: bool>(
             },
             record,
             admission.as_mut(),
-            sweep_owner.is_some(),
+            sweep_owner.is_some() || observe_motion,
             move_on,
             driveway,
         );
+        it.accepted_motion |= speed > 0.0 && (start_pos != *pos || substep != 0);
         if DRIVEWAYS && driveway_held {
             return (Some(HoldReason::Conflict), None, None);
         }
@@ -2225,7 +2285,9 @@ fn update_itineraries<const DRIVEWAYS: bool>(
             (guard.hold, guard.discharged, observed_hold)
         })
     };
-    world.humans.edit_active(HumanWork::Itinerary, |id, human| {
+    let mut move_human = |id,
+                          human: &mut crate::world::HumanEdit<'_>,
+                          movement: Option<&mut MovementObservation>| {
         let outside = human.location == Location::Outside;
         let has_route_step = human.router.has_route_step();
         let position = human.trans.pos;
@@ -2252,7 +2314,12 @@ fn update_itineraries<const DRIVEWAYS: bool>(
             pos,
             speed,
             kind,
-            outside.then_some(MovingOwner { owner: EntryOwner::Human(id), half_extent: 0.3 }),
+            outside.then_some(MovingOwner {
+                owner: EntryOwner::Human(id),
+                half_extent: 0.3,
+            }),
+            movement,
+            None,
         );
         if !outside {
             return;
@@ -2294,20 +2361,48 @@ fn update_itineraries<const DRIVEWAYS: bool>(
             }
             _ => {}
         }
+    };
+    world.humans.edit_active(HumanWork::Itinerary, |id, human| {
+        move_human(
+            id,
+            human,
+            movement.as_deref_mut().map(|traffic| &mut traffic.movement),
+        );
+        if let Some(traffic) = movement.as_deref_mut() {
+            traffic.movement.sample_human(map, id, human);
+        }
     });
-    for (id, vehicle) in world.vehicles.iter_mut() {
+    world.vehicles.edit_each(|id, vehicle| {
         if vehicle.it.is_inert() {
+            if let (Some(traffic), Some(transit)) = (movement.as_deref_mut(), transit.as_deref()) {
+                traffic.movement.sample_vehicle(map, transit, id, vehicle);
+            }
             if let Some(index) = &mut observed {
                 index.record(map, TraversalOwner::Vehicle(id), &vehicle.it);
             }
-            continue;
+            return;
+        }
+        if std::mem::take(&mut vehicle.it.departing_parking) {
+            if let Some(traffic) = movement.as_deref_mut() {
+                traffic.movement.arm_unpark(id);
+            }
         }
         let kind = match vehicle.vehicle.kind {
             VehicleKind::Car => RoadUserKind::Car,
             VehicleKind::Truck => RoadUserKind::Truck,
             VehicleKind::Bus => RoadUserKind::Bus,
         };
-        let before = observing.then(|| vehicle.it.get_travers().copied()).flatten();
+        let before = observing
+            .then(|| vehicle.it.get_travers().copied())
+            .flatten();
+        let run = transit.as_ref().and_then(|transit| transit.runs.get(&id));
+        let departure = run
+            .filter(|run| run.dwell_until.is_none())
+            .map(|run| PassengerRun::Bus {
+                line: run.line,
+                next_call: run.next_stop_idx,
+                leg_started: run.leg_started.0,
+            });
         let (held, discharged, observed_hold) = update(
             &mut vehicle.it,
             &mut vehicle.trans.pos,
@@ -2317,9 +2412,25 @@ fn update_itineraries<const DRIVEWAYS: bool>(
                 owner: EntryOwner::Vehicle(id),
                 half_extent: vehicle.vehicle.kind.width() * 0.5,
             }),
+            movement
+                .as_deref_mut()
+                .filter(|_| {
+                    run.is_none_or(|run| run.dwell_until.is_none())
+                        && matches!(
+                            vehicle.vehicle.state,
+                            crate::transportation::VehicleState::Driving
+                                | crate::transportation::VehicleState::Panicking(_)
+                                | crate::transportation::VehicleState::ReturningToDepot { .. }
+                        )
+                })
+                .map(|traffic| &mut traffic.movement),
+            departure,
         );
         if held.is_some() {
             vehicle.speed.0 = 0.0;
+        }
+        if let (Some(traffic), Some(transit)) = (movement.as_deref_mut(), transit.as_deref()) {
+            traffic.movement.sample_vehicle(map, transit, id, vehicle);
         }
         if observing {
             if let Some(reason) = held.or(observed_hold) {
@@ -2338,7 +2449,7 @@ fn update_itineraries<const DRIVEWAYS: bool>(
         if let Some(index) = &mut observed {
             index.record(map, TraversalOwner::Vehicle(id), &vehicle.it);
         }
-    }
+    });
 
     let reservations = resources.read::<TrainReservations>();
     if timing {
@@ -2353,6 +2464,17 @@ fn update_itineraries<const DRIVEWAYS: bool>(
         if !freight.may_move(id) {
             train.speed.0 = 0.0;
         } else if train.speed.0 > 0.0 && !train.it.is_inert() {
+            let mut substep = 0;
+            let mut accepted = false;
+            let mut departure = rail
+                .as_ref()
+                .and_then(|rail| rail.runs.get(&id))
+                .filter(|run| !train.it.accepted_motion && run.dwell_until().is_none())
+                .map(|run| PassengerRun::Rail {
+                    line: run.line,
+                    next_call: run.next_platform_index(),
+                    slot: run.slot,
+                });
             train.trans.pos = train.it.update_guarded::<false>(
                 train.trans.pos,
                 train.speed.0 * DELTA,
@@ -2379,6 +2501,7 @@ fn update_itineraries<const DRIVEWAYS: bool>(
                         return false;
                     }
                     if from != to {
+                        accepted = true;
                         record_train_motion(
                             &mut train.res,
                             train.locomotive.length,
@@ -2388,12 +2511,29 @@ fn update_itineraries<const DRIVEWAYS: bool>(
                             to,
                         );
                         train.leader.past.push(to);
+                        let was_departed = movement.is_some()
+                            && freight.calls.get(&id).is_some_and(|call| call.departed);
                         freight.observe_motion(id, traversal.kind, from, to, tick);
+                        if let Some(traffic) = movement.as_deref_mut() {
+                            let departed = !was_departed
+                                && freight.calls.get(&id).is_some_and(|call| call.departed);
+                            traffic.movement.track_motion(
+                                id,
+                                traversal,
+                                from,
+                                to,
+                                substep,
+                                departed,
+                                departure.take(),
+                            );
+                            substep += 1;
+                        }
                     }
                     true
                 }),
                 None,
             );
+            train.it.accepted_motion |= accepted;
         }
         if let Some(index) = &mut observed {
             index.record(map, TraversalOwner::Train(id), &train.it);
@@ -2403,6 +2543,10 @@ fn update_itineraries<const DRIVEWAYS: bool>(
         resources
             .write::<TransportGrid>()
             .publish_traversal_users(snapshot);
+    }
+
+    if let Some(traffic) = movement.as_deref_mut() {
+        traffic.movement.finish();
     }
 
     world.wagons.values_mut().for_each(|wagon| {
@@ -3146,6 +3290,8 @@ mod tests {
                 ),
                 reversed_local_path: vec![turn.points.last()],
                 road_approach: RoadApproach::Tracking(Some(from.parent)),
+                accepted_motion: false,
+                departing_parking: false,
             };
             (
                 itinerary,

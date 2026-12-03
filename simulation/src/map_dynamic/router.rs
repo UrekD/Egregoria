@@ -1696,7 +1696,7 @@ fn recover_abandoned_cars(world: &mut World, resources: &Resources) {
 /// Takes a personal car nobody drives off the road: it parks in a spot near where it stands,
 /// otherwise it is moved to a spot near its owner's home. A car with neither is removed.
 fn recover_abandoned_car(
-    vehicles: &mut HopSlotMap<VehicleID, VehicleEnt>,
+    vehicles: &mut crate::VehicleStorage,
     map: &Map,
     parking: &mut ParkingManagement,
     resources: &Resources,

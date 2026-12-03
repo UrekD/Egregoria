@@ -1007,13 +1007,13 @@ pub fn vehicle_decision_system(world: &mut World, resources: &mut Resources) {
     );
     drop(admission);
     let roundabouts = RoundaboutAreas::new(map);
-    for (id, entity) in world.vehicles.iter_mut() {
+    world.vehicles.edit_each(|id, entity| {
         let Some(collider) = entity.collider else {
-            continue;
+            return;
         };
         if sweeps && !parking_step_clear(&fleet, map, id, entity, 0.0, timing.then_some(&mut elapsed)) {
             entity.speed.0 = 0.0;
-            continue;
+            return;
         }
         let traversal = observing
             .then(|| entity.it.get_travers().copied())
@@ -1070,7 +1070,7 @@ pub fn vehicle_decision_system(world: &mut World, resources: &mut Resources) {
         if let Some(reason) = hold.filter(|_| watched) {
             diagnostics.record_hold(id, traversal, tick, reason);
         }
-    }
+    });
     if timing {
         resources.write::<FireWorkTiming>().movement += elapsed;
     }
@@ -1189,7 +1189,7 @@ pub fn vehicle_state_update_system(world: &mut World, resources: &mut Resources)
     }
     recently_parked.clear();
 
-    world.vehicles.iter_mut().for_each(|(ent, v)| {
+    world.vehicles.edit_each(|ent, v| {
         if !changed && matches!(v.vehicle.state, VehicleState::Parked(_)) {
             return;
         }

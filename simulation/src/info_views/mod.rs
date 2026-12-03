@@ -1,4 +1,5 @@
 pub mod history;
+pub mod traffic;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -175,6 +176,10 @@ impl Work {
     pub const fn with(mut self, kind: WorkKind, amount: u32) -> Self {
         self.0[kind as usize] = amount;
         self
+    }
+
+    pub(crate) fn since(self, before: Self) -> Self {
+        Self(std::array::from_fn(|i| self.0[i] - before.0[i]))
     }
 
     pub fn count(self, kind: WorkKind) -> u32 {
