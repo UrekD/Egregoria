@@ -88,9 +88,40 @@ pub struct JobTiers {
     pub(crate) reserved: BTreeMap<CompanyID, [u32; 3]>,
     pub(crate) indexed: bool,
     pub(crate) priority_openings: [BTreeSet<CompanyID>; 5],
+    pub(crate) utility_vacancies: UtilityVacancies,
     pub(crate) utility_companies: BTreeSet<CompanyID>,
     pub(crate) standard_companies: BTreeSet<CompanyID>,
     pub(crate) openings_by_tier: [BTreeSet<CompanyID>; 3],
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct UtilityVacancies {
+    context: Option<(u64, u64)>,
+    companies: BTreeMap<CompanyID, (usize, BuildingID)>,
+    pub(super) grids: [BTreeMap<BuildingID, BTreeSet<CompanyID>>; HiringPriority::UTILITY.len()],
+}
+
+impl UtilityVacancies {
+    fn context(map: &Map) -> (u64, u64) {
+        (map.identity(), map.electricity.generation())
+    }
+
+    fn update(&mut self, company: CompanyID, grid: Option<(usize, BuildingID)>) {
+        if self.companies.get(&company).copied() == grid {
+            return;
+        }
+        if let Some((class, first)) = self.companies.remove(&company) {
+            let grid = self.grids[class].get_mut(&first).unwrap();
+            grid.remove(&company);
+            if grid.is_empty() {
+                self.grids[class].remove(&first);
+            }
+        }
+        if let Some((class, first)) = grid {
+            self.companies.insert(company, (class, first));
+            self.grids[class].entry(first).or_default().insert(company);
+        }
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -314,7 +345,7 @@ pub fn on_slots_changed(sim: &Simulation, company: CompanyID, max_workers: u32) 
         return false;
     };
     debug_assert_eq!(max_workers, entity.comp.max_workers);
-    tiers.set_company(company, entity, building);
+    tiers.set_company(company, entity, building, &map);
     tiers
         .pipes
         .sync_provider(&map, &sim.read::<BuildingInfos>(), company, entity);
@@ -337,6 +368,7 @@ pub fn on_company_removed(tiers: &mut JobTiers, company: CompanyID) {
     tiers.priority_openings.iter_mut().for_each(|companies| {
         companies.remove(&company);
     });
+    tiers.utility_vacancies.update(company, None);
     tiers.utility_companies.remove(&company);
     tiers.standard_companies.remove(&company);
     tiers.pipes.remove_provider(company);
@@ -543,25 +575,30 @@ impl JobTiers {
         self.standard_companies.clear();
         self.priority_openings.iter_mut().for_each(BTreeSet::clear);
         self.openings_by_tier.iter_mut().for_each(BTreeSet::clear);
+        self.utility_vacancies = UtilityVacancies {
+            context: Some(UtilityVacancies::context(map)),
+            ..UtilityVacancies::default()
+        };
         for &assignment in self.assign.values() {
             self.occupied.entry(assignment.company).or_default()[assignment.tier as usize] += 1;
         }
         for (company, entity) in &world.companies {
             if let Some(building) = map.get(entity.comp.building) {
-                self.set_company(company, entity, building);
+                self.set_company(company, entity, building, map);
             }
         }
         self.indexed = true;
     }
 
-    pub(super) fn set_company(
+    fn set_company(
         &mut self,
         company: CompanyID,
         entity: &CompanyEnt,
         building: &Building,
+        map: &Map,
     ) {
         self.slots.insert(company, slots_for(entity, building));
-        self.index_openings(company, entity);
+        self.index_openings(company, entity, map);
         match HiringPriority::for_company(entity.comp.proto) {
             HiringPriority::Power | HiringPriority::Water | HiringPriority::Sewage => {
                 if building.is_orphaned() {
@@ -577,9 +614,53 @@ impl JobTiers {
         }
     }
 
-    pub(super) fn index_openings(&mut self, company: CompanyID, entity: &CompanyEnt) {
+    pub(super) fn refresh_utility_vacancies(
+        &mut self,
+        world: &World,
+        map: &Map,
+        work: &mut JobMatchWork,
+    ) {
+        let context = UtilityVacancies::context(map);
+        if self.utility_vacancies.context == Some(context) {
+            return;
+        }
+        self.utility_vacancies = UtilityVacancies {
+            context: Some(context),
+            ..UtilityVacancies::default()
+        };
+        // Grid membership can change on a road edit without changing any job slots.
+        for priority in HiringPriority::UTILITY {
+            let class = priority as usize;
+            for &company in &self.priority_openings[class] {
+                work.inspections += 1;
+                if let Some(first) = world
+                    .companies
+                    .get(company)
+                    .and_then(|entity| Self::vacancy_grid(entity, map))
+                {
+                    self.utility_vacancies.update(company, Some((class, first)));
+                }
+            }
+        }
+    }
+
+    fn vacancy_grid(entity: &CompanyEnt, map: &Map) -> Option<BuildingID> {
+        let building = map.get(entity.comp.building)?;
+        if building.is_orphaned() {
+            return None;
+        }
+        PipeMatching::network_first(map, building.id)
+    }
+
+    pub(super) fn index_openings(&mut self, company: CompanyID, entity: &CompanyEnt, map: &Map) {
         let offered = self.offered(company, entity);
         let priority = HiringPriority::for_company(entity.comp.proto);
+        let grid = if priority <= HiringPriority::Sewage && offered[JobTier::Basic as usize] > 0 {
+            Self::vacancy_grid(entity, map).map(|first| (priority as usize, first))
+        } else {
+            None
+        };
+        self.utility_vacancies.update(company, grid);
         if let Some(companies) = self.priority_openings.get_mut(priority as usize) {
             let wants_first_worker =
                 matches!(priority, HiringPriority::Civic | HiringPriority::Freight);

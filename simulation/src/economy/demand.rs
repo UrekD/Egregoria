@@ -1385,6 +1385,236 @@ mod tests {
         );
     }
 
+    fn add_pipe_fixture_buildings(ctx: &TestCtx, road: RoadID) {
+        // Add pipe demand without expanding the employer inspection window.
+        let proto = GoodsCompanyID::new("commercial-l1").prototype();
+        for index in 0..12 {
+            let center = vec2(
+                100.0 + 26.0 * (index % 6) as f32,
+                180.0 + 26.0 * (index / 6) as f32,
+            );
+            let building = ctx
+                .g
+                .map_mut()
+                .build_special_building(
+                    &OBB::new(center, Vec2::X, 20.0, 20.0),
+                    BuildingKind::GoodsCompany(proto.id),
+                    proto.bgen,
+                    None,
+                    Some(road),
+                )
+                .unwrap();
+            ctx.g.write::<BuildingInfos>().insert(building);
+        }
+    }
+
+    fn edit_pipe_fixture_home(sim: &Simulation, building: BuildingID, capacity: u32) {
+        sim.write::<Residences>().insert(
+            building,
+            Residence {
+                prototype: ResidencePrototypeID::new("residence-low-l1"),
+                density: Density::Low,
+                level: 1,
+                capacity,
+            },
+        );
+    }
+
+    #[test]
+    fn p10_jobs_unresolved_water_precedes_sewage_on_a_ready_grid() {
+        use crate::souls::desire::{Work, WorkKind};
+
+        let mut ctx = TestCtx::new_fast();
+        let house = home(&ctx, 3);
+        ctx.g
+            .write::<Demography>()
+            .ledger
+            .days
+            .insert(0, Default::default());
+        let road = road_at(&ctx, vec3(220.0, 100.0, 0.0));
+        ctx.build_roads(&[vec3(100.0, 340.0, 0.0), vec3(300.0, 340.0, 0.0)]);
+        let other_road = road_at(&ctx, vec3(220.0, 340.0, 0.0));
+        let water = company_at(&mut ctx, "water-pump", 1, vec2(240.0, 55.0), Some(road));
+        let ready_pump = company_at(
+            &mut ctx,
+            "water-pump",
+            1,
+            vec2(240.0, 285.0),
+            Some(other_road),
+        );
+        let outlet = company_at(
+            &mut ctx,
+            "sewage-outlet",
+            1,
+            vec2(190.0, 285.0),
+            Some(other_road),
+        );
+        ctx.build_house_near(vec2(150.0, 365.0));
+        add_pipe_fixture_buildings(&ctx, road);
+
+        let incumbent = spawn_human(&mut ctx.g, house).unwrap();
+        set_education(&ctx, incumbent, EduLevel::Primary, vec2(240.0, 340.0));
+        labor::withdraw_application(&ctx.g.resources, incumbent);
+        let building = ctx.g.world.companies[ready_pump].comp.building;
+        ctx.g.world.companies[ready_pump].workers.0.push(incumbent);
+        ctx.g.world.edit_human(incumbent, |human| {
+            human.work = Some(Work::new(building, WorkKind::Worker, 0.0));
+        });
+        crate::economy::jobtiers::migrate_filled_jobs(&ctx.g);
+        set_fixture_power(&ctx, outlet, 1, 1);
+        ctx.g.write::<GameTime>().tick.0 = crate::INITIAL_TICK + TICKS_PER_HOUR + 1;
+        let passes = ctx.g.map().buildings().len();
+        for _ in 0..passes {
+            tiered_pass(&mut ctx.g);
+        }
+        set_fixture_power_for(&ctx, &[water, outlet], 1, 1);
+        edit_pipe_fixture_home(&ctx.g, house, 4);
+        let applicant = spawn_human(&mut ctx.g, house).unwrap();
+        set_education(&ctx, applicant, EduLevel::Primary, vec2(240.0, 100.0));
+        ctx.g.write::<GameTime>().tick.0 += 1;
+        tiered_pass(&mut ctx.g);
+        let mut resumed = reopen(&ctx.g);
+        assert_eq!(ctx.g.hashes(), resumed.hashes());
+        for _ in 0..passes {
+            assert!(ctx.g.world.companies[outlet].workers.0.is_empty());
+            if !ctx.g.world.companies[water].workers.0.is_empty() {
+                break;
+            }
+            tiered_pass(&mut ctx.g);
+            tiered_pass(&mut resumed);
+            assert_eq!(ctx.g.hashes(), resumed.hashes());
+        }
+        assert_eq!(ctx.g.world.companies[water].workers.0, [applicant]);
+    }
+
+    #[test]
+    fn p10_jobs_pipe_queue_reaches_a_grid_outside_the_employer_window() {
+        use crate::economy::jobtiers::JobMatchWork;
+
+        let mut ctx = TestCtx::new_fast();
+        let house = home(&ctx, 2);
+        ctx.g
+            .write::<Demography>()
+            .ledger
+            .days
+            .insert(0, Default::default());
+        let road = road_at(&ctx, vec3(220.0, 100.0, 0.0));
+        ctx.build_roads(&[vec3(100.0, 340.0, 0.0), vec3(300.0, 340.0, 0.0)]);
+        let other_road = road_at(&ctx, vec3(220.0, 340.0, 0.0));
+        let other_house = ctx.build_house_near(vec2(150.0, 365.0));
+        let first = company_at(&mut ctx, "water-pump", 1, vec2(240.0, 55.0), Some(road));
+        let second = company_at(&mut ctx, "water-pump", 1, vec2(200.0, 55.0), Some(road));
+        let third = company_at(&mut ctx, "water-pump", 1, vec2(160.0, 55.0), Some(road));
+        let other = company_at(
+            &mut ctx,
+            "water-pump",
+            1,
+            vec2(240.0, 285.0),
+            Some(other_road),
+        );
+        assert!(first < second && second < third && third < other);
+        add_pipe_fixture_buildings(&ctx, road);
+        set_fixture_power_for(&ctx, &[first, other], 1, 1);
+        let (other_first, other_size) = {
+            let map = ctx.g.map();
+            let network = map.electricity.net_id(other_house).unwrap();
+            assert_eq!(
+                map.electricity
+                    .net_id(ctx.g.world.companies[other].comp.building),
+                Some(network)
+            );
+            assert_ne!(map.electricity.net_id(house), Some(network));
+            let buildings = &map.electricity.networks[&network].buildings;
+            (*buildings.first().unwrap(), buildings.len())
+        };
+        let applicant = spawn_human(&mut ctx.g, other_house).unwrap();
+        tiered_pass(&mut ctx.g);
+        assert!(ctx
+            .g
+            .read::<JobTiers>()
+            .pipes
+            .queue
+            .pending
+            .contains(&other_first));
+        let mut resumed = reopen(&ctx.g);
+        // A grid gets at least every second scan visit, and the employer
+        // window can take at most four passes to reach the fourth company.
+        for pass in 0..2 * other_size as u32 + 4 {
+            for sim in [&mut ctx.g, &mut resumed] {
+                edit_pipe_fixture_home(sim, house, 3 + pass);
+                tiered_pass(sim);
+                let work = sim.read::<JobMatchWork>();
+                assert_eq!(work.hire_budget, 1);
+                assert!(work.network_buildings <= work.network_budget);
+            }
+            assert_eq!(ctx.g.hashes(), resumed.hashes());
+            if !ctx.g.world.companies[other].workers.0.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(ctx.g.world.companies[other].workers.0, [applicant]);
+    }
+
+    #[test]
+    fn p10_jobs_served_pump_scan_allows_ordinary_hiring() {
+        use crate::economy::jobtiers::JobMatchWork;
+        use crate::souls::desire::{Work, WorkKind};
+
+        let mut ctx = TestCtx::new_fast();
+        let house = home(&ctx, 3);
+        ctx.g
+            .write::<Demography>()
+            .ledger
+            .days
+            .insert(0, Default::default());
+        let road = road_at(&ctx, vec3(220.0, 100.0, 0.0));
+        ctx.build_roads(&[vec3(100.0, 340.0, 0.0), vec3(300.0, 340.0, 0.0)]);
+        let other_road = road_at(&ctx, vec3(220.0, 340.0, 0.0));
+        let other_house = ctx.build_house_near(vec2(150.0, 365.0));
+        let shop = company_at(
+            &mut ctx,
+            "commercial-l1",
+            1,
+            vec2(190.0, 285.0),
+            Some(other_road),
+        );
+        let pump = company_at(&mut ctx, "water-pump", 2, vec2(240.0, 55.0), Some(road));
+        add_pipe_fixture_buildings(&ctx, road);
+        set_fixture_power_for(&ctx, &[pump, shop], 1, 1);
+        let incumbent = spawn_human(&mut ctx.g, house).unwrap();
+        set_education(&ctx, incumbent, EduLevel::Primary, vec2(240.0, 100.0));
+        labor::withdraw_application(&ctx.g.resources, incumbent);
+        let building = ctx.g.world.companies[pump].comp.building;
+        ctx.g.world.companies[pump].workers.0.push(incumbent);
+        ctx.g.world.edit_human(incumbent, |human| {
+            human.work = Some(Work::new(building, WorkKind::Worker, 0.0));
+        });
+        crate::economy::jobtiers::migrate_filled_jobs(&ctx.g);
+        ctx.g.write::<GameTime>().tick.0 = crate::INITIAL_TICK + TICKS_PER_HOUR + 1;
+        tiered_pass(&mut ctx.g);
+        let mut resumed = reopen(&ctx.g);
+        let mut applicant = None;
+        for pass in 0..ctx.g.world.companies.len() as u32 {
+            for sim in [&mut ctx.g, &mut resumed] {
+                if pass == 0 {
+                    sim.write::<GameTime>().tick.0 += 1;
+                    let worker = spawn_human(sim, other_house).unwrap();
+                    assert_eq!(*applicant.get_or_insert(worker), worker);
+                }
+                edit_pipe_fixture_home(sim, house, 4 + pass);
+                tiered_pass(sim);
+                let work = sim.read::<JobMatchWork>();
+                assert_eq!(work.network_buildings, work.network_budget);
+            }
+            assert_eq!(ctx.g.hashes(), resumed.hashes());
+            if !ctx.g.world.companies[shop].workers.0.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(ctx.g.world.companies[shop].workers.0, [applicant.unwrap()]);
+        assert_eq!(ctx.g.world.companies[pump].workers.0, [incumbent]);
+    }
+
     fn warm_zoned_pump() -> (TestCtx, BuildingID, CompanyID, CompanyID) {
         use crate::economy::jobtiers::JobMatchWork;
         use crate::souls::desire::{Work, WorkKind};
@@ -1692,11 +1922,15 @@ mod tests {
         );
 
         tiered_pass(&mut ctx.g);
-        assert_eq!(ctx.g.world.companies[donor].workers.0, [basic]);
+        // Ordinary hiring can backfill the Basic slot after the reverse transfer
+        // spends the priority window's only hire.
+        assert_eq!(ctx.g.world.companies[donor].workers.0, [basic, applicant]);
         assert_eq!(ctx.g.world.companies[office].workers.0, [graduate]);
         let tiers = ctx.g.read::<JobTiers>();
         assert_eq!(tiers.assign[&graduate].company, office);
         assert_eq!(tiers.assign[&graduate].tier, JobTier::Skilled);
+        assert_eq!(tiers.assign[&applicant].company, donor);
+        assert_eq!(tiers.assign[&applicant].tier, JobTier::Basic);
         assert!(tiers.matched.is_empty());
     }
 
