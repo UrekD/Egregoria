@@ -239,6 +239,7 @@ pub fn company_soul(
         sim.map_mut()
             .set_growable_business_state(build_id, GrowableBusinessState::Open);
     }
+    crate::economy::jobtiers::on_slots_changed(sim, id, sim.world.companies[id].comp.max_workers);
     Some(soul)
 }
 
@@ -289,6 +290,11 @@ pub fn company_system(world: &mut World, res: &mut Resources) {
     let trucked_in = res
         .read::<CargoBook>()
         .inputs_in_transit(elapsed_ticks(res).0);
+
+    let demo = res.read::<crate::souls::demography::Demography>();
+    #[cfg(debug_assertions)]
+    let tiers = res.read::<crate::economy::jobtiers::JobTiers>();
+    let may_dispatch = |worker| crate::economy::labor::may_dispatch(demo.lives.get(&worker));
 
     world.companies.iter_mut().for_each(|(me, c)| {
         let soul = SoulID::GoodsCompany(me);
@@ -412,6 +418,10 @@ pub fn company_system(world: &mut World, res: &mut Resources) {
         }
 
         for &worker in &c.workers.0 {
+            #[cfg(debug_assertions)]
+            if tiers.indexed {
+                debug_assert_eq!(tiers.assign.get(&worker).map(|job| job.company), Some(me));
+            }
             if world
                 .humans
                 .get(worker)
@@ -429,7 +439,7 @@ pub fn company_system(world: &mut World, res: &mut Resources) {
             }
         }
         if proto.storage.is_some() {
-            assign_fleet_drivers(c, &mut world.humans, &world.vehicles);
+            assign_fleet_drivers(c, &mut world.humans, &world.vehicles, may_dispatch);
             return;
         }
         if c.comp.driver.is_some_and(|driver| {
@@ -447,11 +457,15 @@ pub fn company_system(world: &mut World, res: &mut Resources) {
             c.comp.driver = None;
         }
         if proto.kind == CompanyKind::Factory && (c.comp.driver.is_none() || proto.n_trucks > 1) {
-            let driver = assign_fleet_drivers(c, &mut world.humans, &world.vehicles);
+            let driver = assign_fleet_drivers(c, &mut world.humans, &world.vehicles, may_dispatch);
             c.comp.driver = c.comp.driver.or(driver);
         }
 
-        if let Some(driver) = c.comp.driver.filter(|_| !c.sold.0.is_empty()) {
+        if let Some(driver) = c
+            .comp
+            .driver
+            .filter(|&driver| !c.sold.0.is_empty() && may_dispatch(driver))
+        {
             world.humans.edit(driver, |human| {
                 let Some(WorkKind::Driver {
                     truck,
@@ -481,6 +495,7 @@ fn assign_fleet_drivers(
     company: &CompanyEnt,
     humans: &mut HumanStorage,
     vehicles: &slotmapd::HopSlotMap<VehicleID, VehicleEnt>,
+    may_dispatch: impl Fn(HumanID) -> bool,
 ) -> Option<HumanID> {
     let building = company.comp.building;
     let work_at = |worker: HumanID| {
@@ -494,7 +509,10 @@ fn assign_fleet_drivers(
         .0
         .iter()
         .copied()
-        .filter(|&worker| work_at(worker).is_some_and(|work| matches!(work.kind, WorkKind::Worker)))
+        .filter(|&worker| {
+            may_dispatch(worker)
+                && work_at(worker).is_some_and(|work| matches!(work.kind, WorkKind::Worker))
+        })
         .collect();
     let driven: Vec<_> = company
         .workers

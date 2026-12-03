@@ -273,6 +273,7 @@ fn register_systems_and_resources() {
     register_resource_noserialize::<ParCommandBuffer<CompanyEnt>>();
     register_resource_noserialize::<crate::economy::WalkingComponents>();
     register_resource_noserialize::<crate::economy::JobRosters>();
+    register_resource_noserialize::<crate::economy::jobtiers::JobMatchWork>();
     register_resource_noserialize::<RoadThroughput>();
     register_resource_noserialize::<crate::transportation::queue_diagnostics::QueueDiagnostics>();
     register_resource_noserialize::<crate::souls::growth::GrowthCache>();
