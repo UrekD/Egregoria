@@ -1,11 +1,15 @@
 use crate::map::{
-    Intersection, IntersectionID, LaneID, LaneKind, Lanes, RoadID, RoadSide, Roads, TurnID,
-    TurnKind,
+    Intersection, IntersectionID, LaneID, LaneKind, LanePattern, Lanes, Map, RoadID, RoadSide,
+    Roads, TramOptionError, Turn, TurnID, TurnKind,
 };
+use crate::world_command::Rejection;
 use egui_inspect::{Inspect, OptionDefault};
-use geom::{pseudo_angle, vec2, Vec2};
+use geom::{
+    pseudo_angle, vec2, Intersect, PolyLine3, Segment, Segment3, Shape, Vec2, Vec3, AABB, OBB,
+};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::iter::{Extend, Iterator};
 
 #[derive(Debug, Copy, Clone, PartialEq, Serialize, Deserialize, Inspect)]
@@ -390,7 +394,6 @@ impl TurnPolicy {
         dir1.dot(dir2) <= -0.2
     }
 
-    // TRAM-AUDIT: tram turns need separate generation with articulated clearance.
     pub fn generate_rail_turns(
         self,
         inter: &Intersection,
@@ -478,11 +481,553 @@ impl TurnPolicy {
         let mut turns = vec![];
 
         self.generate_vehicle_turns(inter, lanes, roads, &mut turns);
-        // TRAM-AUDIT: dispatch tram turn generation separately from the stock road and rail passes.
         self.generate_rail_turns(inter, lanes, roads, &mut turns);
 
         self.generate_walking_turns(inter, roads, &mut turns);
+        if tram_arm_count(inter, roads) >= 2 {
+            turns.extend(
+                tram_pairs(inter, roads)
+                    .filter(|&id| tram_curve_fits(id, lanes))
+                    .map(|id| (id, TurnKind::Tram)),
+            );
+        }
 
         turns
     }
 }
+
+pub const TRAM_MIN_TURN_RADIUS: f32 = 14.0;
+pub const MAX_TRAM_CONFLICTS: usize = 64;
+pub const TRAM_BODY_LENGTH: f32 = 22.0;
+pub const TRAM_HALF_WIDTH: f32 = 1.5;
+pub const TRAM_CLEAR_MARGIN: f32 = 0.5;
+const SWEEP_STEP: f32 = 0.25;
+const SWEEP_PAD: f32 = 0.25;
+const MAX_SWEEP_STEPS: usize = 2048;
+const DECK_CLEARANCE: f32 = 3.0;
+
+pub type ConflictSet = BTreeMap<TurnID, Vec<TurnID>>;
+
+pub(super) fn tram_arm_count(junction: &Intersection, roads: &Roads) -> usize {
+    junction
+        .roads
+        .iter()
+        .filter(|&&id| {
+            roads
+                .get(id)
+                .is_some_and(|road| road.lanes_iter().any(|(_, k)| k.is_tram()))
+        })
+        .count()
+}
+
+fn tram_pairs<'a>(
+    junction: &'a Intersection,
+    roads: &'a Roads,
+) -> impl Iterator<Item = TurnID> + 'a {
+    let joint = junction.id;
+    junction.roads.iter().copied().flat_map(move |a| {
+        junction
+            .roads
+            .iter()
+            .copied()
+            .filter(move |&b| a != b)
+            .filter_map(move |b| {
+                let &(src, _) = roads
+                    .get(a)?
+                    .incoming_lanes_to(joint)
+                    .iter()
+                    .find(|(_, k)| k.is_tram())?;
+                let &(dst, _) = roads
+                    .get(b)?
+                    .outgoing_lanes_from(joint)
+                    .iter()
+                    .find(|(_, k)| k.is_tram())?;
+                Some(TurnID::new(joint, src, dst, false))
+            })
+    })
+}
+
+fn tram_curve_fits(id: TurnID, lanes: &Lanes) -> bool {
+    let (Some(src), Some(dst)) = (lanes.get(id.src), lanes.get(id.dst)) else {
+        return false;
+    };
+    let from = src.get_inter_node_pos(id.parent).xy();
+    let to = dst.get_inter_node_pos(id.parent).xy();
+    let entry = -src.orientation_from(id.parent);
+    let exit = dst.orientation_from(id.parent);
+    if entry.dot(exit) < -0.5 || from.is_close(to, 0.01) {
+        return false;
+    }
+    // Place the cubic near the origin to preserve precision on large maps.
+    let spline = Turn::spline(Vec2::ZERO, to - from, entry, exit);
+    (0..=64).all(|i| {
+        let t = i as f32 / 64.0;
+        let velocity = spline.derivative(t);
+        let speed_squared = velocity.mag2();
+        let curvature_numerator = velocity.perp_dot(spline.derivative_2(t)).abs();
+        speed_squared > 0.0001
+            && curvature_numerator * TRAM_MIN_TURN_RADIUS <= speed_squared * speed_squared.sqrt()
+    })
+}
+
+/// Four track anchors define the three rigid sections for a body centred at `progress`.
+/// The height paired with each box is the average height of its two anchors.
+pub fn tram_sections(
+    progress: f32,
+    length: f32,
+    point: impl Fn(f32) -> Vec3,
+) -> Option<[(OBB, f32); 3]> {
+    let anchors = tram_anchors(progress, length, point);
+    Some([
+        tram_section(anchors[0], anchors[1])?,
+        tram_section(anchors[1], anchors[2])?,
+        tram_section(anchors[2], anchors[3])?,
+    ])
+}
+
+fn tram_anchors(progress: f32, length: f32, point: impl Fn(f32) -> Vec3) -> [Vec3; 4] {
+    let half = length * 0.5;
+    [-half, -half / 3.0, half / 3.0, half].map(|d| point(progress + d))
+}
+
+fn tram_section(a: Vec3, b: Vec3) -> Option<(OBB, f32)> {
+    let (direction, chord) = (b - a).xy().dir_dist()?;
+    let center = (a + b) * 0.5;
+    (chord >= 4.0 && center.is_finite()).then(|| {
+        (
+            OBB::new(center.xy(), direction, chord, TRAM_HALF_WIDTH * 2.0),
+            center.z,
+        )
+    })
+}
+
+pub fn tram_path_point(
+    approach: &PolyLine3,
+    turn: &PolyLine3,
+    exit: &PolyLine3,
+    offset: f32,
+) -> Vec3 {
+    let (path, offset) = if offset < 0.0 {
+        (approach, approach.length() + offset)
+    } else if offset > turn.length() {
+        (exit, offset - turn.length())
+    } else {
+        (turn, offset)
+    };
+    if offset < 0.0 {
+        path.first() + path.first_dir().unwrap_or(Vec3::X) * offset
+    } else if offset > path.length() {
+        path.last() + path.last_dir().unwrap_or(Vec3::X) * (offset - path.length())
+    } else {
+        path.point_along(offset)
+    }
+}
+
+/// A reservation starts when the head reaches the entry and lasts until the
+/// tail clears the receiving mouth. Each pose is padded to cover motion
+/// between samples. Use the same sections and padding in mover admission.
+pub struct TramSweep {
+    bounds: AABB,
+    sections: Vec<SweepSection>,
+}
+
+struct SweepSection {
+    body: OBB,
+    track: Segment3,
+    bounds: AABB,
+}
+
+impl TramSweep {
+    pub fn new(
+        turn: &Turn,
+        lanes: &Lanes,
+        length: f32,
+        work: &mut usize,
+    ) -> Result<Self, Rejection> {
+        let src = lanes.get(turn.id.src).ok_or(Rejection::MissingReference)?;
+        let dst = lanes.get(turn.id.dst).ok_or(Rejection::MissingReference)?;
+        if !(16.0..=TRAM_BODY_LENGTH).contains(&length)
+            || [&src.points, &turn.points, &dst.points]
+                .iter()
+                .any(|path| path.len() < 2)
+        {
+            return Err(Rejection::TramCurve);
+        }
+        let half = length * 0.5;
+        let travel = turn.points.length() + length + TRAM_CLEAR_MARGIN;
+        let steps = (travel / SWEEP_STEP).ceil() as usize;
+        if steps >= MAX_SWEEP_STEPS {
+            return Err(Rejection::TramJunctionComplexity);
+        }
+        let points = src.points.len() + turn.points.len() + dst.points.len();
+        spend_tram_work(work, (steps + 1).saturating_mul(4 * points + 3))?;
+        let point = |s| tram_path_point(&src.points, &turn.points, &dst.points, s);
+        let start = turn.points.first().xy();
+        let mut bounds = AABB::new_ll_ur(start, start);
+        let mut sections = Vec::with_capacity((steps + 1) * 3);
+        for i in 0..=steps {
+            let progress = (i as f32 * SWEEP_STEP).min(travel) - half;
+            let anchors = tram_anchors(progress, length, point);
+            for anchors in anchors.windows(2) {
+                let (body, _) = tram_section(anchors[0], anchors[1]).ok_or(Rejection::TramCurve)?;
+                let body = body.expand(SWEEP_PAD);
+                let bbox = body.bbox();
+                bounds.ll = bounds.ll.min(bbox.ll);
+                bounds.ur = bounds.ur.max(bbox.ur);
+                sections.push(SweepSection {
+                    body,
+                    track: Segment3::new(anchors[0], anchors[1]),
+                    bounds: bbox,
+                });
+            }
+        }
+        let sort_work = sections.len() * sections.len().ilog2() as usize;
+        spend_tram_work(work, sort_work)?;
+        sections.sort_by(|a, b| a.bounds.ll.x.total_cmp(&b.bounds.ll.x));
+        Ok(Self { bounds, sections })
+    }
+
+    pub fn bounds(&self) -> AABB {
+        self.bounds
+    }
+
+    pub fn intersects_path(
+        &self,
+        path: &PolyLine3,
+        radius: f32,
+        deck_clearance: f32,
+        work: &mut usize,
+    ) -> Result<bool, Rejection> {
+        spend_tram_work(work, path.len())?;
+        for segment in path.segments() {
+            let line = Segment::new(segment.src.xy(), segment.dst.xy());
+            let bounds = line.bbox().expand(radius);
+            if !self.bounds.intersects(&bounds) {
+                continue;
+            }
+            spend_tram_work(work, self.sections.len())?;
+            for section in &self.sections {
+                if !section.bounds.intersects(&bounds) {
+                    continue;
+                }
+                let min_z = segment.src.z.min(segment.dst.z);
+                let max_z = segment.src.z.max(segment.dst.z);
+                if section.track.src.z.min(section.track.dst.z) > max_z + deck_clearance
+                    || section.track.src.z.max(section.track.dst.z) < min_z - deck_clearance
+                {
+                    continue;
+                }
+                if section.body.is_close(line.src, radius)
+                    || section.body.is_close(line.dst, radius)
+                    || section.body.intersects(&line)
+                    || section
+                        .body
+                        .corners
+                        .iter()
+                        .any(|&p| line.project(p).is_close(p, radius))
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    pub(super) fn intersects_building(
+        &self,
+        outline: &OBB,
+        vertical_span: [f32; 2],
+        work: &mut usize,
+    ) -> Result<bool, Rejection> {
+        spend_tram_work(work, self.sections.len())?;
+        let bounds = outline.bbox();
+        Ok(self.sections.iter().any(|section| {
+            let z_min = section.track.src.z.min(section.track.dst.z);
+            let z_max = section.track.src.z.max(section.track.dst.z);
+            z_min <= vertical_span[1] + DECK_CLEARANCE
+                && z_max >= vertical_span[0] - DECK_CLEARANCE
+                && section.bounds.intersects(&bounds)
+                && section.body.intersects(outline)
+        }))
+    }
+
+    pub(super) fn intersects_island(
+        &self,
+        center: Vec3,
+        radius: f32,
+        work: &mut usize,
+    ) -> Result<bool, Rejection> {
+        spend_tram_work(work, self.sections.len())?;
+        Ok(self.sections.iter().any(|section| {
+            let z_min = section.track.src.z.min(section.track.dst.z);
+            let z_max = section.track.src.z.max(section.track.dst.z);
+            z_min <= center.z + DECK_CLEARANCE
+                && z_max >= center.z - DECK_CLEARANCE
+                && section.body.is_close(center.xy(), radius)
+        }))
+    }
+
+    pub(super) fn check_terrain(
+        &self,
+        env: &crate::map::Environment,
+        work: &mut usize,
+    ) -> Result<(), Rejection> {
+        spend_tram_work(work, self.sections.len() * 5)?;
+        for section in &self.sections {
+            let center = (section.track.src + section.track.dst) * 0.5;
+            for xy in section.body.corners.into_iter().chain([center.xy()]) {
+                let height = section.track.src.z.min(section.track.dst.z);
+                if env.height(xy).is_none()
+                    || env.water_surface_elevation(xy).is_some_and(|water| {
+                        height < water + crate::map::WATER_BRIDGE_CLEARANCE - 0.0001
+                    })
+                {
+                    return Err(Rejection::TramClearance);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn intersects_sweep(&self, other: &Self, work: &mut usize) -> Result<bool, Rejection> {
+        if !self.bounds.intersects(&other.bounds) {
+            return Ok(false);
+        }
+        // Compare only boxes whose intervals could overlap on the sorted axis.
+        let candidates = &other.sections;
+        for a in &self.sections {
+            let end = candidates.partition_point(|b| b.bounds.ll.x <= a.bounds.ur.x);
+            // No section can be longer than a third of the body plus its width and padding.
+            let section_extent = TRAM_BODY_LENGTH / 3.0 + 2.0 * TRAM_HALF_WIDTH + 4.0 * SWEEP_PAD;
+            let start = candidates[..end]
+                .partition_point(|b| b.bounds.ll.x < a.bounds.ll.x - section_extent);
+            spend_tram_work(
+                work,
+                end - start + 2 * candidates.len().ilog2() as usize + 1,
+            )?;
+            for b in &candidates[start..end] {
+                if a.bounds.intersects(&b.bounds)
+                    && a.body.intersects(&b.body)
+                    && a.track.src.z.min(a.track.dst.z)
+                        <= b.track.src.z.max(b.track.dst.z) + DECK_CLEARANCE
+                    && b.track.src.z.min(b.track.dst.z)
+                        <= a.track.src.z.max(a.track.dst.z) + DECK_CLEARANCE
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+pub(super) fn spend_tram_work(work: &mut usize, amount: usize) -> Result<(), Rejection> {
+    if amount > *work {
+        *work = 0;
+        return Err(Rejection::TransitWorkLimit);
+    }
+    *work -= amount;
+    Ok(())
+}
+
+/// Validate finalized lane mouths and stock movement geometry together. Pure
+/// over the supplied topology so staged and live junctions use the same test.
+pub(in crate::map) fn tram_conflicts(
+    junction: &Intersection,
+    lanes: &Lanes,
+    roads: &Roads,
+    turns: &[&Turn],
+    work: &mut usize,
+) -> Result<ConflictSet, Rejection> {
+    let tracks = tram_arm_count(junction, roads);
+    if tracks == 0 {
+        return Ok(ConflictSet::new());
+    }
+    if junction
+        .roads
+        .iter()
+        .any(|&id| roads[id].lanes_iter().any(|(_, k)| k.is_rail()))
+    {
+        return Err(Rejection::RailTramConflict);
+    }
+    if junction.is_roundabout() {
+        return Err(Rejection::TramJunctionPolicy);
+    }
+    spend_tram_work(work, tracks * tracks * 65 + turns.len())?;
+    let mut sweeps = Vec::new();
+    let mut conflicts = ConflictSet::new();
+    for &turn in turns {
+        let src = lanes.get(turn.id.src).ok_or(Rejection::MissingReference)?;
+        let dst = lanes.get(turn.id.dst).ok_or(Rejection::MissingReference)?;
+        let tram = turn.kind == TurnKind::Tram;
+        if src.kind.is_tram() != tram || dst.kind.is_tram() != tram {
+            return Err(Rejection::TramClearance);
+        }
+        if !tram {
+            continue;
+        }
+        if turn.id.bidirectional || src.parent == dst.parent || !tram_curve_fits(turn.id, lanes) {
+            return Err(Rejection::TramCurve);
+        }
+        let sweep = TramSweep::new(turn, lanes, TRAM_BODY_LENGTH, work)?;
+        for &arm in &junction.roads {
+            for (lane, kind) in roads[arm].lanes_iter() {
+                if matches!(
+                    kind,
+                    LaneKind::Parking | LaneKind::Walking | LaneKind::Biking
+                ) && sweep.intersects_path(
+                    &lanes[lane].points,
+                    kind.width() * 0.5,
+                    DECK_CLEARANCE,
+                    work,
+                )? {
+                    return Err(Rejection::TramClearance);
+                }
+            }
+        }
+        for (old, old_sweep) in &sweeps {
+            if sweep.intersects_sweep(old_sweep, work)? {
+                let old: &TurnID = old;
+                if old.src != turn.id.src && old.dst != turn.id.dst {
+                    return Err(Rejection::TramCrossing);
+                }
+                add_conflict(&mut conflicts, *old, turn.id)?;
+            }
+        }
+        for &other in turns {
+            let radius = match other.kind {
+                TurnKind::Driving => 1.0,
+                TurnKind::Crosswalk | TurnKind::WalkingCorner => 0.3,
+                TurnKind::Tram | TurnKind::Rail => continue,
+            };
+            if sweep.intersects_path(&other.points, radius, DECK_CLEARANCE, work)? {
+                add_conflict(&mut conflicts, turn.id, other.id)?;
+            }
+        }
+        sweeps.push((turn.id, sweep));
+    }
+    if tracks > 1 {
+        for &arm in &junction.roads {
+            for &(lane, kind) in roads[arm].incoming_lanes_to(junction.id) {
+                if kind.is_tram() && !sweeps.iter().any(|(turn, _)| turn.src == lane) {
+                    return Err(Rejection::TramCurve);
+                }
+            }
+            for &(lane, kind) in roads[arm].outgoing_lanes_from(junction.id) {
+                if kind.is_tram() && !sweeps.iter().any(|(turn, _)| turn.dst == lane) {
+                    return Err(Rejection::TramCurve);
+                }
+            }
+        }
+    }
+    for ids in conflicts.values_mut() {
+        ids.sort_unstable();
+    }
+    Ok(conflicts)
+}
+
+fn add_conflict(conflicts: &mut ConflictSet, a: TurnID, b: TurnID) -> Result<(), Rejection> {
+    for (from, to) in [(a, b), (b, a)] {
+        let adjacent = conflicts.entry(from).or_default();
+        if adjacent.len() == MAX_TRAM_CONFLICTS {
+            return Err(Rejection::TramJunctionComplexity);
+        }
+        adjacent.push(to);
+    }
+    Ok(())
+}
+
+/// Validate only tram-bearing patterns. Rail and ordinary road admission have
+/// separate validators.
+pub fn validate_tram_options(pattern: &LanePattern) -> Result<(), TramOptionError> {
+    use TramOptionError::*;
+    if !pattern.has_tram() {
+        return Ok(());
+    }
+    if pattern.lanes().any(|(kind, _, _)| kind.is_rail()) {
+        return Err(Rail);
+    }
+    if pattern
+        .lanes()
+        .any(|(kind, _, _)| kind == LaneKind::Parking)
+    {
+        return Err(Parking);
+    }
+    let sides = [&pattern.lanes_forward, &pattern.lanes_backward];
+    if sides
+        .iter()
+        .any(|side| side.iter().filter(|(kind, _)| kind.is_tram()).count() != 1)
+    {
+        return Err(UnpairedTracks);
+    }
+    if sides
+        .iter()
+        .any(|side| !side.iter().any(|(kind, _)| *kind == LaneKind::Walking))
+    {
+        return Err(MissingSidewalk);
+    }
+    if pattern.local_one_way
+        || sides[0].len() != sides[1].len()
+        || sides.iter().any(|side| {
+            !(2..=4).contains(&side.len())
+                || side[side.len() - 2].0 != LaneKind::Tram
+                || side[side.len() - 1].0 != LaneKind::Walking
+                || side[..side.len() - 2]
+                    .iter()
+                    .any(|(kind, _)| *kind != LaneKind::Driving)
+                || side
+                    .iter()
+                    .any(|(_, speed)| !speed.is_finite() || *speed <= 0.0)
+        })
+    {
+        return Err(UnsupportedLayout);
+    }
+    Ok(())
+}
+
+pub(super) fn validate_tram_network(
+    map: &Map,
+    roads: impl IntoIterator<Item = RoadID>,
+    junctions: impl IntoIterator<Item = IntersectionID>,
+    work: &mut usize,
+) -> Result<(), Rejection> {
+    use super::traffic_control::{check_rail_tram_path, check_tram_surroundings};
+    for id in roads {
+        let road = map.get(id).ok_or(Rejection::MissingReference)?;
+        if !road.lanes_iter().any(|(_, kind)| kind.is_tram()) {
+            continue;
+        }
+        validate_tram_options(&road.pattern(map.lanes()))
+            .map_err(|_| Rejection::InvalidRoadPattern)?;
+        for (lane, _) in road.lanes_iter().filter(|(_, kind)| kind.is_tram()) {
+            let path = &map.lanes()[lane].points;
+            if path.len() < 2
+                || path.length() < TRAM_BODY_LENGTH + TRAM_CLEAR_MARGIN
+                || path.segments().any(|segment| {
+                    let delta = segment.dst - segment.src;
+                    delta.z.abs() > delta.xy().mag() * crate::map::MAX_SLOPE
+                })
+            {
+                return Err(Rejection::TramClearance);
+            }
+            check_rail_tram_path(map, path, LaneKind::Tram, Some(id), work)?;
+        }
+    }
+    for id in junctions {
+        let junction = map.get(id).ok_or(Rejection::MissingReference)?;
+        if tram_arm_count(junction, map.roads()) == 0 {
+            continue;
+        }
+        let turns: Vec<_> = junction.raw_turns().collect();
+        tram_conflicts(junction, map.lanes(), map.roads(), &turns, work)?;
+        for turn in turns.into_iter().filter(|t| t.kind == TurnKind::Tram) {
+            let sweep = TramSweep::new(turn, map.lanes(), TRAM_BODY_LENGTH, work)?;
+            check_tram_surroundings(map, &sweep, &junction.roads, work)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "../tests/p8_tram_map.rs"]
+mod p8_tram_map;
