@@ -242,7 +242,6 @@ fn register_systems_and_resources() {
         "residence_update",
         crate::souls::residence::residence_update,
     );
-    register_system_sim("demography_update", crate::souls::demography::demography_update);
     register_system_sim("advance_fire_trips", advance_fire_trips);
     register_system_sim("events_update", events_update);
     register_system_sim("growth_update", crate::souls::growth::growth_update);
@@ -261,6 +260,10 @@ fn register_systems_and_resources() {
     register_system("random_vehicles", random_vehicles_update);
     register_system("update_map", |_, res| res.write::<Map>().update());
 
+    register_system_sim(
+        "demography_update",
+        crate::souls::demography::demography_update,
+    );
     register_system_sim("add_souls_to_empty_buildings", add_souls_to_empty_buildings);
     register_system_sim("citystats_update", citystats_update);
     register_system_sim("progression_update", progression_update);
@@ -380,7 +383,10 @@ fn register_systems_and_resources() {
     register_optional_resource::<crate::map_dynamic::transit::RailRefresh>(
         "passenger_rail_refresh",
     );
-    register_optional_wire_resource::<crate::souls::demography::Demography>("demography");
+    register_optional_wire_resource_with(
+        "demography",
+        crate::souls::demography::Demography::load_staged,
+    );
     register_optional_wire_resource::<crate::economy::jobtiers::JobTiers>("job_tiers");
     register_optional_wire_resource::<crate::map::districts::Districts>("districts");
     register_optional_wire_resource::<crate::economy::goals::Goals>("goals");
@@ -950,6 +956,13 @@ fn register_optional_resource<T: 'static + Default + Send + Sync + Serialize + D
 fn register_optional_wire_resource<T: 'static + Default + Send + Sync + Serialize + WireDecode>(
     name: &'static str,
 ) {
+    register_optional_wire_resource_with::<T>(name, |_, data| WireReader::decode::<T>(data));
+}
+
+fn register_optional_wire_resource_with<T: 'static + Default + Send + Sync + Serialize>(
+    name: &'static str,
+    decode: fn(&Simulation, &[u8]) -> io::Result<T>,
+) {
     register_resource_noserialize::<T>();
     unsafe {
         SAVELOAD_FUNCS.push(SaveLoadFunc {
@@ -957,8 +970,9 @@ fn register_optional_wire_resource<T: 'static + Default + Send + Sync + Serializ
             optional: true,
             hash_default: Some(Bincode::encode(&T::default()).unwrap()),
             save: Box::new(|sim, output| Bincode::encode_writer(&*sim.read::<T>(), output)),
-            load: Box::new(|sim, data| {
-                sim.resources.insert(WireReader::decode::<T>(data)?);
+            load: Box::new(move |sim, data| {
+                let value = decode(sim, data)?;
+                sim.resources.insert(value);
                 Ok(())
             }),
         });

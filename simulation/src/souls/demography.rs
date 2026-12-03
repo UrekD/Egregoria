@@ -17,10 +17,14 @@ use crate::economy::{
     Budget,
 };
 use crate::map::{districts::Districts, BuildingID, Map};
-use crate::map_dynamic::BuildingInfos;
+use crate::map_dynamic::{
+    has_home_cell_near, home_search_cell, BuildingInfos, HomeCell, HomeSearchCursor,
+};
 use crate::souls::education::{self, EduTier};
 use crate::souls::human::spawn_adult;
+use crate::souls::lifecycle;
 use crate::souls::residence::Residences;
+use crate::utils::scheduler::drain_commands;
 use crate::{HumanEnt, HumanID, ParCommandBuffer, Simulation, SimulationOptions, SoulID};
 
 pub const LIFE_YEAR_DAYS: u32 = 3;
@@ -205,12 +209,16 @@ pub struct Demography {
     pub departures: BTreeSet<HumanID>,
     pub placement_cursor: Option<CohortId>,
     pub ledger: DemoLedger,
+    /// Saved after the original fields so earlier P10 checkpoints can still load.
+    pub(crate) home_searches: BTreeMap<CohortId, HomeSearchCursor>,
     #[serde(skip, default = "empty_buckets")]
     pub buckets: [BTreeSet<Member>; BUCKETS as usize],
     #[serde(skip)]
     pub expiry: BTreeSet<(u64, CohortId)>,
     #[serde(skip)]
     pub waiting: BTreeSet<CohortId>,
+    #[serde(skip)]
+    pub(crate) waiting_cells: BTreeMap<HomeCell, usize>,
     #[serde(skip)]
     pub indexes_ready: bool,
     #[serde(skip)]
@@ -237,9 +245,11 @@ impl Default for Demography {
             departures: BTreeSet::new(),
             placement_cursor: None,
             ledger: DemoLedger::default(),
+            home_searches: BTreeMap::new(),
             buckets: empty_buckets(),
             expiry: BTreeSet::new(),
             waiting: BTreeSet::new(),
+            waiting_cells: BTreeMap::new(),
             indexes_ready: false,
             stale_events: 0,
         }
@@ -300,6 +310,7 @@ impl Demography {
         self.buckets = empty_buckets();
         self.expiry.clear();
         self.waiting.clear();
+        self.waiting_cells.clear();
         for &id in self.lives.keys() {
             let member = Member::Human(id);
             self.buckets[member.bucket() as usize].insert(member);
@@ -308,14 +319,22 @@ impl Demography {
             if let Some(expires_slice) = cohort.stage.expires_at() {
                 self.expiry.insert((expires_slice, id));
             }
-            if matches!(cohort.stage, CohortStage::Waiting { .. }) {
+            if let CohortStage::Waiting { last_pos, .. } = cohort.stage {
                 self.waiting.insert(id);
+                *self
+                    .waiting_cells
+                    .entry(home_search_cell(last_pos))
+                    .or_default() += 1;
             } else {
                 let member = Member::Cohort(id);
                 self.buckets[member.bucket() as usize].insert(member);
             }
         }
         self.indexes_ready = true;
+    }
+
+    pub(crate) fn graduate_has_priority(&self, pos: Vec2) -> bool {
+        has_home_cell_near(&self.waiting_cells, pos)
     }
 
     fn ensure_indexes(&mut self) {
@@ -436,7 +455,19 @@ impl Demography {
         }
         let member = Member::Cohort(id);
         self.buckets[member.bucket() as usize].remove(&member);
-        self.waiting.remove(&id);
+        if let CohortStage::Waiting { last_pos, .. } = cohort.stage {
+            self.waiting.remove(&id);
+            self.home_searches.remove(&id);
+            let cell = home_search_cell(last_pos);
+            let waiting = self
+                .waiting_cells
+                .get_mut(&cell)
+                .expect("waiting cohort cell");
+            *waiting -= 1;
+            if *waiting == 0 {
+                self.waiting_cells.remove(&cell);
+            }
+        }
     }
 
     fn unlink_dependent(&mut self, parent: HumanID, id: CohortId) {
@@ -481,6 +512,10 @@ impl Demography {
             self.unlink_dependent(parent, id);
         }
 
+        let last_pos = sim
+            .map()
+            .get(origin)
+            .map_or(last_pos, |home| home.door_pos.xy());
         let expires_slice = expiry_slice(self.slice, EMIGRATE_DAYS);
         let cohort = self.cohorts.get_mut(&id).expect("graduating cohort");
         cohort.edu = match cohort.school_days {
@@ -498,6 +533,10 @@ impl Demography {
         cohort.come_of_age = None;
         self.expiry.insert((expires_slice, id));
         self.waiting.insert(id);
+        *self
+            .waiting_cells
+            .entry(home_search_cell(last_pos))
+            .or_default() += 1;
         let member = Member::Cohort(id);
         self.buckets[member.bucket() as usize].remove(&member);
         let n = u64::from(cohort.n);
@@ -688,12 +727,12 @@ pub fn demography_update(sim: &mut Simulation) {
     }
     let budget = sim.read::<Budget>();
     let tick = sim.resources.tick();
-    if (periodic_tick(&budget, tick) - crate::INITIAL_TICK) % DEMOGRAPHY_RUN_TICKS != 0 {
-        return;
-    }
+    let advance = (periodic_tick(&budget, tick) - crate::INITIAL_TICK) % DEMOGRAPHY_RUN_TICKS == 0;
     let target = budget.elapsed_ticks(tick) / TICKS_PER_SLICE;
     drop(budget);
-    advance_slices(sim, target);
+    if advance {
+        advance_slices(sim, target);
+    }
     place_waiting(sim, target);
 }
 
@@ -729,6 +768,20 @@ fn advance_slices(sim: &mut Simulation, target: u64) {
                 {
                     if expiries == 0 {
                         return;
+                    }
+                    if let CohortStage::Waiting {
+                        origin, last_pos, ..
+                    } = demography.cohorts[&id].stage
+                    {
+                        let map = sim.map();
+                        let residences = sim.read::<Residences>();
+                        let mut infos = sim.write::<BuildingInfos>();
+                        infos.prepare_vacant_home_search(&map, &residences);
+                        let pos = map.get(origin).map_or(last_pos, |home| home.door_pos.xy());
+                        if infos.has_vacant_home_near(pos) {
+                            // Keep the Events stage open until placement has had access to the vacancy.
+                            return;
+                        }
                     }
                     expiries -= 1;
                     demography.expire(id);
@@ -824,24 +877,24 @@ fn dispatch_event(sim: &Simulation, demography: &mut Demography, event: LifeEven
 }
 
 fn flush_departures(sim: &mut Simulation, batch: &[HumanID]) {
-    // Until P10-1b connects the shared removal sink, settle the demographic
-    // side of this batch here. The command buffer owns the existing entity teardown.
-    for &id in batch {
-        if let Some(human) = sim.get(id) {
-            on_human_removed(sim, id, human);
-            let mut demography = sim.write::<Demography>();
-            let day = life_day(demography.slice);
-            demography.ledger.record(day, |totals| totals.deaths += 1);
-        }
-    }
+    let deaths = batch.iter().filter(|&&id| sim.get(id).is_some()).count() as u64;
     {
         let mut demography = sim.write::<Demography>();
         for id in batch {
             demography.departures.remove(id);
         }
+        if deaths != 0 {
+            let day = life_day(demography.slice);
+            demography
+                .ledger
+                .record(day, |totals| totals.deaths += deaths);
+        }
     }
+    lifecycle::prepare_demographic_departures(sim, batch);
     sim.read::<ParCommandBuffer<HumanEnt>>().kill_all(batch);
-    ParCommandBuffer::<HumanEnt>::apply(sim);
+    // The human callback can retain the departure batch for its owned-car callbacks.
+    // P10-1b must drain that cascade before preparing another slice's batch.
+    drain_commands(sim);
 }
 
 pub fn on_human_removed(sim: &Simulation, id: HumanID, human: &HumanEnt) {
@@ -883,31 +936,41 @@ pub fn on_human_removed(sim: &Simulation, id: HumanID, human: &HumanEnt) {
 }
 
 fn place_waiting(sim: &mut Simulation, target: u64) {
-    let mut inspect_budget = PLACEMENT_INSPECT;
-    let attempts = sim
-        .read::<Demography>()
-        .waiting
-        .len()
-        .min(PLACEMENT_ATTEMPTS);
+    let (attempts, due) = {
+        let mut demography = sim.write::<Demography>();
+        demography.ensure_indexes();
+        let due = demography.expiry.first().and_then(|&(expires, id)| {
+            (expires <= demography.slice.min(target) && demography.waiting.contains(&id))
+                .then_some(id)
+        });
+        (demography.waiting.len().min(PLACEMENT_ATTEMPTS), due)
+    };
     if attempts == 0 {
         return;
     }
+    // Meter inspections per represented population, using the 1:1 budget as
+    // the reference. Each inspection visits one simulated cell or building.
+    let scale = usize::from(sim.population_scale().persons_per_agent());
+    let mut inspect_budget = PLACEMENT_INSPECT.div_ceil(scale);
     sim.write::<BuildingInfos>()
         .prepare_vacant_home_search(&sim.map(), &sim.read::<Residences>());
 
-    for _ in 0..attempts {
+    for attempt in 0..attempts {
         if inspect_budget == 0 {
             break;
         }
-        let (id, origin, last_pos, spec) = {
+        let (id, origin, last_pos, spec, mut progress) = {
             let mut demography = sim.write::<Demography>();
             let after = demography.placement_cursor.map_or(Unbounded, Excluded);
-            let Some(&id) = demography
-                .waiting
-                .range((after, Unbounded))
-                .next()
-                .or_else(|| demography.waiting.first())
-            else {
+            let first = if attempt == 0 { due } else { None };
+            let Some(id) = first.or_else(|| {
+                demography
+                    .waiting
+                    .range((after, Unbounded))
+                    .next()
+                    .or_else(|| demography.waiting.first())
+                    .copied()
+            }) else {
                 break;
             };
             demography.placement_cursor = Some(id);
@@ -915,15 +978,11 @@ fn place_waiting(sim: &mut Simulation, target: u64) {
             let CohortStage::Waiting {
                 origin,
                 last_pos,
-                expires_slice,
                 ..
             } = cohort.stage
             else {
                 unreachable!("waiting index contains non-waiting cohort");
             };
-            if expires_slice <= target.min(demography.slice) {
-                continue;
-            }
             (
                 id,
                 origin,
@@ -932,6 +991,7 @@ fn place_waiting(sim: &mut Simulation, target: u64) {
                     born_life_day: cohort.born_life_day,
                     edu: cohort.edu,
                 },
+                demography.home_searches.remove(&id),
             )
         };
 
@@ -945,6 +1005,7 @@ fn place_waiting(sim: &mut Simulation, target: u64) {
                     position,
                     1,
                     &mut inspect_budget,
+                    &mut progress,
                 )
                 .into_iter()
                 .next()
@@ -956,6 +1017,8 @@ fn place_waiting(sim: &mut Simulation, target: u64) {
             if cohort.n == 0 {
                 demography.retire_cohort(id);
             }
+        } else if let Some(progress) = progress {
+            sim.write::<Demography>().home_searches.insert(id, progress);
         }
     }
 }
@@ -1100,6 +1163,12 @@ pub(crate) const MIN_LEDGER_ENTRY_BYTES: usize = 7;
 
 impl WireDecode for Demography {
     fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+        Self::decode_checkpoint(r, false)
+    }
+}
+
+impl Demography {
+    fn decode_checkpoint(r: &mut WireReader<'_>, allow_legacy: bool) -> Result<Self, WireError> {
         Ok(Self {
             origin_life_day: r.i64()?,
             lives: r.map_entries(MIN_LIFE_ENTRY_BYTES, |r| {
@@ -1125,9 +1194,23 @@ impl WireDecode for Demography {
                     Ok((r.i64()?, DemoTotals::decode(r)?))
                 })?,
             },
+            home_searches: if allow_legacy && r.remaining() == 0 {
+                BTreeMap::new()
+            } else {
+                r.map_entries(3, |r| {
+                    Ok((
+                        CohortId(r.u64()?),
+                        HomeSearchCursor {
+                            cell: r.u16()?,
+                            next_home: r.option(slot_key)?,
+                        },
+                    ))
+                })?
+            },
             buckets: empty_buckets(),
             expiry: BTreeSet::new(),
             waiting: BTreeSet::new(),
+            waiting_cells: BTreeMap::new(),
             indexes_ready: false,
             stale_events: 0,
         })
@@ -1151,7 +1234,36 @@ pub fn validate_households(sim: &Simulation) -> Result<(), String> {
 }
 
 impl Demography {
+    pub(crate) fn load_staged(sim: &Simulation, data: &[u8]) -> std::io::Result<Self> {
+        // Earlier P10 slots stopped at the ledger. The regular wire decoder
+        // requires the full current record, including the cursor map.
+        let mut reader = WireReader::new(data);
+        let demography = Self::decode_checkpoint(&mut reader, true)?;
+        reader.finish()?;
+        demography.validate_staged(sim)?;
+        Ok(demography)
+    }
+
+    fn validate_staged(&self, sim: &Simulation) -> std::io::Result<()> {
+        if !self.is_active() {
+            return if self == &Self::default() {
+                Ok(())
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid demography without a ledger",
+                ))
+            };
+        }
+        let target = sim.read::<Budget>().elapsed_ticks(sim.resources.tick()) / TICKS_PER_SLICE;
+        self.validate(sim, &sim.map(), target)
+            .map_err(|reason| std::io::Error::new(std::io::ErrorKind::InvalidData, reason))
+    }
+
     fn validate(&self, sim: &Simulation, map: &Map, target: u64) -> Result<(), String> {
+        if self.next_event == u64::MAX || self.next_cohort == u64::MAX {
+            return Err("demography counter exhausted".into());
+        }
         let day = life_day(target);
         if !(0..=day).contains(&self.origin_life_day) || self.slice > target + 1 {
             return Err("demography clock is outside elapsed time".into());
@@ -1170,6 +1282,15 @@ impl Demography {
             || (self.slice > target && self.stage != SliceStage::Events)
         {
             return Err("invalid demography continuation".into());
+        }
+        if self.home_searches.iter().any(|(id, cursor)| {
+            !cursor.is_valid()
+                || !self
+                    .cohorts
+                    .get(id)
+                    .is_some_and(|cohort| matches!(cohort.stage, CohortStage::Waiting { .. }))
+        }) {
+            return Err("invalid demography home search continuation".into());
         }
 
         let humans = &sim.world().humans;
@@ -1458,8 +1579,7 @@ mod life_course_tests {
         ));
     }
 
-    use crate::souls::{lifecycle, residence};
-    use crate::utils::scheduler::drain_commands;
+    use crate::souls::residence;
     use crate::world_command::WorldCommand;
     use common::saveload::{Bincode, Encoder, SlotId};
     use prototypes::{GameTime, ItemID, Tick};
@@ -1507,7 +1627,6 @@ mod life_course_tests {
     }
 
     fn orphan(sim: &mut Simulation, parent: HumanID) {
-        on_human_removed(sim, parent, sim.get(parent).unwrap());
         lifecycle::despawn_human(sim, parent);
         drain_commands(sim);
     }
@@ -1650,15 +1769,16 @@ mod life_course_tests {
         let (mut ctx, home) = city();
         let (_, cohort) = parent_with_due_cohort(&mut ctx, home);
         demography_update(&mut ctx.g);
-        let root = std::env::temp_dir().join(format!("egr-p10-waiting-{}", std::process::id()));
-        std::fs::create_dir(&root).unwrap();
-        let slot = SlotId::new("p10-waiting").unwrap();
-        ctx.g
-            .save_to_slot(&root, &slot, crate::SnapshotRevision::new(1))
-            .unwrap();
-        let loaded = Simulation::load_from_slot(&root, &slot);
-        std::fs::remove_dir_all(&root).unwrap();
-        let mut resumed = loaded.unwrap();
+        {
+            let demography = ctx.g.read::<Demography>();
+            let mut older = Bincode::encode(&*demography).unwrap();
+            assert_eq!(older.pop(), Some(0)); // Empty cursor map, absent from earlier P10 slots.
+            assert!(WireReader::decode::<Demography>(&older).is_err());
+            let loaded = Demography::load_staged(&ctx.g, &older).unwrap();
+            assert_eq!(loaded.cohorts, demography.cohorts);
+            assert!(loaded.home_searches.is_empty());
+        }
+        let mut resumed = roundtrip_slot(&ctx.g, "p10-waiting").unwrap();
         assert_eq!(ctx.g.hashes(), resumed.hashes());
 
         demography_update(&mut resumed);
@@ -1666,6 +1786,180 @@ mod life_course_tests {
         let demography = resumed.read::<Demography>();
         assert!(demography.waiting.contains(&cohort));
         assert_eq!(demography.cohorts[&cohort].edu, EduLevel::Secondary);
+    }
+
+    #[test]
+    fn p10_fix_slot_refuses_exhausted_demography_counters() {
+        let (mut ctx, home) = city();
+        dependent(&mut ctx, home, 0);
+        for event_counter in [true, false] {
+            {
+                let mut demography = ctx.g.write::<Demography>();
+                demography.next_event = if event_counter { u64::MAX } else { 3 };
+                demography.next_cohort = if event_counter { 1 } else { u64::MAX };
+            }
+            let result = roundtrip_slot(&ctx.g, "p10-counters");
+            assert!(
+                matches!(result, Err(crate::SaveLoadError::Corrupt { reason, .. })
+                if reason.contains("demography") && reason.contains("exhausted")),
+                "slot accepted an exhausted demography counter"
+            );
+        }
+    }
+
+    #[test]
+    fn p10_fix_slot_refuses_inconsistent_demography_links() {
+        let (mut ctx, home) = city();
+        let (parent, _) = dependent(&mut ctx, home, 0);
+        ctx.g
+            .write::<Demography>()
+            .lives
+            .get_mut(&parent)
+            .unwrap()
+            .cohorts = [None; 3];
+        let result = roundtrip_slot(&ctx.g, "p10-links");
+        assert!(
+            matches!(result, Err(crate::SaveLoadError::Corrupt { reason, .. })
+            if reason.contains("no reciprocal parent")),
+            "slot accepted a dependent cohort with no reciprocal parent"
+        );
+    }
+
+    fn roundtrip_slot(sim: &Simulation, name: &str) -> Result<Simulation, crate::SaveLoadError> {
+        let root = std::env::temp_dir().join(format!("egr-{name}-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let slot = SlotId::new(name).unwrap();
+        sim.save_to_slot(&root, &slot, crate::SnapshotRevision::new(1))
+            .unwrap();
+        let loaded = Simulation::load_from_slot(&root, &slot);
+        std::fs::remove_dir_all(&root).unwrap();
+        loaded
+    }
+
+    #[test]
+    fn p10_fix_expiring_cohort_resumes_search_after_loading() {
+        let mut ctx = TestCtx::new();
+        ctx.g = Simulation::new_authored_flat(4, 0).unwrap();
+        ctx.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(1520.0, 100.0, 0.0)]);
+        let home = ctx.build_house_near(vec2(250.0, 130.0));
+        let origin = ctx.g.map().get(home).unwrap().door_pos.xy();
+        let edge_x = ((origin.x / 128.0).floor() + 8.5) * 128.0;
+        let destination = ctx.build_house_near(vec2(edge_x, 130.0));
+        set_capacity(&ctx.g, home, 1);
+        set_capacity(&ctx.g, destination, 0);
+        let (_, cohort) = parent_with_due_cohort(&mut ctx, home);
+        let door = ctx.g.map().get(destination).unwrap().door_pos.xy();
+        assert_eq!((door.x / 128.0).floor() - (origin.x / 128.0).floor(), 8.0);
+        assert_eq!((door.y / 128.0).floor(), (origin.y / 128.0).floor());
+        demography_update(&mut ctx.g);
+        set_capacity(&ctx.g, destination, 1);
+        let expires = expiry_slice(0, EMIGRATE_DAYS);
+        ctx.g.write::<GameTime>().tick = Tick(crate::INITIAL_TICK + expires * TICKS_PER_SLICE);
+        ctx.g.write::<Demography>().slice = expires;
+        demography_update(&mut ctx.g);
+        assert!(
+            ctx.g.read::<Demography>().cohorts.contains_key(&cohort),
+            "cohort emigrated before its search reached ring eight"
+        );
+        assert!(ctx
+            .g
+            .read::<Demography>()
+            .home_searches
+            .contains_key(&cohort));
+        ctx.set_residential_demand(10.0);
+        crate::souls::add_souls_to_empty_buildings(&mut ctx.g);
+        assert_eq!(
+            ctx.g.world().humans.len(),
+            1,
+            "immigration took the reserved vacancy"
+        );
+        let mut resumed = roundtrip_slot(&ctx.g, "p10-ring").unwrap();
+        assert_eq!(ctx.g.hashes(), resumed.hashes());
+
+        for sim in [&mut ctx.g, &mut resumed] {
+            sim.write::<GameTime>().tick.0 += DEMOGRAPHY_RUN_TICKS;
+            demography_update(sim);
+            assert!(!sim.read::<Demography>().cohorts.contains_key(&cohort));
+            assert!(
+                sim.world()
+                    .humans
+                    .iter()
+                    .any(|(_, human)| human.home.house == destination),
+                "resumed scan missed the in-range vacancy"
+            );
+            assert_eq!(
+                sim.read::<Demography>()
+                    .ledger
+                    .days
+                    .last_key_value()
+                    .unwrap()
+                    .1
+                    .emigrated,
+                0
+            );
+        }
+        assert_eq!(ctx.g.hashes(), resumed.hashes());
+    }
+
+    #[test]
+    fn p10_fix_growth_gives_waiting_graduates_first_access_to_housing() {
+        use crate::map::{Density, ZoneKind};
+        use crate::souls::growth::GROWTH_INTERVAL;
+
+        let mut ctx = TestCtx::new();
+        ctx.g = Simulation::new_authored_flat(1, 0).unwrap();
+        ctx.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(440.0, 100.0, 0.0)]);
+        let home = ctx.build_house_near(vec2(250.0, 130.0));
+        set_capacity(&ctx.g, home, 1);
+        let (_, cohort) = parent_with_due_cohort(&mut ctx, home);
+        demography_update(&mut ctx.g);
+        assert!(ctx.g.read::<Demography>().waiting.contains(&cohort));
+        let lot_shape = ctx.g.map().lots().values().next().unwrap().shape;
+        ctx.g
+            .zone_grid_mut()
+            .paint(lot_shape, Some(ZoneKind::Residential), Density::Low);
+        ctx.g.write::<GameTime>().tick = Tick(GROWTH_INTERVAL - 1);
+        let (world, resources) = ctx.g.world_res();
+        crate::economy::demand_update(world, resources);
+        ctx.set_residential_demand(10.0);
+        ctx.g.write::<GameTime>().tick = Tick(GROWTH_INTERVAL);
+        assert_ne!(
+            (GROWTH_INTERVAL - crate::INITIAL_TICK) % DEMOGRAPHY_RUN_TICKS,
+            0
+        );
+
+        let mut destination = None;
+        Simulation::schedule().execute_observed(&mut ctx.g, |system, sim| {
+            if system == "growth_update" {
+                let buildings = sim.map();
+                let id = buildings
+                    .buildings()
+                    .keys()
+                    .find(|&id| id != home)
+                    .expect("growth must open a new residence");
+                drop(buildings);
+                set_capacity(sim, id, 1);
+                destination = Some(id);
+            }
+        });
+
+        let destination = destination.unwrap();
+        assert!(ctx.g.read::<crate::economy::ZoneDemand>().values[&ZoneKind::Residential] > 0.0);
+        let graduate = ctx
+            .g
+            .world()
+            .humans
+            .iter()
+            .find(|(_, human)| human.home.house == destination)
+            .map(|(id, _)| id)
+            .expect("new home must have a resident");
+        let demography = ctx.g.read::<Demography>();
+        assert_eq!(
+            demography.lives[&graduate].born_life_day, -54,
+            "immigration took the new home ahead of the waiting graduate"
+        );
+        assert_eq!(demography.lives[&graduate].edu, EduLevel::Secondary);
+        assert!(!demography.cohorts.contains_key(&cohort));
     }
 
     #[test]
@@ -1797,7 +2091,16 @@ mod life_course_tests {
     fn every_human_removal_path_reaches_human_dropped() {
         for path in 0..4 {
             let (mut ctx, home) = city();
-            let id = spawn_human(&mut ctx.g, home).unwrap();
+            let (id, cohort) = dependent(&mut ctx, home, 0);
+            let (door, graduation, adult_events) = {
+                let demography = ctx.g.read::<Demography>();
+                let life = &demography.lives[&id];
+                (
+                    life.home_pos,
+                    demography.cohorts[&cohort].come_of_age.unwrap(),
+                    [life.retire_event.unwrap(), life.senior_event.unwrap()],
+                )
+            };
             assert!(post_exists(&ctx.g, id));
             match path {
                 0 => ctx.g.read::<ParCommandBuffer<HumanEnt>>().kill(id),
@@ -1818,6 +2121,18 @@ mod life_course_tests {
                 !post_exists(&ctx.g, id),
                 "job application survived path {path}"
             );
+            let demography = ctx.g.read::<Demography>();
+            assert!(
+                !demography.lives.contains_key(&id),
+                "life survived path {path}"
+            );
+            assert!(adult_events
+                .iter()
+                .all(|key| !demography.due.contains_key(key)));
+            assert!(matches!(demography.cohorts[&cohort].stage,
+                CohortStage::Ward { last_pos, origin, .. } if last_pos == door && origin == home));
+            assert_eq!(demography.cohorts[&cohort].come_of_age, Some(graduation));
+            assert_eq!(demography.due[&graduation], LifeEvent::ComeOfAge(cohort));
         }
     }
 
@@ -1984,6 +2299,58 @@ mod life_course_tests {
         advance_slices(&mut ctx.g, 0);
         assert_eq!(ctx.g.read::<Demography>().slice, 1);
         assert!(ctx.g.read::<Demography>().departures.is_empty());
+    }
+
+    #[test]
+    fn p10_fix_catchup_drains_owned_cars_between_departure_slices() {
+        use crate::transportation::{spawn_parked_vehicle, VehicleKind};
+
+        let (mut ctx, home) = city();
+        set_capacity(&ctx.g, home, 3);
+        activate(&ctx.g);
+        let first = spawn_human(&mut ctx.g, home).unwrap();
+        let second = spawn_human(&mut ctx.g, home).unwrap();
+        let later = spawn_human(&mut ctx.g, home).unwrap();
+        let cars: Vec<_> = [first, second]
+            .into_iter()
+            .map(|id| {
+                if let Some(car) = ctx.g.get(id).unwrap().router.personal_car {
+                    return car;
+                }
+                let pos = ctx.g.get(id).unwrap().trans.pos;
+                let car = spawn_parked_vehicle(&mut ctx.g, VehicleKind::Car, pos).unwrap();
+                ctx.g.world.humans[id].router.personal_car = Some(car);
+                car
+            })
+            .collect();
+        let seed = ctx.g.read::<SimulationOptions>().seed;
+        let day = (0..)
+            .find(|&day| mortality_roll(seed, day, later, SENIOR_DEATH, SENIOR_CHECK_PER_YEAR, 1))
+            .unwrap();
+        let later_slice = day as u64 * SLICES_PER_DAY + 1;
+        {
+            let mut demography = ctx.g.write::<Demography>();
+            demography.slice = later_slice - 1;
+            demography.stage = SliceStage::Flush;
+            demography.departures.extend([first, second]);
+            let old = demography.lives[&later].senior_event.unwrap();
+            let next = (later_slice, old.1);
+            let event = demography.due.remove(&old).unwrap();
+            demography.due.insert(next, event);
+            demography.lives.get_mut(&later).unwrap().senior_event = Some(next);
+        }
+
+        advance_slices(&mut ctx.g, later_slice);
+
+        assert!(ctx.g.world().humans.is_empty());
+        assert!(
+            cars.into_iter().all(|car| ctx.g.get(car).is_none()),
+            "owned cars survived the catch-up flush"
+        );
+        assert!(ctx.g.world.departing.is_none());
+        let demography = ctx.g.read::<Demography>();
+        assert_eq!(demography.slice, later_slice + 1);
+        assert_eq!(demography.ledger.days[&day].deaths, 3);
     }
 
     #[test]
