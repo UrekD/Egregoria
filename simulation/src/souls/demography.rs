@@ -773,7 +773,7 @@ pub fn demography_update(sim: &mut Simulation) {
     let advance = (periodic_tick(&budget, tick) - crate::INITIAL_TICK) % DEMOGRAPHY_RUN_TICKS == 0;
     let target = budget.elapsed_ticks(tick) / TICKS_PER_SLICE;
     drop(budget);
-    let mut inspect_budget = placement_inspect_budget(sim);
+    let mut inspect_budget = VacancyBudget::new(placement_inspect_budget(sim));
     if advance {
         advance_slices(sim, target, &mut inspect_budget);
     }
@@ -786,7 +786,43 @@ fn placement_inspect_budget(sim: &Simulation) -> usize {
     PLACEMENT_INSPECT.div_ceil(usize::from(sim.population_scale().persons_per_agent()))
 }
 
-fn advance_slices(sim: &mut Simulation, target: u64, inspect_budget: &mut usize) {
+struct VacancyBudget {
+    remaining: usize,
+    maintenance: usize,
+}
+
+impl VacancyBudget {
+    fn new(total: usize) -> Self {
+        Self {
+            remaining: total,
+            maintenance: total - total.div_ceil(4),
+        }
+    }
+
+    fn prepare(
+        &mut self,
+        infos: &mut BuildingInfos,
+        map: &mut Map,
+        residences: &Residences,
+        reserve_search: bool,
+    ) -> bool {
+        // Initial indexing and idle maintenance can use the whole budget.
+        // Once the index is built, leave a quarter for searching each tick.
+        let allowance = if reserve_search && infos.home_search_initialized() {
+            self.remaining.min(self.maintenance)
+        } else {
+            self.remaining
+        };
+        let mut budget = allowance;
+        let current = infos.prepare_vacant_home_search(map, residences, &mut budget);
+        let used = allowance - budget;
+        self.remaining -= used;
+        self.maintenance = self.maintenance.saturating_sub(used);
+        current
+    }
+}
+
+fn advance_slices(sim: &mut Simulation, target: u64, inspect_budget: &mut VacancyBudget) {
     let seed = sim.read::<SimulationOptions>().seed;
     let mut demography = sim.write::<Demography>();
     demography.ensure_indexes();
@@ -831,10 +867,14 @@ fn advance_slices(sim: &mut Simulation, target: u64, inspect_budget: &mut usize)
                             let residences = sim.read::<Residences>();
                             let mut infos = sim.write::<BuildingInfos>();
                             let pos = map.get(origin).map_or(last_pos, |home| home.door_pos.xy());
-                            let ready = infos.prepare_vacant_home_search(
+                            // With no indexed home nearby, spend the full allowance
+                            // confirming expiry instead of reserving a search there.
+                            let can_search = infos.has_vacant_home_near(pos);
+                            let ready = inspect_budget.prepare(
+                                &mut infos,
                                 &mut map,
                                 &residences,
-                                inspect_budget,
+                                can_search,
                             );
                             if !ready || infos.has_vacant_home_near(pos) {
                                 // Keep Events open while the index catches up
@@ -995,7 +1035,7 @@ pub fn on_human_removed(sim: &Simulation, id: HumanID, human: &HumanEnt) {
     }
 }
 
-fn place_waiting(sim: &mut Simulation, target: u64, inspect_budget: &mut usize) {
+fn place_waiting(sim: &mut Simulation, target: u64, inspect_budget: &mut VacancyBudget) {
     let (attempts, due) = {
         let mut demography = sim.write::<Demography>();
         demography.ensure_indexes();
@@ -1005,17 +1045,21 @@ fn place_waiting(sim: &mut Simulation, target: u64, inspect_budget: &mut usize) 
         });
         (demography.waiting.len().min(PLACEMENT_ATTEMPTS), due)
     };
-    let ready = sim.write::<BuildingInfos>().prepare_vacant_home_search(
-        &mut sim.map_mut(),
-        &sim.read::<Residences>(),
-        inspect_budget,
-    );
-    if !ready || *inspect_budget == 0 {
-        return;
+    {
+        let mut infos = sim.write::<BuildingInfos>();
+        inspect_budget.prepare(
+            &mut infos,
+            &mut sim.map_mut(),
+            &sim.read::<Residences>(),
+            attempts != 0,
+        );
+        if !infos.home_search_initialized() {
+            return;
+        }
     }
 
     for attempt in 0..attempts {
-        if *inspect_budget == 0 {
+        if inspect_budget.remaining == 0 {
             break;
         }
         let (id, origin, last_pos, spec, mut progress) = {
@@ -1063,7 +1107,7 @@ fn place_waiting(sim: &mut Simulation, target: u64, inspect_budget: &mut usize) 
                     &sim.read::<Residences>(),
                     position,
                     1,
-                    inspect_budget,
+                    &mut inspect_budget.remaining,
                     &mut progress,
                 )
                 .into_iter()
@@ -1584,7 +1628,7 @@ mod life_course_tests {
     use geom::{vec2, vec3};
 
     fn advance_slices(sim: &mut Simulation, target: u64) {
-        let mut budget = placement_inspect_budget(sim);
+        let mut budget = VacancyBudget::new(placement_inspect_budget(sim));
         super::advance_slices(sim, target, &mut budget);
     }
 
@@ -1974,17 +2018,19 @@ mod life_course_tests {
         loaded
     }
 
-    fn dense_homes(ctx: &TestCtx, road: crate::map::RoadID, count: usize) -> Vec<BuildingID> {
+    fn dense_homes(
+        ctx: &TestCtx,
+        road: crate::map::RoadID,
+        start: Vec2,
+        count: usize,
+    ) -> Vec<BuildingID> {
         use crate::map::BuildingKind;
         use geom::OBB;
         use prototypes::BuildingGen;
 
         (0..count)
             .map(|index| {
-                let pos = vec2(
-                    150.0 + 25.0 * (index % 17) as f32,
-                    150.0 + 25.0 * (index / 17) as f32,
-                );
+                let pos = start + vec2(25.0 * (index % 17) as f32, 25.0 * (index / 17) as f32);
                 let home = ctx
                     .g
                     .map_mut()
@@ -2005,15 +2051,147 @@ mod life_course_tests {
             .collect()
     }
 
+    fn waiting_graduate(sim: &Simulation, origin: BuildingID, expires_slice: u64) -> CohortId {
+        let last_pos = sim.map().get(origin).unwrap().door_pos.xy();
+        let mut demography = sim.write::<Demography>();
+        let id = CohortId(demography.next_cohort);
+        demography.next_cohort += 1;
+        demography.cohorts.insert(
+            id,
+            Cohort {
+                born_life_day: -54,
+                n: 1,
+                school_days: 0,
+                edu: EduLevel::Secondary,
+                stage: CohortStage::Waiting {
+                    since_slice: 0,
+                    expires_slice,
+                    origin,
+                    last_pos,
+                    orphan: false,
+                },
+                come_of_age: None,
+            },
+        );
+        demography.rebuild_indexes();
+        id
+    }
+
+    #[test]
+    fn p10_followup_activation_after_road_removal_matches_resumed_placement() {
+        let mut ctx = TestCtx::new();
+        ctx.g = Simulation::new_authored_flat(4, 0).unwrap();
+        ctx.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(800.0, 100.0, 0.0)]);
+        let road = ctx.g.map().roads().keys().next().unwrap();
+        let homes = dense_homes(&ctx, road, vec2(150.0, 150.0), PLACEMENT_INSPECT - 3);
+        ctx.build_roads(&[vec3(100.0, 240.0, 0.0), vec3(800.0, 240.0, 0.0)]);
+        let destination_road = ctx.g.map().roads().keys().find(|&id| id != road).unwrap();
+        let destination = dense_homes(&ctx, destination_road, vec2(133.0, 219.0), 1)[0];
+        let removed = ctx.g.map_mut().remove_road(road).unwrap();
+        assert_eq!(removed.connected_buildings.len(), homes.len());
+        let mut resumed = roundtrip_slot(&ctx.g, "p10-inactive-road-removal").unwrap();
+        assert_eq!(ctx.g.hashes(), resumed.hashes());
+
+        for (run, sim) in [("resumed", &mut resumed), ("uninterrupted", &mut ctx.g)] {
+            activate(sim);
+            let cohort = waiting_graduate(sim, homes[0], expiry_slice(0, EMIGRATE_DAYS));
+            demography_update(sim);
+            assert!(
+                !sim.read::<Demography>().waiting.contains(&cohort),
+                "the graduate must move in on the first update after activation in the {run} city"
+            );
+            assert_eq!(
+                sim.world().humans.values().next().unwrap().home.house,
+                destination
+            );
+        }
+        assert_eq!(ctx.g.hashes(), resumed.hashes());
+    }
+
+    #[test]
+    fn p10_followup_waiting_search_progresses_during_sustained_vacancy_edits() {
+        let mut ctx = TestCtx::new();
+        ctx.g = Simulation::new_with_options(SimulationOptions {
+            terrain_size: crate::NewGameOptions::MIN_TERRAIN_CHUNKS,
+            preset: crate::MapPreset::Flat,
+            persons_per_agent: 16,
+            save_replay: false,
+            ..SimulationOptions::LEGACY
+        });
+        ctx.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(900.0, 100.0, 0.0)]);
+        let road = ctx.g.map().roads().keys().next().unwrap();
+        let origin = ctx.build_house_near(vec2(150.0, 125.0));
+        let destination = ctx.build_house_near(vec2(480.0, 125.0));
+        set_capacity(&ctx.g, origin, 0);
+        let cap = placement_inspect_budget(&ctx.g);
+        assert_eq!(cap, 16);
+        ctx.build_roads(&[vec3(100.0, 1700.0, 0.0), vec3(900.0, 1700.0, 0.0)]);
+        let edit_road = ctx.g.map().roads().keys().find(|&id| id != road).unwrap();
+        let edited = dense_homes(&ctx, edit_road, vec2(150.0, 1750.0), cap * 2);
+        for &home in &edited {
+            set_capacity(&ctx.g, home, 1);
+        }
+        activate(&ctx.g);
+        for _ in 0..(edited.len() + 2).div_ceil(cap) {
+            demography_update(&mut ctx.g);
+        }
+
+        let expires = expiry_slice(0, EMIGRATE_DAYS);
+        let cohort = waiting_graduate(&ctx.g, origin, expires);
+        ctx.g.write::<Demography>().slice = expires;
+        ctx.g.write::<GameTime>().tick = Tick(crate::INITIAL_TICK + expires * TICKS_PER_SLICE);
+
+        let edit_and_update = |sim: &mut Simulation, update: usize| {
+            let start = (update % 2) * cap;
+            let capacity = u32::from(update / 2 % 2 != 0);
+            for &home in &edited[start..start + cap] {
+                set_capacity(sim, home, capacity);
+            }
+            sim.write::<BuildingInfos>().vacancy_refresh_inspections = 0;
+            demography_update(sim);
+            assert!(sim.read::<BuildingInfos>().vacancy_refresh_inspections <= cap);
+            sim.write::<GameTime>().tick.0 += 1;
+        };
+
+        edit_and_update(&mut ctx.g, 0);
+        let search_in_progress = ctx
+            .g
+            .read::<Demography>()
+            .home_searches
+            .contains_key(&cohort);
+        let mut resumed = roundtrip_slot(&ctx.g, "p10-sustained-vacancy-edits").unwrap();
+        assert_eq!(resumed.hashes(), ctx.g.hashes());
+        // The entire eight-ring search can fit in one life slice even at
+        // this scale. Keep editing at the cap on every update of that slice.
+        for update in 1..TICKS_PER_SLICE as usize {
+            edit_and_update(&mut ctx.g, update);
+            edit_and_update(&mut resumed, update);
+        }
+        for sim in [&mut ctx.g, &mut resumed] {
+            assert_eq!(
+                sim.world()
+                    .humans
+                    .values()
+                    .next()
+                    .map(|human| human.home.house),
+                Some(destination),
+                "sustained vacancy edits starved the waiting graduate"
+            );
+            edit_and_update(sim, TICKS_PER_SLICE as usize);
+            assert_eq!(sim.read::<Demography>().slice, expires + 2);
+        }
+        assert!(search_in_progress);
+        assert_eq!(resumed.hashes(), ctx.g.hashes());
+    }
+
     #[test]
     fn p10_r3_vacancy_updates_share_the_placement_budget_across_saves() {
         let mut ctx = TestCtx::new();
         ctx.g = Simulation::new_authored_flat(4, 0).unwrap();
         ctx.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(800.0, 100.0, 0.0)]);
         let road = ctx.g.map().roads().keys().next().unwrap();
-        let homes = dense_homes(&ctx, road, PLACEMENT_INSPECT + 1);
+        let homes = dense_homes(&ctx, road, vec2(150.0, 150.0), PLACEMENT_INSPECT + 1);
         let origin = homes[0];
-        let pos = ctx.g.map().get(origin).unwrap().door_pos.xy();
         activate(&ctx.g);
         let inspections = |sim: &Simulation| {
             std::mem::take(&mut sim.write::<BuildingInfos>().vacancy_refresh_inspections)
@@ -2036,32 +2214,8 @@ mod life_course_tests {
         }
         assert!(ctx.g.read::<Demography>().waiting.is_empty());
 
-        let add_cohort = |sim: &Simulation, expires_slice| {
-            let mut demography = sim.write::<Demography>();
-            let id = CohortId(demography.next_cohort);
-            demography.next_cohort += 1;
-            demography.cohorts.insert(
-                id,
-                Cohort {
-                    born_life_day: -54,
-                    n: 1,
-                    school_days: 0,
-                    edu: EduLevel::Secondary,
-                    stage: CohortStage::Waiting {
-                        since_slice: 0,
-                        expires_slice,
-                        origin,
-                        last_pos: pos,
-                        orphan: false,
-                    },
-                    come_of_age: None,
-                },
-            );
-            demography.rebuild_indexes();
-            id
-        };
         let expires = expiry_slice(0, EMIGRATE_DAYS);
-        let first = add_cohort(&ctx.g, expires);
+        let first = waiting_graduate(&ctx.g, origin, expires);
         set_capacity(&ctx.g, origin, 1);
         inspections(&ctx.g);
         demography_update(&mut ctx.g);
@@ -2072,14 +2226,17 @@ mod life_course_tests {
         );
         assert!(!ctx.g.read::<Demography>().cohorts.contains_key(&first));
 
-        let second = add_cohort(&ctx.g, expires);
+        let second = waiting_graduate(&ctx.g, origin, expires);
+        // Put both new vacancies at the tail of the batch. Placement can
+        // search during refresh, but these homes are still awaiting inspection.
+        let destinations = &homes[homes.len() - 2..];
         for &home in &homes {
-            set_capacity(&ctx.g, home, u32::from(homes[1..3].contains(&home)));
+            set_capacity(&ctx.g, home, u32::from(destinations.contains(&home)));
         }
         ctx.g.write::<GameTime>().tick = Tick(crate::INITIAL_TICK + expires * TICKS_PER_SLICE);
         ctx.g.write::<Demography>().slice = expires;
         let mut reference = roundtrip_slot(&ctx.g, "p10-vacancy-reference").unwrap();
-        let mut unlimited = usize::MAX;
+        let mut unlimited = VacancyBudget::new(usize::MAX);
         super::advance_slices(&mut reference, expires, &mut unlimited);
         place_waiting(&mut reference, expires, &mut unlimited);
         assert!(!reference
@@ -2087,10 +2244,11 @@ mod life_course_tests {
             .cohorts
             .contains_key(&second));
         let expected = reference.world().humans.values().last().unwrap().home.house;
-        assert_eq!(expected, homes[1]);
+        assert_eq!(expected, destinations[0]);
 
         demography_update(&mut ctx.g);
-        assert_eq!(inspections(&ctx.g), PLACEMENT_INSPECT);
+        let visited = inspections(&ctx.g);
+        assert!(visited > 0 && visited < PLACEMENT_INSPECT);
         assert!(ctx.g.read::<Demography>().waiting.contains(&second));
         assert_eq!(ctx.g.world().humans.len(), 1);
         let mut resumed = roundtrip_slot(&ctx.g, "p10-vacancy-drain").unwrap();
@@ -2099,7 +2257,7 @@ mod life_course_tests {
             inspections(sim);
             sim.write::<GameTime>().tick.0 += 1;
             demography_update(sim);
-            assert_eq!(inspections(sim), 1);
+            assert_eq!(visited + inspections(sim), homes.len());
             assert!(!sim.read::<Demography>().cohorts.contains_key(&second));
             assert_eq!(
                 sim.world().humans.values().last().unwrap().home.house,
@@ -2123,7 +2281,7 @@ mod life_course_tests {
             .keys()
             .find(|&id| id != home_road)
             .unwrap();
-        dense_homes(&ctx, home_road, PLACEMENT_INSPECT + 1);
+        dense_homes(&ctx, home_road, vec2(150.0, 150.0), PLACEMENT_INSPECT + 1);
         activate(&ctx.g);
         let pos = vec2(150.0, 150.0);
         let search = |sim: &Simulation| {
@@ -2739,7 +2897,7 @@ mod life_course_tests {
             }
             demography.rebuild_indexes();
         }
-        let mut budget = PLACEMENT_INSPECT;
+        let mut budget = VacancyBudget::new(PLACEMENT_INSPECT);
         place_waiting(&mut ctx.g, 0, &mut budget);
         assert_eq!(
             ctx.g.read::<Demography>().placement_cursor,
@@ -2747,7 +2905,7 @@ mod life_course_tests {
         );
         let destination = ctx.build_house_near(vec2(300.0, 130.0));
         set_capacity(&ctx.g, destination, 1);
-        budget = PLACEMENT_INSPECT;
+        budget = VacancyBudget::new(PLACEMENT_INSPECT);
         place_waiting(&mut ctx.g, 0, &mut budget);
         let demography = ctx.g.read::<Demography>();
         assert!(!demography
