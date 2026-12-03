@@ -1556,6 +1556,93 @@ pub(crate) struct RoadEditTraffic {
 }
 
 impl RoadEditTraffic {
+    pub(crate) fn check_split_occupants(
+        sim: &crate::Simulation,
+        map: &Map,
+        roads: &BTreeSet<RoadID>,
+        remaining: &mut usize,
+    ) -> Result<(), crate::world_command::Rejection> {
+        use crate::transportation::{ColliderOwnerLookup, Location, TraversalOwner};
+        use crate::world_command::Rejection;
+
+        let world = sim.world();
+        let grid = sim.read::<TransportGrid>();
+        let replaced = |lane| {
+            map.get(lane)
+                .is_some_and(|lane: &crate::map::Lane| roads.contains(&lane.parent))
+        };
+        let loses_current = |itinerary: &Itinerary| {
+            itinerary.get_travers().is_some_and(|step| match step.kind {
+                TraverseKind::Lane(lane) => replaced(lane),
+                TraverseKind::Turn(turn) => replaced(turn.src) || replaced(turn.dst),
+            })
+        };
+        let driving = |actor: &crate::world::VehicleEnt| {
+            !actor.vehicle.state.is_parked() && actor.collider.is_some() && loses_current(&actor.it)
+        };
+        let walking = |actor: &crate::world::HumanEnt| {
+            actor.location == Location::Outside && loses_current(&actor.it)
+        };
+        let spend = |remaining: &mut usize, units| {
+            crate::map::spend_water_work(remaining, units).map_err(|_| Rejection::WaterWorkLimit)
+        };
+        if grid.has_current_collider_index() {
+            let mut colliders = BTreeSet::new();
+            let mut collect = |ll, ur| {
+                grid.query_aabb_visitor(ll, ur, |(handle, _)| {
+                    colliders.insert(handle);
+                })
+            };
+            let mut joints = BTreeSet::new();
+            for id in roads {
+                let road = &map.roads()[*id];
+                spend(remaining, road.points().len())?;
+                joints.extend([road.src, road.dst]);
+                let extent = geom::Vec2::splat(road.width * 0.5 + 6.0);
+                for segment in road.points().segments() {
+                    let (a, b) = (segment.src.xy(), segment.dst.xy());
+                    collect(a.min(b) - extent, a.max(b) + extent);
+                }
+            }
+            for id in joints {
+                let joint = &map.intersections()[id];
+                let extent = geom::Vec2::splat(joint.radius + 8.0);
+                let center = joint.pos.xy();
+                collect(center - extent, center + extent);
+            }
+            spend(remaining, colliders.len())?;
+            if colliders
+                .into_iter()
+                .any(|handle| match grid.collider_owner(world, handle) {
+                    ColliderOwnerLookup::Owned(TraversalOwner::Vehicle(id)) => {
+                        driving(&world.vehicles[id])
+                    }
+                    ColliderOwnerLookup::Owned(TraversalOwner::Human(id)) => {
+                        walking(&world.humans[id])
+                    }
+                    _ => false,
+                })
+            {
+                return Err(Rejection::BusyConflict);
+            }
+        } else {
+            // A newly loaded or dirty grid cannot be refreshed during preparation.
+            if world.vehicles.values().any(driving) || world.humans.values().any(walking) {
+                return Err(Rejection::BusyConflict);
+            }
+        }
+        // Trains have no collider. Only a road carrying rail could replace one of their lanes.
+        if roads.iter().any(|id| {
+            map.roads()[*id]
+                .lanes_iter()
+                .any(|(_, kind)| kind.is_rail())
+        }) && world.trains.values().any(|train| loses_current(&train.it))
+        {
+            return Err(Rejection::BusyConflict);
+        }
+        Ok(())
+    }
+
     pub(crate) fn capture(
         sim: &crate::Simulation,
         map: &Map,
@@ -3863,16 +3950,17 @@ mod pathpark_route {
             self.to
         }
 
+        pub(crate) fn lanes(&self) -> impl Iterator<Item = LaneID> + '_ {
+            std::iter::once(self.from.lane).chain(self.reversed_route.iter().filter_map(|step| {
+                match step.kind {
+                    TraverseKind::Lane(lane) => Some(lane),
+                    TraverseKind::Turn(_) => None,
+                }
+            }))
+        }
+
         pub(crate) fn roads<'a>(&'a self, map: &'a Map) -> impl Iterator<Item = RoadID> + 'a {
-            std::iter::once(self.from.lane)
-                .chain(
-                    self.reversed_route
-                        .iter()
-                        .filter_map(|step| match step.kind {
-                            TraverseKind::Lane(lane) => Some(lane),
-                            TraverseKind::Turn(_) => None,
-                        }),
-                )
+            self.lanes()
                 .filter_map(|lane| map.get(lane).map(|lane| lane.parent))
         }
 

@@ -5,12 +5,10 @@ use crate::gui::{ErrorTooltip, PotentialCommands, Tool};
 use crate::inputmap::{DeckPicker, InputAction, InputMap};
 use crate::rendering::immediate::ImmediateDraw;
 use crate::uiworld::UiWorld;
-use geom::{Vec2, Vec3};
+use geom::Vec2;
 use goryak::{minrow, on_secondary_container, padxy, selectable_label_primary, textc};
-use simulation::map::building_parking::curb_edge;
 use simulation::map::{
-    Map, MapProject, PathEndpoint, ProjectFilter, ProjectKind, WalkingPathAttachment,
-    WalkingPathSummary,
+    MapProject, PathEndpoint, ProjectFilter, ProjectKind, WalkingPathAttachment, WalkingPathSummary,
 };
 use simulation::world_command::WorldCommand;
 use simulation::Simulation;
@@ -114,15 +112,6 @@ fn centimeters(point: Vec2) -> [i32; 2] {
     ]
 }
 
-fn marker_position(map: &Map, endpoint: PathEndpoint, position: Vec3) -> Vec3 {
-    if let PathEndpoint::Sidewalk(anchor) = endpoint {
-        if let Some((edge, outward)) = curb_edge(map, anchor) {
-            return edge - outward.z0() * 1.5;
-        }
-    }
-    position
-}
-
 pub(crate) fn update(sim: &Simulation, uiw: &UiWorld) {
     if *uiw.read::<Tool>() != Tool::Footpath {
         return;
@@ -209,7 +198,7 @@ pub(crate) fn update(sim: &Simulation, uiw: &UiWorld) {
     let danger = simulation::colors().gui_danger;
     let Some((from, a)) = start else {
         if let Some((endpoint, pos)) = cursor.zip(cursor_pos) {
-            let marker = marker_position(&map, endpoint, pos);
+            let marker = map.walking_path_marker(endpoint, pos);
             draw.stroke_circle(marker.up(0.2), 1.4, 0.45).color(success);
             if click {
                 state.start = cursor;
@@ -230,7 +219,10 @@ pub(crate) fn update(sim: &Simulation, uiw: &UiWorld) {
     };
     let control = state.end.map(|_| [x, y]);
     let command = WorldCommand::MapMakeWalkingPath { from, to, control };
-    let markers = [marker_position(&map, from, a), marker_position(&map, to, b)];
+    let markers = [
+        map.walking_path_marker(from, a),
+        map.walking_path_marker(to, b),
+    ];
     let choosing_end = state.curved && state.end.is_none();
     let selecting = click && !choosing_end;
     let (preview, pending) = state
@@ -238,9 +230,9 @@ pub(crate) fn update(sim: &Simulation, uiw: &UiWorld) {
         .get(sim, (from, to, control), &command, selecting);
     let quoted = preview.as_ref().ok();
     let road = quoted.and_then(|quote| quote.road.as_ref());
-    let summary = road
+    let summary = quoted
         .filter(|_| !pending)
-        .map(|road| road.walking_path_summary([(from, a), (to, b)]));
+        .and_then(|quote| quote.walking_path.clone());
     let limited = road.is_some_and(|road| road.topology.limited);
     let encroaches = road.is_some_and(|road| {
         !road.topology.building_frontages.is_empty() || !road.topology.building_zones.is_empty()

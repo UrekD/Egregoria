@@ -2391,6 +2391,17 @@ impl Map {
             }
             prepared
         };
+        Ok(self.install_validated_connection(from, to, interpoint, pattern, prepared))
+    }
+
+    pub(super) fn install_validated_connection(
+        &mut self,
+        from: ConnectionEndpoint,
+        to: ConnectionEndpoint,
+        interpoint: Option<Vec2>,
+        pattern: &LanePattern,
+        prepared: Option<PreparedTopologyEdit>,
+    ) -> ConnectedRoad {
         let connection_segment = match interpoint {
             Some(x) => RoadSegmentKind::from_elbow(from.pos.xy(), to.pos.xy(), x),
             None => RoadSegmentKind::Straight,
@@ -2439,12 +2450,12 @@ impl Map {
         }
 
         info!("connected {:?} {:?}: {:?}", src, dst, road);
-        Ok(ConnectedRoad {
+        ConnectedRoad {
             src,
             dst,
             road,
             splits: [from_split, to_split],
-        })
+        }
     }
 
     pub(crate) fn merge_shallow_junction(

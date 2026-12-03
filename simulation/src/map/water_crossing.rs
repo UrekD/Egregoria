@@ -285,11 +285,6 @@ impl PreparedTopologyEdit {
         self.revision == topology_revision(map)
     }
 
-    /// The second half of a staged edit is prepared against the map its first half leaves.
-    pub(crate) fn rebase(&mut self, map: &Map) {
-        self.revision = topology_revision(map);
-    }
-
     /// This edit prepared on `map`, for the copy of it that stages the edit: the copy is the
     /// same topology under an identity of its own.
     pub(crate) fn staged_on(&self, map: &Map) -> Self {

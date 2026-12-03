@@ -340,6 +340,10 @@ impl TransportGrid {
         self.traversal_users = Some(snapshot);
     }
 
+    pub(crate) fn has_current_collider_index(&self) -> bool {
+        !self.pending_positions && !self.humans.refresh && !self.vehicles.refresh
+    }
+
     pub(crate) fn refresh_admission_colliders(&mut self, world: &World) {
         if self.humans.refresh || self.vehicles.refresh || self.pending_positions {
             self.synchronize_owners(world);

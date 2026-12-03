@@ -1,14 +1,17 @@
-use super::{crossings, junction_attachment, road_options};
+use super::{crossings, junction_attachment, road_options, road_options_in_play};
 use crate::economy::Government;
 use crate::map::building_parking::{parking_entrance_near, GarageKind};
 use crate::map::{
     ConnectionError, IntersectionID, LanePatternBuilder, MapProject, PathEndpoint, ProjectKind,
     RoadSide, RoadSides, SmallRoadPreset, WalkingPathAttachment, WaterTopologyWork,
 };
-use crate::transportation::{junction_admission::JunctionAdmission, DrivewayTraffic};
+use crate::transportation::{
+    junction_admission::JunctionAdmission, spawn_driving_vehicle, DrivewayTraffic, TransportGrid,
+    VehicleKind,
+};
 use crate::world_command::{CommandOutcomes, Rejection, WorldCommand, WorldCommands};
 use crate::Simulation;
-use geom::vec3;
+use geom::{vec3, Transform};
 use std::collections::BTreeSet;
 
 fn accepted(sim: &Simulation) {
@@ -144,18 +147,32 @@ fn wide_junction(mixed: bool) -> (Simulation, IntersectionID) {
     super::super::init_test_simulation();
     let mut sim = Simulation::new_authored_flat(2, 6042).unwrap();
     let wide = SmallRoadPreset::PedestrianStreet.lane_pattern();
-    for (x, y, pattern) in [
-        (100.0, 200.0, wide.clone()),
-        (
-            500.0,
-            340.0,
-            if mixed {
-                LanePatternBuilder::new().build()
-            } else {
-                wide
-            },
-        ),
-    ] {
+    let mut arms = if mixed {
+        let motor = LanePatternBuilder::new().build();
+        vec![(100.0, 200.0, motor.clone()), (500.0, 340.0, motor)]
+    } else {
+        vec![(100.0, 200.0, wide.clone())]
+    };
+    arms.push((300.0, 390.0, wide));
+    for (index, (x, y, pattern)) in arms.into_iter().enumerate() {
+        if mixed && index == 2 {
+            let map = sim.map();
+            let joint = map
+                .intersections()
+                .values()
+                .find(|joint| joint.roads.len() == 2)
+                .unwrap();
+            let to = map.pick_path_junction(joint.id).unwrap();
+            let from = map.pick_path_ground(31_000, 15_000).unwrap();
+            drop(map);
+            WorldCommand::MapMakeWalkingPath {
+                from,
+                to,
+                control: None,
+            }
+            .preview(&sim)
+            .unwrap();
+        }
         let from = {
             let map = sim.map();
             map.intersections()
@@ -181,7 +198,7 @@ fn wide_junction(mixed: bool) -> (Simulation, IntersectionID) {
         .map()
         .intersections()
         .values()
-        .find(|joint| joint.roads.len() == 2)
+        .find(|joint| joint.roads.len() == if mixed { 3 } else { 2 })
         .unwrap()
         .id;
     (sim, joint)
@@ -224,6 +241,14 @@ fn p11_walking_wide_junctions_refuse_picks_and_direct_commands() {
             bypass.preview(&sim).unwrap_err(),
             Rejection::WaterConnection(ConnectionError::PathOverlapsRoad)
         );
+        sim.apply_commands([&bypass]);
+        assert_eq!(
+            sim.read::<CommandOutcomes>().walking_path(0),
+            Some(Err(Rejection::WaterConnection(
+                ConnectionError::PathOverlapsRoad
+            )))
+        );
+        assert_eq!(sim.hashes(), before);
         if mixed {
             let map = sim.map();
             let motor = map
@@ -232,12 +257,17 @@ fn p11_walking_wide_junctions_refuse_picks_and_direct_commands() {
                 .roads
                 .iter()
                 .copied()
-                .find(|&road| map.get(road).unwrap().allows_motor_access())
+                .find(|&road| {
+                    let road = map.get(road).unwrap();
+                    [road.src, road.dst]
+                        .into_iter()
+                        .any(|id| map.get(id).unwrap().pos.x == 100.0)
+                })
                 .unwrap();
             let curb = map
-                .pick_path_attachment(ProjectKind::Road(motor), vec3(430.0, 220.0, 0.0))
+                .pick_path_attachment(ProjectKind::Road(motor), vec3(170.0, 150.0, 0.0))
                 .unwrap();
-            let from = map.pick_path_ground(43_000, 22_000).unwrap();
+            let from = map.pick_path_ground(17_000, 15_000).unwrap();
             drop(map);
             let command = WorldCommand::MapMakeWalkingPath {
                 from,
@@ -288,7 +318,9 @@ fn p11_walking_summary_lists_physical_splits_in_travel_order() {
                 station_cm: anchor.station_cm,
             }
         );
-        assert_eq!(position.y, 200.0);
+        let (edge, outward) = crate::map::building_parking::curb_edge(&map, anchor).unwrap();
+        assert_eq!(position, edge - outward.z0() * 1.5);
+        assert_eq!(prepared.summary().splits[curb_index * 2].position.y, 200.0);
         assert_eq!(
             prepared
                 .summary()
@@ -303,7 +335,8 @@ fn p11_walking_summary_lists_physical_splits_in_travel_order() {
             to: end,
             control: None,
         };
-        let preview = command.preview(&sim).unwrap().road.unwrap();
+        let quote = command.preview(&sim).unwrap();
+        let preview = quote.road.unwrap();
         assert_eq!(
             preview
                 .topology
@@ -313,10 +346,8 @@ fn p11_walking_summary_lists_physical_splits_in_travel_order() {
                 .collect::<Vec<_>>(),
             all_ys
         );
-        let summary = preview.walking_path_summary([
-            (start, map.path_endpoint_position(start).unwrap()),
-            (end, map.path_endpoint_position(end).unwrap()),
-        ]);
+        let summary = quote.walking_path.unwrap();
+        assert_eq!(summary.endpoints[curb_index], (curb, position));
         assert_eq!(
             summary
                 .crossings
@@ -330,31 +361,47 @@ fn p11_walking_summary_lists_physical_splits_in_travel_order() {
 }
 
 #[test]
-fn p11_walking_unrelated_claims_do_not_change_invalid_request_work() {
-    let (sim, joint) = junction_attachment::t_junction();
-    let map = sim.map();
-    let road = map.get(joint).unwrap().roads[0];
-    let on_curb = map
-        .pick_path_sidewalk(road, RoadSide::Right, 5_000)
-        .unwrap();
-    let turn = map.get(joint).unwrap().turns().next().unwrap().id;
-    let sparse = JunctionAdmission::default();
-    let mut dense = JunctionAdmission::default();
-    let mut owners = slotmapd::SlotMap::<crate::VehicleID, ()>::with_key();
-    for _ in 0..128 {
-        dense.seed_saved_vehicle_claim(owners.insert(()), turn, 0);
-    }
-    let inspect = |admission: &JunctionAdmission| {
+fn p11_walking_unrelated_claims_do_not_change_valid_request_work() {
+    let (mut sim, joint) = junction_attachment::t_junction();
+    let (from, to, far_turn) = {
+        let map = sim.map();
+        let arm = &map.roads()[map.get(joint).unwrap().roads[0]];
+        let far = map.get(arm.other_end(joint).unwrap()).unwrap();
+        let far_turn = far.turns().next().unwrap().id;
+        (
+            map.pick_path_ground(34_000, 26_000).unwrap(),
+            map.pick_path_junction(joint).unwrap(),
+            far_turn,
+        )
+    };
+    let command = WorldCommand::MapMakeWalkingPath {
+        from,
+        to,
+        control: None,
+    };
+    let inspect = |sim: &Simulation| {
+        let map = sim.map();
+        let admission = sim.read::<JunctionAdmission>();
         let mut work = WaterTopologyWork::new();
         work.remaining = 1_000_000;
-        // A path cannot run from a curb to itself. It needs no occupancy proof.
-        let error = map
-            .prepare_walking_path(on_curb, on_curb, None, admission, &mut work)
-            .err();
-        (error, work.remaining)
+        map.prepare_walking_path(from, to, None, &admission, &mut work)
+            .unwrap();
+        work.remaining
     };
-    assert_eq!(inspect(&sparse).0, Some(ConnectionError::InvalidEndpoint));
-    assert_eq!(inspect(&dense), inspect(&sparse));
+    let sparse = inspect(&sim);
+    let cost = command.preview(&sim).unwrap().cost;
+    let mut owners = slotmapd::SlotMap::<crate::VehicleID, ()>::with_key();
+    for count in [1, 16, 128] {
+        while owners.len() < count {
+            let owner = owners.insert(());
+            sim.write::<JunctionAdmission>()
+                .seed_saved_vehicle_claim(owner, far_turn, 0);
+        }
+        assert_eq!(inspect(&sim), sparse, "{count} unrelated claims");
+        assert_eq!(command.preview(&sim).unwrap().cost, cost);
+    }
+    sim.apply_commands([&command]);
+    accepted(&sim);
 }
 
 #[test]
@@ -376,11 +423,27 @@ fn p11_walking_a_live_claim_at_the_join_refuses_a_prepared_edit() {
 
 #[test]
 fn p11_walking_final_leg_refusal_leaves_live_state_intact_with_or_without_parking() {
-    for parking in [false, true] {
-        let (mut sim, road) = road_options::fixture();
-        crossings::second_road(&mut sim, 270.0);
+    for (tiled, parking) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (mut sim, road) = if tiled {
+            road_options_in_play::tiled()
+        } else {
+            road_options::fixture()
+        };
+        let (x, y) = if tiled {
+            (4350.0, 3700.0)
+        } else {
+            (300.0, 200.0)
+        };
+        sim.apply_commands([&WorldCommand::MapMakeConnection {
+            from: MapProject::ground(vec3(x - 150.0, y + 70.0, 0.0)),
+            to: MapProject::ground(vec3(x + 150.0, y + 70.0, 0.0)),
+            inter: None,
+            pat: LanePatternBuilder::new().build(),
+        }]);
+        accepted(&sim);
         if parking {
-            let entrance = parking_entrance_near(&sim.map(), vec3(150.0, 219.0, 0.0)).unwrap();
+            let entrance =
+                parking_entrance_near(&sim.map(), vec3(x - 120.0, y + 19.0, 0.0)).unwrap();
             sim.apply_commands([&WorldCommand::MapPlaceParkingGarage {
                 kind: GarageKind::MultiStorey,
                 entrance,
@@ -391,13 +454,34 @@ fn p11_walking_final_leg_refusal_leaves_live_state_intact_with_or_without_parkin
                 .properties
                 .touches_roads(&BTreeSet::from([road])));
         }
-        let command = crossings::path(&sim, (30_000, 17_000), (30_000, 31_000));
+        let start = vec3(x - 90.0, y, 0.0);
+        let car = spawn_driving_vehicle(
+            &mut sim,
+            VehicleKind::Car,
+            Transform::new_dir(start, geom::Vec3::X),
+        )
+        .unwrap();
+        let collider = sim.world().vehicles[car].collider.unwrap();
+        sim.write::<TransportGrid>()
+            .refresh_admission_colliders(sim.world());
+        let moved = start + geom::Vec3::X * 5.0;
+        sim.world.vehicles[car].trans.pos = moved;
+        sim.write::<TransportGrid>()
+            .set_position(collider.0, moved.xy());
+        let point = |dy| ((x * 100.0) as i32, ((y + dy) * 100.0) as i32);
+        let command = crossings::path(&sim, point(-35.0), point(110.0));
         let cost = command.preview(&sim).unwrap().cost;
         assert!(matches!(
             command.preview_with_work_limit(&sim, 1),
             Err(Rejection::RoadWorkLimit | Rejection::WaterWorkLimit)
         ));
-        let before = sim.hashes();
+        let gameplay_hashes = |sim: &Simulation| {
+            let mut hashes = sim.hashes();
+            // Tiled games record admitted commands and their refusals in the replay.
+            hashes.remove("replay");
+            hashes
+        };
+        let before = gameplay_hashes(&sim);
         let balance = sim.read::<Government>().money;
         let history = sim.construction_history.retained_bytes();
         let reason = Rejection::WaterConnection(ConnectionError::Stale);
@@ -408,7 +492,11 @@ fn p11_walking_final_leg_refusal_leaves_live_state_intact_with_or_without_parkin
             sim.read::<CommandOutcomes>().walking_path(0),
             Some(Err(reason))
         );
-        assert_eq!(sim.hashes(), before, "parking: {parking}");
+        assert_eq!(
+            gameplay_hashes(&sim),
+            before,
+            "tiled={tiled}, parking={parking}"
+        );
         assert_eq!(sim.read::<Government>().money, balance);
         assert_eq!(sim.construction_history.retained_bytes(), history);
         sim.apply_commands(batch.iter());
@@ -425,7 +513,7 @@ fn apply_tracked(sim: &mut Simulation, command: WorldCommand) {
     sim.apply_commands(batch.iter());
 }
 
-fn undo_crossing_after_curb_round_trip() -> Simulation {
+fn undo_crossing_after_curb_round_trip() -> (Simulation, Vec<crate::map::RoadID>) {
     let (mut sim, road) = road_options::fixture();
     crossings::second_road(&mut sim, 270.0);
     let original = road_options::kinds(&sim, road);
@@ -448,12 +536,17 @@ fn undo_crossing_after_curb_round_trip() -> Simulation {
     let command = crossings::path(&sim, (30_000, 17_000), (30_000, 31_000));
     apply_tracked(&mut sim, command);
     accepted(&sim);
-    assert_eq!(crossings::crossing_paths(&sim).len(), 3);
+    let built = crossings::crossing_paths(&sim);
+    assert_eq!(built.len(), 3);
 
     apply_tracked(&mut sim, WorldCommand::UndoConstruction);
     assert!(crossings::crossing_paths(&sim).is_empty());
     assert_eq!(road_options::kinds(&sim, road), changed);
-    sim
+    apply_tracked(&mut sim, WorldCommand::UndoConstruction);
+    assert_eq!(road_options::kinds(&sim, road), original);
+    apply_tracked(&mut sim, WorldCommand::RedoConstruction);
+    assert_eq!(road_options::kinds(&sim, road), changed);
+    (sim, built)
 }
 
 #[test]
@@ -462,13 +555,12 @@ fn p11_walking_history_restores_the_curb_edit_and_undoes_the_crossing() {
 }
 
 #[test]
-#[ignore = "P11-S exact-key crossing inverse returns ConstructionChanged"]
 fn p11_walking_redoes_the_crossing() {
-    let mut sim = undo_crossing_after_curb_round_trip();
+    let (mut sim, built) = undo_crossing_after_curb_round_trip();
     apply_tracked(&mut sim, WorldCommand::RedoConstruction);
     assert_eq!(
-        crossings::crossing_paths(&sim).len(),
-        3,
+        crossings::crossing_paths(&sim),
+        built,
         "{:?}",
         sim.read::<CommandOutcomes>().last
     );
@@ -490,4 +582,275 @@ fn p11_walking_crossing_detection_checks_the_minimum_angle() {
         Some(ConnectionError::InvalidEndpoint)
     );
     assert_eq!(crossing(3_500).unwrap().unwrap().roads.len(), 1);
+}
+
+#[test]
+fn p11_walking_replays_a_part_a_junction_stamp() {
+    use common::saveload::{Bincode, Encoder};
+
+    super::super::init_test_simulation();
+    let mut sim = Simulation::new_game_with_replay(&crate::NewGameOptions {
+        terrain_chunks: 16,
+        preset: crate::MapPreset::Flat,
+        land_mode: crate::map::LandMode::Unrestricted,
+        ..crate::NewGameOptions::default()
+    })
+    .unwrap();
+    let ground = |sim: &Simulation, x, y| {
+        let xy = geom::vec2(x, y);
+        MapProject::ground(xy.z(sim.map().environment().height(xy).unwrap()))
+    };
+    let pattern = LanePatternBuilder::new().build();
+    let roads = WorldCommand::MapMakeMultipleConnections(
+        vec![
+            ground(&sim, 100.0, 200.0),
+            ground(&sim, 300.0, 200.0),
+            ground(&sim, 500.0, 200.0),
+            ground(&sim, 300.0, 60.0),
+        ],
+        vec![
+            (0, 1, None, pattern.clone()),
+            (1, 2, None, pattern.clone()),
+            (1, 3, None, pattern),
+        ],
+    );
+    sim.apply_commands([&roads]);
+    accepted(&sim);
+    let joint = sim
+        .map()
+        .intersections()
+        .values()
+        .find(|joint| joint.pos.x == 300.0 && joint.pos.y == 200.0 && joint.roads.len() == 3)
+        .unwrap()
+        .id;
+    let make_path = |to| WorldCommand::MapMakeWalkingPath {
+        from: sim.map().pick_path_ground(34_000, 26_000).unwrap(),
+        to,
+        control: None,
+    };
+    let fresh = make_path(sim.map().pick_path_junction(joint).unwrap());
+    let legacy = make_path(PathEndpoint::Junction {
+        joint,
+        expected: junction_stamp(&sim, joint),
+    });
+    let mut tape = sim.read::<crate::Replay>().clone();
+    let start = tape.command_count();
+    let tick = tape.last_tick_recorded;
+    tape.push(tick, legacy);
+    tape.record_batch(start, false, tick);
+    sim.apply_commands([&fresh]);
+    accepted(&sim);
+    for tape in [tape, sim.read::<crate::Replay>().clone()] {
+        let (mut replayed, mut loader) = Simulation::try_from_replay(tape).unwrap();
+        assert!(loader.advance_tick(&mut replayed, &mut Simulation::schedule()));
+        assert_eq!(sim.hashes().get("map"), replayed.hashes().get("map"));
+    }
+    let loaded: Simulation = Bincode::decode(&Bincode::encode(&sim).unwrap()).unwrap();
+    assert_eq!(sim.hashes().get("map"), loaded.hashes().get("map"));
+}
+
+#[test]
+fn p11_walking_low_elevated_approaches_block_paths_but_high_decks_clear() {
+    for (height, crossing_x) in [(0.6, 125.0), (6.0, 300.0)] {
+        super::super::init_test_simulation();
+        let mut sim = Simulation::new_authored_flat(2, 6042).unwrap();
+        let raised = |x, clearance| {
+            let xy = geom::vec2(x, 250.0);
+            let ground = sim.map().environment().height(xy).unwrap();
+            MapProject::ground(xy.z(ground + clearance))
+        };
+        let from = raised(100.0, height);
+        let to = raised(500.0, 6.0);
+        sim.apply_commands([&WorldCommand::MapMakeConnection {
+            from,
+            to,
+            inter: None,
+            pat: LanePatternBuilder::new().build(),
+        }]);
+        accepted(&sim);
+        assert!(sim.map().roads().values().next().unwrap().elevated_span());
+        let x = (crossing_x * 100.0) as i32;
+        let command = crossings::path(&sim, (x, 21_000), (x, 29_000));
+        let preview = command.preview(&sim);
+        if height < 1.0 {
+            let reason = Rejection::WaterConnection(ConnectionError::PathOverlapsRoad);
+            assert_eq!(preview.unwrap_err(), reason);
+            let before = sim.hashes();
+            sim.apply_commands([&command]);
+            assert_eq!(
+                sim.read::<CommandOutcomes>().walking_path(0),
+                Some(Err(reason))
+            );
+            assert_eq!(sim.hashes(), before);
+        } else {
+            assert!(preview.unwrap().road.unwrap().topology.splits.is_empty());
+            sim.apply_commands([&command]);
+            accepted(&sim);
+            assert_eq!(crossings::crossing_paths(&sim).len(), 1);
+        }
+    }
+}
+
+#[test]
+fn p11_walking_existing_narrow_tip_with_a_wide_arm_refuses_ground_and_path_end() {
+    let (mut sim, _) = road_options::fixture();
+    let path = crossings::path(&sim, (30_000, 30_000), (30_000, 40_000));
+    sim.apply_commands([&path]);
+    accepted(&sim);
+    let (joint, end, pos) = {
+        let map = sim.map();
+        let road = map
+            .roads()
+            .values()
+            .find(|road| road.is_walking_path())
+            .unwrap();
+        let joint = road.dst;
+        let pos = map.get(joint).unwrap().pos;
+        (
+            joint,
+            map.pick_path_attachment(ProjectKind::Intersection(joint), pos)
+                .unwrap(),
+            pos,
+        )
+    };
+    assert!(matches!(end, PathEndpoint::PathEnd { .. }));
+    let outside = sim.map().pick_path_ground(30_000, 45_000).unwrap();
+    WorldCommand::MapMakeWalkingPath {
+        from: outside,
+        to: end,
+        control: None,
+    }
+    .preview(&sim)
+    .unwrap();
+    // An authored mixed tip can already exist when the editor opens a city.
+    {
+        let mut map = sim.map_mut();
+        let wide_end = map.add_intersection(pos + geom::Vec3::X * 100.0);
+        map.connect(
+            joint,
+            wide_end,
+            &SmallRoadPreset::PedestrianStreet.lane_pattern(),
+            crate::map::RoadSegmentKind::Straight,
+        )
+        .unwrap();
+    }
+    let ground = sim.map().pick_path_ground(30_000, 40_000).unwrap();
+    for (to, error) in [
+        (end, ConnectionError::Stale),
+        (ground, ConnectionError::PathOverlapsRoad),
+    ] {
+        let command = WorldCommand::MapMakeWalkingPath {
+            from: outside,
+            to,
+            control: None,
+        };
+        let expected = Rejection::WaterConnection(error);
+        assert_eq!(command.preview(&sim).unwrap_err(), expected);
+        let before = sim.hashes();
+        sim.apply_commands([&command]);
+        assert_eq!(
+            sim.read::<CommandOutcomes>().walking_path(0),
+            Some(Err(expected))
+        );
+        assert_eq!(sim.hashes(), before);
+    }
+}
+
+#[test]
+fn p11_walking_curb_attachment_uses_the_sidewalk_in_both_travel_directions() {
+    let (sim, road) = road_options::fixture();
+    let map = sim.map();
+    for side in [RoadSide::Left, RoadSide::Right] {
+        let curb = map.pick_path_sidewalk(road, side, 15_000).unwrap();
+        let PathEndpoint::Sidewalk(anchor) = curb else {
+            unreachable!()
+        };
+        let (edge, outward) = crate::map::building_parking::curb_edge(&map, anchor).unwrap();
+        let ground = edge + outward.z0() * 40.0;
+        let ground = map
+            .pick_path_ground(
+                (ground.x * 100.0).round() as i32,
+                (ground.y * 100.0).round() as i32,
+            )
+            .unwrap();
+        for (start, end, index) in [(curb, ground, 0), (ground, curb, 1)] {
+            let prepared = map
+                .prepare_walking_path(
+                    start,
+                    end,
+                    None,
+                    &JunctionAdmission::default(),
+                    &mut WaterTopologyWork::new(),
+                )
+                .unwrap();
+            assert_eq!(
+                prepared.summary().endpoints[index].1,
+                edge - outward.z0() * 1.5
+            );
+            assert_eq!(prepared.summary().splits[0].position.y, 200.0);
+        }
+    }
+}
+
+#[test]
+fn p11_walking_remote_garages_and_itineraries_keep_crossing_work_local() {
+    use crate::map::LaneKind;
+    use crate::map_dynamic::Itinerary;
+    use prototypes::Tick;
+
+    let (mut sim, _) = road_options::fixture();
+    crossings::second_road(&mut sim, 620.0);
+    let command = crossings::path(&sim, (30_000, 16_000), (30_000, 24_000));
+    let quote_work = |sim: &Simulation| {
+        let mut low = 0;
+        let mut high = crate::map::MAX_WATER_BATCH_WORK;
+        command.preview_with_work_limit(sim, high).unwrap();
+        while high - low > 1 {
+            let mid = low + (high - low) / 2;
+            if command.preview_with_work_limit(sim, mid).is_ok() {
+                high = mid;
+            } else {
+                low = mid;
+            }
+        }
+        high
+    };
+    sim.write::<TransportGrid>()
+        .refresh_admission_colliders(sim.world());
+    let initial = quote_work(&sim);
+    for (count, station) in [150.0, 240.0, 330.0, 420.0].into_iter().enumerate() {
+        let entrance = parking_entrance_near(&sim.map(), vec3(station, 639.0, 0.0)).unwrap();
+        sim.apply_commands([&WorldCommand::MapPlaceParkingGarage {
+            kind: GarageKind::MultiStorey,
+            entrance,
+        }]);
+        accepted(&sim);
+        for offset in [0.0, 10.0, 20.0, 30.0] {
+            let (pose, itinerary) = {
+                let map = sim.map();
+                let (id, lane) = map
+                    .lanes()
+                    .iter()
+                    .find(|(_, lane)| {
+                        lane.kind == LaneKind::Driving
+                            && (lane.points.first().y - 620.0).abs() < 12.0
+                    })
+                    .unwrap();
+                let along = (count * 70) as f32 + 15.0 + offset;
+                let (pos, dir) = lane.points.point_dir_along(along);
+                let itinerary =
+                    Itinerary::route_between_lanes(Tick(0), &map, (id, along), (id, along + 5.0))
+                        .unwrap();
+                (Transform::new_dir(pos, dir), itinerary)
+            };
+            let actor = spawn_driving_vehicle(&mut sim, VehicleKind::Car, pose).unwrap();
+            sim.world.vehicles[actor].it = itinerary;
+        }
+        sim.write::<TransportGrid>()
+            .refresh_admission_colliders(sim.world());
+        assert_eq!(quote_work(&sim), initial, "{} remote garages", count + 1);
+    }
+    sim.apply_commands([&command]);
+    accepted(&sim);
+    assert_eq!(crossings::crossing_paths(&sim).len(), 2);
 }

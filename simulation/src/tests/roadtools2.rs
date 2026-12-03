@@ -1135,6 +1135,11 @@ mod crossing_limits {
         };
         sim.world.vehicles[car].it = route;
         let command = path(&sim, (30_000, 17_000), (30_000, 23_000));
+        let refusal = Rejection::BusyConflict;
+        assert_eq!(command.preview(&sim).unwrap_err(), refusal);
+        sim.write::<crate::transportation::TransportGrid>()
+            .refresh_admission_colliders(sim.world());
+        assert_eq!(command.preview(&sim).unwrap_err(), refusal);
         sim.apply_commands([&command]);
         assert_eq!(
             sim.read::<CommandOutcomes>().rejections_for(0),

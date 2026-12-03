@@ -727,8 +727,12 @@ impl MapPatch {
                 map.no_frontage.remove(&id);
             }
         }
-        for (&id, sides) in &self.lane_spots.0 {
+        // A replaced lane can reuse the same slot with a newer key. Remove all
+        // current entries before restoring historical generations in the secondary map.
+        for &id in self.lane_spots.0.keys() {
             map.parking.lane_spots.remove(id);
+        }
+        for (&id, sides) in &self.lane_spots.0 {
             if let Some(spots) = &sides[to] {
                 map.parking.lane_spots.insert(id, spots.clone());
             }
