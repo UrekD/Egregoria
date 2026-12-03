@@ -381,12 +381,18 @@ fn register_systems_and_resources() {
         "passenger_rail_refresh",
     );
     register_optional_wire_resource::<crate::souls::demography::Demography>("demography");
-    register_optional_wire_resource::<crate::economy::jobtiers::JobTiers>("job_tiers");
     register_optional_wire_resource::<crate::map::districts::Districts>("districts");
     register_optional_wire_resource::<crate::economy::goals::Goals>("goals");
     register_optional_wire_resource::<crate::economy::income::DemandP10>("demand_p10");
     register_optional_wire_resource::<crate::economy::goals::CityStatsP10>("citystats_p10");
     register_optional_wire_resource::<crate::economy::income::IncomeSnapshot>("income_snapshot");
+    register_optional_wire_resource_with::<crate::economy::jobtiers::JobTiers>(
+        "job_tiers",
+        |sim, output| {
+            Bincode::encode_writer(&*sim.read::<crate::economy::jobtiers::JobTiers>(), output)
+        },
+        crate::economy::jobtiers::JobTiers::load_staged,
+    );
 }
 
 fn register_utility_water_sample() {
@@ -950,15 +956,28 @@ fn register_optional_resource<T: 'static + Default + Send + Sync + Serialize + D
 fn register_optional_wire_resource<T: 'static + Default + Send + Sync + Serialize + WireDecode>(
     name: &'static str,
 ) {
+    register_optional_wire_resource_with::<T>(
+        name,
+        |sim, output| Bincode::encode_writer(&*sim.read::<T>(), output),
+        |_, data| WireReader::decode::<T>(data),
+    );
+}
+
+fn register_optional_wire_resource_with<T: 'static + Default + Send + Sync + Serialize>(
+    name: &'static str,
+    save: fn(&Simulation, &mut crate::SlotBuffer) -> io::Result<()>,
+    decode: fn(&Simulation, &[u8]) -> io::Result<T>,
+) {
     register_resource_noserialize::<T>();
     unsafe {
         SAVELOAD_FUNCS.push(SaveLoadFunc {
             name,
             optional: true,
             hash_default: Some(Bincode::encode(&T::default()).unwrap()),
-            save: Box::new(|sim, output| Bincode::encode_writer(&*sim.read::<T>(), output)),
-            load: Box::new(|sim, data| {
-                sim.resources.insert(WireReader::decode::<T>(data)?);
+            save: Box::new(save),
+            load: Box::new(move |sim, data| {
+                let value = decode(sim, data)?;
+                sim.resources.insert(value);
                 Ok(())
             }),
         });

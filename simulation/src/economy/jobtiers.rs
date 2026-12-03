@@ -3,13 +3,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use common::saveload::{WireDecode, WireError, WireReader};
 use geom::Vec2;
 use prototypes::{try_prototype, GrowableCompanyID};
-use serde::{Deserialize, Serialize};
+use serde::de::{Error as _, SeqAccess, Visitor};
+use serde::ser::SerializeTuple;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::economy::{HiringPriority, Market};
 use crate::map::{Building, Map, ZoneKind};
 use crate::souls::demography::{slot_key, Demography, EduLevel, MIN_SLOT_KEY_BYTES};
 use crate::world::CompanyEnt;
-use crate::{CompanyID, HumanID, Simulation, World};
+use crate::{CompanyID, HumanID, Simulation, SoulID, World};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum JobTier {
@@ -71,24 +73,100 @@ pub struct JobAssign {
     pub tier: JobTier,
 }
 
-#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct JobTiers {
     pub assign: BTreeMap<HumanID, JobAssign>,
     pub match_cursor: Option<CompanyID>,
-    #[serde(skip)]
+    pub(crate) continuation: Option<MatchContinuation>,
     pub occupied: BTreeMap<CompanyID, [u32; 3]>,
-    #[serde(skip)]
     pub slots: BTreeMap<CompanyID, [u32; 3]>,
-    #[serde(skip)]
     pub matched: BTreeMap<HumanID, JobAssign>,
-    #[serde(skip)]
     pub(crate) reserved: BTreeMap<CompanyID, [u32; 3]>,
-    #[serde(skip)]
     pub(crate) indexed: bool,
-    #[serde(skip)]
     pub(crate) priority_openings: [BTreeSet<CompanyID>; 5],
-    #[serde(skip)]
+    pub(crate) utility_companies: BTreeSet<CompanyID>,
+    pub(crate) standard_companies: BTreeSet<CompanyID>,
     pub(crate) openings_by_tier: [BTreeSet<CompanyID>; 3],
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct MatchContinuation {
+    pub priority: [Option<CompanyID>; 5],
+    pub reverse: [Option<CompanyID>; 3],
+    pub forward_donor: DonorCursor,
+    pub reverse_donor: DonorCursor,
+    pub applicant: Option<ApplicantSearch>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DonorCursor {
+    pub company: Option<CompanyID>,
+    pub worker_offset: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ApplicantSearch {
+    pub company: CompanyID,
+    pub minimum: JobTier,
+    pub x: u32,
+    pub y: u32,
+    pub book: u64,
+    pub last: Option<HumanID>,
+    pub best: Option<HumanID>,
+}
+
+impl Serialize for JobTiers {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // A null company marks the extended record. Stock and older staged
+        // records retain the original two fields and their exact bytes.
+        let mut tuple =
+            serializer.serialize_tuple(if self.continuation.is_some() { 4 } else { 2 })?;
+        tuple.serialize_element(&self.assign)?;
+        if let Some(continuation) = &self.continuation {
+            tuple.serialize_element(&Some(CompanyID::default()))?;
+            tuple.serialize_element(&self.match_cursor)?;
+            tuple.serialize_element(continuation)?;
+        } else {
+            tuple.serialize_element(&self.match_cursor)?;
+        }
+        tuple.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for JobTiers {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct JobTiersVisitor;
+
+        impl<'de> Visitor<'de> for JobTiersVisitor {
+            type Value = JobTiers;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a job-tier record")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<JobTiers, A::Error> {
+                let mut tiers = JobTiers::default();
+                tiers.assign = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(0, &self))?;
+                tiers.match_cursor = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(1, &self))?;
+                if tiers.match_cursor == Some(CompanyID::default()) {
+                    tiers.match_cursor = seq
+                        .next_element()?
+                        .ok_or_else(|| A::Error::invalid_length(2, &self))?;
+                    tiers.continuation = seq.next_element()?;
+                    if tiers.continuation.is_none() {
+                        return Err(A::Error::invalid_length(3, &self));
+                    }
+                }
+                Ok(tiers)
+            }
+        }
+
+        deserializer.deserialize_tuple(4, JobTiersVisitor)
+    }
 }
 
 /// Derived matching work from the most recent market pass.
@@ -96,8 +174,24 @@ pub struct JobTiers {
 pub struct JobMatchWork {
     pub inspections: usize,
     pub scan_budget: usize,
+    pub applicant_inspections: usize,
+    pub network_buildings: usize,
+    pub donor_companies: usize,
+    pub donor_workers: usize,
+    pub donor_comparisons: usize,
     pub hires: usize,
     pub hire_budget: usize,
+}
+
+impl JobMatchWork {
+    pub(super) fn inspect_applicant(&mut self) -> Result<(), ()> {
+        if self.applicant_inspections >= self.scan_budget {
+            return Err(());
+        }
+        self.applicant_inspections += 1;
+        self.inspections += 1;
+        Ok(())
+    }
 }
 
 pub fn on_hired(tiers: &mut JobTiers, company: CompanyID, human: HumanID) {
@@ -165,6 +259,8 @@ pub fn on_company_removed(tiers: &mut JobTiers, company: CompanyID) {
     tiers.priority_openings.iter_mut().for_each(|companies| {
         companies.remove(&company);
     });
+    tiers.utility_companies.remove(&company);
+    tiers.standard_companies.remove(&company);
 }
 
 pub fn sync_openings(market: &mut Market, company: CompanyID, door: Vec2, offered: u32) {
@@ -191,7 +287,10 @@ pub fn migrate_filled_jobs(sim: &Simulation) {
     let mut tiers = sim.write::<JobTiers>();
     let demo = sim.read::<Demography>();
     let map = sim.map();
-    *tiers = JobTiers::default();
+    *tiers = JobTiers {
+        continuation: Some(MatchContinuation::default()),
+        ..JobTiers::default()
+    };
     let companies: BTreeMap<_, _> = sim.world().companies.iter().collect();
     for (company, entity) in companies {
         let slots = map
@@ -241,24 +340,78 @@ pub(crate) const MIN_ASSIGN_ENTRY_BYTES: usize = MIN_SLOT_KEY_BYTES * 2 + 1;
 
 impl WireDecode for JobTiers {
     fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+        let assign = r.map_entries(MIN_ASSIGN_ENTRY_BYTES, |r| {
+            let human = slot_key(r)?;
+            let company = slot_key(r)?;
+            let tier = JobTier::ASCENDING[r.enum_tag(3)? as usize];
+            Ok((human, JobAssign { company, tier }))
+        })?;
+        let mut match_cursor = r.option(slot_key)?;
+        let continuation = if match_cursor == Some(CompanyID::default()) {
+            match_cursor = r.option(slot_key)?;
+            let mut priority = [None; 5];
+            for cursor in &mut priority {
+                *cursor = r.option(slot_key)?;
+            }
+            let mut reverse = [None; 3];
+            for cursor in &mut reverse {
+                *cursor = r.option(slot_key)?;
+            }
+            Some(MatchContinuation {
+                priority,
+                reverse,
+                forward_donor: DonorCursor::decode(r)?,
+                reverse_donor: DonorCursor::decode(r)?,
+                applicant: r.option(|r| {
+                    Ok(ApplicantSearch {
+                        company: slot_key(r)?,
+                        minimum: JobTier::ASCENDING[r.enum_tag(3)? as usize],
+                        x: r.u32()?,
+                        y: r.u32()?,
+                        book: r.u64()?,
+                        last: r.option(slot_key)?,
+                        best: r.option(slot_key)?,
+                    })
+                })?,
+            })
+        } else {
+            None
+        };
         Ok(Self {
-            assign: r.map_entries(MIN_ASSIGN_ENTRY_BYTES, |r| {
-                let human = slot_key(r)?;
-                let company = slot_key(r)?;
-                let tier = [JobTier::Basic, JobTier::Skilled, JobTier::Professional]
-                    [r.enum_tag(3)? as usize];
-                Ok((human, JobAssign { company, tier }))
-            })?,
-            match_cursor: r.option(slot_key)?,
+            assign,
+            match_cursor,
+            continuation,
             ..Self::default()
         })
     }
 }
 
+impl DonorCursor {
+    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+        Ok(Self {
+            company: r.option(slot_key)?,
+            worker_offset: r.u32()?,
+        })
+    }
+}
+
 impl JobTiers {
+    pub(crate) fn load_staged(sim: &Simulation, data: &[u8]) -> std::io::Result<Self> {
+        let tiers = WireReader::decode::<Self>(data)?;
+        if tiers.continuation.is_some() || !tiers.assign.is_empty() || tiers.match_cursor.is_some()
+        {
+            tiers
+                .validate(sim, &sim.read::<Demography>())
+                .map_err(|reason| std::io::Error::new(std::io::ErrorKind::InvalidData, reason))?;
+        }
+        Ok(tiers)
+    }
+
     pub(super) fn rebuild(&mut self, world: &World, map: &Map) {
         self.occupied.clear();
         self.slots.clear();
+        self.utility_companies.clear();
+        self.standard_companies.clear();
         self.priority_openings.iter_mut().for_each(BTreeSet::clear);
         self.openings_by_tier.iter_mut().for_each(BTreeSet::clear);
         for &assignment in self.assign.values() {
@@ -280,14 +433,32 @@ impl JobTiers {
     ) {
         self.slots.insert(company, slots_for(entity, building));
         self.index_openings(company, entity);
-        let priority = HiringPriority::for_company(entity.comp.proto) as usize;
-        if let Some(companies) = self.priority_openings.get_mut(priority) {
-            companies.insert(company);
+        match HiringPriority::for_company(entity.comp.proto) {
+            HiringPriority::Power | HiringPriority::Water | HiringPriority::Sewage => {
+                self.utility_companies.insert(company);
+            }
+            HiringPriority::Standard => {
+                self.standard_companies.insert(company);
+            }
+            _ => {}
         }
     }
 
     pub(super) fn index_openings(&mut self, company: CompanyID, entity: &CompanyEnt) {
         let offered = self.offered(company, entity);
+        let priority = HiringPriority::for_company(entity.comp.proto);
+        if let Some(companies) = self.priority_openings.get_mut(priority as usize) {
+            let wants_first_worker =
+                matches!(priority, HiringPriority::Civic | HiringPriority::Freight);
+            if offered[JobTier::Basic as usize] > 0
+                && (!wants_first_worker
+                    || (entity.workers.0.is_empty() && !self.reserved.contains_key(&company)))
+            {
+                companies.insert(company);
+            } else {
+                companies.remove(&company);
+            }
+        }
         for (index, open) in self.openings_by_tier.iter_mut().zip(offered) {
             if open > 0 {
                 index.insert(company);
@@ -310,20 +481,12 @@ impl JobTiers {
         let reserved = self.reserved.get(&company).copied().unwrap_or_default();
         let occupied = self.occupied.get(&company).copied().unwrap_or_default();
         let slots = self.slots.get(&company).copied().unwrap_or_default();
-        let mut headroom = entity
+        let headroom = entity
             .comp
             .max_workers
             .saturating_sub(entity.workers.0.len() as u32)
             .saturating_sub(reserved.into_iter().sum());
-        let mut offered = [0; 3];
-        for tier in JobTier::DESCENDING {
-            let t = tier as usize;
-            offered[t] = slots[t]
-                .saturating_sub(occupied[t].saturating_add(reserved[t]))
-                .min(headroom);
-            headroom -= offered[t];
-        }
-        offered
+        offered_slots(slots, occupied, reserved, headroom)
     }
 
     pub(super) fn assert_settled(&self, world: &World) {
@@ -357,10 +520,18 @@ impl JobTiers {
             return Err("unsettled job matches".into());
         }
         let mut roster = BTreeSet::new();
+        let map = sim.map();
+        let infos = sim.read::<crate::map_dynamic::BuildingInfos>();
+        let market = sim.read::<Market>();
+        let jobs = market
+            .inner()
+            .get(&prototypes::ItemID::new("job-opening"))
+            .ok_or("missing job market")?;
         for (company, entity) in &sim.world().companies {
             if entity.comp.max_workers > i32::MAX as u32 {
                 return Err(format!("invalid job capacity for {company:?}"));
             }
+            let mut occupied = [0; 3];
             for &human in &entity.workers.0 {
                 let eligible = self.assign.get(&human).is_some_and(|job| {
                     job.company == company
@@ -375,6 +546,20 @@ impl JobTiers {
                         "invalid job assignment for rostered worker {human:?}"
                     ));
                 }
+                occupied[self.assign[&human].tier as usize] += 1;
+            }
+            if let Some(building) = super::market::open_employer(sim.world(), &map, &infos, company)
+            {
+                let headroom = entity
+                    .comp
+                    .max_workers
+                    .saturating_sub(entity.workers.0.len() as u32);
+                let offered =
+                    offered_slots(slots_for(entity, building), occupied, [0; 3], headroom);
+                let seller = SoulID::GoodsCompany(company);
+                if !jobs.has_openings(seller, offered.into_iter().sum()) {
+                    return Err(format!("invalid job market account for {company:?}"));
+                }
             }
         }
         if roster.len() != self.assign.len() {
@@ -384,6 +569,23 @@ impl JobTiers {
     }
 }
 
+fn offered_slots(
+    slots: [u32; 3],
+    occupied: [u32; 3],
+    reserved: [u32; 3],
+    mut headroom: u32,
+) -> [u32; 3] {
+    let mut offered = [0; 3];
+    for tier in JobTier::DESCENDING {
+        let index = tier as usize;
+        offered[index] = slots[index]
+            .saturating_sub(occupied[index].saturating_add(reserved[index]))
+            .min(headroom);
+        headroom -= offered[index];
+    }
+    offered
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -391,6 +593,46 @@ mod tests {
     use crate::SoulID;
     use geom::vec2;
     use prototypes::ItemID;
+
+    #[test]
+    fn p10_jobs_matching_continuation_roundtrips_with_legacy_prefix_compatibility() {
+        use common::saveload::{Bincode, Encoder};
+        use slotmapd::KeyData;
+
+        let stock = JobTiers::default();
+        let old_bytes = Bincode::encode(&(&stock.assign, stock.match_cursor)).unwrap();
+        assert_eq!(Bincode::encode(&stock).unwrap(), old_bytes);
+        assert_eq!(WireReader::decode::<JobTiers>(&old_bytes).unwrap(), stock);
+
+        let company = CompanyID::from(KeyData::from_ffi(1 << 32 | 3));
+        let human = HumanID::from(KeyData::from_ffi(1 << 32 | 7));
+        let mut continuation = MatchContinuation::default();
+        continuation.priority[HiringPriority::Water as usize] = Some(company);
+        continuation.reverse[JobTier::Skilled as usize] = Some(company);
+        continuation.forward_donor = DonorCursor {
+            company: Some(company),
+            worker_offset: 2,
+        };
+        continuation.applicant = Some(ApplicantSearch {
+            company,
+            minimum: JobTier::Skilled,
+            x: 100.0_f32.to_bits(),
+            y: 200.0_f32.to_bits(),
+            book: 12,
+            last: Some(human),
+            best: Some(human),
+        });
+        let active = JobTiers {
+            continuation: Some(continuation),
+            ..JobTiers::default()
+        };
+        let bytes = Bincode::encode(&active).unwrap();
+        assert_eq!(Bincode::decode::<JobTiers>(&bytes).unwrap(), active);
+        assert_eq!(WireReader::decode::<JobTiers>(&bytes).unwrap(), active);
+        for end in 0..bytes.len() {
+            assert!(WireReader::decode::<JobTiers>(&bytes[..end]).is_err());
+        }
+    }
 
     #[test]
     fn p10_jobs_tier_slots_sum_to_max_workers() {
