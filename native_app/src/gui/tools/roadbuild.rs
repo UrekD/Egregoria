@@ -1364,7 +1364,7 @@ mod tests {
         let from = map.pick_path_ground(50_000, 38_000).unwrap();
         let to = map.pick_path_ground(50_000, 78_000).unwrap();
         drop(map);
-        let key = (from, to, None);
+        let key = (from, to, None::<[i32; 2]>);
         let command = WorldCommand::MapMakeWalkingPath {
             from,
             to,
