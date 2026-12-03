@@ -69,20 +69,30 @@ impl TramArmReport {
         };
         let (_, mut active) = active_vehicle_counts(sim, Some(kind));
         if active <= usize::from(self.fleet) {
-            // A setup tape sets targets; the dispatch system starts service on ticks.
-            // Buses dispatch once per line per tick. Allow a scheduled circuit per
-            // tram for the previous vehicle to clear the shared spawn berth.
-            let mut dispatch_ticks = u64::from(self.fleet);
-            if matches!(kind, VehicleKind::Tram) {
+            let dispatch_ticks = {
+                let mode = if matches!(kind, VehicleKind::Tram) {
+                    ServiceMode::Tram
+                } else {
+                    ServiceMode::Bus
+                };
                 let transit = sim.read::<Transit>();
-                let (legs, dwell) = transit.directed_leg_times_for(line, ServiceMode::Tram)
-                    .unwrap_or((&[], ServiceMode::Tram.spec().dwell_ticks));
+                let (legs, dwell) = transit
+                    .directed_leg_times_for(line, mode)
+                    .unwrap_or((&[], mode.spec().dwell_ticks));
+                // Each vehicle dwells at the shared spawn berth before departing.
+                // Budget the first leg for clearance, with a floor of one body
+                // length from rest, plus one circuit for traffic and retry delays.
+                let clearance_seconds = (2.0 * kind.body_length() / kind.acceleration()).sqrt();
+                let clearance_ticks = (clearance_seconds / prototypes::DELTA).ceil() as u64;
+                let berth_clear_ticks = legs.first().copied().unwrap_or(0).max(clearance_ticks);
                 let circuit = legs.iter().copied().fold(
-                    dwell * transit.lines[line].stops.len() as u64,
+                    dwell.saturating_mul(transit.lines[line].stops.len() as u64),
                     u64::saturating_add,
                 );
-                dispatch_ticks = dispatch_ticks.saturating_mul(circuit);
-            }
+                u64::from(self.fleet)
+                    .saturating_mul(dwell.saturating_add(berth_clear_ticks))
+                    .saturating_add(circuit)
+            };
             let mut schedule = Simulation::schedule();
             for _ in 0..dispatch_ticks.min(u64::MAX - sim.get_tick()) {
                 sim.tick(&mut schedule, []);
@@ -1254,23 +1264,55 @@ mod tests {
         assert_extra_corridor_service_rejected(&[3, 4]);
     }
 
-    fn assert_extra_corridor_service_rejected(extra_stops: &[u32]) {
-        let mut config: TramArm = serde_json::from_str(r#"{
+    #[test]
+    fn scale_m0_commissions_two_buses_on_one_line() {
+        assert_bus_fleet_commissioned(2, 0);
+    }
+
+    #[test]
+    fn scale_m0_commissions_three_buses_on_one_line() {
+        assert_bus_fleet_commissioned(3, 1);
+    }
+
+    fn assert_bus_fleet_commissioned(fleet: u8, warmup_ticks: u64) {
+        let report = benchmark_layout_with_tram_arm(
+            PerfCase {
+                agents: 1,
+                warmup_ticks,
+                measured_ticks: 2,
+                workers: 1,
+            },
+            PerfLayout::Compact,
+            PopulationScale::default(),
+            &compact_bus_arm(fleet),
+        ).unwrap();
+        assert_eq!(report.window.arm.fleet, fleet);
+        assert_eq!(report.window.peak_active_vehicles, Some(usize::from(fleet)));
+        assert_eq!(report.window.peak_active_passenger_vehicles, Some(usize::from(fleet)));
+    }
+
+    fn compact_bus_arm(fleet: u8) -> TramArm {
+        let east = vec2(1.0, 0.0);
+        serde_json::from_value(serde_json::json!({
             "arm": "control-bus",
             "corridor_spec": [[5250, 896, 10], [5320, 896, 10]],
-            "fleet": 1,
+            "fleet": fleet,
             "junctions": [{"idx": 1, "version": 1}],
             "tape": [
                 [
-                    {"TransitAddStop": {"pos": [5250, 896, 10], "dir": 4575657221408423936}},
-                    {"TransitAddStop": {"pos": [5320, 896, 10], "dir": 4575657221408423936}},
-                    {"TransitAddStop": {"pos": [5390, 896, 10], "dir": 4575657221408423936}},
-                    {"TransitAddStop": {"pos": [5285, 896, 10], "dir": 4575657221408423936}}
+                    {"TransitAddStop": {"pos": [5250, 896, 10], "dir": east}},
+                    {"TransitAddStop": {"pos": [5320, 896, 10], "dir": east}},
+                    {"TransitAddStop": {"pos": [5390, 896, 10], "dir": east}},
+                    {"TransitAddStop": {"pos": [5285, 896, 10], "dir": east}}
                 ],
                 [{"TransitCreateLine": {"stops": [{"idx": 1, "version": 1}, {"idx": 2, "version": 1}]}}],
-                [{"TransitSetVehicles": {"line": {"idx": 1, "version": 1}, "n": 1}}]
+                [{"TransitSetVehicles": {"line": {"idx": 1, "version": 1}, "n": fleet}}]
             ]
-        }"#).unwrap();
+        })).unwrap()
+    }
+
+    fn assert_extra_corridor_service_rejected(extra_stops: &[u32]) {
+        let mut config = compact_bus_arm(1);
         let run = |config: &TramArm| {
             benchmark_layout_with_tram_arm(
                 PerfCase {
@@ -1387,6 +1429,17 @@ mod tests {
     #[cfg(feature = "tram-benchmark")]
     #[test]
     fn scale_m0_accepts_a_single_tram_line() {
+        assert_tram_fleet_commissioned(1);
+    }
+
+    #[cfg(feature = "tram-benchmark")]
+    #[test]
+    fn scale_m0_commissions_two_trams_on_one_line() {
+        assert_tram_fleet_commissioned(2);
+    }
+
+    #[cfg(feature = "tram-benchmark")]
+    fn assert_tram_fleet_commissioned(fleet: u8) {
         use simulation::map::import::{ImportedCity, ImportedJunction, ImportedLink};
         use simulation::map::LightPolicy;
         use simulation::NewGameOptions;
@@ -1464,13 +1517,15 @@ mod tests {
             let config = TramArm {
                 arm: BenchmarkArm::Tram,
                 corridor_spec: platforms.iter().map(|&(pos, _)| pos).collect(),
-                fleet: 1,
+                fleet,
                 junctions: vec![network.junctions[&0]],
-                tape: vec![vec![WorldCommand::TransitSetVehicles { line, n: 1 }]],
+                tape: vec![vec![WorldCommand::TransitSetVehicles { line, n: fleet }]],
             };
             let arm = configure_tram_arm(&mut ctx.sim, &config)?;
-            let window = measure_windows(&mut ctx, 1, 2, None, false, false, None, arm)?;
-            assert_eq!(window.peak_active_passenger_vehicles, Some(1));
+            let window = measure_windows(&mut ctx, 1, 2, None, true, false, None, arm)?;
+            assert_eq!(window.arm.fleet, fleet);
+            assert_eq!(window.peak_active_vehicles, Some(usize::from(fleet)));
+            assert_eq!(window.peak_active_passenger_vehicles, Some(usize::from(fleet)));
             Ok(())
         }).unwrap();
     }
