@@ -777,12 +777,15 @@ fn live_freight_site(site: &Building, world: &World, infos: &BuildingInfos) -> b
 
 impl ParkingManagement {
     fn bay_usable(&self, map: &Map, site: &Building, spot: ParkingSpotID) -> bool {
+        self.bay_available_at(map, site, spot) && truck_reaches_bay(map, site, spot)
+    }
+
+    fn bay_available_at(&self, map: &Map, site: &Building, spot: ParkingSpotID) -> bool {
         map.parking.get(spot).is_some_and(|bay| {
             let delta = bay.trans.pos - site.door_pos;
             delta.mag() <= BAY_RADIUS && delta.z.abs() < 4.0
         }) && !self.is_masked(spot)
             && !self.service_spots.contains_key(&spot)
-            && truck_reaches_bay(map, site, spot)
     }
 
     pub(crate) fn truck_parked_at(
@@ -1117,9 +1120,44 @@ impl SpotReservation {
     }
 }
 
-pub(crate) struct ScopedBays(Vec<(BuildingID, ParkingSpotID)>);
+pub(crate) struct ScopedBays {
+    sites: Vec<(BuildingID, Vec<ParkingSpotID>)>,
+    spots: Vec<(ParkingSpotID, ScopedBayState)>,
+    released: Vec<(BuildingID, ParkingSpotID)>,
+}
+
+#[derive(PartialEq)]
+struct ScopedBayState {
+    owner: Option<BuildingID>,
+    reserved: bool,
+    truck_reserved: bool,
+    service: Option<ServiceCurbOwner>,
+    masked: bool,
+}
+
+impl ScopedBays {
+    pub(crate) fn matches(&self, parking: &ParkingManagement) -> bool {
+        self.sites
+            .iter()
+            .all(|(site, spots)| parking.bays_of(*site) == spots)
+            && self
+                .spots
+                .iter()
+                .all(|(spot, before)| parking.scoped_bay_state(*spot) == *before)
+    }
+}
 
 impl ParkingManagement {
+    fn scoped_bay_state(&self, spot: ParkingSpotID) -> ScopedBayState {
+        ScopedBayState {
+            owner: self.bay_owner.get(&spot).copied(),
+            reserved: !self.is_unreserved(spot),
+            truck_reserved: self.truck_reservations.contains(&spot),
+            service: self.service_spots.get(&spot).copied(),
+            masked: self.is_masked(spot),
+        }
+    }
+
     pub(crate) fn prepare_scoped_bays(
         &self,
         before: &Map,
@@ -1133,10 +1171,12 @@ impl ParkingManagement {
             crate::map::spend_water_work(work, amount).map_err(|_| Rejection::RoadWorkLimit)
         };
         let mut spots = BTreeSet::new();
+        let mut site_state = Vec::new();
         for &site in sites {
             let bays = self.bays_of(site);
             charge(work, 1 + bays.len())?;
             spots.extend(bays);
+            site_state.push((site, bays.to_vec()));
         }
         for &road in roads {
             charge(work, 1)?;
@@ -1155,21 +1195,45 @@ impl ParkingManagement {
             }
         }
         let mut released = Vec::new();
+        let mut spot_state = Vec::new();
         for spot in spots {
             let same = before
                 .parking
                 .get(spot)
                 .zip(projected.parking.get(spot))
                 .is_some_and(|(old, new)| old.trans == new.trans);
-            let held = !self.is_unreserved(spot)
-                || self.truck_reservations.contains(&spot)
-                || self.is_service_reserved(spot);
-            let owner = self.bay_owner.get(&spot).copied();
-            let usable = owner.is_none_or(|site| {
-                projected
-                    .get(site)
-                    .is_some_and(|site| self.bay_usable(projected, site, spot))
-            });
+            charge(work, 1)?;
+            let state = self.scoped_bay_state(spot);
+            let held = state.reserved || state.truck_reserved || self.is_service_reserved(spot);
+            let owner = state.owner;
+            spot_state.push((spot, state));
+            let usable = if let Some(site) = owner {
+                let site = projected.get(site);
+                let access = site
+                    .filter(|site| self.bay_available_at(projected, site, spot))
+                    .and_then(|site| projected.get(site.connected_road?))
+                    .zip(projected.parking_to_drive(spot));
+                let mut reachable = false;
+                if let Some((road, approach)) = access {
+                    for (lane, kind) in road.lanes_iter() {
+                        charge(work, 1)?;
+                        if kind == LaneKind::Driving
+                            && projected
+                                .can_drive_between_with_work(approach, lane, work)
+                                .map_err(|_| Rejection::RoadWorkLimit)?
+                            && projected
+                                .can_drive_between_with_work(lane, approach, work)
+                                .map_err(|_| Rejection::RoadWorkLimit)?
+                        {
+                            reachable = true;
+                            break;
+                        }
+                    }
+                }
+                reachable
+            } else {
+                true
+            };
             if held && (!same || !usable) {
                 return Err(Rejection::BusyConflict);
             }
@@ -1177,10 +1241,14 @@ impl ParkingManagement {
                 released.push((site, spot));
             }
         }
-        Ok(ScopedBays(released))
+        Ok(ScopedBays {
+            sites: site_state,
+            spots: spot_state,
+            released,
+        })
     }
 
-    pub(crate) fn apply_scoped_bays(&mut self, ScopedBays(released): ScopedBays) {
+    pub(crate) fn apply_scoped_bays(&mut self, ScopedBays { released, .. }: ScopedBays) {
         for (site, spot) in released {
             let spots = self.bays.get_mut(&site).expect("prepared freight bay");
             spots.retain(|&id| id != spot);
@@ -1191,4 +1259,76 @@ impl ParkingManagement {
             self.idle_bays.remove(&spot);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn p11_mini_scoped_freight_bay_charges_the_same_work_on_cold_and_warm_maps() {
+    use crate::map::{LanePatternBuilder, MapProject};
+    use crate::tests::TestCtx;
+    use geom::{vec2, vec3};
+
+    let ctx = TestCtx::new();
+    ctx.build_roads(&[vec3(140.0, 170.0, 0.0), vec3(420.0, 170.0, 0.0)]);
+    let site = ctx.build_house_near(vec2(280.0, 182.0));
+    let map = ctx.g.map();
+    let building = map.get(site).unwrap();
+    let road = building.connected_road.unwrap();
+    let spot = map
+        .get(road)
+        .unwrap()
+        .lanes_iter()
+        .filter(|&(_, kind)| kind == LaneKind::Parking)
+        .flat_map(|(lane, _)| map.apron_spots(lane))
+        .min_by_key(|&spot| {
+            ordered_float::OrderedFloat(
+                map.parking
+                    .get(spot)
+                    .unwrap()
+                    .trans
+                    .pos
+                    .distance2(building.door_pos),
+            )
+        })
+        .unwrap();
+    let approach = map.parking_to_drive(spot).unwrap();
+    let parking = ParkingManagement {
+        bays: BTreeMap::from([(site, vec![spot])]),
+        bay_owner: BTreeMap::from([(spot, site)]),
+        reserved_spots: BTreeSet::from([spot]),
+        ..Default::default()
+    };
+    let roads = BTreeSet::from([road]);
+    let sites = BTreeSet::from([site]);
+    let charge = |projected: &Map| {
+        let mut work = 1_000;
+        parking
+            .prepare_scoped_bays(&map, projected, &roads, &sites, &mut work)
+            .unwrap();
+        1_000 - work
+    };
+    let cold = map.clone();
+    let used = charge(&cold);
+    assert!(!cold.driving_reachability_cached());
+    cold.driving_component(approach);
+    assert!(cold.driving_reachability_cached());
+    assert_eq!(charge(&cold), used);
+    let mut expanded = cold.clone();
+    for x in [70.0, 150.0, 230.0, 310.0] {
+        expanded
+            .make_connection(
+                MapProject::ground(vec3(x, 380.0, 0.0)),
+                MapProject::ground(vec3(x + 65.0, 450.0, 0.0)),
+                None,
+                &LanePatternBuilder::default().build(),
+            )
+            .unwrap();
+    }
+    assert_eq!(charge(&expanded), used);
+    assert!(!expanded.driving_reachability_cached());
+    // The local reachability proof must consume work even if both endpoints are the same lane.
+    assert!(matches!(
+        parking.prepare_scoped_bays(&map, &cold, &roads, &sites, &mut (used - 1)),
+        Err(crate::world_command::Rejection::RoadWorkLimit),
+    ));
 }

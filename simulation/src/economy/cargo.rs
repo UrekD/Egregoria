@@ -1501,13 +1501,6 @@ impl CargoBook {
 }
 
 const SUSPENSION_RETIRE_WORK: usize = 64;
-const SUSPENSION_RETIRE_BATCHES: usize = 16;
-
-pub(crate) fn scoped_route_revision_available(sim: &Simulation) -> bool {
-    let book = sim.read::<CargoBook>();
-    book.suspended.is_empty() || book.retired_suspensions.len() < SUSPENSION_RETIRE_BATCHES
-}
-
 /// Retire the obsolete lookup immediately. Its records are dropped in small
 /// batches by normal cargo work, outside the edit and history transaction.
 pub(crate) fn scoped_route_revision(sim: &Simulation) {
@@ -5551,6 +5544,65 @@ fn record_export_access(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn p11_mini_scoped_edit_admission_ignores_retirement_storage_after_reload() {
+        use crate::map::{stage_ring_edit, MiniRoundaboutAction, MAX_WATER_BATCH_WORK};
+        use crate::map_dynamic::road_edit_lifecycle::{LocalUseProof, PreparedAccessEffects};
+        use crate::tests::{p11_mini_movement::mini, TestCtx};
+        use common::saveload::{Bincode, Encoder};
+
+        let ctx = TestCtx::new();
+        let junction = mini(&ctx);
+        let endpoint = Endpoint {
+            soul: SoulID::GoodsCompany(Default::default()),
+            building: Default::default(),
+        };
+        let routes = BTreeMap::from([(
+            (endpoint, endpoint),
+            SuspendedRoute {
+                until: 100,
+                topology: 0,
+                roads: [None, None],
+            },
+        )]);
+        {
+            let mut book = ctx.g.write::<CargoBook>();
+            book.retired_suspensions
+                .extend((0..16).map(|_| routes.clone()));
+            book.suspended = routes;
+        }
+        let mut work = MAX_WATER_BATCH_WORK;
+        let ring = ctx
+            .g
+            .map()
+            .mini_geometry_record(junction, &mut work)
+            .unwrap();
+        let loaded: Simulation = Bincode::decode(&Bincode::encode(&ctx.g).unwrap()).unwrap();
+        loaded
+            .map_mut()
+            .restore_mini_geometry(ring, &mut work)
+            .unwrap();
+        let prepare = |sim: &Simulation| {
+            let map = sim.map();
+            let mut work = MAX_WATER_BATCH_WORK;
+            let edit =
+                stage_ring_edit(&map, junction, MiniRoundaboutAction::Remove, &mut work).unwrap();
+            let mut projected = map.clone();
+            let update = stage_ring_edit(
+                &projected,
+                junction,
+                MiniRoundaboutAction::Remove,
+                &mut work,
+            )
+            .unwrap();
+            projected.commit_projected_ring_edit(update).unwrap();
+            let proof = LocalUseProof::prepare(sim, &map, &edit.delta, &mut work).unwrap();
+            PreparedAccessEffects::prepare(sim, &map, &projected, &edit.delta, &proof, &mut work)
+        };
+        assert!(prepare(&loaded).is_ok());
+        assert!(prepare(&ctx.g).is_ok());
+    }
 
     #[test]
     fn z3_fix_wide_import_desk_preserves_legacy_bincode() {

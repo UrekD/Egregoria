@@ -167,7 +167,7 @@ pub fn unpark(sim: &mut Simulation, vehicle: VehicleID) {
     let trans = v.trans;
     if !sim
         .read::<super::junction_admission::JunctionAdmission>()
-        .unreserved_placement_clear(&sim.map(), trans.pos, trans.pos, w * 0.5)
+        .unreserved_vehicle_step_clear(&sim.map(), trans, trans, w * 0.5)
     {
         return;
     }
@@ -187,6 +187,8 @@ pub fn unpark(sim: &mut Simulation, vehicle: VehicleID) {
 
     let v = unwrap_ret!(sim.world.vehicles.get_mut(vehicle));
     v.collider = Some(coll);
+    sim.write::<TransportGrid>()
+        .bind_collider(coll, super::TraversalOwner::Vehicle(vehicle));
 }
 
 /// How far from its old bay a parked car looks for a new one after a map edit removed its spot.
@@ -244,8 +246,12 @@ fn try_reanchor_parked(
             let map = sim.map();
             live_curb_pose(&map, trans, remaining).unwrap_or(false)
         };
+        let admission = sim.read::<super::junction_admission::JunctionAdmission>();
+        let map = sim.map();
         let pose = if at_live_curb {
-            Some(trans)
+            admission
+                .unreserved_vehicle_step_clear(&map, trans, trans, width * 0.5)
+                .then_some(trans)
         } else {
             edit_lane_pose(
                 &sim.map(),
@@ -256,7 +262,9 @@ fn try_reanchor_parked(
                 None,
                 &[],
                 remaining,
-                |_, _| Some(true),
+                |pose, _| {
+                    Some(admission.unreserved_vehicle_step_clear(&map, trans, pose, width * 0.5))
+                },
             )
         };
         let Some(pose) = pose else {
@@ -351,6 +359,10 @@ fn apply_parking_relocation(
     v.collider = released;
     if let Some(pose) = release_pose {
         v.trans = pose;
+    }
+    if let Some(collider) = released {
+        sim.write::<TransportGrid>()
+            .bind_collider(collider, super::TraversalOwner::Vehicle(vehicle));
     }
 }
 
@@ -719,8 +731,10 @@ pub(crate) fn evacuate_site_parking(sim: &mut Simulation, site: crate::map::Buil
                     )
                 };
                 let release = if bay.is_none() {
+                    let map = sim.map();
+                    let admission = sim.read::<super::junction_admission::JunctionAdmission>();
                     edit_lane_pose(
-                        &sim.map(),
+                        &map,
                         &sim.read::<TransportGrid>(),
                         trans,
                         crate::map::LaneKind::Driving,
@@ -728,7 +742,14 @@ pub(crate) fn evacuate_site_parking(sim: &mut Simulation, site: crate::map::Buil
                         collider,
                         &destinations,
                         &mut remaining,
-                        |_, _| Some(true),
+                        |pose, _| {
+                            Some(admission.unreserved_vehicle_step_clear(
+                                &map,
+                                trans,
+                                pose,
+                                width * 0.5,
+                            ))
+                        },
                     )
                 } else {
                     None
@@ -760,6 +781,8 @@ pub(crate) fn evacuate_site_parking(sim: &mut Simulation, site: crate::map::Buil
                     actor.vehicle.state = VehicleState::Driving;
                     actor.trans = at;
                     actor.collider = Some(collider);
+                    sim.write::<TransportGrid>()
+                        .bind_collider(collider, super::TraversalOwner::Vehicle(id));
                     destinations.push((at.pos, width * 0.5));
                 } else {
                     recover_edit_vehicles(sim, &[id], &mut remaining);
@@ -935,7 +958,7 @@ pub fn spawn_driving_vehicle(
     let radius = kind.width() * 0.5;
     if !sim
         .read::<super::junction_admission::JunctionAdmission>()
-        .unreserved_placement_clear(&sim.map(), trans.pos, trans.pos, radius)
+        .unreserved_vehicle_step_clear(&sim.map(), trans, trans, radius)
     {
         return None;
     }
@@ -1018,6 +1041,10 @@ pub fn make_vehicle_entity(
         it,
         collider,
     });
+    if let Some(collider) = collider {
+        sim.write::<TransportGrid>()
+            .bind_collider(collider, super::TraversalOwner::Vehicle(id));
+    }
     if let Some(spot) = sim.world.vehicles[id].vehicle.state.curb_reservation() {
         sim.write::<ParkingManagement>().claim_vehicle(spot, id);
     }
@@ -1089,6 +1116,7 @@ mod pathpark_driveway {
     use crate::map_dynamic::{
         DirectedEndpoint, DirectedPlan, DirectedSearch, DirectedSearchResult, Itinerary,
     };
+    use crate::transportation::junction_admission::JunctionAdmission;
     use crate::utils::resources::Resources;
     use crate::world_command::bounded_command_vec;
     use crate::{Simulation, VehicleID, World};
@@ -1214,6 +1242,21 @@ mod pathpark_driveway {
 
         pub(crate) fn segments(&self) -> impl Iterator<Item = Segment3> + '_ {
             self.points.windows(2).map(|p| Segment3::new(p[0], p[1]))
+        }
+
+        pub(crate) fn clear_of_minis(&self, map: &Map, admission: &JunctionAdmission) -> bool {
+            if !map.has_mini_roundabouts() {
+                return true;
+            }
+            (0..SWEEP_STEPS).all(|step| {
+                let tick = |index| index as u16 * (MOTION_TICKS / SWEEP_STEPS as u16);
+                admission.unreserved_vehicle_step_clear(
+                    map,
+                    self.pose(tick(step)),
+                    self.pose(tick(step + 1)),
+                    car_extent(),
+                )
+            })
         }
 
         pub(crate) fn bounds(&self) -> AABB {
@@ -2093,14 +2136,17 @@ mod pathpark_driveway {
             let map = resources.read::<Map>();
             let now = crate::map_dynamic::transit::elapsed_ticks(resources).0;
             let mut grid = resources.write::<TransportGrid>();
-            traffic.properties.update(world, &mut grid, |car, door| {
-                let cbuf = resources.read::<crate::ParCommandBuffer<crate::VehicleEnt>>();
-                cbuf.exec_ent(car, move |sim| {
-                    crate::map_dynamic::recover_car_later(sim, car, Some(door));
+            let admission = resources.read::<JunctionAdmission>();
+            traffic
+                .properties
+                .update(&map, &admission, world, &mut grid, |car, door| {
+                    let cbuf = resources.read::<crate::ParCommandBuffer<crate::VehicleEnt>>();
+                    cbuf.exec_ent(car, move |sim| {
+                        crate::map_dynamic::recover_car_later(sim, car, Some(door));
+                    });
                 });
-            });
             for facility in &mut traffic.facilities {
-                if facility.advance(world, &map, &mut grid, now) {
+                if facility.advance(world, &map, &admission, &mut grid, now) {
                     facility.claim = None;
                 }
             }
@@ -2250,6 +2296,7 @@ mod pathpark_driveway {
             &mut self,
             world: &mut World,
             map: &Map,
+            admission: &JunctionAdmission,
             grid: &mut TransportGrid,
             now: u64,
         ) -> bool {
@@ -2260,17 +2307,26 @@ mod pathpark_driveway {
                 return true;
             };
             let geometry = self.geometry;
+            let step_clear =
+                |from, to| admission.unreserved_vehicle_step_clear(map, from, to, car_extent());
             match &mut claim.motion {
                 Motion::Held => {
-                    if !geometry.into.occupied(grid, actor.collider) {
+                    if step_clear(actor.trans, geometry.into.pose(0))
+                        && geometry.into.clear_of_minis(map, admission)
+                        && !geometry.into.occupied(grid, actor.collider)
+                    {
                         actor.trans = geometry.into.pose(0);
                         actor.it = Itinerary::at_driveway(DrivewayPhase::Entering);
                         claim.motion = Motion::Entering(0);
                     }
                 }
                 Motion::Entering(tick) => {
+                    let next = geometry.into.pose(*tick + 1);
+                    if !step_clear(actor.trans, next) {
+                        return false;
+                    }
                     *tick += 1;
-                    actor.trans = geometry.into.pose(*tick);
+                    actor.trans = next;
                     if *tick == MOTION_TICKS {
                         if let Some(collider) = actor.collider.take() {
                             grid.remove_maintain(collider.0);
@@ -2327,6 +2383,10 @@ mod pathpark_driveway {
                             DirectedSearchResult::Feasible(plan) => request.ready = Some(plan),
                         }
                     }
+                    if !geometry.out.clear_of_minis(map, admission) {
+                        *blocker = Some(DrivewayBlocker::ReceivingSpace);
+                        return false;
+                    }
                     match request.check_sweep(&geometry.out, grid, &mut slice) {
                         Some(false) => {
                             let route = request.ready.take().unwrap();
@@ -2341,7 +2401,12 @@ mod pathpark_driveway {
                                     ..Default::default()
                                 },
                             );
-                            actor.collider = Some(Transporter(collider));
+                            let collider = Transporter(collider);
+                            grid.bind_collider(
+                                collider,
+                                crate::transportation::TraversalOwner::Vehicle(claim.vehicle),
+                            );
+                            actor.collider = Some(collider);
                             actor.vehicle.state = VehicleState::Driving;
                             actor.it = Itinerary::at_driveway(DrivewayPhase::Exiting);
                             claim.motion = Motion::Exiting { tick: 0, route };
@@ -2355,8 +2420,12 @@ mod pathpark_driveway {
                     }
                 }
                 Motion::Exiting { tick, .. } => {
+                    let next = geometry.out.pose(*tick + 1);
+                    if !step_clear(actor.trans, next) {
+                        return false;
+                    }
                     *tick += 1;
-                    actor.trans = geometry.out.pose(*tick);
+                    actor.trans = next;
                     if *tick == MOTION_TICKS {
                         let Motion::Exiting { route, .. } =
                             std::mem::replace(&mut claim.motion, Motion::Held)
@@ -2393,6 +2462,115 @@ mod pathpark_driveway {
         use super::*;
         use crate::tests::pathpark_lifecycle::road_chain;
         use common::saveload::{Bincode, Encoder};
+
+        #[test]
+        fn p11_mini_movement_driveway_departure_waits_for_empty_reserved_storage() {
+            use crate::map::{TraverseKind, TurnKind};
+            use crate::transportation::junction_admission::mini_unreserved_step_clear;
+            use prototypes::Tick;
+
+            let (mut ctx, _, portal) = road_chain(1);
+            let junction = crate::tests::p11_mini_movement::mini(&ctx);
+            let (outgoing, start, heading, at, dir) = {
+                let map = ctx.g.map();
+                let turn = map
+                    .get(junction)
+                    .unwrap()
+                    .turns()
+                    .filter(|turn| turn.kind == TurnKind::Driving)
+                    .max_by_key(|turn| ordered_float::OrderedFloat(turn.points.length()))
+                    .unwrap();
+                let incoming = map.get(turn.id.src).unwrap();
+                let (start, heading) = incoming
+                    .points
+                    .point_dir_along(incoming.points.length() - 10.0);
+                let out = map.get(turn.id.dst).unwrap();
+                let (at, dir) = out.points.point_dir_along(8.0);
+                (out.id, start, heading, at, dir)
+            };
+            let bus = super::super::spawn_driving_vehicle(
+                &mut ctx.g,
+                VehicleKind::Bus,
+                Transform::new_dir(start, heading),
+            )
+            .unwrap();
+            let route =
+                Itinerary::route_to_lane(Tick(0), start, &ctx.g.map(), outgoing, 40.0).unwrap();
+            ctx.g.world.vehicles[bus].it = route;
+            for _ in 0..1000 {
+                ctx.tick_fast();
+                if matches!(ctx.g.world.vehicles[bus].it.get_travers().map(|t| t.kind),
+                    Some(TraverseKind::Turn(turn)) if turn.parent == junction)
+                {
+                    break;
+                }
+            }
+            assert_eq!(
+                ctx.g
+                    .read::<JunctionAdmission>()
+                    .junction_crossing_count(junction),
+                1
+            );
+
+            let side = dir.xy().perpendicular().z0();
+            let stored = Transform::new_dir(at + 7.0 * side, -side);
+            let truck = super::super::spawn_truck_at_depot(&mut ctx.g, stored.pos);
+            let actor = &mut ctx.g.world.vehicles[truck];
+            actor.trans = stored;
+            actor.vehicle.kind = VehicleKind::Car;
+            actor.it = Itinerary::at_driveway(DrivewayPhase::Stored);
+            let release = DirectedEndpoint {
+                lane: outgoing,
+                offset_cm: 800,
+            };
+            let target = DirectedEndpoint {
+                lane: outgoing,
+                offset_cm: 4_000,
+            };
+            {
+                let mut traffic = ctx.g.write::<DrivewayTraffic>();
+                let index = traffic.index(portal).unwrap();
+                let facility = &mut traffic.facilities[index];
+                facility.geometry.release = release;
+                facility.geometry.out = Sweep::between(stored, Transform::new_dir(at, dir));
+                assert!(facility.geometry.out.segments().all(|segment| {
+                    mini_unreserved_step_clear(&ctx.g.map(), segment.src, segment.dst, car_extent())
+                }));
+                assert!(!facility
+                    .geometry
+                    .out
+                    .occupied(&ctx.g.read::<TransportGrid>(), None));
+                facility.claim = Some(Claim {
+                    vehicle: truck,
+                    motion: Motion::Stored {
+                        exit: None,
+                        blocker: None,
+                    },
+                });
+            }
+            portal.depart(&mut ctx.g, truck, target).unwrap();
+            let advance = |sim: &mut Simulation| {
+                let (world, resources) = sim.world_res();
+                DrivewayTraffic::update(world, resources);
+            };
+            for _ in 0..8 {
+                advance(&mut ctx.g);
+            }
+            assert_eq!(
+                ctx.g.read::<DrivewayTraffic>().phase(portal),
+                Some(DrivewayPhase::Stored)
+            );
+            assert!(ctx.g.world.vehicles[truck].collider.is_none());
+            ctx.g.write::<JunctionAdmission>().clear();
+            for _ in 0..8 {
+                advance(&mut ctx.g);
+            }
+            assert_eq!(
+                ctx.g.read::<DrivewayTraffic>().phase(portal),
+                Some(DrivewayPhase::Exiting)
+            );
+            assert!(ctx.g.world.vehicles[truck].collider.is_some());
+        }
 
         #[test]
         fn pathpark_rejects_overlapping_saved_pads() {

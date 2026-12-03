@@ -1541,6 +1541,7 @@ impl BuildingParking {
     pub(crate) fn start_arrival(
         &mut self,
         map: &Map,
+        admission: &crate::transportation::junction_admission::JunctionAdmission,
         grid: &mut TransportGrid,
         car: VehicleID,
         actor: &mut crate::world::VehicleEnt,
@@ -1562,6 +1563,13 @@ impl BuildingParking {
                 .0
                 .transform(map)
                 .is_none_or(|approach| actor.trans.pos.distance2(approach.pos) > 1.5_f32.powi(2))
+            || !admission.unreserved_vehicle_step_clear(
+                map,
+                actor.trans,
+                path.into.pose(0),
+                CAR_RADIUS,
+            )
+            || !path.into.clear_of_minis(map, admission)
             || !site.sweep_clear(&path.into, car)
             || path.into.occupied(grid, actor.collider)
         {
@@ -1583,6 +1591,8 @@ impl BuildingParking {
 
     pub(crate) fn start_departure(
         &mut self,
+        map: &Map,
+        admission: &crate::transportation::junction_admission::JunctionAdmission,
         grid: &mut TransportGrid,
         car: VehicleID,
         actor: &mut crate::world::VehicleEnt,
@@ -1596,13 +1606,14 @@ impl BuildingParking {
         let path = site.layout.path(slot);
         if self.motions.contains_key(&id)
             || route.origin() != site.layout.access(slot).1
+            || !path.out.clear_of_minis(map, admission)
             || !site.sweep_clear(&path.out, car)
             || path.out.occupied(grid, None)
         {
             return false;
         }
         actor.trans = path.out.pose(0);
-        actor.collider = Some(Transporter(grid.insert(
+        let collider = Transporter(grid.insert(
             actor.trans.pos.xy(),
             TransportState {
                 dir: actor.trans.dir.xy(),
@@ -1611,7 +1622,12 @@ impl BuildingParking {
                 group: TransportationGroup::Vehicles,
                 ..Default::default()
             },
-        )));
+        ));
+        grid.bind_collider(
+            collider,
+            crate::transportation::TraversalOwner::Vehicle(car),
+        );
+        actor.collider = Some(collider);
         actor.vehicle.state = VehicleState::Driving;
         actor.it = Itinerary::at_driveway(DrivewayPhase::Exiting);
         index_departure(&mut self.departing_lanes, id, &route);
@@ -1644,6 +1660,8 @@ impl BuildingParking {
 
     pub(crate) fn update(
         &mut self,
+        map: &Map,
+        admission: &crate::transportation::junction_admission::JunctionAdmission,
         world: &mut World,
         grid: &mut TransportGrid,
         mut recover: impl FnMut(VehicleID, Vec3),
@@ -1656,13 +1674,17 @@ impl BuildingParking {
                 }
                 return false;
             };
-            motion.tick += 1;
             let path = if motion.departure.is_some() {
                 site.layout.path(site.occupied[&motion.car]).out
             } else {
                 site.layout.path(site.held[&motion.car]).into
             };
-            actor.trans = path.pose(motion.tick);
+            let next = path.pose(motion.tick + 1);
+            if !admission.unreserved_vehicle_step_clear(map, actor.trans, next, CAR_RADIUS) {
+                return true;
+            }
+            motion.tick += 1;
+            actor.trans = next;
             if motion.tick < MOTION_TICKS {
                 sync_actor(grid, actor);
                 return true;

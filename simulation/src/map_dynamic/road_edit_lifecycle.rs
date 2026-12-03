@@ -7,7 +7,7 @@ use crate::map_dynamic::transit::{self, ScopedStops};
 use crate::transportation::{train::TrainReservations, TransportGrid, TraversalOwner, VehicleKind};
 use crate::world_command::Rejection;
 use crate::Simulation;
-use geom::{Segment3, Shape, Vec2, Vec3, AABB};
+use geom::{Intersect, Segment3, Shape, Vec2, Vec3, AABB};
 use ordered_float::OrderedFloat;
 use std::collections::BTreeSet;
 
@@ -431,6 +431,7 @@ pub(crate) struct LocalUseProof {
     pub(crate) areas: Vec<AABB>,
     pub(crate) covered_owners: BTreeSet<TraversalOwner>,
     edit_epoch: u64,
+    parked_claims: Vec<(crate::map::ParkingSpotID, Option<crate::VehicleID>)>,
 }
 
 impl LocalUseProof {
@@ -447,11 +448,12 @@ impl LocalUseProof {
         }
         let mut proof = Self::default();
         let mut paths = Vec::new();
-        let mut add_path = |path: &geom::PolyLine3, work: &mut usize| -> Result<(), Rejection> {
-            debit(work, path.len())?;
-            paths.extend(path.segments());
-            Ok(())
-        };
+        let mut add_path =
+            |path: &geom::PolyLine3, half_width: f32, work: &mut usize| -> Result<(), Rejection> {
+                debit(work, path.len())?;
+                paths.extend(path.segments().map(|segment| (segment, half_width)));
+                Ok(())
+            };
 
         for (&id, old) in &projection.before_lanes {
             debit(work, 1)?;
@@ -465,13 +467,13 @@ impl LocalUseProof {
                 proof.lanes.insert(id);
                 proof.traversals.insert(TraverseKind::Lane(id));
                 proof.roads.insert(old.parent);
-                add_path(&old.points, work)?;
+                add_path(&old.points, old.kind.width() * 0.5, work)?;
             }
         }
         for (&id, new) in &projection.lanes {
             debit(work, 1)?;
             if proof.lanes.contains(&id) || !projection.before_lanes.contains_key(&id) {
-                add_path(&new.points, work)?;
+                add_path(&new.points, new.kind.width() * 0.5, work)?;
             }
             proof.roads.insert(new.parent);
         }
@@ -492,7 +494,18 @@ impl LocalUseProof {
                     debit(work, 1 + turn.points.len())?;
                     if !same_path(turn, other) {
                         proof.traversals.insert(TraverseKind::Turn(turn.id));
-                        add_path(&turn.points, work)?;
+                        let lane = [turn.id.src, turn.id.dst]
+                            .into_iter()
+                            .filter_map(|lane| {
+                                projection
+                                    .lanes
+                                    .get(&lane)
+                                    .or_else(|| projection.before_lanes.get(&lane))
+                                    .or_else(|| map.get(lane))
+                            })
+                            .map(|lane| lane.kind.width() * 0.5)
+                            .fold(0.0, f32::max);
+                        add_path(&turn.points, lane, work)?;
                     }
                 }
             }
@@ -589,27 +602,72 @@ impl LocalUseProof {
             }
         }
 
-        // Query stored collider coordinates in both cold and warm grids. The
-        // spatial proof neither rebuilds the owner cache nor trusts its epoch.
-        let margin = VehicleKind::Bus.width() * 0.5 + 0.5;
+        for (&id, roads) in &projection.roads {
+            if roads[0]
+                .as_ref()
+                .zip(roads[1].as_ref())
+                .is_some_and(|(old, new)| {
+                    old.width == new.width
+                        && old
+                            .interfaced_points()
+                            .iter()
+                            .eq(new.interfaced_points().iter())
+                })
+            {
+                continue;
+            }
+            if projection.deck_support.contains_key(&id) {
+                for road in roads.iter().flatten() {
+                    add_path(road.interfaced_points(), road.width * 0.5, work)?;
+                }
+            }
+        }
+
+        let parking = sim.read::<crate::map_dynamic::parking::ParkingManagement>();
+        let mut parked = Vec::new();
+        for &road in &proof.roads {
+            debit(work, 1)?;
+            let Some(road) = map.get(road) else { continue };
+            for (lane, kind) in road.lanes_iter() {
+                debit(work, 1)?;
+                if kind != LaneKind::Parking {
+                    continue;
+                }
+                for spot in map.apron_spots(lane) {
+                    debit(work, 1)?;
+                    let owner = parking.vehicle_claimant(spot);
+                    proof.parked_claims.push((spot, owner));
+                    if let Some(vehicle) = owner.and_then(|owner| sim.world().vehicles.get(owner)) {
+                        if vehicle.collider.is_none() && vehicle.vehicle.state.is_parked() {
+                            let radius =
+                                crate::transportation::junction_admission::VEHICLE_BODY_RADIUS;
+                            let half = vehicle.vehicle.kind.width() * 0.5;
+                            let pos = vehicle.trans.pos;
+                            let extent = vehicle.trans.dir * (half - radius);
+                            parked.push((Segment3::new(pos - extent, pos + extent), radius));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Test the body capsule on the same deck. The XY query includes the
+        // longest body and visits only cells intersecting each changed envelope.
+        let margin = VehicleKind::Bus.width() * 0.5;
         let cells = grid.storage();
-        for path in paths {
-            let area = path.flatten().bbox().expand(margin);
-            let (left, bottom) = cells.cell_id(area.ll);
-            let (right, top) = cells.cell_id(area.ur);
+        let mut occupied = |area: AABB, overlaps: &dyn Fn(Segment3, f32) -> bool| {
+            let query = area.expand(margin);
+            let (left, bottom) = cells.cell_id(query.ll);
+            let (right, top) = cells.cell_id(query.ur);
             let width = left.abs_diff(right) as usize + 1;
             let height = bottom.abs_diff(top) as usize + 1;
             debit(work, width.saturating_mul(height))?;
-            let mut candidates = BTreeSet::new();
-            for (handle, _) in grid.query(area.ll, area.ur) {
+            for (handle, _) in grid.query(query.ll, query.ur) {
                 debit(work, 1)?;
-                candidates.insert(handle);
-            }
-            for handle in candidates {
                 let Some((pos, body)) = grid.get(handle) else {
                     continue;
                 };
-                if !area.contains(pos) {
+                if !query.contains(pos) {
                     continue;
                 }
                 let radius = body.radius.min(1.0);
@@ -621,16 +679,57 @@ impl LocalUseProof {
                     (pos - half_axis).z(body.height),
                     (pos + half_axis).z(body.height),
                 );
-                if segments_close(path, axis, (radius + 0.5).powi(2)) {
+                if overlaps(axis, radius) {
                     return Err(Rejection::BusyConflict);
                 }
+            }
+            for &(axis, radius) in &parked {
+                debit(work, 1)?;
+                if overlaps(axis, radius) {
+                    return Err(Rejection::BusyConflict);
+                }
+            }
+            Ok(())
+        };
+        for (path, half_width) in paths {
+            let area = path.flatten().bbox().expand(half_width);
+            occupied(area, &|axis, radius| {
+                // Add width horizontally only, so an overpass stays independent.
+                let min_z = path.src.z.min(path.dst.z);
+                let max_z = path.src.z.max(path.dst.z);
+                axis.src.z >= min_z - 1.0
+                    && axis.src.z <= max_z + 1.0
+                    && segments_close(
+                        Segment3::new(path.src.xy().z(0.0), path.dst.xy().z(0.0)),
+                        Segment3::new(axis.src.xy().z(0.0), axis.dst.xy().z(0.0)),
+                        (half_width + radius).powi(2),
+                    )
+            })?;
+        }
+        for (&id, sides) in &projection.support {
+            if sides[0] == sides[1] {
+                continue;
+            }
+            for (bounds, joint) in sides.iter().zip(&projection.junctions[&id]) {
+                let (Some(bounds), Some(joint)) = (bounds, joint) else {
+                    continue;
+                };
+                occupied(*bounds, &|axis, radius| {
+                    (axis.src.z - joint.pos.z).abs() <= 1.0
+                        && bounds.expand(radius).intersects(&axis.flatten().bbox())
+                })?;
             }
         }
         Ok(proof)
     }
 
     pub(crate) fn matches(&self, sim: &Simulation) -> bool {
+        let parking = sim.read::<crate::map_dynamic::parking::ParkingManagement>();
         self.edit_epoch == sim.read::<TransportGrid>().edit_epoch()
+            && self
+                .parked_claims
+                .iter()
+                .all(|&(spot, owner)| parking.vehicle_claimant(spot) == owner)
     }
 }
 
@@ -707,9 +806,6 @@ impl PreparedAccessEffects {
         let (new_walking, new_driving) = projected.directed_route_revision();
         let walking_changed = old_walking != new_walking;
         let driving_changed = walking_changed || old_driving != new_driving;
-        if driving_changed && !crate::economy::cargo::scoped_route_revision_available(sim) {
-            return Err(Rejection::RoadWorkLimit);
-        }
         Ok(Self {
             before: StaticEditRevision::new(map),
             edit_epoch: proof.edit_epoch,
@@ -724,6 +820,11 @@ impl PreparedAccessEffects {
     pub(crate) fn matches(&self, sim: &Simulation, before: &Map) -> bool {
         self.before == StaticEditRevision::new(before)
             && self.edit_epoch == sim.read::<TransportGrid>().edit_epoch()
+            && self.aprons.matches(sim)
+            && self.stops.matches(sim)
+            && self
+                .bays
+                .matches(&sim.read::<crate::map_dynamic::parking::ParkingManagement>())
     }
 
     pub(crate) fn apply(self, sim: &mut Simulation) -> CoveredAccessRevisions {

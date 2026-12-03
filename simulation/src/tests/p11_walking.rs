@@ -1209,12 +1209,19 @@ fn p11_walking_round_two_apply_only_visits_local_departures_and_waits() {
             let map = sim.resources.read::<crate::map::Map>();
             let properties = &mut traffic.properties;
             assert!(properties.hold(site, slot, crate::HumanID::default(), car));
-            assert!(properties.start_arrival(&map, &mut grid, car, &mut sim.world.vehicles[car]));
+            let admission = sim.resources.read::<JunctionAdmission>();
+            assert!(properties.start_arrival(
+                &map,
+                &admission,
+                &mut grid,
+                car,
+                &mut sim.world.vehicles[car]
+            ));
             for _ in 0..400 {
                 if properties.parked_at(car).is_some() {
                     break;
                 }
-                properties.update(&mut sim.world, &mut grid, |_, _| {});
+                properties.update(&map, &admission, &mut sim.world, &mut grid, |_, _| {});
             }
             let from = properties.stored_access(car).unwrap();
             let to = DirectedEndpoint {
@@ -1235,6 +1242,8 @@ fn p11_walking_round_two_apply_only_visits_local_departures_and_waits() {
             grid.maintain_deterministic();
             for (car, route) in departures {
                 assert!(traffic.properties.start_departure(
+                    &sim.resources.read::<crate::map::Map>(),
+                    &sim.resources.read::<JunctionAdmission>(),
                     &mut grid,
                     car,
                     &mut sim.world.vehicles[car],

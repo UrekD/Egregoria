@@ -1005,14 +1005,21 @@ pub fn vehicle_decision_system(world: &mut World, resources: &mut Resources) {
         &admission,
         crate::map_dynamic::transit::elapsed_ticks(resources).0,
     );
-    drop(admission);
     let roundabouts = RoundaboutAreas::new(map);
     for (id, entity) in world.vehicles.iter_mut() {
         let Some(collider) = entity.collider else {
             continue;
         };
         if (sweeps || map.has_mini_roundabouts())
-            && !parking_step_clear(&fleet, map, id, entity, 0.0, timing.then_some(&mut elapsed))
+            && !parking_step_clear(
+                &fleet,
+                &admission,
+                map,
+                id,
+                entity,
+                0.0,
+                timing.then_some(&mut elapsed),
+            )
         {
             entity.speed.0 = 0.0;
             continue;
@@ -1052,6 +1059,9 @@ pub fn vehicle_decision_system(world: &mut World, resources: &mut Resources) {
             );
             None
         };
+        if admission.mini_vehicle_speed_protected(id) {
+            entity.speed.0 = entity.speed.0.min(crate::map::MINI_SPEED_MPS);
+        }
         if matches!(area, RoundaboutArea::Ring(_)) {
             let deceleration = entity.vehicle.kind.deceleration();
             if let Some((cap, blocker)) = merge_limits.entry_cap(id, deceleration) {
@@ -1170,6 +1180,7 @@ pub fn vehicle_state_update_system(world: &mut World, resources: &mut Resources)
     let buffer = &*resources.read::<ParCommandBuffer<VehicleEnt>>();
     let map = &*resources.read::<Map>();
     let fleet = resources.read::<FireFleet>();
+    let admission = resources.read::<junction_admission::JunctionAdmission>();
     let sweeps = fleet.has_sweeps();
     let timing = sweeps && resources.read::<FireWorkTiming>().enabled;
     let mut elapsed = Duration::ZERO;
@@ -1229,6 +1240,7 @@ pub fn vehicle_state_update_system(world: &mut World, resources: &mut Resources)
             && was_parking
             && !parking_step_clear(
                 &fleet,
+                &admission,
                 map,
                 ent,
                 v,
@@ -1258,6 +1270,7 @@ pub fn vehicle_state_update_system(world: &mut World, resources: &mut Resources)
 
 fn parking_step_clear(
     fleet: &FireFleet,
+    admission: &junction_admission::JunctionAdmission,
     map: &Map,
     id: VehicleID,
     entity: &VehicleEnt,
@@ -1270,16 +1283,25 @@ fn parking_step_clear(
     let start = elapsed.as_ref().map(|_| Instant::now());
     let progress = *progress + advance;
     let next = if progress >= 1.0 {
-        spot.get(&map.parking).map_or(spline.to, |spot| spot.trans.pos)
+        spot.get(&map.parking)
+            .map_or(Transform::new_dir(spline.to, entity.trans.dir), |spot| {
+                spot.trans
+            })
     } else {
-        spline.get(progress)
+        Transform::new_dir(
+            spline.get(progress),
+            spline
+                .derivative(progress)
+                .try_normalize()
+                .unwrap_or(entity.trans.dir),
+        )
     };
     let half = entity.vehicle.kind.width() * 0.5;
-    let clear = junction_admission::mini_unreserved_step_clear(map, entity.trans.pos, next, half)
+    let clear = admission.unreserved_vehicle_step_clear(map, entity.trans, next, half)
         && fleet.sweep_allows(
             junction_admission::EntryOwner::Vehicle(id),
             entity.trans.pos,
-            next,
+            next.pos,
             half,
         );
     if let Some((elapsed, start)) = elapsed.zip(start) {

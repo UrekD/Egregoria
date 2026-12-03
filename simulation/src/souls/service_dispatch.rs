@@ -1289,7 +1289,9 @@ fn walk_to_pocket(sim: &mut Simulation, id: HumanID, apron: &FireApronPreview, s
         if matches!(human.location, Location::Building(_)) {
             human.location = Location::Outside;
             human.trans.pos = apron.door;
-            human.collider = Some(put_pedestrian_in_transport_grid(&mut grid, apron.door));
+            let collider = put_pedestrian_in_transport_grid(&mut grid, apron.door);
+            grid.bind_collider(collider, crate::transportation::TraversalOwner::Human(id));
+            human.collider = Some(collider);
         }
         human.it = Itinerary::simple(vec![position]);
     });
@@ -1313,7 +1315,9 @@ fn exit_truck(sim: &mut Simulation, id: HumanID, apron: &FireApronPreview, seat:
     sim.world.edit_human(id, |human| {
         human.trans.pos = position;
         human.location = Location::Outside;
-        human.collider = Some(put_pedestrian_in_transport_grid(&mut grid, position));
+        let collider = put_pedestrian_in_transport_grid(&mut grid, position);
+        grid.bind_collider(collider, crate::transportation::TraversalOwner::Human(id));
+        human.collider = Some(collider);
         human.it = Itinerary::simple(vec![apron.door]);
     });
 }
@@ -1329,6 +1333,10 @@ fn start_sweep(sim: &mut Simulation, truck: VehicleID, path: &[Vec3]) {
         .unwrap()
         .1
         .height = vehicle.trans.pos.z;
+    sim.write::<TransportGrid>().bind_collider(
+        collider,
+        crate::transportation::TraversalOwner::Vehicle(truck),
+    );
     let vehicle = &mut sim.world.vehicles[truck];
     vehicle.collider = Some(collider);
     vehicle.vehicle.state = VehicleState::Driving;
@@ -1404,8 +1412,20 @@ fn claim_sweep(
         return false;
     }
     *checks_left -= 1;
+    let mini_clear = {
+        let map = sim.map();
+        let admission = sim.read::<crate::transportation::junction_admission::JunctionAdmission>();
+        path.windows(2).all(|pair| {
+            admission.unreserved_placement_clear(
+                &map,
+                pair[0],
+                pair[1],
+                VehicleKind::Truck.width() * 0.5,
+            )
+        })
+    };
     let claim = SweepClaim::new(path, pocket);
-    if sweep_clear(sim, truck, &claim, trip.crew) {
+    if mini_clear && sweep_clear(sim, truck, &claim, trip.crew) {
         sim.write::<FireFleet>().sweeps.insert(truck, claim);
         true
     } else {
@@ -2208,13 +2228,40 @@ mod tests {
     }
 }
 
-pub(crate) struct ScopedAprons(
-    Vec<(
+pub(crate) struct ScopedAprons {
+    before: Vec<(BuildingID, Option<(FireApronPreview, bool)>)>,
+    patches: Vec<(
         BuildingID,
         crate::souls::service_access::DirectedLaneAnchor,
         crate::souls::service_access::DirectedLaneAnchor,
     )>,
-);
+}
+
+impl ScopedAprons {
+    pub(crate) fn matches(&self, sim: &Simulation) -> bool {
+        let fleet = sim.read::<FireFleet>();
+        self.before
+            .iter()
+            .all(|(id, before)| match (fleet.stations.get(id), before) {
+                (None, None) => true,
+                (Some(station), Some((old, busy))) => {
+                    let apron = &station.apron;
+                    station.trip.is_some() == *busy
+                        && apron.road == old.road
+                        && apron.arrival == old.arrival
+                        && apron.departure == old.departure
+                        && apron.bay == old.bay
+                        && apron.pocket == old.pocket
+                        && apron.door == old.door
+                        && apron.envelope.corners == old.envelope.corners
+                        && apron.parking_displacements == old.parking_displacements
+                        && apron.arrival_sweep == old.arrival_sweep
+                        && apron.departure_sweep == old.departure_sweep
+                }
+                _ => false,
+            })
+    }
+}
 
 pub(crate) fn prepare_scoped_aprons(
     sim: &Simulation,
@@ -2228,9 +2275,6 @@ pub(crate) fn prepare_scoped_aprons(
         crate::map::spend_water_work(work, amount).map_err(|_| Rejection::RoadWorkLimit)
     };
     let fleet = sim.read::<FireFleet>();
-    if fleet.stations.is_empty() {
-        return Ok(ScopedAprons(Vec::new()));
-    }
     let mut ids = sites.clone();
     for road in roads {
         charge(work, 1)?;
@@ -2240,12 +2284,16 @@ pub(crate) fn prepare_scoped_aprons(
         }
     }
     let mut patches = Vec::new();
+    let mut preconditions = Vec::new();
     for id in ids {
         charge(work, 1)?;
         let Some(station) = fleet.stations.get(&id) else {
+            preconditions.push((id, None));
             continue;
         };
         let apron = &station.apron;
+        charge(work, apron.parking_displacements.len())?;
+        preconditions.push((id, Some((apron.clone(), station.trip.is_some()))));
         let blocked = Rejection::BusyConflict;
         let site = projected.get(id).ok_or(blocked)?;
         let road = site
@@ -2319,10 +2367,13 @@ pub(crate) fn prepare_scoped_aprons(
             patches.push((id, arrival, departure));
         }
     }
-    Ok(ScopedAprons(patches))
+    Ok(ScopedAprons {
+        before: preconditions,
+        patches,
+    })
 }
 
-pub(crate) fn apply_scoped_aprons(sim: &Simulation, ScopedAprons(patches): ScopedAprons) {
+pub(crate) fn apply_scoped_aprons(sim: &Simulation, ScopedAprons { patches, .. }: ScopedAprons) {
     let mut fleet = sim.write::<FireFleet>();
     for (site, arrival, departure) in patches {
         fleet.track_construction_apron(site);

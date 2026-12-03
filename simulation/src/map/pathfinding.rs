@@ -524,6 +524,7 @@ pub(super) fn search_driving(
 
 /// The same directed successor and cost rules as ordinary routing, with an
 /// owned frontier so passenger work can yield between graph expansions.
+#[derive(Clone)]
 pub(crate) struct RouteSearch {
     kind: PathKind,
     start: Traversable,
@@ -542,6 +543,7 @@ const MAX_SEARCH_DEBT: usize = 4_096;
 /// What a saved search may still owe: a replayed one owes all its units at once.
 const MAX_SAVED_DEBT: usize = MAX_SOLVED_UNITS;
 
+#[derive(Clone)]
 struct SearchCandidate {
     step: Traversable,
     cost: OrderedFloat<f32>,
@@ -692,6 +694,15 @@ impl RouteSearch {
         map: &Map,
         remaining: &mut usize,
     ) -> std::task::Poll<Option<Vec<Traversable>>> {
+        self.advance_goal(map, remaining)
+            .map(|goal| goal.and_then(|step| self.finish(map, step)))
+    }
+
+    pub(crate) fn advance_goal(
+        &mut self,
+        map: &Map,
+        remaining: &mut usize,
+    ) -> std::task::Poll<Option<Traversable>> {
         use std::task::Poll;
 
         loop {
@@ -712,7 +723,7 @@ impl RouteSearch {
             *remaining -= 1;
             let SearchCandidate { step, cost, .. } = self.open.pop().unwrap();
             if step.kind == TraverseKind::Lane(self.end) {
-                return Poll::Ready(self.finish(map, step));
+                return Poll::Ready(Some(step));
             }
             if cost.0 > self.visits[&walk_state(step)].0 {
                 continue;
@@ -773,6 +784,10 @@ impl RouteSearch {
             cost: OrderedFloat(cost),
             estimate: OrderedFloat(cost + estimate),
         });
+    }
+
+    pub(crate) fn predecessor(&self, step: Traversable) -> Option<Traversable> {
+        self.visits.get(&walk_state(step))?.1
     }
 
     fn finish(&self, map: &Map, mut step: Traversable) -> Option<Vec<Traversable>> {
@@ -1121,8 +1136,40 @@ impl Map {
             .get_or_init(|| super::reachability::DrivingReachability::build(self))
     }
 
+    #[cfg(test)]
+    pub(crate) fn driving_reachability_cached(&self) -> bool {
+        self.driving_reachability.get().is_some()
+    }
+
     pub(crate) fn can_drive_between(&self, start: LaneID, end: LaneID) -> bool {
         self.driving_reachability().can_reach(start, end)
+    }
+
+    pub(crate) fn can_drive_between_with_work(
+        &self,
+        start: LaneID,
+        end: LaneID,
+        work: &mut usize,
+    ) -> Result<bool, super::ConnectionError> {
+        use std::collections::{BTreeSet, VecDeque};
+
+        let mut seen = BTreeSet::from([start]);
+        let mut pending = VecDeque::from([start]);
+        while let Some(lane) = pending.pop_front() {
+            super::spend_water_work(work, 1)?;
+            if lane == end {
+                return Ok(true);
+            }
+            if let Some(joint) = self.get(lane).and_then(|lane| self.get(lane.dst)) {
+                super::spend_water_work(work, joint.turns().len())?;
+                for next in lane_turn_successors(self, lane) {
+                    if seen.insert(next) {
+                        pending.push_back(next);
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Labels the driving component of a lane. Lanes with the same label reach

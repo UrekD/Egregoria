@@ -107,6 +107,10 @@ pub struct TransportGrid {
     #[serde(skip)]
     mini_activity: MiniActivity,
     #[serde(skip)]
+    mini_relocations: BTreeSet<GridHandle>,
+    #[serde(skip)]
+    unbound_colliders: BTreeSet<GridHandle>,
+    #[serde(skip)]
     remaining_routes: RemainingItineraries,
     #[serde(skip)]
     edit_epoch: u64,
@@ -136,6 +140,12 @@ impl<I> Default for ActiveColliders<I> {
 }
 
 impl<I: Copy> ActiveColliders<I> {
+    fn bind(&mut self, owner: I, collider: Transporter) {
+        if self.by_handle.insert(collider.0, owner).is_none() {
+            self.entries.push((owner, collider));
+        }
+    }
+
     fn refresh_from(&mut self, entries: impl Iterator<Item = (I, Transporter)>) {
         if std::mem::take(&mut self.refresh) {
             self.entries.clear();
@@ -170,6 +180,8 @@ impl Clone for TransportGrid {
                 .map(|_| TraversalUsers::default()),
             explicit_traversal_watch: self.explicit_traversal_watch,
             mini_activity: MiniActivity::default(),
+            mini_relocations: BTreeSet::new(),
+            unbound_colliders: BTreeSet::new(),
             remaining_routes: self.remaining_routes.clone(),
             edit_epoch: self.edit_epoch,
             pending_positions: self.pending_positions,
@@ -186,6 +198,8 @@ impl TransportGrid {
             traversal_users: None,
             explicit_traversal_watch: false,
             mini_activity: MiniActivity::default(),
+            mini_relocations: BTreeSet::new(),
+            unbound_colliders: BTreeSet::new(),
             remaining_routes: RemainingItineraries::default(),
             edit_epoch: 0,
             pending_positions: false,
@@ -194,21 +208,43 @@ impl TransportGrid {
 
     pub fn insert(&mut self, pos: Vec2, state: TransportState) -> GridHandle {
         self.edit_epoch = self.edit_epoch.wrapping_add(1);
-        match state.group {
-            TransportationGroup::Pedestrians => self.humans.refresh = true,
-            TransportationGroup::Vehicles => self.vehicles.refresh = true,
-            TransportationGroup::Unknown => {
-                self.humans.refresh = true;
-                self.vehicles.refresh = true;
+        let handle = self.grid.insert(pos, state);
+        if self.mini_activity.revision.is_some() {
+            self.unbound_colliders.insert(handle);
+            self.mini_relocations.insert(handle);
+        } else {
+            // Keep the ordinary controller's synchronization order for stock maps.
+            match state.group {
+                TransportationGroup::Pedestrians => self.humans.refresh = true,
+                TransportationGroup::Vehicles => self.vehicles.refresh = true,
+                TransportationGroup::Unknown => {
+                    self.humans.refresh = true;
+                    self.vehicles.refresh = true;
+                }
             }
         }
-        self.grid.insert(pos, state)
+        handle
     }
 
     pub fn set_position(&mut self, handle: GridHandle, pos: Vec2) {
         self.edit_epoch = self.edit_epoch.wrapping_add(1);
         self.pending_positions = true;
         self.grid.set_position(handle, pos);
+        if self.mini_activity.revision.is_some() {
+            self.mini_relocations.insert(handle);
+        }
+    }
+
+    pub(crate) fn bind_collider(&mut self, collider: Transporter, owner: TraversalOwner) {
+        if self.mini_activity.revision.is_none() {
+            return;
+        }
+        self.unbound_colliders.remove(&collider.0);
+        match owner {
+            TraversalOwner::Human(id) => self.humans.bind(id, collider),
+            TraversalOwner::Vehicle(id) => self.vehicles.bind(id, collider),
+            TraversalOwner::Train(_) => unreachable!("trains do not use road colliders"),
+        }
     }
 
     pub fn get_mut(&mut self, handle: GridHandle) -> Option<(Vec2, &mut TransportState)> {
@@ -238,6 +274,8 @@ impl TransportGrid {
             .map(|_| TraversalUsers::default());
         self.pending_positions = false;
         self.mini_activity = MiniActivity::default();
+        self.mini_relocations.clear();
+        self.unbound_colliders.clear();
         self.remaining_routes = RemainingItineraries::default();
         self.grid.clear()
     }
@@ -258,6 +296,8 @@ impl TransportGrid {
         self.edit_epoch = self.edit_epoch.wrapping_add(1);
         self.humans.by_handle.remove(&handle);
         self.vehicles.by_handle.remove(&handle);
+        self.mini_relocations.remove(&handle);
+        self.unbound_colliders.remove(&handle);
     }
 
     /// Looks up a generation-bearing handle at the last collider synchronization.
@@ -266,38 +306,36 @@ impl TransportGrid {
             return ColliderOwnerLookup::Missing;
         };
         let owner = match state.group {
-            TransportationGroup::Vehicles => {
-                if self.vehicles.refresh {
-                    return ColliderOwnerLookup::Deferred;
-                }
-                self.vehicles
-                    .by_handle
-                    .get(&collider)
-                    .copied()
-                    .filter(|&id| {
-                        world
-                            .vehicles
-                            .get(id)
-                            .is_some_and(|v| v.collider == Some(Transporter(collider)))
-                    })
-                    .map(TraversalOwner::Vehicle)
+            TransportationGroup::Vehicles if self.mini_activity.revision.is_none() && self.vehicles.refresh => {
+                return ColliderOwnerLookup::Deferred;
             }
-            TransportationGroup::Pedestrians => {
-                if self.humans.refresh {
-                    return ColliderOwnerLookup::Deferred;
-                }
-                self.humans
-                    .by_handle
-                    .get(&collider)
-                    .copied()
-                    .filter(|&id| {
-                        world
-                            .humans
-                            .get(id)
-                            .is_some_and(|h| h.collider == Some(Transporter(collider)))
-                    })
-                    .map(TraversalOwner::Human)
+            TransportationGroup::Pedestrians if self.mini_activity.revision.is_none() && self.humans.refresh => {
+                return ColliderOwnerLookup::Deferred;
             }
+            TransportationGroup::Vehicles => self
+                .vehicles
+                .by_handle
+                .get(&collider)
+                .copied()
+                .filter(|&id| {
+                    world
+                        .vehicles
+                        .get(id)
+                        .is_some_and(|v| v.collider == Some(Transporter(collider)))
+                })
+                .map(TraversalOwner::Vehicle),
+            TransportationGroup::Pedestrians => self
+                .humans
+                .by_handle
+                .get(&collider)
+                .copied()
+                .filter(|&id| {
+                    world
+                        .humans
+                        .get(id)
+                        .is_some_and(|h| h.collider == Some(Transporter(collider)))
+                })
+                .map(TraversalOwner::Human),
             TransportationGroup::Unknown => return ColliderOwnerLookup::Missing,
         };
         owner.map_or(ColliderOwnerLookup::Deferred, ColliderOwnerLookup::Owned)
@@ -362,11 +400,14 @@ impl TransportGrid {
     }
 
     pub(crate) fn has_current_collider_index(&self) -> bool {
-        !self.pending_positions && !self.humans.refresh && !self.vehicles.refresh
+        !self.pending_positions
+            && !self.humans.refresh
+            && !self.vehicles.refresh
+            && self.unbound_colliders.is_empty()
     }
 
     pub(crate) fn refresh_admission_colliders(&mut self, world: &World) {
-        if self.humans.refresh || self.vehicles.refresh || self.pending_positions {
+        if !self.has_current_collider_index() {
             self.synchronize_owners(world, None);
             self.maintain_deterministic();
         }
@@ -424,18 +465,37 @@ impl TransportGrid {
     }
 
     pub(crate) fn refresh_mini_colliders(&mut self, map: &Map, world: &World) {
-        if map.has_mini_roundabouts()
-            && (!self.has_current_collider_index()
-                || self.mini_activity.revision != Some(traversal_map_revision(map)))
-        {
+        if !map.has_mini_roundabouts() {
+            self.refresh_admission_colliders(world);
+            return;
+        }
+        if self.mini_activity.revision != Some(traversal_map_revision(map)) {
             self.synchronize_owners(world, Some(map));
             self.maintain_deterministic();
-        } else {
+            return;
+        }
+        if self.pending_positions || !self.mini_relocations.is_empty() {
+            self.maintain_deterministic();
+            for handle in std::mem::take(&mut self.mini_relocations) {
+                if let Some((pos, _)) = self.grid.get(handle) {
+                    self.mini_activity.observe(map, pos);
+                }
+            }
+        }
+        // Standard junctions still use their original owner synchronization.
+        if map.configured_junctions().next().is_some() {
             self.refresh_admission_colliders(world);
         }
     }
 
     fn synchronize_owners(&mut self, world: &World, map: Option<&Map>) {
+        if !self.unbound_colliders.is_empty() {
+            // Callers that only know the collider handle can leave owner binding
+            // to the next normal synchronization.
+            self.humans.refresh = true;
+            self.vehicles.refresh = true;
+            self.unbound_colliders.clear();
+        }
         let Self {
             grid,
             humans,
@@ -458,7 +518,9 @@ impl TransportGrid {
         );
 
         let mini_map = map.filter(|map| map.has_mini_roundabouts());
-        mini_activity.begin(mini_map);
+        if map.is_some() {
+            mini_activity.begin(mini_map);
+        }
         // Cell maintenance sorts relocations by handle independently of the owner index.
         vehicles.entries.retain(|&(id, coll)| {
             let Some(v) = world.vehicles.get(id).filter(|v| v.collider == Some(coll)) else {
@@ -489,7 +551,10 @@ impl TransportGrid {
             }
             true
         });
-        mini_activity.finish();
+        if map.is_some() {
+            mini_activity.finish();
+            self.mini_relocations.clear();
+        }
     }
 }
 

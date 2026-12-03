@@ -1047,7 +1047,13 @@ impl Itinerary {
                                 {
                                     return position;
                                 }
-                                if !segment_clear(self, &mut None, position, next) {
+                                if !admission.mini_step_clear(
+                                    map,
+                                    self.get_travers(),
+                                    position,
+                                    next,
+                                ) || !segment_clear(self, &mut None, position, next)
+                                {
                                     return position;
                                 }
                                 self.observe_road_entry(position, next, map, &mut on_road_entry);
@@ -2252,6 +2258,7 @@ struct MovementAdmission<'a> {
     frame: &'a mut JunctionFrame,
     state: &'a mut JunctionAdmission,
     user: MovingOwner,
+    speed: f32,
     hold: Option<HoldReason>,
     observe_discharge: bool,
     discharged: Option<crate::map::TurnID>,
@@ -2267,7 +2274,7 @@ impl MovementAdmission<'_> {
     ) -> bool {
         let clear = self
             .frame
-            .mini_step_clear(map, self.state, self.user, traversal, from, to);
+            .mini_step_clear(map, self.state, self.user, self.speed, traversal, from, to);
         if !clear {
             self.hold = Some(HoldReason::Conflict);
         }
@@ -2355,7 +2362,8 @@ fn update_itineraries<const DRIVEWAYS: bool>(
     };
 
     let mut freight = resources.write::<crate::economy::cargo::FreightTrace>();
-    let mut update = |it: &mut Itinerary,
+    let mut update = |junction_state: &mut JunctionAdmission,
+                      it: &mut Itinerary,
                       pos: &mut Vec3,
                       speed: f32,
                       kind: Option<RoadUserKind>,
@@ -2383,8 +2391,9 @@ fn update_itineraries<const DRIVEWAYS: bool>(
         });
         let mut admission = user.map(|user| MovementAdmission {
             frame: &mut junction_frame,
-            state: &mut junction_state,
+            state: junction_state,
             user,
+            speed,
             hold: None,
             observe_discharge: observing && matches!(user.owner, EntryOwner::Vehicle(_)),
             discharged: None,
@@ -2469,6 +2478,7 @@ fn update_itineraries<const DRIVEWAYS: bool>(
         let speed = human.speed.0;
         let (itinerary, pos) = human.itinerary_mut();
         let (held, _, _) = update(
+            &mut junction_state,
             itinerary,
             pos,
             speed,
@@ -2504,7 +2514,7 @@ fn update_itineraries<const DRIVEWAYS: bool>(
                         return;
                     }
                 }
-                if !crate::transportation::mini_pedestrian_release_clear(map, human.trans.pos) {
+                if !junction_state.pedestrian_release_clear(map, human.trans.pos) {
                     human.speed.0 = 0.0;
                     return;
                 }
@@ -2519,6 +2529,7 @@ fn update_itineraries<const DRIVEWAYS: bool>(
                 let mut grid = resources.write::<TransportGrid>();
                 let collider = put_pedestrian_in_transport_grid(&mut grid, pos);
                 grid.get_mut(collider.0).unwrap().1.height = pos.z;
+                grid.bind_collider(collider, TraversalOwner::Human(id));
                 human.collider = Some(collider);
             }
             _ => {}
@@ -2537,8 +2548,11 @@ fn update_itineraries<const DRIVEWAYS: bool>(
             VehicleKind::Truck => RoadUserKind::Truck,
             VehicleKind::Bus => RoadUserKind::Bus,
         };
-        let before = observing.then(|| vehicle.it.get_travers().copied()).flatten();
+        let before = observing
+            .then(|| vehicle.it.get_travers().copied())
+            .flatten();
         let (held, discharged, observed_hold) = update(
+            &mut junction_state,
             &mut vehicle.it,
             &mut vehicle.trans.pos,
             vehicle.speed.0,

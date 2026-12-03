@@ -5763,6 +5763,7 @@ fn p11_mini_movement_admits_disjoint_sweeps_and_orders_a_shared_exit() {
             (first, second)
         };
 
+        let mut cars = Vec::new();
         for turn in [first, second] {
             let id = staged_vehicle(&mut ctx.g, VehicleKind::Car, turn.src, turn.dst, 8.0);
             let (pos, heading) = {
@@ -5773,10 +5774,21 @@ fn p11_mini_movement_admits_disjoint_sweeps_and_orders_a_shared_exit() {
             };
             let vehicle = &mut ctx.g.world.vehicles[id];
             vehicle.trans = Transform::new_dir(pos, heading);
-            vehicle.speed.0 = 2.0;
+            vehicle.speed.0 = 0.0;
+            cars.push(id);
         }
         let tick = ctx.g.get_tick();
         update_at(&mut ctx.g, tick + 1);
+        assert_eq!(
+            ctx.g
+                .read::<JunctionAdmission>()
+                .junction_crossing_count(junction),
+            0
+        );
+        for id in cars {
+            ctx.g.world.vehicles[id].speed.0 = 2.0;
+        }
+        update_at(&mut ctx.g, tick + 2);
         let admission = ctx.g.read::<JunctionAdmission>();
         if shared_exit {
             assert_eq!(admission.junction_crossing_count(junction), 1);
@@ -5785,4 +5797,203 @@ fn p11_mini_movement_admits_disjoint_sweeps_and_orders_a_shared_exit() {
             assert!(admission.crossing_turn(second));
         }
     }
+}
+
+#[test]
+fn p11_mini_movement_reopens_a_held_crosswalk_recovery() {
+    use crate::map::MAX_WATER_BATCH_WORK;
+    use crate::transportation::{TransportState, TransportationGroup};
+    use common::saveload::{Bincode, Encoder};
+
+    let mut ctx = TestCtx::new();
+    let junction = crate::tests::p11_mini_movement::mini(&ctx);
+    let house = ctx.build_house_near(geom::vec2(330.0, 260.0));
+    let (crossing, middle, blocker) = {
+        let map = ctx.g.map();
+        let crosswalk = map.get(junction).unwrap().crosswalks().next().unwrap();
+        let length = crosswalk.points.length();
+        (
+            crosswalk.id,
+            crosswalk.points.point_along(length * 0.45),
+            crosswalk.points.point_along(length * 0.75),
+        )
+    };
+    let walker = roundabout_hotfix_walker(&mut ctx.g, house, middle, Itinerary::NONE);
+    let block = ctx.g.write::<TransportGrid>().insert(
+        blocker.xy(),
+        TransportState {
+            height: blocker.z,
+            radius: 0.3,
+            group: TransportationGroup::Pedestrians,
+            ..Default::default()
+        },
+    );
+    let mut schedule = roundabout_hotfix_movement_only();
+    ctx.g.tick(&mut schedule, []);
+    let actor = &ctx.g.world.humans[walker];
+    assert!(actor.it.is_pedestrian_egress());
+    assert_eq!(actor.trans.pos, middle);
+    assert!(!ctx.g.read::<JunctionAdmission>().crossing_turn(crossing));
+
+    let mut work = MAX_WATER_BATCH_WORK;
+    let records = ctx
+        .g
+        .read::<JunctionAdmission>()
+        .mini_continuations(&ctx.g.map(), ctx.g.world(), &mut work)
+        .unwrap();
+    let geom = ctx
+        .g
+        .map()
+        .mini_geometry_record(junction, &mut work)
+        .unwrap();
+    let mut loaded: Simulation = Bincode::decode(&Bincode::encode(&ctx.g).unwrap()).unwrap();
+    loaded
+        .map_mut()
+        .restore_mini_geometry(geom, &mut work)
+        .unwrap();
+    loaded
+        .write::<JunctionAdmission>()
+        .restore_mini_continuations(
+            &loaded.map(),
+            loaded.world(),
+            &loaded.read::<TransportGrid>(),
+            crate::map_dynamic::transit::simulation_elapsed_ticks(&loaded).0,
+            &records,
+            &mut work,
+        )
+        .unwrap();
+    assert!(!loaded.read::<JunctionAdmission>().crossing_turn(crossing));
+    for sim in [&ctx.g, &loaded] {
+        sim.write::<TransportGrid>().remove_maintain(block);
+    }
+    let mut reopened_schedule = roundabout_hotfix_movement_only();
+    for _ in 0..800 {
+        ctx.g.tick(&mut schedule, []);
+        loaded.tick(&mut reopened_schedule, []);
+        let a = &ctx.g.world.humans[walker];
+        let b = &loaded.world.humans[walker];
+        assert_eq!(a.trans, b.trans);
+        if a.collider.is_none() {
+            return;
+        }
+    }
+    panic!("reopened walker did not reach the curb");
+}
+
+#[test]
+fn p11_mini_movement_progresses_past_a_crowded_remote_cell() {
+    use crate::transportation::{TransportState, TransportationGroup};
+
+    for crowd_first in [true, false] {
+        let mut ctx = TestCtx::new();
+        let junction = crate::tests::p11_mini_movement::mini(&ctx);
+        let (turn, crowd) = {
+            let map = ctx.g.map();
+            let joint = map.get(junction).unwrap();
+            let turn = joint
+                .turns()
+                .filter(|turn| turn.kind == TurnKind::Driving)
+                .min_by_key(|turn| ordered_float::OrderedFloat(turn.points.length()))
+                .unwrap();
+            (turn.id, map.mini_runtime_bounds(junction).unwrap().ll)
+        };
+        let add_crowd = |sim: &Simulation| {
+            let mut grid = sim.write::<TransportGrid>();
+            for _ in 0..540 {
+                grid.insert(
+                    crowd,
+                    TransportState {
+                        height: 8.0,
+                        radius: 0.3,
+                        group: TransportationGroup::Pedestrians,
+                        ..Default::default()
+                    },
+                );
+            }
+        };
+        if crowd_first {
+            add_crowd(&ctx.g);
+        }
+        let car = staged_vehicle(&mut ctx.g, VehicleKind::Car, turn.src, turn.dst, 8.0);
+        if !crowd_first {
+            add_crowd(&ctx.g);
+        }
+        let (pos, heading) = {
+            let map = ctx.g.map();
+            let lane = map.get(turn.src).unwrap();
+            lane.points
+                .point_dir_along(lane.points.length() - VehicleKind::Car.width() * 0.5 - 0.02)
+        };
+        let actor = &mut ctx.g.world.vehicles[car];
+        actor.trans = Transform::new_dir(pos, heading);
+        let tick = ctx.g.get_tick();
+        let mut granted = false;
+        for offset in 1..=64 {
+            ctx.g.world.vehicles[car].speed.0 = 2.0;
+            update_at(&mut ctx.g, tick + offset);
+            let admission = ctx.g.read::<JunctionAdmission>();
+            assert!(admission.mini_work().deferred > 0);
+            if admission.crossing_turn(turn) {
+                granted = true;
+                break;
+            }
+        }
+        assert!(
+            granted,
+            "unrelated crowd prevented a clear grant (crowd first {crowd_first})"
+        );
+    }
+}
+
+#[test]
+fn p11_mini_keeps_the_shared_arm_when_the_next_fit_would_reclip_it() {
+    use crate::map::{
+        stage_ring_edit, LanePatternBuilder, MapProject, MiniRoundaboutAction, ProjectKind,
+        MAX_WATER_BATCH_WORK,
+    };
+
+    let mut ctx = TestCtx::new();
+    let mut map = ctx.g.map_mut();
+    let centers = [vec3(200.0, 260.0, 0.0), vec3(326.0, 260.0, 0.0)];
+    let ids = centers.map(|center| map.add_intersection(center));
+    let projects = std::array::from_fn::<_, 2, _>(|i| MapProject {
+        pos: centers[i],
+        kind: ProjectKind::Intersection(ids[i]),
+    });
+    let pattern = LanePatternBuilder::new()
+        .parking(false)
+        .sidewalks(true)
+        .build();
+    let (_, link) = map
+        .make_connection(projects[0], projects[1], None, &pattern)
+        .unwrap();
+    for (i, start) in projects.into_iter().enumerate() {
+        let outer = if i == 0 { -Vec3::X } else { Vec3::X };
+        for arm in [Vec3::Y, -Vec3::Y, outer] {
+            map.make_connection(
+                start,
+                MapProject::ground(start.pos + arm * 95.0),
+                None,
+                &pattern,
+            )
+            .unwrap();
+        }
+    }
+    let mut work = MAX_WATER_BATCH_WORK;
+    let [west, east] = ids;
+    let edit = stage_ring_edit(&map, west, MiniRoundaboutAction::Install, &mut work).unwrap();
+    map.commit_projected_ring_edit(edit).unwrap();
+    let before = map.get(link).unwrap().interfaced_points().clone();
+    assert!(matches!(
+        stage_ring_edit(&map, east, MiniRoundaboutAction::Install, &mut work),
+        Err(crate::map::ConnectionError::MiniProtected(id)) if id == west
+    ));
+    assert!(map.has_mini(west));
+    assert!(!map.has_mini(east));
+    assert!(map
+        .get(link)
+        .unwrap()
+        .interfaced_points()
+        .iter()
+        .eq(before.iter()));
 }

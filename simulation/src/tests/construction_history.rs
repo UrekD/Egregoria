@@ -183,8 +183,12 @@ fn construction_history_moves_garage_atomically_and_can_undo_it() {
         assert!(traffic
             .properties
             .hold(original, slot, crate::HumanID::default(), car));
+        let admission = sim
+            .resources
+            .read::<crate::transportation::junction_admission::JunctionAdmission>();
         assert!(traffic.properties.start_arrival(
             &map,
+            &admission,
             &mut grid,
             car,
             &mut sim.world.vehicles[car]
@@ -195,7 +199,7 @@ fn construction_history_moves_garage_atomically_and_can_undo_it() {
             }
             traffic
                 .properties
-                .update(&mut sim.world, &mut grid, |_, _| {});
+                .update(&map, &admission, &mut sim.world, &mut grid, |_, _| {});
         }
     }
     let old_position = sim.world.vehicles[car].trans.pos;

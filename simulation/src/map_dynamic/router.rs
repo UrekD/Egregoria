@@ -1247,6 +1247,8 @@ pub fn routing_update_system(world: &mut World, resources: &mut Resources) {
                         let route = plan.as_ref().unwrap();
                         if properties.parked_at(car).is_some() {
                             if !properties.start_departure(
+                                map,
+                                &resources.read::<crate::transportation::junction_admission::JunctionAdmission>(),
                                 &mut resources.write::<TransportGrid>(),
                                 car,
                                 actor,
@@ -1306,6 +1308,7 @@ pub fn routing_update_system(world: &mut World, resources: &mut Resources) {
                     } else {
                         properties.start_arrival(
                             map,
+                            &resources.read::<crate::transportation::junction_admission::JunctionAdmission>(),
                             &mut resources.write::<TransportGrid>(),
                             car,
                             actor,
@@ -1626,7 +1629,10 @@ fn walk_inside(body: HumanID, h: &mut HumanEnt, cbuf: &ParCommandBuffer<HumanEnt
 fn walk_outside(body: HumanID, pos: Vec3, cbuf: &ParCommandBuffer<HumanEnt>, loc: &mut Location) {
     *loc = Location::Outside;
     cbuf.exec_ent(body, move |sim| {
-        let coll = put_pedestrian_in_transport_grid(&mut sim.write::<TransportGrid>(), pos);
+        let mut grid = sim.write::<TransportGrid>();
+        let coll = put_pedestrian_in_transport_grid(&mut grid, pos);
+        grid.bind_collider(coll, crate::transportation::TraversalOwner::Human(body));
+        drop(grid);
         sim.world.edit_human(body, |h| {
             h.trans.pos = pos;
             h.collider = Some(coll);
@@ -2105,10 +2111,9 @@ impl Router {
         let router = &mut human.router;
         if human.location != Location::Outside
             || !router.allows_transit(&human.household)
-            || !crate::transportation::mini_pedestrian_release_clear(
-                &resources.read::<Map>(),
-                human.trans.pos,
-            )
+            || !resources
+                .read::<crate::transportation::junction_admission::JunctionAdmission>()
+                .pedestrian_release_clear(&resources.read::<Map>(), human.trans.pos)
         {
             return false;
         }

@@ -188,21 +188,48 @@ fn p11_mini_movement_resumes_an_occupied_tail() {
         .map_mut()
         .restore_mini_geometry(geometry, &mut work)
         .unwrap();
-    let validate = |records: &[crate::transportation::junction_admission::MiniContinuation]| {
-        reopened
-            .write::<JunctionAdmission>()
-            .restore_mini_continuations(
-                &reopened.map(),
-                reopened.world(),
-                &reopened.read::<TransportGrid>(),
-                simulation_elapsed_ticks(&reopened).0,
-                records,
-                &mut { MAX_WATER_BATCH_WORK },
-            )
-    };
-    assert!(validate(&[records[0], records[0]]).is_err());
-    assert_eq!(validate(&[]), Err("missing mini exit continuation"));
-    validate(&records).unwrap();
+    let validate =
+        |reopened: &Simulation,
+         records: &[crate::transportation::junction_admission::MiniContinuation]| {
+            reopened
+                .write::<JunctionAdmission>()
+                .restore_mini_continuations(
+                    &reopened.map(),
+                    reopened.world(),
+                    &reopened.read::<TransportGrid>(),
+                    simulation_elapsed_ticks(&reopened).0,
+                    records,
+                    &mut { MAX_WATER_BATCH_WORK },
+                )
+        };
+    assert!(validate(&reopened, &[records[0], records[0]]).is_err());
+    assert_eq!(
+        validate(&reopened, &[]),
+        Err("missing mini exit continuation")
+    );
+    let speed = reopened.world.vehicles[bus].speed.0;
+    reopened.world.vehicles[bus].speed.0 = MINI_SPEED_MPS + 1.0;
+    assert!(
+        validate(&reopened, &records).is_err(),
+        "overspeed tail reopened"
+    );
+    reopened.world.vehicles[bus].speed.0 = speed;
+    let heading = reopened.world.vehicles[bus].trans.dir;
+    reopened.world.vehicles[bus].trans.dir = Vec3::ZERO;
+    assert!(
+        validate(&reopened, &records).is_err(),
+        "invalid heading reopened"
+    );
+    reopened.world.vehicles[bus].trans.dir = heading;
+    let actor = &mut reopened.world.vehicles[bus];
+    let itinerary = actor.it.clone();
+    actor.it.prepend_local_path([actor.trans.pos + 3.0 * heading.xy().perpendicular().z0()]);
+    assert!(
+        validate(&reopened, &records).is_err(),
+        "off-path waypoint reopened"
+    );
+    reopened.world.vehicles[bus].it = itinerary;
+    validate(&reopened, &records).unwrap();
     let mut reopened_schedule = Simulation::schedule();
     for _ in 0..200 {
         ctx.g.tick(&mut schedule, []);
@@ -229,7 +256,29 @@ fn p11_mini_movement_dormant_rings_do_no_arbitration_work() {
     use crate::transportation::junction_admission::JunctionAdmission;
 
     let mut ctx = TestCtx::new();
+    use crate::transportation::{transport_grid_synchronize, TransportGrid};
+
     mini(&ctx);
+    let far = vec3(800.0, 800.0, 0.0);
+    let remote = spawn_driving_vehicle(&mut ctx.g, VehicleKind::Car, Transform::new(far)).unwrap();
+    transport_grid_synchronize(&mut ctx.g.world, &mut ctx.g.resources);
+    let handle = ctx.g.world.vehicles[remote].collider.unwrap().0;
+    ctx.g.world.vehicles[remote].trans.pos.x += 1.0;
+    spawn_driving_vehicle(
+        &mut ctx.g,
+        VehicleKind::Car,
+        Transform::new(far + 30.0 * Vec3::X),
+    )
+    .unwrap();
+    let mut grid = ctx.g.write::<TransportGrid>();
+    grid.refresh_mini_colliders(&ctx.g.map(), ctx.g.world());
+    assert_eq!(
+        grid.get(handle).unwrap().0,
+        far.xy(),
+        "remote insert resynchronized the original collider"
+    );
+    assert!(grid.active_minis().is_empty());
+    drop(grid);
     let mut schedule = Simulation::schedule();
     ctx.g.tick(&mut schedule, []);
     let work = ctx.g.read::<JunctionAdmission>().mini_work();
@@ -245,8 +294,24 @@ fn p11_mini_scoped_access_uses_the_prepared_projection_and_epoch() {
 
     let mut ctx = TestCtx::new();
     let junction = mini(&ctx);
+    let stop = {
+        use crate::map_dynamic::Transit;
+        use crate::world_command::WorldCommand;
+        let (pos, dir) = {
+            let map = ctx.g.map();
+            let lane = map
+                .lanes()
+                .values()
+                .find(|lane| lane.kind == LaneKind::Driving && lane.src == junction)
+                .unwrap();
+            lane.points.point_dir_along(lane.points.length() * 0.75)
+        };
+        ctx.apply(&[WorldCommand::TransitAddStop { pos, dir: dir.xy() }]);
+        let stop = ctx.g.read::<Transit>().stops.keys().next().unwrap();
+        stop
+    };
     let mut work = MAX_WATER_BATCH_WORK;
-    let (edit, effects) = {
+    let (edit, projected, trial) = {
         let map = ctx.g.map();
         let edit =
             stage_ring_edit(&map, junction, MiniRoundaboutAction::Remove, &mut work).unwrap();
@@ -273,20 +338,30 @@ fn p11_mini_scoped_access_uses_the_prepared_projection_and_epoch() {
         )
         .unwrap();
         assert!(trial.matches(&ctx.g, &map));
+        (edit, projected, trial)
+    };
+    let epoch = ctx.g.read::<TransportGrid>().edit_epoch();
+    let removal = crate::world_command::WorldCommand::TransitRemoveStop { stop };
+    let prepared =
+        crate::map_dynamic::transit::prepare_with_work(&ctx.g, &removal, &mut work).unwrap();
+    crate::map_dynamic::transit::apply(&mut ctx.g, &removal, prepared).unwrap();
+    assert_eq!(ctx.g.read::<TransportGrid>().edit_epoch(), epoch);
+    assert!(
+        !trial.matches(&ctx.g, &ctx.g.map()),
+        "stop removal left the plan current"
+    );
+    let effects = {
+        let map = ctx.g.map();
+        let prepare = |work: &mut usize| {
+            let proof = LocalUseProof::prepare(&ctx.g, &map, &edit.delta, work).unwrap();
+            PreparedAccessEffects::prepare(&ctx.g, &map, &projected, &edit.delta, &proof, work)
+                .unwrap()
+        };
+        let trial = prepare(&mut work);
+        assert!(trial.matches(&ctx.g, &map));
         ctx.g.write::<TransportGrid>().maintain_deterministic();
         assert!(!trial.matches(&ctx.g, &map));
-        let proof = LocalUseProof::prepare(&ctx.g, &map, &edit.delta, &mut work).unwrap();
-        let effects = PreparedAccessEffects::prepare(
-            &ctx.g,
-            &map,
-            &projected,
-            &edit.delta,
-            &proof,
-            &mut work,
-        )
-        .unwrap();
-        assert!(effects.matches(&ctx.g, &map));
-        (edit, effects)
+        prepare(&mut work)
     };
     ctx.g.map_mut().commit_projected_ring_edit(edit).unwrap();
     let covered = effects.apply(&mut ctx.g);
@@ -295,4 +370,72 @@ fn p11_mini_scoped_access_uses_the_prepared_projection_and_epoch() {
         ctx.g.map().directed_route_revision()
     );
     assert!(!ctx.g.map().has_mini(junction));
+}
+
+#[test]
+fn p11_mini_scoped_use_proof_checks_off_route_body_and_deck() {
+    use crate::map_dynamic::road_edit_lifecycle::LocalUseProof;
+    use crate::transportation::{TransportGrid, TransportState, TransportationGroup};
+    use crate::world_command::Rejection;
+
+    let ctx = TestCtx::new();
+    let junction = mini(&ctx);
+    let mut work = MAX_WATER_BATCH_WORK;
+    let map = ctx.g.map();
+    let edit = stage_ring_edit(&map, junction, MiniRoundaboutAction::Remove, &mut work).unwrap();
+    let mut paths = Vec::new();
+    for (&id, old) in &edit.delta.before_lanes {
+        let new = edit.delta.lanes.get(&id).unwrap();
+        if !old.points.iter().eq(new.points.iter()) {
+            paths.extend([&old.points, &new.points]);
+        }
+    }
+    for [old, new] in edit.delta.junctions.values() {
+        for joint in [old, new].into_iter().flatten() {
+            paths.extend(joint.turns().map(|turn| &turn.points));
+        }
+    }
+
+    let pos = edit
+        .delta
+        .before_lanes
+        .values()
+        .filter(|lane| lane.kind == LaneKind::Driving)
+        .find_map(|lane| {
+            let after = edit.delta.lanes.get(&lane.id)?;
+            if lane.points.iter().eq(after.points.iter()) {
+                return None;
+            }
+            [0.2, 0.4, 0.6, 0.8].into_iter().find_map(|t| {
+                let (p, dir) = lane.points.point_dir_along(lane.points.length() * t);
+                let side = dir.xy().perpendicular().z0();
+                [-1.25, 1.25]
+                    .into_iter()
+                    .map(|offset| p + side * offset)
+                    .find(|&p| {
+                        paths
+                            .iter()
+                            .all(|path| path.project_dist2(p) > 0.9_f32.powi(2))
+                    })
+            })
+        })
+        .expect("an off-route position on the changed driving deck");
+    let handle = ctx.g.write::<TransportGrid>().insert(
+        pos.xy(),
+        TransportState {
+            height: pos.z + 6.0,
+            radius: 0.3,
+            group: TransportationGroup::Pedestrians,
+            ..Default::default()
+        },
+    );
+    let check = || LocalUseProof::prepare(&ctx.g, &map, &edit.delta, &mut { MAX_WATER_BATCH_WORK });
+    assert!(check().is_ok());
+    ctx.g
+        .write::<TransportGrid>()
+        .get_mut(handle)
+        .unwrap()
+        .1
+        .height = pos.z;
+    assert_eq!(check().err(), Some(Rejection::BusyConflict));
 }
