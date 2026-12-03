@@ -542,6 +542,7 @@ impl Map {
                 continue;
             }
             let direction = span.vec().xy() / span_length;
+            let direction_roundoff = track_heading_roundoff(span, span_length);
             let bounds = AABB::new_ll_ur(
                 span.src.xy().min(span.dst.xy()),
                 span.src.xy().max(span.dst.xy()),
@@ -562,8 +563,13 @@ impl Map {
                         rail_junction_trim(road, ends[i], directions[i], clearance, length)
                     });
                     intervals.extend(road.points().segments().filter_map(|other| {
-                        let (lo, hi, shallow) =
-                            track_overlap_interval(span, other, clearance, direction)?;
+                        let (lo, hi, shallow) = track_overlap_interval(
+                            span,
+                            other,
+                            clearance,
+                            direction,
+                            direction_roundoff,
+                        )?;
                         let start = (station + lo * span_length).max(trim_start);
                         let end = (station + hi * span_length).min(length - trim_end);
                         (start < end).then_some(TrackOverlapInterval {
@@ -720,6 +726,7 @@ fn track_overlap_interval(
     b: geom::Segment3,
     clearance: f32,
     direction: Vec2,
+    direction_roundoff: f32,
 ) -> Option<(f32, f32, bool)> {
     let delta = b.vec();
     let length = delta.xy().mag();
@@ -750,18 +757,32 @@ fn track_overlap_interval(
         lo < hi
     };
     let grade = delta.z / length;
-    // The absolute sine gives the acute crossing angle in either track direction.
-    // Allow for floating-point rounding in the sampled headings at 30 degrees.
-    let shallow = axis.perp_dot(direction).abs() < 0.5 - 8.0 * f32::EPSILON;
-    (clip(along_first, along_last, 0.0, length)
-        && clip(lateral_first, lateral_last, -clearance, clearance)
-        && clip(
+    if !clip(along_first, along_last, 0.0, length)
+        || !clip(lateral_first, lateral_last, -clearance, clearance)
+        || !clip(
             first.z - along_first * grade,
             last.z - along_last * grade,
             -1.0,
             1.0,
-        ))
-    .then_some((lo, hi, shallow))
+        )
+    {
+        return None;
+    }
+    // The absolute sine gives the acute angle. Include roundoff from both
+    // sampled headings and the cross product. The cap is below sin(30°) - sin(29.99°).
+    let sine_roundoff =
+        (direction_roundoff + track_heading_roundoff(b, length) + 8.0 * f32::EPSILON).min(0.00015);
+    let shallow = axis.perp_dot(direction).abs() < 0.5 - sine_roundoff;
+    Some((lo, hi, shallow))
+}
+
+fn track_heading_roundoff(span: geom::Segment3, length: f32) -> f32 {
+    // Allow one relative epsilon per endpoint coordinate for interpolation and
+    // storage. The sum bounds the position error in the difference vector.
+    // Position error divided by span length estimates the sine of heading error.
+    let x = span.src.x.abs().max(span.dst.x.abs());
+    let y = span.src.y.abs().max(span.dst.y.abs());
+    2.0 * f32::EPSILON * (x + y) / length
 }
 
 fn is_track(road: &Road, remaining: &mut usize) -> Result<bool, ConnectionError> {

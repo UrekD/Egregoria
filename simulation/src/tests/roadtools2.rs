@@ -2690,7 +2690,7 @@ fn int015h_batch_refuses_coincident_and_offset_rail_decks() {
     assert_eq!(sim.hashes(), before);
 }
 
-fn shallow_rail_deck_probes() -> [(&'static str, MapProject, MapProject); 9] {
+fn shallow_rail_deck_probes() -> [(&'static str, MapProject, MapProject); 10] {
     [
         ("0.115 degrees", ground(100., 100.10), ground(300., 100.50)),
         ("0.20 degrees", ground(60., 101.), ground(350., 102.)),
@@ -2703,6 +2703,11 @@ fn shallow_rail_deck_probes() -> [(&'static str, MapProject, MapProject); 9] {
             "15-degree approach",
             ground(110., 94.),
             ground(270., 136.87),
+        ),
+        (
+            "20-degree approach",
+            ground(140., 67.),
+            ground(229., 99.39335),
         ),
         ("40 m coincident", ground(160., 100.), ground(200., 100.)),
         (
@@ -2914,6 +2919,67 @@ fn int015h_rail_deck_crossings_share_one_continuous_allowance() {
             }),
         "{results:?}"
     );
+}
+
+#[test]
+fn int015h_rail_crossing_boundary_with_a_short_final_span() {
+    use crate::map::ConnectionError;
+
+    let overlap = Rejection::WaterConnection(ConnectionError::RoadOverlap);
+    let from = ground(140., 55.);
+    let mut results = Vec::new();
+    for (angle, to) in [
+        (30., ground(229., 106.38418)),
+        (29.9, ground(229., 106.17727)),
+    ] {
+        for batch in [false, true] {
+            let (mut sim, rail) = rail_deck_fixture();
+            let before = sim.hashes();
+            let single = WorldCommand::MapMakeConnection {
+                from,
+                to,
+                inter: None,
+                pat: rail.clone(),
+            };
+            let preview = single.preview(&sim).map(|_| ());
+            let command = if batch {
+                WorldCommand::MapMakeMultipleConnections(vec![from, to], vec![(0, 1, None, rail)])
+            } else {
+                single
+            };
+            sim.apply_commands([&command]);
+            let outcomes = sim.read::<CommandOutcomes>();
+            results.push((
+                angle,
+                batch,
+                preview,
+                outcomes.rejections_for(0).to_vec(),
+                outcomes.accepted.clone(),
+                sim.hashes() == before,
+            ));
+        }
+    }
+    for (angle, batch, preview, rejections, accepted, unchanged) in &results {
+        if *angle == 30. {
+            assert!(
+                preview.is_ok() && rejections.is_empty() && accepted == &[0] && !unchanged,
+                "{results:?}"
+            );
+        } else {
+            let kind = if *batch {
+                "MapMakeMultipleConnections"
+            } else {
+                "MapMakeConnection"
+            };
+            assert!(
+                *preview == Err(overlap)
+                    && rejections == &[(kind, overlap)]
+                    && accepted.is_empty()
+                    && *unchanged,
+                "{results:?}"
+            );
+        }
+    }
 }
 
 #[test]
