@@ -3380,3 +3380,25 @@ mod tests {
         assert!(last > 5_000, "crowding must show in the bound: {last}");
     }
 }
+
+impl Map {
+    /// Keep the existing curb identities and transforms when a ring moves the mouth.
+    pub(super) fn check_mini_curb_spots(
+        &self,
+        lane: &crate::map::Lane,
+        work: &mut usize,
+    ) -> Result<(), crate::map::ConnectionError> {
+        for &id in self.parking.lane_spots.get(lane.id).into_iter().flatten() {
+            crate::map::spend_water_work(work, 1 + lane.points.len())?;
+            let spot = self.parking.get(id).ok_or(crate::map::ConnectionError::Stale)?;
+            let projected = lane.points.project(spot.trans.pos);
+            if projected.distance(spot.trans.pos) > 0.05
+                || projected.distance(lane.points.first()) < crate::map::PARKING_SPOT_LENGTH * 0.5
+                || projected.distance(lane.points.last()) < crate::map::PARKING_SPOT_LENGTH * 0.5
+            {
+                return Err(crate::map::ConnectionError::OccupiedServiceAccess);
+            }
+        }
+        Ok(())
+    }
+}

@@ -228,6 +228,12 @@ impl Road {
         id
     }
 
+    pub(in crate::map) fn copy_projected_clip(&mut self, road: &Self) {
+        self.src_interface = road.src_interface;
+        self.dst_interface = road.dst_interface;
+        self.interfaced_points = road.interfaced_points.clone();
+    }
+
     pub(crate) fn make_lanes(&mut self, pattern: &LanePattern, lanes: &mut Lanes) {
         self.dst_interface = TaggedInterface::new(
             self.dst_interface.distance(),
@@ -421,6 +427,13 @@ impl Road {
             }
         }
         parking.clean_reuse();
+    }
+
+    pub(in crate::map) fn reclip_preserving_parking(&mut self, lanes: &mut Lanes, env: &Environment) {
+        self.update_interfaced_points(env);
+        for (id, _) in self.lanes_iter() {
+            lanes[id].gen_pos(self);
+        }
     }
 
     pub fn length(&self) -> f32 {

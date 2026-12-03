@@ -27,6 +27,7 @@ mod p6_water;
 mod p7_parking_stage;
 mod p7_road_edit;
 mod p8_resume;
+mod p11_mini_map;
 pub(crate) mod p9_fire;
 mod pathpark_growables;
 pub(crate) mod pathpark_lifecycle;

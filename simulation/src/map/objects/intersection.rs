@@ -1,12 +1,12 @@
 use crate::map::{
-    Intersections, LaneID, LaneKind, Lanes, LightPolicy, Road, RoadID, Roads, RoundaboutGeometry,
+    Intersections, LaneID, LaneKind, Lanes, LightPolicy, MiniRoundaboutPolicy, RingPolicy, Road, RoadID, Roads, RoundaboutGeometry,
     RoundaboutPolicy, SpatialMap, TraverseDirection, Turn, TurnID, TurnPolicy,
 };
 use geom::{pseudo_angle, Circle, Ray};
 use geom::{Vec2, Vec3};
 use ordered_float::OrderedFloat;
 use serde::{Deserialize, Serialize};
-use slotmapd::new_key_type;
+use slotmapd::{new_key_type, Key};
 use std::collections::BTreeSet;
 
 use crate::transportation::junction_admission::roundabout_exit_storage;
@@ -47,6 +47,9 @@ pub struct Intersection {
     // sorted by angle
     pub roads: Vec<RoadID>,
 
+    // The joint-release map codec owns the mini section. Keep the legacy record positional.
+    #[serde(skip)]
+    pub(in crate::map) mini_roundabout: Option<MiniRoundaboutPolicy>,
     pub turn_policy: TurnPolicy,
     pub light_policy: LightPolicy,
 }
@@ -62,6 +65,7 @@ impl Intersection {
             crosswalks: Vec::new(),
             roundabout_layout: None,
             roads: Default::default(),
+            mini_roundabout: None,
             turn_policy: Default::default(),
             light_policy: Default::default(),
         });
@@ -109,11 +113,75 @@ impl Intersection {
     }
 
     pub fn update_turns(&mut self, lanes: &Lanes, roads: &Roads) {
-        self.rebuild_turns(lanes, roads, true);
+        if self.mini_roundabout.is_none() {
+            self.rebuild_turns(lanes, roads, true);
+        }
     }
 
     pub(in crate::map) fn use_stock_turns(&mut self, lanes: &Lanes, roads: &Roads) {
-        self.rebuild_turns(lanes, roads, false);
+        if self.mini_roundabout.is_none() {
+            self.rebuild_turns(lanes, roads, false);
+        }
+    }
+
+    pub(in crate::map) fn rebuild_mini_turns(&mut self, lanes: &Lanes, roads: &Roads) -> bool {
+        let Some(ring) = RoundaboutGeometry::new(self, roads) else {
+            return false;
+        };
+        let mut policy = self.turn_policy;
+        // The mini uses the same stock motor turn set as a standard ring.
+        policy.roundabout = Some(RoundaboutPolicy { radius: ring.radius });
+        let paths = policy
+            .generate_turns(self, lanes, roads)
+            .into_iter()
+            .map(|(id, kind)| {
+                let mut turn = Turn::new(id, kind);
+                turn.make_points(lanes, roads, self, Some(ring));
+                turn
+            })
+            .collect::<BTreeSet<_>>();
+        if !ring.fits(self, roads, &paths) || !ring.mini_bodies_fit(self, lanes, roads, &paths) {
+            return false;
+        }
+        self.legal_turns = None;
+        self.roundabout_layout = Some(ring);
+        self.turns = paths;
+        self.index_crosswalks();
+        true
+    }
+
+    pub(in crate::map) fn sort_mini_arms(&mut self, roads: &Roads, key: impl Fn(RoadID) -> RoadID) {
+        self.roads.sort_unstable_by_key(|&road| {
+            let dir = roads[road].dir_from(self.id);
+            let angle = Vec2::new(dir.x + 0.0, dir.y + 0.0).angle_cossin().0;
+            (OrderedFloat(angle), key(road).data().as_ffi())
+        });
+    }
+
+    pub(in crate::map) fn remap_turns(
+        &mut self,
+        parent: IntersectionID,
+        lane: impl Fn(LaneID) -> LaneID,
+    ) {
+        self.id = parent;
+        self.turns = std::mem::take(&mut self.turns)
+            .into_iter()
+            .map(|mut turn| {
+                turn.id.parent = parent;
+                turn.id.src = lane(turn.id.src);
+                turn.id.dst = lane(turn.id.dst);
+                turn
+            })
+            .collect();
+        self.legal_turns = None;
+        self.index_crosswalks();
+    }
+
+    pub(in crate::map) fn keep_turn_geometry(&mut self, live: &Self) {
+        self.turns = live.turns.clone();
+        self.legal_turns = live.legal_turns.clone();
+        self.roundabout_layout = live.roundabout_layout;
+        self.crosswalks = live.crosswalks.clone();
     }
 
     fn rebuild_turns(&mut self, lanes: &Lanes, roads: &Roads, allow_roundabout: bool) {
@@ -205,7 +273,7 @@ impl Intersection {
                 .fold(1.0, f32::max);
             roads[id].set_interface(self.id, trim);
         }
-        if arms.len() != self.roads.len() || self.roads.len() > 2 || self.turn_policy.roundabout.is_some() {
+        if arms.len() != self.roads.len() || self.roads.len() > 2 || self.ring_policy().is_some() {
             self.update_radius(roads);
         }
     }
@@ -216,6 +284,13 @@ impl Intersection {
             .roundabout
             .filter(|policy| motor_junction && policy.radius >= 4.0 && !self.has_rail_arm(roads));
         self.set_interfaces(roads, arms, false);
+        if let Some(policy) = self.mini_roundabout {
+            for &id in arms {
+                let road = &mut roads[id];
+                road.max_interface(self.id, f32::from(policy.radius_m) + 10.0);
+            }
+            return;
+        }
         let Some(roundabout) = roundabout.filter(|_| arms.len() >= 2) else {
             return;
         };
@@ -425,7 +500,7 @@ impl Intersection {
     /// Whether the ring asked for here, once the roads' mouths have clipped it,
     /// is smaller than the road tool would build for the roads that meet.
     pub(in crate::map) fn has_undersized_ring(&self, roads: &Roads) -> bool {
-        self.is_roundabout()
+        self.turn_policy.roundabout.is_some()
             && RoundaboutGeometry::new(self, roads).is_some_and(|ring| {
                 RoundaboutPolicy::min_radius(self.roads.len())
                     .is_none_or(|minimum| ring.radius < minimum)
@@ -433,7 +508,13 @@ impl Intersection {
     }
 
     pub fn is_roundabout(&self) -> bool {
-        self.turn_policy.roundabout.is_some() && self.roads.len() > 1
+        self.ring_policy().is_some() && self.roads.len() > 1
+    }
+
+    pub fn ring_policy(&self) -> Option<RingPolicy> {
+        self.mini_roundabout.map(RingPolicy::Mini).or_else(|| {
+            self.turn_policy.roundabout.map(RingPolicy::Standard)
+        })
     }
 
     pub fn roundabout_geometry(&self) -> Option<RoundaboutGeometry> {
@@ -461,6 +542,11 @@ impl Intersection {
         let index = self.roads.iter().position(|&road| road == arm).unwrap();
         let count = self.roads.len();
         let dir = roads[arm].dir_from(self.id);
+        let dir = if self.mini_roundabout.is_some() {
+            Vec2::new(dir.x + 0.0, dir.y + 0.0)
+        } else {
+            dir
+        };
         let angle = dir.angle_cossin().0;
         let (neighbor, sign) = if entry {
             (self.roads[(index + 1) % count], 1.0)
@@ -469,7 +555,12 @@ impl Intersection {
         };
         let gap =
             (sign * dir.angle(roads[neighbor].dir_from(self.id))).rem_euclid(std::f32::consts::TAU);
-        angle + sign * (gap * 0.25).min(0.40)
+        let offset = if self.mini_roundabout.is_some() {
+            (gap * 0.45).min(0.74)
+        } else {
+            (gap * 0.25).min(0.40)
+        };
+        angle + sign * offset
     }
 
     pub fn undirected_neighbors<'a>(

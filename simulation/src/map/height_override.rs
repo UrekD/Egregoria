@@ -1,4 +1,4 @@
-use geom::{pack_height, BaseNode, Shape, Vec2, AABB, NO_OVERRIDE, OBB};
+use geom::{pack_height, BaseNode, Intersect, Shape, Vec2, AABB, NO_OVERRIDE, OBB};
 use std::collections::BTreeSet;
 
 use super::{base_node_support, land_site::rect_corners, PreparedEffects};
@@ -59,8 +59,20 @@ impl Map {
         added: &[ConstructionCut<'_>],
         remaining: &mut usize,
     ) -> Result<(), WaterEditError> {
-        if !self.land_ownership().is_tiled() {
-            return Ok(());
+        self.prove_construction_cuts(removed, added, None, remaining).map(|_| ())
+    }
+
+    /// Check the packed surfaces the later update_map system would produce.
+    pub(super) fn prove_construction_cuts(
+        &self,
+        removed: &BTreeSet<ProjectKind>,
+        added: &[ConstructionCut<'_>],
+        transitioning: Option<crate::map::IntersectionID>,
+        remaining: &mut usize,
+    ) -> Result<BTreeSet<TerrainChunkID>, WaterEditError> {
+        let tiled = self.land_ownership().is_tiled();
+        if !tiled && !self.has_mini_roundabouts() && transitioning.is_none() {
+            return Ok(BTreeSet::new());
         }
         let mut chunks = BTreeSet::new();
         for cut in removed
@@ -77,8 +89,19 @@ impl Map {
                 chunks.insert(chunk);
             }
         }
-        let wet = |node| self.environment.is_wet_base_node(node);
-        for chunk in chunks {
+        let skip_wet = self.environment.strict_water_siting()
+            || (!self.has_mini_roundabouts() && transitioning.is_none());
+        let wet = |node| skip_wet && self.environment.is_wet_base_node(node);
+        for &chunk in &chunks {
+            let protected = super::mini_roundabout::mini_candidates(self, chunk.bbox().expand(CELL_SIZE), remaining)
+                .map_err(|_| WaterEditError::Limit)?
+                .into_iter()
+                .filter(|&id| Some(id) != transitioning)
+                .filter_map(|id| super::mini_roundabout::mini_bounds(self, id).map(|bounds| (id, bounds)))
+                .collect::<Vec<_>>();
+            if !tiled && protected.is_empty() && transitioning.is_none() {
+                continue;
+            }
             spend_water_work(
                 remaining,
                 TERRAIN_CHUNK_RESOLUTION * TERRAIN_CHUNK_RESOLUTION,
@@ -96,6 +119,18 @@ impl Map {
                         chunk.0 as usize * TERRAIN_CHUNK_RESOLUTION + x,
                         chunk.1 as usize * TERRAIN_CHUNK_RESOLUTION + y,
                     );
+                    if !protected.is_empty() {
+                        let support = base_node_support(node, self);
+                        for (id, bounds) in &protected {
+                            spend_water_work(remaining, 1)?;
+                            if bounds.intersects(&support) {
+                                return Err(WaterEditError::MiniSupport(*id));
+                            }
+                        }
+                    }
+                    if !tiled {
+                        continue;
+                    }
                     let base = self
                         .environment
                         .heightmap
@@ -119,7 +154,7 @@ impl Map {
                 }
             }
         }
-        Ok(())
+        Ok(chunks)
     }
 
     fn project_construction_cuts(

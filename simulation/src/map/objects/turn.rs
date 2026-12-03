@@ -1,7 +1,7 @@
 use crate::map::{
-    Intersection, IntersectionID, LaneID, LaneKind, Lanes, Road, Roads, ROAD_Z_OFFSET,
+    Intersection, IntersectionID, LaneID, LaneKind, Lanes, RingPolicy, Road, Roads, ROAD_Z_OFFSET,
 };
-use geom::{Intersect, PolyLine3, Polygon, Radians, Segment, Segment3, Shape, Vec2};
+use geom::{Intersect, PolyLine3, Polygon, Radians, Ray, Segment, Segment3, Shape, Vec2};
 use geom::{Spline, Vec3};
 use serde::{Deserialize, Serialize};
 use std::borrow::Borrow;
@@ -164,19 +164,17 @@ impl Turn {
 }
 
 /// Geometry shared by lane routing, the mesh and placement footprints.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RoundaboutGeometry {
     pub center: Vec3,
     pub radius: f32,
     transition_scale: f32,
+    mini: bool,
 }
 
 impl RoundaboutGeometry {
     pub(in crate::map) fn new(intersection: &Intersection, roads: &Roads) -> Option<Self> {
-        let policy = intersection
-            .turn_policy
-            .roundabout
-            .filter(|_| intersection.is_roundabout())?;
+        let policy = intersection.ring_policy().filter(|_| intersection.is_roundabout())?;
         if intersection.roads.len() > 16 || intersection.has_rail_arm(roads) {
             return None;
         }
@@ -193,11 +191,21 @@ impl RoundaboutGeometry {
                     - 6.0
             })
             .fold(f32::INFINITY, f32::min);
-        let radius = policy.radius.min(available);
+        let (radius, mini) = match policy {
+            RingPolicy::Standard(policy) => (policy.radius.min(available), false),
+            RingPolicy::Mini(policy) => {
+                let radius = f32::from(policy.radius_m);
+                if !crate::map::MINI_RADII_M.contains(&policy.radius_m) || available < radius {
+                    return None;
+                }
+                (radius, true)
+            }
+        };
         (radius >= 4.0).then_some(Self {
             center,
             radius,
             transition_scale: 1.0,
+            mini,
         })
     }
 
@@ -270,7 +278,7 @@ impl RoundaboutGeometry {
                 }
                 for points in transition.windows(2) {
                     let sweep = Segment::new(points[0].xy(), points[1].xy());
-                    if sweep.project(center).distance(center) <= self.island_radius()
+                    if (!self.mini && sweep.project(center).distance(center) <= self.island_radius())
                         || !asphalt.contains(sweep.center())
                         || asphalt_edges.iter().any(|edge| {
                             sweep.bbox().intersects(&edge.bbox())
@@ -285,6 +293,104 @@ impl RoundaboutGeometry {
             }
         }
         true
+    }
+
+    /// The road mouths are open into their approaches. Extend their asphalt edges
+    /// far enough to contain the body on both sides of the lane/turn seam.
+    pub(super) fn mini_bodies_fit(
+        self,
+        junction: &Intersection,
+        lanes: &Lanes,
+        roads: &Roads,
+        turns: &BTreeSet<Turn>,
+    ) -> bool {
+        use crate::transportation::{junction_admission::VEHICLE_BODY_RADIUS, VehicleKind};
+        let longest = VehicleKind::Bus.width() * 0.5;
+        let mut outline = Polygon::default();
+        for (&a, &b) in junction.roads.iter().zip(junction.roads.iter().cycle().skip(1)) {
+            let Some(corner) = self.road_corner(junction.id, &roads[a], &roads[b], false) else {
+                return false;
+            };
+            let corner = corner.map(Vec3::xy).collect::<Vec<_>>();
+            let reach = longest + 1.0;
+            outline.push(corner[0] + roads[a].dir_from(junction.id) * reach);
+            outline.extend(corner.iter().copied());
+            outline.push(corner[corner.len() - 1] + roads[b].dir_from(junction.id) * reach);
+        }
+        let edges = outline.segments().collect::<Vec<_>>();
+        if !simple_outline(&edges) {
+
+            return false;
+        }
+        let fits = |hull: &Polygon| {
+            hull.iter().all(|&point| outline.contains(point))
+                && hull.segments().all(|side| {
+                    edges.iter().all(|edge| {
+                        !side.bbox().intersects(&edge.bbox()) || !side.intersects(edge)
+                    })
+                })
+        };
+        let mut driving = 0;
+        for turn in turns.iter().filter(|turn| turn.kind == TurnKind::Driving) {
+            driving += 1;
+            let src = &lanes[turn.id.src];
+            let dst = &lanes[turn.id.dst];
+            if self.mini_approach(src).is_none()
+                || dst.points.length() < crate::transportation::junction_admission::roundabout_exit_storage()
+            {
+                return false;
+            }
+            let mut points = turn.points.iter().map(|point| point.xy()).collect::<Vec<_>>();
+            if points.len() <= 2 * TRANSITION_STEPS || points.iter().any(|point| !point.is_finite()) {
+                return false;
+            }
+            points.insert(0, points[0] + src.orientation_from(junction.id) * 0.5);
+            points.push(points[points.len() - 1] + dst.orientation_from(junction.id) * 0.5);
+            for pair in points.windows(2) {
+                let Some(dir) = (pair[1] - pair[0]).try_normalize() else {
+                    return false;
+                };
+                let forward = dir * longest;
+                let side = dir.perpendicular() * VEHICLE_BODY_RADIUS;
+                let hull = Polygon(vec![
+                    pair[0] - forward - side, pair[1] + forward - side,
+                    pair[1] + forward + side, pair[0] - forward + side,
+                ]);
+                if !fits(&hull) {
+
+                    return false;
+                }
+            }
+            for triple in points.windows(3) {
+                let a = triple[1] - triple[0];
+                let b = triple[2] - triple[1];
+                let denom = a.mag() * b.mag() * (a + b).mag();
+                let curvature = 2.0 * a.perp_dot(b).abs() / denom;
+                if !curvature.is_finite() || curvature > 1.0 / VehicleKind::Bus.min_turning_radius() {
+
+                    return false;
+                }
+                // During the change in heading, the sagitta bounds the excursion
+                // of every body corner beyond the convex hull of its endpoint poses.
+                let a = a.normalize();
+                let b = b.normalize();
+                let margin = longest.hypot(VEHICLE_BODY_RADIUS) * (1.0 - (a.dot(b) * 0.5 + 0.5).clamp(0.0, 1.0).sqrt());
+                let mut corners = Vec::with_capacity(8);
+                for heading in [a, b] {
+                    let forward = heading * (longest + margin);
+                    let side = heading.perpendicular() * (VEHICLE_BODY_RADIUS + margin);
+                    corners.extend([
+                        triple[1] + forward + side, triple[1] + forward - side,
+                        triple[1] - forward + side, triple[1] - forward - side,
+                    ]);
+                }
+                if !fits(&Polygon(corners).convex_hull()) {
+
+                    return false;
+                }
+            }
+        }
+        driving == junction.roads.len() * (junction.roads.len() - 1)
     }
 
     /// The least distance between a lane's entry path and a lane's exit path,
@@ -332,7 +438,11 @@ impl RoundaboutGeometry {
     }
 
     pub fn curb_radius(self) -> f32 {
-        self.radius + 4.0
+        self.radius + if self.mini { 4.5 } else { 4.0 }
+    }
+
+    pub fn is_mini(self) -> bool {
+        self.mini
     }
 
     pub fn island_radius(self) -> f32 {
@@ -406,7 +516,7 @@ impl RoundaboutGeometry {
         let from = from_arm.angle_cossin().0;
         let sweep = from_arm.angle(to_arm).rem_euclid(TAU);
         let trim = (sweep * 0.28).min(0.62);
-        self.connect(pose, from + trim, sweep - 2.0 * trim, radius)
+        self.connect(pose, from + trim, sweep - 2.0 * trim, radius, false)
     }
 
     fn driving(
@@ -415,7 +525,7 @@ impl RoundaboutGeometry {
         entry: f32,
         exit: f32,
     ) -> std::vec::IntoIter<Vec3> {
-        self.connect(pose, entry, (exit - entry).rem_euclid(TAU), self.radius)
+        self.connect(pose, entry, (exit - entry).rem_euclid(TAU), self.radius, self.mini)
     }
 
     fn connect(
@@ -424,6 +534,7 @@ impl RoundaboutGeometry {
         start: f32,
         sweep: f32,
         radius: f32,
+        mini_turn: bool,
     ) -> std::vec::IntoIter<Vec3> {
         let a = Radians(start).vec2();
         let b = Radians(start + sweep).vec2();
@@ -436,8 +547,21 @@ impl RoundaboutGeometry {
         );
         let mut leave = Turn::spline(center.xy() + b * radius, to.xy(), -b.perpendicular(), out);
         for transition in [&mut enter, &mut leave] {
-            transition.from_derivative *= self.transition_scale;
-            transition.to_derivative *= self.transition_scale;
+            if mini_turn {
+                let from_dir = transition.from_derivative.normalize();
+                let to_dir = transition.to_derivative.normalize();
+                if let Some((a, b)) = Ray::new(transition.from, from_dir)
+                    .both_dist_to_inter(&Ray::new(transition.to, -to_dir))
+                {
+                    if a > 0.0 && b > 0.0 {
+                        transition.from_derivative = from_dir * (a * 0.58);
+                        transition.to_derivative = to_dir * (b * 0.58);
+                    }
+                }
+            } else {
+                transition.from_derivative *= self.transition_scale;
+                transition.to_derivative *= self.transition_scale;
+            }
         }
         let steps = (sweep / 0.065).ceil().max(1.0) as usize;
         let mut points = Vec::with_capacity(steps + 32);
@@ -459,6 +583,7 @@ impl RoundaboutGeometry {
     }
 }
 
+pub(crate) const MINI_TRANSITION_STEPS: usize = TRANSITION_STEPS;
 const TRANSITION_STEPS: usize = 16;
 
 fn simple_outline(edges: &[Segment]) -> bool {

@@ -116,6 +116,9 @@ pub(crate) fn prepare_junction_edit(
         .map_err(Rejection::InvalidJunctionRules)?;
     let changed = previous.map_or(!rules.is_empty(), |previous| previous != rules);
     if changed {
+        if map.has_mini(junction) {
+            return Err(Rejection::WaterConnection(ConnectionError::MiniProtected(junction)));
+        }
         if previous.is_none() && map.junction_rule_count() >= MAX_CONFIGURED_JUNCTIONS {
             return Err(Rejection::RoadWorkLimit);
         }
@@ -653,6 +656,16 @@ pub(crate) fn prepare_upgrade(
     let [forward, backward] = road.directed_lanes();
     let same_geometry = pattern_matches(forward, &pattern.lanes_forward)
         && pattern_matches(backward, &pattern.lanes_backward);
+    if !same_geometry && map.has_mini_roundabouts() {
+        for joint in [road.src, road.dst] {
+            if map.has_mini(joint) {
+                return Err(Rejection::WaterConnection(ConnectionError::MiniProtected(joint)));
+            }
+        }
+        // Direction-only and key-preserving curb edits also retrim neighbours.
+        super::prepare_road_replacement(&map, id, pattern, budget.road_work_remaining())
+            .map_err(Rejection::water_connection_error)?;
+    }
     if !same_geometry && map.active_service_road(id) {
         return Err(Rejection::BusyConflict);
         }
@@ -681,6 +694,21 @@ pub(crate) fn prepare_upgrade(
                 (map.lanes[id].speed_limit != speed).then_some((id, speed))
             })
             .collect::<Vec<_>>();
+        for &(id, speed) in &edits {
+            let lane = &map.lanes[id];
+            if lane.kind == LaneKind::Driving && map.has_mini(lane.dst) {
+                let mut projected = lane.clone();
+                projected.speed_limit = speed;
+                let compatible = map.intersections[lane.dst].roundabout_geometry()
+                    .and_then(|ring| ring.mini_approach(&projected))
+                    .is_some_and(|approach| {
+                        projected.points.length() - approach.brake_at <= super::mini_roundabout::APPROACH_REACH
+                    });
+                if !compatible {
+                    return Err(Rejection::WaterConnection(ConnectionError::MiniProtected(lane.dst)));
+                }
+            }
+        }
         (road.interfaced_points().clone(), None, 0, retained, edits)
     } else if let Some((plan, retained, edits)) =
         prepare_same_width_directions(sim, &map, road, pattern, local_reversal, budget)?

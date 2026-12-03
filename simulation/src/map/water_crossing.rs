@@ -28,6 +28,8 @@ pub enum ConnectionError {
     RoundaboutNearbyJunction(u16),
     RoundaboutGeometry,
     RoundaboutRoadOverlap,
+    MiniProfile,
+    MiniProtected(IntersectionID),
     OutOfBounds,
     Grade,
     WetAnchor(WaterTileCoord),
@@ -85,6 +87,8 @@ impl fmt::Display for ConnectionError {
                 "Reangle the road approaches so the roundabout entries and exits have room"
             }
             Self::RoundaboutRoadOverlap => "A road crosses the roundabout footprint",
+            Self::MiniProfile => "This junction does not support a mini-roundabout",
+            Self::MiniProtected(_) => "This edit changes a mini-roundabout or its support",
             Self::OutOfBounds => "The crossing leaves the map",
             Self::Grade => "The deck or a lane is too steep",
             Self::WetAnchor(_) => "Start or end on dry land or attach to an elevated deck",
@@ -116,6 +120,7 @@ impl From<WaterEditError> for ConnectionError {
             WaterEditError::Limit => Self::WorkLimit,
             WaterEditError::Stale => Self::Stale,
             WaterEditError::LandDenied(reason) => Self::LandDenied(reason),
+            WaterEditError::MiniSupport(id) => Self::MiniProtected(id),
             _ => Self::InvalidEndpoint,
         }
     }
@@ -916,6 +921,7 @@ fn stage_connection(
     let invalidated = check_water
         || tiled
         || pattern.is_walking_path()
+        || map.has_mini_roundabouts()
         || graph.touches_ring(src)?
         || graph.touches_ring(dst)?;
     if invalidated {
@@ -1423,6 +1429,7 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
         let junction = &mut self.junctions[id];
         junction.radius = live.radius;
         junction.turn_policy = live.turn_policy;
+        junction.mini_roundabout = live.mini_roundabout;
         junction.light_policy = live.light_policy;
         self.junction_keys.insert(original, id);
         self.live_junctions.insert(id, original);
@@ -2526,12 +2533,14 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
 
     fn validate_removed_junction(&mut self, id: IntersectionID) -> Result<(), ConnectionError> {
         use crate::map::PreparedEffects;
-        if self.map.land_ownership().is_tiled() {
-            if let Some(&live) = self.live_junctions.get(&id) {
-                self.map
-                    .authorize_land_effects(PreparedEffects::Junction(live))?;
-                self.removed_junctions.insert(live);
+        if let Some(&live) = self.live_junctions.get(&id) {
+            if self.map.has_mini(live) {
+                return Err(ConnectionError::MiniProtected(live));
             }
+            if self.map.land_ownership().is_tiled() {
+                self.map.authorize_land_effects(PreparedEffects::Junction(live))?;
+            }
+            self.removed_junctions.insert(live);
         }
         Ok(())
     }
@@ -2569,7 +2578,7 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
                 .get(&id)
                 .and_then(|&live| self.map.intersections.get(live))
                 .is_some_and(|live| live.roundabout_geometry().is_some());
-            if staged.is_roundabout() && works {
+            if staged.turn_policy.roundabout.is_some() && works {
                 Self::ring_fits(staged)?;
             }
         }
@@ -2594,7 +2603,7 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
             .changed_junctions
             .iter()
             .copied()
-            .filter(|&id| self.junctions[id].is_roundabout())
+            .filter(|&id| self.junctions[id].turn_policy.roundabout.is_some())
             .collect::<Vec<_>>();
         let mut arms = BTreeSet::new();
         for &id in &junctions {
@@ -2635,8 +2644,97 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
         Ok(())
     }
 
+    fn guard_mini_projection(&mut self) -> Result<(), ConnectionError> {
+        use crate::map::mini_roundabout::{guard_mini_deck, mini_candidates, same_approach, same_road_geometry};
+        if !self.map.has_mini_roundabouts() {
+            return Ok(());
+        }
+        let mut removed = BTreeSet::new();
+        let mut added = Vec::new();
+        for (&local, &original) in &self.live_roads {
+            self.work.charge(1)?;
+            let before = &self.map.roads[original];
+            let after = self.roads.get(local);
+            if after.is_some_and(|after| same_road_geometry(before, after)) {
+                continue;
+            }
+            let mut arm = false;
+            for id in [before.src, before.dst] {
+                if self.map.has_mini(id) {
+                    arm = true;
+                    if after.is_none_or(|after| !same_approach(before, after, id, self.junction_keys[&id])) {
+                        return Err(ConnectionError::MiniProtected(id));
+                    }
+                }
+            }
+            if let Some(after) = after.filter(|_| arm) {
+                let mut projected = before.clone();
+                projected.copy_projected_clip(after);
+                for (id, kind) in before.lanes_iter() {
+                    if kind == LaneKind::Parking {
+                        self.work.charge(projected.interfaced_points().len())?;
+                        let mut lane = self.map.lanes[id].clone();
+                        lane.gen_pos(&projected);
+                        self.map.check_mini_curb_spots(&lane, self.work.remaining)?;
+                    }
+                }
+            }
+            if after.is_none_or(|after| before.points().as_slice() != after.points().as_slice()
+                || before.width != after.width)
+            {
+                removed.insert(original.into());
+                added.extend(after.map(ConstructionCut::Road));
+            }
+            if let Some(after) = after.filter(|_| !arm) {
+                guard_mini_deck(self.map, after, None, self.work.remaining)?;
+            }
+        }
+        for &local in &self.changed_roads {
+            if !self.live_roads.contains_key(&local) {
+                let road = &self.roads[local];
+                guard_mini_deck(self.map, road, None, self.work.remaining)?;
+                added.push(ConstructionCut::Road(road));
+            }
+        }
+        for &id in &self.removed_junctions {
+            removed.insert(id.into());
+        }
+        for &local in &self.changed_junctions {
+            let after = &self.junctions[local];
+            if let Some(&id) = self.live_junctions.get(&local) {
+                let before = &self.map.intersections[id];
+                if self.map.has_mini(id) {
+                    let mapped = after.roads.iter().map(|road| self.live_roads.get(road).copied());
+                    if after.ring_policy() != before.ring_policy()
+                        || after.turn_policy != before.turn_policy
+                        || after.light_policy != before.light_policy
+                        || after.radius != before.radius
+                        || !mapped.eq(before.roads.iter().copied().map(Some))
+                    {
+                        return Err(ConnectionError::MiniProtected(id));
+                    }
+                }
+                if after.pos == before.pos && after.radius == before.radius {
+                    continue;
+                }
+                removed.insert(id.into());
+            }
+            added.push(ConstructionCut::Junction(after));
+            let bounds = after.bcircle().bbox();
+            for id in mini_candidates(self.map, bounds, self.work.remaining)? {
+                let mini = &self.map.intersections[id];
+                if (mini.pos.z - after.pos.z).abs() < 3.0 && mini.bcircle().intersects(&after.bcircle()) {
+                    return Err(ConnectionError::MiniProtected(id));
+                }
+            }
+        }
+        self.map.authorize_projected_construction_cuts(&removed, &added, self.work.remaining)?;
+        Ok(())
+    }
+
     fn validate_land(&mut self) -> Result<Vec<Vec<Vec3>>, ConnectionError> {
         use crate::map::PreparedEffects;
+        self.guard_mini_projection()?;
         self.stage_roundabout_layouts()?;
         if !self.map.land_ownership().is_tiled() {
             return Ok(Vec::new());
@@ -2816,6 +2914,246 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
         }
         Ok((wet, outlines))
     }
+}
+
+/// Stage a ring on existing keys using the same local clipping and lane builders as road edits.
+pub(in crate::map) fn project_mini_ring(
+    map: &Map,
+    live: &Intersection,
+    action: crate::map::MiniRoundaboutAction,
+    policy: Option<crate::map::MiniRoundaboutPolicy>,
+    work: &mut CrossingWork<'_>,
+) -> Result<crate::map::ProjectedRingEdit, ConnectionError> {
+    use crate::map::{
+        guard_mini_effects, LocalTopologyDelta, MiniEditIntent, MiniRoundaboutAction,
+        ProjectedRingEdit, RingEditRevision,
+    };
+    let mut graph = LocalTopology::new(map, work);
+    let id = graph.load_junction(live.id)?;
+    graph.junctions[id].mini_roundabout = policy;
+    if policy.is_some() {
+        graph.junctions[id].sort_mini_arms(&graph.roads, |road| graph.live_roads[&road]);
+    } else {
+        use ordered_float::OrderedFloat;
+        graph.junctions[id].roads.sort_by_key(|&road| {
+            OrderedFloat(geom::pseudo_angle(graph.roads[road].dir_from(id)))
+        });
+    }
+    graph.update_interfaces(id)?;
+    let arms = graph.junctions[id].roads.clone();
+    let mut affected = BTreeSet::from([id]);
+    for &road in &arms {
+        let other = graph.roads[road].other_end(id).expect("loaded arm");
+        graph.ensure_arms(other)?;
+        affected.insert(other);
+        graph.rebuild_clip(road)?;
+        if policy.is_some() && graph.roads[road].interfaced_points().length() <
+            crate::transportation::junction_admission::roundabout_exit_storage()
+        {
+            return Err(ConnectionError::RoundaboutArmShort(
+                (crate::transportation::junction_admission::roundabout_exit_storage()
+                    - graph.roads[road].interfaced_points().length()).ceil() as u16,
+            ));
+        }
+    }
+
+    let mut lanes = Lanes::default();
+    let mut live_lanes = BTreeMap::new();
+    for (&local, &original) in &graph.live_roads {
+        let pattern = graph.pattern(local);
+        let road = &mut graph.roads[local];
+        graph.work.charge(road.interfaced_points().len().saturating_mul(road.n_lanes()))?;
+        road.clear_staged_lanes();
+        road.make_lanes(&pattern, &mut lanes);
+        for ((key, _), (live_lane, _)) in road.lanes_iter().zip(map.roads[original].lanes_iter()) {
+            live_lanes.insert(key, live_lane);
+            lanes[key].control = map.lanes[live_lane].control;
+            if arms.contains(&local) {
+                lanes[key].gen_pos(road);
+            } else {
+                lanes[key].points = map.lanes[live_lane].points.clone();
+            }
+        }
+    }
+
+    let mut delta = LocalTopologyDelta::default();
+    for &joint in &affected {
+        let installed = &map.intersections[graph.live_junctions[&joint]];
+        let junction = &mut graph.junctions[joint];
+        let lane_count = junction.roads.iter().map(|&road| graph.roads[road].n_lanes()).sum::<usize>();
+        // Fixed mini tessellation bounds all swept-body and outline samples per movement.
+        graph.work.charge(lane_count.saturating_mul(lane_count).saturating_mul(64))?;
+        let protected_neighbour = joint != id && installed.mini_roundabout.is_some();
+        if protected_neighbour {
+            junction.keep_turn_geometry(installed);
+        } else if joint == id && policy.is_some() {
+            if !junction.rebuild_mini_turns(&lanes, &graph.roads) {
+                return Err(ConnectionError::RoundaboutGeometry);
+            }
+        } else {
+            junction.update_turns(&lanes, &graph.roads);
+            if installed.roundabout_geometry().is_some() && joint != id {
+                LocalTopology::ring_fits(junction)?;
+            }
+        }
+        if !protected_neighbour && (joint == id || junction.is_roundabout()) {
+            junction.update_traffic_control(&mut lanes, &graph.roads);
+        }
+    }
+
+    let before = junction_outline(live, &map.roads, graph.work)?;
+    let after = junction_outline(&graph.junctions[id], &graph.roads, graph.work)?;
+    map.authorize_land_effects(crate::map::PreparedEffects::Junction(live.id))?;
+    for outline in [&before, &after] {
+        map.authorize_land_effects(crate::map::PreparedEffects::Footprint(outline.as_slice()))?;
+    }
+    let (vacant_lots, trees) = if policy.is_some() {
+        (
+            validate_mini_site(map, live, &graph.junctions[id], &after, graph.work)?,
+            map.stage_mini_trees(&after, graph.work.remaining)?,
+        )
+    } else {
+        Default::default()
+    };
+    for &local in &arms {
+        let road = &graph.roads[local];
+        let original = graph.live_roads[&local];
+        let old = &map.roads[original];
+        for triangle in land_deck_triangles(road) {
+            graph.work.charge(1)?;
+            map.authorize_existing_road_triangle(old, triangle)?;
+        }
+        if validate_deck(road, map.environment(), graph.work)? {
+            return Err(ConnectionError::MiniProfile);
+        }
+        let mut projected = old.clone();
+        projected.copy_projected_clip(road);
+        delta.roads.insert(original, [old.clone(), projected]);
+    }
+    for (local, mut lane) in lanes {
+        let original = live_lanes[&local];
+        let old = &map.lanes[original];
+        lane.id = original;
+        lane.parent = graph.live_roads[&lane.parent];
+        lane.src = graph.live_junctions[&lane.src];
+        lane.dst = graph.live_junctions[&lane.dst];
+        if old.kind == LaneKind::Parking {
+            map.check_mini_curb_spots(&lane, graph.work.remaining)?;
+        }
+        delta.lanes.insert(original, [old.clone(), lane]);
+    }
+    for joint in affected {
+        let original = graph.live_junctions[&joint];
+        let installed = &map.intersections[original];
+        let local = &graph.junctions[joint];
+        let mut projected = local.clone();
+        projected.roads = local.roads.iter().map(|road| graph.live_roads[road]).collect();
+        if joint != id && installed.mini_roundabout.is_some() {
+            projected = installed.clone();
+        } else {
+            projected.remap_turns(original, |lane| live_lanes[&lane]);
+            projected.apply_turn_mask(map.junction_rules(original));
+        }
+        delta.support.insert(original, [
+            junction_support_bounds(installed, &map.roads),
+            junction_support_bounds(local, &graph.roads),
+        ]);
+        delta.junctions.insert(original, [installed.clone(), projected]);
+    }
+    guard_mini_effects(map, &delta, MiniEditIntent::Transition(live.id), graph.work.remaining)?;
+    let removed = BTreeSet::from([ProjectKind::Intersection(live.id)]);
+    let added = [ConstructionCut::Junction(&delta.junctions[&live.id][1])];
+    let cut_chunks = map.prove_construction_cuts(&removed, &added, Some(live.id), graph.work.remaining)?;
+    let after_policy = delta.junctions[&live.id][1].ring_policy();
+    debug_assert_eq!(after_policy.is_some(), action == MiniRoundaboutAction::Install);
+    Ok(ProjectedRingEdit {
+        junction: live.id,
+        action,
+        before: live.ring_policy(),
+        after: after_policy,
+        geometry: delta.junctions[&live.id][1].roundabout_geometry(),
+        outlines: [before, after],
+        cut_chunks,
+        vacant_lots,
+        trees,
+        revision: RingEditRevision::new(map),
+        delta,
+    })
+}
+
+fn validate_mini_site(
+    map: &Map,
+    live: &Intersection,
+    staged: &Intersection,
+    outline: &Polygon,
+    work: &mut CrossingWork<'_>,
+) -> Result<BTreeSet<LotID>, ConnectionError> {
+    let bounds = outline.bbox();
+    let mut vacant_lots = BTreeSet::new();
+    wet_tiles(map.environment(), outline.as_slice(), work, |tile, _| {
+        Err(ConnectionError::WetJunction(tile))
+    })?;
+    map.spatial_map.reserve_construction_query(bounds, work.remaining)?;
+    let mut objects = BTreeSet::new();
+    for object in map.spatial_map.construction_candidates(bounds, ProjectFilter::ALL) {
+        work.charge(1)?;
+        objects.insert(object);
+    }
+    for object in objects {
+        match object {
+            ProjectKind::Road(id) if !live.roads.contains(&id) => {
+                let road = &map.roads[id];
+                let rail = is_track(road, work.remaining)?;
+                for pair in road.interfaced_points().as_slice().windows(2) {
+                    work.charge(1 + outline.len())?;
+                    if (pair[0].z.min(pair[1].z)..=pair[0].z.max(pair[1].z))
+                        .contains(&staged.pos.z)
+                        || (pair[0].z - staged.pos.z).abs().min((pair[1].z - staged.pos.z).abs()) < 3.0
+                    {
+                        let span = geom::Segment::new(pair[0].xy(), pair[1].xy());
+                        if outline.contains(span.src) || outline.contains(span.dst)
+                            || outline.segments().any(|edge| edge.distance(&span) <= road.width * 0.5)
+                        {
+                            return Err(if rail { ConnectionError::RoundaboutRailConflict }
+                                else { ConnectionError::RoundaboutRoadOverlap });
+                        }
+                    }
+                }
+            }
+            ProjectKind::Intersection(id) if id != live.id => {
+                let other = &map.intersections[id];
+                if (other.pos.z - staged.pos.z).abs() < 3.0 && outline.intersects(&other.bcircle()) {
+                    return Err(ConnectionError::RoundaboutNearbyJunction(1));
+                }
+            }
+            ProjectKind::Building(id) => {
+                let site = &map.buildings[id];
+                work.charge(outline.len().saturating_mul(4 + site.zone.as_ref().map_or(0, |zone| zone.poly.len())))?;
+                if outline.intersects(&site.obb)
+                    || site.zone.as_ref().is_some_and(|zone| outline.intersects(&zone.poly))
+                {
+                    return Err(ConnectionError::RoundaboutRoadOverlap);
+                }
+            }
+            ProjectKind::Lot(id) => {
+                work.charge(outline.len().saturating_mul(4))?;
+                if outline.intersects(&map.lots[id].shape) {
+                    map.authorize_land_effects(crate::map::PreparedEffects::Lot(id))?;
+                    vacant_lots.insert(id);
+                }
+            }
+            _ => {}
+        }
+    }
+    for &road in &live.roads {
+        for &(_, shape) in map.service_frontages.get(&road).into_iter().flatten() {
+            work.charge(outline.len().saturating_mul(4))?;
+            if outline.intersects(&shape) {
+                return Err(ConnectionError::OccupiedServiceAccess);
+            }
+        }
+    }
+    Ok(vacant_lots)
 }
 
 pub(crate) struct RoadReplacementProjection {
@@ -3153,7 +3491,7 @@ pub(crate) fn prepare_merge(
     graph.remove_road(second);
     let merged = graph.add_road(src, dst, profile.clone(), pattern, elevated, 0)?;
     let at_ring = graph.touches_ring(src)? || graph.touches_ring(dst)?;
-    if check_water || map.land_ownership().is_tiled() || at_ring {
+    if check_water || map.land_ownership().is_tiled() || at_ring || map.has_mini_roundabouts() {
         graph.invalidate(src)?;
         graph.invalidate(dst)?;
         graph.validate_land()?;

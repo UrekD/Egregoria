@@ -524,6 +524,7 @@ impl Rejection {
         match error {
             WaterEditError::Limit => Self::WaterWorkLimit,
             WaterEditError::LandDenied(reason) => Self::LandDenied(*reason),
+            WaterEditError::MiniSupport(id) => Self::WaterConnection(ConnectionError::MiniProtected(*id)),
             WaterEditError::OccupiedFootprint { .. } => Self::WetFootprint,
             _ => Self::WaterEditFailed,
         }
@@ -1894,8 +1895,16 @@ impl WorldCommand {
         (low - reach, high + reach)
     }
 
+    fn preset_import_error(error: crate::map::procgen::PresetImportError) -> Rejection {
+        match error {
+            crate::map::procgen::PresetImportError::WaterConfigured => Rejection::WaterConfigured,
+            crate::map::procgen::PresetImportError::MiniRoundabouts => Rejection::ConstructionChanged,
+        }
+    }
+
     fn terraform_error(error: WaterEditError) -> Rejection {
         match error {
+            WaterEditError::MiniSupport(id) => Rejection::WaterConnection(ConnectionError::MiniProtected(id)),
             WaterEditError::InvalidInput | WaterEditError::OutOfBounds => {
                 Rejection::InvalidTerraform
             }
@@ -4112,6 +4121,7 @@ impl WorldCommand {
             .properties
             .is_empty();
         let shared_topology = tiled
+            || map.has_mini_roundabouts()
             || parking_present
             || batch.shared_topology
             || occupied_rail
@@ -4561,11 +4571,11 @@ impl WorldCommand {
             }
 
             MapLoadParis => {
-                load_parismap(&mut sim.map_mut()).map_err(|_| Rejection::WaterConfigured)?;
+                load_parismap(&mut sim.map_mut()).map_err(Self::preset_import_error)?;
             }
             MapLoadTestField { pos, size, spacing } => {
                 load_testfield(&mut sim.map_mut(), pos, size, spacing)
-                    .map_err(|_| Rejection::WaterConfigured)?;
+                    .map_err(Self::preset_import_error)?;
             }
             SetFreightTerminalPolicy {
                 terminal,

@@ -127,6 +127,46 @@ impl Map {
         Ok(outcome)
     }
 
+    fn guard_mini_water(
+        &self,
+        prepared: &PreparedWaterEdit,
+        remaining: &mut usize,
+    ) -> Result<(), WaterEditError> {
+        use crate::map::mini_roundabout::{mini_bounds, mini_candidates};
+        if !self.has_mini_roundabouts() || !prepared.changed() {
+            return Ok(());
+        }
+        let mut protected = BTreeMap::new();
+        for &chunk in prepared.dirty().road_support() {
+            spend_water_work(remaining, 1)?;
+            let bounds = chunk.bbox().expand(CELL_SIZE);
+            let candidates = mini_candidates(self, bounds, remaining).map_err(|_| WaterEditError::Limit)?;
+            if !candidates.is_empty() {
+                protected.insert(chunk, candidates);
+            }
+        }
+        let mut check = |chunk: TerrainChunkID, bounds: AABB| {
+            spend_water_work(remaining, 1)?;
+            for &id in protected.get(&chunk).into_iter().flatten() {
+                spend_water_work(remaining, 1)?;
+                if mini_bounds(self, id).is_some_and(|support| support.intersects(&bounds)) {
+                    return Err(WaterEditError::MiniSupport(id));
+                }
+            }
+            Ok(())
+        };
+        for node in prepared.changed_base_nodes() {
+            let bounds = crate::map::base_node_support(node, self);
+            let pos = Vec2::new(node.0 as f32, node.1 as f32) * CELL_SIZE;
+            check(TerrainChunkID::new(pos), bounds)?;
+        }
+        for tile in prepared.surface_changed_tiles() {
+            let corner = tile.corner();
+            check(tile.chunk(), AABB::new_ll_ur(corner, corner + Vec2::splat(CELL_SIZE)))?;
+        }
+        Ok(())
+    }
+
     fn prepare_water_effects(
         &self,
         prepared: &PreparedWaterEdit,
@@ -136,6 +176,7 @@ impl Map {
         use crate::map::PreparedEffects;
         spend_water_work(remaining, prepared.work())?;
         let tiled = self.land_ownership().is_tiled();
+        self.guard_mini_water(prepared, remaining)?;
         if tiled {
             for node in prepared.changed_base_nodes() {
                 spend_water_work(remaining, 1)?;

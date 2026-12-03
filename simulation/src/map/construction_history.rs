@@ -594,6 +594,83 @@ impl MapPatch {
             })
     }
 
+    fn guard_mini_inverse(&self, map: &Map, from: usize, to: usize) -> Result<(), Rejection> {
+        use crate::map::height_override::ConstructionCut;
+        use crate::map::mini_roundabout::{guard_mini_deck, mini_candidates, same_road_geometry};
+        if !map.has_mini_roundabouts() {
+            return Ok(());
+        }
+        let mut work = crate::map::MAX_WATER_BATCH_WORK;
+        let mut removed = BTreeSet::new();
+        let mut added = Vec::new();
+        let connection = Rejection::water_connection_error;
+        for &id in self.rules.0.keys() {
+            if map.has_mini(id) {
+                return Err(connection(ConnectionError::MiniProtected(id)));
+            }
+        }
+        for (&id, sides) in &self.junctions.0 {
+            let old = sides[from].as_ref();
+            let next = sides[to].as_ref();
+            if map.has_mini(id) {
+                return Err(connection(ConnectionError::MiniProtected(id)));
+            }
+            if old.zip(next).is_some_and(|(a, b)| a.pos == b.pos && a.radius == b.radius) {
+                continue;
+            }
+            removed.extend(old.map(|_| ProjectKind::from(id)));
+            if let Some(next) = next {
+                for mini in mini_candidates(map, next.bcircle().bbox(), &mut work).map_err(connection)? {
+                    let before = &map.intersections[mini];
+                    if (next.pos.z - before.pos.z).abs() < 3.0 && next.bcircle().intersects(&before.bcircle()) {
+                        return Err(connection(ConnectionError::MiniProtected(mini)));
+                    }
+                }
+                added.push(ConstructionCut::Junction(next));
+            }
+        }
+        for (&id, sides) in &self.roads.0 {
+            let old = sides[from].as_ref();
+            let next = sides[to].as_ref();
+            spend_water_work(&mut work, 1 + sides.iter().flatten().map(|road| {
+                road.points().len() + road.interfaced_points().len() + road.n_lanes()
+            }).sum::<usize>()).map_err(|error| connection(error.into()))?;
+            if old.zip(next).is_some_and(|(a, b)| same_road_geometry(a, b)
+                && a.src == b.src && a.dst == b.dst && a.lanes_iter().eq(b.lanes_iter()))
+            {
+                continue;
+            }
+            for road in sides.iter().flatten() {
+                for joint in [road.src, road.dst] {
+                    if map.has_mini(joint) {
+                        return Err(connection(ConnectionError::MiniProtected(joint)));
+                    }
+                }
+            }
+            removed.extend(old.map(|_| ProjectKind::from(id)));
+            if let Some(next) = next {
+                guard_mini_deck(map, next, None, &mut work).map_err(connection)?;
+                added.push(ConstructionCut::Road(next));
+            }
+        }
+        for sides in self.lanes.0.values() {
+            for lane in sides.iter().flatten() {
+                for joint in [lane.src, lane.dst] {
+                    if map.has_mini(joint) {
+                        return Err(connection(ConnectionError::MiniProtected(joint)));
+                    }
+                }
+            }
+        }
+        for (&id, sides) in &self.buildings.0 {
+            removed.extend(sides[from].as_ref().map(|_| ProjectKind::Building(id)));
+            added.extend(sides[to].as_ref().map(|b| ConstructionCut::Building(b.obb, b.height)));
+        }
+        map.authorize_projected_construction_cuts(&removed, &added, &mut work)
+            .map_err(|error| connection(error.into()))?;
+        Ok(())
+    }
+
     pub(crate) fn prepare(
         &self,
         map: &Map,
@@ -656,6 +733,7 @@ impl MapPatch {
             }
         }
 
+        self.guard_mini_inverse(map, from, to)?;
         if map.land_ownership.is_tiled() && self.frontage_changed() {
             // Reserve capacity against the live index before changing any of it.
             // Existing road IDs will have their old entries retired by the rebuild.

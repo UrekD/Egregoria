@@ -239,6 +239,7 @@ pub struct Map {
     pub(crate) driving_policy_generation: u64,
     pub(super) junction_policy_revision: u64,
     pub(super) roundabouts: BTreeSet<IntersectionID>,
+    pub(super) mini_roundabouts: BTreeSet<IntersectionID>,
     // Old paths changed during map decoding, consumed at the full snapshot boundary.
     pub(crate) migrated_roundabout_paths: BTreeMap<super::TraverseKind, Vec<Vec3>>,
     pub(super) junction_rules: BTreeMap<IntersectionID, JunctionRules>,
@@ -389,6 +390,7 @@ impl Map {
             driving_policy_generation: self.driving_policy_generation,
             junction_policy_revision: self.junction_policy_revision,
             roundabouts: self.roundabouts.clone(),
+            mini_roundabouts: self.mini_roundabouts.clone(),
             junction_rules: self.junction_rules.clone(),
             lane_scoring: self.lane_scoring.clone(),
             import_lane_reserve: self.import_lane_reserve,
@@ -436,6 +438,7 @@ impl Map {
             driving_policy_generation: 0,
             junction_policy_revision: 0,
             roundabouts: BTreeSet::new(),
+            mini_roundabouts: BTreeSet::new(),
             migrated_roundabout_paths: BTreeMap::new(),
             junction_rules: BTreeMap::new(),
             lane_scoring: None,
@@ -677,7 +680,67 @@ impl Map {
     }
 
     pub(crate) fn needs_topology_preparation(&self) -> bool {
-        self.land_ownership.is_tiled() || self.environment.has_water_configuration()
+        self.land_ownership.is_tiled() || self.environment.has_water_configuration() || self.has_mini_roundabouts()
+    }
+
+    pub(crate) fn has_mini_roundabouts(&self) -> bool {
+        !self.mini_roundabouts.is_empty()
+    }
+
+    pub(super) fn has_mini(&self, id: IntersectionID) -> bool {
+        self.mini_roundabouts.contains(&id)
+    }
+
+    pub(crate) fn commit_projected_ring_edit(
+        &mut self,
+        edit: super::ProjectedRingEdit,
+    ) -> Result<(), ConnectionError> {
+        use super::{RingEditRevision, RingPolicy};
+        if edit.revision != RingEditRevision::new(self) {
+            return Err(ConnectionError::Stale);
+        }
+        if edit.before == edit.after {
+            return Ok(());
+        }
+        if edit.trees.iter().any(|&(handle, tree)| {
+            self.environment.trees.get(handle).is_none_or(|(_, live)| !super::same_record(Some(live), Some(&tree)))
+        }) || edit.vacant_lots.iter().any(|id| !self.lots.contains_key(*id)) {
+            return Err(ConnectionError::Stale);
+        }
+        self.clean_lots_inner(edit.vacant_lots.into_iter().map(ProjectKind::Lot).collect());
+        for (handle, tree) in edit.trees {
+            if let Some(journal) = &mut self.construction_journal {
+                journal.trees.push(tree);
+            }
+            self.environment.trees.remove_maintain(handle);
+            self.subscribers.dispatch_chunk(UpdateType::Terrain, TerrainChunkID::new(tree.pos));
+        }
+        for (id, [_, lane]) in edit.delta.lanes {
+            self.lanes[id] = lane;
+        }
+        for (id, [_, road]) in edit.delta.roads {
+            self.roads[id] = road;
+            self.spatial_map.update(&self.roads[id]);
+            self.subscribers.dispatch(UpdateType::Road | UpdateType::RoadSupport, &self.roads[id]);
+        }
+        for (id, [_, junction]) in edit.delta.junctions {
+            self.intersections[id] = junction;
+            self.spatial_map.update(&self.intersections[id]);
+            self.spatial_map.set_additional_occupancy(id.into(), edit.delta.support[&id][1]);
+            self.subscribers.dispatch(UpdateType::Road | UpdateType::RoadSupport, &self.intersections[id]);
+        }
+        self.pending_construction_cuts.extend(edit.cut_chunks);
+        if matches!(edit.after, Some(RingPolicy::Mini(_))) {
+            self.mini_roundabouts.insert(edit.junction);
+            self.roundabouts.insert(edit.junction);
+        } else {
+            self.mini_roundabouts.remove(&edit.junction);
+            self.roundabouts.remove(&edit.junction);
+        }
+        self.junction_policy_revision += 1;
+        self.lane_topology_changed();
+        self.driving_graph_changed();
+        Ok(())
     }
 
     pub(super) fn uses_legacy_ground_profile(
@@ -685,7 +748,8 @@ impl Map {
         ends: [ProjectKind; 2],
         elbow: Option<Vec2>,
     ) -> bool {
-        !self.needs_topology_preparation() && elbow.is_none() && ends == [ProjectKind::Ground; 2]
+        !self.land_ownership.is_tiled() && !self.environment.has_water_configuration()
+            && elbow.is_none() && ends == [ProjectKind::Ground; 2]
     }
 
     pub fn junction_rules(&self, id: IntersectionID) -> Option<&JunctionRules> {
@@ -749,6 +813,9 @@ impl Map {
     }
 
     fn check_junction_edit(&self, id: IntersectionID, changes_geometry: bool) -> Result<(), ConnectionError> {
+        if changes_geometry && self.has_mini(id) {
+            return Err(ConnectionError::MiniProtected(id));
+        }
         if !self.has_junction_rules() && self.active_service_frontages.is_empty() {
             return Ok(());
         }
@@ -1004,10 +1071,18 @@ impl Map {
         if next.id != id || next.pos != inter.pos || next.roads != inter.roads {
             return Err(ConnectionError::InvalidEndpoint);
         }
+        if self.has_mini(id) {
+            return if next.turn_policy == inter.turn_policy && next.light_policy == inter.light_policy {
+                Ok(())
+            } else {
+                Err(ConnectionError::MiniProtected(id))
+            };
+        }
         let changes_geometry = next.turn_policy.roundabout != inter.turn_policy.roundabout;
         self.check_junction_edit(id, changes_geometry)?;
         if (self.environment.strict_water_siting()
             || self.land_ownership.is_tiled()
+            || self.has_mini_roundabouts()
             || changes_geometry)
             && (changes_geometry
                 || !inter
@@ -1030,6 +1105,12 @@ impl Map {
     pub(crate) fn commit_intersection_policy(&mut self, next: Intersection) {
         let id = next.id;
         let inter = &self.intersections[id];
+        if self.has_mini(id) {
+            if next.turn_policy == inter.turn_policy && next.light_policy == inter.light_policy {
+                return;
+            }
+            unreachable!("mini policy changes are refused in preparation");
+        }
         if next.turn_policy.roundabout == inter.turn_policy.roundabout
             && inter
                 .roads
@@ -1076,6 +1157,13 @@ impl Map {
             .get(id)
             .ok_or(ConnectionError::InvalidEndpoint)?
             .clone();
+        if self.has_mini(id) {
+            return if next.turn_policy == turn && next.light_policy == light {
+                Ok((next, None))
+            } else {
+                Err(ConnectionError::MiniProtected(id))
+            };
+        }
         let changed_roundabout = next.turn_policy.roundabout != turn.roundabout;
         self.check_junction_edit(id, changed_roundabout)?;
         // A ring that is already there stays as it is; one that is asked for
@@ -1096,6 +1184,7 @@ impl Map {
         let preview = if changed_roundabout
             || self.environment.strict_water_siting()
             || self.land_ownership.is_tiled()
+            || self.has_mini_roundabouts()
         {
             let mut work = WaterTopologyWork::new();
             work.remaining = *remaining;
@@ -1294,6 +1383,7 @@ impl Map {
         }
         if self.environment.strict_water_siting()
             || self.land_ownership.is_tiled()
+            || self.has_mini_roundabouts()
             || self.intersections[src].roads.iter().any(|&road| {
                 self.get(road).is_some_and(|road| {
                     self.beside_working_ring(road.src) || self.beside_working_ring(road.dst)
@@ -1318,6 +1408,7 @@ impl Map {
     fn remove_intersection_inner(&mut self, src: IntersectionID) {
         let inter = unwrap_ret!(self.intersections.remove(src));
         self.roundabouts.remove(&src);
+        self.mini_roundabouts.remove(&src);
         self.lane_topology_changed();
         queue_construction_cut(
             &mut self.pending_construction_cuts,
@@ -1366,6 +1457,7 @@ impl Map {
         )
         .map_err(|error| match error {
             WaterEditError::LandDenied(reason) => reason,
+            WaterEditError::MiniSupport(_) => super::LandDenial::ForbiddenOperation,
             _ => super::LandDenial::WorkLimit,
         })
     }
@@ -1414,6 +1506,7 @@ impl Map {
         )
         .map_err(|error| match error {
             WaterEditError::LandDenied(reason) => reason,
+            WaterEditError::MiniSupport(_) => super::LandDenial::ForbiddenOperation,
             _ => super::LandDenial::WorkLimit,
         })
     }
@@ -1785,6 +1878,7 @@ impl Map {
         if work.is_none()
             && (self.land_ownership.is_tiled()
                 || self.checks_rail_sweeps(pattern)
+                || self.has_mini_roundabouts()
                 || !self.active_service_frontages.is_empty())
         {
             local = WaterTopologyWork::new();
@@ -2366,7 +2460,7 @@ impl Map {
         // Unrestricted bulk connection callers can arrive without a topology
         // projection. Still authorize track geometry before the first map write.
         let prepared = if prepared.is_none()
-            && (self.checks_rail_sweeps(pattern) || !self.active_service_frontages.is_empty())
+            && (self.checks_rail_sweeps(pattern) || self.has_mini_roundabouts() || !self.active_service_frontages.is_empty())
         {
             self.prepare_resolved_connection_inner(
                 from,
@@ -3445,6 +3539,7 @@ impl Map {
         }
         if self.environment.strict_water_siting()
             || self.land_ownership.is_tiled()
+            || self.has_mini_roundabouts()
             || self.beside_working_ring(road.src)
             || self.beside_working_ring(road.dst)
         {
@@ -3683,6 +3778,9 @@ impl Map {
     }
 
     pub(super) fn refresh_junction_paths(&mut self, id: IntersectionID, update_signals: bool) {
+        if self.has_mini(id) {
+            return;
+        }
         self.intersections[id].update_turns(&self.lanes, &self.roads);
         if self.intersections[id].roundabout_geometry().is_some() {
             let mut work = WaterTopologyWork::new();
@@ -3905,10 +4003,16 @@ impl Map {
                 nearby_junctions.insert(oend_id);
             }
 
+            let preserve_parking = self.mini_roundabouts.contains(&id)
+                || self.mini_roundabouts.contains(&oend_id);
             #[allow(clippy::indexing_slicing)] // borrowed before
             let road = &mut self.roads[x];
             let lanes = self.lanes.edit(road.lanes_iter().map(|(id, _)| id));
-            road.update_lanes(lanes, &mut self.parking, &self.environment);
+            if preserve_parking {
+                road.reclip_preserving_parking(lanes, &self.environment);
+            } else {
+                road.update_lanes(lanes, &mut self.parking, &self.environment);
+            }
             self.spatial_map.update_auxiliary(&self.roads[x]);
             self.spatial_map.set_additional_occupancy(
                 oend_id.into(),
@@ -3982,6 +4086,8 @@ impl Map {
         for road_id in road_order {
             let old_interfaces = previous[&road_id];
             let road = &mut self.roads[road_id];
+            let preserve_parking = self.mini_roundabouts.contains(&road.src)
+                || self.mini_roundabouts.contains(&road.dst);
             super::reserve_import_lane(road);
             let changed =
                 old_interfaces != (road.interface_from(road.src), road.interface_from(road.dst));
@@ -3993,7 +4099,11 @@ impl Map {
                 );
                 self.subscribers.dispatch(UpdateType::Road, road);
                 let lanes = self.lanes.edit(road.lanes_iter().map(|(id, _)| id));
-                road.update_lanes(lanes, &mut self.parking, &self.environment);
+                if preserve_parking {
+                    road.reclip_preserving_parking(lanes, &self.environment);
+                } else {
+                    road.update_lanes(lanes, &mut self.parking, &self.environment);
+                }
                 self.spatial_map.update_auxiliary(road);
             }
             if changed {
@@ -4237,7 +4347,7 @@ impl Map {
         let at_ring =
             self.beside_working_ring(r1_extremity) || self.beside_working_ring(r2_extremity);
         if prepared_frontage.is_none()
-            && (self.land_ownership.is_tiled() || check_water || work.is_some() || at_ring)
+            && (self.land_ownership.is_tiled() || check_water || work.is_some() || at_ring || self.has_mini_roundabouts())
         {
             if self.intersections[same_inter].roads.len() != 2 {
                 return Ok(None);
@@ -4245,7 +4355,7 @@ impl Map {
             let mut local = WaterTopologyWork::new();
             let work = match work {
                 Some(work) => work,
-                None if at_ring && !self.land_ownership.is_tiled() && !check_water => &mut local,
+                None if (at_ring || self.has_mini_roundabouts()) && !self.land_ownership.is_tiled() && !check_water => &mut local,
                 None => return Err(ConnectionError::WorkLimit),
             };
             frontage_work = super::prepare_merge(
@@ -4367,7 +4477,7 @@ impl Map {
             self.check_junction_topology_edit(src_id).ok()?;
             self.check_junction_topology_edit(dst_id).ok()?;
         }
-        if !self.environment.strict_water_siting() && !self.land_ownership.is_tiled() && !rail_guard
+        if !self.environment.strict_water_siting() && !self.land_ownership.is_tiled() && !rail_guard && !self.has_mini_roundabouts()
         {
             let gen_lots = !matches!(segment, RoadSegmentKind::Arbitrary(_));
             let road = self.connect_with_span(src_id, dst_id, pattern, segment, None, None)?;
@@ -4495,6 +4605,25 @@ impl Map {
         self.clear_construction_trees(&b);
 
         Some(rid)
+    }
+
+    pub(super) fn stage_mini_trees(
+        &self,
+        outline: &geom::Polygon,
+        work: &mut usize,
+    ) -> Result<Vec<(flat_spatial::grid::GridHandle, super::Tree)>, ConnectionError> {
+        let bounds = outline.bbox();
+        let mut trees = Vec::new();
+        for (handle, point) in self.environment.trees.query_aabb(bounds.ll, bounds.ur) {
+            spend_water_work(work, 1 + outline.len())?;
+            if outline.contains(point) {
+                self.authorize_land_effects(PreparedEffects::Point(point))?;
+                let (_, tree) = self.environment.trees.get(handle).expect("indexed tree");
+                trees.push((handle, *tree));
+            }
+        }
+        trees.sort_unstable_by(|(_, a), (_, b)| a.pos.x.total_cmp(&b.pos.x).then(a.pos.y.total_cmp(&b.pos.y)));
+        Ok(trees)
     }
 
     pub(crate) fn construction_trees(

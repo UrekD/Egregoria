@@ -33,9 +33,13 @@ pub mod procgen {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum PresetImportError {
         WaterConfigured,
+        MiniRoundabouts,
     }
 
     pub fn load_parismap(map: &mut super::Map) -> Result<(), PresetImportError> {
+        if map.has_mini_roundabouts() {
+            return Err(PresetImportError::MiniRoundabouts);
+        }
         if map.needs_topology_preparation() {
             return Err(PresetImportError::WaterConfigured);
         }
@@ -49,6 +53,9 @@ pub mod procgen {
         size: u32,
         spacing: f32,
     ) -> Result<(), PresetImportError> {
+        if map.has_mini_roundabouts() {
+            return Err(PresetImportError::MiniRoundabouts);
+        }
         if map.needs_topology_preparation() {
             return Err(PresetImportError::WaterConfigured);
         }
@@ -67,6 +74,7 @@ mod land_ownership;
 mod land_site;
 mod lane_scoring;
 mod light_policy;
+mod mini_roundabout;
 #[allow(clippy::module_inception)]
 mod map;
 mod indexed_astar;
@@ -97,6 +105,8 @@ pub(crate) use lane_scoring::lane_scoring_update;
 pub use lane_scoring::{LaneScoringError, LaneScoringPilot};
 pub use light_policy::*;
 pub use map::*;
+pub use mini_roundabout::*;
+
 pub(crate) use pathpark::PreparedWalkingPath;
 #[cfg(test)]
 pub(crate) use pathpark::refuse_final_walking_leg;

@@ -225,6 +225,7 @@ pub enum WaterEditError {
         tile: WaterTileCoord,
     },
     UnrepresentableLevel,
+    MiniSupport(crate::map::IntersectionID),
     Stale,
     LandDenied(super::LandDenial),
 }
@@ -263,6 +264,7 @@ impl fmt::Display for WaterEditError {
             Self::UnrepresentableLevel => {
                 f.write_str("water bed or surface is outside the supported elevation range")
             }
+            Self::MiniSupport(_) => f.write_str("edit changes ground or water supporting a mini-roundabout"),
             Self::Stale => f.write_str("prepared water edit is stale"),
         }
     }
