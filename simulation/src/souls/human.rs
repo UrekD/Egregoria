@@ -898,6 +898,16 @@ fn spawn_resident(
             return None;
         }
     }
+    let now = sim.read::<Budget>().elapsed_ticks(sim.resources.tick());
+    let day = demography::life_day(now / demography::TICKS_PER_SLICE);
+    let events = {
+        let mut demography = sim.write::<Demography>();
+        if spec.is_some() || demography.is_active() {
+            Some(demography.reserve_adult_events(spec, day)?)
+        } else {
+            None
+        }
+    };
     let _color = random_pedestrian_shirt_color(&mut sim.write::<RandProvider>());
 
     let p = Pedestrian::new(&mut sim.write::<RandProvider>());
@@ -924,7 +934,6 @@ fn spawn_resident(
         household: Box::default(),
     });
 
-    let now = sim.read::<Budget>().elapsed_ticks(sim.resources.tick());
     sim.world
         .edit_human(id, |human| human.household.initialize(id, now));
 
@@ -943,14 +952,12 @@ fn spawn_resident(
         infos.add_resident(house, soul);
     }
 
-    let day = demography::life_day(now / demography::TICKS_PER_SLICE);
-    let spec = spec.or_else(|| {
-        sim.read::<Demography>().is_active().then(|| {
+    if let Some(events) = events {
+        let spec = spec.unwrap_or_else(|| {
             demography::immigrant_spec(sim.read::<SimulationOptions>().seed, day, id)
-        })
-    });
-    if let Some(spec) = spec {
-        sim.write::<Demography>().register_adult(id, spec, housepos.xy(), now);
+        });
+        sim.write::<Demography>()
+            .register_adult(id, spec, housepos.xy(), day, events);
         let age = demography::age_years(spec.born_life_day, day).expect("adult birth date");
         sim.world.edit_human(id, |human| {
             human.personal_info.age = age.min(u32::from(u8::MAX)) as u8;

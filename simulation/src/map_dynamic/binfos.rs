@@ -27,13 +27,19 @@ pub struct BuildingInfos {
     vacancies: Option<Vacancies>,
     #[serde(skip)]
     vacancy_changes: BTreeSet<BuildingID>,
+    #[serde(skip)]
+    spatial_homes: Option<VacantHomeIndex>,
+    #[serde(skip)]
+    home_changes: BTreeSet<BuildingID>,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) vacancy_refresh_inspections: usize,
 }
 
 #[derive(Clone, Debug, Default)]
 struct Vacancies {
     homes: BTreeSet<BuildingID>,
     unowned: BTreeSet<BuildingID>,
-    spatial_homes: Option<VacantHomeIndex>,
 }
 
 const VACANCY_CELL_SIZE: f32 = 128.0;
@@ -88,7 +94,6 @@ pub(crate) fn has_home_cell_near<T>(cells: &BTreeMap<HomeCell, T>, pos: Vec2) ->
 
 #[derive(Clone, Debug, Default)]
 struct VacantHomeIndex {
-    road_revision: u64,
     homes_by_cell: BTreeMap<HomeCell, BTreeSet<BuildingID>>,
     home_cells: BTreeMap<BuildingID, HomeCell>,
 }
@@ -365,6 +370,9 @@ impl BuildingInfos {
 
     pub(crate) fn mark_vacancy_changed(&mut self, building: BuildingID) {
         self.vacancy_changes.insert(building);
+        if self.spatial_homes.is_some() {
+            self.home_changes.insert(building);
+        }
     }
 
     fn refresh_vacancies(&mut self, map: &Map, residences: &Residences) {
@@ -378,29 +386,13 @@ impl BuildingInfos {
                 self.mark_business_address(id);
             }
             let vacancies = self.vacancies.get_or_insert_with(Vacancies::default);
-            if vacancies.homes.remove(&id) {
-                if let Some(spatial) = &mut vacancies.spatial_homes {
-                    spatial.remove(id);
-                }
-            }
+            vacancies.homes.remove(&id);
             vacancies.unowned.remove(&id);
             let Some((building, info)) = map.get(id).zip(self.assignment.get(id)) else {
                 continue;
             };
-            if building.has_residential_use()
-                && residences
-                    .by_building
-                    .get(&id)
-                    .is_some_and(|home| info.residents.len() < home.capacity as usize)
-            {
+            if has_home_vacancy(building, info, residences) {
                 vacancies.homes.insert(id);
-                if let Some(spatial) = vacancies
-                    .spatial_homes
-                    .as_mut()
-                    .filter(|_| home_is_open(building, residences))
-                {
-                    spatial.insert(id, building.door_pos.xy());
-                }
             }
             if matches!(
                 building.kind,
@@ -417,39 +409,43 @@ impl BuildingInfos {
         self.vacancies.iter().flat_map(|vacancies| vacancies.homes.iter().copied())
     }
 
-    /// Restore the derived vacancy index before the first active placement tick.
-    pub(crate) fn prepare_vacant_home_search(&mut self, map: &Map, residences: &Residences) {
-        self.refresh_vacancies(map, residences);
-        if let Some(vacancies) = &mut self.vacancies {
-            let road_revision = map.walking_topology_generation;
-            // A road edit can disconnect a house without changing its occupancy.
-            if vacancies
-                .spatial_homes
-                .as_ref()
-                .is_none_or(|index| index.road_revision != road_revision)
+    /// Initialize from the current buildings, then apply occupancy and frontage changes.
+    pub(crate) fn prepare_vacant_home_search(&mut self, map: &mut Map, residences: &Residences) {
+        if self.spatial_homes.is_none() {
+            self.home_changes.extend(self.assignment.keys());
+        }
+        let mut spatial = self.spatial_homes.take().unwrap_or_default();
+        for id in map.take_disconnected_homes() {
+            spatial.remove(id);
+        }
+        for id in std::mem::take(&mut self.home_changes) {
+            #[cfg(test)]
             {
-                let mut spatial = VacantHomeIndex {
-                    road_revision,
-                    ..Default::default()
-                };
-                for &id in &vacancies.homes {
-                    if let Some(building) = map
-                        .get(id)
-                        .filter(|building| home_is_open(building, residences))
-                    {
-                        spatial.insert(id, building.door_pos.xy());
-                    }
-                }
-                vacancies.spatial_homes = Some(spatial);
+                self.vacancy_refresh_inspections += 1;
+            }
+            spatial.remove(id);
+            if let Some(pos) = self.vacant_home_position(map, residences, id) {
+                spatial.insert(id, pos);
             }
         }
+        self.spatial_homes = Some(spatial);
+    }
+
+    fn vacant_home_position(
+        &self,
+        map: &Map,
+        residences: &Residences,
+        id: BuildingID,
+    ) -> Option<Vec2> {
+        let building = map.get(id)?;
+        (home_is_open(building, residences) && has_home_vacancy(building, self.get(id)?, residences))
+            .then(|| building.door_pos.xy())
     }
 
     /// Requires a prepared index. Each lookup covers a column of cells.
     pub(crate) fn has_vacant_home_near(&self, pos: Vec2) -> bool {
-        self.vacancies
+        self.spatial_homes
             .as_ref()
-            .and_then(|vacancies| vacancies.spatial_homes.as_ref())
             .is_some_and(|index| has_home_cell_near(&index.homes_by_cell, pos))
     }
 
@@ -467,21 +463,12 @@ impl BuildingInfos {
         if k == 0 || *inspect_budget == 0 || !pos.is_finite() {
             return Vec::new();
         }
-        let Some(index) = self
-            .vacancies
-            .as_ref()
-            .and_then(|vacancies| vacancies.spatial_homes.as_ref())
-        else {
+        let Some(index) = &self.spatial_homes else {
             *progress = None;
             return Vec::new();
         };
         index.nearest(pos, k, inspect_budget, progress, |id| {
-            let building = map.get(id)?;
-            let residence = residences.by_building.get(&id)?;
-            let info = self.get(id)?;
-            (home_is_open(building, residences)
-                && info.residents.len() < residence.capacity as usize)
-                .then(|| building.door_pos.xy())
+            self.vacant_home_position(map, residences, id)
         })
     }
 
@@ -562,6 +549,14 @@ impl BuildingInfos {
             );
         }
     }
+}
+
+fn has_home_vacancy(building: &Building, info: &BuildingInfo, residences: &Residences) -> bool {
+    building.has_residential_use()
+        && residences
+            .by_building
+            .get(&building.id)
+            .is_some_and(|home| info.residents.len() < home.capacity as usize)
 }
 
 fn home_is_open(building: &Building, residences: &Residences) -> bool {

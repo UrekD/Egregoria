@@ -39,6 +39,9 @@ pub const RETIRE_GRACE_SLICES: u64 = SLICES_PER_DAY;
 
 const RETIRE_AGE_YEARS: i64 = 65;
 const SENIOR_AGE_YEARS: i64 = 75;
+// A new adult needs a senior check and, before retirement age, a retirement
+// event. The saved counter is the next unused ID and must advance past both.
+const MAX_ADULT_EVENTS: u64 = 2;
 const DEMOGRAPHY_RUN_TICKS: u64 = 10;
 const VISIT_BUDGET: usize = 64;
 const EVENT_BUDGET: usize = 32;
@@ -262,6 +265,11 @@ pub struct AdultSpec {
     pub edu: EduLevel,
 }
 
+pub(super) struct AdultEventIds {
+    retire: Option<EventId>,
+    senior: EventId,
+}
+
 pub const fn life_day(slice: u64) -> i64 {
     (slice / SLICES_PER_DAY) as i64
 }
@@ -269,6 +277,19 @@ pub const fn life_day(slice: u64) -> i64 {
 pub(super) fn age_years(born: i64, day: i64) -> Option<u32> {
     let days = u64::try_from(day.checked_sub(born)?).ok()?;
     (days / u64::from(LIFE_YEAR_DAYS)).try_into().ok()
+}
+
+fn adult_event_count(born_life_day: Option<i64>, day: i64) -> u64 {
+    // An immigrant's birth date depends on their human ID. All immigrants are
+    // below retirement age, so their reservation always includes both events.
+    if born_life_day
+        .and_then(|born| age_years(born, day))
+        .is_some_and(|age| age >= RETIRE_AGE_YEARS as u32)
+    {
+        1
+    } else {
+        MAX_ADULT_EVENTS
+    }
 }
 
 fn birthday_slice(born_life_day: i64, years: i64) -> Option<u64> {
@@ -343,24 +364,42 @@ impl Demography {
         }
     }
 
-    pub fn register_adult(&mut self, id: HumanID, spec: AdultSpec, home_pos: Vec2, elapsed: u64) {
-        if self.lives.contains_key(&id) {
-            return;
-        }
+    pub(super) fn reserve_adult_events(
+        &mut self,
+        spec: Option<AdultSpec>,
+        day: i64,
+    ) -> Option<AdultEventIds> {
+        let count = adult_event_count(spec.map(|spec| spec.born_life_day), day);
+        let first = self.reserve_events(count)?;
+        Some(AdultEventIds {
+            retire: (count == MAX_ADULT_EVENTS).then_some(first),
+            senior: EventId(self.next_event - 1),
+        })
+    }
+
+    pub(super) fn register_adult(
+        &mut self,
+        id: HumanID,
+        spec: AdultSpec,
+        home_pos: Vec2,
+        day: i64,
+        events: AdultEventIds,
+    ) {
         self.ensure_indexes();
-        let now = elapsed / TICKS_PER_SLICE;
-        let age = age_years(spec.born_life_day, life_day(now)).expect("valid adult birth date");
-        let retired = age >= RETIRE_AGE_YEARS as u32;
-        let retire_event = (!retired).then(|| {
+        let age = age_years(spec.born_life_day, day).expect("valid adult birth date");
+        let retire_event = events.retire.map(|event_id| {
             let due = birthday_slice(spec.born_life_day, RETIRE_AGE_YEARS)
                 .expect("valid retirement date");
-            self.schedule(due, LifeEvent::Retire(id))
+            let key = (due, event_id);
+            self.due.insert(key, LifeEvent::Retire(id));
+            key
         });
 
         let senior_age = SENIOR_AGE_YEARS.max(i64::from(age) + 1);
         let senior_due =
             birthday_slice(spec.born_life_day, senior_age).expect("valid senior check date");
-        let senior_event = self.schedule(senior_due, LifeEvent::SeniorCheck(id));
+        let senior_event = (senior_due, events.senior);
+        self.due.insert(senior_event, LifeEvent::SeniorCheck(id));
         let member = Member::Human(id);
         self.buckets[member.bucket() as usize].insert(member);
         self.lives.insert(
@@ -369,7 +408,7 @@ impl Demography {
                 born_life_day: spec.born_life_day,
                 edu: spec.edu,
                 adult_edu_days: 0,
-                flags: if retired { RETIRED } else { 0 },
+                flags: if retire_event.is_none() { RETIRED } else { 0 },
                 cohorts: [None; 3],
                 retire_event,
                 senior_event: Some(senior_event),
@@ -384,14 +423,16 @@ impl Demography {
         }
     }
 
-    fn schedule(&mut self, due_slice: u64, event: LifeEvent) -> EventKey {
-        let key = (due_slice, EventId(self.next_event));
-        self.next_event = self
-            .next_event
-            .checked_add(1)
-            .expect("life event ids exhausted");
+    fn reserve_events(&mut self, count: u64) -> Option<EventId> {
+        let first = EventId(self.next_event);
+        self.next_event = self.next_event.checked_add(count)?;
+        Some(first)
+    }
+
+    fn schedule(&mut self, due_slice: u64, event: LifeEvent) -> Option<EventKey> {
+        let key = (due_slice, self.reserve_events(1)?);
         self.due.insert(key, event);
-        key
+        Some(key)
     }
 
     fn record_birth(&mut self, parent: HumanID, day: i64) {
@@ -414,12 +455,14 @@ impl Demography {
             return;
         };
         let cohort = CohortId(self.next_cohort);
-        self.next_cohort = self
-            .next_cohort
-            .checked_add(1)
-            .expect("cohort ids exhausted");
+        let Some(next_cohort) = self.next_cohort.checked_add(1) else {
+            return;
+        };
         let due = birthday_slice(day, COME_OF_AGE_YEARS).expect("valid graduation date");
-        let come_of_age = self.schedule(due, LifeEvent::ComeOfAge(cohort));
+        let Some(come_of_age) = self.schedule(due, LifeEvent::ComeOfAge(cohort)) else {
+            return;
+        };
+        self.next_cohort = next_cohort;
         self.lives
             .get_mut(&parent)
             .expect("parent with life record")
@@ -769,18 +812,23 @@ fn advance_slices(sim: &mut Simulation, target: u64) {
                     if expiries == 0 {
                         return;
                     }
+                    let cohort = &demography.cohorts[&id];
                     if let CohortStage::Waiting {
                         origin, last_pos, ..
-                    } = demography.cohorts[&id].stage
+                    } = cohort.stage
                     {
-                        let map = sim.map();
-                        let residences = sim.read::<Residences>();
-                        let mut infos = sim.write::<BuildingInfos>();
-                        infos.prepare_vacant_home_search(&map, &residences);
-                        let pos = map.get(origin).map_or(last_pos, |home| home.door_pos.xy());
-                        if infos.has_vacant_home_near(pos) {
-                            // Keep the Events stage open until placement has had access to the vacancy.
-                            return;
+                        let event_count =
+                            adult_event_count(Some(cohort.born_life_day), life_day(target));
+                        if demography.next_event.checked_add(event_count).is_some() {
+                            let mut map = sim.map_mut();
+                            let residences = sim.read::<Residences>();
+                            let mut infos = sim.write::<BuildingInfos>();
+                            infos.prepare_vacant_home_search(&mut map, &residences);
+                            let pos = map.get(origin).map_or(last_pos, |home| home.door_pos.xy());
+                            if infos.has_vacant_home_near(pos) {
+                                // Keep Events open until placement has had access to the vacancy.
+                                return;
+                            }
                         }
                     }
                     expiries -= 1;
@@ -870,7 +918,7 @@ fn dispatch_event(sim: &Simulation, demography: &mut Demography, event: LifeEven
                     .lives
                     .get_mut(&id)
                     .expect("senior with life record")
-                    .senior_event = Some(key);
+                    .senior_event = key;
             }
         }
     }
@@ -953,7 +1001,7 @@ fn place_waiting(sim: &mut Simulation, target: u64) {
     let scale = usize::from(sim.population_scale().persons_per_agent());
     let mut inspect_budget = PLACEMENT_INSPECT.div_ceil(scale);
     sim.write::<BuildingInfos>()
-        .prepare_vacant_home_search(&sim.map(), &sim.read::<Residences>());
+        .prepare_vacant_home_search(&mut sim.map_mut(), &sim.read::<Residences>());
 
     for attempt in 0..attempts {
         if inspect_budget == 0 {
@@ -1261,7 +1309,7 @@ impl Demography {
     }
 
     fn validate(&self, sim: &Simulation, map: &Map, target: u64) -> Result<(), String> {
-        if self.next_event == u64::MAX || self.next_cohort == u64::MAX {
+        if self.next_event.checked_add(MAX_ADULT_EVENTS).is_none() || self.next_cohort == u64::MAX {
             return Err("demography counter exhausted".into());
         }
         let day = life_day(target);
@@ -1808,6 +1856,53 @@ mod life_course_tests {
     }
 
     #[test]
+    fn p10_r2_slot_requires_two_free_event_ids() {
+        let (mut ctx, home) = city();
+        dependent(&mut ctx, home, 0);
+        for remaining in [1, 0] {
+            ctx.g.write::<Demography>().next_event = u64::MAX - remaining;
+            let result = roundtrip_slot(&ctx.g, "p10-adult-event-ids");
+            assert!(
+                matches!(result, Err(crate::SaveLoadError::Corrupt { reason, .. })
+                    if reason.contains("demography") && reason.contains("exhausted")),
+                "slot accepted a counter with {remaining} free event IDs"
+            );
+        }
+        ctx.g.write::<Demography>().next_event = u64::MAX - 2;
+        assert!(roundtrip_slot(&ctx.g, "p10-adult-event-ids").is_ok());
+    }
+
+    #[test]
+    fn p10_r2_exhaustion_refuses_residents_before_mutation() {
+        let (mut ctx, home) = city();
+        activate(&ctx.g);
+        ctx.g.write::<Demography>().next_event = u64::MAX - 1;
+        let before = ctx.g.hashes();
+        let graduate = AdultSpec {
+            born_life_day: -54,
+            edu: EduLevel::Secondary,
+        };
+        assert!(spawn_adult(&mut ctx.g, home, graduate).is_none());
+        assert_eq!(ctx.g.hashes(), before);
+        assert!(spawn_human(&mut ctx.g, home).is_none());
+        assert_eq!(ctx.g.hashes(), before);
+        assert!(ctx.g.world().humans.is_empty());
+        assert!(ctx.g.read::<Demography>().due.is_empty());
+
+        ctx.g.write::<Demography>().next_event = u64::MAX - 2;
+        let id = spawn_adult(&mut ctx.g, home, graduate).unwrap();
+        let mut demography = ctx.g.write::<Demography>();
+        assert_eq!(demography.next_event, u64::MAX);
+        assert_eq!(demography.due.len(), 2);
+        assert!(demography.lives[&id].retire_event.is_some());
+        assert!(demography.lives[&id].senior_event.is_some());
+        demography.record_birth(id, 0);
+        assert_eq!(demography.next_cohort, 0);
+        assert!(demography.cohorts.is_empty());
+        assert_eq!(demography.ledger.days[&0].births, 0);
+    }
+
+    #[test]
     fn p10_fix_slot_refuses_inconsistent_demography_links() {
         let (mut ctx, home) = city();
         let (parent, _) = dependent(&mut ctx, home, 0);
@@ -1834,6 +1929,90 @@ mod life_course_tests {
         let loaded = Simulation::load_from_slot(&root, &slot);
         std::fs::remove_dir_all(&root).unwrap();
         loaded
+    }
+
+    #[test]
+    fn p10_r2_empty_road_edit_keeps_dense_vacancy_search_local() {
+        use crate::map::BuildingKind;
+        use geom::OBB;
+        use prototypes::BuildingGen;
+
+        let mut ctx = TestCtx::new();
+        ctx.g = Simulation::new_authored_flat(4, 0).unwrap();
+        ctx.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(800.0, 100.0, 0.0)]);
+        let home_road = ctx.g.map().roads().keys().next().unwrap();
+        ctx.build_roads(&[vec3(100.0, 900.0, 0.0), vec3(800.0, 900.0, 0.0)]);
+        let empty_road = ctx
+            .g
+            .map()
+            .roads()
+            .keys()
+            .find(|&id| id != home_road)
+            .unwrap();
+        for index in 0..(PLACEMENT_INSPECT + 1) {
+            let pos = vec2(
+                150.0 + 25.0 * (index % 17) as f32,
+                150.0 + 25.0 * (index / 17) as f32,
+            );
+            let home = ctx
+                .g
+                .map_mut()
+                .build_special_building(
+                    &OBB::new(pos, Vec2::X, 12.0, 12.0),
+                    BuildingKind::House,
+                    BuildingGen::NoWalkway {
+                        door_pos: Vec2::ZERO,
+                    },
+                    None,
+                    Some(home_road),
+                )
+                .unwrap();
+            ctx.g.write::<BuildingInfos>().insert(home);
+            residence::on_house_built(&ctx.g, home);
+        }
+        activate(&ctx.g);
+        let pos = vec2(150.0, 150.0);
+        let search = |sim: &Simulation| {
+            let mut map = sim.map_mut();
+            let residences = sim.read::<Residences>();
+            let mut infos = sim.write::<BuildingInfos>();
+            infos.vacancy_refresh_inspections = 0;
+            infos.prepare_vacant_home_search(&mut map, &residences);
+            let mut budget = PLACEMENT_INSPECT;
+            let mut progress = None;
+            let homes =
+                infos.nearest_vacant_homes(&map, &residences, pos, 1, &mut budget, &mut progress);
+            let inspections = PLACEMENT_INSPECT - budget + infos.vacancy_refresh_inspections;
+            (homes, progress, inspections)
+        };
+        let (expected, cursor, _) = search(&ctx.g);
+        assert_eq!(expected.len(), 1);
+        let revision = ctx.g.map().walking_topology_generation;
+        let removed = ctx.g.map_mut().remove_road(empty_road).unwrap();
+        assert!(removed.connected_buildings.is_empty());
+        assert_ne!(ctx.g.map().walking_topology_generation, revision);
+        let (homes, progress, inspections) = search(&ctx.g);
+        assert!(
+            inspections <= PLACEMENT_INSPECT,
+            "{inspections} vacancy inspections"
+        );
+        assert_eq!((homes, progress), (expected.clone(), cursor));
+
+        let resumed = roundtrip_slot(&ctx.g, "p10-road-vacancies").unwrap();
+        let (homes, progress, inspections) = search(&resumed);
+        assert!(
+            inspections <= PLACEMENT_INSPECT,
+            "{inspections} vacancy inspections after reload"
+        );
+        assert_eq!((homes, progress), (expected, cursor));
+
+        // A road with homes invalidates those homes for the expiry check.
+        ctx.g.map_mut().remove_road(home_road).unwrap();
+        let resumed = roundtrip_slot(&ctx.g, "p10-disconnected-vacancies").unwrap();
+        for sim in [&ctx.g, &resumed] {
+            assert!(search(sim).0.is_empty());
+            assert!(!sim.read::<BuildingInfos>().has_vacant_home_near(pos));
+        }
     }
 
     #[test]
@@ -1873,6 +2052,7 @@ mod life_course_tests {
             1,
             "immigration took the reserved vacancy"
         );
+        ctx.build_roads(&[vec3(100.0, 600.0, 0.0), vec3(450.0, 600.0, 0.0)]);
         let mut resumed = roundtrip_slot(&ctx.g, "p10-ring").unwrap();
         assert_eq!(ctx.g.hashes(), resumed.hashes());
 

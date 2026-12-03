@@ -209,6 +209,9 @@ pub struct Map {
     // Derived identity for caches whose lifetime can exceed this map's.
     pub(super) identity: u64,
     pub(crate) walking_topology_generation: u64,
+    // Consumed by the derived residential vacancy index. Splits and merges
+    // keep their buildings connected, so only removals can orphan these homes.
+    pub(super) disconnected_homes: BTreeSet<BuildingID>,
     pub(crate) driving_policy_generation: u64,
     pub(super) junction_policy_revision: u64,
     pub(super) roundabouts: BTreeSet<IntersectionID>,
@@ -383,6 +386,7 @@ impl Map {
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
                 .expect("map identities exhausted"),
             walking_topology_generation: 0,
+            disconnected_homes: BTreeSet::new(),
             service_frontages: BTreeMap::new(),
             active_service_frontages: BTreeSet::new(),
             driving_policy_generation: 0,
@@ -1202,6 +1206,7 @@ impl Map {
 
     pub(crate) fn clear_prepared_building(&mut self, id: BuildingID) -> Option<Building> {
         let b = self.buildings.remove(id)?;
+        self.disconnected_homes.remove(&id);
         if self.ruins.remove(&id) {
             self.update_ruin_land_value(b.obb.center(), false);
         }
@@ -2885,11 +2890,18 @@ impl Map {
         for &building_id in &road.connected_buildings {
             let building = &mut self.buildings[building_id];
             building.connected_road = None;
+            if building.has_residential_use() {
+                self.disconnected_homes.insert(building_id);
+            }
             self.water_services
                 .building_changed(&self.environment, &self.roads, building);
         }
 
         Some(road)
+    }
+
+    pub(crate) fn take_disconnected_homes(&mut self) -> BTreeSet<BuildingID> {
+        std::mem::take(&mut self.disconnected_homes)
     }
 
     pub fn lot_layout(&self) -> LotLayout {
