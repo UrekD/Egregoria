@@ -2457,6 +2457,13 @@ impl SimulationDeser {
             .map_err(|reason| corrupt(format!("Invalid land frontage: {reason:?}")))?;
         crate::souls::lifecycle::restore_company_departures(&mut sim);
         sim.world.reconcile_derived("after resource decode");
+        let jobs = sim.read::<economy::jobtiers::JobTiers>();
+        let has_tiered_jobs =
+            jobs.continuation.is_some() || !jobs.assign.is_empty() || jobs.match_cursor.is_some();
+        drop(jobs);
+        if has_tiered_jobs {
+            economy::jobtiers::rebuild_after_load(&sim);
+        }
         if sim.read::<souls::demography::Demography>().is_active() {
             // Restore vacancy eligibility before a saved placement search resumes.
             sim.write::<map_dynamic::BuildingInfos>().rebuild_vacant_home_search(

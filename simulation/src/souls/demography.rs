@@ -24,8 +24,11 @@ use crate::souls::education::{self, EduTier};
 use crate::souls::human::spawn_adult;
 use crate::souls::lifecycle;
 use crate::souls::residence::Residences;
+#[cfg(test)]
 use crate::utils::scheduler::drain_commands;
-use crate::{HumanEnt, HumanID, ParCommandBuffer, Simulation, SimulationOptions, SlotBuffer, SoulID};
+#[cfg(test)]
+use crate::ParCommandBuffer;
+use crate::{HumanEnt, HumanID, Simulation, SimulationOptions, SlotBuffer, SoulID};
 
 pub const LIFE_YEAR_DAYS: u32 = 3;
 pub const TICKS_PER_SLICE: u64 = 10 * TICKS_PER_MINUTE;
@@ -46,6 +49,7 @@ const DEMOGRAPHY_RUN_TICKS: u64 = 10;
 const VISIT_BUDGET: usize = 64;
 const EVENT_BUDGET: usize = 32;
 const EXPIRY_BUDGET: usize = 32;
+const RETIRING_BUDGET: usize = 16;
 const FLUSH_BATCH: usize = 256;
 const PLACEMENT_ATTEMPTS: usize = 16;
 const PLACEMENT_INSPECT: usize = 256;
@@ -163,6 +167,8 @@ pub enum SliceStage {
     Events = 0,
     Visits = 1,
     Flush = 2,
+    /// The retirement sweep at the end of Events.
+    Retirements = 3,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,7 +208,7 @@ pub struct Demography {
     pub due: BTreeMap<EventKey, LifeEvent>,
     pub next_event: u64,
     pub next_cohort: u64,
-    /// All earlier slices are complete. A visit cursor records its last member.
+    /// All earlier slices are complete. The cursor records the last visit or retirement check.
     pub slice: u64,
     pub stage: SliceStage,
     pub cursor: Option<Member>,
@@ -838,6 +844,7 @@ fn advance_slices(sim: &mut Simulation, target: u64, inspect_budget: &mut Vacanc
     let mut visits = VISIT_BUDGET * mult;
     let mut events = EVENT_BUDGET * mult;
     let mut expiries = EXPIRY_BUDGET * mult;
+    let mut retirements = RETIRING_BUDGET * mult;
     let mut departures = FLUSH_BATCH * mult;
 
     while demography.slice <= target && slices != 0 {
@@ -853,7 +860,9 @@ fn advance_slices(sim: &mut Simulation, target: u64, inspect_budget: &mut Vacanc
                     }
                     events -= 1;
                     demography.due.remove(&key);
-                    dispatch_event(sim, &mut demography, event, seed);
+                    drop(demography);
+                    dispatch_event(sim, event, seed);
+                    demography = sim.write::<Demography>();
                 } else if let Some(&(_, id)) = demography
                     .expiry
                     .first()
@@ -891,6 +900,25 @@ fn advance_slices(sim: &mut Simulation, target: u64, inspect_budget: &mut Vacanc
                     expiries -= 1;
                     demography.expire(id);
                 } else {
+                    demography.stage = SliceStage::Retirements;
+                }
+            }
+            SliceStage::Retirements => {
+                let after = match demography.cursor {
+                    Some(Member::Human(id)) => Excluded(id),
+                    _ => Unbounded,
+                };
+                if let Some((&id, _)) = demography.retiring.range((after, Unbounded)).next() {
+                    if retirements == 0 {
+                        return;
+                    }
+                    retirements -= 1;
+                    demography.cursor = Some(Member::Human(id));
+                    drop(demography);
+                    lifecycle::retire_worker(sim, id);
+                    demography = sim.write::<Demography>();
+                } else {
+                    demography.cursor = None;
                     demography.stage = SliceStage::Visits;
                 }
             }
@@ -940,31 +968,17 @@ fn advance_slices(sim: &mut Simulation, target: u64, inspect_budget: &mut Vacanc
     }
 }
 
-fn dispatch_event(sim: &Simulation, demography: &mut Demography, event: LifeEvent, seed: u64) {
+fn dispatch_event(sim: &mut Simulation, event: LifeEvent, seed: u64) {
     match event {
-        LifeEvent::ComeOfAge(id) => demography.graduate(sim, id),
-        LifeEvent::Retire(id) => {
-            let Some(life) = demography.lives.get_mut(&id) else {
-                demography.stale_events += 1;
-                return;
-            };
-            life.retire_event = None;
-            if life.flags == 0 {
-                // P10-1b consumes these entries and completes the worker transition.
-                life.flags = RETIRE_PENDING;
-                let deadline = demography
-                    .slice
-                    .checked_add(RETIRE_GRACE_SLICES)
-                    .expect("valid retirement deadline");
-                demography.retiring.insert(id, deadline);
-            }
-        }
+        LifeEvent::ComeOfAge(id) => sim.write::<Demography>().graduate(sim, id),
+        LifeEvent::Retire(id) => lifecycle::retire_worker(sim, id),
         LifeEvent::SeniorCheck(id) => {
+            let mut demography = sim.write::<Demography>();
+            let day = life_day(demography.slice);
             let Some(life) = demography.lives.get_mut(&id) else {
                 demography.stale_events += 1;
                 return;
             };
-            let day = life_day(demography.slice);
             if mortality_roll(seed, day, id, SENIOR_DEATH, SENIOR_CHECK_PER_YEAR, 1) {
                 life.senior_event = None;
                 demography.departures.insert(id);
@@ -978,6 +992,15 @@ fn dispatch_event(sim: &Simulation, demography: &mut Demography, event: LifeEven
                     .senior_event = key;
             }
         }
+    }
+}
+
+impl Demography {
+    pub(super) fn record_retirement(&mut self, id: HumanID) {
+        self.lives.get_mut(&id).expect("retiring resident").flags = RETIRED;
+        self.retiring.remove(&id);
+        self.ledger
+            .record(life_day(self.slice), |totals| totals.retired += 1);
     }
 }
 
@@ -995,11 +1018,7 @@ fn flush_departures(sim: &mut Simulation, batch: &[HumanID]) {
                 .record(day, |totals| totals.deaths += deaths);
         }
     }
-    lifecycle::prepare_demographic_departures(sim, batch);
-    sim.read::<ParCommandBuffer<HumanEnt>>().kill_all(batch);
-    // The human callback can retain the departure batch for its owned-car callbacks.
-    // P10-1b must drain that cascade before preparing another slice's batch.
-    drain_commands(sim);
+    lifecycle::flush_demographic_departures(sim, batch);
 }
 
 pub fn on_human_removed(sim: &Simulation, id: HumanID, human: &HumanEnt) {
@@ -1285,8 +1304,12 @@ impl Demography {
             next_event: r.u64()?,
             next_cohort: r.u64()?,
             slice: r.u64()?,
-            stage: [SliceStage::Events, SliceStage::Visits, SliceStage::Flush]
-                [r.enum_tag(3)? as usize],
+            stage: [
+                SliceStage::Events,
+                SliceStage::Visits,
+                SliceStage::Flush,
+                SliceStage::Retirements,
+            ][r.enum_tag(4)? as usize],
             cursor: r.option(Member::decode)?,
             retiring: r.map_entries(MIN_RETIRING_ENTRY_BYTES, |r| Ok((slot_key(r)?, r.u64()?)))?,
             departures: r.set_entries(MIN_SLOT_KEY_BYTES, slot_key)?,
@@ -1385,13 +1408,16 @@ impl Demography {
             return Err("demography clock is outside elapsed time".into());
         }
         if self.cursor.is_some_and(|member| {
-            self.stage != SliceStage::Visits
-                || self.slice > target
-                || member.bucket() != self.slice % BUCKETS
-                || match member {
-                    Member::Human(id) => id.is_null() || id.data().as_ffi() as u32 == 0,
-                    Member::Cohort(id) => id.0 >= self.next_cohort,
+            let valid = match (self.stage, member) {
+                (SliceStage::Retirements | SliceStage::Visits, Member::Human(id)) => {
+                    !id.is_null() && id.data().as_ffi() as u32 != 0
                 }
+                (SliceStage::Visits, Member::Cohort(id)) => id.0 < self.next_cohort,
+                _ => false,
+            };
+            !valid
+                || self.slice > target
+                || (self.stage == SliceStage::Visits && member.bucket() != self.slice % BUCKETS)
         }) || self
             .placement_cursor
             .is_some_and(|id| id.0 >= self.next_cohort)
@@ -1414,8 +1440,36 @@ impl Demography {
         {
             return Err("life records differ from live humans".into());
         }
+        let job = prototypes::ItemID::new("job-opening");
+        let market = sim.read::<crate::economy::Market>();
+        let jobs = market.inner().get(&job).ok_or("missing job market")?;
         for (&id, life) in &self.lives {
             self.validate_life(id, life, day)?;
+            let human = &humans[id];
+            if life.flags == RETIRED
+                && (human.work.is_some()
+                    || human
+                        .bought
+                        .0
+                        .get(&job)
+                        .is_some_and(|orders| !orders.is_empty())
+                    || jobs.buy_order(SoulID::Human(id)).is_some()
+                    || jobs.capital(SoulID::Human(id)).is_some())
+            {
+                return Err(format!(
+                    "retired resident {id:?} has an active job or application"
+                ));
+            }
+        }
+        if sim.world().companies.values().any(|company| {
+            company
+                .workers
+                .0
+                .iter()
+                .chain(&company.comp.driver)
+                .any(|id| self.lives.get(id).is_some_and(|life| life.flags == RETIRED))
+        }) {
+            return Err("retired resident remains on a company roster".into());
         }
         if self
             .departures
@@ -1425,10 +1479,12 @@ impl Demography {
             return Err("departure names a missing human".into());
         }
         if self.retiring.iter().any(|(id, deadline)| {
-            self.lives
-                .get(id)
-                .is_none_or(|life| life.flags & RETIRE_PENDING == 0)
-                || *deadline > target.saturating_add(RETIRE_GRACE_SLICES)
+            self.lives.get(id).is_none_or(|life| {
+                life.flags != RETIRE_PENDING
+                    || birthday_slice(life.born_life_day, RETIRE_AGE_YEARS)
+                        .and_then(|birthday| birthday.checked_add(RETIRE_GRACE_SLICES))
+                        .is_none_or(|earliest| *deadline < earliest)
+            }) || *deadline > self.slice.saturating_add(RETIRE_GRACE_SLICES)
         }) {
             return Err("invalid retirement deadline or pending flag".into());
         }
@@ -1449,6 +1505,7 @@ impl Demography {
         }
         if !matches!(life.flags, 0 | RETIRED | RETIRE_PENDING)
             || (life.flags == RETIRE_PENDING) != self.retiring.contains_key(&id)
+            || (life.flags != 0 && life.retire_event.is_some())
         {
             return Err(format!("invalid retirement flags for {id:?}"));
         }
@@ -1678,6 +1735,43 @@ mod life_course_tests {
             .insert(graduation, LifeEvent::ComeOfAge(cohort));
         demography.due.insert(retirement, LifeEvent::Retire(parent));
         (parent, cohort)
+    }
+
+    #[test]
+    fn p10_retirement_pending_sweep_checkpoints_and_resumes() {
+        let (mut ctx, home) = city();
+        activate(&ctx.g);
+        // One more entry than a fresh slice can check in one update.
+        let count = RETIRING_BUDGET + 1;
+        set_capacity(&ctx.g, home, count as u32);
+        for _ in 0..count {
+            let id = spawn_human(&mut ctx.g, home).unwrap();
+            let mut demo = ctx.g.write::<Demography>();
+            let life = demo.lives.get_mut(&id).unwrap();
+            life.born_life_day = -65 * i64::from(LIFE_YEAR_DAYS);
+            life.flags = RETIRE_PENDING;
+            let event = life.retire_event.take().unwrap();
+            demo.due.remove(&event);
+            demo.retiring.insert(id, RETIRE_GRACE_SLICES);
+        }
+
+        demography_update(&mut ctx.g);
+
+        {
+            let demo = ctx.g.read::<Demography>();
+            assert_eq!(demo.stage, SliceStage::Retirements);
+            assert_eq!(demo.retiring.len(), 1);
+            assert_eq!(demo.ledger.days[&0].retired, RETIRING_BUDGET as u64);
+        }
+        let mut resumed = roundtrip_slot(&ctx.g, "p10-retire-sweep").unwrap();
+        for sim in [&mut ctx.g, &mut resumed] {
+            demography_update(sim);
+            let demo = sim.read::<Demography>();
+            assert!(demo.retiring.is_empty());
+            assert_eq!(demo.ledger.days[&0].retired, count as u64);
+            assert_eq!(demo.slice, 1);
+        }
+        assert_eq!(resumed.hashes(), ctx.g.hashes());
     }
 
     #[test]

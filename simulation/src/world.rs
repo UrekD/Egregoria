@@ -95,7 +95,7 @@ impl SimDrop for VehicleEnt {
         }
         res.write::<crate::transportation::DrivewayTraffic>()
             .vehicle_removed(id);
-        lifecycle::vehicle_dropped(sim, id, self.trans.pos);
+        lifecycle::vehicle_dropped(sim, id, self.trans.pos, self.vehicle.kind);
     }
 }
 

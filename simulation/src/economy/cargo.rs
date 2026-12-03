@@ -509,6 +509,8 @@ pub enum DeliveryRejection {
 enum Release {
     /// A missed delivery: removal, route failure, expiry or a refused unload.
     Cancelled,
+    /// The batched departure callback handles the departing driver's vehicle.
+    DriverDeparted,
     /// A player policy change recalled the stock.
     Withdrawn,
 }
@@ -2571,6 +2573,7 @@ fn dispatch(
     let market = resources.read::<Market>();
     let time = resources.read::<prototypes::GameTime>();
     let infos = resources.read::<BuildingInfos>();
+    let demography = resources.read::<crate::souls::demography::Demography>();
     let routes = ordered_shipment_routes(book, world, map, &infos, &market);
     let mut in_transit = book.in_transit();
     for ShipmentRoute {
@@ -2587,7 +2590,10 @@ fn dispatch(
             continue;
         };
         let mut drivers: Vec<_> = assigned_drivers(world, source, company_id)
-            .filter(|&(driver, truck)| can_start_delivery(world, &time, source, driver, truck))
+            .filter(|&(driver, truck)| {
+                super::labor::may_dispatch(demography.lives.get(&driver))
+                    && can_start_delivery(world, &time, source, driver, truck)
+            })
             .collect();
         drivers.sort_unstable_by_key(|&(driver, _)| {
             let work = world.humans[driver].work.as_ref().unwrap();
@@ -3003,7 +3009,14 @@ pub(crate) enum CargoRemoval {
     Truck(VehicleID),
 }
 
+#[cfg(test)]
+thread_local! {
+    static REMOVAL_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn cancel_removed(sim: &mut Simulation, removal: CargoRemoval) {
+    #[cfg(test)]
+    REMOVAL_PASSES.set(REMOVAL_PASSES.get() + 1);
     let (world, resources) = sim.world_res();
     let mut book = resources.write::<CargoBook>();
     if let CargoRemoval::Building(building) = removal {
@@ -3054,6 +3067,64 @@ pub(crate) fn cancel_removed(sim: &mut Simulation, removal: CargoRemoval) {
         shipments,
         loads,
         Release::Cancelled,
+    );
+}
+
+/// Cancel a batch of departing drivers while their companies still name them.
+/// The caller drains their removals and recovers their trucks.
+pub(crate) fn cancel_removed_many(sim: &mut Simulation, removals: &[CargoRemoval]) {
+    let mut drivers = BTreeSet::new();
+    for &removal in removals {
+        match removal {
+            CargoRemoval::Driver(id) => {
+                drivers.insert(id);
+            }
+            _ => cancel_removed(sim, removal),
+        }
+    }
+    let Some(&first_driver) = drivers.first() else {
+        return;
+    };
+    #[cfg(test)]
+    REMOVAL_PASSES.set(REMOVAL_PASSES.get() + 1);
+    let (world, resources) = sim.world_res();
+    let mut book = resources.write::<CargoBook>();
+    let shipments = book
+        .shipments
+        .iter()
+        .filter_map(|(&id, shipment)| {
+            let SoulID::GoodsCompany(company) = shipment.source.soul else {
+                return None;
+            };
+            let entity = world.companies.get(company)?;
+            let driver = entity.comp.driver?;
+            if !drivers.contains(&driver) {
+                return None;
+            }
+            let proto = entity.comp.proto.prototype();
+            (proto.storage.is_none() && proto.n_trucks == 1).then_some(id)
+        })
+        .collect();
+    let loads = book
+        .loads
+        .iter()
+        .filter_map(|(&id, load)| drivers.contains(&load.driver).then_some(id))
+        .collect();
+    book.returning
+        .retain(|_, trip| !drivers.contains(&trip.driver));
+    cancel_removed_imports(
+        &mut book,
+        resources,
+        CargoRemoval::Driver(first_driver),
+        |_| false,
+    );
+    release(
+        &mut book,
+        world,
+        resources,
+        shipments,
+        loads,
+        Release::DriverDeparted,
     );
 }
 
@@ -3193,19 +3264,21 @@ fn release(
             restore(load.source, quantity, world);
         }
         clear_assignment(world, &load, id);
-        let (driver, truck, used_truck) = (load.driver, load.vehicle, load.used_truck);
-        resources
-            .read::<ParCommandBuffer<HumanEnt>>()
-            .exec_ent(driver, move |sim| {
-                crate::souls::lifecycle::abort_freight_trip(sim, driver, truck, id, used_truck);
-            });
+        if reason != Release::DriverDeparted {
+            let (driver, truck, used_truck) = (load.driver, load.vehicle, load.used_truck);
+            resources
+                .read::<ParCommandBuffer<HumanEnt>>()
+                .exec_ent(driver, move |sim| {
+                    crate::souls::lifecycle::abort_freight_trip(sim, driver, truck, id, used_truck);
+                });
+        }
         // A voluntary recall only excuses a load that has yet to miss its deadline.
-        if matches!(reason, Release::Cancelled) || now > load.due_at {
+        if reason != Release::Withdrawn || now > load.due_at {
             book.record_road_deadline(load.due_at, false);
         }
         let day = book.day_mut(now);
         match reason {
-            Release::Cancelled => day.record_cancellation(load.units()),
+            Release::Cancelled | Release::DriverDeparted => day.record_cancellation(load.units()),
             Release::Withdrawn => day.withdrawn_loads += 1,
         }
     }
@@ -4378,6 +4451,202 @@ mod lifecycle_tests {
                 .get(&Self::coal())
                 .map_or(0, |stock| stock.reserved)
         }
+    }
+
+    fn p10_retirement_driver_fixture() -> Fixture {
+        use crate::souls::demography::{
+            Demography, EduLevel, EventId, Life, LifeEvent, LIFE_YEAR_DAYS,
+        };
+
+        let f = Fixture::new();
+        let driver = f.ctx.g.get(f.driver).unwrap();
+        let home_pos = f.ctx.g.map().get(driver.home.house).unwrap().door_pos.xy();
+        {
+            let mut demo = f.ctx.g.write::<Demography>();
+            demo.start_at(0);
+            let event = (0, EventId(0));
+            demo.next_event = 1;
+            demo.due.insert(event, LifeEvent::Retire(f.driver));
+            demo.lives.insert(
+                f.driver,
+                Life {
+                    born_life_day: -65 * i64::from(LIFE_YEAR_DAYS),
+                    edu: EduLevel::None,
+                    adult_edu_days: 0,
+                    flags: 0,
+                    cohorts: [None; 3],
+                    retire_event: Some(event),
+                    senior_event: None,
+                    home_pos,
+                },
+            );
+        }
+        crate::economy::labor::withdraw_application(&f.ctx.g.resources, f.driver);
+        crate::economy::jobtiers::migrate_filled_jobs(&f.ctx.g);
+        f
+    }
+
+    #[test]
+    fn p10_retirement_pending_driver_keeps_deadline_across_reload_and_cancels_cargo() {
+        use crate::economy::jobtiers::JobTiers;
+        use crate::souls::demography::{
+            demography_update, Demography, RETIRED, RETIRE_GRACE_SLICES, RETIRE_PENDING,
+            TICKS_PER_SLICE,
+        };
+        use crate::utils::scheduler::drain_commands;
+        use common::saveload::SnapshotRevision;
+
+        let mut f = p10_retirement_driver_fixture();
+        f.seed(16, 1);
+        f.update(FREIGHT_MATCH_INTERVAL);
+        assert!(f.manifest_units() > 0);
+        f.at_tick(FREIGHT_MATCH_INTERVAL.next_multiple_of(10));
+        demography_update(&mut f.ctx.g);
+        let deadline = f.ctx.g.read::<Demography>().retiring[&f.driver];
+        assert_eq!(deadline, RETIRE_GRACE_SLICES);
+        assert_eq!(
+            f.ctx.g.read::<Demography>().lives[&f.driver].flags,
+            RETIRE_PENDING
+        );
+        assert!(f.manifest_units() > 0);
+
+        let snapshot = f
+            .ctx
+            .g
+            .encode_slot(SnapshotRevision::new(1))
+            .unwrap()
+            .into_snapshot_bytes();
+        let mut resumed =
+            Simulation::load_compressed_snapshot(&snapshot, crate::MAX_SNAPSHOT_BYTES).unwrap();
+        assert_eq!(resumed.read::<Demography>().retiring[&f.driver], deadline);
+        let company = CompanyID::try_from(f.source.soul).unwrap();
+        for sim in [&mut f.ctx.g, &mut resumed] {
+            for slice in 1..deadline {
+                sim.write::<GameTime>().tick = Tick(INITIAL_TICK + slice * TICKS_PER_SLICE);
+                demography_update(sim);
+                assert_eq!(sim.read::<Demography>().retiring[&f.driver], deadline);
+            }
+            sim.write::<GameTime>().tick = Tick(INITIAL_TICK + deadline * TICKS_PER_SLICE);
+            demography_update(sim);
+            drain_commands(sim);
+            assert_eq!(sim.read::<Demography>().lives[&f.driver].flags, RETIRED);
+            assert!(!sim.read::<Demography>().retiring.contains_key(&f.driver));
+            assert!(sim.get(f.driver).unwrap().work.is_none());
+            assert!(sim.world.companies[company].comp.driver.is_none());
+            assert!(sim.world.companies[company].workers.0.is_empty());
+            assert!(!sim.read::<JobTiers>().assign.contains_key(&f.driver));
+            assert!(sim.read::<CargoBook>().manifest_for(f.truck).is_none());
+            assert_eq!(
+                sim.read::<Market>().capital(f.source.soul, Fixture::coal()),
+                16
+            );
+        }
+        assert_eq!(resumed.hashes(), f.ctx.g.hashes());
+    }
+
+    #[test]
+    fn p10_retirement_pending_driver_cannot_take_a_second_cargo_dispatch() {
+        use crate::souls::demography::{demography_update, Demography, RETIRED, TICKS_PER_SLICE};
+
+        let mut f = p10_retirement_driver_fixture();
+        f.seed(16, 1);
+        f.update(FREIGHT_MATCH_INTERVAL);
+        let (driver, truck, destination) = (f.driver, f.truck, f.destination.building);
+        f.at_tick(FREIGHT_MATCH_INTERVAL.next_multiple_of(10));
+        demography_update(&mut f.ctx.g);
+        f.at_tick(FREIGHT_MATCH_INTERVAL + 1);
+        unload_fixture(&mut f, driver, truck, destination);
+        let mut market = f.ctx.g.write::<Market>();
+        market.produce(f.source.soul, Fixture::coal(), 16);
+        market.produce(f.destination.soul, Fixture::coal(), -16);
+        drop(market);
+
+        f.update(2 * FREIGHT_MATCH_INTERVAL);
+
+        assert_eq!(
+            f.manifest_units(),
+            0,
+            "a retiring driver cannot load fresh cargo"
+        );
+        f.at_tick(TICKS_PER_SLICE);
+        demography_update(&mut f.ctx.g);
+        assert_eq!(f.ctx.g.read::<Demography>().lives[&f.driver].flags, RETIRED);
+    }
+
+    #[test]
+    fn p10_retirement_cargo_heavy_death_batch_scans_cargo_once() {
+        use crate::souls::demography::{demography_update, Demography};
+
+        let mut f = p10_retirement_driver_fixture();
+        f.seed(16, 1);
+        f.update(FREIGHT_MATCH_INTERVAL);
+        assert!(f.manifest_units() > 0);
+        let away = f.ctx.g.map().get(f.destination.building).unwrap().door_pos;
+        f.ctx.g.world.vehicles.get_mut(f.truck).unwrap().trans.pos = away;
+        let mut book = f.ctx.g.write::<CargoBook>();
+        let shipment = ShipmentId(book.next_token());
+        book.shipments.insert(
+            shipment,
+            Shipment {
+                source: f.source,
+                destination: f.destination,
+                quantity: ItemQuantity {
+                    item: Fixture::coal(),
+                    units: 3,
+                },
+                reserved_at: FREIGHT_MATCH_INTERVAL,
+            },
+        );
+        drop(book);
+        let home = f.ctx.build_house_near(vec2(220.0, 130.0));
+        let resident = spawn_human(&mut f.ctx.g, home).unwrap();
+        let company = CompanyID::try_from(f.source.soul).unwrap();
+        f.at_tick(FREIGHT_MATCH_INTERVAL.next_multiple_of(10));
+        f.ctx
+            .g
+            .write::<Demography>()
+            .departures
+            .extend([f.driver, resident]);
+        REMOVAL_PASSES.set(0);
+
+        demography_update(&mut f.ctx.g);
+
+        assert!(f.ctx.g.get(f.driver).is_none() && f.ctx.g.get(resident).is_none());
+        assert_eq!(f.manifest_units(), 0);
+        assert_eq!(f.hand(f.source), 19);
+        assert!(f.ctx.g.read::<CargoBook>().shipments.is_empty());
+        assert!(f.ctx.g.get(f.truck).is_none());
+        assert_eq!(f.ctx.g.world.companies[company].comp.trucks.len(), 1);
+        assert!(f.ctx.g.world.companies[company].workers.0.is_empty());
+        assert!(!f
+            .ctx
+            .g
+            .read::<crate::economy::jobtiers::JobTiers>()
+            .assign
+            .contains_key(&f.driver));
+        assert_eq!(REMOVAL_PASSES.get(), 1);
+    }
+
+    #[test]
+    fn p10_retirement_non_driver_death_skips_cargo_scan() {
+        use crate::souls::demography::{demography_update, Demography};
+
+        let mut f = p10_retirement_driver_fixture();
+        f.seed(16, 1);
+        f.update(FREIGHT_MATCH_INTERVAL);
+        let before = f.manifest_units();
+        assert!(before > 0);
+        let home = f.ctx.build_house_near(vec2(220.0, 130.0));
+        let resident = spawn_human(&mut f.ctx.g, home).unwrap();
+        f.at_tick(FREIGHT_MATCH_INTERVAL.next_multiple_of(10));
+        f.ctx.g.write::<Demography>().departures.insert(resident);
+        REMOVAL_PASSES.set(0);
+
+        demography_update(&mut f.ctx.g);
+
+        assert!(f.ctx.g.get(resident).is_none());
+        assert_eq!(f.manifest_units(), before);
+        assert_eq!(REMOVAL_PASSES.get(), 0);
     }
 
     fn warehouse(f: &mut Fixture, name: &str) -> Endpoint {

@@ -181,7 +181,8 @@ impl EcoStats {
 }
 
 pub fn market_update(world: &mut World, resources: &mut Resources) {
-    settle_market(world, resources, false);
+    let tiered = resources.read::<jobtiers::JobTiers>().indexed;
+    settle_market(world, resources, tiered);
 }
 
 /// P10-A schedules this market entry point after activating the lifecycle writers.
