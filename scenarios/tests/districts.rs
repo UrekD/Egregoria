@@ -70,7 +70,7 @@ fn district_removal_resumes_after_reload_mid_cleanup() {
     continuous.tick(&mut schedule, []);
     {
         let districts = continuous.read::<Districts>();
-        assert_eq!(districts.cells.len(), count - budget);
+        assert_eq!(districts.cells.len(), count - (budget - 1));
         assert_eq!(districts.removed_last_tick, budget);
         assert!(
             !districts.defs.contains_key(&empty),
@@ -87,7 +87,7 @@ fn district_removal_resumes_after_reload_mid_cleanup() {
     let mut resumed = reopen(&continuous, 2);
     assert_eq!(resumed.hashes(), continuous.hashes());
     let mut resumed_schedule = Simulation::schedule();
-    for _ in 1..count.div_ceil(budget) {
+    for _ in 1..(count + 1).div_ceil(budget) {
         for (sim, schedule) in [
             (&mut continuous, &mut schedule),
             (&mut resumed, &mut resumed_schedule),
@@ -101,6 +101,72 @@ fn district_removal_resumes_after_reload_mid_cleanup() {
         assert_eq!(resumed.hashes(), continuous.hashes());
     }
     assert!(resumed.read::<Districts>().defs.is_empty());
+    resumed.tick(&mut resumed_schedule, []);
+    assert_eq!(resumed.read::<Districts>().removed_last_tick, 0);
+}
+
+#[test]
+fn district_removal_drains_reopened_empty_backlog_within_budget() {
+    scenarios::runner::ensure_repo_root_cwd();
+    simulation::init::init();
+    let sim = Simulation::new_game(&NewGameOptions {
+        preset: MapPreset::Flat,
+        terrain_chunks: NewGameOptions::MIN_TERRAIN_CHUNKS,
+        ..NewGameOptions::default()
+    })
+    .unwrap();
+    let budget = district_removal_cell_budget(&sim.map());
+    let count = 2 * budget + 1;
+    let mut districts: Districts = serde_json::from_value(serde_json::json!({
+        "next_id": count, "defs": {}, "cells": {}
+    }))
+    .unwrap();
+    districts.defs.extend((0..count as u32).rev().map(|id| {
+        (
+            DistrictID(id),
+            District {
+                name: format!("District {id}"),
+                color: 0,
+                policy: Policy::default(),
+                state: DistrictState::Removing,
+            },
+        )
+    }));
+    *sim.write::<Districts>() = districts;
+
+    let mut continuous = reopen(&sim, 1);
+    let mut schedule = Simulation::schedule();
+    let check_tick = |sim: &Simulation, tick: usize| {
+        let districts = sim.read::<Districts>();
+        let deleted = (tick * budget).min(count);
+        assert_eq!(
+            districts.defs.len(),
+            count - deleted,
+            "tick {tick} must respect the empty-definition budget"
+        );
+        assert!(districts
+            .defs
+            .keys()
+            .map(|id| id.0)
+            .eq(deleted as u32..count as u32));
+        assert_eq!(
+            districts.removed_last_tick,
+            (count - (tick - 1) * budget).min(budget)
+        );
+    };
+
+    continuous.tick(&mut schedule, []);
+    check_tick(&continuous, 1);
+    let mut resumed = reopen(&continuous, 2);
+    assert_eq!(resumed.hashes(), continuous.hashes());
+    let mut resumed_schedule = Simulation::schedule();
+    for tick in 2..=count.div_ceil(budget) {
+        continuous.tick(&mut schedule, []);
+        resumed.tick(&mut resumed_schedule, []);
+        check_tick(&continuous, tick);
+        check_tick(&resumed, tick);
+        assert_eq!(resumed.hashes(), continuous.hashes());
+    }
     resumed.tick(&mut resumed_schedule, []);
     assert_eq!(resumed.read::<Districts>().removed_last_tick, 0);
 }

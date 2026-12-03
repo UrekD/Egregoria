@@ -79,13 +79,14 @@ pub struct Districts {
     pub cells: BTreeMap<DCell, DistrictID>,
     #[serde(skip)]
     pub cells_by_district: BTreeMap<DistrictID, BTreeSet<DCell>>,
-    // Only populated districts compete for the cell budget.
+    // Separate queues let already-empty definitions spend the shared budget first.
     #[serde(skip)]
     pub(crate) removing: BTreeSet<DistrictID>,
     #[serde(skip)]
     pub(crate) empty_removing: BTreeSet<DistrictID>,
     #[serde(skip)]
     pub revision: u64,
+    /// Cells and already-empty definitions removed by the last tick.
     #[serde(skip)]
     pub removed_last_tick: usize,
 }
@@ -440,7 +441,7 @@ fn authorize_district_cell(map: &Map, bounds: AABB, cell: DCell) -> Result<(), R
         .map_err(|_| Rejection::DistrictCellUnowned(cell))
 }
 
-/// Maximum painted cells cleared by one simulation tick.
+/// Maximum district removal work units per simulation tick.
 pub fn district_removal_cell_budget(map: &Map) -> usize {
     let extent = map.environment().bounds().size() / DISTRICT_CELL_M;
     let cells = extent.x as usize * extent.y as usize;
@@ -460,14 +461,20 @@ pub fn districts_removal_update(sim: &mut Simulation) {
     }
     let budget = district_removal_cell_budget(&sim.map());
     let mut districts = sim.write::<Districts>();
-    // Any already-empty district finishes on this tick, regardless of the cell queue.
-    for id in std::mem::take(&mut districts.empty_removing) {
+    let mut removed = 0;
+    // Under the §6.2 amendment, each already-empty definition uses one unit of
+    // the shared budget. A queue that fits finishes on its first tick. Any
+    // backlog continues in ascending ID order on later ticks.
+    while removed < budget {
+        let Some(id) = districts.empty_removing.pop_first() else {
+            break;
+        };
         districts.defs.remove(&id);
+        removed += 1;
         districts.bump_revision();
     }
 
-    let mut removed = 0;
-    for _ in 0..budget {
+    for _ in removed..budget {
         let Some(&id) = districts.removing.first() else {
             break;
         };
