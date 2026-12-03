@@ -294,6 +294,7 @@ impl engine::framework::State for State {
         building::do_icons(ctx, &uiworld);
 
         sim.map().dispatch_all();
+        uiworld.write::<gui::ToastState>().track_garbage(&sim);
         let world = Arc::new(RwLock::new(sim));
         let driver = Some(SimThread::from_world(
             world.clone(),
@@ -569,6 +570,7 @@ impl State {
         let generation = self.uiw.read::<SessionState>().generation;
         let replaced = driver_view.is_some_and(sim_thread::WorldView::take_replaced);
         if replaced {
+            self.uiw.write::<gui::ToastState>().track_garbage(sim);
             crate::inputmap::reset_deck_picker_cache();
             gui::overlays::reset_world_cache();
             gui::selectable::VehiclePicker::reset(&self.uiw, generation);
@@ -2031,6 +2033,7 @@ impl State {
             self.frame_profile_panel = Default::default();
         }
         let sim = session::install_world(&self.uiw, replacement, generation);
+        self.uiw.write::<gui::ToastState>().track_garbage(&sim);
         sim.map().dispatch_all();
         self.all_audio.reset_world();
         self.reset_render_source();

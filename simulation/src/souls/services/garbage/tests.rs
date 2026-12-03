@@ -187,6 +187,41 @@ fn town_with_ctx(
     }
 }
 
+#[test]
+fn p9b_1d_retains_depot_episodes_between_observations() {
+    use GarbageDepotEventKind::*;
+
+    let town = town(&[220.0]);
+    let site = town.depots[0];
+    let mut fleet = town.city.g.write::<GarbageFleet>();
+    let reader = fleet.subscribe_depot_events();
+
+    for (tick, blocker, timed_out) in [
+        (11, GarbageBlocker::DepotFull, false),
+        (12, GarbageBlocker::None, false),
+        (13, GarbageBlocker::DepotFull, false),
+        (14, GarbageBlocker::None, true),
+    ] {
+        fleet.depots.get_mut(&site).unwrap().blocker = blocker;
+        fleet.update_depot_events(site, tick, timed_out);
+    }
+
+    let events = reader.take_events();
+    assert_eq!(events.len(), 5);
+    assert!(events.iter().all(|event| event.site == site));
+    assert!(matches!(events[0].kind, Full));
+    assert!(matches!(events[1].kind, Recovered));
+    assert!(matches!(events[2].kind, Full));
+    assert!(matches!(events[3].kind, UnloadTimeout));
+    assert!(matches!(events[4].kind, Recovered));
+    assert_eq!(events[0].episode, events[1].episode);
+    assert_ne!(events[0].episode, events[2].episode);
+    assert_eq!(events[2].episode, events[3].episode);
+    assert_eq!(events[3].episode, events[4].episode);
+    assert!(!fleet.is_depot_full(site));
+    assert!(reader.take_events().is_empty());
+}
+
 fn seed_pickup(sim: &Simulation, site: BuildingID, units_q8: u64) {
     let now = elapsed_tick(sim).0;
     let map = sim.map();
@@ -202,7 +237,7 @@ fn seed_pickup(sim: &Simulation, site: BuildingID, units_q8: u64) {
     };
     waste.credit(site, units_q8);
     if waste.overflow(site) {
-        waste.update_pile(building.obb.center(), true);
+        waste.update_pile(building, true);
     }
     waste.sites.get_mut(&site).unwrap().request = Some(request);
     waste.cells.insert(site, cell(building.door_pos.xy(), CELL));

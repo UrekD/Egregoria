@@ -12,6 +12,7 @@ use goryak::{
 use prototypes::{try_prototype, ItemID};
 use simulation::economy::cargo::{CargoBook, FreightFragment, FreightTrace, ItemQuantity};
 use simulation::economy::TripPurpose;
+use simulation::garbage::{GarbageFleet, ServiceTripPhase};
 use simulation::map::{BuildingID, BuildingKind, LaneKind, Map, RoadID};
 use simulation::map_dynamic::transit::{StopID, Transit, BUS_CAPACITY};
 use simulation::map_dynamic::{Destination, Itinerary, ItineraryTarget, RouterError};
@@ -22,6 +23,7 @@ use simulation::transportation::road::vehicle_hold_reason;
 use simulation::transportation::{Location, VehicleKind, VehicleState};
 use simulation::{AnyEntity, HumanID, Simulation, TrainID, VehicleID};
 use slotmapd::Key;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use yakui::widgets::Pad;
 
@@ -30,6 +32,7 @@ pub(crate) struct ShowVehicleRoute(pub Option<AnyEntity>);
 
 struct TripView {
     kind: &'static str,
+    garbage_bay: Option<u8>,
     operator: Option<String>,
     operator_link: Option<HumanID>,
     purpose: Option<String>,
@@ -44,6 +47,13 @@ struct TripView {
 }
 
 impl TripView {
+    fn title(&self) -> Cow<'static, str> {
+        match self.garbage_bay {
+            Some(bay) => super::inspect_service::garbage_truck_name(bay).into(),
+            None => self.kind.into(),
+        }
+    }
+
     fn summary_lines(&self) -> Vec<String> {
         let mut lines = Vec::with_capacity(5);
         if let Some(operator) = &self.operator {
@@ -188,7 +198,7 @@ pub(crate) fn vehicle_tooltip(
 ) -> Option<String> {
     let view = vehicle_trip_view(uiworld, sim, id, false)?;
     let mut lines = view.summary_lines();
-    lines.insert(0, view.kind.into());
+    lines.insert(0, view.title().into_owned());
     lines.extend(view.shipment_lines());
     Some(lines.join("\n"))
 }
@@ -217,14 +227,14 @@ pub(crate) fn inspect_vehicle(uiworld: &UiWorld, sim: &Simulation, id: AnyEntity
     };
     let mut is_open = true;
     Window {
-        title: view.kind.into(),
+        title: view.title(),
         pad: Pad::all(10.0),
         radius: 10.0,
         opened: &mut is_open,
         child_spacing: 5.0,
     }
     .show(|| {
-        if cfg!(debug_assertions) {
+        if cfg!(debug_assertions) && view.garbage_bay.is_none() {
             textc(on_secondary_container(), format!("{id:?}"));
         }
         for (index, line) in view
@@ -349,11 +359,12 @@ fn road_trip(
             VehicleKind::Truck => "Truck",
             VehicleKind::Bus => "Bus",
         },
+        garbage_bay: None,
         operator: None,
         operator_link: None,
         purpose: None,
         destination: None,
-        state: road_state(sim, map, id),
+        state: String::new(),
         remaining: None,
         origin: None,
         cargo: None,
@@ -361,6 +372,12 @@ fn road_trip(
         buyer_line: None,
         passengers: None,
     };
+    if matches!(vehicle.vehicle.kind, VehicleKind::Truck)
+        && garbage_truck_trip(sim, map, id, &mut view)
+    {
+        return Some(view);
+    }
+    view.state = road_state(sim, map, id);
     match vehicle.vehicle.kind {
         VehicleKind::Car => car_trip(sim, map, operators.get(sim, id), &mut view),
         VehicleKind::Truck => truck_trip(sim, map, id, details, &mut view, operators),
@@ -370,6 +387,40 @@ fn road_trip(
         view.destination = itinerary_destination(map, &vehicle.it, LaneKind::Driving);
     }
     Some(view)
+}
+
+fn garbage_truck_trip(sim: &Simulation, map: &Map, id: VehicleID, view: &mut TripView) -> bool {
+    use super::inspect_service::garbage_trip_phase;
+    use ServiceTripPhase::*;
+
+    let Some((site, bay)) = GarbageFleet::vehicle_owner(sim, id) else {
+        return false;
+    };
+    let fleet = sim.read::<GarbageFleet>();
+    let trip = fleet.depot(site).and_then(|depot| {
+        depot
+            .vehicles()
+            .find(|&(index, truck, _)| index == bay && truck == id)?
+            .2
+    });
+    view.garbage_bay = Some(bay);
+    view.state = garbage_trip_phase(trip).into();
+    view.origin = building_label(map, site);
+    if let Some(trip) = trip {
+        view.purpose = Some("Waste collection".into());
+        view.destination = match trip.phase {
+            Returning | Docking | Staging | Unloading | LeavingTruck => building_label(map, site),
+            _ => trip
+                .stops()
+                .nth(usize::from(trip.next_stop))
+                .and_then(|stop| building_label(map, stop.site)),
+        };
+        view.cargo = Some(format!(
+            "{:.1} units of waste",
+            trip.onboard_q8 as f64 / 256.0
+        ));
+    }
+    true
 }
 
 fn car_trip(sim: &Simulation, map: &Map, operator: VehicleOperator, view: &mut TripView) {
@@ -682,6 +733,7 @@ fn rail_trip(sim: &Simulation, map: &Map, id: TrainID, details: bool) -> Option<
     };
     Some(TripView {
         kind: "Train",
+        garbage_bay: None,
         operator: operator
             .and_then(|id| building_label(map, id))
             .map(|name| format!("Operator: {name}")),
@@ -949,6 +1001,24 @@ mod tests {
         );
         drop(transit);
         (ctx, car, truck, bus)
+    }
+
+    #[test]
+    fn p9b_1d_garbage_truck_uses_the_depot_name_and_phase() {
+        use crate::gui::overlays::tests::{garbage_city, garbage_schedule, tick_to_garbage_phase};
+        use simulation::garbage::ServiceTripPhase;
+
+        let (mut sim, depot, _) = garbage_city();
+        let truck = tick_to_garbage_phase(
+            &mut sim,
+            &mut garbage_schedule(),
+            depot,
+            ServiceTripPhase::Outbound,
+        );
+        let ui = UiWorld::with_defaults();
+        let view = vehicle_trip_view(&ui, &sim, truck.into(), true).unwrap();
+        assert_eq!(view.title(), "Garbage truck 1");
+        assert_eq!(view.state, "Driving to pickup");
     }
 
     #[test]

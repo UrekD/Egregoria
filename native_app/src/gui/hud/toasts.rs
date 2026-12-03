@@ -80,6 +80,10 @@ impl ToastState {
         self.sampler.observe_applied(sim, sequence, rejections);
     }
 
+    pub(crate) fn track_garbage(&mut self, sim: &Simulation) {
+        self.sampler.track_garbage(sim);
+    }
+
     pub(super) fn observe(&mut self, sim: &Simulation, visible: bool, now: Instant) {
         self.sampler.observe(sim);
         self.observed_at = visible.then_some(now);

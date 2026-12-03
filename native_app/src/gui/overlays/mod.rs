@@ -12,14 +12,16 @@ use std::cell::RefCell;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use common::{ChunkID_256, FastMap};
-use geom::{InfiniteFrustrum, Intersect3, LinearColor, Radians, Shape, Vec3, AABB, AABB3, OBB};
+use geom::{InfiniteFrustrum, Intersect3, LinearColor, Radians, Shape, AABB, AABB3, OBB};
 use goryak::{combo_box, tooltip};
 use prototypes::{
     try_prototype, GoodsCompanyID, Power, ServiceID, ServiceKind, TICKS_PER_HOUR, TICKS_PER_MINUTE,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use simulation::economy::balance::DEMAND_INTERVAL_TICKS;
-use simulation::garbage::{elapsed_ticks, GarbageFleet, SiteWaste, StopClaim, WasteBook};
+use simulation::garbage::{
+    accepts_waste_collection, elapsed_ticks, GarbageFleet, SiteWaste, StopClaim, WasteBook,
+};
 use simulation::map::{Building, BuildingID, BuildingKind, Map, MapSubscriber, UpdateType};
 use simulation::map_dynamic::{
     active_business, city_field_tick, effective_load, service_reach_sources, service_reach_version,
@@ -611,14 +613,22 @@ fn garbage_summary(sim: &Simulation, site: Option<BuildingID>) -> Vec<String> {
         "{} completed · {} missed pickups",
         waste.counters.pickups, waste.counters.missed_pickups,
     )];
-    if let Some(site) = site.and_then(|id| waste.site(id).map(|site| (id, site))) {
-        summary.extend(pickup_readout(
-            site.1,
-            waste.stop_claim(site.0),
-            elapsed_ticks(sim),
-        ));
-    } else {
-        summary.push("Select a building to see its pickup status".into());
+    match site {
+        Some(id) => {
+            if let Some(site) = waste.site(id) {
+                summary.extend(pickup_readout(
+                    site,
+                    waste.stop_claim(id),
+                    elapsed_ticks(sim),
+                ));
+            } else if accepts_waste_collection(&sim.map(), id) {
+                summary.push("No waste recorded yet · 0.0 units waiting".into());
+                summary.push("No pickup scheduled".into());
+            } else {
+                summary.push("Waste collection unavailable here".into());
+            }
+        }
+        None => summary.push("Select a building to see its pickup status".into()),
     }
     summary
 }
@@ -643,17 +653,15 @@ fn draw_garbage_route(sim: &Simulation, map: &Map, truck: VehicleID, draw: &mut 
         return;
     }
     let color = LinearColor::new(0.96, 0.73, 0.27, 1.0);
-    let points = trip.route_polyline(map);
+    let mut points = trip.route_polyline(map);
+    if points.is_empty() {
+        return;
+    }
     if points.len() >= 2 {
-        draw.polyline(
-            points
-                .into_iter()
-                .map(|pos| pos.up(0.7))
-                .collect::<Vec<Vec3>>(),
-            1.25,
-            false,
-        )
-        .color(color);
+        for point in &mut points {
+            *point = point.up(0.7);
+        }
+        draw.polyline(points, 1.25, false).color(color);
     }
     let next_stop = trip.stops().nth(usize::from(trip.next_stop));
     if let Some(stop) = next_stop {
@@ -877,6 +885,12 @@ pub(crate) mod tests {
     use geom::{vec2, Vec2};
 
     pub(crate) fn garbage_city() -> (Simulation, BuildingID, BuildingID) {
+        garbage_city_with_idle_depots(0)
+    }
+
+    pub(crate) fn garbage_city_with_idle_depots(
+        idle_depots: usize,
+    ) -> (Simulation, BuildingID, BuildingID) {
         use geom::vec3;
         use prototypes::BuildingGen;
         use simulation::map::LanePatternBuilder;
@@ -890,7 +904,38 @@ pub(crate) mod tests {
 
         scenarios::ensure_repo_root_cwd();
         crate::init::init();
-        let mut sim = Simulation::new_authored_flat(1, 21).unwrap();
+        let mut sim =
+            Simulation::new_authored_flat(if idle_depots == 0 { 1 } else { 4 }, 21).unwrap();
+        let depot_proto = GoodsCompanyID::new("garbage-depot");
+        for row in 0..idle_depots.div_ceil(8) {
+            let y = 480.0 + row as f32 * 100.0;
+            let road = sim
+                .write::<Map>()
+                .try_connect(
+                    simulation::map::MapProject::ground(vec3(70.0, y, 0.0)),
+                    simulation::map::MapProject::ground(vec3(1100.0, y, 0.0)),
+                    None,
+                    &LanePatternBuilder::default().build(),
+                )
+                .unwrap()
+                .road;
+            for column in 0..8.min(idle_depots - row * 8) {
+                sim.apply_commands([&WorldCommand::MapBuildSpecialBuilding {
+                    pos: OBB::new(
+                        vec2(130.0 + column as f32 * 110.0, y + 32.0),
+                        Vec2::Y,
+                        20.0,
+                        20.0,
+                    ),
+                    kind: BuildingKind::GoodsCompany(depot_proto),
+                    gen: BuildingGen::NoWalkway {
+                        door_pos: vec2(0.0, -9.0),
+                    },
+                    zone: None,
+                    connected_road: Some(road),
+                }]);
+            }
+        }
         let roads = {
             let mut map = sim.write::<Map>();
             let pattern = LanePatternBuilder::default().build();
@@ -912,7 +957,6 @@ pub(crate) mod tests {
                 .collect::<Vec<_>>()
         };
 
-        let depot_proto = GoodsCompanyID::new("garbage-depot");
         let generator_proto = GoodsCompanyID::new("solar-panel");
         let generator = sim
             .write::<Map>()
@@ -940,7 +984,10 @@ pub(crate) mod tests {
             .map()
             .buildings()
             .values()
-            .find(|building| building.kind == BuildingKind::GoodsCompany(depot_proto))
+            .find(|building| {
+                building.kind == BuildingKind::GoodsCompany(depot_proto)
+                    && building.connected_road == Some(roads[0])
+            })
             .unwrap()
             .id;
         let Some(SoulID::GoodsCompany(operator)) = company_soul(&mut sim, depot, depot_proto)
@@ -1073,6 +1120,66 @@ pub(crate) mod tests {
         let mut unrelated = ImmediateDraw::default();
         draw_garbage_route(&sim, &map, VehicleID::default(), &mut unrelated);
         assert!(unrelated.orders.is_empty());
+    }
+
+    #[test]
+    fn p9b_1d_garbage_coverage_key_is_the_coverage_revision() {
+        let (sim, _, _) = garbage_city();
+        let garbage = OverlayMode::Coverage(ServiceKind::Garbage);
+        assert_eq!(
+            garbage.data_version(&sim, &sim.map()),
+            sim.read::<CoverageGrid>().revision(ServiceKind::Garbage)
+        );
+    }
+
+    #[test]
+    fn p9b_1d_no_waste_record_keeps_the_selected_address() {
+        let (sim, depot, _) = garbage_city();
+        let house = sim
+            .map()
+            .buildings()
+            .values()
+            .find(|building| building.kind == BuildingKind::House)
+            .unwrap()
+            .id;
+        assert!(sim.read::<WasteBook>().site(house).is_none());
+        let summary = garbage_summary(&sim, Some(house));
+        assert!(
+            summary
+                .iter()
+                .any(|line| line.starts_with("No waste recorded yet")),
+            "{summary:?}"
+        );
+        assert!(
+            summary.iter().any(|line| line == "No pickup scheduled"),
+            "{summary:?}"
+        );
+        let summary = garbage_summary(&sim, Some(depot));
+        assert!(
+            summary
+                .iter()
+                .any(|line| line == "Waste collection unavailable here"),
+            "{summary:?}"
+        );
+    }
+
+    #[test]
+    fn p9b_1d_pending_road_edit_hides_the_broken_route() {
+        let (mut sim, depot, _) = garbage_city();
+        let truck = tick_to_garbage_phase(
+            &mut sim,
+            &mut garbage_schedule(),
+            depot,
+            simulation::garbage::ServiceTripPhase::Outbound,
+        );
+        let road = sim.map().get(depot).unwrap().connected_road.unwrap();
+        sim.write::<Map>().remove_road(road).unwrap();
+        let mut orders = ImmediateDraw::default();
+        draw_garbage_route(&sim, &sim.map(), truck, &mut orders);
+        assert!(
+            orders.orders.is_empty(),
+            "a pending road edit left stale route geometry"
+        );
     }
 
     #[test]

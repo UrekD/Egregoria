@@ -10,7 +10,9 @@ use prototypes::{
     SECONDS_PER_DAY, SECONDS_PER_HOUR, SECONDS_PER_MINUTE, TICKS_PER_MINUTE,
 };
 use simulation::economy::TripPurpose;
-use simulation::garbage::{elapsed_ticks, GarbageBlocker, GarbageDepot, GarbageFleet};
+use simulation::garbage::{
+    elapsed_ticks, GarbageBlocker, GarbageDepot, GarbageFleet, GarbageTrip, ServiceTripPhase,
+};
 use simulation::map::{water_provider_site, Building, BuildingID, Map};
 use simulation::map_dynamic::{
     active_business, connected_site_network, effective_load, ActiveBusiness, BuildingInfos,
@@ -266,6 +268,21 @@ fn trip_phase_label(phase: simulation::souls::service_dispatch::ServiceTripPhase
     }
 }
 
+pub(super) fn garbage_truck_name(bay: u8) -> String {
+    format!("Garbage truck {}", u16::from(bay) + 1)
+}
+
+pub(super) fn garbage_trip_phase(trip: Option<&GarbageTrip>) -> &'static str {
+    match trip.map(|trip| trip.phase) {
+        Some(ServiceTripPhase::Outbound) => "Driving to pickup",
+        Some(ServiceTripPhase::Merging) => "Leaving depot",
+        Some(ServiceTripPhase::Returning) => "Returning to depot",
+        Some(ServiceTripPhase::Docking) => "Docking at depot",
+        Some(phase) => trip_phase_label(phase),
+        None => "Idle at depot",
+    }
+}
+
 fn position_label(label: &str, pos: Vec3) -> String {
     format!("{label} ({:.0}, {:.0})", pos.x, pos.y)
 }
@@ -518,23 +535,9 @@ fn render_garbage_depot(
                 );
             }
             for (bay, truck, trip) in depot.vehicles() {
-                let title = format!("Garbage truck {}", u16::from(bay) + 1);
                 minrow(8.0, || {
-                    entity_link_named(uiworld, sim, truck.into(), title);
-                    if let Some(trip) = trip {
-                        let phase = match trip.phase {
-                            simulation::garbage::ServiceTripPhase::Outbound => "Driving to pickup",
-                            simulation::garbage::ServiceTripPhase::Merging => "Leaving depot",
-                            simulation::garbage::ServiceTripPhase::Returning => {
-                                "Returning to depot"
-                            }
-                            simulation::garbage::ServiceTripPhase::Docking => "Docking at depot",
-                            phase => trip_phase_label(phase),
-                        };
-                        textc(on_secondary_container(), phase);
-                    } else {
-                        textc(on_secondary_container(), "Idle at depot");
-                    }
+                    entity_link_named(uiworld, sim, truck.into(), garbage_truck_name(bay));
+                    textc(on_secondary_container(), garbage_trip_phase(trip));
                 });
                 let Some(trip) = trip else { continue };
                 let onboard = trip.onboard_q8 as f64 / 256.0;

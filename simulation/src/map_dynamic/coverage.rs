@@ -69,8 +69,14 @@ pub struct ServiceReachSource {
 
 /// Invalidate the display when either the allocation or the set of active providers changes.
 pub fn service_reach_version(sim: &Simulation, kind: ServiceKind) -> u64 {
+    let revision = sim.read::<CoverageGrid>().revision(kind);
+    // Garbage uses the last coverage pass for invalidation. The display also
+    // invalidates on map edits and can read individual depots directly.
+    if kind == ServiceKind::Garbage {
+        return revision;
+    }
     let mut hash = DefaultHasher::new();
-    sim.read::<CoverageGrid>().revision(kind).hash(&mut hash);
+    revision.hash(&mut hash);
     for provider in active_providers(sim, kind) {
         provider.building.hash(&mut hash);
     }
@@ -272,6 +278,11 @@ pub fn coverage_update(sim: &mut Simulation) {
     *revision = revision.wrapping_add(1);
 }
 
+#[cfg(test)]
+thread_local! {
+    static COMPANIES_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn active_providers(sim: &Simulation, kind: ServiceKind) -> Vec<Provider> {
     let map = sim.map();
     let electricity = sim.read::<ElectricityFlow>();
@@ -282,6 +293,8 @@ fn active_providers(sim: &Simulation, kind: ServiceKind) -> Vec<Provider> {
         .companies
         .iter()
         .filter_map(|(id, company)| {
+            #[cfg(test)]
+            COMPANIES_VISITED.with(|visits| visits.set(visits.get() + 1));
             let proto = try_prototype(ServiceID::from(company.comp.proto))?;
             if proto.service_kind != kind {
                 return None;
@@ -619,6 +632,47 @@ mod u3_tests {
     use crate::souls::goods_company::company_soul;
     use crate::tests::TestCtx;
     use crate::world::HumanID;
+
+    #[test]
+    fn p9b_1d_garbage_version_does_not_visit_companies_on_unchanged_frames() {
+        use common::saveload::{Bincode, Encoder};
+
+        crate::tests::init_test_simulation();
+        let mut sim = Simulation::new_authored_flat(1, 21).unwrap();
+        let proto = GoodsCompanyID::new("solar-panel");
+        let site = sim
+            .map_mut()
+            .build_special_building(
+                &OBB::new(vec2(80.0, 80.0), Vec2::X, 20.0, 20.0),
+                BuildingKind::GoodsCompany(proto),
+                BuildingGen::NoWalkway {
+                    door_pos: Vec2::ZERO,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let Some(crate::SoulID::GoodsCompany(company)) = company_soul(&mut sim, site, proto) else {
+            panic!("fixture company missing");
+        };
+        let companies = &mut sim.world_mut_unchecked().companies;
+        let company = Bincode::encode(&companies[company]).unwrap();
+        for _ in 1..16_384 {
+            companies.insert(Bincode::decode(&company).unwrap());
+        }
+
+        COMPANIES_VISITED.with(|visits| visits.set(0));
+        service_reach_version(&sim, ServiceKind::School);
+        COMPANIES_VISITED.with(|visits| assert_eq!(visits.replace(0), 16_384));
+        for _ in 0..60 {
+            assert_eq!(service_reach_version(&sim, ServiceKind::Garbage), 0);
+        }
+        COMPANIES_VISITED.with(|visits| assert_eq!(visits.get(), 0));
+        sim.write::<CoverageGrid>()
+            .revisions
+            .insert(ServiceKind::Garbage, 1);
+        assert_eq!(service_reach_version(&sim, ServiceKind::Garbage), 1);
+    }
 
     #[test]
     fn u3_coverage_reach_tracks_allocated_distance_and_live_activity() {

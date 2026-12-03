@@ -16,7 +16,7 @@ use yakui::{reflow, Alignment, Color, Dim2, Pivot, TextureId};
 
 use super::toasts::{AdvisorFocus, ToastState};
 use crate::gui::follow::FollowEntity;
-use crate::gui::notifications::{garbage_depot_full, AlertTarget, NotificationKind};
+use crate::gui::notifications::{AlertTarget, NotificationKind};
 use crate::gui::overlays::{view, OverlayMode};
 use crate::gui::textures::UiTextures;
 use crate::gui::{InspectedBuilding, InspectedEntity, Tool};
@@ -225,7 +225,9 @@ fn capture_status(
     let mut markers = Vec::new();
     let garbage = sim.read::<GarbageFleet>();
     let waste = sim.read::<WasteBook>();
-    for (index, &(id, pos, depth)) in candidates.iter().enumerate() {
+    // Rank garbage problems with the rest of the visible candidates. This adds
+    // two indexed lookups per candidate to the existing viewport pass.
+    for &(id, pos, depth) in candidates {
         let mut push = |kind| {
             markers.push(ProblemMarker {
                 pos,
@@ -246,13 +248,11 @@ fn capture_status(
             push(BadgeKind::Blackout);
         }
 
-        if index < MAX_CACHED_CANDIDATES {
-            if garbage.depot(id).is_some_and(garbage_depot_full) {
-                push(BadgeKind::GarbageDepotFull);
-            }
-            if waste.overflow(id) {
-                push(BadgeKind::WasteOverflow);
-            }
+        if garbage.is_depot_full(id) {
+            push(BadgeKind::GarbageDepotFull);
+        }
+        if waste.has_overflow_pile(id) {
+            push(BadgeKind::WasteOverflow);
         }
 
         let Some(status) = utilities.status(id) else {
@@ -529,6 +529,27 @@ fn place_badges(mut visible: Vec<Badge>, screen: AABB) -> Vec<PlacedBadge> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn p9b_1d_full_depot_survives_the_viewport_cache_limit() {
+        use crate::gui::overlays::tests::{garbage_city, garbage_schedule, tick_to_garbage_phase};
+        use simulation::garbage::{seed_fixture_storage, ServiceTripPhase};
+        use simulation::souls::development::{remove_site, RemovalCause};
+
+        let (mut sim, depot, generator) = garbage_city();
+        let mut schedule = garbage_schedule();
+        tick_to_garbage_phase(&mut sim, &mut schedule, depot, ServiceTripPhase::Returning);
+        seed_fixture_storage(&sim, depot, 200 * 256).unwrap();
+        assert!(remove_site(&mut sim, generator, RemovalCause::Bulldoze));
+        tick_to_garbage_phase(&mut sim, &mut schedule, depot, ServiceTripPhase::Unloading);
+        let mut candidates =
+            vec![(BuildingID::default(), Vec3::ZERO, 100.0); MAX_CACHED_CANDIDATES];
+        candidates.push((depot, Vec3::X, 100.0));
+        let markers = capture_status(&sim, &sim.map(), &candidates);
+        assert!(markers
+            .iter()
+            .any(|marker| marker.building == depot && marker.kind == BadgeKind::GarbageDepotFull));
+    }
 
     #[test]
     fn uxfix_badges_focus_only_the_notification_of_their_own_problem() {

@@ -11,8 +11,10 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::io;
 use std::ops::Bound::{Excluded, Unbounded};
+use std::sync::{Arc, Mutex, Weak};
 
 use common::saveload::{Bincode, DecodeLimits, Encoder};
+use common::FastSet;
 use geom::{Vec2, Vec3};
 use ordered_float::OrderedFloat;
 use prototypes::{
@@ -162,6 +164,8 @@ pub struct WasteBook {
     cells: BTreeMap<BuildingID, Cell>,
     #[serde(skip)]
     piles: BTreeMap<Cell, u64>,
+    #[serde(skip)]
+    overflowing_sites: FastSet<BuildingID>,
 }
 
 fn decode_sites<'de, D: Deserializer<'de>>(
@@ -190,6 +194,11 @@ impl WasteBook {
 
     pub fn overflow(&self, site: BuildingID) -> bool {
         self.units(site) > OVERFLOW_THRESHOLD_Q8
+    }
+
+    /// Membership in the display index of sites with a waste pile.
+    pub fn has_overflow_pile(&self, site: BuildingID) -> bool {
+        self.overflowing_sites.contains(&site)
     }
 
     pub fn sickness_multiplier(&self, site: BuildingID) -> f32 {
@@ -254,7 +263,13 @@ impl WasteBook {
         self.lost += u128::from(units - stored);
     }
 
-    fn update_pile(&mut self, center: Vec2, add: bool) {
+    fn update_pile(&mut self, building: &Building, add: bool) {
+        if add {
+            self.overflowing_sites.insert(building.id);
+        } else {
+            self.overflowing_sites.remove(&building.id);
+        }
+        let center = building.obb.center();
         let sample = (center / 16.0).round();
         let (column, row) = (sample.x as i32, sample.y as i32);
         for y in row - 6..=row + 6 {
@@ -339,7 +354,7 @@ impl WasteBook {
         if let Some(waste) = self.sites.remove(&site) {
             self.cells.remove(&site);
             if waste.units_q8 > OVERFLOW_THRESHOLD_Q8 {
-                self.update_pile(building.obb.center(), false);
+                self.update_pile(building, false);
             }
             self.lost += u128::from(waste.units_q8);
             self.counters.stop_loss_q8 += u128::from(waste.units_q8);
@@ -428,6 +443,13 @@ pub struct GarbageDepot {
 }
 
 impl GarbageDepot {
+    fn is_full(&self) -> bool {
+        self.vehicles().any(|(_, _, trip)| {
+            self.blocker == GarbageBlocker::DepotFull
+                || trip.is_some_and(|trip| trip.blocker() == GarbageBlocker::DepotFull)
+        })
+    }
+
     /// Whether this depot has commissioned frontage. A bay can await a replacement truck.
     pub fn has_access(&self) -> bool {
         !self.bays.is_empty()
@@ -539,18 +561,17 @@ impl GarbageTrip {
         }
     }
 
+    /// Full lane-clipped geometry, or an empty path while any leg is invalid.
     pub fn route_polyline(&self, map: &Map) -> Vec<Vec3> {
-        let mut points: Vec<_> = self
-            .stops
-            .iter()
-            .skip(usize::from(self.next_stop))
-            .map(|stop| &stop.leg)
-            .chain(self.return_leg.iter())
-            .filter_map(|leg| {
+        let mut points = Vec::new();
+        for leg in self.driving_legs() {
+            let Some(path) =
                 Itinerary::service_drive_polyline(map, leg.from, leg.to, &leg.reversed)
-            })
-            .flatten()
-            .collect();
+            else {
+                return Vec::new();
+            };
+            points.extend(path);
+        }
         points.dedup();
         points
     }
@@ -624,6 +645,32 @@ impl DriveLeg {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct GarbageDepotEvent {
+    pub site: BuildingID,
+    pub episode: u64,
+    pub tick: u64,
+    pub kind: GarbageDepotEventKind,
+}
+
+#[derive(Clone, Copy)]
+pub enum GarbageDepotEventKind {
+    Full,
+    UnloadTimeout,
+    Recovered,
+}
+
+type DepotEvents = Mutex<Vec<GarbageDepotEvent>>;
+
+#[derive(Default)]
+pub struct GarbageDepotEventReader(Arc<DepotEvents>);
+
+impl GarbageDepotEventReader {
+    pub fn take_events(&self) -> Vec<GarbageDepotEvent> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub struct GarbageFleet {
     #[serde(deserialize_with = "decode_depots")]
@@ -643,6 +690,12 @@ pub struct GarbageFleet {
     access_index: AccessIndex,
     #[serde(skip)]
     routes: RouteWork,
+    #[serde(skip)]
+    full_depots: BTreeMap<BuildingID, u64>,
+    #[serde(skip)]
+    next_episode: u64,
+    #[serde(skip)]
+    depot_event_readers: Mutex<Vec<Weak<DepotEvents>>>,
 }
 
 fn decode_depots<'de, D: Deserializer<'de>>(
@@ -658,6 +711,7 @@ impl GarbageFleet {
         depot.blocker = GarbageBlocker::Staffing;
         depot.next_attempt = now;
         self.attempts.insert((now, site));
+        self.update_depot_events(site, now, false);
     }
 
     pub fn depot(&self, id: BuildingID) -> Option<&GarbageDepot> {
@@ -682,14 +736,61 @@ impl GarbageFleet {
         self.depots.iter().map(|(&site, depot)| (site, depot))
     }
 
-    /// Visit commissioned or disconnected depots in key order after the given cursor.
-    pub fn depots_after(
-        &self,
-        after: Option<BuildingID>,
-    ) -> impl Iterator<Item = (BuildingID, &GarbageDepot)> {
-        self.depots
-            .range((after.map_or(Unbounded, Excluded), Unbounded))
-            .map(|(&site, depot)| (site, depot))
+    /// Membership in the display index of full depots.
+    pub fn is_depot_full(&self, site: BuildingID) -> bool {
+        self.full_depots.contains_key(&site)
+    }
+
+    /// Receive live transitions and timeout receipts from this boundary onward.
+    pub fn subscribe_depot_events(&self) -> GarbageDepotEventReader {
+        let reader = GarbageDepotEventReader::default();
+        let mut readers = self.depot_event_readers.lock().unwrap();
+        readers.retain(|reader| reader.strong_count() != 0);
+        readers.push(Arc::downgrade(&reader.0));
+        reader
+    }
+
+    fn update_depot_events(&mut self, site: BuildingID, tick: u64, timed_out: bool) {
+        use GarbageDepotEventKind::*;
+
+        let full = self.depots.get(&site).is_some_and(GarbageDepot::is_full);
+        let previous = self.full_depots.get(&site).copied();
+        if full == previous.is_some() && !timed_out {
+            return;
+        }
+        let episode = previous.unwrap_or_else(|| {
+            self.next_episode += 1;
+            self.next_episode
+        });
+        if full {
+            self.full_depots.insert(site, episode);
+        } else {
+            self.full_depots.remove(&site);
+        }
+        let readers = self.depot_event_readers.get_mut().unwrap();
+        let mut publish = |kind| {
+            let event = GarbageDepotEvent {
+                site,
+                episode,
+                tick,
+                kind,
+            };
+            readers.retain(|reader| {
+                let Some(reader) = reader.upgrade() else {
+                    return false;
+                };
+                reader.lock().unwrap().push(event);
+                true
+            });
+        };
+        if timed_out {
+            publish(UnloadTimeout);
+        } else if previous.is_none() {
+            publish(Full);
+        }
+        if !full {
+            publish(Recovered);
+        }
     }
 
     pub fn vehicle_owner(sim: &Simulation, vehicle: VehicleID) -> Option<(BuildingID, u8)> {
@@ -1173,17 +1274,27 @@ fn processing_rate(
     u64::from(spec.process_per_hour) * Q8 * hired.min(workers as usize) as u64 / u64::from(workers)
 }
 
+fn firm_waste_per_hour(building: &Building) -> u32 {
+    building
+        .kind
+        .as_goods_company()
+        .and_then(try_prototype)
+        .map_or(0, |firm| firm.waste_per_hour_q8())
+}
+
+pub fn accepts_waste_collection(map: &Map, site: BuildingID) -> bool {
+    map.get(site).is_some_and(|building| {
+        map.is_open_site(site) && eligible_for_waste(building, firm_waste_per_hour(building))
+    })
+}
+
 fn accrue(sim: &Simulation, fleet: &mut GarbageFleet, waste: &mut WasteBook, visit: Visit) {
     let now = visit.minute * TICKS_PER_MINUTE;
     let map = sim.map();
     let Some(building) = map.get(visit.site).filter(|site| map.is_open_site(site.id)) else {
         return;
     };
-    let firm_q8 = building
-        .kind
-        .as_goods_company()
-        .and_then(try_prototype)
-        .map_or(0, |firm| firm.waste_per_hour_q8());
+    let firm_q8 = firm_waste_per_hour(building);
     if !eligible_for_waste(building, firm_q8) {
         return;
     }
@@ -1209,7 +1320,7 @@ fn accrue(sim: &Simulation, fleet: &mut GarbageFleet, waste: &mut WasteBook, vis
     waste.credit(site, units);
     waste.sites.get_mut(&site).unwrap().accrued_to = now.max(from);
     if !overflow && waste.overflow(site) {
-        waste.update_pile(building.obb.center(), true);
+        waste.update_pile(building, true);
     }
     waste
         .cells
@@ -1587,6 +1698,7 @@ fn dispatch(sim: &mut Simulation, fleet: &mut GarbageFleet, waste: &mut WasteBoo
         }
         depot.blocker = blocker;
         fleet.depots.insert(site, depot);
+        fleet.update_depot_events(site, now, false);
         if assignments.len() == MAX_ATTEMPTS {
             break;
         }
@@ -1713,6 +1825,7 @@ fn assign(
     });
     fleet.active.insert((item.site, item.bay));
     fleet.access_index.refresh(item.site, Some(depot));
+    fleet.update_depot_events(item.site, now, false);
     true
 }
 
@@ -1825,7 +1938,7 @@ fn pickup(
         if overflow && !waste.overflow(claim.site) {
             let map = sim.map();
             if let Some(building) = map.get(claim.site) {
-                waste.update_pile(building.obb.center(), false);
+                waste.update_pile(building, false);
             }
         }
         waste.remove_request(claim.site).map(|request| {
@@ -2123,6 +2236,7 @@ fn advance_trips(sim: &mut Simulation, fleet: &mut GarbageFleet, waste: &mut Was
                 fleet.active.remove(&(site, index));
                 fleet.access_index.refresh(site, Some(&depot));
                 fleet.depots.insert(site, depot);
+                fleet.update_depot_events(site, now, discarded != 0);
                 book_release(fleet, waste, pending, now);
                 sim.read::<crate::ParCommandBuffer<crate::VehicleEnt>>()
                     .kill(truck);
@@ -2133,6 +2247,9 @@ fn advance_trips(sim: &mut Simulation, fleet: &mut GarbageFleet, waste: &mut Was
             fleet.access_index.refresh(site, Some(&depot));
         }
         fleet.depots.insert(site, depot);
+        if changed || discarded != 0 {
+            fleet.update_depot_events(site, now, discarded != 0);
+        }
         if let Some((request, outcome)) = outcome {
             book_outcome(fleet, waste, request, now, outcome);
         }
@@ -2355,6 +2472,7 @@ pub(crate) fn vehicle_dropped(sim: &mut Simulation, truck: VehicleID) {
                     owner(site, index, None),
                 )]));
         }
+        fleet.update_depot_events(site, now, false);
     });
 }
 
@@ -2381,6 +2499,7 @@ fn disable_depot(
         }
     }
     fleet.attempts.remove(&(depot.next_attempt, site));
+    fleet.update_depot_events(site, now, false);
     for (index, mut bay) in bays.into_iter().enumerate() {
         let index = index as u8;
         fleet.routes.discard_departure((site, index));
@@ -2722,6 +2841,10 @@ impl GarbageFleet {
         self.routes.restore_distances(&map, self.access_changes.revision);
         let mut waste = sim.write::<WasteBook>();
         for (&site, depot) in &self.depots {
+            if depot.is_full() {
+                // Loaded episodes have no live onset to publish.
+                self.full_depots.insert(site, 0);
+            }
             if !depot.has_access() {
                 continue;
             }
@@ -2759,7 +2882,7 @@ impl GarbageFleet {
                 waste.index_request(site, request);
             }
             if record.units_q8 > OVERFLOW_THRESHOLD_Q8 {
-                waste.update_pile(building.obb.center(), true);
+                waste.update_pile(building, true);
             }
         }
     }
