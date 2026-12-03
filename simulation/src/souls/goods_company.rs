@@ -434,6 +434,9 @@ pub fn company_system(world: &mut World, res: &mut Resources) {
                     let site = b.id;
                     cbuf.exec_ent(me, move |sim| crate::services::fire::staffing_changed(sim, site));
                 }
+                if infos.owner(b.id) == Some(soul) && crate::health::clinic_spec(b).is_some() {
+                    crate::health::set_ambulance_worker(res, b.id, worker, true);
+                }
             }
         }
         if proto.storage.is_some() {

@@ -400,6 +400,9 @@ pub(crate) fn human_dropped(sim: &mut Simulation, id: HumanID, human: &mut Human
     sim.read::<crate::service_demand::ServiceDemand>()
         .human_departed(id, sim.world.humans.len());
     crate::health::human_dropped(sim, id, human.home.house);
+    if let Some(work) = &human.work {
+        crate::health::set_ambulance_worker(&sim.resources, work.workplace, id, false);
+    }
     crate::services::fire::human_dropped(sim, id, human.work.as_ref().map(|work| work.workplace));
     crate::services::garbage::human_dropped(sim, id, human.work.as_ref().map(|work| work.workplace));
     // Found through the cargo index: what a departing driver carried, and the shipments of the
@@ -574,6 +577,9 @@ pub fn mark_site_abandoned(sim: &mut Simulation, building: BuildingID) -> bool {
 
 pub(crate) fn company_dropped(sim: &mut Simulation, id: CompanyID, company: CompanyEnt) {
     let building = company.comp.building;
+    if sim.read::<BuildingInfos>().owner(building) == Some(SoulID::GoodsCompany(id)) {
+        crate::health::clear_ambulance_roster(sim, building);
+    }
     let (profiled, shared_address, needs_address_cleanup) =
         sim.map()
             .get(building)

@@ -24,6 +24,7 @@ use crate::map::{Building, BuildingID, BuildingKind, RoadID};
 use crate::map_dynamic::{BuildingInfos, EnvGrid, Itinerary, ParkingManagement};
 use crate::souls::events::elapsed_tick;
 use crate::transportation::{Location, VehicleKind, VehicleState};
+use crate::utils::resources::Resources;
 use crate::{HumanID, Simulation, SimulationOptions, SoulID, VehicleID};
 
 const HEALTH_SEVERITY: u64 = 0x6845_414c_5448_5356;
@@ -722,7 +723,7 @@ fn decode_cases<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<HumanID, Cas
     demand::decode_unique_map(d, DecodeLimits::current().humans)
 }
 
-pub(super) fn clinic_spec(building: &Building) -> Option<(ServiceID, f32, CareServiceSpec)> {
+pub(crate) fn clinic_spec(building: &Building) -> Option<(ServiceID, f32, CareServiceSpec)> {
     let BuildingKind::GoodsCompany(proto) = building.kind else {
         return None;
     };
@@ -1377,6 +1378,23 @@ pub(crate) fn stage_clinic_closure(sim: &mut Simulation, building: &Building) ->
         return false;
     };
     release_ambulance_depot(sim, building.id);
+    let stop_owner = sim
+        .read::<ClaimRegistry>()
+        .read()
+        .unwrap()
+        .owner(ClaimKey::Stop(building.id))
+        .copied();
+    if let Some(owner) = stop_owner.filter(|owner| owner.fleet == ServiceKind::Health) {
+        if sim
+            .read::<HealthFleet>()
+            .handovers
+            .contains(&(owner.site, owner.bay))
+        {
+            // Move the patient to diversion before a save can record a handover
+            // at a closed stop. Route planning still runs at the next callback.
+            redirect_closed_clinic(sim, owner.trip.expect("ambulance handover owner"));
+        }
+    }
     let mut cases = sim.write::<Conditions>();
     if cases.beds.contains_key(&building.id) {
         cases.closing.insert(building.id, proto);
@@ -1504,6 +1522,10 @@ struct AmbulanceDepot {
     bays: Vec<AmbulanceBay>,
     next_serial: u64,
     roster_at: Tick,
+    // Hired workers in seat order. The current shift and each worker's
+    // presence, health and deployment are checked during dispatch.
+    #[serde(skip)]
+    roster: Vec<HumanID>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -1737,6 +1759,7 @@ pub fn commission_ambulances(sim: &mut Simulation, site: BuildingID) -> Result<(
         });
     }
     let now = elapsed_tick(sim);
+    let roster = hired_workers(sim, site);
     let mut fleet = sim.write::<HealthFleet>();
     fleet.depots.insert(
         site,
@@ -1744,6 +1767,7 @@ pub fn commission_ambulances(sim: &mut Simulation, site: BuildingID) -> Result<(
             bays,
             next_serial: 0,
             roster_at: now,
+            roster,
         },
     );
     fleet.roster_due.insert((now, site));
@@ -1831,6 +1855,31 @@ fn hired_workers(sim: &Simulation, site: BuildingID) -> Vec<HumanID> {
     workers
 }
 
+pub(crate) fn set_ambulance_worker(
+    resources: &Resources,
+    site: BuildingID,
+    person: HumanID,
+    hired: bool,
+) {
+    let mut fleet = resources.write::<HealthFleet>();
+    let Some(depot) = fleet.depots.get_mut(&site) else {
+        return;
+    };
+    match (depot.roster.binary_search(&person), hired) {
+        (Err(index), true) => depot.roster.insert(index, person),
+        (Ok(index), false) => {
+            depot.roster.remove(index);
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn clear_ambulance_roster(sim: &Simulation, site: BuildingID) {
+    if let Some(depot) = sim.write::<HealthFleet>().depots.get_mut(&site) {
+        depot.roster.clear();
+    }
+}
+
 fn refresh_ambulance_rosters(sim: &mut Simulation, now: Tick) {
     let budget = sim
         .read::<HealthFleet>()
@@ -1866,9 +1915,11 @@ fn refresh_ambulance_rosters(sim: &mut Simulation, now: Tick) {
             sim.write::<HealthFleet>().bay_mut(key).vehicle = Some(vehicle);
         }
         let seats = (spec.ambulance_bays * spec.crew_per_trip) as usize;
-        let workers = hired_workers(sim, site);
-        for (seat, person) in workers
-            .into_iter()
+        let (world, resources) = sim.world_res();
+        let fleet = resources.read::<HealthFleet>();
+        for (seat, &person) in fleet.depots[&site]
+            .roster
+            .iter()
             .enumerate()
             .take(seats * spec.shift_count as usize)
         {
@@ -1877,7 +1928,7 @@ fn refresh_ambulance_rosters(sim: &mut Simulation, now: Tick) {
             let start = (86400 * shift / shifts) as i32;
             let end = (86400 * (shift + 1) / shifts) as i32;
             let interval = prototypes::RecTimeInterval::new_daysec(start, end);
-            sim.world.edit_human(person, |human| {
+            world.edit_human(person, |human| {
                 human.work.as_mut().unwrap().work_inter = interval
             });
         }
@@ -1886,23 +1937,31 @@ fn refresh_ambulance_rosters(sim: &mut Simulation, now: Tick) {
 
 fn available_crew(
     sim: &Simulation,
+    roster: &[HumanID],
     site: BuildingID,
     spec: CareServiceSpec,
     bay: u8,
-) -> Option<Vec<Option<HumanID>>> {
-    let workers = hired_workers(sim, site);
+    work: &mut AccessBudget,
+) -> Result<Option<Vec<Option<HumanID>>>, AccessError> {
     let seconds = sim.read::<prototypes::GameTime>().daytime.daysec() as u64;
     let shift = ((seconds + 1) * u64::from(spec.shift_count) - 1) / (24 * 3600);
     let offset =
         (shift * u64::from(spec.ambulance_bays) + u64::from(bay)) * u64::from(spec.crew_per_trip);
     // The first workers fill the first shift. Only physically present staff
     // assigned to this bay's shift participate, including during shift turnover.
-    let crew = workers.get(offset as usize..(offset + u64::from(spec.crew_per_trip)) as usize)?;
+    let Some(crew) = roster.get(offset as usize..(offset + u64::from(spec.crew_per_trip)) as usize)
+    else {
+        return Ok(None);
+    };
+    work.charge(crew.len())?;
     let registry = sim.read::<ClaimRegistry>();
     let claims = registry.read().unwrap();
     let cases = sim.read::<Conditions>();
-    crew.iter()
+    Ok(crew
+        .iter()
         .map(|&person| {
+            #[cfg(test)]
+            tests::CREW_PROBES.set(tests::CREW_PROBES.get() + 1);
             (eligible_inside(sim, person) == Some(site)
                 && !cases.is_sick(person)
                 && !claims.deployed(person)
@@ -1912,7 +1971,7 @@ fn available_crew(
                     .is_some_and(|work| work.workplace == site))
             .then_some(Some(person))
         })
-        .collect()
+        .collect())
 }
 
 type RoutePath = Vec<crate::map::Traversable>;
@@ -2131,6 +2190,16 @@ struct DispatchSearch {
     best: Option<(DispatchRank, AmbulanceStop, BedRef)>,
 }
 
+struct DispatchPlan {
+    key: BayKey,
+    vehicle: VehicleID,
+    crew: Vec<Option<HumanID>>,
+    sweep: SweepClaim,
+    serial: u64,
+    pickup: AmbulanceStop,
+    bed: BedRef,
+}
+
 impl DispatchSearch {
     fn new(pickup_site: BuildingID) -> Self {
         Self {
@@ -2147,7 +2216,7 @@ impl DispatchSearch {
         sim: &Simulation,
         origin: geom::Vec3,
         work: &mut AccessBudget,
-    ) -> Result<Option<(DispatchRank, AmbulanceStop, BedRef)>, AccessError> {
+    ) -> Result<Option<DispatchPlan>, AccessError> {
         loop {
             if let Some(pickup) = &mut self.pickup {
                 let key = (self.after.unwrap(), (self.bay - 1) as u8);
@@ -2193,11 +2262,10 @@ impl DispatchSearch {
                 Some((site, depot, depot.bays.get(self.bay)?))
             }) {
                 let index = self.bay as u8;
-                self.bay += 1;
                 if let Some(vehicle) = bay.vehicle.filter(|_| bay.trip.is_none()) {
                     if let Some(spec) = in_catchment(sim, site, origin) {
                         let sweep = SweepClaim::new(bay.apron.departure_sweep, None);
-                        if available_crew(sim, site, spec, index).is_some()
+                        if available_crew(sim, &depot.roster, site, spec, index, work)?.is_some()
                             && kernel::sweep_clear(sim, vehicle, &sweep, [None; 0])
                             && depot.next_serial < u64::MAX
                         {
@@ -2211,17 +2279,65 @@ impl DispatchSearch {
                         }
                     }
                 }
+                self.bay += 1;
                 continue;
             }
             let Some(site) = sim
                 .read::<ServiceDemand>()
                 .next_clinic(origin.xy(), self.after)
             else {
-                return Ok(self.best.take());
+                // Keep the winning rank for the next slice if preflight yields.
+                return self.plan(sim, origin, &fleet, work);
             };
             self.after = Some(site);
             self.bay = 0;
         }
+    }
+
+    fn plan(
+        &self,
+        sim: &Simulation,
+        origin: geom::Vec3,
+        fleet: &HealthFleet,
+        work: &mut AccessBudget,
+    ) -> Result<Option<DispatchPlan>, AccessError> {
+        let Some(((_, key, _), pickup, bed)) = self.best else {
+            return Ok(None);
+        };
+        if !valid_stop(sim, pickup) || vacant_bed(sim, bed.clinic, origin) != Some(bed) {
+            return Ok(None);
+        }
+        let bay = (|| {
+            let depot = fleet.depots.get(&key.0)?;
+            let bay = depot.bays.get(usize::from(key.1))?;
+            let vehicle = bay.vehicle.filter(|_| bay.trip.is_none())?;
+            let spec = in_catchment(sim, key.0, origin)?;
+            let sweep = SweepClaim::new(bay.apron.departure_sweep, None);
+            Some((
+                depot,
+                vehicle,
+                spec,
+                sweep,
+                depot.next_serial.checked_add(1)?,
+            ))
+        })();
+        let Some((depot, vehicle, spec, sweep, serial)) = bay else {
+            return Ok(None);
+        };
+        let Some(crew) = available_crew(sim, &depot.roster, key.0, spec, key.1, work)? else {
+            return Ok(None);
+        };
+        Ok(
+            kernel::sweep_clear(sim, vehicle, &sweep, [None; 0]).then_some(DispatchPlan {
+                key,
+                vehicle,
+                crew,
+                sweep,
+                serial,
+                pickup,
+                bed,
+            }),
+        )
     }
 
     fn valid(&self, map: &crate::map::Map) -> bool {
@@ -2387,7 +2503,7 @@ fn dispatch(
             }
         }
     };
-    let choice = match search.advance(sim, origin, work) {
+    let plan = match search.advance(sim, origin, work) {
         Ok(choice) => choice,
         Err(error) => {
             sim.write::<HealthFleet>()
@@ -2397,25 +2513,16 @@ fn dispatch(
             return Err(error);
         }
     };
-    let Some(((_, key, _), pickup, bed)) = choice else {
-        return Ok(false);
-    };
-    if !valid_stop(sim, pickup) || vacant_bed(sim, bed.clinic, origin) != Some(bed) {
-        return Ok(false);
-    }
-    let plan = (|| {
-        let fleet = sim.read::<HealthFleet>();
-        let depot = fleet.depots.get(&key.0)?;
-        let bay = depot.bays.get(usize::from(key.1))?;
-        let vehicle = bay.vehicle.filter(|_| bay.trip.is_none())?;
-        let spec = in_catchment(sim, key.0, origin)?;
-        let crew = available_crew(sim, key.0, spec, key.1)?;
-        let sweep = SweepClaim::new(bay.apron.departure_sweep, None);
-        let serial = depot.next_serial.checked_add(1)?;
-        kernel::sweep_clear(sim, vehicle, &sweep, [None; 0])
-            .then_some((vehicle, crew, sweep, serial))
-    })();
-    let Some((vehicle, crew, sweep, serial)) = plan else {
+    let Some(DispatchPlan {
+        key,
+        vehicle,
+        crew,
+        sweep,
+        serial,
+        pickup,
+        bed,
+    }) = plan
+    else {
         return Ok(false);
     };
     let owner = ambulance_owner(key, Some(serial));
@@ -3498,6 +3605,9 @@ impl HealthFleet {
         }
         self.searches.graph = Some(map.directed_route_revision());
         drop(map);
+        for (&site, depot) in &mut self.depots {
+            depot.roster = hired_workers(sim, site);
+        }
         self.rebuild_indexes();
         Ok(())
     }
@@ -3519,6 +3629,10 @@ mod tests {
     use crate::{CompanyID, SnapshotRevision};
 
     use super::*;
+
+    thread_local! {
+        pub(super) static CREW_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     fn city() -> (TestCtx, BuildingID, HumanID) {
         let mut city = TestCtx::new_fast();
@@ -3675,6 +3789,9 @@ mod tests {
             person
         });
         test.g.world.companies[company].workers.0 = crew.to_vec();
+        for person in crew {
+            set_ambulance_worker(&test.g.resources, clinic, person, true);
+        }
         test.g
             .apply_commands([&WorldCommand::SetGameTime(GameTime::new(Tick(
                 16 * TICKS_PER_HOUR + 1,
@@ -3687,15 +3804,27 @@ mod tests {
         ));
         assert_eq!(eligible_inside(&test.g, patient), Some(home));
         let (_, _, spec) = clinic_at(&test.g, clinic).unwrap();
+        let fleet = test.g.read::<HealthFleet>();
         assert_eq!(
-            available_crew(&test.g, clinic, spec, 0),
+            available_crew(
+                &test.g,
+                &fleet.depots[&clinic].roster,
+                clinic,
+                spec,
+                0,
+                &mut AccessBudget(SEARCH_SLICE)
+            )
+            .unwrap(),
             Some(crew.map(Some).to_vec())
         );
+        drop(fleet);
         (test, home, clinic, patient, crew)
     }
 
     #[test]
     fn p9b_2b_fix_route_work_resumes_under_small_slices() {
+        // A bay visit and two crew checks must fit in the same callback.
+        let slice = 3;
         let (mut city, home, clinic, patient, _) = ambulance_city();
         let other_home = city.build_house_near(vec2(275., 90.));
         let other = spawn_human(&mut city.g, other_home).unwrap();
@@ -3705,29 +3834,29 @@ mod tests {
             Severity::Severe,
             CaseOrigin::Illness { site: other_home },
         );
-        city.g.write::<HealthFleet>().search_slice = Some(1);
+        city.g.write::<HealthFleet>().search_slice = Some(slice);
         scheduled_update(&mut city.g);
         assert_eq!(
             trip_phase(&city.g, clinic),
             None,
-            "one unit cannot scan and route"
+            "one short slice cannot scan and route"
         );
-        assert_eq!(city.g.read::<HealthFleet>().search_used, 1);
+        assert!((1..=slice).contains(&city.g.read::<HealthFleet>().search_used));
         let mut schedule = ambulance_schedule();
         for _ in 0..10 {
             city.g.tick(&mut schedule, &[]);
             assert_eq!(trip_phase(&city.g, clinic), None);
-            assert!(city.g.read::<HealthFleet>().search_used <= 1);
+            assert!(city.g.read::<HealthFleet>().search_used <= slice);
         }
         let mut resumed = reopen(&city.g);
-        resumed.write::<HealthFleet>().search_slice = Some(1);
+        resumed.write::<HealthFleet>().search_slice = Some(slice);
         for tick in 0..6 * TICKS_PER_MINUTE {
             if trip_phase(&resumed, clinic).is_some() {
                 break;
             }
             city.g.tick(&mut schedule, &[]);
             resumed.tick(&mut schedule, &[]);
-            assert!(resumed.read::<HealthFleet>().search_used <= 1);
+            assert!(resumed.read::<HealthFleet>().search_used <= slice);
             if tick % 25 == 0 {
                 assert_eq!(city.g.hashes(), resumed.hashes());
             }
@@ -3740,6 +3869,81 @@ mod tests {
             )),
             "dispatch search should finish under contention near {home:?}"
         );
+    }
+
+    #[test]
+    fn p9b_2b_r2_large_roster_dispatch_stays_within_the_allowance() {
+        let (mut city, _, clinic, patient, crew) = ambulance_city();
+        let other_home = city.build_house_near(vec2(275., 90.));
+        let other = spawn_human(&mut city.g, other_home).unwrap();
+        assert!(Conditions::register_case(
+            &city.g,
+            other,
+            Severity::Severe,
+            CaseOrigin::Illness { site: other_home },
+        ));
+        let Some(SoulID::GoodsCompany(company)) = city.g.read::<BuildingInfos>().owner(clinic)
+        else {
+            panic!("fixture clinic company");
+        };
+        let worker_home = city.build_house_near(vec2(300., 435.));
+        {
+            use crate::souls::residence::{Residence, Residences};
+            let mut residences = city.g.write::<Residences>();
+            let home = &residences.by_building[&worker_home];
+            let expanded = Residence {
+                prototype: home.prototype,
+                density: home.density,
+                level: home.level,
+                capacity: 300,
+            };
+            residences.insert(worker_home, expanded);
+        }
+        let mut workers = crew.to_vec();
+        for _ in 0..300 {
+            workers.push(spawn_human(&mut city.g, worker_home).unwrap());
+        }
+        workers.reverse();
+        city.g.world.companies[company].workers.0 = workers;
+        let (world, resources) = city.g.world_res();
+        company_system(world, resources);
+        assert_eq!(
+            city.g.read::<HealthFleet>().depots[&clinic].roster,
+            hired_workers(&city.g, clinic)
+        );
+
+        // The scheduled dispatcher synchronizes the graph before visiting cases.
+        city.g
+            .write::<HealthFleet>()
+            .searches
+            .sync_graph(&city.g.map());
+        let now = elapsed_tick(&city.g);
+        let mut reference = reopen(&city.g);
+        assert!(dispatch(&mut reference, patient, now, &mut AccessBudget(usize::MAX)).unwrap());
+        assert!(!dispatch(&mut reference, other, now, &mut AccessBudget(usize::MAX)).unwrap());
+        let callback = |sim: &mut Simulation| {
+            let mut work = AccessBudget(8);
+            CREW_PROBES.set(0);
+            let result = dispatch(sim, patient, now, &mut work);
+            assert!(CREW_PROBES.get() <= 8 - work.0, "unmetered roster work");
+            result
+        };
+        assert_eq!(callback(&mut city.g), Err(AccessError::WorkLimit));
+        let mut resumed = reopen(&city.g);
+        for _ in 0..1000 {
+            let result = callback(&mut city.g);
+            assert_eq!(callback(&mut resumed), result);
+            assert_eq!(resumed.hashes(), city.g.hashes());
+            if result == Ok(true) {
+                assert!(
+                    !dispatch(&mut city.g, other, now, &mut AccessBudget(SEARCH_SLICE)).unwrap()
+                );
+                assert_eq!(city.g.hashes(), reference.hashes());
+                return;
+            }
+            assert_eq!(result, Err(AccessError::WorkLimit));
+        }
+        panic!("the bounded dispatch did not finish");
     }
 
     #[test]
@@ -3764,6 +3968,10 @@ mod tests {
         );
         despawn_human(&mut city.g, crew[0]);
         drain_commands(&mut city.g);
+        assert_eq!(
+            city.g.read::<HealthFleet>().depots[&clinic].roster,
+            [crew[1]]
+        );
         assert_eq!(
             city.g.read::<Conditions>().case(patient).unwrap().status,
             CaseStatus::Waiting
@@ -4362,6 +4570,86 @@ mod tests {
             );
             assert_eq!(lost.read::<Conditions>().occupied_beds(destination), 0);
         }
+    }
+
+    #[test]
+    fn p9b_2b_r2_destination_demolition_during_handover_can_be_saved() {
+        use crate::souls::{demolition::demolition_quote, lifecycle};
+        use crate::world_command::{CommandOutcomes, WorldCommand};
+
+        let (mut city, depot, destination, _, patient, _, _) = separate_destination();
+        let mut schedule = ambulance_schedule();
+        reach_phase(
+            &mut city.g,
+            &mut schedule,
+            depot,
+            ServiceTripPhase::Handover,
+        );
+        assert_eq!(
+            city.g
+                .read::<Conditions>()
+                .case(patient)
+                .unwrap()
+                .status
+                .bed()
+                .unwrap()
+                .clinic,
+            destination
+        );
+        let spec = clinic_at(&city.g, depot).unwrap().2;
+        assert!(city
+            .g
+            .read::<Conditions>()
+            .available_bed(depot, spec)
+            .is_some());
+        let quote = demolition_quote(&city.g, destination).unwrap().quote;
+        city.g.apply_commands([&WorldCommand::MapStartDemolition {
+            site: destination,
+            quote,
+        }]);
+        city.g
+            .read::<CommandOutcomes>()
+            .demolition(0)
+            .unwrap()
+            .unwrap();
+        assert!(!city.g.map().is_open_site(destination));
+        assert!(city
+            .g
+            .read::<lifecycle::ClosureSweeps>()
+            .pending_site(destination));
+
+        let mut resumed = reopen(&city.g);
+        let mut diverted = false;
+        for _ in 0..TRIP_FIXTURE_TICKS {
+            for sim in [&mut city.g, &mut resumed] {
+                lifecycle::closure_update(sim);
+                drain_commands(sim);
+                sim.tick(&mut schedule, &[]);
+            }
+            let status = city.g.read::<Conditions>().case(patient).unwrap().status;
+            if !diverted {
+                let expected = city.g.hashes();
+                assert_eq!(resumed.hashes(), expected);
+                resumed = Simulation::decode_snapshot(&Bincode::encode(&city.g).unwrap()).unwrap();
+                assert_eq!(resumed.hashes(), expected);
+                diverted = status.bed().is_some_and(|bed| bed.clinic == depot)
+                    && !city
+                        .g
+                        .read::<lifecycle::ClosureSweeps>()
+                        .pending_site(destination);
+            }
+            if matches!(status, CaseStatus::InCare { clinic, .. } if clinic == depot) {
+                assert!(diverted);
+                assert_eq!(city.g.hashes(), resumed.hashes());
+                assert!(!city
+                    .g
+                    .read::<lifecycle::ClosureSweeps>()
+                    .pending_site(destination));
+                assert_eq!(city.g.read::<Conditions>().occupied_beds(destination), 0);
+                return;
+            }
+        }
+        panic!("the patient was not diverted to the available bed");
     }
 
     #[test]

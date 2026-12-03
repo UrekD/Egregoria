@@ -932,7 +932,9 @@ impl Market {
                             break;
                         };
                         let (_, donor, worker, _) = donors.swap_remove(index);
-                        Self::release_worker(market, world, &map, job, donor, worker, workplace);
+                        Self::release_worker(
+                            market, world, resources, job, donor, worker, workplace,
+                        );
                         SoulID::Human(worker)
                     }
                     None => break,
@@ -994,7 +996,7 @@ impl Market {
                     Some((id, Self::transferable_worker(world, company)?))
                 });
                 if let Some((donor, worker)) = surplus {
-                    Self::release_worker(market, world, &map, job, donor, worker, workplace);
+                    Self::release_worker(market, world, resources, job, donor, worker, workplace);
                     trades.push(Self::hire_worker(
                         market,
                         job,
@@ -1024,15 +1026,17 @@ impl Market {
     fn release_worker(
         market: &mut SingleMarket,
         world: &mut World,
-        map: &Map,
+        resources: &Resources,
         job: ItemID,
         donor: CompanyID,
         worker: HumanID,
         workplace: BuildingID,
     ) {
+        let map = resources.read::<Map>();
         let company = &mut world.companies[donor];
         let previous = company.comp.building;
         company.workers.0.retain(|&id| id != worker);
+        crate::health::set_ambulance_worker(resources, previous, worker, false);
         let capital = market
             .capital
             .entry(SoulID::GoodsCompany(donor))
@@ -1062,7 +1066,7 @@ impl Market {
                 if human.router.target_dest == Some(old_dest)
                     && human.router.trip_purpose == TripPurpose::Work
                 {
-                    let _ = human.router.go_to_open(map, new_dest, TripPurpose::Work);
+                    let _ = human.router.go_to_open(&map, new_dest, TripPurpose::Work);
                 }
             }
         });
