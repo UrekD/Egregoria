@@ -519,6 +519,37 @@ fn can_present_owned(available: bool, live_widgets: bool) -> bool {
     available && !live_widgets
 }
 
+fn prepare_world_input(
+    uiw: &UiWorld,
+    deferred_input: &mut VecDeque<WorldInputSample>,
+    raw: &InputContext,
+    view_input: bool,
+    keyboard: bool,
+    mouse: bool,
+    keybind_mode: bool,
+) {
+    let mut input = uiw.write::<InputMap>();
+    if view_input {
+        input.prepare_frame(raw, keyboard, mouse);
+        if keybind_mode {
+            input.suppress_shortcuts();
+        }
+    }
+    if *uiw.read::<Tool>() != Tool::District {
+        return;
+    }
+
+    // Observe the current input before simulation access or deferred replay can
+    // skip this frame. Pending samples from an interrupted drag are stale too.
+    let owns_world_input = view_input && !keybind_mode && session::world_interaction(uiw);
+    let pointer = engine::pointer_frame();
+    let mut gui = uiw.write::<GuiState>();
+    let tool = &mut gui.windows.districts.tool;
+    if tool.observe_input(&input, &pointer, owns_world_input) {
+        deferred_input.retain(|sample| sample.tool != Tool::District);
+    }
+}
+
 impl State {
     fn view_request(&self) -> ViewRequest {
         ViewRequest {
@@ -863,16 +894,18 @@ impl State {
             land_tiles_enabled && !ctx.egui.last_mouse_captured,
         );
         land_tiles::latch_shortcut(&self.uiw, land_tiles_enabled, land_tiles_pressed);
+        let replaying = self.uiw.read::<SaveLoadState>().is_replaying();
+        prepare_world_input(
+            &self.uiw,
+            &mut self.deferred_input,
+            &ctx.input,
+            view_input,
+            !ctx.egui.last_kb_captured || replaying,
+            !ctx.egui.last_mouse_captured,
+            ctx.keybind_mode,
+        );
         if view_input {
-            let replaying = self.uiw.read::<SaveLoadState>().is_replaying();
-            self.uiw.write::<InputMap>().prepare_frame(
-                &ctx.input,
-                !ctx.egui.last_kb_captured || replaying,
-                !ctx.egui.last_mouse_captured,
-            );
-            if ctx.keybind_mode {
-                self.uiw.write::<InputMap>().suppress_shortcuts();
-            } else if !replaying {
+            if !ctx.keybind_mode && !replaying {
                 GuiState::apply_time_shortcut(&self.uiw);
                 let switches_tool = {
                     let input = self.uiw.read::<InputMap>();
@@ -1004,11 +1037,14 @@ impl State {
     }
 
     fn sample_world_input(&self, ctx: &mut Context) -> WorldInputSample {
-        let pointer = engine::pointer_frame();
+        let mut pointer = engine::pointer_frame();
         let camera = self.uiw.camera().camera;
         let tool = *self.uiw.read::<Tool>();
         let generation = self.uiw.read::<SessionState>().generation;
         let input = self.uiw.read::<InputMap>();
+        if tool == Tool::District && gui::district::pointer_blocked(&input, &pointer) {
+            pointer.blocked = true;
+        }
         let picker = self.uiw.read::<gui::selectable::VehiclePicker>();
         let ray = if pointer.blocked || ctx.egui.last_mouse_captured {
             None
@@ -1050,7 +1086,7 @@ impl State {
     }
 
     fn defer_world_input(&mut self, sample: WorldInputSample) {
-        if !sample.has_edge() {
+        if !sample.has_edge() || (sample.tool == Tool::District && sample.pointer.blocked) {
             return;
         }
         if self.deferred_input.len() < DEFERRED_INPUT_LIMIT {
@@ -2712,6 +2748,93 @@ mod p4_fix_esc_tests {
         scenarios::ensure_repo_root_cwd();
         crate::init::init();
         UiWorld::with_defaults()
+    }
+
+    #[test]
+    fn p10_7a_capture_during_paused_authoring_cancels_the_drag() {
+        use engine::MouseButton;
+        use simulation::map::districts::{District, DistrictID, DistrictState, Districts};
+
+        let uiw = playing_ui();
+        *uiw.write::<SessionScreen>() = SessionScreen::Playing;
+        *uiw.write::<Tool>() = Tool::District;
+        uiw.write::<InputMap>()
+            .build_input_tree(&mut Bindings::default());
+        let sim = Simulation::new_authored_flat(1, 0).unwrap();
+        let id = DistrictID(0);
+        sim.write::<Districts>().defs.insert(
+            id,
+            District {
+                name: "Riverside".into(),
+                color: 2,
+                policy: Default::default(),
+                state: DistrictState::Active,
+            },
+        );
+        uiw.write::<GuiState>().windows.districts.tool.select(id);
+        let districts = sim.read::<Districts>();
+        let mut deferred = VecDeque::new();
+        let mut frame = |raw: &InputContext, captured: bool, x: f32| {
+            let pointer = raw.pointer_frame(captured);
+            pointer.clone().publish();
+            prepare_world_input(&uiw, &mut deferred, raw, true, true, !captured, false);
+            let mut input = uiw.write::<InputMap>();
+            input.unprojected = Some(vec2(x, 48.0).z0());
+            let sample = WorldInputSample {
+                generation: 0,
+                input: input.world_input(),
+                pointer,
+                ray: None,
+                vehicle_hit: None,
+                press_events: Vec::new(),
+                tool: Tool::District,
+                company: None,
+                drag_view: None,
+            };
+            drop(input);
+            if uiw.can_author() {
+                gui::district::update_brush(
+                    &sim,
+                    &uiw,
+                    &districts,
+                    &mut uiw.write::<GuiState>().windows.districts.tool,
+                );
+            }
+            sample
+        };
+
+        let mut raw = InputContext::default();
+        raw.observe_mouse_button(MouseButton::Left, true);
+        raw.mouse.pressed.insert(MouseButton::Left);
+        assert!(frame(&raw, false, 48.0).has_edge());
+        assert!(uiw.commands().is_empty());
+        raw.end_frame();
+
+        uiw.write::<SaveLoadState>().authoring_blocked = true;
+        let captured = frame(&raw, true, 80.0);
+        assert!(captured.pointer.blocked && !captured.has_edge());
+        raw.end_frame();
+
+        uiw.write::<SaveLoadState>().authoring_blocked = false;
+        raw.observe_mouse_button(MouseButton::Left, false);
+        assert!(frame(&raw, false, 112.0).has_edge());
+        assert!(
+            uiw.commands().is_empty(),
+            "committed a drag after UI capture"
+        );
+
+        raw.end_frame();
+        raw.observe_mouse_button(MouseButton::Left, true);
+        raw.mouse.pressed.insert(MouseButton::Left);
+        assert!(frame(&raw, false, 48.0).has_edge());
+        assert!(uiw.commands().is_empty());
+        raw.end_frame();
+        raw.observe_mouse_button(MouseButton::Left, false);
+        assert!(frame(&raw, false, 112.0).has_edge());
+        assert!(matches!(
+            uiw.commands().as_ref(),
+            [WorldCommand::DistrictPaint { district: Some(target), .. }] if *target == id
+        ));
     }
 
     #[test]

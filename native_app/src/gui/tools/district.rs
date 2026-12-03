@@ -81,6 +81,24 @@ impl DistrictTool {
         self.arm(None);
     }
 
+    pub(crate) fn observe_input(
+        &mut self,
+        input: &InputMap,
+        pointer: &engine::PointerFrame,
+        owns_world_input: bool,
+    ) -> bool {
+        let blocked = !owns_world_input
+            || pointer_blocked(input, pointer)
+            || self
+                .drag
+                .as_ref()
+                .is_some_and(|drag| !input.select_input_allowed(&drag.primary));
+        if blocked {
+            self.drag = None;
+        }
+        blocked
+    }
+
     pub(crate) fn select(&mut self, id: DistrictID) {
         if self.selected != Some(id) {
             self.selected = Some(id);
@@ -162,15 +180,23 @@ pub(crate) fn update(sim: &Simulation, uiw: &UiWorld) {
     update_brush(sim, uiw, &districts, state);
 }
 
-fn update_brush(sim: &Simulation, uiw: &UiWorld, districts: &Districts, state: &mut DistrictTool) {
-    let input = uiw.read::<InputMap>();
-    let pointer = engine::pointer_frame();
-    if pointer.blocked
+pub(crate) fn pointer_blocked(input: &InputMap, pointer: &engine::PointerFrame) -> bool {
+    pointer.blocked
         || pointer.interrupted
         || input.act.contains(&InputAction::CameraRotate)
         || goryak::pointer_over_ui(input.screen.x, input.screen.y)
         || engine::pointer_over_egui(input.screen)
-    {
+}
+
+pub(crate) fn update_brush(
+    sim: &Simulation,
+    uiw: &UiWorld,
+    districts: &Districts,
+    state: &mut DistrictTool,
+) {
+    let input = uiw.read::<InputMap>();
+    let pointer = engine::pointer_frame();
+    if pointer_blocked(&input, &pointer) {
         state.drag = None;
         return;
     }

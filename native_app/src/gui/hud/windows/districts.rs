@@ -14,10 +14,11 @@ use simulation::map::districts::{
 use simulation::map::ZoneKind;
 use simulation::world_command::WorldCommand;
 use simulation::Simulation;
-use yakui::widgets::{Pad, Slider};
+use yakui::widgets::{Pad, Slider, State, StateWidget};
 use yakui::{colored_box_container, Color};
 
 const DISTRICTS_PER_PAGE: usize = 4;
+const EDIT_CONFLICT: &str = "Conflicting district edits were reset to the current values";
 
 #[derive(Default)]
 pub(crate) struct DistrictWindow {
@@ -32,6 +33,21 @@ pub(crate) struct DistrictWindow {
 struct Identity {
     name: String,
     color: u8,
+}
+
+struct NameInputVersion {
+    generation: u64,
+    district: Option<DistrictID>,
+    revision: u64,
+    live_name: String,
+}
+
+impl NameInputVersion {
+    fn accepts(&self, current: &Self) -> bool {
+        self.generation == current.generation
+            && self.district == current.district
+            && (self.revision == current.revision || self.live_name == current.live_name)
+    }
 }
 
 struct Edit {
@@ -134,10 +150,7 @@ impl DistrictWindow {
             session::notify(uiw, command_message("DistrictPaint", reason).into_owned());
         } else if let (Some(id), Some(edit)) = (self.tool.selected, self.pending.as_mut()) {
             if edit.reconcile(&districts.defs[&id], districts.revision) {
-                session::notify(
-                    uiw,
-                    "Conflicting district edits were reset to the current values",
-                );
+                session::notify(uiw, EDIT_CONFLICT);
             }
         }
     }
@@ -237,7 +250,8 @@ impl DistrictWindow {
                 });
             }
             if let Some(identity) = creating {
-                identity_form(identity);
+                name_input(uiw, &mut identity.name, None);
+                color_palette(&mut identity.color);
                 let mut close = false;
                 minrow(6.0, || {
                     close = quoted_button(
@@ -282,22 +296,55 @@ fn color_chip(color: Color, size: f32) {
     });
 }
 
-fn identity_form(identity: &mut Identity) {
-    text_edit(238.0, &mut identity.name, "District name");
+fn name_input(uiw: &UiWorld, name: &mut String, definition: Option<(DistrictID, u64, &str)>) {
+    let (district, revision, live_name) = definition
+        .map_or((None, 0, ""), |(id, revision, name)| {
+            (Some(id), revision, name)
+        });
+    let current = NameInputVersion {
+        generation: uiw.read::<SessionState>().generation,
+        district,
+        revision,
+        live_name: live_name.to_owned(),
+    };
+    let mut response = name.clone();
+    // Keep the version with the textbox so buffered input is checked against the
+    // definition that was visible when Yakui received it.
+    let version = yakui::util::widget_children::<StateWidget<Option<NameInputVersion>>, _>(
+        || {
+            text_edit(238.0, &mut response, "District name");
+        },
+        State::new(|| None),
+    );
+    let accept = version
+        .borrow()
+        .as_ref()
+        .is_some_and(|previous| previous.accepts(&current));
+    version.set(Some(current));
+    if response != *name {
+        if accept {
+            *name = response;
+        } else {
+            session::notify(uiw, EDIT_CONFLICT);
+        }
+    }
+}
+
+fn color_palette(color: &mut u8) {
     for (row_index, row) in PALETTE.chunks(8).enumerate() {
         minrow(4.0, || {
-            for (column, &(label, color)) in row.iter().enumerate() {
+            for (column, &(label, swatch)) in row.iter().enumerate() {
                 let index = (row_index * 8 + column) as u8;
-                let selected = identity.color == index;
+                let selected = *color == index;
                 let mut button = button_secondary(if selected { "*" } else { " " });
-                button.style.fill = color;
+                button.style.fill = swatch;
                 button.style.text.color = Color::BLACK;
-                button.hover_style.fill = color.adjust(1.2);
+                button.hover_style.fill = swatch.adjust(1.2);
                 button.hover_style.text.color = Color::BLACK;
-                button.down_style.fill = color.adjust(1.3);
+                button.down_style.fill = swatch.adjust(1.3);
                 button.down_style.text.color = Color::BLACK;
                 if tooltip(label, || button.show()).clicked {
-                    identity.color = index;
+                    *color = index;
                 }
             }
         });
@@ -311,7 +358,12 @@ fn edit_form(
     district: &District,
     edit: &mut Edit,
 ) {
-    identity_form(&mut edit.identity);
+    name_input(
+        uiw,
+        &mut edit.identity.name,
+        Some((id, edit.revision, &edit.baseline.name)),
+    );
+    color_palette(&mut edit.identity.color);
     if let Some(command) = edit.identity_command(id, district) {
         quoted_button(uiw, sim, "Save name and color", command);
     }
@@ -358,8 +410,8 @@ mod tests {
     use super::*;
     use crate::uiworld::SaveLoadState;
     use yakui::event::Event;
-    use yakui::input::MouseButton;
-    use yakui::{Rect, Vec2, Yakui};
+    use yakui::input::{KeyCode, MouseButton};
+    use yakui::{Rect, Vec2, WidgetId, Yakui};
 
     fn fixture() -> (UiWorld, Simulation, DistrictWindow, DistrictID) {
         scenarios::ensure_repo_root_cwd();
@@ -426,6 +478,87 @@ mod tests {
             Some(WorldCommand::DistrictSetPolicy { policy, .. })
                 if policy.tax_delta_permille == [80, 20, 40, 0]));
         assert!(uiw.read::<SaveLoadState>().notice.is_some());
+    }
+
+    #[test]
+    fn p10_7a_buffered_name_edit_does_not_override_a_live_rename() {
+        fn textbox(ui: &Yakui, id: WidgetId) -> Option<WidgetId> {
+            let node = ui.dom().get(id).unwrap();
+            if node.widget.is::<yakui::widgets::TextBoxWidget>() {
+                return Some(id);
+            }
+            node.children.iter().find_map(|&child| textbox(ui, child))
+        }
+
+        let (uiw, sim, mut panel, id) = fixture();
+        let mut ui = Yakui::new();
+        let viewport = Vec2::new(340.0, 360.0);
+        ui.set_surface_size(viewport);
+        ui.set_unscaled_viewport(Rect::from_pos_size(Vec2::ZERO, viewport));
+        let render = |ui: &mut Yakui, panel: &mut DistrictWindow| {
+            let districts = sim.read::<Districts>();
+            panel.refresh(&uiw, &districts);
+            ui.start();
+            mincolumn(8.0, || {
+                edit_form(
+                    &uiw,
+                    &sim,
+                    id,
+                    &districts.defs[&id],
+                    panel.pending.as_mut().unwrap(),
+                );
+            });
+            ui.finish();
+            ui.paint();
+        };
+        render(&mut ui, &mut panel);
+        let textbox = textbox(&ui, ui.dom().root()).unwrap();
+        let rect = ui.layout_dom().get(textbox).unwrap().rect;
+        ui.handle_event(Event::CursorMoved(Some(rect.pos() + rect.size() * 0.5)));
+        for down in [true, false] {
+            ui.handle_event(Event::MouseButtonChanged {
+                button: MouseButton::One,
+                down,
+            });
+        }
+        assert!(ui.handle_event(Event::TextInput('X')));
+        {
+            let mut districts = sim.write::<Districts>();
+            districts.defs.get_mut(&id).unwrap().name = "Riverside North".into();
+            districts.revision += 1;
+        }
+        render(&mut ui, &mut panel);
+
+        {
+            let districts = sim.read::<Districts>();
+            let edit = panel.pending.as_ref().unwrap();
+            assert_eq!(edit.identity.name, "Riverside North");
+            assert!(edit.identity_command(id, &districts.defs[&id]).is_none());
+            assert_eq!(
+                uiw.read::<SaveLoadState>()
+                    .notice
+                    .as_ref()
+                    .map(|(_, text)| text.as_str()),
+                Some(EDIT_CONFLICT)
+            );
+        }
+        assert!(uiw.commands().is_empty());
+
+        assert!(ui.handle_event(Event::KeyChanged {
+            key: KeyCode::End,
+            down: true,
+        }));
+        assert!(ui.handle_event(Event::TextInput('Y')));
+        {
+            let mut districts = sim.write::<Districts>();
+            districts.defs.get_mut(&id).unwrap().color = 7;
+            districts.revision += 1;
+        }
+        render(&mut ui, &mut panel);
+        let districts = sim.read::<Districts>();
+        let edit = panel.pending.as_ref().unwrap();
+        assert!(matches!(edit.identity_command(id, &districts.defs[&id]),
+            Some(WorldCommand::DistrictEdit { name, color: 7, .. }) if name == "Riverside NorthY"));
     }
 
     #[test]
