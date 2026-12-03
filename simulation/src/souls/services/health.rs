@@ -941,8 +941,9 @@ fn hourly_onset(
             let SoulID::Human(person) = soul else {
                 continue;
             };
+            // The before-images restore eligibility at the visit's due tick.
+            // A departed resident retains their rank until the pick is spent.
             if present
-                && sim.world.humans.contains_key(person)
                 && !cases.case(person).is_some_and(|case| case.since <= due)
                 && !history.sick_at(due, person)
             {
@@ -1283,7 +1284,12 @@ fn update(sim: &mut Simulation) {
 }
 
 pub(crate) fn human_dropped(sim: &Simulation, person: HumanID) {
-    sim.write::<Conditions>().remove(sim, person, true);
+    let mut cases = sim.write::<Conditions>();
+    if let Some(case) = cases.case(person) {
+        sim.read::<ServiceDemand>()
+            .case_departed(person, case.since, elapsed_tick(sim));
+    }
+    cases.remove(sim, person, true);
 }
 
 pub(crate) fn stage_clinic_closure(sim: &Simulation, building: &Building) -> bool {
@@ -1776,6 +1782,92 @@ mod tests {
         }
         assert_eq!(city.g.hashes(), resumed.hashes());
         assert_eq!(city.g.hashes(), metered.hashes());
+    }
+
+    #[test]
+    fn p9b_2a_hourly_onset_keeps_the_survivor_draw_across_departure_and_reload() {
+        let (mut city, home, survivor) = city();
+        let departed = spawn_human(&mut city.g, home).unwrap();
+        assert!(survivor < departed);
+        let bucket = u64::from(crate::souls::events::cohort_key(home).0);
+        let minute = if bucket == 0 { 60 } else { bucket };
+        let due = Tick(minute * TICKS_PER_MINUTE);
+        let hour = minute / 60;
+        let threshold = demand::rate_threshold(
+            PERSON_HOURLY_ONSET * due.0,
+            NonZeroU64::new(RATE_DENOMINATOR.get() * TICKS_PER_HOUR).unwrap(),
+        );
+        let one = demand::Binomial::new(1, threshold);
+        let two = demand::Binomial::new(2, threshold);
+        let seed = (0..)
+            .find(|&seed| {
+                one.cases(seed, hour, home) == 0
+                    && two.cases(seed, hour, home) == 1
+                    && demand::selected_resident(seed, hour, home, 0, 2) == Some(0)
+            })
+            .unwrap();
+        ServiceDemand::enable(&city.g);
+        let accrue = |sim: &Simulation| {
+            accrue_with_seed(sim, &mut WasteBook::default(), seed, |_, _| {});
+        };
+        let leave = |sim: &mut Simulation| {
+            set_elapsed(sim, Tick(due.0 + 1));
+            ServiceDemand::advance_clock(sim);
+            despawn_human(sim, departed);
+            drain_commands(sim);
+            assert!(!sim.world.humans.contains_key(departed));
+        };
+
+        for already_sick in [false, true] {
+            if already_sick {
+                assert!(Conditions::register_case(
+                    &city.g,
+                    departed,
+                    Severity::Mild,
+                    CaseOrigin::Illness { site: home },
+                ));
+            }
+            let mut reference = reopen(&city.g);
+            set_elapsed(&reference, due);
+            accrue(&reference);
+            leave(&mut reference);
+            let expected = reference.read::<Conditions>().case(survivor).copied();
+            assert_eq!(expected.is_some(), !already_sick);
+            if let Some(case) = expected {
+                assert_eq!(case.origin, CaseOrigin::Illness { site: home });
+                assert_eq!(case.since, due);
+                assert_eq!(case.severity, severity(seed, hour, home, survivor));
+            }
+
+            // Read only the survivor on the first run. On the second, read
+            // both residents and, if there is a pick, leave it pending.
+            for (budget, last) in [(1, survivor), (2, departed)] {
+                let mut delayed = reopen(&city.g);
+                set_elapsed(&delayed, due);
+                delayed.read::<ServiceDemand>().limit_person_rolls(budget);
+                accrue(&delayed);
+                if !already_sick || budget == 1 {
+                    assert_eq!(
+                        delayed.read::<Conditions>().onset_cursor.unwrap().after,
+                        SoulID::Human(last)
+                    );
+                }
+                assert!(delayed.read::<Conditions>().case(survivor).is_none());
+                leave(&mut delayed);
+                let resumed = reopen(&delayed);
+                delayed
+                    .read::<ServiceDemand>()
+                    .limit_person_rolls(demand::PERSON_ROLLS_PER_TICK);
+                for sim in [&delayed, &resumed] {
+                    accrue(sim);
+                    let cases = sim.read::<Conditions>();
+                    assert_eq!(cases.case(survivor).copied(), expected, "budget {budget}");
+                    assert!(cases.case(departed).is_none());
+                }
+                assert_eq!(delayed.hashes(), resumed.hashes());
+                assert_eq!(reference.hashes(), resumed.hashes());
+            }
+        }
     }
 
     #[test]

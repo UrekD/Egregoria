@@ -175,6 +175,13 @@ impl OnsetHistory {
         }
     }
 
+    fn record_case_end(&mut self, person: HumanID, since: Tick, end: Tick) {
+        if let Some((_, previous_end)) = self.ended_cases.insert(person, (since, end)) {
+            self.ended_at.remove(&(previous_end, person));
+        }
+        self.ended_at.insert((end, person));
+    }
+
     pub(super) fn site(&self, visit: &Visit) -> Option<&SiteInputs> {
         self.site.get(&(visit.minute, visit.site))
     }
@@ -619,11 +626,28 @@ impl ServiceDemand {
     pub(super) fn case_ended(&self, person: HumanID, since: Tick, now: Tick) {
         let mut state = self.state.lock().unwrap();
         // Treatment and recovery run after onset in the stock schedule.
-        let effective = Tick(now.0.saturating_add(1));
-        if let Some((_, end)) = state.history.ended_cases.insert(person, (since, effective)) {
-            state.history.ended_at.remove(&(end, person));
+        state
+            .history
+            .record_case_end(person, since, Tick(now.0.saturating_add(1)));
+    }
+
+    pub(super) fn case_departed(&self, person: HumanID, since: Tick, now: Tick) {
+        let mut state = self.state.lock().unwrap();
+        // Match the roster's boundary: the current minute's visit includes
+        // a departure at its due tick only when the walker has run.
+        let before_departure = now
+            .0
+            .saturating_sub(u64::from(state.walked_at != Some(now)));
+        let last_minute = before_departure / TICKS_PER_MINUTE;
+        let last_due = Tick(last_minute * TICKS_PER_MINUTE);
+        if state.saved.origin.is_some()
+            && state.saved.next_minute <= last_minute
+            && since <= last_due
+        {
+            state
+                .history
+                .record_case_end(person, since, Tick(last_due.0.saturating_add(1)));
         }
-        state.history.ended_at.insert((effective, person));
     }
 
     pub(crate) fn encode(&self, sim: &Simulation, output: &mut impl io::Write) -> io::Result<()> {
