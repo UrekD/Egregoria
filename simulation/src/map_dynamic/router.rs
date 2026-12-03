@@ -924,7 +924,7 @@ fn routing_changed(
                             if h.location == Location::Outside {
                                 // Keep the start position stable while the saved search advances.
                                 if h.collider.is_none() {
-                                    Router::restore_walking(h, origin, resources);
+                                    Router::restore_walking(Some(id), h, origin, resources);
                                 }
                                 h.it = Itinerary::NONE;
                                 h.speed.0 = 0.0;
@@ -939,7 +939,7 @@ fn routing_changed(
         let replacing_wait = matches!(router.cur_step, Some(RoutingStep::WaitAtStop { .. }));
         router.clear_steps(parking);
         if replacing_wait && h.location == Location::Outside && h.collider.is_none() {
-            Router::restore_walking(h, h.trans.pos, resources);
+            Router::restore_walking(Some(id), h, h.trans.pos, resources);
         }
         let router = &mut h.router;
         let pending = has_searches.then(|| driveways.properties.take_search(id)).flatten();
@@ -2138,12 +2138,12 @@ impl Router {
     }
 
     /// End a ride at a walkable stop position, keeping the remaining route.
-    pub(crate) fn alight(human: &mut HumanEnt, stop_pos: Vec3, resources: &Resources) {
+    pub(crate) fn alight(id: HumanID, human: &mut HumanEnt, stop_pos: Vec3, resources: &Resources) {
         if !human.location.is_transit() {
             return;
         }
         human.router.cur_step = None;
-        Self::restore_walking(human, stop_pos, resources);
+        Self::restore_walking(Some(id), human, stop_pos, resources);
     }
 
     pub(super) fn walk_from_platform(human: &mut HumanEnt, door: Vec3, sidewalk: Vec3) {
@@ -2152,7 +2152,12 @@ impl Router {
     }
 
     /// Leave transit at a walkable position and plan again from there.
-    pub(crate) fn force_detach(human: &mut HumanEnt, pos: Vec3, resources: &Resources) {
+    pub(crate) fn force_detach(
+        id: Option<HumanID>,
+        human: &mut HumanEnt,
+        pos: Vec3,
+        resources: &Resources,
+    ) {
         if !human.location.is_transit()
             && !matches!(human.router.cur_step, Some(RoutingStep::WaitAtStop { .. }))
         {
@@ -2160,7 +2165,7 @@ impl Router {
         }
         human.router.cur_step = None;
         human.router.defer_replan();
-        Self::restore_walking(human, pos, resources);
+        Self::restore_walking(id, human, pos, resources);
     }
 
     pub(crate) fn cancel_at_alight(&mut self) {
@@ -2204,20 +2209,28 @@ impl Router {
                     recover_car_later(sim, id, home);
                 }
             });
-        Self::restore_walking(human, exit, resources);
+        Self::restore_walking(None, human, exit, resources);
     }
 
     pub(crate) fn defer_replan(&mut self) {
         self.replan_at_alight = true;
     }
 
-    fn restore_walking(human: &mut HumanEnt, pos: Vec3, resources: &Resources) {
+    fn restore_walking(
+        id: Option<HumanID>,
+        human: &mut HumanEnt,
+        pos: Vec3,
+        resources: &Resources,
+    ) {
         let mut grid = resources.write::<TransportGrid>();
         if let Some(collider) = human.collider.take() {
             grid.remove_maintain(collider.0);
         }
         let collider = put_pedestrian_in_transport_grid(&mut grid, pos);
         grid.get_mut(collider.0).unwrap().1.height = pos.z;
+        if let Some(id) = id {
+            grid.bind_collider(collider, crate::transportation::TraversalOwner::Human(id));
+        }
         human.collider = Some(collider);
         human.location = Location::Outside;
         human.trans.pos = pos;

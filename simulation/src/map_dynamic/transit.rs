@@ -278,32 +278,30 @@ struct LineTimeBook {
     epoch: u64,
     next: Option<LineID>,
     progress: Option<(LineID, ScopedLineTiming)>,
+    progress_revision: Option<(u64, (u64, u64))>,
 }
 
 impl From<BTreeMap<LineID, LineTimes>> for LineTimeBook {
     fn from(mut times: BTreeMap<LineID, LineTimes>) -> Self {
-        let marker = times.remove(&LineID::null());
-        let next = marker
-            .as_ref()
-            .and_then(|marker| marker.learned.first())
-            .map(|&raw| LineID::from(slotmapd::KeyData::from_ffi(raw)));
-        let epoch = marker.as_ref().map_or(0, |marker| marker.epoch);
-        use common::saveload::{Bincode, Encoder};
-        let progress = marker.and_then(|marker| {
-            let (&len, words) = marker.learned.get(1..)?.split_first()?;
-            let len = usize::try_from(len).ok()?;
-            if len.div_ceil(8) != words.len() {
-                return None;
-            }
-            let mut bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-            bytes.truncate(len);
-            Bincode::decode(&bytes).ok()
-        });
+        let epoch = times
+            .remove(&LineID::null())
+            .map_or(0, |marker| marker.epoch);
+        // Recreate pending work from the saved epochs. The loaded stop pattern,
+        // berth and graph will determine the estimates and search frontier.
+        let next = if epoch == 0 {
+            None
+        } else {
+            times
+                .iter()
+                .find(|(_, times)| times.epoch != epoch)
+                .map(|(&id, _)| id)
+        };
         Self {
             times,
             epoch,
             next,
-            progress,
+            progress: None,
+            progress_revision: None,
         }
     }
 }
@@ -1369,16 +1367,12 @@ impl Transit {
         let Some(info) = self.lines.get(line) else {
             return Ok(false);
         };
+        let revision = (self.revision, map.directed_route_revision());
         let mut progress = self
             .leg_times
             .progress
             .take()
-            .filter(|(id, progress)| {
-                *id == line
-                    && progress.nominal.len() <= info.stops.len()
-                    && progress.segment <= progress.path.len()
-                    && progress.distance.is_finite()
-            })
+            .filter(|(id, _)| *id == line && self.leg_times.progress_revision == Some(revision))
             .map_or_else(ScopedLineTiming::default, |(_, progress)| progress);
 
         let result = (|| {
@@ -1483,7 +1477,10 @@ impl Transit {
 
         match result {
             Ok(true) => publish_line_times(self, line, progress.nominal),
-            Err(ConnectionError::WorkLimit) => self.leg_times.progress = Some((line, progress)),
+            Err(ConnectionError::WorkLimit) => {
+                self.leg_times.progress = Some((line, progress));
+                self.leg_times.progress_revision = Some(revision);
+            }
             _ => {}
         }
         result
@@ -1530,7 +1527,7 @@ pub fn on_route_cancelled(human: &mut HumanEnt, resources: &Resources) -> bool {
         Some(RoutingStep::WaitAtStop { .. })
     ) && human.collider.is_none()
     {
-        Router::force_detach(human, human.trans.pos, resources);
+        Router::force_detach(None, human, human.trans.pos, resources);
     }
     false
 }
@@ -1583,7 +1580,7 @@ fn detach_for_replan(
             None => exclusions.all_lines = true,
         }
     }
-    Router::force_detach(human, position, resources);
+    Router::force_detach(Some(id), human, position, resources);
 }
 
 pub fn on_vehicle_dropped(sim: &mut Simulation, vehicle: VehicleID, position: Vec3) {
@@ -1829,13 +1826,50 @@ mod scoped_timing_tests {
         assert!(!refresh(&ctx.g));
         let mut pending: Simulation = Bincode::decode(&Bincode::encode(&ctx.g).unwrap()).unwrap();
         assert!(pending.read::<Transit>().directed_leg_times(line).is_none());
-        for attempt in 0..10_000 {
-            let ready = refresh(&ctx.g);
-            assert_eq!(ready, refresh(&pending));
-            if ready {
-                break;
-            }
-            assert!(attempt < 9_999, "bounded timing never finished");
+        for invalid in [
+            ScopedLineTiming {
+                nominal: vec![1; stops.len()],
+                ..Default::default()
+            },
+            ScopedLineTiming {
+                path: vec![
+                    crate::map::Traversable::new(
+                        crate::map::TraverseKind::Lane(crate::map::LaneID::null()),
+                        crate::map::TraverseDirection::Forward,
+                    );
+                    3
+                ],
+                segment: 1,
+                ..Default::default()
+            },
+        ] {
+            let saved = {
+                let mut transit = pending.write::<Transit>();
+                let progress = transit.leg_times.progress.replace((line, invalid));
+                drop(transit);
+                let bytes = Bincode::encode(&pending).unwrap();
+                pending.write::<Transit>().leg_times.progress = progress;
+                bytes
+            };
+            let invalid: Simulation = Bincode::decode(&saved).unwrap();
+            assert!(
+                (0..10_000).any(|_| refresh(&invalid)),
+                "line stayed pending"
+            );
+            assert_eq!(
+                invalid
+                    .read::<Transit>()
+                    .directed_leg_times(line)
+                    .unwrap()
+                    .0[0],
+                fresh
+            );
+        }
+        for sim in [&ctx.g, &pending] {
+            assert!(
+                (0..10_000).any(|_| refresh(sim)),
+                "bounded timing never finished"
+            );
         }
         for sim in [&mut ctx.g, &mut pending] {
             dispatch(sim);

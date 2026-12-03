@@ -252,13 +252,90 @@ fn p11_mini_movement_resumes_an_occupied_tail() {
 }
 
 #[test]
+fn p11_mini_movement_stopped_exit_must_face_the_fitted_turn() {
+    use crate::map_dynamic::transit::simulation_elapsed_ticks;
+    use crate::transportation::{
+        junction_admission::JunctionAdmission, transport_grid_synchronize, TransportGrid,
+    };
+
+    let mut ctx = TestCtx::new();
+    let junction = mini(&ctx);
+    let (to, start, heading) = {
+        let map = ctx.g.map();
+        let turn = map
+            .get(junction)
+            .unwrap()
+            .turns()
+            .find(|turn| turn.kind == crate::map::TurnKind::Driving)
+            .unwrap();
+        let lane = map.get(turn.id.src).unwrap();
+        let (start, heading) = lane.points.point_dir_along(lane.points.length() - 12.0);
+        (turn.id.dst, start, heading)
+    };
+    let bus = spawn_driving_vehicle(
+        &mut ctx.g,
+        VehicleKind::Bus,
+        Transform::new_dir(start, heading),
+    )
+    .unwrap();
+    let route = Itinerary::route_to_lane(Tick(0), start, &ctx.g.map(), to, 50.0).unwrap();
+    ctx.g.world.vehicles[bus].it = route;
+    let tick = (0..1000).find(|_| {
+        ctx.tick_fast();
+        matches!(
+            ctx.g.world.vehicles[bus].it.get_travers().map(|step| step.kind),
+            Some(TraverseKind::Turn(turn)) if turn.parent == junction
+        )
+    });
+    assert!(tick.is_some());
+    let actor = &mut ctx.g.world.vehicles[bus];
+    actor.it = Itinerary::NONE;
+    actor.speed.0 = 0.0;
+    let heading = actor.trans.dir;
+    let capture = |sim: &Simulation| {
+        sim.read::<JunctionAdmission>()
+            .mini_continuations(&sim.map(), sim.world(), &mut { MAX_WATER_BATCH_WORK })
+            .unwrap()
+    };
+    let records = capture(&ctx.g);
+    assert_eq!(records.len(), 1);
+    let validate = |sim: &Simulation| {
+        sim.write::<JunctionAdmission>().restore_mini_continuations(
+            &sim.map(),
+            sim.world(),
+            &sim.read::<TransportGrid>(),
+            simulation_elapsed_ticks(sim).0,
+            &records,
+            &mut { MAX_WATER_BATCH_WORK },
+        )
+    };
+    transport_grid_synchronize(&mut ctx.g.world, &mut ctx.g.resources);
+    validate(&ctx.g).unwrap();
+    ctx.g.world.vehicles[bus].trans.dir = heading.xy().perpendicular().z0();
+    transport_grid_synchronize(&mut ctx.g.world, &mut ctx.g.resources);
+    assert!(validate(&ctx.g).is_err(), "sideways stopped exit reopened");
+}
+
+#[test]
 fn p11_mini_movement_dormant_rings_do_no_arbitration_work() {
     use crate::transportation::junction_admission::JunctionAdmission;
 
     let mut ctx = TestCtx::new();
     use crate::transportation::{transport_grid_synchronize, TransportGrid};
 
-    mini(&ctx);
+    let junction = mini(&ctx);
+    let (road, approach) = {
+        let map = ctx.g.map();
+        let road = map.get(junction).unwrap().roads[0];
+        (road, map.get(road).unwrap().other_end(junction).unwrap())
+    };
+    ctx.g.map_mut().install_junction_rules(
+        approach,
+        crate::map::JunctionRules::new(vec![(road, crate::map::ApproachRole::Stop)], vec![])
+            .unwrap(),
+    );
+    let house = ctx.build_house_near(geom::vec2(330.0, 260.0));
+    let passenger = crate::souls::human::spawn_human(&mut ctx.g, house).unwrap();
     let far = vec3(800.0, 800.0, 0.0);
     let remote = spawn_driving_vehicle(&mut ctx.g, VehicleKind::Car, Transform::new(far)).unwrap();
     transport_grid_synchronize(&mut ctx.g.world, &mut ctx.g.resources);
@@ -271,7 +348,13 @@ fn p11_mini_movement_dormant_rings_do_no_arbitration_work() {
     )
     .unwrap();
     let mut grid = ctx.g.write::<TransportGrid>();
+    grid.take_admission_work();
     grid.refresh_mini_colliders(&ctx.g.map(), ctx.g.world());
+    assert_eq!(
+        grid.take_admission_work(),
+        (0, 0, 1),
+        "bound insertion touched unrelated cells or colliders"
+    );
     assert_eq!(
         grid.get(handle).unwrap().0,
         far.xy(),
@@ -279,6 +362,25 @@ fn p11_mini_movement_dormant_rings_do_no_arbitration_work() {
     );
     assert!(grid.active_minis().is_empty());
     drop(grid);
+    {
+        let (world, resources) = ctx.g.world_res();
+        world.edit_human(passenger, |human| {
+            human.location = crate::transportation::Location::Transit(remote);
+            crate::map_dynamic::Router::alight(passenger, human, far + 10.0 * Vec3::Y, resources);
+        });
+    }
+    let mut grid = ctx.g.write::<TransportGrid>();
+    grid.take_admission_work();
+    grid.refresh_mini_colliders(&ctx.g.map(), ctx.g.world());
+    assert_eq!(
+        grid.take_admission_work(),
+        (0, 0, 1),
+        "bus alight touched unrelated cells or colliders"
+    );
+    assert_eq!(grid.get(handle).unwrap().0, far.xy());
+    assert!(grid.active_minis().is_empty());
+    drop(grid);
+
     let mut schedule = Simulation::schedule();
     ctx.g.tick(&mut schedule, []);
     let work = ctx.g.read::<JunctionAdmission>().mini_work();

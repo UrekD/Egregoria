@@ -982,7 +982,7 @@ pub fn vehicle_decision_system(world: &mut World, resources: &mut Resources) {
     profiling::scope!("transportation::vehicle_decision_system");
     let map = &*resources.read::<Map>();
     let time = &*resources.read::<GameTime>();
-    let grid = &*resources.read::<TransportGrid>();
+    let grid = resources.read::<TransportGrid>();
     let fleet = resources.read::<FireFleet>();
     let sweeps = fleet.has_sweeps();
     let timing = sweeps && resources.read::<FireWorkTiming>().enabled;
@@ -1001,11 +1001,12 @@ pub fn vehicle_decision_system(world: &mut World, resources: &mut Resources) {
     let merge_limits = roundabout_merge_limits(
         world,
         map,
-        grid,
+        &grid,
         &admission,
         crate::map_dynamic::transit::elapsed_ticks(resources).0,
     );
     let roundabouts = RoundaboutAreas::new(map);
+    let mut changed_poses = Vec::new();
     for (id, entity) in world.vehicles.iter_mut() {
         let Some(collider) = entity.collider else {
             continue;
@@ -1029,11 +1030,12 @@ pub fn vehicle_decision_system(world: &mut World, resources: &mut Resources) {
             .flatten();
         let area = roundabouts.at(&entity.it, entity.trans.pos);
         let watched = observing && diagnostics.watches(traversal);
+        let pose = entity.trans;
         let mut hold = if watched {
             vehicle_decision_traced::<true>(
                 map,
                 time,
-                grid,
+                &grid,
                 id,
                 &mut entity.it,
                 &mut entity.trans,
@@ -1047,7 +1049,7 @@ pub fn vehicle_decision_system(world: &mut World, resources: &mut Resources) {
             vehicle_decision_traced::<false>(
                 map,
                 time,
-                grid,
+                &grid,
                 id,
                 &entity.it,
                 &mut entity.trans,
@@ -1059,6 +1061,11 @@ pub fn vehicle_decision_system(world: &mut World, resources: &mut Resources) {
             );
             None
         };
+        if (map.has_mini_roundabouts() && entity.trans != pose)
+            || entity.trans.pos.xy() != pose.pos.xy()
+        {
+            changed_poses.push((collider.0, entity.trans.pos.xy()));
+        }
         if admission.mini_vehicle_speed_protected(id) {
             entity.speed.0 = entity.speed.0.min(crate::map::MINI_SPEED_MPS);
         }
@@ -1082,6 +1089,12 @@ pub fn vehicle_decision_system(world: &mut World, resources: &mut Resources) {
         if let Some(reason) = hold.filter(|_| watched) {
             diagnostics.record_hold(id, traversal, tick, reason);
         }
+    }
+    drop(grid);
+    if !changed_poses.is_empty() {
+        resources
+            .write::<TransportGrid>()
+            .record_decision_poses(&changed_poses);
     }
     if timing {
         resources.write::<FireWorkTiming>().movement += elapsed;

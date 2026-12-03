@@ -233,9 +233,9 @@ fn p3_spine_onboard_car_loss_keeps_destination_and_decision() {
 
     let (world, resources) = ctx.g.world_res();
     let stop_pos = vec3(210.0, 108.0, 0.0);
-    Router::alight(&mut world.humans[id], stop_pos, resources);
+    Router::alight(id, &mut world.humans[id], stop_pos, resources);
     let collider = world.humans[id].collider.unwrap().0;
-    Router::alight(&mut world.humans[id], stop_pos, resources);
+    Router::alight(id, &mut world.humans[id], stop_pos, resources);
     assert_eq!(world.humans[id].location, Location::Outside);
     assert_eq!(world.humans[id].collider.unwrap().0, collider);
     assert_eq!(world.humans[id].trans.pos, stop_pos);
@@ -281,7 +281,12 @@ fn p3_spine_onboard_destination_demolition_defers_cancellation() {
     ));
 
     let (world, resources) = ctx.g.world_res();
-    Router::alight(&mut world.humans[id], vec3(210.0, 108.0, 0.0), resources);
+    Router::alight(
+        id,
+        &mut world.humans[id],
+        vec3(210.0, 108.0, 0.0),
+        resources,
+    );
     routing_changed_system(world, resources);
     routing_update_system(world, resources);
     let rider = &world.humans[id];
@@ -548,9 +553,14 @@ fn p3_spine_resume_with_occupied_bus_and_waiting_queue() {
         assert_eq!(transit::elapsed_ticks(resources), Tick(queued_at.0 + 1));
         assert!(matches!(world.humans[waiter].router.cur_step(),
             Some(RoutingStep::WaitAtStop { since, .. }) if *since == queued_at));
-        Router::alight(&mut world.humans[rider], alight_pos, resources);
+        Router::alight(rider, &mut world.humans[rider], alight_pos, resources);
         assert!(Router::board(&mut world.humans[waiter], bus, resources));
-        Router::force_detach(&mut world.humans[waiter], board_pos, resources);
+        Router::force_detach(
+            Some(waiter),
+            &mut world.humans[waiter],
+            board_pos,
+            resources,
+        );
         for _ in 0..10 {
             sim.tick(&mut schedule, &[]);
         }

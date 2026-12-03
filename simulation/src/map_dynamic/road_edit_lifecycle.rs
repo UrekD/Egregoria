@@ -639,12 +639,11 @@ impl LocalUseProof {
                     proof.parked_claims.push((spot, owner));
                     if let Some(vehicle) = owner.and_then(|owner| sim.world().vehicles.get(owner)) {
                         if vehicle.collider.is_none() && vehicle.vehicle.state.is_parked() {
-                            let radius =
-                                crate::transportation::junction_admission::VEHICLE_BODY_RADIUS;
-                            let half = vehicle.vehicle.kind.width() * 0.5;
-                            let pos = vehicle.trans.pos;
-                            let extent = vehicle.trans.dir * (half - radius);
-                            parked.push((Segment3::new(pos - extent, pos + extent), radius));
+                            parked.push(edit_body_axis(
+                                vehicle.trans.pos,
+                                vehicle.trans.dir.xy(),
+                                vehicle.vehicle.kind.width() * 0.5,
+                            ));
                         }
                     }
                 }
@@ -656,31 +655,39 @@ impl LocalUseProof {
         let margin = VehicleKind::Bus.width() * 0.5;
         let cells = grid.storage();
         let mut occupied = |area: AABB, overlaps: &dyn Fn(Segment3, f32) -> bool| {
-            let query = area.expand(margin);
+            let body_bounds = area.expand(margin);
+            let query = body_bounds.expand(grid.edit_pose_drift());
             let (left, bottom) = cells.cell_id(query.ll);
             let (right, top) = cells.cell_id(query.ur);
             let width = left.abs_diff(right) as usize + 1;
             let height = bottom.abs_diff(top) as usize + 1;
             debit(work, width.saturating_mul(height))?;
-            for (handle, _) in grid.query(query.ll, query.ur) {
+            for (handle, pos) in grid.query(query.ll, query.ur) {
                 debit(work, 1)?;
-                let Some((pos, body)) = grid.get(handle) else {
+                let Some((_, body)) = grid.get(handle) else {
                     continue;
                 };
                 if !query.contains(pos) {
                     continue;
                 }
-                let radius = body.radius.min(1.0);
-                let half_axis = body
-                    .dir
-                    .try_normalize_to((body.radius - radius).max(0.0))
-                    .unwrap_or(Vec2::ZERO);
-                let axis = Segment3::new(
-                    (pos - half_axis).z(body.height),
-                    (pos + half_axis).z(body.height),
-                );
-                if overlaps(axis, radius) {
-                    return Err(Rejection::BusyConflict);
+                if body_bounds.contains(pos) {
+                    let (axis, radius) = edit_body_axis(pos.z(body.height), body.dir, body.radius);
+                    if overlaps(axis, radius) {
+                        return Err(Rejection::BusyConflict);
+                    }
+                }
+                let pose = match grid.bound_owner(sim.world(), handle, body.group) {
+                    Some(TraversalOwner::Human(id)) => Some(&sim.world().humans[id].trans),
+                    Some(TraversalOwner::Vehicle(id)) => Some(&sim.world().vehicles[id].trans),
+                    _ => None,
+                };
+                if let Some(pose) = pose.filter(|pose| body_bounds.contains(pose.pos.xy())) {
+                    if pose.pos != pos.z(body.height) || pose.dir.xy() != body.dir {
+                        let (axis, radius) = edit_body_axis(pose.pos, pose.dir.xy(), body.radius);
+                        if overlaps(axis, radius) {
+                            return Err(Rejection::BusyConflict);
+                        }
+                    }
                 }
             }
             for &(axis, radius) in &parked {
@@ -694,16 +701,14 @@ impl LocalUseProof {
         for (path, half_width) in paths {
             let area = path.flatten().bbox().expand(half_width);
             occupied(area, &|axis, radius| {
-                // Add width horizontally only, so an overpass stays independent.
-                let min_z = path.src.z.min(path.dst.z);
-                let max_z = path.src.z.max(path.dst.z);
-                axis.src.z >= min_z - 1.0
-                    && axis.src.z <= max_z + 1.0
-                    && segments_close(
-                        Segment3::new(path.src.xy().z(0.0), path.dst.xy().z(0.0)),
-                        Segment3::new(axis.src.xy().z(0.0), axis.dst.xy().z(0.0)),
+                // Clip the grade to the body's deck before testing horizontal overlap.
+                deck_segment_at_height(path, axis.src.z).is_some_and(|deck| {
+                    segments_close(
+                        Segment3::new(deck.src.xy().z0(), deck.dst.xy().z0()),
+                        Segment3::new(axis.src.xy().z0(), axis.dst.xy().z0()),
                         (half_width + radius).powi(2),
                     )
+                })
             })?;
         }
         for (&id, sides) in &projection.support {
@@ -731,6 +736,35 @@ impl LocalUseProof {
                 .iter()
                 .all(|&(spot, owner)| parking.vehicle_claimant(spot) == owner)
     }
+}
+
+fn edit_body_axis(position: Vec3, heading: Vec2, half_extent: f32) -> (Segment3, f32) {
+    let radius = half_extent.min(1.0);
+    let extent = heading
+        .try_normalize_to((half_extent - radius).max(0.0))
+        .unwrap_or(Vec2::ZERO)
+        .z0();
+    (Segment3::new(position - extent, position + extent), radius)
+}
+
+fn deck_segment_at_height(path: Segment3, height: f32) -> Option<Segment3> {
+    let (a, b) = if path.src.z <= path.dst.z {
+        (path.src, path.dst)
+    } else {
+        (path.dst, path.src)
+    };
+    let (low, high) = (height - 1.0, height + 1.0);
+    if b.z < low || a.z > high {
+        return None;
+    }
+    let rise = b.z - a.z;
+    if rise == 0.0 {
+        return Some(path);
+    }
+    Some(Segment3::new(
+        a.lerp(b, ((low - a.z) / rise).max(0.0)),
+        a.lerp(b, ((high - a.z) / rise).min(1.0)),
+    ))
 }
 
 /// A scoped commit publishes these resource effects before the next subedit.

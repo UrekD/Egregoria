@@ -1004,7 +1004,7 @@ fn alight_passenger(
         }
     }
     if completed {
-        Router::alight(human, walk_pos, resources);
+        Router::alight(id, human, walk_pos, resources);
         if let Some(platform) = at.platform {
             Router::walk_from_platform(human, platform.door, platform.sidewalk);
         }

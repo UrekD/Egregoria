@@ -1646,13 +1646,13 @@ impl BuildingParking {
         !self.motions.is_empty()
     }
 
-    pub(crate) fn active_sweeps(&self) -> impl Iterator<Item = (VehicleID, Sweep)> + '_ {
+    pub(crate) fn active_sweeps(&self) -> impl Iterator<Item = (VehicleID, &Sweep)> + '_ {
         self.motions.iter().map(|(&id, motion)| {
             let site = &self.sites[&id];
             let sweep = if motion.departure.is_some() {
-                site.layout.path(site.occupied[&motion.car]).out
+                &site.layout.paths[usize::from(site.occupied[&motion.car])].out
             } else {
-                site.layout.path(site.held[&motion.car]).into
+                &site.layout.paths[usize::from(site.held[&motion.car])].into
             };
             (motion.car, sweep)
         })

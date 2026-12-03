@@ -891,7 +891,7 @@ pub fn rail_service_update(sim: &mut Simulation) {
                             pose.berth.distance2(hold.position) <= BERTH_TOLERANCE.powi(2)
                         });
                     if let Some(pose) = exit {
-                        Router::force_detach(human, pose.boarding, resources);
+                        Router::force_detach(Some(id), human, pose.boarding, resources);
                         Router::walk_from_platform(human, pose.door, pose.sidewalk);
                     }
                 }
@@ -979,7 +979,7 @@ pub(crate) fn rail_train_dropped(sim: &mut Simulation, id: TrainID, train: &Trai
     for id_human in riders {
         world.edit_human(id_human, |human| {
             if let Some(pose) = exit {
-                Router::force_detach(human, pose.boarding, resources);
+                Router::force_detach(Some(id_human), human, pose.boarding, resources);
                 Router::walk_from_platform(human, pose.door, pose.sidewalk);
             } else {
                 human.location = Location::TransitHeld;

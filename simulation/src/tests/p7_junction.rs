@@ -4931,6 +4931,7 @@ fn roadtools_roundabout_preserves_a_saved_claim_at_the_exit_mouth() {
             &resources.read::<TransportGrid>(),
             &mut resources.write::<JunctionAdmission>(),
             tick,
+            &resources.read::<crate::transportation::DrivewayTraffic>(),
             &|_| false,
         )
     };
@@ -5943,6 +5944,165 @@ fn p11_mini_movement_progresses_past_a_crowded_remote_cell() {
             "unrelated crowd prevented a clear grant (crowd first {crowd_first})"
         );
     }
+}
+
+#[test]
+fn p11_mini_movement_progresses_past_a_local_crowding() {
+    use crate::transportation::{TransportState, TransportationGroup};
+
+    const CROWD: usize = 16_500;
+    // At most a full discovery rotation, followed by receiving, movement,
+    // and continuation scans. The runtime rectangle spans at most four cells.
+    let passes = CROWD.div_ceil(512 / 4) + 32;
+    for crowd_first in [true, false] {
+        let mut ctx = TestCtx::new();
+        let junction = crate::tests::p11_mini_movement::mini(&ctx);
+        let (turn, crowd) = {
+            let map = ctx.g.map();
+            let joint = map.get(junction).unwrap();
+            let turn = joint
+                .turns()
+                .filter(|turn| turn.kind == TurnKind::Driving)
+                .min_by_key(|turn| ordered_float::OrderedFloat(turn.points.length()))
+                .unwrap();
+            (turn.id, turn.points.first().xy())
+        };
+        let add_crowd = |sim: &Simulation| {
+            let mut grid = sim.write::<TransportGrid>();
+            for _ in 0..CROWD {
+                grid.insert(
+                    crowd,
+                    TransportState {
+                        height: 80.0,
+                        radius: 0.3,
+                        group: TransportationGroup::Pedestrians,
+                        ..Default::default()
+                    },
+                );
+            }
+        };
+        if crowd_first {
+            add_crowd(&ctx.g);
+        }
+        let car = staged_vehicle(&mut ctx.g, VehicleKind::Car, turn.src, turn.dst, 8.0);
+        if !crowd_first {
+            add_crowd(&ctx.g);
+        }
+        let (pos, heading) = {
+            let map = ctx.g.map();
+            let lane = map.get(turn.src).unwrap();
+            lane.points
+                .point_dir_along(lane.points.length() - VehicleKind::Car.width() * 0.5 - 0.02)
+        };
+        let actor = &mut ctx.g.world.vehicles[car];
+        actor.trans = Transform::new_dir(pos, heading);
+        let tick = ctx.g.get_tick();
+        let mut granted = false;
+        let mut advanced = false;
+        for offset in 1..=passes as u64 {
+            ctx.g.world.vehicles[car].speed.0 = 2.0;
+            update_at(&mut ctx.g, tick + offset);
+            let actor = &ctx.g.world.vehicles[car];
+            advanced |= actor.trans.pos.distance(pos) > 0.1;
+            let admission = ctx.g.read::<JunctionAdmission>();
+            assert!(admission.mini_work().deferred > 0);
+            if admission.crossing_turn(turn) {
+                granted = true;
+            }
+            if granted && advanced {
+                break;
+            }
+        }
+        assert!(
+            granted,
+            "unrelated crowd prevented a clear grant (crowd first {crowd_first})"
+        );
+        assert!(
+            advanced,
+            "an existing claim could not move through a clear sweep"
+        );
+    }
+}
+
+#[test]
+fn p11_mini_scoped_edit_uses_unsynchronized_walker_and_local_deck_height() {
+    use crate::map::{stage_ring_edit, MiniRoundaboutAction, MAX_WATER_BATCH_WORK};
+    use crate::map_dynamic::road_edit_lifecycle::LocalUseProof;
+    use crate::world_command::Rejection;
+
+    let mut ctx = TestCtx::new();
+    let junction = crate::tests::p11_mini_movement::mini(&ctx);
+    let house = ctx.build_house_near(geom::vec2(330.0, 260.0));
+    let (mut projection, lane) = {
+        let map = ctx.g.map();
+        let delta = stage_ring_edit(&map, junction, MiniRoundaboutAction::Remove, &mut {
+            MAX_WATER_BATCH_WORK
+        })
+        .unwrap()
+        .delta;
+        let mut lane = delta
+            .before_lanes
+            .values()
+            .find(|lane| lane.kind == LaneKind::Driving)
+            .unwrap()
+            .clone();
+        lane.points = geom::PolyLine3::new(vec![vec3(500.0, 512.0, 0.0), vec3(550.0, 512.0, 8.0)]);
+        (delta, lane)
+    };
+    projection.before_lanes.clear();
+    projection.lanes.clear();
+    projection.roads.clear();
+    projection.junctions.clear();
+    projection.support.clear();
+    projection.deck_support.clear();
+    projection.before_lanes.insert(lane.id, lane.clone());
+    let check = |sim: &Simulation| {
+        LocalUseProof::prepare(sim, &sim.map(), &projection, &mut { MAX_WATER_BATCH_WORK })
+            .map(|_| ())
+    };
+    let start = vec3(500.2, 519.0, 0.0);
+    let walker = roundabout_hotfix_walker(
+        &mut ctx.g,
+        house,
+        start,
+        Itinerary::simple(vec![vec3(500.2, 505.0, 0.0)]),
+    );
+    ctx.g
+        .world
+        .edit_human(walker, |human| human.speed.0 = 7.0 / DELTA);
+    assert_eq!(check(&ctx.g), Ok(()));
+    update_at(&mut ctx.g, 1);
+    let collider = ctx.g.world.humans[walker].collider.unwrap();
+    assert_eq!(
+        ctx.g.read::<TransportGrid>().get(collider.0).unwrap().0,
+        start.xy()
+    );
+    assert_eq!(ctx.g.world.humans[walker].trans.pos.y, 512.0);
+
+    let moved = check(&ctx.g);
+    let loaded: Simulation = Bincode::decode(&Bincode::encode(&ctx.g).unwrap()).unwrap();
+    let mut reloaded_projection = projection.clone();
+    reloaded_projection.revision = crate::map::StaticEditRevision::new(&loaded.map());
+    assert_eq!(
+        LocalUseProof::prepare(&loaded, &loaded.map(), &reloaded_projection, &mut {
+            MAX_WATER_BATCH_WORK
+        },)
+        .err(),
+        Some(Rejection::BusyConflict)
+    );
+    let cold_grid = ctx.g.read::<TransportGrid>().clone();
+    assert!(!cold_grid.has_current_collider_index());
+    *ctx.g.write::<TransportGrid>() = cold_grid;
+    assert_eq!(check(&ctx.g), Err(Rejection::BusyConflict));
+
+    ctx.g.world.edit_human(walker, |human| {
+        human.trans.pos.z = 8.0;
+        human.speed.0 = 0.0;
+    });
+    let (world, resources) = ctx.g.world_res();
+    crate::transportation::transport_grid_synchronize(world, resources);
+    let overpass = check(&ctx.g);
+    assert_eq!((moved, overpass), (Err(Rejection::BusyConflict), Ok(())));
 }
 
 #[test]

@@ -1244,6 +1244,17 @@ mod pathpark_driveway {
             self.points.windows(2).map(|p| Segment3::new(p[0], p[1]))
         }
 
+        pub(crate) fn body_axes(&self) -> impl Iterator<Item = Segment3> + '_ {
+            (0..SWEEP_STEPS).flat_map(|step| {
+                let tick = |index| index as u16 * (MOTION_TICKS / SWEEP_STEPS as u16);
+                crate::transportation::junction_admission::vehicle_step_axes(
+                    self.pose(tick(step)),
+                    self.pose(tick(step + 1)),
+                    car_extent(),
+                )
+            })
+        }
+
         pub(crate) fn clear_of_minis(&self, map: &Map, admission: &JunctionAdmission) -> bool {
             if !map.has_mini_roundabouts() {
                 return true;
@@ -2067,6 +2078,17 @@ mod pathpark_driveway {
             }
         }
 
+        pub(crate) fn active_sweeps(&self) -> impl Iterator<Item = (VehicleID, &Sweep)> + '_ {
+            self.facilities
+                .iter()
+                .filter_map(|facility| {
+                    let claim = facility.claim.as_ref()?;
+                    let (_, sweep) = claim.motion.sweep(&facility.geometry)?;
+                    Some((claim.vehicle, sweep))
+                })
+                .chain(self.properties.active_sweeps())
+        }
+
         pub(crate) fn blocks_step(
             &self,
             actor: Option<VehicleID>,
@@ -2116,16 +2138,8 @@ mod pathpark_driveway {
                             })
                 })
             };
-            self.facilities.iter().any(|f| {
-                f.claim
-                    .as_ref()
-                    .filter(|c| Some(c.vehicle) != actor)
-                    .and_then(|c| c.motion.sweep(&f.geometry))
-                    .is_some_and(|(_, sweep)| blocked(sweep))
-            }) || self
-                .properties
-                .active_sweeps()
-                .any(|(car, sweep)| Some(car) != actor && blocked(&sweep))
+            self.active_sweeps()
+                .any(|(car, sweep)| Some(car) != actor && blocked(sweep))
         }
 
         pub(crate) fn update(world: &mut World, resources: &mut Resources) {
@@ -2464,112 +2478,139 @@ mod pathpark_driveway {
         use common::saveload::{Bincode, Encoder};
 
         #[test]
-        fn p11_mini_movement_driveway_departure_waits_for_empty_reserved_storage() {
+        fn p11_mini_movement_driveway_and_mini_reservations_follow_start_order() {
             use crate::map::{TraverseKind, TurnKind};
             use crate::transportation::junction_admission::mini_unreserved_step_clear;
             use prototypes::Tick;
 
-            let (mut ctx, _, portal) = road_chain(1);
-            let junction = crate::tests::p11_mini_movement::mini(&ctx);
-            let (outgoing, start, heading, at, dir) = {
-                let map = ctx.g.map();
-                let turn = map
-                    .get(junction)
-                    .unwrap()
-                    .turns()
-                    .filter(|turn| turn.kind == TurnKind::Driving)
-                    .max_by_key(|turn| ordered_float::OrderedFloat(turn.points.length()))
-                    .unwrap();
-                let incoming = map.get(turn.id.src).unwrap();
-                let (start, heading) = incoming
-                    .points
-                    .point_dir_along(incoming.points.length() - 10.0);
-                let out = map.get(turn.id.dst).unwrap();
-                let (at, dir) = out.points.point_dir_along(8.0);
-                (out.id, start, heading, at, dir)
-            };
-            let bus = super::super::spawn_driving_vehicle(
-                &mut ctx.g,
-                VehicleKind::Bus,
-                Transform::new_dir(start, heading),
-            )
-            .unwrap();
-            let route =
-                Itinerary::route_to_lane(Tick(0), start, &ctx.g.map(), outgoing, 40.0).unwrap();
-            ctx.g.world.vehicles[bus].it = route;
-            for _ in 0..1000 {
-                ctx.tick_fast();
-                if matches!(ctx.g.world.vehicles[bus].it.get_travers().map(|t| t.kind),
-                    Some(TraverseKind::Turn(turn)) if turn.parent == junction)
-                {
-                    break;
-                }
-            }
-            assert_eq!(
-                ctx.g
-                    .read::<JunctionAdmission>()
-                    .junction_crossing_count(junction),
-                1
-            );
-
-            let side = dir.xy().perpendicular().z0();
-            let stored = Transform::new_dir(at + 7.0 * side, -side);
-            let truck = super::super::spawn_truck_at_depot(&mut ctx.g, stored.pos);
-            let actor = &mut ctx.g.world.vehicles[truck];
-            actor.trans = stored;
-            actor.vehicle.kind = VehicleKind::Car;
-            actor.it = Itinerary::at_driveway(DrivewayPhase::Stored);
-            let release = DirectedEndpoint {
-                lane: outgoing,
-                offset_cm: 800,
-            };
-            let target = DirectedEndpoint {
-                lane: outgoing,
-                offset_cm: 4_000,
-            };
-            {
-                let mut traffic = ctx.g.write::<DrivewayTraffic>();
-                let index = traffic.index(portal).unwrap();
-                let facility = &mut traffic.facilities[index];
-                facility.geometry.release = release;
-                facility.geometry.out = Sweep::between(stored, Transform::new_dir(at, dir));
-                assert!(facility.geometry.out.segments().all(|segment| {
-                    mini_unreserved_step_clear(&ctx.g.map(), segment.src, segment.dst, car_extent())
-                }));
-                assert!(!facility
-                    .geometry
-                    .out
-                    .occupied(&ctx.g.read::<TransportGrid>(), None));
-                facility.claim = Some(Claim {
-                    vehicle: truck,
-                    motion: Motion::Stored {
-                        exit: None,
-                        blocker: None,
-                    },
+            for mini_first in [true, false] {
+                let (mut ctx, _, portal) = road_chain(1);
+                let junction = crate::tests::p11_mini_movement::mini(&ctx);
+                let (outgoing, start, heading, at, dir) = {
+                    let map = ctx.g.map();
+                    let turn = map
+                        .get(junction)
+                        .unwrap()
+                        .turns()
+                        .filter(|turn| turn.kind == TurnKind::Driving)
+                        .max_by_key(|turn| ordered_float::OrderedFloat(turn.points.length()))
+                        .unwrap();
+                    let incoming = map.get(turn.id.src).unwrap();
+                    let (start, heading) = incoming
+                        .points
+                        .point_dir_along(incoming.points.length() - 10.0);
+                    let out = map.get(turn.id.dst).unwrap();
+                    let (at, dir) = out.points.point_dir_along(8.0);
+                    (out.id, start, heading, at, dir)
+                };
+                let bus = super::super::spawn_driving_vehicle(
+                    &mut ctx.g,
+                    VehicleKind::Bus,
+                    Transform::new_dir(start, heading),
+                )
+                .unwrap();
+                let route =
+                    Itinerary::route_to_lane(Tick(0), start, &ctx.g.map(), outgoing, 40.0).unwrap();
+                let mut schedule = crate::Simulation::schedule();
+                schedule.retain_systems(|name| {
+                    matches!(
+                        name,
+                        "transport_grid_synchronize"
+                            | "vehicle_decision_system"
+                            | "itinerary_update"
+                    )
                 });
+                let mut approach = |sim: &mut Simulation| {
+                    sim.world.vehicles[bus].it = route.clone();
+                    for _ in 0..1000 {
+                        sim.tick(&mut schedule, []);
+                        if matches!(sim.world.vehicles[bus].it.get_travers().map(|t| t.kind),
+                            Some(TraverseKind::Turn(turn)) if turn.parent == junction)
+                        {
+                            return true;
+                        }
+                    }
+                    false
+                };
+                if mini_first {
+                    assert!(approach(&mut ctx.g));
+                }
+
+                let side = dir.xy().perpendicular().z0();
+                let stored = Transform::new_dir(at + 7.0 * side, -side);
+                let truck = super::super::spawn_truck_at_depot(&mut ctx.g, stored.pos);
+                let actor = &mut ctx.g.world.vehicles[truck];
+                actor.trans = stored;
+                actor.vehicle.kind = VehicleKind::Car;
+                actor.it = Itinerary::at_driveway(DrivewayPhase::Stored);
+                let release = DirectedEndpoint {
+                    lane: outgoing,
+                    offset_cm: 800,
+                };
+                let target = DirectedEndpoint {
+                    lane: outgoing,
+                    offset_cm: 4_000,
+                };
+                {
+                    let mut traffic = ctx.g.write::<DrivewayTraffic>();
+                    let index = traffic.index(portal).unwrap();
+                    let facility = &mut traffic.facilities[index];
+                    facility.geometry.release = release;
+                    facility.geometry.out = Sweep::between(stored, Transform::new_dir(at, dir));
+                    assert!(facility.geometry.out.segments().all(|segment| {
+                        mini_unreserved_step_clear(
+                            &ctx.g.map(),
+                            segment.src,
+                            segment.dst,
+                            car_extent(),
+                        )
+                    }));
+                    assert!(!facility
+                        .geometry
+                        .out
+                        .occupied(&ctx.g.read::<TransportGrid>(), None));
+                    facility.claim = Some(Claim {
+                        vehicle: truck,
+                        motion: Motion::Stored {
+                            exit: None,
+                            blocker: None,
+                        },
+                    });
+                }
+                portal.depart(&mut ctx.g, truck, target).unwrap();
+                let advance = |sim: &mut Simulation| {
+                    let (world, resources) = sim.world_res();
+                    DrivewayTraffic::update(world, resources);
+                };
+                for _ in 0..8 {
+                    advance(&mut ctx.g);
+                }
+                if !mini_first {
+                    assert_eq!(
+                        ctx.g.read::<DrivewayTraffic>().phase(portal),
+                        Some(DrivewayPhase::Exiting)
+                    );
+                    assert!(
+                        !approach(&mut ctx.g),
+                        "mini granted into an active driveway sweep"
+                    );
+                    continue;
+                }
+                assert_eq!(
+                    ctx.g.read::<DrivewayTraffic>().phase(portal),
+                    Some(DrivewayPhase::Stored)
+                );
+                assert!(ctx.g.world.vehicles[truck].collider.is_none());
+                ctx.g.write::<JunctionAdmission>().clear();
+                for _ in 0..8 {
+                    advance(&mut ctx.g);
+                }
+                assert_eq!(
+                    ctx.g.read::<DrivewayTraffic>().phase(portal),
+                    Some(DrivewayPhase::Exiting)
+                );
+                assert!(ctx.g.world.vehicles[truck].collider.is_some());
             }
-            portal.depart(&mut ctx.g, truck, target).unwrap();
-            let advance = |sim: &mut Simulation| {
-                let (world, resources) = sim.world_res();
-                DrivewayTraffic::update(world, resources);
-            };
-            for _ in 0..8 {
-                advance(&mut ctx.g);
-            }
-            assert_eq!(
-                ctx.g.read::<DrivewayTraffic>().phase(portal),
-                Some(DrivewayPhase::Stored)
-            );
-            assert!(ctx.g.world.vehicles[truck].collider.is_none());
-            ctx.g.write::<JunctionAdmission>().clear();
-            for _ in 0..8 {
-                advance(&mut ctx.g);
-            }
-            assert_eq!(
-                ctx.g.read::<DrivewayTraffic>().phase(portal),
-                Some(DrivewayPhase::Exiting)
-            );
-            assert!(ctx.g.world.vehicles[truck].collider.is_some());
         }
 
         #[test]

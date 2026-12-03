@@ -4,15 +4,17 @@ use crate::map::{
 };
 use crate::map_dynamic::Itinerary;
 use crate::transportation::{
-    ColliderOwnerLookup, Location, TransportGrid, TransportationGroup, Transporter, TraversalOwner,
+    ColliderOwnerLookup, DrivewayTraffic, Location, TransportGrid, TransportationGroup,
+    Transporter, TraversalOwner,
 };
 use crate::world_command::bounded_command_vec;
 use crate::{HumanID, VehicleID, World};
-use geom::{PolyLine3, Segment3, Shape, Transform, Vec2, Vec3, AABB};
+use geom::{Intersect, PolyLine3, Segment3, Shape, Transform, Vec2, Vec3, AABB};
 use prototypes::{game_secs_to_ticks, DELTA};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::task::Poll;
 
 const MAX_LOCAL_OWNERS: usize = 256;
 // Include sidewalk traffic in the discovery budget, separate from the
@@ -777,11 +779,12 @@ impl JunctionFrame {
         grid: &TransportGrid,
         state: &mut JunctionAdmission,
         tick: u64,
+        driveways: &DrivewayTraffic,
         outbound_fire: &impl Fn(VehicleID) -> bool,
     ) -> Self {
         let mut frame = Self::default();
         if map.has_mini_roundabouts() {
-            frame.prepare_minis(world, map, grid, &mut state.mini, tick);
+            frame.prepare_minis(world, map, grid, &mut state.mini, tick, driveways);
         }
         let mut waiting = BTreeMap::new();
         let mut retained = BTreeMap::new();
@@ -1962,6 +1965,7 @@ struct MiniAdmission {
     waiting: BTreeMap<EntryOwner, WaitClock>,
     work: MiniWork,
     geometry: MiniSweepCache,
+    crowded: BTreeMap<(EntryOwner, Crossing, MiniProbe), CrowdedScan>,
 }
 
 impl MiniAdmission {
@@ -2291,48 +2295,202 @@ fn discover_crowded_mini(
     bodies
 }
 
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum MiniProbe {
+    Receiving,
+    Movement,
+    Continuing,
+}
+
+#[derive(Clone)]
+struct CrowdedScan {
+    bounds: AABB,
+    height: [f32; 2],
+    versions: Vec<u64>,
+    cell: usize,
+    offset: usize,
+    result: Poll<bool>,
+    bodies: Vec<MiniBody>,
+    seen: u64,
+}
+
+impl CrowdedScan {
+    /// Resume within the cell, invalidating completed work when its occupancy
+    /// changes. Charge geometry only after the bounds and deck tests.
+    fn advance(
+        &mut self,
+        world: &World,
+        grid: &TransportGrid,
+        bounds: AABB,
+        height: [f32; 2],
+        tick: u64,
+        work: &mut MiniWork,
+        mut use_body: impl FnMut(MiniBody, &mut Vec<MiniBody>) -> Poll<bool>,
+    ) -> Poll<bool> {
+        let storage = grid.storage();
+        let (left, bottom) = storage.cell_id(bounds.ll);
+        let (right, top) = storage.cell_id(bounds.ur);
+        let cells = (bottom..=top).flat_map(|y| (left..=right).map(move |x| (x, y)));
+        let versions: Vec<_> = cells
+            .clone()
+            .map(|cell| grid.mini_cell_version(cell))
+            .collect();
+        if self.bounds != bounds || self.height != height || self.versions != versions {
+            *self = Self::new(bounds, height, versions);
+        }
+        self.seen = tick;
+        if self.result.is_ready() {
+            return self.result;
+        }
+        let mut visits = MAX_TURN_SEGMENT_PAIRS;
+        for (index, cell) in cells.enumerate().skip(self.cell) {
+            let objects = storage
+                .cell(cell)
+                .map_or(&[][..], |cell| cell.objs.as_slice());
+            for (offset, &(handle, pos)) in objects.iter().enumerate().skip(self.offset) {
+                if visits == 0 {
+                    self.cell = index;
+                    self.offset = offset;
+                    return Poll::Pending;
+                }
+                visits -= 1;
+                work.candidates += 1;
+                if !bounds.contains(pos) {
+                    continue;
+                }
+                let Some(body) = mini_body(world, grid, handle) else {
+                    self.result = Poll::Ready(true);
+                    return self.result;
+                };
+                if height[1] < body.axis.src.z.min(body.axis.dst.z) - body.radius
+                    || height[0] > body.axis.src.z.max(body.axis.dst.z) + body.radius
+                {
+                    continue;
+                }
+                match use_body(body, &mut self.bodies) {
+                    Poll::Ready(false) => {}
+                    Poll::Ready(true) => {
+                        self.result = Poll::Ready(true);
+                        return self.result;
+                    }
+                    Poll::Pending => {
+                        self.cell = index;
+                        self.offset = offset;
+                        return Poll::Pending;
+                    }
+                }
+            }
+            self.offset = 0;
+        }
+        self.result = Poll::Ready(false);
+        self.result
+    }
+
+    fn new(bounds: AABB, height: [f32; 2], versions: Vec<u64>) -> Self {
+        Self {
+            bounds,
+            height,
+            versions,
+            cell: 0,
+            offset: 0,
+            result: Poll::Pending,
+            bodies: Vec::new(),
+            seen: 0,
+        }
+    }
+}
+
 fn crowded_sweep_blocked(
     world: &World,
     grid: &TransportGrid,
     sweep: &MiniSweep,
-    owner: EntryOwner,
-    receiving_only: bool,
+    claim: MiniClaim,
+    probe: MiniProbe,
+    scans: &mut BTreeMap<(EntryOwner, Crossing, MiniProbe), CrowdedScan>,
+    tick: u64,
     budget: &mut usize,
     work: &mut MiniWork,
-) -> bool {
-    let start = if receiving_only { sweep.turn_axes } else { 0 };
-    let Some(bounds) = sweep.axes[start..]
+) -> Poll<bool> {
+    let start = if probe == MiniProbe::Receiving {
+        sweep.turn_axes
+    } else {
+        0
+    };
+    let axes = &sweep.axes[start..];
+    let Some(bounds) = axes
         .iter()
         .map(|axis| axis.flatten().bbox())
         .reduce(|a, b| AABB::new_ll_ur(a.ll.min(b.ll), a.ur.max(b.ur)))
     else {
-        return false;
+        return Poll::Ready(false);
     };
     let bounds = bounds.expand(sweep.radius + VEHICLE_LOOKUP_MARGIN);
-    let cells = grid.storage();
-    let (left, bottom) = cells.cell_id(bounds.ll);
-    let (right, top) = cells.cell_id(bounds.ur);
-    let count = (left.abs_diff(right) as usize + 1) * (bottom.abs_diff(top) as usize + 1);
-    let Some(remaining) = budget.checked_sub(count) else {
-        *budget = 0;
-        return true;
-    };
-    *budget = remaining;
-    for (handle, pos) in grid.query(bounds.ll, bounds.ur) {
-        let Some(remaining) = budget.checked_sub(1) else {
-            return true;
-        };
-        *budget = remaining;
-        work.candidates += 1;
-        if bounds.contains(pos)
-            && mini_body(world, grid, handle).is_none_or(|body| {
-                body.owner != Some(owner) && sweep.hits_body(body, receiving_only, budget)
-            })
-        {
-            return true;
+    let margin = sweep.radius + GAP;
+    let height = axes
+        .iter()
+        .fold([f32::INFINITY, f32::NEG_INFINITY], |[low, high], axis| {
+            [
+                low.min(axis.src.z.min(axis.dst.z)),
+                high.max(axis.src.z.max(axis.dst.z)),
+            ]
+        });
+    let height = [height[0] - margin, height[1] + margin];
+    scans
+        .entry((claim.owner, claim.crossing, probe))
+        .or_insert_with(|| CrowdedScan::new(bounds, height, Vec::new()))
+        .advance(world, grid, bounds, height, tick, work, |body, _| {
+            if body.owner == Some(claim.owner) {
+                return Poll::Ready(false);
+            }
+            // Preflight the per-body cost so a slice never abandons half a body.
+            let clearance = margin + body.radius;
+            let body_bounds = body.axis.flatten().bbox().expand(clearance);
+            let near_axis = |axis: &&Segment3| {
+                body_bounds.intersects(&axis.flatten().bbox())
+                    && axis.src.z.min(axis.dst.z)
+                        <= body.axis.src.z.max(body.axis.dst.z) + clearance
+                    && axis.src.z.max(axis.dst.z)
+                        >= body.axis.src.z.min(body.axis.dst.z) - clearance
+            };
+            let count = axes.iter().filter(near_axis).count();
+            let Some(left) = budget.checked_sub(count) else {
+                return Poll::Pending;
+            };
+            *budget = left;
+            Poll::Ready(
+                axes.iter()
+                    .filter(near_axis)
+                    .any(|&axis| segments_close(axis, body.axis, clearance.powi(2))),
+            )
+        })
+}
+
+fn crowded_continuation(
+    world: &World,
+    grid: &TransportGrid,
+    actor: &Actor<'_>,
+    claim: MiniClaim,
+    scans: &mut BTreeMap<(EntryOwner, Crossing, MiniProbe), CrowdedScan>,
+    tick: u64,
+    work: &mut MiniWork,
+) -> Option<Vec<MiniBody>> {
+    let pos = actor.position;
+    let reach = actor.owner.half_extent + VEHICLE_LOOKUP_MARGIN;
+    let bounds = AABB::new_ll_ur(pos.xy() - Vec2::splat(reach), pos.xy() + Vec2::splat(reach));
+    let height = [pos.z - reach, pos.z + reach];
+    let scan = scans
+        .entry((claim.owner, claim.crossing, MiniProbe::Continuing))
+        .or_insert_with(|| CrowdedScan::new(bounds, height, Vec::new()));
+    match scan.advance(world, grid, bounds, height, tick, work, |body, bodies| {
+        if bodies.len() >= MAX_TURN_SEGMENT_PAIRS {
+            return Poll::Ready(true);
         }
+        bodies.push(body);
+        Poll::Ready(false)
+    }) {
+        Poll::Ready(false) => Some(scan.bodies.clone()),
+        _ => None,
     }
-    false
 }
 
 fn mini_phase(map: &Map, crossing: Crossing, actor: &Actor<'_>) -> Option<MiniPhase> {
@@ -2424,12 +2582,17 @@ impl JunctionFrame {
         grid: &TransportGrid,
         state: &mut MiniAdmission,
         tick: u64,
+        driveways: &DrivewayTraffic,
     ) {
         let mut previous = std::mem::take(state);
         let mut active = grid.active_minis().clone();
         active.extend(previous.by_junction.keys().copied());
         state.geometry = std::mem::take(&mut previous.geometry);
+        let revision = state.geometry.revision;
         state.geometry.begin(map, &active);
+        if state.geometry.revision == revision {
+            state.crowded = std::mem::take(&mut previous.crowded);
+        }
 
         let mut reserved = BTreeMap::<EntryOwner, (MiniClaim, Arc<MiniSweep>)>::new();
         let mut incomplete = BTreeSet::new();
@@ -2572,17 +2735,16 @@ impl JunctionFrame {
                 let Some(actor) = Actor::get(world, owner) else {
                     continue;
                 };
-                let position = actor.position.xy();
-                let reach = Vec2::splat(actor.owner.half_extent + VEHICLE_LOOKUP_MARGIN);
-                let body_sample = sample_mini_bodies(
+                if let Some(bodies) = crowded_continuation(
                     world,
                     grid,
-                    AABB::new_ll_ur(position - reach, position + reach),
-                    MAX_TURN_SEGMENT_PAIRS,
+                    &actor,
+                    *claim,
+                    &mut state.crowded,
+                    tick,
                     &mut self.mini.work,
-                );
-                if body_sample.complete {
-                    self.mini.continuing.insert(owner, body_sample.bodies);
+                ) {
+                    self.mini.continuing.insert(owner, bodies);
                 }
             }
         }
@@ -2614,28 +2776,31 @@ impl JunctionFrame {
             });
             let area = &self.mini.areas[&junction];
             let work = remaining.get_mut(&junction).unwrap();
-            if request.ready && !Actor::get(world, claim.owner).is_some_and(|actor| {
-                mini_pose_follows_claim(map, &actor, *claim, work).unwrap_or(false)
-            }) {
-                return false;
-            }
-            let blocked = request.sweep.receiving.is_some()
-                && if area.complete {
-                    area.bodies.iter().any(|&body| {
-                        body.owner != Some(claim.owner) && request.sweep.hits_body(body, true, work)
-                    })
+            let blocked = if request.sweep.receiving.is_none() {
+                Poll::Ready(false)
+            } else if area.complete {
+                let blocked = area.bodies.iter().any(|&body| {
+                    body.owner != Some(claim.owner) && request.sweep.hits_body(body, true, work)
+                });
+                if blocked && *work == 0 {
+                    Poll::Pending
                 } else {
-                    crowded_sweep_blocked(
-                        world,
-                        grid,
-                        &request.sweep,
-                        claim.owner,
-                        true,
-                        work,
-                        &mut self.mini.work,
-                    )
-                };
-            let exit_full = blocked && *work != 0;
+                    Poll::Ready(blocked)
+                }
+            } else {
+                crowded_sweep_blocked(
+                    world,
+                    grid,
+                    &request.sweep,
+                    *claim,
+                    MiniProbe::Receiving,
+                    &mut state.crowded,
+                    tick,
+                    work,
+                    &mut self.mini.work,
+                )
+            };
+            let exit_full = blocked == Poll::Ready(true);
             let eligible_since = previous_wait.map_or(tick, |wait| {
                 if exit_full {
                     wait.eligible_since
@@ -2658,7 +2823,11 @@ impl JunctionFrame {
             if exit_full {
                 self.denied.insert(claim.owner, HoldReason::ExitFull);
             }
-            request.ready && !exit_full
+            request.ready
+                && blocked == Poll::Ready(false)
+                && Actor::get(world, claim.owner).is_some_and(|actor| {
+                    mini_pose_follows_claim(map, &actor, *claim, work).unwrap_or(false)
+                })
         });
 
         for (&owner, &wait) in &previous.waiting {
@@ -2691,6 +2860,17 @@ impl JunctionFrame {
                 claim.crossing.turn,
             )
         });
+        let driveway_sweeps: Vec<_> = if requests.is_empty() {
+            Vec::new()
+        } else {
+            driveways
+                .active_sweeps()
+                .map(|(owner, sweep)| {
+                    let bounds = sweep.bounds().expand(super::VehicleKind::Car.width() * 0.5);
+                    (owner, bounds, sweep)
+                })
+                .collect()
+        };
         for MiniRequest { claim, sweep, .. } in requests {
             let junction = claim.crossing.turn.parent;
             let owner = claim.owner;
@@ -2728,18 +2908,48 @@ impl JunctionFrame {
                 conflicts.extend(state.by_exit.get(&lane).into_iter().flatten().copied());
                 conflicts.extend(grants_by_lane.get(&lane).into_iter().flatten().copied());
             }
-            let blocked = conflicts.into_iter().any(|other| {
-                reserved.get(&other).is_none_or(|(other, other_sweep)| {
-                    shared_receiving(claim, *other) || sweep.conflicts(other_sweep, work)
+            let driveway_blocked = driveway_sweeps.iter().any(|&(vehicle, bounds, driveway)| {
+                if owner == EntryOwner::Vehicle(vehicle) {
+                    return false;
+                }
+                let radius = sweep.radius + VEHICLE_BODY_RADIUS;
+                sweep.axes.iter().any(|axis| {
+                    bounds.expand(radius).intersects(&axis.flatten().bbox())
+                        && sweep_conflicts(
+                            std::iter::once(*axis),
+                            || driveway.body_axes(),
+                            radius.powi(2),
+                            work,
+                        )
                 })
-            }) || if area.complete {
-                area.bodies
-                    .iter()
-                    .any(|&body| body.owner != Some(owner) && sweep.hits_body(body, false, work))
-            } else {
-                crowded_sweep_blocked(world, grid, &sweep, owner, false, work, &mut self.mini.work)
-            };
-            if blocked {
+            });
+            let reserved_conflict = driveway_blocked
+                || conflicts.into_iter().any(|other| {
+                    reserved.get(&other).is_none_or(|(other, other_sweep)| {
+                        shared_receiving(claim, *other) || sweep.conflicts(other_sweep, work)
+                    })
+                });
+            let blocked =
+                if reserved_conflict {
+                    Poll::Ready(true)
+                } else if area.complete {
+                    Poll::Ready(area.bodies.iter().any(|&body| {
+                        body.owner != Some(owner) && sweep.hits_body(body, false, work)
+                    }))
+                } else {
+                    crowded_sweep_blocked(
+                        world,
+                        grid,
+                        &sweep,
+                        claim,
+                        MiniProbe::Movement,
+                        &mut state.crowded,
+                        tick,
+                        work,
+                        &mut self.mini.work,
+                    )
+                };
+            if blocked != Poll::Ready(false) {
                 self.denied.insert(owner, HoldReason::Conflict);
                 priority_holds.entry(junction).or_default().push(sweep);
                 continue;
@@ -2748,20 +2958,19 @@ impl JunctionFrame {
                 let Some(actor) = Actor::get(world, owner) else {
                     continue;
                 };
-                let position = actor.position.xy();
-                let reach = Vec2::splat(actor.owner.half_extent + VEHICLE_LOOKUP_MARGIN);
-                let local = sample_mini_bodies(
+                let Some(bodies) = crowded_continuation(
                     world,
                     grid,
-                    AABB::new_ll_ur(position - reach, position + reach),
-                    MAX_TURN_SEGMENT_PAIRS,
+                    &actor,
+                    claim,
+                    &mut state.crowded,
+                    tick,
                     &mut self.mini.work,
-                );
-                if !local.complete {
+                ) else {
                     self.denied.insert(owner, HoldReason::Conflict);
                     continue;
-                }
-                self.mini.continuing.insert(owner, local.bodies);
+                };
+                self.mini.continuing.insert(owner, bodies);
             }
             if claim.phase == MiniPhase::Recovery {
                 state.insert(claim);
@@ -2788,6 +2997,9 @@ impl JunctionFrame {
             .values()
             .map(|&work| MAX_TURN_SEGMENT_PAIRS - work)
             .sum();
+        state
+            .crowded
+            .retain(|_, scan| tick.saturating_sub(scan.seen) <= 1);
         state.work = self.mini.work;
     }
 
@@ -3025,6 +3237,19 @@ fn mini_footprint_clear(map: &Map, from: Vec3, to: Vec3, half: f32, curb: bool) 
     true
 }
 
+pub(super) fn vehicle_step_axes(from: Transform, to: Transform, half: f32) -> [Segment3; 5] {
+    let extent = half - VEHICLE_BODY_RADIUS;
+    let old = from.dir.try_normalize_to(extent).unwrap_or(Vec3::ZERO);
+    let new = to.dir.try_normalize_to(extent).unwrap_or(Vec3::ZERO);
+    [
+        Segment3::new(from.pos - old, from.pos + old),
+        Segment3::new(to.pos - new, to.pos + new),
+        Segment3::new(from.pos - old, to.pos - new),
+        Segment3::new(from.pos + old, to.pos + new),
+        Segment3::new(from.pos, to.pos),
+    ]
+}
+
 impl JunctionAdmission {
     pub(crate) fn mini_wait(&self, owner: EntryOwner, tick: u64) -> Option<u64> {
         self.mini
@@ -3076,16 +3301,7 @@ impl JunctionAdmission {
         if !map.has_mini_roundabouts() {
             return true;
         }
-        let extent = half - VEHICLE_BODY_RADIUS;
-        let old = from.dir.try_normalize_to(extent).unwrap_or(Vec3::ZERO);
-        let new = to.dir.try_normalize_to(extent).unwrap_or(Vec3::ZERO);
-        let movement = [
-            Segment3::new(from.pos - old, from.pos + old),
-            Segment3::new(to.pos - new, to.pos + new),
-            Segment3::new(from.pos - old, to.pos - new),
-            Segment3::new(from.pos + old, to.pos + new),
-            Segment3::new(from.pos, to.pos),
-        ];
+        let movement = vehicle_step_axes(from, to, half);
         movement
             .iter()
             .all(|step| mini_unreserved_step_clear(map, step.src, step.dst, VEHICLE_BODY_RADIUS))
@@ -3438,13 +3654,27 @@ fn mini_pose_follows_claim(
     let travers = match actor.itinerary.get_travers().copied() {
         Some(step) => step,
         None if claim.phase == MiniPhase::Exit && actor.itinerary.local_path().is_empty() => {
-            let from_turn = map.get(claim.crossing.turn.parent)
-                .and_then(|joint| joint.raw_turn(claim.crossing.turn))
-                .is_some_and(|turn| {
-                    actor.position.is_close(turn.points.project(actor.position), MINI_PATH_TOLERANCE)
-                });
-            if from_turn {
-                return Ok(true);
+            let turn = Traversable::new(
+                TraverseKind::Turn(claim.crossing.turn),
+                if claim.crossing.backwards {
+                    TraverseDirection::Backward
+                } else {
+                    TraverseDirection::Forward
+                },
+            );
+            if let Some(path) = turn
+                .raw_points(map)
+                .filter(|path| path.len() <= MAX_PATH_POINTS)
+            {
+                *work = work
+                    .checked_sub(path.len())
+                    .ok_or("mini validation work exhausted")?;
+                if actor
+                    .position
+                    .is_close(path.project(actor.position), MINI_PATH_TOLERANCE)
+                {
+                    return Ok(mini_heading_on_path(path, turn.dir, actor));
+                }
             }
             Traversable::new(
                 TraverseKind::Lane(claim.crossing.to_lane()),
@@ -3479,19 +3709,7 @@ fn mini_pose_follows_claim(
     *work = work
         .checked_sub((1 + local.len()) * path.len())
         .ok_or("mini validation work exhausted")?;
-    let heading = match travers.dir {
-        TraverseDirection::Forward => actor.direction,
-        TraverseDirection::Backward => -actor.direction,
-    };
-    let on_path = path.segments().any(|segment| {
-        segment
-            .project(actor.position)
-            .is_close(actor.position, MINI_PATH_TOLERANCE)
-            && segment
-                .vec()
-                .try_normalize()
-                .is_some_and(|dir| dir.dot(heading) > 0.2)
-    });
+    let on_path = mini_heading_on_path(path, travers.dir, actor);
     let mut previous = actor.position;
     for &next in local.iter().rev() {
         if !mini_segment_follows(path, travers.dir, previous, next) {
@@ -3500,6 +3718,22 @@ fn mini_pose_follows_claim(
         previous = next;
     }
     Ok(on_path)
+}
+
+fn mini_heading_on_path(path: &PolyLine3, direction: TraverseDirection, actor: &Actor<'_>) -> bool {
+    let heading = match direction {
+        TraverseDirection::Forward => actor.direction,
+        TraverseDirection::Backward => -actor.direction,
+    };
+    path.segments().any(|segment| {
+        segment
+            .project(actor.position)
+            .is_close(actor.position, MINI_PATH_TOLERANCE)
+            && segment
+                .vec()
+                .try_normalize()
+                .is_some_and(|dir| dir.dot(heading) > 0.2)
+    })
 }
 
 fn charge_mini_claim(map: &Map, crossing: Crossing, work: &mut usize) -> Result<(), &'static str> {

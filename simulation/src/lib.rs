@@ -2553,7 +2553,7 @@ impl SimulationDeser {
             let (world, resources) = sim.world_res();
             resources
                 .write::<transportation::TransportGrid>()
-                .rebuild_remaining_routes(world);
+                .rebuild_edit_indices(world);
         }
 
         log::info!(

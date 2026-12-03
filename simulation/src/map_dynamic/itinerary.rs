@@ -2339,9 +2339,19 @@ fn update_itineraries<const DRIVEWAYS: bool>(
         let incidents = (fleet.has_outbound()
             && resources.read::<crate::souls::events::FireScenarioRules>().emergency_junction_preference)
             .then(|| resources.read::<crate::souls::events::ServiceIncidents>());
-        JunctionFrame::prepare(world, map, &grid, &mut junction_state, tick, &|truck| {
-            incidents.as_ref().is_some_and(|incidents| fleet.is_live_outbound(world, incidents, truck))
-        })
+        JunctionFrame::prepare(
+            world,
+            map,
+            &grid,
+            &mut junction_state,
+            tick,
+            driveways,
+            &|truck| {
+                incidents
+                    .as_ref()
+                    .is_some_and(|incidents| fleet.is_live_outbound(world, incidents, truck))
+            },
+        )
     } else {
         junction_state.clear();
         JunctionFrame::default()
@@ -2455,6 +2465,7 @@ fn update_itineraries<const DRIVEWAYS: bool>(
             (guard.hold, guard.discharged, observed_hold)
         })
     };
+    let mut edit_drift_squared = 0.0_f32;
     world.humans.edit_active(HumanWork::Itinerary, |id, human| {
         let outside = human.location == Location::Outside;
         let has_route_step = human.router.has_route_step();
@@ -2489,6 +2500,7 @@ fn update_itineraries<const DRIVEWAYS: bool>(
             remaining.forget(TraversalOwner::Human(id));
             return;
         }
+        edit_drift_squared = edit_drift_squared.max(pos.xy().distance2(position.xy()));
         remaining.record(TraversalOwner::Human(id), itinerary);
         if let Some(index) = &mut observed {
             index.record(map, TraversalOwner::Human(id), itinerary);
@@ -2551,6 +2563,7 @@ fn update_itineraries<const DRIVEWAYS: bool>(
         let before = observing
             .then(|| vehicle.it.get_travers().copied())
             .flatten();
+        let position = vehicle.trans.pos;
         let (held, discharged, observed_hold) = update(
             &mut junction_state,
             &mut vehicle.it,
@@ -2562,6 +2575,8 @@ fn update_itineraries<const DRIVEWAYS: bool>(
                 half_extent: vehicle.vehicle.kind.width() * 0.5,
             }),
         );
+        edit_drift_squared =
+            edit_drift_squared.max(vehicle.trans.pos.xy().distance2(position.xy()));
         if held.is_some() {
             vehicle.speed.0 = 0.0;
         }
@@ -2647,6 +2662,7 @@ fn update_itineraries<const DRIVEWAYS: bool>(
     }
     {
         let mut grid = resources.write::<TransportGrid>();
+        grid.record_itinerary_motion(edit_drift_squared);
         grid.publish_remaining_routes(remaining);
         if let Some(snapshot) = observed {
             grid.publish_traversal_users(snapshot);
