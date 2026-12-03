@@ -276,6 +276,8 @@ fn active_providers(sim: &Simulation, kind: ServiceKind) -> Vec<Provider> {
     let map = sim.map();
     let electricity = sim.read::<ElectricityFlow>();
     let infos = sim.read::<BuildingInfos>();
+    let garbage = (kind == ServiceKind::Garbage).then(|| sim.read::<crate::services::garbage::GarbageFleet>());
+    let now = crate::souls::events::elapsed_tick(sim).0;
     sim.world
         .companies
         .iter()
@@ -300,7 +302,9 @@ fn active_providers(sim: &Simulation, kind: ServiceKind) -> Vec<Provider> {
             } else {
                 company.raw_productivity(proto, building.zone.as_ref())
             };
-            let capacity = proto.capacity as f32 * productivity;
+            let capacity = proto.capacity as f32 * productivity
+                * garbage.as_ref().and_then(|fleet| fleet.depot(building.id))
+                    .map_or(1.0, |depot| f32::from(depot.performance_permille(now)) / 1000.0);
             (capacity > 0.0).then_some(Provider {
                 building: building.id,
                 road,
@@ -314,6 +318,15 @@ fn active_providers(sim: &Simulation, kind: ServiceKind) -> Vec<Provider> {
 }
 
 fn coverage_receivers(building: &Building, infos: &BuildingInfos, sim: &Simulation) -> usize {
+    site_occupants(building, infos, sim, false)
+}
+
+pub(crate) fn site_occupants(
+    building: &Building,
+    infos: &BuildingInfos,
+    sim: &Simulation,
+    include_fixed_firms: bool,
+) -> usize {
     if building.is_abandoned_growable() {
         return 0;
     }
@@ -324,7 +337,7 @@ fn coverage_receivers(building: &Building, infos: &BuildingInfos, sim: &Simulati
     let workers = building
         .kind
         .as_goods_company()
-        .filter(|proto| proto.is_growable())
+        .filter(|proto| include_fixed_firms || proto.is_growable())
         .and_then(|_| active_business(building, infos, sim.world()))
         .and_then(|business| sim.get(business.company))
         .map(|company| &company.workers.0);

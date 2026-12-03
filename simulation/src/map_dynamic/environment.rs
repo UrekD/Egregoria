@@ -122,6 +122,7 @@ pub fn env_update(sim: &mut Simulation) {
     let residences = sim.read::<Residences>();
     let coverage = sim.read::<CoverageGrid>();
     let utilities = sim.read::<UtilityFlow>();
+    let waste = sim.read::<crate::services::garbage::WasteBook>();
     let mut env = sim.write::<EnvGrid>();
 
     // The building slot map iterates in slot order, including after reload.
@@ -182,7 +183,8 @@ pub fn env_update(sim: &mut Simulation) {
         } else {
             0.0
         };
-        let value = env.value_at(&map, building.obb.center(), coverage_bonus, utilities_bonus);
+        let center = building.obb.center();
+        let value = env.value_at(&map, center, coverage_bonus, utilities_bonus - waste.land_value_penalty(center));
         env.by_building.insert(id, value);
         env.service_access.insert(id, coverage_bonus);
     }

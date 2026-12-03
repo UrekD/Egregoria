@@ -252,6 +252,7 @@ fn register_systems_and_resources() {
     register_system_sim("env_update", env_update);
     register_system_sim("happiness_update", happiness_update);
     register_system_sim("dispatch_fire", dispatch_fire);
+    register_system_sim("garbage_update", crate::services::garbage::update);
     register_system("train_reservations_update", train_reservations_update);
     register_system("freight_station", freight_station_system);
     register_system("random_vehicles", random_vehicles_update);
@@ -697,9 +698,22 @@ fn register_closure_sweeps() {
 }
 
 fn register_service_demand() {
-    use crate::services::demand::{GarbageFleet, HealthFleet, PoliceFleet, ServiceDemand};
+    use crate::services::demand::{HealthFleet, PoliceFleet, ServiceDemand};
+    use crate::services::garbage::{GarbageFleet, WasteBook};
 
-    register_empty_service_fleet::<GarbageFleet>("fleet_garbage");
+    register_resource_noserialize::<WasteBook>();
+    register_resource_noserialize::<GarbageFleet>();
+    unsafe {
+        SAVELOAD_FUNCS.push(SaveLoadFunc {
+            name: "fleet_garbage",
+            optional: true,
+            save: Box::new(|sim, output| sim.read::<GarbageFleet>().encode(output)),
+            load: Box::new(|sim, data| {
+                sim.insert(GarbageFleet::decode(data)?);
+                Ok(())
+            }),
+        });
+    }
     register_empty_service_fleet::<HealthFleet>("fleet_health");
     register_empty_service_fleet::<PoliceFleet>("fleet_police");
     register_resource_noserialize::<ServiceDemand>();

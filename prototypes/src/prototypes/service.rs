@@ -117,6 +117,9 @@ impl WasteServiceSpec {
         if spec.payload_units.checked_mul(spec.vehicles).is_none_or(|load| load > spec.storage_units) {
             return Err(mlua::Error::external("waste storage_units must hold a full load for every vehicle"));
         }
+        if spec.vehicles > 256 || spec.crew_per_trip > 255 || spec.shift_count > 24 {
+            return Err(mlua::Error::external("waste bays, crew or shifts exceed the service record range"));
+        }
         if spec.max_stop_dwell_s > 90 {
             return Err(mlua::Error::external("waste max_stop_dwell_s must be at most 90"));
         }
@@ -265,6 +268,10 @@ impl Prototype for ServicePrototype {
             }
             _ => None,
         };
+        let radius_m: f32 = get_lua(table, "radius_m")?;
+        if service_kind == ServiceKind::Garbage && (!radius_m.is_finite() || radius_m <= 0.0) {
+            return Err(mlua::Error::external("garbage radius_m must be positive and finite"));
+        }
         Ok(Self {
             id: Self::ID::new(&base.name),
             waste: fleet_spec(table, "waste", service_kind, ServiceKind::Garbage, base.n_workers, WasteServiceSpec::from_lua)?,
@@ -272,7 +279,7 @@ impl Prototype for ServicePrototype {
             patrol: fleet_spec(table, "patrol", service_kind, ServiceKind::Police, base.n_workers, PatrolServiceSpec::from_lua)?,
             base,
             service_kind,
-            radius_m: get_lua(table, "radius_m")?,
+            radius_m,
             capacity: capacity as u32,
             upkeep_per_day: get_lua(table, "upkeep_per_day")?,
             max_water_distance_m,

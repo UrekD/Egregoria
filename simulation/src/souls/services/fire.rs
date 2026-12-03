@@ -1447,7 +1447,7 @@ fn next_site(sites: &BTreeSet<BuildingID>, after: Option<BuildingID>) -> Option<
         .copied()
 }
 
-fn reanchor_idle_apron(map: &Map, site: BuildingID, apron: &mut FireApronPreview) -> bool {
+pub(super) fn reanchor_idle_apron(map: &Map, site: BuildingID, apron: &mut FireApronPreview) -> bool {
     if map
         .get(site)
         .is_none_or(|site| site.connected_road != Some(apron.road))
@@ -2878,6 +2878,7 @@ fn step_trip(
                 return true;
             }
         }
+        Servicing | Unloading | Handover | Staging => unreachable!("fire trip phase"),
     }
     false
 }
@@ -3013,7 +3014,7 @@ pub(super) struct FireRestore {
     assignments: BTreeMap<u64, BuildingID>,
 }
 
-fn validate_apron(
+pub(super) fn validate_apron(
     map: &Map,
     apron: &FireApronPreview,
     pending_edit: bool,
@@ -3179,7 +3180,9 @@ impl FireFleet {
                     | ServiceTripPhase::WalkingToTruck
                     | ServiceTripPhase::LeavingScene
             );
-            if trip.incident == 0
+            if matches!(trip.phase, ServiceTripPhase::Servicing | ServiceTripPhase::Unloading
+                | ServiceTripPhase::Handover | ServiceTripPhase::Staging)
+                || trip.incident == 0
                 || trip.phase_since > now
                 || trip.last_progress > now
                 || trip.retry_at.0 > now.0.saturating_add(HOLD_DEADLINE)

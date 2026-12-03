@@ -3,6 +3,7 @@ pub mod demo_cities;
 pub mod determinism;
 mod economy_loop;
 mod fire;
+mod garbage;
 pub mod growth_basic;
 pub mod pathpark;
 pub mod perf;
@@ -47,6 +48,8 @@ pub const SCENARIOS: &[(Scenario, SimulationOptions)] = &[
     fire::REPAIR,
     fire::RUINS,
     fire::RESUME,
+    garbage::CORRIDOR,
+    garbage::DEPOT_FULL,
     growth_basic::SCENARIO,
     pathpark::BASIC,
     pathpark::PRESSURE,

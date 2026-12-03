@@ -226,6 +226,10 @@ fn trip_phase_label(phase: simulation::souls::service_dispatch::ServiceTripPhase
         Returning => "Returning to station",
         Docking => "Docking at station",
         LeavingTruck => "Crew leaving truck",
+        Servicing => "Collecting waste",
+        Unloading => "Unloading",
+        Handover => "Handover",
+        Staging => "Waiting to unload",
     }
 }
 

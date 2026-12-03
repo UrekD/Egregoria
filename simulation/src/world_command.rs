@@ -691,6 +691,7 @@ pub(crate) enum PreparedAction<'a> {
     WalkingPath(crate::map::PreparedWalkingPath, Money),
     SpecialBuilding(crate::map::PreparedSpecialBuilding, Option<Box<FireApronPreview>>, Money),
     RetrofitFireApron(BuildingID, Box<FireApronPreview>, Money),
+    RetrofitGarbageAccess(BuildingID, Vec<FireApronPreview>, Money),
     ParkingFacility {
         building: crate::map::PreparedSpecialBuilding,
         layout: ParkingLayout,
@@ -744,11 +745,17 @@ impl PreparedAction<'_> {
                 sim.write::<BuildingInfos>().insert(id);
                 if let Some(apron) = apron {
                     commission(sim, id, *apron).expect("prepared frontage is still available");
+                } else {
+                    crate::services::garbage::commission_new(sim, id);
                 }
                 WorldCommand::charge_construction(sim, cost, construction);
             }
             Self::RetrofitFireApron(site, apron, cost) => {
                 commission(sim, site, *apron)?;
+                WorldCommand::charge_construction(sim, cost, construction);
+            }
+            Self::RetrofitGarbageAccess(site, aprons, cost) => {
+                crate::services::garbage::commission(sim, site, aprons);
                 WorldCommand::charge_construction(sim, cost, construction);
             }
             Self::ParkingFacility {
@@ -2160,15 +2167,50 @@ impl WorldCommand {
                     ..ActionPreview::priced(cost)
                 }),
                 PreparedAction::ParkingFacility { cost, .. }
+                | PreparedAction::RetrofitGarbageAccess(_, _, cost)
                 | PreparedAction::Command(_, cost) => Ok(ActionPreview::priced(cost)),
             },
         }
     }
 
-    /// Quote the live curb and price for retrofitting an existing fire station.
+    fn is_garbage_site(sim: &Simulation, site: BuildingID) -> bool {
+        sim.map().get(site)
+            .and_then(|building| building.kind.as_goods_company())
+            .and_then(|id| try_prototype(prototypes::ServiceID::from(id)))
+            .is_some_and(|service| service.waste.is_some())
+    }
+
+    fn live_garbage_access(
+        sim: &Simulation,
+        site: BuildingID,
+        remaining: &mut usize,
+    ) -> Result<(crate::map::CurbAnchor, u64, Vec<FireApronPreview>, Money), Rejection> {
+        use common::saveload::{Bincode, Encoder};
+        let allowance = (*remaining).min(APRON_WORK);
+        let mut work = AccessBudget(allowance);
+        let aprons = crate::services::garbage::prepare_access(sim, site, &mut work);
+        *remaining -= allowance - work.0;
+        let aprons = aprons.map_err(Rejection::ServiceAccess)?;
+        let first = &aprons[0];
+        let Some(PathEndpoint::Sidewalk(anchor)) = sim.map().pick_path_attachment(first.road.into(), first.bay.pos)
+        else {
+            return Err(Rejection::ServiceAccess(AccessError::MissingSidewalk));
+        };
+        let quote = common::hash_iter(Bincode::encode(&(site, anchor, &aprons)).expect("serializable access quote"));
+        let spaces: usize = aprons.iter().map(|apron| apron.parking_displacements.len()).sum();
+        Ok((anchor, quote, aprons, Money::new_bucks(20 * spaces as i64)))
+    }
+
+    /// Quote the current curb work for an existing service building.
     pub fn quote_service_access(sim: &Simulation, site: BuildingID) -> Result<Self, Rejection> {
         let mut remaining = APRON_WORK;
-        let (anchor, quote, _) = Self::live_service_access(sim, site, &mut remaining)?;
+        let (anchor, quote) = if Self::is_garbage_site(sim, site) {
+            let (anchor, quote, _, _) = Self::live_garbage_access(sim, site, &mut remaining)?;
+            (anchor, quote)
+        } else {
+            let (anchor, quote, _) = Self::live_service_access(sim, site, &mut remaining)?;
+            (anchor, quote)
+        };
         Ok(MapRetrofitServiceAccess {
             site,
             anchor,
@@ -2793,6 +2835,15 @@ impl WorldCommand {
             quote,
         } = *self
         {
+            if Self::is_garbage_site(sim, site) {
+                let (live_anchor, live_quote, aprons, price) =
+                    Self::live_garbage_access(sim, site, &mut budget.remaining)?;
+                if anchor != live_anchor || quote != live_quote {
+                    return Err(Rejection::StaleFireApronQuote);
+                }
+                let cost = Self::affordable_cost(sim, Some(price))?;
+                return Ok(PreparedAction::RetrofitGarbageAccess(site, aprons, cost));
+            }
             let (live_anchor, live_quote, fire_quote) =
                 Self::live_service_access(sim, site, &mut budget.remaining)?;
             if anchor != live_anchor || quote != live_quote {

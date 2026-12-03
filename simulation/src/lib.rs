@@ -59,6 +59,7 @@ pub mod souls;
 #[path = "souls/services/mod.rs"]
 pub(crate) mod services;
 pub use services::demand as service_demand;
+pub use services::garbage;
 #[cfg(test)]
 mod tests;
 pub mod transportation;
@@ -1109,6 +1110,7 @@ impl Simulation {
             replay.enabled && !replay.migrated_city()
         };
         let mut apron_revision = topology_generation;
+        let mut driving_revision = self.map().driving_policy_generation;
         for (index, (command, wire_error)) in commands.iter().zip(wire_errors).enumerate() {
             let start = self.read::<CommandOutcomes>().command_start();
             if let Some(error) = wire_error {
@@ -1126,7 +1128,14 @@ impl Simulation {
                     Err(reason) => command.reject_unadmitted(self, reason),
                 }
             }
-            let generation = self.map().walking_topology_generation;
+            let (generation, driving) = {
+                let map = self.map();
+                (map.walking_topology_generation, map.driving_policy_generation)
+            };
+            if generation != apron_revision || driving != driving_revision {
+                services::garbage::reconcile_access(self);
+                driving_revision = driving;
+            }
             if generation != apron_revision {
                 services::fire::reconcile_idle_aprons(self);
                 apron_revision = generation;

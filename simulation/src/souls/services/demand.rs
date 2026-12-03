@@ -14,18 +14,20 @@ use crate::souls::events::elapsed_tick;
 use crate::souls::lifecycle::ClosureSweeps;
 use crate::{HumanID, PopulationScale, Simulation};
 
+pub use super::garbage::GarbageFleet;
+use super::garbage::WasteBook;
+
 pub const SITES_PER_TICK: usize = 256;
 pub const PERSON_ROLLS_PER_TICK: usize = 1024;
 const MINUTES_PER_HOUR: u64 = 60;
 const ELAPSED_CLOCK: u8 = 1;
+const WASTE_BOOK: u8 = 2;
 const ONE: u128 = 1 << 64;
 const HEALTH_ONSET: u64 = 0x6845_414c_5448_4f4e;
 const HEALTH_PICK: u64 = 0x6845_414c_5448_504b;
 
 type CohortKey = (u8, BuildingID);
 
-#[derive(Default)]
-pub struct GarbageFleet;
 #[derive(Default)]
 pub struct HealthFleet;
 #[derive(Default)]
@@ -327,7 +329,8 @@ impl ServiceDemand {
                         .any(|&person| !sim.world.humans.contains_key(person))
             });
         if !needs_cleanup {
-            return state.saved.encode(output);
+            state.saved.encode(output)?;
+            return Self::encode_waste(sim, output);
         }
         // A save boundary can fall immediately after an entity or a closure
         // has been removed. Encode the surviving queue without changing the city.
@@ -349,7 +352,17 @@ impl ServiceDemand {
         if let Some(visit) = &mut saved.active {
             visit.person_position = visit.person_position.min(sim.world.humans.len());
         }
-        saved.encode(output)
+        saved.encode(output)?;
+        Self::encode_waste(sim, output)
+    }
+
+    fn encode_waste(sim: &Simulation, output: &mut impl io::Write) -> io::Result<()> {
+        let waste = sim.read::<WasteBook>();
+        if waste.wire_empty() {
+            return Ok(());
+        }
+        Bincode::encode_writer(&WASTE_BOOK, &mut *output)?;
+        Bincode::encode_writer(&*waste, output)
     }
 
     pub(crate) fn decode(mut bytes: &[u8], sim: &Simulation) -> io::Result<Self> {
@@ -391,11 +404,19 @@ impl ServiceDemand {
                     batch.hour = rebase(tick).0 / TICKS_PER_MINUTE / MINUTES_PER_HOUR;
                 }
             }
-        } else if (saved.origin.is_some() && bytes != [ELAPSED_CLOCK])
-            || (saved.origin.is_none() && !bytes.is_empty())
-        {
-            return Err(invalid("invalid service demand clock encoding"));
+        } else if saved.origin.is_some() {
+            bytes = bytes.strip_prefix(&[ELAPSED_CLOCK])
+                .ok_or_else(|| invalid("invalid service demand clock encoding"))?;
         }
+        let waste = if bytes.is_empty() {
+            None
+        } else if let Some(data) = bytes.strip_prefix(&[WASTE_BOOK]).filter(|_| saved.origin.is_some()) {
+            let waste: WasteBook = Bincode::decode_bounded(data)?;
+            waste.validate(sim).map_err(invalid)?;
+            Some(waste)
+        } else {
+            return Err(invalid("invalid service demand trailer"));
+        };
         match saved.origin {
             None if saved.next_minute != 0
                 || saved.after.is_some()
@@ -444,6 +465,9 @@ impl ServiceDemand {
                 return Err(invalid("invalid service injury batch"));
             }
             injury_sites.extend(batch.people.iter().map(|&person| (person, site)));
+        }
+        if let Some(waste) = waste {
+            *sim.write::<WasteBook>() = waste;
         }
         Ok(Self {
             state: Arc::new(Mutex::new(State {
@@ -543,6 +567,15 @@ impl ServiceDemand {
     pub fn counters(&self) -> (u64, u64) {
         let state = self.state.lock().unwrap();
         (state.saved.rolls_dropped, state.saved.injury_skipped)
+    }
+
+    /// Garbage needs only site visits. Leave the injury queue for its consumer.
+    pub(super) fn advance_waste(&self, sim: &Simulation, mut visit: impl FnMut(Visit)) {
+        let mut state = self.state.lock().unwrap();
+        state.advance_visits(elapsed_tick(sim), SITES_PER_TICK, &mut PersonBudget(0), |entry, _| {
+            visit(*entry);
+            true
+        });
     }
 
     /// Run one shared pass. The injury callback returns false for a person who
@@ -862,7 +895,7 @@ fn decode_injury_map<'de, D: Deserializer<'de>>(
     d.deserialize_map(Batches)
 }
 
-fn decode_unique_map<'de, D, V>(d: D, limit: usize) -> Result<BTreeMap<BuildingID, V>, D::Error>
+pub(super) fn decode_unique_map<'de, D, V>(d: D, limit: usize) -> Result<BTreeMap<BuildingID, V>, D::Error>
 where
     D: Deserializer<'de>,
     V: Deserialize<'de>,
@@ -920,7 +953,7 @@ fn q64_mul(a: u128, b: u128) -> u128 {
     }
 }
 
-fn keyed_roll(seed: u64, hour: u64, site: BuildingID, purpose: u64, person_or_index: u64) -> u64 {
+pub(super) fn keyed_roll(seed: u64, hour: u64, site: BuildingID, purpose: u64, person_or_index: u64) -> u64 {
     [seed, hour, site.data().as_ffi(), purpose, person_or_index]
         .into_iter()
         .fold(0, |state, field| {

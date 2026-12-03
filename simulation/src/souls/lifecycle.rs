@@ -203,6 +203,7 @@ fn remove_site_inner(sim: &mut Simulation, id: BuildingID) -> bool {
     let Some(building) = removed else {
         return false;
     };
+    crate::services::garbage::site_closed(sim, &building);
     super::service_dispatch::release_station(sim, id);
     super::events::remove_incident(sim, id);
     super::demolition::forget_site(sim, id);
@@ -224,6 +225,9 @@ fn remove_building(
     cause: Option<super::demolition::SiteRemnantCause>,
 ) -> Vec<HumanID> {
     let id = building.id;
+    if cause.is_some() {
+        crate::services::garbage::site_closed(sim, &building);
+    }
     // A closure only locates its cargo here; the sweep releases it (§3.2 indexed class).
     let staged = cause.is_some();
     let owner = if staged {
@@ -390,6 +394,7 @@ pub(crate) fn human_dropped(sim: &mut Simulation, id: HumanID, human: &mut Human
     sim.read::<crate::service_demand::ServiceDemand>()
         .human_departed(id, sim.world.humans.len());
     crate::services::fire::human_dropped(sim, id, human.work.as_ref().map(|work| work.workplace));
+    crate::services::garbage::human_dropped(sim, id, human.work.as_ref().map(|work| work.workplace));
     // Found through the cargo index: what a departing driver carried, and the shipments of the
     // single-truck company they drove for.
     let employer = human.work.as_ref().and_then(|work| {
@@ -739,6 +744,7 @@ pub(crate) fn freight_station_dropped(
 
 pub(crate) fn vehicle_dropped(sim: &mut Simulation, id: VehicleID, position: Vec3) {
     crate::services::fire::vehicle_dropped(sim, id);
+    crate::services::garbage::vehicle_dropped(sim, id);
     let import_truck = sim
         .write::<ClosureSweeps>()
         .dropping_import_trucks

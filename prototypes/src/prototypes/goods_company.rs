@@ -73,6 +73,8 @@ pub struct GoodsCompanyPrototype {
     pub dispatch_min_units: Option<u32>,
     pub dispatch_max_wait_ticks: Option<u32>,
     pub storage: Option<WarehouseSpec>,
+    #[serde(skip)]
+    pub(crate) waste_per_hour: Option<u32>,
 }
 
 impl Prototype for GoodsCompanyPrototype {
@@ -94,6 +96,7 @@ impl Prototype for GoodsCompanyPrototype {
             dispatch_min_units: get_lua_opt(table, "dispatch_min_units")?,
             dispatch_max_wait_ticks: get_lua_opt(table, "dispatch_max_wait_ticks")?,
             storage: get_lua_opt(table, "storage")?,
+            waste_per_hour: get_lua_opt(table, "waste_per_hour")?,
         })
     }
 
@@ -103,6 +106,15 @@ impl Prototype for GoodsCompanyPrototype {
 
     fn parent(&self) -> &Self::Parent {
         &self.base
+    }
+}
+
+impl GoodsCompanyPrototype {
+    pub fn waste_per_hour_q8(&self) -> u32 {
+        self.waste_per_hour.map_or_else(
+            || if self.id.is_growable() { 64 } else { 0 },
+            |rate| rate.saturating_mul(256),
+        )
     }
 }
 

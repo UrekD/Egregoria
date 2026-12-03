@@ -23,6 +23,10 @@ pub enum ServiceTripPhase {
     Returning,
     Docking,
     LeavingTruck,
+    Servicing,
+    Unloading,
+    Handover,
+    Staging,
 }
 
 // A capsule around the whole truck (including front and rear) bounds its body

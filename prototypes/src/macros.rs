@@ -116,6 +116,12 @@ macro_rules! gen_prototypes {
                     .map(|(id, service)| (*id, (service.waste, service.care, service.patrol)))
                     .collect::<std::collections::BTreeMap<_, _>>();
                 hash.write(&Bincode::encode(&new_services)?);
+                let waste_rates = self.goods_company.iter()
+                    .filter_map(|(id, company)| company.waste_per_hour.map(|rate| (*id, rate)))
+                    .collect::<std::collections::BTreeMap<_, _>>();
+                if !waste_rates.is_empty() {
+                    hash.write(&Bincode::encode(&waste_rates)?);
+                }
                 Ok((without_fire, with_fire, hash.finish()))
             }
 

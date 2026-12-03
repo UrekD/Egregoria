@@ -120,7 +120,7 @@ pub(crate) fn check_apron(
     proposed_building: Option<OBB>,
     work: &mut AccessBudget,
 ) -> Result<FireApronPreview, AccessError> {
-    check_apron_with_return(sim, road, door, proposed_building, work, true)
+    check_apron_with_return(sim, road, door, proposed_building, work, true, None)
 }
 
 pub(crate) fn check_scene_apron(
@@ -129,7 +129,17 @@ pub(crate) fn check_scene_apron(
     door: Vec3,
     work: &mut AccessBudget,
 ) -> Result<FireApronPreview, AccessError> {
-    check_apron_with_return(sim, road, door, None, work, false)
+    check_apron_with_return(sim, road, door, None, work, false, None)
+}
+
+pub(super) fn check_garbage_apron(
+    sim: &Simulation,
+    road: Option<RoadID>,
+    door: Vec3,
+    reserved: &[OBB],
+    work: &mut AccessBudget,
+) -> Result<FireApronPreview, AccessError> {
+    check_apron_with_return(sim, road, door, None, work, false, Some(reserved))
 }
 
 fn check_apron_with_return(
@@ -139,6 +149,7 @@ fn check_apron_with_return(
     proposed_building: Option<OBB>,
     work: &mut AccessBudget,
     prove_return: bool,
+    reserved: Option<&[OBB]>,
 ) -> Result<FireApronPreview, AccessError> {
     let map = sim.map();
     let road = road
@@ -192,10 +203,22 @@ fn check_apron_with_return(
         _ => None,
     };
     let mut failure = AccessError::NoTruckFit;
-    for shift in [0.0, -16.0, 16.0, -32.0, 32.0, -43.0, 43.0] {
+    let more = reserved.map_or(0, |shapes| shapes.len() / 2);
+    let additional = (0..more).flat_map(|index| {
+        let offset = 60.0 * (index + 1) as f32;
+        [-offset, offset]
+    });
+    for shift in [0.0, -16.0, 16.0, -32.0, 32.0, -43.0, 43.0].into_iter().chain(additional) {
+        let mut frontage = frontage;
+        if reserved.is_some() && shift != 0.0 {
+            // Garbage crews board at the depot. Each bay can use its own
+            // sidewalk approach along the same frontage.
+            frontage.door += (driving.points.point_dir_along(offset).1 * shift).xy().z0();
+        }
         match frontage.preview(&map, &parking, &traffic, offset + shift, work, prove_return) {
             Ok(apron) => {
                 if proposed_building.is_some_and(|shape| shape.intersects(&apron.envelope))
+                    || reserved.is_some_and(|reserved| reserved.iter().any(|shape| shape.intersects(&apron.envelope)))
                     || map
                         .service_apron_overlaps_metered(&apron.envelope, &mut work.0)
                         .map_err(|_| AccessError::WorkLimit)?
@@ -208,6 +231,7 @@ fn check_apron_with_return(
                     .reserve_apron_query(corridor.bbox(), &mut work.0)
                     .map_err(|_| AccessError::WorkLimit)?;
                 if corridor_clear(&map, accessed_site, corridor)
+                    && reserved.is_none_or(|reserved| !reserved.iter().any(|shape| shape.intersects(&corridor)))
                     && !map
                         .service_apron_overlaps_metered(&corridor, &mut work.0)
                         .map_err(|_| AccessError::WorkLimit)?
@@ -226,6 +250,7 @@ fn check_apron_with_return(
     Err(failure)
 }
 
+#[derive(Clone, Copy)]
 struct Frontage<'a> {
     road: RoadID,
     width: f32,

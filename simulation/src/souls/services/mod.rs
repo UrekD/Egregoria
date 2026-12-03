@@ -2,6 +2,7 @@ pub mod access;
 pub mod claims;
 pub mod demand;
 pub mod fire;
+pub mod garbage;
 pub mod kernel;
 
 use crate::Simulation;
@@ -19,7 +20,9 @@ pub(crate) fn init(sim: &mut Simulation) {
 pub(crate) fn restore_services(sim: &Simulation) -> Result<(), &'static str> {
     let mut claims = ClaimSet::default();
     let indexes = sim.read::<FireFleet>().collect_claims(sim, &mut claims)?;
+    sim.read::<garbage::GarbageFleet>().collect_claims(sim, &mut claims)?;
     claims.restore(sim)?;
+    sim.write::<garbage::GarbageFleet>().restore_indexes(sim);
     let mut fire = sim.write::<FireFleet>();
     fire.set_claim_registry(sim.read::<ClaimRegistry>().clone());
     fire.restore_indexes(sim, indexes);
