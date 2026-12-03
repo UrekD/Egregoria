@@ -178,8 +178,7 @@ impl RoundaboutGeometry {
             .turn_policy
             .roundabout
             .filter(|_| intersection.is_roundabout())?;
-        // TRAM-AUDIT: roundabout geometry will exclude tram arms as well as rail.
-        if intersection.roads.len() > 16 || intersection.has_rail_arm(roads) {
+        if intersection.roads.len() > 16 || intersection.has_track_arm(roads) {
             return None;
         }
         let center = intersection.pos.up(ROAD_Z_OFFSET);

@@ -344,6 +344,25 @@ pub(crate) struct EntryBoundary {
 }
 
 impl EntryBoundary {
+    pub(crate) fn admit_tram(
+        &self,
+        grants: &super::tram_grant::TramGrants,
+        owner: EntryOwner,
+    ) -> Result<(), HoldReason> {
+        if !self.valid || !self.bounded || self.crossing.backwards {
+            return Err(HoldReason::InvalidTraversal);
+        }
+        let vehicle = match owner {
+            EntryOwner::Vehicle(id) => Some(id),
+            EntryOwner::Human(_) => None,
+        };
+        if grants.admits_tram(vehicle, self.crossing.turn) {
+            Ok(())
+        } else {
+            Err(HoldReason::Conflict)
+        }
+    }
+
     pub(crate) fn reached_by(&self, travel: f32) -> bool {
         travel > self.distance
     }
@@ -603,7 +622,28 @@ pub(crate) fn entry_boundary(
     travel: f32,
     half_extent: f32,
 ) -> Option<EntryBoundary> {
-    if !map.needs_junction_entry_checks() {
+    entry_boundary_inner(map, it, position, travel, half_extent, false)
+}
+
+pub(crate) fn tram_entry_boundary(
+    map: &Map,
+    it: &Itinerary,
+    position: Vec3,
+    travel: f32,
+    half_extent: f32,
+) -> Option<EntryBoundary> {
+    entry_boundary_inner(map, it, position, travel, half_extent, true)
+}
+
+fn entry_boundary_inner(
+    map: &Map,
+    it: &Itinerary,
+    position: Vec3,
+    travel: f32,
+    half_extent: f32,
+    tram_check: bool,
+) -> Option<EntryBoundary> {
+    if !tram_check && !map.needs_junction_entry_checks() {
         return None;
     }
     let route = it.get_route()?;
@@ -613,7 +653,7 @@ pub(crate) fn entry_boundary(
     let roundabout = map.is_yield_roundabout(crossing.turn.parent);
     let controlled = configured(map, crossing.turn.parent).is_some()
         && !(roundabout && turn_kind(map, crossing.turn) == Some(TurnKind::WalkingCorner));
-    if !controlled && rules.is_none_or(|rules| rules.allows(crossing.turn)) {
+    if !tram_check && !controlled && rules.is_none_or(|rules| rules.allows(crossing.turn)) {
         return None;
     }
     // Endpoint proximity is a lower bound even for curved approach paths.
@@ -1127,6 +1167,65 @@ impl JunctionFrame {
         state.crossings.insert(owner, boundary.crossing);
         Ok(())
     }
+}
+
+pub(super) fn tram_receiving_room(
+    world: &World,
+    map: &Map,
+    grid: &TransportGrid,
+    id: VehicleID,
+    turn: TurnID,
+    half_extent: f32,
+) -> bool {
+    let Some(lane) = map.get(turn.dst) else {
+        return false;
+    };
+    let crossing = Crossing {
+        turn,
+        backwards: false,
+    };
+    let user = MovingOwner {
+        owner: EntryOwner::Vehicle(id),
+        half_extent,
+    };
+    let request = EntryRequest {
+        user,
+        crossing,
+        role: ApproachRole::Priority,
+        boundary: EntryBoundary {
+            crossing,
+            distance: 0.0,
+            valid: true,
+            controlled: true,
+            bounded: true,
+            overlaps: false,
+        },
+        speed: 0.0,
+    };
+    let start = lane.points.first().xy();
+    let reach = half_extent * 2.0 + GAP + grid.max_radius() + 3.0;
+    let mut actors = Vec::new();
+    for (index, (handle, _)) in grid.query_around(start, reach).enumerate() {
+        if index >= 256 {
+            return false;
+        }
+        match grid.collider_owner(world, handle) {
+            ColliderOwnerLookup::Owned(TraversalOwner::Vehicle(vehicle)) => {
+                actors.extend(Actor::get(world, EntryOwner::Vehicle(vehicle)));
+            }
+            ColliderOwnerLookup::Owned(_) => {}
+            ColliderOwnerLookup::Missing | ColliderOwnerLookup::Deferred => {
+                if grid
+                    .get(handle)
+                    .is_some_and(|(_, state)| state.group == TransportationGroup::Vehicles)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    let vehicles: Vec<_> = actors.iter().collect();
+    receiving_room(map, &request, &vehicles, &mut 32_768) == Some(true)
 }
 
 fn receiving_room(

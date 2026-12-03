@@ -1,0 +1,329 @@
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap};
+
+use ordered_float::OrderedFloat;
+
+use crate::map::{LaneID, Map, TramRouteError, TurnKind};
+use crate::world_command::{PrepareBudget, Rejection};
+
+pub(crate) const MAX_TRAM_LANES: usize = 8_192;
+pub(crate) const MAX_TRAM_TURNS: usize = 32_768;
+pub(crate) const MAX_TRAM_EXPANSIONS: usize = 50_000;
+
+pub(crate) fn tram_successors(map: &Map, lane: LaneID) -> impl Iterator<Item = LaneID> + '_ {
+    let source = map.get(lane).filter(|lane| lane.kind.is_tram());
+    source
+        .into_iter()
+        .filter_map(|lane| map.get(lane.dst))
+        .flat_map(move |junction| {
+            junction.turns().filter_map(move |turn| {
+                (turn.kind == TurnKind::Tram
+                    && turn.id.src == lane
+                    && !turn.id.bidirectional
+                    && map
+                        .get(turn.id.dst)
+                        .is_some_and(|dst| dst.kind.is_tram() && dst.src == junction.id))
+                .then_some(turn.id.dst)
+            })
+        })
+}
+
+pub(crate) struct TramRoutes {
+    edges: BTreeMap<LaneID, Vec<LaneID>>,
+    components: BTreeMap<LaneID, usize>,
+    cycles: Vec<bool>,
+}
+
+impl TramRoutes {
+    pub(super) fn build(
+        map: &Map,
+        removed: &[LaneID],
+        work: &mut usize,
+    ) -> Result<Self, TramRouteError> {
+        Self::charge(work, map.lanes().len().saturating_add(removed.len()))?;
+        let removed: std::collections::BTreeSet<_> = removed.iter().copied().collect();
+        let mut edges = BTreeMap::new();
+        let mut turn_count = 0;
+        for (lane, record) in map.lanes().iter() {
+            if !record.kind.is_tram() || removed.contains(&lane) {
+                continue;
+            }
+            if edges.len() == MAX_TRAM_LANES {
+                return Err(TramRouteError::Budget);
+            }
+            if let Some(junction) = map.get(record.dst) {
+                Self::charge(work, junction.turns().count())?;
+            }
+            let mut successors = Vec::new();
+            for next in tram_successors(map, lane).filter(|next| !removed.contains(next)) {
+                if turn_count == MAX_TRAM_TURNS {
+                    return Err(TramRouteError::Budget);
+                }
+                successors.push(next);
+                turn_count += 1;
+            }
+            edges.insert(lane, successors);
+        }
+        Self::charge(work, (edges.len() + turn_count).saturating_mul(4))?;
+        let indices: BTreeMap<_, _> = edges
+            .keys()
+            .copied()
+            .enumerate()
+            .map(|(index, id)| (id, index))
+            .collect();
+        let mut forward = vec![Vec::new(); edges.len()];
+        let mut reverse = vec![Vec::new(); edges.len()];
+        for (&lane, successors) in &edges {
+            let from = indices[&lane];
+            for &lane in successors {
+                let into = indices[&lane];
+                forward[from].push(into);
+                reverse[into].push(from);
+            }
+        }
+        let (labels, cycles) = super::reachability::track_components(&forward, &reverse);
+        let components = indices
+            .into_iter()
+            .map(|(lane, index)| (lane, labels[index]))
+            .collect();
+        Ok(Self {
+            edges,
+            components,
+            cycles,
+        })
+    }
+
+    /// The caller supplies the fully staged map, including the added arms.
+    /// Removed IDs are excluded from both endpoints and successor enumeration.
+    pub(crate) fn projected(
+        map: &Map,
+        removed: &[LaneID],
+        budget: &mut PrepareBudget,
+    ) -> Result<Self, Rejection> {
+        Self::build(map, removed, budget.road_work_remaining())
+            .map_err(|_| Rejection::TransitWorkLimit)
+    }
+
+    pub(crate) fn can_reach(&self, from: LaneID, to: LaneID) -> Result<bool, TramRouteError> {
+        let source = self
+            .components
+            .get(&from)
+            .ok_or(TramRouteError::EndpointNotTram)?;
+        let destination = self
+            .components
+            .get(&to)
+            .ok_or(TramRouteError::EndpointNotTram)?;
+        if source == destination {
+            return Ok(from != to || self.cycles[*source]);
+        }
+        let mut work = MAX_TRAM_EXPANSIONS;
+        match self.search(from, to, &mut work, |_| 1.0) {
+            Ok(_) => Ok(true),
+            Err(TramRouteError::NoRoute) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Return the lane IDs following `from`, including `to`. When the two
+    /// IDs match the route includes a real cycle back to the starting lane.
+    pub(crate) fn path(
+        &self,
+        map: &Map,
+        from: LaneID,
+        to: LaneID,
+        budget: &mut usize,
+    ) -> Result<Vec<LaneID>, TramRouteError> {
+        let mut allowance = (*budget).min(MAX_TRAM_EXPANSIONS);
+        let original = allowance;
+        let result = self.search(from, to, &mut allowance, |id| {
+            let lane = &map.lanes()[id];
+            lane.points.length() / lane.speed_limit
+        });
+        *budget -= original - allowance;
+        result
+    }
+
+    fn charge(work: &mut usize, amount: usize) -> Result<(), TramRouteError> {
+        if amount > *work {
+            *work = 0;
+            return Err(TramRouteError::Budget);
+        }
+        *work -= amount;
+        Ok(())
+    }
+
+    fn search(
+        &self,
+        from: LaneID,
+        to: LaneID,
+        work: &mut usize,
+        cost: impl Fn(LaneID) -> f32,
+    ) -> Result<Vec<LaneID>, TramRouteError> {
+        let first = self
+            .edges
+            .get(&from)
+            .ok_or(TramRouteError::EndpointNotTram)?;
+        if !self.edges.contains_key(&to) {
+            return Err(TramRouteError::EndpointNotTram);
+        }
+        let mut queue = BinaryHeap::new();
+        let mut visited = BTreeMap::new();
+        let relax = |successors: &[LaneID],
+                     distance: f32,
+                     parent: Option<LaneID>,
+                     work: &mut usize,
+                     queue: &mut BinaryHeap<_>,
+                     visited: &mut BTreeMap<_, _>| {
+            Self::charge(work, successors.len())?;
+            for &next in successors {
+                let score = OrderedFloat(distance + cost(next));
+                let entry = visited
+                    .entry(next)
+                    .or_insert((OrderedFloat(f32::INFINITY), None));
+                if score < entry.0 {
+                    *entry = (score, parent);
+                    queue.push(Reverse((score, next)));
+                }
+            }
+            Ok(())
+        };
+        relax(first, 0.0, None, work, &mut queue, &mut visited)?;
+        while let Some(Reverse((distance, lane))) = queue.pop() {
+            Self::charge(work, 1)?;
+            if distance != visited[&lane].0 {
+                continue;
+            }
+            if lane == to {
+                let mut path = vec![lane];
+                let mut current = lane;
+                while let Some(parent) = visited[&current].1 {
+                    path.push(parent);
+                    current = parent;
+                }
+                path.reverse();
+                return Ok(path);
+            }
+            relax(
+                &self.edges[&lane],
+                distance.0,
+                Some(lane),
+                work,
+                &mut queue,
+                &mut visited,
+            )?;
+        }
+        Err(TramRouteError::NoRoute)
+    }
+}
+
+impl Map {
+    pub(crate) fn tram_routes_for_work(
+        &self,
+        work: &mut usize,
+    ) -> Result<&TramRoutes, TramRouteError> {
+        if self.tram_routes.get().is_none() {
+            // A short command allowance must leave later retries able to
+            // build the index. Cache only the completed graph from this path.
+            let graph = TramRoutes::build(self, &[], work)?;
+            let _ = self.tram_routes.set(Ok(graph));
+        }
+        self.tram_routes.get().unwrap().as_ref().map_err(|error| *error)
+    }
+
+    pub(crate) fn tram_routes(&self) -> Result<&TramRoutes, TramRouteError> {
+        self.tram_routes
+            .get_or_init(|| {
+                let mut work = super::MAX_WATER_BATCH_WORK;
+                TramRoutes::build(self, &[], &mut work)
+            })
+            .as_ref()
+            .map_err(|error| *error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::map::{
+        LaneKind, LanePatternBuilder, MapProject, PathKind, Pathfinder, Traversable,
+        TraverseDirection, TraverseKind,
+    };
+    use crate::Simulation;
+    use geom::vec3;
+
+    #[test]
+    fn p8_tram_map_routes_remain_independent_of_stock_index_and_projected_removal() {
+        crate::tests::init_test_simulation();
+        let sim = Simulation::new_authored_flat(2, 55).unwrap();
+        let pattern = LanePatternBuilder::tram(1).unwrap();
+        let mut map = sim.map_mut();
+        let a = map.add_intersection(vec3(100.0, 100.0, 10.0));
+        let b = map.add_intersection(vec3(250.0, 100.0, 10.0));
+        let c = map.add_intersection(vec3(400.0, 100.0, 10.0));
+        // Direct road assembly is the fixture entry. The live tool remains disabled.
+        let first = map
+            .connect(a, b, &pattern, crate::map::RoadSegmentKind::Straight)
+            .unwrap();
+        let second = map
+            .connect(b, c, &pattern, crate::map::RoadSegmentKind::Straight)
+            .unwrap();
+        map.finalize_import(&[a, b, c], &[first, second]);
+
+        let lane = |road, from| {
+            map.roads()[road]
+                .outgoing_lanes_from(from)
+                .iter()
+                .find_map(|&(id, kind)| kind.is_tram().then_some(id))
+                .unwrap()
+        };
+        let from = lane(first, a);
+        let to = lane(second, b);
+        let driving = map.roads()[first]
+            .lanes_iter()
+            .find_map(|(id, kind)| (kind == LaneKind::Driving).then_some(id))
+            .unwrap();
+        let start = Traversable::new(TraverseKind::Lane(from), TraverseDirection::Forward);
+        assert!(map.driving_reachability.get().is_none());
+        let cold = PathKind::Tram
+            .path(&map, prototypes::Tick(0), start, to)
+            .unwrap();
+        assert_eq!(cold.len(), 3);
+        assert!(map.driving_reachability.get().is_none());
+        assert!(!map.can_drive_between(from, to));
+        assert_eq!(
+            PathKind::Tram
+                .path(&map, prototypes::Tick(0), start, to)
+                .unwrap(),
+            cold
+        );
+
+        let graph = map.tram_routes().unwrap();
+        assert_eq!(
+            graph.can_reach(driving, to),
+            Err(TramRouteError::EndpointNotTram)
+        );
+        assert_eq!(
+            graph.can_reach(LaneID::default(), to),
+            Err(TramRouteError::EndpointNotTram)
+        );
+        assert_eq!(
+            graph.path(&map, from, to, &mut 1),
+            Err(TramRouteError::Budget)
+        );
+        assert_eq!(tram_successors(&map, from).collect::<Vec<_>>(), [to]);
+        let projected =
+            TramRoutes::projected(&map, &[to], &mut PrepareBudget::for_preview(8192)).unwrap();
+        assert_eq!(
+            projected.can_reach(from, to),
+            Err(TramRouteError::EndpointNotTram)
+        );
+        assert!(map
+            .make_connection(
+                MapProject::ground(vec3(100.0, 300.0, 10.0)),
+                MapProject::ground(vec3(400.0, 300.0, 10.0)),
+                None,
+                &pattern
+            )
+            .is_none());
+    }
+}

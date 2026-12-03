@@ -96,6 +96,11 @@ impl SimDrop for VehicleEnt {
         }
         res.write::<crate::transportation::DrivewayTraffic>()
             .vehicle_removed(id);
+        if matches!(self.vehicle.kind, VehicleKind::Tram) {
+            res.write::<crate::map_dynamic::transit::TramTransit>()
+                .grants
+                .release_all(id);
+        }
         lifecycle::vehicle_dropped(sim, id, self.trans.pos);
     }
 }
@@ -844,17 +849,12 @@ impl World {
             (&mut train.it, &mut train.trans, train.speed.0, None)
         });
         let vehicles = self.vehicles.values_mut().map(|vehicle| {
-            let kind = if vehicle.it.is_inert() {
-                None
-            } else {
-                match vehicle.vehicle.kind {
-                    VehicleKind::Car => Some(RoadUserKind::Car),
-                    VehicleKind::Truck => Some(RoadUserKind::Truck),
-                    VehicleKind::Bus => Some(RoadUserKind::Bus),
-                    // TRAM-AUDIT: add a throughput category when tram motion is enabled.
-                    VehicleKind::Tram => None,
-                }
-            };
+            let kind = (!vehicle.it.is_inert()).then(|| match vehicle.vehicle.kind {
+                VehicleKind::Car => RoadUserKind::Car,
+                VehicleKind::Truck => RoadUserKind::Truck,
+                VehicleKind::Bus => RoadUserKind::Bus,
+                VehicleKind::Tram => RoadUserKind::Tram,
+            });
             (&mut vehicle.it, &mut vehicle.trans, vehicle.speed.0, kind)
         });
         chain((humans, trains, vehicles))

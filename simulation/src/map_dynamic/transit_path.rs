@@ -3045,3 +3045,65 @@ mod tests {
         }
     }
 }
+
+#[test]
+fn p8_tram_service_planner_picks_a_bus_to_tram_transfer_over_walking() {
+    use crate::map::LaneKind;
+    use crate::tests::TestCtx;
+    use geom::{vec3, Color};
+
+    let ctx = TestCtx::new_fast();
+    ctx.build_roads(&[vec3(100., 500., 0.), vec3(1_650., 500., 0.)]);
+    let map = ctx.g.map();
+    let on_sidewalk = |x| {
+        let point = vec3(x, 510., 0.);
+        let lane = map.nearest_lane(point, LaneKind::Walking, None).unwrap();
+        map.lanes()[lane].points.project(point)
+    };
+    let mut transit = Transit::default();
+    let mut overlay = TramTransit::default();
+    let mut insert = |a, b, mode| {
+        let stops = [a, b].map(|x| {
+            let pos = on_sidewalk(x);
+            let stop = transit.stops.insert_with_key(|id| TransitStop {
+                id,
+                pos,
+                dir: Vec2::X,
+                walk_pos: pos,
+                berth: pos,
+            });
+            if mode == ServiceMode::Tram {
+                overlay.stops.insert(stop);
+            }
+            stop
+        });
+        transit.lines.insert_with_key(|id| TransitLine {
+            id,
+            stops: stops.to_vec(),
+            target_vehicles: 1,
+            fare: Money::ZERO,
+            color: Color::WHITE,
+            suspended: false,
+        })
+    };
+    let bus = insert(220., 850., ServiceMode::Bus);
+    let tram = insert(870., 1_490., ServiceMode::Tram);
+    let paths = TransitPaths::with_modes(&transit, None, Some(&overlay), Tick(0), |_, _, _| Some(200));
+    let (steps, _, _) = paths.winning_steps(
+        on_sidewalk(220.),
+        on_sidewalk(1_490.),
+        &Location::Outside,
+        &map,
+        Tick(0),
+        None,
+        1.4,
+        None,
+        None,
+        |_| true,
+    ).unwrap();
+    let rides: Vec<_> = steps.iter().filter_map(|step| match step {
+        RoutingStep::RideTransit { line, .. } => Some(*line),
+        _ => None,
+    }).collect();
+    assert_eq!(rides, [bus, tram]);
+}

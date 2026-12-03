@@ -231,21 +231,26 @@ fn same_lane(
 }
 
 fn claims_touch(
-    overlay: &TramTransit,
-    junctions: &BTreeSet<IntersectionID>,
-    budget: &mut PrepareBudget,
+    overlay: &TramTransit, junctions: &BTreeSet<IntersectionID>, budget: &mut PrepareBudget,
 ) -> Result<bool, Rejection> {
-    // The spine provides the per-junction lookup from TR-B.
-    spend(budget, junctions.len())?;
-    Ok(!junctions.is_empty() && !overlay.grants.is_empty())
+    if junctions.is_empty() {
+        return Ok(false);
+    }
+    for id in overlay.grants.occupied_junctions() {
+        spend(budget, 1)?;
+        if junctions.contains(&id) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn same_conflicts(
-    _before: &crate::map::Intersection,
-    _after: &crate::map::Intersection,
-    _turn: crate::map::TurnID,
-    _budget: &mut PrepareBudget,
+    before: &crate::map::Intersection, after: &crate::map::Intersection,
+    turn: crate::map::TurnID, budget: &mut PrepareBudget,
 ) -> Result<bool, Rejection> {
-    // A0 has no derived tram conflict sets. The spine compares TR-A's sets.
-    Ok(true)
+    let before = before.tram_conflicts(turn);
+    let after = after.tram_conflicts(turn);
+    spend(budget, before.len() + after.len())?;
+    Ok(before == after)
 }

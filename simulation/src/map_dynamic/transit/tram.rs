@@ -1,19 +1,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use geom::{Transform, Vec3};
-use prototypes::{Money, Tick, TICKS_PER_REALTIME_SECOND};
+use prototypes::{Money, TICKS_PER_REALTIME_SECOND};
 use serde::de::{Error, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{bounded_map, Berth, LineID, RailTransit, StopID, Transit};
 use crate::economy::Government;
 use crate::map::{
-    spend_water_work, LaneID, LaneKind, Map, PathKind, Pathfinder, TramRouteError, Traversable,
+    spend_water_work, LaneID, LaneKind, Map, PathKind, TramRouteError, Traversable,
     TraverseDirection, TraverseKind,
 };
 use crate::map_dynamic::Itinerary;
 use crate::transportation::tram_grant::TramGrants;
-use crate::transportation::{spawn_driving_vehicle, VehicleKind};
+use crate::transportation::{spawn_driving_tram, tram_berth_reached, VehicleKind};
 use crate::utils::resources::Resources;
 use crate::world_command::Rejection;
 use crate::{Simulation, VehicleEnt, VehicleID};
@@ -139,7 +139,6 @@ fn bounded_stop_set<'de, D: Deserializer<'de>>(
 }
 
 pub(super) const BERTH_DECK_TOLERANCE: f32 = 0.01;
-const TRAM_LENGTH: f32 = 22.0;
 const PLATFORM_MARGIN: f32 = 4.0;
 
 impl LineMode {
@@ -163,7 +162,7 @@ impl ServiceMode {
     pub(super) fn berth_limits(self) -> (f32, f32) {
         match self {
             Self::Bus => (30.0, 15.0),
-            Self::Tram => (40.0, (TRAM_LENGTH * 0.5 + PLATFORM_MARGIN).max(15.0)),
+            Self::Tram => (40.0, (VehicleKind::Tram.body_length() * 0.5 + PLATFORM_MARGIN).max(15.0)),
         }
     }
 }
@@ -236,24 +235,19 @@ pub(super) fn route_from(
     it.ok_or(TramRouteError::NoRoute)
 }
 
-// The spine replaces the A0 path stub with TR-A's metered graph query.
 fn track_path(
     map: &Map,
     start: Traversable,
     end: LaneID,
     work: &mut usize,
 ) -> Result<Vec<Traversable>, TramRouteError> {
-    spend_water_work(work, 1).map_err(|_| TramRouteError::Budget)?;
-    PathKind::Tram
-        .path(map, Tick(0), start, end)
-        .ok_or(TramRouteError::NoRoute)
+    crate::map::tram_path(map, start, end, work)
 }
 
 pub(super) fn wait_for_service_route(berth: Berth, mode: ServiceMode) -> Itinerary {
     match mode {
         ServiceMode::Bus => Itinerary::wait_for_reroute_to_lane(berth.lane, berth.offset),
-        // The spine handoff installs a directed Tram retry using the same target as dispatch.
-        ServiceMode::Tram => Itinerary::wait_for_reroute(PathKind::Tram, berth.pos),
+        ServiceMode::Tram => Itinerary::wait_for_tram_berth(berth.lane, berth.offset),
     }
 }
 
@@ -262,48 +256,27 @@ pub(super) fn spawn_at_berth(
     pose: Transform,
     it: Itinerary,
 ) -> Option<VehicleID> {
-    // A0 refuses tram placement. The spine handoff installs TR-B's articulated spawn.
-    let id = spawn_driving_vehicle(sim, VehicleKind::Tram, pose)?;
-    sim.world.vehicles[id].it = it;
-    Some(id)
+    spawn_driving_tram(sim, pose, it)
 }
 
 pub(super) fn at_platform(map: &Map, vehicle: &VehicleEnt, berth: Berth) -> bool {
-    if !vehicle.it.get_travers().is_some_and(|step| {
-        step.kind == TraverseKind::Lane(berth.lane) && step.dir == TraverseDirection::Forward
-    }) || vehicle.trans.dir.dot(berth.dir) <= 0.0
-    {
-        return false;
-    }
-    let Some(lane) = map.get(berth.lane).filter(|lane| lane.kind.is_tram()) else {
-        return false;
-    };
-    let (pos, segment) = lane.points.project_segment(vehicle.trans.pos);
-    if !pos.is_close(vehicle.trans.pos, 0.25) {
-        return false;
-    }
-    let Some(start) = segment.checked_sub(1) else {
-        return false;
-    };
-    let offset = lane
-        .points
-        .segments()
-        .take(start)
-        .map(|s| s.src.distance(s.dst))
-        .sum::<f32>()
-        + lane.points[start].distance(pos);
-    (offset - berth.offset).abs() <= PLATFORM_MARGIN
-        && (TRAM_LENGTH * 0.5..=lane.points.length() - TRAM_LENGTH * 0.5).contains(&offset)
+    let length = VehicleKind::Tram.body_length();
+    let half_window = length * 0.5 + PLATFORM_MARGIN;
+    tram_berth_reached(
+        map, &vehicle.it, vehicle.trans, berth.lane, berth.dir,
+        berth.offset - half_window..=berth.offset + half_window, length,
+    )
 }
 
-pub(super) fn platform_access_clear(resources: &Resources, _pos: Vec3) -> bool {
-    // The spine hands this query to TR-B's placement guard.
-    resources.read::<TramTransit>().grants.is_empty()
+pub(super) fn platform_access_clear(resources: &Resources, pos: Vec3) -> bool {
+    use crate::transportation::tram_grant::{pedestrian_body, placement_clear};
+    placement_clear(resources, pos, pedestrian_body())
 }
 
-pub(super) fn has_grant(resources: &Resources, _tram: VehicleID) -> bool {
-    // A0 has no grant creation path. Conservatively hold service if one exists.
-    !resources.read::<TramTransit>().grants.is_empty()
+pub(super) fn has_grant(resources: &Resources, tram: VehicleID) -> bool {
+    use crate::transportation::tram_grant::ClaimState;
+    resources.read::<TramTransit>().grants.claim(tram)
+        .is_some_and(|claim| claim.state != ClaimState::Cooldown)
 }
 
 /// Validates the service overlay before the spine restores motion and riders.
@@ -378,6 +351,9 @@ pub(crate) fn validate_tram_service_snapshot(sim: &Simulation) -> Result<(), Str
     }
     for (id, vehicle) in &world.vehicles {
         let tram = matches!(vehicle.vehicle.kind, VehicleKind::Tram);
+        if tram != (vehicle.it.road_path_kind() == Some(PathKind::Tram)) {
+            return Err("Invalid saved tram itinerary mode".into());
+        }
         if tram && !transit.runs.contains_key(&id) {
             return Err("Missing saved tram run".into());
         }

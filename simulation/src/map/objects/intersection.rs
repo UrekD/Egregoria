@@ -44,6 +44,9 @@ pub struct Intersection {
     #[serde(skip)]
     crosswalks: Vec<TurnID>,
 
+    #[serde(skip)]
+    pub(crate) tram_conflicts: crate::map::ConflictSet,
+
     // sorted by angle
     pub roads: Vec<RoadID>,
 
@@ -60,6 +63,7 @@ impl Intersection {
             turns: Default::default(),
             legal_turns: None,
             crosswalks: Vec::new(),
+            tram_conflicts: Default::default(),
             roundabout_layout: None,
             roads: Default::default(),
             turn_policy: Default::default(),
@@ -214,7 +218,7 @@ impl Intersection {
         let roundabout = self
             .turn_policy
             .roundabout
-            .filter(|policy| motor_junction && policy.radius >= 4.0 && !self.has_rail_arm(roads));
+            .filter(|policy| motor_junction && policy.radius >= 4.0 && !self.has_track_arm(roads));
         self.set_interfaces(roads, arms, false);
         let Some(roundabout) = roundabout.filter(|_| arms.len() >= 2) else {
             return;
@@ -454,8 +458,15 @@ impl Intersection {
     pub(crate) fn has_rail_arm(&self, roads: &Roads) -> bool {
         self.roads
             .iter()
-            // TRAM-AUDIT: roundabout exclusions will need both kinds of track.
             .any(|&id| roads[id].lanes_iter().any(|(_, kind)| kind.is_rail()))
+    }
+
+    pub(crate) fn has_track_arm(&self, roads: &Roads) -> bool {
+        self.roads.iter().any(|&id| roads[id].lanes_iter().any(|(_, kind)| kind.is_track()))
+    }
+
+    pub fn tram_conflicts(&self, turn: TurnID) -> &[TurnID] {
+        self.tram_conflicts.get(&turn).map_or(&[], Vec::as_slice)
     }
 
     pub(super) fn roundabout_port(&self, roads: &Roads, arm: RoadID, entry: bool) -> f32 {

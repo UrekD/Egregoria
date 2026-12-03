@@ -82,6 +82,8 @@ pub mod terrain;
 mod traffic_control;
 mod traversable;
 mod turn_policy;
+pub(crate) mod tram_routes;
+
 mod water;
 mod water_serde;
 pub mod zonegrid;

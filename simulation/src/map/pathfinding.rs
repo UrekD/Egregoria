@@ -63,7 +63,7 @@ impl Pathfinder for PathKind {
             PathKind::Pedestrian => PedestrianPath.path(map, tick, start, end),
             PathKind::Vehicle => CarPath.path(map, tick, start, end),
             PathKind::Rail => RailPath.path(map, tick, start, end),
-            PathKind::Tram => None,
+            PathKind::Tram => TramPath.path(map, tick, start, end),
         }
     }
 
@@ -72,7 +72,7 @@ impl Pathfinder for PathKind {
             PathKind::Pedestrian => PedestrianPath.nearest_lane(map, pos),
             PathKind::Vehicle => CarPath.nearest_lane(map, pos),
             PathKind::Rail => RailPath.nearest_lane(map, pos),
-            PathKind::Tram => None,
+            PathKind::Tram => TramPath.nearest_lane(map, pos),
         }
     }
 
@@ -81,7 +81,7 @@ impl Pathfinder for PathKind {
             PathKind::Pedestrian => PedestrianPath.local_route(map, lane, start, end),
             PathKind::Vehicle => CarPath.local_route(map, lane, start, end),
             PathKind::Rail => RailPath.local_route(map, lane, start, end),
-            PathKind::Tram => None,
+            PathKind::Tram => TramPath.local_route(map, lane, start, end),
         }
     }
 
@@ -480,6 +480,49 @@ impl Pathfinder for RailPath {
 
     fn authorized_lane(&self, kind: LaneKind) -> bool {
         matches!(kind, LaneKind::Rail)
+    }
+}
+
+struct TramPath;
+
+pub(crate) fn tram_path(
+    map: &Map,
+    start: Traversable,
+    end: LaneID,
+    budget: &mut usize,
+) -> Result<Vec<Traversable>, TramRouteError> {
+    let source = start.destination_lane();
+    if ![source, end].into_iter().all(|id| map.get(id).is_some_and(|lane| lane.kind.is_tram())) {
+        return Err(TramRouteError::EndpointNotTram);
+    }
+    if start.dir != TraverseDirection::Forward
+        || matches!(start.kind, TraverseKind::Turn(id)
+            if !map.get(id.parent).and_then(|joint| joint.find_turn(id))
+                .is_some_and(|turn| turn.kind == crate::map::TurnKind::Tram))
+    {
+        return Err(TramRouteError::NoRoute);
+    }
+    let path = map.tram_routes_for_work(budget)?.path(map, source, end, budget)?;
+    build_driving_traversals(map, start, path.into_iter()).ok_or(TramRouteError::NoRoute)
+}
+
+impl Pathfinder for TramPath {
+    fn path(&self, map: &Map, _: Tick, start: Traversable, end: LaneID) -> Option<Vec<Traversable>> {
+        let mut work = super::tram_routes::MAX_TRAM_EXPANSIONS;
+        tram_path(map, start, end, &mut work).ok()
+    }
+
+    fn nearest_lane(&self, map: &Map, pos: Vec3) -> Option<LaneID> {
+        map.nearest_lane(pos, LaneKind::Tram, None)
+    }
+
+    fn local_route(&self, map: &Map, lane: LaneID, start: Vec3, end: Vec3) -> Option<PolyLine3> {
+        map.get(lane).filter(|lane| lane.kind.is_tram())?;
+        CarPath.local_route(map, lane, start, end)
+    }
+
+    fn authorized_lane(&self, kind: LaneKind) -> bool {
+        kind.is_tram()
     }
 }
 

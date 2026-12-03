@@ -111,6 +111,9 @@ pub(crate) fn prepare_junction_edit(
         return Err(Rejection::StaleRoadEdit);
     }
     map.authorize_land_effects(PreparedEffects::Junction(junction))?;
+    super::traffic_control::validate_tram_policy(
+        &map.intersections()[junction], map.roads(), Some(rules),
+    )?;
     rules
         .validate(&map, junction)
         .map_err(Rejection::InvalidJunctionRules)?;
@@ -607,13 +610,21 @@ pub(crate) fn prepare_upgrade(
     change: &RoadUpgrade,
     budget: &mut PrepareBudget,
 ) -> Result<PreparedRoadEdit, Rejection> {
+    let tram_edit = matches!(change, RoadUpgrade::TramEdit(_));
     let replacement = match change {
         RoadUpgrade::Replace(pattern) => {
             validate_pattern(pattern)?;
             Some(pattern)
         }
         RoadUpgrade::ReverseOneWay => None,
-        RoadUpgrade::TramEdit(_) => return Err(Rejection::TransitNotImplemented),
+        RoadUpgrade::TramEdit(pattern) => {
+            if pattern.has_tram() {
+                super::validate_tram_options(pattern).map_err(|_| Rejection::InvalidRoadPattern)?;
+            } else {
+                validate_pattern(pattern)?;
+            }
+            Some(pattern)
+        }
     };
     let map = sim.map();
     let road = map.get(id).ok_or(Rejection::MissingReference)?;
@@ -630,7 +641,24 @@ pub(crate) fn prepare_upgrade(
         return Err(Rejection::InvalidRoadPattern);
     }
     let mut existing = road.pattern(map.lanes());
-    validate_pattern_layout(&existing)?;
+    if tram_edit {
+        if existing.has_tram() == replacement.is_some_and(LanePattern::has_tram)
+            || existing.local_one_way
+            || existing.lanes().any(|(kind, _, _)| kind.is_rail())
+        {
+            return Err(Rejection::InvalidRoadPattern);
+        }
+        check_tram_conversion(sim, &map, road, budget)?;
+        if existing.has_tram() {
+            super::validate_tram_options(&existing).map_err(|_| Rejection::InvalidRoadPattern)?;
+        } else {
+            validate_pattern_layout(&existing)?;
+        }
+    } else if existing.has_tram() {
+        return Err(Rejection::CurbEditUnsupported);
+    } else {
+        validate_pattern_layout(&existing)?;
+    }
     if map.land_ownership().is_tiled() {
         authorize_road_deck(&map, road, budget)?;
     }
@@ -686,9 +714,11 @@ pub(crate) fn prepare_upgrade(
             })
             .collect::<Vec<_>>();
         (road.interfaced_points().clone(), None, 0, retained, edits)
-    } else if let Some((plan, retained, edits)) =
+    } else if let Some((plan, retained, edits)) = if tram_edit {
+        None
+    } else {
         prepare_same_width_directions(sim, &map, road, pattern, local_reversal, budget)?
-    {
+    } {
         let material = common::hash_iter(
             pattern
                 .lanes()
@@ -702,7 +732,7 @@ pub(crate) fn prepare_upgrade(
             retained,
             edits,
         )
-    } else if let Some(curb) = prepare_curb_edit(sim, &map, road, pattern, budget)? {
+    } else if let Some(curb) = prepare_curb_edit(sim, &map, road, pattern, tram_edit, budget)? {
         curb_edit = Some(curb.edit);
         (
             curb.deck,
@@ -712,6 +742,9 @@ pub(crate) fn prepare_upgrade(
             curb.speed_edits,
         )
     } else {
+        if tram_edit {
+            return Err(Rejection::InvalidRoadPattern);
+        }
         if local_reversal {
             return Err(Rejection::RoadTopologyUnavailable);
         }
@@ -769,11 +802,13 @@ pub(crate) fn prepare_upgrade(
             .sum();
         match &curb_edit {
             Some(edit) => {
-                let added = edit
-                    .lanes
-                    .iter()
-                    .filter(|(_, lane)| matches!(lane, CurbLane::Add(_)))
-                    .count();
+                let added = Government::lane_cost_units(edit.lanes.iter().filter_map(
+                    |(_, lane)| match lane {
+                        CurbLane::Add(lane) => Some(lane.kind),
+                        CurbLane::Retain { .. } => None,
+                    },
+                ))
+                .ok_or(Rejection::CostOverflow)?;
                 Government::lane_edit_cost(length, added)
             }
             None => Government::connection_cost_at_length(length, pattern),
@@ -832,23 +867,64 @@ struct PreparedCurbEdit {
 /// Parking and sidewalks may be switched per side on a road that is in use: the traffic
 /// lanes keep their keys, the carriageway narrows or widens around them and the junctions at
 /// both ends are rebuilt. `None` when the request changes anything else.
+fn check_tram_conversion(
+    sim: &Simulation,
+    map: &Map,
+    road: &Road,
+    budget: &mut PrepareBudget,
+) -> Result<(), Rejection> {
+    let tram = sim.read::<crate::map_dynamic::transit::TramTransit>();
+    let transit = sim.read::<crate::map_dynamic::Transit>();
+    let mut affected_roads = BTreeSet::from([road.id]);
+    for joint in [road.src, road.dst] {
+        let junction = &map.intersections()[joint];
+        if junction.is_roundabout() || junction.has_rail_arm(map.roads()) {
+            return Err(Rejection::TramJunctionPolicy);
+        }
+        if junction.roads.iter().any(|&id| map.roads()[id].is_walking_path()) {
+            return Err(Rejection::StaleRoadEdit);
+        }
+        affected_roads.extend(junction.roads.iter().copied());
+    }
+    if !tram.grants.is_empty() && affected_roads.iter().any(|&id| {
+        map.roads()[id].lanes_iter().any(|(_, k)| k.is_tram())
+    }) {
+        return Err(Rejection::TramOccupied);
+    }
+    if map.active_service_road(road.id) || !road.connected_buildings.is_empty() {
+        return Err(Rejection::BusyConflict);
+    }
+    budget.spend_road_work(transit.stops.len())?;
+    if transit.stops.keys().any(|id| {
+        transit.stored_stop_lane(id)
+            .and_then(|(lane, _)| map.get(lane))
+            .is_some_and(|lane| affected_roads.contains(&lane.parent))
+    }) {
+        return Err(Rejection::BusyConflict);
+    }
+    Ok(())
+}
+
 fn prepare_curb_edit(
     sim: &Simulation,
     map: &Map,
     road: &Road,
     pattern: &LanePattern,
+    tram_edit: bool,
     budget: &mut PrepareBudget,
 ) -> Result<Option<PreparedCurbEdit>, Rejection> {
     let existing = road.pattern(map.lanes());
+    let changes_kind = |kind| {
+        is_curb(kind) || (tram_edit && matches!(kind, LaneKind::Tram | LaneKind::Driving))
+    };
     let traffic = |side: &[(LaneKind, f32)]| {
         side.iter()
             .map(|&(kind, _)| kind)
-            .filter(|&kind| !is_curb(kind))
+            .filter(|&kind| !changes_kind(kind))
             .collect::<Vec<_>>()
     };
     if traffic(&existing.lanes_forward) != traffic(&pattern.lanes_forward)
         || traffic(&existing.lanes_backward) != traffic(&pattern.lanes_backward)
-        // TRAM-AUDIT: curb edits must also refuse tram roads once installed.
         || road.lanes_iter().any(|(_, kind)| kind.is_rail())
     {
         return Ok(None);
@@ -896,7 +972,7 @@ fn prepare_curb_edit(
                 offset,
                 speed,
             }
-        } else if is_curb(kind) {
+        } else if changes_kind(kind) {
             budget.spend_road_work(road.interfaced_points().len() * 2)?;
             CurbLane::Add(Lane {
                 id: LaneID::default(),
@@ -920,7 +996,7 @@ fn prepare_curb_edit(
         .map(|(id, _)| id)
         .filter(|id| !retained.contains(id))
         .collect();
-    if remove.iter().any(|&id| !is_curb(map.lanes()[id].kind)) {
+    if remove.iter().any(|&id| !changes_kind(map.lanes()[id].kind)) {
         return Ok(None);
     }
     let width = pattern.width();
@@ -968,7 +1044,7 @@ fn prepare_curb_edit(
             .map_err(|error| match error {
                 ConnectionError::WorkLimit => Rejection::RoadWorkLimit,
                 ConnectionError::LandDenied(reason) => Rejection::LandDenied(reason),
-                error => Rejection::WaterConnection(error),
+                error => Rejection::water_connection_error(error),
             })?;
     verify_curb_handoff(
         sim,
@@ -1873,6 +1949,58 @@ fn verify_depots_connected(
     Ok(())
 }
 
+/// The driving edit's added edges are stock lanes. Tram service is proved
+/// separately when the set of removed lanes includes reserved tracks.
+fn verify_tram_service_routes(
+    sim: &Simulation,
+    map: &Map,
+    removed: &[LaneID],
+    budget: &mut PrepareBudget,
+) -> Result<(), Rejection> {
+    use crate::map::tram_routes::TramRoutes;
+    use crate::map::TramRouteError;
+
+    if !removed.iter().any(|&id| map.get(id).is_some_and(|lane| lane.kind.is_tram())) {
+        return Ok(());
+    }
+    let tram = sim.read::<crate::map_dynamic::transit::TramTransit>();
+    if tram.stops.is_empty() {
+        return Ok(());
+    }
+    let transit = sim.read::<crate::map_dynamic::Transit>();
+    let before = map.tram_routes().map_err(|_| Rejection::TransitWorkLimit)?;
+    let after = TramRoutes::projected(map, removed, budget)?;
+    let check = |graph: &TramRoutes, a, b, work: &mut usize| {
+        match graph.path(map, a, b, work) {
+            Ok(_) => Ok(true),
+            Err(TramRouteError::NoRoute | TramRouteError::EndpointNotTram) => Ok(false),
+            Err(TramRouteError::Budget) => Err(Rejection::TransitWorkLimit),
+        }
+    };
+    for line in transit.lines.values().filter(|line| !line.suspended) {
+        budget.spend_road_work(line.stops.len() + 1)?;
+        if !line.stops.iter().any(|id| tram.stops.contains(id)) {
+            continue;
+        }
+        for (&from, &to) in line.stops.iter().zip(line.stops.iter().cycle().skip(1)) {
+            let from = transit.stored_stop_lane(from).ok_or(Rejection::BusyConflict)?;
+            let to = transit.stored_stop_lane(to).ok_or(Rejection::BusyConflict)?;
+            if removed.contains(&from.0) || removed.contains(&to.0) {
+                return Err(Rejection::BusyConflict);
+            }
+            if from.0 == to.0 && from.1 <= to.1 {
+                continue;
+            }
+            if !check(&after, from.0, to.0, budget.road_work_remaining())?
+                && check(before, from.0, to.0, budget.road_work_remaining())?
+            {
+                return Err(Rejection::BusyConflict);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Fails with `BusyConflict` when the edit would cut a route between two
 /// driving lanes that is open now: a transit leg, or the way between two
 /// depots. Routes that were already closed are not the edit's doing.
@@ -1892,6 +2020,7 @@ fn verify_service_routes(
     added: &[(IntersectionID, IntersectionID)],
     budget: &mut PrepareBudget,
 ) -> Result<(), Rejection> {
+    verify_tram_service_routes(sim, map, removed, budget)?;
     let legs = transit_legs(&sim.read::<crate::map_dynamic::Transit>(), budget)?;
     let depots = depot_buildings(sim, budget)?;
     if legs.is_empty() && depots.len() < 2 {
@@ -1903,7 +2032,6 @@ fn verify_service_routes(
         .copied()
         .filter(|&lane| {
             map.get(lane)
-                // TRAM-AUDIT: tram service proof must include removed tram lanes.
                 .is_some_and(|lane| lane.kind == LaneKind::Driving)
         })
         .collect();
@@ -2021,7 +2149,11 @@ fn verify_direction_handoff(
         }
         if let Some(path) = vehicle.it.get_travers() {
             if affected(path.kind) {
-                return Err(Rejection::BusyConflict);
+                return Err(if matches!(vehicle.vehicle.kind, crate::transportation::VehicleKind::Tram) {
+                    Rejection::TramOccupied
+                } else {
+                    Rejection::BusyConflict
+                });
             }
             // The nose can already be on an unchanged lane while the rear is
             // still sweeping the junction that will be rebuilt.
@@ -2615,5 +2747,110 @@ mod clearance_tests {
         let bridge = line(&[[0.0, 5.0, 6.0], [100.0, 5.0, 6.0]]);
         assert!(!overlaps_beyond_junctions(&flat, 9.5, &apart, 4.0, [false, false]));
         assert!(!overlaps_beyond_junctions(&flat, 9.5, &bridge, 4.0, [false, false]));
+    }
+}
+
+#[cfg(test)]
+mod tram_edit_tests {
+    use super::*;
+    use crate::map::MapProject;
+    use crate::map_dynamic::Transit;
+    use crate::world_command::WorldCommand;
+    use geom::vec3;
+
+    #[test]
+    fn p8_tram_map_conversion_preserves_other_transit_and_refuses_a_served_road() {
+        crate::tests::init_test_simulation();
+        let mut sim = Simulation::new_authored_flat(2, 64).unwrap();
+        let stock = LanePatternBuilder::new().parking(false).build();
+        let track = LanePatternBuilder::tram(1).unwrap();
+        for y in [100.0, 400.0] {
+            sim.apply_commands([&WorldCommand::MapMakeConnection {
+                from: MapProject::ground(vec3(100.0, y, 10.0)),
+                to: MapProject::ground(vec3(350.0, y, 10.0)),
+                inter: None,
+                pat: stock.clone(),
+            }]);
+        }
+        let (road, bus_road) = {
+            let map = sim.map();
+            let mut ids = map.roads().keys();
+            (ids.next().unwrap(), ids.next().unwrap())
+        };
+        let add_stop = |sim: &mut Simulation, road: RoadID, fraction: f32| {
+            let (pos, dir) = {
+                let map = sim.map();
+                let lane = map.roads()[road].lanes_iter()
+                    .find_map(|(id, kind)| (kind == LaneKind::Driving).then_some(id)).unwrap();
+                let path = &map.lanes()[lane].points;
+                path.point_dir_along(path.length() * fraction)
+            };
+            sim.apply_commands([&WorldCommand::TransitAddStop { pos, dir: dir.xy() }]);
+        };
+        add_stop(&mut sim, bus_road, 0.3);
+        add_stop(&mut sim, bus_road, 0.7);
+        let stops: Vec<_> = sim.read::<Transit>().stops.keys().collect();
+        assert_eq!(stops.len(), 2);
+        sim.apply_commands([&WorldCommand::TransitCreateLine { stops }]);
+        assert_eq!(sim.read::<Transit>().lines.len(), 1);
+        let mut budget = PrepareBudget::for_preview(4_194_304);
+        let stamp = road_edit_stamp(&sim, road, &mut budget).unwrap();
+        let change = RoadUpgrade::TramEdit(track);
+        // Call map preparation directly while the authoritative tool is gated.
+        let prepared = prepare_upgrade(&sim, road, stamp, &change, &mut budget).unwrap();
+        assert!(prepared.preview.projected_topology.is_none());
+        let before = sim.hashes();
+        prepared.commit(&mut sim).unwrap();
+        assert_eq!(sim.hashes()["transit"], before["transit"]);
+        assert!(sim.map().roads()[road].pattern(sim.map().lanes()).has_tram());
+
+        add_stop(&mut sim, road, 0.5);
+        assert_eq!(sim.read::<Transit>().stops.len(), 3);
+        let before = sim.hashes();
+        let stamp = road_edit_stamp(&sim, road, &mut budget).unwrap();
+        assert!(matches!(
+            prepare_upgrade(&sim, road, stamp, &RoadUpgrade::TramEdit(stock), &mut budget),
+            Err(Rejection::BusyConflict)
+        ));
+        assert_eq!(sim.hashes(), before);
+    }
+}
+
+#[cfg(test)]
+mod tram_claim_edit_tests {
+    use super::*;
+    use crate::map::{RoadSegmentKind, TurnKind};
+    use crate::map_dynamic::transit::TramTransit;
+    use crate::VehicleID;
+    use geom::vec3;
+
+    #[test]
+    fn p8_tram_map_claim_bearing_conversion_has_no_effect() {
+        crate::tests::init_test_simulation();
+        let sim = Simulation::new_authored_flat(2, 65).unwrap();
+        let track = LanePatternBuilder::tram(1).unwrap();
+        let (road, turn) = {
+            let mut map = sim.map_mut();
+            let a = map.add_intersection(vec3(100.0, 100.0, 10.0));
+            let b = map.add_intersection(vec3(250.0, 100.0, 10.0));
+            let c = map.add_intersection(vec3(400.0, 100.0, 10.0));
+            let first = map.connect(a, b, &track, RoadSegmentKind::Straight).unwrap();
+            let second = map.connect(b, c, &track, RoadSegmentKind::Straight).unwrap();
+            map.finalize_import(&[a, b, c], &[first, second]);
+            let turn = map.intersections()[b].turns().find(|t| t.kind == TurnKind::Tram).unwrap().id;
+            (first, turn)
+        };
+        sim.write::<TramTransit>().grants.reserve_fixture(
+            &sim.map(), VehicleID::default(), turn, 0,
+        );
+        let before = sim.hashes();
+        let mut budget = PrepareBudget::for_preview(4_194_304);
+        let stamp = road_edit_stamp(&sim, road, &mut budget).unwrap();
+        let street = LanePatternBuilder::new().parking(false).build();
+        assert!(matches!(
+            prepare_upgrade(&sim, road, stamp, &RoadUpgrade::TramEdit(street), &mut budget),
+            Err(Rejection::TramOccupied)
+        ));
+        assert_eq!(sim.hashes(), before);
     }
 }

@@ -2463,14 +2463,32 @@ impl SimulationDeser {
         {
             return Err(corrupt("Recorded city contains fire scenario overrides".into()));
         }
-        if !sim.read::<transit::TramTransit>().is_empty()
-            || sim
-                .world
-                .vehicles
-                .values()
-                .any(|entry| matches!(entry.vehicle.kind, transportation::VehicleKind::Tram))
         {
-            return Err(corrupt("Tram service is disabled".into()));
+            let tram = sim.read::<transit::TramTransit>();
+            let has_trams =
+                !tram.is_empty()
+                    || sim.world.vehicles.values().any(|entry| {
+                        matches!(entry.vehicle.kind, transportation::VehicleKind::Tram)
+                    });
+            if has_trams {
+                if !transportation::tram_grant::tram_snapshot_motion_allowed() {
+                    return Err(corrupt("Tram service is disabled".into()));
+                }
+                if !transportation::tram_grant::tram_motion_fixture_only() {
+                    transit::validate_tram_service_snapshot(&sim).map_err(&corrupt)?;
+                }
+                let map = sim.map();
+                let mut grid = sim.write::<transportation::TransportGrid>();
+                if !tram.grants.validate(
+                    &map,
+                    &sim.world,
+                    &grid,
+                    transit::elapsed_ticks(&sim.resources).0,
+                ) {
+                    return Err(corrupt("Invalid tram junction reservations".into()));
+                }
+                grid.restore_tram_bodies(&sim.world, &map, &tram.grants);
+            }
         }
         validate_loaded_prototypes(&sim).map_err(&corrupt)?;
         crate::souls::demolition::restore_remnants(&mut sim).map_err(|reason| corrupt(reason.into()))?;

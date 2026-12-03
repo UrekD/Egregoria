@@ -156,8 +156,7 @@ fn find_clearance(map: &Map, position: Vec3) -> Option<PedestrianClearance> {
     for road in roads {
         for (lane, kind) in road.lanes_iter() {
             work = work.checked_sub(1)?;
-            // TRAM-AUDIT: stranded walkers will also need tram lane clearance.
-            if !kind.vehicles() && kind != LaneKind::Rail {
+            if !kind.vehicles() && !kind.is_track() {
                 continue;
             }
             let lane = map.get(lane)?;
@@ -170,8 +169,10 @@ fn find_clearance(map: &Map, position: Vec3) -> Option<PedestrianClearance> {
     for junction in nearby_junctions {
         for turn in junction.turns() {
             work = work.checked_sub(1)?;
-            // TRAM-AUDIT: stranded walkers will also need clearance from tram turns.
-            if matches!(turn.kind, TurnKind::Driving | TurnKind::Rail) {
+            if matches!(
+                turn.kind,
+                TurnKind::Driving | TurnKind::Rail | TurnKind::Tram
+            ) {
                 work = work.checked_sub(turn.points.len())?;
                 if occupies_path(&turn.points, 2.0, position) {
                     if let Some(ring) = junction.roundabout_geometry() {

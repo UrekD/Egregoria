@@ -249,3 +249,315 @@ fn p8_tram_service_upkeep_settles_one_mixed_numerator() {
         -i128::from(expected.inner())
     );
 }
+
+fn service_loop() -> (Simulation, Vec<LaneID>) {
+    use crate::map::{RoadSegmentKind, ROAD_Z_OFFSET};
+    use geom::{vec2, PolyLine3, Spline};
+
+    const DECK_Z: f32 = 17.0;
+    crate::tests::init_test_simulation();
+    let mut sim = Simulation::new_authored_flat(2, 6043).unwrap();
+    let lanes = {
+        let mut map = sim.map_mut();
+        let geometry: Vec<_> = (0..6)
+            .map(|index| {
+                let angle = index as f32 * std::f32::consts::TAU / 6.0;
+                let (sin, cos) = angle.sin_cos();
+                let pos = vec2(500.0 + cos * 260.0, 500.0 + sin * 260.0);
+                let tangent = vec2(-sin, cos);
+                (map.add_intersection(pos.z(DECK_Z)), pos, tangent)
+            })
+            .collect();
+        let junctions: Vec<_> = geometry.iter().map(|(junction, _, _)| *junction).collect();
+        let pattern = LanePatternBuilder::tram(0).unwrap();
+        let roads: Vec<_> = geometry
+            .iter()
+            .zip(geometry.iter().cycle().skip(1))
+            .map(|(&(from, start, entry), &(to, end, exit))| {
+                // Junctions have straight approaches. The long span carries
+                // the bend, so each tram turnout is within the curve limit.
+                let a = start + 40.0 * entry;
+                let b = end - 40.0 * exit;
+                let chord = a.distance(b);
+                let arc = Spline {
+                    from: a,
+                    to: b,
+                    from_derivative: entry * chord,
+                    to_derivative: exit * chord,
+                };
+                let points = std::iter::once(start)
+                    .chain(arc.smart_points(0.1, 0.0, 1.0))
+                    .chain(std::iter::once(end))
+                    .map(|pos| pos.z(DECK_Z + ROAD_Z_OFFSET))
+                    .collect();
+                map.connect(from, to, &pattern, RoadSegmentKind::Arbitrary(PolyLine3::new(points)))
+                    .unwrap()
+            })
+            .collect();
+        map.finalize_import(&junctions, &roads);
+        let lanes: Vec<_> = roads.iter().zip(junctions).map(|(&road, start)| {
+            map.roads()[road].outgoing_lanes_from(start).iter().find(|(_, kind)| kind.is_tram()).unwrap().0
+        }).collect();
+        for (&first, &second) in lanes.iter().zip(lanes.iter().cycle().skip(1)) {
+            let successors: Vec<_> = crate::map::tram_routes::tram_successors(&map, first).collect();
+            let a = &map.lanes()[first];
+            let b = &map.lanes()[second];
+            let joint = &map.intersections()[a.dst];
+            assert!(
+                successors.contains(&second),
+                "{first:?} to {second:?}: {successors:?}; joint={:?} other={:?}, turn kinds={:?}, points={:?} to {:?}, directions={:?} to {:?}",
+                joint.id, b.src, joint.turns().map(|t| t.kind).collect::<Vec<_>>(),
+                a.points.last(), b.points.first(), a.points.last_dir(), b.points.first_dir()
+            );
+        }
+        lanes
+    };
+    (sim, lanes)
+}
+
+fn service_line(sim: &mut Simulation, first: LaneID, second: LaneID) -> LineID {
+    let a = stop(sim, first, 80., true).unwrap();
+    let b = stop(sim, second, 80., true).unwrap();
+    let command = WorldCommand::TransitCreateLine { stops: vec![a, b] };
+    let prepared = prepare_with_work(sim, &command, &mut 1_000_000).unwrap();
+    apply(sim, &command, prepared).unwrap();
+    let line = sim.read::<Transit>().lines.keys().last().unwrap();
+    sim.write::<Transit>().lines[line].target_vehicles = 1;
+    line
+}
+
+fn service_dispatch(sim: &mut Simulation) {
+    let (world, resources) = sim.world_res();
+    transit_dispatch_update(world, resources);
+    crate::utils::scheduler::drain_commands(sim);
+}
+
+#[test]
+fn p8_tram_service_live_dispatch_orders_purchases_and_retries_blocked_berths() {
+    use crate::economy::BudgetCategory;
+    use crate::RandProvider;
+    use common::saveload::{Bincode, Encoder};
+
+    let (mut sim, lanes) = service_loop();
+    let first = service_line(&mut sim, lanes[0], lanes[1]);
+    let second = service_line(&mut sim, lanes[3], lanes[4]);
+    let price = ServiceMode::Tram.spec().purchase;
+    sim.write::<Government>().money = Money::ZERO;
+    let before = sim.hashes();
+    service_dispatch(&mut sim);
+    assert_eq!(sim.hashes(), before);
+
+    let parked_pose = {
+        let (pos, dir) = sim.map().lanes()[lanes[0]].points.point_dir_along(80.);
+        Transform { pos, dir }
+    };
+    let blocker = spawn_driving_vehicle(&mut sim, VehicleKind::Bus, parked_pose).unwrap();
+    sim.write::<Government>().money = price;
+    let construction = sim.read::<Budget>().total(BudgetCategory::Construction);
+    let mut expected: RandProvider =
+        Bincode::decode(&Bincode::encode(&*sim.read::<RandProvider>()).unwrap()).unwrap();
+    expected.next_f32();
+    service_dispatch(&mut sim);
+    assert_eq!(sim.read::<Government>().money, Money::ZERO);
+    let tram = *sim.read::<Transit>().runs.keys().next().unwrap();
+    assert_eq!(sim.read::<Transit>().runs[&tram].line, second);
+    assert_eq!(sim.world.vehicles[tram].vehicle.max_speed_multiplier, 1.0);
+    assert!(sim.read::<TramTransit>().spawn_retry.contains_key(&first));
+    assert_eq!(
+        Bincode::encode(&*sim.read::<RandProvider>()).unwrap(),
+        Bincode::encode(&expected).unwrap(),
+    );
+    assert_eq!(
+        sim.read::<Budget>().total(BudgetCategory::Construction),
+        construction - i128::from(price.inner()),
+    );
+
+    sim.write::<ParCommandBuffer<VehicleEnt>>().kill(blocker);
+    crate::utils::scheduler::drain_commands(&mut sim);
+    sim.write::<Government>().money = price;
+    service_dispatch(&mut sim);
+    assert_eq!(sim.read::<Government>().money, price);
+    sim.write::<crate::GameTime>().tick.0 += service::SPAWN_RETRY_TICKS;
+    service_dispatch(&mut sim);
+    assert_eq!(sim.read::<Government>().money, Money::ZERO);
+    assert_eq!(sim.read::<Transit>().runs.len(), 2);
+
+    let (mut sim, lanes) = service_loop();
+    let lowest = service_line(&mut sim, lanes[0], lanes[1]);
+    service_line(&mut sim, lanes[3], lanes[4]);
+    sim.write::<Government>().money = price;
+    service_dispatch(&mut sim);
+    assert_eq!(sim.read::<Transit>().runs.values().next().unwrap().line, lowest);
+}
+
+#[test]
+fn p8_tram_service_live_loop_loads_and_settles_upkeep_with_or_without_buses() {
+    use crate::economy::{accrue_transit_upkeep, BudgetCategory};
+    use crate::map::{TramRouteError, Traversable, TraverseDirection, TraverseKind};
+    use crate::transportation::tram_grant::with_tram_snapshot_fixture;
+    use crate::{SnapshotRevision, MAX_SNAPSHOT_BYTES};
+    use prototypes::TICKS_PER_HOUR;
+
+    for mixed in [false, true] {
+        let (mut sim, lanes) = service_loop();
+        {
+            let map = sim.map();
+            let from = Traversable::new(TraverseKind::Lane(lanes[0]), TraverseDirection::Forward);
+            assert!(matches!(
+                crate::map::tram_path(&map, from, lanes[1], &mut 1),
+                Err(TramRouteError::Budget)
+            ));
+        }
+        let line = service_line(&mut sim, lanes[0], lanes[1]);
+        if mixed {
+            sim.apply_commands([&WorldCommand::MapMakeConnection {
+                from: MapProject::ground(vec3(100., 100., 10.)),
+                to: MapProject::ground(vec3(450., 100., 10.)),
+                inter: None,
+                pat: LanePatternBuilder::new().parking(false).build(),
+            }]);
+            let driving = sim.map().nearest_lane(vec3(200., 100., 10.), LaneKind::Driving, None).unwrap();
+            let bus = stop(&mut sim, driving, 80., false).unwrap();
+            let command = WorldCommand::TransitCreateLine { stops: vec![bus, bus] };
+            let prepared = prepare_with_work(&sim, &command, &mut 100_000).unwrap();
+            apply(&mut sim, &command, prepared).unwrap();
+            let bus_line = sim.read::<Transit>().lines.keys().last().unwrap();
+            sim.write::<Transit>().lines[bus_line].target_vehicles = 1;
+        }
+        let spec = ServiceMode::Tram.spec();
+        let to_boundary = TICKS_PER_HOUR / 12;
+        sim.write::<crate::GameTime>().tick.0 += TICKS_PER_HOUR - to_boundary;
+        let now = simulation_elapsed_ticks(&sim);
+        let before = sim.hashes();
+        let command = WorldCommand::TransitSetVehicles { line, n: 2 };
+        assert!(matches!(command.preview(&sim), Err(Rejection::TransitNotImplemented)));
+        assert_eq!(sim.hashes(), before);
+        service_dispatch(&mut sim);
+
+        let transit = sim.read::<Transit>();
+        assert_eq!(transit.runs.len(), if mixed { 2 } else { 1 });
+        let (&id, run) = transit.runs.iter().find(|(_, run)| run.line == line).unwrap();
+        let (durations, dwell) = transit.directed_leg_times_for(line, ServiceMode::Tram).unwrap();
+        let limit = to_boundary + dwell + 3 * durations[0];
+        assert_eq!(run.dwell_until, Some(Tick(now.0 + spec.dwell_ticks)));
+        drop(transit);
+        for _ in 0..dwell / 2 {
+            sim.write::<crate::GameTime>().tick.0 += 1;
+            accrue_transit_upkeep(sim.world(), &sim.resources);
+        }
+        let encoded = sim.encode_slot(SnapshotRevision::new(1)).unwrap().into_snapshot_bytes();
+        let mut loaded = with_tram_snapshot_fixture(|| Simulation::load_compressed_snapshot(&encoded, MAX_SNAPSHOT_BYTES)).unwrap();
+        assert_eq!(sim.hashes(), loaded.hashes());
+
+        let mut schedule = Simulation::schedule();
+        let mut loaded_schedule = Simulation::schedule();
+        let mut complete = false;
+        for _ in 0..limit {
+            sim.tick(&mut schedule, &[]);
+            loaded.tick(&mut loaded_schedule, &[]);
+            let called = sim.read::<Transit>().runs.get(&id)
+                .is_some_and(|run| run.next_stop_idx == 1 && run.dwell_until.is_some());
+            if called && simulation_elapsed_ticks(&sim).0 >= TICKS_PER_HOUR {
+                let debit = sim.read::<Budget>().total(BudgetCategory::TransitUpkeep);
+                assert!(debit < 0);
+                assert_eq!(debit, loaded.read::<Budget>().total(BudgetCategory::TransitUpkeep));
+                assert_eq!(sim.hashes(), loaded.hashes());
+                assert!(loaded.world.vehicles[id].it.is_tram_route());
+                complete = true;
+                break;
+            }
+        }
+        assert!(complete, "tram did not complete its first scheduled leg in {limit} ticks");
+    }
+}
+
+#[test]
+fn p8_tram_service_live_boards_ninety_and_posts_each_fare() {
+    use crate::economy::BudgetCategory;
+    use crate::map_dynamic::BuildingInfos;
+    use crate::souls::human::{spawn_human, HumanDecisionKind};
+    use crate::souls::residence::Residences;
+    use crate::SoulID;
+
+    let (mut sim, lanes) = service_loop();
+    sim.apply_commands([&WorldCommand::MapMakeConnection {
+        from: MapProject::ground(vec3(100., 100., 10.)),
+        to: MapProject::ground(vec3(450., 100., 10.)),
+        inter: None,
+        pat: LanePatternBuilder::new().build(),
+    }]);
+    let lot = sim.map().lots().keys().next().unwrap();
+    sim.apply_commands([&WorldCommand::MapBuildHouse(lot)]);
+    let home = *sim.read::<Residences>().by_building.keys().next().unwrap();
+    sim.write::<Residences>().by_building.get_mut(&home).unwrap().capacity = 100;
+
+    let line = service_line(&mut sim, lanes[0], lanes[1]);
+    let (first, last, from, to) = {
+        let transit = sim.read::<Transit>();
+        let [first, last] = transit.lines[line].stops.as_slice() else { unreachable!() };
+        (*first, *last, transit.stops[*first].walk_pos, transit.stops[*last].walk_pos)
+    };
+    let fare = Money::new_bucks(2);
+    sim.write::<Transit>().lines[line].fare = fare;
+    service_dispatch(&mut sim);
+    let vehicle = *sim.read::<Transit>().runs.keys().next().unwrap();
+
+    let mut waiters = Vec::new();
+    for _ in 0..91 {
+        let id = spawn_human(&mut sim, home).unwrap();
+        sim.write::<BuildingInfos>().get_out(home, SoulID::Human(id));
+        let human = &mut sim.world.humans[id];
+        let dest = Destination::Outside(to);
+        human.location = Location::Outside;
+        human.trans.pos = from;
+        human.router.set_test_route(dest, vec![
+            RoutingStep::WaitAtStop { stop: first, line, since: Tick(0) },
+            RoutingStep::RideTransit { line, alight: last },
+            RoutingStep::WalkTo(to),
+        ]);
+        human.decision.kind = HumanDecisionKind::GoTo(dest);
+        waiters.push(id);
+    }
+    waiters.sort_unstable();
+    let (world, resources) = sim.world_res();
+    transit_board_update(world, resources);
+    crate::utils::scheduler::drain_commands(&mut sim);
+    for &id in &waiters[..90] {
+        assert_eq!(sim.world.humans[id].location, Location::Transit(vehicle));
+    }
+    assert_eq!(sim.world.humans[waiters[90]].location, Location::Outside);
+    assert_eq!(
+        sim.read::<Budget>().total(BudgetCategory::TransitFares),
+        90 * i128::from(fare.inner()),
+    );
+}
+
+#[test]
+fn p8_tram_service_stop_only_snapshot_and_line_limit_use_live_bounds() {
+    use crate::transportation::tram_grant::with_tram_snapshot_fixture;
+    use crate::{SnapshotRevision, MAX_SNAPSHOT_BYTES};
+
+    let (mut sim, lanes) = service_loop();
+    let stops = vec![
+        stop(&mut sim, lanes[0], 80., true).unwrap(),
+        stop(&mut sim, lanes[1], 80., true).unwrap(),
+    ];
+    let snapshot = sim.encode_slot(SnapshotRevision::new(1)).unwrap().into_snapshot_bytes();
+    let loaded = with_tram_snapshot_fixture(|| Simulation::load_compressed_snapshot(&snapshot, MAX_SNAPSHOT_BYTES)).unwrap();
+    assert_eq!(sim.hashes(), loaded.hashes());
+    drop(loaded);
+
+    for _ in 0..tram::MAX_TRAM_LINES {
+        insert_line(&mut sim.write::<Transit>(), stops.clone(), 0);
+    }
+    tram::validate_tram_service_snapshot(&sim).unwrap();
+    let before = sim.hashes();
+    let command = WorldCommand::TransitCreateLine { stops: stops.clone() };
+    assert!(matches!(
+        prepare_with_work(&sim, &command, &mut 1_000_000),
+        Err(Rejection::TransitWorkLimit)
+    ));
+    assert_eq!(sim.hashes(), before);
+    insert_line(&mut sim.write::<Transit>(), stops, 0);
+    assert!(tram::validate_tram_service_snapshot(&sim).is_err());
+}

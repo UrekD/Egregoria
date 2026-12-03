@@ -1681,13 +1681,16 @@ fn replace_truck(sim: &mut Simulation, company: CompanyID, old: VehicleID, new: 
 }
 
 fn move_outside(human: &mut HumanEnt, pos: Vec3, resources: &Resources) {
+    let recovered = crate::transportation::tram_grant::pedestrian_recovery_position(resources, pos);
     let mut grid = resources.write::<TransportGrid>();
     if let Some(collider) = human.collider.take() {
         grid.remove_maintain(collider.0);
     }
-    human.collider = Some(put_pedestrian_in_transport_grid(&mut grid, pos));
+    human.collider = recovered.map(|pos| put_pedestrian_in_transport_grid(&mut grid, pos));
     human.location = Location::Outside;
-    human.trans.pos = pos;
+    if let Some(pos) = recovered {
+        human.trans.pos = pos;
+    }
     human.speed.0 = 0.0;
 }
 

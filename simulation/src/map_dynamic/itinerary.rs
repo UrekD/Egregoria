@@ -1,6 +1,6 @@
 use crate::map::{
-    IntersectionID, Lane, LaneID, Map, PathKind, Pathfinder, RoadID, RouteSearch, Traversable,
-    TraverseDirection, TraverseKind,
+    IntersectionID, Lane, LaneID, LaneKind, Map, PathKind, Pathfinder, RoadID, RouteSearch,
+    Traversable, TraverseDirection, TraverseKind,
 };
 use crate::map_dynamic::transit::elapsed_ticks;
 use crate::map_dynamic::ParkingManagement;
@@ -235,11 +235,21 @@ impl<'de> Deserialize<'de> for Itinerary {
                 ItineraryKind::PedestrianEgress(egress)
             }
         };
-        if matches!(
-            kind,
-            ItineraryKind::Route(_, PathKind::Tram)
-                | ItineraryKind::WaitForReroute { kind: PathKind::Tram, .. }
-        ) || matches!(road_approach, RoadApproach::Joining { kind: PathKind::Tram, .. })
+        if !crate::transportation::tram_grant::tram_snapshot_motion_allowed()
+            && (matches!(
+                kind,
+                ItineraryKind::Route(_, PathKind::Tram)
+                    | ItineraryKind::WaitForReroute {
+                        kind: PathKind::Tram,
+                        ..
+                    }
+            ) || matches!(
+                road_approach,
+                RoadApproach::Joining {
+                    kind: PathKind::Tram,
+                    ..
+                }
+            ))
         {
             return Err(serde::de::Error::custom("disabled tram itinerary mode"));
         }
@@ -313,8 +323,8 @@ impl RerouteFailures {
         );
         if self.map_revision != revision {
             if (self.map_revision.0, self.map_revision.1) == (revision.0, revision.1) {
-                // TRAM-AUDIT: invalidate tram failures on policy changes once tram retry is installed.
-                self.entries.retain(|key| key.kind != PathKind::Vehicle);
+                self.entries
+                    .retain(|key| !matches!(key.kind, PathKind::Vehicle | PathKind::Tram));
             } else {
                 self.entries.clear();
             }
@@ -349,8 +359,16 @@ impl RerouteFailures {
 
         // The tick seeds vehicle and rail search costs. Reachability for these
         // endpoints depends on the lane geometry and turns in this map revision.
-        let result = Itinerary::route_to_target(tick, start, target, map, kind);
-        if result.is_none() {
+        let (result, cache_failure) = if kind == PathKind::Tram {
+            let result = Itinerary::retry_tram_route(start, target, map);
+            let cache = matches!(result, Err(crate::map::TramRouteError::NoRoute));
+            (result.ok(), cache)
+        } else {
+            let route = Itinerary::route_to_target(tick, start, target, map, kind);
+            let cache = route.is_none();
+            (route, cache)
+        };
+        if cache_failure {
             if self.entries.len() == MAX_REROUTE_FAILURES {
                 self.entries.pop_first();
             }
@@ -409,6 +427,38 @@ impl Itinerary {
             PathKind::Vehicle,
             ItineraryTarget::DirectedLane(lane, offset),
         )
+    }
+
+    pub(crate) fn wait_for_tram_berth(lane: LaneID, offset: f32) -> Self {
+        Self::retry(PathKind::Tram, ItineraryTarget::DirectedLane(lane, offset))
+    }
+
+    pub(crate) fn road_path_kind(&self) -> Option<PathKind> {
+        match self.kind {
+            ItineraryKind::Route(_, kind) | ItineraryKind::WaitForReroute { kind, .. } => Some(kind),
+            _ => None,
+        }
+    }
+
+    fn retry_tram_route(
+        start: Vec3, target: ItineraryTarget, map: &Map,
+    ) -> Result<Self, crate::map::TramRouteError> {
+        use crate::map::TramRouteError;
+        let source = map.nearest_lane(start, LaneKind::Tram, Some(0.25))
+            .ok_or(TramRouteError::EndpointNotTram)?;
+        let mut work = crate::map::MAX_WATER_BATCH_WORK;
+        let mut result = Ok(());
+        let route = Self::route_from_using(start, source, target, map, PathKind::Tram, |traversal, to| {
+            match crate::map::tram_path(map, traversal, to, &mut work) {
+                Ok(steps) => Some(steps),
+                Err(error) => {
+                    result = Err(error);
+                    None
+                }
+            }
+        });
+        result?;
+        route.ok_or(TramRouteError::NoRoute)
     }
 
     fn retry(kind: PathKind, target: ItineraryTarget) -> Self {
@@ -1010,20 +1060,35 @@ impl Itinerary {
             let dist = position.distance(p);
             let mut snap = 0.01;
             if let Some(admission) = &mut admission {
-                if let Some(boundary) =
-                    entry_boundary(map, self, position, dist_to_move, admission.user.half_extent)
-                {
+                let tram = matches!(self.kind, ItineraryKind::Route(_, PathKind::Tram));
+                let entry = if tram {
+                    crate::transportation::junction_admission::tram_entry_boundary
+                } else {
+                    entry_boundary
+                };
+                if let Some(boundary) = entry(
+                    map,
+                    self,
+                    position,
+                    dist_to_move,
+                    admission.user.half_extent,
+                ) {
                     if boundary.reached_by(dist) {
                         snap = 0.0;
                     }
                     if boundary.reached_by(dist_to_move) {
-                        if let Err(reason) = admission.frame.try_enter(
-                            map,
-                            admission.state,
-                            admission.user.owner,
-                            &boundary,
-                            on_initial_approach,
-                        ) {
+                        let result = if tram {
+                            boundary.admit_tram(admission.tram_grants, admission.user.owner)
+                        } else {
+                            admission.frame.try_enter(
+                                map,
+                                admission.state,
+                                admission.user.owner,
+                                &boundary,
+                                on_initial_approach,
+                            )
+                        };
+                        if let Err(reason) = result {
                             if boundary.distance <= dist + 0.001 {
                                 let next = if boundary.distance > 0.0 && dist > 0.0 {
                                     position + (p - position) * (boundary.distance / dist).min(1.0)
@@ -1090,7 +1155,16 @@ impl Itinerary {
                     return p;
                 });
 
-                if k.can_pass(time, map.lanes()) {
+                let tram_owns_crossing = admission.as_ref().is_some_and(|guard| {
+                    let Some(turn) = tram_owns_approach(self) else {
+                        return false;
+                    };
+                    let EntryOwner::Vehicle(tram) = guard.user.owner else {
+                        return false;
+                    };
+                    guard.tram_grants.admits_tram(Some(tram), turn)
+                });
+                if tram_owns_crossing || k.can_pass(time, map.lanes()) {
                     if let Some(admission) = &mut admission {
                         if admission.observe_discharge {
                             if let TraverseKind::Turn(turn) = k.kind {
@@ -1326,6 +1400,44 @@ impl Itinerary {
             ItineraryKind::Simple(e) => Some(e),
             ItineraryKind::Route(Route { end_pos, .. }, _) => Some(end_pos),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tram_fixture_route(
+        map: &Map,
+        from: LaneID,
+        start: f32,
+        turn: Option<crate::map::TurnID>,
+        to: LaneID,
+        end: f32,
+    ) -> Option<Self> {
+        let lane = directed_lane_points(map, from, start, PathKind::Tram)?;
+        let target = ItineraryTarget::DirectedLane(to, end);
+        Self::route_from_using(
+            lane.point_along(start),
+            from,
+            target,
+            map,
+            PathKind::Tram,
+            |cur, _| {
+                let mut steps = vec![cur];
+                if let Some(turn) = turn {
+                    steps.push(Traversable::new(
+                        TraverseKind::Turn(turn),
+                        TraverseDirection::Forward,
+                    ));
+                    steps.push(Traversable::new(
+                        TraverseKind::Lane(to),
+                        TraverseDirection::Forward,
+                    ));
+                }
+                Some(steps)
+            },
+        )
+    }
+
+    pub(crate) fn is_tram_route(&self) -> bool {
+        matches!(self.kind, ItineraryKind::Route(_, PathKind::Tram))
     }
 
     pub fn get_travers(&self) -> Option<&Traversable> {
@@ -1711,6 +1823,8 @@ impl RoadEditTraffic {
         }
         drop(admission);
         let driveways = resources.read::<DrivewayTraffic>();
+        let tram = resources.read::<crate::map_dynamic::transit::TramTransit>();
+        let tram_sweeps: Vec<_> = tram.grants.sweeps(&map);
         let mut grid = resources.write::<TransportGrid>();
         let mut destinations = Vec::new();
         let mut displaced_vehicles = Vec::new();
@@ -1720,6 +1834,7 @@ impl RoadEditTraffic {
                       grid: &mut TransportGrid,
                       destinations: &mut Vec<(Vec3, f32)>,
                       idle_lane: Option<LaneID>,
+                      vehicle: Option<crate::VehicleID>,
                       lane_kind: LaneKind,
                       radius,
                       collider,
@@ -1755,7 +1870,17 @@ impl RoadEditTraffic {
                 collider,
                 destinations,
                 remaining,
-                |_, _| Some(true),
+                |pose, _| {
+                    let body =
+                        crate::transportation::footprint(&crate::transportation::TransportState {
+                            radius,
+                            dir: pose.dir.xy(),
+                            ..Default::default()
+                        });
+                    Some(tram_sweeps.iter().all(|(owner, _, sweep)| {
+                        Some(*owner) == vehicle || !sweep.overlaps(pose.pos, body)
+                    }))
+                },
             ) else {
                 return Some(false);
             };
@@ -1777,14 +1902,25 @@ impl RoadEditTraffic {
             {
                 continue;
             }
-            let radius = actor.vehicle.kind.width() * 0.5;
+            let radius = actor
+                .collider
+                .and_then(|collider| grid.get(collider.0))
+                .map_or_else(
+                    || actor.vehicle.kind.body_length() * 0.5,
+                    |(_, state)| state.radius,
+                );
             if let Some(relocated) = repair(
                 &mut actor.it,
                 &mut actor.trans,
                 &mut grid,
                 &mut destinations,
                 idle_lane,
-                LaneKind::Driving,
+                Some(id),
+                if matches!(actor.vehicle.kind, VehicleKind::Tram) {
+                    LaneKind::Tram
+                } else {
+                    LaneKind::Driving
+                },
                 radius,
                 actor.collider,
                 &mut remaining,
@@ -1806,6 +1942,7 @@ impl RoadEditTraffic {
                     &mut grid,
                     &mut destinations,
                     None,
+                    None,
                     LaneKind::Walking,
                     0.3,
                     walker.collider,
@@ -1821,7 +1958,7 @@ impl RoadEditTraffic {
         if !destinations.is_empty() {
             grid.maintain_deterministic();
         }
-        drop((map, grid, driveways, fire_fleet));
+        drop((map, grid, driveways, fire_fleet, tram));
         crate::transportation::recover_edit_vehicles(sim, &displaced_vehicles, &mut remaining);
         for (walker, pos) in displaced_walkers {
             crate::souls::lifecycle::settle_transport_edit(sim, walker, pos);
@@ -1884,7 +2021,7 @@ fn relocate_migrated_collider(
     }
 }
 
-fn distance_on_path(points: &PolyLine3, position: Vec3) -> f32 {
+pub(crate) fn distance_on_path(points: &PolyLine3, position: Vec3) -> f32 {
     let (point, segment) = points.project_segment(position);
     let Some(start) = segment.checked_sub(1) else {
         return 0.0;
@@ -2062,9 +2199,17 @@ impl DrivewayMovement<'_> {
     }
 }
 
+fn tram_owns_approach(itinerary: &Itinerary) -> Option<crate::map::TurnID> {
+    if !itinerary.is_tram_route() {
+        return None;
+    }
+    crate::transportation::tram_grant::approaching_turn(itinerary)
+}
+
 struct MovementAdmission<'a> {
     frame: &'a mut JunctionFrame,
     state: &'a mut JunctionAdmission,
+    tram_grants: &'a crate::transportation::tram_grant::TramGrants,
     user: MovingOwner,
     hold: Option<HoldReason>,
     observe_discharge: bool,
@@ -2117,6 +2262,13 @@ fn update_itineraries<const DRIVEWAYS: bool>(
     // Boarding and routing have settled. Build grants from one frozen view
     // before any user's final itinerary movement.
     let mut junction_state = resources.write::<JunctionAdmission>();
+    let tram_overlay = resources.read::<crate::map_dynamic::transit::TramTransit>();
+    let tram_sweeps: Vec<_> = tram_overlay.grants.sweeps(map);
+    let needs_tram_egress = |pos| {
+        tram_sweeps.iter().any(|(_, _, sweep)| {
+            sweep.overlaps(pos, crate::transportation::tram_grant::pedestrian_body())
+        })
+    };
     let fleet = resources.read::<crate::souls::service_dispatch::FireFleet>();
     let sweeps = fleet.has_sweeps();
     use crate::souls::service_dispatch::FireWorkTiming;
@@ -2166,7 +2318,7 @@ fn update_itineraries<const DRIVEWAYS: bool>(
             move |road, path| {
                 let expected = match kind {
                     RoadUserKind::Pedestrian => PathKind::Pedestrian,
-                    // TRAM-AUDIT: thread tram mode explicitly before enabling tram retries.
+                    RoadUserKind::Tram => PathKind::Tram,
                     _ => PathKind::Vehicle,
                 };
                 if path == expected {
@@ -2177,6 +2329,7 @@ fn update_itineraries<const DRIVEWAYS: bool>(
         let mut admission = user.map(|user| MovementAdmission {
             frame: &mut junction_frame,
             state: &mut junction_state,
+            tram_grants: &tram_overlay.grants,
             user,
             hold: None,
             observe_discharge: observing && matches!(user.owner, EntryOwner::Vehicle(_)),
@@ -2193,8 +2346,49 @@ fn update_itineraries<const DRIVEWAYS: bool>(
             held: &mut driveway_held,
         });
         let sweep_owner = if sweeps { user } else { None };
-        let move_on = (sweep_owner.is_some() || truck.is_some()).then_some(
-            |traversal: Option<&Traversable>, from, to| {
+        let tram_user = user.filter(|_| !tram_sweeps.is_empty());
+        let track_turn = tram_user
+            .filter(|_| kind == Some(RoadUserKind::Tram))
+            .and_then(|user| {
+                use crate::transportation::tram_grant::{approaching_turn, ClaimState};
+                let EntryOwner::Vehicle(tram) = user.owner else {
+                    return None;
+                };
+                tram_overlay
+                    .grants
+                    .claim(tram)
+                    .filter(|claim| claim.state == ClaimState::Active)
+                    .map(|claim| claim.turn)
+                    .or_else(|| approaching_turn(it))
+            });
+        let mut tram_held = false;
+        let move_on = (sweep_owner.is_some() || truck.is_some() || tram_user.is_some()).then_some(
+            |traversal: Option<&Traversable>, from: Vec3, to: Vec3| {
+                if let Some(user) = tram_user {
+                    use crate::transportation::tram_footprint::{
+                        footprint_on_traversal, Footprint,
+                    };
+                    let body = if kind == Some(RoadUserKind::Tram) {
+                        let state = crate::transportation::TransportState {
+                            radius: user.half_extent,
+                            dir: (to - from).xy(),
+                            ..Default::default()
+                        };
+                        traversal.map_or_else(
+                            || crate::transportation::footprint(&state),
+                            |leg| footprint_on_traversal(map, leg, from, &state, track_turn),
+                        )
+                    } else {
+                        Footprint::Disc(user.half_extent)
+                    };
+                    if tram_sweeps.iter().any(|(id, state, sweep)| {
+                        user.owner != EntryOwner::Vehicle(*id)
+                            && sweep.blocks_body_step(*state, from, to, body)
+                    }) {
+                        tram_held = true;
+                        return false;
+                    }
+                }
                 if let Some(user) = sweep_owner {
                     let start = timing.then(std::time::Instant::now);
                     let clear = fleet.sweep_allows(user.owner, from, to, user.half_extent);
@@ -2224,11 +2418,11 @@ fn update_itineraries<const DRIVEWAYS: bool>(
             },
             record,
             admission.as_mut(),
-            sweep_owner.is_some(),
+            sweep_owner.is_some() || tram_user.is_some(),
             move_on,
             driveway,
         );
-        if DRIVEWAYS && driveway_held {
+        if tram_held || (DRIVEWAYS && driveway_held) {
             return (Some(HoldReason::Conflict), None, None);
         }
         admission.map_or((None, None, None), |guard| {
@@ -2243,12 +2437,18 @@ fn update_itineraries<const DRIVEWAYS: bool>(
         let outside = human.location == Location::Outside;
         let has_route_step = human.router.has_route_step();
         let position = human.trans.pos;
+        if outside && human.collider.is_none() && needs_tram_egress(position) {
+            human.speed.0 = 0.0;
+            return;
+        }
         let mut checked = checked_clear.contains(&id);
         if outside
             && human.collider.is_some()
             && human.it.needs_clearance_check(tick, has_route_step)
             && !checked
-            && (human.it.is_pedestrian_egress() || needs_local_recovery(map, position))
+            && (human.it.is_pedestrian_egress()
+                || needs_local_recovery(map, position)
+                || needs_tram_egress(position))
         {
             human.speed.0 = 0.0;
             if remaining_egress_checks == 0 {
@@ -2283,7 +2483,8 @@ fn update_itineraries<const DRIVEWAYS: bool>(
                 // final pose before releasing an obstruction at a ruled junction.
                 if !clearing
                     && (!checked || position != human.trans.pos)
-                    && needs_local_recovery(map, human.trans.pos)
+                    && (needs_local_recovery(map, human.trans.pos)
+                        || needs_tram_egress(human.trans.pos))
                 {
                     human.speed.0 = 0.0;
                     if remaining_egress_checks == 0 {
@@ -2299,7 +2500,7 @@ fn update_itineraries<const DRIVEWAYS: bool>(
                 human.collider = None;
                 human.speed.0 = 0.0;
             }
-            (Some(_), None) => {
+            (Some(_), None) if !needs_tram_egress(human.trans.pos) => {
                 let pos = human.trans.pos;
                 let mut grid = resources.write::<TransportGrid>();
                 let collider = put_pedestrian_in_transport_grid(&mut grid, pos);
@@ -2309,6 +2510,7 @@ fn update_itineraries<const DRIVEWAYS: bool>(
             _ => {}
         }
     });
+    let grid = (!tram_sweeps.is_empty()).then(|| resources.read::<TransportGrid>());
     for (id, vehicle) in world.vehicles.iter_mut() {
         if vehicle.it.is_inert() {
             if let Some(index) = &mut observed {
@@ -2320,8 +2522,7 @@ fn update_itineraries<const DRIVEWAYS: bool>(
             VehicleKind::Car => RoadUserKind::Car,
             VehicleKind::Truck => RoadUserKind::Truck,
             VehicleKind::Bus => RoadUserKind::Bus,
-            // TRAM-AUDIT: tram movement and throughput need the tram route and grant.
-            VehicleKind::Tram => continue,
+            VehicleKind::Tram => RoadUserKind::Tram,
         };
         let before = observing.then(|| vehicle.it.get_travers().copied()).flatten();
         let (held, discharged, observed_hold) = update(
@@ -2331,7 +2532,13 @@ fn update_itineraries<const DRIVEWAYS: bool>(
             Some(kind),
             Some(MovingOwner {
                 owner: EntryOwner::Vehicle(id),
-                half_extent: vehicle.vehicle.kind.width() * 0.5,
+                half_extent: grid
+                    .as_ref()
+                    .and_then(|grid| vehicle.collider.and_then(|handle| grid.get(handle.0)))
+                    .map_or_else(
+                        || vehicle.vehicle.kind.body_length() * 0.5,
+                        |(_, state)| state.radius,
+                    ),
             }),
         );
         if held.is_some() {
@@ -2356,6 +2563,7 @@ fn update_itineraries<const DRIVEWAYS: bool>(
         }
     }
 
+    drop(grid);
     let reservations = resources.read::<TrainReservations>();
     if timing {
         resources.write::<FireWorkTiming>().movement += sweep_elapsed;
@@ -2378,7 +2586,7 @@ fn update_itineraries<const DRIVEWAYS: bool>(
                 None::<fn(RoadID, PathKind)>,
                 None,
                 false,
-                Some(|traversal: Option<&Traversable>, from, to| {
+                Some(|traversal: Option<&Traversable>, from: Vec3, to: Vec3| {
                     let traversal = *traversal.expect("train movement guard requires a traversal");
                     let Some(track) = traversal.raw_points(map) else {
                         return false;
