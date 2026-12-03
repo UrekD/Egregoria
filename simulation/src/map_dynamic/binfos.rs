@@ -6,9 +6,9 @@ use common::saveload::{Bincode, Encoder, WireReader};
 use geom::Vec2;
 use ordered_float::OrderedFloat;
 use prototypes::{FreightStationPrototypeID, GoodsCompanyID};
-use serde::{Deserialize, Serialize};
+use serde::{ser::SerializeSeq, Deserialize, Serialize};
 use slotmapd::SecondaryMap;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::io;
 use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::sync::LazyLock;
@@ -35,7 +35,9 @@ pub struct BuildingInfos {
     #[serde(skip)]
     home_index_progress: HomeIndexProgress,
     #[serde(skip)]
-    home_changes: BTreeSet<BuildingID>,
+    home_changes: HomeChanges,
+    #[serde(skip)]
+    home_door_cells: SecondaryMap<BuildingID, HomeCell>,
     #[serde(skip)]
     home_change_cursor: Option<BuildingID>,
     #[cfg(test)]
@@ -105,6 +107,89 @@ pub(crate) fn has_home_cell_near<T>(cells: &BTreeMap<HomeCell, T>, pos: Vec2) ->
     let max_y = y.saturating_add(PLACEMENT_RING_MAX);
     (x.saturating_sub(PLACEMENT_RING_MAX)..=x.saturating_add(PLACEMENT_RING_MAX))
         .any(|x| cells.range((x, min_y)..=(x, max_y)).next().is_some())
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct HomeChanges {
+    // ID order controls refresh order. General refreshes can also have no
+    // residential cell, for example when a building has been removed.
+    by_home: BTreeMap<BuildingID, Option<HomeCell>>,
+    by_cell: HashMap<HomeCell, usize>,
+}
+
+impl HomeChanges {
+    pub(crate) fn insert(&mut self, home: BuildingID, cell: Option<HomeCell>) {
+        let previous = self.by_home.insert(home, cell).flatten();
+        if previous == cell {
+            return;
+        }
+        if let Some(previous) = previous {
+            self.remove_cell(previous);
+        }
+        if let Some(cell) = cell {
+            *self.by_cell.entry(cell).or_default() += 1;
+        }
+    }
+
+    pub(crate) fn remove(&mut self, home: &BuildingID) {
+        if let Some(cell) = self.by_home.remove(home).flatten() {
+            self.remove_cell(cell);
+        }
+    }
+
+    fn remove_cell(&mut self, cell: HomeCell) {
+        let count = self.by_cell.get_mut(&cell).expect("pending home cell");
+        *count -= 1;
+        if *count == 0 {
+            self.by_cell.remove(&cell);
+        }
+    }
+
+    fn contains(&self, home: &BuildingID) -> bool {
+        self.by_home.contains_key(home)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.by_home.is_empty()
+    }
+
+    fn from_saved(ids: BTreeSet<BuildingID>, map: &Map) -> Self {
+        let mut changes = Self::default();
+        for id in ids {
+            let cell = map
+                .get(id)
+                .filter(|building| building.has_residential_use())
+                .map(|building| home_search_cell(building.door_pos.xy()));
+            changes.insert(id, cell);
+        }
+        changes
+    }
+
+    // At most 289 cell lookups, with no building visits or iteration over
+    // queued homes. Expiry attempts have their own per-update limit.
+    fn has_near(&self, pos: Vec2) -> bool {
+        if self.by_cell.is_empty() || !pos.is_finite() {
+            return false;
+        }
+        let (x, y) = home_search_cell(pos);
+        PLACEMENT_CELLS.iter().any(|&(dx, dy)| {
+            x.checked_add(dx)
+                .zip(y.checked_add(dy))
+                .is_some_and(|cell| self.by_cell.contains_key(&cell))
+        })
+    }
+}
+
+impl Serialize for HomeChanges {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // Keep the existing ordered ID set on the wire and rebuild the cells
+        // from the loaded buildings.
+        let mut ids = serializer.serialize_seq(Some(self.by_home.len()))?;
+        for id in self.by_home.keys() {
+            ids.serialize_element(id)?;
+        }
+        ids.end()
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -262,6 +347,7 @@ impl BuildingInfos {
         let info = self.assignment.remove(building)?;
         self.business_addresses.remove(&building);
         self.spatial_homes.remove(building);
+        self.home_door_cells.remove(building);
         self.mark_vacancy_changed(building);
         if let Some(owner) = info.owner {
             if self.owners.get(&owner) == Some(&building) {
@@ -387,10 +473,16 @@ impl BuildingInfos {
         self.mark_vacancy_changed(building);
     }
 
+    pub(crate) fn register_home(&mut self, building: BuildingID, door: Vec2) {
+        self.home_door_cells.insert(building, home_search_cell(door));
+        self.mark_vacancy_changed(building);
+    }
+
     pub(crate) fn mark_vacancy_changed(&mut self, building: BuildingID) {
         self.vacancy_changes.insert(building);
         if self.home_index_progress != HomeIndexProgress::New {
-            self.home_changes.insert(building);
+            self.home_changes
+                .insert(building, self.home_door_cells.get(building).copied());
         }
     }
 
@@ -462,12 +554,19 @@ impl BuildingInfos {
             let disconnected = map.disconnected_homes.as_mut().unwrap();
             let next_change = |after| {
                 self.home_changes
+                    .by_home
                     .range((after, Unbounded))
                     .next()
+                    .map(|(&id, _)| id)
                     .into_iter()
-                    .chain(disconnected.range((after, Unbounded)).next())
+                    .chain(
+                        disconnected
+                            .by_home
+                            .range((after, Unbounded))
+                            .next()
+                            .map(|(&id, _)| id),
+                    )
                     .min()
-                    .copied()
             };
             // Resume after the last refresh so repeated low-ID edits cannot
             // keep a pending home at the end of the queue indefinitely.
@@ -495,15 +594,13 @@ impl BuildingInfos {
             self.vacancy_refresh_inspections += 1;
         }
         self.spatial_homes.remove(id);
-        if let Some(pos) = self.vacant_home_position(map, residences, id) {
-            self.spatial_homes.insert(id, pos);
-        }
+        self.index_spatial_home(map, residences, id, true);
     }
 
     /// Save only the pending work. A ready index with empty queues uses the
     /// original checkpoint layout.
     pub(crate) fn save_vacant_home_work(&self, map: &Map, output: &mut SlotBuffer) -> io::Result<()> {
-        let empty = BTreeSet::new();
+        let empty = HomeChanges::default();
         let disconnected = map.disconnected_homes.as_ref().unwrap_or(&empty);
         let pending = !self.home_changes.is_empty() || !disconnected.is_empty();
         if !self.home_search_initialized() || pending {
@@ -517,7 +614,9 @@ impl BuildingInfos {
             // current cells so reload visits the same candidates at the same cost.
             let pending_cells: BTreeMap<_, _> = self
                 .home_changes
-                .union(disconnected)
+                .by_home
+                .keys()
+                .chain(disconnected.by_home.keys())
                 .filter_map(|id| self.spatial_homes.home_cells.get(id).map(|cell| (*id, *cell)))
                 .collect();
             Bincode::encode_writer(&(self.home_change_cursor, pending_cells), output)?;
@@ -532,7 +631,7 @@ impl BuildingInfos {
     ) -> io::Result<()> {
         if reader.remaining() == 0 {
             self.home_index_progress = HomeIndexProgress::Ready;
-            map.disconnected_homes = Some(BTreeSet::new());
+            map.disconnected_homes = Some(HomeChanges::default());
         } else {
             let progress = match reader.enum_tag(3)? {
                 0 => HomeIndexProgress::New,
@@ -585,10 +684,16 @@ impl BuildingInfos {
                 }
             }
             self.home_index_progress = progress;
-            self.home_changes = home_changes;
+            self.home_changes = HomeChanges::from_saved(home_changes, map);
+            self.home_door_cells.extend(
+                self.home_changes
+                    .by_home
+                    .iter()
+                    .filter_map(|(&id, &cell)| cell.map(|cell| (id, cell))),
+            );
             // An activated city can be saved before its first maintenance pass.
             if progress != HomeIndexProgress::New || !disconnected.is_empty() {
-                map.disconnected_homes = Some(disconnected);
+                map.disconnected_homes = Some(HomeChanges::from_saved(disconnected, map));
             }
         }
         Ok(())
@@ -603,17 +708,30 @@ impl BuildingInfos {
             HomeIndexProgress::Ready => Unbounded,
         };
         for (&id, _) in residences.by_building.range((Unbounded, last)) {
-            if self.home_changes.contains(&id)
+            let pending = self.home_changes.contains(&id)
                 || map
                     .disconnected_homes
                     .as_ref()
-                    .is_some_and(|homes| homes.contains(&id))
-            {
-                continue;
-            }
-            if let Some(pos) = self.vacant_home_position(map, residences, id) {
-                self.spatial_homes.insert(id, pos);
-            }
+                    .is_some_and(|homes| homes.contains(&id));
+            self.index_spatial_home(map, residences, id, !pending);
+        }
+    }
+
+    fn index_spatial_home(
+        &mut self,
+        map: &Map,
+        residences: &Residences,
+        id: BuildingID,
+        refresh_vacancy: bool,
+    ) {
+        let Some(building) = map.get(id).filter(|building| building.has_residential_use()) else {
+            self.home_door_cells.remove(id);
+            return;
+        };
+        let pos = building.door_pos.xy();
+        self.home_door_cells.insert(id, home_search_cell(pos));
+        if refresh_vacancy && self.is_vacant_home(building, residences) {
+            self.spatial_homes.insert(id, pos);
         }
     }
 
@@ -624,8 +742,15 @@ impl BuildingInfos {
         id: BuildingID,
     ) -> Option<Vec2> {
         let building = map.get(id)?;
-        (home_is_open(building, residences) && has_home_vacancy(building, self.get(id)?, residences))
+        self.is_vacant_home(building, residences)
             .then(|| building.door_pos.xy())
+    }
+
+    fn is_vacant_home(&self, building: &Building, residences: &Residences) -> bool {
+        home_is_open(building, residences)
+            && self
+                .get(building.id)
+                .is_some_and(|info| has_home_vacancy(building, info, residences))
     }
 
     /// Each lookup covers a column of indexed cells. An absence check also
@@ -635,19 +760,11 @@ impl BuildingInfos {
     }
 
     pub(crate) fn has_pending_home_near(&self, map: &Map, pos: Vec2) -> bool {
-        if !pos.is_finite() {
-            return false;
-        }
-        let (x, y) = home_search_cell(pos);
-        self.home_changes
-            .iter()
-            .chain(map.disconnected_homes.iter().flatten())
-            .filter_map(|&id| map.get(id))
-            .filter(|building| building.has_residential_use())
-            .any(|building| {
-                let (home_x, home_y) = home_search_cell(building.door_pos.xy());
-                x.abs_diff(home_x).max(y.abs_diff(home_y)) <= PLACEMENT_RING_MAX as u32
-            })
+        self.home_changes.has_near(pos)
+            || map
+                .disconnected_homes
+                .as_ref()
+                .is_some_and(|homes| homes.has_near(pos))
     }
 
     /// Rank eligible homes in the inspected part of the bounded ring, with ID
@@ -807,7 +924,7 @@ mod placement_tests {
             .disconnected_homes
             .as_mut()
             .unwrap()
-            .insert(missing);
+            .insert(missing, None);
         let result = roundtrip_vacancy_slot(&ctx.g, "p10-missing-frontage-home");
         assert!(
             matches!(result, Err(SaveLoadError::Corrupt { reason, .. })
@@ -833,7 +950,7 @@ mod placement_tests {
             .disconnected_homes
             .as_mut()
             .unwrap()
-            .insert(home);
+            .insert(home, Some(cell));
         let result = roundtrip_vacancy_slot(&ctx.g, "p10-misplaced-pending-cell");
         assert!(
             matches!(result, Err(SaveLoadError::Corrupt { reason, .. })
@@ -843,17 +960,59 @@ mod placement_tests {
     }
 
     #[test]
-    fn p10_followup2_slot_roundtrips_home_closed_while_frontage_is_pending() {
-        let (mut ctx, home) = vacancy_slot_city();
-        let road = ctx.g.map().get(home).unwrap().connected_road.unwrap();
-        ctx.g.map_mut().remove_road(road).unwrap();
-        assert!(ctx.g.map().disconnected_homes.as_ref().unwrap().contains(&home));
-        ruin_site(&mut ctx.g, home, SiteRemnantCause::Decline).unwrap();
+    fn p10_followup3_slot_roundtrips_home_removed_while_frontage_is_pending() {
+        for demolish in [false, true] {
+            let (mut ctx, home) = vacancy_slot_city();
+            let (road, door) = {
+                let map = ctx.g.map();
+                let building = map.get(home).unwrap();
+                (building.connected_road.unwrap(), building.door_pos.xy())
+            };
+            ctx.g.map_mut().remove_road(road).unwrap();
+            ctx.g.write::<BuildingInfos>().mark_vacancy_changed(home);
+            {
+                let infos = ctx.g.read::<BuildingInfos>();
+                assert!(infos.has_pending_home_near(&ctx.g.map(), door));
+                assert!(infos.spatial_homes.home_cells.contains_key(&home));
+            }
+            if demolish {
+                assert!(crate::souls::lifecycle::remove_site(&mut ctx.g, home));
+            } else {
+                ruin_site(&mut ctx.g, home, SiteRemnantCause::Decline).unwrap();
+            }
+            {
+                let infos = ctx.g.read::<BuildingInfos>();
+                assert!(!infos.has_pending_home_near(&ctx.g.map(), door));
+                assert!(!infos.spatial_homes.home_cells.contains_key(&home));
+            }
 
-        let mut resumed = roundtrip_vacancy_slot(&ctx.g, "p10-closed-frontage-home").unwrap();
+            let mut resumed = roundtrip_vacancy_slot(&ctx.g, "p10-closed-frontage-home").unwrap();
+            assert_eq!(resumed.hashes(), ctx.g.hashes());
+            demography_update(&mut ctx.g);
+            demography_update(&mut resumed);
+            assert_eq!(resumed.hashes(), ctx.g.hashes());
+        }
+    }
+
+    #[test]
+    fn p10_followup3_new_home_indexes_pending_door_before_refresh() {
+        let (mut ctx, _) = vacancy_slot_city();
+        let home = ctx.build_house_near(vec2(300.0, 130.0));
+        let door = ctx.g.map().get(home).unwrap().door_pos.xy();
+        let mut resumed = roundtrip_vacancy_slot(&ctx.g, "p10-new-home-pending").unwrap();
         assert_eq!(resumed.hashes(), ctx.g.hashes());
-        demography_update(&mut ctx.g);
-        demography_update(&mut resumed);
+
+        for sim in [&mut ctx.g, &mut resumed] {
+            {
+                let infos = sim.read::<BuildingInfos>();
+                assert!(infos.has_pending_home_near(&sim.map(), door));
+                assert!(!infos.spatial_homes.home_cells.contains_key(&home));
+            }
+            demography_update(sim);
+            let infos = sim.read::<BuildingInfos>();
+            assert!(!infos.has_pending_home_near(&sim.map(), door));
+            assert!(infos.spatial_homes.home_cells.contains_key(&home));
+        }
         assert_eq!(resumed.hashes(), ctx.g.hashes());
     }
 

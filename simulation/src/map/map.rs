@@ -14,6 +14,7 @@ use crate::map::{
     SpatialMapObject, TerraformKind, TerrainChunkID, UpdateType, WaterEditError, Zone, ZoneCell,
     MAX_DECK_TILE_TESTS, ROAD_Z_OFFSET,
 };
+use crate::map_dynamic::{home_search_cell, HomeChanges};
 use geom::OBB;
 use geom::{Intersect, PolyLine3, Shape, Vec2, Vec3, AABB};
 use ordered_float::OrderedFloat;
@@ -211,7 +212,7 @@ pub struct Map {
     pub(crate) walking_topology_generation: u64,
     // Enabled by the residential vacancy index when it starts scanning. Splits
     // and merges keep their buildings connected, so only removals queue changes.
-    pub(crate) disconnected_homes: Option<BTreeSet<BuildingID>>,
+    pub(crate) disconnected_homes: Option<HomeChanges>,
     pub(crate) driving_policy_generation: u64,
     pub(super) junction_policy_revision: u64,
     pub(super) roundabouts: BTreeSet<IntersectionID>,
@@ -2897,7 +2898,7 @@ impl Map {
             building.connected_road = None;
             if let Some(disconnected) = &mut self.disconnected_homes {
                 if building.has_residential_use() {
-                    disconnected.insert(building_id);
+                    disconnected.insert(building_id, Some(home_search_cell(building.door_pos.xy())));
                 }
             }
             self.water_services
@@ -4368,8 +4369,22 @@ impl MapObj for IntersectionID {
 impl MapObj for BuildingID {
     type Obj = Building;
     fn get(self, map: &Map) -> Option<&Building> {
+        #[cfg(test)]
+        BUILDING_LOOKUPS.with(|count| count.set(count.get() + 1));
         map.buildings.get(self)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static BUILDING_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn count_building_lookups(run: impl FnOnce()) -> usize {
+    BUILDING_LOOKUPS.set(0);
+    run();
+    BUILDING_LOOKUPS.get()
 }
 
 impl MapObj for LotID {

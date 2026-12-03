@@ -872,14 +872,15 @@ impl Simulation {
             parking,
         } = plan;
         let building = self.map_mut().commit_prepared_growable(placement)?;
-        let mixed = self
-            .map()
-            .get(building)
-            .is_some_and(|site| site.is_mixed_use());
         {
+            let map = self.map();
+            let site = map.get(building).expect("placed growable");
             let mut infos = self.write::<BuildingInfos>();
             infos.insert(building);
-            if mixed {
+            if home.is_some() {
+                infos.register_home(building, site.door_pos.xy());
+            }
+            if site.is_mixed_use() {
                 infos.mark_business_address(building);
             }
         }
