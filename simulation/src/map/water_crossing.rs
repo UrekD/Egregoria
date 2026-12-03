@@ -534,10 +534,14 @@ impl Map {
         let directions = [profile.first_dir(), profile.last_dir().map(|dir| -dir)]
             .map(|dir| dir.and_then(|dir| dir.xy().try_normalize()));
         let mut station = 0.0;
-        let mut runs = BTreeMap::<RoadID, TrackOverlapRun>::new();
+        let mut run: Option<TrackOverlapInterval> = None;
         let mut intervals = Vec::new();
         for span in construction_spans(profile) {
             let span_length = span.vec().xy().mag();
+            if span_length == 0.0 {
+                continue;
+            }
+            let direction = span.vec().xy() / span_length;
             let bounds = AABB::new_ll_ur(
                 span.src.xy().min(span.dst.xy()),
                 span.src.xy().max(span.dst.xy()),
@@ -554,45 +558,48 @@ impl Map {
                 if is_track(road, remaining)? {
                     spend_water_work(remaining, road.points().len())?;
                     let clearance = half_width + road.width * 0.5;
-                    let run = runs.entry(id).or_insert_with(|| TrackOverlapRun {
-                        start: 0.0,
-                        end: f32::NEG_INFINITY,
-                        junction_trim: std::array::from_fn(|i| {
-                            rail_junction_trim(road, ends[i], directions[i], clearance, length)
-                        }),
+                    let [trim_start, trim_end] = std::array::from_fn(|i| {
+                        rail_junction_trim(road, ends[i], directions[i], clearance, length)
                     });
-                    intervals.clear();
                     intervals.extend(road.points().segments().filter_map(|other| {
-                        let (lo, hi) = track_overlap_interval(span, other, clearance)?;
-                        let start = (station + lo * span_length).max(run.junction_trim[0]);
-                        let end = (station + hi * span_length).min(length - run.junction_trim[1]);
-                        (start < end).then_some((start, end))
+                        let (lo, hi, shallow) =
+                            track_overlap_interval(span, other, clearance, direction)?;
+                        let start = (station + lo * span_length).max(trim_start);
+                        let end = (station + hi * span_length).min(length - trim_end);
+                        (start < end).then_some(TrackOverlapInterval {
+                            start,
+                            end,
+                            clearance,
+                            shallow,
+                        })
                     }));
-                    // Visit clips in candidate order, including when a road bends back
-                    // toward this span or its stored direction is reversed.
-                    if intervals.len() > 1 {
-                        spend_water_work(
-                            remaining,
-                            intervals.len() * intervals.len().ilog2() as usize,
-                        )?;
-                        intervals.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-                    }
-                    // A crossing traverses a strip of width 2c (c = sum of half widths).
-                    // At 30 degrees it travels 2c / sin(30 degrees) = 4c inside the
-                    // strip. Steeper crossings use less of it.
-                    let crossing_run = 4.0 * clearance + TRACK_OVERLAP_EPSILON;
-                    for &(start, end) in &intervals {
-                        if start > run.end + TRACK_OVERLAP_EPSILON {
-                            run.start = start;
-                        }
-                        run.end = run.end.max(end);
-                        if run.end - run.start > crossing_run {
-                            return Err(ConnectionError::RoadOverlap);
-                        }
-                    }
                 }
             }
+            // Merge all clips in candidate order. Carry the run across span and
+            // road boundaries so splitting an existing deck cannot reset it.
+            if intervals.len() > 1 {
+                spend_water_work(
+                    remaining,
+                    intervals.len() * intervals.len().ilog2() as usize,
+                )?;
+                intervals.sort_unstable_by(|a, b| a.start.total_cmp(&b.start));
+            }
+            for interval in intervals.drain(..) {
+                if let Some(active) = &mut run {
+                    if interval.start <= active.end + TRACK_OVERLAP_EPSILON {
+                        active.end = active.end.max(interval.end);
+                        active.clearance = active.clearance.max(interval.clearance);
+                        active.shallow |= interval.shallow;
+                        continue;
+                    }
+                    active.check_length()?;
+                }
+                run = Some(interval);
+            }
             station += span_length;
+        }
+        if let Some(run) = run {
+            run.check_length()?;
         }
         Ok(())
     }
@@ -659,10 +666,28 @@ impl Map {
 // Account for rounding where neighboring clips meet or a crossing reaches the limit.
 const TRACK_OVERLAP_EPSILON: f32 = 0.02;
 
-struct TrackOverlapRun {
+struct TrackOverlapInterval {
     start: f32,
     end: f32,
-    junction_trim: [f32; 2],
+    clearance: f32,
+    shallow: bool,
+}
+
+impl TrackOverlapInterval {
+    fn check_length(&self) -> Result<(), ConnectionError> {
+        // Any angle below 30 degrees limits the whole run to the 2 cm tolerance.
+        // At 30 degrees a crossing traverses a strip of width 2c in 4c metres
+        // (2c / sin(30 degrees)). Use the widest strip in the run if widths vary.
+        let limit = if self.shallow {
+            TRACK_OVERLAP_EPSILON
+        } else {
+            4.0 * self.clearance + TRACK_OVERLAP_EPSILON
+        };
+        if self.end - self.start > limit {
+            return Err(ConnectionError::RoadOverlap);
+        }
+        Ok(())
+    }
 }
 
 fn rail_junction_trim(
@@ -694,7 +719,8 @@ fn track_overlap_interval(
     a: geom::Segment3,
     b: geom::Segment3,
     clearance: f32,
-) -> Option<(f32, f32)> {
+    direction: Vec2,
+) -> Option<(f32, f32, bool)> {
     let delta = b.vec();
     let length = delta.xy().mag();
     let axis = delta.xy().try_normalize()?;
@@ -724,6 +750,9 @@ fn track_overlap_interval(
         lo < hi
     };
     let grade = delta.z / length;
+    // The absolute sine gives the acute crossing angle in either track direction.
+    // Allow for floating-point rounding in the sampled headings at 30 degrees.
+    let shallow = axis.perp_dot(direction).abs() < 0.5 - 8.0 * f32::EPSILON;
     (clip(along_first, along_last, 0.0, length)
         && clip(lateral_first, lateral_last, -clearance, clearance)
         && clip(
@@ -732,7 +761,7 @@ fn track_overlap_interval(
             -1.0,
             1.0,
         ))
-    .then_some((lo, hi))
+    .then_some((lo, hi, shallow))
 }
 
 fn is_track(road: &Road, remaining: &mut usize) -> Result<bool, ConnectionError> {
