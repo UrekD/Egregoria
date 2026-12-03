@@ -399,6 +399,7 @@ pub(crate) fn validate_journey_snapshot(sim: &crate::Simulation) -> Result<(), &
     let now = super::elapsed_ticks(&sim.resources);
     let transit = sim.read::<Transit>();
     let rail = sim.read::<super::RailTransit>();
+    let tram = sim.read::<super::TramTransit>();
     if stats
         .patterns
         .keys()
@@ -441,7 +442,15 @@ pub(crate) fn validate_journey_snapshot(sim: &crate::Simulation) -> Result<(), &
                         ServiceVehicle::Bus(id) => {
                             key.arrival.scheduled_slot.is_some()
                                 || transit.runs.get(&id).is_none_or(|run| {
-                                    plan.ride().is_none_or(|ride| ride.board.line != run.line)
+                                    let mode = transit.line_mode(&tram, &rail, run.line);
+                                    use crate::transportation::VehicleKind;
+                                    !world.vehicles.get(id).is_some_and(|vehicle| {
+                                        matches!(
+                                            (mode, vehicle.vehicle.kind),
+                                            (super::LineMode::Bus, VehicleKind::Bus)
+                                                | (super::LineMode::Tram, VehicleKind::Tram)
+                                        )
+                                    }) || plan.ride().is_none_or(|ride| ride.board.line != run.line)
                                         || key.arrival.sequence > now.0
                                 })
                         }

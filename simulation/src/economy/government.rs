@@ -1,4 +1,4 @@
-use crate::map::{LanePattern, MAX_ZONE_AREA};
+use crate::map::{LaneKind, LanePattern, MAX_ZONE_AREA};
 use crate::world_command::WorldCommand;
 use crate::{BuildingKind, Simulation};
 use geom::Vec3;
@@ -107,17 +107,23 @@ impl Government {
         Self::connection_cost_breakdown(dist, pat).map(RoadConstructionCost::total)
     }
 
-    // TRAM-AUDIT: price the extra units for tram lanes when track quotes are available.
     pub(crate) fn connection_cost_breakdown(
         dist: f32,
         pat: &LanePattern,
     ) -> Option<RoadConstructionCost> {
-        Self::lane_cost_breakdown(
-            dist,
-            pat.lanes_forward
-                .len()
-                .checked_add(pat.lanes_backward.len())?,
-        )
+        Self::lane_cost_breakdown(dist, Self::lane_cost_units(pat.lanes().map(|(kind, _, _)| kind))?)
+    }
+
+    pub(crate) fn lane_cost_units(lanes: impl Iterator<Item = LaneKind>) -> Option<usize> {
+        const TRAM_LANE_COST_FACTOR: usize = 4;
+        lanes.into_iter().try_fold(0usize, |total, kind| {
+            let weight = if kind == LaneKind::Tram {
+                TRAM_LANE_COST_FACTOR
+            } else {
+                1
+            };
+            total.checked_add(weight)
+        })
     }
 
     /// Laying `lanes` lanes along `dist` metres: a new road pays for every lane, an existing road

@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use super::{LineID, RoutingStep, StopID, Transit};
 use crate::map::{Map, PathKind, Pathfinder, RouteSearch, TraverseDirection};
 use crate::map_dynamic::transit::{
-    RailSchedule, RailTransit, TransitLine, TransitStop, GIVE_UP_TICKS, WAIT_NOT_STARTED,
+    RailSchedule, RailTransit, ServiceMode, TramTransit, TransitLine, TransitStop, GIVE_UP_TICKS,
+    WAIT_NOT_STARTED,
 };
 use crate::map_dynamic::{BusRun, Itinerary, ItineraryTarget};
 use crate::transportation::Location;
@@ -24,7 +25,6 @@ const ROUTE_CANDIDATES_PER_SLICE: usize = 64;
 const MAX_CACHED_TRANSFERS: usize = 1_024;
 const STOP_ACCESS_RADIUS: f32 = 600.0;
 const CAR_SPEED: f64 = 10.0;
-const BUS_SPEED: f64 = 8.0;
 const PARKING_SECONDS: f64 = 120.0;
 const VALUE_OF_TIME_PER_GAME_HOUR: Money = Money::new_bucks(20);
 // Allow the pedestrian to accelerate and the router to enter the queue.
@@ -448,6 +448,18 @@ impl<'a> TransitPaths<'a> {
         now: Tick,
         headway: impl Fn(&Transit, LineID) -> Option<u64>,
     ) -> Self {
+        Self::with_modes(transit, rail, None, now, |transit, id, _| {
+            headway(transit, id)
+        })
+    }
+
+    pub(super) fn with_modes(
+        transit: &'a Transit,
+        rail: Option<&RailTransit>,
+        tram: Option<&TramTransit>,
+        now: Tick,
+        headway: impl Fn(&Transit, LineID, ServiceMode) -> Option<u64>,
+    ) -> Self {
         let mut paths = Self {
             transit,
             lines: BTreeMap::new(),
@@ -466,6 +478,11 @@ impl<'a> TransitPaths<'a> {
                 continue;
             }
             let rail_line = rail.and_then(|rail| rail.lines.get(&id).map(|line| (rail, line)));
+            let mode = tram.map_or(ServiceMode::Bus, |tram| {
+                line.stops
+                    .first()
+                    .map_or(ServiceMode::Bus, |&stop| tram.road_stop_mode(stop))
+            });
             let headway = if let Some((rail, config)) = rail_line {
                 if rail.topology_dirty || line.target_vehicles == 0 || config.is_retiring() {
                     continue;
@@ -477,7 +494,7 @@ impl<'a> TransitPaths<'a> {
                     .headway_ticks
                     .max(cycle.div_ceil(u64::from(line.target_vehicles)))
             } else {
-                let Some(headway) = headway(transit, id) else {
+                let Some(headway) = headway(transit, id, mode) else {
                     continue;
                 };
                 headway
@@ -513,8 +530,7 @@ impl<'a> TransitPaths<'a> {
                     Some(departures),
                 )
             } else {
-                // TRAM-AUDIT: Select tram leg times and departure forecasts by line mode.
-                match transit.directed_leg_times(id) {
+                match transit.directed_leg_times_for(id, mode) {
                     Some((times, dwell)) => {
                         let active_runs = runs
                             .get(&id)
@@ -537,10 +553,17 @@ impl<'a> TransitPaths<'a> {
                             .iter()
                             .zip(stops.iter().cycle().skip(1))
                             .map(|(from, to)| {
-                                travel_ticks(from.berth.distance(to.berth), BUS_SPEED)
+                                travel_ticks(
+                                    from.berth.distance(to.berth),
+                                    f64::from(mode.estimate_speed()),
+                                )
                             })
                             .collect(),
-                        0,
+                        if mode == ServiceMode::Tram {
+                            mode.spec().dwell_ticks
+                        } else {
+                            0
+                        },
                         None,
                     ),
                 }
