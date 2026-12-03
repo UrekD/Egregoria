@@ -171,6 +171,11 @@ impl JunctionAdmission {
             .retain(|_, clock| clock.crossing.turn.parent != junction);
     }
 
+    pub(crate) fn discard_removed_crossings(&mut self, map: &Map) {
+        self.crossings.retain(|_, crossing| map.allows_turn(crossing.turn));
+        self.waiting.retain(|_, clock| map.allows_turn(clock.crossing.turn));
+    }
+
     pub(crate) fn crossing_junction(&self, junction: IntersectionID) -> bool {
         self.crossings
             .values()

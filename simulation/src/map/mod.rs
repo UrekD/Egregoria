@@ -232,6 +232,7 @@ mod pathpark {
     pub(crate) struct WalkingConnection {
         pub(crate) road: RoadID,
         pub(crate) junctions: Vec<IntersectionID>,
+        pub(crate) split_lanes: BTreeMap<LaneID, (PolyLine3, [LaneID; 2])>,
     }
 
     /// The roads a footpath crosses, in the order it meets them, and the footpath cut into the
@@ -399,17 +400,8 @@ mod pathpark {
                         .sum::<f32>()
                         + points[start].distance(center);
                     let station = (station * 100.0).round() as u32;
-                    if road.is_walking_path() {
-                        self.pick_path_road(id, station).or_else(|| {
-                            let joint = if center.distance2(points.first())
-                                < center.distance2(points.last())
-                            {
-                                road.src
-                            } else {
-                                road.dst
-                            };
-                            self.pick_path_end(id, joint)
-                        })
+                    let attachment = if road.is_walking_path() {
+                        self.pick_path_road(id, station)
                     } else if road.allows_motor_access() {
                         let side = if forward.perpendicular().dot(pointer.xy() - center.xy()) > 0.0
                         {
@@ -420,7 +412,21 @@ mod pathpark {
                         self.pick_path_sidewalk(id, side, station)
                     } else {
                         None
-                    }
+                    };
+                    attachment.or_else(|| {
+                        // The deck picker can report the road even over its end cap.
+                        let offset = station as f32 * 0.01;
+                        let (joint, distance) = if offset <= road.length() * 0.5 {
+                            (road.src, offset)
+                        } else {
+                            (road.dst, road.length() - offset)
+                        };
+                        if distance > road.interface_from(joint) + road.width.max(3.0) {
+                            return None;
+                        }
+                        self.pick_path_end(id, joint)
+                            .or_else(|| self.pick_path_junction(joint))
+                    })
                 }
                 ProjectKind::Intersection(joint) => {
                     let id = self.get(joint)?.roads.first().copied()?;
@@ -431,8 +437,7 @@ mod pathpark {
             }
         }
 
-        /// A junction of carriageways a footpath may end at: an ordinary one, with a sidewalk
-        /// around it and no movement rules, ring or rail to disturb.
+        /// A junction or road end with sidewalks and no movement rules, ring or rail to disturb.
         pub fn pick_path_junction(&self, joint: IntersectionID) -> Option<PathEndpoint> {
             let junction = self.get(joint)?;
             let motor = junction
@@ -440,7 +445,7 @@ mod pathpark {
                 .iter()
                 .filter(|&&id| !self.roads()[id].is_walking_path())
                 .count();
-            if motor < 2
+            if motor == 0
                 || junction.roads.len() > 8
                 || junction.is_roundabout()
                 || junction.has_rail_arm(self.roads())
@@ -566,7 +571,6 @@ mod pathpark {
             from: PathEndpoint,
             to: PathEndpoint,
             control: Option<[i32; 2]>,
-            admission: &crate::transportation::junction_admission::JunctionAdmission,
             work: &mut WaterTopologyWork,
         ) -> Result<PreparedWalkingPath, ConnectionError> {
             for id in [from, to].into_iter().filter_map(PathEndpoint::road) {
@@ -575,8 +579,7 @@ mod pathpark {
                     .points()
                     .len()
                     .saturating_add(road.interfaced_points().len())
-                    .saturating_add(road.n_lanes())
-                    .saturating_add(admission.crossing_count() * 2);
+                    .saturating_add(road.n_lanes());
                 super::spend_water_work(&mut work.remaining, work_units)?;
             }
             let sides = [from, to].map(|endpoint| match endpoint {
@@ -600,17 +603,9 @@ mod pathpark {
                 .chain(mids.iter().copied())
                 .chain(std::iter::once(to))
             {
-                if let ProjectKind::Intersection(joint) = endpoint.kind {
-                    if admission.crossing_junction(joint) {
-                        return Err(ConnectionError::Stale);
-                    }
-                }
                 if let ProjectKind::Road(id) = endpoint.kind {
                     let road = &self.roads()[id];
                     for (child, joint) in [road.src, road.dst].into_iter().enumerate() {
-                        if admission.crossing_junction(joint) {
-                            return Err(ConnectionError::Stale);
-                        }
                         if let Some(existing) = self.junction_rules(joint) {
                             rules.push(SplitRules {
                                 road: road.id,
@@ -983,6 +978,22 @@ mod pathpark {
             &mut self,
             path: PreparedWalkingPath,
         ) -> Result<WalkingConnection, ConnectionError> {
+            let mut original_lanes: BTreeMap<_, Vec<_>> = path
+                .affected_projects()
+                .filter_map(|kind| match kind {
+                    ProjectKind::Road(id) => Some(id),
+                    _ => None,
+                })
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .map(|id| {
+                    let lanes = self.roads()[id]
+                        .lanes_iter()
+                        .map(|(lane, _)| (lane, self.lanes()[lane].points.clone()))
+                        .collect();
+                    (id, lanes)
+                })
+                .collect();
             let PreparedWalkingPath { legs, mids, rules } = path;
             let pattern = SmallRoadPreset::WalkingPath.lane_pattern();
             let mut approaches = Vec::new();
@@ -1091,9 +1102,19 @@ mod pathpark {
                 self.install_junction_rules(joint, rules);
             }
             self.check_invariants();
+            let mut split_lanes = BTreeMap::new();
+            for split in splits {
+                let [left, right] = split.roads.map(|id| &self.roads()[id]);
+                let children = left.lanes_iter().zip(right.lanes_iter());
+                let previous = original_lanes.remove(&split.original).expect("prepared split lanes");
+                for ((lane, points), ((left, _), (right, _))) in previous.into_iter().zip(children) {
+                    split_lanes.insert(lane, (points, [left, right]));
+                }
+            }
             Ok(WalkingConnection {
                 road: roads[0],
                 junctions: junctions.into_iter().collect(),
+                split_lanes,
             })
         }
     }
@@ -1103,20 +1124,6 @@ mod pathpark {
             self.legs
                 .iter()
                 .flat_map(|leg| [leg.from.kind, leg.to.kind])
-        }
-
-        pub(crate) fn split_roads(&self) -> impl Iterator<Item = RoadID> {
-            let roads: Vec<_> = self
-                .affected_projects()
-                .filter_map(|kind| {
-                    if let ProjectKind::Road(road) = kind {
-                        Some(road)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            roads.into_iter()
         }
 
         /// The roads the path can split or retrim.
