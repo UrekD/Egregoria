@@ -1123,6 +1123,153 @@ mod tests {
     }
 
     #[test]
+    fn p9b_1d_loaded_full_depot_alerts_on_rejected_import() {
+        assert_loaded_depot_alert_on_map_edit(false);
+    }
+
+    #[test]
+    fn p9b_1d_loaded_full_depot_alerts_on_accepted_detached_map_edit() {
+        assert_loaded_depot_alert_on_map_edit(true);
+    }
+
+    fn assert_loaded_depot_alert_on_map_edit(accepted: bool) {
+        let (sim, depot, _) = full_depot_before_timeout();
+        let snapshot = sim
+            .encode_slot(common::saveload::SnapshotRevision::new(1))
+            .unwrap()
+            .into_snapshot_bytes();
+        let loaded = Simulation::load_compressed_snapshot(&snapshot, usize::MAX).unwrap();
+        let deadline = Tick(elapsed_tick(&loaded).0 + 1);
+        let mut sampler = NotificationSampler::default();
+        sampler.track_garbage(&loaded);
+        sampler.observe(&loaded);
+        assert!(garbage_notices(&mut sampler).is_empty());
+
+        import_on_timeout(loaded, depot, &mut sampler, accepted);
+
+        let notices = garbage_notices(&mut sampler);
+        assert_eq!(notices.len(), 1, "the import tick must report one timeout");
+        assert_eq!(notices[0].tick, deadline);
+        assert_eq!(notices[0].target, AlertTarget::Building(depot));
+        assert!(notices[0].text.contains("ran out of time"));
+    }
+
+    #[test]
+    fn p9b_1d_import_preserves_undelivered_depot_events() {
+        let (sim, depot, mut sampler) = full_depot_before_timeout();
+        import_on_timeout(sim, depot, &mut sampler, false);
+
+        let notices = garbage_notices(&mut sampler);
+        assert_eq!(
+            notices.len(),
+            1,
+            "queued onset must precede the import timeout"
+        );
+        assert_eq!(notices[0].target, AlertTarget::Building(depot));
+        assert!(notices[0].text.contains("has no room"));
+    }
+
+    #[test]
+    fn p9b_1d_import_does_not_repeat_a_delivered_depot_alert() {
+        let (sim, depot, mut sampler) = full_depot_before_timeout();
+        sampler.observe(&sim);
+        assert_eq!(garbage_notices(&mut sampler).len(), 1);
+
+        import_on_timeout(sim, depot, &mut sampler, false);
+
+        assert!(garbage_notices(&mut sampler).is_empty());
+    }
+
+    fn garbage_notices(sampler: &mut NotificationSampler) -> Vec<Notification> {
+        sampler
+            .drain()
+            .filter(|notice| notice.kind == NotificationKind::GarbageDepotFull)
+            .collect()
+    }
+
+    fn full_depot_before_timeout() -> (Simulation, BuildingID, NotificationSampler) {
+        use crate::gui::overlays::tests::{garbage_city, garbage_schedule, tick_to_garbage_phase};
+        use simulation::garbage::{elapsed_ticks, seed_fixture_storage, ServiceTripPhase};
+        use simulation::souls::development::{remove_site, RemovalCause};
+
+        let (mut sim, depot, generator) = garbage_city();
+        let mut schedule = garbage_schedule();
+        tick_to_garbage_phase(&mut sim, &mut schedule, depot, ServiceTripPhase::Returning);
+        let mut sampler = NotificationSampler::default();
+        sampler.track_garbage(&sim);
+        seed_fixture_storage(&sim, depot, 200 * 256).unwrap();
+        assert!(remove_site(&mut sim, generator, RemovalCause::Bulldoze));
+        tick_to_garbage_phase(&mut sim, &mut schedule, depot, ServiceTripPhase::Unloading);
+        let deadline = sim
+            .read::<GarbageFleet>()
+            .depot(depot)
+            .unwrap()
+            .vehicles()
+            .find_map(|(_, _, trip)| trip?.unload_deadline())
+            .unwrap();
+        for _ in elapsed_ticks(&sim) + 1..deadline {
+            sim.tick(&mut schedule, []);
+        }
+        let fleet = sim.read::<GarbageFleet>();
+        assert!(fleet.is_depot_full(depot));
+        assert_eq!(fleet.depot(depot).unwrap().unload_timeouts, 0);
+        drop(fleet);
+        (sim, depot, sampler)
+    }
+
+    fn import_on_timeout(
+        sim: Simulation,
+        depot: BuildingID,
+        sampler: &mut NotificationSampler,
+        accepted: bool,
+    ) {
+        use crate::sim_thread::{tests, ReplyKind, Request, SimThread};
+        use simulation::map::{LanePatternBuilder, MapProject};
+        use simulation::world_command::WorldCommands;
+
+        let tick = elapsed_tick(&sim);
+        let (view, applied) = if accepted {
+            let edit = WorldCommand::MapMakeConnection {
+                from: MapProject::ground(geom::vec3(500.0, 500.0, 0.0)),
+                to: MapProject::ground(geom::vec3(600.0, 500.0, 0.0)),
+                inter: None,
+                pat: LanePatternBuilder::default().build(),
+            };
+            tests::apply_detached_map_batch(sim, WorldCommands::from(vec![edit]))
+        } else {
+            let mut driver = SimThread::start(sim, Simulation::schedule(), 9, None);
+            let commands = WorldCommands::from(vec![WorldCommand::MapLoadTestField {
+                pos: vec2(800.0, 800.0),
+                size: 28,
+                spacing: 28.0,
+            }]);
+            assert!(driver.submit(Request::Batch(commands)).is_ok());
+            let ReplyKind::Applied(applied) = tests::receive(&mut driver).kind else {
+                panic!("expected the detached import acknowledgement");
+            };
+            (driver.view(), applied)
+        };
+        assert!(applied.advanced);
+        if accepted {
+            assert_eq!(applied.accepted_indices, [0], "{:?}", applied.rejections);
+        } else {
+            assert_eq!(
+                applied.rejections,
+                [(0, "MapLoadTestField", Rejection::RoadTopologyUnavailable)]
+            );
+        }
+
+        let sim = view.try_read().unwrap();
+        assert!(view.take_replaced());
+        assert_eq!(elapsed_tick(&sim).0, tick.0 + 1);
+        let fleet = sim.read::<GarbageFleet>();
+        assert_eq!(fleet.depot(depot).unwrap().unload_timeouts, 1);
+        drop(fleet);
+        sampler.observe(&sim);
+        sampler.observe(&sim);
+    }
+
+    #[test]
     fn p4g_equal_rejected_batches_alert_once_each() {
         let (mut test, _) = city();
         let mut sampler = NotificationSampler::default();

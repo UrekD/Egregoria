@@ -10,7 +10,7 @@ fn world() -> (Simulation, SeqSchedule) {
     )
 }
 
-fn receive(driver: &mut SimThread) -> Reply {
+pub(crate) fn receive(driver: &mut SimThread) -> Reply {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if let Some(reply) = driver.poll_reply() {
@@ -27,6 +27,41 @@ fn receive(driver: &mut SimThread) -> Reply {
         );
         thread::sleep(Duration::from_millis(1));
     }
+}
+
+pub(crate) fn apply_detached_map_batch(
+    sim: Simulation,
+    commands: WorldCommands,
+) -> (Arc<WorldView>, AppliedBatch) {
+    let tick = sim.get_tick();
+    let view = Arc::new(WorldView::new(Arc::new(RwLock::new(sim))));
+    let mut worker = Worker::new(Simulation::schedule(), 9, tick, None);
+    // Preset imports reject a commissioned service frontage. Exercise an
+    // accepted map edit through the same worker preparation and publication.
+    let id = BatchId {
+        generation: 9,
+        sequence: 1,
+    };
+    worker.import = Some(Worker::start_import(
+        &view,
+        commands.clone(),
+        ImportKind::Live { id, commands },
+    ));
+    let status = Mutex::new(worker.status.clone());
+    let (output, replies) = mpsc::sync_channel(1);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let reply = loop {
+        worker.poll_import(&view, &status, &output);
+        if let Ok(reply) = replies.try_recv() {
+            break reply;
+        }
+        assert!(Instant::now() < deadline, "map edit did not publish");
+        thread::sleep(Duration::from_millis(1));
+    };
+    let ReplyKind::Applied(applied) = reply.kind else {
+        panic!("expected the detached map edit acknowledgement");
+    };
+    (view, applied)
 }
 
 #[test]

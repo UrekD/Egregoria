@@ -570,7 +570,6 @@ impl State {
         let generation = self.uiw.read::<SessionState>().generation;
         let replaced = driver_view.is_some_and(sim_thread::WorldView::take_replaced);
         if replaced {
-            self.uiw.write::<gui::ToastState>().track_garbage(sim);
             crate::inputmap::reset_deck_picker_cache();
             gui::overlays::reset_world_cache();
             gui::selectable::VehiclePicker::reset(&self.uiw, generation);

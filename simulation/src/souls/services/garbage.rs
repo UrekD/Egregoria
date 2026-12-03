@@ -750,6 +750,37 @@ impl GarbageFleet {
         reader
     }
 
+    /// Keep episode IDs and stage new events while a detached copy is prepared.
+    pub fn depot_events_for_map_copy(&self) -> impl FnOnce(&mut Self) -> GarbageDepotEventReader {
+        let full_depots = self.full_depots.clone();
+        let next_episode = self.next_episode;
+        move |copy| {
+            copy.full_depots = full_depots;
+            copy.next_episode = next_episode;
+            copy.subscribe_depot_events()
+        }
+    }
+
+    /// Move the live readers to the published copy and append its staged events.
+    pub fn continue_depot_events(&mut self, source: &mut Self, staged: GarbageDepotEventReader) {
+        let readers = self.depot_event_readers.get_mut().unwrap();
+        *readers = std::mem::take(source.depot_event_readers.get_mut().unwrap());
+        Self::append_depot_events(readers, &staged.take_events());
+    }
+
+    fn append_depot_events(readers: &mut Vec<Weak<DepotEvents>>, events: &[GarbageDepotEvent]) {
+        if events.is_empty() {
+            return;
+        }
+        readers.retain(|reader| {
+            let Some(reader) = reader.upgrade() else {
+                return false;
+            };
+            reader.lock().unwrap().extend_from_slice(events);
+            true
+        });
+    }
+
     fn update_depot_events(&mut self, site: BuildingID, tick: u64, timed_out: bool) {
         use GarbageDepotEventKind::*;
 
@@ -769,19 +800,15 @@ impl GarbageFleet {
         }
         let readers = self.depot_event_readers.get_mut().unwrap();
         let mut publish = |kind| {
-            let event = GarbageDepotEvent {
-                site,
-                episode,
-                tick,
-                kind,
-            };
-            readers.retain(|reader| {
-                let Some(reader) = reader.upgrade() else {
-                    return false;
-                };
-                reader.lock().unwrap().push(event);
-                true
-            });
+            Self::append_depot_events(
+                readers,
+                &[GarbageDepotEvent {
+                    site,
+                    episode,
+                    tick,
+                    kind,
+                }],
+            );
         };
         if timed_out {
             publish(UnloadTimeout);
