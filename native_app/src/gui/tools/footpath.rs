@@ -1,28 +1,54 @@
-use crate::gui::roadbuild::{
-    draw_topology_preview, placement_refusal, ConstructionPreviewCache, PrecisionSnap,
-};
+use crate::gui::notifications::command_message;
+use crate::gui::roadbuild::{draw_topology_preview, ConstructionPreviewCache, PrecisionSnap};
 use crate::gui::{ErrorTooltip, PotentialCommands, Tool};
 use crate::inputmap::{DeckPicker, InputAction, InputMap};
 use crate::rendering::immediate::ImmediateDraw;
 use crate::uiworld::UiWorld;
-use geom::{Vec2, Vec3};
+use geom::{Color, Vec2, Vec3};
 use goryak::{minrow, on_secondary_container, padxy, selectable_label_primary, textc};
 use simulation::map::building_parking::curb_edge;
-use simulation::map::{Map, MapProject, PathEndpoint, ProjectFilter, ProjectKind};
+use simulation::map::{Map, MapProject, PathEndpoint, ProjectFilter, ProjectKind, RoadSide};
 use simulation::world_command::WorldCommand;
 use simulation::Simulation;
+
+const SNAP_COLOR: Color = Color::new(0.87, 0.97, 1.0, 1.0);
 
 #[derive(Default)]
 pub(crate) struct FootpathTool {
     curved: bool,
-    start: Option<PathEndpoint>,
-    end: Option<PathEndpoint>,
+    start: Option<EndpointPick>,
+    end: Option<EndpointPick>,
     quoted_cost: Option<simulation::economy::RoadConstructionCost>,
     crossing: bool,
     preview: ConstructionPreviewCache<(PathEndpoint, PathEndpoint, Option<[i32; 2]>)>,
     pending: bool,
     limited: bool,
     encroaches: bool,
+}
+
+#[derive(Clone, Copy)]
+struct EndpointPick {
+    endpoint: PathEndpoint,
+    centerline: bool,
+}
+
+impl EndpointPick {
+    fn facing(self, map: &Map, position: Vec3, toward: Vec2) -> PathEndpoint {
+        let (true, PathEndpoint::Sidewalk(anchor)) = (self.centerline, self.endpoint) else {
+            return self.endpoint;
+        };
+        let Some(road) = map.get(anchor.road) else {
+            return self.endpoint;
+        };
+        let (_, _, tangent) = road.points().project_segment_dir(position);
+        let side = if tangent.xy().perpendicular().dot(toward - position.xy()) > 0.0 {
+            RoadSide::Right
+        } else {
+            RoadSide::Left
+        };
+        map.pick_path_sidewalk(anchor.road, side, anchor.station_cm)
+            .unwrap_or(self.endpoint)
+    }
 }
 
 impl FootpathTool {
@@ -53,7 +79,9 @@ pub(crate) fn properties(uiw: &UiWorld) {
             let instruction = match (state.start, state.end) {
                 (_, Some(_)) => "Click to set the bend",
                 (Some(_), None) => "Choose the end · Hold Shift for precision snapping",
-                _ => "Choose a start on the ground, a footpath, a sidewalk or a junction",
+                _ => {
+                    "Choose a start on the ground, a sidewalk, a road end, a junction or a footpath"
+                }
             };
             let color = on_secondary_container();
             textc(color, instruction);
@@ -67,7 +95,10 @@ pub(crate) fn properties(uiw: &UiWorld) {
                 textc(color, "Encroaches on occupied parcels or site zones");
             }
             if state.crossing {
-                textc(color, "Crossing: each road is split and walkers cross at a crosswalk");
+                textc(
+                    color,
+                    "Crossing: each road is split and walkers cross at a crosswalk",
+                );
             }
             if let Some(cost) = state.quoted_cost {
                 textc(
@@ -100,6 +131,23 @@ fn marker_position(map: &Map, endpoint: PathEndpoint, position: Vec3) -> Vec3 {
     position
 }
 
+fn draw_endpoint(
+    draw: &mut ImmediateDraw,
+    map: &Map,
+    endpoint: PathEndpoint,
+    pos: Vec3,
+    color: Color,
+) {
+    let marker = marker_position(map, endpoint, pos).up(0.8);
+    if matches!(endpoint, PathEndpoint::Ground { .. }) {
+        draw.stroke_circle(marker, 1.4, 0.45).color(color);
+    } else {
+        // Draw above the road surface and give snaps a different marker from free endpoints.
+        draw.stroke_circle(marker, 2.5, 0.6).color(SNAP_COLOR);
+        draw.circle(marker, 0.9).color(color);
+    }
+}
+
 pub(crate) fn update(sim: &Simulation, uiw: &UiWorld) {
     if *uiw.read::<Tool>() != Tool::Footpath {
         return;
@@ -124,9 +172,9 @@ pub(crate) fn update(sim: &Simulation, uiw: &UiWorld) {
     let click = input.just_act.contains(&InputAction::Select) && uiw.can_author();
     let mut draw = uiw.write::<ImmediateDraw>();
     let mut snapped = pointer;
-    let start = state.start.and_then(|endpoint| {
-        map.path_endpoint_position(endpoint)
-            .map(|pos| (endpoint, pos))
+    let start = state.start.and_then(|pick| {
+        map.path_endpoint_position(pick.endpoint)
+            .map(|pos| (pick, pos))
     });
     if state.start.is_some() && start.is_none() {
         state.cancel();
@@ -145,13 +193,18 @@ pub(crate) fn update(sim: &Simulation, uiw: &UiWorld) {
     // A road under the pointer that cannot take a footpath must not fall back to open
     // ground: that would put the path on the carriageway.
     let blocked = over_road.is_some() && attachment.is_none();
-    if let Some((endpoint, anchor)) = start {
+    if let Some((pick, anchor)) = start {
         if !no_snapping && attachment.is_none() && input.act.contains(&InputAction::PrecisionRoad) {
             let start = MapProject {
                 pos: anchor,
-                kind: endpoint
-                    .road()
-                    .map_or(ProjectKind::Ground, ProjectKind::Road),
+                kind: match pick.endpoint {
+                    PathEndpoint::PathEnd { joint, .. } | PathEndpoint::Junction { joint, .. } => {
+                        ProjectKind::Intersection(joint)
+                    }
+                    endpoint => endpoint
+                        .road()
+                        .map_or(ProjectKind::Ground, ProjectKind::Road),
+                },
             };
             let snap = PrecisionSnap::at(&map, start, anchor, pointer);
             snapped = snap
@@ -174,36 +227,57 @@ pub(crate) fn update(sim: &Simulation, uiw: &UiWorld) {
         }
         map.pick_path_ground(x, y)
     });
-    if blocked {
-        *uiw.write::<ErrorTooltip>() = ErrorTooltip::new(
-            "Footpaths join a roadside or junction away from road ends and bridges",
-        );
-    }
-    let cursor_pos = cursor.and_then(|endpoint| map.path_endpoint_position(endpoint));
+    let cursor = cursor.and_then(|endpoint| {
+        let pos = map.path_endpoint_position(endpoint)?;
+        // A pick in the middle of the carriageway leaves the side to the path's heading.
+        // An explicit curb pick keeps that side, including when setting a curve.
+        let centerline = matches!(endpoint, PathEndpoint::Sidewalk(_))
+            && pos.xy().distance2(pointer.xy()) <= 1.0;
+        Some((
+            EndpointPick {
+                endpoint,
+                centerline,
+            },
+            pos,
+        ))
+    });
     let success = simulation::colors().gui_success;
     let danger = simulation::colors().gui_danger;
-    let Some((from, a)) = start else {
-        if let Some((endpoint, pos)) = cursor.zip(cursor_pos) {
-            let marker = marker_position(&map, endpoint, pos);
-            draw.stroke_circle(marker.up(0.2), 1.4, 0.45).color(success);
-            if click {
-                state.start = cursor;
-            }
+    if cursor.is_none() && state.end.is_none() {
+        let reason = if blocked {
+            "Choose a sidewalk, a road end or an ordinary junction at ground level"
         } else {
-            draw.stroke_circle(pointer.up(0.2), 1.4, 0.45).color(danger);
+            "Choose dry ground or a road with a sidewalk"
+        };
+        *uiw.write::<ErrorTooltip>() = ErrorTooltip::new(reason);
+        draw.stroke_circle(pointer.up(0.8), 1.4, 0.45).color(danger);
+    }
+    let Some((from, a)) = start else {
+        if let Some((pick, pos)) = cursor {
+            draw_endpoint(&mut draw, &map, pick.endpoint, pos, success);
+            if click {
+                state.start = Some(pick);
+            }
         }
         return;
     };
-    let Some(to) = state.end.or(cursor) else {
-        return;
-    };
-    let Some(b) = map.path_endpoint_position(to) else {
-        state.end = None;
+    let (end_pick, b) = if let Some(pick) = state.end {
+        let Some(pos) = map.path_endpoint_position(pick.endpoint) else {
+            state.end = None;
+            *uiw.write::<ErrorTooltip>() = ErrorTooltip::new("The selected footpath end changed");
+            return;
+        };
+        (pick, pos)
+    } else if let Some(cursor) = cursor {
+        cursor
+    } else {
         return;
     };
     let control = state.end.map(|_| [x, y]);
+    let bend = state.end.map(|_| snapped.xy());
+    let from = from.facing(&map, a, bend.unwrap_or(b.xy()));
+    let to = end_pick.facing(&map, b, bend.unwrap_or(a.xy()));
     let command = WorldCommand::MapMakeWalkingPath { from, to, control };
-    let markers = [marker_position(&map, from, a), marker_position(&map, to, b)];
     let choosing_end = state.curved && state.end.is_none();
     let selecting = click && !choosing_end;
     let (preview, pending) = state
@@ -221,12 +295,14 @@ pub(crate) fn update(sim: &Simulation, uiw: &UiWorld) {
     let quoted_cost = quoted.and_then(|quote| quote.road_cost);
     let color = if preview.is_ok() || choosing_end {
         success
+    } else if pending {
+        SNAP_COLOR
     } else {
         danger
     };
-    for marker in markers {
-        draw.stroke_circle(marker.up(0.2), 1.4, 0.45).color(color);
-    }
+    let endpoint_color = if pending { SNAP_COLOR } else { color };
+    draw_endpoint(&mut draw, &map, from, a, endpoint_color);
+    draw_endpoint(&mut draw, &map, to, b, endpoint_color);
     if let Some(road) = road {
         draw.polyline(road.deck.as_slice().to_vec(), 3.0, false)
             .color(color.a(0.55));
@@ -242,14 +318,14 @@ pub(crate) fn update(sim: &Simulation, uiw: &UiWorld) {
     state.pending = pending;
     if choosing_end {
         if click && from != to {
-            state.end = Some(to);
+            state.end = Some(end_pick);
         }
         return;
     }
-    if let Some(reason) = refusal {
+    if let Some(reason) = refusal.filter(|_| !pending) {
         *uiw.write::<ErrorTooltip>() =
-            ErrorTooltip::new(placement_refusal("MapMakeWalkingPath", reason, selecting));
-    } else if selecting {
+            ErrorTooltip::new(command_message("MapMakeWalkingPath", reason));
+    } else if selecting && refusal.is_none() {
         uiw.commands().push(command);
         state.cancel();
     }

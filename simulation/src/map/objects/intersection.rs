@@ -199,7 +199,12 @@ impl Intersection {
                 .iter()
                 .map(|&arm| {
                     let road = &roads[arm];
-                    let lateral = road.dir_from(self.id).perpendicular().dot(direction).abs();
+                    let outward = road.dir_from(self.id);
+                    let lateral = if arms.len() == 1 && outward.dot(direction) < 0.0 {
+                        1.0
+                    } else {
+                        outward.perpendicular().dot(direction).abs()
+                    };
                     (road.width * 0.5 + 0.25) / lateral.max(0.35)
                 })
                 .fold(1.0, f32::max);

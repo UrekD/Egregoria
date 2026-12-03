@@ -1006,11 +1006,6 @@ impl PreparedAction<'_> {
                 replay_work,
                 cost,
             } => {
-                let traffic = crate::map_dynamic::RoadEditTraffic::capture(
-                    sim,
-                    &sim.map(),
-                    prepared.affected_projects(),
-                );
                 let rebase = stage_single(
                     sim,
                     &mut budget.remaining,
@@ -1023,6 +1018,11 @@ impl PreparedAction<'_> {
                             .map_err(Rejection::water_connection_error)
                     },
                 )?;
+                let traffic = crate::map_dynamic::RoadEditTraffic::capture(
+                    sim,
+                    &sim.map(),
+                    prepared.affected_projects(),
+                );
                 let connected = sim
                     .map_mut()
                     .commit_walking_path(prepared)
@@ -1030,7 +1030,10 @@ impl PreparedAction<'_> {
                 let road = connected.road;
                 let joints: BTreeSet<_> = connected.junctions.into_iter().collect();
                 reanchor_parking(sim, rebase);
+                traffic.remap_split_targets(sim, &connected.split_lanes);
                 traffic.reconcile(sim, &joints, false);
+                sim.write::<crate::transportation::junction_admission::JunctionAdmission>()
+                    .discard_removed_crossings(&sim.map());
                 WorldCommand::charge_construction(sim, cost.total(), construction);
                 let mut outcomes = sim.write::<CommandOutcomes>();
                 let index = outcomes.command_ranges.len();
@@ -2943,6 +2946,11 @@ impl WorldCommand {
             kind: project.kind,
             pos: project.pos.xy(),
         };
+        let protected_access = if matches!(self, MapMakeWalkingPath { .. }) {
+            Rejection::ParkingEntranceTooClose
+        } else {
+            Rejection::BusyConflict
+        };
         let mut links: Vec<Link> = Vec::new();
         match self {
             MapMakeConnection {
@@ -3108,7 +3116,7 @@ impl WorldCommand {
                     ProjectKind::Road(id) => {
                         let Some(road) = map.get(id) else { continue };
                         if protected.contains(&id) {
-                            return Err(Rejection::BusyConflict);
+                            return Err(protected_access);
                         }
                         let Some(station) = Map::road_station_cm(road, end.pos) else {
                             continue;
@@ -3138,7 +3146,7 @@ impl WorldCommand {
                         for &arm in &junction.roads {
                             let Some(road) = map.get(arm) else { continue };
                             if protected.contains(&arm) {
-                                return Err(Rejection::BusyConflict);
+                                return Err(protected_access);
                             }
                             let reach =
                                 road.interface_from(joint).max(new_interface) + margin(road.width);
@@ -3228,9 +3236,14 @@ impl WorldCommand {
                 .properties
                 .guard_surface_demolition(&map, edit, remaining);
         }
-        let protected = traffic
-            .protected_motion_roads(&map, remaining)
-            .map_err(|error| Rejection::water_error(&error))?;
+        let protected = if matches!(self, MapMakeWalkingPath { .. }) {
+            // RoadEditTraffic can unwind a property's interrupted departure. Its physical
+            // approach still has to fit, as checked by guard_connection and the staged rebase.
+            traffic.proof_protected_roads(&map, remaining)
+        } else {
+            traffic.protected_motion_roads(&map, remaining)
+        }
+        .map_err(|error| Rejection::water_error(&error))?;
         let check_surface_neighbors = !matches!(
             self,
             MapUpgradeRoad { .. } | MapRemoveRoad(_) | MapRemoveIntersection(_)
@@ -3814,52 +3827,41 @@ impl WorldCommand {
             }
             MapMakeWalkingPath { from, to, control } => {
                 let map = sim.map();
-                let admission =
-                    sim.read::<crate::transportation::junction_admission::JunctionAdmission>();
                 let mut work = WaterTopologyWork::new();
                 work.remaining = budget.remaining;
                 work.road_preview = budget.preview_topology;
                 let before_geometry = work.remaining;
-                let prepared =
-                    map.prepare_walking_path(*from, *to, *control, &admission, &mut work);
+                let prepared = map.prepare_walking_path(*from, *to, *control, &mut work);
                 budget.remaining = work.remaining;
-                let prepared = prepared.map_err(Rejection::water_connection_error)?;
-                let mut split_roads = prepared.split_roads().peekable();
-                if split_roads.peek().is_some() {
-                    use crate::map::TraverseKind;
-
-                    let roads: BTreeSet<_> = split_roads.collect();
-                    let replaced = |lane| {
-                        map.get(lane)
-                            .is_some_and(|lane: &crate::map::Lane| roads.contains(&lane.parent))
-                    };
-                    let world = sim.world();
-                    let itineraries = world
-                        .vehicles
-                        .values()
-                        .filter(|actor| {
-                            !actor.vehicle.state.is_parked() && actor.collider.is_some()
-                        })
-                        .map(|actor| &actor.it)
-                        .chain(
-                            world
-                                .humans
-                                .values()
-                                .filter(|actor| {
-                                    actor.location == crate::transportation::Location::Outside
-                                })
-                                .map(|actor| &actor.it),
-                        )
-                        .chain(world.trains.values().map(|actor| &actor.it));
-                    for itinerary in itineraries {
-                        crate::map::spend_water_work(&mut budget.remaining, 1)
-                            .map_err(|error| Rejection::water_error(&error))?;
-                        let loses_current = itinerary.get_travers().is_some_and(|t| match t.kind {
-                            TraverseKind::Lane(lane) => replaced(lane),
-                            TraverseKind::Turn(turn) => replaced(turn.src) || replaced(turn.dst),
+                let prepared = prepared.map_err(|error| match error {
+                    ConnectionError::OccupiedServiceAccess => Rejection::WaterConnection(error),
+                    _ => Rejection::water_connection_error(error),
+                })?;
+                // The road edit handoff moves cars and walkers. A train needs its entire track
+                // through a split, including on an imported road that also carries rail lanes.
+                let rail_lanes: BTreeSet<_> = prepared
+                    .affected_projects()
+                    .filter_map(|kind| match kind {
+                        ProjectKind::Road(id) => map.get(id),
+                        _ => None,
+                    })
+                    .flat_map(|road| road.lanes_iter())
+                    .filter_map(|(id, kind)| kind.is_rail().then_some(id))
+                    .collect();
+                if !rail_lanes.is_empty() {
+                    for train in sim.world().trains.values() {
+                        use crate::map::TraverseKind;
+                        budget.spend_road_work(1)?;
+                        let occupies_track = train.it.get_travers().is_some_and(|step| {
+                            match step.kind {
+                                TraverseKind::Lane(lane) => rail_lanes.contains(&lane),
+                                TraverseKind::Turn(turn) => {
+                                    rail_lanes.contains(&turn.src) || rail_lanes.contains(&turn.dst)
+                                }
+                            }
                         });
-                        if loses_current {
-                            return Err(Rejection::BusyConflict);
+                        if occupies_track {
+                            return Err(Rejection::OccupiedTrack);
                         }
                     }
                 }

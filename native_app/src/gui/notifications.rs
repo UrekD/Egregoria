@@ -894,7 +894,10 @@ pub(crate) fn command_message(command: &str, reason: Rejection) -> std::borrow::
         }
         (_, MissingReference) => "Object no longer exists",
         ("MapMakeWalkingPath", InvalidConnection) => {
-            "A footpath joins two different roads, paths or open ground. Keep clear of junctions and leave roads at a wide angle"
+            "Choose two different endpoints and leave the road at a wide angle"
+        }
+        ("MapMakeWalkingPath", WaterWorkLimit | RoadWorkLimit) => {
+            "This footpath affects too much road geometry. Try a shorter stretch or fewer crossings"
         }
         (_, InvalidConnection) => "Invalid connection",
         (_, InvalidRoadPattern) => "Choose a supported road lane pattern",
@@ -910,7 +913,7 @@ pub(crate) fn command_message(command: &str, reason: Rejection) -> std::borrow::
             "A driveway or parking entrance is in the way. Move the junction clear of it"
         }
         (_, ParkingLotAccess) => "This edit would alter a surface parking lot's access",
-        ("MapMakeWalkingPath" | "MapMakeConnection" | "MapMakeMultipleConnections", BusyConflict) => {
+        ("MapMakeConnection" | "MapMakeMultipleConnections", BusyConflict) => {
             "Traffic is using a lane or driveway affected by this edit"
         }
         ("MapUpgradeRoad", BusyConflict) => {

@@ -297,7 +297,7 @@ fn movements(
 }
 
 #[test]
-fn live_directed_target_survives_or_denies_walking_split() {
+fn live_directed_target_survives_walking_split() {
     use crate::map::{MapProject, SmallRoadPreset};
     use crate::map_dynamic::{
         DirectedEndpoint, DirectedSearch, DirectedSearchResult, ItineraryTarget,
@@ -352,15 +352,9 @@ fn live_directed_target_survives_or_denies_walking_split() {
     };
     let car = spawn_driving_vehicle(&mut ctx.g, VehicleKind::Car, trans).unwrap();
     ctx.g.world.vehicles[car].it = itinerary;
-    let before = ctx.g.hashes();
-    let preview = cmd.preview(&ctx.g);
+    assert_eq!(cmd.preview(&ctx.g).err(), None);
     ctx.g.apply_commands([&cmd]);
-    if preview.is_err() {
-        assert!(ctx.g.read::<CommandOutcomes>().accepted.is_empty());
-        assert_eq!(ctx.g.hashes(), before);
-    } else {
-        assert_eq!(ctx.g.read::<CommandOutcomes>().accepted, [0]);
-    }
+    assert_eq!(ctx.g.read::<CommandOutcomes>().accepted, [0]);
     let Some(ItineraryTarget::DirectedLane(lane, offset)) = ctx.g.world.vehicles[car].it.target()
     else {
         panic!("the exact destination was lost");

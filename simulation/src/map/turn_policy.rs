@@ -359,6 +359,18 @@ impl TurnPolicy {
                 }
             }
             for &arm in arms.as_ref() {
+                if n_roads == 1
+                    && side.is_none()
+                    && roads[arm].dir_from(inter.id).dot(road.dir_from(inter.id)) < 0.0
+                {
+                    // A path extending past the end can reach either sidewalk around the cap.
+                    for curb in [RoadSide::Left, RoadSide::Right] {
+                        if let Some(other) = roads[arm].sidewalk_on(curb) {
+                            join(other);
+                        }
+                    }
+                    continue;
+                }
                 // Within a sector, the curb of each bounding arm is the one on the side of the
                 // sector. That follows from the order of the arms: the sector may span more than
                 // half a turn, where the side the footpath is on is not the side it joins.

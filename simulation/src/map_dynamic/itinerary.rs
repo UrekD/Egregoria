@@ -1253,6 +1253,36 @@ impl Itinerary {
         }
     }
 
+    fn remap_split_target(&mut self, map: &Map, splits: &BTreeMap<LaneID, (PolyLine3, [LaneID; 2])>) {
+        let target = match &mut self.kind {
+            ItineraryKind::Route(route, _) => &mut route.target,
+            ItineraryKind::WaitForReroute { target, .. } => target,
+            _ => return,
+        };
+        let ItineraryTarget::DirectedLane(old, offset) = *target else {
+            return;
+        };
+        let Some((previous, children)) = splits.get(&old) else {
+            return;
+        };
+        let position = previous.point_along(offset);
+        let lane = children
+            .iter()
+            .filter_map(|&id| map.get(id))
+            .min_by(|a, b| {
+                a.points.project_dist2(position)
+                    .total_cmp(&b.points.project_dist2(position))
+                    .then(a.id.cmp(&b.id))
+            });
+        if let Some(lane) = lane {
+            let offset = distance_on_path(&lane.points, position);
+            *target = ItineraryTarget::DirectedLane(lane.id, offset);
+            if let ItineraryKind::Route(route, _) = &mut self.kind {
+                route.end_pos = lane.points.point_along(offset);
+            }
+        }
+    }
+
     pub fn remaining_points(&self) -> usize {
         self.reversed_local_path.len()
     }
@@ -1662,6 +1692,26 @@ impl RoadEditTraffic {
             }
         }
         captured
+    }
+
+    pub(crate) fn remap_split_targets(
+        &self,
+        sim: &mut crate::Simulation,
+        splits: &BTreeMap<LaneID, (PolyLine3, [LaneID; 2])>,
+    ) {
+        if splits.is_empty() {
+            return;
+        }
+        let (world, resources) = sim.world_res();
+        let map = resources.read::<Map>();
+        for &id in self.vehicles.keys() {
+            if let Some(actor) = world.vehicles.get_mut(id) {
+                actor.it.remap_split_target(&map, splits);
+            }
+        }
+        for &id in &self.walkers {
+            world.edit_human(id, |actor| actor.it.remap_split_target(&map, splits));
+        }
     }
 
     pub(crate) fn reconcile(

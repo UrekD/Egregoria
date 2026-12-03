@@ -406,7 +406,7 @@ fn garage_round_trip(edit: bool) {
             .go_to_for(Destination::Building(garage), TripPurpose::Work);
         human.decision.wait = u8::MAX;
     });
-    let mut refused_in_flight = false;
+    let mut previewed_in_flight = false;
     let mut arrived = false;
     for _ in 0..4_000 {
         ctx.g
@@ -414,21 +414,18 @@ fn garage_round_trip(edit: bool) {
             .edit_human(human, |human| human.decision.wait = u8::MAX);
         ctx.tick_fast();
         if edit
-            && !refused_in_flight
+            && !previewed_in_flight
             && ctx.g.world.vehicles[car].it.driveway_phase() == Some(DrivewayPhase::Exiting)
         {
-            assert_eq!(
-                footpath(&ctx).preview(&ctx.g).err(),
-                Some(Rejection::BusyConflict)
-            );
-            refused_in_flight = true;
+            assert_eq!(footpath(&ctx).preview(&ctx.g).err(), None);
+            previewed_in_flight = true;
         }
         if ctx.g.world.humans[human].location == Location::Building(garage) {
             arrived = true;
             break;
         }
     }
-    assert!(arrived && (refused_in_flight || !edit));
+    assert!(arrived && (previewed_in_flight || !edit));
     // Let the arrival settle: nothing is held or moving any more.
     for _ in 0..200 {
         ctx.g
@@ -490,7 +487,7 @@ fn garage_round_trip_without_an_edit_is_the_control() {
 }
 
 #[test]
-fn footpath_waits_for_cars_in_flight_and_then_keeps_a_stored_car_and_its_garage() {
+fn footpath_previews_during_departure_and_keeps_a_stored_car_and_its_garage() {
     garage_round_trip(true);
 }
 

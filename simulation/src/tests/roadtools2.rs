@@ -956,7 +956,7 @@ mod crossing_traffic {
 }
 
 mod crossing_limits {
-    use super::crossings::path;
+    use super::crossings::{crossing_paths, path};
     use super::road_options::{fixture, preview};
     use crate::map::{ConnectionError, LanePatternBuilder, RoadSides};
     use crate::transportation::{spawn_driving_vehicle, VehicleKind};
@@ -1097,7 +1097,7 @@ mod crossing_limits {
     }
 
     #[test]
-    fn traffic_on_the_road_blocks_the_crossing() {
+    fn footpath_places_a_crossing_with_live_traffic() {
         let (mut sim, road) = fixture();
         let (pos, dir) = {
             let map = sim.map();
@@ -1125,11 +1125,46 @@ mod crossing_limits {
         };
         sim.world.vehicles[car].it = route;
         let command = path(&sim, (30_000, 17_000), (30_000, 23_000));
+        assert_eq!(command.preview(&sim).err(), None);
         sim.apply_commands([&command]);
-        assert_eq!(
-            sim.read::<CommandOutcomes>().rejections_for(0),
-            [("MapMakeWalkingPath", Rejection::BusyConflict)]
-        );
+        let outcomes = sim.read::<CommandOutcomes>();
+        assert_eq!(outcomes.accepted, [0], "{:?}", outcomes.last);
+        assert_eq!(crossing_paths(&sim).len(), 2);
+        assert!(sim.map().get(road).is_none());
+        let actor = &sim.world.vehicles[car];
+        assert!(actor.collider.is_some());
+        assert!(actor
+            .it
+            .get_travers()
+            .is_none_or(|step| step.raw_points(&sim.map()).is_some()));
+    }
+
+    #[test]
+    fn footpath_attaches_to_either_hit_surface_at_a_road_end() {
+        use crate::map::{PathEndpoint, ProjectKind};
+
+        let (mut sim, road) = fixture();
+        let command = {
+            let map = sim.map();
+            let joint = map.roads()[road].dst;
+            let point = map.intersections()[joint].pos;
+            let from = map
+                .pick_path_attachment(ProjectKind::Intersection(joint), point)
+                .expect("pick the dead-end junction");
+            assert!(matches!(from, PathEndpoint::Junction { joint: id, .. } if id == joint));
+            assert_eq!(map.pick_path_attachment(ProjectKind::Road(road), point), Some(from));
+            WorldCommand::MapMakeWalkingPath {
+                from,
+                to: map.pick_path_ground(54_000, 20_000).unwrap(),
+                control: None,
+            }
+        };
+        assert_eq!(command.preview(&sim).err(), None);
+        sim.apply_commands([&command]);
+        let outcomes = sim.read::<CommandOutcomes>();
+        assert_eq!(outcomes.accepted, [0], "{:?}", outcomes.last);
+        let map = sim.map();
+        assert_eq!(map.roads()[crossing_paths(&sim)[0]].src, map.roads()[road].dst);
     }
 }
 

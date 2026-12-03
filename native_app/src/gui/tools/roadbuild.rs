@@ -5,7 +5,7 @@ use itertools::Itertools;
 use ordered_float::OrderedFloat;
 use simulation::map::{
     LanePattern, LanePatternBuilder, Map, MapProject, ProjectFilter, ProjectKind, PylonPosition,
-    RoadDrawnSpan, ROAD_Z_OFFSET, ZONE_CELL_SIZE,
+    RoadDrawnSpan, MAX_WATER_BATCH_WORK, ROAD_Z_OFFSET, ZONE_CELL_SIZE,
 };
 use simulation::world_command::{ActionPreview, Rejection, WorldCommand, WorldCommands};
 use simulation::Simulation;
@@ -725,6 +725,9 @@ struct CachedPreview<K> {
     key: K,
     at: Instant,
     result: Result<ActionPreview, Rejection>,
+    work_limit: usize,
+    needs_more_work: bool,
+    last_valid: Option<Result<ActionPreview, Rejection>>,
 }
 
 impl<K> Default for ConstructionPreviewCache<K> {
@@ -746,37 +749,78 @@ impl<K: PartialEq> ConstructionPreviewCache<K> {
         selecting: bool,
     ) -> (&Result<ActionPreview, Rejection>, bool) {
         let revision = sim.map().road_preview_revision();
-        let pending = self
+        let current = self
             .cached
             .as_ref()
-            .is_some_and(|cached| cached.revision != revision || cached.key != key);
+            .filter(|cached| cached.revision == revision && cached.key == key);
+        let pending = current.is_none();
+        let footpath = matches!(command, WorldCommand::MapMakeWalkingPath { .. });
         let refresh = selecting
             || self.cached.as_ref().is_none_or(|cached| {
                 let age = cached.at.elapsed();
                 cached.revision.0 != revision.0
                     || age
-                        >= if pending {
+                        >= if pending || cached.needs_more_work {
                             PREVIEW_INTERVAL
                         } else {
                             PREVIEW_REFRESH
                         }
             });
         if refresh {
+            // A footpath can rebuild several junctions. Start with the interactive allowance
+            // and let measurements for this exact placement request more on subsequent frames.
+            let work_limit = if footpath && selecting {
+                MAX_WATER_BATCH_WORK
+            } else if footpath {
+                current.map_or(ROAD_PREVIEW_WORK, |cached| {
+                    if cached.needs_more_work {
+                        (cached.work_limit * 2).min(MAX_WATER_BATCH_WORK)
+                    } else {
+                        cached.work_limit
+                    }
+                })
+            } else {
+                ROAD_PREVIEW_WORK
+            };
             let result = if selecting {
                 command.preview(sim)
             } else {
-                command.preview_with_work_limit(sim, ROAD_PREVIEW_WORK)
+                command.preview_with_work_limit(sim, work_limit)
+            };
+            let needs_more_work = footpath
+                && work_limit < MAX_WATER_BATCH_WORK
+                && matches!(
+                    result,
+                    Err(Rejection::WaterWorkLimit | Rejection::RoadWorkLimit)
+                );
+            let last_valid = if needs_more_work {
+                self.cached
+                    .take()
+                    .filter(|cached| cached.revision == revision)
+                    .and_then(|cached| {
+                        if cached.result.is_ok() {
+                            Some(cached.result)
+                        } else {
+                            cached.last_valid
+                        }
+                    })
+            } else {
+                None
             };
             self.cached = Some(CachedPreview {
                 revision,
                 key,
                 at: Instant::now(),
                 result,
+                work_limit,
+                needs_more_work,
+                last_valid,
             });
         }
+        let cached = self.cached.as_ref().expect("preview was requested");
         (
-            &self.cached.as_ref().expect("preview was requested").result,
-            pending && !refresh,
+            cached.last_valid.as_ref().unwrap_or(&cached.result),
+            cached.needs_more_work || (pending && !refresh),
         )
     }
 }
@@ -1300,6 +1344,47 @@ mod tests {
         let (quote, pending) = cache.get(&sim, key, &command, false);
         assert!(quote.is_ok() && !pending);
         assert_eq!(cache.cached.as_ref().unwrap().at, shown_at);
+    }
+
+    #[test]
+    fn roadtools_preview_resolves_a_wide_crossing_on_hover() {
+        scenarios::ensure_repo_root_cwd();
+        simulation::init::init();
+        let mut sim = Simulation::new_authored_flat(3, 0).unwrap();
+        for y in [450.0, 575.0, 700.0] {
+            sim.apply_commands([&WorldCommand::MapMakeConnection {
+                from: MapProject::ground(vec3(200.0, y, 0.0)),
+                to: MapProject::ground(vec3(1140.0, y, 0.0)),
+                inter: None,
+                pat: LanePatternBuilder::new().n_lanes(8).build(),
+            }]);
+        }
+        let map = sim.map();
+        assert_eq!(map.roads().len(), 3);
+        let from = map.pick_path_ground(50_000, 38_000).unwrap();
+        let to = map.pick_path_ground(50_000, 78_000).unwrap();
+        drop(map);
+        let key = (from, to, None);
+        let command = WorldCommand::MapMakeWalkingPath {
+            from,
+            to,
+            control: None,
+        };
+        assert_eq!(
+            command.preview_with_work_limit(&sim, ROAD_PREVIEW_WORK).err(),
+            Some(Rejection::WaterWorkLimit),
+        );
+
+        let mut cache = ConstructionPreviewCache::default();
+        assert!(cache.get(&sim, key, &command, false).1);
+        for _ in 0..2 {
+            cache.cached.as_mut().unwrap().at = Instant::now() - PREVIEW_INTERVAL;
+            cache.get(&sim, key, &command, false);
+        }
+        let (quote, pending) = cache.get(&sim, key, &command, false);
+        assert!(!pending);
+        let road = quote.as_ref().unwrap().road.as_ref().unwrap();
+        assert_eq!(road.topology.splits.len(), 3);
     }
 
     #[test]
