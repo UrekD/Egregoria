@@ -12,7 +12,7 @@ use itertools::Either;
 use serde::{Deserialize, Serialize};
 use slotmapd::Key;
 use std::collections::BTreeMap;
-use std::ops::Bound::{Excluded, Unbounded};
+use std::ops::Bound::Excluded;
 use std::ops::{BitOr, Neg, Sub};
 
 // A generated lot is at most 40 m square and can span at most 3x3 cells.
@@ -537,13 +537,12 @@ impl SpatialMap {
         self.center_revision
     }
 
-    pub(crate) fn center_blocks_after(
-        &self,
-        after: Option<u32>,
-    ) -> impl Iterator<Item = (u32, &BuildingCenters)> + '_ {
-        self.building_centers
-            .range((after.map_or(Unbounded, Excluded), Unbounded))
-            .map(|(&id, block)| (id, block))
+    pub(crate) fn center_block_count(&self) -> usize {
+        self.building_centers.len()
+    }
+
+    pub(crate) fn center_blocks(&self) -> impl Iterator<Item = (u32, &BuildingCenters)> + '_ {
+        self.building_centers.iter().map(|(&id, block)| (id, block))
     }
 
     pub(super) fn update_auxiliary(&mut self, obj: &impl SpatialMapObject) {

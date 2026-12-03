@@ -336,7 +336,7 @@ fn register_systems_and_resources() {
     register_pending_construction_cuts();
     register_resource_default::<TrainReservations, Bincode>("train_reservations");
     register_resource_noinit::<Government, Bincode>("government");
-    register_resource_default::<crate::map::ZoneGrid, Bincode>("zone_grid");
+    register_zone_grid();
     register_resource_default::<crate::souls::residence::Residences, Bincode>("residences");
     register_resource_default::<crate::economy::ZoneDemand, Bincode>("zone_demand");
     register_resource_default::<crate::economy::Budget, Bincode>("budget");
@@ -455,6 +455,26 @@ fn register_junction_policies() {
             }),
             load: Box::new(|sim, data| {
                 sim.map_mut().load_junction_policies(Bincode::decode(data)?)
+            }),
+        });
+    }
+}
+
+fn register_zone_grid() {
+    use crate::{map::ZoneGrid, souls::growth};
+
+    register_resource_noserialize::<ZoneGrid>();
+    unsafe {
+        SAVELOAD_FUNCS.push(SaveLoadFunc {
+            name: "zone_grid",
+            optional: false,
+            save: Box::new(|sim, output| {
+                Bincode::encode_writer(&*sim.read::<ZoneGrid>(), &mut *output)?;
+                growth::save_progress(sim, output)
+            }),
+            load: Box::new(|sim, mut data| {
+                sim.resources.insert(Bincode::decode_reader::<ZoneGrid>(&mut data)?);
+                growth::load_progress(sim, data)
             }),
         });
     }
@@ -856,7 +876,16 @@ pub(crate) struct SaveLoadFunc {
 impl SaveLoadFunc {
     pub fn encode(&self, sim: &Simulation) -> Vec<u8> {
         let mut output = crate::SlotBuffer::new(usize::MAX);
-        (self.save)(sim, &mut output).unwrap();
+        if self.name == "zone_grid" {
+            // Checkpoints include the deferred pass, while the snapshot also
+            // carries the derived tree inventory used to resume its work.
+            Bincode::encode_writer(&*sim.read::<crate::map::ZoneGrid>(), &mut output).unwrap();
+            if sim.read::<crate::souls::growth::GrowthCache>().pending_pass {
+                Bincode::encode_writer(&true, &mut output).unwrap();
+            }
+        } else {
+            (self.save)(sim, &mut output).unwrap();
+        }
         output.bytes
     }
 }
