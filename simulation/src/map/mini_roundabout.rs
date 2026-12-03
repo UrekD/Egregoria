@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use geom::{Intersect, Polygon, Segment3, Vec2, Vec3, AABB};
+use geom::{Intersect, Polygon, Segment3, Shape, Vec2, Vec3, AABB};
 use serde::{Deserialize, Serialize};
 use slotmapd::Key;
 
@@ -11,7 +11,7 @@ use super::{
 use crate::transportation::{junction_admission::roundabout_exit_storage, VehicleKind};
 
 pub const MINI_ROUNDABOUT_ENABLED: bool = false;
-pub const MINI_GEOMETRY_REVISION: u32 = 1;
+pub const MINI_GEOMETRY_REVISION: u32 = 2;
 pub const MINI_SPEED_MPS: f32 = 15.0 / 3.6;
 pub(crate) const MINI_RADII_M: [u8; 4] = [6, 8, 10, 12];
 const MIN_ARM_ANGLE: f32 = std::f32::consts::FRAC_PI_4;
@@ -47,7 +47,6 @@ pub(crate) struct LocalTopologyDelta {
     pub(crate) roads: BTreeMap<RoadID, [Road; 2]>,
     pub(crate) lanes: BTreeMap<LaneID, [Lane; 2]>,
     pub(crate) junctions: BTreeMap<IntersectionID, [Intersection; 2]>,
-    pub(crate) support: BTreeMap<IntersectionID, [Option<AABB>; 2]>,
 }
 
 pub(crate) struct ProjectedRingEdit {
@@ -57,11 +56,11 @@ pub(crate) struct ProjectedRingEdit {
     pub(crate) after: Option<RingPolicy>,
     pub(crate) geometry: Option<RoundaboutGeometry>,
     pub(crate) outlines: [Polygon; 2],
-    pub(crate) delta: LocalTopologyDelta,
+    pub(crate) delta: super::StaticTopologyProjection,
     pub(crate) cut_chunks: BTreeSet<super::TerrainChunkID>,
     pub(crate) vacant_lots: BTreeSet<super::LotID>,
     pub(crate) trees: Vec<(flat_spatial::grid::GridHandle, super::Tree)>,
-    pub(crate) revision: RingEditRevision,
+    pub(crate) service_frontages: BTreeMap<RoadID, Vec<(super::BuildingID, geom::OBB)>>,
 }
 
 impl std::fmt::Debug for ProjectedRingEdit {
@@ -76,7 +75,7 @@ impl std::fmt::Debug for ProjectedRingEdit {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct RingEditRevision {
+pub(crate) struct StaticEditRevision {
     map: u64,
     routing: (u64, u64),
     junction: u64,
@@ -85,9 +84,11 @@ pub(crate) struct RingEditRevision {
     cuts: u64,
     land: usize,
     parking: u64,
+    static_edit: u64,
+    pending_cuts: usize,
 }
 
-impl RingEditRevision {
+impl StaticEditRevision {
     pub(crate) fn new(map: &Map) -> Self {
         Self {
             map: map.identity(),
@@ -98,6 +99,8 @@ impl RingEditRevision {
             cuts: map.construction_cut_revision,
             land: map.land_ownership().revision(),
             parking: map.parking.revision(),
+            static_edit: map.static_edit_revision,
+            pending_cuts: map.pending_construction_cuts.len(),
         }
     }
 }
@@ -123,17 +126,23 @@ pub(crate) fn stage_ring_edit(
             after: before,
             geometry: junction.roundabout_geometry(),
             outlines: Default::default(),
-            delta: LocalTopologyDelta::default(),
+            delta: super::StaticTopologyProjection::exact(
+                map, super::TopologyIntent::Ring(inter, action), Default::default(),
+                Default::default(), Default::default(), Default::default(),
+            ),
             cut_chunks: BTreeSet::new(),
             vacant_lots: BTreeSet::new(),
             trees: Vec::new(),
-            revision: RingEditRevision::new(map),
+            service_frontages: BTreeMap::new(),
         }),
         (MiniRoundaboutAction::Remove, Some(RingPolicy::Mini(_))) => {
             super::project_mini_ring(map, junction, action, None, &mut budget.geometry())
         }
         (MiniRoundaboutAction::Install, None) => (|| {
             validate_profile(map, junction, &mut budget.remaining)?;
+            if junction.roads.iter().any(|&id| map.active_service_road(id)) {
+                return Err(ConnectionError::OccupiedServiceAccess);
+            }
             let mut last_fit_error = ConnectionError::RoundaboutGeometry;
             for radius_m in MINI_RADII_M {
                 match super::project_mini_ring(
@@ -173,28 +182,62 @@ fn validate_profile(
         return Err(ConnectionError::MiniProfile);
     }
     let mut arms = Vec::new();
+    let mut roads = BTreeSet::new();
+    let mut lanes = BTreeSet::new();
+    let bounds = map.environment().bounds();
     for &id in &joint.roads {
         let road = map.get(id).ok_or(ConnectionError::InvalidEndpoint)?;
-        spend_water_work(work, 1 + road.points().len() + road.n_lanes())?;
-        let direction = road.dir_from(joint.id);
-        if road.elevated_span()
-            || road
-                .points()
-                .iter()
-                .any(|point| !point.is_finite() || !map.environment().bounds().contains(point.xy()))
-            || !direction.is_finite()
-            || road.length() > 65_536.0
-            || !road.length().is_finite()
-            || road.width > 19.0
-            || !road.width.is_finite()
+        let other = road.other_end(joint.id).ok_or(ConnectionError::InvalidEndpoint)?;
+        let end = map.get(other).ok_or(ConnectionError::InvalidEndpoint)?;
+        spend_water_work(work, end.roads.len())?;
+        if !roads.insert(id) || road.id != id || other == joint.id
+            || end.id != other || !end.roads.contains(&id)
         {
+            return Err(ConnectionError::InvalidEndpoint);
+        }
+        spend_water_work(work, 1 + road.points().len() + road.n_lanes())?;
+        if road.elevated_span() || !road.width.is_finite() || !(0.0..=19.0).contains(&road.width) {
             return Err(ConnectionError::MiniProfile);
         }
-        let other = road
-            .other_end(joint.id)
-            .ok_or(ConnectionError::InvalidEndpoint)?;
-        if map.junction_rules(other).is_some() || map.active_service_road(id) {
-            return Err(ConnectionError::OccupiedServiceAccess);
+        validate_raw_path(road.points(), bounds)?;
+        let direction = road.dir_from(joint.id);
+        if !direction.is_finite() {
+            return Err(ConnectionError::MiniProfile);
+        }
+        let deck = road.interfaced_points();
+        spend_water_work(work, deck.len())?;
+        validate_raw_path(deck, bounds)?;
+        if [road.src, road.dst].into_iter().any(|id| {
+            let trim = road.interface_from(id);
+            !trim.is_finite() || trim < 0.0
+        }) {
+            return Err(ConnectionError::InvalidEndpoint);
+        }
+        let [forward, backward] = road.directed_lanes();
+        if forward.len() > 3 || backward.len() > 3 {
+            return Err(ConnectionError::MiniProfile);
+        }
+        for (directions, ends) in [(forward, (road.src, road.dst)), (backward, (road.dst, road.src))] {
+            for &(id, kind) in directions {
+                let lane = map.get(id).ok_or(ConnectionError::InvalidEndpoint)?;
+                if !lanes.insert(id) || lane.id != id || lane.parent != road.id
+                    || (lane.src, lane.dst) != ends || lane.kind != kind
+                    || !lane.dist_from_bottom.is_finite()
+                    || !(0.0..=road.width).contains(&lane.dist_from_bottom)
+                {
+                    return Err(ConnectionError::InvalidEndpoint);
+                }
+                spend_water_work(work, lane.points.len())?;
+                validate_raw_path(&lane.points, bounds)?;
+                let offset = super::lane_centre_offset(kind, lane.dist_from_bottom, road.width);
+                for (index, end) in [(0, road.src), (deck.len() - 1, road.dst)] {
+                    let mouth = Lane::centre_point(deck, index, offset)
+                        .ok_or(ConnectionError::InvalidEndpoint)?;
+                    if !lane.get_inter_node_pos(end).is_close(mouth, 0.001) {
+                        return Err(ConnectionError::InvalidEndpoint);
+                    }
+                }
+            }
         }
         if road.lanes_iter().any(|(_, kind)| kind.is_rail()) {
             return Err(ConnectionError::RoundaboutRailConflict);
@@ -222,6 +265,27 @@ fn validate_profile(
             return Err(ConnectionError::RoundaboutGeometry);
         }
         arms.push(direction);
+    }
+    Ok(())
+}
+
+fn validate_raw_path(path: &geom::PolyLine3, bounds: AABB) -> Result<(), ConnectionError> {
+    if !(2..=65_536).contains(&path.len())
+        || !(0.0..=65_536.0).contains(&path.length())
+        || path.iter().any(|p| !p.is_finite() || !bounds.contains(p.xy()))
+    {
+        return Err(ConnectionError::InvalidEndpoint);
+    }
+    let mut length = 0.0;
+    for pair in path.as_slice().windows(2) {
+        let delta = pair[1] - pair[0];
+        if delta.xy().try_normalize().is_none() {
+            return Err(ConnectionError::InvalidEndpoint);
+        }
+        length += delta.mag();
+    }
+    if (path.length() - length).abs() > 0.001 + length * 0.00001 {
+        return Err(ConnectionError::InvalidEndpoint);
     }
     Ok(())
 }
@@ -259,6 +323,11 @@ impl RoundaboutGeometry {
             brake_at,
             hold_at,
         })
+    }
+
+    pub(super) fn protects_braking(self, lane: &Lane) -> bool {
+        self.mini_approach(lane)
+            .is_some_and(|approach| lane.points.length() - approach.brake_at <= APPROACH_REACH)
     }
 
     pub fn mini_movement(self, turn: &super::Turn) -> Option<MiniMovement> {
@@ -388,15 +457,31 @@ impl Map {
     ) -> Result<(), ConnectionError> {
         let live = self
             .get(record.inter)
+            .filter(|live| live.id == record.inter)
             .ok_or(ConnectionError::InvalidEndpoint)?;
         if live.ring_policy().is_some() {
             return Err(ConnectionError::MiniProfile);
         }
         validate_profile(self, live, work)?;
+        if !MINI_RADII_M.contains(&record.policy.radius_m) || live.raw_turns().len() > 24 {
+            return Err(ConnectionError::MiniProfile);
+        }
+        for turn in live.raw_turns() {
+            spend_water_work(work, 1 + turn.points.len())?;
+            if turn.id.parent != record.inter
+                || [turn.id.src, turn.id.dst].into_iter().any(|id| {
+                    self.get(id).is_none_or(|lane| !live.roads.contains(&lane.parent))
+                })
+            {
+                return Err(ConnectionError::InvalidEndpoint);
+            }
+            validate_raw_path(&turn.points, self.environment().bounds())?;
+        }
         let mut fitted = live.clone();
         fitted.mini_roundabout = Some(record.policy);
         fitted.sort_mini_arms(&self.roads, |id| id);
-        spend_water_work(work, 64 * fitted.roads.len().pow(2))?;
+        let lane_count: usize = fitted.roads.iter().map(|&id| self.roads[id].n_lanes()).sum();
+        spend_water_work(work, 64 * lane_count.pow(2))?;
         if fitted.roads != live.roads
             || !fitted.rebuild_mini_turns(&self.lanes, &self.roads)
             || fitted.raw_turns().len() != live.raw_turns().len()
@@ -426,6 +511,21 @@ impl Map {
         {
             return Err(ConnectionError::RoundaboutGeometry);
         }
+        super::validate_mini_site(
+            self, live, &fitted, &outline,
+            &mut super::CrossingWork::new(work, &mut tiles, &mut samples),
+        )?;
+        self.authorize_land_effects(super::PreparedEffects::Junction(live.id))?;
+        self.authorize_land_effects(super::PreparedEffects::Footprint(outline.as_slice()))?;
+        for &id in &live.roads {
+            super::validate_mini_deck(
+                self, &self.roads[id], &self.roads[id],
+                &mut super::CrossingWork::new(work, &mut tiles, &mut samples),
+            )?;
+        }
+        let removed = BTreeSet::from([ProjectKind::Intersection(record.inter)]);
+        let added = [super::height_override::ConstructionCut::Junction(&fitted)];
+        self.prove_construction_cuts(&removed, &added, Some(record.inter), work)?;
         self.intersections[record.inter] = fitted;
         self.mini_roundabouts.insert(record.inter);
         self.roundabouts.insert(record.inter);
@@ -464,11 +564,36 @@ pub(super) fn mini_candidates(
 pub(super) fn mini_bounds(map: &Map, id: IntersectionID) -> Option<AABB> {
     let joint = map.get(id)?;
     let geometry = joint.roundabout_geometry()?;
-    let extent = joint.radius.max(geometry.curb_radius()) + APPROACH_REACH;
-    Some(AABB::centered(
+    let mut bounds = AABB::centered(
         geometry.center.xy(),
-        Vec2::splat(extent * 2.0),
-    ))
+        Vec2::splat(2.0 * joint.radius.max(geometry.curb_radius())),
+    );
+    for &id in &joint.roads {
+        let road = map.get(id)?;
+        let mouth = road.interface_point(joint.id).xy();
+        let reach = APPROACH_REACH + road.width * 0.5;
+        let approach = AABB::centered(mouth, Vec2::splat(2.0 * reach));
+        bounds = AABB::new_ll_ur(bounds.ll.min(approach.ll), bounds.ur.max(approach.ur));
+    }
+    Some(bounds)
+}
+
+pub(super) fn guard_mini_site(
+    map: &Map,
+    footprint: &Polygon,
+    work: &mut usize,
+) -> Result<(), ConnectionError> {
+    if !map.has_mini_roundabouts() || footprint.is_empty() {
+        return Ok(());
+    }
+    for id in mini_candidates(map, footprint.bbox(), work)? {
+        let outline = map.land_junction_outline_with_work(id, work)?;
+        spend_water_work(work, footprint.len().saturating_mul(outline.len()))?;
+        if footprint.intersects(&outline) {
+            return Err(ConnectionError::MiniProtected(id));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn guard_mini_deck(
@@ -503,6 +628,21 @@ pub(super) fn guard_mini_deck(
                 path.cut(path.length() - limit, 0.0)
             };
             approaches.push((arm.width, approach));
+            // An offset lane can travel farther along a curve than the deck centerline.
+            for (lane, kind) in arm.lanes_iter() {
+                if kind != LaneKind::Driving {
+                    continue;
+                }
+                let lane = &map.lanes[lane];
+                spend_water_work(work, lane.points.len())?;
+                let outside = (lane.points.length() - APPROACH_REACH).max(0.0);
+                let path = if lane.src == id {
+                    lane.points.cut(0.0, outside)
+                } else {
+                    lane.points.cut(outside, 0.0)
+                };
+                approaches.push((kind.width(), path));
+            }
         }
         let scale = |p: Vec3, reach: f32| {
             let p = p - geometry.center;
@@ -512,6 +652,7 @@ pub(super) fn guard_mini_deck(
             spend_water_work(work, 1)?;
             let probe = Segment3::new(scale(span.src, reach), scale(span.dst, reach));
             if probe.project(Vec3::ZERO).mag2() <= 1.0 {
+
                 return Err(ConnectionError::MiniProtected(id));
             }
             for (width, approach) in &approaches {
@@ -524,7 +665,8 @@ pub(super) fn guard_mini_deck(
                     if crate::transportation::junction_admission::segments_close(
                         probe, envelope, 1.0,
                     ) {
-                        return Err(ConnectionError::MiniProtected(id));
+
+                return Err(ConnectionError::MiniProtected(id));
                     }
                 }
             }
@@ -596,13 +738,14 @@ pub(super) fn same_road_geometry(before: &Road, after: &Road) -> bool {
         && before.interface_from(before.dst) == after.interface_from(after.dst)
 }
 
-fn same_junction_geometry(
+pub(super) fn same_junction_geometry(
     before: &Intersection,
     after: &Intersection,
     work: &mut usize,
 ) -> Result<bool, ConnectionError> {
     if before.ring_policy() != after.ring_policy()
         || before.turn_policy != after.turn_policy
+        || before.light_policy != after.light_policy
         || before.roads != after.roads
         || before.radius != after.radius
         || before.pos != after.pos
@@ -627,41 +770,119 @@ pub(super) fn same_approach(
     after: &Road,
     live: IntersectionID,
     local: IntersectionID,
-) -> bool {
+    work: &mut usize,
+) -> Result<bool, ConnectionError> {
+    spend_water_work(work, before.points().len() + after.points().len())?;
     if before.width != after.width
         || before.elevated_span() != after.elevated_span()
+        || before.points().as_slice() != after.points().as_slice()
+        || after.other_end(local).is_none()
         || before.interface_from(live) != after.interface_from(local)
     {
-        return false;
+        return Ok(false);
     }
-    let from_end = |road: &Road, id| {
-        let mut path = road.interfaced_points().clone();
-        if road.dst == id {
-            path.reverse();
-        }
-        path
-    };
-    let a = from_end(before, live);
-    let b = from_end(after, local);
-    let end = APPROACH_REACH.min(a.length());
-    if b.length() < end {
-        return false;
+    same_path_end(
+        before.interfaced_points(), before.dst == live,
+        after.interfaced_points(), after.dst == local, work,
+    )
+}
+
+pub(super) fn same_lane_approach(
+    before: &Lane,
+    after: &Lane,
+    joint: IntersectionID,
+    work: &mut usize,
+) -> Result<bool, ConnectionError> {
+    if before.id != after.id || before.parent != after.parent || before.src != after.src
+        || before.dst != after.dst || before.kind != after.kind
+        || before.dist_from_bottom != after.dist_from_bottom || before.speed_limit != after.speed_limit
+        || (before.dst == joint && !super::same_record(Some(&before.control), Some(&after.control)))
+    {
+        return Ok(false);
     }
-    let matches = |a: &geom::PolyLine3, b: &geom::PolyLine3| {
-        let mut station = 0.0;
-        for pair in a.as_slice().windows(2) {
-            station += pair[0].distance(pair[1]);
-            if station >= end {
-                break;
-            }
-            if !pair[1].is_close(b.point_dir_along(station).0, 0.0001) {
-                return false;
-            }
-        }
-        a.first() == b.first()
-            && a.point_dir_along(end)
-                .0
-                .is_close(b.point_dir_along(end).0, 0.0001)
+    same_path_end(&before.points, before.dst == joint, &after.points, after.dst == joint, work)
+}
+
+/// Visit the union of both sets of vertex stations once, including the final
+/// protected station. Between stations both polylines are linear.
+fn same_path_end(
+    from: &geom::PolyLine3,
+    reverse_from: bool,
+    to: &geom::PolyLine3,
+    reverse_to: bool,
+    work: &mut usize,
+) -> Result<bool, ConnectionError> {
+    if from.len() < 2 || to.len() < 2 {
+        return Ok(false);
+    }
+    let end = APPROACH_REACH.min(from.length().max(to.length()));
+    if from.length().min(to.length()) < end {
+        return Ok(false);
+    }
+    let segment = |path: &geom::PolyLine3, reverse, i| {
+        let n = path.len();
+        if reverse { [path[n - i - 1], path[n - i - 2]] } else { [path[i], path[i + 1]] }
     };
-    matches(&a, &b) && matches(&b, &a)
+    let paths = [(from, reverse_from), (to, reverse_to)];
+    let mut points = paths.map(|(path, reverse)| segment(path, reverse, 0usize));
+    if points[0][0] != points[1][0] {
+        return Ok(false);
+    }
+    let mut index = [0; 2];
+    let mut starts = [0.0; 2];
+    let mut ends = points.map(|[a, b]| a.distance(b));
+    loop {
+        spend_water_work(work, 1)?;
+        let next = if ends[0] <= ends[1] { 0 } else { 1 };
+        let station = ends[next].min(end);
+        let at = |i: usize| {
+            let [a, b] = points[i];
+            let length = ends[i] - starts[i];
+            if length <= 0.0 || station >= ends[i] {
+                b
+            } else {
+                a + (b - a) * ((station - starts[i]) / length)
+            }
+        };
+        if !at(0).is_close(at(1), 0.0001) {
+            return Ok(false);
+        }
+        if station >= end {
+            return Ok(true);
+        }
+        index[next] += 1;
+        let (path, reverse) = paths[next];
+        if index[next] + 1 >= path.len() {
+            return Ok(end - station < 0.0001);
+        }
+        points[next] = segment(path, reverse, index[next]);
+        starts[next] = ends[next];
+        ends[next] += points[next][0].distance(points[next][1]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use geom::{vec3, PolyLine3};
+
+    #[test]
+    fn p11_mini_dense_approach_comparison_charges_ordered_visits() {
+        let dense = PolyLine3::new((0..=1024).map(|i| vec3(i as f32 / 64.0, 0.0, 0.0)).collect());
+        let sparse = PolyLine3::new(vec![Vec3::ZERO, vec3(16.0, 0.0, 0.0)]);
+        let mut work = 1024;
+        assert!(same_path_end(&dense, false, &sparse, false, &mut work).unwrap());
+        assert_eq!(work, 0);
+        assert_eq!(
+            same_path_end(&dense, false, &sparse, false, &mut 1023),
+            Err(ConnectionError::WorkLimit)
+        );
+        // A straight lane stays straight under interpolation at its world coordinates.
+        let translated = |path: &PolyLine3| PolyLine3::new(
+            path.iter().map(|&point| point + vec3(725.0, 725.0, 0.3)).collect(),
+        );
+        assert!(same_path_end(&translated(&dense), false, &translated(&sparse), false, &mut 1024).unwrap());
+        let other = PolyLine3::new(vec![Vec3::ZERO, vec3(8.0, 0.5, 0.0), vec3(16.0, 0.0, 0.0)]);
+        assert!(!same_path_end(&dense, false, &other, false, &mut 1024).unwrap());
+    }
 }

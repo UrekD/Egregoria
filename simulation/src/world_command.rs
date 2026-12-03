@@ -974,22 +974,32 @@ impl PreparedAction<'_> {
                     &sim.map(),
                     [from.project_kind(), to.project_kind()],
                 );
+                let mut merge_work = WaterTopologyWork::new();
+                // Both the parking trial and the live install start from the same
+                // allowance. Charge the trial and the final pass to this batch.
+                merge_work.remaining = budget.remaining.saturating_sub(replay_work) / 2;
+                let mut trial_work = merge_work.clone();
                 let rebase = stage_single(
                     sim,
                     &mut budget.remaining,
                     |map, remaining| map.retrim_reach([from, to], remaining),
                     |twin, remaining| {
                         spend_parking_work(remaining, replay_work)?;
+                        let before = trial_work.remaining;
                         let topology = Some(topology.staged_on(twin));
-                        twin.make_resolved_connection(from, to, elbow, pattern, topology, None)
-                            .map(|_| ())
-                            .map_err(Rejection::water_connection_error)
+                        let result = twin.make_resolved_connection(
+                            from, to, elbow, pattern, topology, Some(&mut trial_work),
+                        );
+                        spend_parking_work(remaining, before - trial_work.remaining)?;
+                        result.map(|_| ()).map_err(Rejection::water_connection_error)
                     },
                 )?;
+                let before = merge_work.remaining;
                 let outcome = sim
                     .map_mut()
-                    .make_resolved_connection(from, to, elbow, pattern, Some(*topology), None)
+                    .make_resolved_connection(from, to, elbow, pattern, Some(*topology), Some(&mut merge_work))
                     .map_err(Rejection::water_connection_error)?;
+                budget.remaining = budget.remaining.saturating_sub(before - merge_work.remaining);
                 let joints: BTreeSet<_> =
                     [outcome.src, outcome.dst].into_iter().flatten().collect();
                 reanchor_parking(sim, rebase);

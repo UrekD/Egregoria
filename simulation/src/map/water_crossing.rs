@@ -251,17 +251,204 @@ impl<'a> CrossingWork<'a> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TopologyIntent {
+    Link,
+    Footpath,
+    Merge([RoadID; 2]),
+    Replacement(RoadID),
+    Ring(IntersectionID, crate::map::MiniRoundaboutAction),
+    Inverse,
+}
+
+/// Existing records have their live keys from preparation. New roads are
+/// bound to their allocation role when the stock arenas allocate them.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum RoadAllocation {
+    Existing(RoadID),
+    Link(usize),
+    Split(RoadID, usize),
+    Revive(RoadID),
+}
+
+/// The before records use live keys. The after records share the projection's
+/// key space, including both lane ends and the parent of every turn.
+#[derive(Clone)]
+pub(crate) struct StaticTopologyProjection {
+    pub(crate) intent: TopologyIntent,
+    pub(crate) revision: crate::map::StaticEditRevision,
+    pub(crate) road_keys: BTreeMap<RoadID, RoadAllocation>,
+    pub(crate) junction_keys: BTreeMap<IntersectionID, IntersectionID>,
+    pub(crate) roads: BTreeMap<RoadID, [Option<Road>; 2]>,
+    pub(crate) lanes: BTreeMap<crate::map::LaneID, crate::map::Lane>,
+    pub(crate) before_lanes: BTreeMap<crate::map::LaneID, crate::map::Lane>,
+    pub(crate) junctions: BTreeMap<IntersectionID, [Option<Intersection>; 2]>,
+    pub(crate) support: BTreeMap<IntersectionID, [Option<AABB>; 2]>,
+    pub(crate) deck_support: BTreeMap<RoadID, [Option<AABB>; 2]>,
+    pub(crate) renames: BTreeMap<RoadID, Vec<RoadID>>,
+    pub(crate) sites: BTreeSet<ProjectKind>,
+    pub(crate) reclipped_roads: BTreeSet<RoadID>,
+    lane_roads: BTreeSet<RoadID>,
+    pub(crate) rebuilt_junctions: BTreeSet<IntersectionID>,
+}
+
+impl StaticTopologyProjection {
+    pub(in crate::map) fn exact(
+        map: &Map,
+        intent: TopologyIntent,
+        roads: BTreeMap<RoadID, [Option<Road>; 2]>,
+        lanes: BTreeMap<crate::map::LaneID, [Option<crate::map::Lane>; 2]>,
+        junctions: BTreeMap<IntersectionID, [Option<Intersection>; 2]>,
+        sites: BTreeSet<ProjectKind>,
+    ) -> Self {
+        let road_keys = roads.iter().map(|(&id, [before, _])| {
+            let allocation = if before.is_some() {
+                RoadAllocation::Existing(id)
+            } else {
+                RoadAllocation::Revive(id)
+            };
+            (id, allocation)
+        }).collect();
+        let junction_keys = junctions.keys().map(|&id| (id, id)).collect();
+        let support = junctions.iter().map(|(&id, [before, after])| {
+            let kept = |road| roads.get(&road).map_or_else(
+                || map.get(road), |[_, after]| after.as_ref(),
+            );
+            (
+                id,
+                [
+                    before.as_ref().and_then(|joint| junction_support_bounds(joint, &map.roads)),
+                    after.as_ref().and_then(|joint| junction_support_with(joint, kept)),
+                ],
+            )
+        }).collect();
+        let deck_support = roads.iter().map(|(&id, sides)| {
+            (id, sides.each_ref().map(|road| road.as_ref().map(road_support_bounds)))
+        }).collect();
+        let (mut before_lanes, mut after_lanes) = (BTreeMap::new(), BTreeMap::new());
+        for (id, [before, after]) in lanes {
+            before_lanes.extend(before.map(|lane| (id, lane)));
+            after_lanes.extend(after.map(|lane| (id, lane)));
+        }
+        Self {
+            intent,
+            revision: crate::map::StaticEditRevision::new(map),
+            road_keys,
+            junction_keys,
+            roads,
+            lanes: after_lanes,
+            before_lanes,
+            junctions,
+            support,
+            deck_support,
+            renames: BTreeMap::new(),
+            sites,
+            reclipped_roads: BTreeSet::new(),
+            lane_roads: BTreeSet::new(),
+            rebuilt_junctions: BTreeSet::new(),
+        }
+    }
+
+    pub(in crate::map) fn matches(&self, map: &Map) -> bool {
+        use crate::map::same_record;
+        self.revision == crate::map::StaticEditRevision::new(map)
+            && self.before_lanes.iter().all(|(&id, lane)| same_record(Some(lane), map.get(id)))
+            && self.roads.values().all(|[before, _]| {
+                before.as_ref().is_none_or(|road| same_record(Some(road), map.get(road.id)))
+            })
+            && self.junctions.values().all(|[before, _]| {
+                before.as_ref().is_none_or(|joint| same_record(Some(joint), map.get(joint.id)))
+            })
+    }
+
+    /// Bind newly allocated IDs and publish the prepared records. Allocation
+    /// and site bookkeeping are handled by the existing journalled primitives.
+    pub(in crate::map) fn install(
+        &self,
+        map: &mut Map,
+        links: &[RoadID],
+        split_children: &BTreeMap<RoadID, [RoadID; 2]>,
+    ) {
+        let roads: BTreeMap<_, _> = self.road_keys.iter().filter_map(|(&local, &source)| {
+            self.roads[&local][1].as_ref()?;
+            let live = match source {
+                RoadAllocation::Existing(id) | RoadAllocation::Revive(id) => id,
+                RoadAllocation::Link(index) => links[index],
+                RoadAllocation::Split(road, child) => split_children[&road][child],
+            };
+            Some((local, live))
+        }).collect();
+        let mut junctions = self.junction_keys.clone();
+        let mut lanes = BTreeMap::new();
+        for (&local, &live) in &roads {
+            let staged = self.roads[&local][1].as_ref().unwrap();
+            let road = &map.roads[live];
+            junctions.extend([(staged.src, road.src), (staged.dst, road.dst)]);
+            if !self.lane_roads.contains(&local) {
+                continue;
+            }
+            lanes.extend(staged.lanes_iter().zip(road.lanes_iter()).map(|((from, kind), (to, actual))| {
+                debug_assert_eq!(kind, actual);
+                (from, to)
+            }));
+        }
+        for (&local, &live) in &roads {
+            let staged = self.roads[&local][1].as_ref().unwrap();
+            if self.reclipped_roads.contains(&local) {
+                map.roads[live].copy_projected_clip(staged);
+                let preserve_parking = map.has_mini(junctions[&staged.src]) || map.has_mini(junctions[&staged.dst]);
+                for (id, kind) in staged.lanes_iter() {
+                    let lane = &mut map.lanes[lanes[&id]];
+                    let points = &self.lanes[&id].points;
+                    let moved = lane.points.as_slice() != points.as_slice();
+                    if moved {
+                        lane.points = points.clone();
+                    }
+                    if moved && kind == LaneKind::Parking && !preserve_parking {
+                        let id = lane.id;
+                        map.parking.generate_spots(&map.lanes[id]);
+                    }
+                }
+            } else if interfaces(staged) != interfaces(&map.roads[live]) {
+                map.roads[live].copy_projected_interfaces(staged);
+            } else {
+                continue;
+            }
+            map.parking.clean_reuse();
+            map.spatial_map.update_auxiliary(&map.roads[live]);
+            map.queue_projected_road(live);
+        }
+        for (&local, sides) in &self.junctions {
+            let Some(staged) = sides[1].as_ref() else { continue };
+            let live = junctions[&local];
+            if self.rebuilt_junctions.contains(&local) && !map.has_mini(live) {
+                let mut next = staged.clone();
+                next.roads = staged.roads.iter().map(|road| roads[road]).collect();
+                next.remap_turns(live, |lane| lanes[&lane]);
+                next.apply_turn_mask(map.junction_rules(live));
+                map.intersections[live] = next;
+            } else {
+                let joint = &mut map.intersections[live];
+                joint.radius = staged.radius;
+            }
+            map.publish_projected_junction(live, self.support[&local][1]);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct PreparedTopologyEdit {
-    revision: (u64, u64, u64, u64, usize),
+    revision: crate::map::StaticEditRevision,
     pub(crate) profile: PolyLine3,
     pub(crate) elevated: bool,
     pub(crate) check_water: bool,
     profile_error: Option<PointGenerateError>,
     pub(crate) preview: RoadPreview,
     pub(crate) merges: Option<[bool; 2]>,
+    mini_reclip: Option<IntersectionID>,
     pub(crate) frontage_work: usize,
     pub(crate) walking: Option<PreparedWalkingTopology>,
+    pub(crate) projection: Option<std::sync::Arc<StaticTopologyProjection>>,
     pub(crate) merge_frontage_work: [usize; 2],
     #[cfg(test)]
     merge_lot_allowances: [usize; 2],
@@ -282,21 +469,28 @@ pub(crate) struct PreparedApproach {
 }
 
 impl PreparedTopologyEdit {
+    pub(in crate::map) fn mini_reclip(&self) -> Option<IntersectionID> {
+        self.mini_reclip
+    }
+
     pub(crate) fn validate_profile(&self) -> Result<(), ConnectionError> {
         check_profile_error(self.profile_error)
     }
 
     pub(crate) fn matches(&self, map: &Map) -> bool {
-        self.revision == topology_revision(map)
+        self.revision == crate::map::StaticEditRevision::new(map)
+            && self.projection.as_ref().is_none_or(|plan| plan.matches(map))
     }
 
     /// This edit prepared on `map`, for the copy of it that stages the edit: the copy is the
     /// same topology under an identity of its own.
     pub(crate) fn staged_on(&self, map: &Map) -> Self {
-        Self {
-            revision: topology_revision(map),
-            ..self.clone()
+        let mut edit = self.clone();
+        edit.revision = crate::map::StaticEditRevision::new(map);
+        if let Some(plan) = &mut edit.projection {
+            std::sync::Arc::make_mut(plan).revision = edit.revision;
         }
+        edit
     }
 }
 
@@ -371,6 +565,8 @@ pub(crate) fn prepare_crossing(
     } else {
         Vec::new()
     };
+    let mut projection = Some(graph.project_records(TopologyIntent::Footpath, &paths, &approaches)?);
+    graph.legacy_mouths.clear();
     let (topology, outlines) = graph.finish_preview(&[], &strips);
     let junctions = if junctions.is_empty() {
         outlines
@@ -385,12 +581,13 @@ pub(crate) fn prepare_crossing(
         .zip(decks)
         .enumerate()
         .map(|(index, (profile, deck))| PreparedTopologyEdit {
-            revision: topology_revision(map),
+            revision: crate::map::StaticEditRevision::new(map),
             profile: profile.clone(),
             elevated: false,
             check_water,
             profile_error: None,
             merges: None,
+            mini_reclip: None,
             frontage_work,
             walking: Some(PreparedWalkingTopology {
                 // The footpath attaches to a curb only at its two ends.
@@ -404,6 +601,7 @@ pub(crate) fn prepare_crossing(
                     Vec::new()
                 },
             }),
+            projection: projection.take(),
             merge_frontage_work: [0; 2],
             #[cfg(test)]
             merge_lot_allowances: [0; 2],
@@ -918,16 +1116,8 @@ fn stage_connection(
         }
     }
     let tiled = map.land_ownership().is_tiled();
-    let invalidated = check_water
-        || tiled
-        || pattern.is_walking_path()
-        || map.has_mini_roundabouts()
-        || graph.touches_ring(src)?
-        || graph.touches_ring(dst)?;
-    if invalidated {
-        graph.invalidate(src)?;
-        graph.invalidate(dst)?;
-    }
+    graph.invalidate(src)?;
+    graph.invalidate(dst)?;
     let walking = if pattern.is_walking_path() {
         if elevated {
             return Err(ConnectionError::Grade);
@@ -955,6 +1145,12 @@ fn stage_connection(
     } else {
         (BTreeSet::new(), land_outlines)
     };
+    let mini_reclip = graph.mini_reclip();
+    let projection = graph.project_records(
+        if walking.is_some() { TopologyIntent::Footpath } else { TopologyIntent::Link },
+        &[id],
+        walking.as_ref().map_or(&[], |walking| walking.approaches.as_slice()),
+    )?;
     let mut merges = stage_merges.then_some([false; 2]);
     let stage_merge_layout = stage_merges
         && (check_water
@@ -962,10 +1158,6 @@ fn stage_connection(
                 .into_iter()
                 .any(|joint| graph.shallow_merge_roads(joint).is_some()));
     if stage_merge_layout {
-        if !invalidated {
-            graph.invalidate(src)?;
-            graph.invalidate(dst)?;
-        }
         // Tiled commit generates the split children and the connecting road
         // before the first merge. Unrestricted commit generates only the link.
         let mut frontage: Vec<_> = graph
@@ -1008,13 +1200,8 @@ fn stage_connection(
         }
         merges = Some(ends);
     }
-    let preview_invalidations: &[_] = if invalidated || stage_merge_layout {
-        &[]
-    } else {
-        &[src, dst]
-    };
-    let (topology, outlines) =
-        graph.finish_preview(preview_invalidations, &[(&profile, pattern.width())]);
+    graph.legacy_mouths.clear();
+    let (topology, outlines) = graph.finish_preview(&[], &[(&profile, pattern.width())]);
     let drawn_span = road_preview.then(|| RoadDrawnSpan::from_profile(&profile));
     if junctions.is_empty() {
         junctions = outlines;
@@ -1025,14 +1212,16 @@ fn stage_connection(
         profile.clone()
     };
     Ok(PreparedTopologyEdit {
-        revision: topology_revision(map),
+        revision: crate::map::StaticEditRevision::new(map),
         profile,
         elevated,
         check_water,
         profile_error: None,
         merges,
+        mini_reclip,
         frontage_work,
         walking,
+        projection: Some(projection),
         merge_frontage_work,
         #[cfg(test)]
         merge_lot_allowances,
@@ -2224,9 +2413,7 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
             self.changed_junctions.remove(&id);
             return Ok(());
         }
-        if self.preview.is_some() {
-            self.rebuilt_junctions.insert(id);
-        }
+        self.rebuilt_junctions.insert(id);
         if !self.map.import_lane_reserve {
             self.update_interfaces(id)?;
             let ring = self.junctions[id].is_roundabout()
@@ -2238,7 +2425,7 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
             for road in direct {
                 let other = self.roads[road].other_end(id).unwrap();
                 self.update_interfaces(other)?;
-                if self.preview.is_some() && (ring || self.junctions[other].is_roundabout()) {
+                if ring || self.junctions[other].is_roundabout() {
                     self.rebuilt_junctions.insert(other);
                     nearby.insert(other);
                 }
@@ -2273,7 +2460,7 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
             let road = &mut self.roads[id];
             reserve_import_lane(road);
             let changed = old != interfaces(road);
-            if changed && self.preview.is_some() {
+            if changed {
                 self.rebuilt_junctions.extend([road.src, road.dst]);
             }
             if changed || direct.contains(&id) {
@@ -2546,30 +2733,7 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
     }
 
     /// Whether the junction `id` or a road's far end is a ring that works on the live map.
-    fn touches_ring(&mut self, id: IntersectionID) -> Result<bool, ConnectionError> {
-        self.ensure_arms(id)?;
-        // The far end of a road is a shell until its arms are loaded: the live ring says.
-        let works = |graph: &Self, id: IntersectionID| {
-            graph
-                .live_junctions
-                .get(&id)
-                .and_then(|&live| graph.map.intersections.get(live))
-                .is_some_and(|live| live.roundabout_geometry().is_some())
-        };
-        if works(self, id) {
-            return Ok(true);
-        }
-        let arms = self.junctions[id].roads.clone();
-        Ok(arms.into_iter().any(|road| {
-            self.roads[road]
-                .other_end(id)
-                .is_some_and(|other| works(self, other))
-        }))
-    }
 
-    /// A ring that works on the live map must still be a ring, of the radius the road tool
-    /// builds for its arms, once the roads the edit leaves it are clipped. A smaller one is an
-    /// ordinary junction after the next load.
     fn check_ring_minimum(&self) -> Result<(), ConnectionError> {
         for &id in &self.changed_junctions {
             let staged = &self.junctions[id];
@@ -2644,17 +2808,216 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
         Ok(())
     }
 
+    fn project_records(
+        &mut self,
+        intent: TopologyIntent,
+        links: &[RoadID],
+        approaches: &[PreparedApproach],
+    ) -> Result<std::sync::Arc<StaticTopologyProjection>, ConnectionError> {
+        let mut road_keys: BTreeMap<_, _> = self.live_roads.iter()
+            .map(|(&local, &live)| (local, RoadAllocation::Existing(live))).collect();
+        for (&road, children) in &self.splits {
+            for (index, &local) in children.iter().enumerate() {
+                road_keys.insert(local, RoadAllocation::Split(road, index));
+            }
+        }
+        for (index, &road) in links.iter().enumerate() {
+            road_keys.insert(road, RoadAllocation::Link(index));
+        }
+
+        let mut affected = self.changed_junctions.clone();
+        affected.extend(self.rebuilt_junctions.iter().copied());
+        let mut rebuild = self.rebuilt_junctions.clone();
+        let mut reclipped = self.changed_roads.clone();
+        let mut patches = BTreeMap::new();
+        for patch in approaches {
+            let road = patch.child.map_or_else(|| self.road_keys[&patch.road], |child| {
+                self.splits[&patch.road][child]
+            });
+            patches.insert((road, patch.ordinal), &patch.points);
+            reclipped.insert(road);
+            rebuild.extend([self.roads[road].src, self.roads[road].dst]);
+            affected.extend([self.roads[road].src, self.roads[road].dst]);
+        }
+        let mut needed = reclipped.clone();
+        for &id in &rebuild {
+            if self.junctions[id].roads.is_empty() {
+                continue;
+            }
+            self.ensure_arms(id)?;
+            needed.extend(self.junctions[id].roads.iter().copied());
+        }
+        let mut staged_lanes = Lanes::default();
+        let mut before_lanes = BTreeMap::new();
+        let mut roads = BTreeMap::new();
+        let mut junctions = BTreeMap::new();
+        let mut support = BTreeMap::new();
+        let mut sites = BTreeSet::new();
+        let mut deck_support = BTreeMap::new();
+        for &local in &needed {
+            let pattern = self.pattern(local);
+            let road = &mut self.roads[local];
+            self.work.charge(1 + road.points().len() + road.interfaced_points().len()
+                .saturating_mul(pattern.lanes().count() + 1))?;
+            let before = self.live_roads.get(&local).map(|id| &self.map.roads[*id]);
+            road.clear_staged_lanes();
+            road.make_lanes(&pattern, &mut staged_lanes);
+            for (ordinal, (key, kind)) in road.lanes_iter().enumerate() {
+                let old = before.and_then(|road| road.lanes_iter().nth(ordinal))
+                    .filter(|&(_, old_kind)| old_kind == kind).map(|(id, _)| &self.map.lanes[id]);
+                let lane = &mut staged_lanes[key];
+                if let Some(old) = old {
+                    lane.control = old.control;
+                    self.work.charge(old.points.len())?;
+                    before_lanes.insert(old.id, old.clone());
+                }
+                if let Some(points) = patches.get(&(local, ordinal)) {
+                    lane.points = (*points).clone();
+                } else if let Some(old) = old.filter(|_| !reclipped.contains(&local)) {
+                    lane.points = old.points.clone();
+                } else {
+                    lane.gen_pos(road);
+                }
+                if let Some(old) = old {
+                    for id in [old.src, old.dst] {
+                        if self.map.has_mini(id) {
+                            let mut after = lane.clone();
+                            after.id = old.id;
+                            after.src = old.src;
+                            after.dst = old.dst;
+                            after.parent = old.parent;
+                            if !crate::map::mini_roundabout::same_lane_approach(
+                                old, &after, id, self.work.remaining,
+                            )? {
+
+                                return Err(ConnectionError::MiniProtected(id));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (&local, &live) in &self.live_roads {
+            road_keys.entry(local).or_insert(RoadAllocation::Existing(live));
+            let old = &self.map.roads[live];
+            let after = self.roads.get(local);
+            if after.is_none() {
+                for (id, _) in old.lanes_iter() {
+                    self.work.charge(1 + self.map.lanes[id].points.len())?;
+                    before_lanes.insert(id, self.map.lanes[id].clone());
+                }
+            }
+            if after.is_none() || self.changed_roads.contains(&local) {
+                self.work.charge(1 + old.connected_buildings.len())?;
+                sites.extend(old.connected_buildings.iter().copied().map(ProjectKind::Building));
+                for lot in self.map.road_lots(live) {
+                    self.work.charge(1)?;
+                    sites.insert(ProjectKind::Lot(lot));
+                }
+            }
+        }
+        // Keep roads whose interfaces move even when legacy geometry does not regenerate their paths.
+        let lane_roads = needed.clone();
+        needed.extend(self.roads.keys().filter(|id| self.live_roads.contains_key(id)));
+        for local in needed {
+            let before = self.live_roads.get(&local).map(|id| &self.map.roads[*id]);
+            let road = &self.roads[local];
+            self.work.charge(1 + road.points().len() + road.interfaced_points().len()
+                + before.map_or(0, |old| old.points().len() + old.interfaced_points().len()
+                    + old.connected_buildings.len()))?;
+            if self.changed_roads.contains(&local) || before.is_none() {
+                deck_support.insert(local, [before.map(road_support_bounds), Some(road_support_bounds(road))]);
+            }
+            roads.insert(local, [before.cloned(), Some(road.clone())]);
+        }
+        for (&local, &live) in &self.live_roads {
+            if !self.roads.contains_key(local) {
+                let road = &self.map.roads[live];
+                self.work.charge(1 + road.points().len() + road.interfaced_points().len()
+                    + road.connected_buildings.len())?;
+                deck_support.insert(local, [Some(road_support_bounds(road)), None]);
+                roads.insert(local, [Some(road.clone()), None]);
+            }
+        }
+        for local in affected {
+            let old = self.live_junctions.get(&local).map(|id| &self.map.intersections[*id]);
+            let joint = &mut self.junctions[local];
+            if rebuild.contains(&local) && joint.mini_roundabout.is_none() {
+                let lane_count = joint.roads.iter().map(|&id| self.roads[id].n_lanes()).sum::<usize>();
+                self.work.charge(1 + 64 * lane_count.saturating_mul(lane_count))?;
+                joint.update_turns(&staged_lanes, &self.roads);
+            }
+            if let Some(old) = old {
+                self.work.charge(1 + old.raw_turns().map(|turn| 1 + turn.points.len()).sum::<usize>())?;
+            }
+            support.insert(local, [
+                old.and_then(|joint| junction_support_bounds(joint, &self.map.roads)),
+                junction_support_bounds(joint, &self.roads),
+            ]);
+            junctions.insert(local, [old.cloned(), Some(joint.clone())]);
+        }
+        for &live in &self.removed_junctions {
+            let local = self.junction_keys[&live];
+            let before = &self.map.intersections[live];
+            self.work.charge(1 + before.raw_turns().map(|turn| 1 + turn.points.len()).sum::<usize>())?;
+            junctions.insert(local, [Some(before.clone()), None]);
+            support.insert(local, [junction_support_bounds(before, &self.map.roads), None]);
+        }
+        for bounds in support.values().chain(deck_support.values()).flatten().flatten() {
+            self.map.spatial_map.reserve_construction_query(*bounds, self.work.remaining)?;
+            for site in self.map.spatial_map.construction_candidates(
+                *bounds, ProjectFilter::BUILDING | ProjectFilter::LOT,
+            ) {
+                self.work.charge(1)?;
+                sites.insert(site);
+            }
+        }
+        let mut renames: BTreeMap<_, _> = self.splits.iter()
+            .map(|(&id, children)| (id, children.to_vec())).collect();
+        if let TopologyIntent::Merge(originals) = intent {
+            renames.extend(originals.into_iter().map(|id| (id, links.to_vec())));
+        }
+        Ok(std::sync::Arc::new(StaticTopologyProjection {
+            intent,
+            revision: crate::map::StaticEditRevision::new(self.map),
+            road_keys,
+            junction_keys: self.live_junctions.clone(),
+            roads,
+            lanes: staged_lanes.into_iter().collect(),
+            before_lanes,
+            junctions,
+            support,
+            deck_support,
+            renames,
+            sites,
+            reclipped_roads: reclipped,
+            lane_roads,
+            rebuilt_junctions: rebuild,
+        }))
+    }
+
+    fn mini_reclip(&self) -> Option<IntersectionID> {
+        if !self.map.has_mini_roundabouts() {
+            return None;
+        }
+        self.changed_roads.iter().filter_map(|key| self.live_roads.get(key))
+            .flat_map(|&id| [self.map.roads[id].src, self.map.roads[id].dst])
+            .filter(|&id| self.map.has_mini(id))
+            .min()
+    }
+
     fn guard_mini_projection(&mut self) -> Result<(), ConnectionError> {
-        use crate::map::mini_roundabout::{guard_mini_deck, mini_candidates, same_approach, same_road_geometry};
+        use crate::map::mini_roundabout::{guard_mini_deck, mini_candidates, same_approach, same_lane_approach, same_road_geometry};
         if !self.map.has_mini_roundabouts() {
             return Ok(());
         }
         let mut removed = BTreeSet::new();
         let mut added = Vec::new();
         for (&local, &original) in &self.live_roads {
-            self.work.charge(1)?;
             let before = &self.map.roads[original];
             let after = self.roads.get(local);
+            self.work.charge(1 + before.points().len() + before.interfaced_points().len()
+                + after.map_or(0, |road| road.points().len() + road.interfaced_points().len()))?;
             if after.is_some_and(|after| same_road_geometry(before, after)) {
                 continue;
             }
@@ -2662,8 +3025,12 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
             for id in [before.src, before.dst] {
                 if self.map.has_mini(id) {
                     arm = true;
-                    if after.is_none_or(|after| !same_approach(before, after, id, self.junction_keys[&id])) {
-                        return Err(ConnectionError::MiniProtected(id));
+                    let after = after.ok_or(ConnectionError::MiniProtected(id))?;
+                    if !same_approach(before, after, id, self.junction_keys[&id], self.work.remaining)? {
+
+
+
+                    return Err(ConnectionError::MiniProtected(id));
                     }
                 }
             }
@@ -2671,10 +3038,19 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
                 let mut projected = before.clone();
                 projected.copy_projected_clip(after);
                 for (id, kind) in before.lanes_iter() {
+                    self.work.charge(projected.interfaced_points().len())?;
+                    let before = &self.map.lanes[id];
+                    let mut lane = before.clone();
+                    lane.gen_pos(&projected);
+                    for joint in [before.src, before.dst] {
+                        if self.map.has_mini(joint)
+                            && !same_lane_approach(before, &lane, joint, self.work.remaining)?
+                        {
+
+                            return Err(ConnectionError::MiniProtected(joint));
+                        }
+                    }
                     if kind == LaneKind::Parking {
-                        self.work.charge(projected.interfaced_points().len())?;
-                        let mut lane = self.map.lanes[id].clone();
-                        lane.gen_pos(&projected);
                         self.map.check_mini_curb_spots(&lane, self.work.remaining)?;
                     }
                 }
@@ -2926,7 +3302,7 @@ pub(in crate::map) fn project_mini_ring(
 ) -> Result<crate::map::ProjectedRingEdit, ConnectionError> {
     use crate::map::{
         guard_mini_effects, LocalTopologyDelta, MiniEditIntent, MiniRoundaboutAction,
-        ProjectedRingEdit, RingEditRevision,
+        ProjectedRingEdit,
     };
     let mut graph = LocalTopology::new(map, work);
     let id = graph.load_junction(live.id)?;
@@ -3019,13 +3395,7 @@ pub(in crate::map) fn project_mini_ring(
         let road = &graph.roads[local];
         let original = graph.live_roads[&local];
         let old = &map.roads[original];
-        for triangle in land_deck_triangles(road) {
-            graph.work.charge(1)?;
-            map.authorize_existing_road_triangle(old, triangle)?;
-        }
-        if validate_deck(road, map.environment(), graph.work)? {
-            return Err(ConnectionError::MiniProfile);
-        }
+        validate_mini_deck(map, old, road, graph.work)?;
         let mut projected = old.clone();
         projected.copy_projected_clip(road);
         delta.roads.insert(original, [old.clone(), projected]);
@@ -3054,10 +3424,6 @@ pub(in crate::map) fn project_mini_ring(
             projected.remap_turns(original, |lane| live_lanes[&lane]);
             projected.apply_turn_mask(map.junction_rules(original));
         }
-        delta.support.insert(original, [
-            junction_support_bounds(installed, &map.roads),
-            junction_support_bounds(local, &graph.roads),
-        ]);
         delta.junctions.insert(original, [installed.clone(), projected]);
     }
     guard_mini_effects(map, &delta, MiniEditIntent::Transition(live.id), graph.work.remaining)?;
@@ -3066,22 +3432,58 @@ pub(in crate::map) fn project_mini_ring(
     let cut_chunks = map.prove_construction_cuts(&removed, &added, Some(live.id), graph.work.remaining)?;
     let after_policy = delta.junctions[&live.id][1].ring_policy();
     debug_assert_eq!(after_policy.is_some(), action == MiniRoundaboutAction::Install);
+    let mut service_frontages = BTreeMap::new();
+    if policy.is_some() {
+        for &id in &live.roads {
+            let sites = map.service_frontages.get(&id);
+            graph.work.charge(1 + sites.map_or(0, Vec::len))?;
+            service_frontages.insert(id, sites.cloned().unwrap_or_default());
+        }
+    }
+    let geometry = delta.junctions[&live.id][1].roundabout_geometry();
+    let projection = StaticTopologyProjection::exact(
+        map,
+        TopologyIntent::Ring(live.id, action),
+        delta.roads.into_iter().map(|(id, records)| (id, records.map(Some))).collect(),
+        delta.lanes.into_iter().map(|(id, records)| (id, records.map(Some))).collect(),
+        delta.junctions.into_iter().map(|(id, records)| (id, records.map(Some))).collect(),
+        vacant_lots.iter().copied().map(ProjectKind::Lot).collect(),
+    );
     Ok(ProjectedRingEdit {
         junction: live.id,
         action,
         before: live.ring_policy(),
         after: after_policy,
-        geometry: delta.junctions[&live.id][1].roundabout_geometry(),
+        geometry,
         outlines: [before, after],
         cut_chunks,
         vacant_lots,
         trees,
-        revision: RingEditRevision::new(map),
-        delta,
+        delta: projection,
+        service_frontages,
     })
 }
 
-fn validate_mini_site(
+pub(in crate::map) fn validate_mini_deck(
+    map: &Map,
+    old: &Road,
+    road: &Road,
+    work: &mut CrossingWork<'_>,
+) -> Result<(), ConnectionError> {
+    for triangle in land_deck_triangles(road) {
+        work.charge(1)?;
+        map.authorize_existing_road_triangle(old, triangle)?;
+    }
+    if !grade_fits(road.interfaced_points()) {
+        return Err(ConnectionError::Grade);
+    }
+    if validate_deck(road, map.environment(), work)? {
+        return Err(ConnectionError::MiniProfile);
+    }
+    Ok(())
+}
+
+pub(in crate::map) fn validate_mini_site(
     map: &Map,
     live: &Intersection,
     staged: &Intersection,
@@ -3157,6 +3559,7 @@ fn validate_mini_site(
 }
 
 pub(crate) struct RoadReplacementProjection {
+    pub(crate) projection: std::sync::Arc<StaticTopologyProjection>,
     pub(crate) preview: RoadPreview,
     pub(crate) affected_roads: Vec<RoadID>,
     pub(crate) affected_roads_omitted: usize,
@@ -3228,7 +3631,10 @@ pub(crate) fn prepare_road_replacement(
         })
         .collect();
     affected_roads.truncate(MAX_PREVIEW_ROADS);
+    let deck = deck.clone();
+    let projection = graph.project_records(TopologyIntent::Replacement(id), &[], &[])?;
     Ok(RoadReplacementProjection {
+        projection,
         preview: RoadPreview {
             drawn_span: None,
             deck: deck.clone(),
@@ -3465,6 +3871,12 @@ pub(crate) fn junction_outline(
     ))
 }
 
+pub(crate) struct PreparedMerge {
+    pub(crate) projection: std::sync::Arc<StaticTopologyProjection>,
+    pub(crate) frontage_work: usize,
+    pub(crate) mini_reclip: Option<IntersectionID>,
+}
+
 pub(crate) fn prepare_merge(
     map: &Map,
     first: RoadID,
@@ -3476,7 +3888,7 @@ pub(crate) fn prepare_merge(
     elevated: bool,
     check_water: bool,
     work: &mut CrossingWork<'_>,
-) -> Result<usize, ConnectionError> {
+) -> Result<PreparedMerge, ConnectionError> {
     let mut graph = LocalTopology::new(map, work);
     let src = graph.load_junction(src)?;
     let dst = graph.load_junction(dst)?;
@@ -3490,19 +3902,20 @@ pub(crate) fn prepare_merge(
     graph.remove_road(first);
     graph.remove_road(second);
     let merged = graph.add_road(src, dst, profile.clone(), pattern, elevated, 0)?;
-    let at_ring = graph.touches_ring(src)? || graph.touches_ring(dst)?;
-    if check_water || map.land_ownership().is_tiled() || at_ring || map.has_mini_roundabouts() {
-        graph.invalidate(src)?;
-        graph.invalidate(dst)?;
-        graph.validate_land()?;
-        graph.check_ring_minimum()?;
-        if check_water {
-            graph.validate()?;
-        }
+    graph.invalidate(src)?;
+    graph.invalidate(dst)?;
+    graph.validate_land()?;
+    graph.check_ring_minimum()?;
+    if check_water {
+        graph.validate()?;
     }
     let profile_points = check_water.then(|| graph.roads[merged].interfaced_points().len());
     graph.reserve_reassigned_lots(originals, profile_points, &[])?;
-    Ok(graph.frontage_work)
+    Ok(PreparedMerge {
+        projection: graph.project_records(TopologyIntent::Merge(originals), &[merged], &[])?,
+        frontage_work: graph.frontage_work,
+        mini_reclip: graph.mini_reclip(),
+    })
 }
 
 pub(crate) fn prepare_direct_road(
@@ -3947,10 +4360,17 @@ pub(crate) fn road_support_bounds(road: &Road) -> AABB {
 }
 
 pub(crate) fn junction_support_bounds(junction: &Intersection, roads: &Roads) -> Option<AABB> {
+    junction_support_with(junction, |id| roads.get(id))
+}
+
+fn junction_support_with<'a>(
+    junction: &Intersection,
+    road: impl Fn(RoadID) -> Option<&'a Road>,
+) -> Option<AABB> {
     let center = junction.pos.xy();
     let mut radius = 0.0_f32;
     for &id in &junction.roads {
-        let road = &roads[id];
+        let road = road(id)?;
         let reach = center.distance(road.interface_point(junction.id).xy()) + road.width * 0.5;
         radius = radius.max(reach);
     }

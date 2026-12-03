@@ -263,6 +263,7 @@ pub struct Map {
     pub(super) construction_journal: Option<MapJournal>,
     pub(crate) pending_construction_cuts: BTreeSet<TerrainChunkID>,
     pub(super) construction_cut_revision: u64,
+    pub(super) static_edit_revision: u64,
     pub(super) water_services: super::WaterServiceCache,
 }
 
@@ -389,6 +390,7 @@ impl Map {
             active_service_frontages: self.active_service_frontages.clone(),
             driving_policy_generation: self.driving_policy_generation,
             junction_policy_revision: self.junction_policy_revision,
+            static_edit_revision: self.static_edit_revision,
             roundabouts: self.roundabouts.clone(),
             mini_roundabouts: self.mini_roundabouts.clone(),
             junction_rules: self.junction_rules.clone(),
@@ -450,6 +452,7 @@ impl Map {
             electricity: Default::default(),
             pending_construction_cuts: BTreeSet::new(),
             construction_cut_revision: 0,
+            static_edit_revision: 0,
             water_services: super::WaterServiceCache::default(),
             subscribers: MapSubscribers::default(),
             construction_subscriber: None,
@@ -492,6 +495,7 @@ impl Map {
     }
 
     pub(crate) fn install_land_ownership(&mut self, ownership: super::LandOwnership) {
+        self.static_edit_revision += 1;
         assert!(!self.land_ownership.is_tiled());
         self.land_ownership = ownership;
     }
@@ -695,14 +699,19 @@ impl Map {
         &mut self,
         edit: super::ProjectedRingEdit,
     ) -> Result<(), ConnectionError> {
-        use super::{RingEditRevision, RingPolicy};
-        if edit.revision != RingEditRevision::new(self) {
+        use super::{same_record, RingPolicy};
+        if !edit.delta.matches(self) {
             return Err(ConnectionError::Stale);
         }
         if edit.before == edit.after {
             return Ok(());
         }
-        if edit.trees.iter().any(|&(handle, tree)| {
+        if edit.service_frontages.iter().any(|(&id, before)| {
+                self.active_service_road(id) || self.service_frontages.get(&id)
+                    .is_some_and(|after| !same_record(Some(before), Some(after)))
+                    || (!before.is_empty() && !self.service_frontages.contains_key(&id))
+            })
+            || edit.trees.iter().any(|&(handle, tree)| {
             self.environment.trees.get(handle).is_none_or(|(_, live)| !super::same_record(Some(live), Some(&tree)))
         }) || edit.vacant_lots.iter().any(|id| !self.lots.contains_key(*id)) {
             return Err(ConnectionError::Stale);
@@ -715,15 +724,17 @@ impl Map {
             self.environment.trees.remove_maintain(handle);
             self.subscribers.dispatch_chunk(UpdateType::Terrain, TerrainChunkID::new(tree.pos));
         }
-        for (id, [_, lane]) in edit.delta.lanes {
+        for (id, lane) in edit.delta.lanes {
             self.lanes[id] = lane;
         }
         for (id, [_, road]) in edit.delta.roads {
+            let road = road.expect("a ring transition retains its roads");
             self.roads[id] = road;
             self.spatial_map.update(&self.roads[id]);
             self.subscribers.dispatch(UpdateType::Road | UpdateType::RoadSupport, &self.roads[id]);
         }
         for (id, [_, junction]) in edit.delta.junctions {
+            let junction = junction.expect("a ring transition retains its junctions");
             self.intersections[id] = junction;
             self.spatial_map.update(&self.intersections[id]);
             self.spatial_map.set_additional_occupancy(id.into(), edit.delta.support[&id][1]);
@@ -1620,7 +1631,9 @@ impl Map {
     }
 
     pub(crate) fn clear_prepared_building(&mut self, id: BuildingID) -> Option<Building> {
-        if self.buildings.get(id)?.kind == BuildingKind::ExternalTrading {
+        let kind = self.buildings.get(id)?.kind;
+        self.static_edit_revision += 1;
+        if kind == BuildingKind::ExternalTrading {
             self.record_train_station(id);
         }
         self.record_surface_site(id);
@@ -1840,7 +1853,10 @@ impl Map {
             .then(WaterTopologyWork::new);
         let (from, to, prepared) =
             self.prepare_connection(from, to, elbow, pattern, work.as_mut())?;
-        self.make_resolved_connection(from, to, elbow, pattern, prepared, work.as_mut())
+        if let Some(id) = prepared.as_ref().and_then(PreparedTopologyEdit::mini_reclip) {
+            return Err(ConnectionError::MiniProtected(id));
+        }
+        self.make_resolved_connection_inner(from, to, elbow, pattern, prepared, work.as_mut(), true)
     }
 
     pub(crate) fn resolve_water_connection_endpoint(
@@ -2355,7 +2371,20 @@ impl Map {
         interpoint: Option<Vec2>,
         pattern: &LanePattern,
         prepared: Option<PreparedTopologyEdit>,
+        work: Option<&mut WaterTopologyWork>,
+    ) -> Result<ConnectionOutcome, ConnectionError> {
+        self.make_resolved_connection_inner(from, to, interpoint, pattern, prepared, work, false)
+    }
+
+    fn make_resolved_connection_inner(
+        &mut self,
+        from: ConnectionEndpoint,
+        to: ConnectionEndpoint,
+        interpoint: Option<Vec2>,
+        pattern: &LanePattern,
+        prepared: Option<PreparedTopologyEdit>,
         mut work: Option<&mut WaterTopologyWork>,
+        raw: bool,
     ) -> Result<ConnectionOutcome, ConnectionError> {
         let merges = prepared.as_ref().and_then(|edit| {
             edit.merges
@@ -2375,13 +2404,13 @@ impl Map {
                     let [first, second] = *self.intersections[junction].roads else {
                         unreachable!("prepared merge has two arms");
                     };
-                    self.merge_road_checked(first, second, None, Some(frontage_work))
+                    self.merge_road_checked(first, second, work.as_deref_mut(), Some(frontage_work), raw)
                         .map(|road| road.map(|road| ([first, second], road)))
                 } else {
                     continue;
                 }
             } else {
-                self.merge_shallow_junction(junction, work.as_deref_mut())
+                self.merge_shallow_junction_inner(junction, work.as_deref_mut(), raw)
             };
             if let Ok(Some((old, new))) = merged {
                 super::remap_merged_roads(&mut replacements, old, new);
@@ -2522,6 +2551,7 @@ impl Map {
             super::generated_frontage_work(length, pattern, check_water)
         });
         let mut tiled_frontage = prepared.as_ref().map_or(0, |edit| edit.frontage_work);
+        let projection = prepared.as_ref().and_then(|edit| edit.walking.is_none().then_some(edit.projection.as_ref()).flatten()).cloned();
         let profile = prepared.map(|prepared| (prepared.profile, prepared.elevated));
         let road = self
             .connect_with_span(src, dst, pattern, connection_segment, None, profile)
@@ -2529,6 +2559,11 @@ impl Map {
 
         self.invalidate(src);
         self.invalidate(dst);
+        if let Some(projection) = projection {
+            let children = [&from_split, &to_split].into_iter().flatten()
+                .map(|split| (split.original, split.roads)).collect();
+            projection.install(self, &[road], &children);
+        }
         // Frontage checks use the deck clipped by the finalized junction interfaces.
         if self.land_ownership.is_tiled() {
             let children = [&from_split, &to_split]
@@ -2552,10 +2587,44 @@ impl Map {
         }
     }
 
+    pub(in crate::map) fn queue_projected_road(&mut self, id: RoadID) {
+        let road = &self.roads[id];
+        queue_construction_cut(&mut self.pending_construction_cuts, &self.environment, road);
+        self.subscribers.dispatch(UpdateType::Road | UpdateType::RoadSupport, road);
+    }
+
+    pub(in crate::map) fn publish_projected_junction(&mut self, id: IntersectionID, support: Option<AABB>) {
+        let joint = &self.intersections[id];
+        let installed = joint.roundabout_geometry().is_some();
+        let changed = if installed {
+            self.roundabouts.insert(id)
+        } else {
+            self.roundabouts.remove(&id)
+        };
+        if changed {
+            let lanes = self.lanes.edit(joint.roads.iter()
+                .flat_map(|&road| self.roads[road].incoming_lanes_to(id).iter().map(|&(lane, _)| lane)));
+            joint.update_traffic_control(lanes, &self.roads);
+        }
+        queue_construction_cut(&mut self.pending_construction_cuts, &self.environment, joint);
+        self.spatial_map.update(joint);
+        self.spatial_map.set_additional_occupancy(id.into(), support);
+        self.subscribers.dispatch(UpdateType::Road | UpdateType::RoadSupport, joint);
+    }
+
     pub(crate) fn merge_shallow_junction(
         &mut self,
         id: IntersectionID,
+        work: Option<&mut WaterTopologyWork>,
+    ) -> Result<Option<([RoadID; 2], RoadID)>, ConnectionError> {
+        self.merge_shallow_junction_inner(id, work, false)
+    }
+
+    fn merge_shallow_junction_inner(
+        &mut self,
+        id: IntersectionID,
         mut work: Option<&mut WaterTopologyWork>,
+        raw: bool,
     ) -> Result<Option<([RoadID; 2], RoadID)>, ConnectionError> {
         let Some(intersection) = self.intersections.get(id) else {
             return Ok(None);
@@ -2584,7 +2653,7 @@ impl Map {
                     work.spend_profile_samples(samples);
                 }
                 return self
-                    .merge_road_checked(first, second, work, None)
+                    .merge_road_checked(first, second, work, None, raw)
                     .map(|merged| merged.map(|new| ([first, second], new)));
             }
         }
@@ -2735,6 +2804,7 @@ impl Map {
             return None;
         }
         *b.zone.as_mut()? = zone;
+        self.static_edit_revision += 1;
         queue_construction_cut(&mut self.pending_construction_cuts, &self.environment, b);
         self.subscribers.dispatch(UpdateType::Building, b);
 
@@ -2779,6 +2849,13 @@ impl Map {
             return Err(Rejection::InvalidBuilding);
         }
         self.authorize_new_building(&obb, gen, zone.as_ref(), connected_road)?;
+        let mut work = super::MAX_WATER_BATCH_WORK;
+        use super::mini_roundabout::guard_mini_site;
+        guard_mini_site(self, &geom::Polygon(obb.corners.to_vec()), &mut work)
+            .map_err(Rejection::water_connection_error)?;
+        if let Some(zone) = &zone {
+            guard_mini_site(self, &zone.poly, &mut work).map_err(Rejection::water_connection_error)?;
+        }
         if !Building::dry_footprint(&self.environment, &obb, zone.as_ref()) {
             return Err(Rejection::WetFootprint);
         }
@@ -3109,6 +3186,7 @@ impl Map {
             self.roads.edit(frontage),
         );
         self.buildings.record_inserted(id);
+        self.static_edit_revision += 1;
         id
     }
 
@@ -3730,6 +3808,7 @@ impl Map {
         }
         match self.lots.get_mut(lot) {
             Some(lot) => {
+                self.static_edit_revision += 1;
                 lot.kind = kind;
                 self.subscribers.dispatch(UpdateType::Road, lot);
             }
@@ -3830,6 +3909,7 @@ impl Map {
         use super::road_edit::CurbLane;
 
         let super::road_edit::CurbEdit {
+            projection,
             width,
             remove,
             lanes,
@@ -3875,6 +3955,7 @@ impl Map {
         self.invalidate(dst);
         self.spatial_map.update(&self.roads[id]);
         self.refresh_driving_road(id);
+        projection.install(self, &[], &BTreeMap::new());
         Lot::remove_intersecting_lots(self, id);
 
         // Lots sit a fixed distance from the road edge and only on sides with a sidewalk, so the
@@ -3894,6 +3975,7 @@ impl Map {
     pub(crate) fn add_intersection(&mut self, pos: Vec3) -> IntersectionID {
         let id = Intersection::make(self.intersections.edit([]), &mut self.spatial_map, pos);
         self.intersections.record_inserted(id);
+        self.static_edit_revision += 1;
         queue_construction_cut(
             &mut self.pending_construction_cuts,
             &self.environment,
@@ -4268,7 +4350,7 @@ impl Map {
         let mut work = self
             .needs_topology_preparation()
             .then(WaterTopologyWork::new);
-        self.merge_road_checked(road1, road2, work.as_mut(), None)
+        self.merge_road_checked(road1, road2, work.as_mut(), None, true)
             .ok()
             .flatten()
     }
@@ -4279,6 +4361,7 @@ impl Map {
         road2: RoadID,
         work: Option<&mut WaterTopologyWork>,
         prepared_frontage: Option<usize>,
+        raw: bool,
     ) -> Result<Option<RoadID>, ConnectionError> {
         let r1 = self
             .roads
@@ -4343,22 +4426,10 @@ impl Map {
 
         let check_water = self.environment.strict_water_siting();
         let mut frontage_work = prepared_frontage.unwrap_or_default();
-        // The merged road replaces two roads at the ends: a ring there must still be one.
-        let at_ring =
-            self.beside_working_ring(r1_extremity) || self.beside_working_ring(r2_extremity);
-        if prepared_frontage.is_none()
-            && (self.land_ownership.is_tiled() || check_water || work.is_some() || at_ring || self.has_mini_roundabouts())
-        {
-            if self.intersections[same_inter].roads.len() != 2 {
-                return Ok(None);
-            }
-            let mut local = WaterTopologyWork::new();
-            let work = match work {
-                Some(work) => work,
-                None if (at_ring || self.has_mini_roundabouts()) && !self.land_ownership.is_tiled() && !check_water => &mut local,
-                None => return Err(ConnectionError::WorkLimit),
-            };
-            frontage_work = super::prepare_merge(
+        let mut local = WaterTopologyWork::new();
+        let prepared = if self.intersections[same_inter].roads.len() == 2 {
+            let work = work.unwrap_or(&mut local);
+            let plan = super::prepare_merge(
                 self,
                 road1,
                 road2,
@@ -4370,7 +4441,14 @@ impl Map {
                 check_water,
                 &mut work.geometry(),
             )?;
-        }
+            if raw && plan.mini_reclip.is_some() {
+                return Ok(None);
+            }
+            frontage_work = frontage_work.max(plan.frontage_work);
+            Some(plan)
+        } else {
+            return Ok(None);
+        };
 
         let r1 = self.remove_raw_road(road1).expect("validated merge road");
         let r2 = self.remove_raw_road(road2).expect("validated merge road");
@@ -4432,6 +4510,10 @@ impl Map {
         let new_id = new_r.id;
         self.invalidate(r1_extremity);
         self.invalidate(r2_extremity);
+
+        if let Some(prepared) = prepared {
+            prepared.projection.install(self, &[new_id], &BTreeMap::new());
+        }
 
         let mut reassigned = self.road_lot_ids(road1);
         reassigned.extend(self.road_lot_ids(road2));
@@ -4521,6 +4603,9 @@ impl Map {
             self.authorize_rail_deck(&prepared.preview.deck, pattern, &mut work.remaining)
                 .ok()?;
         }
+        if prepared.mini_reclip().is_some() {
+            return None;
+        }
         let mut tiled_frontage = prepared.frontage_work;
         let id = self.connect_with_span(
             src_id,
@@ -4532,6 +4617,9 @@ impl Map {
         )?;
         self.invalidate(src_id);
         self.invalidate(dst_id);
+        if let Some(projection) = prepared.projection {
+            projection.install(self, &[id], &BTreeMap::new());
+        }
         if gen_lots {
             if self.land_ownership.is_tiled() {
                 self.generate_land_frontage(id, &mut tiled_frontage)

@@ -20,6 +20,12 @@ pub(crate) fn same_record<T: Serialize>(a: Option<&T>, b: Option<&T>) -> bool {
 }
 
 pub(crate) struct RecordPatch<K, V>(pub(crate) BTreeMap<K, [Option<V>; 2]>);
+impl<K: Ord + Copy, V: Clone> RecordPatch<K, V> {
+    fn ordered(&self, from: usize, to: usize) -> BTreeMap<K, [Option<V>; 2]> {
+        self.0.iter().map(|(&id, sides)| (id, [sides[from].clone(), sides[to].clone()])).collect()
+    }
+}
+
 
 impl<K, V> Default for RecordPatch<K, V> {
     fn default() -> Self {
@@ -594,13 +600,17 @@ impl MapPatch {
             })
     }
 
-    fn guard_mini_inverse(&self, map: &Map, from: usize, to: usize) -> Result<(), Rejection> {
+    fn guard_mini_inverse(
+        &self, map: &Map, from: usize, to: usize, work: &mut usize,
+    ) -> Result<(), Rejection> {
         use crate::map::height_override::ConstructionCut;
-        use crate::map::mini_roundabout::{guard_mini_deck, mini_candidates, same_road_geometry};
+        use crate::map::mini_roundabout::{
+            guard_mini_deck, guard_mini_site, mini_candidates, same_approach,
+            same_junction_geometry, same_lane_approach, same_road_geometry,
+        };
         if !map.has_mini_roundabouts() {
             return Ok(());
         }
-        let mut work = crate::map::MAX_WATER_BATCH_WORK;
         let mut removed = BTreeSet::new();
         let mut added = Vec::new();
         let connection = Rejection::water_connection_error;
@@ -613,6 +623,11 @@ impl MapPatch {
             let old = sides[from].as_ref();
             let next = sides[to].as_ref();
             if map.has_mini(id) {
+                if let Some((before, after)) = old.zip(next) {
+                    if same_junction_geometry(before, after, work).map_err(connection)? {
+                        continue;
+                    }
+                }
                 return Err(connection(ConnectionError::MiniProtected(id)));
             }
             if old.zip(next).is_some_and(|(a, b)| a.pos == b.pos && a.radius == b.radius) {
@@ -620,7 +635,7 @@ impl MapPatch {
             }
             removed.extend(old.map(|_| ProjectKind::from(id)));
             if let Some(next) = next {
-                for mini in mini_candidates(map, next.bcircle().bbox(), &mut work).map_err(connection)? {
+                for mini in mini_candidates(map, next.bcircle().bbox(), work).map_err(connection)? {
                     let before = &map.intersections[mini];
                     if (next.pos.z - before.pos.z).abs() < 3.0 && next.bcircle().intersects(&before.bcircle()) {
                         return Err(connection(ConnectionError::MiniProtected(mini)));
@@ -632,7 +647,7 @@ impl MapPatch {
         for (&id, sides) in &self.roads.0 {
             let old = sides[from].as_ref();
             let next = sides[to].as_ref();
-            spend_water_work(&mut work, 1 + sides.iter().flatten().map(|road| {
+            spend_water_work(work, 1 + sides.iter().flatten().map(|road| {
                 road.points().len() + road.interfaced_points().len() + road.n_lanes()
             }).sum::<usize>()).map_err(|error| connection(error.into()))?;
             if old.zip(next).is_some_and(|(a, b)| same_road_geometry(a, b)
@@ -640,33 +655,55 @@ impl MapPatch {
             {
                 continue;
             }
-            for road in sides.iter().flatten() {
-                for joint in [road.src, road.dst] {
-                    if map.has_mini(joint) {
+            let mut protected_arm = false;
+            for joint in sides.iter().flatten().flat_map(|road| [road.src, road.dst]) {
+                if map.has_mini(joint) {
+                    protected_arm = true;
+                    let (before, after) = old.zip(next).ok_or_else(|| {
+                        connection(ConnectionError::MiniProtected(joint))
+                    })?;
+                    if before.src != after.src || before.dst != after.dst
+                        || !before.lanes_iter().eq(after.lanes_iter())
+                        || !same_approach(before, after, joint, joint, work).map_err(connection)?
+                    {
                         return Err(connection(ConnectionError::MiniProtected(joint)));
                     }
                 }
             }
-            removed.extend(old.map(|_| ProjectKind::from(id)));
-            if let Some(next) = next {
-                guard_mini_deck(map, next, None, &mut work).map_err(connection)?;
-                added.push(ConstructionCut::Road(next));
+            if !protected_arm {
+                removed.extend(old.map(|_| ProjectKind::from(id)));
+                if let Some(next) = next {
+                    guard_mini_deck(map, next, None, work).map_err(connection)?;
+                    added.push(ConstructionCut::Road(next));
+                }
             }
         }
         for sides in self.lanes.0.values() {
-            for lane in sides.iter().flatten() {
-                for joint in [lane.src, lane.dst] {
-                    if map.has_mini(joint) {
+            for joint in sides.iter().flatten().flat_map(|lane| [lane.src, lane.dst]) {
+                if map.has_mini(joint) {
+                    let (before, after) = sides[from].as_ref().zip(sides[to].as_ref())
+                        .ok_or_else(|| connection(ConnectionError::MiniProtected(joint)))?;
+                    if !same_lane_approach(before, after, joint, work).map_err(connection)? {
                         return Err(connection(ConnectionError::MiniProtected(joint)));
+                    }
+                    if after.kind == LaneKind::Parking {
+                        map.check_mini_curb_spots(after, work).map_err(connection)?;
                     }
                 }
             }
         }
         for (&id, sides) in &self.buildings.0 {
+            for site in sides.iter().flatten() {
+                guard_mini_site(map, &geom::Polygon(site.obb.corners.to_vec()), work)
+                    .map_err(connection)?;
+                if let Some(zone) = &site.zone {
+                    guard_mini_site(map, &zone.poly, work).map_err(connection)?;
+                }
+            }
             removed.extend(sides[from].as_ref().map(|_| ProjectKind::Building(id)));
             added.extend(sides[to].as_ref().map(|b| ConstructionCut::Building(b.obb, b.height)));
         }
-        map.authorize_projected_construction_cuts(&removed, &added, &mut work)
+        map.authorize_projected_construction_cuts(&removed, &added, work)
             .map_err(|error| connection(error.into()))?;
         Ok(())
     }
@@ -733,7 +770,8 @@ impl MapPatch {
             }
         }
 
-        self.guard_mini_inverse(map, from, to)?;
+        let mut work = crate::map::MAX_WATER_BATCH_WORK;
+        self.guard_mini_inverse(map, from, to, &mut work)?;
         if map.land_ownership.is_tiled() && self.frontage_changed() {
             // Reserve capacity against the live index before changing any of it.
             // Existing road IDs will have their old entries retired by the rebuild.
@@ -743,12 +781,38 @@ impl MapPatch {
                     .then_some(sides[to].as_ref())
                     .flatten()
             });
-            let mut work = crate::map::MAX_WATER_BATCH_WORK;
             map.check_land_frontage_capacity(restored, &mut work)
                 .map_err(Rejection::water_connection_error)?;
         }
 
+        for road in self.roads.0.values().flatten().flatten() {
+            spend_water_work(&mut work, 1 + road.points().len() + road.interfaced_points().len()
+                + road.n_lanes() + road.connected_buildings.len())
+                .map_err(|error| Rejection::water_connection_error(error.into()))?;
+        }
+        for lane in self.lanes.0.values().flatten().flatten() {
+            spend_water_work(&mut work, 1 + lane.points.len())
+                .map_err(|error| Rejection::water_connection_error(error.into()))?;
+        }
+        for joint in self.junctions.0.values().flatten().flatten() {
+            spend_water_work(&mut work, 1 + joint.roads.len()
+                + joint.raw_turns().map(|turn| 1 + turn.points.len()).sum::<usize>())
+                .map_err(|error| Rejection::water_connection_error(error.into()))?;
+        }
+        spend_water_work(&mut work, self.buildings.0.len() + self.lots.0.len())
+            .map_err(|error| Rejection::water_connection_error(error.into()))?;
+        let geometry = crate::map::StaticTopologyProjection::exact(
+            map,
+            crate::map::TopologyIntent::Inverse,
+            self.roads.ordered(from, to),
+            self.lanes.ordered(from, to),
+            self.junctions.ordered(from, to),
+            self.buildings.0.keys().copied().map(ProjectKind::Building)
+                .chain(self.lots.0.keys().copied().map(ProjectKind::Lot)).collect(),
+        );
+
         Ok(PreparedMapPatch {
+            geometry,
             roads: stage_hop(&map.roads, &self.roads, from, to)?,
             lanes: stage_hop(&map.lanes, &self.lanes, from, to)?,
             junctions: stage_hop(&map.intersections, &self.junctions, from, to)?,
@@ -760,6 +824,7 @@ impl MapPatch {
     }
 
     pub(crate) fn apply(&self, map: &mut Map, staged: PreparedMapPatch, from: usize, to: usize) {
+        debug_assert!(staged.geometry.matches(map));
         for (&id, sides) in &self.lots.0 {
             if let Some(lot) = &sides[from] {
                 map.untrack_road_lot(lot.parent, id);
@@ -878,11 +943,8 @@ impl MapPatch {
                 to,
                 UpdateType::Road | UpdateType::RoadSupport,
             );
-            if let Some(intersection) = &sides[to] {
-                map.spatial_map.set_additional_occupancy(
-                    id.into(),
-                    crate::map::junction_support_bounds(intersection, &map.roads),
-                );
+            if sides[to].is_some() {
+                map.spatial_map.set_additional_occupancy(id.into(), staged.geometry.support[&id][1]);
             }
         }
         for id in self.junction_keys() {
@@ -929,6 +991,9 @@ impl MapPatch {
                 .expect("previously admitted construction frontage");
         }
         self.restore_electricity(map, from, to);
+        if !self.buildings.0.is_empty() || !self.lots.0.is_empty() || !self.trees.0.is_empty() {
+            map.static_edit_revision += 1;
+        }
         if !self.lanes.0.is_empty() || self.junction_keys().next().is_some() {
             map.lane_topology_changed();
             map.driving_graph_changed();
@@ -1049,6 +1114,7 @@ fn publish_geometry<T: SpatialMapObject + CanonicalPosition>(
 // A historical key cannot be reinserted through the allocator's ordinary insert API.
 // Construct a checked allocator only when a history step must revive a key.
 pub(crate) struct PreparedMapPatch {
+    pub(crate) geometry: crate::map::StaticTopologyProjection,
     roads: Option<Roads>,
     lanes: Option<Lanes>,
     junctions: Option<Intersections>,

@@ -325,7 +325,14 @@ impl Map {
         &self,
         id: BuildingID,
         zone: &Zone,
-    ) -> Result<(), LandDenial> {
+    ) -> Result<(), crate::world_command::Rejection> {
+        use crate::world_command::Rejection;
+        let old = self.get(id).and_then(|b| b.zone.as_ref()).ok_or(Rejection::InvalidZone)?;
+        let mut work = super::MAX_WATER_BATCH_WORK;
+        for footprint in [&old.poly, &zone.poly] {
+            super::mini_roundabout::guard_mini_site(self, footprint, &mut work)
+                .map_err(Rejection::water_connection_error)?;
+        }
         self.authorize_land_effects(PreparedEffects::Building(id))?;
         if self.land_ownership().is_tiled() {
             self.authorize_zone_polygon(zone)?;

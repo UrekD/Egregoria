@@ -459,7 +459,7 @@ pub fn preview_road_upgrade(
 pub(crate) struct PreparedRoadEdit {
     pub(crate) preview: RoadUpgradePreview,
     map_identity: u64,
-    topology_revision: (u64, u64, u64, u64, usize),
+    topology_revision: super::StaticEditRevision,
     lane_edits: Vec<(LaneID, f32)>,
     direction_edits: Option<DirectionEdits>,
     curb_edit: Option<CurbEdit>,
@@ -468,6 +468,7 @@ pub(crate) struct PreparedRoadEdit {
 
 /// Parking and sidewalk lanes added to or dropped from a road whose traffic lanes stay as they are.
 pub(super) struct CurbEdit {
+    pub(super) projection: std::sync::Arc<super::StaticTopologyProjection>,
     pub(super) width: f32,
     pub(super) remove: Vec<LaneID>,
     pub(super) lanes: Vec<(LaneDirection, CurbLane)>,
@@ -546,7 +547,7 @@ impl PreparedRoadEdit {
             return Err(Rejection::RoadTopologyUnavailable);
         }
         let mut map = sim.map_mut();
-        if map.identity() != map_identity || map.road_preview_revision() != topology_revision {
+        if map.identity() != map_identity || super::StaticEditRevision::new(&map) != topology_revision {
             return Err(Rejection::StaleRoadEdit);
         }
         let road = map.get(preview.road).ok_or(Rejection::StaleRoadEdit)?;
@@ -555,6 +556,9 @@ impl PreparedRoadEdit {
         }
         if preview.cost > Money::ZERO && sim.read::<Government>().money < preview.cost {
             return Err(Rejection::InsufficientFunds);
+        }
+        if !lane_edits.is_empty() {
+            map.static_edit_revision += 1;
         }
         for (id, speed) in lane_edits {
             map.lanes[id].speed_limit = speed;
@@ -662,9 +666,7 @@ pub(crate) fn prepare_upgrade(
                 return Err(Rejection::WaterConnection(ConnectionError::MiniProtected(joint)));
             }
         }
-        // Direction-only and key-preserving curb edits also retrim neighbours.
-        super::prepare_road_replacement(&map, id, pattern, budget.road_work_remaining())
-            .map_err(Rejection::water_connection_error)?;
+
     }
     if !same_geometry && map.active_service_road(id) {
         return Err(Rejection::BusyConflict);
@@ -700,10 +702,7 @@ pub(crate) fn prepare_upgrade(
                 let mut projected = lane.clone();
                 projected.speed_limit = speed;
                 let compatible = map.intersections[lane.dst].roundabout_geometry()
-                    .and_then(|ring| ring.mini_approach(&projected))
-                    .is_some_and(|approach| {
-                        projected.points.length() - approach.brake_at <= super::mini_roundabout::APPROACH_REACH
-                    });
+                    .is_some_and(|ring| ring.protects_braking(&projected));
                 if !compatible {
                     return Err(Rejection::WaterConnection(ConnectionError::MiniProtected(lane.dst)));
                 }
@@ -718,6 +717,10 @@ pub(crate) fn prepare_upgrade(
                 .lanes()
                 .map(|(kind, direction, speed)| (kind as u8, direction as u8, speed.to_bits())),
         );
+        if map.has_mini_roundabouts() {
+            super::prepare_road_replacement(&map, id, pattern, budget.road_work_remaining())
+                .map_err(Rejection::water_connection_error)?;
+        }
         direction_edits = Some(plan);
         (
             road.interfaced_points().clone(),
@@ -833,7 +836,7 @@ pub(crate) fn prepare_upgrade(
             projected_topology,
         },
         map_identity: map.identity(),
-        topology_revision: map.road_preview_revision(),
+        topology_revision: super::StaticEditRevision::new(&map),
         lane_edits,
         direction_edits,
         curb_edit,
@@ -1034,6 +1037,7 @@ fn prepare_curb_edit(
     );
     Ok(Some(PreparedCurbEdit {
         edit: CurbEdit {
+            projection: projection.projection,
             width,
             remove,
             lanes,

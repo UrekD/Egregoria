@@ -228,9 +228,13 @@ impl Road {
         id
     }
 
-    pub(in crate::map) fn copy_projected_clip(&mut self, road: &Self) {
+    pub(in crate::map) fn copy_projected_interfaces(&mut self, road: &Self) {
         self.src_interface = road.src_interface;
         self.dst_interface = road.dst_interface;
+    }
+
+    pub(in crate::map) fn copy_projected_clip(&mut self, road: &Self) {
+        self.copy_projected_interfaces(road);
         self.interfaced_points = road.interfaced_points.clone();
     }
 

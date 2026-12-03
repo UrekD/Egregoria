@@ -1021,9 +1021,17 @@ fn p11_walking_split_work_matches_after_scheduled_movement() {
         sim
     };
 
-    // This one-road crossing costs 66,883 units before charging any collider.
-    let work_without_car = 66_883;
-    for limit in [work_without_car, work_without_car + 1] {
+    // Measure the work for this geometry with an allowance large enough to
+    // build the projection. Require the exact same boundary after reload.
+    let work_without_car = {
+        let mut sim = fixture();
+        let limit = crate::map::MAX_WATER_BATCH_WORK;
+        let mut budget = PrepareBudget::for_preview(limit);
+        let command = crossings::path(&sim, (30_000, 16_000), (30_000, 24_000));
+        assert_eq!(command.apply_in_batch(&mut sim, BudgetCategory::Construction, &mut budget), None);
+        limit - *budget.road_work_remaining()
+    };
+    for limit in [work_without_car - 1, work_without_car, work_without_car + 1] {
         let results = ["live", "cloned grid", "reloaded"].map(|state| {
             let mut sim = fixture();
             let before = sim.hashes();
@@ -1048,11 +1056,13 @@ fn p11_walking_split_work_matches_after_scheduled_movement() {
                 command.apply_in_batch(&mut sim, BudgetCategory::Construction, &mut budget);
             (preview, apply, *budget.road_work_remaining())
         });
-        assert_eq!(
-            results,
-            [(Ok(()), None, limit - work_without_car); 3],
-            "at {limit}: live, cloned grid, reload"
-        );
+        assert!(results.iter().all(|result| *result == results[0]), "at {limit}: {results:?}");
+        if let Some(remaining) = limit.checked_sub(work_without_car) {
+            assert_eq!(results[0], (Ok(()), None, remaining));
+        } else {
+            assert_eq!(results[0].0, Err(crate::world_command::Rejection::WaterWorkLimit));
+            assert_eq!(results[0].1, Some(crate::world_command::Rejection::WaterWorkLimit));
+        }
     }
 }
 

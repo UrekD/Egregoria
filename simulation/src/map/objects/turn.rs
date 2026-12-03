@@ -122,6 +122,18 @@ impl Turn {
                     parent.roundabout_port(roads, src_road.id, true),
                     parent.roundabout_port(roads, dst_road.id, false),
                 )),
+                TurnKind::WalkingCorner if ring.is_mini() => {
+                    let asphalt = ring.road_corner(parent.id, src_road, dst_road, false);
+                    let outer = ring.road_corner(parent.id, src_road, dst_road, true);
+                    asphalt.zip(outer).map(|(asphalt, outer)| {
+                        let mut points = asphalt.zip(outer)
+                            .map(|(a, b)| a.lerp(b, 0.35))
+                            .collect::<Vec<_>>();
+                        points[0] = pos_src;
+                        *points.last_mut().unwrap() = pos_dst;
+                        points.into_iter()
+                    })
+                }
                 TurnKind::WalkingCorner => Some(ring.corner(
                     pose,
                     src_road.dir_from(parent.id),
@@ -330,12 +342,25 @@ impl RoundaboutGeometry {
                     })
                 })
         };
+        if junction.roads.iter().any(|&id| {
+            roads[id].lanes_iter().any(|(lane, _)| !crate::map::grade_fits(&lanes[lane].points))
+        }) || turns.iter().any(|turn| {
+            let from = lanes[turn.id.src].get_inter_node_pos(junction.id);
+            let to = lanes[turn.id.dst].get_inter_node_pos(junction.id);
+            turn.points.first() != from || turn.points.last() != to
+                || !crate::map::grade_fits(&turn.points)
+        }) {
+            return false;
+        }
+        if !self.mini_walks_fit(junction, lanes, roads, turns) {
+            return false;
+        }
         let mut driving = 0;
         for turn in turns.iter().filter(|turn| turn.kind == TurnKind::Driving) {
             driving += 1;
             let src = &lanes[turn.id.src];
             let dst = &lanes[turn.id.dst];
-            if self.mini_approach(src).is_none()
+            if !self.protects_braking(src)
                 || dst.points.length() < crate::transportation::junction_admission::roundabout_exit_storage()
             {
                 return false;
@@ -391,6 +416,65 @@ impl RoundaboutGeometry {
             }
         }
         driving == junction.roads.len() * (junction.roads.len() - 1)
+    }
+
+    pub(crate) fn mini_walks_fit(
+        self,
+        junction: &Intersection,
+        lanes: &Lanes,
+        roads: &Roads,
+        turns: &BTreeSet<Turn>,
+    ) -> bool {
+        // Keep a pedestrian's body within the sidewalks and away from the island.
+        // A mouth is an opening into its road, so only actual curb edges bound it.
+        const PEDESTRIAN_RADIUS: f32 = 0.3;
+        let mut outer_edges = Vec::new();
+        let mut curb_edges = Vec::new();
+        let mut outer = Polygon::default();
+        for (&a, &b) in junction.roads.iter().zip(junction.roads.iter().cycle().skip(1)) {
+            for (sidewalk, edges) in [(false, &mut curb_edges), (true, &mut outer_edges)] {
+                let Some(corner) = self.road_corner(junction.id, &roads[a], &roads[b], sidewalk) else {
+                    return false;
+                };
+                let points = corner.map(Vec3::xy).collect::<Vec<_>>();
+                edges.extend(points.windows(2).map(|p| Segment::new(p[0], p[1])));
+                if sidewalk {
+                    outer.push(points[0] + roads[a].dir_from(junction.id));
+                    outer.extend(points.iter().copied());
+                    outer.push(points[points.len() - 1] + roads[b].dir_from(junction.id));
+                }
+            }
+        }
+        let outline_edges = outer.segments().collect::<Vec<_>>();
+        if !simple_outline(&outline_edges) {
+            return false;
+        }
+        let clear = |sweep: Segment, edges: &[Segment]| {
+            edges.iter().all(|edge| {
+                !sweep.bbox().expand(PEDESTRIAN_RADIUS).intersects(&edge.bbox())
+                    || sweep.distance(edge) >= PEDESTRIAN_RADIUS
+            })
+        };
+        for turn in turns {
+            let from = &lanes[turn.id.src];
+            let to = &lanes[turn.id.dst];
+            match turn.kind {
+                TurnKind::Crosswalk if from.parent != to.parent => return false,
+                TurnKind::WalkingCorner | TurnKind::Crosswalk => {}
+                _ => continue,
+            }
+            if turn.points.segments().any(|segment| {
+                let sweep = Segment::new(segment.src.xy(), segment.dst.xy());
+                !outer.contains(sweep.center())
+                    || !clear(sweep, &outer_edges)
+                    || sweep.project(self.center.xy()).distance(self.center.xy())
+                        < self.island_radius() + PEDESTRIAN_RADIUS
+                    || (turn.kind == TurnKind::WalkingCorner && !clear(sweep, &curb_edges))
+            }) {
+                return false;
+            }
+        }
+        true
     }
 
     /// The least distance between a lane's entry path and a lane's exit path,
@@ -469,30 +553,10 @@ impl RoundaboutGeometry {
         to: &Road,
         include_sidewalk: bool,
     ) -> Option<impl ExactSizeIterator<Item = Vec3>> {
-        let mouth = |road: &Road, left: bool| {
-            let points = road.interfaced_points();
-            let (point, dir) = if road.src == junction {
-                (points.first(), points.first_dir()?.xy().try_normalize()?)
-            } else {
-                (points.last(), -points.last_dir()?.xy().try_normalize()?)
-            };
-            let walks = road.sidewalks(junction);
-            let sidewalk = if left { walks.incoming } else { walks.outgoing }.is_some();
-            let width = road.width * 0.5
-                - if sidewalk && !include_sidewalk {
-                    LaneKind::Walking.width()
-                } else {
-                    0.0
-                };
-            let sign = if left { -1.0 } else { 1.0 };
-            Some((
-                point + (dir.perpendicular() * (width * sign)).z0(),
-                dir,
-                sidewalk,
-            ))
-        };
-        let (a, from_dir, a_walk) = mouth(from, true)?;
-        let (b, to_dir, b_walk) = mouth(to, false)?;
+        let (a, from_dir, a_walk) = self.road_corner_mouth(junction, from, true, include_sidewalk)?;
+        let (b, to_dir, b_walk) = self.road_corner_mouth(junction, to, false, include_sidewalk)?;
+        let from_arm = from.dir_from(junction);
+        let to_arm = to.dir_from(junction);
         let sidewalk = if include_sidewalk && a_walk && b_walk {
             LaneKind::Walking.width()
         } else {
@@ -500,9 +564,38 @@ impl RoundaboutGeometry {
         };
         Some(self.corner(
             (a, b, -from_dir, to_dir),
-            from.dir_from(junction),
-            to.dir_from(junction),
+            from_arm,
+            to_arm,
             self.curb_radius() + sidewalk,
+        ))
+    }
+
+    fn road_corner_mouth(
+        self,
+        junction: IntersectionID,
+        road: &Road,
+        left: bool,
+        include_sidewalk: bool,
+    ) -> Option<(Vec3, Vec2, bool)> {
+        let points = road.interfaced_points();
+        let (point, dir) = if road.src == junction {
+            (points.first(), points.first_dir()?.xy().try_normalize()?)
+        } else {
+            (points.last(), -points.last_dir()?.xy().try_normalize()?)
+        };
+        let walks = road.sidewalks(junction);
+        let sidewalk = if left { walks.incoming } else { walks.outgoing }.is_some();
+        let width = road.width * 0.5
+            - if sidewalk && !include_sidewalk {
+                LaneKind::Walking.width()
+            } else {
+                0.0
+            };
+        let sign = if left { -1.0 } else { 1.0 };
+        Some((
+            point + (dir.perpendicular() * (width * sign)).z0(),
+            dir,
+            sidewalk,
         ))
     }
 

@@ -252,6 +252,12 @@ mod pathpark {
         rules: Vec<SplitRules>,
     }
 
+    impl PreparedWalkingPath {
+        pub(crate) fn static_projection(&self) -> &super::StaticTopologyProjection {
+            self.legs[0].topology.projection.as_deref().expect("prepared footpath topology")
+        }
+    }
+
     #[derive(Clone)]
     struct PathLeg {
         from: ConnectionEndpoint,
@@ -1260,11 +1266,13 @@ mod pathpark {
             &mut self,
             path: PreparedWalkingPath,
         ) -> WalkingConnection {
+            debug_assert_eq!(path.static_projection().intent, super::TopologyIntent::Footpath);
             let PreparedWalkingPath {
-                legs,
+                mut legs,
                 summary,
                 rules,
             } = path;
+            let projection = legs[0].topology.projection.take();
             let pattern = SmallRoadPreset::WalkingPath.lane_pattern();
             let mut approaches = Vec::new();
             let mut splits = Vec::new();
@@ -1329,6 +1337,10 @@ mod pathpark {
                 self.intersections[joint].update_turns(&self.lanes, &self.roads);
                 let rules = self.junction_rules(joint).cloned();
                 self.intersections[joint].apply_turn_mask(rules.as_ref());
+            }
+            if let Some(projection) = projection {
+                let children = splits.iter().map(|split| (split.original, split.roads)).collect();
+                projection.install(self, &roads, &children);
             }
             // The prepared comparison has already verified the full movement set.
             // Translate both pieces together when two roads share a ruled junction.
