@@ -8,14 +8,14 @@ pub use crate::map::GrowableLotError;
 use crate::map::{
     Building, BuildingID, BuildingKind, Density, GrowableBusinessState, GrowableDevelopment,
     GrowableSiteState, Lot, LotID, Map, PreparedGrowableAppearance, RoadID, SpatialMap, ZoneCell,
-    ZoneGrid, ZoneKind,
+    ZoneGrid, ZoneKind, BUILDING_CENTER_BLOCK,
 };
 use crate::map_dynamic::{BuildingInfos, EnvGrid};
 use crate::souls::{lifecycle, residence};
 use crate::{GrowablePlan, Simulation};
 use common::saveload::{Bincode, Encoder};
 use common::FastMap;
-use geom::{Vec2, OBB};
+use geom::{Vec2, AABB, OBB};
 use ordered_float::OrderedFloat;
 use prototypes::{
     BuildingGen, GrowableChainKey, GrowableCompanyPrototype, GrowableMassing, GrowableMassingStyle,
@@ -25,6 +25,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::hash_map::Entry;
 use std::io;
 
+#[cfg(test)]
+thread_local! {
+    static SCORE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SEARCH_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) const GROWTH_INTERVAL: u64 = CITY_UPDATE_INTERVAL_TICKS;
 const COHORTS: u8 = 14;
 
@@ -32,11 +38,10 @@ const COHORTS: u8 = 14;
 pub(crate) struct GrowthCache {
     map_identity: u64,
     zones: FastMap<LotID, (u64, Option<ZoneCell>)>,
-    distances: FastMap<LotID, (u64, OrderedFloat<f32>)>,
-    zoned_lots: Vec<(LotID, ZoneCell)>,
+    distances: FastMap<LotID, (u64, CenterDistance)>,
     center_index: CenterIndex,
     forms: FastMap<LotID, CachedForm>,
-    candidates: Vec<GrowthCandidate>,
+    scoring: GrowthScoring,
     warm: GrowthWarm,
     pub(crate) pending_pass: bool,
     /// Forms built by the warm-up and by the pass, for tests.
@@ -64,27 +69,50 @@ pub(crate) fn save_progress(sim: &Simulation, output: &mut crate::SlotBuffer) ->
     } else {
         Vec::new()
     };
-    if cache.pending_pass || !indexed_blocks.is_empty() {
+    let zones = sim.read::<ZoneGrid>();
+    let scoring = cache.scoring_snapshot(&map, &zones);
+    if cache.pending_pass || !indexed_blocks.is_empty() || scoring.is_some() {
         Bincode::encode_writer(
             &GrowthProgress {
                 pending_pass: cache.pending_pass,
                 indexed_blocks,
             },
-            output,
+            &mut *output,
         )?;
+        if let Some(scoring) = scoring {
+            scoring.write(output)?;
+        }
     }
     Ok(())
 }
 
-pub(crate) fn load_progress(sim: &Simulation, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn checkpoint_progress(
+    sim: &Simulation,
+    output: &mut crate::SlotBuffer,
+) -> io::Result<()> {
+    let map = sim.map();
+    let zones = sim.read::<ZoneGrid>();
+    let cache = sim.read::<GrowthCache>();
+    let scoring = cache.scoring_snapshot(&map, &zones);
+    if cache.pending_pass || scoring.is_some() {
+        Bincode::encode_writer(&cache.pending_pass, &mut *output)?;
+        if let Some(scoring) = scoring {
+            scoring.write(output)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn load_progress(sim: &Simulation, mut bytes: &[u8]) -> io::Result<()> {
     if bytes.is_empty() {
         return Ok(());
     }
     let GrowthProgress {
         pending_pass,
         indexed_blocks,
-    } = Bincode::decode(bytes)?;
+    } = Bincode::decode_reader(&mut bytes)?;
     let map = sim.map();
+    let zones = sim.read::<ZoneGrid>();
     let mut cache = sim.write::<GrowthCache>();
     cache.bind_map(&map);
     cache.pending_pass = pending_pass;
@@ -102,6 +130,48 @@ pub(crate) fn load_progress(sim: &Simulation, bytes: &[u8]) -> io::Result<()> {
             "invalid growth block list",
         ));
     }
+    if !bytes.is_empty() {
+        let mut scoring: GrowthScoring = Bincode::decode(bytes)?;
+        let spatial = map.spatial_map();
+        if pending_pass != scoring.quota.is_some()
+            || scoring
+                .quota
+                .is_some_and(|quota| quota == [0; 4] || quota.into_iter().any(|q| q > 4))
+            || (scoring.ready
+                && (pending_pass
+                    || scoring.search.pending()
+                    || spatial.lots_after(scoring.after).next().is_some()))
+            || scoring.after.is_some_and(|id| map.get(id).is_none())
+            || scoring.candidates.iter().any(|candidate| {
+                scoring.after.is_none_or(|after| candidate.lot > after)
+                    || map.get(candidate.lot).is_none()
+                    || !(candidate.distance >= 0.0)
+                    || candidate.cohort != cohort(candidate.cell)
+            })
+            || scoring
+                .candidates
+                .windows(2)
+                .any(|pair| pair[0].lot >= pair[1].lot)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid growth scoring progress",
+            ));
+        }
+        if scoring.search.pending() {
+            if spatial.lots_after(scoring.after).next().is_none()
+                || !cache.center_index.sync(spatial)
+                || !scoring.search.valid(&cache.center_index)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid growth search progress",
+                ));
+            }
+        }
+        scoring.revision = Some(scoring_revision(&map, &zones));
+        cache.scoring = scoring;
+    }
     Ok(())
 }
 
@@ -111,10 +181,95 @@ struct GrowthWarm {
     /// Lot revision, zone generation and center generation for this walk.
     key: Option<(u64, u64, u64)>,
     after: Option<LotID>,
+    search: NearestSearch,
     done: bool,
 }
 
+#[derive(Default, Serialize, Deserialize)]
+struct GrowthScoring {
+    // Revisions are local to the loaded map. The save writer checks them
+    // against the live map and the loader binds the cursor to its own values.
+    #[serde(skip)]
+    revision: Option<ScoringRevision>,
+    quota: Option<[u8; 4]>,
+    after: Option<LotID>,
+    search: NearestSearch,
+    candidates: Vec<GrowthCandidate>,
+    ready: bool,
+}
+
+enum GrowthScoringSnapshot<'a> {
+    Current(&'a GrowthScoring),
+    Restart(Option<[u8; 4]>),
+}
+
+impl GrowthScoringSnapshot<'_> {
+    fn write(self, output: &mut crate::SlotBuffer) -> io::Result<()> {
+        match self {
+            Self::Current(scoring) => Bincode::encode_writer(scoring, output),
+            Self::Restart(quota) => Bincode::encode_writer(
+                &GrowthScoring {
+                    quota,
+                    ..GrowthScoring::default()
+                },
+                output,
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ScoringRevision {
+    lots: u64,
+    zones: u64,
+    centers: u64,
+    grade: (u64, u64, u64),
+    land: usize,
+    buildings: u64,
+    topology: u64,
+}
+
+fn scoring_revision(map: &Map, zones: &ZoneGrid) -> ScoringRevision {
+    ScoringRevision {
+        lots: map.lots_revision(),
+        zones: zones.generation(),
+        centers: map.spatial_map().center_revision(),
+        grade: growable_shell::grade_revision(map),
+        land: map.land_ownership().revision(),
+        buildings: map.buildings_revision(),
+        topology: map.walking_topology_generation,
+    }
+}
+
+impl GrowthScoring {
+    fn reset(&mut self, revision: Option<ScoringRevision>) {
+        self.revision = revision;
+        self.after = None;
+        self.search.reset();
+        self.candidates.clear();
+        self.ready = false;
+    }
+}
+
 impl GrowthCache {
+    fn scoring_snapshot<'a>(
+        &'a self,
+        map: &Map,
+        zones: &ZoneGrid,
+    ) -> Option<GrowthScoringSnapshot<'a>> {
+        let scoring = &self.scoring;
+        if scoring.revision.is_some()
+            && self.map_identity == map.identity()
+            && scoring.revision == Some(scoring_revision(map, zones))
+        {
+            return Some(GrowthScoringSnapshot::Current(scoring));
+        }
+        // An edit already invalidated this ranking. The live pass and the
+        // reload both start from the first lot, with the original quota.
+        (self.pending_pass && scoring.quota.is_some())
+            .then(|| GrowthScoringSnapshot::Restart(scoring.quota))
+    }
+
     fn bind_map(&mut self, map: &Map) {
         if self.map_identity != map.identity() {
             self.map_identity = map.identity();
@@ -123,6 +278,7 @@ impl GrowthCache {
             self.forms.clear();
             self.center_index = CenterIndex::default();
             self.warm = GrowthWarm::default();
+            self.scoring.reset(None);
         }
     }
 }
@@ -212,9 +368,10 @@ impl CachedForm {
     }
 }
 
+#[derive(Serialize, Deserialize)]
 struct GrowthCandidate {
     cohort: u8,
-    distance: OrderedFloat<f32>,
+    distance: f32,
     lot: LotID,
     cell: ZoneCell,
 }
@@ -236,51 +393,63 @@ pub fn growth_update(sim: &mut Simulation) {
         settle_orphaned_sites(sim);
     }
 
-    // A save from before staggering can reach the first growth phase without a demand sample.
-    let quota = {
-        let demand = sim.read::<ZoneDemand>();
-        demand.has_sample().then(|| sector_quotas(&demand))
-    };
-    let Some(quota) = quota.filter(|quota| *quota != [0; 4]) else {
-        sim.write::<GrowthCache>().pending_pass = false;
-        return;
-    };
-
-    let (cursor, mut zoned_lots) = {
+    let (cursor, quota, mut candidates) = {
         let map = sim.map();
         let zones = sim.read::<ZoneGrid>();
         let mut cache = sim.write::<GrowthCache>();
-        cache.pending_pass = false;
-        if zones.cells().is_empty() || map.lots().is_empty() {
-            return;
-        }
         cache.bind_map(&map);
-        // Rank all lots against one live set of centers. A partial ranking
-        // could spend a cohort's quota before its nearest lot was ready.
-        cache.pending_pass = !cache.center_index.sync(map.spatial_map());
-        if cache.pending_pass {
+        let mut scoring = std::mem::take(&mut cache.scoring);
+        if scheduled && cache.pending_pass {
+            scoring.reset(None);
+            scoring.quota = None;
+        }
+        // Older pending snapshots have no captured quota. A save from before
+        // staggering can also reach the first growth phase without a sample.
+        let quota = scoring.quota.or_else(|| {
+            let demand = sim.read::<ZoneDemand>();
+            demand.has_sample().then(|| sector_quotas(&demand))
+        });
+        cache.pending_pass = false;
+        let Some(quota) = quota.filter(|quota| *quota != [0; 4]) else {
+            cache.scoring = scoring;
+            return;
+        };
+        scoring.quota = Some(quota);
+        if zones.cells().is_empty() || map.lots().is_empty() {
+            scoring.reset(None);
+            scoring.quota = None;
+            cache.scoring = scoring;
             return;
         }
-        // A lot's shape is immutable for its ID, even when frontage changes.
-        cache.zones.retain(|&id, _| map.get(id).is_some());
-        cache.distances.retain(|&id, _| map.get(id).is_some());
-        let GrowthCache {
-            zones: lot_zones,
-            zoned_lots,
-            ..
-        } = &mut *cache;
-        zoned_lots.extend(map.lots().iter().filter_map(|(id, lot)| {
-            let (zone, _) = cached_for_generation(lot_zones.entry(id), zones.generation(), || {
-                zones.lot_zone(&lot.shape)
-            });
-            zone.map(|zone| (id, zone))
-        }));
-        // Both scheduled and resumed work belong to the cohort just advanced.
+
+        let revision = scoring_revision(&map, &zones);
+        if scoring.revision != Some(revision) {
+            scoring.reset(Some(revision));
+        }
+        if scheduled {
+            // A lot's shape is immutable for its ID, even when frontage changes.
+            cache.zones.retain(|&id, _| map.get(id).is_some());
+            cache.distances.retain(|&id, _| map.get(id).is_some());
+            cache.forms.retain(|&id, _| map.get(id).is_some());
+        }
+        // Rank all lots against one live set of centers before spending quota.
+        if !scoring.ready
+            && (!cache.center_index.sync(map.spatial_map())
+                || !cache.score_lots(&map, &zones, &mut scoring, quota))
+        {
+            cache.pending_pass = true;
+            cache.scoring = scoring;
+            return;
+        }
+        let candidates = std::mem::take(&mut scoring.candidates);
+        scoring.reset(None);
+        scoring.quota = None;
+        cache.scoring = scoring;
         let cursor = (zones.growth_cohort() + COHORTS - 1) % COHORTS;
-        (cursor, std::mem::take(zoned_lots))
+        (cursor, quota, candidates)
     };
-    score_zoned_lots(sim, cursor, quota, zoned_lots.drain(..));
-    sim.write::<GrowthCache>().zoned_lots = zoned_lots;
+    place_ranked_lots(sim, cursor, quota, &mut candidates);
+    sim.write::<GrowthCache>().scoring.candidates = candidates;
 }
 
 fn settle_orphaned_sites(sim: &mut Simulation) {
@@ -322,6 +491,15 @@ const WARM_LOTS_PER_TICK: usize = 32;
 const WARM_VISITS_PER_TICK: usize = 2048;
 /// Scale the warm-up budget when a large city cannot be covered in this many ticks.
 const WARM_PASS_TICKS: usize = 256;
+/// A scoring tick can inspect up to eight warm batches of zoned parcels.
+const SCORE_LOTS_PER_TICK: usize = 8 * WARM_LOTS_PER_TICK;
+/// Meter both block bounds and building points. Scale the allowance by two
+/// point blocks per lot in a city's warm-up batch so search can keep up with
+/// the lot walk, including after a large city's scheduled placements.
+fn search_budget(lots: usize) -> usize {
+    let visits_per_lot = 2 * BUILDING_CENTER_BLOCK as usize;
+    WARM_VISITS_PER_TICK.max(visits_per_lot * lots.div_ceil(WARM_PASS_TICKS))
+}
 
 /// Fills the caches the growth pass reads, a few lots per tick, so that the
 /// pass finds them filled instead of building them for every lot at once. The
@@ -338,6 +516,20 @@ fn warm_growth_caches(sim: &Simulation) {
     cache.bind_map(&map);
     let spatial = map.spatial_map();
     if !cache.center_index.sync(spatial) {
+        return;
+    }
+    // When the lot walk itself needs several ticks, prepare the ranking
+    // ahead of the scheduled phase. Demand still controls placement then.
+    if map.lots().len() > WARM_VISITS_PER_TICK {
+        let revision = scoring_revision(&map, &zones);
+        if cache.scoring.revision != Some(revision) {
+            cache.scoring.reset(Some(revision));
+        }
+        if !cache.scoring.ready {
+            let mut scoring = std::mem::take(&mut cache.scoring);
+            scoring.ready = cache.score_lots(&map, &zones, &mut scoring, [4; 4]);
+            cache.scoring = scoring;
+        }
         return;
     }
     let key = (
@@ -368,12 +560,12 @@ fn warm_growth_caches(sim: &Simulation) {
     } = &mut *cache;
     let mut lots = map.spatial_map().lots_after(warm.after);
     let (mut built, mut visited) = (0, 0);
+    let mut search_remaining = search_budget(map.lots().len());
     while built < budget && visited < WARM_VISITS_PER_TICK {
         let Some(id) = lots.next() else {
             warm.done = true;
             break;
         };
-        warm.after = Some(id);
         visited += 1;
         let lot = &map.lots()[id];
         let (cell, voted) = cached_for_generation(lot_zones.entry(id), zones.generation(), || {
@@ -381,6 +573,7 @@ fn warm_growth_caches(sim: &Simulation) {
         });
         built += usize::from(voted);
         let Some(cell) = cell else {
+            warm.after = Some(id);
             continue;
         };
         let form = forms.entry(id);
@@ -400,70 +593,115 @@ fn warm_growth_caches(sim: &Simulation) {
                 }
             }
         }
-        let (_, measured) = center_index.distance(spatial, distances.entry(id), &lot.shape);
+        let Some((_, measured)) = center_index.distance(
+            spatial,
+            distances.entry(id),
+            lot.shape.center(),
+            &mut warm.search,
+            &mut search_remaining,
+        ) else {
+            break;
+        };
         built += usize::from(measured);
+        warm.after = Some(id);
     }
 }
 
-fn score_zoned_lots(
-    sim: &mut Simulation,
-    cursor: u8,
-    quota: [u8; 4],
-    zoned_lots: impl IntoIterator<Item = (LotID, ZoneCell)>,
-) {
-    let mut candidates = {
-        let map = sim.map();
-        let mut cache = sim.write::<GrowthCache>();
-        cache.bind_map(&map);
+impl GrowthCache {
+    fn score_lots(
+        &mut self,
+        map: &Map,
+        zones: &ZoneGrid,
+        scoring: &mut GrowthScoring,
+        quota: [u8; 4],
+    ) -> bool {
         let spatial = map.spatial_map();
-        let revision = growable_shell::grade_revision(&map);
-        let GrowthCache {
-            distances,
-            center_index,
-            candidates,
-            forms,
-            #[cfg(test)]
-            cold_forms,
-            ..
-        } = &mut *cache;
-        forms.retain(|&id, _| map.get(id).is_some());
-        for (id, cell) in zoned_lots {
+        let scale = map.lots().len().div_ceil(WARM_PASS_TICKS);
+        let visit_budget = WARM_VISITS_PER_TICK.max(scale);
+        let mut scores_remaining = SCORE_LOTS_PER_TICK.max(scale);
+        let mut search_remaining = search_budget(map.lots().len());
+        let grade = growable_shell::grade_revision(map);
+        let mut lots = spatial.lots_after(scoring.after);
+        for id in lots.by_ref().take(visit_budget) {
+            let lot = &map.lots()[id];
+            let (cell, _) = cached_for_generation(self.zones.entry(id), zones.generation(), || {
+                zones.lot_zone(&lot.shape)
+            });
+            if let Some(cell) = cell {
+                if scores_remaining == 0 {
+                    return false;
+                }
+                scores_remaining -= 1;
+                #[cfg(test)]
+                SCORE_VISITS.with(|visits| visits.set(visits.get() + 1));
+                if !self.score_lot(map, lot, cell, quota, grade, scoring, &mut search_remaining) {
+                    return false;
+                }
+            }
+            scoring.after = Some(id);
+        }
+        lots.next().is_none()
+    }
+
+    fn score_lot(
+        &mut self,
+        map: &Map,
+        lot: &Lot,
+        cell: ZoneCell,
+        quota: [u8; 4],
+        grade: (u64, u64, u64),
+        scoring: &mut GrowthScoring,
+        search_remaining: &mut usize,
+    ) -> bool {
+        if !scoring.search.pending() {
             if growth_cost(cell)
                 .iter()
                 .zip(quota)
                 .any(|(&cost, credits)| cost > 0 && credits == 0)
             {
-                continue;
+                return true;
             }
-            let Some(lot) = map.get(id) else {
-                continue;
-            };
-            let Ok(site) = check_site(&map, lot, cell) else {
-                continue;
+            let Ok(site) = check_site(map, lot, cell) else {
+                return true;
             };
             if let Some(profile) = site.profile {
                 let (fit, _rebuilt) =
-                    CachedForm::for_site(forms.entry(id), &map, site, profile, revision);
+                    CachedForm::for_site(self.forms.entry(lot.id), map, site, profile, grade);
                 #[cfg(test)]
                 {
-                    *cold_forms += u64::from(_rebuilt);
+                    self.cold_forms += u64::from(_rebuilt);
                 }
                 if fit.is_err() {
-                    continue;
+                    return true;
                 }
             }
-            let (distance, _) = center_index.distance(spatial, distances.entry(id), &lot.shape);
-            candidates.push(GrowthCandidate {
-                cohort: cohort(cell),
-                distance,
-                lot: id,
-                cell,
-            });
         }
-        std::mem::take(candidates)
-    };
+        let Some((distance, _)) = self.center_index.distance(
+            map.spatial_map(),
+            self.distances.entry(lot.id),
+            lot.shape.center(),
+            &mut scoring.search,
+            search_remaining,
+        ) else {
+            return false;
+        };
+        scoring.candidates.push(GrowthCandidate {
+            cohort: cohort(cell),
+            distance,
+            lot: lot.id,
+            cell,
+        });
+        true
+    }
+}
 
-    arbitrate(&mut candidates, cursor, quota, |lot, cell| {
+fn place_ranked_lots(
+    sim: &mut Simulation,
+    cursor: u8,
+    quota: [u8; 4],
+    candidates: &mut Vec<GrowthCandidate>,
+) {
+    arbitrate(candidates, cursor, quota, |lot, cell| {
         let live_vote = {
             let map = sim.map();
             map.get(lot)
@@ -471,7 +709,6 @@ fn score_zoned_lots(
         };
         live_vote == Some(cell) && sim.place_zoned_growable(lot, cell).is_ok()
     });
-    sim.write::<GrowthCache>().candidates = candidates;
 }
 
 fn sector_quotas(demand: &ZoneDemand) -> [u8; 4] {
@@ -518,7 +755,7 @@ fn arbitrate(
 ) {
     candidates.sort_unstable_by_key(|candidate| {
         let priority = (candidate.cohort + COHORTS - cursor) % COHORTS;
-        (priority, candidate.distance, candidate.lot)
+        (priority, OrderedFloat(candidate.distance), candidate.lot)
     });
     let mut remaining = quota;
     let mut mixed_placed = false;
@@ -544,15 +781,32 @@ fn arbitrate(
 
 type Center = (BuildingID, Vec2);
 
+#[derive(Clone, Copy)]
+struct CenterDistance {
+    value: f32,
+    visits: usize,
+}
+
 #[derive(Default)]
 struct CenterIndex {
     chunks: Vec<Option<CenterChunk>>,
+    bounds: Vec<CenterBounds>,
     checked_revision: Option<u64>,
 }
 
 struct CenterChunk {
     revision: u64,
     tree: Vec<Center>,
+}
+
+struct CenterBounds {
+    bounds: AABB,
+    kind: BoundsKind,
+}
+
+enum BoundsKind {
+    Block(u32),
+    Split { right: usize, axis: u8, split: f32 },
 }
 
 impl CenterIndex {
@@ -590,6 +844,16 @@ impl CenterIndex {
                 remaining -= 1;
             }
         }
+        // Stable median tie breaks reproduce node indices when a snapshot
+        // rebuilds the hierarchy from its live block bounds.
+        self.bounds.clear();
+        let mut blocks: Vec<_> = spatial
+            .center_blocks()
+            .map(|(id, block)| (id, block.bounds))
+            .collect();
+        if !blocks.is_empty() {
+            index_center_bounds(&mut self.bounds, &mut blocks);
+        }
         self.checked_revision = revision;
         true
     }
@@ -597,30 +861,76 @@ impl CenterIndex {
     fn distance(
         &self,
         spatial: &SpatialMap,
-        entry: Entry<'_, LotID, (u64, OrderedFloat<f32>)>,
-        lot: &OBB,
-    ) -> (OrderedFloat<f32>, bool) {
-        debug_assert_eq!(self.checked_revision, Some(spatial.center_revision()));
-        cached_for_generation(entry, spatial.center_revision(), || {
-            let target = lot.center();
-            let mut best = f32::INFINITY;
-            for (id, block) in spatial.center_blocks() {
-                let delta = (block.bounds.ll - target)
-                    .max(target - block.bounds.ur)
-                    .max(Vec2::ZERO);
-                if delta.mag2() >= best {
-                    continue;
+        entry: Entry<'_, LotID, (u64, CenterDistance)>,
+        target: Vec2,
+        search: &mut NearestSearch,
+        remaining: &mut usize,
+    ) -> Option<(f32, bool)> {
+        let revision = spatial.center_revision();
+        debug_assert_eq!(self.checked_revision, Some(revision));
+        // Charge cached queries the same as cold queries so the tick where
+        // arbitration happens does not depend on derived caches surviving load.
+        if !search.pending() {
+            if let Entry::Occupied(entry) = &entry {
+                let (generation, distance) = *entry.get();
+                if generation == revision && distance.visits <= *remaining {
+                    *remaining -= distance.visits;
+                    return Some((distance.value, false));
                 }
-                let chunk = self.chunks[id as usize].as_ref().unwrap();
-                best = nearest_building_distance(&chunk.tree, target, 0, best);
             }
-            OrderedFloat(best)
-        })
+            if !self.bounds.is_empty() {
+                search.stack.push(CenterVisit::Bounds(0));
+            }
+        }
+        let distance = search.advance(self, target, remaining)?;
+        search.reset();
+        match entry {
+            Entry::Occupied(mut entry) => {
+                entry.insert((revision, distance));
+            }
+            Entry::Vacant(entry) => {
+                entry.insert((revision, distance));
+            }
+        }
+        Some((distance.value, true))
     }
 }
 
+/// A balanced AABB hierarchy over blocks, with a k-d tree in each leaf.
+fn index_center_bounds(nodes: &mut Vec<CenterBounds>, blocks: &mut [(u32, AABB)]) {
+    let bounds = blocks
+        .iter()
+        .map(|&(_, bounds)| bounds)
+        .reduce(AABB::union)
+        .unwrap();
+    let index = nodes.len();
+    nodes.push(CenterBounds {
+        bounds,
+        kind: BoundsKind::Block(blocks[0].0),
+    });
+    if blocks.len() == 1 {
+        return;
+    }
+    let size = bounds.size();
+    let axis = u8::from(size.y > size.x);
+    let middle = blocks.len() / 2;
+    let (_, &mut (_, middle_bounds), _) = blocks
+        .select_nth_unstable_by_key(middle, |&(id, bounds)| {
+            (OrderedFloat(coordinate(bounds.center(), axis)), id)
+        });
+    let (left, right) = blocks.split_at_mut(middle);
+    index_center_bounds(nodes, left);
+    let right_index = nodes.len();
+    index_center_bounds(nodes, right);
+    nodes[index].kind = BoundsKind::Split {
+        right: right_index,
+        axis,
+        split: coordinate(middle_bounds.center(), axis),
+    };
+}
+
 /// Lay out a balanced k-d tree in place using stable tie ordering at each median.
-fn index_building_centers(centers: &mut [(BuildingID, Vec2)], axis: usize) {
+fn index_building_centers(centers: &mut [Center], axis: u8) {
     if centers.len() > 1 {
         let (left, _, right) = centers
             .select_nth_unstable_by_key(centers.len() / 2, |&(id, pos)| {
@@ -631,7 +941,7 @@ fn index_building_centers(centers: &mut [(BuildingID, Vec2)], axis: usize) {
     }
 }
 
-fn coordinate(point: Vec2, axis: usize) -> f32 {
+fn coordinate(point: Vec2, axis: u8) -> f32 {
     if axis == 0 {
         point.x
     } else {
@@ -639,29 +949,179 @@ fn coordinate(point: Vec2, axis: usize) -> f32 {
     }
 }
 
-fn nearest_building_distance(
-    centers: &[(BuildingID, Vec2)],
-    target: Vec2,
-    axis: usize,
+#[derive(Clone, Copy, Serialize, Deserialize)]
+enum CenterVisit {
+    Bounds(usize),
+    Points {
+        block: u32,
+        start: u16,
+        len: u16,
+        axis: u8,
+        cutoff: f32,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+struct NearestSearch {
+    stack: Vec<CenterVisit>,
     best: f32,
-) -> f32 {
-    if centers.is_empty() {
-        return best;
+    visits: usize,
+}
+
+impl Default for NearestSearch {
+    fn default() -> Self {
+        Self {
+            stack: Vec::new(),
+            best: f32::INFINITY,
+            visits: 0,
+        }
     }
-    let (left, rest) = centers.split_at(centers.len() / 2);
-    let ((_, center), right) = rest.split_first().unwrap();
-    let delta = coordinate(target, axis) - coordinate(*center, axis);
-    let (near, far) = if delta < 0.0 {
-        (left, right)
-    } else {
-        (right, left)
-    };
-    let best =
-        nearest_building_distance(near, target, axis ^ 1, best.min(center.distance2(target)));
-    if delta * delta < best {
-        nearest_building_distance(far, target, axis ^ 1, best)
-    } else {
-        best
+}
+
+impl NearestSearch {
+    fn pending(&self) -> bool {
+        !self.stack.is_empty()
+    }
+
+    fn reset(&mut self) {
+        self.stack.clear();
+        self.best = f32::INFINITY;
+        self.visits = 0;
+    }
+
+    fn valid(&self, index: &CenterIndex) -> bool {
+        self.best >= 0.0
+            && !self.stack.is_empty()
+            && self.stack.iter().all(|&visit| match visit {
+                CenterVisit::Bounds(node) => node < index.bounds.len(),
+                CenterVisit::Points {
+                    block,
+                    start,
+                    len,
+                    axis,
+                    cutoff,
+                } => {
+                    cutoff >= 0.0
+                        && axis < 2
+                        && len > 0
+                        && index
+                            .chunks
+                            .get(block as usize)
+                            .and_then(Option::as_ref)
+                            .is_some_and(|chunk| {
+                                usize::from(start) + usize::from(len) <= chunk.tree.len()
+                            })
+                }
+            })
+    }
+
+    fn advance(
+        &mut self,
+        index: &CenterIndex,
+        target: Vec2,
+        remaining: &mut usize,
+    ) -> Option<CenterDistance> {
+        while let Some(&next) = self.stack.last() {
+            if *remaining == 0 {
+                return None;
+            }
+            self.stack.pop();
+            *remaining -= 1;
+            self.visits += 1;
+            #[cfg(test)]
+            SEARCH_VISITS.with(|visits| visits.set(visits.get() + 1));
+            match next {
+                CenterVisit::Bounds(node) => self.visit_bounds(index, node, target),
+                CenterVisit::Points {
+                    block,
+                    start,
+                    len,
+                    axis,
+                    cutoff,
+                } => {
+                    if cutoff < self.best {
+                        self.visit_points(index, block, start, len, axis, target);
+                    }
+                }
+            }
+        }
+        Some(CenterDistance {
+            value: self.best,
+            visits: self.visits,
+        })
+    }
+
+    fn visit_bounds(&mut self, index: &CenterIndex, node: usize, target: Vec2) {
+        let CenterBounds { bounds, kind } = &index.bounds[node];
+        let delta = (bounds.ll - target).max(target - bounds.ur).max(Vec2::ZERO);
+        if delta.mag2() >= self.best {
+            return;
+        }
+        match *kind {
+            BoundsKind::Block(block) => {
+                let len = index.chunks[block as usize].as_ref().unwrap().tree.len() as u16;
+                self.stack.push(CenterVisit::Points {
+                    block,
+                    start: 0,
+                    len,
+                    axis: 0,
+                    cutoff: 0.0,
+                });
+            }
+            BoundsKind::Split { right, axis, split } => {
+                let left = node + 1;
+                let (near, far) = if coordinate(target, axis) < split {
+                    (left, right)
+                } else {
+                    (right, left)
+                };
+                self.stack.push(CenterVisit::Bounds(far));
+                self.stack.push(CenterVisit::Bounds(near));
+            }
+        }
+    }
+
+    fn visit_points(
+        &mut self,
+        index: &CenterIndex,
+        block: u32,
+        start: u16,
+        len: u16,
+        axis: u8,
+        target: Vec2,
+    ) {
+        let chunk = index.chunks[block as usize].as_ref().unwrap();
+        let middle = start + len / 2;
+        let center = chunk.tree[usize::from(middle)].1;
+        self.best = self.best.min(center.distance2(target));
+        let delta = coordinate(target, axis) - coordinate(center, axis);
+        let left = (start, middle - start);
+        let right = (middle + 1, start + len - middle - 1);
+        let (near, far) = if delta < 0.0 {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        let axis = axis ^ 1;
+        let cutoff = delta * delta;
+        if far.1 > 0 && cutoff < self.best {
+            self.stack.push(CenterVisit::Points {
+                block,
+                start: far.0,
+                len: far.1,
+                axis,
+                cutoff,
+            });
+        }
+        if near.1 > 0 && self.best > 0.0 {
+            self.stack.push(CenterVisit::Points {
+                block,
+                start: near.0,
+                len: near.1,
+                axis,
+                cutoff: 0.0,
+            });
+        }
     }
 }
 
@@ -1053,13 +1513,29 @@ mod tests {
         zoned_lots: impl IntoIterator<Item = (LotID, ZoneCell)>,
     ) {
         let quota = sector_quotas(&sim.read::<ZoneDemand>());
+        let mut scoring = GrowthScoring::default();
         {
             let map = sim.map();
             let mut cache = sim.write::<GrowthCache>();
             cache.bind_map(&map);
             while !cache.center_index.sync(map.spatial_map()) {}
+            let grade = growable_shell::grade_revision(&map);
+            let mut remaining = usize::MAX;
+            for (id, cell) in zoned_lots {
+                if let Some(lot) = map.get(id) {
+                    assert!(cache.score_lot(
+                        &map,
+                        lot,
+                        cell,
+                        quota,
+                        grade,
+                        &mut scoring,
+                        &mut remaining
+                    ));
+                }
+            }
         }
-        score_zoned_lots(sim, cursor, quota, zoned_lots);
+        place_ranked_lots(sim, cursor, quota, &mut scoring.candidates);
     }
 
     fn legacy_street(test_name: &str) -> Option<TestCtx> {
@@ -1283,7 +1759,7 @@ mod tests {
                     for distance in 0..32 {
                         candidates.push(GrowthCandidate {
                             cohort: cohort(cell),
-                            distance: OrderedFloat(distance as f32),
+                            distance: distance as f32,
                             lot: LotID::default(),
                             cell,
                         });
@@ -1672,7 +2148,12 @@ mod tests {
             warm_growth_caches(sim);
         }
         let before = sim.read::<GrowthCache>().distances.clone();
-        assert!(!before.is_empty() && before.values().all(|(_, distance)| distance.is_finite()));
+        assert!(
+            !before.is_empty()
+                && before
+                    .values()
+                    .all(|(_, distance)| distance.value.is_finite())
+        );
         let lots_revision = sim.map().lots_revision();
         assert!(sim.map_mut().remove_building(building).is_some());
         assert_eq!(sim.map().lots_revision(), lots_revision);
@@ -1686,7 +2167,7 @@ mod tests {
             .distances
             .values()
             .all(|&(generation, distance)| generation == center_revision
-                && *distance == f32::INFINITY));
+                && distance.value == f32::INFINITY));
     }
 
     #[test]
@@ -1742,7 +2223,7 @@ mod tests {
                     .values()
                     .map(|building| building.obb.center().distance2(center))
                     .fold(f32::INFINITY, f32::min);
-                assert_eq!(*distance, direct);
+                assert_eq!(distance.value, direct);
             }
             map.spatial_map().center_revision()
         };
@@ -1825,7 +2306,7 @@ mod tests {
                 .any(|&(generation, _)| generation == revision));
             for (&id, &(generation, distance)) in &cache.distances {
                 if generation == revision {
-                    assert_eq!(*distance, expected[&id]);
+                    assert_eq!(distance.value, expected[&id]);
                 }
             }
         }
@@ -1838,6 +2319,228 @@ mod tests {
             sim.read::<GrowthCache>().center_index.checked_revision,
             Some(sim.map().spatial_map().center_revision())
         );
+    }
+
+    #[test]
+    fn scale16e_prepared_ranking_survives_reload_and_places_on_schedule() {
+        let mut test = TestCtx::new_fast();
+        test.g = Simulation::new_authored_flat(8, 0).unwrap();
+        for row in 0..24 {
+            let y = 100.0 + row as f32 * 105.0;
+            test.build_roads(&[
+                vec3(100.0, y, 0.0),
+                vec3(800.0, y, 0.0),
+                vec3(1500.0, y, 0.0),
+                vec3(2200.0, y, 0.0),
+            ]);
+        }
+        let sim = &mut test.g;
+        assert!(sim.map().lots().len() > WARM_VISITS_PER_TICK);
+        paint_growth_area(
+            sim,
+            ZoneCell {
+                kind: ZoneKind::Residential,
+                density: Density::Low,
+            },
+        );
+        warm_growth_caches(sim);
+        {
+            let cache = sim.read::<GrowthCache>();
+            assert!(!cache.scoring.ready);
+            assert!(!cache.scoring.candidates.is_empty());
+        }
+        let mut reloaded: Simulation = Bincode::decode(&Bincode::encode(sim).unwrap()).unwrap();
+        for _ in 0..WARM_PASS_TICKS {
+            assert_eq!(sim.hashes(), reloaded.hashes());
+            if sim.read::<GrowthCache>().scoring.ready {
+                break;
+            }
+            warm_growth_caches(sim);
+            warm_growth_caches(&reloaded);
+        }
+        for run in [&mut *sim, &mut reloaded] {
+            assert!(run.read::<GrowthCache>().scoring.ready);
+            run.write::<GameTime>().tick.0 = GROWTH_INTERVAL - 1;
+            let (world, resources) = run.world_res();
+            crate::economy::demand_update(world, resources);
+            residential_demand(run, 40.0);
+            SCORE_VISITS.with(|visits| visits.set(0));
+            run.write::<GameTime>().tick.0 = GROWTH_INTERVAL;
+            growth_update(run);
+            assert_eq!(SCORE_VISITS.with(|visits| visits.get()), 0);
+            assert_eq!(run.map().buildings().len(), 2);
+        }
+        assert_eq!(sim.hashes(), reloaded.hashes());
+    }
+
+    #[test]
+    fn scale16e_center_search_yields_and_prunes_distant_blocks() {
+        let mut index = CenterIndex::default();
+        let mut bounds = Vec::new();
+        for block in 0..64 {
+            let point = vec2(block as f32 * 128.0, 0.0);
+            index.index(block, 1, &[(BuildingID::default(), point)]);
+            bounds.push((block, AABB::new_ll_ur(point, point)));
+        }
+        index_center_bounds(&mut index.bounds, &mut bounds);
+        let mut search = NearestSearch::default();
+        search.stack.push(CenterVisit::Bounds(0));
+        let target = vec2(5.0, 3.0);
+        let mut spent = 0;
+        loop {
+            let mut remaining = 1;
+            let result = search.advance(&index, target, &mut remaining);
+            spent += 1 - remaining;
+            if let Some(result) = result {
+                assert_eq!(result.value, target.mag2());
+                assert_eq!(result.visits, spent);
+                assert!(spent > 1 && spent < bounds.len());
+                break;
+            }
+            assert!(spent < bounds.len());
+            search = Bincode::decode(&Bincode::encode(&search).unwrap()).unwrap();
+            assert!(search.valid(&index));
+        }
+    }
+
+    #[test]
+    fn scale16e_scores_late_edit_and_cold_load_within_tick_budget() {
+        let mut test = TestCtx::new_fast();
+        test.g = Simulation::new_authored_flat(4, 0).unwrap();
+        let zone = ZoneCell {
+            kind: ZoneKind::Residential,
+            density: Density::Low,
+        };
+        for row in 0..8 {
+            let y = 100.0 + row as f32 * 105.0;
+            test.build_roads(&[vec3(100.0, y, 0.0), vec3(880.0, y, 0.0)]);
+            for x in [220.0, 480.0, 740.0] {
+                test.g
+                    .zone_grid_mut()
+                    .paint_on_map(
+                        &test.g.map(),
+                        &OBB::new(vec2(x, y), Vec2::X, 260.0, 96.0),
+                        Some(zone.kind),
+                        zone.density,
+                    )
+                    .unwrap();
+            }
+        }
+        let sim = &mut test.g;
+        {
+            let mut map = sim.map_mut();
+            for y in 0..11 {
+                for x in 0..32 {
+                    map.build_special_building(
+                        &OBB::new(
+                            vec2(80.0 + x as f32 * 25.0, 1000.0 + y as f32 * 25.0),
+                            Vec2::X,
+                            12.0,
+                            12.0,
+                        ),
+                        BuildingKind::House,
+                        BuildingGen::House,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        assert!(sim.map().lots().len() > SCORE_LOTS_PER_TICK);
+        sim.write::<GameTime>().tick.0 = GROWTH_INTERVAL - 1;
+        let (world, resources) = sim.world_res();
+        crate::economy::demand_update(world, resources);
+        residential_demand(sim, 40.0);
+        let fresh = Bincode::encode(sim).unwrap();
+        let mut cold: Simulation = Bincode::decode(&fresh).unwrap();
+        assert!(cold.read::<GrowthCache>().center_index.chunks.is_empty());
+        for _ in 0..32 {
+            warm_growth_caches(sim);
+        }
+
+        for (case, run) in [("single-block edit", sim), ("cold load", &mut cold)] {
+            if case == "single-block edit" {
+                let first = run.map().buildings().keys().next().unwrap();
+                assert!(run.map_mut().remove_building(first).is_some());
+            }
+            let mut reference: Simulation =
+                Bincode::decode(&Bincode::encode(run).unwrap()).unwrap();
+            let quota = sector_quotas(&reference.read::<ZoneDemand>());
+            reference.zone_grid_mut().advance_growth_cohort();
+            let mut candidates: Vec<_> = {
+                let map = reference.map();
+                let zones = reference.read::<ZoneGrid>();
+                map.lots()
+                    .iter()
+                    .filter_map(|(id, lot)| {
+                        let cell = zones.lot_zone(&lot.shape)?;
+                        check_growable_lot(&map, lot, cell).ok()?;
+                        let target = lot.shape.center();
+                        let distance = map
+                            .buildings()
+                            .values()
+                            .map(|building| building.obb.center().distance2(target))
+                            .fold(f32::INFINITY, f32::min);
+                        Some(GrowthCandidate {
+                            cohort: cohort(cell),
+                            lot: id,
+                            cell,
+                            distance,
+                        })
+                    })
+                    .collect()
+            };
+            assert!(candidates.len() > SCORE_LOTS_PER_TICK);
+            arbitrate(&mut candidates, 0, quota, |lot, cell| {
+                reference.place_zoned_growable(lot, cell).is_ok()
+            });
+            assert_eq!(
+                reference.map().buildings().len(),
+                run.map().buildings().len() + 2
+            );
+
+            let mut reloaded: Option<Simulation> = None;
+            let mut finished = false;
+            for tick in GROWTH_INTERVAL..GROWTH_INTERVAL + WARM_PASS_TICKS as u64 {
+                for instance in std::iter::once(&mut *run).chain(reloaded.iter_mut()) {
+                    SCORE_VISITS.with(|visits| visits.set(0));
+                    SEARCH_VISITS.with(|visits| visits.set(0));
+                    instance.write::<GameTime>().tick.0 = tick;
+                    growth_update(instance);
+                    let lots = SCORE_VISITS.with(|visits| visits.get());
+                    let nodes = SEARCH_VISITS.with(|visits| visits.get());
+                    let lot_count = instance.map().lots().len();
+                    let scale = lot_count.div_ceil(WARM_PASS_TICKS);
+                    assert!(
+                        lots <= SCORE_LOTS_PER_TICK.max(scale),
+                        "{case} tick {tick}: scored {lots} lots"
+                    );
+                    assert!(
+                        nodes <= search_budget(lot_count),
+                        "{case} tick {tick}: searched {nodes} nodes"
+                    );
+                }
+                if let Some(reloaded) = &reloaded {
+                    assert_eq!(run.hashes(), reloaded.hashes(), "{case} tick {tick}");
+                } else if SCORE_VISITS.with(|visits| visits.get()) > 0
+                    && run.read::<GrowthCache>().pending_pass
+                {
+                    reloaded = Some(Bincode::decode(&Bincode::encode(run).unwrap()).unwrap());
+                    assert_eq!(run.hashes(), reloaded.as_ref().unwrap().hashes());
+                }
+                if !run.read::<GrowthCache>().pending_pass {
+                    reference.write::<GameTime>().tick.0 = tick;
+                    assert_eq!(run.hashes(), reference.hashes(), "{case} outcome");
+                    finished = true;
+                    break;
+                }
+            }
+            assert!(
+                finished && reloaded.is_some(),
+                "{case} must span ticks and reload mid-score"
+            );
+        }
     }
 
     #[test]

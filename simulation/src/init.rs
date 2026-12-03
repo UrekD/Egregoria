@@ -880,9 +880,7 @@ impl SaveLoadFunc {
             // Checkpoints include the deferred pass, while the snapshot also
             // carries the derived tree inventory used to resume its work.
             Bincode::encode_writer(&*sim.read::<crate::map::ZoneGrid>(), &mut output).unwrap();
-            if sim.read::<crate::souls::growth::GrowthCache>().pending_pass {
-                Bincode::encode_writer(&true, &mut output).unwrap();
-            }
+            crate::souls::growth::checkpoint_progress(sim, &mut output).unwrap();
         } else {
             (self.save)(sim, &mut output).unwrap();
         }
