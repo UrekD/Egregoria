@@ -863,6 +863,7 @@ impl Map {
         if old_mask != rules.forbidden() {
             self.driving_graph_changed();
             self.intersections[id].apply_turn_mask(Some(&rules));
+            self.rebuild_tram_conflicts(id);
         }
         if rules.is_empty() {
             self.junction_rules.remove(&id);
@@ -914,6 +915,10 @@ impl Map {
         for (id, rules) in state.rules {
             self.intersections[id].apply_turn_mask(Some(&rules));
             self.junction_rules.insert(id, rules);
+            self.rebuild_tram_conflicts(id);
+            if self.junction_has_tram(id) && !self.intersections[id].tram_conflicts_ready() {
+                return Err(invalid());
+            }
         }
         self.junction_policy_revision = state.revision;
         self.driving_policy_generation = state.driving_revision;
@@ -2236,6 +2241,14 @@ impl Map {
 
     pub(crate) fn has_tram_tracks(&self) -> bool {
         self.tram_road_count != 0
+    }
+
+    pub(super) fn tram_validation_work(&self) -> usize {
+        // Whole-map validation covers up to two independently built junctions
+        // per track road. Use the same allowance per local construction.
+        super::MAX_WATER_BATCH_WORK
+            .saturating_mul(self.tram_road_count.saturating_mul(2).max(1))
+            .saturating_add(self.roads.len())
     }
 
     pub(crate) fn junction_has_tram(&self, id: IntersectionID) -> bool {
@@ -3758,18 +3771,25 @@ impl Map {
         self.tram_routes.take();
     }
 
-    pub(super) fn refresh_junction_paths(&mut self, id: IntersectionID, update_signals: bool) {
-        self.intersections[id].update_turns(&self.lanes, &self.roads);
-        if super::turn_policy::tram_arm_count(&self.intersections[id], &self.roads) != 0 {
+    fn rebuild_tram_conflicts(&mut self, id: IntersectionID) {
+        self.intersections[id].tram_conflicts = if self.junction_has_tram(id) {
             let junction = &self.intersections[id];
             let mut work = super::MAX_WATER_BATCH_WORK;
-            let turns: Vec<_> = junction.raw_turns().collect();
-            let conflicts = super::turn_policy::tram_conflicts(junction, &self.lanes, &self.roads, &turns, &mut work);
-            // Preparation and load validation reject invalid tram junctions.
-            self.intersections[id].tram_conflicts = conflicts.unwrap_or_default();
+            let turns: Vec<_> = junction.turns().collect();
+            super::turn_policy::tram_conflicts(junction, &self.lanes, &self.roads, &turns, &mut work)
+                .inspect_err(|error| log::error!("Could not derive tram conflicts at {id:?}: {error:?}"))
+                .ok()
         } else {
-            self.intersections[id].tram_conflicts.clear();
+            None
+        };
+    }
+
+    pub(super) fn refresh_junction_paths(&mut self, id: IntersectionID, update_signals: bool) {
+        self.intersections[id].update_turns(&self.lanes, &self.roads);
+        if self.junction_has_tram(id) {
+            self.intersections[id].apply_turn_mask(self.junction_rules.get(&id));
         }
+        self.rebuild_tram_conflicts(id);
         if self.intersections[id].roundabout_geometry().is_some() {
             let mut work = WaterTopologyWork::new();
             if super::check_roundabout_rail(

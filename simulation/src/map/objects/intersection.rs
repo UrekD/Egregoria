@@ -45,7 +45,7 @@ pub struct Intersection {
     crosswalks: Vec<TurnID>,
 
     #[serde(skip)]
-    pub(crate) tram_conflicts: crate::map::ConflictSet,
+    pub(crate) tram_conflicts: Option<crate::map::ConflictSet>,
 
     // sorted by angle
     pub roads: Vec<RoadID>,
@@ -285,8 +285,13 @@ impl Intersection {
                     });
                     let lateral = (r1w - r2w).abs() * 0.5;
                     let setback = if track == [true, true] && lateral > 0.0 {
-                        // A straight taper has peak curvature 6 * lateral / span².
-                        (6.0 * crate::map::TRAM_MIN_TURN_RADIUS * lateral).sqrt() * 0.5 + 1.0
+                        use crate::map::{TRAM_BODY_LENGTH, TRAM_HALF_WIDTH, TRAM_MIN_TURN_RADIUS, TRAM_SWEEP_PAD};
+                        let section = TRAM_BODY_LENGTH / 3.0;
+                        let clearance = LaneKind::Tram.width() * 0.5 - TRAM_HALF_WIDTH - TRAM_SWEEP_PAD;
+                        // Keep the articulated chords within the kerb clearance
+                        // at both ends of a taper (peak curvature 6 * lateral / span²).
+                        let radius = (section.powi(2) / (8.0 * clearance)).max(TRAM_MIN_TURN_RADIUS);
+                        (6.0 * radius * lateral).sqrt() * 0.5 + 1.0
                     } else {
                         1.0
                     };
@@ -476,7 +481,11 @@ impl Intersection {
     }
 
     pub fn tram_conflicts(&self, turn: TurnID) -> &[TurnID] {
-        self.tram_conflicts.get(&turn).map_or(&[], Vec::as_slice)
+        self.tram_conflicts.as_ref().and_then(|conflicts| conflicts.get(&turn)).map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn tram_conflicts_ready(&self) -> bool {
+        self.tram_conflicts.is_some()
     }
 
     pub(super) fn roundabout_port(&self, roads: &Roads, arm: RoadID, entry: bool) -> f32 {

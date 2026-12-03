@@ -1297,7 +1297,7 @@ pub fn vehicle_state_update_system(world: &mut World, resources: &mut Resources)
 
 fn parking_step_clear(
     fleet: &FireFleet,
-    tram: &[super::tram_grant::TramSweep],
+    tram: &super::tram_grant::SweepIndex,
     map: &Map,
     id: VehicleID,
     entity: &VehicleEnt,
@@ -1315,7 +1315,7 @@ fn parking_step_clear(
         spline.get(progress)
     };
     let radius = entity.vehicle.kind.width() * 0.5;
-    let clear = !tram.iter().any(|(owner, state, sweep)| {
+    let clear = !tram.along(entity.trans.pos, next, radius).any(|(owner, state, sweep)| {
         *owner != id && sweep.blocks_step(*state, entity.trans.pos, next, radius)
     }) && fleet.sweep_allows(
         junction_admission::EntryOwner::Vehicle(id),

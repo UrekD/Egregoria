@@ -238,7 +238,7 @@ fn p8_tram_service_upkeep_settles_one_mixed_numerator() {
     );
 }
 
-fn service_loop() -> (Simulation, Vec<LaneID>) {
+pub(crate) fn service_loop() -> (Simulation, Vec<LaneID>) {
     use crate::map::{RoadSegmentKind, ROAD_Z_OFFSET};
     use geom::{vec2, PolyLine3, Spline};
 

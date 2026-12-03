@@ -2870,7 +2870,7 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
     fn validate_tram_projection(&mut self) -> Result<(), ConnectionError> {
         use crate::map::TurnKind;
         use crate::map::traffic_control::{check_rail_tram_path, check_tram_surroundings, validate_tram_policy};
-        use crate::map::turn_policy::{spend_tram_work, tram_arm_count, tram_conflicts, TramSweep, TRAM_BODY_LENGTH};
+        use crate::map::turn_policy::{spend_tram_work, tram_arm_count, tram_conflicts_and_sweeps};
         let junctions: Vec<_> = self.changed_junctions.iter().copied().collect();
         let mut affected = BTreeSet::new();
         let mut tram_junctions = Vec::new();
@@ -2943,26 +2943,47 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
             }
         }
         for id in tram_junctions {
-            let junction = &mut self.junctions[id];
             let live = self.live_junctions.get(&id).copied();
             let rules = live.and_then(|id| self.map.junction_rules(id));
+            let mut retained_driving = BTreeMap::new();
+            for arm in &self.junctions[id].roads {
+                let Some(&live_arm) = self.live_roads.get(arm) else { continue };
+                let old = &self.map.roads[live_arm];
+                let new = &self.roads[*arm];
+                self.work.charge(old.n_lanes() + new.n_lanes())?;
+                for (before, after) in old.directed_lanes().into_iter().zip(new.directed_lanes()) {
+                    let old_ids = before.iter().filter_map(|&(id, kind)| kind.vehicles().then_some(id));
+                    let new_ids = after.iter().filter_map(|&(id, kind)| kind.vehicles().then_some(id));
+                    retained_driving.extend(old_ids.zip(new_ids));
+                }
+            }
+            let local_rules = if let Some(rules) = rules {
+                self.work.charge(rules.forbidden().len())?;
+                let mask = rules.forbidden().iter().filter_map(|turn| {
+                    let &src = retained_driving.get(&turn.src)?;
+                    let &dst = retained_driving.get(&turn.dst)?;
+                    Some(crate::map::TurnID::new(id, src, dst, false))
+                }).collect();
+                Some(crate::map::JunctionRules::new(Vec::new(), mask).map_err(|_| ConnectionError::TramJunctionPolicy)?)
+            } else {
+                None
+            };
+            let junction = &mut self.junctions[id];
             validate_tram_policy(junction, &self.roads, rules).map_err(ConnectionError::tram)?;
             let count: usize = junction.roads.iter().map(|&id| self.roads[id].n_lanes()).sum();
             spend_tram_work(self.work.remaining, count.saturating_mul(count).saturating_mul(96))
                 .map_err(ConnectionError::tram)?;
             junction.update_turns(&lanes, &self.roads);
-            junction.apply_turn_mask(rules);
+            junction.apply_turn_mask(local_rules.as_ref());
             let turns: Vec<_> = junction.turns().collect();
-            let conflicts = tram_conflicts(junction, &lanes, &self.roads, &turns, self.work.remaining)
+            let (conflicts, sweeps) = tram_conflicts_and_sweeps(junction, &lanes, &self.roads, &turns, self.work.remaining)
                 .map_err(ConnectionError::tram)?;
             let excluded: Vec<_> = junction.roads.iter().filter_map(|id| self.live_roads.get(id).copied()).collect();
-            for turn in turns.into_iter().filter(|turn| turn.kind == TurnKind::Tram) {
-                let sweep = TramSweep::new(turn, &lanes, TRAM_BODY_LENGTH, self.work.remaining)
-                    .map_err(ConnectionError::tram)?;
+            for (_, sweep) in sweeps {
                 check_tram_surroundings(self.map, &sweep, &excluded, self.work.remaining)
                     .map_err(ConnectionError::tram)?;
             }
-            junction.tram_conflicts = conflicts;
+            junction.tram_conflicts = Some(conflicts);
         }
         Ok(())
     }
@@ -3179,12 +3200,15 @@ fn check_new_rail_tram_turns(
 }
 
 pub(crate) fn validate_saved_tram_decks(map: &Map, remaining: &mut usize) -> Result<(), ConnectionError> {
-    let mut tile_tests = MAX_DECK_TILE_TESTS;
-    let mut samples = 65_536;
-    let mut work = CrossingWork::new(remaining, &mut tile_tests, &mut samples);
     for road in map.roads().values() {
         if road.lanes_iter().any(|(_, kind)| kind.is_tram()) {
-            validate_deck(road, map.environment(), &mut work)?;
+            let mut tiles = MAX_DECK_TILE_TESTS;
+            let mut samples = 65_536;
+            validate_deck(
+                road,
+                map.environment(),
+                &mut CrossingWork::new(remaining, &mut tiles, &mut samples),
+            )?;
         }
     }
     Ok(())

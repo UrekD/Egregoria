@@ -334,7 +334,7 @@ fn import_network(map: &mut Map, city: &ImportedCity) -> Result<ImportedNetwork,
             map,
             roads.values().copied(),
             junctions.values().copied(),
-            &mut super::MAX_WATER_BATCH_WORK.clone(),
+            &mut map.tram_validation_work(),
         )
         .map_err(|error| format!("invalid imported tram geometry: {error:?}"))?;
     }

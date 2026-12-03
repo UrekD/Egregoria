@@ -503,9 +503,10 @@ pub const TRAM_HALF_WIDTH: f32 = 1.5;
 pub const TRAM_CLEAR_MARGIN: f32 = 0.5;
 pub(crate) const TRAM_TRACK_MIN_LENGTH: f32 =
     crate::transportation::junction_admission::receiving_storage(TRAM_BODY_LENGTH);
-const SWEEP_STEP: f32 = 0.25;
-const SWEEP_PAD: f32 = 0.25;
-const MAX_SWEEP_STEPS: usize = 2048;
+pub(crate) const TRAM_SWEEP_STEP: f32 = 0.25;
+pub(crate) const TRAM_SWEEP_PAD: f32 = 0.25;
+pub(crate) const MAX_TRAM_SWEEP_STEPS: usize = 2048;
+pub(crate) const TRAM_MIN_SECTION_CHORD: f32 = 4.0;
 const DECK_CLEARANCE: f32 = 3.0;
 
 pub type ConflictSet = BTreeMap<TurnID, Vec<TurnID>>;
@@ -595,7 +596,7 @@ fn tram_anchors(progress: f32, length: f32, point: impl Fn(f32) -> Vec3) -> [Vec
 fn tram_section(a: Vec3, b: Vec3) -> Option<(OBB, f32)> {
     let (direction, chord) = (b - a).xy().dir_dist()?;
     let center = (a + b) * 0.5;
-    (chord >= 4.0 && center.is_finite()).then(|| {
+    (chord >= TRAM_MIN_SECTION_CHORD && center.is_finite()).then(|| {
         (
             OBB::new(center.xy(), direction, chord, TRAM_HALF_WIDTH * 2.0),
             center.z,
@@ -625,7 +626,28 @@ pub fn tram_path_point(
     }
 }
 
-/// A reservation starts when the head reaches the entry and lasts until the
+pub(crate) fn tram_braking_gate(speed_limit: f32) -> f32 {
+    let tram = crate::transportation::VehicleKind::Tram;
+    let speed = speed_limit * tram.speed_factor();
+    speed.powi(2) / (2.0 * tram.deceleration()) + 4.0
+}
+
+pub(crate) fn tram_sweep_samples(
+    approach: &super::Lane, turn_length: f32, length: f32,
+) -> Result<(usize, impl Iterator<Item = f32>), Rejection> {
+    let half = length * 0.5;
+    let remaining_before_turn = (approach.points.length() - half - TRAM_CLEAR_MARGIN).max(0.0);
+    let start = -(half + tram_braking_gate(approach.speed_limit)).min(remaining_before_turn);
+    let end = turn_length + half + TRAM_CLEAR_MARGIN;
+    let steps = ((end - start) / TRAM_SWEEP_STEP).ceil() as usize;
+    if steps >= MAX_TRAM_SWEEP_STEPS {
+        return Err(Rejection::TramJunctionComplexity);
+    }
+    let progress = (0..=steps).map(move |step| (start + step as f32 * TRAM_SWEEP_STEP).min(end));
+    Ok((steps + 1, progress))
+}
+
+/// A reservation starts at the braking approach and lasts until the
 /// tail clears the receiving mouth. Each pose is padded to cover motion
 /// between samples. Use the same sections and padding in mover admission.
 pub struct TramSweep {
@@ -655,24 +677,18 @@ impl TramSweep {
         {
             return Err(Rejection::TramCurve);
         }
-        let half = length * 0.5;
-        let travel = turn.points.length() + length + TRAM_CLEAR_MARGIN;
-        let steps = (travel / SWEEP_STEP).ceil() as usize;
-        if steps >= MAX_SWEEP_STEPS {
-            return Err(Rejection::TramJunctionComplexity);
-        }
+        let (samples, progress) = tram_sweep_samples(src, turn.points.length(), length)?;
         let points = src.points.len() + turn.points.len() + dst.points.len();
-        spend_tram_work(work, (steps + 1).saturating_mul(4 * points + 3))?;
+        spend_tram_work(work, samples.saturating_mul(4 * points + 3))?;
         let point = |s| tram_path_point(&src.points, &turn.points, &dst.points, s);
         let start = turn.points.first().xy();
         let mut bounds = AABB::new_ll_ur(start, start);
-        let mut sections = Vec::with_capacity((steps + 1) * 3);
-        for i in 0..=steps {
-            let progress = (i as f32 * SWEEP_STEP).min(travel) - half;
-            let anchors = tram_anchors(progress, length, point);
+        let mut sections = Vec::with_capacity(samples * 3);
+        for offset in progress {
+            let anchors = tram_anchors(offset, length, point);
             for anchors in anchors.windows(2) {
                 let (body, _) = tram_section(anchors[0], anchors[1]).ok_or(Rejection::TramCurve)?;
-                let body = body.expand(SWEEP_PAD);
+                let body = body.expand(TRAM_SWEEP_PAD);
                 let bbox = body.bbox();
                 bounds.ll = bounds.ll.min(bbox.ll);
                 bounds.ur = bounds.ur.max(bbox.ur);
@@ -800,7 +816,7 @@ impl TramSweep {
         for a in &self.sections {
             let end = candidates.partition_point(|b| b.bounds.ll.x <= a.bounds.ur.x);
             // No section can be longer than a third of the body plus its width and padding.
-            let section_extent = TRAM_BODY_LENGTH / 3.0 + 2.0 * TRAM_HALF_WIDTH + 4.0 * SWEEP_PAD;
+            let section_extent = TRAM_BODY_LENGTH / 3.0 + 2.0 * TRAM_HALF_WIDTH + 4.0 * TRAM_SWEEP_PAD;
             let start = candidates[..end]
                 .partition_point(|b| b.bounds.ll.x < a.bounds.ll.x - section_extent);
             spend_tram_work(
@@ -841,9 +857,19 @@ pub(in crate::map) fn tram_conflicts(
     turns: &[&Turn],
     work: &mut usize,
 ) -> Result<ConflictSet, Rejection> {
+    tram_conflicts_and_sweeps(junction, lanes, roads, turns, work).map(|(conflicts, _)| conflicts)
+}
+
+pub(in crate::map) fn tram_conflicts_and_sweeps(
+    junction: &Intersection,
+    lanes: &Lanes,
+    roads: &Roads,
+    turns: &[&Turn],
+    work: &mut usize,
+) -> Result<(ConflictSet, Vec<(TurnID, TramSweep)>), Rejection> {
     let tracks = tram_arm_count(junction, roads);
     if tracks == 0 {
-        return Ok(ConflictSet::new());
+        return Ok((ConflictSet::new(), Vec::new()));
     }
     if junction
         .roads
@@ -925,7 +951,7 @@ pub(in crate::map) fn tram_conflicts(
     for ids in conflicts.values_mut() {
         ids.sort_unstable();
     }
-    Ok(conflicts)
+    Ok((conflicts, sweeps))
 }
 
 fn add_conflict(conflicts: &mut ConflictSet, a: TurnID, b: TurnID) -> Result<(), Rejection> {
@@ -1033,10 +1059,10 @@ pub(super) fn validate_tram_network(
         if tram_arm_count(junction, map.roads()) == 0 {
             continue;
         }
-        let turns: Vec<_> = junction.raw_turns().collect();
-        tram_conflicts(junction, map.lanes(), map.roads(), &turns, work)?;
-        for turn in turns.into_iter().filter(|t| t.kind == TurnKind::Tram) {
-            let sweep = TramSweep::new(turn, map.lanes(), TRAM_BODY_LENGTH, work)?;
+        let turns: Vec<_> = junction.turns().collect();
+        let (_, sweeps) =
+            tram_conflicts_and_sweeps(junction, map.lanes(), map.roads(), &turns, work)?;
+        for (_, sweep) in sweeps {
             check_tram_surroundings(map, &sweep, &junction.roads, work)?;
         }
     }

@@ -440,7 +440,7 @@ impl SerializedMap {
                 super::traffic_control::repair_tram_policy(&mut m.intersections[*id], &m.roads);
                 m.refresh_junction_paths(*id, true);
             }
-            let mut work = super::MAX_WATER_BATCH_WORK;
+            let mut work = m.tram_validation_work();
             super::validate_saved_tram_decks(&m, &mut work)
                 .map_err(|error| format!("invalid saved tram deck: {error}"))?;
             super::turn_policy::validate_tram_network(&m, m.roads.keys(), joints, &mut work)

@@ -1696,3 +1696,6 @@ fn revalidate_stops(world: &mut World, resources: &Resources, topology_edited: b
 #[cfg(test)]
 #[path = "../tests/p8_tram_service.rs"]
 mod p8_tram_service;
+
+#[cfg(test)]
+pub(crate) use p8_tram_service::service_loop as tram_service_loop_fixture;

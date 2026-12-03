@@ -2432,7 +2432,7 @@ mod pathpark_driveway {
             map: &Map,
             grid: &mut TransportGrid,
             now: u64,
-            tram_sweeps: &[crate::transportation::tram_grant::TramSweep],
+            tram_sweeps: &crate::transportation::tram_grant::SweepIndex,
         ) -> bool {
             let Some(claim) = &mut self.claim else {
                 return false;
@@ -2443,7 +2443,7 @@ mod pathpark_driveway {
             let geometry = self.geometry;
             let position = actor.trans.pos;
             let blocked = |next| {
-                tram_sweeps.iter().any(|(_, state, sweep)| {
+                tram_sweeps.along(position, next, car_extent()).any(|(_, state, sweep)| {
                     sweep.blocks_step(*state, position, next, car_extent())
                 })
             };
@@ -2519,7 +2519,7 @@ mod pathpark_driveway {
                             DirectedSearchResult::Feasible(plan) => request.ready = Some(plan),
                         }
                     }
-                    if tram_sweeps.iter().any(|(_, _, sweep)| {
+                    if tram_sweeps.near(geometry.out.pose(0).pos, car_extent()).any(|(_, _, sweep)| {
                         sweep.overlaps(
                             geometry.out.pose(0).pos,
                             crate::transportation::tram_footprint::Footprint::Disc(car_extent()),

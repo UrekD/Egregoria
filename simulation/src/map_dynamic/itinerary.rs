@@ -1893,7 +1893,7 @@ impl RoadEditTraffic {
         drop(admission);
         let driveways = resources.read::<DrivewayTraffic>();
         let tram = resources.read::<crate::map_dynamic::transit::TramTransit>();
-        let tram_sweeps: Vec<_> = tram.grants.sweeps(&map);
+        let tram_sweeps = tram.grants.sweeps(&map);
         let mut grid = resources.write::<TransportGrid>();
         let mut destinations = Vec::new();
         let mut displaced_vehicles = Vec::new();
@@ -1946,7 +1946,7 @@ impl RoadEditTraffic {
                             dir: pose.dir.xy(),
                             ..Default::default()
                         });
-                    Some(tram_sweeps.iter().all(|(owner, _, sweep)| {
+                    Some(tram_sweeps.near(pose.pos, body.bound()).all(|(owner, _, sweep)| {
                         Some(*owner) == vehicle || !sweep.overlaps(pose.pos, body)
                     }))
                 },
@@ -2332,10 +2332,11 @@ fn update_itineraries<const DRIVEWAYS: bool>(
     // before any user's final itinerary movement.
     let mut junction_state = resources.write::<JunctionAdmission>();
     let tram_overlay = resources.read::<crate::map_dynamic::transit::TramTransit>();
-    let tram_sweeps: Vec<_> = tram_overlay.grants.sweeps(map);
+    let tram_sweeps = tram_overlay.grants.sweeps(map);
     let needs_tram_egress = |pos| {
-        tram_sweeps.iter().any(|(_, _, sweep)| {
-            sweep.overlaps(pos, crate::transportation::tram_grant::pedestrian_body())
+        let body = crate::transportation::tram_grant::pedestrian_body();
+        tram_sweeps.near(pos, body.bound()).any(|(_, _, sweep)| {
+            sweep.overlaps(pos, body)
         })
     };
     let fleet = resources.read::<crate::souls::service_dispatch::FireFleet>();
@@ -2450,7 +2451,7 @@ fn update_itineraries<const DRIVEWAYS: bool>(
                     } else {
                         Footprint::Disc(user.half_extent)
                     };
-                    if tram_sweeps.iter().any(|(id, state, sweep)| {
+                    if tram_sweeps.body_step(from, to, body).any(|(id, state, sweep)| {
                         user.owner != EntryOwner::Vehicle(*id)
                             && sweep.blocks_body_step(*state, from, to, body)
                     }) {
