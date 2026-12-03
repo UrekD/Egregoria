@@ -292,7 +292,13 @@ fn p9b_1c_stop_claim_is_exclusive_and_expiry_requeues_waste() {
     assert!(waste.stop_claim(town.pickup).is_none());
     assert_eq!(waste.counters.missed_pickups, 1);
     assert_eq!(waste.units(town.pickup), 12 * Q8 as u32);
-    assert_eq!(waste.candidates(Vec2::new(228.0, 382.0), 1200.0).len(), 1);
+    assert_eq!(
+        DepartureSearch::default()
+            .candidates(&waste, Vec2::new(228.0, 382.0), 1200.0)
+            .requests
+            .len(),
+        1
+    );
 }
 
 #[test]
@@ -509,4 +515,418 @@ fn p9b_1c_crew_loss_recovers_cargo_and_depot_loss_retires_each_balance() {
     assert_eq!(waste.counters.truck_loss_q8, u128::from(22 * Q8));
     assert_eq!(waste.counters.depot_loss_q8, u128::from(17 * Q8));
     assert!(waste.ledger(&fleet).is_balanced());
+}
+
+fn recover_lost_truck(timeout: bool) {
+    let mut town = town(&[220.0]);
+    let depot = town.depots[0];
+    seed_pickup(&town.city.g, town.pickup, 19 * Q8);
+    until(&mut town, ServiceTripPhase::Returning);
+    let (truck, trip_crew) = {
+        let fleet = town.city.g.read::<GarbageFleet>();
+        let bay = &fleet.depot(depot).unwrap().bays[0];
+        (bay.truck.unwrap(), bay.trip.as_ref().unwrap().crew.clone())
+    };
+    if timeout {
+        town.city.g.world.vehicles[truck].speed.0 = 0.0;
+        with_state(&mut town.city.g, |sim, fleet, waste| {
+            let now = elapsed_ticks(sim);
+            let trip = fleet.depots.get_mut(&depot).unwrap().bays[0]
+                .trip
+                .as_mut()
+                .unwrap();
+            trip.movement_deadline = now;
+            advance_trips(sim, fleet, waste, now);
+        });
+    } else {
+        town.city
+            .g
+            .read::<crate::ParCommandBuffer<crate::VehicleEnt>>()
+            .kill(truck);
+    }
+    crate::utils::scheduler::drain_commands(&mut town.city.g);
+    town.city.g = reopen(&town.city.g);
+    assert_eq!(
+        town.city.g.read::<WasteBook>().counters.truck_loss_q8,
+        u128::from(19 * Q8)
+    );
+
+    let retrofit = WorldCommand::quote_service_access(&town.city.g, depot).unwrap();
+    town.city.g.apply_commands([&retrofit]);
+    town.city.g = reopen(&town.city.g);
+    let replacement = town
+        .city
+        .g
+        .read::<GarbageFleet>()
+        .depot(depot)
+        .unwrap()
+        .bays[0]
+        .truck
+        .unwrap();
+    assert_ne!(replacement, truck);
+    assert_eq!(
+        GarbageFleet::vehicle_owner(&town.city.g, replacement),
+        Some((depot, 0))
+    );
+    // Model the crew's return to work after verifying it was released from the lost truck.
+    for person in trip_crew.into_iter().flatten() {
+        assert_ne!(
+            town.city.g.get(person).unwrap().location,
+            Location::Vehicle(truck)
+        );
+        kernel::board(&mut town.city.g, replacement, person);
+        town.city.g.world.edit_human(person, |human| {
+            human.location = Location::Building(depot);
+            human.decision.wait = u8::MAX;
+        });
+    }
+    seed_pickup(&town.city.g, town.pickup, 12 * Q8);
+    until(&mut town, ServiceTripPhase::Returning);
+    let waste = town.city.g.read::<WasteBook>();
+    assert_eq!(waste.counters.pickups, 2);
+    assert!(waste
+        .ledger(&town.city.g.read::<GarbageFleet>())
+        .is_balanced());
+}
+
+#[test]
+fn p9b_1c_fix_retrofit_after_motion_timeout() {
+    recover_lost_truck(true);
+}
+
+#[test]
+fn p9b_1c_fix_retrofit_after_vehicle_removal() {
+    recover_lost_truck(false);
+}
+
+#[test]
+fn p9b_1c_fix_stock_survives_frontage_loss_and_retrofit() {
+    let mut town = town(&[220.0]);
+    let depot = town.depots[0];
+    town.city.remove_fixture_building(town.generator);
+    seed_fixture_storage(&town.city.g, depot, 17 * Q8).unwrap();
+    let road = loop_road(&town.city.g, 95.0);
+    town.city
+        .g
+        .apply_commands([&WorldCommand::MapRemoveRoad(road)]);
+    assert!(town.city.g.map().get(depot).is_some());
+    town.city.g = reopen(&town.city.g);
+    {
+        let fleet = town.city.g.read::<GarbageFleet>();
+        let waste = town.city.g.read::<WasteBook>();
+        assert_eq!(fleet.depot(depot).unwrap().stored_q8(), 17 * Q8);
+        assert_eq!(fleet.blocker(depot), GarbageBlocker::NoAccess);
+        assert_eq!(waste.counters.depot_loss_q8, 0);
+        assert!(waste.ledger(&fleet).is_balanced());
+    }
+
+    town.city
+        .build_roads(&[vec3(70.0, 95.0, 0.0), vec3(420.0, 95.0, 0.0)]);
+    let road = loop_road(&town.city.g, 95.0);
+    let retrofit = WorldCommand::quote_service_access(&town.city.g, depot).unwrap();
+    town.city.g.apply_commands([&retrofit]);
+    assert_eq!(
+        town.city.g.map().get(depot).unwrap().connected_road,
+        Some(road)
+    );
+    town.city.g = reopen(&town.city.g);
+    assert_eq!(
+        town.city
+            .g
+            .read::<GarbageFleet>()
+            .depot(depot)
+            .unwrap()
+            .stored_q8(),
+        17 * Q8
+    );
+    town.city.remove_fixture_building(depot);
+    let waste = town.city.g.read::<WasteBook>();
+    assert_eq!(waste.counters.depot_loss_q8, u128::from(17 * Q8));
+    assert!(waste
+        .ledger(&town.city.g.read::<GarbageFleet>())
+        .is_balanced());
+}
+
+#[test]
+fn p9b_1c_fix_reject_cargo_in_parked_leaving_trip() {
+    let mut town = town(&[220.0]);
+    let depot = town.depots[0];
+    seed_pickup(&town.city.g, town.pickup, 12 * Q8);
+    until(&mut town, ServiceTripPhase::LeavingTruck);
+    let mut control = reopen(&town.city.g);
+    control.tick(&mut Simulation::schedule(), []);
+    assert!(control
+        .read::<WasteBook>()
+        .ledger(&control.read::<GarbageFleet>())
+        .is_balanced());
+    town.city
+        .g
+        .write::<GarbageFleet>()
+        .depots
+        .get_mut(&depot)
+        .unwrap()
+        .bays[0]
+        .trip
+        .as_mut()
+        .unwrap()
+        .onboard_q8 = Q8;
+    town.city.g.write::<WasteBook>().produced += u128::from(Q8);
+    let snapshot = town.city.g.encode_slot(SnapshotRevision::new(1)).unwrap();
+    assert!(matches!(
+        Simulation::load_compressed_snapshot(&snapshot.into_snapshot_bytes(), MAX_SNAPSHOT_BYTES),
+        Err(crate::SaveLoadError::Corrupt { reason, .. }) if reason.contains("invalid garbage trip state")
+    ));
+}
+
+#[test]
+fn p9b_1c_fix_unusable_shortlist_does_not_hide_reachable_pickup() {
+    let town = town(&[220.0]);
+    let depot = town.depots[0];
+    let mut missing = Vec::new();
+    for index in 0..STOP_CANDIDATES {
+        let x = 25.0 + 10.0 * (index % 24) as f32;
+        let y = 520.0 + 10.0 * (index / 24) as f32;
+        let site = town
+            .city
+            .g
+            .map_mut()
+            .build_special_building(
+                &OBB::new(vec2(x, y), Vec2::Y, 8.0, 8.0),
+                BuildingKind::House,
+                BuildingGen::NoWalkway {
+                    door_pos: Vec2::ZERO,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        missing.push(site);
+    }
+    let map = town.city.g.map();
+    let building = map.get(depot).unwrap();
+    let spec = prototype(building).unwrap().1;
+    let fleet = town.city.g.read::<GarbageFleet>();
+    let bay = &fleet.depot(depot).unwrap().bays[0];
+    let mut waste = WasteBook::default();
+    let request = PickupRequest {
+        overdue_since: 0,
+        due_by: 2 * COLLECTION_INTERVAL,
+        provider: None,
+        attributed_by_route: false,
+        outcome_booked: false,
+        reachable: false,
+    };
+    for site in missing {
+        assert!(
+            dwell_anchor(&map, map.get(site).unwrap().door_pos, spec.max_stop_dwell_s).is_none()
+        );
+        waste.credit(site, u64::from(PICKUP_THRESHOLD_Q8));
+        waste
+            .cells
+            .insert(site, cell(map.get(site).unwrap().door_pos.xy(), CELL));
+        waste.sites.get_mut(&site).unwrap().request = Some(request);
+        waste.index_request(site, request);
+    }
+    let reachable = PickupRequest {
+        overdue_since: 1,
+        ..request
+    };
+    waste.credit(town.pickup, u64::from(PICKUP_THRESHOLD_Q8));
+    waste.cells.insert(
+        town.pickup,
+        cell(map.get(town.pickup).unwrap().door_pos.xy(), CELL),
+    );
+    waste.sites.get_mut(&town.pickup).unwrap().request = Some(reachable);
+    waste.index_request(town.pickup, reachable);
+
+    let mut search = DepartureSearch::default();
+    let mut yielded = false;
+    assert!((1..200).any(|now| {
+        let offer = plan_route(
+            &map,
+            &waste,
+            building,
+            spec,
+            &bay.apron,
+            (0, bay.truck.unwrap()),
+            now,
+            &mut search,
+            &mut AccessBudget(8),
+            &mut SearchCleanup::default(),
+        );
+        yielded |= search.pending.is_some();
+        offer.is_some_and(|offer| offer.stops[0].claim.site == town.pickup)
+    }));
+    assert!(yielded);
+}
+
+#[test]
+fn p9b_1c_fix_lot_value_reflects_nearby_pile() {
+    use crate::map::{Lot, LotID, LotKind};
+    use crate::map_dynamic::EnvGrid;
+    let town = town(&[]);
+    let map = town.city.g.map();
+    let target = map.get(town.pickup).unwrap();
+    let lot = Lot {
+        id: LotID::default(),
+        parent: target.connected_road.unwrap(),
+        kind: LotKind::Residential,
+        shape: OBB::new(target.obb.center() + vec2(30.0, 0.0), Vec2::Y, 20.0, 20.0),
+        height: 0.0,
+    };
+    let value = || {
+        town.city.g.read::<EnvGrid>().initial_lot_value(
+            &map,
+            &lot,
+            &town.city.g.read::<WasteBook>(),
+        )
+    };
+    let before = value();
+    seed_pickup(&town.city.g, town.pickup, 21 * Q8);
+    assert!(
+        town.city
+            .g
+            .read::<WasteBook>()
+            .land_value_penalty(lot.shape.center())
+            > 0.0
+    );
+    assert!(value() < before);
+}
+
+#[test]
+fn p9b_1c_fix_garbage_accrues_without_commissioning() {
+    let mut town = town(&[]);
+    crate::souls::residence::on_house_built(&town.city.g, town.pickup);
+    spawn_human(&mut town.city.g, town.pickup).unwrap();
+    for _ in 0..TICKS_PER_HOUR {
+        town.city.tick_fast();
+    }
+    let waste = town.city.g.read::<WasteBook>();
+    assert!(waste.units(town.pickup) > 0);
+    assert!(waste
+        .ledger(&town.city.g.read::<GarbageFleet>())
+        .is_balanced());
+}
+
+#[test]
+fn p9b_1c_fix_frozen_city_starts_waste_at_load() {
+    crate::tests::init_test_simulation();
+    let mut city = Simulation::decode_snapshot(include_bytes!(
+        "../../../tests/fixtures/p9b-v0141-pathpark-moving.bc"
+    ))
+    .unwrap();
+    let loaded_at = elapsed_ticks(&city);
+    assert!(city.read::<WasteBook>().sites().next().is_none());
+    let mut schedule = Simulation::schedule();
+    for _ in 0..TICKS_PER_HOUR {
+        city.tick(&mut schedule, []);
+    }
+    let waste = city.read::<WasteBook>();
+    assert!(waste
+        .sites()
+        .any(|(_, site)| site.units_q8 > 0 && site.accrued_to > loaded_at));
+    assert!(waste.ledger(&city.read::<GarbageFleet>()).is_balanced());
+}
+
+#[test]
+fn p9b_1c_fix_overlay_clips_destination_lane() {
+    let mut town = town(&[220.0]);
+    let depot = town.depots[0];
+    seed_pickup(&town.city.g, town.pickup, 12 * Q8);
+    until(&mut town, ServiceTripPhase::Boarding);
+    let fleet = town.city.g.read::<GarbageFleet>();
+    let trip = fleet.depot(depot).unwrap().bays[0].trip.as_ref().unwrap();
+    let map = town.city.g.map();
+    let leg = &trip.stops[0].leg;
+    let stop = anchor_position(&map, leg.to).unwrap();
+    let lane_endpoint = map.get(leg.to.lane).unwrap().points.last();
+    let route = trip.route_polyline(&map);
+    assert!(route.iter().any(|point| point.is_close(stop, 0.001)));
+    let stop_index = route
+        .iter()
+        .position(|point| point.is_close(stop, 0.001))
+        .unwrap();
+    assert!(!route[..stop_index].contains(&lane_endpoint));
+}
+
+thread_local! {
+    pub(super) static RECONCILED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn p9b_1c_fix_unrelated_edit_does_not_visit_depots() {
+    let mut town = town(&[153.0, 292.0]);
+    town.city
+        .build_roads(&[vec3(500.0, 55.0, 0.0), vec3(670.0, 55.0, 0.0)]);
+    let road = loop_road(&town.city.g, 55.0);
+    RECONCILED.with(|count| count.set(0));
+    town.city
+        .g
+        .apply_commands([&WorldCommand::MapRemoveRoad(road)]);
+    assert!(town.city.g.map().get(road).is_none());
+    assert_eq!(RECONCILED.with(|count| count.get()), 0);
+}
+
+#[test]
+fn p9b_1c_fix_attribution_does_not_route_in_cohort_visit() {
+    let mut town = town(&[220.0]);
+    let site = town.pickup;
+    with_state(&mut town.city.g, |sim, fleet, waste| {
+        waste.credit(site, u64::from(PICKUP_THRESHOLD_Q8));
+        accrue(
+            sim,
+            fleet,
+            waste,
+            Visit {
+                site,
+                minute: 0,
+                accrued_from: Tick(0),
+                person_position: 0,
+            },
+        );
+        assert!(!waste.site(site).unwrap().request.unwrap().reachable);
+        assert!(fleet.routes.requests.contains_key(&(0, site)));
+        // Pay for the provider scan with too little work left for the route.
+        attribute_requests(&sim.map(), fleet, waste, &mut AccessBudget(310));
+        assert!(fleet.routes.requests.contains_key(&(0, site)));
+    });
+    let mut resumed = reopen(&town.city.g);
+    with_state(&mut resumed, |sim, fleet, waste| {
+        attribute_requests(&sim.map(), fleet, waste, &mut AccessBudget(ROUTE_WORK));
+        assert!(fleet.routes.requests.is_empty());
+        assert!(waste.site(site).unwrap().request.unwrap().reachable);
+    });
+}
+
+#[test]
+fn p9b_1c_fix_reopens_when_shared_reconcile_allowance_is_spent() {
+    let mut town = town(&[220.0]);
+    seed_pickup(&town.city.g, town.pickup, 12 * Q8);
+    until(&mut town, ServiceTripPhase::Servicing);
+    let now = Tick(elapsed_ticks(&town.city.g));
+    let mut spent = 0;
+    while super::super::fire::take_reconcile_step(&town.city.g, now) {
+        spent += 1;
+    }
+    assert!(spent > 0);
+    let road = loop_road(&town.city.g, 410.0);
+    town.city
+        .g
+        .apply_commands([&WorldCommand::MapRemoveRoad(road)]);
+    assert!(town.city.g.map().get(road).is_none());
+    assert!(town
+        .city
+        .g
+        .read::<WasteBook>()
+        .stop_claim(town.pickup)
+        .is_some());
+    let mut resumed = reopen(&town.city.g);
+    assert!(!super::super::fire::take_reconcile_step(&resumed, now));
+    resumed.tick(&mut Simulation::schedule(), []);
+    town.city.tick_fast();
+    assert!(resumed
+        .read::<WasteBook>()
+        .stop_claim(town.pickup)
+        .is_none());
+    assert_eq!(resumed.hashes(), town.city.g.hashes());
 }

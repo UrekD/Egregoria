@@ -478,6 +478,32 @@ impl Itinerary {
         })
     }
 
+    pub(crate) fn service_drive_polyline(
+        map: &Map,
+        from: crate::services::access::DirectedLaneAnchor,
+        to: crate::services::access::DirectedLaneAnchor,
+        reversed_route: &[Traversable],
+    ) -> Option<Vec<Vec3>> {
+        let start = from.offset_cm as f32 / 100.0;
+        let end = to.offset_cm as f32 / 100.0;
+        let first = driving_lane_points(map, from.lane, start)?;
+        let last = driving_lane_points(map, to.lane, end)?;
+        if reversed_route.is_empty() {
+            return directed_local_path(first, first.point_along(start), end, last.point_along(end));
+        }
+
+        let mut path = directed_local_path(first, first.point_along(start), first.length(), first.last())?;
+        let (destination, middle) = reversed_route.split_first()?;
+        if destination.kind != TraverseKind::Lane(to.lane) {
+            return None;
+        }
+        for step in middle.iter().rev() {
+            path.extend(step.points(map)?.as_slice());
+        }
+        path.extend(directed_local_path(last, last.first(), end, last.point_along(end))?);
+        Some(path)
+    }
+
     pub(crate) fn route_rail(
         tick: Tick,
         map: &Map,

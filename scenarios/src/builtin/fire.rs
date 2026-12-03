@@ -32,7 +32,25 @@ pub const RESUME: (Scenario, SimulationOptions) = (
     OPTIONS,
 );
 
+// These fixtures retain the accepted fire and closure checkpoint schedule.
+fn retain_fire_systems(ctx: &mut ScenarioCtx) {
+    ctx.retain_systems(|name| name != "garbage_update");
+}
+
+fn fire_context(sim: Simulation) -> ScenarioCtx {
+    let mut ctx = ScenarioCtx::from_sim(sim);
+    retain_fire_systems(&mut ctx);
+    ctx
+}
+
+fn fire_schedule() -> simulation::utils::scheduler::SeqSchedule {
+    let mut schedule = Simulation::schedule();
+    schedule.retain_systems(|name| name != "garbage_update");
+    schedule
+}
+
 fn run_ruins(ctx: &mut ScenarioCtx) -> Result<(), String> {
+    retain_fire_systems(ctx);
     grid_city(ctx, vec2(150.0, 150.0), 2, 2, 160.0);
     let house = *fill_houses(ctx, 1).first().ok_or("missing fixture house")?;
     let center = ctx.sim.map().get(house).unwrap().obb.center();
@@ -76,6 +94,7 @@ fn run_ruins(ctx: &mut ScenarioCtx) -> Result<(), String> {
 }
 
 fn run_resume(ctx: &mut ScenarioCtx) -> Result<(), String> {
+    retain_fire_systems(ctx);
     grid_city(ctx, vec2(150.0, 150.0), 2, 2, 160.0);
     let site = *fill_houses(ctx, 1).first().ok_or("missing fixture house")?;
     if !offer_fixture_fire(&ctx.sim, site)
@@ -83,7 +102,7 @@ fn run_resume(ctx: &mut ScenarioCtx) -> Result<(), String> {
     {
         return Err("fixture must save a pending fire".into());
     }
-    let mut pending = ScenarioCtx::from_sim(round_trip(&ctx.sim)?);
+    let mut pending = fire_context(round_trip(&ctx.sim)?);
     pending.run_ticks(1);
     ctx.run_ticks(1);
     if pending.sim.hashes() != ctx.sim.hashes() || fire_incident(&ctx.sim, site).is_none() {
@@ -95,7 +114,7 @@ fn run_resume(ctx: &mut ScenarioCtx) -> Result<(), String> {
         .quote;
     let commands = [WorldCommand::MapStartDemolition { site, quote }];
     let mut replayed = round_trip(&ctx.sim)?;
-    let mut resumed = ScenarioCtx::from_sim(round_trip(&ctx.sim)?);
+    let mut resumed = fire_context(round_trip(&ctx.sim)?);
     let origin = Tick(ctx.sim.get_tick());
     let steps = (90 + u64::from(quote.minutes)) * TICKS_PER_MINUTE;
     let mut replay = SimulationReplayLoader::checkpoint_playback(
@@ -109,7 +128,7 @@ fn run_resume(ctx: &mut ScenarioCtx) -> Result<(), String> {
     resumed.sim.apply_commands(&commands);
     ctx.run_ticks(steps);
     resumed.run_ticks(steps);
-    let mut schedule = Simulation::schedule();
+    let mut schedule = fire_schedule();
     while !replay.advance_tick(&mut replayed, &mut schedule) {}
     let expected = ctx.sim.hashes();
     for (arm, city) in [("resume", &resumed.sim), ("replay", &replayed)] {
@@ -413,7 +432,7 @@ fn run_response(ctx: &mut ScenarioCtx) -> Result<(), String> {
     let mut extinguished = 0;
     let mut final_city = None;
     for (index, x) in [342.0, 405.0].into_iter().enumerate() {
-        let mut base = ScenarioCtx::from_sim(
+        let mut base = fire_context(
             Simulation::new_authored_flat(2, 0).map_err(|error| error.to_string())?,
         );
         let district = response_district(&mut base, geom::Vec2::ZERO, x, false)?;
@@ -425,7 +444,7 @@ fn run_response(ctx: &mut ScenarioCtx) -> Result<(), String> {
             .cycle()
             .take(20)
         {
-            let mut city = ScenarioCtx::from_sim(round_trip(&base.sim)?);
+            let mut city = fire_context(round_trip(&base.sim)?);
             commission_shift(&mut city.sim, &district, minutes);
             let (ticks, suppressed) = response_once(&mut city, &district, district.target)?;
             arrival.push(ticks);
@@ -458,6 +477,7 @@ fn log_response(arrival: &[u64], extinguished: usize) {
 }
 
 fn run_repair(ctx: &mut ScenarioCtx) -> Result<(), String> {
+    retain_fire_systems(ctx);
     use simulation::souls::service_dispatch::fire_response_blocker;
 
     ctx.sim = Simulation::new_authored_flat(2, 0).map_err(|error| error.to_string())?;
@@ -557,7 +577,7 @@ fn recover_held_response(
     let mut reopened = round_trip(&ctx.sim)?;
     repair_return_road(&ctx.sim, district)?;
     repair_return_road(&reopened, district)?;
-    let mut schedule = Simulation::schedule();
+    let mut schedule = fire_schedule();
     for _ in 0..28_000 {
         ctx.run_ticks(1);
         reopened.tick(&mut schedule, []);
@@ -579,7 +599,7 @@ fn recover_held_response(
 fn resume_response() -> Result<(), String> {
     use simulation::souls::service_dispatch::{service_station, ServiceTripPhase};
 
-    let mut ctx = ScenarioCtx::from_sim(
+    let mut ctx = fire_context(
         Simulation::new_authored_flat(2, 0).map_err(|error| error.to_string())?,
     );
     let district = response_district(&mut ctx, geom::Vec2::ZERO, 342.0, false)?;
@@ -615,9 +635,9 @@ fn resume_response() -> Result<(), String> {
     for (phase, mut replayed) in saved {
         let origin = replayed.get_tick();
         let steps = end - origin;
-        let mut resumed = ScenarioCtx::from_sim(round_trip(&replayed)?);
+        let mut resumed = fire_context(round_trip(&replayed)?);
         resumed.run_ticks(steps);
-        let mut schedule = Simulation::schedule();
+        let mut schedule = fire_schedule();
         let mut replay = SimulationReplayLoader::checkpoint_playback(
             Tick(origin),
             SnapshotRevision::new(1),
@@ -1598,7 +1618,7 @@ fn verify_cuts(
     seen: &mut std::collections::BTreeSet<&'static str>,
 ) -> Result<(), String> {
     for cut in cuts {
-        let mut resumed = ScenarioCtx::from_sim(cut.copy);
+        let mut resumed = fire_context(cut.copy);
         resumed.run_ticks(end.get_tick() - cut.tick);
         same_hashes(
             &format!("{tag}: resume from the {} cut at tick {}", cut.name, cut.tick),
@@ -2505,6 +2525,7 @@ fn record_window(ctx: &mut ScenarioCtx, w: &Window) {
 /// the one budget and flat in the population, every pass meets its completion bound, and a save
 /// taken at each named point resumes to the uninterrupted hashes.
 fn run_closure_scale(ctx: &mut ScenarioCtx) -> Result<(), String> {
+    retain_fire_systems(ctx);
     let mut saturated = Vec::new();
     for agents in AGENT_SIZES {
         let city = closure_city(ctx, agents)?;

@@ -210,7 +210,8 @@ fn zones2_acceptance_same_parcel_value_changes_the_tower_capacity() {
         Some(0)
     );
     let initial_value =
-        |sim: &Simulation| sim.read::<EnvGrid>().initial_lot_value(&sim.map(), &parcel);
+        |sim: &Simulation| sim.read::<EnvGrid>()
+            .initial_lot_value(&sim.map(), &parcel, &sim.read::<crate::garbage::WasteBook>());
     assert_eq!(
         (initial_value(&low_value), initial_value(&high_value)),
         (30, 72)

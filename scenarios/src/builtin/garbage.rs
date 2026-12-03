@@ -1,7 +1,7 @@
 use geom::{vec2, vec3, Vec2, OBB};
 use prototypes::{BuildingGen, GoodsCompanyID, TICKS_PER_DAY, TICKS_PER_HOUR, TICKS_PER_MINUTE};
 use simulation::garbage::ServiceTripPhase;
-use simulation::garbage::{GarbageFleet, WasteBook, WasteLedger, UNLOAD_TIMEOUT};
+use simulation::garbage::{elapsed_ticks, GarbageFleet, WasteBook, WasteLedger, UNLOAD_TIMEOUT};
 use simulation::map::{BuildingID, BuildingKind, LanePatternBuilder, Map, ProjectFilter, RoadID};
 use simulation::map_dynamic::BuildingInfos;
 use simulation::souls::desire::{Work, WorkKind};
@@ -190,38 +190,144 @@ fn ledger(sim: &Simulation) -> Result<WasteLedger, String> {
     Ok(ledger)
 }
 
-fn report_corridor(stage: &str, sim: &Simulation, balance: WasteLedger) {
-    let waste = sim.read::<WasteBook>();
-    let mut ages = waste
-        .sites()
-        .filter_map(|(_, pile)| pile.last_pickup_delay)
-        .collect::<Vec<_>>();
+fn p95(ages: &mut [u64]) -> u64 {
     ages.sort_unstable();
-    let p95 = ages
-        .len()
-        .checked_mul(95)
-        .map(|count| count.div_ceil(100))
-        .and_then(|index| index.checked_sub(1))
-        .map(|index| ages[index]);
+    let rank = (ages.len() * 95).div_ceil(100);
+    rank.checked_sub(1).map_or(0, |index| ages[index])
+}
+
+struct CorridorDemand {
+    pending_age_p95: u64,
+    oldest_pending: u64,
+}
+
+fn report_corridor(stage: &str, sim: &Simulation, balance: WasteLedger) -> CorridorDemand {
+    let waste = sim.read::<WasteBook>();
+    let now = elapsed_ticks(sim);
+    let mut pending = Vec::new();
+    let mut completed = Vec::new();
+    for (_, pile) in waste.sites() {
+        pending.extend(
+            pile.request
+                .map(|request| now.saturating_sub(request.overdue_since)),
+        );
+        completed.extend(pile.last_pickup_delay);
+    }
+    let pending_age_p95 = p95(&mut pending);
+    let pickup_delay_p95 = p95(&mut completed);
+    let oldest_pending = pending.last().copied().unwrap_or(0);
     eprintln!(
-        "garbage {stage}, population {}, sites {}, last pickup age p95 {p95:?} ticks, pickups {}, missed {}, ledger {balance:?}",
-        sim.population_scale().persons(sim.world().humans.len()), waste.sites().count(), waste.counters.pickups, waste.counters.missed_pickups,
+        "garbage {stage}, population {}, sites {}, pending {}, pending age p95 {pending_age_p95}, oldest pending {oldest_pending}, last pickup delay p95 {pickup_delay_p95}, pickups {}, missed {}, ledger {balance:?}",
+        sim.population_scale().persons(sim.world().humans.len()), waste.sites().count(),
+        pending.len(), waste.counters.pickups, waste.counters.missed_pickups,
     );
+    CorridorDemand {
+        pending_age_p95,
+        oldest_pending,
+    }
+}
+
+fn reopen(sim: &Simulation) -> Result<Simulation, String> {
+    let bytes = sim
+        .encode_slot(SnapshotRevision::new(1))
+        .map_err(|error| error.to_string())?
+        .into_snapshot_bytes();
+    let reopened = Simulation::load_compressed_snapshot(&bytes, 256 * 1024 * 1024)
+        .map_err(|error| error.to_string())?;
+    if reopened.hashes() != sim.hashes() {
+        return Err("garbage state changed after reopening the slot".into());
+    }
+    Ok(reopened)
+}
+
+fn contested_dwell(sim: &Simulation, depots: &[BuildingID]) -> Option<BuildingID> {
+    let fleet = sim.read::<GarbageFleet>();
+    if fleet.contested_assignments() == 0 {
+        return None;
+    }
+    let waste = sim.read::<WasteBook>();
+    depots.iter().find_map(|&depot| {
+        fleet.depot(depot)?.vehicles().find_map(|(_, truck, trip)| {
+            let trip = trip.filter(|trip| trip.phase == ServiceTripPhase::Servicing)?;
+            let stop = trip.stops().nth(usize::from(trip.next_stop))?;
+            (waste.stop_claim(stop.site) == Some(stop) && stop.vehicle == truck)
+                .then_some(stop.site)
+        })
+    })
+}
+
+fn check_dwell_removal(ctx: &ScenarioCtx, site: BuildingID) -> Result<(), String> {
+    // Fork the live dwell so the deliberately lost pile stays out of the throughput window.
+    let mut branch = ScenarioCtx::from_sim(reopen(&ctx.sim)?);
+    let waste = branch.sim.read::<WasteBook>();
+    let claim = *waste
+        .stop_claim(site)
+        .ok_or("missing claim at live dwell")?;
+    let units = u128::from(
+        waste
+            .site(site)
+            .ok_or("missing pile at live dwell")?
+            .units_q8,
+    );
+    let losses = waste.counters;
+    drop(waste);
+    branch.remove_fixture_site(site)?;
+    let resumed = reopen(&branch.sim)?;
+    let waste = resumed.read::<WasteBook>();
+    let fleet = resumed.read::<GarbageFleet>();
+    let trip = fleet
+        .depot(claim.depot)
+        .ok_or("depot lost during stop removal")?
+        .vehicles()
+        .find(|(_, vehicle, _)| *vehicle == claim.vehicle)
+        .and_then(|(_, _, trip)| trip)
+        .ok_or("truck lost during stop removal")?;
+    if waste.stop_claim(site).is_some()
+        || waste.site(site).is_some()
+        || trip.phase != ServiceTripPhase::Returning
+        || waste.counters.stop_loss_q8 != losses.stop_loss_q8 + units
+        || waste.counters.truck_loss_q8 != losses.truck_loss_q8
+        || !waste.ledger(&fleet).is_balanced()
+    {
+        return Err(
+            "removing a stop during dwell did not settle its pile and release the claim".into(),
+        );
+    }
+    eprintln!(
+        "garbage contested assignments {}, live dwell removal settled {units} Q8",
+        fleet.contested_assignments()
+    );
+    Ok(())
 }
 
 fn run_corridor(ctx: &mut ScenarioCtx) -> Result<(), String> {
+    const OUTAGE_START: u64 = TICKS_PER_DAY + 14 * TICKS_PER_HOUR;
+    const OUTAGE_LENGTH: u64 = 4 * TICKS_PER_HOUR;
     let town = prepare(ctx, &[153.0, 292.0])?;
-    ctx.run_ticks(TICKS_PER_DAY);
+    let start = elapsed_ticks(&ctx.sim);
+    let mut exercised_dwell = false;
+    while elapsed_ticks(&ctx.sim) - start < OUTAGE_START {
+        if let Some(site) = contested_dwell(&ctx.sim, &town.depots) {
+            check_dwell_removal(ctx, site)?;
+            exercised_dwell = true;
+            break;
+        }
+        ctx.run_ticks(TICKS_PER_MINUTE / 10);
+    }
+    if !exercised_dwell {
+        return Err("corridor never observed a contested assignment followed by live dwell".into());
+    }
+    ctx.run_ticks(OUTAGE_START - (elapsed_ticks(&ctx.sim) - start));
     let initial = ledger(&ctx.sim)?;
     report_corridor("before outage", &ctx.sim, initial);
     ctx.sample("garbage_before_outage");
     ctx.remove_fixture_site(town.generator)?;
-    ctx.run_ticks(4 * TICKS_PER_HOUR);
+    ctx.run_ticks(OUTAGE_LENGTH);
     let outage = ledger(&ctx.sim)?;
-    report_corridor("outage", &ctx.sim, outage);
+    let outage_demand = report_corridor("outage", &ctx.sim, outage);
     ctx.sample("garbage_outage");
     power(&mut ctx.sim, town.power_road)?;
-    ctx.run_ticks(TICKS_PER_DAY - 4 * TICKS_PER_HOUR);
+    ctx.run_ticks(2 * TICKS_PER_DAY - OUTAGE_START - OUTAGE_LENGTH);
     let mut final_ledger = ledger(&ctx.sim)?;
     // Give residual piles one collection interval to reach the pickup threshold.
     for _ in 0..TICKS_PER_DAY / TICKS_PER_HOUR {
@@ -234,10 +340,15 @@ fn run_corridor(ctx: &mut ScenarioCtx) -> Result<(), String> {
         final_ledger = ledger(&ctx.sim)?;
     }
     let accounted = final_ledger.processed_q8 + final_ledger.stored_q8;
-    report_corridor("restored", &ctx.sim, final_ledger);
-    if initial.produced_q8 == 0 || outage.on_site_q8 <= initial.on_site_q8 {
+    let restored = report_corridor("restored", &ctx.sim, final_ledger);
+    if initial.produced_q8 == 0
+        || outage.on_site_q8 <= initial.on_site_q8
+        || final_ledger.on_site_q8 >= outage.on_site_q8
+        || restored.pending_age_p95 >= outage_demand.pending_age_p95
+        || restored.oldest_pending >= outage_demand.oldest_pending
+    {
         return Err(format!(
-            "outage did not build a backlog, {initial:?} -> {outage:?}"
+            "outage and recovery did not build and clear a backlog, {initial:?} -> {outage:?} -> {final_ledger:?}"
         ));
     }
     if accounted * 100 < final_ledger.produced_q8 * 90 {
@@ -280,17 +391,7 @@ fn run_depot_full(ctx: &mut ScenarioCtx) -> Result<(), String> {
         .map_err(str::to_string)?;
     ctx.remove_fixture_site(town.generator)?;
     ctx.run_ticks(1);
-    let bytes = ctx
-        .sim
-        .encode_slot(SnapshotRevision::new(1))
-        .map_err(|error| error.to_string())?
-        .into_snapshot_bytes();
-    let reopened = Simulation::load_compressed_snapshot(&bytes, 256 * 1024 * 1024)
-        .map_err(|error| error.to_string())?;
-    if reopened.hashes() != ctx.sim.hashes() {
-        return Err("garbage return trip changed after reopening the slot".into());
-    }
-    ctx.sim = reopened;
+    ctx.sim = reopen(&ctx.sim)?;
     ctx.sample("garbage_reload_with_cargo");
     ctx.run_ticks(UNLOAD_TIMEOUT + 60 * TICKS_PER_MINUTE);
     let fleet = ctx.sim.read::<GarbageFleet>();

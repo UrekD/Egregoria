@@ -1379,6 +1379,19 @@ fn release_frontage(
         .release_service_curb(curb, &apron.parking_displacements);
 }
 
+/// Garbage and fire share the per-tick frontage reconciliation allowance.
+pub(super) fn take_reconcile_step(sim: &Simulation, now: Tick) -> bool {
+    let mut fleet = sim.write::<FireFleet>();
+    if fleet.apron_meter.0 != now {
+        fleet.apron_meter = (now, 0);
+    }
+    if fleet.apron_meter.1 >= APRON_STEPS_PER_TICK {
+        return false;
+    }
+    fleet.apron_meter.1 += 1;
+    true
+}
+
 /// Reanchor changed idle bays and release idle bays whose access was removed.
 pub(crate) fn reconcile_idle_aprons(sim: &mut Simulation) {
     let now = elapsed_tick(sim);

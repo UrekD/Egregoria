@@ -10,6 +10,7 @@ use crate::economy::Budget;
 use crate::map::{Building, BuildingID, BuildingKind, Lot, Map};
 use crate::map_dynamic::{BuildingInfos, CoverageGrid, UtilityFlow};
 use crate::souls::residence::Residences;
+use crate::services::garbage::WasteBook;
 use crate::{Simulation, SoulID};
 
 pub const POLLUTION_RADIUS: f32 = 160.0;
@@ -54,7 +55,7 @@ impl EnvGrid {
     }
 
     /// Estimate an empty lot from its nearest measured frontage neighbour and local conditions.
-    pub fn initial_lot_value(&self, map: &Map, lot: &Lot) -> u8 {
+    pub fn initial_lot_value(&self, map: &Map, lot: &Lot, waste: &WasteBook) -> u8 {
         const RADIUS_SQUARED: f32 = 96.0 * 96.0;
         let center = lot.shape.center();
         let service_bonus = map
@@ -70,14 +71,22 @@ impl EnvGrid {
             })
             .min_by_key(|&(distance, id, _)| (distance, id))
             .map_or(0.0, |(_, _, bonus)| bonus);
-        self.value_at(map, center, service_bonus, 0.0)
+        self.value_at(map, waste, center, service_bonus, 0.0)
     }
 
-    fn value_at(&self, map: &Map, center: Vec2, coverage_bonus: f32, utilities_bonus: f32) -> u8 {
+    fn value_at(
+        &self,
+        map: &Map,
+        waste: &WasteBook,
+        center: Vec2,
+        coverage_bonus: f32,
+        utilities_bonus: f32,
+    ) -> u8 {
         let value =
             BASE_LAND_VALUE + coverage_bonus + utilities_bonus + shoreline_value_bonus(map, center)
                 - self.pollution_at(center) / 2.0
-                - map.ruin_land_value_penalty(center);
+                - map.ruin_land_value_penalty(center)
+                - waste.land_value_penalty(center);
         value.clamp(0.0, 100.0) as u8
     }
 
@@ -122,7 +131,7 @@ pub fn env_update(sim: &mut Simulation) {
     let residences = sim.read::<Residences>();
     let coverage = sim.read::<CoverageGrid>();
     let utilities = sim.read::<UtilityFlow>();
-    let waste = sim.read::<crate::services::garbage::WasteBook>();
+    let waste = sim.read::<WasteBook>();
     let mut env = sim.write::<EnvGrid>();
 
     // The building slot map iterates in slot order, including after reload.
@@ -184,7 +193,7 @@ pub fn env_update(sim: &mut Simulation) {
             0.0
         };
         let center = building.obb.center();
-        let value = env.value_at(&map, center, coverage_bonus, utilities_bonus - waste.land_value_penalty(center));
+        let value = env.value_at(&map, &waste, center, coverage_bonus, utilities_bonus);
         env.by_building.insert(id, value);
         env.service_access.insert(id, coverage_bonus);
     }

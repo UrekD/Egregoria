@@ -14,6 +14,7 @@ use crate::map::{
     SpatialMapObject, TerraformKind, TerrainChunkID, UpdateType, WaterEditError, Zone, ZoneCell,
     MAX_DECK_TILE_TESTS, ROAD_Z_OFFSET,
 };
+use crate::services::garbage::AccessDependency;
 use geom::OBB;
 use geom::{Intersect, PolyLine3, Shape, Vec2, Vec3, AABB};
 use ordered_float::OrderedFloat;
@@ -275,6 +276,8 @@ pub struct Map {
     pub(crate) active_service_frontages: BTreeSet<ServiceFrontage>,
     pub(super) service_frontage_index: ServiceFrontageIndex,
     pub(super) changed_service_roads: BTreeSet<RoadID>,
+    pub(crate) changed_garbage_access: BTreeSet<AccessDependency>,
+    pub(crate) garbage_access_tracking: bool,
     pub(super) land_ownership: super::LandOwnership,
     pub(super) land_frontage: super::land_frontage::LandFrontage,
     pub(crate) roads: SharedGeometry<Roads>,
@@ -427,6 +430,8 @@ impl Clone for Map {
             service_frontage_index: self.service_frontage_index.clone(),
             active_service_frontages: self.active_service_frontages.clone(),
             changed_service_roads: self.changed_service_roads.clone(),
+            changed_garbage_access: self.changed_garbage_access.clone(),
+            garbage_access_tracking: self.garbage_access_tracking,
             driving_policy_generation: self.driving_policy_generation,
             junction_policy_revision: self.junction_policy_revision,
             roundabouts: self.roundabouts.clone(),
@@ -476,6 +481,8 @@ impl Map {
             service_frontages: BTreeMap::new(),
             service_frontage_index: Default::default(),
             changed_service_roads: BTreeSet::new(),
+            changed_garbage_access: BTreeSet::new(),
+            garbage_access_tracking: false,
             active_service_frontages: BTreeSet::new(),
             driving_policy_generation: 0,
             junction_policy_revision: 0,
@@ -886,6 +893,9 @@ impl Map {
         if old_mask != rules.forbidden() {
             self.driving_graph_changed();
             self.intersections[id].apply_turn_mask(Some(&rules));
+            if self.garbage_access_tracking {
+                self.changed_garbage_access.insert(AccessDependency::Junction(id));
+            }
         }
         if rules.is_empty() {
             self.junction_rules.remove(&id);
@@ -934,6 +944,9 @@ impl Map {
         }
         for (id, rules) in state.rules {
             self.intersections[id].apply_turn_mask(Some(&rules));
+            if self.garbage_access_tracking {
+                self.changed_garbage_access.insert(AccessDependency::Junction(id));
+            }
             self.junction_rules.insert(id, rules);
         }
         self.junction_policy_revision = state.revision;
@@ -2236,6 +2249,42 @@ impl Map {
         Some(self.commit_special_building(prepared))
     }
 
+    /// Find a replacement frontage next to a disconnected service building.
+    pub(crate) fn service_retrofit_road(
+        &self,
+        site: BuildingID,
+        work: &mut usize,
+    ) -> Result<Option<RoadID>, WaterEditError> {
+        let building = &self.buildings[site];
+        let mut best = None;
+        for kind in self.spatial_map.query_around(building.door_pos.xy(), 50.0, ProjectFilter::ROAD) {
+            let ProjectKind::Road(id) = kind else { continue };
+            let road = &self.roads[id];
+            spend_water_work(work, road.points().len() + 1)?;
+            if road.is_walking_path() || self.authorize_frontage(id, &building.obb, None).is_err() {
+                continue;
+            }
+            let rank = (ordered_float::OrderedFloat(road.points().project_dist2(building.door_pos)), id);
+            if best.is_none_or(|previous| rank < previous) {
+                best = Some(rank);
+            }
+        }
+        Ok(best.map(|(_, road)| road))
+    }
+
+    pub(crate) fn connect_service_frontage(&mut self, site: BuildingID, road: RoadID) {
+        let building = &mut self.buildings[site];
+        if building.connected_road == Some(road) {
+            return;
+        }
+        assert!(building.connected_road.is_none());
+        building.connected_road = Some(road);
+        self.roads[road].connected_buildings.push(site);
+        self.electricity.add_edge(site, road);
+        self.water_services.building_changed(&self.environment, &self.roads, building);
+        self.subscribers.dispatch(UpdateType::Building, building);
+    }
+
     pub(crate) fn prepare_special_building(
         &self,
         obb: OBB,
@@ -3128,6 +3177,9 @@ impl Map {
     }
 
     pub(super) fn refresh_junction_paths(&mut self, id: IntersectionID, update_signals: bool) {
+        if self.garbage_access_tracking {
+            self.changed_garbage_access.insert(AccessDependency::Junction(id));
+        }
         self.intersections[id].update_turns(&self.lanes, &self.roads);
         if self.intersections[id].roundabout_geometry().is_some() {
             let mut work = WaterTopologyWork::new();
@@ -3155,6 +3207,7 @@ impl Map {
 
     pub(crate) fn refresh_driving_road(&mut self, id: RoadID) {
         self.driving_graph_changed();
+        self.flag_garbage_road(id);
         self.lane_scoring = None;
         let road = &self.roads[id];
         self.subscribers.dispatch(UpdateType::Road, road);
@@ -3187,6 +3240,7 @@ impl Map {
             junction.update_interface_radius(&mut self.roads);
         }
         for &id in roads {
+            self.flag_garbage_road(id);
             let road = &mut self.roads[id];
             super::reserve_import_lane(road);
             road.update_lanes(&mut self.lanes, &mut self.parking, &self.environment);
@@ -3251,6 +3305,7 @@ impl Map {
         let changed_roundabout = inter.is_roundabout() || self.roundabouts.contains(&id);
         let mut nearby_junctions = BTreeSet::new();
         for x in inter.roads.clone() {
+            self.flag_garbage_road(x);
             let road = unwrap_contlog!(
                 self.roads.get(x),
                 "intersection has unexisting road in list"
@@ -3364,6 +3419,11 @@ impl Map {
                     road,
                 );
                 self.subscribers.dispatch(UpdateType::Road, road);
+                if self.garbage_access_tracking {
+                    self.changed_garbage_access.insert(AccessDependency::Frontage(road_id));
+                    self.changed_garbage_access.extend(road.lanes_iter()
+                        .map(|(lane, _)| AccessDependency::Lane(lane)));
+                }
                 road.update_lanes(&mut self.lanes, &mut self.parking, &self.environment);
                 self.spatial_map.update_auxiliary(road);
             }
@@ -3391,6 +3451,9 @@ impl Map {
     /// Only removes road from Roads and spatial map but keeps lots, buildings connection
     /// and potentially empty intersections.
     fn remove_raw_road(&mut self, road_id: RoadID) -> Option<Road> {
+        if self.roads.contains_key(road_id) {
+            self.flag_garbage_road(road_id);
+        }
         let road = self.roads.remove(road_id)?;
         self.retire_land_frontage(road_id);
         if self.service_frontages.contains_key(&road_id) {
@@ -3825,6 +3888,9 @@ impl Map {
             inherited_span,
         );
         self.lane_topology_changed();
+        if self.garbage_access_tracking {
+            self.changed_garbage_access.insert(AccessDependency::Frontage(rid));
+        }
         self.flag_service_frontages_near(
             self.roads[rid]
                 .points()
@@ -4183,12 +4249,23 @@ impl Map {
         std::mem::take(&mut self.changed_service_roads)
     }
 
+    fn flag_garbage_road(&mut self, road: RoadID) {
+        if self.garbage_access_tracking {
+            self.changed_garbage_access.insert(AccessDependency::Frontage(road));
+            self.changed_garbage_access.extend(self.roads[road].lanes_iter()
+                .map(|(lane, _)| AccessDependency::Lane(lane)));
+        }
+    }
+
     fn flag_service_frontages_near(&mut self, bounds: AABB) {
         let mut remaining = usize::MAX;
         let _ = self
             .service_frontage_index
             .visit(bounds, &mut remaining, |(road, _, _), _| {
                 self.changed_service_roads.insert(road);
+                if self.garbage_access_tracking {
+                    self.changed_garbage_access.insert(AccessDependency::Frontage(road));
+                }
                 false
             });
     }

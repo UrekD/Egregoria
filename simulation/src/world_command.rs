@@ -691,7 +691,7 @@ pub(crate) enum PreparedAction<'a> {
     WalkingPath(crate::map::PreparedWalkingPath, Money),
     SpecialBuilding(crate::map::PreparedSpecialBuilding, Option<Box<FireApronPreview>>, Money),
     RetrofitFireApron(BuildingID, Box<FireApronPreview>, Money),
-    RetrofitGarbageAccess(BuildingID, Vec<FireApronPreview>, Money),
+    RetrofitGarbageAccess(BuildingID, crate::garbage::GarbageAccess, Money),
     ParkingFacility {
         building: crate::map::PreparedSpecialBuilding,
         layout: ParkingLayout,
@@ -2184,21 +2184,25 @@ impl WorldCommand {
         sim: &Simulation,
         site: BuildingID,
         remaining: &mut usize,
-    ) -> Result<(crate::map::CurbAnchor, u64, Vec<FireApronPreview>, Money), Rejection> {
+    ) -> Result<(crate::map::CurbAnchor, u64, crate::garbage::GarbageAccess, Money), Rejection> {
         use common::saveload::{Bincode, Encoder};
         let allowance = (*remaining).min(APRON_WORK);
         let mut work = AccessBudget(allowance);
-        let aprons = crate::services::garbage::prepare_access(sim, site, &mut work);
+        let access = crate::services::garbage::prepare_access(sim, site, &mut work);
         *remaining -= allowance - work.0;
-        let aprons = aprons.map_err(Rejection::ServiceAccess)?;
-        let first = &aprons[0];
+        let access = access.map_err(Rejection::ServiceAccess)?;
+        let first = &access.bays[0].1;
         let Some(PathEndpoint::Sidewalk(anchor)) = sim.map().pick_path_attachment(first.road.into(), first.bay.pos)
         else {
             return Err(Rejection::ServiceAccess(AccessError::MissingSidewalk));
         };
-        let quote = common::hash_iter(Bincode::encode(&(site, anchor, &aprons)).expect("serializable access quote"));
-        let spaces: usize = aprons.iter().map(|apron| apron.parking_displacements.len()).sum();
-        Ok((anchor, quote, aprons, Money::new_bucks(20 * spaces as i64)))
+        let quote = common::hash_iter(Bincode::encode(&(site, anchor, &access)).expect("serializable access quote"));
+        let spaces: usize = if access.replacement {
+            0
+        } else {
+            access.bays.iter().map(|(_, apron)| apron.parking_displacements.len()).sum()
+        };
+        Ok((anchor, quote, access, Money::new_bucks(20 * spaces as i64)))
     }
 
     /// Quote the current curb work for an existing service building.

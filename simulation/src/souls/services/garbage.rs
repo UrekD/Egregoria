@@ -1,3 +1,9 @@
+mod access_changes;
+mod routing;
+pub(crate) use access_changes::{reconcile_access, AccessDependency};
+use access_changes::{AccessChanges, AccessIndex};
+use routing::{attribute_requests, DepartureSearch, RoundTrip, RouteWork, SearchCleanup};
+
 #[cfg(test)]
 mod tests;
 
@@ -15,7 +21,10 @@ use prototypes::{
 };
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::map::{Building, BuildingID, LaneID, LaneKind, Map, Traversable, TraverseKind};
+use crate::map::{
+    Building, BuildingID, LaneID, LaneKind, Map, RoadID, Traversable, TraverseDirection,
+    TraverseKind, TurnKind,
+};
 use crate::map_dynamic::active_business;
 use crate::map_dynamic::{BuildingInfos, ElectricityFlow, Itinerary, ParkingManagement};
 use crate::souls::events::elapsed_tick;
@@ -337,35 +346,6 @@ impl WasteBook {
         }
         request
     }
-
-    /// Merge the oldest entries of each intersecting cell with a bounded scan.
-    fn candidates(&self, center: Vec2, radius: f32) -> Vec<RequestKey> {
-        let (left, bottom) = cell(center - Vec2::splat(radius), CELL);
-        let (right, top) = cell(center + Vec2::splat(radius), CELL);
-        let mut queues = Vec::new();
-        let mut heads = BinaryHeap::new();
-        for (_, bucket) in self
-            .request_cells
-            .range((left, i32::MIN)..=(right, i32::MAX))
-            .filter(|&((_, y), _)| (bottom..=top).contains(y))
-            .take(SCAN_CELLS)
-        {
-            let mut entries = bucket.iter().copied();
-            heads.push(Reverse((entries.next().unwrap(), queues.len())));
-            queues.push(entries);
-        }
-        let mut result = Vec::new();
-        while result.len() < STOP_CANDIDATES {
-            let Some(Reverse((head, queue))) = heads.pop() else {
-                break;
-            };
-            result.push(head);
-            if let Some(next) = queues[queue].next() {
-                heads.push(Reverse((next, queue)));
-            }
-        }
-        result
-    }
 }
 
 fn anchor_clear(anchors: &BTreeSet<(LaneID, u32, BuildingID)>, anchor: DirectedLaneAnchor) -> bool {
@@ -393,6 +373,7 @@ pub enum GarbageBlocker {
     Power,
     DepotFull,
     NoReachableStop,
+    NoTruck,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -447,6 +428,11 @@ pub struct GarbageDepot {
 }
 
 impl GarbageDepot {
+    /// Whether this depot has commissioned frontage. A bay can await a replacement truck.
+    pub fn has_access(&self) -> bool {
+        !self.bays.is_empty()
+    }
+
     pub fn stored_q8(&self) -> u64 {
         self.storage.stored
     }
@@ -520,6 +506,19 @@ pub struct GarbageTrip {
 }
 
 impl GarbageTrip {
+    fn driving_legs(&self) -> impl Iterator<Item = &DriveLeg> {
+        use ServiceTripPhase::*;
+        let driving = matches!(
+            self.phase,
+            Boarding | Merging | Outbound | Servicing | Returning
+        );
+        self.stops
+            .iter()
+            .skip(usize::from(self.next_stop))
+            .map(|stop| &stop.leg)
+            .chain(self.return_leg.iter().filter(move |_| driving))
+    }
+
     pub fn stops(&self) -> impl Iterator<Item = &StopClaim> {
         self.stops.iter().map(|stop| &stop.claim)
     }
@@ -541,24 +540,19 @@ impl GarbageTrip {
     }
 
     pub fn route_polyline(&self, map: &Map) -> Vec<Vec3> {
-        self.stops
+        let mut points: Vec<_> = self
+            .stops
             .iter()
             .skip(usize::from(self.next_stop))
             .map(|stop| &stop.leg)
             .chain(self.return_leg.iter())
-            .flat_map(|leg| {
-                anchor_position(map, leg.from)
-                    .into_iter()
-                    .chain(
-                        leg.reversed
-                            .iter()
-                            .rev()
-                            .filter_map(|step| step.raw_points(map))
-                            .flat_map(|points| points.as_slice().iter().copied()),
-                    )
-                    .chain(anchor_position(map, leg.to))
+            .filter_map(|leg| {
+                Itinerary::service_drive_polyline(map, leg.from, leg.to, &leg.reversed)
             })
-            .collect()
+            .flatten()
+            .collect();
+        points.dedup();
+        points
     }
 }
 
@@ -579,6 +573,41 @@ struct DriveLeg {
 }
 
 impl DriveLeg {
+    fn dependencies(&self) -> impl Iterator<Item = AccessDependency> + '_ {
+        [self.from.lane, self.to.lane]
+            .into_iter()
+            .map(AccessDependency::Lane)
+            .chain(self.reversed.iter().map(|step| match step.kind {
+                TraverseKind::Lane(lane) => AccessDependency::Lane(lane),
+                TraverseKind::Turn(turn) => AccessDependency::Junction(turn.parent),
+            }))
+    }
+
+    fn valid_shape(&self) -> bool {
+        if self.reversed.is_empty() {
+            return self.from.lane == self.to.lane && self.from.offset_cm <= self.to.offset_cm;
+        }
+        let mut current = self.from.lane;
+        let mut pieces = self.reversed.rchunks_exact(2);
+        for pair in &mut pieces {
+            let [lane, turn] = pair else { unreachable!() };
+            let (TraverseKind::Lane(lane_id), TraverseKind::Turn(turn_id)) = (lane.kind, turn.kind)
+            else {
+                return false;
+            };
+            if lane.dir != TraverseDirection::Forward
+                || turn.dir != TraverseDirection::Forward
+                || turn_id.bidirectional
+                || turn_id.src != current
+                || turn_id.dst != lane_id
+            {
+                return false;
+            }
+            current = lane_id;
+        }
+        pieces.remainder().is_empty() && current == self.to.lane
+    }
+
     fn itinerary(&self, map: &Map) -> Option<Itinerary> {
         Itinerary::service_drive(map, self.from, self.to, self.reversed.clone())
     }
@@ -597,6 +626,12 @@ pub struct GarbageFleet {
     attempts: BTreeSet<(u64, BuildingID)>,
     #[serde(skip)]
     provider_cells: BTreeMap<Cell, BTreeSet<BuildingID>>,
+    #[serde(skip)]
+    access_changes: AccessChanges,
+    #[serde(skip)]
+    access_index: AccessIndex,
+    #[serde(skip)]
+    routes: RouteWork,
 }
 
 fn decode_depots<'de, D: Deserializer<'de>>(
@@ -606,14 +641,32 @@ fn decode_depots<'de, D: Deserializer<'de>>(
 }
 
 impl GarbageFleet {
+    fn schedule_depot(&mut self, site: BuildingID, now: u64) {
+        let depot = self.depots.get_mut(&site).unwrap();
+        self.attempts.remove(&(depot.next_attempt, site));
+        depot.blocker = GarbageBlocker::Staffing;
+        depot.next_attempt = now;
+        self.attempts.insert((now, site));
+    }
+
     pub fn depot(&self, id: BuildingID) -> Option<&GarbageDepot> {
         self.depots.get(&id)
     }
 
     pub fn blocker(&self, id: BuildingID) -> GarbageBlocker {
-        self.depot(id)
-            .map_or(GarbageBlocker::NoAccess, |depot| depot.blocker)
+        self.depot(id).map_or(GarbageBlocker::NoAccess, |depot| {
+            if depot.has_access() && depot.bays.iter().all(|bay| bay.truck.is_none()) {
+                GarbageBlocker::NoTruck
+            } else {
+                depot.blocker
+            }
+        })
     }
+    /// Live assignments that lost at least one of their stops to a competing depot.
+    pub fn contested_assignments(&self) -> u64 {
+        self.routes.contested_assignments
+    }
+
     pub fn depots(&self) -> impl Iterator<Item = (BuildingID, &GarbageDepot)> {
         self.depots.iter().map(|(&site, depot)| (site, depot))
     }
@@ -625,20 +678,35 @@ impl GarbageFleet {
         (owner.fleet == ServiceKind::Garbage).then_some((owner.site, owner.bay))
     }
 
-    pub(crate) fn encode(&self, output: &mut impl io::Write) -> io::Result<()> {
-        if self.depots.is_empty() {
-            Bincode::encode_writer(&0usize, output)
-        } else {
-            Bincode::encode_writer(self, output)
+    pub(crate) fn encode(&self, sim: &Simulation, output: &mut impl io::Write) -> io::Result<()> {
+        if self.depots.is_empty() && self.routes.is_empty() && !self.access_changes.has_pending() {
+            return Bincode::encode_writer(&0usize, output);
         }
+        let map = sim.map();
+        let changed = (!map.changed_garbage_access.is_empty()).then(|| {
+            let mut changes = self.access_changes.clone();
+            changes.note(&self.access_index, &map.changed_garbage_access);
+            changes
+        });
+        let changes = changed.as_ref().unwrap_or(&self.access_changes);
+        Bincode::encode_writer(self, &mut *output)?;
+        if !changes.is_empty() || !self.routes.is_empty() {
+            Bincode::encode_writer(changes, &mut *output)?;
+            Bincode::encode_writer(&self.routes, output)?;
+        }
+        Ok(())
     }
 
-    pub(crate) fn decode(bytes: &[u8]) -> io::Result<Self> {
+    pub(crate) fn decode(mut bytes: &[u8]) -> io::Result<Self> {
         if bytes == Bincode::encode(&0usize)?.as_slice() {
-            Ok(Self::default())
-        } else {
-            Bincode::decode_bounded(bytes)
+            return Ok(Self::default());
         }
+        let mut fleet: Self = Bincode::decode_bounded_prefix(&mut bytes)?;
+        if !bytes.is_empty() {
+            fleet.access_changes = Bincode::decode_bounded_prefix(&mut bytes)?;
+            fleet.routes = Bincode::decode_bounded(bytes)?;
+        }
+        Ok(fleet)
     }
 }
 
@@ -678,43 +746,96 @@ fn apron_key(apron: &FireApronPreview, owner: ClaimOwner) -> (crate::map::RoadID
     (apron.road, owner.site, owner.bay)
 }
 
+#[derive(Serialize)]
+pub(crate) struct GarbageAccess {
+    pub(crate) bays: Vec<(u8, FireApronPreview)>,
+    pub(crate) replacement: bool,
+}
+
 pub(crate) fn prepare_access(
     sim: &Simulation,
     site: BuildingID,
     work: &mut AccessBudget,
-) -> Result<Vec<FireApronPreview>, AccessError> {
+) -> Result<GarbageAccess, AccessError> {
     let (road, door, spec) = {
         let map = sim.map();
-        let building = map.get(site).ok_or(AccessError::MissingStation)?;
+        let building = map
+            .get(site)
+            .filter(|_| map.is_open_site(site))
+            .ok_or(AccessError::MissingStation)?;
         let (_, spec) = prototype(building).ok_or(AccessError::MissingStation)?;
         (building.connected_road, building.door_pos, spec)
     };
-    if sim.read::<GarbageFleet>().depot(site).is_some() {
-        return Err(AccessError::AlreadyCommissioned);
+    if let Some(depot) = sim
+        .read::<GarbageFleet>()
+        .depot(site)
+        .filter(|depot| depot.has_access())
+    {
+        let mut bays = Vec::new();
+        let map = sim.map();
+        for (index, bay) in depot.bays.iter().enumerate() {
+            work.charge(1)?;
+            if bay.truck.is_some() {
+                continue;
+            }
+            let mut apron = bay.apron.clone();
+            if !super::fire::reanchor_idle_apron(&map, site, &mut apron)
+                || apron.arrival != bay.apron.arrival
+                || apron.departure != bay.apron.departure
+                || super::fire::validate_apron(&map, &apron, false).is_err()
+            {
+                return Err(AccessError::MissingFrontage);
+            }
+            bays.push((index as u8, apron));
+        }
+        if bays.is_empty() {
+            return Err(AccessError::AlreadyCommissioned);
+        }
+        return Ok(GarbageAccess {
+            bays,
+            replacement: true,
+        });
     }
+    let road = match road {
+        Some(road) => road,
+        None => sim
+            .map()
+            .service_retrofit_road(site, &mut work.0)
+            .map_err(|_| AccessError::WorkLimit)?
+            .ok_or(AccessError::MissingFrontage)?,
+    };
     let mut aprons = Vec::new();
     let mut footprints = Vec::new();
     let mut geometry = Vec::new();
     let mut keys = Vec::new();
     for bay in 0..spec.vehicles {
-        let apron = super::access::check_garbage_apron(sim, road, door, &footprints, work)?;
+        let apron = super::access::check_garbage_apron(sim, Some(road), door, &footprints, work)?;
         let owner = owner(site, bay as u8, None);
         let shapes = apron.protected_footprints();
         geometry.extend(shapes.map(|shape| GeoClaim::Frontage { owner, shape }));
         footprints.extend(shapes);
         keys.extend(curb_keys(&apron, owner));
-        aprons.push(apron);
+        aprons.push((bay as u8, apron));
     }
     sim.read::<ClaimRegistry>()
         .read()
         .unwrap()
         .check(&keys, &geometry)
         .map_err(|_| AccessError::OccupiedCurb)?;
-    Ok(aprons)
+    Ok(GarbageAccess {
+        bays: aprons,
+        replacement: false,
+    })
 }
 
 pub(crate) fn commission_new(sim: &mut Simulation, site: BuildingID) {
-    if sim.map().get(site).and_then(prototype).is_none() {
+    if sim
+        .map()
+        .get(site)
+        .filter(|site| site.connected_road.is_some())
+        .and_then(prototype)
+        .is_none()
+    {
         return;
     }
     if let Ok(aprons) = prepare_access(sim, site, &mut AccessBudget(APRON_WORK)) {
@@ -722,16 +843,39 @@ pub(crate) fn commission_new(sim: &mut Simulation, site: BuildingID) {
     }
 }
 
-pub(crate) fn commission(sim: &mut Simulation, site: BuildingID, aprons: Vec<FireApronPreview>) {
+pub(crate) fn commission(sim: &mut Simulation, site: BuildingID, access: GarbageAccess) {
     let now = elapsed_tick(sim).0;
+    if access.replacement {
+        for (index, apron) in access.bays {
+            let truck = spawn_truck(sim, &apron);
+            let owner = owner(site, index, None);
+            sim.read::<ClaimRegistry>()
+                .write()
+                .unwrap()
+                .try_claim_all(&[(ClaimKey::Vehicle(truck), owner)], &[])
+                .expect("new replacement garbage truck");
+            sim.write::<GarbageFleet>()
+                .depots
+                .get_mut(&site)
+                .unwrap()
+                .bays[usize::from(index)]
+            .truck = Some(truck);
+        }
+        let mut fleet = sim.write::<GarbageFleet>();
+        fleet.schedule_depot(site, now);
+        return;
+    }
+    let road = access.bays[0].1.road;
+    sim.map_mut().connect_service_frontage(site, road);
+    sim.map_mut().garbage_access_tracking = true;
+
     let (position, spec) = {
         let map = sim.map();
         let building = map.get(site).expect("prepared garbage depot");
         (building.door_pos.xy(), prototype(building).unwrap().1)
     };
-    let mut bays = Vec::with_capacity(aprons.len());
-    for (index, apron) in aprons.into_iter().enumerate() {
-        let bay = index as u8;
+    let mut bays = Vec::with_capacity(access.bays.len());
+    for (bay, apron) in access.bays {
         let owner = owner(site, bay, None);
         let truck = spawn_truck(sim, &apron);
         let mut keys = curb_keys(&apron, owner);
@@ -758,30 +902,30 @@ pub(crate) fn commission(sim: &mut Simulation, site: BuildingID, aprons: Vec<Fir
         });
     }
     let mut fleet = sim.write::<GarbageFleet>();
-    assert!(fleet
-        .depots
-        .insert(
-            site,
-            GarbageDepot {
-                storage: Storage::default(),
-                bays,
-                roster: vec![
-                    None;
-                    (spec.vehicles * spec.shift_count * spec.crew_per_trip) as usize
-                ],
-                process_at: now,
-                next_attempt: now,
-                next_serial: 0,
-                next_bay: 0,
-                outcomes: BTreeMap::new(),
-                blocker: GarbageBlocker::Staffing,
-                last_unload_timeout: None,
-                unload_timeouts: 0,
-                overtime_ticks: 0,
-            }
-        )
-        .is_none());
-    fleet.attempts.insert((now, site));
+    let GarbageFleet {
+        depots,
+        access_index,
+        ..
+    } = &mut *fleet;
+    let depot = depots.entry(site).or_insert_with(|| GarbageDepot {
+        storage: Storage::default(),
+        bays: Vec::new(),
+        roster: vec![None; (spec.vehicles * spec.shift_count * spec.crew_per_trip) as usize],
+        process_at: now,
+        next_attempt: now,
+        next_serial: 0,
+        next_bay: 0,
+        outcomes: BTreeMap::new(),
+        blocker: GarbageBlocker::NoAccess,
+        last_unload_timeout: None,
+        unload_timeouts: 0,
+        overtime_ticks: 0,
+    });
+    assert!(!depot.has_access());
+    depot.bays = bays;
+    depot.process_at = now;
+    access_index.refresh(site, Some(depot));
+    fleet.schedule_depot(site, now);
     fleet
         .provider_cells
         .entry(cell(position, CELL))
@@ -844,6 +988,19 @@ fn leg(
 ) -> Option<(u64, f32, DriveLeg)> {
     work.0 = work.0.checked_sub(1)?;
     let (ms, reversed) = drive_route(map, from, to, work).ok()?;
+    finish_leg(map, from, to, ms, reversed)
+}
+
+fn finish_leg(
+    map: &Map,
+    from: DirectedLaneAnchor,
+    to: DirectedLaneAnchor,
+    ms: u64,
+    reversed: Vec<Traversable>,
+) -> Option<(u64, f32, DriveLeg)> {
+    if reversed.len() > MAX_ROUTE_LEGS {
+        return None;
+    }
     let start = from.offset_cm as f32 / 100.0;
     let end = to.offset_cm as f32 / 100.0;
     let metres = if reversed.is_empty() {
@@ -977,55 +1134,7 @@ fn processing_rate(
     u64::from(spec.process_per_hour) * Q8 * hired.min(workers as usize) as u64 / u64::from(workers)
 }
 
-fn attribution(map: &Map, fleet: &GarbageFleet, building: &Building) -> (Option<BuildingID>, bool) {
-    // Index commissioned providers in their map cells. Visit the cells nearest
-    // the request first and bound provider checks independently of depot density.
-    let position = building.door_pos.xy();
-    let center = cell(position, CELL);
-    let mut cells = Vec::new();
-    for x in center.0 - 8..=center.0 + 8 {
-        for y in center.1 - 8..=center.1 + 8 {
-            if let Some(depots) = fleet.provider_cells.get(&(x, y)) {
-                let min = Vec2::new(x as f32 * CELL, y as f32 * CELL);
-                let nearest = position.max(min).min(min + Vec2::splat(CELL));
-                cells.push((OrderedFloat(position.distance2(nearest)), (x, y), depots));
-            }
-        }
-    }
-    cells.sort_unstable_by_key(|&(distance, coord, _)| (distance, coord));
-    let mut candidates: Vec<_> = cells
-        .into_iter()
-        .flat_map(|(_, _, depots)| depots.iter().copied())
-        .take(PROVIDER_CANDIDATES)
-        .filter_map(|site| {
-            let depot = map.get(site)?;
-            let proto = prototype(depot)?.0;
-            let distance = depot.door_pos.xy().distance2(position);
-            (distance <= proto.radius_m * proto.radius_m).then_some((
-                OrderedFloat(distance),
-                site,
-                proto.radius_m,
-            ))
-        })
-        .collect();
-    candidates.sort_unstable_by_key(|&(distance, id, _)| (distance, id));
-    let mut work = AccessBudget(ROUTE_WORK);
-    let first = candidates.first().map(|&(_, site, _)| site);
-    let reachable = candidates.into_iter().any(|(_, site, radius)| {
-        let Some((_, spec)) = map.get(site).and_then(prototype) else {
-            return false;
-        };
-        let Some(to) = dwell_anchor(map, building.door_pos, spec.max_stop_dwell_s) else {
-            return false;
-        };
-        let apron = &fleet.depots[&site].bays[0].apron;
-        leg(map, apron.departure, to, &mut work).is_some_and(|(_, metres, _)| metres <= radius)
-            && leg(map, to, apron.arrival, &mut work).is_some()
-    });
-    (first, reachable)
-}
-
-fn accrue(sim: &Simulation, fleet: &GarbageFleet, waste: &mut WasteBook, visit: Visit) {
+fn accrue(sim: &Simulation, fleet: &mut GarbageFleet, waste: &mut WasteBook, visit: Visit) {
     let now = visit.minute * TICKS_PER_MINUTE;
     let map = sim.map();
     let Some(building) = map.get(visit.site).filter(|site| map.is_open_site(site.id)) else {
@@ -1056,6 +1165,7 @@ fn accrue(sim: &Simulation, fleet: &GarbageFleet, waste: &mut WasteBook, visit: 
     let units = (rate * u128::from(jitter) * u128::from(now.saturating_sub(from))
         / (100 * u128::from(TICKS_PER_HOUR)))
     .min(u128::from(u64::MAX)) as u64;
+    waste.enabled = true;
     let overflow = waste.overflow(site);
     waste.credit(site, units);
     waste.sites.get_mut(&site).unwrap().accrued_to = now.max(from);
@@ -1067,15 +1177,20 @@ fn accrue(sim: &Simulation, fleet: &GarbageFleet, waste: &mut WasteBook, visit: 
         .entry(site)
         .or_insert_with(|| cell(building.door_pos.xy(), CELL));
     if waste.units(site) >= PICKUP_THRESHOLD_Q8 && waste.sites[&site].request.is_none() {
-        let (provider, reachable) = attribution(&map, fleet, building);
         let request = PickupRequest {
             overdue_since: now,
             due_by: now + 2 * COLLECTION_INTERVAL,
-            provider,
+            provider: None,
             attributed_by_route: false,
             outcome_booked: false,
-            reachable,
+            reachable: false,
         };
+        if !fleet.provider_cells.is_empty() {
+            fleet
+                .routes
+                .requests
+                .insert((request.overdue_since, site), ());
+        }
         waste.sites.get_mut(&site).unwrap().request = Some(request);
         waste.index_request(site, request);
     }
@@ -1112,6 +1227,9 @@ fn expire_requests(fleet: &mut GarbageFleet, waste: &mut WasteBook, now: u64) {
             break;
         }
         waste.deadlines.pop_first();
+        fleet
+            .routes
+            .discard_request((waste.sites[&site].request.unwrap().overdue_since, site));
         if waste.claims.contains_key(&site) {
             let request = waste
                 .sites
@@ -1145,10 +1263,18 @@ fn plan_route(
     apron: &FireApronPreview,
     identity: (u8, VehicleID),
     now: u64,
+    search: &mut DepartureSearch,
+    work: &mut AccessBudget,
+    cleanup: &mut SearchCleanup,
 ) -> Option<RouteOffer> {
     let radius = prototype(depot)?.0.radius_m;
-    let candidates = waste.candidates(depot.door_pos.xy(), radius);
-    let mut work = AccessBudget(ROUTE_WORK);
+    let candidates = search.candidates(waste, depot.door_pos.xy(), radius);
+    let mut pending = search.pending.take();
+    let mut first_candidates = candidates.requests.clone();
+    if let Some((key, _)) = &pending {
+        first_candidates.retain(|candidate| candidate != key);
+        first_candidates.insert(0, *key);
+    }
     let mut from = apron.departure;
     let mut stops: Vec<PlannedStop> = Vec::new();
     let mut returning = None;
@@ -1158,38 +1284,66 @@ fn plan_route(
     let mut distance = 0.0;
     while used < payload_q8(spec) && stops.len() < spec.stops_max as usize {
         let mut best: Option<((u64, BuildingID), u64, f32, DriveLeg, u64, DriveLeg)> = None;
-        for &(overdue, site) in &candidates {
+        let choices = if stops.is_empty() {
+            &first_candidates
+        } else {
+            &candidates.requests
+        };
+        for &(overdue, site) in choices {
             if work.0 == 0 {
                 break;
             }
-            if waste
-                .site(site)
-                .and_then(|record| record.request)
-                .is_none_or(|request| request.due_by <= now)
-                || stops.iter().any(|stop| stop.claim.site == site)
-            {
-                continue;
-            }
-            let Some(building) = map.get(site).filter(|site| map.is_open_site(site.id)) else {
+            let key = (overdue, site);
+            let to = stop_anchor(map, waste, depot, spec, radius, key, now, &stops);
+            let Some(to) = to else {
+                if stops.is_empty() {
+                    search.rejected(key);
+                    if pending
+                        .as_ref()
+                        .is_some_and(|(candidate, _)| *candidate == key)
+                    {
+                        if let Some((_, proof)) = pending.take() {
+                            proof.retire(cleanup);
+                        }
+                    }
+                }
                 continue;
             };
-            if building.door_pos.xy().distance2(depot.door_pos.xy()) > radius * radius {
-                continue;
+            if stops.is_empty() {
+                let mut proof = match pending.take() {
+                    Some((candidate, proof))
+                        if candidate == key && proof.matches(from, to, apron.arrival) =>
+                    {
+                        proof
+                    }
+                    stale => {
+                        if let Some((_, proof)) = stale {
+                            proof.retire(cleanup);
+                        }
+                        RoundTrip::new(from, to)
+                    }
+                };
+                match proof.advance(map, to, apron.arrival, radius, work, cleanup) {
+                    Ok(((score, metres, going), (back_ticks, back))) => {
+                        proof.retire(cleanup);
+                        best = Some(((score, site), overdue, metres, going, back_ticks, back));
+                        break;
+                    }
+                    Err(AccessError::WorkLimit) => {
+                        search.pending = Some((key, proof));
+                        return None;
+                    }
+                    Err(_) => {
+                        proof.retire(cleanup);
+                        search.rejected(key);
+                        if work.0 == 0 {
+                            return None;
+                        }
+                        continue;
+                    }
+                }
             }
-            let Some(to) = dwell_anchor(map, building.door_pos, spec.max_stop_dwell_s) else {
-                continue;
-            };
-            if !waste.anchor_clear(to)
-                || stops.iter().any(|stop| {
-                    let previous = stop.claim.anchor;
-                    previous.lane == to.lane
-                        && previous.offset_cm.abs_diff(to.offset_cm)
-                            <= (VehicleKind::Truck.width() * 100.0) as u32
-                })
-            {
-                continue;
-            }
-            let Some((score, metres, going)) = leg(map, from, to, &mut work) else {
+            let Some((score, metres, going)) = leg(map, from, to, work) else {
                 continue;
             };
             if distance + metres > radius {
@@ -1202,14 +1356,10 @@ fn plan_route(
             {
                 continue;
             }
-            let Some((back_ticks, _, back)) = leg(map, to, apron.arrival, &mut work) else {
+            let Some((back_ticks, _, back)) = leg(map, to, apron.arrival, work) else {
                 continue;
             };
             best = Some((rank, overdue, metres, going, back_ticks, back));
-            if stops.is_empty() {
-                // The first reachable stop wins by original overdue time and site ID.
-                break;
-            }
         }
         let Some(((score, site), overdue, metres, going, back_ticks, back)) = best else {
             break;
@@ -1238,7 +1388,10 @@ fn plan_route(
         ticks += dwell;
         distance += metres;
     }
-    let (back_ticks, returning) = returning?;
+    let Some((back_ticks, returning)) = returning else {
+        search.finish_batch(&candidates);
+        return None;
+    };
     Some(RouteOffer {
         due,
         stops,
@@ -1246,6 +1399,39 @@ fn plan_route(
         total_q8: used,
         ticks: ticks + back_ticks,
     })
+}
+
+fn stop_anchor(
+    map: &Map,
+    waste: &WasteBook,
+    depot: &Building,
+    spec: WasteServiceSpec,
+    radius: f32,
+    (overdue, site): RequestKey,
+    now: u64,
+    stops: &[PlannedStop],
+) -> Option<DirectedLaneAnchor> {
+    let request = waste.site(site)?.request?;
+    if request.overdue_since != overdue
+        || request.due_by <= now
+        || waste.claims.contains_key(&site)
+        || stops.iter().any(|stop| stop.claim.site == site)
+    {
+        return None;
+    }
+    let building = map.get(site).filter(|site| map.is_open_site(site.id))?;
+    if building.door_pos.xy().distance2(depot.door_pos.xy()) > radius * radius {
+        return None;
+    }
+    let to = dwell_anchor(map, building.door_pos, spec.max_stop_dwell_s)?;
+    (waste.anchor_clear(to)
+        && !stops.iter().any(|stop| {
+            let previous = stop.claim.anchor;
+            previous.lane == to.lane
+                && previous.offset_cm.abs_diff(to.offset_cm)
+                    <= (VehicleKind::Truck.width() * 100.0) as u32
+        }))
+    .then_some(to)
 }
 
 struct Assignment {
@@ -1284,7 +1470,11 @@ fn dispatch(sim: &mut Simulation, fleet: &mut GarbageFleet, waste: &mut WasteBoo
         } else {
             GarbageBlocker::Power
         };
-        if rate != 0 {
+        if rate != 0
+            && !fleet
+                .access_changes
+                .depot_pending(&fleet.access_index, site)
+        {
             let map = sim.map();
             let building = map.get(site).unwrap();
             let first = usize::from(depot.next_bay);
@@ -1299,9 +1489,28 @@ fn dispatch(sim: &mut Simulation, fleet: &mut GarbageFleet, waste: &mut WasteBoo
                     continue;
                 };
                 blocker = GarbageBlocker::NoReachableStop;
-                let Some(offer) =
-                    plan_route(&map, waste, building, spec, &bay.apron, (index, truck), now)
-                else {
+                let search = fleet.routes.departures.entry(site).or_default();
+                if search.revision != fleet.access_changes.revision {
+                    search.revision = fleet.access_changes.revision;
+                    if let Some((_, proof)) = search.pending.take() {
+                        proof.retire(&mut fleet.routes.cleanup);
+                    }
+                }
+                let Some(offer) = plan_route(
+                    &map,
+                    waste,
+                    building,
+                    spec,
+                    &bay.apron,
+                    (index, truck),
+                    now,
+                    search,
+                    &mut AccessBudget(ROUTE_WORK),
+                    &mut fleet.routes.cleanup,
+                ) else {
+                    if search.pending.is_some() {
+                        depot.next_bay = index;
+                    }
                     break;
                 };
                 let incoming: u64 = depot
@@ -1325,6 +1534,7 @@ fn dispatch(sim: &mut Simulation, fleet: &mut GarbageFleet, waste: &mut WasteBoo
                     blocker = GarbageBlocker::DepotFull;
                     break;
                 }
+                fleet.routes.discard_departure(site);
                 assignments.push(Assignment {
                     site,
                     bay: index,
@@ -1364,6 +1574,7 @@ fn dispatch(sim: &mut Simulation, fleet: &mut GarbageFleet, waste: &mut WasteBoo
             .request
             .as_mut()
             .unwrap();
+        fleet.routes.discard_request((request.overdue_since, site));
         request.reachable = true;
         if !request.attributed_by_route && !request.outcome_booked {
             request.provider = Some(provider);
@@ -1389,6 +1600,15 @@ fn assign(
         .iter()
         .any(|stop| !waste.anchor_clear(stop.claim.anchor))
     {
+        if item
+            .offer
+            .stops
+            .iter()
+            .any(|stop| waste.claims.contains_key(&stop.claim.site))
+        {
+            fleet.routes.contested_assignments =
+                fleet.routes.contested_assignments.saturating_add(1);
+        }
         return false;
     }
     let depot = fleet.depots.get_mut(&item.site).unwrap();
@@ -1453,6 +1673,7 @@ fn assign(
         crew_at: now,
     });
     fleet.active.insert((item.site, item.bay));
+    fleet.access_index.refresh(item.site, Some(depot));
     true
 }
 
@@ -1773,6 +1994,12 @@ fn advance_trips(sim: &mut Simulation, fleet: &mut GarbageFleet, waste: &mut Was
         let Some((site, index)) = next_key(&fleet.active, &mut fleet.trip_cursor) else {
             break;
         };
+        if fleet
+            .access_changes
+            .depot_pending(&fleet.access_index, site)
+        {
+            continue;
+        }
         let spec = prototype(sim.map().get(site).unwrap()).unwrap().1;
         let mut depot = fleet.depots.remove(&site).unwrap();
         let unloading = depot
@@ -1801,6 +2028,15 @@ fn advance_trips(sim: &mut Simulation, fleet: &mut GarbageFleet, waste: &mut Was
         }
         trip.crew_at = now;
         let overflow = depot.storage.overflow_lost;
+        let route_progress = |trip: &GarbageTrip| {
+            (
+                trip.phase,
+                trip.next_stop,
+                trip.stops.len(),
+                trip.returning_routed,
+            )
+        };
+        let before = route_progress(&trip);
         let result = step_trip(
             sim,
             waste,
@@ -1821,6 +2057,7 @@ fn advance_trips(sim: &mut Simulation, fleet: &mut GarbageFleet, waste: &mut Was
             depot.unload_timeouts += 1;
             log::info!("Garbage depot {site:?} unload timed out with {discarded} q8 units aboard");
         }
+        let changed = !matches!(&result, TripStep::Continue(_)) || before != route_progress(&trip);
         let outcome = match result {
             TripStep::Continue(outcome) => {
                 bay.trip = Some(trip);
@@ -1841,6 +2078,7 @@ fn advance_trips(sim: &mut Simulation, fleet: &mut GarbageFleet, waste: &mut Was
                 finish_trip(sim, waste, (site, index), truck, &mut trip, true, now);
                 bay.truck = None;
                 fleet.active.remove(&(site, index));
+                fleet.access_index.refresh(site, Some(&depot));
                 fleet.depots.insert(site, depot);
                 book_release(fleet, waste, pending, now);
                 sim.read::<crate::ParCommandBuffer<crate::VehicleEnt>>()
@@ -1848,6 +2086,9 @@ fn advance_trips(sim: &mut Simulation, fleet: &mut GarbageFleet, waste: &mut Was
                 continue;
             }
         };
+        if changed {
+            fleet.access_index.refresh(site, Some(&depot));
+        }
         fleet.depots.insert(site, depot);
         if let Some((request, outcome)) = outcome {
             book_outcome(fleet, waste, request, now, outcome);
@@ -1905,6 +2146,8 @@ fn finish_trip(
         let cargo = u128::from(std::mem::take(&mut trip.onboard_q8));
         waste.lost += cargo;
         waste.counters.truck_loss_q8 += cargo;
+    } else {
+        assert_eq!(trip.onboard_q8, 0, "finished a garbage trip with cargo");
     }
 }
 
@@ -1968,19 +2211,19 @@ fn with_state(
 }
 
 pub(crate) fn update(sim: &mut Simulation) {
-    if !sim.read::<WasteBook>().enabled {
-        return;
-    }
+    reconcile_access(sim);
     let now = elapsed_tick(sim).0;
     with_state(sim, |sim, fleet, waste| {
         let demand = sim.read::<ServiceDemand>();
         demand.advance_waste(sim, |visit| accrue(sim, fleet, waste, visit));
         drop(demand);
+        attribute_requests(&sim.map(), fleet, waste, &mut AccessBudget(ROUTE_WORK));
         process_depots(sim, fleet, waste, now);
         // Arrival at the deadline is on time. Expiry runs after servicing.
         advance_trips(sim, fleet, waste, now);
         expire_requests(fleet, waste, now);
         dispatch(sim, fleet, waste, now);
+        fleet.routes.cleanup.drain();
         let day = now / COLLECTION_INTERVAL;
         if fleet.ledger_day != day {
             assert!(
@@ -2035,6 +2278,9 @@ pub(crate) fn human_dropped(sim: &mut Simulation, person: HumanID, workplace: Op
             },
             now,
         );
+        fleet
+            .access_index
+            .refresh(owner.site, fleet.depots.get(&owner.site));
     });
 }
 
@@ -2055,6 +2301,7 @@ pub(crate) fn vehicle_dropped(sim: &mut Simulation, truck: VehicleID) {
                 .collect();
             finish_trip(sim, waste, (site, index), truck, &mut trip, true, now);
             fleet.active.remove(&(site, index));
+            fleet.access_index.refresh(site, fleet.depots.get(&site));
             book_release(fleet, waste, pending, now);
         } else {
             sim.read::<ClaimRegistry>()
@@ -2068,7 +2315,7 @@ pub(crate) fn vehicle_dropped(sim: &mut Simulation, truck: VehicleID) {
     });
 }
 
-fn remove_depot(
+fn disable_depot(
     sim: &mut Simulation,
     fleet: &mut GarbageFleet,
     waste: &mut WasteBook,
@@ -2076,9 +2323,14 @@ fn remove_depot(
     door: Vec3,
     now: u64,
 ) {
-    let Some(depot) = fleet.depots.remove(&site) else {
+    let Some(depot) = fleet.depots.get_mut(&site) else {
         return;
     };
+    depot.blocker = GarbageBlocker::NoAccess;
+    depot.next_bay = 0;
+    let bays = std::mem::take(&mut depot.bays);
+    fleet.access_index.refresh(site, None);
+    fleet.routes.discard_departure(site);
     let position = cell(door.xy(), CELL);
     if let Some(sites) = fleet.provider_cells.get_mut(&position) {
         sites.remove(&site);
@@ -2087,10 +2339,7 @@ fn remove_depot(
         }
     }
     fleet.attempts.remove(&(depot.next_attempt, site));
-    let stored = u128::from(depot.storage.stored);
-    waste.lost += stored;
-    waste.counters.depot_loss_q8 += stored;
-    for (index, mut bay) in depot.bays.into_iter().enumerate() {
+    for (index, mut bay) in bays.into_iter().enumerate() {
         let index = index as u8;
         let idle = owner(site, index, None);
         fleet.active.remove(&(site, index));
@@ -2124,10 +2373,6 @@ fn remove_depot(
             &bay.apron.parking_displacements,
         );
     }
-    if fleet.depots.is_empty() {
-        fleet.depot_cursor = None;
-        fleet.trip_cursor = None;
-    }
 }
 
 pub(crate) fn site_closed(sim: &mut Simulation, building: &Building) {
@@ -2137,6 +2382,9 @@ pub(crate) fn site_closed(sim: &mut Simulation, building: &Building) {
     let now = elapsed_tick(sim).0;
     with_state(sim, |sim, fleet, waste| {
         if let Some(request) = waste.lose_site(building) {
+            fleet
+                .routes
+                .discard_request((request.overdue_since, building.id));
             let outcome = if now > request.due_by {
                 Outcome::Late
             } else {
@@ -2151,63 +2399,39 @@ pub(crate) fn site_closed(sim: &mut Simulation, building: &Building) {
                 .unwrap();
             let owner = owner(claim.depot, claim.bay, Some(trip.serial));
             begin_recovery(sim, waste, trip, owner, now);
+            fleet
+                .access_index
+                .refresh(claim.depot, fleet.depots.get(&claim.depot));
         }
-        remove_depot(sim, fleet, waste, building.id, building.door_pos, now);
-    });
-}
-
-pub(crate) fn reconcile_access(sim: &mut Simulation) {
-    if sim.read::<GarbageFleet>().depots.is_empty() {
-        return;
-    }
-    let now = elapsed_tick(sim).0;
-    with_state(sim, |sim, fleet, waste| {
-        let mut lost = Vec::new();
-        {
-            let map = sim.map();
-            for (&site, depot) in &mut fleet.depots {
-                for (i, bay) in depot.bays.iter_mut().enumerate() {
-                    if !super::fire::reanchor_idle_apron(&map, site, &mut bay.apron) {
-                        if let Some(building) = map.get(site) {
-                            lost.push((site, building.door_pos));
-                        }
-                        break;
-                    }
-                    let Some(trip) = bay.trip.as_mut() else {
-                        continue;
-                    };
-                    let valid = trip
-                        .stops
-                        .iter()
-                        .skip(usize::from(trip.next_stop))
-                        .all(|stop| valid_leg(&map, &stop.leg))
-                        && trip
-                            .return_leg
-                            .as_ref()
-                            .is_none_or(|leg| valid_leg(&map, leg));
-                    if !valid {
-                        let trip_owner = owner(site, i as u8, Some(trip.serial));
-                        trip.movement_deadline = now + MOTION_TIMEOUT;
-                        begin_recovery(sim, waste, trip, trip_owner, now);
-                    }
-                }
+        disable_depot(sim, fleet, waste, building.id, building.door_pos, now);
+        if let Some(depot) = fleet.depots.remove(&building.id) {
+            let stored = u128::from(depot.storage.stored);
+            waste.lost += stored;
+            waste.counters.depot_loss_q8 += stored;
+            if fleet.depots.is_empty() {
+                fleet.depot_cursor = None;
+                fleet.trip_cursor = None;
             }
-        }
-        for (site, door) in lost {
-            remove_depot(sim, fleet, waste, site, door, now);
         }
     });
 }
 
 fn valid_leg(map: &Map, leg: &DriveLeg) -> bool {
-    [leg.from, leg.to].into_iter().all(|anchor| {
-        map.get(anchor.lane)
-            .is_some_and(|lane| lane.kind == LaneKind::Driving)
-            && anchor_position(map, anchor).is_some()
-    }) && leg
-        .reversed
-        .iter()
-        .all(|piece| piece.raw_points(map).is_some())
+    leg.valid_shape()
+        && [leg.from, leg.to].into_iter().all(|anchor| {
+            map.get(anchor.lane)
+                .is_some_and(|lane| lane.kind == LaneKind::Driving)
+                && anchor_position(map, anchor).is_some()
+        })
+        && leg.reversed.iter().all(|piece| match piece.kind {
+            TraverseKind::Lane(lane) => map
+                .get(lane)
+                .is_some_and(|lane| lane.kind == LaneKind::Driving),
+            TraverseKind::Turn(turn) => map
+                .get(turn.parent)
+                .and_then(|junction| junction.find_turn(turn))
+                .is_some_and(|turn| turn.kind == TurnKind::Driving),
+        })
 }
 
 impl GarbageFleet {
@@ -2223,14 +2447,20 @@ impl GarbageFleet {
         if !self.depots.is_empty() && !waste.enabled {
             return Err("garbage depots require the enabled waste book");
         }
+        if !self.routes.validate(self, &map) {
+            return Err("invalid garbage route search");
+        }
         let mut anchors = BTreeSet::new();
         for (&site, depot) in &self.depots {
             let building = map.get(site).ok_or("missing garbage depot")?;
             let spec = prototype(building)
                 .ok_or("invalid garbage depot prototype")?
                 .1;
-            if depot.bays.len() != spec.vehicles as usize
-                || usize::from(depot.next_bay) >= depot.bays.len()
+            if (depot.has_access()
+                && (depot.bays.len() != spec.vehicles as usize
+                    || usize::from(depot.next_bay) >= depot.bays.len()))
+                || (!depot.has_access()
+                    && (depot.next_bay != 0 || depot.blocker != GarbageBlocker::NoAccess))
                 || depot.storage.stored > capacity_q8(spec)
                 || depot.storage.remainder >= TICKS_PER_HOUR
                 || depot.process_at > now
@@ -2250,13 +2480,19 @@ impl GarbageFleet {
             for (index, bay) in depot.bays.iter().enumerate() {
                 let index = index as u8;
                 let idle = owner(site, index, None);
-                super::fire::validate_apron(&map, &bay.apron, false)?;
-                let mut apron = bay.apron.clone();
-                if !super::fire::reanchor_idle_apron(&map, site, &mut apron)
-                    || bay.apron.arrival != apron.arrival
-                    || bay.apron.departure != apron.departure
-                {
-                    return Err("invalid garbage depot access");
+                let pending = self
+                    .access_changes
+                    .pending(AccessDependency::Frontage(bay.apron.road), site);
+                super::fire::validate_apron(&map, &bay.apron, pending)?;
+                let apron = &bay.apron;
+                if !pending {
+                    let mut reanchored = apron.clone();
+                    if !super::fire::reanchor_idle_apron(&map, site, &mut reanchored)
+                        || apron.arrival != reanchored.arrival
+                        || apron.departure != reanchored.departure
+                    {
+                        return Err("invalid garbage depot access");
+                    }
                 }
                 claims
                     .frontage(apron.road, site, idle, apron.protected_footprints(), false)
@@ -2290,6 +2526,16 @@ impl GarbageFleet {
                 };
                 let owner = owner(site, index, Some(trip.serial));
                 let next = usize::from(trip.next_stop);
+                let parked = matches!(trip.phase, Boarding | Staging | Unloading | LeavingTruck);
+                let at_unload = matches!(trip.phase, Staging | Unloading | LeavingTruck);
+                let collecting = matches!(trip.phase, Boarding | Merging | Outbound | Servicing);
+                let leg_valid = |leg: &DriveLeg| {
+                    valid_leg(&map, leg)
+                        || (leg.valid_shape()
+                            && leg
+                                .dependencies()
+                                .any(|dep| self.access_changes.pending(dep, site)))
+                };
                 if trip.serial == 0
                     || trip.serial > depot.next_serial
                     || !serials.insert(trip.serial)
@@ -2299,18 +2545,37 @@ impl GarbageFleet {
                     || trip.shift >= spec.shift_count
                     || trip.crew_at > now
                     || trip.onboard_q8 > payload_q8(spec)
-                    || matches!(trip.phase, Outbound | Servicing) && next == trip.stops.len()
+                    || (matches!(trip.phase, Boarding | Merging)
+                        && (next != 0 || trip.onboard_q8 != 0))
+                    || (matches!(trip.phase, Outbound | Servicing)
+                        && (trip.recover || next == trip.stops.len()))
+                    || (!collecting && next != trip.stops.len())
+                    || (trip.phase == LeavingTruck && trip.onboard_q8 != 0)
+                    || (trip.phase == Unloading && trip.onboard_q8 == 0)
+                    || (trip.returning_routed && (collecting || trip.return_leg.is_none()))
+                    || (!trip.recover
+                        && collecting
+                        && (trip.return_leg.is_none() || trip.stops.is_empty()))
+                    || trip.wake_at
+                        > now.saturating_add(
+                            TICKS_PER_MINUTE
+                                .max(dwell_ticks(payload_q8(spec), spec.max_stop_dwell_s)),
+                        )
+                    || trip.movement_deadline > now.saturating_add(MOTION_TIMEOUT)
                     || trip
                         .return_leg
                         .as_ref()
-                        .is_some_and(|leg| !valid_leg(&map, leg))
-                    || trip
-                        .unloading_since
-                        .is_some_and(|at| at > now || trip.unload_deadline != at + UNLOAD_TIMEOUT)
-                    || matches!(trip.phase, Boarding | Staging | Unloading | LeavingTruck)
-                        != matches!(vehicle.vehicle.state, VehicleState::ParkedAtDepot)
-                    || matches!(trip.phase, Staging | Unloading | LeavingTruck)
-                        && trip.unloading_since.is_none()
+                        .is_some_and(|leg| !at_unload && trip.phase != Docking && !leg_valid(leg))
+                    || match trip.unloading_since {
+                        Some(at) => {
+                            !at_unload
+                                || at > now
+                                || at.checked_add(UNLOAD_TIMEOUT) != Some(trip.unload_deadline)
+                        }
+                        None => at_unload || trip.unload_deadline != 0,
+                    }
+                    || parked != matches!(vehicle.vehicle.state, VehicleState::ParkedAtDepot)
+                    || (parked && (vehicle.collider.is_some() || vehicle.trans != bay.apron.bay))
                     || !matches!(
                         trip.phase,
                         Boarding
@@ -2325,6 +2590,18 @@ impl GarbageFleet {
                     )
                 {
                     return Err("invalid garbage trip state");
+                }
+                let (completed, pending_stops) = trip.stops.split_at(next);
+                let planned = |stops: &[PlannedStop]| {
+                    stops
+                        .iter()
+                        .map(|stop| u64::from(stop.claim.planned_q8))
+                        .sum::<u64>()
+                };
+                if trip.onboard_q8 > planned(completed)
+                    || trip.onboard_q8 + planned(pending_stops) > payload_q8(spec)
+                {
+                    return Err("invalid garbage trip cargo");
                 }
                 claims
                     .insert(ClaimKey::Vehicle(truck), owner)
@@ -2352,7 +2629,10 @@ impl GarbageFleet {
                     Docking => claims.sweep(truck, SweepClaim::new(apron.arrival_sweep, None)),
                     _ => {}
                 }
-                for stop in &trip.stops[next..] {
+                let mut from = completed
+                    .last()
+                    .map_or(apron.departure, |previous| previous.leg.to);
+                for stop in pending_stops {
                     let claim = stop.claim;
                     if claim.depot != site
                         || claim.bay != index
@@ -2362,7 +2642,8 @@ impl GarbageFleet {
                         || claim.claimed_at > now
                         || claim.estimated_arrival < claim.claimed_at
                         || claim.expires < claim.estimated_arrival
-                        || !valid_leg(&map, &stop.leg)
+                        || !leg_valid(&stop.leg)
+                        || stop.leg.from != from
                         || claim.anchor != stop.leg.to
                         || !anchor_clear(&anchors, claim.anchor)
                         || waste
@@ -2372,10 +2653,18 @@ impl GarbageFleet {
                     {
                         return Err("invalid garbage stop claim");
                     }
+                    from = stop.leg.to;
                     anchors.insert((claim.anchor.lane, claim.anchor.offset_cm, claim.site));
                     claims
                         .insert(ClaimKey::Stop(claim.site), owner)
                         .map_err(ClaimConflict::reason)?;
+                }
+                if (collecting || trip.phase == Returning)
+                    && trip.return_leg.as_ref().is_some_and(|leg| {
+                        (!pending && leg.to != apron.arrival) || (!trip.recover && leg.from != from)
+                    })
+                {
+                    return Err("invalid garbage return leg");
                 }
             }
         }
@@ -2386,15 +2675,20 @@ impl GarbageFleet {
     }
 
     pub(super) fn restore_indexes(&mut self, sim: &Simulation) {
+        sim.map_mut().garbage_access_tracking = !self.depots.is_empty();
         let map = sim.map();
         let mut waste = sim.write::<WasteBook>();
         for (&site, depot) in &self.depots {
+            if !depot.has_access() {
+                continue;
+            }
             let position = map.get(site).unwrap().door_pos.xy();
             self.provider_cells
                 .entry(cell(position, CELL))
                 .or_default()
                 .insert(site);
             self.attempts.insert((depot.next_attempt, site));
+            self.access_index.refresh(site, Some(depot));
             for (index, bay) in depot.bays.iter().enumerate() {
                 if let Some(trip) = &bay.trip {
                     self.active.insert((site, index as u8));

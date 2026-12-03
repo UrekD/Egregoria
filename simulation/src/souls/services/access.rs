@@ -107,7 +107,7 @@ pub(crate) fn check_truck_envelope(
 pub(crate) struct AccessBudget(pub(crate) usize);
 
 impl AccessBudget {
-    fn charge(&mut self, work: usize) -> Result<(), AccessError> {
+    pub(super) fn charge(&mut self, work: usize) -> Result<(), AccessError> {
         self.0 = self.0.checked_sub(work).ok_or(AccessError::WorkLimit)?;
         Ok(())
     }

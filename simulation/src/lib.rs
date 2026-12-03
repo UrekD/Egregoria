@@ -1132,13 +1132,14 @@ impl Simulation {
                 let map = self.map();
                 (map.walking_topology_generation, map.driving_policy_generation)
             };
-            if generation != apron_revision || driving != driving_revision {
-                services::garbage::reconcile_access(self);
-                driving_revision = driving;
-            }
-            if generation != apron_revision {
+            let topology_changed = generation != apron_revision;
+            if topology_changed {
                 services::fire::reconcile_idle_aprons(self);
                 apron_revision = generation;
+            }
+            if topology_changed || driving != driving_revision {
+                services::garbage::reconcile_access(self);
+                driving_revision = driving;
             }
             utils::scheduler::drain_commands(self);
             self.write::<CommandOutcomes>().record_command(index, start);

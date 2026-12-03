@@ -282,6 +282,8 @@ impl PersonBudget {
 
 impl ServiceDemand {
     pub(crate) fn observe_map(&self, sim: &Simulation) {
+        let mut state = self.state.lock().unwrap();
+        state.now = elapsed_tick(sim);
         sim.map_mut().service_site_observer = SiteObserver(Arc::downgrade(&self.state));
     }
 
@@ -572,6 +574,11 @@ impl ServiceDemand {
     /// Garbage needs only site visits. Leave the injury queue for its consumer.
     pub(super) fn advance_waste(&self, sim: &Simulation, mut visit: impl FnMut(Visit)) {
         let mut state = self.state.lock().unwrap();
+        if state.saved.origin.is_none() {
+            let origin = state.now;
+            state.saved.origin = Some(origin);
+            state.start_minute(origin.0 / TICKS_PER_MINUTE + 1);
+        }
         state.advance_visits(elapsed_tick(sim), SITES_PER_TICK, &mut PersonBudget(0), |entry, _| {
             visit(*entry);
             true
@@ -895,17 +902,18 @@ fn decode_injury_map<'de, D: Deserializer<'de>>(
     d.deserialize_map(Batches)
 }
 
-pub(super) fn decode_unique_map<'de, D, V>(d: D, limit: usize) -> Result<BTreeMap<BuildingID, V>, D::Error>
+pub(super) fn decode_unique_map<'de, D, K, V>(d: D, limit: usize) -> Result<BTreeMap<K, V>, D::Error>
 where
     D: Deserializer<'de>,
+    K: Ord + Deserialize<'de>,
     V: Deserialize<'de>,
 {
-    struct Entries<V>(usize, std::marker::PhantomData<V>);
-    impl<'de, V: Deserialize<'de>> Visitor<'de> for Entries<V> {
-        type Value = BTreeMap<BuildingID, V>;
+    struct Entries<K, V>(usize, std::marker::PhantomData<(K, V)>);
+    impl<'de, K: Ord + Deserialize<'de>, V: Deserialize<'de>> Visitor<'de> for Entries<K, V> {
+        type Value = BTreeMap<K, V>;
 
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("bounded service records with unique site keys")
+            f.write_str("bounded service records with unique keys")
         }
 
         fn visit_map<A: MapAccess<'de>>(self, mut input: A) -> Result<Self::Value, A::Error> {

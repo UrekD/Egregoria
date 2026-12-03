@@ -707,7 +707,7 @@ fn register_service_demand() {
         SAVELOAD_FUNCS.push(SaveLoadFunc {
             name: "fleet_garbage",
             optional: true,
-            save: Box::new(|sim, output| sim.read::<GarbageFleet>().encode(output)),
+            save: Box::new(|sim, output| sim.read::<GarbageFleet>().encode(sim, output)),
             load: Box::new(|sim, data| {
                 sim.insert(GarbageFleet::decode(data)?);
                 Ok(())
