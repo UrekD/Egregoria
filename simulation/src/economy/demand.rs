@@ -140,7 +140,7 @@ pub fn demand_update(world: &mut World, resources: &mut Resources) {
     let mut walking = resources.write::<WalkingComponents>();
     let tiers = resources.read::<JobTiers>();
     let tiered = tiers.indexed.then_some(&*tiers);
-    let demo = tiered.map(|_| resources.read::<Demography>());
+    let demo = resources.read::<Demography>();
     let rates = company_rates(world, &map, &infos, &market, &mut walking, tiered);
 
     let residences = resources.read::<Residences>();
@@ -177,7 +177,7 @@ pub fn demand_update(world: &mut World, resources: &mut Resources) {
         {
             *total += u64::from(request);
         }
-        let life = demo.as_deref().and_then(|demo| demo.lives.get(&id));
+        let life = demo.lives.get(&id);
         if labor::is_workforce(life) && human.work.is_none() && !labor::pending_hire(human, jobs) {
             unemployed += 1;
             let tier = natural_tier(life.map_or(EduLevel::None, |life| life.edu));
@@ -615,6 +615,34 @@ mod tests {
             (closed.open_jobs, closed.goods_need, closed.retail_supply),
             (0, 0.0, 0.0)
         );
+    }
+
+    #[test]
+    fn p10_fix_retirees_leave_demand_unemployment_on_a_demography_only_slot() {
+        use crate::souls::demography::{Demography, LIFE_YEAR_DAYS, RETIRED};
+
+        let mut ctx = TestCtx::new_fast();
+        ctx.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(450.0, 100.0, 0.0)]);
+        let home = ctx.build_house_near(vec2(150.0, 130.0));
+        ctx.g.write::<Demography>().start_at(0);
+        let id = spawn_human(&mut ctx.g, home).unwrap();
+        labor::withdraw_application(&ctx.g.resources, id);
+        let sample_jobs = |sim: &mut Simulation, cycle| {
+            sample(sim, cycle);
+            sim.read::<ZoneDemand>().drivers[&ZoneKind::Residential].jobs
+        };
+        assert!(!ctx.g.read::<JobTiers>().indexed);
+        assert!(sample_jobs(&mut ctx.g, 1) < 0.0);
+        {
+            let mut demo = ctx.g.write::<Demography>();
+            let life = demo.lives.get_mut(&id).unwrap();
+            life.born_life_day = -65 * i64::from(LIFE_YEAR_DAYS);
+            life.flags = RETIRED;
+            let event = life.retire_event.take().unwrap();
+            demo.due.remove(&event);
+        }
+
+        assert_eq!(sample_jobs(&mut ctx.g, 2), 0.0);
     }
 
     fn sample(sim: &mut Simulation, cycle: u64) -> BTreeMap<ZoneKind, f32> {

@@ -1498,16 +1498,15 @@ impl Demography {
     }
 
     fn validate_life(&self, id: HumanID, life: &Life, day: i64) -> Result<(), String> {
-        if !life.home_pos.is_finite()
-            || age_years(life.born_life_day, day).is_none_or(|age| age < COME_OF_AGE_YEARS as u32)
-        {
-            return Err(format!("invalid life date or home position for {id:?}"));
-        }
+        let age = age_years(life.born_life_day, day)
+            .filter(|&age| age >= COME_OF_AGE_YEARS as u32 && life.home_pos.is_finite())
+            .ok_or_else(|| format!("invalid life date or home position for {id:?}"))?;
         if !matches!(life.flags, 0 | RETIRED | RETIRE_PENDING)
             || (life.flags == RETIRE_PENDING) != self.retiring.contains_key(&id)
             || (life.flags != 0 && life.retire_event.is_some())
+            || (life.flags == RETIRED && age < RETIRE_AGE_YEARS as u32)
         {
-            return Err(format!("invalid retirement flags for {id:?}"));
+            return Err(format!("invalid retirement flags or age for {id:?}"));
         }
         for (index, &cohort) in life.cohorts.iter().enumerate() {
             if let Some(cohort) = cohort {
@@ -2097,6 +2096,28 @@ mod life_course_tests {
             matches!(result, Err(crate::SaveLoadError::Corrupt { reason, .. })
             if reason.contains("no reciprocal parent")),
             "slot accepted a dependent cohort with no reciprocal parent"
+        );
+    }
+
+    #[test]
+    fn p10_fix_retirement_slot_refuses_a_younger_adult_without_job_state() {
+        let (mut ctx, home) = city();
+        activate(&ctx.g);
+        let id = spawn_human(&mut ctx.g, home).unwrap();
+        crate::economy::labor::withdraw_application(&ctx.g.resources, id);
+        let mut demo = ctx.g.write::<Demography>();
+        let life = demo.lives.get_mut(&id).unwrap();
+        let retire_event = life.retire_event.take().unwrap();
+        life.flags = RETIRED;
+        assert!(age_years(life.born_life_day, 0).is_some_and(|age| (18..65).contains(&age)));
+        demo.due.remove(&retire_event);
+        drop(demo);
+
+        let result = roundtrip_slot(&ctx.g, "p10-premature-retirement");
+        assert!(
+            matches!(result, Err(crate::SaveLoadError::Corrupt { reason, .. })
+                if reason.contains("retirement")),
+            "slot accepted completed retirement before age 65"
         );
     }
 

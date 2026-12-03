@@ -2449,6 +2449,7 @@ impl Market {
             return Vec::new();
         }
 
+        let demo = resources.read::<Demography>();
         let map = resources.read::<Map>();
         let infos = resources.read::<BuildingInfos>();
         let electricity = resources.read::<ElectricityFlow>();
@@ -2567,7 +2568,7 @@ impl Market {
                                     let building = map
                                         .get(company.comp.building)
                                         .filter(|building| !building.is_orphaned())?;
-                                    let worker = Self::transferable_worker(world, company)?;
+                                    let worker = Self::transferable_worker(world, company, &demo)?;
                                     Some((
                                         Reverse(company.workers.0.len()),
                                         id,
@@ -2643,7 +2644,7 @@ impl Market {
                     if building.is_orphaned() || rate <= 0.0 || supply - rate < 1.25 * demand {
                         return None;
                     }
-                    Some((id, Self::transferable_worker(world, company)?))
+                    Some((id, Self::transferable_worker(world, company, &demo)?))
                 });
                 if let Some((donor, worker)) = surplus {
                     Self::release_worker(market, world, &map, job, donor, worker, workplace);
@@ -2659,9 +2660,14 @@ impl Market {
         trades
     }
 
-    fn transferable_worker(world: &World, company: &CompanyEnt) -> Option<HumanID> {
+    fn transferable_worker(
+        world: &World,
+        company: &CompanyEnt,
+        demo: &Demography,
+    ) -> Option<HumanID> {
         company.workers.0.iter().copied().find(|worker| {
             company.comp.driver != Some(*worker)
+                && labor::may_dispatch(demo.lives.get(worker))
                 && world
                     .humans
                     .get(*worker)

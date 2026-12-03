@@ -3072,19 +3072,10 @@ pub(crate) fn cancel_removed(sim: &mut Simulation, removal: CargoRemoval) {
 
 /// Cancel a batch of departing drivers while their companies still name them.
 /// The caller drains their removals and recovers their trucks.
-pub(crate) fn cancel_removed_many(sim: &mut Simulation, removals: &[CargoRemoval]) {
-    let mut drivers = BTreeSet::new();
-    for &removal in removals {
-        match removal {
-            CargoRemoval::Driver(id) => {
-                drivers.insert(id);
-            }
-            _ => cancel_removed(sim, removal),
-        }
-    }
-    let Some(&first_driver) = drivers.first() else {
+pub(crate) fn cancel_departing_drivers(sim: &mut Simulation, drivers: &BTreeSet<HumanID>) {
+    if drivers.is_empty() {
         return;
-    };
+    }
     #[cfg(test)]
     REMOVAL_PASSES.set(REMOVAL_PASSES.get() + 1);
     let (world, resources) = sim.world_res();
@@ -3112,12 +3103,6 @@ pub(crate) fn cancel_removed_many(sim: &mut Simulation, removals: &[CargoRemoval
         .collect();
     book.returning
         .retain(|_, trip| !drivers.contains(&trip.driver));
-    cancel_removed_imports(
-        &mut book,
-        resources,
-        CargoRemoval::Driver(first_driver),
-        |_| false,
-    );
     release(
         &mut book,
         world,
@@ -4575,7 +4560,9 @@ mod lifecycle_tests {
 
     #[test]
     fn p10_retirement_cargo_heavy_death_batch_scans_cargo_once() {
+        use crate::map_dynamic::{Destination, RoutingStep};
         use crate::souls::demography::{demography_update, Demography};
+        use crate::souls::lifecycle::DEPARTURE_ROUTE_CHECKS;
 
         let mut f = p10_retirement_driver_fixture();
         f.seed(16, 1);
@@ -4598,33 +4585,129 @@ mod lifecycle_tests {
             },
         );
         drop(book);
+        let mine = GoodsCompanyID::new("coal-mine").prototype();
+        let other_sources = [
+            place_warehouse(&mut f, mine, vec2(165.0, 445.0)),
+            place_warehouse(&mut f, mine, vec2(385.0, 445.0)),
+        ];
+        let [(other_driver, other_truck), (survivor, surviving_truck)] =
+            other_sources.map(|source| {
+                let (driver, truck) = warehouse_driver(&mut f, source);
+                let company = CompanyID::try_from(source.soul).unwrap();
+                f.ctx.g.world.companies[company].comp.driver = Some(driver);
+                crate::economy::labor::withdraw_application(&f.ctx.g.resources, driver);
+                (driver, truck)
+            });
+        crate::economy::jobtiers::migrate_filled_jobs(&f.ctx.g);
+        let (world, resources) = f.ctx.g.world_res();
+        let mut book = resources.write::<CargoBook>();
+        for (source, driver, vehicle) in [
+            (other_sources[0], other_driver, other_truck),
+            (other_sources[1], survivor, surviving_truck),
+        ] {
+            let load = LoadId(book.next_token());
+            book.loads.insert(
+                load,
+                TruckLoad {
+                    vehicle,
+                    items: vec![ItemQuantity {
+                        item: Fixture::coal(),
+                        units: 7,
+                    }],
+                    source,
+                    destination: f.destination,
+                    driver,
+                    departed_at: FREIGHT_MATCH_INTERVAL,
+                    due_at: FREIGHT_MATCH_INTERVAL * 2,
+                    used_truck: true,
+                    routing_error_since: None,
+                },
+            );
+            world.humans[driver].work.as_mut().unwrap().kind = WorkKind::Driver {
+                truck: vehicle,
+                load: Some(load),
+                deliver_order: Some(f.destination.building),
+            };
+        }
+        let surviving_shipment = ShipmentId(book.next_token());
+        book.shipments.insert(
+            surviving_shipment,
+            Shipment {
+                source: other_sources[1],
+                destination: f.destination,
+                quantity: ItemQuantity {
+                    item: Fixture::coal(),
+                    units: 2,
+                },
+                reserved_at: FREIGHT_MATCH_INTERVAL,
+            },
+        );
+        drop(book);
+        let away_from_other_depot = f.ctx.g.map().get(f.source.building).unwrap().door_pos;
+        f.ctx.g.world.vehicles[other_truck].trans.pos = away_from_other_depot;
         let home = f.ctx.build_house_near(vec2(220.0, 130.0));
         let resident = spawn_human(&mut f.ctx.g, home).unwrap();
-        let company = CompanyID::try_from(f.source.soul).unwrap();
+        let walkers: Vec<_> = [f.truck, other_truck, surviving_truck]
+            .into_iter()
+            .map(|truck| {
+                let home = f.ctx.build_house_near(vec2(260.0, 130.0));
+                let id = spawn_human(&mut f.ctx.g, home).unwrap();
+                f.ctx.g.world.edit_human(id, |human| {
+                    human.router.set_test_route(
+                        Destination::Building(f.destination.building),
+                        vec![RoutingStep::WalkTo(away), RoutingStep::GetInVehicle(truck)],
+                    );
+                });
+                id
+            })
+            .collect();
         f.at_tick(FREIGHT_MATCH_INTERVAL.next_multiple_of(10));
         f.ctx
             .g
             .write::<Demography>()
             .departures
-            .extend([f.driver, resident]);
+            .extend([f.driver, other_driver, resident]);
         REMOVAL_PASSES.set(0);
+        DEPARTURE_ROUTE_CHECKS.set(0);
 
         demography_update(&mut f.ctx.g);
 
-        assert!(f.ctx.g.get(f.driver).is_none() && f.ctx.g.get(resident).is_none());
-        assert_eq!(f.manifest_units(), 0);
+        assert!([f.driver, other_driver, resident]
+            .into_iter()
+            .all(|id| f.ctx.g.get(id).is_none()));
         assert_eq!(f.hand(f.source), 19);
-        assert!(f.ctx.g.read::<CargoBook>().shipments.is_empty());
-        assert!(f.ctx.g.get(f.truck).is_none());
-        assert_eq!(f.ctx.g.world.companies[company].comp.trucks.len(), 1);
-        assert!(f.ctx.g.world.companies[company].workers.0.is_empty());
-        assert!(!f
+        assert_eq!(f.hand(other_sources[0]), 7);
+        let book = f.ctx.g.read::<CargoBook>();
+        assert_eq!(
+            book.shipments.keys().copied().collect::<Vec<_>>(),
+            [surviving_shipment]
+        );
+        assert_eq!(book.loads.len(), 1);
+        assert_eq!(book.manifest_for(surviving_truck).unwrap().driver, survivor);
+        drop(book);
+        let tiers = f.ctx.g.read::<crate::economy::jobtiers::JobTiers>();
+        for (driver, truck, source) in [
+            (f.driver, f.truck, f.source),
+            (other_driver, other_truck, other_sources[0]),
+        ] {
+            let company = CompanyID::try_from(source.soul).unwrap();
+            assert!(f.ctx.g.get(truck).is_none());
+            assert_eq!(f.ctx.g.world.companies[company].comp.trucks.len(), 1);
+            assert!(f.ctx.g.world.companies[company].workers.0.is_empty());
+            assert!(!tiers.assign.contains_key(&driver));
+        }
+        assert!(f.ctx.g.get(surviving_truck).is_some());
+        assert_eq!(REMOVAL_PASSES.get(), 1);
+        assert!(walkers[..2].iter().all(|&id| f
             .ctx
             .g
-            .read::<crate::economy::jobtiers::JobTiers>()
-            .assign
-            .contains_key(&f.driver));
-        assert_eq!(REMOVAL_PASSES.get(), 1);
+            .get(id)
+            .unwrap()
+            .router
+            .cur_step()
+            .is_none()));
+        assert!(f.ctx.g.get(walkers[2]).unwrap().router.cur_step().is_some());
+        assert_eq!(DEPARTURE_ROUTE_CHECKS.get(), 2);
     }
 
     #[test]
