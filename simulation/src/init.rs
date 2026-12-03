@@ -233,6 +233,7 @@ fn register_systems_and_resources() {
     register_system("road_throughput_update", road_throughput_update);
     register_system("market_update", market_update);
     register_system("cargo_update", cargo_update);
+    register_system_sim("districts_removal_update", crate::map::districts::districts_removal_update);
     register_system("budget_update", crate::economy::budget_update);
     register_system("accrue_transit_upkeep", |world, resources| {
         crate::economy::accrue_transit_upkeep(world, resources);
@@ -381,7 +382,11 @@ fn register_systems_and_resources() {
         "passenger_rail_refresh",
     );
     register_optional_wire_resource::<crate::souls::demography::Demography>("demography");
-    register_optional_wire_resource::<crate::map::districts::Districts>("districts");
+    // Both the map and its land ownership have been restored before this entry.
+    register_optional_wire_resource_with_restore::<crate::map::districts::Districts>(
+        "districts",
+        |sim, districts| districts.restore(&sim.map()),
+    );
     register_optional_wire_resource::<crate::economy::goals::Goals>("goals");
     register_optional_wire_resource::<crate::economy::income::DemandP10>("demand_p10");
     register_optional_wire_resource::<crate::economy::goals::CityStatsP10>("citystats_p10");
@@ -954,17 +959,30 @@ fn register_optional_resource<T: 'static + Default + Send + Sync + Serialize + D
 fn register_optional_wire_resource<T: 'static + Default + Send + Sync + Serialize + WireDecode>(
     name: &'static str,
 ) {
+    register_optional_wire_resource_with_restore::<T>(name, |_, _| Ok(()));
+}
+
+fn register_optional_wire_resource_with_restore<
+    T: 'static + Default + Send + Sync + Serialize + WireDecode,
+>(
+    name: &'static str,
+    restore: fn(&Simulation, &mut T) -> io::Result<()>,
+) {
     register_optional_wire_resource_with::<T>(
         name,
         |sim, output| Bincode::encode_writer(&*sim.read::<T>(), output),
-        |_, data| WireReader::decode::<T>(data),
+        move |sim, data| {
+            let mut resource = WireReader::decode::<T>(data)?;
+            restore(sim, &mut resource)?;
+            Ok(resource)
+        },
     );
 }
 
 fn register_optional_wire_resource_with<T: 'static + Default + Send + Sync + Serialize>(
     name: &'static str,
     save: fn(&Simulation, &mut crate::SlotBuffer) -> io::Result<()>,
-    decode: fn(&Simulation, &[u8]) -> io::Result<T>,
+    decode: impl Fn(&Simulation, &[u8]) -> io::Result<T> + 'static,
 ) {
     register_resource_noserialize::<T>();
     unsafe {

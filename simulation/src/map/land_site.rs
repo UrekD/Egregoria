@@ -17,6 +17,11 @@ pub(crate) enum PreparedEffects<'a> {
 }
 
 impl Map {
+    /// District paint checks land ownership without applying construction restrictions.
+    pub(crate) fn authorize_land_ownership(&self, corners: &[Vec2]) -> Result<(), LandDenial> {
+        self.land_ownership().check_polygon(corners, None)
+    }
+
     /// Land authority for resolved effects. Environmental and price checks remain
     /// in the callers' existing planners.
     pub(crate) fn authorize_land_effects(
