@@ -203,7 +203,13 @@ pub fn on_house_built(sim: &Simulation, building: BuildingID) {
 
 pub(crate) fn register(sim: &Simulation, building: BuildingID, proto: &ResidencePrototype) {
     sim.write::<Residences>().insert(building, proto.into());
-    sim.write::<BuildingInfos>().mark_vacancy_changed(building);
+    let map = sim.map();
+    let mut infos = sim.write::<BuildingInfos>();
+    if let Some(site) = map.get(building).filter(|site| site.has_residential_use()) {
+        infos.register_home(building, site.door_pos.xy());
+    } else {
+        infos.mark_vacancy_changed(building);
+    }
 }
 
 pub fn on_building_removed(sim: &mut Simulation, building: BuildingID) {
@@ -331,7 +337,10 @@ fn evict_from_homes(
             }
             if let Some(&home) = destinations.peek() {
                 world.edit_human(id, |human| human.home.house = home);
-                let (_, free, mixed) = vacancies.get_mut(&home).unwrap();
+                let (position, free, mixed) = vacancies.get_mut(&home).unwrap();
+                resources
+                    .write::<super::demography::Demography>()
+                    .refresh_home(id, position.xy());
                 if *mixed {
                     infos.mark_business_address(home);
                 }

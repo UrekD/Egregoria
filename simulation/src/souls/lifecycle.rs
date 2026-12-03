@@ -307,6 +307,7 @@ fn remove_building(
 }
 
 pub(crate) fn human_dropped(sim: &mut Simulation, id: HumanID, human: &mut HumanEnt) {
+    super::demography::on_human_removed(sim, id, human);
     cancel_removed(sim, CargoRemoval::Driver(id));
     crate::map_dynamic::transit::forget_rail_rider(sim, id, &human.location);
     sim.write::<crate::map_dynamic::transit::JourneyStats>()
@@ -983,6 +984,21 @@ pub(crate) fn clear_abandoned_home_references(sim: &mut Simulation, homes: &[(Bu
     }
     drop(infos);
     prepare_human_departures(sim, departing, None);
+}
+
+/// Prepare the references for one demographic batch. The caller must queue the
+/// human kills and synchronously drain their callbacks and owned-car removals
+/// before preparing another batch. The vehicle callbacks may still need the index.
+pub(crate) fn prepare_demographic_departures(sim: &mut Simulation, ids: &[HumanID]) {
+    let departing: BTreeMap<_, _> = ids
+        .iter()
+        .copied()
+        .filter(|&id| sim.get(id).is_some())
+        .map(|id| (id, Departure::default()))
+        .collect();
+    if !departing.is_empty() {
+        prepare_human_departures(sim, departing, None);
+    }
 }
 
 fn prepare_human_departures(
