@@ -533,6 +533,24 @@ fn p8_tram_service_live_boards_ninety_and_posts_each_fare() {
 }
 
 #[test]
+fn p8_tram_spine_load_rejects_an_omitted_stop_overlay() {
+    use crate::transportation::tram_grant::with_tram_snapshot_fixture;
+    use crate::{SnapshotRevision, MAX_SNAPSHOT_BYTES};
+
+    let (mut sim, lanes) = service_loop();
+    stop(&mut sim, lanes[0], 80., true).unwrap();
+    let snapshot = sim.encode_slot(SnapshotRevision::new(1)).unwrap().into_snapshot_bytes();
+    let loaded = with_tram_snapshot_fixture(|| Simulation::load_compressed_snapshot(&snapshot, MAX_SNAPSHOT_BYTES)).unwrap();
+    assert_eq!(sim.hashes(), loaded.hashes());
+
+    *sim.write::<TramTransit>() = TramTransit::default();
+    let invalid = sim.encode_slot(SnapshotRevision::new(2)).unwrap().into_snapshot_bytes();
+    let failure = with_tram_snapshot_fixture(|| Simulation::load_compressed_snapshot(&invalid, MAX_SNAPSHOT_BYTES))
+        .err().expect("unmarked tram berth must be refused");
+    assert!(failure.to_string().contains("tram"), "{failure}");
+}
+
+#[test]
 fn p8_tram_service_stop_only_snapshot_and_line_limit_use_live_bounds() {
     use crate::transportation::tram_grant::with_tram_snapshot_fixture;
     use crate::{SnapshotRevision, MAX_SNAPSHOT_BYTES};

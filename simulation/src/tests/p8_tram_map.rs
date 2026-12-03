@@ -150,6 +150,38 @@ fn p8_tram_map_rail_crossing_checks_both_import_orders() {
 }
 
 #[test]
+fn p8_tram_spine_rail_turn_crossing_checks_both_import_orders() {
+    init_test_simulation();
+    let rail = LanePatternBuilder::new().rail(true).build();
+    let mut city = network(&[
+        (-Vec2::Y * 120.0, rail.clone()),
+        (Vec2::Y * 120.0, rail.clone()),
+        (Vec2::splat(120.0), rail),
+    ]);
+    let east = vec2(376.0, 256.0);
+    let west = vec2(136.0, 256.0);
+    city.junctions.extend([(4, west), (5, east)].map(|(id, position)| ImportedJunction {
+        id,
+        position,
+        light_policy: LightPolicy::Auto,
+        roundabout_radius: None,
+    }));
+    city.links.push(ImportedLink {
+        source_way_ids: vec![],
+        from: 4,
+        to: 5,
+        points: vec![west, east],
+        pattern: tram_pattern(0),
+        frontage: false,
+    });
+    for _ in 0..2 {
+        let error = import(&city).err().expect("same-deck crossing through rail turns");
+        assert!(error.contains("RailTramConflict"), "{error}");
+        city.links.reverse();
+    }
+}
+
+#[test]
 fn p8_tram_map_stock_tape_hashes() {
     init_test_simulation();
     let mut sim = Simulation::new_authored_flat(2, 6042).unwrap();

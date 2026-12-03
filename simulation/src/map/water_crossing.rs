@@ -2800,15 +2800,21 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
         let junctions: Vec<_> = self.changed_junctions.iter().copied().collect();
         let mut affected = BTreeSet::new();
         let mut tram_junctions = Vec::new();
+        let mut rail_junctions = Vec::new();
+        let installed_trams = self.map.has_tram_tracks();
         for id in junctions {
             self.ensure_arms(id)?;
             let junction = &self.junctions[id];
             if tram_arm_count(junction, &self.roads) != 0 {
                 tram_junctions.push(id);
                 affected.extend(junction.roads.iter().copied());
+            } else if installed_trams && junction.roads.iter().any(|&arm| {
+                self.roads[arm].lanes_iter().any(|(_, kind)| kind.is_rail())
+            }) {
+                rail_junctions.push(id);
+                affected.extend(junction.roads.iter().copied());
             }
         }
-        let installed_trams = self.map.has_tram_tracks();
         for &id in &self.changed_roads {
             let road = &self.roads[id];
             if road.lanes_iter().any(|(_, k)| k.is_tram() || (installed_trams && k.is_rail()))
@@ -2848,6 +2854,18 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
                         check_new_rail_tram_turns(self.map, &lane.points, self.work.remaining)?;
                     }
                 }
+            }
+        }
+        for id in rail_junctions {
+            let junction = &mut self.junctions[id];
+            let count: usize = junction.roads.iter().map(|&id| self.roads[id].n_lanes()).sum();
+            spend_tram_work(self.work.remaining, count.saturating_mul(count).saturating_mul(96))
+                .map_err(ConnectionError::tram)?;
+            junction.update_turns(&lanes, &self.roads);
+            for turn in junction.turns().filter(|turn| turn.kind == TurnKind::Rail) {
+                check_rail_tram_path(self.map, &turn.points, LaneKind::Rail, None, self.work.remaining)
+                    .map_err(ConnectionError::tram)?;
+                check_new_rail_tram_turns(self.map, &turn.points, self.work.remaining)?;
             }
         }
         for id in tram_junctions {

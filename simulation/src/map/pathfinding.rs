@@ -508,7 +508,7 @@ pub(crate) fn tram_path(
 
 impl Pathfinder for TramPath {
     fn path(&self, map: &Map, _: Tick, start: Traversable, end: LaneID) -> Option<Vec<Traversable>> {
-        let mut work = super::tram_routes::MAX_TRAM_EXPANSIONS;
+        let mut work = super::MAX_WATER_BATCH_WORK;
         tram_path(map, start, end, &mut work).ok()
     }
 

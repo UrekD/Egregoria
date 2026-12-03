@@ -2474,9 +2474,13 @@ impl SimulationDeser {
                 if !transportation::tram_grant::tram_snapshot_motion_allowed() {
                     return Err(corrupt("Tram service is disabled".into()));
                 }
-                if !transportation::tram_grant::tram_motion_fixture_only() {
-                    transit::validate_tram_service_snapshot(&sim).map_err(&corrupt)?;
-                }
+            }
+            if (has_trams || sim.map().has_tram_tracks())
+                && !transportation::tram_grant::tram_motion_fixture_only()
+            {
+                transit::validate_tram_service_snapshot(&sim).map_err(&corrupt)?;
+            }
+            if has_trams {
                 let map = sim.map();
                 let mut grid = sim.write::<transportation::TransportGrid>();
                 if !tram.grants.validate(

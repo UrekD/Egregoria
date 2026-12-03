@@ -104,8 +104,15 @@ impl LightPolicy {
 
     fn lights(in_road_lanes: Vec<Vec<LaneID>>, inter: &Intersection, lanes: &mut Lanes) {
         let n_cycles = ((in_road_lanes.len() + 1) / 2) as u16;
-        let cycle_size = 14 * SECONDS_PER_REALTIME_SECOND as u16;
-        let orange_length = 4 * SECONDS_PER_REALTIME_SECOND as u16;
+        let (cycle, orange) = if in_road_lanes.iter().flatten().any(|id| lanes[*id].kind.is_tram()) {
+            // Leave time in the fifteen-minute drain window for a second
+            // green when a conflicting mover is already in the sweep.
+            (10, 3)
+        } else {
+            (14, 4)
+        };
+        let cycle_size = cycle * SECONDS_PER_REALTIME_SECOND as u16;
+        let orange_length = orange * SECONDS_PER_REALTIME_SECOND as u16;
 
         let total_length = cycle_size * n_cycles;
 

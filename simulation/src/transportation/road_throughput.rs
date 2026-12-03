@@ -71,10 +71,10 @@ impl RoadThroughput {
         *count = count.saturating_add(1);
     }
 
-    /// Entries in the last ten game minutes, in car, truck, bus and pedestrian order.
+    /// Entries in the last ten game minutes, in car, truck, bus/tram and pedestrian order.
     pub fn recent(&self, road: RoadID, now: u64) -> [u32; 4] {
-        let [cars, trucks, buses, pedestrians, _] = self.recent_by_kind(road, now);
-        [cars, trucks, buses, pedestrians]
+        let [cars, trucks, buses, pedestrians, trams] = self.recent_by_kind(road, now);
+        [cars, trucks, buses.saturating_add(trams), pedestrians]
     }
 
     /// Entries in the last ten game minutes for one road user category.
@@ -148,6 +148,21 @@ mod tests {
     use common::saveload::{Bincode, Encoder};
     use geom::vec3;
     use prototypes::{GameTime, Tick, TICKS_PER_MINUTE};
+
+    #[test]
+    fn p8_tram_spine_public_throughput_counts_buses_and_trams_together() {
+        let ctx = TestCtx::new();
+        let map = ctx.g.map();
+        let road = RoadID::default();
+        let mut through = RoadThroughput::default();
+        through.begin_tick(&map, 1);
+        for kind in [RoadUserKind::Car, RoadUserKind::Bus, RoadUserKind::Tram, RoadUserKind::Pedestrian] {
+            through.record_entry(road, kind, 1);
+        }
+        assert_eq!(through.current_window(road), ([1, 0, 2, 1], 1));
+        assert_eq!(through.recent_count(road, RoadUserKind::Bus, 1), 1);
+        assert_eq!(through.recent_count(road, RoadUserKind::Tram, 1), 1);
+    }
 
     #[test]
     fn u5_throughput_keeps_exactly_ten_minutes_across_minute_boundaries() {

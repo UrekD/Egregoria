@@ -246,7 +246,7 @@ pub struct Map {
     // Derived from lanes and turns. Map deserialization starts with an empty cache.
     pub(super) driving_reachability: OnceLock<DrivingReachability>,
     pub(super) tram_road_count: usize,
-    pub(super) tram_routes: OnceLock<Result<super::tram_routes::TramRoutes, super::TramRouteError>>,
+    pub(super) tram_routes: OnceLock<super::tram_routes::TramRoutes>,
     pub(super) walking_routes: OnceLock<WalkingRoutes>,
     // Imported networks reserve usable lane length when rebuilding junction geometry.
     pub(super) import_lane_reserve: bool,

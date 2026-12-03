@@ -999,9 +999,22 @@ pub(super) fn validate_tram_network(
         }
         validate_tram_options(&road.pattern(map.lanes()))
             .map_err(|_| Rejection::InvalidRoadPattern)?;
-        for (lane, _) in road.lanes_iter().filter(|(_, kind)| kind.is_tram()) {
-            let path = &map.lanes()[lane].points;
+        let mut offset = 0.0;
+        for (lane, kind) in road.lanes_iter() {
+            let expected_offset = offset;
+            offset += kind.width();
+            if !kind.is_tram() {
+                continue;
+            }
+            let lane = &map.lanes()[lane];
+            let path = &lane.points;
+            spend_tram_work(work, path.len().saturating_add(road.interfaced_points().len()))?;
+            let mut canonical = lane.clone();
+            canonical.dist_from_bottom = expected_offset;
+            canonical.gen_pos(road);
             if path.len() < 2
+                || lane.dist_from_bottom != expected_offset
+                || !path.iter().eq(canonical.points.iter())
                 || path.length() < TRAM_BODY_LENGTH + TRAM_CLEAR_MARGIN
                 || path.segments().any(|segment| {
                     let delta = segment.dst - segment.src;

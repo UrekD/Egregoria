@@ -703,7 +703,57 @@ mod tram_map_load_tests {
     use crate::map::{LaneDirection, LaneKind, LanePatternBuilder, RoadSegmentKind};
     use crate::Simulation;
     use common::saveload::{Bincode, Encoder};
-    use geom::vec3;
+    use geom::{vec3, PolyLine3, Vec3};
+
+    #[test]
+    fn p8_tram_spine_load_preserves_valid_auto_signals() {
+        use crate::map::LightPolicy;
+
+        crate::tests::init_test_simulation();
+        let sim = Simulation::new_authored_flat(2, 66).unwrap();
+        let mut map = sim.map_mut();
+        let joint = map.add_intersection(vec3(250.0, 250.0, 10.0));
+        let track = LanePatternBuilder::tram(1).unwrap();
+        let ordinary = LanePatternBuilder::new().parking(false).build();
+        let ends = [
+            map.add_intersection(vec3(100.0, 250.0, 10.0)),
+            map.add_intersection(vec3(400.0, 250.0, 10.0)),
+            map.add_intersection(vec3(250.0, 400.0, 10.0)),
+        ];
+        let roads = [
+            map.connect(ends[0], joint, &track, RoadSegmentKind::Straight).unwrap(),
+            map.connect(joint, ends[1], &track, RoadSegmentKind::Straight).unwrap(),
+            map.connect(joint, ends[2], &ordinary, RoadSegmentKind::Straight).unwrap(),
+        ];
+        map.finalize_import(&[joint, ends[0], ends[1], ends[2]], &roads);
+        map.try_update_intersection(joint, |joint| joint.light_policy = LightPolicy::Auto).unwrap();
+        let bytes = Bincode::encode(&*map).unwrap();
+        let resumed = Bincode::decode::<Map>(&bytes).unwrap();
+        assert_eq!(resumed.intersections()[joint].light_policy, LightPolicy::Auto);
+        assert_eq!(Bincode::encode(&resumed).unwrap(), bytes);
+    }
+
+    #[test]
+    fn p8_tram_spine_load_rejects_off_deck_track() {
+        crate::tests::init_test_simulation();
+        let sim = Simulation::new_authored_flat(2, 66).unwrap();
+        let mut map = sim.map_mut();
+        let a = map.add_intersection(vec3(100.0, 100.0, 10.0));
+        let b = map.add_intersection(vec3(250.0, 100.0, 10.0));
+        let track = LanePatternBuilder::tram(0).unwrap();
+        let road = map.connect(a, b, &track, RoadSegmentKind::Straight).unwrap();
+        map.finalize_import(&[a, b], &[road]);
+        let valid = Bincode::encode(&*map).unwrap();
+        Bincode::decode::<Map>(&valid).unwrap();
+        let lanes: Vec<_> = map.roads()[road].lanes_iter()
+            .filter_map(|(id, kind)| kind.is_tram().then_some(id)).collect();
+        for id in lanes {
+            let displaced = map.lanes[id].points.iter().map(|point| *point - Vec3::Z * 40.0).collect();
+            map.lanes[id].points = PolyLine3::new(displaced);
+        }
+        let invalid = Bincode::encode(&*map).unwrap();
+        assert!(Bincode::decode::<Map>(&invalid).is_err());
+    }
 
     #[test]
     fn p8_tram_map_load_rejects_a_track_without_its_sidewalk() {

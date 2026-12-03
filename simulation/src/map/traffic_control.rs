@@ -334,12 +334,14 @@ pub(in crate::map) fn repair_tram_policy(junction: &mut Intersection, roads: &Ro
         return;
     }
     junction.turn_policy.roundabout = None;
-    if tram_requires_lights(junction, roads) {
+    if matches!(junction.light_policy, LightPolicy::NoLights | LightPolicy::StopSigns)
+        && tram_requires_lights(junction, roads)
+    {
         junction.light_policy = LightPolicy::Lights;
     }
 }
 
-/// Check either construction order against existing track lanes on the same deck.
+/// Check either construction order against existing track on the same deck.
 pub(in crate::map) fn check_rail_tram_path(
     map: &Map,
     deck: &PolyLine3,
@@ -370,28 +372,49 @@ pub(in crate::map) fn check_rail_tram_path(
     spatial
         .reserve_construction_query(bounds, work)
         .map_err(|_| Rejection::TransitWorkLimit)?;
-    for item in spatial.construction_candidates(bounds, ProjectFilter::ROAD) {
-        let ProjectKind::Road(id) = item else {
-            continue;
-        };
-        if Some(id) == excluded_road {
-            continue;
-        }
-        let road = map.get(id).ok_or(Rejection::MissingReference)?;
-        spend_tram_work(work, road.n_lanes() + 1)?;
-        for (lane, _) in road.lanes_iter().filter(|&(_, kind)| kind == other) {
-            let path = &map.get(lane).ok_or(Rejection::MissingReference)?.points;
-            spend_tram_work(work, deck.len().saturating_mul(path.len()))?;
-            let height_scale = clearance / 3.0;
-            let scale = |point: Vec3| point.xy().z(point.z * height_scale);
-            for a in deck.segments() {
-                let a = Segment3::new(scale(a.src), scale(a.dst));
-                for b in path.segments() {
-                    let b = Segment3::new(scale(b.src), scale(b.dst));
-                    if segments_close(a, b, clearance * clearance) {
-                        return Err(Rejection::RailTramConflict);
-                    }
+    let filter = if kind.is_tram() {
+        ProjectFilter::ROAD | ProjectFilter::INTER
+    } else {
+        ProjectFilter::ROAD
+    };
+    for item in spatial.construction_candidates(bounds, filter) {
+        match item {
+            ProjectKind::Road(id) if Some(id) != excluded_road => {
+                let road = map.get(id).ok_or(Rejection::MissingReference)?;
+                spend_tram_work(work, road.n_lanes() + 1)?;
+                for (lane, _) in road.lanes_iter().filter(|&(_, kind)| kind == other) {
+                    let path = &map.get(lane).ok_or(Rejection::MissingReference)?.points;
+                    check_track_paths(deck, path, clearance, work)?;
                 }
+            }
+            ProjectKind::Intersection(id) => {
+                let junction = map.get(id).ok_or(Rejection::MissingReference)?;
+                spend_tram_work(work, junction.turns().len() + 1)?;
+                for turn in junction.turns().filter(|turn| turn.kind == TurnKind::Rail) {
+                    check_track_paths(deck, &turn.points, clearance, work)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn check_track_paths(
+    a: &PolyLine3,
+    b: &PolyLine3,
+    clearance: f32,
+    work: &mut usize,
+) -> Result<(), Rejection> {
+    super::turn_policy::spend_tram_work(work, a.len().saturating_mul(b.len()))?;
+    let height_scale = clearance / 3.0;
+    let scale = |point: Vec3| point.xy().z(point.z * height_scale);
+    for a in a.segments() {
+        let a = Segment3::new(scale(a.src), scale(a.dst));
+        for b in b.segments() {
+            let b = Segment3::new(scale(b.src), scale(b.dst));
+            if segments_close(a, b, clearance * clearance) {
+                return Err(Rejection::RailTramConflict);
             }
         }
     }
@@ -456,6 +479,12 @@ pub(in crate::map) fn check_tram_surroundings(
             }
             ProjectKind::Intersection(id) => {
                 let junction = map.get(id).ok_or(Rejection::MissingReference)?;
+                spend_tram_work(work, junction.turns().len())?;
+                for turn in junction.turns().filter(|turn| turn.kind == TurnKind::Rail) {
+                    if sweep.intersects_path(&turn.points, LaneKind::Rail.width() * 0.5, 3.0, work)? {
+                        return Err(Rejection::RailTramConflict);
+                    }
+                }
                 if let Some(ring) = junction.roundabout_geometry() {
                     if sweep.intersects_island(ring.center, ring.island_radius(), work)? {
                         return Err(Rejection::TramClearance);

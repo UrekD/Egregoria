@@ -3799,15 +3799,22 @@ impl WorldCommand {
         };
         if !matches!(self, MapUpgradeRoad { change: RoadUpgrade::TramEdit(_), .. }) {
             let map = sim.map();
-            let unchanged_junction = match self {
+            let unchanged = match self {
+                MapUpgradeRoad { road, change: RoadUpgrade::Replace(pattern), .. } => map
+                    .get(*road)
+                    .is_some_and(|road| road.pattern(map.lanes()) == *pattern),
                 MapUpdateIntersectionPolicy { inter, turn, light } => map
                     .get(*inter)
                     .is_some_and(|joint| joint.turn_policy == *turn && joint.light_policy == *light),
                 MapSetJunctionRules { junction, rules, .. } => map.junction_rules(*junction) == Some(rules),
                 _ => false,
             };
-            if !unchanged_junction {
-                Self::guard_tram_frontier(sim, &map, affected, budget).map_err(|error| {
+            if !unchanged {
+                let removed_arms = match self {
+                    MapRemoveIntersection(id) => map.get(*id).into_iter(),
+                    _ => None.into_iter(),
+                }.flat_map(|joint| joint.roads.iter().copied().map(ProjectKind::Road));
+                Self::guard_tram_frontier(sim, &map, affected.into_iter().chain(removed_arms), budget).map_err(|error| {
                     if !matches!(error, Rejection::TramClearance) {
                         return error;
                     }

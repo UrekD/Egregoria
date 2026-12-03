@@ -1021,7 +1021,7 @@ pub(super) fn spawn_on_route(
         let half = kind.body_length() * 0.5;
         if !trans.pos.is_close(position, 0.25)
             || trans.dir.dot(direction) <= 0.0
-            || offset < half
+            || offset < half + super::tram_grant::CLEAR_MARGIN
             || offset + half > lane.points.length()
         {
             return None;

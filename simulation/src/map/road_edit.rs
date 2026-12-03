@@ -1968,7 +1968,8 @@ fn verify_tram_service_routes(
         return Ok(());
     }
     let transit = sim.read::<crate::map_dynamic::Transit>();
-    let before = map.tram_routes().map_err(|_| Rejection::TransitWorkLimit)?;
+    let before = map.tram_routes_for_work(budget.road_work_remaining())
+        .map_err(|_| Rejection::TransitWorkLimit)?;
     let after = TramRoutes::projected(map, removed, budget)?;
     let check = |graph: &TramRoutes, a, b, work: &mut usize| {
         match graph.path(map, a, b, work) {

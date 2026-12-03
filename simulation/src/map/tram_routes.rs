@@ -32,6 +32,7 @@ pub(crate) struct TramRoutes {
     edges: BTreeMap<LaneID, Vec<LaneID>>,
     components: BTreeMap<LaneID, usize>,
     cycles: Vec<bool>,
+    build_work: usize,
 }
 
 impl TramRoutes {
@@ -40,6 +41,7 @@ impl TramRoutes {
         removed: &[LaneID],
         work: &mut usize,
     ) -> Result<Self, TramRouteError> {
+        let initial_work = *work;
         Self::charge(work, map.lanes().len().saturating_add(removed.len()))?;
         let removed: std::collections::BTreeSet<_> = removed.iter().copied().collect();
         let mut edges = BTreeMap::new();
@@ -90,6 +92,7 @@ impl TramRoutes {
             edges,
             components,
             cycles,
+            build_work: initial_work - *work,
         })
     }
 
@@ -221,23 +224,20 @@ impl Map {
         &self,
         work: &mut usize,
     ) -> Result<&TramRoutes, TramRouteError> {
-        if self.tram_routes.get().is_none() {
-            // A short command allowance must leave later retries able to
-            // build the index. Cache only the completed graph from this path.
-            let graph = TramRoutes::build(self, &[], work)?;
-            let _ = self.tram_routes.set(Ok(graph));
+        if let Some(graph) = self.tram_routes.get() {
+            TramRoutes::charge(work, graph.build_work)?;
+            return Ok(graph);
         }
-        self.tram_routes.get().unwrap().as_ref().map_err(|error| *error)
+        // A failed build leaves later requests free to try with more work.
+        // Racing builds pay the same work and publish identical graphs.
+        let graph = TramRoutes::build(self, &[], work)?;
+        Ok(self.tram_routes.get_or_init(|| graph))
     }
 
+    #[cfg(test)]
     pub(crate) fn tram_routes(&self) -> Result<&TramRoutes, TramRouteError> {
-        self.tram_routes
-            .get_or_init(|| {
-                let mut work = super::MAX_WATER_BATCH_WORK;
-                TramRoutes::build(self, &[], &mut work)
-            })
-            .as_ref()
-            .map_err(|error| *error)
+        let mut work = super::MAX_WATER_BATCH_WORK;
+        self.tram_routes_for_work(&mut work)
     }
 }
 
@@ -250,6 +250,36 @@ mod tests {
     };
     use crate::Simulation;
     use geom::vec3;
+
+    #[test]
+    fn p8_tram_spine_route_index_charges_cache_hits_and_reload_equally() {
+        use common::saveload::{Bincode, Encoder};
+
+        crate::tests::init_test_simulation();
+        let sim = Simulation::new_authored_flat(2, 55).unwrap();
+        let pattern = LanePatternBuilder::tram(1).unwrap();
+        let mut map = sim.map_mut();
+        let a = map.add_intersection(vec3(100.0, 100.0, 10.0));
+        let b = map.add_intersection(vec3(250.0, 100.0, 10.0));
+        let road = map.connect(a, b, &pattern, crate::map::RoadSegmentKind::Straight).unwrap();
+        map.finalize_import(&[a, b], &[road]);
+        let saved = Bincode::encode(&*map).unwrap();
+        let resumed: Map = Bincode::decode(&saved).unwrap();
+
+        let mut cold = 1_000;
+        map.tram_routes_for_work(&mut cold).unwrap();
+        let index_cost = 1_000 - cold;
+        assert!(index_cost > 0);
+
+        for copy in [&*map, &resumed] {
+            let mut short = index_cost - 1;
+            assert!(matches!(copy.tram_routes_for_work(&mut short), Err(TramRouteError::Budget)));
+            let mut exact = index_cost;
+            copy.tram_routes_for_work(&mut exact).unwrap();
+            assert_eq!(exact, 0);
+            assert_eq!(Bincode::encode(copy).unwrap(), saved);
+        }
+    }
 
     #[test]
     fn p8_tram_map_routes_remain_independent_of_stock_index_and_projected_removal() {
