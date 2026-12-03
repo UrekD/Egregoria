@@ -709,6 +709,11 @@ fn command_label(command: &str) -> &'static str {
         "UpdateZone" => "Resize building zone",
         "SetGameTime" => "Set game clock",
         "ZonePaint" => "Paint zoning",
+        "DistrictCreate" => "Create district",
+        "DistrictPaint" => "Change district area",
+        "DistrictSetPolicy" => "Edit district taxes",
+        "DistrictEdit" => "Edit district",
+        "DistrictRemove" => "Remove district",
         "SetTaxRate" => "Set tax rate",
         "TransitAddStop" => "Add bus stop",
         "TransitAddRailPlatform" => "Add rail platform",
@@ -803,6 +808,11 @@ pub(crate) fn command_message(command: &str, reason: Rejection) -> std::borrow::
         (_, InvalidJunctionRules(_)) => "Choose an existing approach or directed vehicle turn",
         (_, InvalidBatchIndex) => "Invalid connection group",
         (_, InvalidBuilding) => "Building cannot be placed here",
+        ("DistrictPaint", InvalidZone) => {
+            let side = (simulation::map::ZoneGrid::MAX_PAINT_SIDE
+                / simulation::map::districts::DISTRICT_CELL_M) as u32;
+            return format!("Choose a district rectangle up to {side} cells per side").into();
+        }
         (_, InvalidZone) => "Zoning area is outside the map or too large",
         (_, UnsupportedDensity { .. }) => "Mixed Use requires Medium or High density",
         (_, MixedUseUnavailable) => "Mixed Use is unavailable in this city",
@@ -813,20 +823,24 @@ pub(crate) fn command_message(command: &str, reason: Rejection) -> std::borrow::
         (_, InvalidTrain) => "Train cannot be placed here",
         (_, CostOverflow) => "Construction cost is too large",
         (_, InsufficientFunds) => "Not enough money",
-        (
-            _,
-            MutationFailed
-            | UnknownDistrict
-            | DistrictRemoving
-            | BadDistrictName
-            | BadDistrictColor
-            | DistrictPolicyOutOfRange
-            | PolicyNotActive
-            | DistrictIdExhausted
-            | DistrictWorkLimit
-            | DistrictCellUnowned(_)
-            | DistrictOutOfMap(_),
-        ) => "The map change could not be applied",
+        (_, MutationFailed) => "The map change could not be applied",
+        (_, UnknownDistrict) => "The selected district no longer exists",
+        (_, DistrictRemoving) => "The selected district is being removed",
+        (_, BadDistrictName) => "Use up to 32 characters and 64 bytes with no control characters",
+        (_, BadDistrictColor) => "Choose a color from the district palette",
+        (_, DistrictPolicyOutOfRange) => {
+            let limit = f32::from(simulation::map::districts::MAX_TAX_DELTA) / 10.0;
+            return format!("District tax adjustments can range from -{limit} to +{limit} percentage points").into();
+        }
+        (_, PolicyNotActive) => "This district policy is unavailable",
+        (_, DistrictIdExhausted) => "All district IDs have been used",
+        (_, DistrictWorkLimit) => "The district edit exceeds the work limit. Try a smaller area.",
+        (_, DistrictCellUnowned((x, y))) => {
+            return format!("District cell ({x}, {y}) is on land the city does not own").into();
+        }
+        (_, DistrictOutOfMap((x, y))) => {
+            return format!("District cell ({x}, {y}) extends outside the map").into();
+        }
         (_, TransitNotImplemented) => "Transit editing is unavailable",
         (_, UnexpectedInit) => "Init is available only when creating a world",
         (_, InvalidInitOptions) => "Invalid world options",

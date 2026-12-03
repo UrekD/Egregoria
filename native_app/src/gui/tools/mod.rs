@@ -1,5 +1,6 @@
 pub mod addtrain;
 pub mod bulldozer;
+pub(crate) mod district;
 pub(crate) mod footpath;
 pub mod inspected_aura;
 pub mod lotbrush;
@@ -80,6 +81,12 @@ pub(crate) fn close_tool(uiw: &UiWorld) {
         Tool::SpecialBuilding => uiw.write::<SpecialBuildingResource>().opt = None,
         Tool::Terraforming => uiw.write::<TerraformingResource>().cancel_gesture(),
         Tool::Zoning => uiw.write::<ZoningState>().cancel_gesture(),
+        Tool::District => uiw
+            .write::<crate::gui::GuiState>()
+            .windows
+            .districts
+            .tool
+            .cancel(),
         Tool::ParkingGarage => uiw.write::<parkinglot::ParkingGarageTool>().clear(),
         Tool::Footpath => {
             uiw.write::<footpath::FootpathTool>().cancel();
@@ -105,6 +112,7 @@ pub enum ToolCategory {
     Transport,
     Bulldoze,
     Landscaping,
+    Districts,
 }
 
 /// One tool of a toolbar category: the tool it runs and, for buildings, the shelf it filters.
@@ -126,10 +134,11 @@ pub enum ToolMode {
     ParkingGarage,
     Bulldoze,
     Landscaping,
+    District,
 }
 
 impl ToolCategory {
-    pub const ALL: [ToolCategory; 9] = [
+    pub const ALL: [ToolCategory; 10] = [
         ToolCategory::Roads,
         ToolCategory::Intersections,
         ToolCategory::Zoning,
@@ -139,7 +148,12 @@ impl ToolCategory {
         ToolCategory::Transport,
         ToolCategory::Bulldoze,
         ToolCategory::Landscaping,
+        ToolCategory::Districts,
     ];
+
+    pub(crate) fn available(self) -> bool {
+        self != Self::Districts || district::available()
+    }
 
     /// Modes in shelf order; the first is selected until another one is used.
     pub fn modes(self) -> &'static [ToolMode] {
@@ -164,6 +178,7 @@ impl ToolCategory {
             ],
             ToolCategory::Bulldoze => &[ToolMode::Bulldoze],
             ToolCategory::Landscaping => &[ToolMode::Landscaping],
+            ToolCategory::Districts => &[ToolMode::District],
         }
     }
 
@@ -178,6 +193,7 @@ impl ToolCategory {
             ToolCategory::Transport => "Public transport",
             ToolCategory::Bulldoze => "Bulldozer",
             ToolCategory::Landscaping => "Landscaping",
+            ToolCategory::Districts => "Districts",
         }
     }
 
@@ -193,6 +209,7 @@ impl ToolCategory {
             ToolCategory::Transport => "transport",
             ToolCategory::Bulldoze => "bulldoze",
             ToolCategory::Landscaping => "landscaping",
+            ToolCategory::Districts => "districts",
         }
     }
 
@@ -227,6 +244,7 @@ impl ToolMode {
             }
             ToolMode::Bulldoze => ToolCategory::Bulldoze,
             ToolMode::Landscaping => ToolCategory::Landscaping,
+            ToolMode::District => ToolCategory::Districts,
         }
     }
 
@@ -246,6 +264,7 @@ impl ToolMode {
             ToolMode::ParkingGarage => Tool::ParkingGarage,
             ToolMode::Bulldoze => Tool::Bulldozer,
             ToolMode::Landscaping => Tool::Terraforming,
+            ToolMode::District => Tool::District,
         }
     }
 
@@ -280,6 +299,7 @@ impl ToolMode {
             Tool::ParkingGarage => ToolMode::ParkingGarage,
             Tool::Bulldozer => ToolMode::Bulldoze,
             Tool::Terraforming => ToolMode::Landscaping,
+            Tool::District => ToolMode::District,
         })
     }
 
@@ -512,7 +532,21 @@ mod toolbar1_tests {
     use super::*;
     use common::saveload::Encoder;
 
-    const TOOLS: [Tool; 16] = [
+    #[test]
+    fn p10_7a_registers_district_tool_path() {
+        assert!(ToolSelection::parse("districts").is_some());
+    }
+
+    #[test]
+    fn p10_7a_registers_district_window_name() {
+        let mut gui = crate::gui::GuiState::default();
+        assert!(gui
+            .windows
+            .window_states()
+            .any(|(name, _)| name == "Districts"));
+    }
+
+    const TOOLS: [Tool; 17] = [
         Tool::Hand,
         Tool::RoadbuildStraight,
         Tool::RoadbuildCurved,
@@ -529,6 +563,7 @@ mod toolbar1_tests {
         Tool::Footpath,
         Tool::LocalOneWay,
         Tool::ParkingLot,
+        Tool::District,
     ];
     const TABS: [BuildingTab; 3] = [
         BuildingTab::Utilities,

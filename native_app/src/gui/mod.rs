@@ -65,6 +65,7 @@ pub fn run_ui_systems(sim: &Simulation, uiworld: &UiWorld) {
     addtrain::addtrain(sim, uiworld);
     zoneedit::zoneedit(sim, uiworld);
     zoning::zoning(sim, uiworld);
+    district::update(sim, uiworld);
     terraforming::terraforming(sim, uiworld);
 
     // run last so other systems can have the chance to cancel select
@@ -181,6 +182,7 @@ pub enum Tool {
     Footpath,
     LocalOneWay,
     ParkingLot,
+    District,
 }
 
 impl Tool {

@@ -138,6 +138,12 @@ fn tool_properties(uiw: &UiWorld, sim: &Simulation, yakui_width: f32) -> bool {
             transport_properties(uiw, sim, tool);
         }
         Tool::Zoning => crate::gui::zoning::properties(uiw, yakui_width),
+        Tool::District => {
+            if !crate::gui::district::available() {
+                return false;
+            }
+            crate::gui::district::properties(uiw, sim);
+        }
         Tool::RoadbuildStraight
         | Tool::RoadbuildCurved
         | Tool::LocalOneWay
@@ -281,6 +287,9 @@ fn remember_current_mode(uiw: &UiWorld) {
 
 /// Switch to a mode, resetting the shelf state that belongs to the previous one.
 pub(crate) fn select_mode(uiw: &UiWorld, mode: ToolMode) {
+    if !mode.category().available() {
+        return;
+    }
     // Straight and curved roads share the chained start point.
     let tool = *uiw.read::<Tool>();
     if tool != mode.tool()
@@ -299,6 +308,9 @@ pub(crate) fn select_mode(uiw: &UiWorld, mode: ToolMode) {
     }
     if matches!(mode, ToolMode::BusStop | ToolMode::BusLine) {
         uiw.write::<TransitTools>().reset();
+    }
+    if mode == ToolMode::District && tool != Tool::District {
+        uiw.write::<GuiState>().windows.districts.tool.activate();
     }
     *uiw.write::<Tool>() = mode.tool();
     uiw.write::<ToolbarMemory>().remember(mode);
@@ -360,6 +372,7 @@ fn category_icon(category: ToolCategory) -> (Option<&'static str>, &'static str)
         ToolCategory::Transport => (Some("toolbar_train"), "bus"),
         ToolCategory::Bulldoze => (Some("toolbar_bulldozer"), "trash"),
         ToolCategory::Landscaping => (Some("toolbar_terraform"), "mountain"),
+        ToolCategory::Districts => (None, "map"),
     }
 }
 
@@ -392,7 +405,10 @@ fn category_tooltip(uiw: &UiWorld, category: ToolCategory) -> String {
 
 fn categories_list(uiworld: &UiWorld, toolbox: ToolboxSnapshot) {
     let current = current_mode(uiworld).map(ToolMode::category);
-    for category in ToolCategory::ALL {
+    for category in ToolCategory::ALL
+        .into_iter()
+        .filter(|category| category.available())
+    {
         column(|| {
             let active = current == Some(category);
             let label = category_tooltip(uiworld, category);
@@ -737,7 +753,10 @@ mod toolbar1_tests {
                 let (tiles, shelf) = layout(&uiw, &sim, viewport.size());
                 assert_eq!(
                     tiles.len(),
-                    ToolCategory::ALL.len(),
+                    ToolCategory::ALL
+                        .iter()
+                        .filter(|category| category.available())
+                        .count(),
                     "{w}x{h} {selection:?}"
                 );
                 for pair in tiles.windows(2) {

@@ -1,6 +1,7 @@
 mod advisor;
 pub mod budget;
 pub mod citystats;
+mod districts;
 pub mod economy;
 pub mod load;
 mod progression;
@@ -31,6 +32,7 @@ pub struct GUIWindows {
     transit_lines_open: bool,
     pub(crate) land_tiles_open: bool,
     pub progression_open: bool,
+    pub(crate) districts: districts::DistrictWindow,
     #[cfg(feature = "multiplayer")]
     network_open: bool,
 }
@@ -55,6 +57,10 @@ impl GUIWindows {
 
         if button_primary("Transit").show().clicked {
             self.transit_lines_open ^= true;
+        }
+
+        if crate::gui::district::available() && button_primary("Districts").show().clicked {
+            self.districts.open ^= true;
         }
 
         if button_primary("Settings").show().clicked {
@@ -89,6 +95,7 @@ impl GUIWindows {
         budget::budget(uiworld, sim, &mut self.budget_open);
         citystats::citystats(uiworld, sim, &mut self.citystats_open);
         transit_lines::transit_lines(uiworld, &mut self.transit_lines_open);
+        self.districts.render(uiworld, sim);
         progression::render(uiworld, sim, &mut self.progression_open);
         crate::gui::overlays::land_tiles::render(uiworld, sim, &mut self.land_tiles_open);
         settings::settings(uiworld, &mut self.settings_open);
@@ -162,6 +169,7 @@ impl GUIWindows {
             #[cfg(feature = "multiplayer")]
             ("Network", &mut self.network_open),
             ("Land Tiles", &mut self.land_tiles_open),
+            ("Districts", &mut self.districts.open),
         ]
         .into_iter()
     }

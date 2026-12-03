@@ -1648,6 +1648,12 @@ impl WorldCommand {
         }
     }
 
+    /// Whether district edits are admitted in the current live command protocol.
+    pub fn district_edits_available() -> bool {
+        // Removal has no wire shape constraints, so its wire check only sees staging.
+        Self::DistrictRemove { id: DistrictID(0) }.wire_error().is_none()
+    }
+
     // Enable these DTO variants in frames and replays with the protocol bump.
     pub(crate) fn is_staged_district_command(&self) -> bool {
         matches!(
