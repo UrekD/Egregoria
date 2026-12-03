@@ -233,6 +233,37 @@ fn p8_tram_spine_rail_turn_crossing_checks_both_import_orders() {
 }
 
 #[test]
+fn p8_tram_spine_grade_separation_clears_the_rail_turn() {
+    use crate::map::RoadSegmentKind;
+
+    init_test_simulation();
+    for tram_first in [false, true] {
+        let sim = Simulation::new_authored_flat(2, 55).unwrap();
+        let mut map = sim.map_mut();
+        let points = [
+            vec2(256.0, 256.0).z(10.0), vec2(256.0, 136.0).z(10.0),
+            vec2(256.0, 376.0).z(10.0), vec2(376.0, 376.0).z(10.0),
+            vec2(136.0, 256.0).z(20.0), vec2(376.0, 256.0).z(20.0),
+        ];
+        let joints = points.map(|position| map.add_intersection(position));
+        let rail = LanePatternBuilder::new().rail(true).build();
+        let track = tram_pattern(0);
+        let mut links = [(0, 1, &rail), (0, 2, &rail), (0, 3, &rail), (4, 5, &track)];
+        if tram_first {
+            links.reverse();
+        }
+        let roads = links.map(|(from, to, pattern)| {
+            map.connect(joints[from], joints[to], pattern, RoadSegmentKind::Straight).unwrap()
+        });
+        map.finalize_import(&joints, &roads);
+        assert!(map.intersections()[joints[0]].turns().any(|turn| turn.kind == TurnKind::Rail));
+        let bytes = Bincode::encode(&*map).unwrap();
+        let decoded: crate::map::Map = Bincode::decode(&bytes).unwrap();
+        assert_eq!(Bincode::encode(&decoded).unwrap(), bytes);
+    }
+}
+
+#[test]
 fn p8_tram_map_stock_tape_hashes() {
     init_test_simulation();
     let mut sim = Simulation::new_authored_flat(2, 6042).unwrap();

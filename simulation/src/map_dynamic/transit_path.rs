@@ -478,11 +478,7 @@ impl<'a> TransitPaths<'a> {
                 continue;
             }
             let rail_line = rail.and_then(|rail| rail.lines.get(&id).map(|line| (rail, line)));
-            let mode = tram.map_or(ServiceMode::Bus, |tram| {
-                line.stops
-                    .first()
-                    .map_or(ServiceMode::Bus, |&stop| tram.road_stop_mode(stop))
-            });
+            let mode = transit.line_mode_with_overlays(tram, rail, id).road().unwrap_or(ServiceMode::Bus);
             let headway = if let Some((rail, config)) = rail_line {
                 if rail.topology_dirty || line.target_vehicles == 0 || config.is_retiring() {
                     continue;

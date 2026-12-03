@@ -6,8 +6,6 @@ use ordered_float::OrderedFloat;
 use crate::map::{LaneID, Map, TramRouteError, TurnKind};
 use crate::world_command::{PrepareBudget, Rejection};
 
-pub(crate) const MAX_TRAM_LANES: usize = 8_192;
-pub(crate) const MAX_TRAM_TURNS: usize = 32_768;
 pub(crate) const MAX_TRAM_EXPANSIONS: usize = 50_000;
 
 pub(crate) fn tram_successors(map: &Map, lane: LaneID) -> impl Iterator<Item = LaneID> + '_ {
@@ -50,17 +48,11 @@ impl TramRoutes {
             if !record.kind.is_tram() || removed.contains(&lane) {
                 continue;
             }
-            if edges.len() == MAX_TRAM_LANES {
-                return Err(TramRouteError::Budget);
-            }
             if let Some(junction) = map.get(record.dst) {
                 Self::charge(work, junction.turns().count())?;
             }
             let mut successors = Vec::new();
             for next in tram_successors(map, lane).filter(|next| !removed.contains(next)) {
-                if turn_count == MAX_TRAM_TURNS {
-                    return Err(TramRouteError::Budget);
-                }
                 successors.push(next);
                 turn_count += 1;
             }

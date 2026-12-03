@@ -94,13 +94,20 @@ impl TramTransit {
 
 impl Transit {
     pub fn line_mode(&self, tram: &TramTransit, rail: &RailTransit, line: LineID) -> LineMode {
-        if rail.lines.contains_key(&line) {
+        self.line_mode_with_overlays(Some(tram), Some(rail), line)
+    }
+
+    pub(crate) fn line_mode_with_overlays(
+        &self, tram: Option<&TramTransit>, rail: Option<&RailTransit>, line: LineID,
+    ) -> LineMode {
+        if rail.is_some_and(|rail| rail.lines.contains_key(&line)) {
             LineMode::Rail
-        } else if !tram.stops.is_empty()
-            && self
+        } else if tram.is_some_and(|tram| {
+            !tram.stops.is_empty() && self
                 .lines
                 .get(line)
                 .is_some_and(|line| line.stops.iter().any(|stop| tram.stops.contains(stop)))
+        })
         {
             LineMode::Tram
         } else {

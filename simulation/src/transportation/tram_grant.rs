@@ -46,6 +46,8 @@ pub struct Claim {
     pub since: u64,
     pub(crate) half_length: f32,
     stopped_since: Option<u64>,
+    // Keep the approved approach extent across a save while the tram is moving.
+    active_start: Option<f32>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -251,6 +253,7 @@ impl TramGrants {
                 since: tick,
                 half_length,
                 stopped_since: None,
+                active_start: None,
             },
         );
     }
@@ -260,6 +263,9 @@ impl TramGrants {
             id != claim.tram
                 || claim.junction != claim.turn.parent
                 || claim.since > now
+                || claim.active_start.is_some_and(|start| {
+                    claim.state != ClaimState::Active || !start.is_finite() || start > 0.0
+                })
                 || claim
                     .stopped_since
                     .is_some_and(|tick| tick < claim.since || tick > now)
@@ -267,11 +273,17 @@ impl TramGrants {
                     let current = vehicle.it.get_travers().map(|step| step.kind);
                     let on_approach = current == Some(TraverseKind::Lane(claim.turn.src))
                         && approaching_turn(&vehicle.it) == Some(claim.turn);
+                    let inside_approach = claim.active_start.is_none_or(|start| {
+                        map.get(claim.turn.src).is_some_and(|lane| {
+                            distance_on_path(&lane.points, vehicle.trans.pos) + 0.05
+                                >= lane.points.length() + start
+                        })
+                    });
                     matches!(vehicle.vehicle.kind, VehicleKind::Tram)
                         && tram_half_length(grid, vehicle) == Some(claim.half_length)
                         && match claim.state {
                             ClaimState::Active => {
-                                on_approach
+                                (on_approach && inside_approach)
                                     || current == Some(TraverseKind::Turn(claim.turn))
                                     || current == Some(TraverseKind::Lane(claim.turn.dst))
                             }
@@ -360,17 +372,22 @@ pub(crate) struct Sweep {
 
 impl Sweep {
     fn for_claim(map: &Map, claim: &Claim) -> Self {
-        Self::new(map, claim.turn, claim.half_length * 2.0).unwrap_or_else(Self::unavailable)
+        Self::with_start(map, claim.turn, claim.half_length * 2.0, claim.active_start)
+            .unwrap_or_else(Self::unavailable)
     }
 
     pub(crate) fn new(map: &Map, id: TurnID, length: f32) -> Option<Self> {
+        Self::with_start(map, id, length, None)
+    }
+
+    fn with_start(map: &Map, id: TurnID, length: f32, active_start: Option<f32>) -> Option<Self> {
         if !map.get(id.parent)?.tram_conflicts_ready() {
             return None;
         }
         let path = TurnPath::new(map, id)?;
         let half = length * 0.5;
         let approach = map.get(id.src)?;
-        let (samples, progress) = tram_sweep_samples(approach, path.turn_length(), length).ok()?;
+        let (samples, progress) = tram_sweep_samples(approach, path.turn_length(), length, active_start).ok()?;
         let mut poses = Vec::with_capacity(samples);
         for progress in progress {
             let sections = path.body(progress, half).sections(Vec2::ZERO)?;
@@ -644,6 +661,10 @@ pub(crate) fn tram_half_length(grid: &TransportGrid, tram: &VehicleEnt) -> Optio
     matches!(state.radius, 8.0 | 11.0).then_some(state.radius)
 }
 
+fn tram_request_rank(eta: u64, id: VehicleID) -> (u64, u64) {
+    (eta, id.data().as_ffi())
+}
+
 pub(crate) fn tram_grant_update(world: &mut World, resources: &mut Resources) {
     let grid = resources.read::<TransportGrid>();
     if grid.max_radius() <= super::tram_footprint::BUS_RADIUS {
@@ -710,7 +731,7 @@ pub(crate) fn tram_grant_update(world: &mut World, resources: &mut Resources) {
         }
     }
 
-    requests.sort_unstable_by_key(|&(eta, id, ..)| (eta, id.data().as_ffi()));
+    requests.sort_unstable_by_key(|&(eta, id, ..)| tram_request_rank(eta, id));
     for (_, id, turn, half_length) in requests {
         let tram = &world.vehicles[id];
         if !grants.sweep_cache.entries.contains_key(&id) {
@@ -736,6 +757,7 @@ pub(crate) fn tram_grant_update(world: &mut World, resources: &mut Resources) {
                     state: ClaimState::Pending,
                     since: tick,
                     stopped_since: None,
+                    active_start: None,
                 },
             );
             grants.sweep_cache.insert(id, ClaimState::Pending, sweep);
@@ -752,20 +774,31 @@ pub(crate) fn tram_grant_update(world: &mut World, resources: &mut Resources) {
             TrafficBehavior::RED | TrafficBehavior::ORANGE => false,
         };
         let age = tick - claim.since;
-        let clear = signal_allows
-            && !sweep.occupied(&grid, tram.collider)
-            && super::junction_admission::tram_receiving_room(
-                world,
-                &map,
-                &grid,
-                id,
-                turn,
-                half_length,
-            );
-        if signal_allows && clear {
+        let receiving = signal_allows
+            && super::junction_admission::tram_receiving_room(world, &map, &grid, id, turn, half_length);
+        let full_clear = receiving && !sweep.occupied(&grid, tram.collider);
+        let trimmed = if receiving && !full_clear {
+            // A tram following behind may already occupy the upstream part
+            // of the pending sweep. It cannot reach the first tram's future
+            // sweep while this claim holds.
+            let approach = &map.lanes()[turn.src].points;
+            let start = (distance_on_path(approach, tram.trans.pos) - approach.length()).min(0.0);
+            Sweep::with_start(&map, turn, half_length * 2.0, Some(start))
+                .filter(|sweep| !sweep.occupied(&grid, tram.collider))
+                .map(|sweep| (start, sweep))
+        } else {
+            None
+        };
+        if full_clear || trimmed.is_some() {
             claim.state = ClaimState::Active;
             claim.since = tick;
-            grants.sweep_cache.entries.get_mut(&id).unwrap().1 = ClaimState::Active;
+            if let Some((start, sweep)) = trimmed {
+                claim.active_start = Some(start);
+                grants.sweep_cache.remove(id);
+                grants.sweep_cache.insert(id, ClaimState::Active, sweep);
+            } else {
+                grants.sweep_cache.entries.get_mut(&id).unwrap().1 = ClaimState::Active;
+            }
         } else if age >= PENDING_MAX_TICKS {
             claim.state = ClaimState::Cooldown;
             claim.since = tick;
@@ -865,7 +898,12 @@ mod tests {
     }
 
     fn crossing(lights: bool) -> (Simulation, TurnID) {
-        let sim = flat();
+        crossing_with_seed(lights, 6042)
+    }
+
+    fn crossing_with_seed(lights: bool, seed: u64) -> (Simulation, TurnID) {
+        crate::tests::init_test_simulation();
+        let sim = Simulation::new_authored_flat(2, seed).unwrap();
         let turn = {
             let mut map = sim.map_mut();
             let add = |map: &mut Map, x, y| {
@@ -1264,13 +1302,19 @@ mod tests {
     #[test]
     fn p8_tram_spine_motion_sustained_freight_with_lights_and_merge() {
         const TICKS: u64 = 20_000;
-        for (lights, configured, freight_only) in [
+        let layouts = [
             (true, false, true),
             (true, false, false),
             (false, false, false),
             (false, true, false),
-        ] {
-            let (mut sim, track) = crossing(lights);
+        ];
+        let cases = [8.0, 11.0].into_iter().flat_map(|half| {
+            [6042, 6043].into_iter().flat_map(move |seed| {
+                layouts.into_iter().map(move |layout| (half, seed, layout))
+            })
+        });
+        for (half, seed, (lights, configured, freight_only)) in cases {
+            let (mut sim, track) = crossing_with_seed(lights, seed);
             if configured {
                 use crate::map::{ApproachRole, JunctionRules};
                 let mut map = sim.map_mut();
@@ -1288,7 +1332,6 @@ mod tests {
                     .unwrap(),
                 );
             }
-            let half = VehicleKind::Tram.body_length() * 0.5;
             let (sweep, movements, crossing) = {
                 let map = sim.map();
                 let sweep = Sweep::new(&map, track, 2.0 * half).unwrap();
@@ -1452,7 +1495,7 @@ mod tests {
                     }
                 }
             }
-            eprintln!("lights={lights} configured={configured}, freight_only={freight_only} exits={exits:?} walker_exits={walker_exits} longest_pending={longest_pending}");
+            eprintln!("body={} seed={seed} lights={lights} configured={configured}, freight_only={freight_only} exits={exits:?} walker_exits={walker_exits} longest_pending={longest_pending}", half * 2.0);
             assert!(longest_pending <= PENDING_DRAIN_TICKS, "pending for {longest_pending} ticks");
             if crossing.is_some() {
                 assert!(walker_exits >= TICKS / (2 * PENDING_DRAIN_TICKS));
@@ -1467,15 +1510,84 @@ mod tests {
     }
 
     #[test]
+    fn p8_tram_spine_two_trams_contend_and_clear_without_overlapping() {
+        use common::saveload::SnapshotRevision;
+        use slotmapd::KeyData;
+
+        let reused = VehicleID::from(KeyData::from_ffi((3 << 32) | 1));
+        let fresh = VehicleID::from(KeyData::from_ffi((1 << 32) | 2));
+        assert!(tram_request_rank(0, fresh) < tram_request_rank(0, reused));
+        for (half, seed) in [(8.0, 6042), (11.0, 6043)] {
+            let (mut sim, turn) = crossing_with_seed(false, seed);
+            let lead = place_tram(&mut sim, turn, 12.0, half);
+            let following = place_tram(&mut sim, turn, half + 24.0, half);
+            let mut running = schedule();
+            let mut activated = BTreeSet::new();
+            let mut reopened = false;
+            for _ in 0..(2 * PENDING_MAX_TICKS) {
+                sim.tick(&mut running, &[]);
+                let tram = sim.read::<TramTransit>();
+                let active: Vec<_> = [lead, following].into_iter().filter(|&id| {
+                    tram.grants.claim(id).is_some_and(|claim| claim.state == ClaimState::Active)
+                }).collect();
+                assert!(active.len() <= 1);
+                for id in active {
+                    activated.insert(id);
+                    let map = sim.map();
+                    let grid = sim.read::<TransportGrid>();
+                    let other = if id == lead { following } else { lead };
+                    let other = &sim.world.vehicles[other];
+                    let handle = other.collider.unwrap().0;
+                    let (_, state) = grid.get(handle).unwrap();
+                    let sweep = Sweep::for_claim(&map, &tram.grants.claim(id).unwrap());
+                    assert!(!sweep.overlaps(other.trans.pos, grid.body(handle, state)));
+                    if !reopened && tram.grants.claim(id).unwrap().active_start.is_some() {
+                        let snapshot = sim.encode_slot(SnapshotRevision::new(1)).unwrap().into_snapshot_bytes();
+                        let restored = TEST_TRAM_MOTION_LOAD.with(|flag| {
+                            flag.set(true);
+                            let restored = Simulation::load_compressed_snapshot(&snapshot, crate::MAX_SNAPSHOT_BYTES);
+                            flag.set(false);
+                            restored.unwrap()
+                        });
+                        assert_eq!(restored.hashes(), sim.hashes());
+                        reopened = true;
+                    }
+                }
+                if activated.len() == 2 && tram.grants.is_empty() {
+                    break;
+                }
+            }
+            assert_eq!(activated.len(), 2, "body length {}", 2.0 * half);
+            assert!(reopened, "the trimmed claim must round-trip");
+            assert!(sim.read::<TramTransit>().grants.is_empty());
+        }
+    }
+
+    #[test]
     fn p8_tram_spine_disjoint_reservations_stay_out_of_local_queries() {
+        use slotmapd::KeyData;
+
         let (sim, turn) = crossing(true);
         let map = sim.map();
-        let mut grants = TramGrants::default();
-        let owner = VehicleID::default();
-        grants.reserve_fixture(&map, owner, turn, 0);
         let center = map.intersections()[turn.parent].pos;
-        assert_eq!(grants.sweeps(&map).near(center, 1.0).count(), 1);
-        assert!(grants.sweeps(&map).near(center + Vec3::Y * 300.0, 1.0).next().is_none());
+        const CLAIMS: usize = 64;
+        let mut dispersed = SweepIndex::default();
+        let mut clustered = SweepIndex::default();
+        for i in 0..CLAIMS {
+            let owner = VehicleID::from(KeyData::from_ffi((1 << 32) | (i as u64 + 1)));
+            let sweep = || Sweep::new(&map, turn, 22.0).unwrap();
+            let mut distant = sweep();
+            let offset = Vec3::Y * (300.0 * i as f32);
+            distant.min += offset.xy();
+            distant.max += offset.xy();
+            for (position, _) in &mut distant.poses {
+                *position += offset;
+            }
+            dispersed.insert(owner, ClaimState::Active, distant);
+            clustered.insert(owner, ClaimState::Active, sweep());
+        }
+        assert_eq!(dispersed.near(center, 1.0).count(), 1);
+        assert_eq!(clustered.near(center, 1.0).count(), CLAIMS);
     }
 
     #[test]
@@ -1569,9 +1681,24 @@ mod tests {
             })
         };
         assert_eq!(load(&sim).unwrap().hashes(), sim.hashes());
+        let grants = sim.read::<TramTransit>().grants.clone();
         sim.write::<TramTransit>().grants.release_all(id);
         let error = load(&sim).err().expect("occupied turnout must have a claim");
         assert!(error.to_string().contains("junction reservations"), "{error}");
+
+        sim.write::<TramTransit>().grants = grants;
+        for _ in 0..PENDING_MAX_TICKS {
+            sim.tick(&mut running, &[]);
+            if sim.world.vehicles[id].it.get_travers().unwrap().kind == TraverseKind::Lane(turn.dst) {
+                break;
+            }
+        }
+        let vehicle = &sim.world.vehicles[id];
+        assert_eq!(vehicle.it.get_travers().unwrap().kind, TraverseKind::Lane(turn.dst));
+        assert!(!tail_clear(&sim.map(), turn, vehicle.trans.pos, VehicleKind::Tram.body_length()));
+        assert_eq!(load(&sim).unwrap().hashes(), sim.hashes());
+        sim.write::<TramTransit>().grants.release_all(id);
+        assert!(load(&sim).is_err(), "an exit lane with a tail in the turnout needs its claim");
     }
 
     #[test]

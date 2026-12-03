@@ -602,6 +602,146 @@ fn p8_tram_spine_blocked_platform_keeps_the_call_and_skipped_stop() {
 }
 
 #[test]
+fn p8_tram_spine_line_admission_matches_preview_warm_and_reloaded_worlds() {
+    use crate::transportation::tram_grant::with_tram_snapshot_fixture;
+    use crate::{SnapshotRevision, MAX_SNAPSHOT_BYTES};
+
+    let (mut sim, lanes) = service_loop();
+    let command = WorldCommand::TransitCreateLine {
+        stops: vec![
+            stop(&mut sim, lanes[0], 80.0, true).unwrap(),
+            stop(&mut sim, lanes[1], 80.0, true).unwrap(),
+        ],
+    };
+    let baseline = sim.hashes();
+    let snapshot = sim.encode_slot(SnapshotRevision::new(1)).unwrap().into_snapshot_bytes();
+    let reload = || with_tram_snapshot_fixture(|| Simulation::load_compressed_snapshot(&snapshot, MAX_SNAPSHOT_BYTES)).unwrap();
+    let mut remaining = crate::map::MAX_WATER_BATCH_WORK;
+    prepare_with_work(&sim, &command, &mut remaining).unwrap();
+    let charge = crate::map::MAX_WATER_BATCH_WORK - remaining;
+    for candidate in [&sim, &reload()] {
+        let mut short = charge - 1;
+        assert!(matches!(prepare_with_work(candidate, &command, &mut short), Err(Rejection::TransitWorkLimit)));
+        let mut exact = charge;
+        prepare_with_work(candidate, &command, &mut exact).unwrap();
+        assert_eq!(exact, 0);
+        assert_eq!(candidate.hashes(), baseline);
+    }
+}
+
+#[test]
+fn p8_tram_spine_occupied_teardown_releases_claims_and_reloads() {
+    use crate::map_dynamic::BuildingInfos;
+    use crate::souls::human::{spawn_human, HumanDecisionKind};
+    use crate::souls::residence::Residences;
+    use crate::transportation::tram_grant::{with_tram_snapshot_fixture, ClaimState};
+    use crate::world_command::{with_tram_commands_fixture, CommandOutcomes};
+    use crate::{SnapshotRevision, SoulID, MAX_SNAPSHOT_BYTES};
+
+    let (mut sim, lanes) = service_loop();
+    WorldCommand::MapMakeConnection {
+        from: MapProject::ground(vec3(100.0, 100.0, 10.0)),
+        to: MapProject::ground(vec3(450.0, 100.0, 10.0)),
+        inter: None,
+        pat: LanePatternBuilder::new().build(),
+    }.apply(&mut sim);
+    let lot = sim.map().lots().keys().next().unwrap();
+    WorldCommand::MapBuildHouse(lot).apply(&mut sim);
+    let home = *sim.read::<Residences>().by_building.keys().next().unwrap();
+    sim.write::<Residences>().by_building.get_mut(&home).unwrap().capacity = 4;
+    let line = service_line(&mut sim, lanes[0], lanes[1]);
+    service_dispatch(&mut sim);
+    let (vehicle, last, walk) = {
+        let transit = sim.read::<Transit>();
+        let last = transit.lines[line].stops[1];
+        (*transit.runs.keys().next().unwrap(), last, transit.stops[last].walk_pos)
+    };
+    let aboard = spawn_human(&mut sim, home).unwrap();
+    let waiter = spawn_human(&mut sim, home).unwrap();
+    sim.write::<BuildingInfos>().get_out(home, SoulID::Human(aboard));
+    sim.world.edit_human(aboard, |human| {
+        let dest = Destination::Outside(walk);
+        human.location = Location::Transit(vehicle);
+        human.router.set_test_route(dest, vec![RoutingStep::RideTransit { line, alight: last }]);
+        human.decision.kind = HumanDecisionKind::GoTo(dest);
+    });
+    let mut schedule = Simulation::schedule();
+    for _ in 0..3_000 {
+        sim.tick(&mut schedule, &[]);
+        if sim.read::<TramTransit>().grants.claim(vehicle).is_some_and(|claim| claim.state == ClaimState::Active) {
+            break;
+        }
+    }
+    assert!(sim.read::<TramTransit>().grants.claim(vehicle).is_some_and(|claim| claim.state == ClaimState::Active));
+    sim.write::<BuildingInfos>().get_out(home, SoulID::Human(waiter));
+    sim.world.edit_human(waiter, |human| {
+        let dest = Destination::Outside(walk);
+        human.location = Location::Outside;
+        human.trans.pos = walk;
+        human.router.set_test_route(dest, vec![RoutingStep::WaitAtStop { stop: last, line, since: Tick(0) }]);
+        human.decision.kind = HumanDecisionKind::GoTo(dest);
+    });
+    with_tram_commands_fixture(|| WorldCommand::TransitRemoveStop { stop: last }.apply(&mut sim));
+    assert!(sim.read::<CommandOutcomes>().rejections_for(0).is_empty());
+    assert!(sim.get(vehicle).is_none());
+    assert!(sim.read::<TramTransit>().grants.is_empty());
+    assert!(!sim.read::<TramTransit>().stops.contains(&last));
+    assert_ne!(sim.world.humans[aboard].location, Location::Transit(vehicle));
+    assert!(!sim.world.humans[waiter].router.references_stop(last));
+    let snapshot = sim.encode_slot(SnapshotRevision::new(1)).unwrap().into_snapshot_bytes();
+    let resumed = with_tram_snapshot_fixture(|| Simulation::load_compressed_snapshot(&snapshot, MAX_SNAPSHOT_BYTES)).unwrap();
+    assert_eq!(sim.hashes(), resumed.hashes());
+}
+
+#[test]
+fn p8_tram_spine_load_rejects_bad_berths_modes_runs_and_limits() {
+    use crate::transportation::tram_grant::with_tram_snapshot_fixture;
+    use crate::{SnapshotRevision, MAX_SNAPSHOT_BYTES};
+    use slotmapd::KeyData;
+
+    let (mut original, lanes) = service_loop();
+    WorldCommand::MapMakeConnection {
+        from: MapProject::ground(vec3(100.0, 100.0, 10.0)),
+        to: MapProject::ground(vec3(450.0, 100.0, 10.0)),
+        inter: None,
+        pat: LanePatternBuilder::new().build(),
+    }.apply(&mut original);
+    let driving = original.map().nearest_lane(vec3(200.0, 100.0, 10.0), LaneKind::Driving, None).unwrap();
+    let bus_stop = stop(&mut original, driving, 80.0, false).unwrap();
+    let tram_line = service_line(&mut original, lanes[0], lanes[1]);
+    service_dispatch(&mut original);
+    let (id, tram_stop) = {
+        let transit = original.read::<Transit>();
+        (*transit.runs.keys().next().unwrap(), transit.lines[tram_line].stops[0])
+    };
+    let bus_line = insert_line(&mut original.write::<Transit>(), vec![bus_stop, bus_stop], 0);
+    let encode = |sim: &Simulation| sim.encode_slot(SnapshotRevision::new(1)).unwrap().into_snapshot_bytes();
+    let load = |snapshot: &[u8]| with_tram_snapshot_fixture(|| Simulation::load_compressed_snapshot(snapshot, MAX_SNAPSHOT_BYTES));
+    let valid = encode(&original);
+    assert_eq!(load(&valid).unwrap().hashes(), original.hashes());
+
+    for case in ["lane", "pose", "line stop", "missing run", "bus run", "call index", "route mode", "stop limit"] {
+        let mut sim = load(&valid).unwrap();
+        match case {
+            "lane" => sim.write::<Transit>().berths.get_mut(&tram_stop).unwrap().lane = driving,
+            "pose" => sim.write::<Transit>().berths.get_mut(&tram_stop).unwrap().pos.z += 4.0,
+            "line stop" => sim.write::<Transit>().lines[tram_line].stops[1] = bus_stop,
+            "missing run" => { sim.write::<Transit>().runs.remove(&id); }
+            "bus run" => sim.write::<Transit>().runs.get_mut(&id).unwrap().line = bus_line,
+            "call index" => sim.write::<Transit>().runs.get_mut(&id).unwrap().next_stop_idx = 2,
+            "route mode" => sim.world.vehicles[id].it = Itinerary::NONE,
+            "stop limit" => {
+                sim.write::<TramTransit>().stops.extend((1..=tram::MAX_TRAM_STOPS + 1).map(|key| {
+                    StopID::from(KeyData::from_ffi((9u64 << 32) | key as u64))
+                }));
+            }
+            _ => unreachable!(),
+        }
+        assert!(load(&encode(&sim)).is_err(), "accepted invalid save data for {case}");
+    }
+}
+
+#[test]
 fn p8_tram_spine_load_requires_the_service_target_and_track_aligned_waypoints() {
     use crate::transportation::tram_grant::with_tram_snapshot_fixture;
     use crate::{SnapshotRevision, MAX_SNAPSHOT_BYTES};

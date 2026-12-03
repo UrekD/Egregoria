@@ -633,11 +633,16 @@ pub(crate) fn tram_braking_gate(speed_limit: f32) -> f32 {
 }
 
 pub(crate) fn tram_sweep_samples(
-    approach: &super::Lane, turn_length: f32, length: f32,
+    approach: &super::Lane, turn_length: f32, length: f32, active_start: Option<f32>,
 ) -> Result<(usize, impl Iterator<Item = f32>), Rejection> {
     let half = length * 0.5;
     let remaining_before_turn = (approach.points.length() - half - TRAM_CLEAR_MARGIN).max(0.0);
     let start = -(half + tram_braking_gate(approach.speed_limit)).min(remaining_before_turn);
+    let start = match active_start {
+        Some(active) if active.is_finite() && active <= 0.0 => start.max(active),
+        Some(_) => return Err(Rejection::TramClearance),
+        None => start,
+    };
     let end = turn_length + half + TRAM_CLEAR_MARGIN;
     let steps = ((end - start) / TRAM_SWEEP_STEP).ceil() as usize;
     if steps >= MAX_TRAM_SWEEP_STEPS {
@@ -677,7 +682,7 @@ impl TramSweep {
         {
             return Err(Rejection::TramCurve);
         }
-        let (samples, progress) = tram_sweep_samples(src, turn.points.length(), length)?;
+        let (samples, progress) = tram_sweep_samples(src, turn.points.length(), length, None)?;
         let points = src.points.len() + turn.points.len() + dst.points.len();
         spend_tram_work(work, samples.saturating_mul(4 * points + 3))?;
         let point = |s| tram_path_point(&src.points, &turn.points, &dst.points, s);
