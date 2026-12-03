@@ -698,15 +698,8 @@ pub(crate) fn prepare_upgrade(
             .collect::<Vec<_>>();
         for &(id, speed) in &edits {
             let lane = &map.lanes[id];
-            if lane.kind == LaneKind::Driving && map.has_mini(lane.dst) {
-                let mut projected = lane.clone();
-                projected.speed_limit = speed;
-                let compatible = map.intersections[lane.dst].roundabout_geometry()
-                    .is_some_and(|ring| ring.protects_braking(&projected));
-                if !compatible {
-                    return Err(Rejection::WaterConnection(ConnectionError::MiniProtected(lane.dst)));
-                }
-            }
+            super::mini_roundabout::guard_mini_braking(&map, lane, speed)
+                .map_err(Rejection::water_connection_error)?;
         }
         (road.interfaced_points().clone(), None, 0, retained, edits)
     } else if let Some((plan, retained, edits)) =
@@ -859,6 +852,28 @@ struct PreparedCurbEdit {
 /// Parking and sidewalks may be switched per side on a road that is in use: the traffic
 /// lanes keep their keys, the carriageway narrows or widens around them and the junctions at
 /// both ends are rebuilt. `None` when the request changes anything else.
+pub(super) fn retained_lane_keys(
+    map: &Map,
+    road: &Road,
+    pattern: &LanePattern,
+) -> Vec<Option<LaneID>> {
+    let mut retained = BTreeSet::new();
+    pattern
+        .lanes()
+        .map(|(kind, direction, _)| {
+            let (src, dst) = match direction {
+                LaneDirection::Forward => (road.src, road.dst),
+                LaneDirection::Backward => (road.dst, road.src),
+            };
+            road.lanes_iter().find_map(|(id, _)| {
+                let lane = map.get(id)?;
+                (lane.kind == kind && lane.src == src && lane.dst == dst && retained.insert(id))
+                    .then_some(id)
+            })
+        })
+        .collect()
+}
+
 fn prepare_curb_edit(
     sim: &Simulation,
     map: &Map,
@@ -898,20 +913,13 @@ fn prepare_curb_edit(
     let mut speed_edits = Vec::new();
     let mut lanes = Vec::new();
     let mut offset = 0.0;
-    for (kind, direction, speed) in pattern.lanes() {
+    for ((kind, direction, speed), keep) in pattern.lanes().zip(retained_lane_keys(map, road, pattern)) {
         let (src, dst) = match direction {
             LaneDirection::Forward => (road.src, road.dst),
             LaneDirection::Backward => (road.dst, road.src),
         };
-        let keep = road.lanes_iter().find_map(|(id, _)| {
-            map.get(id).filter(|lane| {
-                lane.kind == kind
-                    && lane.src == src
-                    && lane.dst == dst
-                    && !retained.contains(&lane.id)
-            })
-        });
-        let placement = if let Some(lane) = keep {
+        let placement = if let Some(id) = keep {
+            let lane = &map.lanes()[id];
             retained.push(lane.id);
             if lane.speed_limit != speed {
                 speed_edits.push((lane.id, speed));

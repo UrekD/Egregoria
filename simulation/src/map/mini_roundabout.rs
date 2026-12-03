@@ -787,7 +787,21 @@ pub(super) fn same_approach(
     )
 }
 
+pub(super) fn guard_mini_braking(map: &Map, lane: &Lane, speed: f32) -> Result<(), ConnectionError> {
+    if lane.kind == LaneKind::Driving && map.has_mini(lane.dst) {
+        let mut projected = lane.clone();
+        projected.speed_limit = speed;
+        if !map.intersections[lane.dst].roundabout_geometry()
+            .is_some_and(|ring| ring.protects_braking(&projected))
+        {
+            return Err(ConnectionError::MiniProtected(lane.dst));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn same_lane_approach(
+    map: &Map,
     before: &Lane,
     after: &Lane,
     joint: IntersectionID,
@@ -795,10 +809,13 @@ pub(super) fn same_lane_approach(
 ) -> Result<bool, ConnectionError> {
     if before.id != after.id || before.parent != after.parent || before.src != after.src
         || before.dst != after.dst || before.kind != after.kind
-        || before.dist_from_bottom != after.dist_from_bottom || before.speed_limit != after.speed_limit
+        || before.dist_from_bottom != after.dist_from_bottom
         || (before.dst == joint && !super::same_record(Some(&before.control), Some(&after.control)))
     {
         return Ok(false);
+    }
+    if before.speed_limit != after.speed_limit {
+        guard_mini_braking(map, after, after.speed_limit)?;
     }
     same_path_end(&before.points, before.dst == joint, &after.points, after.dst == joint, work)
 }

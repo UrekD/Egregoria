@@ -517,6 +517,73 @@ fn p11_mini_staged_install_detects_speed_only_upgrade() {
 }
 
 #[test]
+fn p11_mini_tracked_arm_speed_edit_undoes_and_redoes() {
+    use crate::map::road_edit::{
+        preview_road_edit, road_edit_stamp, RoadEditPreview, RoadEditRequest, RoadUpgrade,
+    };
+    use crate::map::LaneKind;
+    use crate::world_command::{CommandOutcomes, PrepareBudget, WorldCommand, WorldCommands};
+
+    super::init_test_simulation();
+    let mut sim = Simulation::new_authored_flat(2, 6042).unwrap();
+    let joint = fitted(&mut sim.map_mut(), &FOUR_ARMS, false);
+    let (road, paths) = {
+        let map = sim.map();
+        (
+            map.intersections[joint].roads[0],
+            protected_paths(&map, joint),
+        )
+    };
+    let speeds = |map: &Map| {
+        map.roads()[road]
+            .lanes_iter()
+            .filter(|&(_, kind)| kind == LaneKind::Driving)
+            .map(|(lane, _)| map.lanes()[lane].speed_limit)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(speeds(&sim.map()), [9.0, 9.0]);
+    let mut budget = PrepareBudget::for_preview(MAX_WATER_BATCH_WORK);
+    let expected = road_edit_stamp(&sim, road, &mut budget).unwrap();
+    let change = RoadUpgrade::Replace(
+        LanePatternBuilder::new()
+            .sidewalks(false)
+            .parking(false)
+            .speed_limit(8.0)
+            .build(),
+    );
+    let request = RoadEditRequest::Upgrade {
+        road,
+        expected,
+        change: change.clone(),
+    };
+    let RoadEditPreview::Upgrade(preview) = preview_road_edit(&sim, &request, &mut budget).unwrap()
+    else {
+        unreachable!();
+    };
+    let mut commands = WorldCommands::from(vec![WorldCommand::MapUpgradeRoad {
+        road,
+        expected,
+        change,
+        quote: preview.quote,
+    }]);
+    commands.track_construction(&sim);
+    sim.apply_commands(commands.iter());
+    assert_eq!(sim.read::<CommandOutcomes>().rejections_for(0), &[]);
+    assert_eq!(speeds(&sim.map()), [8.0, 8.0]);
+
+    for (command, speed) in [
+        (WorldCommand::UndoConstruction, 9.0),
+        (WorldCommand::RedoConstruction, 8.0),
+    ] {
+        sim.apply_commands([&command]);
+        assert_eq!(sim.read::<CommandOutcomes>().rejections_for(0), &[]);
+        let map = sim.map();
+        assert_eq!(speeds(&map), [speed, speed]);
+        assert_protected_paths(&map, joint, &paths);
+    }
+}
+
+#[test]
 fn p11_mini_fit_refuses_braking_beyond_protected_reach() {
     super::init_test_simulation();
     let sim = Simulation::new_authored_flat(2, 6042).unwrap();
@@ -730,43 +797,266 @@ fn p11_mini_asymmetric_curbs_check_the_full_walking_path() {
 
 #[test]
 fn p11_mini_link_projection_binds_final_lane_and_turn_records() {
-    use crate::map::{RoadAllocation, TopologyIntent, WaterTopologyWork};
+    use crate::map::{
+        junction_support_bounds, road_support_bounds, RoadAllocation, TopologyIntent, TurnID,
+        WaterTopologyWork,
+    };
+    use crate::world_command::{CommandOutcomes, WorldCommand};
+
+    super::init_test_simulation();
+    let mut sim = Simulation::new_authored_flat(2, 6042).unwrap();
+    let mut map = sim.map_mut();
+    fitted(&mut map, &FOUR_ARMS, false);
+    let pattern = LanePatternBuilder::new()
+        .sidewalks(true)
+        .parking(false)
+        .build();
+    let joint = map.add_intersection(vec3(120.0, 75.0, 0.0));
+    let from = MapProject {
+        pos: map.intersections[joint].pos,
+        kind: ProjectKind::Intersection(joint),
+    };
+    let to = ground(vec3(195.0, 75.0, 0.0));
+    let old = map
+        .try_connect(ground(vec3(50.0, 75.0, 0.0)), from, None, &pattern)
+        .unwrap()
+        .road;
+    let far = map.roads()[old].other_end(joint).unwrap();
+    let branch = map
+        .try_connect(
+            ground(vec3(50.0, 140.0, 0.0)),
+            MapProject {
+                pos: vec3(50.0, 75.0, 0.0),
+                kind: ProjectKind::Intersection(far),
+            },
+            None,
+            &pattern,
+        )
+        .unwrap()
+        .road;
+
+    let mut work = WaterTopologyWork::new();
+    let (src, dst, prepared) = map
+        .prepare_connection(from, to, None, &pattern, Some(&mut work))
+        .unwrap();
+    let prepared = prepared.unwrap();
+    let projection = prepared.projection.as_ref().unwrap().clone();
+    assert_eq!(projection.intent, TopologyIntent::Link);
+    let [local] = projection.renames[&old][..] else {
+        panic!("expected one surviving road");
+    };
+    assert!(matches!(
+        projection.road_keys[&local],
+        RoadAllocation::Merge(0)
+    ));
+    for (&road, role) in &projection.road_keys {
+        if matches!(role, RoadAllocation::Link(0))
+            || matches!(role, RoadAllocation::Existing(id) if *id == old)
+        {
+            assert!(projection.roads[&road][1].is_none());
+        }
+    }
+    let retired_joint = projection
+        .junction_keys
+        .iter()
+        .find_map(|(&local, &live)| (live == joint).then_some(local))
+        .unwrap();
+    assert!(projection.junctions[&retired_joint][1].is_none());
+    assert!(projection.support[&retired_joint][1].is_none());
+
+    let mut twin = map.clone();
+    let prepared = prepared.staged_on(&twin);
+    let receipt = twin
+        .make_resolved_connection(src, dst, None, &pattern, prepared)
+        .unwrap();
+    assert_eq!(receipt.replacements[&old], [receipt.road]);
+    assert!(receipt.src.is_none());
+    assert_eq!(receipt.dst, Some(receipt.destination));
+    drop(map);
+    sim.apply_commands([&WorldCommand::MapMakeConnection {
+        from,
+        to,
+        inter: None,
+        pat: pattern,
+    }]);
+    assert_eq!(sim.read::<CommandOutcomes>().accepted, [0]);
+    let map = sim.map();
+    assert!(map.get(old).is_none());
+    assert!(map.get(joint).is_none());
+
+    let actual = &map.roads()[receipt.road];
+    let staged = projection.roads[&local][1].as_ref().unwrap();
+    assert_eq!(
+        actual.interfaced_points().as_slice(),
+        staged.interfaced_points().as_slice()
+    );
+    assert_eq!(
+        projection.deck_support[&local][1],
+        Some(road_support_bounds(actual))
+    );
+    let branch_local = projection
+        .road_keys
+        .iter()
+        .find_map(|(&local, role)| {
+            matches!(role, RoadAllocation::Existing(id) if *id == branch).then_some(local)
+        })
+        .unwrap();
+    let lanes = [(local, receipt.road), (branch_local, branch)]
+        .into_iter()
+        .flat_map(|(local, live)| {
+            projection.roads[&local][1]
+                .as_ref()
+                .unwrap()
+                .lanes_iter()
+                .zip(map.roads()[live].lanes_iter())
+        })
+        .map(|((staged, _), (actual, _))| (staged, actual))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    for (&staged, &actual) in &lanes {
+        assert_eq!(
+            map.lanes()[actual].points.as_slice(),
+            projection.lanes[&staged].points.as_slice()
+        );
+    }
+    assert!(map.intersections[far].turns().len() > 0);
+    let endpoints = [(staged.src, actual.src), (staged.dst, actual.dst)];
+    for (&local, sides) in &projection.junctions {
+        let Some(projected) = &sides[1] else { continue };
+        let live = projection.junction_keys.get(&local).copied().unwrap_or_else(|| {
+            endpoints.iter().find(|&&(id, _)| id == local).unwrap().1
+        });
+        let actual = &map.intersections[live];
+        assert_eq!(
+            projection.support[&local][1],
+            junction_support_bounds(actual, map.roads())
+        );
+        assert_eq!(projected.turns().count(), actual.turns().count());
+        for turn in projected.turns() {
+            let id = TurnID::new(
+                live,
+                lanes[&turn.id.src],
+                lanes[&turn.id.dst],
+                turn.id.bidirectional,
+            );
+            let actual = actual.find_turn(id).unwrap();
+            assert_eq!(actual.kind, turn.kind);
+            assert_eq!(actual.points.as_slice(), turn.points.as_slice());
+        }
+    }
+}
+
+#[test]
+fn p11_mini_far_end_reclip_projects_the_retained_turns_and_lanes() {
+    use crate::map::{TurnID, WaterTopologyWork};
 
     super::init_test_simulation();
     let sim = Simulation::new_authored_flat(2, 6042).unwrap();
     let mut map = sim.map_mut();
-    fitted(&mut map, &FOUR_ARMS, false);
-    let pattern = LanePatternBuilder::new().sidewalks(true).parking(false).build();
+    let joint = fitted(&mut map, &FOUR_ARMS, true);
+    let arm = map.intersections[joint].roads[0];
+    let outer = map.roads()[arm].other_end(joint).unwrap();
+    let pos = map.intersections[outer].pos;
+    let dir = map.roads()[arm].dir_from(joint);
+    let pattern = LanePatternBuilder::new().build();
     let mut work = WaterTopologyWork::new();
-    let (from, to, prepared) = map.prepare_connection(
-        ground(vec3(80.0, 75.0, 0.0)),
-        ground(vec3(156.0, 75.0, 0.0)),
-        None,
-        &pattern,
-        Some(&mut work),
-    ).unwrap();
+    let (from, to, prepared) = map
+        .prepare_connection(
+            MapProject {
+                pos,
+                kind: ProjectKind::Intersection(outer),
+            },
+            ground(pos + (dir * 90.0).z0()),
+            None,
+            &pattern,
+            Some(&mut work),
+        )
+        .unwrap();
     let prepared = prepared.unwrap();
     let projection = prepared.projection.as_ref().unwrap().clone();
-    assert_eq!(projection.intent, TopologyIntent::Link);
-    assert!(projection.renames.is_empty());
-    assert!(projection.sites.is_empty());
-    let local = projection.road_keys.iter().find_map(|(&road, key)| {
-        matches!(key, RoadAllocation::Link(0)).then_some(road)
-    }).unwrap();
-    assert!(projection.deck_support[&local][1].is_some());
-    let staged = projection.roads[&local][1].as_ref().unwrap();
-    let connected = map.commit_prepared_connection(from, to, None, &pattern, Some(prepared)).unwrap();
-    let actual = &map.roads()[connected.road];
-    assert_eq!(actual.interfaced_points().as_slice(), staged.interfaced_points().as_slice());
-    let lanes = staged.lanes_iter().zip(actual.lanes_iter())
-        .map(|((staged, _), (actual, _))| (staged, actual)).collect::<std::collections::BTreeMap<_, _>>();
+    let local = projection
+        .junction_keys
+        .iter()
+        .find_map(|(&local, &live)| (live == joint).then_some(local))
+        .unwrap();
+    let staged = projection.junctions[&local][1].as_ref().unwrap();
+    map.commit_prepared_connection(from, to, None, &pattern, Some(prepared))
+        .unwrap();
+
+    let live = &map.intersections[joint];
+    assert_eq!(staged.turns().count(), live.turns().count());
+    let lanes = staged
+        .roads
+        .iter()
+        .zip(&live.roads)
+        .flat_map(|(staged, &live)| {
+            projection.roads[staged][1]
+                .as_ref()
+                .unwrap()
+                .lanes_iter()
+                .zip(map.roads()[live].lanes_iter())
+        })
+        .map(|((staged, _), (actual, _))| (staged, actual))
+        .collect::<std::collections::BTreeMap<_, _>>();
     for (&staged, &actual) in &lanes {
-        assert_eq!(map.lanes()[actual].points.as_slice(), projection.lanes[&staged].points.as_slice());
+        assert_eq!(
+            projection.lanes[&staged].points.as_slice(),
+            map.lanes()[actual].points.as_slice()
+        );
     }
-    for (local, live) in [(staged.src, connected.src), (staged.dst, connected.dst)] {
-        for turn in projection.junctions[&local][1].as_ref().unwrap().turns() {
-            let id = crate::map::TurnID::new(live, lanes[&turn.id.src], lanes[&turn.id.dst], turn.id.bidirectional);
-            assert_eq!(map.intersections[live].find_turn(id).unwrap().points.as_slice(), turn.points.as_slice());
-        }
+    for turn in staged.turns() {
+        let id = TurnID::new(
+            joint,
+            lanes[&turn.id.src],
+            lanes[&turn.id.dst],
+            turn.id.bidirectional,
+        );
+        assert_eq!(
+            turn.points.as_slice(),
+            live.find_turn(id).unwrap().points.as_slice()
+        );
+    }
+}
+
+#[test]
+fn p11_mini_curb_projection_keeps_sidewalk_records_when_parking_shifts_them() {
+    use crate::map::{prepare_road_replacement, LaneKind};
+
+    super::init_test_simulation();
+    let sim = Simulation::new_authored_flat(2, 6042).unwrap();
+    let mut map = sim.map_mut();
+    let old_pattern = LanePatternBuilder::new()
+        .sidewalks(true)
+        .parking(false)
+        .build();
+    let road = map
+        .try_connect(
+            ground(vec3(80.0, 75.0, 0.0)),
+            ground(vec3(195.0, 75.0, 0.0)),
+            None,
+            &old_pattern,
+        )
+        .unwrap()
+        .road;
+    let pattern = LanePatternBuilder::new()
+        .sidewalks(true)
+        .parking(true)
+        .build();
+    let plan =
+        prepare_road_replacement(&map, road, &pattern, &mut { MAX_WATER_BATCH_WORK }).unwrap();
+    let projection = plan.projection;
+    for (id, kind) in map.roads()[road].lanes_iter() {
+        let before = &projection.before_lanes[&id];
+        assert_eq!(before.kind, kind);
+        assert_eq!(before.points.as_slice(), map.lanes()[id].points.as_slice());
+    }
+    for kind in [LaneKind::Walking, LaneKind::Parking] {
+        assert_eq!(
+            projection
+                .lanes
+                .values()
+                .filter(|lane| lane.kind == kind)
+                .count(),
+            2
+        );
     }
 }

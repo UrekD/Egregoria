@@ -901,7 +901,7 @@ mod pathpark {
             }
 
             let (samples, topology) =
-                self.prepare_resolved_connection_inner(from, to, elbow, &pattern, false, work)?;
+                self.prepare_resolved_connection(from, to, elbow, &pattern, work)?;
             work.spend_profile_samples(samples);
             let topology = topology.expect("WATER stages a walking path");
             if self.walking_path_overlaps_road(

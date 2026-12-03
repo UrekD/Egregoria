@@ -267,8 +267,25 @@ pub(crate) enum TopologyIntent {
 pub(crate) enum RoadAllocation {
     Existing(RoadID),
     Link(usize),
+    Merge(usize),
     Split(RoadID, usize),
     Revive(RoadID),
+}
+
+impl RoadAllocation {
+    pub(in crate::map) fn bind(
+        self,
+        allocated: &[RoadID],
+        split_children: &BTreeMap<RoadID, [RoadID; 2]>,
+    ) -> RoadID {
+        match self {
+            Self::Existing(id) | Self::Revive(id) => id,
+            Self::Link(index) => allocated[index],
+            // A single Link allocates its original road before either merge.
+            Self::Merge(index) => allocated[1 + index],
+            Self::Split(road, child) => split_children[&road][child],
+        }
+    }
 }
 
 /// The before records use live keys. The after records share the projection's
@@ -366,17 +383,12 @@ impl StaticTopologyProjection {
     pub(in crate::map) fn install(
         &self,
         map: &mut Map,
-        links: &[RoadID],
+        allocated: &[RoadID],
         split_children: &BTreeMap<RoadID, [RoadID; 2]>,
     ) {
         let roads: BTreeMap<_, _> = self.road_keys.iter().filter_map(|(&local, &source)| {
             self.roads[&local][1].as_ref()?;
-            let live = match source {
-                RoadAllocation::Existing(id) | RoadAllocation::Revive(id) => id,
-                RoadAllocation::Link(index) => links[index],
-                RoadAllocation::Split(road, child) => split_children[&road][child],
-            };
-            Some((local, live))
+            Some((local, source.bind(allocated, split_children)))
         }).collect();
         let mut junctions = self.junction_keys.clone();
         let mut lanes = BTreeMap::new();
@@ -436,6 +448,30 @@ impl StaticTopologyProjection {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::map) enum LinkMergeMode {
+    Skip,
+    Tracked,
+    Raw,
+}
+
+#[derive(Clone)]
+pub(in crate::map) struct PreparedLinkMerge {
+    pub(in crate::map) inputs: [RoadAllocation; 2],
+    pub(in crate::map) road: RoadID,
+    pub(in crate::map) pattern: LanePattern,
+    pub(in crate::map) projection: std::sync::Arc<StaticTopologyProjection>,
+    pub(in crate::map) frontage_work: usize,
+    #[cfg(test)]
+    lot_allowance: usize,
+}
+
+#[derive(Clone)]
+pub(in crate::map) struct PreparedLinkMerges {
+    pub(in crate::map) initial: std::sync::Arc<StaticTopologyProjection>,
+    pub(in crate::map) steps: [Option<PreparedLinkMerge>; 2],
+}
+
 #[derive(Clone)]
 pub(crate) struct PreparedTopologyEdit {
     revision: crate::map::StaticEditRevision,
@@ -444,14 +480,11 @@ pub(crate) struct PreparedTopologyEdit {
     pub(crate) check_water: bool,
     profile_error: Option<PointGenerateError>,
     pub(crate) preview: RoadPreview,
-    pub(crate) merges: Option<[bool; 2]>,
+    pub(in crate::map) link_merges: Option<PreparedLinkMerges>,
     mini_reclip: Option<IntersectionID>,
     pub(crate) frontage_work: usize,
     pub(crate) walking: Option<PreparedWalkingTopology>,
     pub(crate) projection: Option<std::sync::Arc<StaticTopologyProjection>>,
-    pub(crate) merge_frontage_work: [usize; 2],
-    #[cfg(test)]
-    merge_lot_allowances: [usize; 2],
 }
 
 #[derive(Clone)]
@@ -586,7 +619,7 @@ pub(crate) fn prepare_crossing(
             elevated: false,
             check_water,
             profile_error: None,
-            merges: None,
+            link_merges: None,
             mini_reclip: None,
             frontage_work,
             walking: Some(PreparedWalkingTopology {
@@ -602,9 +635,6 @@ pub(crate) fn prepare_crossing(
                 },
             }),
             projection: projection.take(),
-            merge_frontage_work: [0; 2],
-            #[cfg(test)]
-            merge_lot_allowances: [0; 2],
             preview: RoadPreview {
                 deck,
                 drawn_span: None,
@@ -995,7 +1025,7 @@ pub(crate) fn prepare_topology(
     elbow: Option<Vec2>,
     pattern: &LanePattern,
     check_water: bool,
-    stage_merges: bool,
+    merge_mode: LinkMergeMode,
     road_preview: bool,
     check_clearance: bool,
     work: &mut CrossingWork<'_>,
@@ -1068,7 +1098,7 @@ pub(crate) fn prepare_topology(
         pattern,
         elevated,
         check_water,
-        stage_merges,
+        merge_mode,
         road_preview,
         check_clearance,
         work,
@@ -1087,7 +1117,7 @@ fn stage_connection(
     pattern: &LanePattern,
     elevated: bool,
     check_water: bool,
-    stage_merges: bool,
+    merge_mode: LinkMergeMode,
     road_preview: bool,
     check_clearance: bool,
     work: &mut CrossingWork<'_>,
@@ -1137,22 +1167,20 @@ fn stage_connection(
     let land_outlines = graph.validate_land()?;
     graph.check_ring_minimum()?;
     let frontage_work = graph.frontage_work;
-    let mut merge_frontage_work = [0; 2];
-    #[cfg(test)]
-    let mut merge_lot_allowances = [0; 2];
     let (mut wet, mut junctions) = if check_water {
         graph.validate()?
     } else {
         (BTreeSet::new(), land_outlines)
     };
     let mini_reclip = graph.mini_reclip();
-    let projection = graph.project_records(
+    let initial = graph.project_records(
         if walking.is_some() { TopologyIntent::Footpath } else { TopologyIntent::Link },
         &[id],
         walking.as_ref().map_or(&[], |walking| walking.approaches.as_slice()),
     )?;
-    let mut merges = stage_merges.then_some([false; 2]);
-    let stage_merge_layout = stage_merges
+    let mut steps = [None, None];
+    let link = id;
+    let stage_merge_layout = merge_mode != LinkMergeMode::Skip
         && (check_water
             || [src, dst]
                 .into_iter()
@@ -1168,63 +1196,56 @@ fn stage_connection(
                 FrontageGeneration::bound(&graph.roads[road], pattern, tiled)
             })
             .collect();
-        let mut ends = [false; 2];
         for (end, junction) in [src, dst].into_iter().enumerate() {
             let new_lots = frontage.iter().map(|generation| generation.count).sum();
             // A merge the work cannot cover is left unmade, as before the preview was
             // staged: the junction stays and the road is placed.
-            let merge = match graph.stage_shallow_merge(junction, &frontage, new_lots) {
+            let merge = match graph.stage_shallow_merge(junction, link, &frontage, new_lots, merge_mode) {
                 Err(ConnectionError::WorkLimit) => None,
                 merge => merge?,
             };
-            if let Some((merged, (next_wet, next_junctions))) = merge {
-                id = merged;
+            if let Some((step, (next_wet, next_junctions))) = merge {
+                id = step.road;
                 wet = next_wet;
                 junctions = next_junctions;
-                merge_frontage_work[end] = graph.frontage_work;
-                #[cfg(test)]
-                {
-                    merge_lot_allowances[end] = new_lots;
-                }
                 if tiled {
                     // The first successful merge can generate more frontage
                     // before the second clearance and reassignment.
                     frontage.extend(FrontageGeneration::bound(
-                        &graph.roads[merged],
-                        &graph.patterns[&merged],
+                        &graph.roads[id],
+                        &step.pattern,
                         true,
                     ));
                 }
-                ends[end] = true;
+                steps[end] = Some(step);
             }
         }
-        merges = Some(ends);
     }
+    let final_merge = steps.iter().rev().flatten().next();
+    let deck = if check_water || tiled || final_merge.is_some() {
+        graph.roads[id].interfaced_points().clone()
+    } else {
+        profile.clone()
+    };
+    let projection = final_merge.map_or_else(|| initial.clone(), |step| step.projection.clone());
+    let link_merges = final_merge.is_some().then_some(PreparedLinkMerges { initial, steps });
     graph.legacy_mouths.clear();
     let (topology, outlines) = graph.finish_preview(&[], &[(&profile, pattern.width())]);
     let drawn_span = road_preview.then(|| RoadDrawnSpan::from_profile(&profile));
     if junctions.is_empty() {
         junctions = outlines;
     }
-    let deck = if check_water || tiled || merges.is_some_and(|ends| ends.contains(&true)) {
-        graph.roads[id].interfaced_points().clone()
-    } else {
-        profile.clone()
-    };
     Ok(PreparedTopologyEdit {
         revision: crate::map::StaticEditRevision::new(map),
         profile,
         elevated,
         check_water,
         profile_error: None,
-        merges,
+        link_merges,
         mini_reclip,
         frontage_work,
         walking,
         projection: Some(projection),
-        merge_frontage_work,
-        #[cfg(test)]
-        merge_lot_allowances,
         preview: RoadPreview {
             deck,
             drawn_span,
@@ -1555,6 +1576,13 @@ fn retain_lane_approach(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct ShallowMerge {
+    junction: IntersectionID,
+    inputs: [RoadID; 2],
+    result: RoadID,
+}
+
 struct LocalTopology<'map, 'work, 'budget> {
     map: &'map Map,
     work: &'work mut CrossingWork<'budget>,
@@ -1568,6 +1596,7 @@ struct LocalTopology<'map, 'work, 'budget> {
     lot_sources: BTreeMap<RoadID, BTreeSet<RoadID>>,
     patterns: BTreeMap<RoadID, LanePattern>,
     splits: BTreeMap<RoadID, [RoadID; 2]>,
+    shallow_merges: Vec<ShallowMerge>,
     loaded_junctions: BTreeSet<IntersectionID>,
     changed_roads: BTreeSet<RoadID>,
     changed_junctions: BTreeSet<IntersectionID>,
@@ -1595,6 +1624,7 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
             lot_sources: BTreeMap::new(),
             patterns: BTreeMap::new(),
             splits: BTreeMap::new(),
+            shallow_merges: Vec::new(),
             loaded_junctions: BTreeSet::new(),
             changed_roads: BTreeSet::new(),
             changed_junctions: BTreeSet::new(),
@@ -2498,9 +2528,11 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
     fn stage_shallow_merge(
         &mut self,
         joint: IntersectionID,
+        link: RoadID,
         frontage: &[FrontageGeneration],
         new_lots: usize,
-    ) -> Result<Option<(RoadID, (BTreeSet<RoadID>, Vec<Vec<Vec3>>))>, ConnectionError> {
+        merge_mode: LinkMergeMode,
+    ) -> Result<Option<(PreparedLinkMerge, (BTreeSet<RoadID>, Vec<Vec<Vec3>>))>, ConnectionError> {
         let Some([first, second]) = self.shallow_merge_roads(joint) else {
             return Ok(None);
         };
@@ -2619,6 +2651,7 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
             lot_sources: self.lot_sources.clone(),
             patterns: self.patterns.clone(),
             splits: self.splits.clone(),
+            shallow_merges: self.shallow_merges.clone(),
             loaded_junctions: self.loaded_junctions.clone(),
             changed_roads: self.changed_roads.clone(),
             changed_junctions: self.changed_junctions.clone(),
@@ -2637,6 +2670,9 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
             .is_some_and(|id| self.map.no_frontage.contains(id));
         let points = a.merged_profile(b, joint);
         let trial_result = (|| {
+            if trial.map.checks_rail_sweeps(&pattern) {
+                trial.map.authorize_rail_deck(&points, &pattern, trial.work.remaining)?;
+            }
             trial.ensure_arms(src)?;
             trial.ensure_arms(dst)?;
             trial.remove_road(first);
@@ -2683,6 +2719,11 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
                 }
             }
             trial.lot_sources.insert(id, lot_sources);
+            if merge_mode == LinkMergeMode::Raw {
+                if let Some(mini) = trial.mini_reclip() {
+                    return Err(ConnectionError::MiniProtected(mini));
+                }
+            }
             let outlines = trial.validate_land()?;
             trial.check_ring_minimum()?;
             let validation = if trial.map.environment().strict_water_siting() {
@@ -2690,7 +2731,18 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
             } else {
                 (BTreeSet::new(), outlines)
             };
-            Ok::<_, ConnectionError>((id, validation))
+            trial.shallow_merges.push(ShallowMerge { junction: joint, inputs: [first, second], result: id });
+            let projection = trial.project_records(TopologyIntent::Link, &[link], &[])?;
+            let prepared = PreparedLinkMerge {
+                inputs: [first, second].map(|road| projection.road_keys[&road]),
+                road: id,
+                pattern,
+                projection,
+                frontage_work: trial.frontage_work,
+                #[cfg(test)]
+                lot_allowance: new_lots,
+            };
+            Ok::<_, ConnectionError>((prepared, validation))
         })();
         let result = match trial_result {
             Ok(result) => result,
@@ -2704,6 +2756,7 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
         self.road_keys = trial.road_keys;
         self.live_roads = trial.live_roads;
         self.lot_sources = trial.lot_sources;
+        self.shallow_merges = trial.shallow_merges;
         self.patterns = trial.patterns;
         self.loaded_junctions = trial.loaded_junctions;
         self.changed_roads = trial.changed_roads;
@@ -2825,6 +2878,10 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
             road_keys.insert(road, RoadAllocation::Link(index));
         }
 
+        for (index, merge) in self.shallow_merges.iter().enumerate() {
+            road_keys.insert(merge.result, RoadAllocation::Merge(index));
+        }
+
         let mut affected = self.changed_junctions.clone();
         affected.extend(self.rebuilt_junctions.iter().copied());
         let mut rebuild = self.rebuilt_junctions.clone();
@@ -2840,7 +2897,11 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
             affected.extend([self.roads[road].src, self.roads[road].dst]);
         }
         let mut needed = reclipped.clone();
-        for &id in &rebuild {
+        let retained_junctions: BTreeSet<_> = affected.iter().copied().filter(|id| {
+            self.junctions[*id].mini_roundabout.is_some()
+                || (!self.shallow_merges.is_empty() && !rebuild.contains(id))
+        }).collect();
+        for &id in rebuild.union(&retained_junctions) {
             if self.junctions[id].roads.is_empty() {
                 continue;
             }
@@ -2849,6 +2910,7 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
         }
         let mut staged_lanes = Lanes::default();
         let mut before_lanes = BTreeMap::new();
+        let mut retained_lanes = BTreeMap::new();
         let mut roads = BTreeMap::new();
         let mut junctions = BTreeMap::new();
         let mut support = BTreeMap::new();
@@ -2860,16 +2922,23 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
             self.work.charge(1 + road.points().len() + road.interfaced_points().len()
                 .saturating_mul(pattern.lanes().count() + 1))?;
             let before = self.live_roads.get(&local).map(|id| &self.map.roads[*id]);
+            for (id, _) in before.into_iter().flat_map(Road::lanes_iter) {
+                let lane = &self.map.lanes[id];
+                self.work.charge(1 + lane.points.len())?;
+                before_lanes.insert(id, lane.clone());
+            }
+            let retained = before.map_or_else(
+                || vec![None; pattern.lanes().count()],
+                |road| crate::map::road_edit::retained_lane_keys(self.map, road, &pattern),
+            );
             road.clear_staged_lanes();
             road.make_lanes(&pattern, &mut staged_lanes);
-            for (ordinal, (key, kind)) in road.lanes_iter().enumerate() {
-                let old = before.and_then(|road| road.lanes_iter().nth(ordinal))
-                    .filter(|&(_, old_kind)| old_kind == kind).map(|(id, _)| &self.map.lanes[id]);
+            for (ordinal, ((key, _), old)) in road.lanes_iter().zip(retained).enumerate() {
+                let old = old.map(|id| &self.map.lanes[id]);
                 let lane = &mut staged_lanes[key];
                 if let Some(old) = old {
                     lane.control = old.control;
-                    self.work.charge(old.points.len())?;
-                    before_lanes.insert(old.id, old.clone());
+                    retained_lanes.insert(old.id, key);
                 }
                 if let Some(points) = patches.get(&(local, ordinal)) {
                     lane.points = (*points).clone();
@@ -2887,7 +2956,7 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
                             after.dst = old.dst;
                             after.parent = old.parent;
                             if !crate::map::mini_roundabout::same_lane_approach(
-                                old, &after, id, self.work.remaining,
+                                self.map, old, &after, id, self.work.remaining,
                             )? {
 
                                 return Err(ConnectionError::MiniProtected(id));
@@ -2942,13 +3011,18 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
         for local in affected {
             let old = self.live_junctions.get(&local).map(|id| &self.map.intersections[*id]);
             let joint = &mut self.junctions[local];
-            if rebuild.contains(&local) && joint.mini_roundabout.is_none() {
+            if let Some(old) = old {
+                self.work.charge(1 + old.raw_turns().map(|turn| 1 + turn.points.len()).sum::<usize>())?;
+                if retained_junctions.contains(&local) {
+                    self.work.charge(old.turns().map(|turn| 1 + turn.points.len()).sum::<usize>())?;
+                    joint.keep_turn_geometry(old);
+                    joint.remap_turns(local, |lane| retained_lanes[&lane]);
+                }
+            }
+            if rebuild.contains(&local) && !retained_junctions.contains(&local) {
                 let lane_count = joint.roads.iter().map(|&id| self.roads[id].n_lanes()).sum::<usize>();
                 self.work.charge(1 + 64 * lane_count.saturating_mul(lane_count))?;
                 joint.update_turns(&staged_lanes, &self.roads);
-            }
-            if let Some(old) = old {
-                self.work.charge(1 + old.raw_turns().map(|turn| 1 + turn.points.len()).sum::<usize>())?;
             }
             support.insert(local, [
                 old.and_then(|joint| junction_support_bounds(joint, &self.map.roads)),
@@ -2972,8 +3046,21 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
                 sites.insert(site);
             }
         }
-        let mut renames: BTreeMap<_, _> = self.splits.iter()
-            .map(|(&id, children)| (id, children.to_vec())).collect();
+        let mut local_renames: BTreeMap<_, _> = self.splits.iter()
+            .map(|(&id, children)| (self.road_keys[&id], children.to_vec()))
+            .collect();
+        for merge in &self.shallow_merges {
+            remap_merged_roads(&mut local_renames, merge.inputs, merge.result);
+            for local in merge.inputs {
+                roads.entry(local).or_insert([None, None]);
+                deck_support.entry(local).or_insert([None, None]);
+            }
+            junctions.entry(merge.junction).or_insert([None, None]);
+            support.entry(merge.junction).or_insert([None, None]);
+        }
+        let mut renames: BTreeMap<_, _> = local_renames.into_iter().filter_map(|(local, replacements)| {
+            self.live_roads.get(&local).map(|&live| (live, replacements))
+        }).collect();
         if let TopologyIntent::Merge(originals) = intent {
             renames.extend(originals.into_iter().map(|id| (id, links.to_vec())));
         }
@@ -3044,7 +3131,7 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
                     lane.gen_pos(&projected);
                     for joint in [before.src, before.dst] {
                         if self.map.has_mini(joint)
-                            && !same_lane_approach(before, &lane, joint, self.work.remaining)?
+                            && !same_lane_approach(self.map, before, &lane, joint, self.work.remaining)?
                         {
 
                             return Err(ConnectionError::MiniProtected(joint));
@@ -3959,7 +4046,7 @@ pub(crate) fn prepare_direct_road(
                 split: None,
             };
             prepare_topology(
-                map, from, to, None, pattern, true, false, false, false, work,
+                map, from, to, None, pattern, true, LinkMergeMode::Skip, false, false, work,
             )
         }
         explicit => {
@@ -4012,7 +4099,7 @@ pub(crate) fn prepare_direct_road(
                 split: None,
             };
             stage_connection(
-                map, from, to, profile, pattern, elevated, true, false, false, false, work,
+                map, from, to, profile, pattern, elevated, true, LinkMergeMode::Skip, false, false, work,
             )
         }
     }
@@ -4554,9 +4641,9 @@ mod harden1_tests {
         }
         let samples = *graph.work.samples;
         spend_water_work(graph.work.samples, samples).unwrap();
-        assert!(graph.stage_shallow_merge(src, &[], 0).unwrap().is_none());
+        assert!(graph.stage_shallow_merge(src, RoadID::default(), &[], 0, LinkMergeMode::Tracked).unwrap().is_none());
         assert_eq!(
-            graph.stage_shallow_merge(joint, &[], 0).unwrap_err(),
+            graph.stage_shallow_merge(joint, RoadID::default(), &[], 0, LinkMergeMode::Tracked).err().unwrap(),
             ConnectionError::WorkLimit
         );
     }
@@ -4681,8 +4768,10 @@ mod harden1_tests {
         let to = MapProject { kind: map.roads[arm].src.into(), pos: ground(150.0, 250.0).pos };
         let (_, _, prepared) = map.prepare_connection(from, to, None, &pattern, None).unwrap();
         let prepared = prepared.unwrap();
-        assert_eq!(prepared.merges, Some([false, true]));
-        assert!(prepared.merge_lot_allowances[1] >= 12, "{:?}", prepared.merge_lot_allowances);
+        let [first, second] = prepared.link_merges.unwrap().steps;
+        assert!(first.is_none());
+        let allowance = second.unwrap().lot_allowance;
+        assert!(allowance >= 12, "{allowance}");
         assert!(map.try_connect(from, to, None, &pattern).unwrap().dst.is_none());
     }
 
@@ -4705,9 +4794,8 @@ mod harden1_tests {
         let to = MapProject { kind: map.roads[right].src.into(), pos: ground(301.0, 250.0).pos };
         let (_, _, prepared) = map.prepare_connection(from, to, None, &pattern, None).unwrap();
         let prepared = prepared.unwrap();
-        assert_eq!(prepared.merges, Some([true, true]));
-        let [first, second] = prepared.merge_lot_allowances;
-        assert!(second >= first + 10, "{:?}", prepared.merge_lot_allowances);
+        let [first, second] = prepared.link_merges.unwrap().steps.map(|step| step.unwrap().lot_allowance);
+        assert!(second >= first + 10, "{first}, {second}");
         let connected = map.try_connect(from, to, None, &pattern).unwrap();
         assert!(connected.src.is_none() && connected.dst.is_none());
     }

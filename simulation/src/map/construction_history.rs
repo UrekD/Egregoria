@@ -683,7 +683,7 @@ impl MapPatch {
                 if map.has_mini(joint) {
                     let (before, after) = sides[from].as_ref().zip(sides[to].as_ref())
                         .ok_or_else(|| connection(ConnectionError::MiniProtected(joint)))?;
-                    if !same_lane_approach(before, after, joint, work).map_err(connection)? {
+                    if !same_lane_approach(map, before, after, joint, work).map_err(connection)? {
                         return Err(connection(ConnectionError::MiniProtected(joint)));
                     }
                     if after.kind == LaneKind::Parking {

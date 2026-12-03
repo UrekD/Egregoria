@@ -7,7 +7,7 @@ use crate::map::{
     Building, BuildingID, BuildingKind, ConnectionError, ConnectionOutcome, CrossingEndpoint,
     CrossingWork, Environment, GrowableBusinessState, GrowableLotError, GrowableSiteState,
     Intersection, IntersectionID, JunctionRules, Lane, LaneID, LaneKind, LanePattern,
-    LaneScoringPilot, Lot, LotID, LotKind, LotLayout, MapSubscriber, MapSubscribers, ParkingSpotID,
+    LaneScoringPilot, LinkMergeMode, Lot, LotID, LotKind, LotLayout, MapSubscriber, MapSubscribers, ParkingSpotID,
     ParkingSpots, PreparedBuilding, PreparedEffects, PreparedGrowableAppearance,
     PreparedTopologyEdit, ProjectFilter, ProjectKind, Road, RoadID, RoadSegmentKind, SpatialMap,
     SpatialMapObject, TerraformKind, TerrainChunkID, UpdateType, WaterEditError, Zone, ZoneCell,
@@ -1852,11 +1852,11 @@ impl Map {
             .needs_topology_preparation()
             .then(WaterTopologyWork::new);
         let (from, to, prepared) =
-            self.prepare_connection(from, to, elbow, pattern, work.as_mut())?;
+            self.prepare_connection_inner(from, to, elbow, pattern, work.as_mut(), LinkMergeMode::Raw)?;
         if let Some(id) = prepared.as_ref().and_then(PreparedTopologyEdit::mini_reclip) {
             return Err(ConnectionError::MiniProtected(id));
         }
-        self.make_resolved_connection_inner(from, to, elbow, pattern, prepared, work.as_mut(), true)
+        self.make_resolved_connection_inner(from, to, elbow, pattern, prepared)
     }
 
     pub(crate) fn resolve_water_connection_endpoint(
@@ -1878,7 +1878,26 @@ impl Map {
         to: MapProject,
         elbow: Option<Vec2>,
         pattern: &LanePattern,
+        work: Option<&mut WaterTopologyWork>,
+    ) -> Result<
+        (
+            ConnectionEndpoint,
+            ConnectionEndpoint,
+            Option<PreparedTopologyEdit>,
+        ),
+        ConnectionError,
+    > {
+        self.prepare_connection_inner(from, to, elbow, pattern, work, LinkMergeMode::Tracked)
+    }
+
+    fn prepare_connection_inner(
+        &self,
+        from: MapProject,
+        to: MapProject,
+        elbow: Option<Vec2>,
+        pattern: &LanePattern,
         mut work: Option<&mut WaterTopologyWork>,
+        merge_mode: LinkMergeMode,
     ) -> Result<
         (
             ConnectionEndpoint,
@@ -1899,7 +1918,7 @@ impl Map {
         {
             local = WaterTopologyWork::new();
             let (from, to, prepared) =
-                self.prepare_connection(from, to, elbow, pattern, Some(&mut local))?;
+                self.prepare_connection_inner(from, to, elbow, pattern, Some(&mut local), merge_mode)?;
             return Ok((from, to, prepared));
         }
         let endpoints = if let Some(work) = work.as_deref_mut() {
@@ -1919,7 +1938,7 @@ impl Map {
         }
         let prepared = if let Some(work) = work {
             let (samples, prepared) =
-                self.prepare_resolved_connection_inner(from, to, elbow, pattern, true, work)?;
+                self.prepare_resolved_connection_inner(from, to, elbow, pattern, merge_mode, work)?;
             work.spend_profile_samples(samples);
             prepared
         } else {
@@ -1931,7 +1950,7 @@ impl Map {
                     to,
                     elbow,
                     pattern,
-                    false,
+                    LinkMergeMode::Skip,
                     &mut WaterTopologyWork::new(),
                 )?;
             }
@@ -2064,16 +2083,16 @@ impl Map {
         pattern: &LanePattern,
         work: &mut WaterTopologyWork,
     ) -> Result<(usize, Option<PreparedTopologyEdit>), ConnectionError> {
-        self.prepare_resolved_connection_inner(from, to, elbow, pattern, false, work)
+        self.prepare_resolved_connection_inner(from, to, elbow, pattern, LinkMergeMode::Skip, work)
     }
 
-    pub(super) fn prepare_resolved_connection_inner(
+    fn prepare_resolved_connection_inner(
         &self,
         from: ConnectionEndpoint,
         to: ConnectionEndpoint,
         elbow: Option<Vec2>,
         pattern: &LanePattern,
-        stage_merges: bool,
+        merge_mode: LinkMergeMode,
         work: &mut WaterTopologyWork,
     ) -> Result<(usize, Option<PreparedTopologyEdit>), ConnectionError> {
         if !pattern.is_walking_path() {
@@ -2164,7 +2183,7 @@ impl Map {
             elbow,
             pattern,
             check_geometry,
-            stage_merges,
+            merge_mode,
             work.road_preview,
             work.check_road_clearance,
             &mut work.geometry(),
@@ -2307,7 +2326,7 @@ impl Map {
         self.has_junction_controller() && pattern.lanes().any(|(kind, _, _)| kind.is_rail())
     }
 
-    fn authorize_rail_deck(
+    pub(super) fn authorize_rail_deck(
         &self,
         deck: &PolyLine3,
         pattern: &LanePattern,
@@ -2370,10 +2389,9 @@ impl Map {
         to: ConnectionEndpoint,
         interpoint: Option<Vec2>,
         pattern: &LanePattern,
-        prepared: Option<PreparedTopologyEdit>,
-        work: Option<&mut WaterTopologyWork>,
+        prepared: PreparedTopologyEdit,
     ) -> Result<ConnectionOutcome, ConnectionError> {
-        self.make_resolved_connection_inner(from, to, interpoint, pattern, prepared, work, false)
+        self.make_resolved_connection_inner(from, to, interpoint, pattern, Some(prepared))
     }
 
     fn make_resolved_connection_inner(
@@ -2383,36 +2401,63 @@ impl Map {
         interpoint: Option<Vec2>,
         pattern: &LanePattern,
         prepared: Option<PreparedTopologyEdit>,
-        mut work: Option<&mut WaterTopologyWork>,
-        raw: bool,
     ) -> Result<ConnectionOutcome, ConnectionError> {
-        let merges = prepared.as_ref().and_then(|edit| {
-            edit.merges
-                .map(|ends| [0, 1].map(|end| ends[end].then_some(edit.merge_frontage_work[end])))
-        });
+        let legacy = prepared.is_none();
+        let merges = prepared.as_ref().and_then(|edit| edit.link_merges.clone());
         let connected = self.commit_prepared_connection(from, to, interpoint, pattern, prepared)?;
         let mut road = connected.road;
         let mut source_side = connected.src;
         let mut destination = connected.dst;
-        let mut replacements = BTreeMap::new();
-        for split in connected.splits.into_iter().flatten() {
-            replacements.insert(split.original, split.roads.to_vec());
-        }
+        let children: BTreeMap<_, _> = connected
+            .splits
+            .into_iter()
+            .flatten()
+            .map(|split| (split.original, split.roads))
+            .collect();
+        let mut replacements = children
+            .iter()
+            .map(|(&original, children)| (original, children.to_vec()))
+            .collect();
+        let mut allocated = vec![road];
         for (end, junction) in [connected.src, connected.dst].into_iter().enumerate() {
-            let merged = if let Some(merges) = merges {
-                if let Some(frontage_work) = merges[end] {
-                    let [first, second] = *self.intersections[junction].roads else {
-                        unreachable!("prepared merge has two arms");
-                    };
-                    self.merge_road_checked(first, second, work.as_deref_mut(), Some(frontage_work), raw)
-                        .map(|road| road.map(|road| ([first, second], road)))
-                } else {
-                    continue;
+            let merged = if let Some(step) = merges
+                .as_ref()
+                .and_then(|merges| merges.steps[end].as_ref())
+            {
+                let inputs = step.inputs.map(|role| role.bind(&allocated, &children));
+                let ends = inputs.map(|id| {
+                    self.roads[id]
+                        .other_end(junction)
+                        .expect("prepared merge arm")
+                });
+                let staged = step.projection.roads[&step.road][1]
+                    .as_ref()
+                    .expect("prepared merge road");
+                let new = self.install_road_merge(
+                    inputs,
+                    junction,
+                    ends,
+                    &step.pattern,
+                    (staged.points().clone(), staged.elevated_span()),
+                    step.frontage_work,
+                    |map, new| {
+                        allocated.push(new);
+                        step.projection.install(map, &allocated, &children);
+                    },
+                );
+                Some((inputs, new))
+            } else if legacy {
+                match self.merge_shallow_junction_inner(junction, None, true) {
+                    Ok(merged) => merged,
+                    Err(reason) => {
+                        log::debug!("optional merge at {junction:?} skipped: {reason}");
+                        None
+                    }
                 }
             } else {
-                self.merge_shallow_junction_inner(junction, work.as_deref_mut(), raw)
+                None
             };
-            if let Ok(Some((old, new))) = merged {
+            if let Some((old, new)) = merged {
                 super::remap_merged_roads(&mut replacements, old, new);
                 if old.contains(&road) {
                     road = new;
@@ -2461,6 +2506,8 @@ impl Map {
             .expect("prepared fixture belongs to this map")
     }
 
+    /// Installs the link itself. Batch links keep their junctions for later
+    /// connections, while a single connection installs its prepared merges next.
     pub(crate) fn commit_prepared_connection(
         &mut self,
         from: ConnectionEndpoint,
@@ -2496,7 +2543,7 @@ impl Map {
                 to,
                 interpoint,
                 pattern,
-                false,
+                LinkMergeMode::Skip,
                 &mut WaterTopologyWork::new(),
             )?
             .1
@@ -2508,7 +2555,7 @@ impl Map {
                     to,
                     interpoint,
                     pattern,
-                    false,
+                    LinkMergeMode::Skip,
                     &mut WaterTopologyWork::new(),
                 )?;
             }
@@ -2551,7 +2598,9 @@ impl Map {
             super::generated_frontage_work(length, pattern, check_water)
         });
         let mut tiled_frontage = prepared.as_ref().map_or(0, |edit| edit.frontage_work);
-        let projection = prepared.as_ref().and_then(|edit| edit.walking.is_none().then_some(edit.projection.as_ref()).flatten()).cloned();
+        let projection = prepared.as_ref().filter(|edit| edit.walking.is_none()).and_then(|edit| {
+            edit.link_merges.as_ref().map(|merges| &merges.initial).or(edit.projection.as_ref())
+        }).cloned();
         let profile = prepared.map(|prepared| (prepared.profile, prepared.elevated));
         let road = self
             .connect_with_span(src, dst, pattern, connection_segment, None, profile)
@@ -2653,7 +2702,7 @@ impl Map {
                     work.spend_profile_samples(samples);
                 }
                 return self
-                    .merge_road_checked(first, second, work, None, raw)
+                    .merge_road_checked(first, second, work, raw)
                     .map(|merged| merged.map(|new| ([first, second], new)));
             }
         }
@@ -4350,7 +4399,7 @@ impl Map {
         let mut work = self
             .needs_topology_preparation()
             .then(WaterTopologyWork::new);
-        self.merge_road_checked(road1, road2, work.as_mut(), None, true)
+        self.merge_road_checked(road1, road2, work.as_mut(), true)
             .ok()
             .flatten()
     }
@@ -4360,7 +4409,6 @@ impl Map {
         road1: RoadID,
         road2: RoadID,
         work: Option<&mut WaterTopologyWork>,
-        prepared_frontage: Option<usize>,
         raw: bool,
     ) -> Result<Option<RoadID>, ConnectionError> {
         let r1 = self
@@ -4424,32 +4472,46 @@ impl Map {
                 &self.environment,
             );
 
-        let check_water = self.environment.strict_water_siting();
-        let mut frontage_work = prepared_frontage.unwrap_or_default();
-        let mut local = WaterTopologyWork::new();
-        let prepared = if self.intersections[same_inter].roads.len() == 2 {
-            let work = work.unwrap_or(&mut local);
-            let plan = super::prepare_merge(
-                self,
-                road1,
-                road2,
-                r1_extremity,
-                r2_extremity,
-                &pat1,
-                &new_polyline,
-                elevated,
-                check_water,
-                &mut work.geometry(),
-            )?;
-            if raw && plan.mini_reclip.is_some() {
-                return Ok(None);
-            }
-            frontage_work = frontage_work.max(plan.frontage_work);
-            Some(plan)
-        } else {
+        if self.intersections[same_inter].roads.len() != 2 {
             return Ok(None);
-        };
+        }
+        let check_water = self.environment.strict_water_siting();
+        let mut local = WaterTopologyWork::new();
+        let work = work.unwrap_or(&mut local);
+        let prepared = super::prepare_merge(
+            self,
+            road1,
+            road2,
+            r1_extremity,
+            r2_extremity,
+            &pat1,
+            &new_polyline,
+            elevated,
+            check_water,
+            &mut work.geometry(),
+        )?;
+        if raw && prepared.mini_reclip.is_some() {
+            return Ok(None);
+        }
+        let merged = self.install_road_merge(
+            [road1, road2], same_inter, [r1_extremity, r2_extremity], &pat1,
+            (new_polyline, elevated), prepared.frontage_work,
+            |map, new| prepared.projection.install(map, &[new], &BTreeMap::new()),
+        );
+        Ok(Some(merged))
+    }
 
+    fn install_road_merge(
+        &mut self,
+        [road1, road2]: [RoadID; 2],
+        same_inter: IntersectionID,
+        [r1_extremity, r2_extremity]: [IntersectionID; 2],
+        pattern: &LanePattern,
+        (profile, elevated): (PolyLine3, bool),
+        mut frontage_work: usize,
+        publish: impl FnOnce(&mut Self, RoadID),
+    ) -> RoadID {
+        let frontage_blocked = self.no_frontage.contains(&road1);
         let r1 = self.remove_raw_road(road1).expect("validated merge road");
         let r2 = self.remove_raw_road(road2).expect("validated merge road");
         self.remove_intersection_inner(same_inter);
@@ -4464,8 +4526,8 @@ impl Map {
             .connect_with_span(
                 r1_extremity,
                 r2_extremity,
-                &pat1,
-                RoadSegmentKind::Arbitrary(new_polyline),
+                pattern,
+                RoadSegmentKind::Arbitrary(profile),
                 Some(elevated),
                 None,
             )
@@ -4511,9 +4573,7 @@ impl Map {
         self.invalidate(r1_extremity);
         self.invalidate(r2_extremity);
 
-        if let Some(prepared) = prepared {
-            prepared.projection.install(self, &[new_id], &BTreeMap::new());
-        }
+        publish(self, new_id);
 
         let mut reassigned = self.road_lot_ids(road1);
         reassigned.extend(self.road_lot_ids(road2));
@@ -4543,7 +4603,7 @@ impl Map {
             self.generate_land_frontage(new_id, &mut frontage_work)
                 .expect("prepared merge reserved its frontage");
         }
-        Ok(Some(new_id))
+        new_id
     }
 
     /// Returns None if one of the intersections don't exist

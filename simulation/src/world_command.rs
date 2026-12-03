@@ -974,32 +974,23 @@ impl PreparedAction<'_> {
                     &sim.map(),
                     [from.project_kind(), to.project_kind()],
                 );
-                let mut merge_work = WaterTopologyWork::new();
-                // Both the parking trial and the live install start from the same
-                // allowance. Charge the trial and the final pass to this batch.
-                merge_work.remaining = budget.remaining.saturating_sub(replay_work) / 2;
-                let mut trial_work = merge_work.clone();
                 let rebase = stage_single(
                     sim,
                     &mut budget.remaining,
                     |map, remaining| map.retrim_reach([from, to], remaining),
                     |twin, remaining| {
+                        // This covers replay of the prepared link and every accepted merge.
                         spend_parking_work(remaining, replay_work)?;
-                        let before = trial_work.remaining;
-                        let topology = Some(topology.staged_on(twin));
-                        let result = twin.make_resolved_connection(
-                            from, to, elbow, pattern, topology, Some(&mut trial_work),
-                        );
-                        spend_parking_work(remaining, before - trial_work.remaining)?;
-                        result.map(|_| ()).map_err(Rejection::water_connection_error)
+                        let topology = topology.staged_on(twin);
+                        twin.make_resolved_connection(from, to, elbow, pattern, topology)
+                            .map(|_| ())
+                            .map_err(Rejection::water_connection_error)
                     },
                 )?;
-                let before = merge_work.remaining;
                 let outcome = sim
                     .map_mut()
-                    .make_resolved_connection(from, to, elbow, pattern, Some(*topology), Some(&mut merge_work))
+                    .make_resolved_connection(from, to, elbow, pattern, *topology)
                     .map_err(Rejection::water_connection_error)?;
-                budget.remaining = budget.remaining.saturating_sub(before - merge_work.remaining);
                 let joints: BTreeSet<_> =
                     [outcome.src, outcome.dst].into_iter().flatten().collect();
                 reanchor_parking(sim, rebase);
@@ -5352,4 +5343,86 @@ mod parking_stage {
         ));
         assert_eq!(crate::map::map_clones(), before);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn p11_mini_prepared_shallow_merge_shares_the_parking_work_boundary() {
+    let (mut ctx, garage) = street_with_a_public_garage();
+    let pattern = LanePatternBuilder::new().build();
+    let project = |sim: &Simulation, x| {
+        sim.map()
+            .project(vec3(x, 100.0, 0.0), 2.0, crate::map::ProjectFilter::INTER)
+    };
+    let first = MapMakeConnection {
+        from: project(&ctx.g, 450.0),
+        to: MapProject::ground(vec3(480.0, 100.0, 0.0)),
+        inter: None,
+        pat: pattern.clone(),
+    };
+    ctx.g.apply_commands([&first]);
+    assert_eq!(ctx.g.read::<CommandOutcomes>().rejections_for(0), &[]);
+    let from = project(&ctx.g, 480.0);
+    let command = MapMakeConnection {
+        from,
+        to: MapProject::ground(vec3(510.0, 100.0, 0.0)),
+        inter: None,
+        pat: pattern,
+    };
+    let sim = &mut ctx.g;
+    let ProjectKind::Intersection(joint) = from.kind else {
+        panic!("expected the stub endpoint")
+    };
+    let stub = sim.map().intersections[joint].roads[0];
+    let mut budget = PrepareBudget::for_preview(MAX_WATER_BATCH_WORK);
+    let action = command.prepare_single(sim, &mut budget).unwrap();
+    let PreparedAction::Connection {
+        from,
+        to,
+        elbow,
+        pattern,
+        topology,
+        replay_work,
+        ..
+    } = &action
+    else {
+        unreachable!();
+    };
+    let before_stage = budget.remaining;
+    assert!(stage_single(
+        sim,
+        &mut budget.remaining,
+        |map, remaining| map.retrim_reach([*from, *to], remaining),
+        |twin, remaining| {
+            spend_parking_work(remaining, *replay_work)?;
+            let prepared = topology.staged_on(twin);
+            let outcome = twin
+                .make_resolved_connection(*from, *to, *elbow, pattern, prepared)
+                .map_err(Rejection::water_connection_error)?;
+            assert_eq!(outcome.replacements[&stub], [outcome.road]);
+            Ok(())
+        },
+    )
+    .unwrap()
+    .is_some());
+    let parking_work = before_stage - budget.remaining;
+
+    let before = sim.hashes();
+    budget.remaining = parking_work - 1;
+    assert_eq!(
+        command
+            .prepare_single(sim, &mut PrepareBudget::for_preview(MAX_WATER_BATCH_WORK))
+            .unwrap()
+            .commit(sim, BudgetCategory::Construction, &mut budget),
+        Err(Rejection::RoadWorkLimit),
+    );
+    assert_eq!(sim.hashes(), before);
+    budget.remaining = parking_work;
+    action
+        .commit(sim, BudgetCategory::Construction, &mut budget)
+        .unwrap();
+    assert_eq!(budget.remaining, 0);
+    assert!(sim.map().get(stub).is_none());
+    assert!(sim.map().get(joint).is_none());
+    assert!(sim.building_parking(garage).is_some());
 }

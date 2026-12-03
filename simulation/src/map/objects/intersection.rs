@@ -164,16 +164,14 @@ impl Intersection {
         lane: impl Fn(LaneID) -> LaneID,
     ) {
         self.id = parent;
-        self.turns = std::mem::take(&mut self.turns)
-            .into_iter()
-            .map(|mut turn| {
-                turn.id.parent = parent;
-                turn.id.src = lane(turn.id.src);
-                turn.id.dst = lane(turn.id.dst);
-                turn
-            })
-            .collect();
-        self.legal_turns = None;
+        let remap = |mut turn: Turn| {
+            turn.id.parent = parent;
+            turn.id.src = lane(turn.id.src);
+            turn.id.dst = lane(turn.id.dst);
+            turn
+        };
+        self.turns = std::mem::take(&mut self.turns).into_iter().map(remap).collect();
+        self.legal_turns = self.legal_turns.take().map(|turns| turns.into_iter().map(remap).collect());
         self.index_crosswalks();
     }
 
