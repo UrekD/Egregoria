@@ -525,10 +525,19 @@ impl Map {
         &self,
         profile: &PolyLine3,
         width: f32,
+        ends: [ProjectKind; 2],
         remaining: &mut usize,
     ) -> Result<(), ConnectionError> {
         let half_width = width * 0.5;
+        spend_water_work(remaining, profile.len())?;
+        let length: f32 = profile.segments().map(|span| span.vec().xy().mag()).sum();
+        let directions = [profile.first_dir(), profile.last_dir().map(|dir| -dir)]
+            .map(|dir| dir.and_then(|dir| dir.xy().try_normalize()));
+        let mut station = 0.0;
+        let mut runs = BTreeMap::<RoadID, TrackOverlapRun>::new();
+        let mut intervals = Vec::new();
         for span in construction_spans(profile) {
+            let span_length = span.vec().xy().mag();
             let bounds = AABB::new_ll_ur(
                 span.src.xy().min(span.dst.xy()),
                 span.src.xy().max(span.dst.xy()),
@@ -544,18 +553,46 @@ impl Map {
                 let road = &self.roads[id];
                 if is_track(road, remaining)? {
                     spend_water_work(remaining, road.points().len())?;
-                    // Each deck extends half its width from its centerline. The decks
-                    // overlap when the centerline gap is smaller than those halves added together.
                     let clearance = half_width + road.width * 0.5;
-                    if road
-                        .points()
-                        .segments()
-                        .any(|other| overlapping_track_spans(span, other, clearance))
-                    {
-                        return Err(ConnectionError::RoadOverlap);
+                    let run = runs.entry(id).or_insert_with(|| TrackOverlapRun {
+                        start: 0.0,
+                        end: f32::NEG_INFINITY,
+                        junction_trim: std::array::from_fn(|i| {
+                            rail_junction_trim(road, ends[i], directions[i], clearance, length)
+                        }),
+                    });
+                    intervals.clear();
+                    intervals.extend(road.points().segments().filter_map(|other| {
+                        let (lo, hi) = track_overlap_interval(span, other, clearance)?;
+                        let start = (station + lo * span_length).max(run.junction_trim[0]);
+                        let end = (station + hi * span_length).min(length - run.junction_trim[1]);
+                        (start < end).then_some((start, end))
+                    }));
+                    // Visit clips in candidate order, including when a road bends back
+                    // toward this span or its stored direction is reversed.
+                    if intervals.len() > 1 {
+                        spend_water_work(
+                            remaining,
+                            intervals.len() * intervals.len().ilog2() as usize,
+                        )?;
+                        intervals.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                    }
+                    // A crossing traverses a strip of width 2c (c = sum of half widths).
+                    // At 30 degrees it travels 2c / sin(30 degrees) = 4c inside the
+                    // strip. Steeper crossings use less of it.
+                    let crossing_run = 4.0 * clearance + TRACK_OVERLAP_EPSILON;
+                    for &(start, end) in &intervals {
+                        if start > run.end + TRACK_OVERLAP_EPSILON {
+                            run.start = start;
+                        }
+                        run.end = run.end.max(end);
+                        if run.end - run.start > crossing_run {
+                            return Err(ConnectionError::RoadOverlap);
+                        }
                     }
                 }
             }
+            station += span_length;
         }
         Ok(())
     }
@@ -619,63 +656,83 @@ impl Map {
     }
 }
 
-// Ignore endpoint contact and rounding noise in the projected length of the overlap.
-const MIN_TRACK_OVERLAP_LENGTH: f32 = 0.02;
+// Account for rounding where neighboring clips meet or a crossing reaches the limit.
+const TRACK_OVERLAP_EPSILON: f32 = 0.02;
 
-fn overlapping_track_spans(a: geom::Segment3, b: geom::Segment3, clearance: f32) -> bool {
-    let a_delta = a.dst - a.src;
-    let b_delta = b.dst - b.src;
-    let Some(axis) = a_delta.xy().try_normalize() else {
-        return false;
+struct TrackOverlapRun {
+    start: f32,
+    end: f32,
+    junction_trim: [f32; 2],
+}
+
+fn rail_junction_trim(
+    road: &Road,
+    end: ProjectKind,
+    direction: Option<Vec2>,
+    clearance: f32,
+    length: f32,
+) -> f32 {
+    let (ProjectKind::Intersection(junction), Some(direction)) = (end, direction) else {
+        return 0.0;
     };
-    let Some(other_axis) = b_delta.xy().try_normalize() else {
-        return false;
-    };
-    if axis.perp_dot(other_axis).abs() > 0.001 {
-        return false;
+    if road.other_end(junction).is_none() {
+        return 0.0;
     }
-
-    let b_start = axis.dot((b.src - a.src).xy());
-    let b_end = axis.dot((b.dst - a.src).xy());
-    let a_length = a_delta.xy().mag();
-    let start = b_start.min(b_end).max(0.0);
-    let end = b_start.max(b_end).min(a_length);
-    let length = end - start;
-    if length <= MIN_TRACK_OVERLAP_LENGTH {
-        return false;
+    let arm = road.dir_from(junction);
+    let separation_per_metre = arm.perp_dot(direction).abs();
+    // Both arms belong to the switch until their outgoing tangents separate
+    // by the combined half widths. Only allow for that shared mouth if the
+    // arms have enough room to open it within their lengths.
+    if arm.dot(direction) > 0.0 && separation_per_metre * length.min(road.length()) >= clearance {
+        clearance / separation_per_metre
+    } else {
+        0.0
     }
+}
 
-    let separation = |station| {
-        let on_a = a.src + a_delta * (station / a_length);
-        let on_b = b.src + b_delta * ((station - b_start) / (b_end - b_start));
-        on_b - on_a
-    };
-    let first = separation(start);
-    let last = separation(end);
-    let lateral_start = axis.perp_dot(first.xy());
-    let lateral_end = axis.perp_dot(last.xy());
-    if lateral_start == lateral_end && lateral_start.abs() >= clearance {
-        return false;
+fn track_overlap_interval(
+    a: geom::Segment3,
+    b: geom::Segment3,
+    clearance: f32,
+) -> Option<(f32, f32)> {
+    let delta = b.vec();
+    let length = delta.xy().mag();
+    let axis = delta.xy().try_normalize()?;
+    let first = a.src - b.src;
+    let last = a.dst - b.src;
+    let along_first = axis.dot(first.xy());
+    let along_last = axis.dot(last.xy());
+    let lateral_first = axis.perp_dot(first.xy());
+    let lateral_last = axis.perp_dot(last.xy());
+    if lateral_first == lateral_last && lateral_first.abs() >= clearance {
+        return None;
     }
-
-    // Both separations vary linearly along the common span. Clip to the portion
-    // where the decks overlap and are within the usual one-metre vertical clearance.
-    let within = |first: f32, last: f32, limit: f32| {
-        if first == last {
-            return (first.abs() <= limit).then_some((0.0, 1.0));
+    // Along the candidate segment, station, lateral offset and height relative
+    // to the old deck are all linear. Clip their common interval to the finite
+    // strip and the existing one-metre vertical tolerance.
+    let mut lo: f32 = 0.0;
+    let mut hi: f32 = 1.0;
+    let mut clip = |first: f32, last: f32, min: f32, max: f32| {
+        let change = last - first;
+        if change == 0.0 {
+            return (min..=max).contains(&first);
         }
-        let enter = (-limit - first) / (last - first);
-        let exit = (limit - first) / (last - first);
-        Some((enter.min(exit), enter.max(exit)))
+        let enter = (min - first) / change;
+        let exit = (max - first) / change;
+        lo = lo.max(enter.min(exit));
+        hi = hi.min(enter.max(exit));
+        lo < hi
     };
-    let (Some((xy_start, xy_end)), Some((z_start, z_end))) = (
-        within(lateral_start, lateral_end, clearance),
-        within(first.z, last.z, 1.0),
-    ) else {
-        return false;
-    };
-    let overlap = xy_end.min(z_end).min(1.0) - xy_start.max(z_start).max(0.0);
-    overlap * length > MIN_TRACK_OVERLAP_LENGTH
+    let grade = delta.z / length;
+    (clip(along_first, along_last, 0.0, length)
+        && clip(lateral_first, lateral_last, -clearance, clearance)
+        && clip(
+            first.z - along_first * grade,
+            last.z - along_last * grade,
+            -1.0,
+            1.0,
+        ))
+    .then_some((lo, hi))
 }
 
 fn is_track(road: &Road, remaining: &mut usize) -> Result<bool, ConnectionError> {
@@ -957,7 +1014,7 @@ pub(crate) fn prepare_topology(
     }
     if check_clearance {
         if pattern.lanes().all(|(kind, _, _)| kind.is_rail()) {
-            map.check_rail_overlap(&profile, pattern.width(), work.remaining)?;
+            map.check_rail_overlap(&profile, pattern.width(), ends, work.remaining)?;
         } else {
             map.check_unattached_road_clearance(&profile, pattern.width(), ends, work.remaining)?;
         }

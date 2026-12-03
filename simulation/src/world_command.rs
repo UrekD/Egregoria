@@ -4233,7 +4233,12 @@ impl WorldCommand {
                             let edit = topology
                                 .as_ref()
                                 .expect("batch rail placement stages topology");
-                            map.check_rail_overlap(&edit.profile, pat.width(), &mut work.remaining)?;
+                            map.check_rail_overlap(
+                                &edit.profile,
+                                pat.width(),
+                                [fromproj.kind, toproj.kind],
+                                &mut work.remaining,
+                            )?;
                         }
                         Ok((samples, topology))
                     });

@@ -2685,3 +2685,156 @@ fn int015h_batch_refuses_coincident_and_offset_rail_decks() {
     assert!(outcomes.accepted.is_empty());
     assert_eq!(sim.hashes(), before);
 }
+
+fn shallow_rail_deck_probes() -> [(&'static str, MapProject, MapProject); 4] {
+    [
+        ("0.115 degrees", ground(100., 100.10), ground(300., 100.50)),
+        ("0.20 degrees", ground(60., 101.), ground(350., 102.)),
+        (
+            "5-degree approach",
+            ground(100., 101.),
+            ground(300., 118.50),
+        ),
+        (
+            "15-degree approach",
+            ground(110., 94.),
+            ground(270., 136.87),
+        ),
+    ]
+}
+
+#[test]
+fn int015h_shallow_rail_decks_are_refused_in_preview_and_commit() {
+    use crate::map::ConnectionError;
+
+    let mut results = Vec::new();
+    let overlap = Rejection::WaterConnection(ConnectionError::RoadOverlap);
+    for (name, from, to) in shallow_rail_deck_probes() {
+        let (mut sim, rail) = rail_deck_fixture();
+        let before = sim.hashes();
+        let command = WorldCommand::MapMakeConnection {
+            from,
+            to,
+            inter: None,
+            pat: rail,
+        };
+        let preview = command.preview(&sim).map(|_| ());
+        sim.apply_commands([&command]);
+        let commit = sim.read::<CommandOutcomes>().rejections_for(0).to_vec();
+        results.push((name, preview, commit, sim.hashes() == before));
+    }
+    assert!(
+        results.iter().all(|(_, preview, commit, unchanged)| {
+            *preview == Err(overlap) && commit == &[("MapMakeConnection", overlap)] && *unchanged
+        }),
+        "{results:?}"
+    );
+}
+
+#[test]
+fn int015h_batch_refuses_shallow_rail_decks() {
+    use crate::map::ConnectionError;
+
+    let mut results = Vec::new();
+    let overlap = Rejection::WaterConnection(ConnectionError::RoadOverlap);
+    for (name, from, to) in shallow_rail_deck_probes() {
+        let (mut sim, rail) = rail_deck_fixture();
+        let before = sim.hashes();
+        sim.apply_commands([&WorldCommand::MapMakeMultipleConnections(
+            vec![from, to],
+            vec![(0, 1, None, rail)],
+        )]);
+        let outcomes = sim.read::<CommandOutcomes>();
+        let batch = outcomes.connection_batch(0).expect("attempted links");
+        results.push((
+            name,
+            batch.links.clone(),
+            outcomes.accepted.is_empty(),
+            sim.hashes() == before,
+        ));
+    }
+    assert!(
+        results.iter().all(|(_, links, rejected, unchanged)| {
+            links == &[Err(overlap)] && *rejected && *unchanged
+        }),
+        "{results:?}"
+    );
+}
+
+#[test]
+fn int015h_rail_deck_crossings_and_junctions_pass_both_placement_paths() {
+    use crate::map::ProjectFilter;
+
+    let cases = [
+        (
+            "90-degree crossing",
+            Some(ground(200., 40.)),
+            ground(200., 180.),
+        ),
+        (
+            "45-degree crossing",
+            Some(ground(140., 40.)),
+            ground(260., 160.),
+        ),
+        (
+            "30-degree crossing",
+            Some(ground(140., 65.359)),
+            ground(260., 134.641),
+        ),
+        ("straight continuation", None, ground(350., 100.)),
+        ("Y-split", None, ground(140., 122.49)),
+        (
+            "clear parallel",
+            Some(ground(350., 110.61)),
+            ground(60., 110.61),
+        ),
+        (
+            "elevated parallel",
+            Some(MapProject::ground(vec3(350., 100., 18.))),
+            MapProject::ground(vec3(60., 100., 18.)),
+        ),
+    ];
+    for batch in [false, true] {
+        for (name, from, to) in cases {
+            let (mut sim, rail) = rail_deck_fixture();
+            let junction = sim
+                .map()
+                .project(vec3(300., 100., 0.), 5., ProjectFilter::INTER);
+            assert!(matches!(junction.kind, ProjectKind::Intersection(_)));
+            if name == "Y-split" {
+                sim.apply_commands([&WorldCommand::MapMakeConnection {
+                    from: junction,
+                    to: ground(350., 150.),
+                    inter: None,
+                    pat: rail.clone(),
+                }]);
+                assert_eq!(sim.map().roads().len(), 2);
+            }
+            let from = from.unwrap_or(junction);
+            let before = sim.map().roads().len();
+            let command = if batch {
+                WorldCommand::MapMakeMultipleConnections(vec![from, to], vec![(0, 1, None, rail)])
+            } else {
+                let command = WorldCommand::MapMakeConnection {
+                    from,
+                    to,
+                    inter: None,
+                    pat: rail,
+                };
+                assert!(command.preview(&sim).is_ok(), "{name}");
+                command
+            };
+            sim.apply_commands([&command]);
+            let outcomes = sim.read::<CommandOutcomes>();
+            assert_eq!(
+                outcomes.accepted,
+                [0],
+                "{name}, batch {batch}: {:?}",
+                outcomes.last
+            );
+            if name != "straight continuation" {
+                assert_eq!(sim.map().roads().len(), before + 1, "{name}, batch {batch}");
+            }
+        }
+    }
+}
