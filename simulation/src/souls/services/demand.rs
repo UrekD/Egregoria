@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::ops::Bound::{Excluded, Included};
+use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use common::saveload::{Bincode, DecodeLimits, Encoder};
@@ -14,6 +14,8 @@ use crate::souls::events::elapsed_tick;
 use crate::souls::lifecycle::ClosureSweeps;
 use crate::{HumanID, PopulationScale, Simulation};
 
+use super::health::{care_spec, Conditions};
+
 pub use super::garbage::GarbageFleet;
 use super::garbage::WasteBook;
 
@@ -22,8 +24,9 @@ pub const PERSON_ROLLS_PER_TICK: usize = 1024;
 const MINUTES_PER_HOUR: u64 = 60;
 const ELAPSED_CLOCK: u8 = 1;
 const WASTE_BOOK: u8 = 2;
+const HEALTH_CASES: u8 = 3;
 const ONE: u128 = 1 << 64;
-const HEALTH_ONSET: u64 = 0x6845_414c_5448_4f4e;
+pub(super) const HEALTH_ONSET: u64 = 0x6845_414c_5448_4f4e;
 const HEALTH_PICK: u64 = 0x6845_414c_5448_504b;
 
 type CohortKey = (u8, BuildingID);
@@ -45,8 +48,14 @@ pub(crate) struct SiteObserver(Weak<Mutex<State>>);
 
 impl SiteObserver {
     pub(crate) fn inserted(&self, building: &Building) {
-        if let Some(state) = self.0.upgrade().filter(|_| is_cohort_member(building)) {
+        if let Some(state) = self.0.upgrade() {
             let mut state = state.lock().unwrap();
+            if care_spec(building).is_some() {
+                state.clinics.insert(building.id);
+            }
+            if !is_cohort_member(building) {
+                return;
+            }
             let key = cohort_key(building.id);
             if state.cohorts.insert(key) && state.saved.origin.is_some() {
                 let now = state.now;
@@ -61,6 +70,7 @@ impl SiteObserver {
     pub(crate) fn removed(&self, site: BuildingID) {
         if let Some(state) = self.0.upgrade() {
             let mut state = state.lock().unwrap();
+            state.clinics.remove(&site);
             let key = cohort_key(site);
             if state.cohorts.remove(key)
                 && state.saved.origin.is_some()
@@ -80,6 +90,7 @@ impl SiteObserver {
 struct State {
     saved: DemandSnapshot,
     cohorts: Cohorts,
+    clinics: BTreeSet<BuildingID>,
     unstarted: usize,
     injury_sites: BTreeSet<(HumanID, BuildingID)>,
     now: Tick,
@@ -217,6 +228,9 @@ pub(crate) struct RestoredSites<'a> {
 
 impl RestoredSites<'_> {
     pub(crate) fn push(&mut self, building: &Building) {
+        if care_spec(building).is_some() {
+            self.state.clinics.insert(building.id);
+        }
         if !is_cohort_member(building) {
             return;
         }
@@ -271,7 +285,11 @@ pub struct PersonBudget(usize);
 impl PersonBudget {
     /// Each person considered, including a rejected selection, costs one unit.
     pub fn take(&mut self) -> bool {
-        if let Some(remaining) = self.0.checked_sub(1) {
+        self.take_many(1)
+    }
+
+    pub(super) fn take_many(&mut self, count: usize) -> bool {
+        if let Some(remaining) = self.0.checked_sub(count) {
             self.0 = remaining;
             true
         } else {
@@ -280,7 +298,26 @@ impl PersonBudget {
     }
 }
 
+pub(super) enum DemandStep<'a> {
+    Injury {
+        site: BuildingID,
+        hour: u64,
+        person: HumanID,
+        roll: u64,
+    },
+    Visit(&'a mut Visit, &'a mut PersonBudget),
+}
+
 impl ServiceDemand {
+    pub(super) fn next_clinic(&self, after: Option<BuildingID>) -> Option<BuildingID> {
+        let state = self.state.lock().unwrap();
+        state
+            .clinics
+            .range((after.map_or(Unbounded, Excluded), Unbounded))
+            .next()
+            .copied()
+    }
+
     pub(crate) fn observe_map(&self, sim: &Simulation) {
         let mut state = self.state.lock().unwrap();
         state.now = elapsed_tick(sim);
@@ -332,7 +369,7 @@ impl ServiceDemand {
             });
         if !needs_cleanup {
             state.saved.encode(output)?;
-            return Self::encode_waste(sim, output);
+            return Self::encode_domains(sim, output);
         }
         // A save boundary can fall immediately after an entity or a closure
         // has been removed. Encode the surviving queue without changing the city.
@@ -355,10 +392,15 @@ impl ServiceDemand {
             visit.person_position = visit.person_position.min(sim.world.humans.len());
         }
         saved.encode(output)?;
-        Self::encode_waste(sim, output)
+        Self::encode_domains(sim, output)
     }
 
-    fn encode_waste(sim: &Simulation, output: &mut impl io::Write) -> io::Result<()> {
+    fn encode_domains(sim: &Simulation, output: &mut impl io::Write) -> io::Result<()> {
+        let cases = sim.read::<Conditions>();
+        if !cases.wire_empty() {
+            Bincode::encode_writer(&HEALTH_CASES, &mut *output)?;
+            Bincode::encode_writer(&*cases, &mut *output)?;
+        }
         let waste = sim.read::<WasteBook>();
         if waste.wire_empty() {
             return Ok(());
@@ -410,6 +452,19 @@ impl ServiceDemand {
             bytes = bytes.strip_prefix(&[ELAPSED_CLOCK])
                 .ok_or_else(|| invalid("invalid service demand clock encoding"))?;
         }
+        let cases = if let Some(rest) = bytes
+            .strip_prefix(&[HEALTH_CASES])
+            .filter(|_| saved.origin.is_some())
+        {
+            bytes = rest;
+            let cases: Conditions = Bincode::decode_bounded_prefix(&mut bytes)?;
+            if !cases.validate_onset_cursor(saved.active) {
+                return Err(invalid("health onset cursor does not match the active visit"));
+            }
+            Some(cases)
+        } else {
+            None
+        };
         let waste = if bytes.is_empty() {
             None
         } else if let Some(data) = bytes.strip_prefix(&[WASTE_BOOK]).filter(|_| saved.origin.is_some()) {
@@ -467,6 +522,9 @@ impl ServiceDemand {
                 return Err(invalid("invalid service injury batch"));
             }
             injury_sites.extend(batch.people.iter().map(|&person| (person, site)));
+        }
+        if let Some(cases) = cases {
+            *sim.write::<Conditions>() = cases;
         }
         if let Some(waste) = waste {
             *sim.write::<WasteBook>() = waste;
@@ -571,18 +629,20 @@ impl ServiceDemand {
         (state.saved.rolls_dropped, state.saved.injury_skipped)
     }
 
-    /// Garbage needs only site visits. Leave the injury queue for its consumer.
-    pub(super) fn advance_waste(&self, sim: &Simulation, mut visit: impl FnMut(Visit)) {
+    pub(super) fn advance_services(
+        &self,
+        sim: &Simulation,
+        seed: u64,
+        step: impl FnMut(DemandStep<'_>) -> bool,
+    ) {
+        // Accrue from the previous clock observation when the shared walker first starts.
         let mut state = self.state.lock().unwrap();
         if state.saved.origin.is_none() {
             let origin = state.now;
             state.saved.origin = Some(origin);
             state.start_minute(origin.0 / TICKS_PER_MINUTE + 1);
         }
-        state.advance_visits(elapsed_tick(sim), SITES_PER_TICK, &mut PersonBudget(0), |entry, _| {
-            visit(*entry);
-            true
-        });
+        Self::walk(&mut state, sim, seed, step);
     }
 
     /// Run one shared pass. The injury callback returns false for a person who
@@ -594,9 +654,20 @@ impl ServiceDemand {
         sim: &Simulation,
         seed: u64,
         mut injury: impl FnMut(HumanID, u64) -> bool,
-        visit: impl FnMut(&mut Visit, &mut PersonBudget) -> bool,
+        mut visit: impl FnMut(&mut Visit, &mut PersonBudget) -> bool,
     ) -> DemandWork {
-        let mut state = self.state.lock().unwrap();
+        Self::walk(&mut self.state.lock().unwrap(), sim, seed, |step| match step {
+            DemandStep::Injury { person, roll, .. } => injury(person, roll),
+            DemandStep::Visit(entry, budget) => visit(entry, budget),
+        })
+    }
+
+    fn walk(
+        state: &mut State,
+        sim: &Simulation,
+        seed: u64,
+        mut step: impl FnMut(DemandStep<'_>) -> bool,
+    ) -> DemandWork {
         if let Some(active) = &mut state.saved.active {
             active.person_position = active.person_position.min(sim.world.humans.len());
         }
@@ -605,9 +676,14 @@ impl ServiceDemand {
             seed,
             &mut people,
             |site, person| sim.world.humans.contains_key(person) && known_site(sim, site),
-            &mut injury,
+            |site, hour, person, roll| {
+                step(DemandStep::Injury { site, hour, person, roll })
+            },
         );
-        let mut work = state.advance_visits(elapsed_tick(sim), SITES_PER_TICK, &mut people, visit);
+        let mut work = state.advance_visits(elapsed_tick(sim), SITES_PER_TICK, &mut people,
+            |visit, budget| step(DemandStep::Visit(visit, budget)),
+        );
+
         work.person_rolls = PERSON_ROLLS_PER_TICK - people.0;
         work
     }
@@ -629,14 +705,14 @@ impl State {
         seed: u64,
         people: &mut PersonBudget,
         mut eligible: impl FnMut(BuildingID, HumanID) -> bool,
-        mut injury: impl FnMut(HumanID, u64) -> bool,
+        mut injury: impl FnMut(BuildingID, u64, HumanID, u64) -> bool,
     ) {
         while let Some(mut entry) = self.saved.injuries.first_entry() {
             let site = *entry.key();
             let batch = entry.get_mut();
             let person = *batch.people.first().expect("nonempty injury batch");
             let live = eligible(site, person);
-            if live && !people.take() {
+            if !people.take() {
                 break;
             }
             let hour = batch.hour;
@@ -647,6 +723,8 @@ impl State {
             self.injury_sites.remove(&(person, site));
             if !live
                 || !injury(
+                    site,
+                    hour,
                     person,
                     keyed_roll(seed, hour, site, HEALTH_ONSET, person.data().as_ffi()),
                 )
@@ -748,11 +826,11 @@ impl State {
         seed: u64,
         sites: usize,
         person_budget: usize,
-        injury: impl FnMut(HumanID, u64) -> bool,
+        mut injury: impl FnMut(HumanID, u64) -> bool,
         visit: impl FnMut(&mut Visit, &mut PersonBudget) -> bool,
     ) -> DemandWork {
         let mut people = PersonBudget(person_budget);
-        self.drain_injuries(seed, &mut people, |_, _| true, injury);
+        self.drain_injuries(seed, &mut people, |_, _| true, |_, _, person, roll| injury(person, roll));
         let mut work = self.advance_visits(now, sites, &mut people, visit);
         work.person_rolls = person_budget - people.0;
         work
@@ -2016,5 +2094,31 @@ mod tests {
                     <= 1.10
             );
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn p9b_2a_onset_consumes_the_collapse_queue_deterministically() {
+    use geom::{vec2, vec3};
+
+    let mut city = crate::tests::TestCtx::new_fast();
+    city.build_roads(&[vec3(65., 115., 0.), vec3(325., 115., 0.)]);
+    let home = city.build_house_near(vec2(120., 90.));
+    let collapse = city.build_house_near(vec2(245., 90.));
+    let person = crate::souls::human::spawn_human(&mut city.g, home).unwrap();
+    ServiceDemand::enable(&city.g);
+    city.g.read::<ServiceDemand>().queue_injuries(&city.g, collapse, [person].into());
+    let save = Bincode::encode(&city.g).unwrap();
+    let mut resumed = Simulation::decode_snapshot(&save).unwrap();
+    city.tick_fast();
+    resumed.tick(&mut Simulation::schedule(), &[]);
+    for sim in [&city.g, &resumed] {
+        let mut leftover = Vec::new();
+        sim.read::<ServiceDemand>().advance(sim, 0, |person, roll| {
+            leftover.push((person, roll));
+            true
+        }, |_, _| true);
+        assert!(leftover.is_empty(), "the health update should consume the collapse roll");
     }
 }

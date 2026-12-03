@@ -103,6 +103,10 @@ impl Work {
         self.work_inter.is_active(&time.daytime) && !self.work_inter.is_active(&later)
     }
 
+    pub(crate) fn record_sick_absence(&mut self) {
+        self.last_score = 0.0;
+    }
+
     pub(crate) fn shift_score(
         &self,
         time: &GameTime,

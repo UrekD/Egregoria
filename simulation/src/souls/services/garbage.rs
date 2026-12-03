@@ -2401,9 +2401,7 @@ pub(crate) fn update(sim: &mut Simulation) {
     reconcile_access(sim);
     let now = elapsed_tick(sim).0;
     with_state(sim, |sim, fleet, waste| {
-        let demand = sim.read::<ServiceDemand>();
-        demand.advance_waste(sim, |visit| accrue(sim, fleet, waste, visit));
-        drop(demand);
+        super::health::accrue(sim, waste, |waste, visit| accrue(sim, fleet, waste, visit));
         attribute_requests(&sim.map(), fleet, waste, &mut AccessBudget(ROUTE_WORK));
         process_depots(sim, fleet, waste, now);
         // Arrival at the deadline is on time. Expiry runs after servicing.

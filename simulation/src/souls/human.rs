@@ -7,8 +7,8 @@ use crate::map_dynamic::{
     WalkingReach, NEAR_PARKING_RADIUS,
 };
 use crate::souls::desire::{
-    leisure_score, BuyFood, BuyGoods, Home, ParkChoices, Work, WorkKind, AFTER_WORK_RADIUS,
-    PARK_DWELL, PARK_TRAVEL_LIMIT,
+    leisure_score, BuyFood, BuyGoods, Home, ParkChoices, SeekCare, Work, WorkKind,
+    AFTER_WORK_RADIUS, PARK_DWELL, PARK_TRAVEL_LIMIT,
 };
 use crate::souls::household::{
     cancel_visit, household_items, BasketId, HouseholdClaims, BASKET_TRAVEL_LIMIT, HOMEBOUND_RETRY,
@@ -58,6 +58,7 @@ pub enum HumanDecisionKind {
         workplace: BuildingID,
         employer: Option<CompanyID>,
     },
+    SeekCare { clinic: BuildingID },
 }
 
 #[derive(Debug, Serialize, Deserialize, Inspect)]
@@ -120,7 +121,8 @@ impl HumanDecisionKind {
             | Self::DeliverLoad {
                 destination: id, ..
             }
-            | Self::VisitLeisure(id) => includes(*id),
+            | Self::VisitLeisure(id)
+            | Self::SeekCare { clinic: id } => includes(*id),
             Self::MultiStack(steps) => steps
                 .iter()
                 .any(|step| step.references_any_building(includes)),
@@ -170,6 +172,9 @@ impl HumanDecisionKind {
                 // A closed destination ends the decision instead of retrying the trip.
                 router.go_to_open(map, dest, purpose).unwrap_or(true)
             }
+            HumanDecisionKind::SeekCare { clinic } => router
+                .go_to_open(map, Destination::Building(clinic), TripPurpose::Other)
+                .unwrap_or(true),
             HumanDecisionKind::GoHome(home) => !map.is_open_site(home) || router.go_home(home),
             HumanDecisionKind::GoWork {
                 workplace,
@@ -583,6 +588,7 @@ pub fn update_decision_system(world: &mut World, resources: &mut Resources) {
     let registry = resources.read::<crate::services::claims::ClaimRegistry>();
     let claims = registry.read().unwrap();
     let deployed = claims.has_deployed();
+    let conditions = resources.read::<crate::health::Conditions>();
     world.humans.edit_each_split(|id, h| {
         if h.it.is_pedestrian_egress() || (deployed && claims.deployed(id)) {
             return;
@@ -610,6 +616,25 @@ pub fn update_decision_system(world: &mut World, resources: &mut Resources) {
         let origin = h.ground_position(map);
         h.decision.wait = (30.0 + common::rand::rand2(origin.x, origin.y) * 50.0) as u8;
 
+        if let Some(case) = conditions.case(id) {
+            if let Some(work) = &mut h.work {
+                work.record_sick_absence();
+            }
+            h.decision.kind = SeekCare::decision(h, *case, map);
+            h.decision.kind.update(
+                &mut h.router,
+                infos,
+                map,
+                freight,
+                cbuf,
+                id,
+                h.work.as_mut(),
+            );
+            return;
+        }
+        if matches!(h.decision.kind, HumanDecisionKind::SeekCare { .. }) {
+            h.decision.kind = HumanDecisionKind::Yield;
+        }
         if matches!(
             h.decision.kind,
             HumanDecisionKind::PickupBasket(_)

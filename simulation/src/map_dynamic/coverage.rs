@@ -283,10 +283,23 @@ thread_local! {
     static COMPANIES_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+pub(crate) fn attendance_factor(
+    company: &crate::CompanyEnt,
+    conditions: &crate::health::Conditions,
+) -> f32 {
+    let workers = &company.workers.0;
+    if workers.is_empty() || conditions.is_empty() {
+        return 1.0;
+    }
+    let absent = workers.iter().filter(|&&worker| conditions.is_sick(worker)).count();
+    (workers.len() - absent) as f32 / workers.len() as f32
+}
+
 fn active_providers(sim: &Simulation, kind: ServiceKind) -> Vec<Provider> {
     let map = sim.map();
     let electricity = sim.read::<ElectricityFlow>();
     let infos = sim.read::<BuildingInfos>();
+    let conditions = sim.read::<crate::health::Conditions>();
     let garbage = (kind == ServiceKind::Garbage).then(|| sim.read::<crate::services::garbage::GarbageFleet>());
     let now = crate::souls::events::elapsed_tick(sim).0;
     sim.world
@@ -315,7 +328,7 @@ fn active_providers(sim: &Simulation, kind: ServiceKind) -> Vec<Provider> {
             } else {
                 company.raw_productivity(proto, building.zone.as_ref())
             };
-            let capacity = proto.capacity as f32 * productivity
+            let capacity = proto.capacity as f32 * productivity * attendance_factor(company, &conditions)
                 * garbage.as_ref().and_then(|fleet| fleet.depot(building.id))
                     .map_or(1.0, |depot| f32::from(depot.performance_permille(now)) / 1000.0);
             (capacity > 0.0).then_some(Provider {

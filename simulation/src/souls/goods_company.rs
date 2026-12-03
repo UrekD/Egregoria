@@ -282,6 +282,7 @@ pub fn company_system(world: &mut World, res: &mut Resources) {
     let map: &Map = &res.read();
     let elec_flow: &ElectricityFlow = &res.read();
     let infos: &BuildingInfos = &res.read();
+    let conditions = res.read::<crate::health::Conditions>();
     let job_opening = ItemID::new("job-opening");
     let coal_plant = GoodsCompanyID::new("coal-power-plant");
     let coal = ItemID::new("coal");
@@ -358,7 +359,8 @@ pub fn company_system(world: &mut World, res: &mut Resources) {
                         recipe.batch_ticks(),
                     )
                 };
-                c.comp.progress += productivity / batch_ticks as f32;
+                let attendance = crate::map_dynamic::attendance_factor(c, &conditions);
+                c.comp.progress += (productivity * attendance) / batch_ticks as f32;
             } else {
                 if proto.id == coal_plant && market.capital(soul, coal) == 0 {
                     record_coal_stockout(res, coal);

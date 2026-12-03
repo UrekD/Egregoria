@@ -253,6 +253,7 @@ fn register_systems_and_resources() {
     register_system_sim("happiness_update", happiness_update);
     register_system_sim("dispatch_fire", dispatch_fire);
     register_system_sim("garbage_update", crate::services::garbage::update);
+    register_system_sim("health_update", crate::services::health::update);
     register_system("train_reservations_update", train_reservations_update);
     register_system("freight_station", freight_station_system);
     register_system("random_vehicles", random_vehicles_update);
@@ -702,6 +703,7 @@ fn register_service_demand() {
     use crate::services::garbage::{GarbageFleet, WasteBook};
 
     register_resource_noserialize::<WasteBook>();
+    register_resource_noserialize::<crate::health::Conditions>();
     register_resource_noserialize::<GarbageFleet>();
     unsafe {
         SAVELOAD_FUNCS.push(SaveLoadFunc {

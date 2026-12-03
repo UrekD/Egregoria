@@ -204,6 +204,7 @@ fn remove_site_inner(sim: &mut Simulation, id: BuildingID) -> bool {
         return false;
     };
     crate::services::garbage::site_closed(sim, &building);
+    crate::health::clinic_closed(sim, &building);
     super::service_dispatch::release_station(sim, id);
     super::events::remove_incident(sim, id);
     super::demolition::forget_site(sim, id);
@@ -227,6 +228,7 @@ fn remove_building(
     let id = building.id;
     if cause.is_some() {
         crate::services::garbage::site_closed(sim, &building);
+        crate::health::clinic_closed(sim, &building);
     }
     // A closure only locates its cargo here; the sweep releases it (§3.2 indexed class).
     let staged = cause.is_some();
@@ -240,8 +242,13 @@ fn remove_building(
     } else {
         cancel_removed(sim, CargoRemoval::Building(id));
     }
-    let mut local_units = 0u32;
-    let mut local_bound = 0u32;
+    let injury_probes = if cause == Some(super::demolition::SiteRemnantCause::Fire) {
+        crate::health::queue_collapse_injuries(sim, id)
+    } else {
+        0
+    };
+    let mut local_units = injury_probes;
+    let mut local_bound = injury_probes;
     let departing = if building.has_residential_use() {
         let (world, resources) = sim.world_res();
         let infos = resources.read::<BuildingInfos>();
@@ -393,6 +400,7 @@ fn stage_closure(
 pub(crate) fn human_dropped(sim: &mut Simulation, id: HumanID, human: &mut HumanEnt) {
     sim.read::<crate::service_demand::ServiceDemand>()
         .human_departed(id, sim.world.humans.len());
+    crate::health::human_dropped(sim, id);
     crate::services::fire::human_dropped(sim, id, human.work.as_ref().map(|work| work.workplace));
     crate::services::garbage::human_dropped(sim, id, human.work.as_ref().map(|work| work.workplace));
     // Found through the cargo index: what a departing driver carried, and the shipments of the
@@ -1660,6 +1668,34 @@ fn replace_truck(sim: &mut Simulation, company: CompanyID, old: VehicleID, new: 
         });
     }
     sim.read::<ParCommandBuffer<VehicleEnt>>().kill(old);
+}
+
+pub(crate) fn hold_health_patient(sim: &mut Simulation, patient: HumanID) {
+    let (world, resources) = sim.world_res();
+    world.humans.edit_guarded(patient, |human| {
+        cancel_trip(patient, human, resources, &mut resources.write::<ParkingManagement>());
+    });
+}
+
+pub(crate) fn discharge_health_patient(
+    sim: &mut Simulation,
+    patient: HumanID,
+    clinic: BuildingID,
+    door: Vec3,
+) {
+    let (world, resources) = sim.world_res();
+    world.humans.edit_guarded(patient, |human| {
+        let position = match human.location {
+            Location::Building(site) if site == clinic => {
+                resources.write::<BuildingInfos>().get_out(clinic, SoulID::Human(patient));
+                door
+            }
+            Location::Vehicle(vehicle) => world.vehicles.get(vehicle).map_or(door, |v| v.trans.pos),
+            _ => return,
+        };
+        move_outside(human, position, resources);
+        cancel_trip(patient, human, resources, &mut resources.write::<ParkingManagement>());
+    });
 }
 
 fn move_outside(human: &mut HumanEnt, pos: Vec3, resources: &Resources) {

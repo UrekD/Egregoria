@@ -16,7 +16,7 @@ use super::kernel::{valid_claim_bounds, ClaimGrid, QueryWork, SweepClaim, SWEEP_
 /// Shared with the legacy fire API while downstream callers migrate.
 pub(crate) type ClaimRegistry = Arc<RwLock<ServiceClaims>>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct TripId {
     pub site: BuildingID,
     pub serial: u64,
@@ -97,6 +97,10 @@ pub struct ClaimTicket {
 }
 
 impl ClaimTicket {
+    pub(super) fn remove_key(&mut self, key: ClaimKey) {
+        self.keys.retain(|(claimed, _)| *claimed != key);
+    }
+
     pub(super) fn keys(keys: Vec<(ClaimKey, ClaimOwner)>) -> Self {
         Self {
             keys,
@@ -585,6 +589,8 @@ impl ClaimSet {
                     && match key {
                         ClaimKey::Vehicle(id) => world.vehicles.contains_key(id),
                         ClaimKey::Curb(_) => true,
+                        ClaimKey::Bed(clinic, _) => owner.fleet == ServiceKind::Health
+                            && owner.site == clinic && owner.bay == 0,
                         _ => false,
                     }
                 {
@@ -1073,4 +1079,17 @@ mod tests {
         );
         assert!(service_second.is_masked(spot));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn p9b_2a_case_owned_bed_survives_claim_restore() {
+    let city = crate::tests::TestCtx::new_fast();
+    let clinic = BuildingID::from(slotmapd::KeyData::from_ffi(0x100000001));
+    let mut claims = ClaimSet::default();
+    let bed = ClaimKey::Bed(clinic, 1);
+    let owner = ClaimOwner { fleet: ServiceKind::Health, site: clinic, bay: 0, trip: None, role: None };
+    claims.insert(bed, owner).unwrap();
+    claims.restore(&city.g).expect("the case owns its bed independently of a vehicle trip");
+    assert_eq!(city.g.read::<ClaimRegistry>().read().unwrap().owner(bed), Some(&owner));
 }

@@ -59,7 +59,7 @@ pub mod souls;
 #[path = "souls/services/mod.rs"]
 pub(crate) mod services;
 pub use services::demand as service_demand;
-pub use services::garbage;
+pub use services::{garbage, health};
 #[cfg(test)]
 mod tests;
 pub mod transportation;
