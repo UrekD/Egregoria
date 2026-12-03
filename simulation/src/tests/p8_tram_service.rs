@@ -729,7 +729,7 @@ fn p8_tram_spine_load_rejects_bad_berths_modes_runs_and_limits() {
     let valid = encode(&original);
     assert_eq!(load(&valid).unwrap().hashes(), original.hashes());
 
-    for case in ["lane", "pose", "line stop", "missing run", "bus run", "call index", "route mode", "stop limit", "rider on bus"] {
+    for case in ["lane", "pose", "line stop", "missing run", "bus run", "call index", "route mode", "retry mode", "stop limit", "rider on bus"] {
         let mut sim = load(&valid).unwrap();
         match case {
             "lane" => sim.write::<Transit>().berths.get_mut(&tram_stop).unwrap().lane = driving,
@@ -739,6 +739,7 @@ fn p8_tram_spine_load_rejects_bad_berths_modes_runs_and_limits() {
             "bus run" => sim.write::<Transit>().runs.get_mut(&id).unwrap().line = bus_line,
             "call index" => sim.write::<Transit>().runs.get_mut(&id).unwrap().next_stop_idx = 2,
             "route mode" => sim.world.vehicles[id].it = Itinerary::NONE,
+            "retry mode" => sim.world.vehicles[id].it = Itinerary::wait_for_tram_berth(driving, 80.0),
             "stop limit" => {
                 sim.write::<TramTransit>().stops.extend((1..=tram::MAX_TRAM_STOPS + 1).map(|key| {
                     StopID::from(KeyData::from_ffi((9u64 << 32) | key as u64))

@@ -1655,6 +1655,49 @@ mod tests {
         WorldCommand::MapRemoveIntersection(opposite).apply(&mut sim);
         assert!(sim.read::<CommandOutcomes>().rejections_for(0).iter().any(|(_, reason)| matches!(reason, Rejection::TramOccupied)));
         assert_eq!(sim.hashes(), before);
+
+        let (approach, split) = {
+            let map = sim.map();
+            let road = &map.roads()[map.lanes()[turn.src].parent];
+            (road.id, road.points().point_along(road.length() * 0.5))
+        };
+        WorldCommand::MapMakeConnection {
+            from: crate::map::MapProject { kind: crate::map::ProjectKind::Road(approach), pos: split },
+            to: crate::map::MapProject::ground(split + Vec3::Y * 150.0),
+            inter: None,
+            pat: LanePatternBuilder::new().parking(false).build(),
+        }.apply(&mut sim);
+        assert!(sim.read::<CommandOutcomes>().rejections_for(0).iter().any(|(_, reason)| matches!(reason, Rejection::TramOccupied)));
+        assert_eq!(sim.hashes(), before);
+
+        sim.write::<TramTransit>().grants.release_all(id);
+        let before = sim.hashes();
+        WorldCommand::MapRemoveRoad(approach).apply(&mut sim);
+        assert!(!sim.read::<CommandOutcomes>().rejections_for(0).is_empty());
+        assert_eq!(sim.hashes(), before);
+    }
+
+    #[test]
+    fn p8_tram_spine_load_refuses_conflicting_active_reservations() {
+        use common::saveload::SnapshotRevision;
+
+        let (mut sim, turn) = crossing(false);
+        let lead = place_tram(&mut sim, turn, 15.0, 11.0);
+        let following = place_tram(&mut sim, turn, 42.0, 11.0);
+        let snapshot = |sim: &Simulation| {
+            let bytes = sim.encode_slot(SnapshotRevision::new(1)).unwrap().into_snapshot_bytes();
+            TEST_TRAM_MOTION_LOAD.with(|flag| {
+                flag.set(true);
+                let result = Simulation::load_compressed_snapshot(&bytes, crate::MAX_SNAPSHOT_BYTES);
+                flag.set(false);
+                result
+            })
+        };
+        sim.write::<TramTransit>().grants.reserve_fixture(&sim.map(), lead, turn, 0);
+        assert_eq!(snapshot(&sim).unwrap().hashes(), sim.hashes());
+        sim.write::<TramTransit>().grants.reserve_fixture(&sim.map(), following, turn, 0);
+        let error = snapshot(&sim).err().expect("two active claims cannot reserve the same turnout");
+        assert!(error.to_string().contains("junction reservations"), "{error}");
     }
 
     #[test]
