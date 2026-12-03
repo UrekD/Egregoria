@@ -217,6 +217,13 @@ impl SpatialGrid {
                     }),
                 );
                 dirty_cells.sort_unstable();
+            } else if dirty_cells.len() >= storage.cells.len().div_ceil(2) {
+                // Once edits cover much of the grid, a single pass avoids
+                // rehashing each dirty cell's coordinates during maintenance.
+                // There are no lazy removals here, so cell order is immaterial.
+                storage.modify(|cell| update(cell, objects, to_relocate));
+                dirty_cells.clear();
+                emptied_cells.clear();
             }
             for id in dirty_cells.drain(..) {
                 if storage
@@ -266,10 +273,28 @@ impl SpatialGrid {
     pub fn query(&self, ll: Vec2, ur: Vec2) -> impl Iterator<Item = CellObject<Vec2>> + '_ {
         let (min_x, min_y) = self.storage.cell_id(ll);
         let (max_x, max_y) = self.storage.cell_id(ur);
-        (min_y..=max_y)
-            .flat_map(move |y| (min_x..=max_x).map(move |x| (x, y)))
-            .flat_map(move |id| self.storage.cell(id))
-            .flat_map(|cell| cell.objs.iter().copied())
+        let mut x = min_x;
+        let mut rows = min_y..=max_y;
+        let mut objects = [].iter();
+        std::iter::from_fn(move || loop {
+            if let Some(object) = objects.next() {
+                return Some(*object);
+            }
+            let y = *rows.start();
+            if rows.is_empty() || min_x > max_x {
+                return None;
+            }
+            let id = (x, y);
+            if x == max_x {
+                x = min_x;
+                rows.next();
+            } else {
+                x += 1;
+            }
+            if let Some(cell) = self.storage.cell(id) {
+                objects = cell.objs.iter();
+            }
+        })
     }
 
     pub fn query_around(

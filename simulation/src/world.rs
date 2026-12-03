@@ -835,8 +835,8 @@ impl EntityID for HumanID {
 pub(crate) enum VehicleWork {
     /// Vehicles that own a transport grid collider.
     Collider,
-    /// Vehicles whose state is not `Parked`. A parked vehicle changes state only through map edits.
-    Unparked,
+    /// Vehicles actively parking or returning to their depot.
+    Parking,
     /// Vehicles whose itinerary can still move them.
     Moving,
 }
@@ -844,9 +844,16 @@ pub(crate) enum VehicleWork {
 impl VehicleWork {
     const COUNT: usize = 3;
 
+    fn needs_parking_step(state: &VehicleState) -> bool {
+        matches!(
+            state,
+            VehicleState::RoadToPark(..) | VehicleState::ReturningToDepot { .. }
+        )
+    }
+
     fn membership(vehicle: &VehicleEnt) -> u8 {
         (u8::from(vehicle.collider.is_some()) << Self::Collider as usize)
-            | (u8::from(!matches!(vehicle.vehicle.state, VehicleState::Parked(_))) << Self::Unparked as usize)
+            | (u8::from(Self::needs_parking_step(&vehicle.vehicle.state)) << Self::Parking as usize)
             | (u8::from(!vehicle.it.is_inert()) << Self::Moving as usize)
     }
 }
@@ -1094,6 +1101,7 @@ impl DerefMut for VehicleEdit<'_> {
 }
 
 impl Drop for VehicleEdit<'_> {
+    #[inline]
     fn drop(&mut self) {
         let slot = VehicleActivity::slot(self.id);
         if !self.activity.dirty {
@@ -1137,20 +1145,6 @@ impl VehicleStorage {
         Some(vehicle)
     }
 
-    fn edit_guarded<R>(
-        &mut self,
-        id: VehicleID,
-        edit: impl FnOnce(&mut VehicleEdit<'_>) -> R,
-    ) -> Option<R> {
-        let mut vehicle = VehicleEdit::new(
-            id,
-            self.entities.get_mut(id)?,
-            &mut self.activity,
-            &mut self.collider_changes,
-        );
-        Some(edit(&mut vehicle))
-    }
-
     /// Visits every vehicle in slot order.
     pub(crate) fn edit_each(&mut self, mut edit: impl FnMut(VehicleID, &mut VehicleEdit<'_>)) {
         for (id, vehicle) in &mut self.entities {
@@ -1166,6 +1160,59 @@ impl VehicleStorage {
         kind: VehicleWork,
         mut edit: impl FnMut(VehicleID, &mut VehicleEdit<'_>),
     ) {
+        self.visit_active_mut(kind, |_, id, entity, activity, changes| {
+            let mut vehicle = VehicleEdit::new(id, entity, activity, changes);
+            edit(id, &mut vehicle);
+        });
+    }
+
+    /// Vehicle decisions can update the pose, speed and driving state. The
+    /// itinerary and collider handle stay fixed throughout the pass.
+    pub(crate) fn edit_vehicle_colliders(
+        &mut self,
+        mut edit: impl FnMut(
+            VehicleID,
+            &Itinerary,
+            &mut Transform,
+            &mut Speed,
+            &mut Vehicle,
+            Transporter,
+        ),
+    ) {
+        self.visit_active_mut(
+            VehicleWork::Collider,
+            |slot, id, entity, activity, changes| {
+                let before = vehicle_collider_state(entity);
+                let parking = VehicleWork::needs_parking_step(&entity.vehicle.state);
+                let VehicleEnt {
+                    trans,
+                    speed,
+                    vehicle,
+                    it,
+                    collider,
+                } = entity;
+                edit(id, it, trans, speed, vehicle, collider.unwrap());
+                if parking != VehicleWork::needs_parking_step(&vehicle.state) {
+                    activity.set(slot, VehicleWork::membership(entity));
+                }
+                if before != vehicle_collider_state(entity) {
+                    changes.mark(slot);
+                }
+            },
+        );
+    }
+
+    fn visit_active_mut(
+        &mut self,
+        kind: VehicleWork,
+        mut visit: impl FnMut(
+            usize,
+            VehicleID,
+            &mut VehicleEnt,
+            &mut VehicleActivity,
+            &mut VehicleColliderChanges,
+        ),
+    ) {
         self.activity.settle(&self.entities);
         let kind = kind as usize;
         // A callback can only change its current slot. Copying each word
@@ -1176,8 +1223,16 @@ impl VehicleStorage {
                 let block = group * 64 + bit;
                 let slots = self.activity.sets[kind].words[block];
                 for offset in set_bits(slots) {
-                    let id = self.activity.slots[block * 64 + offset].0;
-                    self.edit_guarded(id, |vehicle| edit(id, vehicle));
+                    let slot = block * 64 + offset;
+                    let id = self.activity.slots[slot].0;
+                    let vehicle = &mut self.entities[id];
+                    visit(
+                        slot,
+                        id,
+                        vehicle,
+                        &mut self.activity,
+                        &mut self.collider_changes,
+                    );
                 }
             }
         }
@@ -1884,7 +1939,7 @@ mod vehicle_activity_tests {
 
     const KINDS: [VehicleWork; 3] = [
         VehicleWork::Collider,
-        VehicleWork::Unparked,
+        VehicleWork::Parking,
         VehicleWork::Moving,
     ];
 
@@ -1894,7 +1949,10 @@ mod vehicle_activity_tests {
             .iter()
             .filter(|(_, v)| match kind {
                 VehicleWork::Collider => v.collider.is_some(),
-                VehicleWork::Unparked => !matches!(v.vehicle.state, VehicleState::Parked(_)),
+                VehicleWork::Parking => matches!(
+                    v.vehicle.state,
+                    VehicleState::RoadToPark(..) | VehicleState::ReturningToDepot { .. }
+                ),
                 VehicleWork::Moving => !v.it.is_inert(),
             })
             .map(|(id, _)| id)
@@ -1941,7 +1999,8 @@ mod vehicle_activity_tests {
         let (mut ctx, driving, parked) = fixture();
         let world = &mut ctx.g.world;
         assert_sets_match_a_scan(world, "spawned");
-        assert_eq!(scanned(world, VehicleWork::Unparked), driving);
+        assert_eq!(scanned(world, VehicleWork::Collider), driving);
+        assert!(scanned(world, VehicleWork::Parking).is_empty());
         let rebuilds = world.vehicles.activity.rebuilds;
 
         let route = Itinerary::simple(vec![vec3(400.0, 180.0, 0.0)]);
@@ -1955,7 +2014,7 @@ mod vehicle_activity_tests {
         unpark(&mut ctx.g, parked[0]);
         let world = &mut ctx.g.world;
         assert_sets_match_a_scan(world, "unpark");
-        assert!(scanned(world, VehicleWork::Unparked).contains(&parked[0]));
+        assert!(scanned(world, VehicleWork::Collider).contains(&parked[0]));
 
         let removed = world.vehicles.remove(driving[2]).unwrap();
         assert_sets_match_a_scan(world, "remove");
@@ -1971,10 +2030,18 @@ mod vehicle_activity_tests {
 
         world.vehicles.edit_each(|id, v| {
             if id == parked[1] {
-                v.vehicle.vehicle.state = VehicleState::Driving;
+                let state = std::mem::replace(&mut v.vehicle.vehicle.state, VehicleState::Driving);
+                let VehicleState::Parked(spot) = state else {
+                    unreachable!()
+                };
+                v.vehicle.vehicle.state = VehicleState::ReturningToDepot {
+                    spot,
+                    stopped_ticks: 0,
+                };
             }
         });
-        assert_sets_match_a_scan(world, "edit_each unparks");
+        assert_sets_match_a_scan(world, "edit_each starts a depot return");
+        assert_eq!(scanned(world, VehicleWork::Parking), [parked[1]]);
 
         assert_eq!(
             world.vehicles.activity.rebuilds, rebuilds,
