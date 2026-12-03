@@ -153,6 +153,8 @@ pub struct Replay {
     timeline: Option<ReplayTimeline>,
     // First batch recorded with contact checks against low elevated roads.
     // Older recordings and the prefix of a resumed recording use the old rule.
+    // The feature-branch build ce86e34c was unreleased. Its unmarked recordings
+    // are unsupported. The joint v0.16 replay identity bump retires unmarked tapes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     walking_clearance_from: Option<usize>,
     #[serde(skip)]

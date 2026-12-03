@@ -982,6 +982,81 @@ fn p11_walking_round_two_split_work_survives_reload() {
 }
 
 #[test]
+fn p11_walking_split_work_matches_after_scheduled_movement() {
+    use crate::economy::BudgetCategory;
+    use crate::map_dynamic::Itinerary;
+    use crate::world_command::PrepareBudget;
+    use common::saveload::{Bincode, Encoder};
+
+    let fixture = || {
+        let (mut sim, road) = road_options::fixture();
+        let start = vec3(300.0, 215.75, 0.0);
+        let car = spawn_driving_vehicle(
+            &mut sim,
+            VehicleKind::Car,
+            Transform::new_dir(start, -geom::Vec3::Y),
+        )
+        .unwrap();
+        let vehicle = &mut sim.world.vehicles[car];
+        let collider = vehicle.collider.unwrap().0;
+        vehicle.it = Itinerary::simple(vec![start - geom::Vec3::Y]);
+        vehicle.speed.0 = 0.4 / prototypes::DELTA;
+
+        let mut schedule = Simulation::schedule();
+        schedule.retain_systems(|name| {
+            matches!(name, "transport_grid_synchronize" | "itinerary_update")
+        });
+        sim.tick(&mut schedule, []);
+
+        let pos = sim.world.vehicles[car].trans.pos;
+        let map = sim.map();
+        let road = &map.roads()[road];
+        let north = road.points().first().y + road.width * 0.5 + 6.0;
+        assert!(pos.y < north && north < start.y, "{pos:?}, bound {north}");
+        drop(map);
+        let grid = sim.read::<TransportGrid>();
+        assert!(grid.has_current_collider_index());
+        assert_eq!(grid.get(collider).unwrap().0, start.xy());
+        drop(grid);
+        sim
+    };
+
+    // This one-road crossing costs 66,883 units before charging any collider.
+    let work_without_car = 66_883;
+    for limit in [work_without_car, work_without_car + 1] {
+        let results = ["live", "cloned grid", "reloaded"].map(|state| {
+            let mut sim = fixture();
+            let before = sim.hashes();
+            match state {
+                "cloned grid" => {
+                    let grid = sim.read::<TransportGrid>().clone();
+                    *sim.write::<TransportGrid>() = grid;
+                }
+                "reloaded" => sim = Bincode::decode(&Bincode::encode(&sim).unwrap()).unwrap(),
+                _ => {}
+            }
+            assert_eq!(
+                sim.read::<TransportGrid>().has_current_collider_index(),
+                state == "live"
+            );
+            assert_eq!(sim.hashes(), before, "{state}");
+
+            let command = crossings::path(&sim, (30_000, 16_000), (30_000, 24_000));
+            let preview = command.preview_with_work_limit(&sim, limit).map(|_| ());
+            let mut budget = PrepareBudget::for_preview(limit);
+            let apply =
+                command.apply_in_batch(&mut sim, BudgetCategory::Construction, &mut budget);
+            (preview, apply, *budget.road_work_remaining())
+        });
+        assert_eq!(
+            results,
+            [(Ok(()), None, limit - work_without_car); 3],
+            "at {limit}: live, cloned grid, reload"
+        );
+    }
+}
+
+#[test]
 fn p11_walking_round_two_shallow_turn_blocks_a_split_with_either_grid() {
     use crate::map::{LaneKind, RoadSegmentKind, TraverseKind, TurnKind};
     use crate::map_dynamic::Itinerary;

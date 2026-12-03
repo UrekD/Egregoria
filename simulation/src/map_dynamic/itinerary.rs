@@ -1650,8 +1650,8 @@ impl RoadEditTraffic {
                 }
             }
         } else {
-            // Index the local search footprint, then visit the live actor poses
-            // once. The serialized grid can still have pending cell moves.
+            // Use the same stored collider positions as the spatial query.
+            // Actor movement can advance past this snapshot before the next sync.
             let mut footprint = flat_spatial::AABBGrid::new(cells.cell_size());
             for area in bounds {
                 footprint.insert(area, ());
@@ -1663,19 +1663,19 @@ impl RoadEditTraffic {
             };
             for (id, actor) in world.vehicles.iter() {
                 if actor.collider.is_some_and(|handle| {
-                    grid.get(handle.0)
-                        .is_some_and(|(_, state)| state.group == TransportationGroup::Vehicles)
-                }) && contains(actor.trans.pos.xy())
-                {
+                    grid.get(handle.0).is_some_and(|(pos, state)| {
+                        state.group == TransportationGroup::Vehicles && contains(pos)
+                    })
+                }) {
                     check(TraversalOwner::Vehicle(id))?;
                 }
             }
             for (id, actor) in world.humans.iter() {
                 if actor.collider.is_some_and(|handle| {
-                    grid.get(handle.0)
-                        .is_some_and(|(_, state)| state.group == TransportationGroup::Pedestrians)
-                }) && contains(actor.trans.pos.xy())
-                {
+                    grid.get(handle.0).is_some_and(|(pos, state)| {
+                        state.group == TransportationGroup::Pedestrians && contains(pos)
+                    })
+                }) {
                     check(TraversalOwner::Human(id))?;
                 }
             }
