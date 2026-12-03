@@ -4,6 +4,10 @@ version = "0.1.0"
 authors = ["Douady Pâris <paris.douady@hotmail.fr>"]
 edition = "2021"
 
+[features]
+junction-work = []
+tram-benchmark = []
+
 # Yes I have many dependencies.
 # But it's ok, read this: https://wiki.alopex.li/LetsBeRealAboutDependencies
 [dependencies]

@@ -121,27 +121,28 @@ fn service_route(
             None => Itinerary::route_to_lane(now, vehicle.trans.pos, map, berth.lane, berth.offset),
         },
         ServiceMode::Tram => {
-            let from = if let Some(start) = start {
-                start.lane
-            } else if let Some(step) = vehicle.it.get_travers() {
-                // In the middle of a turnout, leave the original route in place
-                // until the grant-aware mover reaches its receiving lane.
-                let TraverseKind::Lane(lane) = step.kind else {
-                    return None;
-                };
-                lane
-            } else {
-                map.nearest_lane(vehicle.trans.pos, LaneKind::Tram, Some(0.25))?
-            };
-            let lane = map.get(from)?;
-            let (point, _, dir) = lane.points.project_segment_dir(vehicle.trans.pos);
-            if !point.is_close(vehicle.trans.pos, 0.25) || dir.dot(vehicle.trans.dir) <= 0.0 {
-                return None;
-            }
+            let from = tram_lane_from_pose(map, vehicle, start)?;
             let mut work = crate::map::MAX_WATER_BATCH_WORK;
             tram::route_from(map, from, vehicle.trans.pos, berth, &mut work).ok()
         }
     }
+}
+
+pub(super) fn tram_lane_from_pose(map: &Map, vehicle: &VehicleEnt, start: Option<Berth>) -> Option<crate::map::LaneID> {
+    let from = if let Some(start) = start {
+        start.lane
+    } else if let Some(step) = vehicle.it.get_travers() {
+        let TraverseKind::Lane(lane) = step.kind else { return None };
+        lane
+    } else {
+        crate::transportation::tram_grant::retry_lane(
+            map, vehicle.trans.pos, VehicleKind::Tram.body_length() * 0.5,
+        )?
+    };
+    let lane = map.get(from)?;
+    let (point, _, dir) = lane.points.project_segment_dir(vehicle.trans.pos);
+    (lane.kind == LaneKind::Tram && point.is_close(vehicle.trans.pos, 0.25)
+        && dir.dot(vehicle.trans.dir) > 0.0).then_some(from)
 }
 
 fn nominal_leg_ticks(
@@ -162,7 +163,7 @@ fn nominal_leg_ticks(
         .max(direct_travel_ticks_for(position, berth, mode))
 }
 
-fn install_leg(
+pub(super) fn install_leg(
     transit: &mut Transit,
     bus: VehicleID,
     vehicle: &mut VehicleEnt,
@@ -622,7 +623,7 @@ fn loop_routable(transit: &Transit, map: &Map, line: LineID, mode: ServiceMode) 
         .collect();
     berths.is_some_and(|berths| {
         let mut work = crate::map::MAX_WATER_BATCH_WORK;
-        berths.len() >= 2 && line_times(map, &berths, mode, &mut work).all(|ticks| ticks.is_ok())
+        berths.len() >= 2 && line_times(map, &berths, mode, &mut work, &mut None).all(|ticks| ticks.is_ok())
     })
 }
 

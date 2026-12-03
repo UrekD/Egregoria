@@ -8,9 +8,10 @@ use serde::{Deserialize, Deserializer, Serialize};
 use super::{bounded_map, Berth, LineID, RailTransit, StopID, Transit};
 use crate::economy::Government;
 use crate::map::{
-    spend_water_work, LaneID, LaneKind, Map, PathKind, TramRouteError, Traversable,
+    spend_water_work, LaneID, LaneKind, Map, PathKind, TramRouteError,
     TraverseDirection, TraverseKind,
 };
+use crate::map::tram_routes::TramRoutes;
 use crate::map_dynamic::Itinerary;
 use crate::transportation::tram_grant::TramGrants;
 use crate::transportation::{spawn_driving_tram, tram_berth_reached, VehicleKind};
@@ -213,6 +214,17 @@ pub(super) fn route_from(
     to: Berth,
     work: &mut usize,
 ) -> Result<Itinerary, TramRouteError> {
+    route_from_with_graph(map, from, start, to, work, &mut None)
+}
+
+pub(super) fn route_from_with_graph<'a>(
+    map: &'a Map,
+    from: LaneID,
+    start: Vec3,
+    to: Berth,
+    work: &mut usize,
+    graph: &mut Option<&'a TramRoutes>,
+) -> Result<Itinerary, TramRouteError> {
     let source = map
         .get(from)
         .filter(|lane| lane.kind.is_tram())
@@ -230,7 +242,7 @@ pub(super) fn route_from(
         to.target(),
         map,
         PathKind::Tram,
-        |traversal| match track_path(map, traversal, to.lane, work) {
+        |traversal| match crate::map::tram_path_with_graph(map, traversal, to.lane, work, graph) {
             Ok(path) => Some(path),
             Err(error) => {
                 result = Err(error);
@@ -240,15 +252,6 @@ pub(super) fn route_from(
     );
     result?;
     it.ok_or(TramRouteError::NoRoute)
-}
-
-fn track_path(
-    map: &Map,
-    start: Traversable,
-    end: LaneID,
-    work: &mut usize,
-) -> Result<Vec<Traversable>, TramRouteError> {
-    crate::map::tram_path(map, start, end, work)
 }
 
 pub(super) fn wait_for_service_route(berth: Berth, mode: ServiceMode) -> Itinerary {

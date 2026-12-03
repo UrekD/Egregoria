@@ -602,6 +602,38 @@ fn p8_tram_spine_blocked_platform_keeps_the_call_and_skipped_stop() {
 }
 
 #[test]
+fn p8_tram_fix_line_work_is_independent_of_unrelated_lanes() {
+    use crate::map::RoadSegmentKind;
+    use geom::vec3;
+
+    let (mut sim, lanes) = service_loop();
+    let command = WorldCommand::TransitCreateLine {
+        stops: vec![
+            stop(&mut sim, lanes[0], 80.0, true).unwrap(),
+            stop(&mut sim, lanes[1], 80.0, true).unwrap(),
+            stop(&mut sim, lanes[2], 80.0, true).unwrap(),
+        ],
+    };
+    let allowance = crate::map::MAX_WATER_BATCH_WORK;
+    let mut remaining = allowance;
+    prepare_with_work(&sim, &command, &mut remaining).unwrap();
+    {
+        let mut map = sim.map_mut();
+        let pattern = LanePatternBuilder::new().build();
+        for i in 0..8 {
+            let y = 40.0 + 20.0 * i as f32;
+            let a = map.add_intersection(vec3(50.0, y, 10.0));
+            let b = map.add_intersection(vec3(190.0, y, 10.0));
+            let road = map.connect(a, b, &pattern, RoadSegmentKind::Straight).unwrap();
+            map.finalize_import(&[a, b], &[road]);
+        }
+    }
+    let mut exact = allowance - remaining;
+    prepare_with_work(&sim, &command, &mut exact).unwrap();
+    assert_eq!(exact, 0);
+}
+
+#[test]
 fn p8_tram_spine_line_admission_matches_preview_warm_and_reloaded_worlds() {
     use crate::transportation::tram_grant::with_tram_snapshot_fixture;
     use crate::{SnapshotRevision, MAX_SNAPSHOT_BYTES};
@@ -762,6 +794,40 @@ fn p8_tram_spine_load_rejects_bad_berths_modes_runs_and_limits() {
 }
 
 #[test]
+fn p8_tram_fix_retarget_clears_obsolete_cooldown_before_save() {
+    use crate::transportation::tram_grant::{approaching_turn, with_tram_snapshot_fixture};
+    use crate::{SnapshotRevision, MAX_SNAPSHOT_BYTES};
+
+    let (mut sim, lanes) = service_loop();
+    let line = service_line(&mut sim, lanes[0], lanes[1]);
+    service_dispatch(&mut sim);
+    let id = *sim.read::<Transit>().runs.keys().next().unwrap();
+    let first = sim.read::<Transit>().lines[line].stops[0];
+    {
+        let (world, resources) = sim.world_res();
+        let mut transit = resources.write::<Transit>();
+        let run = transit.runs.get_mut(&id).unwrap();
+        run.next_stop_idx = 1;
+        run.dwell_until = None;
+        service::begin_leg(&mut transit, &resources.read::<Map>(), id, &mut world.vehicles[id], Tick(0), Some(first));
+    }
+    let turn = approaching_turn(&sim.world.vehicles[id].it).unwrap();
+    sim.write::<TramTransit>().grants.reserve_fixture(&sim.map(), id, turn, 0);
+    sim.write::<TramTransit>().grants.cool_fixture(id);
+    let load = |sim: &Simulation| {
+        let snapshot = sim.encode_slot(SnapshotRevision::new(1)).unwrap().into_snapshot_bytes();
+        with_tram_snapshot_fixture(|| Simulation::load_compressed_snapshot(&snapshot, MAX_SNAPSHOT_BYTES))
+    };
+    assert_eq!(load(&sim).unwrap().hashes(), sim.hashes());
+    let next = stop(&mut sim, lanes[0], 150.0, true).unwrap();
+    let farther = stop(&mut sim, lanes[2], 80.0, true).unwrap();
+    let command = WorldCommand::TransitEditLine { line, stops: vec![next, farther] };
+    let prepared = prepare_with_work(&sim, &command, &mut 1_000_000).unwrap();
+    apply(&mut sim, &command, prepared).unwrap();
+    assert_eq!(load(&sim).unwrap().hashes(), sim.hashes());
+}
+
+#[test]
 fn p8_tram_spine_load_requires_the_service_target_and_track_aligned_waypoints() {
     use crate::transportation::tram_grant::with_tram_snapshot_fixture;
     use crate::{SnapshotRevision, MAX_SNAPSHOT_BYTES};
@@ -776,6 +842,24 @@ fn p8_tram_spine_load_requires_the_service_target_and_track_aligned_waypoints() 
     };
     assert_eq!(load(&sim).unwrap().hashes(), sim.hashes());
     let initial = sim.world.vehicles[id].it.clone();
+    let initial_pos = sim.world.vehicles[id].trans.pos;
+    let (target, offset) = match initial.target().unwrap() {
+        ItineraryTarget::DirectedLane(lane, offset) => (lane, offset),
+        _ => unreachable!(),
+    };
+    sim.world.vehicles[id].it = Itinerary::wait_for_tram_berth(target, offset);
+    assert_eq!(load(&sim).unwrap().hashes(), sim.hashes());
+    let turnout_pose = {
+        let map = sim.map();
+        let joint = &map.intersections()[map.lanes()[target].dst];
+        let points = &joint.turns().find(|turn| turn.kind == crate::map::TurnKind::Tram
+            && turn.id.src == target).unwrap().points;
+        points.point_along(points.length() * 0.5)
+    };
+    sim.world.vehicles[id].trans.pos = turnout_pose;
+    sim.world.vehicles[id].it = Itinerary::wait_for_tram_berth(target, offset);
+    assert!(load(&sim).is_err(), "a retry cannot start inside the turnout");
+    sim.world.vehicles[id].trans.pos = initial_pos;
     sim.world.vehicles[id].it = Itinerary::wait_for_tram_berth(lanes[2], 80.0);
     assert!(load(&sim).is_err(), "retry target on an unrelated track");
 

@@ -24,7 +24,7 @@ const COOLDOWN_TICKS: u64 = game_secs_to_ticks(60);
 pub(crate) const CLEAR_MARGIN: f32 = 0.5;
 const MAX_SWEEP_CANDIDATES: usize = 256;
 use crate::map::{
-    tram_braking_gate, tram_sweep_samples, MAX_TRAM_SWEEP_STEPS, TRAM_MIN_SECTION_CHORD,
+    tram_braking_gate, tram_sweep_samples, TRAM_MIN_SECTION_CHORD,
     TRAM_SWEEP_PAD as SWEEP_PADDING, TRAM_SWEEP_STEP as SAMPLE_STEP,
 };
 const DECK_REACH: f32 = 5.0 + SAMPLE_STEP * 0.5;
@@ -69,6 +69,7 @@ pub(crate) struct SweepIndex {
     entries: BTreeMap<VehicleID, TramSweep>,
     cells: BTreeMap<(i32, i32), BTreeSet<VehicleID>>,
     unavailable: BTreeSet<VehicleID>,
+    turns: BTreeMap<TurnID, BTreeSet<VehicleID>>,
 }
 
 impl SweepIndex {
@@ -87,6 +88,9 @@ impl SweepIndex {
     }
 
     fn insert(&mut self, id: VehicleID, state: ClaimState, sweep: Sweep) {
+        if let Some(turn) = sweep.turn {
+            self.turns.entry(turn).or_default().insert(id);
+        }
         if sweep.poses.is_empty() {
             self.unavailable.insert(id);
         } else {
@@ -99,6 +103,13 @@ impl SweepIndex {
 
     fn remove(&mut self, id: VehicleID) {
         let Some((_, _, sweep)) = self.entries.remove(&id) else { return };
+        if let Some(turn) = sweep.turn {
+            let owners = self.turns.get_mut(&turn).unwrap();
+            owners.remove(&id);
+            if owners.is_empty() {
+                self.turns.remove(&turn);
+            }
+        }
         if sweep.poses.is_empty() {
             self.unavailable.remove(&id);
         } else {
@@ -180,20 +191,54 @@ impl TramGrants {
         if self.is_empty() {
             return false;
         }
+        let Some(movement) = map.get(turn.parent).and_then(|junction| junction.find_turn(turn)) else {
+            return true;
+        };
+        let bounds = movement.points.bbox().flatten().expand(VehicleKind::Car.width() * 0.5);
+        self.blocks_entry(map, owner, turn, None)
+            || self.sweeps(map).in_bounds(bounds.ll, bounds.ur)
+                .any(|(id, _, sweep)| Some(*id) != owner && sweep.meets_turn(map, turn))
+    }
+
+    pub(crate) fn blocks_entry(
+        &self,
+        map: &Map,
+        owner: Option<VehicleID>,
+        turn: TurnID,
+        pose: Option<(Vec3, f32)>,
+    ) -> bool {
+        if self.is_empty() {
+            return false;
+        }
         let Some(junction) = map.get(turn.parent) else { return true };
-        let Some(movement) = junction.find_turn(turn) else { return true };
-        let radius = VehicleKind::Car.width() * 0.5;
-        let bounds = movement.points.bbox().flatten().expand(radius);
-        self.sweeps(map).in_bounds(bounds.ll, bounds.ur).any(|(id, _, sweep)| {
-            if Some(*id) == owner {
-                return false;
-            }
-            let mapped = self.claim(*id).is_some_and(|claim| {
-                claim.junction == turn.parent
-                    && junction.tram_conflicts(claim.turn).binary_search(&turn).is_ok()
-            });
-            mapped || sweep.meets_turn(map, turn)
+        let conflicts = junction.tram_conflicts(turn);
+        if conflicts.is_empty() {
+            return false;
+        }
+        let sweeps = self.sweeps(map);
+        conflicts.iter().any(|other| {
+            sweeps.turns.get(other).is_some_and(|owners| {
+                owners.iter().any(|&id| {
+                    if Some(id) == owner {
+                        return false;
+                    }
+                    let (_, state, sweep) = &sweeps.entries[&id];
+                    // Pending claims let users already in the sweep clear it.
+                    *state != ClaimState::Pending
+                        || pose.is_none_or(|(position, radius)| {
+                            !sweep.overlaps(position, Footprint::Disc(radius))
+                        })
+                })
+            })
         })
+    }
+
+    pub(crate) fn release_obsolete_cooldown(&mut self, tram: VehicleID, it: &crate::map_dynamic::Itinerary) {
+        if self.claim(tram).is_some_and(|claim| {
+            claim.state == ClaimState::Cooldown && approaching_turn(it) != Some(claim.turn)
+        }) {
+            self.release_all(tram);
+        }
     }
 
     pub(crate) fn admits_tram(&self, tram: Option<VehicleID>, turn: TurnID) -> bool {
@@ -258,6 +303,12 @@ impl TramGrants {
         );
     }
 
+    #[cfg(test)]
+    pub(crate) fn cool_fixture(&mut self, tram: VehicleID) {
+        self.claims.get_mut(&tram).unwrap().state = ClaimState::Cooldown;
+        self.sweep_cache.remove(tram);
+    }
+
     pub fn validate(&self, map: &Map, world: &World, grid: &TransportGrid, now: u64) -> bool {
         if self.claims.iter().any(|(&id, claim)| {
             id != claim.tram
@@ -312,13 +363,28 @@ impl TramGrants {
                 }
                 Some(TraverseKind::Lane(lane)) => {
                     let Some(track) = map.get(lane) else { return false };
-                    if distance_on_path(&track.points, tram.trans.pos) < half + CLEAR_MARGIN
+                    let offset = distance_on_path(&track.points, tram.trans.pos);
+                    if offset < half + CLEAR_MARGIN
                         && active.is_none_or(|claim| claim.turn.dst != lane)
                     {
                         return false;
                     }
+                    if let Some(turn) = approaching_turn(&tram.it).filter(|turn| turn.src == lane) {
+                        if track.points.length() - offset < half - 0.05
+                            && active.is_none_or(|claim| claim.turn != turn)
+                        {
+                            return false;
+                        }
+                    }
                 }
-                None => {}
+                None => {
+                    if retry_lane(map, tram.trans.pos, half).is_none_or(|lane| {
+                        let (_, _, direction) = map.lanes()[lane].points.project_segment_dir(tram.trans.pos);
+                        direction.dot(tram.trans.dir) <= 0.0
+                    }) {
+                        return false;
+                    }
+                }
             }
         }
         let sweeps = self.sweeps(map);
@@ -331,12 +397,23 @@ impl TramGrants {
     }
 }
 
+pub(crate) fn retry_lane(map: &Map, position: Vec3, half_length: f32) -> Option<crate::map::LaneID> {
+    let id = map.nearest_lane(position, LaneKind::Tram, Some(0.25))?;
+    let lane = &map.lanes()[id];
+    if lane.points.project_dist2(position) > 0.25_f32.powi(2) {
+        return None;
+    }
+    let offset = distance_on_path(&lane.points, position);
+    let clearance = half_length + CLEAR_MARGIN;
+    (offset >= clearance && lane.points.length() - offset >= clearance).then_some(id)
+}
+
 pub(crate) fn tram_snapshot_motion_allowed() -> bool {
     #[cfg(test)]
     if TEST_TRAM_MOTION_LOAD.get() || TEST_TRAM_SERVICE_LOAD.get() {
         return true;
     }
-    crate::map_dynamic::transit::TRAM_ENABLED
+    crate::map_dynamic::transit::tram_enabled()
 }
 
 #[cfg(test)]
@@ -364,6 +441,7 @@ thread_local! {
 
 /// The area occupied from the head reaching the junction through measured tail clearance.
 pub(crate) struct Sweep {
+    turn: Option<TurnID>,
     poses: Vec<(Vec3, Footprint)>,
     min: Vec2,
     max: Vec2,
@@ -373,7 +451,7 @@ pub(crate) struct Sweep {
 impl Sweep {
     fn for_claim(map: &Map, claim: &Claim) -> Self {
         Self::with_start(map, claim.turn, claim.half_length * 2.0, claim.active_start)
-            .unwrap_or_else(Self::unavailable)
+            .unwrap_or_else(|| Self { turn: Some(claim.turn), ..Self::unavailable() })
     }
 
     pub(crate) fn new(map: &Map, id: TurnID, length: f32) -> Option<Self> {
@@ -407,6 +485,7 @@ impl Sweep {
         let min = poses.iter().map(|(pos, _)| pos.xy()).reduce(Vec2::min)? - Vec2::splat(reach);
         let max = poses.iter().map(|(pos, _)| pos.xy()).reduce(Vec2::max)? + Vec2::splat(reach);
         Some(Self {
+            turn: Some(id),
             poses,
             min,
             max,
@@ -416,6 +495,7 @@ impl Sweep {
 
     fn unavailable() -> Self {
         Self {
+            turn: None,
             poses: Vec::new(),
             min: Vec2::ZERO,
             max: Vec2::ZERO,
@@ -507,12 +587,22 @@ impl Sweep {
     }
 
     pub(crate) fn occupied(&self, grid: &TransportGrid, ignore: Option<Transporter>) -> bool {
+        #[cfg(feature = "junction-work")]
+        super::junction_work::query(false);
+        #[cfg(feature = "junction-work")]
+        let measure = super::junction_work::watches(self.turn.map(|turn| turn.parent));
         let reach = Vec2::splat(grid.max_radius());
         for (index, (handle, xy)) in grid
             .query_aabb(self.min - reach, self.max + reach)
             .enumerate()
         {
+            #[cfg(feature = "junction-work")]
+            if measure {
+                super::junction_work::record(|work| work.grant_probes += 1);
+            }
             if index >= MAX_SWEEP_CANDIDATES {
+                #[cfg(feature = "junction-work")]
+                super::junction_work::record(|work| work.capped_queries += 1);
                 return true;
             }
             if ignore.is_some_and(|own| handle == own.0) {
@@ -537,7 +627,7 @@ impl Sweep {
         } else {
             VehicleKind::Car.width() * 0.5
         };
-        steps >= MAX_TRAM_SWEEP_STEPS
+        steps >= crate::map::MAX_TRAM_SWEEP_STEPS
             || (0..=steps).any(|i| {
                 self.overlaps(
                     turn.points.point_along(i as f32 * SAMPLE_STEP),
@@ -680,6 +770,13 @@ pub(crate) fn tram_grant_update(world: &mut World, resources: &mut Resources) {
     let mut requests = Vec::new();
 
     for (id, tram) in world.vehicles.iter() {
+        #[cfg(feature = "junction-work")]
+        {
+            let junction = tram.it.get_travers().and_then(|step| step.destination_intersection(map.lanes()));
+            if super::junction_work::watches(junction) {
+                super::junction_work::record(|work| work.grant_probes += 1);
+            }
+        }
         if !matches!(tram.vehicle.kind, VehicleKind::Tram) {
             continue;
         }
@@ -733,6 +830,12 @@ pub(crate) fn tram_grant_update(world: &mut World, resources: &mut Resources) {
 
     requests.sort_unstable_by_key(|&(eta, id, ..)| tram_request_rank(eta, id));
     for (_, id, turn, half_length) in requests {
+        #[cfg(feature = "junction-work")]
+        let measure = super::junction_work::watches(Some(turn.parent));
+        #[cfg(feature = "junction-work")]
+        if measure {
+            super::junction_work::record(|work| work.grant_probes += 1);
+        }
         let tram = &world.vehicles[id];
         if !grants.sweep_cache.entries.contains_key(&id) {
             if grants.claims.len() >= MAX_TRAM_CLAIMS {
@@ -743,7 +846,13 @@ pub(crate) fn tram_grant_update(world: &mut World, resources: &mut Resources) {
             };
             if fire.conflicts_with_tram_sweep(&sweep)
                 || grants.sweep_cache.in_bounds(sweep.min, sweep.max)
-                    .any(|(_, _, other)| tram_movements_conflict(&sweep, other))
+                    .any(|(_, _, other)| {
+                        #[cfg(feature = "junction-work")]
+                        if measure {
+                            super::junction_work::record(|work| work.grant_probes += 1);
+                        }
+                        tram_movements_conflict(&sweep, other)
+                    })
             {
                 continue;
             }
@@ -1675,6 +1784,91 @@ mod tests {
         WorldCommand::MapRemoveRoad(approach).apply(&mut sim);
         assert!(!sim.read::<CommandOutcomes>().rejections_for(0).is_empty());
         assert_eq!(sim.hashes(), before);
+    }
+
+    #[test]
+    fn p8_tram_fix_bulk_link_preserves_far_end_turnout() {
+        use crate::map::{MapProject, ProjectKind};
+        use crate::world_command::{CommandOutcomes, WorldCommand};
+
+        let (mut sim, turn) = crossing(true);
+        let (arm, far, pattern) = {
+            let map = sim.map();
+            let junction = &map.intersections()[turn.parent];
+            let road = junction.roads.iter().map(|&id| &map.roads()[id])
+                .find(|road| !road.pattern(map.lanes()).has_tram()).unwrap();
+            let far = &map.intersections()[road.other_end(junction.id).unwrap()];
+            (road.id, MapProject { pos: far.pos, kind: ProjectKind::Intersection(far.id) },
+                road.pattern(map.lanes()))
+        };
+        let tram = place_tram(&mut sim, turn, 42.0, 11.0);
+        sim.write::<TramTransit>().grants.reserve_fixture(&sim.map(), tram, turn, 0);
+        let direction = (far.pos - sim.map().intersections()[turn.parent].pos).normalize();
+        let end = MapProject::ground(far.pos + direction * 80.0);
+        let count = sim.map().roads().len();
+        WorldCommand::MapMakeMultipleConnections(vec![far, end], vec![(0, 1, None, pattern)])
+            .apply(&mut sim);
+        let outcomes = sim.read::<CommandOutcomes>();
+        assert!(outcomes.rejections_for(0).is_empty(), "{:?}", outcomes.rejections_for(0));
+        drop(outcomes);
+        assert_eq!(sim.map().roads().len(), count + 1);
+        assert!(sim.map().get(arm).is_some());
+        assert!(sim.read::<TramTransit>().grants.validate(
+            &sim.map(), sim.world(), &sim.read::<TransportGrid>(), 0,
+        ));
+        let snapshot = sim.encode_slot(crate::SnapshotRevision::new(1)).unwrap().into_snapshot_bytes();
+        let reopened = TEST_TRAM_MOTION_LOAD.with(|flag| {
+            flag.set(true);
+            let result = Simulation::load_compressed_snapshot(&snapshot, crate::MAX_SNAPSHOT_BYTES);
+            flag.set(false);
+            result.unwrap()
+        });
+        assert_eq!(reopened.hashes(), sim.hashes());
+    }
+
+    #[test]
+    fn p8_tram_fix_pending_claim_holds_new_car_at_entry() {
+        let (mut sim, turn) = crossing(true);
+        let tram = place_tram(&mut sim, turn, 65.0, 11.0);
+        let (pose, it) = {
+            let map = sim.map();
+            let joint = &map.intersections()[turn.parent];
+            let sweep = Sweep::new(&map, turn, 22.0).unwrap();
+            let half = VehicleKind::Car.width() * 0.5;
+            joint.tram_conflicts(turn).iter().filter_map(|&id| {
+                let movement = joint.find_turn(id)?;
+                if movement.kind != TurnKind::Driving {
+                    return None;
+                }
+                let start = map.lanes()[id.src].points.length() - half - 0.05;
+                let pose = on_lane(&map, id.src, start);
+                let next = pose.pos + pose.dir * 0.4;
+                if sweep.overlaps(pose.pos, Footprint::Disc(half))
+                    || sweep.blocks_step(ClaimState::Active, pose.pos, next, half)
+                {
+                    return None;
+                }
+                let it = Itinerary::route_between_lanes(
+                    prototypes::Tick(0), &map, (id.src, start), (id.dst, 40.0),
+                )?;
+                (it.get_route()?.reversed_route.last()?.kind == TraverseKind::Turn(id)).then_some((pose, it))
+            }).next().expect("a conflicting entry upstream of the sweep")
+        };
+        let car = spawn_driving_vehicle(&mut sim, VehicleKind::Car, pose).unwrap();
+        sim.world.vehicles[car].it = it;
+        sim.world.vehicles[car].speed.0 = 0.4 / DELTA;
+        {
+            let map = sim.map();
+            let mut overlay = sim.write::<TramTransit>();
+            overlay.grants.reserve_fixture(&map, tram, turn, 0);
+            let grants = &mut overlay.grants;
+            grants.claims.get_mut(&tram).unwrap().state = ClaimState::Pending;
+            grants.sweep_cache.entries.get_mut(&tram).unwrap().1 = ClaimState::Pending;
+        }
+        let mut schedule = Simulation::schedule();
+        schedule.retain_systems(|name| name == "itinerary_update");
+        sim.tick(&mut schedule, &[]);
+        assert!(sim.world.vehicles[car].trans.pos.distance(pose.pos) < 0.12);
     }
 
     #[test]

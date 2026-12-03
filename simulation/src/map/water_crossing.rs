@@ -2355,11 +2355,25 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
             if let Some(after) = after {
                 self.work.charge(before.n_lanes() + before.interfaced_points().len()
                     + after.interfaced_points().len())?;
-                if before.width == after.width
-                    && before.interfaced_points().iter().eq(after.interfaced_points().iter())
-                    && self.patterns.get(&local).is_none_or(|pattern| *pattern == before.pattern(&self.map.lanes))
-                {
-                    continue;
+                let same_layout = before.width == after.width && self.patterns.get(&local)
+                    .is_none_or(|pattern| *pattern == before.pattern(&self.map.lanes));
+                if same_layout {
+                    let old = before.interfaced_points();
+                    let new = after.interfaced_points();
+                    if old.iter().eq(new.iter()) {
+                        continue;
+                    }
+                    if !before.lanes_iter().any(|(_, kind)| kind.is_tram()) {
+                        // A clip at the remote end of an ordinary arm leaves the
+                        // tram junction's lane keys and local turn mouths intact.
+                        if old.first() != new.first() || old.first_dir() != new.first_dir() {
+                            changed_arms.insert(before.src);
+                        }
+                        if old.last() != new.last() || old.last_dir() != new.last_dir() {
+                            changed_arms.insert(before.dst);
+                        }
+                        continue;
+                    }
                 }
             }
             self.work.charge(before.n_lanes())?;
@@ -3432,7 +3446,7 @@ pub(crate) fn prepare_merge(
     elevated: bool,
     check_water: bool,
     work: &mut CrossingWork<'_>,
-) -> Result<usize, ConnectionError> {
+) -> Result<(usize, TramEditEffects), ConnectionError> {
     let mut graph = LocalTopology::new(map, work);
     let src = graph.load_junction(src)?;
     let dst = graph.load_junction(dst)?;
@@ -3447,7 +3461,7 @@ pub(crate) fn prepare_merge(
     graph.remove_road(second);
     let merged = graph.add_road(src, dst, profile.clone(), pattern, elevated, 0)?;
     let at_ring = graph.touches_ring(src)? || graph.touches_ring(dst)?;
-    if check_water || map.land_ownership().is_tiled() || at_ring {
+    if check_water || map.land_ownership().is_tiled() || at_ring || map.has_tram_tracks() || pattern.has_tram() {
         graph.invalidate(src)?;
         graph.invalidate(dst)?;
         graph.validate_land()?;
@@ -3458,7 +3472,8 @@ pub(crate) fn prepare_merge(
     }
     let profile_points = check_water.then(|| graph.roads[merged].interfaced_points().len());
     graph.reserve_reassigned_lots(originals, profile_points, &[])?;
-    Ok(graph.frontage_work)
+    let effects = graph.tram_effects()?;
+    Ok((graph.frontage_work, effects))
 }
 
 pub(crate) fn prepare_direct_road(

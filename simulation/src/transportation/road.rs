@@ -1566,6 +1566,10 @@ fn calc_decision_traced<'a, N>(
         if let Some(l) = map.lanes().get(*l_id) {
             speed = l.speed_limit;
             if !controlled && !tram_owns_approach {
+                #[cfg(feature = "junction-work")]
+                if super::junction_work::watches(Some(l.dst)) {
+                    super::junction_work::record(|work| work.entry_decisions += 1);
+                }
                 let light = l.control_point();
 
                 match l.control.get_behavior(time.seconds) {
@@ -2145,6 +2149,16 @@ fn calc_front_dist<'a, N>(
     cutoff: f32,
     released: &[GridHandle],
 ) -> (f32, u64, QueueHoldReason) {
+    #[cfg(feature = "junction-work")]
+    let neighs = {
+        let junction = it.get_travers().and_then(|step| step.destination_intersection(map.lanes()));
+        let measure = super::junction_work::watches(junction);
+        neighs.inspect(move |_| {
+            if measure {
+                super::junction_work::record(|work| work.neighbour_candidates += 1);
+            }
+        })
+    };
     if matches!(area, RoundaboutArea::Ordinary) {
         calc_front_dist_ordinary(
             vehicle, trans, self_obj, own_body, it, neighs, resolve, cutoff,

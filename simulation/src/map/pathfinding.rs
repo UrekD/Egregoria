@@ -491,6 +491,16 @@ pub(crate) fn tram_path(
     end: LaneID,
     budget: &mut usize,
 ) -> Result<Vec<Traversable>, TramRouteError> {
+    tram_path_with_graph(map, start, end, budget, &mut None)
+}
+
+pub(crate) fn tram_path_with_graph<'a>(
+    map: &'a Map,
+    start: Traversable,
+    end: LaneID,
+    budget: &mut usize,
+    graph: &mut Option<&'a super::tram_routes::TramRoutes>,
+) -> Result<Vec<Traversable>, TramRouteError> {
     let source = start.destination_lane();
     if ![source, end].into_iter().all(|id| map.get(id).is_some_and(|lane| lane.kind.is_tram())) {
         return Err(TramRouteError::EndpointNotTram);
@@ -502,7 +512,11 @@ pub(crate) fn tram_path(
     {
         return Err(TramRouteError::NoRoute);
     }
-    let path = map.tram_routes_for_work(budget)?.path(map, source, end, budget)?;
+    let graph = match *graph {
+        Some(graph) => graph,
+        None => *graph.insert(map.tram_routes_for_work(budget)?),
+    };
+    let path = graph.path(map, source, end, budget)?;
     build_driving_traversals(map, start, path.into_iter()).ok_or(TramRouteError::NoRoute)
 }
 

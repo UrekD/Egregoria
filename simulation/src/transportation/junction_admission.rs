@@ -345,6 +345,7 @@ pub(crate) struct EntryBoundary {
     pub controlled: bool,
     bounded: bool,
     overlaps: bool,
+    tram_reserved: bool,
 }
 
 impl EntryBoundary {
@@ -353,6 +354,10 @@ impl EntryBoundary {
         grants: &super::tram_grant::TramGrants,
         owner: EntryOwner,
     ) -> Result<(), HoldReason> {
+        #[cfg(feature = "junction-work")]
+        if super::junction_work::watches(Some(self.crossing.turn.parent)) {
+            super::junction_work::record(|work| work.entry_decisions += 1);
+        }
         if !self.valid || !self.bounded || self.crossing.backwards {
             return Err(HoldReason::InvalidTraversal);
         }
@@ -626,7 +631,7 @@ pub(crate) fn entry_boundary(
     travel: f32,
     half_extent: f32,
 ) -> Option<EntryBoundary> {
-    entry_boundary_inner(map, it, position, travel, half_extent, false)
+    entry_boundary_inner(map, it, position, travel, half_extent, false, None)
 }
 
 pub(crate) fn tram_entry_boundary(
@@ -636,7 +641,19 @@ pub(crate) fn tram_entry_boundary(
     travel: f32,
     half_extent: f32,
 ) -> Option<EntryBoundary> {
-    entry_boundary_inner(map, it, position, travel, half_extent, true)
+    entry_boundary_inner(map, it, position, travel, half_extent, true, None)
+}
+
+pub(crate) fn entry_boundary_with_trams(
+    map: &Map,
+    it: &Itinerary,
+    position: Vec3,
+    travel: f32,
+    user: MovingOwner,
+    trams: &super::tram_grant::TramGrants,
+) -> Option<EntryBoundary> {
+    let reservations = (!trams.is_empty()).then_some((trams, user.owner));
+    entry_boundary_inner(map, it, position, travel, user.half_extent, false, reservations)
 }
 
 fn entry_boundary_inner(
@@ -646,8 +663,9 @@ fn entry_boundary_inner(
     travel: f32,
     half_extent: f32,
     tram_check: bool,
+    reservations: Option<(&super::tram_grant::TramGrants, EntryOwner)>,
 ) -> Option<EntryBoundary> {
-    if !tram_check && !map.needs_junction_entry_checks() {
+    if !tram_check && reservations.is_none() && !map.needs_junction_entry_checks() {
         return None;
     }
     let route = it.get_route()?;
@@ -657,12 +675,20 @@ fn entry_boundary_inner(
     let roundabout = map.is_yield_roundabout(crossing.turn.parent);
     let controlled = configured(map, crossing.turn.parent).is_some()
         && !(roundabout && turn_kind(map, crossing.turn) == Some(TurnKind::WalkingCorner));
-    if !tram_check && !controlled && rules.is_none_or(|rules| rules.allows(crossing.turn)) {
-        return None;
-    }
     // Endpoint proximity is a lower bound even for curved approach paths.
     let terminal = it.local_path().first().copied()?;
-    if position.distance(terminal) > travel + half_extent + HOLD_TOLERANCE {
+    let mouth_distance = position.distance(terminal);
+    if mouth_distance > travel + half_extent + HOLD_TOLERANCE {
+        return None;
+    }
+    let tram_reserved = reservations.is_some_and(|(trams, owner)| {
+        let vehicle = match owner {
+            EntryOwner::Vehicle(id) => Some(id),
+            EntryOwner::Human(_) => None,
+        };
+        trams.blocks_entry(map, vehicle, crossing.turn, Some((position, half_extent)))
+    });
+    if !tram_check && !tram_reserved && !controlled && rules.is_none_or(|rules| rules.allows(crossing.turn)) {
         return None;
     }
     let valid = map.allows_turn(crossing.turn)
@@ -670,7 +696,12 @@ fn entry_boundary_inner(
         && route.cur.destination_lane() == crossing.from_lane()
         && route.cur.destination_intersection(map.lanes()) == Some(crossing.turn.parent)
         && (!crossing.backwards || crossing.turn.bidirectional);
-    let distance = remaining_distance(it, position).map(|distance| distance - half_extent);
+    let distance = remaining_distance(it, position).map(|distance| {
+        // A newly routed car can have a lead-in waypoint beyond the mouth.
+        // Use the physical distance there while a reservation closes entry.
+        let distance = if tram_reserved { distance.min(mouth_distance) } else { distance };
+        distance - half_extent
+    });
     Some(EntryBoundary {
         crossing,
         distance: distance.unwrap_or(0.0).max(0.0),
@@ -678,6 +709,7 @@ fn entry_boundary_inner(
         controlled,
         bounded: distance.is_some(),
         overlaps: distance.is_some_and(|distance| distance < -0.0001),
+        tram_reserved,
     })
 }
 
@@ -1138,8 +1170,21 @@ impl JunctionFrame {
         boundary: &EntryBoundary,
         on_initial_approach: bool,
     ) -> Result<(), HoldReason> {
+        #[cfg(feature = "junction-work")]
+        if matches!(owner, EntryOwner::Vehicle(_))
+            && super::junction_work::watches(Some(boundary.crossing.turn.parent))
+        {
+            super::junction_work::record(|work| work.entry_decisions += 1);
+        }
         if !boundary.valid {
             return Err(HoldReason::InvalidTraversal);
+        }
+        if boundary.tram_reserved {
+            let entered = on_initial_approach && (boundary.overlaps
+                || state.crossings.get(&owner) == Some(&boundary.crossing));
+            if !entered {
+                return Err(HoldReason::Conflict);
+            }
         }
         if !boundary.controlled {
             return Ok(());
@@ -1181,6 +1226,8 @@ pub(super) fn tram_receiving_room(
     turn: TurnID,
     half_extent: f32,
 ) -> bool {
+    #[cfg(feature = "junction-work")]
+    super::junction_work::query(false);
     let Some(lane) = map.get(turn.dst) else {
         return false;
     };
@@ -1202,6 +1249,7 @@ pub(super) fn tram_receiving_room(
             valid: true,
             controlled: true,
             bounded: true,
+            tram_reserved: false,
             overlaps: false,
         },
         speed: 0.0,
@@ -1209,8 +1257,16 @@ pub(super) fn tram_receiving_room(
     let start = lane.points.first().xy();
     let reach = receiving_storage(half_extent * 2.0) + grid.max_radius() + 3.0;
     let mut actors = Vec::new();
+    #[cfg(feature = "junction-work")]
+    let measure = super::junction_work::watches(Some(turn.parent));
     for (index, (handle, _)) in grid.query_around(start, reach).enumerate() {
+        #[cfg(feature = "junction-work")]
+        if measure {
+            super::junction_work::record(|work| work.grant_probes += 1);
+        }
         if index >= 256 {
+            #[cfg(feature = "junction-work")]
+            super::junction_work::record(|work| work.capped_queries += 1);
             return false;
         }
         match grid.collider_owner(world, handle) {
@@ -1229,7 +1285,12 @@ pub(super) fn tram_receiving_room(
         }
     }
     let vehicles: Vec<_> = actors.iter().collect();
-    receiving_room(map, &request, &vehicles, &mut 32_768) == Some(true)
+    let receiving = receiving_room(map, &request, &vehicles, &mut 32_768);
+    #[cfg(feature = "junction-work")]
+    if receiving.is_none() {
+        super::junction_work::record(|work| work.capped_queries += 1);
+    }
+    receiving == Some(true)
 }
 
 fn receiving_room(

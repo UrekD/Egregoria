@@ -150,6 +150,68 @@ fn p8_tram_map_rail_crossing_checks_both_import_orders() {
 }
 
 #[test]
+fn p8_tram_fix_building_placement_keeps_turnouts_loadable() {
+    use crate::map::BuildingKind;
+    use crate::world_command::{CommandOutcomes, Rejection};
+    use crate::{SnapshotRevision, MAX_SNAPSHOT_BYTES};
+    use geom::OBB;
+    use prototypes::BuildingGen;
+
+    init_test_simulation();
+    let pattern = LanePatternBuilder::tram(0).unwrap();
+    let (mut sim, _) = import(&network(&[
+        (-Vec2::X * 100.0, pattern.clone()),
+        (Vec2::X * 100.0, pattern.clone()),
+    ])).unwrap();
+    let connected_road = sim.map().roads().keys().next().unwrap();
+    let station = |position, road| WorldCommand::MapBuildSpecialBuilding {
+        pos: OBB::new(position, Vec2::X, 6.0, 6.0),
+        kind: BuildingKind::TrainStation,
+        gen: BuildingGen::NoWalkway { door_pos: Vec2::ZERO },
+        zone: None,
+        connected_road: Some(road),
+    };
+    let round_trip = |sim: &Simulation| {
+        let bytes = sim.encode_slot(SnapshotRevision::new(1)).unwrap().into_snapshot_bytes();
+        let reopened = Simulation::load_compressed_snapshot(&bytes, MAX_SNAPSHOT_BYTES).unwrap();
+        assert_eq!(reopened.hashes(), sim.hashes());
+    };
+    for (offset, expected) in [(0.0, Some(Rejection::TramClearance)), (25.0, None)] {
+        let before = sim.map().buildings().len();
+        station(vec2(256.0, 256.0 + offset), connected_road).apply(&mut sim);
+        assert_eq!(
+            sim.read::<CommandOutcomes>().rejections_for(0).first().map(|&(_, reason)| reason),
+            expected,
+        );
+        assert_eq!(sim.map().buildings().len(), before + usize::from(expected.is_none()));
+        round_trip(&sim);
+    }
+
+    let mut before_tracks = Simulation::new_authored_flat(2, 55).unwrap();
+    let ground = |x, y| MapProject::ground(vec2(x, y).z(10.0));
+    WorldCommand::MapMakeConnection {
+        from: ground(156.0, 281.0),
+        to: ground(356.0, 281.0),
+        inter: None,
+        pat: LanePatternBuilder::new().parking(false).build(),
+    }.apply(&mut before_tracks);
+    let frontage = before_tracks.map().roads().keys().next().unwrap();
+    station(vec2(256.0, 256.0), frontage).apply(&mut before_tracks);
+    assert!(before_tracks.read::<CommandOutcomes>().rejections_for(0).is_empty());
+    crate::world_command::with_tram_commands_fixture(|| {
+        WorldCommand::MapMakeMultipleConnections(
+            vec![ground(156.0, 256.0), ground(256.0, 256.0), ground(356.0, 256.0)],
+            vec![(0, 1, None, pattern.clone()), (1, 2, None, pattern)],
+        ).apply(&mut before_tracks);
+    });
+    assert_eq!(before_tracks.read::<CommandOutcomes>().link_outcomes(0), &[
+        (0, Ok(())),
+        (1, Err(("MapMakeMultipleConnections", Rejection::TramClearance))),
+    ]);
+    round_trip(&before_tracks);
+}
+
+#[test]
 fn p8_tram_spine_single_and_batch_commands_extend_existing_track() {
     use crate::world_command::{with_tram_commands_fixture, CommandOutcomes};
 

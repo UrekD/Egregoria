@@ -936,7 +936,7 @@ fn prepare_curb_edit(
     {
         return Ok(None);
     }
-    if road.elevated_span() {
+    if road.elevated_span() && !tram_edit {
         return Err(Rejection::RoadTopologyUnavailable);
     }
     if road.is_local_one_way() && !pattern.has_local_one_way_layout() {
@@ -2768,6 +2768,52 @@ mod tram_edit_tests {
     use crate::map_dynamic::Transit;
     use crate::world_command::WorldCommand;
     use geom::vec3;
+
+    #[test]
+    fn p8_tram_fix_conversion_uses_elevated_deck() {
+        use crate::map::RoadSegmentKind;
+        use crate::{SnapshotRevision, MAX_SNAPSHOT_BYTES};
+
+        crate::tests::init_test_simulation();
+        let mut sim = Simulation::new_authored_flat(2, 64).unwrap();
+        let stock = LanePatternBuilder::new().parking(false).build();
+        let road = {
+            let mut map = sim.map_mut();
+            let a = map.add_intersection(vec3(100.0, 100.0, 17.0));
+            let b = map.add_intersection(vec3(350.0, 100.0, 17.0));
+            let road = map.connect(a, b, &stock, RoadSegmentKind::Straight).unwrap();
+            map.finalize_import(&[a, b], &[road]);
+            assert!(map.roads()[road].elevated_span());
+            road
+        };
+        let deck = sim.map().roads()[road].points().clone();
+        let mut budget = PrepareBudget::for_preview(crate::map::MAX_WATER_BATCH_WORK);
+        let stamp = road_edit_stamp(&sim, road, &mut budget).unwrap();
+        let edit = RoadUpgrade::TramEdit(LanePatternBuilder::tram(1).unwrap());
+        prepare_upgrade(&sim, road, stamp, &edit, &mut budget).unwrap().commit(&mut sim).unwrap();
+        let map = sim.map();
+        assert!(map.roads()[road].elevated_span());
+        assert!(map.roads()[road].points().iter().eq(deck.iter()));
+        assert!(map.roads()[road].pattern(map.lanes()).has_tram());
+        drop(map);
+        let bytes = sim.encode_slot(SnapshotRevision::new(1)).unwrap().into_snapshot_bytes();
+        assert_eq!(Simulation::load_compressed_snapshot(&bytes, MAX_SNAPSHOT_BYTES).unwrap().hashes(), sim.hashes());
+
+        let short_span = {
+            let mut map = sim.map_mut();
+            let a = map.add_intersection(vec3(100.0, 200.0, 17.0));
+            let b = map.add_intersection(vec3(133.0, 200.0, 17.0));
+            let road = map.connect(a, b, &stock, RoadSegmentKind::Straight).unwrap();
+            map.finalize_import(&[a, b], &[road]);
+            assert!(map.roads()[road].elevated_span());
+            road
+        };
+        let before = sim.hashes();
+        let stamp = road_edit_stamp(&sim, short_span, &mut budget).unwrap();
+        assert!(matches!(prepare_upgrade(&sim, short_span, stamp, &edit, &mut budget),
+            Err(Rejection::TramClearance)));
+        assert_eq!(sim.hashes(), before);
+    }
 
     #[test]
     fn p8_tram_map_conversion_preserves_other_transit_and_refuses_a_served_road() {

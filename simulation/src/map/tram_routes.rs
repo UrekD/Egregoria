@@ -40,7 +40,7 @@ impl TramRoutes {
         work: &mut usize,
     ) -> Result<Self, TramRouteError> {
         let initial_work = *work;
-        Self::charge(work, map.lanes().len().saturating_add(removed.len()))?;
+        Self::charge(work, removed.len())?;
         let removed: std::collections::BTreeSet<_> = removed.iter().copied().collect();
         let mut edges = BTreeMap::new();
         let mut turn_count = 0;
@@ -48,6 +48,7 @@ impl TramRoutes {
             if !record.kind.is_tram() || removed.contains(&lane) {
                 continue;
             }
+            Self::charge(work, 1)?;
             if let Some(junction) = map.get(record.dst) {
                 Self::charge(work, junction.turns().count())?;
             }
@@ -134,6 +135,8 @@ impl TramRoutes {
             let lane = &map.lanes()[id];
             lane.points.length() / lane.speed_limit
         });
+        #[cfg(feature = "junction-work")]
+        crate::transportation::junction_work::query(matches!(result, Err(TramRouteError::Budget)));
         *budget -= original - allowance;
         result
     }
@@ -216,14 +219,16 @@ impl Map {
         &self,
         work: &mut usize,
     ) -> Result<&TramRoutes, TramRouteError> {
-        if let Some(graph) = self.tram_routes.get() {
-            TramRoutes::charge(work, graph.build_work)?;
-            return Ok(graph);
-        }
-        // A failed build leaves later requests free to try with more work.
-        // Racing builds pay the same work and publish identical graphs.
-        let graph = TramRoutes::build(self, &[], work)?;
-        Ok(self.tram_routes.get_or_init(|| graph))
+        let result = if let Some(graph) = self.tram_routes.get() {
+            TramRoutes::charge(work, graph.build_work).map(|()| graph)
+        } else {
+            // A failed build leaves later requests free to try with more work.
+            // Racing builds pay the same work and publish identical graphs.
+            TramRoutes::build(self, &[], work).map(|graph| self.tram_routes.get_or_init(|| graph))
+        };
+        #[cfg(feature = "junction-work")]
+        crate::transportation::junction_work::query(matches!(result, Err(TramRouteError::Budget)));
+        result
     }
 
     #[cfg(test)]

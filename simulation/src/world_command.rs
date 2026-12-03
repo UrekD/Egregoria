@@ -2349,8 +2349,6 @@ impl WorldCommand {
     }
 
     fn admit_tram(&self, sim: &Simulation, _batch: &mut PrepareBudget) -> Result<(), Rejection> {
-        use crate::map_dynamic::transit::TRAM_ENABLED;
-
         let tram = match self {
             TransitAddTramStop { .. } | MapUpgradeRoad { change: RoadUpgrade::TramEdit(_), .. } => true,
             MapMakeConnection { pat, .. } => pat.has_tram(),
@@ -2366,7 +2364,7 @@ impl WorldCommand {
         if !tram {
             return Ok(());
         }
-        let enabled = TRAM_ENABLED;
+        let enabled = transit::tram_enabled();
         #[cfg(test)]
         let enabled = enabled || TEST_TRAM_COMMANDS.get();
         if !enabled {
@@ -3821,8 +3819,7 @@ impl WorldCommand {
             let map = sim.map();
             let unchanged = match self {
                 MapUpdateIntersectionPolicy { inter, turn, light } => map
-                    .get(*inter)
-                    .is_some_and(|joint| joint.turn_policy == *turn && joint.light_policy == *light),
+                    .equivalent_junction_signal(*inter, *turn, *light),
                 MapSetJunctionRules { junction, rules, .. } => map.junction_rules(*junction) == Some(rules),
                 _ => false,
             };
@@ -4523,6 +4520,12 @@ impl WorldCommand {
         // A merge replaces the roads of its entrances too: it is staged like a link, and the
         // junction is kept when an entrance would be left behind.
         let mut merged = BTreeMap::new();
+        let mut guard_merge = |effects: &crate::map::TramEditEffects, remaining: &mut usize| {
+            let mut budget = PrepareBudget::for_preview(*remaining);
+            let result = transit::guard_prepared_tram_edit(sim, effects, false, &mut budget);
+            *remaining = budget.remaining;
+            result.is_ok()
+        };
         for &junction in &junctions {
             let mut reach = BTreeSet::new();
             let mut rebase = None;
@@ -4541,7 +4544,7 @@ impl WorldCommand {
                     stage.stage(sim, &map, &reach, &mut work.remaining, |twin, remaining| {
                         staged_work.remaining = *remaining;
                         let mut before = staged_work.clone();
-                        let merged = twin.merge_shallow_junction(junction, Some(&mut staged_work));
+                        let merged = twin.merge_shallow_junction(junction, Some(&mut staged_work), Some(&mut guard_merge));
                         *remaining = staged_work.remaining;
                         let merged = merged.map_err(Rejection::water_connection_error)?;
                         if merged.is_some() {
@@ -4565,8 +4568,9 @@ impl WorldCommand {
                     Err(_) => continue,
                 }
             }
-            let result =
-                map.merge_shallow_junction(junction, replay.as_mut().or(water_work.as_mut()));
+            let result = map.merge_shallow_junction(
+                junction, replay.as_mut().or(water_work.as_mut()), Some(&mut guard_merge),
+            );
             match result {
                 Ok(Some((old, new))) => {
                     merged.extend(old.into_iter().map(|id| (id, new)));

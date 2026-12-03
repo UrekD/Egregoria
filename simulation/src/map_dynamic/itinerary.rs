@@ -444,7 +444,8 @@ impl Itinerary {
         start: Vec3, target: ItineraryTarget, map: &Map,
     ) -> Result<Self, crate::map::TramRouteError> {
         use crate::map::TramRouteError;
-        let source = map.nearest_lane(start, crate::map::LaneKind::Tram, Some(0.25))
+        let half = VehicleKind::Tram.body_length() * 0.5;
+        let source = crate::transportation::tram_grant::retry_lane(map, start, half)
             .ok_or(TramRouteError::EndpointNotTram)?;
         let mut work = crate::map::MAX_WATER_BATCH_WORK;
         let mut result = Ok(());
@@ -1061,18 +1062,18 @@ impl Itinerary {
             let mut snap = 0.01;
             if let Some(admission) = &mut admission {
                 let tram = matches!(self.kind, ItineraryKind::Route(_, PathKind::Tram));
-                let entry = if tram {
-                    crate::transportation::junction_admission::tram_entry_boundary
+                let boundary = if tram {
+                    crate::transportation::junction_admission::tram_entry_boundary(
+                        map, self, position, dist_to_move, admission.user.half_extent,
+                    )
+                } else if admission.tram_grants.is_empty() {
+                    entry_boundary(map, self, position, dist_to_move, admission.user.half_extent)
                 } else {
-                    entry_boundary
+                    crate::transportation::junction_admission::entry_boundary_with_trams(
+                        map, self, position, dist_to_move, admission.user, admission.tram_grants,
+                    )
                 };
-                if let Some(boundary) = entry(
-                    map,
-                    self,
-                    position,
-                    dist_to_move,
-                    admission.user.half_extent,
-                ) {
+                if let Some(boundary) = boundary {
                     if boundary.reached_by(dist) {
                         snap = 0.0;
                     }

@@ -341,6 +341,60 @@ pub(in crate::map) fn repair_tram_policy(junction: &mut Intersection, roads: &Ro
     }
 }
 
+pub(super) fn check_building_tram_clearance(
+    map: &Map,
+    building: &super::Building,
+    work: &mut usize,
+) -> Result<(), Rejection> {
+    use super::turn_policy::{spend_tram_work, TramSweep, TRAM_BODY_LENGTH};
+    use geom::Shape;
+    use std::collections::BTreeSet;
+
+    // The sweep includes braking and tail clearance on the adjoining roads.
+    let bounds = building.obb.bbox().expand(TRAM_BODY_LENGTH);
+    let spatial = map.spatial_map();
+    spatial.reserve_construction_query(bounds, work)
+        .map_err(|_| Rejection::TransitWorkLimit)?;
+    let mut junctions = BTreeSet::new();
+    for candidate in spatial.construction_candidates(bounds, ProjectFilter::ROAD | ProjectFilter::INTER) {
+        spend_tram_work(work, 1)?;
+        match candidate {
+            ProjectKind::Intersection(id) => { junctions.insert(id); }
+            ProjectKind::Road(id) => {
+                let road = &map.roads()[id];
+                if road.lanes_iter().any(|(_, kind)| kind.is_tram()) {
+                    junctions.extend([road.src, road.dst]);
+                }
+            }
+            _ => {}
+        }
+    }
+    let span = building_vertical_span(building, work)?;
+    for junction in junctions {
+        for turn in map.intersections()[junction].turns() {
+            spend_tram_work(work, 1)?;
+            if turn.kind == TurnKind::Tram
+                && TramSweep::new(turn, map.lanes(), TRAM_BODY_LENGTH, work)?
+                    .intersects_building(&building.obb, span, work)?
+            {
+                return Err(Rejection::TramClearance);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn building_vertical_span(building: &super::Building, work: &mut usize) -> Result<[f32; 2], Rejection> {
+    let mut top = building.height;
+    for (face, _) in &building.mesh.faces {
+        super::turn_policy::spend_tram_work(work, face.len() + 1)?;
+        for point in face {
+            top = top.max(point.z);
+        }
+    }
+    Ok([building.height, top])
+}
+
 /// Check either construction order against existing track on the same deck.
 pub(in crate::map) fn check_rail_tram_path(
     map: &Map,
@@ -466,14 +520,7 @@ pub(in crate::map) fn check_tram_surroundings(
             }
             ProjectKind::Building(id) => {
                 let building = map.get(id).ok_or(Rejection::MissingReference)?;
-                let mut top = building.height;
-                for (face, _) in &building.mesh.faces {
-                    spend_tram_work(work, face.len() + 1)?;
-                    for point in face {
-                        top = top.max(point.z);
-                    }
-                }
-                if sweep.intersects_building(&building.obb, [building.height, top], work)? {
+                if sweep.intersects_building(&building.obb, building_vertical_span(building, work)?, work)? {
                     return Err(Rejection::TramClearance);
                 }
             }

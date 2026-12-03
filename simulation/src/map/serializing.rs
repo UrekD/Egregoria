@@ -437,8 +437,26 @@ impl SerializedMap {
                 (super::turn_policy::tram_arm_count(joint, &m.roads) != 0).then_some(id)
             }).collect();
             for id in &joints {
+                let saved = m.intersections[*id].clone();
                 super::traffic_control::repair_tram_policy(&mut m.intersections[*id], &m.roads);
                 m.refresh_junction_paths(*id, true);
+                let check_turn = |turn: &&super::Turn| {
+                    turn.kind == TurnKind::Tram || !saved.is_roundabout()
+                };
+                let canonical = &m.intersections[*id];
+                let same_turn = |(a, b): (&super::Turn, &super::Turn)| {
+                    a.id == b.id && a.kind == b.kind
+                        && a.points.as_slice() == b.points.as_slice()
+                        && a.points.length() == b.points.length()
+                };
+                let saved_turns = saved.raw_turns().filter(check_turn);
+                let canonical_turns = canonical.raw_turns().filter(check_turn);
+                if saved.raw_turns().filter(check_turn).count()
+                    != canonical.raw_turns().filter(check_turn).count()
+                    || !saved_turns.zip(canonical_turns).all(same_turn)
+                {
+                    return Err(format!("intersection {id:?} has invalid saved tram junction turns"));
+                }
             }
             let mut work = m.tram_validation_work();
             super::validate_saved_tram_decks(&m, &mut work)
@@ -731,6 +749,61 @@ mod tram_map_load_tests {
         let resumed = Bincode::decode::<Map>(&bytes).unwrap();
         assert_eq!(resumed.intersections()[joint].light_policy, LightPolicy::Auto);
         assert_eq!(Bincode::encode(&resumed).unwrap(), bytes);
+    }
+
+    #[test]
+    fn p8_tram_fix_accepts_equivalent_signal_policies() {
+        use crate::map::LightPolicy;
+        use crate::world_command::{CommandOutcomes, WorldCommand};
+
+        crate::tests::init_test_simulation();
+        let mut sim = Simulation::new_authored_flat(2, 66).unwrap();
+        let (joint, turn) = {
+            let mut map = sim.map_mut();
+            let joint = map.add_intersection(vec3(250.0, 250.0, 10.0));
+            let ends = [
+                map.add_intersection(vec3(100.0, 250.0, 10.0)),
+                map.add_intersection(vec3(400.0, 250.0, 10.0)),
+                map.add_intersection(vec3(250.0, 400.0, 10.0)),
+            ];
+            let track = LanePatternBuilder::tram(1).unwrap();
+            let ordinary = LanePatternBuilder::new().parking(false).build();
+            let roads = [
+                map.connect(ends[0], joint, &track, RoadSegmentKind::Straight).unwrap(),
+                map.connect(joint, ends[1], &track, RoadSegmentKind::Straight).unwrap(),
+                map.connect(joint, ends[2], &ordinary, RoadSegmentKind::Straight).unwrap(),
+            ];
+            map.finalize_import(&[joint, ends[0], ends[1], ends[2]], &roads);
+            map.try_update_intersection(joint, |joint| joint.light_policy = LightPolicy::Auto).unwrap();
+            (joint, map.intersections()[joint].turn_policy)
+        };
+        WorldCommand::MapUpdateIntersectionPolicy { inter: joint, turn, light: LightPolicy::Lights }.apply(&mut sim);
+        assert!(sim.read::<CommandOutcomes>().rejections_for(0).is_empty());
+        assert_eq!(sim.map().intersections()[joint].light_policy, LightPolicy::Lights);
+    }
+
+    #[test]
+    fn p8_tram_fix_load_refuses_off_deck_turn_geometry() {
+        crate::tests::init_test_simulation();
+        let sim = Simulation::new_authored_flat(2, 66).unwrap();
+        let mut map = sim.map_mut();
+        let a = map.add_intersection(vec3(100.0, 100.0, 10.0));
+        let b = map.add_intersection(vec3(250.0, 100.0, 10.0));
+        let c = map.add_intersection(vec3(400.0, 100.0, 10.0));
+        let pat = LanePatternBuilder::tram(0).unwrap();
+        let ab = map.connect(a, b, &pat, RoadSegmentKind::Straight).unwrap();
+        let bc = map.connect(b, c, &pat, RoadSegmentKind::Straight).unwrap();
+        map.finalize_import(&[a, b, c], &[ab, bc]);
+        let turn = map.intersections()[b].turns().find(|turn| turn.kind == TurnKind::Tram).unwrap();
+        let mut bytes = Bincode::encode(&*map).unwrap();
+        Bincode::decode::<Map>(&bytes).unwrap();
+        let valid = Bincode::encode(turn).unwrap();
+        let mut invalid = turn.clone();
+        invalid.points = PolyLine3::new(turn.points.iter().map(|p| *p - Vec3::Z * 40.0).collect());
+        let invalid = Bincode::encode(&invalid).unwrap();
+        let index = bytes.windows(valid.len()).position(|window| window == valid).unwrap();
+        bytes.splice(index..index + valid.len(), invalid);
+        assert!(Bincode::decode::<Map>(&bytes).is_err());
     }
 
     #[test]

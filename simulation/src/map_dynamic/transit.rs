@@ -26,9 +26,34 @@ mod tram;
 mod tram_guard;
 
 pub(crate) use rail::bounded_map;
-pub(crate) use tram::{validate_tram_service_snapshot, MAX_TRAM_RUNS, TRAM_ENABLED};
+pub(crate) use tram::{validate_tram_service_snapshot, MAX_TRAM_RUNS};
 pub use tram::{LineMode, ModeSpec, ServiceMode, TramTransit};
 pub(crate) use tram_guard::guard_prepared_tram_edit;
+
+#[cfg(feature = "tram-benchmark")]
+thread_local! {
+    static TRAM_BENCHMARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(feature = "tram-benchmark")]
+pub fn with_tram_benchmark<T>(run: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TRAM_BENCHMARK.set(self.0);
+        }
+    }
+    let _restore = Restore(TRAM_BENCHMARK.replace(true));
+    run()
+}
+
+pub(crate) fn tram_enabled() -> bool {
+    #[cfg(feature = "tram-benchmark")]
+    if TRAM_BENCHMARK.get() {
+        return true;
+    }
+    tram::TRAM_ENABLED
+}
 
 pub(crate) use journey::{validate_journey_snapshot, PENDING_DEADLINE_TICKS};
 pub use journey::{JourneyStats, LineJourneyStats};
@@ -542,7 +567,10 @@ pub(crate) fn prepare_with_work(
 
 enum Prepared {
     Stop(Vec2, Vec3, Berth),
-    Line(Vec<u64>),
+    Line {
+        times: Vec<u64>,
+        retargets: BTreeMap<VehicleID, (Itinerary, u64)>,
+    },
     RailPlatform(rail::PlatformPose),
     RailLine(rail::RailLoop, usize),
     Edit,
@@ -701,22 +729,22 @@ fn prepare_command(
                 return Err(Rejection::ModeMismatch);
             }
             let mode = mode.road().unwrap();
+            let mut tram_fleet = BTreeSet::new();
             if mode == ServiceMode::Tram {
                 if let TransitEditLine { line, .. } = command {
-                    let mut fleet = BTreeSet::new();
                     for (&vehicle, run) in &transit.runs {
                         spend_transit_work(work, 1)?;
                         if run.line == *line {
                             if tram::has_grant(&sim.resources, vehicle) {
                                 return Err(Rejection::TramOccupied);
                             }
-                            fleet.insert(vehicle);
+                            tram_fleet.insert(vehicle);
                         }
                     }
-                    if transit.lines[*line].stops != *stops && !fleet.is_empty() {
+                    if transit.lines[*line].stops != *stops && !tram_fleet.is_empty() {
                         for human in sim.world().humans.values() {
                             spend_transit_work(work, 1)?;
-                            if matches!(human.location, Location::Transit(id) if fleet.contains(&id))
+                            if matches!(human.location, Location::Transit(id) if tram_fleet.contains(&id))
                             {
                                 return Err(Rejection::BusyConflict);
                             }
@@ -754,7 +782,25 @@ fn prepare_command(
                         .ok_or(Rejection::InvalidConnection)
                 })
                 .collect::<Result<Vec<_>, Rejection>>()?;
-            Prepared::Line(line_times(&map, &berths, mode, work).collect::<Result<Vec<_>, _>>()?)
+            let mut graph = None;
+            let times = line_times(&map, &berths, mode, work, &mut graph)
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut retargets = BTreeMap::new();
+            for id in tram_fleet {
+                let run = &transit.runs[&id];
+                let (index, retarget) = retarget_stop(&transit.lines[run.line].stops, stops, run.next_stop_idx);
+                if retarget {
+                    let vehicle = sim.world().vehicles.get(id).ok_or(Rejection::MissingReference)?;
+                    let source = service::tram_lane_from_pose(&map, vehicle, None)
+                        .ok_or(Rejection::TramOccupied)?;
+                    let to = berths[index];
+                    let it = tram::route_from_with_graph(&map, source, vehicle.trans.pos, to, work, &mut graph)
+                        .map_err(tram::route_rejection)?;
+                    let expected = service::route_ticks_for(&map, &it, vehicle.trans.pos, to, mode);
+                    retargets.insert(id, (it, expected));
+                }
+            }
+            Prepared::Line { times, retargets }
         }
         TransitSetVehicles { line, n } => {
             let mode = transit.line_mode(&tram, &rail, *line);
@@ -1055,12 +1101,13 @@ pub(crate) fn validate_saved_land_stops(sim: &Simulation) -> Result<(), String> 
     Ok(())
 }
 
-fn line_times<'a>(
-    map: &'a Map,
+fn line_times<'a, 'm: 'a>(
+    map: &'m Map,
     berths: &'a [Berth],
     mode: ServiceMode,
     work: &'a mut usize,
-) -> impl Iterator<Item = Result<u64, Rejection>> + 'a {
+    graph: &'a mut Option<&'m crate::map::tram_routes::TramRoutes>,
+) -> impl Iterator<Item = Result<u64, Rejection>> + 'a + use<'a, 'm> {
     berths
         .iter()
         .zip(berths.iter().cycle().skip(1))
@@ -1073,7 +1120,7 @@ fn line_times<'a>(
                     to.lane_offset(),
                 )
                 .ok_or(Rejection::InvalidConnection)?,
-                ServiceMode::Tram => tram::route_from(map, from.lane, from.pos, *to, work)
+                ServiceMode::Tram => tram::route_from_with_graph(map, from.lane, from.pos, *to, work, graph)
                     .map_err(tram::route_rejection)?,
             };
             Ok(service::route_ticks_for(map, &it, from.pos, *to, mode))
@@ -1194,11 +1241,11 @@ pub(crate) fn apply(
                 now,
             );
         }
-        (TransitCreateLine { stops }, Prepared::Line(times)) => {
+        (TransitCreateLine { stops }, Prepared::Line { times, .. }) => {
             let id = insert_line(&mut transit, stops.clone(), 0);
             transit.leg_times.insert(id, LineTimes::new(times));
         }
-        (TransitEditLine { line, stops }, Prepared::Line(times)) => {
+        (TransitEditLine { line, stops }, Prepared::Line { times, retargets }) => {
             let map = resources.read::<Map>();
             if transit.lines[*line].stops == *stops {
                 transit.leg_times.entry(*line).or_default().refresh(times);
@@ -1206,10 +1253,17 @@ pub(crate) fn apply(
                 resources.write::<JourneyStats>().pattern_changed(*line);
                 transit.leg_times.insert(*line, LineTimes::new(times));
             }
-            let removed = replace_stops(world, &map, &mut transit, *line, stops.clone(), now);
+            let retargeted: Vec<_> = retargets.keys().copied().collect();
+            let removed = replace_stops(world, &map, &mut transit, *line, stops.clone(), now, retargets);
             transit.lines[*line].suspended = false;
             resources.write::<BusRecovery>().forget(*line);
-            resources.write::<TramTransit>().spawn_retry.remove(line);
+            {
+                let mut overlay = resources.write::<TramTransit>();
+                overlay.spawn_retry.remove(line);
+                for id in retargeted {
+                    overlay.grants.release_obsolete_cooldown(id, &world.vehicles[id].it);
+                }
+            }
             world.humans.edit_each(|id, human| {
                 if matches!(human.router.cur_step(), Some(RoutingStep::WaitAtStop { line: waiting, .. }) if waiting == line)
                     && removed
@@ -1260,6 +1314,20 @@ fn insert_line(transit: &mut Transit, stops: Vec<StopID>, target_vehicles: u8) -
     })
 }
 
+fn retarget_stop(old: &[StopID], new: &[StopID], index: usize) -> (usize, bool) {
+    if new.get(index) == old.get(index) && new.get(index).is_some() {
+        // Preserve the same occurrence when a loop visits this stop more than once.
+        return (index, false);
+    }
+    if let Some(next) = old.get(index).and_then(|stop| new.iter().position(|s| s == stop)) {
+        return (next, false);
+    }
+    let next = old.iter().cycle().skip(index).take(old.len())
+        .find_map(|stop| new.iter().position(|s| s == stop))
+        .unwrap_or(0);
+    (next, true)
+}
+
 fn replace_stops(
     world: &mut World,
     map: &Map,
@@ -1267,6 +1335,7 @@ fn replace_stops(
     line: LineID,
     new_stops: Vec<StopID>,
     now: Tick,
+    mut tram_retargets: BTreeMap<VehicleID, (Itinerary, u64)>,
 ) -> BTreeSet<StopID> {
     let old = std::mem::replace(&mut transit.lines[line].stops, new_stops);
     let new = &transit.lines[line].stops;
@@ -1278,22 +1347,9 @@ fn replace_stops(
 
     let mut retarget = Vec::new();
     for (&bus, run) in transit.runs.iter_mut().filter(|(_, run)| run.line == line) {
-        let index = run.next_stop_idx;
-        if new.get(index) == old.get(index) && new.get(index).is_some() {
-            // Preserve the same occurrence when a loop visits this stop more than once.
-        } else if let Some(next) = old
-            .get(index)
-            .and_then(|stop| new.iter().position(|s| s == stop))
-        {
-            run.next_stop_idx = next;
-        } else {
-            run.next_stop_idx = old
-                .iter()
-                .cycle()
-                .skip(index)
-                .take(old.len())
-                .find_map(|stop| new.iter().position(|s| s == stop))
-                .unwrap_or(0);
+        let (index, changed) = retarget_stop(&old, new, run.next_stop_idx);
+        run.next_stop_idx = index;
+        if changed {
             run.dwell_until = None;
             retarget.push(bus);
         }
@@ -1309,7 +1365,11 @@ fn replace_stops(
     }
     for bus in retarget {
         if let Some(vehicle) = world.vehicles.get_mut(bus) {
-            service::begin_leg(transit, map, bus, vehicle, now, None);
+            if let Some((it, expected)) = tram_retargets.remove(&bus) {
+                service::install_leg(transit, bus, vehicle, now, None, expected, it);
+            } else {
+                service::begin_leg(transit, map, bus, vehicle, now, None);
+            }
         }
     }
     removed
@@ -1360,7 +1420,7 @@ fn remove_stops(
             remove_line(world, resources, map, transit, line);
         } else {
             resources.write::<JourneyStats>().pattern_changed(line);
-            replace_stops(world, map, transit, line, kept, now);
+            replace_stops(world, map, transit, line, kept, now, BTreeMap::new());
             let mode = resources
                 .read::<TramTransit>()
                 .road_stop_mode(transit.lines[line].stops[0]);
@@ -1426,7 +1486,7 @@ fn refresh_line_times(map: &Map, transit: &mut Transit, line: LineID, mode: Serv
         .filter_map(|&stop| transit.berth(map, stop))
         .collect();
     let mut work = crate::map::MAX_WATER_BATCH_WORK;
-    let nominal = line_times(map, &berths, mode, &mut work)
+    let nominal = line_times(map, &berths, mode, &mut work, &mut None)
         .zip(berths.iter().zip(berths.iter().cycle().skip(1)))
         .map(|(time, (from, to))| {
             time.unwrap_or_else(|_| service::direct_travel_ticks_for(from.pos, to.pos, mode))

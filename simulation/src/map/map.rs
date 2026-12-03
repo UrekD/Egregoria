@@ -1040,6 +1040,13 @@ impl Map {
     pub(crate) fn commit_intersection_policy(&mut self, next: Intersection) {
         let id = next.id;
         let inter = &self.intersections[id];
+        if next.light_policy != inter.light_policy && self.junction_has_tram(id)
+            && self.equivalent_junction_signal(id, next.turn_policy, next.light_policy)
+        {
+            self.intersections[id].light_policy = next.light_policy;
+            self.subscribers.dispatch(UpdateType::Road, &self.intersections[id]);
+            return;
+        }
         if next.turn_policy.roundabout == inter.turn_policy.roundabout
             && inter
                 .roads
@@ -1060,6 +1067,26 @@ impl Map {
             self.invalidate(id);
         }
         self.check_invariants();
+    }
+
+    pub(crate) fn equivalent_junction_signal(
+        &self,
+        id: IntersectionID,
+        turn: super::TurnPolicy,
+        light: super::LightPolicy,
+    ) -> bool {
+        self.get(id).is_some_and(|joint| {
+            if joint.turn_policy != turn {
+                return false;
+            }
+            if joint.light_policy == light {
+                return true;
+            }
+            let mut projected = joint.clone();
+            projected.light_policy = light;
+            super::traffic_control::validate_tram_policy(&projected, &self.roads, self.junction_rules(id)).is_ok()
+                && light.resolve_at(joint, &self.roads) == joint.light_policy.resolve_at(joint, &self.roads)
+        })
     }
 
     #[cfg(test)]
@@ -1772,7 +1799,7 @@ impl Map {
         elbow: Option<Vec2>,
         pattern: &LanePattern,
     ) -> Result<ConnectionOutcome, ConnectionError> {
-        if pattern.has_tram() && !crate::map_dynamic::transit::TRAM_ENABLED {
+        if pattern.has_tram() && !crate::map_dynamic::transit::tram_enabled() {
             return Err(ConnectionError::InvalidEndpoint);
         }
         let mut work = self
@@ -2366,13 +2393,13 @@ impl Map {
                     let [first, second] = *self.intersections[junction].roads else {
                         unreachable!("prepared merge has two arms");
                     };
-                    self.merge_road_checked(first, second, None, Some(frontage_work))
+                    self.merge_road_checked(first, second, None, Some(frontage_work), None)
                         .map(|road| road.map(|road| ([first, second], road)))
                 } else {
                     continue;
                 }
             } else {
-                self.merge_shallow_junction(junction, work.as_deref_mut())
+                self.merge_shallow_junction(junction, work.as_deref_mut(), None)
             };
             if let Ok(Some((old, new))) = merged {
                 super::remap_merged_roads(&mut replacements, old, new);
@@ -2536,6 +2563,7 @@ impl Map {
         &mut self,
         id: IntersectionID,
         mut work: Option<&mut WaterTopologyWork>,
+        guard: Option<&mut dyn FnMut(&super::TramEditEffects, &mut usize) -> bool>,
     ) -> Result<Option<([RoadID; 2], RoadID)>, ConnectionError> {
         let Some(intersection) = self.intersections.get(id) else {
             return Ok(None);
@@ -2567,7 +2595,7 @@ impl Map {
                     work.spend_profile_samples(samples);
                 }
                 return self
-                    .merge_road_checked(first, second, work, None)
+                    .merge_road_checked(first, second, work, None, guard)
                     .map(|merged| merged.map(|new| ([first, second], new)));
             }
         }
@@ -2796,6 +2824,7 @@ impl Map {
         )
         .ok_or(Rejection::InvalidBuilding)?;
         self.authorize_building_grade(obb, building.base_height())?;
+        self.check_tram_building(building.record())?;
         Ok(PreparedSpecialBuilding {
             building,
             shape: obb,
@@ -2860,6 +2889,7 @@ impl Map {
             .height(gate)
             .ok_or(Rejection::InvalidBuilding)?);
         prepared.building.set_garage_appearance(kind, door);
+        self.check_tram_building(prepared.building.record())?;
         let parking = prepare_public_garage(self, kind, entrance, shape, door)
             .ok_or(Rejection::InvalidBuilding)?;
         Ok((prepared, parking))
@@ -3067,6 +3097,7 @@ impl Map {
             return Err(Rejection::WaterWorkLimit);
         }
         building.set_lot_appearance(pad, layout.door(), &layout.surface_stalls());
+        self.check_tram_building(building.record())?;
         let prepared = PreparedSpecialBuilding {
             building,
             shape: pad.shape,
@@ -3280,6 +3311,8 @@ impl Map {
         .ok_or(GrowableLotError::InfeasibleGrade)?;
         self.authorize_building_grade(lot.shape, building.base_height())
             .map_err(GrowableLotError::LandDenied)?;
+        self.check_tram_building(building.record())
+            .map_err(|_| GrowableLotError::Obstructed)?;
         Ok(PreparedGrowable {
             lot: lot.id,
             frontage: lot.parent,
@@ -3469,6 +3502,7 @@ impl Map {
         )?;
         self.authorize_building_grade(lot.shape, building.base_height())
             .ok()?;
+        self.check_tram_building(building.record()).ok()?;
         let id = self.insert_building(building);
 
         self.consume_building_lot(lot_id, id, growable);
@@ -4269,7 +4303,7 @@ impl Map {
         let mut work = self
             .needs_topology_preparation()
             .then(WaterTopologyWork::new);
-        self.merge_road_checked(road1, road2, work.as_mut(), None)
+        self.merge_road_checked(road1, road2, work.as_mut(), None, None)
             .ok()
             .flatten()
     }
@@ -4280,6 +4314,7 @@ impl Map {
         road2: RoadID,
         work: Option<&mut WaterTopologyWork>,
         prepared_frontage: Option<usize>,
+        guard: Option<&mut dyn FnMut(&super::TramEditEffects, &mut usize) -> bool>,
     ) -> Result<Option<RoadID>, ConnectionError> {
         let r1 = self
             .roads
@@ -4347,8 +4382,9 @@ impl Map {
         // The merged road replaces two roads at the ends: a ring there must still be one.
         let at_ring =
             self.beside_working_ring(r1_extremity) || self.beside_working_ring(r2_extremity);
+        let track = self.has_tram_tracks() || pat1.has_tram();
         if prepared_frontage.is_none()
-            && (self.land_ownership.is_tiled() || check_water || work.is_some() || at_ring)
+            && (self.land_ownership.is_tiled() || check_water || work.is_some() || at_ring || track)
         {
             if self.intersections[same_inter].roads.len() != 2 {
                 return Ok(None);
@@ -4356,10 +4392,10 @@ impl Map {
             let mut local = WaterTopologyWork::new();
             let work = match work {
                 Some(work) => work,
-                None if at_ring && !self.land_ownership.is_tiled() && !check_water => &mut local,
+                None if (at_ring || track) && !self.land_ownership.is_tiled() && !check_water => &mut local,
                 None => return Err(ConnectionError::WorkLimit),
             };
-            frontage_work = super::prepare_merge(
+            let (frontage, effects) = super::prepare_merge(
                 self,
                 road1,
                 road2,
@@ -4371,6 +4407,12 @@ impl Map {
                 check_water,
                 &mut work.geometry(),
             )?;
+            if !effects.lanes.is_empty() || !effects.junctions.is_empty() {
+                if !guard.is_some_and(|guard| guard(&effects, &mut work.remaining)) {
+                    return Ok(None);
+                }
+            }
+            frontage_work = frontage;
         }
 
         let r1 = self.remove_raw_road(road1).expect("validated merge road");
@@ -4910,6 +4952,14 @@ impl Map {
 
     pub fn building_overlaps(&self, obb: OBB) -> bool {
         self.building_overlaps_at(obb).next().is_some() || self.service_apron_overlaps(&obb)
+    }
+
+    fn check_tram_building(&self, building: &Building) -> Result<(), crate::world_command::Rejection> {
+        if !self.has_tram_tracks() {
+            return Ok(());
+        }
+        let mut work = super::MAX_WATER_BATCH_WORK;
+        super::traffic_control::check_building_tram_clearance(self, building, &mut work)
     }
 
     fn building_overlaps_at(&self, obb: OBB) -> impl Iterator<Item = BuildingID> + '_ {
