@@ -1,6 +1,6 @@
 use crate::map::{
-    IntersectionID, Lane, LaneID, LaneKind, Map, PathKind, Pathfinder, RoadID, RouteSearch,
-    Traversable, TraverseDirection, TraverseKind,
+    IntersectionID, Lane, LaneID, Map, PathKind, Pathfinder, RoadID, RouteSearch, Traversable,
+    TraverseDirection, TraverseKind,
 };
 use crate::map_dynamic::transit::elapsed_ticks;
 use crate::map_dynamic::ParkingManagement;
@@ -444,7 +444,7 @@ impl Itinerary {
         start: Vec3, target: ItineraryTarget, map: &Map,
     ) -> Result<Self, crate::map::TramRouteError> {
         use crate::map::TramRouteError;
-        let source = map.nearest_lane(start, LaneKind::Tram, Some(0.25))
+        let source = map.nearest_lane(start, crate::map::LaneKind::Tram, Some(0.25))
             .ok_or(TramRouteError::EndpointNotTram)?;
         let mut work = crate::map::MAX_WATER_BATCH_WORK;
         let mut result = Ok(());
