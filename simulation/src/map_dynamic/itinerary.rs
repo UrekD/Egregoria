@@ -15,7 +15,7 @@ use crate::transportation::{
     VehicleKind,
 };
 use crate::utils::resources::Resources;
-use crate::world::TrainID;
+use crate::world::{TrainID, VehicleID};
 use crate::{HumanWork, World};
 use egui_inspect::egui::Ui;
 use egui_inspect::{Inspect, InspectArgs};
@@ -59,6 +59,106 @@ pub struct Itinerary {
     accepted_motion: bool,
     #[inspect(skip)]
     departing_parking: bool,
+}
+
+/// A held itinerary and one that has moved within its first segment can
+/// have identical waypoint stacks. Save the authoritative first-motion state
+/// for active passenger runs alongside the snapshot resources.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct PendingPassengerDepartures {
+    buses: BTreeSet<VehicleID>,
+    trains: BTreeSet<TrainID>,
+}
+
+impl PendingPassengerDepartures {
+    pub(crate) const RESOURCE: &str = "pending_passenger_departures";
+
+    pub(crate) fn capture(sim: &crate::Simulation) -> Option<Self> {
+        let transit = sim.read::<crate::map_dynamic::Transit>();
+        let rail = sim.read::<crate::map_dynamic::transit::RailTransit>();
+        let buses = transit
+            .runs
+            .iter()
+            .filter_map(|(&id, run)| {
+                let vehicle = sim.world.vehicles.get(id)?;
+                (run.dwell_until.is_none()
+                    && vehicle.it.get_route().is_some()
+                    && !vehicle.it.accepted_motion)
+                    .then_some(id)
+            })
+            .collect::<BTreeSet<_>>();
+        let trains = rail
+            .runs
+            .iter()
+            .filter_map(|(&id, run)| {
+                let train = sim.world.trains.get(id)?;
+                (run.dwell_until().is_none()
+                    && train.it.get_route().is_some()
+                    && !train.it.accepted_motion)
+                    .then_some(id)
+            })
+            .collect::<BTreeSet<_>>();
+        (!transit.runs.is_empty() || !rail.runs.is_empty()).then_some(Self { buses, trains })
+    }
+
+    pub(crate) fn restore_legacy(sim: &mut crate::Simulation) {
+        let transit = sim.resources.read::<crate::map_dynamic::Transit>();
+        let rail = sim
+            .resources
+            .read::<crate::map_dynamic::transit::RailTransit>();
+        let map = sim.resources.read::<Map>();
+        for (&id, run) in &transit.runs {
+            if run.dwell_until.is_none() {
+                if let Some(vehicle) = sim.world.vehicles.get_mut(id) {
+                    if transit.at_saved_bus_departure(&map, id, vehicle) {
+                        vehicle.it.accepted_motion = false;
+                    }
+                }
+            }
+        }
+        for (&id, run) in &rail.runs {
+            if run.dwell_until().is_none() {
+                if let Some(train) = sim.world.trains.get_mut(id) {
+                    if rail.at_saved_rail_departure(&transit, run, train) {
+                        train.it.accepted_motion = false;
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn restore(self, sim: &mut crate::Simulation) -> Result<(), &'static str> {
+        let transit = sim.resources.read::<crate::map_dynamic::Transit>();
+        let rail = sim
+            .resources
+            .read::<crate::map_dynamic::transit::RailTransit>();
+        for id in self.buses {
+            let Some(vehicle) = sim.world.vehicles.get_mut(id).filter(|vehicle| {
+                matches!(vehicle.vehicle.kind, VehicleKind::Bus)
+                    && vehicle.it.get_route().is_some()
+                    && transit
+                        .runs
+                        .get(&id)
+                        .is_some_and(|run| run.dwell_until.is_none())
+            }) else {
+                return Err("invalid saved bus departure progress");
+            };
+            vehicle.it.accepted_motion = false;
+        }
+        for id in self.trains {
+            let Some(train) = sim.world.trains.get_mut(id).filter(|train| {
+                train.it.get_route().is_some()
+                    && rail
+                        .runs
+                        .get(&id)
+                        .is_some_and(|run| run.dwell_until().is_none())
+            }) else {
+                return Err("invalid saved rail departure progress");
+            };
+            train.it.accepted_motion = false;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
@@ -243,8 +343,8 @@ impl<'de> Deserialize<'de> for Itinerary {
             kind,
             reversed_local_path,
             road_approach,
-            // A loaded route may already have departed. The next installed
-            // itinerary is eligible for a new departure observation.
+            // The snapshot restores pending first motion for passenger runs
+            // after loading their authoritative run tables.
             accepted_motion: true,
             departing_parking: false,
         })
@@ -2031,29 +2131,36 @@ pub(crate) fn movement_reaches_lane(lane: &Lane, from: Vec3, to: Vec3) -> bool {
         return false;
     }
     let movement = Segment3::new(from, to);
-    let along_movement = movement.vec();
-    let radius2 = (lane.kind.width() * 0.5).powi(2);
-    lane.points.segments().any(|segment| {
-        if movement.project(segment.src).distance2(segment.src) <= radius2
-            || movement.project(segment.dst).distance2(segment.dst) <= radius2
-        {
-            return true;
-        }
+    lane.points
+        .segments()
+        .any(|segment| movement_crosses_lane_segment(movement, segment, half_width.powi(2)))
+}
 
-        // The endpoints are outside the lane. Check the closest points in
-        // the two segment interiors for a movement that crosses the lane.
-        let along_lane = segment.vec();
-        let normal = along_movement.cross(along_lane);
-        let normal_sq = normal.mag2();
-        let offset = segment.src - from;
-        if normal_sq == 0.0 || offset.dot(normal).powi(2) > radius2 * normal_sq {
-            return false;
-        }
-        let movement_dist = offset.cross(along_lane).dot(normal);
-        let lane_dist = offset.cross(along_movement).dot(normal);
-        let range = 0.0..=normal_sq;
-        range.contains(&movement_dist) && range.contains(&lane_dist)
-    })
+pub(crate) fn movement_crosses_lane_segment(
+    movement: Segment3,
+    segment: Segment3,
+    radius2: f32,
+) -> bool {
+    if movement.project(segment.src).distance2(segment.src) <= radius2
+        || movement.project(segment.dst).distance2(segment.dst) <= radius2
+    {
+        return true;
+    }
+
+    // The endpoints are outside the lane. Check the closest points in
+    // the two segment interiors for a movement that crosses the lane.
+    let along_movement = movement.vec();
+    let along_lane = segment.vec();
+    let normal = along_movement.cross(along_lane);
+    let normal_sq = normal.mag2();
+    let offset = segment.src - movement.src;
+    if normal_sq == 0.0 || offset.dot(normal).powi(2) > radius2 * normal_sq {
+        return false;
+    }
+    let movement_dist = offset.cross(along_lane).dot(normal);
+    let lane_dist = offset.cross(along_movement).dot(normal);
+    let range = 0.0..=normal_sq;
+    range.contains(&movement_dist) && range.contains(&lane_dist)
 }
 
 struct DrivewayMovement<'a> {
@@ -2214,7 +2321,8 @@ fn update_itineraries<const DRIVEWAYS: bool>(
         });
         let sweep_owner = if sweeps { user } else { None };
         let observe_motion = movement.is_some() && user.is_some() && kind.is_some() && speed > 0.0;
-        let mut departure = passenger_run.filter(|_| !it.accepted_motion);
+        let new_route = !it.accepted_motion;
+        let mut departure = passenger_run.filter(|_| new_route);
         let mut substep = 0;
         let start_pos = *pos;
         let move_on = (sweep_owner.is_some() || truck.is_some() || observe_motion).then_some(
@@ -2240,6 +2348,9 @@ fn update_itineraries<const DRIVEWAYS: bool>(
                         EntryOwner::Human(id) => id.into(),
                     };
                     if from != to {
+                        if new_route && substep == 0 {
+                            movement.reset_route(owner);
+                        }
                         movement.road_motion(
                             map,
                             owner,

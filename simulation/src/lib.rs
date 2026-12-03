@@ -911,7 +911,7 @@ impl Simulation {
         let changed = self.info_observation_enabled()
             && self
                 .write::<info_views::traffic::TrafficObservation>()
-                .maintain(&self.world, stamp, budget);
+                .maintain(&self.world, &self.map(), stamp, budget);
         if changed {
             self.write::<info_views::Observation>().publication_seq += 1;
         }
@@ -1831,9 +1831,15 @@ impl Simulation {
         let mut resources = FastMap::default();
         let registry = prototypes::try_prototypes();
         let registered = unsafe { &*addr_of!(SAVELOAD_FUNCS) };
+        let departures = map_dynamic::PendingPassengerDepartures::capture(self);
         charge_slot_bytes(
             &mut remaining,
-            Bincode::encoded_size(&(registered.len() + 1 + usize::from(registry.is_some())))?,
+            Bincode::encoded_size(
+                &(registered.len()
+                    + 1
+                    + usize::from(registry.is_some())
+                    + usize::from(departures.is_some())),
+            )?,
         )?;
 
         let mut capture = |name: &str, save: &dyn Fn(&mut SlotBuffer) -> io::Result<()>| {
@@ -1867,6 +1873,12 @@ impl Simulation {
         capture("map_origin", &|output| {
             Bincode::encode_writer(&*self.read::<MapOrigin>(), output)
         })?;
+        if let Some(departures) = departures {
+            capture(
+                map_dynamic::PendingPassengerDepartures::RESOURCE,
+                &|output| Bincode::encode_writer(&departures, output),
+            )?;
+        }
         Ok(resources)
     }
 }
@@ -2759,6 +2771,19 @@ impl SimulationDeser {
             .map_err(|reason| corrupt(reason.to_owned()))?;
         transit::validate_rail_snapshot(&sim).map_err(|reason| corrupt(reason.into()))?;
         transit::validate_journey_snapshot(&sim).map_err(|reason| corrupt(reason.into()))?;
+        if let Some(bytes) = self
+            .res
+            .get(map_dynamic::PendingPassengerDepartures::RESOURCE)
+        {
+            let departures: map_dynamic::PendingPassengerDepartures =
+                Bincode::decode(bytes).map_err(|error| corrupt(error.to_string()))?;
+            departures
+                .restore(&mut sim)
+                .map_err(|reason| corrupt(reason.into()))?;
+        } else if has_passengers {
+            map_dynamic::PendingPassengerDepartures::restore_legacy(&mut sim);
+        }
+
         sim.write::<ParkingManagement>()
             .validate_bays(
                 &sim.map(),

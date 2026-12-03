@@ -35,6 +35,7 @@ pub struct RoadThroughput {
     map_identity: Option<u64>,
     first_tick: u64,
     now: u64,
+    inserted_buckets: usize,
 }
 
 impl RoadThroughput {
@@ -60,7 +61,10 @@ impl RoadThroughput {
                 ..Self::default()
             };
         }
-        self.now = tick;
+        if self.now != tick {
+            self.now = tick;
+            self.inserted_buckets = 0;
+        }
     }
 
     pub fn record_entry(&mut self, road: RoadID, kind: RoadUserKind, tick: u64) {
@@ -72,6 +76,7 @@ impl RoadThroughput {
             _ => entries.len(),
         };
         if entries.get(index).is_none_or(|entry| entry.tick != tick) {
+            self.inserted_buckets += 1;
             entries.insert(
                 index,
                 TickEntries {
@@ -137,7 +142,10 @@ impl RoadThroughput {
             }
         }
 
-        for _ in 0..RETIRE_PER_TICK {
+        // Each new bucket funds an expiration. The idle grant also catches
+        // up after traffic stops or the clock advances without new entries.
+        let retire = std::mem::take(&mut self.inserted_buckets).max(RETIRE_PER_TICK);
+        for _ in 0..retire {
             let Some(&(tick, road)) = self.oldest.first().filter(|(tick, _)| *tick < cutoff) else {
                 break;
             };
@@ -232,6 +240,32 @@ mod tests {
         history.prune(&map, now);
         assert_eq!(history.entries[&road].len(), 1);
         assert_eq!(history.oldest.len(), 1);
+    }
+
+    #[test]
+    fn p12_b1_fix_expiry_matches_sustained_insert_rate() {
+        let map = Map::default();
+        let mut roads = slotmapd::HopSlotMap::<RoadID, ()>::with_key();
+        let roads: Vec<_> = (0..300).map(|_| roads.insert(())).collect();
+        let mut history = RoadThroughput::default();
+        for tick in 1..=ROAD_HISTORY_TICKS * 3 {
+            history.begin_tick(&map, tick);
+            for &road in &roads {
+                history.record_entry(road, RoadUserKind::Car, tick);
+            }
+            // Topology has already been checked for this fixture's synthetic IDs.
+            history.checked_revision = Some(map.walking_topology_generation);
+            history.prune(&map, tick);
+        }
+        let now = ROAD_HISTORY_TICKS * 3;
+        assert_eq!(
+            history.recent(roads[0], now),
+            [ROAD_HISTORY_TICKS as u32, 0, 0, 0]
+        );
+        assert_eq!(
+            history.entries.values().map(VecDeque::len).sum::<usize>(),
+            roads.len() * ROAD_HISTORY_TICKS as usize
+        );
     }
 
     #[test]

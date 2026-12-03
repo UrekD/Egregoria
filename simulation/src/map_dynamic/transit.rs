@@ -290,6 +290,30 @@ pub struct Transit {
 struct LineLinks(Mutex<Option<(u64, Arc<BTreeSet<(LineID, LineID)>>)>>);
 
 impl Transit {
+    /// Legacy saves carried the departure berth and remaining route, but no
+    /// first-motion flag. An exact match on the initial directed lane proves
+    /// that a regular leg still has its starting pose.
+    pub(crate) fn at_saved_bus_departure(
+        &self,
+        map: &Map,
+        id: VehicleID,
+        vehicle: &crate::VehicleEnt,
+    ) -> bool {
+        let Some(berth) = self
+            .legs
+            .get(&id)
+            .and_then(|leg| leg.from)
+            .and_then(|stop| self.berth(map, stop))
+        else {
+            return false;
+        };
+        vehicle.trans.pos == berth.pos
+            && vehicle.it.get_travers().is_some_and(|traversal| {
+                traversal.kind == crate::map::TraverseKind::Lane(berth.lane)
+                    && traversal.dir == crate::map::TraverseDirection::Forward
+            })
+    }
+
     pub(crate) const FARE_WINDOW_TICKS: u64 = 9_000;
 
     /// The ordered pairs of lines (a line is linked to itself) with a stop of
