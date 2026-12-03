@@ -7,28 +7,109 @@ use std::slice::{Iter, IterMut, SliceIndex, Windows};
 use std::sync::Arc;
 
 /// An ordered list of at least one point forming a broken line
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct PolyLine3 {
-    #[serde(with = "shared_points")]
+    #[serde(serialize_with = "serialize_points")]
     points: Arc<Vec<Vec3>>,
     l: f32,
+    #[serde(skip)]
+    segment_bounds: Option<Arc<SegmentBounds>>,
 }
 
-mod shared_points {
-    use super::*;
-    use serde::{Deserializer, Serializer};
+fn serialize_points<S: serde::Serializer>(
+    points: &Arc<Vec<Vec3>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    points.as_ref().serialize(serializer)
+}
 
-    pub fn serialize<S: Serializer>(
-        points: &Arc<Vec<Vec3>>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        points.as_ref().serialize(serializer)
+impl<'de> Deserialize<'de> for PolyLine3 {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename = "PolyLine3")]
+        struct StoredPolyline {
+            points: Vec<Vec3>,
+            l: f32,
+        }
+
+        let StoredPolyline { points, l } = StoredPolyline::deserialize(deserializer)?;
+        Ok(Self::with_length(points, l))
+    }
+}
+
+/// Bounds of contiguous segment ranges. Short lines can be searched directly.
+/// The leaves group a few adjacent segments to keep the runtime index compact.
+#[derive(Clone, Debug)]
+pub struct SegmentBounds {
+    levels: Vec<Vec<AABB3>>,
+}
+
+impl SegmentBounds {
+    pub const LEAF_SEGMENTS: usize = 8;
+
+    fn build(points: &[Vec3]) -> Option<Arc<Self>> {
+        if points.len() <= Self::LEAF_SEGMENTS + 1 {
+            return None;
+        }
+        let leaves = points[1..]
+            .chunks(Self::LEAF_SEGMENTS)
+            .enumerate()
+            .map(|(i, rest)| {
+                let first = points[i * Self::LEAF_SEGMENTS];
+                rest.iter()
+                    .fold(AABB3::new(first, first), |bounds, &point| {
+                        bounds.union_vec(point)
+                    })
+            })
+            .collect::<Vec<_>>();
+        let mut levels = vec![leaves];
+        while levels.last().unwrap().len() > 1 {
+            levels.push(
+                levels
+                    .last()
+                    .unwrap()
+                    .chunks(2)
+                    .map(|pair| pair.get(1).map_or(pair[0], |&right| pair[0].union(right)))
+                    .collect(),
+            );
+        }
+        Some(Arc::new(Self { levels }))
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Arc<Vec<Vec3>>, D::Error> {
-        Vec::deserialize(deserializer).map(Arc::new)
+    fn push(&mut self, segment: usize, from: Vec3, to: Vec3) {
+        let mut index = segment / Self::LEAF_SEGMENTS;
+        let leaves = &mut self.levels[0];
+        if index == leaves.len() {
+            leaves.push(AABB3::new(from.min(to), from.max(to)));
+        } else {
+            leaves[index] = leaves[index].union_vec(to);
+        }
+        let mut level = 0;
+        while self.levels[level].len() > 1 {
+            let children = &self.levels[level];
+            let left = index & !1;
+            let bounds = children
+                .get(left + 1)
+                .map_or(children[left], |&right| children[left].union(right));
+            index /= 2;
+            level += 1;
+            if level == self.levels.len() {
+                self.levels.push(Vec::new());
+            }
+            if index == self.levels[level].len() {
+                self.levels[level].push(bounds);
+            } else {
+                self.levels[level][index] = bounds;
+            }
+        }
+    }
+
+    pub fn root_level(&self) -> usize {
+        self.levels.len() - 1
+    }
+
+    pub fn get(&self, level: usize, index: usize) -> Option<AABB3> {
+        self.levels.get(level)?.get(index).copied()
     }
 }
 
@@ -44,20 +125,28 @@ impl PolyLine3 {
         if x.is_empty() {
             panic!("Vec must have at least one point")
         }
-        Self {
-            l: length(&x),
-            points: Arc::new(x),
-        }
+        let l = length(&x);
+        Self::with_length(x, l)
     }
 
     /// # Safety
     /// Must not be used with advanced functions if passed vector is empty, as it would lead to UB
     #[inline]
     pub unsafe fn new_unchecked(x: Vec<Vec3>) -> Self {
+        let l = length(&x);
+        Self::with_length(x, l)
+    }
+
+    fn with_length(points: Vec<Vec3>, l: f32) -> Self {
         Self {
-            l: length(&x),
-            points: Arc::new(x),
+            segment_bounds: SegmentBounds::build(&points),
+            points: Arc::new(points),
+            l,
         }
+    }
+
+    pub fn segment_bounds(&self) -> Option<&SegmentBounds> {
+        self.segment_bounds.as_deref()
     }
 
     pub fn flatten(&self) -> PolyLine {
@@ -73,6 +162,7 @@ impl PolyLine3 {
             self.points = Arc::new(vec![x]);
         }
         self.l = 0.0;
+        self.segment_bounds = None;
     }
 
     #[inline]
@@ -95,6 +185,7 @@ impl PolyLine3 {
         if points.is_empty() {
             panic!("cannot have empty polyline3");
         }
+        self.segment_bounds = SegmentBounds::build(points);
     }
 
     pub fn merge_close(&mut self, dist: f64) {
@@ -105,7 +196,8 @@ impl PolyLine3 {
                 last = *x;
             }
             v
-        })
+        });
+        self.segment_bounds = SegmentBounds::build(&self.points);
     }
 
     pub fn middle(&self) -> Vec3 {
@@ -175,6 +267,7 @@ impl PolyLine3 {
             Arc::make_mut(&mut self.points).truncate(j);
             self.l = length(&self.points);
         }
+        self.segment_bounds = SegmentBounds::build(&self.points);
     }
 
     pub fn extend<A, T>(&mut self, s: T)
@@ -185,6 +278,9 @@ impl PolyLine3 {
         let old_l = self.points.len();
         Arc::make_mut(&mut self.points).extend(s);
         self.l += length(&self.points[old_l - 1..]);
+        if self.points.len() != old_l {
+            self.segment_bounds = SegmentBounds::build(&self.points);
+        }
     }
 
     #[inline]
@@ -195,13 +291,21 @@ impl PolyLine3 {
         };
         self.check_empty();
         self.l -= (v - self.last()).mag();
+        self.segment_bounds = SegmentBounds::build(&self.points);
         v
     }
 
     #[inline]
     pub fn push(&mut self, item: Vec3) {
-        self.l += (self.last() - item).mag();
+        let from = self.last();
+        let segment = self.points.len() - 1;
+        self.l += (from - item).mag();
         Arc::make_mut(&mut self.points).push(item);
+        if let Some(bounds) = &mut self.segment_bounds {
+            Arc::make_mut(bounds).push(segment, from, item);
+        } else if self.points.len() > SegmentBounds::LEAF_SEGMENTS + 1 {
+            self.segment_bounds = SegmentBounds::build(&self.points);
+        }
     }
 
     #[inline]
@@ -209,11 +313,13 @@ impl PolyLine3 {
         let v = Arc::make_mut(&mut self.points).remove(0);
         self.check_empty();
         self.l -= (self.first() - v).mag();
+        self.segment_bounds = SegmentBounds::build(&self.points);
         v
     }
 
     pub fn reverse(&mut self) {
-        Arc::make_mut(&mut self.points).reverse()
+        Arc::make_mut(&mut self.points).reverse();
+        self.segment_bounds = SegmentBounds::build(&self.points);
     }
 
     fn check_empty(&self) {
@@ -414,6 +520,7 @@ impl PolyLine3 {
         Arc::make_mut(&mut self.points).truncate(keep);
         Arc::make_mut(&mut self.points).push(end.first());
         self.l -= end.length();
+        self.segment_bounds = SegmentBounds::build(&self.points);
         (self, end)
     }
 
@@ -544,11 +651,13 @@ impl PolyLine3 {
 
     /// Length must be recalculated after using this function
     pub fn iter_mut_unchecked(&mut self) -> IterMut<'_, Vec3> {
+        self.segment_bounds = None;
         Arc::make_mut(&mut self.points).iter_mut()
     }
 
     pub fn recalculate_length(&mut self) {
         self.l = length(&self.points);
+        self.segment_bounds = SegmentBounds::build(&self.points);
     }
 
     pub fn array_windows<const N: usize>(&self) -> impl Iterator<Item = &[Vec3; N]> + '_ {

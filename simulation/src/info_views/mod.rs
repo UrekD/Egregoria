@@ -214,6 +214,16 @@ impl WorkMeter {
     pub fn work(&self) -> Work {
         self.spent
     }
+
+    fn set_limit(&mut self, limit: Work) {
+        debug_assert!(self
+            .spent
+            .0
+            .iter()
+            .zip(limit.0)
+            .all(|(&spent, limit)| spent <= limit));
+        self.limit = limit;
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -244,7 +254,13 @@ pub struct ChangeJournal<T> {
 
 pub enum JournalRead<'a, T> {
     Changes(std::iter::Skip<std::collections::vec_deque::Iter<'a, (u64, T)>>),
-    Reseed { through: u64 },
+    /// The reader has caught up to delivery, and the producer still holds accepted items.
+    Pending {
+        through: u64,
+    },
+    Reseed {
+        through: u64,
+    },
 }
 
 impl<T> ChangeJournal<T> {
