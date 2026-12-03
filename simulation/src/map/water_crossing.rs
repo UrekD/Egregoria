@@ -520,6 +520,28 @@ fn construction_spans(profile: &PolyLine3) -> impl Iterator<Item = geom::Segment
     })
 }
 
+fn straight_track_chord(profile: &PolyLine3) -> Option<Vec2> {
+    // Stored roads retain the sampled profile. Check collinearity in XY so
+    // terrain grades and water lifting leave the heading intact.
+    let xy = |p: Vec3| geom::vec2d(f64::from(p.x), f64::from(p.y));
+    let from = xy(profile.first());
+    let to = xy(profile.last());
+    let chord = to - from;
+    if chord == geom::Vec2d::ZERO {
+        return None;
+    }
+
+    // Sampling scales the direction and adds it to the start in f32. Allow
+    // rounding at the scale of that displacement and the map coordinates.
+    let roundoff = |a: f64, b: f64| f64::from(f32::EPSILON) * (a.abs().max(b.abs()) + (b - a).abs());
+    let tolerance = chord.y.abs() * roundoff(from.x, to.x)
+        + chord.x.abs() * roundoff(from.y, to.y);
+    profile
+        .iter()
+        .all(|&point| chord.perp_dot(xy(point) - from).abs() <= tolerance)
+        .then(|| profile.last().xy() - profile.first().xy())
+}
+
 impl Map {
     pub(crate) fn check_rail_overlap(
         &self,
@@ -560,14 +582,16 @@ impl Map {
                 };
                 let road = &self.roads[id];
                 if is_track(road, remaining)? {
-                    spend_water_work(remaining, road.points().len())?;
+                    let deck = road.points();
+                    spend_water_work(remaining, deck.len())?;
+                    let other_chord = straight_track_chord(deck);
                     let clearance = half_width + road.width * 0.5;
                     let [trim_start, trim_end] = std::array::from_fn(|i| {
                         rail_junction_trim(road, ends[i], directions[i], clearance, length)
                     });
-                    intervals.extend(road.points().segments().filter_map(|other| {
+                    intervals.extend(deck.segments().filter_map(|other| {
                         let (lo, hi, shallow) =
-                            track_overlap_interval(span, other, clearance, direction)?;
+                            track_overlap_interval(span, other, clearance, direction, other_chord)?;
                         let start = (station + lo * span_length).max(trim_start);
                         let end = (station + hi * span_length).min(length - trim_end);
                         (start < end).then_some(TrackOverlapInterval {
@@ -724,6 +748,7 @@ fn track_overlap_interval(
     b: geom::Segment3,
     clearance: f32,
     direction: Vec2,
+    other_chord: Option<Vec2>,
 ) -> Option<(f32, f32, bool)> {
     let delta = b.vec();
     let length = delta.xy().mag();
@@ -770,7 +795,8 @@ fn track_overlap_interval(
     // with an angle margin below 0.000016°.
     const MIN_SINE: f64 = 0.5 - 2.0 * f32::EPSILON as f64;
     let (ax, ay) = (f64::from(direction.x), f64::from(direction.y));
-    let (bx, by) = (f64::from(delta.x), f64::from(delta.y));
+    let other_direction = other_chord.unwrap_or_else(|| delta.xy());
+    let (bx, by) = (f64::from(other_direction.x), f64::from(other_direction.y));
     let cross = ax * by - ay * bx;
     let shallow = cross * cross < MIN_SINE * MIN_SINE * (ax * ax + ay * ay) * (bx * bx + by * by);
     Some((lo, hi, shallow))

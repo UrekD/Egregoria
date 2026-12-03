@@ -2778,30 +2778,15 @@ fn shallow_rail_deck_probes() -> [(&'static str, MapProject, MapProject); 10] {
 
 #[test]
 fn int015h_shallow_rail_decks_are_refused_in_preview_and_commit() {
-    use crate::map::ConnectionError;
-
-    let mut results = Vec::new();
-    let overlap = Rejection::WaterConnection(ConnectionError::RoadOverlap);
     for (name, from, to) in shallow_rail_deck_probes() {
-        let (mut sim, rail) = rail_deck_fixture();
-        let before = sim.hashes();
-        let command = WorldCommand::MapMakeConnection {
-            from,
-            to,
-            inter: None,
-            pat: rail,
-        };
-        let preview = command.preview(&sim).map(|_| ());
-        sim.apply_commands([&command]);
-        let commit = sim.read::<CommandOutcomes>().rejections_for(0).to_vec();
-        results.push((name, preview, commit, sim.hashes() == before));
+        check_rail_crossing_orders(
+            name,
+            2,
+            [ground(100., 100.), ground(300., 100.)],
+            [from, to],
+            false,
+        );
     }
-    assert!(
-        results.iter().all(|(_, preview, commit, unchanged)| {
-            *preview == Err(overlap) && commit == &[("MapMakeConnection", overlap)] && *unchanged
-        }),
-        "{results:?}"
-    );
 }
 
 #[test]
@@ -2997,18 +2982,42 @@ fn int015h_rail_crossing_boundary_at_4196() {
     );
 }
 
+#[test]
+fn int015h_rail_crossing_boundary_on_existing_short_diagonal() {
+    check_rail_crossing_orders(
+        "30.00025 degrees",
+        10,
+        [ground(4127., 4248.73), ground(4387., 4248.73)],
+        [ground(4200., 4200.), ground(4287., 4250.23)],
+        true,
+    );
+}
+
 fn check_rail_crossing_boundary(
     chunks: u16,
-    [deck_from, deck_to]: [MapProject; 2],
+    deck: [MapProject; 2],
     from: MapProject,
     at_boundary: MapProject,
     below_boundary: MapProject,
+) {
+    check_rail_crossing_orders("below 30 degrees", chunks, deck, [from, below_boundary], false);
+    check_rail_crossing_orders("at 30 degrees", chunks, deck, [from, at_boundary], true);
+}
+
+fn check_rail_crossing_orders(
+    name: &str,
+    chunks: u16,
+    deck: [MapProject; 2],
+    probe: [MapProject; 2],
+    crosses: bool,
 ) {
     use crate::map::ConnectionError;
 
     let overlap = Rejection::WaterConnection(ConnectionError::RoadOverlap);
     let mut results = Vec::new();
-    for (crosses, to) in [(true, at_boundary), (false, below_boundary)] {
+    for (probe_first, ([deck_from, deck_to], [from, to])) in
+        [(false, (deck, probe)), (true, (probe, deck))]
+    {
         for batch in [false, true] {
             let (mut sim, rail) = rail_deck_fixture_at(chunks, deck_from, deck_to);
             let before = sim.hashes();
@@ -3027,7 +3036,7 @@ fn check_rail_crossing_boundary(
             sim.apply_commands([&command]);
             let outcomes = sim.read::<CommandOutcomes>();
             results.push((
-                crosses,
+                probe_first,
                 batch,
                 preview,
                 outcomes.rejections_for(0).to_vec(),
@@ -3036,11 +3045,11 @@ fn check_rail_crossing_boundary(
             ));
         }
     }
-    for (crosses, batch, preview, rejections, accepted, unchanged) in &results {
-        if *crosses {
+    for (_, batch, preview, rejections, accepted, unchanged) in &results {
+        if crosses {
             assert!(
                 preview.is_ok() && rejections.is_empty() && accepted == &[0] && !unchanged,
-                "{results:?}"
+                "{name} (probe first, batch, preview, rejections, accepted, unchanged): {results:?}"
             );
         } else {
             let kind = if *batch {
@@ -3053,7 +3062,7 @@ fn check_rail_crossing_boundary(
                     && rejections == &[(kind, overlap)]
                     && accepted.is_empty()
                     && *unchanged,
-                "{results:?}"
+                "{name} (probe first, batch, preview, rejections, accepted, unchanged): {results:?}"
             );
         }
     }

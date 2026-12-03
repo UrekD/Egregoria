@@ -1673,7 +1673,9 @@ impl RoadEditTraffic {
             match owner {
                 TraversalOwner::Vehicle(id) => {
                     let vehicle = &world.vehicles[id];
-                    let idle_lane = if vehicle.it.get_travers().is_none() {
+                    // A retry still owns its target. Find its current lane by
+                    // position so a split can relocate the car before it retries.
+                    let previous_lane = if vehicle.it.get_travers().is_none() {
                         map.nearest_lane(vehicle.trans.pos, LaneKind::Driving, Some(5.0))
                             .filter(|&lane| {
                                 let lane = &map.lanes()[lane];
@@ -1683,7 +1685,7 @@ impl RoadEditTraffic {
                     } else {
                         None
                     };
-                    captured.vehicles.insert(id, idle_lane);
+                    captured.vehicles.insert(id, previous_lane);
                 }
                 TraversalOwner::Human(id) => {
                     captured.walkers.insert(id);
@@ -1756,7 +1758,7 @@ impl RoadEditTraffic {
                       trans: &mut geom::Transform,
                       grid: &mut TransportGrid,
                       destinations: &mut Vec<(Vec3, f32)>,
-                      idle_lane: Option<LaneID>,
+                      previous_lane: Option<LaneID>,
                       lane_kind: LaneKind,
                       radius,
                       collider,
@@ -1769,20 +1771,27 @@ impl RoadEditTraffic {
                     (rebuilt.contains(&lane.src) || rebuilt.contains(&lane.dst))
                         && lane.points.project_dist2(trans.pos) > 0.25
                 }),
-                None => idle_lane.is_some_and(|id| map.get(id).is_none()),
+                None => previous_lane.is_some_and(|id| map.get(id).is_none()),
             };
             if !relocate {
                 return None;
             }
-            if let ItineraryKind::Route(ref route, kind) = it.kind {
-                *it = Itinerary::retry_after_edit(
+            *it = match it.kind {
+                ItineraryKind::Route(ref route, kind) => Itinerary::retry_after_edit(
                     kind,
                     route.live_target(&map, kind),
                     it.road_approach,
-                );
-            } else {
-                *it = Itinerary::NONE;
-            }
+                ),
+                ItineraryKind::WaitForReroute {
+                    kind,
+                    target: ItineraryTarget::DirectedLane(lane, offset),
+                    ..
+                } if directed_lane_points(&map, lane, offset, kind).is_none() => Itinerary::NONE,
+                ItineraryKind::WaitForReroute { kind, target, .. } => {
+                    Itinerary::retry_after_edit(kind, target, it.road_approach)
+                }
+                _ => Itinerary::NONE,
+            };
             let Some(at) = crate::transportation::edit_lane_pose(
                 &map,
                 grid,
@@ -1802,7 +1811,7 @@ impl RoadEditTraffic {
             Some(true)
         };
         let fire_fleet = resources.read::<crate::souls::service_dispatch::FireFleet>();
-        for (id, idle_lane) in self.vehicles {
+        for (id, previous_lane) in self.vehicles {
             let Some(actor) = world.vehicles.get_mut(id) else {
                 continue;
             };
@@ -1820,7 +1829,7 @@ impl RoadEditTraffic {
                 &mut actor.trans,
                 &mut grid,
                 &mut destinations,
-                idle_lane,
+                previous_lane,
                 LaneKind::Driving,
                 radius,
                 actor.collider,

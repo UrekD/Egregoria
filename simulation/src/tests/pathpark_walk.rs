@@ -298,9 +298,18 @@ fn movements(
 
 #[test]
 fn live_directed_target_survives_walking_split() {
+    check_directed_target_survives_walking_split(false);
+}
+
+#[test]
+fn waiting_car_reaches_directed_target_after_walking_split_and_reload() {
+    check_directed_target_survives_walking_split(true);
+}
+
+fn check_directed_target_survives_walking_split(waiting: bool) {
     use crate::map::{MapProject, SmallRoadPreset};
     use crate::map_dynamic::{
-        DirectedEndpoint, DirectedSearch, DirectedSearchResult, ItineraryTarget,
+        DirectedEndpoint, DirectedSearch, DirectedSearchResult, Itinerary, ItineraryTarget,
     };
     use crate::transportation::{spawn_driving_vehicle, VehicleKind};
 
@@ -319,7 +328,7 @@ fn live_directed_target_survives_walking_split() {
         )
         .unwrap()
         .1;
-    let (cmd, trans, itinerary, destination) = {
+    let (cmd, trans, itinerary, old_lane, destination) = {
         let map = ctx.g.map();
         let lane = map.roads()[road]
             .lanes_iter()
@@ -334,10 +343,15 @@ fn live_directed_target_survives_walking_split() {
             lane,
             offset_cm: 14_000,
         };
-        let DirectedSearchResult::Feasible(plan) =
-            DirectedSearch::new(from, to).advance(&map, &mut 128)
-        else {
-            panic!("expected a route on the original lane");
+        let itinerary = if waiting {
+            Itinerary::wait_for_reroute_to_lane(to.lane, to.offset())
+        } else {
+            let DirectedSearchResult::Feasible(plan) =
+                DirectedSearch::new(from, to).advance(&map, &mut 128)
+            else {
+                panic!("expected a route on the original lane");
+            };
+            plan.itinerary(&map).unwrap()
         };
         (
             WorldCommand::MapMakeWalkingPath {
@@ -346,7 +360,8 @@ fn live_directed_target_survives_walking_split() {
                 control: None,
             },
             from.transform(&map).unwrap(),
-            plan.itinerary(&map).unwrap(),
+            itinerary,
+            lane,
             to.transform(&map).unwrap().pos,
         )
     };
@@ -355,8 +370,9 @@ fn live_directed_target_survives_walking_split() {
     assert_eq!(cmd.preview(&ctx.g).err(), None);
     ctx.g.apply_commands([&cmd]);
     assert_eq!(ctx.g.read::<CommandOutcomes>().accepted, [0]);
-    let Some(ItineraryTarget::DirectedLane(lane, offset)) = ctx.g.world.vehicles[car].it.target()
-    else {
+    assert!(ctx.g.map().get(old_lane).is_none());
+    let target = ctx.g.world.vehicles[car].it.target();
+    let Some(ItineraryTarget::DirectedLane(lane, offset)) = target else {
         panic!("the exact destination was lost");
     };
     assert!(ctx.g.map().get(lane).is_some_and(|l| l
@@ -365,10 +381,16 @@ fn live_directed_target_survives_walking_split() {
         .distance(destination)
         < 0.03));
     ctx.g = Bincode::decode(&Bincode::encode(&ctx.g).unwrap()).unwrap();
-    for _ in 0..250 {
+    assert_eq!(ctx.g.world.vehicles[car].it.target(), target);
+    for _ in 0..1_500 {
         ctx.tick_fast();
+        let actor = &ctx.g.world.vehicles[car];
+        if actor.it.has_ended(f64::INFINITY) {
+            assert!(actor.trans.pos.distance(destination) < 0.1);
+            return;
+        }
     }
-    assert!(ctx.g.world.vehicles[car].trans.pos.distance(trans.pos) > 1.);
+    panic!("the car did not reach its destination");
 }
 
 #[test]
