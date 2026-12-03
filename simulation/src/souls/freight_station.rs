@@ -245,6 +245,12 @@ pub fn freight_station_system(world: &mut World, resources: &mut Resources) {
             let disposition = advance_call(
                 &mut trace, &mut cargo, &mut call, train, station, &map, tick, now, limited,
             );
+            resources
+                .write::<crate::transportation::TransportGrid>()
+                .refresh_remaining_route(
+                    crate::transportation::TraversalOwner::Train(*id),
+                    &mut train.it,
+                );
             match disposition {
                 CallDisposition::Active => {
                     *state = match call.leg {
@@ -341,7 +347,12 @@ pub fn freight_station_system(world: &mut World, resources: &mut Resources) {
             trace.defer_dispatch(terminal, now + LOADING_TICKS);
             continue;
         }
-        train.it = route;
+        crate::transportation::set_indexed_itinerary(
+            resources,
+            crate::transportation::TraversalOwner::Train(id),
+            &mut train.it,
+            route,
+        );
         train.speed.0 = 0.0;
         trace.calls.insert(id, call);
         station.trains.push((id, FreightTrainState::Arriving));

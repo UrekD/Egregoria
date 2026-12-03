@@ -1423,7 +1423,12 @@ pub(crate) fn reanchor_truck_return(
             if let VehicleState::ReturningToDepot { spot, .. } = old {
                 parking.free(spot);
             }
-            actor.it = route;
+            crate::transportation::set_indexed_itinerary(
+                &sim.resources,
+                crate::transportation::TraversalOwner::Vehicle(truck),
+                &mut actor.it,
+                route,
+            );
         }
         (Some((spot, pose)), None) => {
             crate::transportation::park_edited_vehicle(
@@ -1592,7 +1597,12 @@ fn return_truck_to_depot(sim: &mut Simulation, truck: VehicleID) {
         sim.write::<ParkingManagement>()
             .claim_truck_return(&spot, truck, company);
         let vehicle = sim.world.vehicles.get_mut(truck).unwrap();
-        vehicle.it = route;
+        crate::transportation::set_indexed_itinerary(
+            &sim.resources,
+            crate::transportation::TraversalOwner::Vehicle(truck),
+            &mut vehicle.it,
+            route,
+        );
         vehicle.vehicle.state = VehicleState::ReturningToDepot {
             spot,
             stopped_ticks: 0,

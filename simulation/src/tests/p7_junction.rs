@@ -5654,3 +5654,135 @@ fn p11_mini_movement_crosswalk_has_a_grant_and_clears_its_tail() {
     panic!("walker did not complete the crosswalk: crossed={crossed}, start={start:?}, destination={destination:?}, position={:?}, speed={:?}, itinerary={:?}",
         human.trans.pos, human.speed, human.it);
 }
+
+#[test]
+fn p11_mini_movement_a_cancelled_walk_can_clear_back_to_its_entry_curb() {
+    let mut ctx = TestCtx::new();
+    let junction = crate::tests::p11_mini_movement::mini(&ctx);
+    let house = ctx.build_house_near(geom::vec2(330.0, 260.0));
+    let (crossing, start, destination, entry, route) = {
+        let map = ctx.g.map();
+        let crossing = map.get(junction).unwrap().crosswalks().next().unwrap();
+        let sidewalk = |lane, distance| {
+            let lane: &crate::map::Lane = map.get(lane).unwrap();
+            let offset = if lane.src == junction {
+                distance
+            } else {
+                lane.points.length() - distance
+            };
+            lane.points.point_along(offset)
+        };
+        let start = sidewalk(crossing.id.src, 2.0);
+        let destination = sidewalk(crossing.id.dst, 7.0);
+        let route =
+            Itinerary::route(Tick(0), start, destination, &map, PathKind::Pedestrian).unwrap();
+        (
+            crossing.id,
+            start,
+            destination,
+            crossing.points.first(),
+            route,
+        )
+    };
+    let walker = roundabout_hotfix_walker(&mut ctx.g, house, start, route);
+    let mut schedule = roundabout_hotfix_movement_only();
+    let mut cancelled_at = None;
+    for _ in 0..1800 {
+        ctx.g.tick(&mut schedule, []);
+        let human = &ctx.g.world.humans[walker];
+        let on_crossing = human
+            .it
+            .get_travers()
+            .is_some_and(|step| step.kind == TraverseKind::Turn(crossing));
+        if on_crossing && human.trans.pos.distance(entry) > 0.6 {
+            assert!(ctx.g.read::<JunctionAdmission>().crossing_turn(crossing));
+            cancelled_at = Some(human.trans.pos);
+            ctx.g
+                .world
+                .edit_human(walker, |human| human.it = Itinerary::NONE);
+            break;
+        }
+    }
+    let cancelled_at = cancelled_at.expect("walker entered its granted crossing");
+    for _ in 0..900 {
+        ctx.g.tick(&mut schedule, []);
+        let human = &ctx.g.world.humans[walker];
+        if !ctx.g.read::<JunctionAdmission>().crossing_turn(crossing)
+            && human.trans.pos.distance(destination) > cancelled_at.distance(destination)
+            && human.trans.pos.distance(cancelled_at) > 0.6
+        {
+            return;
+        }
+    }
+    let human = &ctx.g.world.humans[walker];
+    panic!(
+        "walker stayed on the crossing at {:?} after cancellation at {cancelled_at:?}: {:?}",
+        human.trans.pos, human.it
+    );
+}
+
+#[test]
+fn p11_mini_movement_admits_disjoint_sweeps_and_orders_a_shared_exit() {
+    for shared_exit in [false, true] {
+        let mut ctx = TestCtx::new();
+        let junction = crate::tests::p11_mini_movement::mini(&ctx);
+        let (first, second) = {
+            let map = ctx.g.map();
+            let joint = map.get(junction).unwrap();
+            let shortest = |lane| {
+                joint
+                    .turns()
+                    .filter(|turn| turn.kind == TurnKind::Driving && turn.id.src == lane)
+                    .min_by_key(|turn| ordered_float::OrderedFloat(turn.points.length()))
+                    .unwrap()
+                    .id
+            };
+            let first_road = map.get(joint.roads[0]).unwrap();
+            let opposite_road = map.get(joint.roads[2]).unwrap();
+            let incoming = |road: &crate::map::Road| {
+                road.incoming_lanes_to(junction)
+                    .iter()
+                    .find(|(_, kind)| *kind == crate::map::LaneKind::Driving)
+                    .unwrap()
+                    .0
+            };
+            let first = shortest(incoming(first_road));
+            let second = if shared_exit {
+                joint
+                    .turns()
+                    .find(|turn| {
+                        turn.kind == TurnKind::Driving
+                            && turn.id.src != first.src
+                            && turn.id.dst == first.dst
+                    })
+                    .unwrap()
+                    .id
+            } else {
+                shortest(incoming(opposite_road))
+            };
+            (first, second)
+        };
+
+        for turn in [first, second] {
+            let id = staged_vehicle(&mut ctx.g, VehicleKind::Car, turn.src, turn.dst, 8.0);
+            let (pos, heading) = {
+                let map = ctx.g.map();
+                let lane = map.get(turn.src).unwrap();
+                lane.points
+                    .point_dir_along(lane.points.length() - VehicleKind::Car.width() * 0.5 - 0.02)
+            };
+            let vehicle = &mut ctx.g.world.vehicles[id];
+            vehicle.trans = Transform::new_dir(pos, heading);
+            vehicle.speed.0 = 2.0;
+        }
+        let tick = ctx.g.get_tick();
+        update_at(&mut ctx.g, tick + 1);
+        let admission = ctx.g.read::<JunctionAdmission>();
+        if shared_exit {
+            assert_eq!(admission.junction_crossing_count(junction), 1);
+        } else {
+            assert!(admission.crossing_turn(first));
+            assert!(admission.crossing_turn(second));
+        }
+    }
+}

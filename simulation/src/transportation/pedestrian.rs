@@ -23,7 +23,7 @@ const PED_SIZE: f32 = 0.5;
 
 /// A walker whose collider still covers a fitted path keeps its physical presence.
 pub(crate) fn mini_pedestrian_release_clear(map: &crate::map::Map, position: Vec3) -> bool {
-    super::junction_admission::mini_unreserved_step_clear(map, position, position, 0.3)
+    super::junction_admission::mini_pedestrian_curb_clear(map, position)
 }
 
 pub fn put_pedestrian_in_transport_grid(

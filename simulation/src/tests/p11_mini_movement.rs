@@ -162,8 +162,13 @@ fn p11_mini_movement_resumes_an_occupied_tail() {
         let removal =
             stage_ring_edit(&map, junction, MiniRoundaboutAction::Remove, &mut work).unwrap();
         assert_eq!(
-            crate::map_dynamic::road_edit_lifecycle::LocalUseProof::prepare(&ctx.g, &map, &removal.delta, &mut work)
-                .err(),
+            crate::map_dynamic::road_edit_lifecycle::LocalUseProof::prepare(
+                &ctx.g,
+                &map,
+                &removal.delta,
+                &mut work
+            )
+            .err(),
             Some(crate::world_command::Rejection::BusyConflict)
         );
     }

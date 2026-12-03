@@ -2281,6 +2281,13 @@ fn mini_phase(map: &Map, crossing: Crossing, actor: &Actor<'_>) -> Option<MiniPh
             MiniPhase::LeavingTurn
         });
     }
+    if turn.kind == TurnKind::Crosswalk
+        && (position.is_close(turn.points.first(), actor.owner.half_extent)
+            || position.is_close(turn.points.last(), actor.owner.half_extent))
+        && mini_pedestrian_curb_clear(map, position)
+    {
+        return None;
+    }
     let entry = if crossing.backwards {
         turn.points.last()
     } else {
@@ -2298,6 +2305,28 @@ fn mini_phase(map: &Map, crossing: Crossing, actor: &Actor<'_>) -> Option<MiniPh
     }
     // A changed itinerary cannot remove space still occupied by the body.
     touches.then_some(MiniPhase::Exit)
+}
+
+/// A walker who reverses on its occupied bidirectional crosswalk keeps the
+/// same swept reservation. Only the direction and continuation phase change.
+fn continuing_mini_claim(map: &Map, actor: &Actor<'_>, mut claim: MiniClaim) -> Option<MiniClaim> {
+    if claim.crossing.turn.bidirectional
+        && actor.itinerary.is_pedestrian_egress()
+        && actor.itinerary.recovery_path(map, actor.position).is_some()
+    {
+        if let Some(recovery) = actor
+            .itinerary
+            .get_travers()
+            .copied()
+            .and_then(Crossing::from_traversal)
+        {
+            if recovery.turn == claim.crossing.turn {
+                claim.crossing = recovery;
+            }
+        }
+    }
+    claim.phase = mini_phase(map, claim.crossing, actor)?;
+    Some(claim)
 }
 
 impl JunctionFrame {
@@ -2321,10 +2350,9 @@ impl JunctionFrame {
             let Some(actor) = actor_on_grid(world, grid, owner) else {
                 continue;
             };
-            let Some(phase) = mini_phase(map, claim.crossing, &actor) else {
+            let Some(claim) = continuing_mini_claim(map, &actor, claim) else {
                 continue;
             };
-            let claim = MiniClaim { phase, ..claim };
             state.insert(claim);
             if let Some(sweep) = state
                 .geometry
@@ -2414,7 +2442,8 @@ impl JunctionFrame {
                     claim,
                     sweep,
                     distance: boundary.distance,
-                    ready: boundary.reached_by(actor.speed.min(crate::map::MINI_SPEED_MPS) * DELTA),
+                    ready: actor.speed <= crate::map::MINI_SPEED_MPS + HOLD_TOLERANCE
+                        && boundary.reached_by(actor.speed * DELTA),
                 });
             }
             remaining.insert(junction, MAX_TURN_SEGMENT_PAIRS);
@@ -2712,6 +2741,14 @@ fn mini_step_clear_of_bodies(
 /// Direct placements and undirected steps have no turn grant. Use the same
 /// fitted paths to exclude them from the protected space.
 pub(crate) fn mini_unreserved_step_clear(map: &Map, from: Vec3, to: Vec3, half: f32) -> bool {
+    mini_footprint_clear(map, from, to, half, false)
+}
+
+pub(crate) fn mini_pedestrian_curb_clear(map: &Map, position: Vec3) -> bool {
+    mini_footprint_clear(map, position, position, 0.3, true)
+}
+
+fn mini_footprint_clear(map: &Map, from: Vec3, to: Vec3, half: f32, curb: bool) -> bool {
     if !map.has_mini_roundabouts() {
         return true;
     }
@@ -2729,6 +2766,13 @@ pub(crate) fn mini_unreserved_step_clear(map: &Map, from: Vec3, to: Vec3, half: 
             .turns()
             .filter(|turn| matches!(turn.kind, TurnKind::Driving | TurnKind::Crosswalk))
         {
+            if curb
+                && turn.kind == TurnKind::Crosswalk
+                && (from.is_close(turn.points.first(), half)
+                    || from.is_close(turn.points.last(), half))
+            {
+                continue;
+            }
             if sweep_conflicts(
                 std::iter::once(step),
                 || turn.points.segments(),
@@ -2834,7 +2878,7 @@ impl JunctionAdmission {
             let Some(actor) = Actor::get(world, owner) else {
                 continue;
             };
-            let Some(phase) = mini_phase(map, claim.crossing, &actor) else {
+            let Some(claim) = continuing_mini_claim(map, &actor, claim) else {
                 continue;
             };
             charge_mini_claim(map, claim.crossing, work)?;
@@ -2842,7 +2886,7 @@ impl JunctionAdmission {
                 owner,
                 MiniContinuation {
                     owner,
-                    claim: Some(MiniClaim { phase, ..claim }),
+                    claim: Some(claim),
                     wait: None,
                 },
             );

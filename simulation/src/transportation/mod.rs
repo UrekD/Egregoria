@@ -736,6 +736,18 @@ impl RemainingItineraries {
     }
 }
 
+pub(crate) fn set_indexed_itinerary(
+    resources: &Resources,
+    owner: TraversalOwner,
+    itinerary: &mut Itinerary,
+    next: Itinerary,
+) {
+    *itinerary = next;
+    resources
+        .write::<TransportGrid>()
+        .refresh_remaining_route(owner, itinerary);
+}
+
 fn traversal_key(traversal: Traversable) -> TraversalKey {
     (traversal.kind, traversal.dir == TraverseDirection::Backward)
 }

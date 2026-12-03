@@ -143,7 +143,12 @@ fn scheduled_leg(transit: &Transit, bus: VehicleID, run: &BusRun) -> Option<usiz
 
 fn scheduled_leg_ticks(transit: &Transit, bus: VehicleID, run: &BusRun, expected: u64) -> u64 {
     scheduled_leg(transit, bus, run)
-        .and_then(|previous| transit.directed_leg_times(run.line)?.0.get(previous))
+        .and_then(|previous| {
+            let times = transit.leg_times.get(&run.line)?;
+            (times.epoch == transit.leg_times.epoch)
+                .then(|| times.learned.get(previous))
+                .flatten()
+        })
         .map_or(expected, |&learned| expected.max(learned))
 }
 

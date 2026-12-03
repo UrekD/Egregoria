@@ -5074,7 +5074,12 @@ fn dispatch_station_trucks(
         commands.exec_ent(truck, move |sim| {
             unpark(sim, truck);
             if let Some(vehicle) = sim.world.vehicles.get_mut(truck) {
-                vehicle.it = route;
+                crate::transportation::set_indexed_itinerary(
+                    &sim.resources,
+                    crate::transportation::TraversalOwner::Vehicle(truck),
+                    &mut vehicle.it,
+                    route,
+                );
             }
         });
     }
@@ -5222,7 +5227,12 @@ fn track_station_trucks(
             trip.returning = true;
             trip.routing_error_since = None;
             trip.progress = None;
-            world.vehicles[truck].it = route;
+            crate::transportation::set_indexed_itinerary(
+                resources,
+                crate::transportation::TraversalOwner::Vehicle(truck),
+                &mut world.vehicles[truck].it,
+                route,
+            );
         } else {
             fleet.trip = None;
             park_station_truck(world, resources, map, truck, station);

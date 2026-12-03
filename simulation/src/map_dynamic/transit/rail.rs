@@ -811,7 +811,12 @@ pub fn rail_service_update(sim: &mut Simulation) {
                 }
                 std::task::Poll::Ready(Some(route)) => route,
             };
-            train.it = route;
+            crate::transportation::set_indexed_itinerary(
+                resources,
+                crate::transportation::TraversalOwner::Train(id),
+                &mut train.it,
+                route,
+            );
             run.next_call = next_call;
             run.call_sequence = run.call_sequence.saturating_add(1);
             run.close_at = None;
@@ -1496,7 +1501,12 @@ fn refresh_rail(
                         .get_mut(train)
                         .filter(|train| train.it.is_missing()),
                 ) {
-                    entity.it = itinerary;
+                    crate::transportation::set_indexed_itinerary(
+                        resources,
+                        crate::transportation::TraversalOwner::Train(train),
+                        &mut entity.it,
+                        itinerary,
+                    );
                     run.leg_started = now;
                 }
             }

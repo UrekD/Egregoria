@@ -1878,7 +1878,12 @@ fn route_from(
         *recovery = None;
     }
     if let Some(itinerary) = itinerary {
-        vehicle.it = itinerary;
+        crate::transportation::set_indexed_itinerary(
+            &sim.resources,
+            crate::transportation::TraversalOwner::Vehicle(truck),
+            &mut vehicle.it,
+            itinerary,
+        );
         trip.graph = Some(revision);
         true
     } else {
