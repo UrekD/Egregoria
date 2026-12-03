@@ -65,6 +65,9 @@ pub struct Residences {
     pub(super) last_profile_hour: Option<u64>,
     #[serde(skip, default = "next_residence_generation")]
     residence_generation: u64,
+    // Keep pending edits only while tiered matching owns a pipe sample.
+    #[serde(skip)]
+    pipe_changes: Option<BTreeSet<BuildingID>>,
 }
 
 /// Read access for callers that use `residences.by_building`.
@@ -87,6 +90,7 @@ impl Deref for Residences {
 impl std::ops::DerefMut for Residences {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.residence_generation = next_residence_generation();
+        self.pipe_changes = None;
         &mut self.entries
     }
 }
@@ -101,14 +105,29 @@ impl Residences {
         self.residence_generation
     }
 
+    pub(crate) fn pipe_changes(&self) -> Option<&BTreeSet<BuildingID>> {
+        self.pipe_changes.as_ref()
+    }
+
+    pub(crate) fn take_pipe_changes(&mut self) -> Option<BTreeSet<BuildingID>> {
+        self.pipe_changes.replace(BTreeSet::new())
+    }
+
+    fn residence_changed(&mut self, building: BuildingID) {
+        self.residence_generation = next_residence_generation();
+        if let Some(changes) = &mut self.pipe_changes {
+            changes.insert(building);
+        }
+    }
+
     pub(crate) fn insert(&mut self, building: BuildingID, residence: Residence) {
         self.entries.by_building.insert(building, residence);
-        self.residence_generation = next_residence_generation();
+        self.residence_changed(building);
     }
 
     fn remove(&mut self, building: BuildingID) {
         if self.entries.by_building.remove(&building).is_some() {
-            self.residence_generation = next_residence_generation();
+            self.residence_changed(building);
         }
         self.checks.remove(&building);
     }
@@ -124,7 +143,7 @@ impl Residences {
             .get_mut(&building)
             .expect("registered residence");
         *residence = next;
-        self.residence_generation = next_residence_generation();
+        self.residence_changed(building);
     }
 
     pub fn is_abandoned(&self, building: BuildingID) -> bool {

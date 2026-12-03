@@ -228,6 +228,8 @@ pub struct Map {
     pub(crate) no_frontage: BTreeSet<RoadID>,
 
     pub electricity: ElectricityCache,
+    // Road removals since the job matcher last refreshed its donor index.
+    pub(super) orphaned_buildings: BTreeSet<BuildingID>,
     pub(super) environment: SharedGeometry<Environment>,
     pub parking: ParkingSpots,
     pub subscribers: MapSubscribers,
@@ -397,6 +399,7 @@ impl Map {
             lot_layout: LotLayout::default(),
             no_frontage: BTreeSet::new(),
             electricity: Default::default(),
+            orphaned_buildings: BTreeSet::new(),
             pending_construction_cuts: BTreeSet::new(),
             construction_cut_revision: 0,
             water_services: super::WaterServiceCache::default(),
@@ -424,6 +427,10 @@ impl Map {
 
     pub(crate) fn identity(&self) -> u64 {
         self.identity
+    }
+
+    pub(crate) fn take_orphaned_buildings(&mut self) -> BTreeSet<BuildingID> {
+        std::mem::take(&mut self.orphaned_buildings)
     }
 
     /// Borrow the live terrain. Water edits go through the simulation dispatcher.
@@ -1202,6 +1209,7 @@ impl Map {
 
     pub(crate) fn clear_prepared_building(&mut self, id: BuildingID) -> Option<Building> {
         let b = self.buildings.remove(id)?;
+        self.orphaned_buildings.remove(&id);
         if self.ruins.remove(&id) {
             self.update_ruin_land_value(b.obb.center(), false);
         }
@@ -2053,7 +2061,11 @@ impl Map {
         if !Building::dry_footprint(&self.environment, &b.obb, Some(&zone)) {
             return None;
         }
-        *b.zone.as_mut()? = zone;
+        let current = b.zone.as_mut()?;
+        if current.area != zone.area {
+            self.electricity.pipe_building_changed(id);
+        }
+        *current = zone;
         queue_construction_cut(&mut self.pending_construction_cuts, &self.environment, b);
         self.subscribers.dispatch(UpdateType::Building, b);
 
@@ -2885,6 +2897,8 @@ impl Map {
         for &building_id in &road.connected_buildings {
             let building = &mut self.buildings[building_id];
             building.connected_road = None;
+            self.orphaned_buildings.insert(building_id);
+            self.electricity.pipe_building_changed(building_id);
             self.water_services
                 .building_changed(&self.environment, &self.roads, building);
         }

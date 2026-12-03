@@ -53,6 +53,7 @@ pub struct ElectricityNetwork {
 #[derive(Debug, Default, Eq, PartialEq, Clone)]
 pub struct ElectricityCache {
     generation: u64,
+    pipe_revisions: BTreeMap<ElectricityNetworkID, u64>,
     pub(crate) networks: BTreeMap<ElectricityNetworkID, ElectricityNetwork>,
 
     /// The network that each intersection is connected to
@@ -69,10 +70,24 @@ impl ElectricityCache {
         self.generation
     }
 
-    pub(super) fn topology_changed(&mut self) {
+    fn next_generation() -> u64 {
         // A replacement map can have a different topology with the same edit count.
         static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
-        self.generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+        NEXT_GENERATION.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(super) fn topology_changed(&mut self) {
+        self.generation = Self::next_generation();
+    }
+
+    pub(crate) fn pipe_revision(&self, network: ElectricityNetworkID) -> u64 {
+        self.pipe_revisions[&network]
+    }
+
+    pub(super) fn pipe_building_changed(&mut self, building: BuildingID) {
+        if let Some(network) = self.net_id(building) {
+            self.pipe_revisions.insert(network, Self::next_generation());
+        }
     }
 
     /// Add a new network object. Must be called before adding or removing edges.
@@ -101,6 +116,7 @@ impl ElectricityCache {
         self.networks.insert(network_id, network);
         self.ids.insert(object_id, network_id);
         self.topology_changed();
+        self.pipe_revisions.insert(network_id, self.generation);
     }
 
     /// Remove a network object.
@@ -126,6 +142,7 @@ impl ElectricityCache {
 
         let network_id = self.ids.remove(&object_id).unwrap();
         let network = self.networks.remove(&network_id).unwrap();
+        self.pipe_revisions.remove(&network_id);
         self.graph.remove(&object_id);
         self.topology_changed();
 
@@ -146,15 +163,19 @@ impl ElectricityCache {
         if let NetworkObjectID::Building(building) = object {
             network.buildings.remove(&building);
         }
+        self.topology_changed();
         if network_id.0 == object {
             let mut network = self.networks.remove(&network_id).unwrap();
             network.id = ElectricityNetworkID(*network.objects.first().unwrap());
             for object in &network.objects {
                 *self.ids.get_mut(object).unwrap() = network.id;
             }
+            self.pipe_revisions.remove(&network_id);
+            self.pipe_revisions.insert(network.id, self.generation);
             self.networks.insert(network.id, network);
+        } else {
+            self.pipe_revisions.insert(network_id, self.generation);
         }
-        self.topology_changed();
     }
 
     /// Add an edge between two network objects (symmetric)
@@ -384,6 +405,9 @@ impl ElectricityCache {
         let dst = self.networks.get_mut(&new_id).unwrap();
         dst.buildings.extend(src.buildings);
         dst.objects.extend(src.objects);
+        self.pipe_revisions.remove(&a);
+        self.pipe_revisions.remove(&b);
+        self.pipe_revisions.insert(new_id, self.generation);
     }
 
     /// Split a network into two networks
@@ -450,6 +474,8 @@ impl ElectricityCache {
             };
 
             cache.networks.insert(new_network_id, new_network);
+            cache.pipe_revisions.insert(kept_network_id, cache.generation);
+            cache.pipe_revisions.insert(new_network_id, cache.generation);
         }
 
         if network_to_split_id == network_1_id {
@@ -473,6 +499,8 @@ pub fn check_electricity_coherency(map: &Map) {
     }
     // A rebuilt cache has the same graph and its own mutation history.
     e_from_map.generation = e.generation;
+    assert!(e.pipe_revisions.keys().eq(e.networks.keys()));
+    e_from_map.pipe_revisions = e.pipe_revisions.clone();
     assert_eq!(e, e_from_map);
 }
 
