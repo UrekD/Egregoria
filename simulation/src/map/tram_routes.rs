@@ -31,6 +31,8 @@ pub(crate) struct TramRoutes {
     components: BTreeMap<LaneID, usize>,
     cycles: Vec<bool>,
     build_work: usize,
+    #[cfg(test)]
+    pub(crate) lane_visits: usize,
 }
 
 impl TramRoutes {
@@ -44,13 +46,20 @@ impl TramRoutes {
         let removed: std::collections::BTreeSet<_> = removed.iter().copied().collect();
         let mut edges = BTreeMap::new();
         let mut turn_count = 0;
-        for (lane, record) in map.lanes().iter() {
-            if !record.kind.is_tram() || removed.contains(&lane) {
+        #[cfg(test)]
+        let mut lane_visits = 0;
+        for &lane in &map.tram_lanes {
+            #[cfg(test)]
+            {
+                lane_visits += 1;
+            }
+            if removed.contains(&lane) {
                 continue;
             }
             Self::charge(work, 1)?;
+            let record = &map.lanes()[lane];
             if let Some(junction) = map.get(record.dst) {
-                Self::charge(work, junction.turns().count())?;
+                Self::charge(work, junction.turns().len())?;
             }
             let mut successors = Vec::new();
             for next in tram_successors(map, lane).filter(|next| !removed.contains(next)) {
@@ -86,6 +95,8 @@ impl TramRoutes {
             components,
             cycles,
             build_work: initial_work - *work,
+            #[cfg(test)]
+            lane_visits,
         })
     }
 

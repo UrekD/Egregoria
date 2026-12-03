@@ -789,9 +789,10 @@ impl JunctionFrame {
                 MAX_LOCAL_OWNERS
             };
             let mut complete = true;
+            let mut capped = false;
             for (i, (handle, position)) in grid.query(center - reach, center + reach).enumerate() {
                 if i == candidate_limit {
-                    complete = false;
+                    capped = true;
                     break;
                 }
                 if roundabout && !position.is_close(center, reach.x) {
@@ -808,7 +809,11 @@ impl JunctionFrame {
                     _ => {}
                 }
             }
-            if !complete {
+            #[cfg(feature = "junction-work")]
+            if super::junction_work::watches(Some(junction)) {
+                super::junction_work::query(capped);
+            }
+            if !complete || capped {
                 deferred.insert(junction);
                 continue;
             }

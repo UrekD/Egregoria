@@ -503,25 +503,23 @@ impl DirectionEdits {
             if map.lanes[id].kind == LaneKind::Parking {
                 map.parking.remove_spots(id);
             }
-            map.lanes.remove(id);
+            map.remove_lane(id);
         }
-        let lanes = self.lanes.into_iter().map(|(direction, placement)| {
+        let mut lanes = Vec::with_capacity(self.lanes.len());
+        for (direction, placement) in self.lanes {
             let (id, kind) = match placement {
                 LanePlacement::Retain { id, kind } => (id, kind),
-                LanePlacement::Add(mut lane) => {
+                LanePlacement::Add(lane) => {
                     let kind = lane.kind;
-                    let id = map.lanes.insert_with_key(|id| {
-                        lane.id = id;
-                        lane
-                    });
+                    let id = map.insert_lane(lane);
                     if kind == LaneKind::Parking {
                         map.parking.generate_spots(&map.lanes[id]);
                     }
                     (id, kind)
                 }
             };
-            (id, kind, direction)
-        });
+            lanes.push((id, kind, direction));
+        }
         map.roads[road].install_lane_keys(lanes);
         map.refresh_driving_road(road);
     }

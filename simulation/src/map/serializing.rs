@@ -432,6 +432,7 @@ impl SerializedMap {
             ..Map::empty()
         };
         m.count_tram_roads();
+        m.rebuild_tram_lanes();
         if m.has_tram_tracks() {
             let joints: Vec<_> = m.intersections.iter().filter_map(|(id, joint)| {
                 (super::turn_policy::tram_arm_count(joint, &m.roads) != 0).then_some(id)

@@ -701,6 +701,9 @@ impl MapPatch {
         map.tram_road_count = map.tram_road_count + counts(to) - counts(from);
         apply_hop(&mut map.roads, staged.roads, &self.roads, to);
         apply_hop(&mut map.lanes, staged.lanes, &self.lanes, to);
+        for &id in self.lanes.0.keys() {
+            map.sync_tram_lane(id);
+        }
         apply_hop(
             &mut map.intersections,
             staged.junctions,

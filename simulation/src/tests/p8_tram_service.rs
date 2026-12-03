@@ -22,7 +22,11 @@ fn street() -> (Simulation, LaneID, LaneID) {
             .collect();
         (lanes[0], lanes[1])
     };
-    sim.map_mut().lanes[tram].kind = LaneKind::Tram;
+    {
+        let mut map = sim.map_mut();
+        map.lanes[tram].kind = LaneKind::Tram;
+        map.sync_tram_lane(tram);
+    }
     (sim, driving, tram)
 }
 
@@ -53,7 +57,11 @@ fn p8_tram_service_resolves_each_lane_and_clears_removed_stops() {
     assert!(sim.read::<TramTransit>().stops.is_empty());
 
     let tram_stop = stop(&mut sim, tram, 100., true).unwrap();
-    sim.map_mut().lanes[tram].kind = LaneKind::Driving;
+    {
+        let mut map = sim.map_mut();
+        map.lanes[tram].kind = LaneKind::Driving;
+        map.sync_tram_lane(tram);
+    }
     on_topology_changed(&mut sim);
     assert!(!sim.read::<Transit>().stops.contains_key(tram_stop));
     assert!(sim.read::<TramTransit>().stops.is_empty());
@@ -615,8 +623,15 @@ fn p8_tram_fix_line_work_is_independent_of_unrelated_lanes() {
         ],
     };
     let allowance = crate::map::MAX_WATER_BATCH_WORK;
+    let track_lanes = sim
+        .map()
+        .lanes()
+        .values()
+        .filter(|lane| lane.kind.is_tram())
+        .count();
     let mut remaining = allowance;
     prepare_with_work(&sim, &command, &mut remaining).unwrap();
+    let cold_visits = sim.map().tram_routes().unwrap().lane_visits;
     {
         let mut map = sim.map_mut();
         let pattern = LanePatternBuilder::new().build();
@@ -631,6 +646,8 @@ fn p8_tram_fix_line_work_is_independent_of_unrelated_lanes() {
     let mut exact = allowance - remaining;
     prepare_with_work(&sim, &command, &mut exact).unwrap();
     assert_eq!(exact, 0);
+    assert_eq!(sim.map().tram_routes().unwrap().lane_visits, cold_visits);
+    assert_eq!(cold_visits, track_lanes);
 }
 
 #[test]

@@ -128,8 +128,17 @@ impl SweepIndex {
     }
 
     pub(crate) fn along(&self, from: Vec3, to: Vec3, radius: f32) -> impl Iterator<Item = &TramSweep> {
+        self.query_along::<false>(from, to, radius)
+    }
+
+    fn query_along<const MEASURE: bool>(
+        &self,
+        from: Vec3,
+        to: Vec3,
+        radius: f32,
+    ) -> impl Iterator<Item = &TramSweep> {
         let extent = Vec2::splat(radius);
-        self.in_bounds(from.xy().min(to.xy()) - extent, from.xy().max(to.xy()) + extent)
+        self.in_bounds::<MEASURE>(from.xy().min(to.xy()) - extent, from.xy().max(to.xy()) + extent)
     }
 
     pub(crate) fn body_step(&self, from: Vec3, to: Vec3, body: Footprint) -> impl Iterator<Item = &TramSweep> {
@@ -137,10 +146,10 @@ impl SweepIndex {
             Footprint::Disc(_) => 0.0,
             Footprint::Sections(_) => from.distance(to) * 0.5,
         };
-        self.along(from, to, body.bound() + padding)
+        self.query_along::<true>(from, to, body.bound() + padding)
     }
 
-    fn in_bounds(&self, min: Vec2, max: Vec2) -> impl Iterator<Item = &TramSweep> {
+    fn in_bounds<const MEASURE: bool>(&self, min: Vec2, max: Vec2) -> impl Iterator<Item = &TramSweep> {
         let mut candidates = self.unavailable.clone();
         let ((left, bottom), (right, top)) = (Self::cell(min), Self::cell(max));
         let width = i64::from(right) - i64::from(left) + 1;
@@ -160,6 +169,11 @@ impl SweepIndex {
         }
         candidates.into_iter().filter_map(move |id| {
             let item @ (_, _, sweep) = &self.entries[&id];
+            // A candidate still costs a probe when its bounds miss the movement.
+            #[cfg(feature = "junction-work")]
+            if MEASURE && super::junction_work::watches(sweep.turn.map(|turn| turn.parent)) {
+                super::junction_work::record(|work| work.grant_probes += 1);
+            }
             (sweep.poses.is_empty() || !sweep.disjoint(min, max)).then_some(item)
         })
     }
@@ -196,7 +210,7 @@ impl TramGrants {
         };
         let bounds = movement.points.bbox().flatten().expand(VehicleKind::Car.width() * 0.5);
         self.blocks_entry(map, owner, turn, None)
-            || self.sweeps(map).in_bounds(bounds.ll, bounds.ur)
+            || self.sweeps(map).in_bounds::<false>(bounds.ll, bounds.ur)
                 .any(|(id, _, sweep)| Some(*id) != owner && sweep.meets_turn(map, turn))
     }
 
@@ -390,7 +404,7 @@ impl TramGrants {
         let sweeps = self.sweeps(map);
         sweeps.entries.values().all(|(owner, _, sweep)| {
             !sweep.poses.is_empty()
-                && sweeps.in_bounds(sweep.min, sweep.max)
+                && sweeps.in_bounds::<false>(sweep.min, sweep.max)
                     .filter(|(other, _, _)| other > owner)
                     .all(|(_, _, other)| !tram_movements_conflict(sweep, other))
         })
@@ -845,7 +859,7 @@ pub(crate) fn tram_grant_update(world: &mut World, resources: &mut Resources) {
                 continue;
             };
             if fire.conflicts_with_tram_sweep(&sweep)
-                || grants.sweep_cache.in_bounds(sweep.min, sweep.max)
+                || grants.sweep_cache.in_bounds::<false>(sweep.min, sweep.max)
                     .any(|(_, _, other)| {
                         #[cfg(feature = "junction-work")]
                         if measure {
@@ -1697,6 +1711,28 @@ mod tests {
         }
         assert_eq!(dispersed.near(center, 1.0).count(), 1);
         assert_eq!(clustered.near(center, 1.0).count(), CLAIMS);
+
+        #[cfg(feature = "junction-work")]
+        {
+            use crate::transportation::junction_work;
+
+            let id = VehicleID::from(KeyData::from_ffi((1 << 32) | (CLAIMS as u64 + 1)));
+            let mut disjoint = Sweep::new(&map, turn, 22.0).unwrap();
+            let center_xy = center.xy();
+            let point = [center_xy + Vec2::X * 4.0, center_xy - Vec2::X * 4.0]
+                .into_iter()
+                .find(|&point| SweepIndex::cell(point) == SweepIndex::cell(center_xy))
+                .unwrap();
+            disjoint.min = point;
+            disjoint.max = point;
+            dispersed.insert(id, ClaimState::Active, disjoint);
+
+            junction_work::begin(&[turn.parent]);
+            let matches = dispersed.body_step(center, center, Footprint::Disc(1.0)).count();
+            let work = junction_work::finish().unwrap();
+            assert_eq!(matches, 1);
+            assert_eq!(work.grant_probes, 2);
+        }
     }
 
     #[test]

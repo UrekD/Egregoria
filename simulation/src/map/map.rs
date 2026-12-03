@@ -246,6 +246,7 @@ pub struct Map {
     // Derived from lanes and turns. Map deserialization starts with an empty cache.
     pub(super) driving_reachability: OnceLock<DrivingReachability>,
     pub(super) tram_road_count: usize,
+    pub(super) tram_lanes: BTreeSet<LaneID>,
     pub(super) tram_routes: OnceLock<super::tram_routes::TramRoutes>,
     pub(super) walking_routes: OnceLock<WalkingRoutes>,
     // Imported networks reserve usable lane length when rebuilding junction geometry.
@@ -374,6 +375,7 @@ impl Map {
             lots_by_road: self.lots_by_road.clone(),
             roads: self.roads.clone(),
             tram_road_count: self.tram_road_count,
+            tram_lanes: self.tram_lanes.clone(),
             lanes: self.lanes.clone(),
             intersections: self.intersections.clone(),
             buildings: self.buildings.clone(),
@@ -444,6 +446,7 @@ impl Map {
             lane_scoring: None,
             driving_reachability: OnceLock::new(),
             tram_road_count: 0,
+            tram_lanes: BTreeSet::new(),
             tram_routes: OnceLock::new(),
             walking_routes: OnceLock::new(),
             import_lane_reserve: false,
@@ -2290,6 +2293,14 @@ impl Map {
         }).count();
     }
 
+    pub(super) fn rebuild_tram_lanes(&mut self) {
+        self.tram_lanes = self
+            .lanes
+            .iter()
+            .filter_map(|(id, lane)| lane.kind.is_tram().then_some(id))
+            .collect();
+    }
+
     fn tram_edit_needs_projection(&self, endpoints: [ProjectKind; 2], pattern: &LanePattern) -> bool {
         self.has_tram_tracks() && (pattern.lanes().any(|(k, _, _)| k.is_rail())
             || endpoints.into_iter().any(|endpoint| match endpoint {
@@ -3784,6 +3795,33 @@ impl Map {
 
     // Private mutating
 
+    pub(super) fn insert_lane(&mut self, mut lane: Lane) -> LaneID {
+        let is_tram = lane.kind.is_tram();
+        let id = self.lanes.insert_with_key(|id| {
+            lane.id = id;
+            lane
+        });
+        if is_tram {
+            self.tram_lanes.insert(id);
+        }
+        id
+    }
+
+    pub(super) fn remove_lane(&mut self, id: LaneID) {
+        if self.lanes.remove(id).is_some_and(|lane| lane.kind.is_tram()) {
+            self.tram_lanes.remove(&id);
+        }
+    }
+
+    // History applies lane records in bulk and may replace the kind at an existing ID.
+    pub(crate) fn sync_tram_lane(&mut self, id: LaneID) {
+        if self.lanes.get(id).is_some_and(|lane| lane.kind.is_tram()) {
+            self.tram_lanes.insert(id);
+        } else {
+            self.tram_lanes.remove(&id);
+        }
+    }
+
     pub(crate) fn directed_route_revision(&self) -> (u64, u64) {
         (
             self.walking_topology_generation,
@@ -3881,7 +3919,7 @@ impl Map {
             if self.lanes[lane].kind == LaneKind::Parking {
                 self.parking.remove_spots(lane);
             }
-            self.lanes.remove(lane);
+            self.remove_lane(lane);
         }
         let mut keys = Vec::with_capacity(lanes.len());
         for (direction, placement) in lanes {
@@ -3897,13 +3935,9 @@ impl Map {
                     lane.speed_limit = speed;
                     (id, kind)
                 }
-                CurbLane::Add(mut lane) => {
+                CurbLane::Add(lane) => {
                     let kind = lane.kind;
-                    let id = self.lanes.insert_with_key(|id| {
-                        lane.id = id;
-                        lane
-                    });
-                    (id, kind)
+                    (self.insert_lane(lane), kind)
                 }
             };
             keys.push((lane, kind, direction));
@@ -4173,7 +4207,7 @@ impl Map {
         self.electricity.remove_object(road_id);
 
         for (id, _) in road.lanes_iter() {
-            self.lanes.remove(id);
+            self.remove_lane(id);
         }
 
         if let Some(i) = self.intersections.get_mut(road.src) {
@@ -4617,8 +4651,11 @@ impl Map {
         );
         self.roads.record_inserted(rid);
         self.tram_road_count += usize::from(pattern.has_tram());
-        for (id, _) in self.roads[rid].lanes_iter() {
+        for (id, kind) in self.roads[rid].lanes_iter() {
             self.lanes.record_inserted(id);
+            if kind.is_tram() {
+                self.tram_lanes.insert(id);
+            }
         }
         self.lane_topology_changed();
 
