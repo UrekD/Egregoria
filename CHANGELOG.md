@@ -26,7 +26,8 @@ Changes since v0.14.2.
 - Long roads on wet maps and batches of junction policies are no longer refused for the work of checking them; a merge of two straight roads that the work does not cover is left unmade.
 - Surface lots of up to 64 blocks can be placed: the work allowed for placing one grows with its blocks.
 - Fire trucks whose route is cut by an edit hold where they stand, a company truck an edit left beside the road is replaced at its depot, and a car left beside the road is unparked before its owner drives it to a property.
-- Rail spurs can cross their junction's other rail arms. Coincident track is refused.
+- Footpaths can cross busy roads and connect to their sidewalks while traffic reroutes through the split. The hover preview resolves larger crossings before clicking, and a raised snap marker identifies junctions, road ends and existing path connections.
+- Rail spurs can cross their junction's other rail arms. Crossings shallower than 30° and coincident track are refused. Straight links at the 30° boundary use the drawn alignment to measure the angle.
 - Visiting freight trucks try the warehouse-side curb first. This avoids driving around the block and walking back from a bay across the road when there is room on the warehouse side. In the repaired corridor fixture, the directed p95 freight delays are 1,152 ticks east to west and 1,430 ticks west to east.
 
 ## v0.14.2

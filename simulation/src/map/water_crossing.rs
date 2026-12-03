@@ -524,11 +524,15 @@ impl Map {
     pub(crate) fn check_rail_overlap(
         &self,
         profile: &PolyLine3,
+        straight: bool,
         width: f32,
         ends: [ProjectKind; 2],
         remaining: &mut usize,
     ) -> Result<(), ConnectionError> {
         let half_width = width * 0.5;
+        // A straight profile retains its authored endpoints through height sampling
+        // and water lifting. Use their chord for every interval along the link.
+        let chord = straight.then(|| profile.last().xy() - profile.first().xy());
         spend_water_work(remaining, profile.len())?;
         let length: f32 = profile.segments().map(|span| span.vec().xy().mag()).sum();
         let directions = [profile.first_dir(), profile.last_dir().map(|dir| -dir)]
@@ -541,8 +545,7 @@ impl Map {
             if span_length == 0.0 {
                 continue;
             }
-            let direction = span.vec().xy() / span_length;
-            let direction_roundoff = track_heading_roundoff(span, span_length);
+            let direction = chord.unwrap_or_else(|| span.vec().xy());
             let bounds = AABB::new_ll_ur(
                 span.src.xy().min(span.dst.xy()),
                 span.src.xy().max(span.dst.xy()),
@@ -563,13 +566,8 @@ impl Map {
                         rail_junction_trim(road, ends[i], directions[i], clearance, length)
                     });
                     intervals.extend(road.points().segments().filter_map(|other| {
-                        let (lo, hi, shallow) = track_overlap_interval(
-                            span,
-                            other,
-                            clearance,
-                            direction,
-                            direction_roundoff,
-                        )?;
+                        let (lo, hi, shallow) =
+                            track_overlap_interval(span, other, clearance, direction)?;
                         let start = (station + lo * span_length).max(trim_start);
                         let end = (station + hi * span_length).min(length - trim_end);
                         (start < end).then_some(TrackOverlapInterval {
@@ -726,7 +724,6 @@ fn track_overlap_interval(
     b: geom::Segment3,
     clearance: f32,
     direction: Vec2,
-    direction_roundoff: f32,
 ) -> Option<(f32, f32, bool)> {
     let delta = b.vec();
     let length = delta.xy().mag();
@@ -768,21 +765,15 @@ fn track_overlap_interval(
     {
         return None;
     }
-    // The absolute sine gives the acute angle. Include roundoff from both
-    // sampled headings and the cross product. The cap is below sin(30°) - sin(29.99°).
-    let sine_roundoff =
-        (direction_roundoff + track_heading_roundoff(b, length) + 8.0 * f32::EPSILON).min(0.00015);
-    let shallow = axis.perp_dot(direction).abs() < 0.5 - sine_roundoff;
+    // Compare the squared sine to sin²(30°) without normalizing either heading.
+    // Two f32 epsilons in sine cover rounded endpoints of a nominal 30° link
+    // with an angle margin below 0.000016°.
+    const MIN_SINE: f64 = 0.5 - 2.0 * f32::EPSILON as f64;
+    let (ax, ay) = (f64::from(direction.x), f64::from(direction.y));
+    let (bx, by) = (f64::from(delta.x), f64::from(delta.y));
+    let cross = ax * by - ay * bx;
+    let shallow = cross * cross < MIN_SINE * MIN_SINE * (ax * ax + ay * ay) * (bx * bx + by * by);
     Some((lo, hi, shallow))
-}
-
-fn track_heading_roundoff(span: geom::Segment3, length: f32) -> f32 {
-    // Allow one relative epsilon per endpoint coordinate for interpolation and
-    // storage. The sum bounds the position error in the difference vector.
-    // Position error divided by span length estimates the sine of heading error.
-    let x = span.src.x.abs().max(span.dst.x.abs());
-    let y = span.src.y.abs().max(span.dst.y.abs());
-    2.0 * f32::EPSILON * (x + y) / length
 }
 
 fn is_track(road: &Road, remaining: &mut usize) -> Result<bool, ConnectionError> {
@@ -1064,7 +1055,7 @@ pub(crate) fn prepare_topology(
     }
     if check_clearance {
         if pattern.lanes().all(|(kind, _, _)| kind.is_rail()) {
-            map.check_rail_overlap(&profile, pattern.width(), ends, work.remaining)?;
+            map.check_rail_overlap(&profile, elbow.is_none(), pattern.width(), ends, work.remaining)?;
         } else {
             map.check_unattached_road_clearance(&profile, pattern.width(), ends, work.remaining)?;
         }

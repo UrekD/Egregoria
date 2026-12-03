@@ -2629,12 +2629,20 @@ fn rail_deck_fixture() -> (Simulation, LanePattern) {
 }
 
 fn rail_deck_fixture_to(x: f32) -> (Simulation, LanePattern) {
+    rail_deck_fixture_at(2, ground(100., 100.), ground(x, 100.))
+}
+
+fn rail_deck_fixture_at(
+    chunks: u16,
+    from: MapProject,
+    to: MapProject,
+) -> (Simulation, LanePattern) {
     super::init_test_simulation();
-    let mut sim = Simulation::new_authored_flat(2, 6042).unwrap();
+    let mut sim = Simulation::new_authored_flat(chunks, 6042).unwrap();
     let rail = crate::map::LanePatternBuilder::new().rail(true).build();
     sim.apply_commands([&WorldCommand::MapMakeConnection {
-        from: ground(100., 100.),
-        to: ground(x, 100.),
+        from,
+        to,
         inter: None,
         pat: rail.clone(),
     }]);
@@ -2958,17 +2966,51 @@ fn int015h_rail_deck_crossings_share_one_continuous_allowance() {
 
 #[test]
 fn int015h_rail_crossing_boundary_with_a_short_final_span() {
+    check_rail_crossing_boundary(
+        2,
+        [ground(100., 100.), ground(300., 100.)],
+        ground(140., 55.),
+        ground(229., 106.38418),
+        ground(229., 106.17727),
+    );
+}
+
+#[test]
+fn int015h_rail_crossing_boundary_at_4180() {
+    check_rail_crossing_boundary(
+        16,
+        [ground(4180., 4180.), ground(4380., 4180.)],
+        ground(4220., 4135.),
+        ground(4302.293, 4182.512),
+        ground(4302.293, 4182.345),
+    );
+}
+
+#[test]
+fn int015h_rail_crossing_boundary_at_4196() {
+    check_rail_crossing_boundary(
+        10,
+        [ground(4196., 4196.), ground(4396., 4196.)],
+        ground(4236., 4151.),
+        ground(4324.339, 4202.003),
+        ground(4324.339, 4201.7974),
+    );
+}
+
+fn check_rail_crossing_boundary(
+    chunks: u16,
+    [deck_from, deck_to]: [MapProject; 2],
+    from: MapProject,
+    at_boundary: MapProject,
+    below_boundary: MapProject,
+) {
     use crate::map::ConnectionError;
 
     let overlap = Rejection::WaterConnection(ConnectionError::RoadOverlap);
-    let from = ground(140., 55.);
     let mut results = Vec::new();
-    for (angle, to) in [
-        (30., ground(229., 106.38418)),
-        (29.9, ground(229., 106.17727)),
-    ] {
+    for (crosses, to) in [(true, at_boundary), (false, below_boundary)] {
         for batch in [false, true] {
-            let (mut sim, rail) = rail_deck_fixture();
+            let (mut sim, rail) = rail_deck_fixture_at(chunks, deck_from, deck_to);
             let before = sim.hashes();
             let single = WorldCommand::MapMakeConnection {
                 from,
@@ -2985,7 +3027,7 @@ fn int015h_rail_crossing_boundary_with_a_short_final_span() {
             sim.apply_commands([&command]);
             let outcomes = sim.read::<CommandOutcomes>();
             results.push((
-                angle,
+                crosses,
                 batch,
                 preview,
                 outcomes.rejections_for(0).to_vec(),
@@ -2994,8 +3036,8 @@ fn int015h_rail_crossing_boundary_with_a_short_final_span() {
             ));
         }
     }
-    for (angle, batch, preview, rejections, accepted, unchanged) in &results {
-        if *angle == 30. {
+    for (crosses, batch, preview, rejections, accepted, unchanged) in &results {
+        if *crosses {
             assert!(
                 preview.is_ok() && rejections.is_empty() && accepted == &[0] && !unchanged,
                 "{results:?}"

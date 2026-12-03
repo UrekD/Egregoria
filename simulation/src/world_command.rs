@@ -4237,6 +4237,7 @@ impl WorldCommand {
                                 .expect("batch rail placement stages topology");
                             map.check_rail_overlap(
                                 &edit.profile,
+                                interpoint.is_none(),
                                 pat.width(),
                                 [fromproj.kind, toproj.kind],
                                 &mut work.remaining,
