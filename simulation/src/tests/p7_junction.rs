@@ -5947,6 +5947,169 @@ fn p11_mini_movement_progresses_past_a_crowded_remote_cell() {
 }
 
 #[test]
+fn p11_mini_movement_charges_receiving_checks_in_crowded_ticks() {
+    use crate::transportation::junction_admission::{entry_boundary, JunctionFrame, MovingOwner};
+    use crate::transportation::{DrivewayTraffic, TransportState, TransportationGroup};
+    use crate::VehicleID;
+    use slotmapd::Key;
+    use std::task::Poll;
+
+    let mut ctx = TestCtx::new();
+    let junction = crate::tests::p11_mini_movement::mini(&ctx);
+    let turns = {
+        let map = ctx.g.map();
+        let joint = map.get(junction).unwrap();
+        [joint.roads[0], joint.roads[2]].map(|road| {
+            let incoming = map
+                .get(road)
+                .unwrap()
+                .incoming_lanes_to(junction)
+                .iter()
+                .find(|(_, kind)| *kind == LaneKind::Driving)
+                .unwrap()
+                .0;
+            joint.turns()
+                .filter(|turn| turn.kind == TurnKind::Driving && turn.id.src == incoming)
+                .min_by_key(|turn| ordered_float::OrderedFloat(turn.points.length()))
+                .unwrap()
+                .id
+        })
+    };
+    let speed = 2.0;
+    let half_extent = VehicleKind::Car.width() * 0.5;
+    let cars = turns.map(|turn| {
+        let id = staged_vehicle(&mut ctx.g, VehicleKind::Car, turn.src, turn.dst, 8.0);
+        let (pos, heading) = {
+            let map = ctx.g.map();
+            let lane = map.get(turn.src).unwrap();
+            lane.points.point_dir_along(lane.points.length() - half_extent - 0.02)
+        };
+        let actor = &mut ctx.g.world.vehicles[id];
+        actor.trans = Transform::new_dir(pos, heading);
+        actor.speed.0 = speed;
+        id
+    });
+    let prepare = |sim: &mut Simulation, tick| {
+        let (world, resources) = sim.world_res();
+        crate::transportation::transport_grid_synchronize(world, resources);
+        JunctionFrame::prepare(
+            world,
+            &resources.read::<Map>(),
+            &resources.read::<TransportGrid>(),
+            &mut resources.write::<JunctionAdmission>(),
+            tick,
+            &resources.read::<DrivewayTraffic>(),
+            &|_| false,
+        )
+    };
+    let mut frame = prepare(&mut ctx.g, 1);
+    {
+        let map = ctx.g.map();
+        let mut admission = ctx.g.write::<JunctionAdmission>();
+        for id in cars {
+            let actor = &ctx.g.world.vehicles[id];
+            let boundary =
+                entry_boundary(&map, &actor.it, actor.trans.pos, speed * DELTA, half_extent).unwrap();
+            frame
+                .try_enter(&map, &mut admission, EntryOwner::Vehicle(id), &boundary, true)
+                .unwrap();
+        }
+    }
+
+    let actor = &ctx.g.world.vehicles[cars[0]];
+    let from = actor.trans.pos;
+    let to = from + actor.trans.dir * (speed * DELTA);
+    let traversal = actor.it.get_travers().copied();
+    let crowd = {
+        let map = ctx.g.map();
+        let turn = map.get(junction).unwrap().raw_turn(turns[0]).unwrap();
+        let side = actor.trans.dir.xy().perpendicular() * 6.0;
+        [from + side.z0(), from - side.z0()]
+            .into_iter()
+            .max_by_key(|&pos| ordered_float::OrderedFloat(turn.points.project_dist2(pos)))
+            .unwrap()
+    };
+    let count = 16_385_usize;
+    {
+        let mut grid = ctx.g.write::<TransportGrid>();
+        for _ in 0..count {
+            grid.insert(
+                crowd.xy(),
+                TransportState {
+                    height: crowd.z,
+                    radius: 0.3,
+                    group: TransportationGroup::Pedestrians,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
+    let mover = MovingOwner {
+        owner: EntryOwner::Vehicle(cars[0]),
+        half_extent,
+    };
+    let unclaimed = MovingOwner {
+        owner: EntryOwner::Vehicle(VehicleID::null()),
+        half_extent,
+    };
+    // Allow a discovery rotation at the fixture's minimum 128 visits per cell per tick,
+    // plus one tick to retain the proposed step.
+    for tick in 2..=2 + count.div_ceil(128) as u64 {
+        let frame = prepare(&mut ctx.g, tick);
+        let map = ctx.g.map();
+        let mut admission = ctx.g.write::<JunctionAdmission>();
+        assert_eq!(admission.junction_crossing_count(junction), 2);
+        let before = admission.mini_work();
+        assert_eq!(before.active, 1);
+        assert!(before.deferred > 0);
+        let step = |admission: &mut JunctionAdmission, mover| {
+            frame.mini_step_clear(&map, admission, mover, speed, traversal.as_ref(), from, to)
+        };
+        assert_eq!(
+            step(&mut admission, unclaimed),
+            Poll::Ready(true),
+        );
+        let after_lane = admission.mini_work();
+        assert!(
+            after_lane.segment_checks > before.segment_checks,
+            "unclaimed lane movement did not count its receiving comparisons",
+        );
+        let clear = step(&mut admission, mover);
+        let work = admission.mini_work();
+        assert!(
+            work.segment_checks > after_lane.segment_checks,
+            "claimed movement did not count its receiving comparisons",
+        );
+        assert!(
+            work.candidates + work.segment_checks <= 16_384,
+            "tick {tick}: {} candidate visits and {} segment checks",
+            work.candidates,
+            work.segment_checks,
+        );
+        if clear != Poll::Ready(true) {
+            continue;
+        }
+        // All remaining work in this tick is spent on repeated clear lane probes.
+        let lane_cost = after_lane.segment_checks - before.segment_checks;
+        let budget = 16_384;
+        for _ in 0..=budget / lane_cost {
+            let clear = step(&mut admission, unclaimed);
+            let work = admission.mini_work();
+            let total = work.candidates + work.segment_checks;
+            assert!(total <= budget, "tick {tick}: {total} work units");
+            if clear == Poll::Ready(false) {
+                assert_eq!(total, budget);
+                assert_eq!(step(&mut admission, mover), Poll::Ready(false));
+                return;
+            }
+        }
+        panic!("lane movement continued after exhausting the junction budget");
+    }
+    panic!("a clear movement step stalled with two active receiving claims");
+}
+
+#[test]
 fn p11_mini_movement_progresses_past_a_local_crowding() {
     use crate::map::MAX_WATER_BATCH_WORK;
     use crate::transportation::{TransportState, TransportationGroup};

@@ -315,7 +315,8 @@ impl TryFrom<BTreeMap<LineID, LineTimes>> for LineTimeBook {
                 book.next = Some(LineID::from(KeyData::from_ffi(*cursor)));
                 book.progress = Some(Bincode::decode(&bytes[..len]).map_err(|_| invalid)?);
                 match &data[words..] {
-                    // Round 2 wrote the frontier without its revision and work count.
+                    // Unreleased builds omitted these fields. The joint v0.16 save
+                    // identity bump retires those unsupported saves.
                     [] => {}
                     [work, transit, topology, policy] => {
                         book.progress_work = usize::try_from(*work).map_err(|_| invalid)?;

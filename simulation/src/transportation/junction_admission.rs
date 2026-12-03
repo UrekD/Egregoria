@@ -3184,7 +3184,7 @@ impl JunctionFrame {
                 }
                 let old_axis = self.mini.old_axes.get(&mover.owner).copied();
                 let (swept, radius) = mini_step_axes(mover, from, to, old_axis);
-                if !admission.receiving_clear(map, &swept, radius, Some(mover.owner)) {
+                if !admission.movement_receiving_clear(map, &swept, radius, mover.owner) {
                     return Poll::Ready(false);
                 }
                 let step = MiniStepProbe {
@@ -3236,10 +3236,20 @@ impl JunctionFrame {
                     <= 0.1
             }) {
                 let (swept, radius) = mini_step_axes(mover, from, to, None);
-                return Poll::Ready(admission.receiving_clear(map, &swept, radius, Some(mover.owner)));
+                return Poll::Ready(
+                    admission.movement_receiving_clear(map, &swept, radius, mover.owner),
+                );
             }
         }
-        Poll::Ready(admission.unreserved_placement_clear(map, from, to, mover.half_extent))
+        Poll::Ready(
+            mini_unreserved_step_clear(map, from, to, mover.half_extent)
+                && admission.movement_receiving_clear(
+                    map,
+                    &[Segment3::new(from, to)],
+                    mover.half_extent,
+                    mover.owner,
+                ),
+        )
     }
 }
 
@@ -3398,6 +3408,66 @@ pub(super) fn vehicle_step_axes(from: Transform, to: Transform, half: f32) -> [S
     ]
 }
 
+fn receiving_candidates(
+    map: &Map,
+    movement: &[Segment3],
+    half: f32,
+    work: &mut usize,
+) -> Result<BTreeSet<IntersectionID>, crate::map::ConnectionError> {
+    let bounds = movement
+        .iter()
+        .fold(movement[0].flatten().bbox(), |bounds, step| {
+            let step = step.flatten().bbox();
+            AABB::new_ll_ur(bounds.ll.min(step.ll), bounds.ur.max(step.ur))
+        })
+        .expand(half);
+    map.runtime_mini_candidates(bounds, work)
+}
+
+fn receiving_claims_clear<'a>(
+    map: &Map,
+    claims: impl Iterator<Item = &'a MiniClaim>,
+    movement: &[Segment3],
+    half: f32,
+    work: &mut usize,
+) -> bool {
+    let clearance2 = (half + VEHICLE_BODY_RADIUS).powi(2);
+    for claim in claims {
+        let Some([_, end]) = claim.receiving else {
+            continue;
+        };
+        let Some(lane) = map.get(claim.crossing.to_lane()) else {
+            return false;
+        };
+        let mut length = 0.0;
+        for segment in lane.points.segments() {
+            let distance = segment.vec().mag();
+            if distance == 0.0 {
+                if *work == 0 {
+                    return false;
+                }
+                *work -= 1;
+                continue;
+            }
+            let fraction = ((end - length) / distance).clamp(0.0, 1.0);
+            let storage = Segment3::new(segment.src, segment.src.lerp(segment.dst, fraction));
+            if sweep_conflicts(
+                movement.iter().copied(),
+                || std::iter::once(storage),
+                clearance2,
+                work,
+            ) {
+                return false;
+            }
+            length += distance;
+            if length >= end {
+                break;
+            }
+        }
+    }
+    true
+}
+
 impl JunctionAdmission {
     pub(crate) fn mini_wait(&self, owner: EntryOwner, tick: u64) -> Option<u64> {
         self.mini
@@ -3436,7 +3506,7 @@ impl JunctionAdmission {
         half: f32,
     ) -> bool {
         mini_unreserved_step_clear(map, from, to, half)
-            && self.receiving_clear(map, &[Segment3::new(from, to)], half, None)
+            && self.receiving_clear(map, &[Segment3::new(from, to)], half)
     }
 
     pub(crate) fn unreserved_vehicle_step_clear(
@@ -3453,12 +3523,12 @@ impl JunctionAdmission {
         movement
             .iter()
             .all(|step| mini_unreserved_step_clear(map, step.src, step.dst, VEHICLE_BODY_RADIUS))
-            && self.receiving_clear(map, &movement, VEHICLE_BODY_RADIUS, None)
+            && self.receiving_clear(map, &movement, VEHICLE_BODY_RADIUS)
     }
 
     pub(crate) fn pedestrian_release_clear(&self, map: &Map, position: Vec3) -> bool {
         mini_pedestrian_curb_clear(map, position)
-            && self.receiving_clear(map, &[Segment3::new(position, position)], 0.3, None)
+            && self.receiving_clear(map, &[Segment3::new(position, position)], 0.3)
     }
 
     pub(crate) fn mini_vehicle_speed_protected(&self, id: VehicleID) -> bool {
@@ -3468,64 +3538,51 @@ impl JunctionAdmission {
             .is_some_and(|claim| claim.phase != MiniPhase::Entry)
     }
 
-    fn receiving_clear(
-        &self,
-        map: &Map,
-        movement: &[Segment3],
-        half: f32,
-        owner: Option<EntryOwner>,
-    ) -> bool {
+    fn receiving_clear(&self, map: &Map, movement: &[Segment3], half: f32) -> bool {
         if self.mini.claims.is_empty() {
             return true;
         }
-        let bounds = movement
-            .iter()
-            .fold(movement[0].flatten().bbox(), |bounds, step| {
-                let step = step.flatten().bbox();
-                AABB::new_ll_ur(bounds.ll.min(step.ll), bounds.ur.max(step.ur))
-            })
-            .expand(half);
         let mut work = MAX_TURN_SEGMENT_PAIRS;
-        let Ok(joints) = map.runtime_mini_candidates(bounds, &mut work) else {
+        let Ok(joints) = receiving_candidates(map, movement, half, &mut work) else {
+            return false;
+        };
+        joints.into_iter().all(|joint| {
+            receiving_claims_clear(map, self.mini.claims_at(joint), movement, half, &mut work)
+        })
+    }
+
+    fn movement_receiving_clear(
+        &mut self,
+        map: &Map,
+        movement: &[Segment3],
+        half: f32,
+        owner: EntryOwner,
+    ) -> bool {
+        let mini = &mut self.mini;
+        if mini.claims.is_empty() {
+            return true;
+        }
+        // Bound the spatial lookup before charging geometry to each receiving junction.
+        let mut lookup_work = MAX_TURN_SEGMENT_PAIRS;
+        let Ok(joints) = receiving_candidates(map, movement, half, &mut lookup_work) else {
             return false;
         };
         for joint in joints {
-            for claim in self.mini.claims_at(joint) {
-                if Some(claim.owner) == owner {
-                    continue;
-                }
-                let Some([_, end]) = claim.receiving else {
-                    continue;
-                };
-                let Some(lane) = map.get(claim.crossing.to_lane()) else {
-                    return false;
-                };
-                let mut length = 0.0;
-                for segment in lane.points.segments() {
-                    let distance = segment.vec().mag();
-                    if distance == 0.0 {
-                        if work == 0 {
-                            return false;
-                        }
-                        work -= 1;
-                        continue;
-                    }
-                    let fraction = ((end - length) / distance).clamp(0.0, 1.0);
-                    let storage =
-                        Segment3::new(segment.src, segment.src.lerp(segment.dst, fraction));
-                    if sweep_conflicts(
-                        movement.iter().copied(),
-                        || std::iter::once(storage),
-                        (half + VEHICLE_BODY_RADIUS).powi(2),
-                        &mut work,
-                    ) {
-                        return false;
-                    }
-                    length += distance;
-                    if length >= end {
-                        break;
-                    }
-                }
+            let Some(owners) = mini.by_junction.get(&joint) else {
+                continue;
+            };
+            let Some(budget) = mini.budgets.get_mut(&joint) else {
+                return false;
+            };
+            let claims = owners
+                .iter()
+                .filter(|&&other| other != owner)
+                .map(|other| &mini.claims[other]);
+            let before = budget.left;
+            let clear = receiving_claims_clear(map, claims, movement, half, &mut budget.left);
+            mini.work.segment_checks += before - budget.left;
+            if !clear {
+                return false;
             }
         }
         true
