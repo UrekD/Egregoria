@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Debug, Formatter};
-use std::ops::Deref;
+use std::ops::{Bound, Deref};
 
 use flat_spatial::grid::GridHandle;
+use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 
 use egui_inspect::InspectVec2Rotation;
@@ -426,12 +427,15 @@ impl TransportGrid {
     pub(crate) fn mini_cell_changes(
         &self,
         cell: (i32, i32),
+        through: Bound<GridHandle>,
     ) -> impl Iterator<Item = GridHandle> + '_ {
-        [&self.mini_cells.previous, &self.mini_cells.current]
-            .into_iter()
-            .filter_map(move |changes| changes.get(&cell))
-            .flatten()
-            .copied()
+        let [previous, current] = [&self.mini_cells.previous, &self.mini_cells.current]
+            .map(|changes| {
+                changes.get(&cell).into_iter().flat_map(move |handles| {
+                    handles.range((Bound::Unbounded, through)).copied()
+                })
+            });
+        previous.merge(current).dedup()
     }
 
     pub(crate) fn record_decision_poses(&mut self, changed: &[(GridHandle, Vec2)]) {

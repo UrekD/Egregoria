@@ -1532,17 +1532,34 @@ impl Transit {
         Ok(true)
     }
 
-    pub(crate) fn restore_scoped_timing(&mut self, map: &Map) -> Result<(), &'static str> {
+    pub(crate) fn restore_scoped_timing(&mut self, map: &Map) {
+        let line = self.leg_times.progress.as_ref().map(|(line, _)| *line);
+        if let Err(reason) = self.try_restore_scoped_timing(map) {
+            log::warn!("Discarding unfinished bus timing for {line:?}: {reason}");
+            self.leg_times.progress = None;
+            self.leg_times.progress_revision = None;
+            self.leg_times.progress_work = 0;
+            self.leg_times.next = self.leg_times.keys().copied()
+                .find(|&line| self.has_unfinished_timing(map, line));
+        }
+    }
+
+    fn has_unfinished_timing(&self, map: &Map, line: LineID) -> bool {
+        !self.timing_ready(line)
+            && self.lines.get(line).is_some_and(|info| {
+                !info.stops.is_empty()
+                    && info.stops.iter().all(|&stop| self.berth(map, stop).is_some())
+            })
+    }
+
+    fn try_restore_scoped_timing(&mut self, map: &Map) -> Result<(), &'static str> {
         let invalid = "invalid saved bus timing work";
         let cursor = self.leg_times.next;
-        let skipped = self.leg_times.iter()
-            .take_while(|(id, _)| cursor.is_none_or(|cursor| **id < cursor));
-        for (&line, _) in skipped {
-            if !self.timing_ready(line) && self.lines.get(line).is_some_and(|info| {
-                !info.stops.is_empty() && info.stops.iter().all(|&stop| self.berth(map, stop).is_some())
-            }) {
-                return Err(invalid);
-            }
+        let skipped = self.leg_times.keys().copied()
+            .take_while(|&line| cursor.is_none_or(|cursor| line < cursor))
+            .any(|line| self.has_unfinished_timing(map, line));
+        if skipped {
+            return Err(invalid);
         }
         let Some((line, saved)) = self.leg_times.progress.take() else {
             return Ok(());
@@ -1950,6 +1967,39 @@ mod scoped_timing_tests {
         assert!(!refresh(&ctx.g));
         let mut pending: Simulation = Bincode::decode(&Bincode::encode(&ctx.g).unwrap()).unwrap();
         assert!(pending.read::<Transit>().directed_leg_times(line).is_none());
+        let check_restart = |saved: &[u8], clean: &[u8]| {
+            let mut reopened: Simulation =
+                Bincode::decode(saved).expect("city with invalid timing work loads");
+            let mut control: Simulation = Bincode::decode(clean).unwrap();
+            assert!(reopened.read::<Transit>().leg_times.progress.is_none());
+            assert!(reopened.read::<Transit>().directed_leg_times(line).is_none());
+            assert_eq!(
+                reopened.read::<Transit>().leg_times.next,
+                control.read::<Transit>().leg_times.next,
+            );
+            let start = reopened.get_tick();
+            for tick in start + 1..=start + 10_000 {
+                for sim in [&mut reopened, &mut control] {
+                    *sim.write::<crate::GameTime>() = crate::GameTime::new(Tick(tick));
+                }
+                let ready = refresh(&reopened);
+                assert_eq!(ready, refresh(&control));
+                dispatch(&mut reopened);
+                dispatch(&mut control);
+                if ready {
+                    let reopened = reopened.read::<Transit>();
+                    let control = control.read::<Transit>();
+                    let times = reopened.directed_leg_times(line).unwrap();
+                    assert_eq!(times.0[0], fresh);
+                    assert_eq!(Some(times), control.directed_leg_times(line));
+                    assert_eq!(reopened.runs.len(), 1);
+                    assert_eq!(control.runs.len(), 1);
+                    return;
+                }
+                assert!(reopened.read::<Transit>().runs.is_empty());
+            }
+            panic!("restarted timing never dispatched the line");
+        };
         for invalid in [
             ScopedLineTiming {
                 nominal: vec![1; stops.len()],
@@ -1967,18 +2017,17 @@ mod scoped_timing_tests {
                 ..Default::default()
             },
         ] {
-            let saved = {
+            let (saved, clean) = {
+                let progress = pending.write::<Transit>().leg_times.progress.take();
+                let clean = Bincode::encode(&pending).unwrap();
                 let mut transit = pending.write::<Transit>();
-                let progress = transit.leg_times.progress.replace((line, invalid));
+                transit.leg_times.progress = Some((line, invalid));
                 drop(transit);
                 let bytes = Bincode::encode(&pending).unwrap();
                 pending.write::<Transit>().leg_times.progress = progress;
-                bytes
+                (bytes, clean)
             };
-            assert!(
-                Bincode::decode::<Simulation>(&saved).is_err(),
-                "invalid saved bus timing work reopened"
-            );
+            check_restart(&saved, &clean);
         }
         let mut last_pending = Bincode::encode(&ctx.g).unwrap();
         let mut completed_legs = false;
@@ -2010,7 +2059,9 @@ mod scoped_timing_tests {
             let (_, progress) = transit.leg_times.progress.as_mut().unwrap();
             progress.nominal[0] = 1;
         }
-        assert!(Bincode::decode::<Simulation>(&Bincode::encode(&pending).unwrap()).is_err());
+        let saved = Bincode::encode(&pending).unwrap();
+        pending.write::<Transit>().leg_times.progress = None;
+        check_restart(&saved, &Bincode::encode(&pending).unwrap());
         pending = Bincode::decode(&last_pending).unwrap();
         *legacy.write::<crate::GameTime>() = crate::GameTime::new(Tick(dispatch_tick));
         assert!(refresh(&legacy), "reloading an older valid marker delayed publication");

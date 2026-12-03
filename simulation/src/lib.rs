@@ -2493,9 +2493,7 @@ impl SimulationDeser {
         sim.map_mut().migrated_roundabout_paths.clear();
         {
             let mut transit = sim.write::<transit::Transit>();
-            transit
-                .restore_scoped_timing(&sim.map())
-                .map_err(|reason| corrupt(reason.into()))?;
+            transit.restore_scoped_timing(&sim.map());
             transit.rebuild_berth_index();
         }
         let mut parking_work = sim

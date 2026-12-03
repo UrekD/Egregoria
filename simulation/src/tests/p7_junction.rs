@@ -5951,17 +5951,19 @@ fn p11_mini_movement_progresses_past_a_local_crowding() {
     use crate::map::MAX_WATER_BATCH_WORK;
     use crate::transportation::{TransportState, TransportationGroup};
 
-    // Allow a full discovery rotation and the slices for each clearance probe.
+    // Allow a full discovery rotation and the metered sweep and step slices.
     // The test mini's runtime rectangle spans at most four grid cells.
-    for (count, crowd_first, motion) in [
-        (500_usize, false, false),
-        (16_385, true, false),
-        (16_385, true, true),
+    for (count, crowd_first, motion, at_road_height) in [
+        (16_385_usize, true, true, true),
+        (500, false, false, false),
+        (16_385, true, false, false),
+        (16_385, true, true, false),
     ] {
-        let passes = count.div_ceil(512 / 4) + 32;
+        let discovery = count.div_ceil(512 / 4);
+        let passes = discovery + 32 + if at_road_height { discovery } else { 0 };
         let mut ctx = TestCtx::new();
         let junction = crate::tests::p11_mini_movement::mini(&ctx);
-        let (turn, crowd) = {
+        let (turn, crowd, height) = {
             let map = ctx.g.map();
             let joint = map.get(junction).unwrap();
             let turn = joint
@@ -5969,7 +5971,19 @@ fn p11_mini_movement_progresses_past_a_local_crowding() {
                 .filter(|turn| turn.kind == TurnKind::Driving)
                 .min_by_key(|turn| ordered_float::OrderedFloat(turn.points.length()))
                 .unwrap();
-            (turn.id, turn.points.first().xy())
+            let (entry, heading) = turn.points.point_dir_along(0.0);
+            if at_road_height {
+                assert!(turn.points.segments().count() >= 33);
+                let side = heading.xy().perpendicular() * 6.0;
+                let crowd = [entry + side.z0(), entry - side.z0()]
+                    .into_iter()
+                    .max_by_key(|&pos| ordered_float::OrderedFloat(turn.points.project_dist2(pos)))
+                    .unwrap();
+                assert!(turn.points.project_dist2(crowd) > 25.0);
+                (turn.id, crowd.xy(), crowd.z)
+            } else {
+                (turn.id, entry.xy(), 5.0)
+            }
         };
         let add_crowd = |sim: &Simulation| {
             let mut grid = sim.write::<TransportGrid>();
@@ -5977,7 +5991,7 @@ fn p11_mini_movement_progresses_past_a_local_crowding() {
                 grid.insert(
                     crowd,
                     TransportState {
-                        height: 5.0,
+                        height,
                         radius: 0.3,
                         group: TransportationGroup::Pedestrians,
                         ..Default::default()
@@ -6005,7 +6019,7 @@ fn p11_mini_movement_progresses_past_a_local_crowding() {
             ctx.g.write::<TransportGrid>().insert(
                 crowd,
                 TransportState {
-                    height: 5.0,
+                    height,
                     radius: 0.3,
                     group: TransportationGroup::Pedestrians,
                     ..Default::default()
@@ -6019,9 +6033,18 @@ fn p11_mini_movement_progresses_past_a_local_crowding() {
             }
             sim.world.vehicles[car].speed.0 = 2.0;
             update_at(sim, sim_tick + offset);
+            let admission = sim.read::<JunctionAdmission>();
+            let work = admission.mini_work();
+            assert!(work.active <= 1);
+            assert!(
+                work.candidates + work.segment_checks <= 16_384,
+                "{count} bodies, update {offset}: {} candidate visits and {} segment checks",
+                work.candidates,
+                work.segment_checks,
+            );
             (
                 sim.world.vehicles[car].trans.pos,
-                sim.read::<JunctionAdmission>().crossing_turn(turn),
+                admission.crossing_turn(turn),
             )
         };
         let reload = |sim: &Simulation| {
