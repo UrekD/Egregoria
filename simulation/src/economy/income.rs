@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::io::ErrorKind;
 
 use common::saveload::{WireDecode, WireError, WireReader};
-use prototypes::Density;
+use prototypes::{Density, Tick, TICKS_PER_HOUR};
 use serde::{Deserialize, Serialize};
 use slotmapd::Key;
 
@@ -10,10 +10,10 @@ use crate::economy::balance::{
     AFFORDABLE_BURDEN, EDU_WAGE_BONUS, PENSION_PERMILLE, RENT_BASE, RENT_PER_DENSITY,
     RENT_PER_LAND_VALUE, RENT_PER_LEVEL,
 };
-use crate::economy::jobtiers::{wage_index, JobTier};
-use crate::economy::{labor, MAX_TAX_RATE_PERMILLE};
+use crate::economy::jobtiers::{natural_tier, wage_index, JobTier, JobTiers};
+use crate::economy::{labor, Budget, MAX_TAX_RATE_PERMILLE};
 use crate::map::{BuildingID, Map};
-use crate::souls::demography::{slot_key, EduLevel, Life, MIN_SLOT_KEY_BYTES};
+use crate::souls::demography::{slot_key, Demography, EduLevel, Life, MIN_SLOT_KEY_BYTES};
 use crate::souls::residence::Residences;
 use crate::Simulation;
 
@@ -22,6 +22,8 @@ pub const MAX_BURDEN: u16 = 2000;
 const HISTOGRAM_BUCKETS: usize = 64;
 const WAGE_BUCKET_WIDTH: u16 = 50;
 const BURDEN_BUCKET_WIDTH: u16 = 32;
+const BURDEN_SPLIT_BUCKET: usize = (AFFORDABLE_BURDEN / BURDEN_BUCKET_WIDTH) as usize;
+const _: () = assert!((MAX_BURDEN / BURDEN_BUCKET_WIDTH) as usize + 1 < HISTOGRAM_BUCKETS);
 
 /// Rent in permille of the city median wage.
 pub fn rent_index(land_value: u8, level: u8, density: Density) -> u16 {
@@ -34,6 +36,33 @@ pub fn rent_index(land_value: u8, level: u8, density: Density) -> u16 {
 pub(crate) fn affordability_penalty(burden: u16) -> f32 {
     let excess = burden.min(MAX_BURDEN).saturating_sub(AFFORDABLE_BURDEN);
     f32::from(excess) / f32::from(MAX_BURDEN - AFFORDABLE_BURDEN)
+}
+
+/// Employed agents whose held job tier is below the natural tier of their education.
+pub fn underemployed_count(sim: &Simulation) -> usize {
+    let tiers = sim.read::<JobTiers>();
+    let demography = sim.read::<Demography>();
+    tiers
+        .assign
+        .iter()
+        .filter(|&(&resident, assignment)| {
+            demography.lives.get(&resident).is_some_and(|life| {
+                labor::is_workforce(Some(life))
+                    && assignment.tier < natural_tier(life.edu)
+                    && sim.get(resident).is_some_and(|human| human.work.is_some())
+            })
+        })
+        .count()
+}
+
+fn home_burden(occupied: bool, rent_idx: u16, income_idx: u32) -> Option<u16> {
+    match (occupied, income_idx) {
+        (false, _) => None,
+        (true, 0) => Some(MAX_BURDEN),
+        (true, _) => {
+            Some((u32::from(rent_idx) * 1000 / income_idx).min(u32::from(MAX_BURDEN)) as u16)
+        }
+    }
 }
 
 #[derive(Default)]
@@ -78,8 +107,10 @@ impl IncomePass {
     }
 
     pub(crate) fn finish(self, hour: u64) -> IncomeSnapshot {
-        let city_median_wage = histogram_median(&self.wages, WAGE_BUCKET_WIDTH)
-            .map_or_else(|| wage_index(JobTier::Basic), u32::from);
+        let city_median_wage = median_bucket(&self.wages).map_or_else(
+            || wage_index(JobTier::Basic),
+            |bucket| u32::from(bucket as u16 * WAGE_BUCKET_WIDTH + WAGE_BUCKET_WIDTH / 2),
+        );
         let mut burdens = [0; HISTOGRAM_BUCKETS];
         let by_building = self
             .homes
@@ -87,16 +118,9 @@ impl IncomePass {
             .map(|(building, rent_idx, home)| {
                 let income_idx = (home.raw_sum.saturating_mul(1000) / u64::from(city_median_wage))
                     .min(u64::from(u32::MAX)) as u32;
-                let burden = match (home.adults, income_idx) {
-                    (0, _) => None,
-                    (_, 0) => Some(MAX_BURDEN),
-                    _ => Some(
-                        (u32::from(rent_idx) * 1000 / income_idx).min(u32::from(MAX_BURDEN)) as u16,
-                    ),
-                };
+                let burden = home_burden(home.adults != 0, rent_idx, income_idx);
                 if let Some(burden) = burden {
-                    let bucket = histogram_bucket(u32::from(burden), BURDEN_BUCKET_WIDTH);
-                    burdens[bucket] += home.adults;
+                    burdens[burden_bucket(burden)] += home.adults;
                 }
                 (
                     building,
@@ -113,8 +137,7 @@ impl IncomePass {
         IncomeSnapshot {
             published_hour: Some(hour),
             city_median_wage,
-            median_burden: histogram_median(&burdens, BURDEN_BUCKET_WIDTH)
-                .map(|burden| burden.min(MAX_BURDEN)),
+            median_burden: median_bucket(&burdens).map(burden_bucket_midpoint),
             by_building,
         }
     }
@@ -124,11 +147,29 @@ fn histogram_bucket(value: u32, width: u16) -> usize {
     ((value / u32::from(width)) as usize).min(HISTOGRAM_BUCKETS - 1)
 }
 
-fn histogram_median(histogram: &[u64; HISTOGRAM_BUCKETS], width: u16) -> Option<u16> {
+fn burden_bucket(burden: u16) -> usize {
+    // Split the bucket that contains the affordability cutoff. Both demand and
+    // goals must classify the midpoint on the same side as the actual median.
+    usize::from(burden / BURDEN_BUCKET_WIDTH) + usize::from(burden > AFFORDABLE_BURDEN)
+}
+
+fn burden_bucket_midpoint(bucket: usize) -> u16 {
+    let above_cutoff = bucket > BURDEN_SPLIT_BUCKET;
+    let start = (bucket - usize::from(above_cutoff)) as u16 * BURDEN_BUCKET_WIDTH;
+    let end = start + BURDEN_BUCKET_WIDTH - 1;
+    let (start, end) = if above_cutoff {
+        (start.max(AFFORDABLE_BURDEN + 1), end)
+    } else {
+        (start, end.min(AFFORDABLE_BURDEN))
+    };
+    (start + (end - start).div_ceil(2)).min(MAX_BURDEN)
+}
+
+fn median_bucket(histogram: &[u64; HISTOGRAM_BUCKETS]) -> Option<usize> {
     let mut rank = histogram.iter().sum::<u64>().checked_sub(1)? / 2;
     for (bucket, &count) in histogram.iter().enumerate() {
         if rank < count {
-            return Some(bucket as u16 * width + width / 2);
+            return Some(bucket);
         }
         rank -= count;
     }
@@ -199,13 +240,9 @@ impl WireDecode for IncomeSnapshot {
 
 impl HomeEconomics {
     fn valid_burden(&self) -> bool {
-        if self.adults == 0 {
-            self.income_idx == 0 && self.burden.is_none()
-        } else {
-            self.burden.is_some_and(|burden| {
-                burden <= MAX_BURDEN && (self.income_idx > 0 || burden == MAX_BURDEN)
-            })
-        }
+        let occupied = self.adults != 0;
+        (occupied || self.income_idx == 0)
+            && self.burden == home_burden(occupied, self.rent_idx, self.income_idx)
     }
 }
 
@@ -225,13 +262,24 @@ impl IncomeSnapshot {
         Ok(())
     }
 
-    pub(crate) fn validate(&self, sim: &Simulation, map: &Map, hour: u64) -> Result<(), String> {
+    fn validate_publication_hour(&self, hour: u64) -> Result<(), &'static str> {
         if self
             .published_hour
             .is_some_and(|published| published > hour)
         {
-            return Err("invalid income publication time".into());
+            return Err("invalid income publication time");
         }
+        Ok(())
+    }
+
+    pub(crate) fn restore_staged(&self, sim: &Simulation) -> std::io::Result<()> {
+        let hour = sim.read::<Budget>().elapsed_ticks(Tick(sim.get_tick())) / TICKS_PER_HOUR;
+        self.validate_publication_hour(hour)
+            .map_err(|reason| WireError::new(ErrorKind::InvalidData, reason))
+    }
+
+    pub(crate) fn validate(&self, sim: &Simulation, map: &Map, hour: u64) -> Result<(), String> {
+        self.validate_publication_hour(hour)?;
         let residences = sim.read::<Residences>();
         for (&building, home) in &self.by_building {
             if !map
@@ -298,12 +346,12 @@ mod tests {
     use super::*;
     use crate::economy::balance::{DEMAND_EMA_ALPHA, DEMAND_OFFSET_TICKS};
     use crate::economy::demand::{demand_update, ZoneDemand};
-    use crate::economy::jobtiers::{migrate_filled_jobs, rebuild_after_load, JobTier, JobTiers};
-    use crate::economy::{budget_update, Budget, BudgetCategory, Government};
+    use crate::economy::jobtiers::migrate_filled_jobs;
+    use crate::economy::{budget_update, BudgetCategory, Government};
     use crate::map::districts::{DistrictID, DistrictMeter, Districts, Policy, DISTRICT_CELL_M};
     use crate::map::ZoneKind;
     use crate::map_dynamic::{accounting_site, env_update, EnvGrid};
-    use crate::souls::demography::{Demography, EduLevel, Life, RETIRED};
+    use crate::souls::demography::RETIRED;
     use crate::souls::desire::{Work, WorkKind};
     use crate::souls::happiness::{happiness_update, Happiness, UPDATE_OFFSET};
     use crate::souls::human::spawn_human;
@@ -313,7 +361,7 @@ mod tests {
     use crate::{Simulation, SnapshotRevision, INITIAL_TICK};
     use common::saveload::{Bincode, Encoder};
     use geom::{vec2, vec3, Vec2, OBB};
-    use prototypes::{Density, GameTime, TICKS_PER_HOUR};
+    use prototypes::GameTime;
 
     fn city() -> (TestCtx, BuildingID) {
         let ctx = TestCtx::new_fast();
@@ -341,11 +389,15 @@ mod tests {
     }
 
     fn reopen(sim: &Simulation) -> Simulation {
+        reopen_result(sim).unwrap()
+    }
+
+    fn reopen_result(sim: &Simulation) -> Result<Simulation, crate::SaveLoadError> {
         let bytes = sim
             .encode_slot(SnapshotRevision::new(1))
             .unwrap()
             .into_snapshot_bytes();
-        Simulation::load_compressed_snapshot(&bytes, usize::MAX).unwrap()
+        Simulation::load_compressed_snapshot(&bytes, usize::MAX)
     }
 
     fn life(edu: EduLevel, flags: u8) -> Life {
@@ -410,6 +462,10 @@ mod tests {
         migrate_filled_jobs(sim);
         // Keep one overqualified worker in a Basic slot.
         sim.write::<JobTiers>().assign.get_mut(&basic).unwrap().tier = JobTier::Basic;
+        // The pending hire is also overqualified for the held tier.
+        sim.write::<Demography>()
+            .lives
+            .insert(pending, life(EduLevel::Tertiary, 0));
         assert_eq!(
             sim.read::<JobTiers>().assign[&skilled].tier,
             JobTier::Skilled
@@ -431,6 +487,14 @@ mod tests {
         let bucket_center = |burden: u16| (burden / 32) * 32 + 16;
         assert!(home.burden.map(bucket_center) > other.burden.map(bucket_center));
         assert_eq!(snapshot.median_burden, home.burden.map(bucket_center));
+        assert_eq!(underemployed_count(sim), 1);
+
+        sim.write::<Demography>()
+            .lives
+            .get_mut(&basic)
+            .unwrap()
+            .flags |= RETIRED;
+        assert_eq!(underemployed_count(sim), 0);
     }
 
     #[test]
@@ -456,6 +520,31 @@ mod tests {
     }
 
     #[test]
+    fn p10_income_median_respects_affordability_cutoff() {
+        let (_, house) = city();
+        for rent in [350, 351] {
+            let mut pass = IncomePass::new();
+            pass.record_home(
+                house,
+                rent,
+                HomeIncome {
+                    raw_sum: u64::from(wage_index(JobTier::Basic)),
+                    adults: 1,
+                },
+            );
+            let snapshot = pass.finish(1);
+            assert_eq!(snapshot.by_building[&house].burden, Some(rent));
+            let median = snapshot.median_burden.unwrap();
+            assert_eq!(
+                median <= 350,
+                rent <= 350,
+                "rent and burden {rent} produced a median of {median}"
+            );
+            assert_eq!(affordability_penalty(median) == 0.0, rent <= 350);
+        }
+    }
+
+    #[test]
     fn p10_income_snapshot_none_until_first_hourly_pass() {
         let (mut ctx, house) = city();
         spawn_human(&mut ctx.g, house).unwrap();
@@ -477,10 +566,14 @@ mod tests {
     #[test]
     fn p10_income_checkpoint_between_hourly_publishes_continues_identically() {
         let (mut ctx, house) = city();
-        migrate_filled_jobs(&ctx.g);
-        let human = spawn_human(&mut ctx.g, house).unwrap();
         sample_demand(&mut ctx.g, 0);
         assert_eq!(ctx.g.read::<DemandP10>().affordability, 0.0);
+        migrate_filled_jobs(&ctx.g);
+        let human = spawn_human(&mut ctx.g, house).unwrap();
+        ctx.g
+            .write::<Demography>()
+            .lives
+            .insert(human, life(EduLevel::Secondary, 0));
         set_elapsed(
             &ctx.g,
             TICKS_PER_HOUR + EnvGrid::UPDATE_OFFSET - INITIAL_TICK,
@@ -489,26 +582,30 @@ mod tests {
         assert!(ctx.g.read::<EnvGrid>().land_value(house) >= 30);
         sample_hour(&mut ctx.g, 1);
         let first_score = ctx.g.read::<Happiness>().score(house).unwrap();
-        sample_demand(&mut ctx.g, 1);
-        let first_affordability = ctx.g.read::<DemandP10>().affordability;
 
         let mut resumed = reopen(&ctx.g);
         assert_eq!(resumed.hashes(), ctx.g.hashes());
         assert_eq!(resumed.read::<IncomeSnapshot>().published_hour, Some(1));
-        assert!(resumed.read::<DemandP10>().affordability < 0.0);
-        // P10-A rebuilds these derived job indexes before enabling the active schedule.
-        rebuild_after_load(&resumed);
 
-        for sim in [&mut ctx.g, &mut resumed] {
+        for (path, sim) in [("uninterrupted", &mut ctx.g), ("resumed", &mut resumed)] {
+            let mut schedule = Simulation::schedule();
+            set_elapsed(sim, TICKS_PER_HOUR + DEMAND_OFFSET_TICKS - 1 - INITIAL_TICK);
+            sim.tick(&mut schedule, []);
+            let first_affordability = {
+                let demand = sim.read::<DemandP10>();
+                assert!(demand.educated_unemployed > 0.0, "{path} tiered demand");
+                assert!(demand.affordability < 0.0);
+                demand.affordability
+            };
             sim.write::<Demography>()
                 .lives
                 .insert(human, life(EduLevel::None, RETIRED));
-            sample_hour(sim, 1);
             let current = sim.read::<IncomeSnapshot>();
             assert_eq!(current.published_hour, Some(1));
             assert_eq!(current.by_building[&house].income_idx, 0);
             drop(current);
-            sample_hour(sim, 2);
+            set_elapsed(sim, 2 * TICKS_PER_HOUR + UPDATE_OFFSET - 1 - INITIAL_TICK);
+            sim.tick(&mut schedule, []);
             assert!(sim.read::<Happiness>().score(house).unwrap() < first_score);
             assert_eq!(
                 sim.read::<IncomeSnapshot>().by_building[&house].income_idx,
@@ -516,8 +613,14 @@ mod tests {
             );
             let zone = ZoneKind::Residential;
             let previous = sim.read::<ZoneDemand>().values[&zone];
-            sample_demand(sim, 2);
-            let affordability = sim.read::<DemandP10>().affordability;
+            set_elapsed(
+                sim,
+                2 * TICKS_PER_HOUR + DEMAND_OFFSET_TICKS - 1 - INITIAL_TICK,
+            );
+            sim.tick(&mut schedule, []);
+            let published = sim.read::<DemandP10>();
+            assert_eq!(published.educated_unemployed, 0.0);
+            let affordability = published.affordability;
             assert!(affordability > first_affordability);
             let demand = sim.read::<ZoneDemand>();
             let drivers = demand.drivers(zone).unwrap();
@@ -561,8 +664,6 @@ mod tests {
             let (world, resources) = sim.world_res();
             budget_update(world, resources);
         }
-        assert_eq!(ctx.g.read::<IncomeSnapshot>().published_hour, None);
-        assert_eq!(staged.read::<IncomeSnapshot>().published_hour, Some(1));
         assert!(
             staged
                 .read::<Budget>()
@@ -577,6 +678,8 @@ mod tests {
             ctx.g.read::<Government>().money,
             staged.read::<Government>().money
         );
+        assert_eq!(ctx.g.read::<IncomeSnapshot>().published_hour, None);
+        assert_eq!(staged.read::<IncomeSnapshot>().published_hour, Some(1));
     }
 
     #[test]
@@ -669,11 +772,61 @@ mod tests {
         snapshot.median_burden = Some(MAX_BURDEN + 1);
         drop(snapshot);
         set_elapsed(&ctx.g, TICKS_PER_HOUR);
-        let bytes = ctx
-            .g
-            .encode_slot(SnapshotRevision::new(1))
+        assert!(reopen_result(&ctx.g).is_err());
+    }
+
+    #[test]
+    fn p10_income_future_publication_hour_refused_on_reopen() {
+        let (mut ctx, _) = city();
+        migrate_filled_jobs(&ctx.g);
+        sample_hour(&mut ctx.g, 1);
+
+        // Move calendar time forward without advancing the elapsed budget clock.
+        let previous = Tick(ctx.g.get_tick());
+        let next = Tick(previous.0 + 5 * TICKS_PER_HOUR);
+        ctx.g.write::<Budget>().shift_clock(previous, next);
+        *ctx.g.write::<GameTime>() = GameTime::new(next);
+        assert_eq!(
+            reopen(&ctx.g).read::<IncomeSnapshot>().published_hour,
+            Some(1)
+        );
+
+        ctx.g.write::<IncomeSnapshot>().published_hour = Some(2);
+        let error = reopen_result(&ctx.g)
+            .err()
+            .expect("slot accepted a future income publication");
+        assert!(matches!(error, crate::SaveLoadError::Corrupt { .. }));
+        assert!(error
+            .to_string()
+            .contains("invalid income publication time"));
+    }
+
+    #[test]
+    fn p10_income_contradictory_home_burden_refused_on_reopen() {
+        let (mut ctx, house) = city();
+        migrate_filled_jobs(&ctx.g);
+        let resident = spawn_human(&mut ctx.g, house).unwrap();
+        ctx.g
+            .write::<Demography>()
+            .lives
+            .insert(resident, life(EduLevel::None, RETIRED));
+        sample_hour(&mut ctx.g, 1);
+        let burden = reopen(&ctx.g).read::<IncomeSnapshot>().by_building[&house]
+            .burden
+            .unwrap();
+        assert!(burden < MAX_BURDEN);
+        ctx.g
+            .write::<IncomeSnapshot>()
+            .by_building
+            .get_mut(&house)
             .unwrap()
-            .into_snapshot_bytes();
-        assert!(Simulation::load_compressed_snapshot(&bytes, usize::MAX).is_err());
+            .burden = Some(burden + 1);
+        let error = reopen_result(&ctx.g)
+            .err()
+            .expect("slot accepted a contradictory home burden");
+        assert!(matches!(error, crate::SaveLoadError::Corrupt { .. }));
+        assert!(error
+            .to_string()
+            .contains("invalid residential income record"));
     }
 }

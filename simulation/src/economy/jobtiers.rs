@@ -441,10 +441,7 @@ pub fn migrate_filled_jobs(sim: &Simulation) {
 
 /// Call after validating an active checkpoint and before any system or edit uses its job indexes.
 pub fn rebuild_after_load(sim: &Simulation) {
-    let mut market = sim.write::<Market>();
-    let mut tiers = sim.write::<JobTiers>();
-    tiers.rebuild(sim.world(), &sim.map());
-    market.rebuild_job_applicants(&sim.read::<Demography>());
+    sim.write::<JobTiers>().rebuild_indexes(sim);
 }
 
 pub(crate) const MIN_ASSIGN_ENTRY_BYTES: usize = MIN_SLOT_KEY_BYTES * 2 + 1;
@@ -565,7 +562,16 @@ impl JobTiers {
                 .map_err(|reason| std::io::Error::new(std::io::ErrorKind::InvalidData, reason))?;
         }
         tiers.pipes.restore(sim)?;
+        if tiers.continuation.is_some() {
+            tiers.rebuild_indexes(sim);
+        }
         Ok(tiers)
+    }
+
+    fn rebuild_indexes(&mut self, sim: &Simulation) {
+        self.rebuild(sim.world(), &sim.map());
+        sim.write::<Market>()
+            .rebuild_job_applicants(&sim.read::<Demography>());
     }
 
     pub(super) fn rebuild(&mut self, world: &World, map: &Map) {

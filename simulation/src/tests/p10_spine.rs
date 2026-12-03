@@ -273,13 +273,13 @@ fn sample_resources(
     let income = IncomeSnapshot {
         published_hour: Some(seed),
         city_median_wage: 1100,
-        median_burden: Some(765),
+        median_burden: Some(144),
         by_building: BTreeMap::from([(
             building,
             HomeEconomics {
                 income_idx: 3200,
                 rent_idx: 500,
-                burden: Some(2000),
+                burden: Some(156),
                 adults: 2,
             },
         )]),

@@ -770,10 +770,7 @@ mod tests {
             .encode_slot(common::saveload::SnapshotRevision::new(1))
             .unwrap();
         let data = slot.into_snapshot_bytes();
-        let resumed =
-            Simulation::load_compressed_snapshot(&data, crate::MAX_SNAPSHOT_BYTES).unwrap();
-        crate::economy::jobtiers::rebuild_after_load(&resumed);
-        resumed
+        Simulation::load_compressed_snapshot(&data, crate::MAX_SNAPSHOT_BYTES).unwrap()
     }
 
     #[test]

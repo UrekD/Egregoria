@@ -390,7 +390,10 @@ fn register_systems_and_resources() {
     register_optional_wire_resource::<crate::economy::goals::Goals>("goals");
     register_optional_wire_resource::<crate::economy::income::DemandP10>("demand_p10");
     register_optional_wire_resource::<crate::economy::goals::CityStatsP10>("citystats_p10");
-    register_optional_wire_resource::<crate::economy::income::IncomeSnapshot>("income_snapshot");
+    register_optional_wire_resource_with_restore::<crate::economy::income::IncomeSnapshot>(
+        "income_snapshot",
+        |sim, snapshot| snapshot.restore_staged(sim),
+    );
     register_optional_wire_resource_with::<crate::economy::jobtiers::JobTiers>(
         "job_tiers",
         crate::economy::jobtiers::JobTiers::save_staged,
