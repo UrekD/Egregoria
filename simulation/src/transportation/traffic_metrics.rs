@@ -262,32 +262,48 @@ pub(crate) fn is_dwelling(transit: &Transit, id: VehicleID, ent: &VehicleEnt) ->
             .is_some_and(|run| run.dwell_until.is_some())
 }
 
-pub(crate) fn speed_observation(ent: &VehicleEnt, lane: &Lane) -> Option<SpeedObservation> {
-    let speed = match ent.vehicle.state {
-        VehicleState::RoadToPark(spline, progress, _) => {
-            spline.derivative(progress).mag() / TIME_TO_PARK
+/// The parts of a speed sample which are already known before a lane has
+/// been resolved. Keep these at the observation boundary if lookup yields.
+#[derive(Clone, Copy)]
+pub(crate) struct VehicleSpeedSample {
+    speed: f32,
+    limit_factor: f32,
+}
+
+impl VehicleSpeedSample {
+    pub(crate) fn capture(ent: &VehicleEnt) -> Option<Self> {
+        let speed = match ent.vehicle.state {
+            VehicleState::RoadToPark(spline, progress, _) => {
+                spline.derivative(progress).mag() / TIME_TO_PARK
+            }
+            _ => ent.speed.0,
+        };
+        (ent.trans.pos.is_finite() && speed.is_finite()).then_some(Self {
+            speed,
+            limit_factor: ent.vehicle.kind.speed_factor() * ent.vehicle.max_speed_multiplier,
+        })
+    }
+
+    pub(crate) fn at_limit(self, limit: f32) -> Option<SpeedObservation> {
+        let vehicle_limit = self.limit_factor * limit;
+        if !limit.is_finite() || !vehicle_limit.is_finite() {
+            return None;
         }
-        _ => ent.speed.0,
-    };
-    let limit = lane.speed_limit;
-    let vehicle_limit = ent.vehicle.kind.speed_factor() * ent.vehicle.max_speed_multiplier * limit;
-    if !ent.trans.pos.is_finite()
-        || !speed.is_finite()
-        || !limit.is_finite()
-        || !vehicle_limit.is_finite()
-    {
-        return None;
+        let effective_limit = limit.min(vehicle_limit);
+        if effective_limit <= 0.0 {
+            return None;
+        }
+        let speed = f64::from(self.speed);
+        Some(SpeedObservation {
+            effective_ratio: (speed / f64::from(effective_limit)).clamp(0.0, 1.0),
+            posted_ratio: (speed / f64::from(limit)).max(0.0),
+            meters_per_second: speed.max(0.0),
+        })
     }
-    let effective_limit = limit.min(vehicle_limit);
-    if effective_limit <= 0.0 {
-        return None;
-    }
-    let speed = f64::from(speed);
-    Some(SpeedObservation {
-        effective_ratio: (speed / f64::from(effective_limit)).clamp(0.0, 1.0),
-        posted_ratio: (speed / f64::from(limit)).max(0.0),
-        meters_per_second: speed.max(0.0),
-    })
+}
+
+pub(crate) fn speed_observation(ent: &VehicleEnt, lane: &Lane) -> Option<SpeedObservation> {
+    VehicleSpeedSample::capture(ent)?.at_limit(lane.speed_limit)
 }
 
 fn sample_visible(

@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Bound::{Excluded, Unbounded};
 
 pub const ROAD_HISTORY_TICKS: u64 = 10 * TICKS_PER_MINUTE;
-const RETIRE_PER_TICK: usize = 256;
+const IDLE_RETIRE_PER_TICK: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RoadUserKind {
@@ -129,7 +129,7 @@ impl RoadThroughput {
             self.checking_revision = Some(map.walking_topology_generation);
         }
         if self.checking_revision.is_some() {
-            for _ in 0..RETIRE_PER_TICK {
+            for _ in 0..IDLE_RETIRE_PER_TICK {
                 let bound = self.check_after.map_or(Unbounded, Excluded);
                 let Some((&road, _)) = self.entries.range((bound, Unbounded)).next() else {
                     self.checked_revision = self.checking_revision.take();
@@ -144,9 +144,9 @@ impl RoadThroughput {
 
         // Each new bucket funds an expiration. The idle grant also catches
         // up after traffic stops or the clock advances without new entries.
-        let retire = std::mem::take(&mut self.inserted_buckets).max(RETIRE_PER_TICK);
+        let retire = std::mem::take(&mut self.inserted_buckets).max(IDLE_RETIRE_PER_TICK);
         for _ in 0..retire {
-            let Some(&(tick, road)) = self.oldest.first().filter(|(tick, _)| *tick < cutoff) else {
+            let Some(&(_, road)) = self.oldest.first().filter(|(tick, _)| *tick < cutoff) else {
                 break;
             };
             self.oldest.pop_first();
@@ -225,10 +225,10 @@ mod tests {
         let road = map.roads().keys().next().unwrap();
         let mut history = RoadThroughput::default();
         history.begin_tick(&map, 1);
-        for tick in 1..=RETIRE_PER_TICK as u64 + 1 {
+        for tick in 1..=IDLE_RETIRE_PER_TICK as u64 + 1 {
             history.record_entry(road, RoadUserKind::Car, tick);
         }
-        let now = ROAD_HISTORY_TICKS + RETIRE_PER_TICK as u64 + 1;
+        let now = ROAD_HISTORY_TICKS + IDLE_RETIRE_PER_TICK as u64 + 1;
         history.begin_tick(&map, now);
         history.record_entry(road, RoadUserKind::Truck, now);
         history.prune(&map, now);

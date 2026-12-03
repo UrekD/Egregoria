@@ -1,7 +1,8 @@
 //! Runtime movement observations and boundary-pinned reads of current road users.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Bound::{Excluded, Unbounded};
+use std::sync::Arc;
 use std::task::Poll;
 
 use geom::{Intersect3, Segment3, Vec3, AABB, AABB3};
@@ -13,12 +14,12 @@ use super::{
     UnavailableReason, ViewStamp, WorkKind, WorkMeter,
 };
 use crate::map::{
-    LaneID, LaneKind, Map, ParkingSpotID, ProjectFilter, ProjectKind, Road, RoadID,
-    SpatialPickCursor, Traversable, TraverseDirection, TraverseKind,
+    LaneID, LaneKind, Map, ParkingSpotID, ProjectFilter, ProjectKind, Road, RoadID, SharedGeometry,
+    SpatialMap, SpatialPickCursor, Traversable, TraverseDirection, TraverseKind,
 };
 use crate::map_dynamic::Transit;
 use crate::transportation::traffic_metrics::{
-    is_dwelling, speed_observation, SpeedObservation, LANE_SEARCH_RADIUS,
+    is_dwelling, speed_observation, SpeedObservation, VehicleSpeedSample, LANE_SEARCH_RADIUS,
 };
 use crate::transportation::{Location, RoadUserKind, VehicleKind, VehicleState};
 use crate::world::PoseJournal;
@@ -903,8 +904,8 @@ struct LaneGeometry {
 
 #[derive(Clone, Default)]
 struct TrafficGeometry {
-    roads: BTreeMap<RoadID, std::sync::Arc<RoadGeometry>>,
-    lanes: BTreeMap<LaneID, std::sync::Arc<LaneGeometry>>,
+    roads: BTreeMap<RoadID, Arc<RoadGeometry>>,
+    lanes: BTreeMap<LaneID, Arc<LaneGeometry>>,
 }
 
 impl TrafficGeometry {
@@ -931,7 +932,7 @@ impl TrafficGeometry {
             }
             self.lanes.insert(
                 id,
-                std::sync::Arc::new(LaneGeometry {
+                Arc::new(LaneGeometry {
                     line: LineIndex::new(&lane.points),
                     length: lane.points.length(),
                     kind: lane.kind,
@@ -961,7 +962,7 @@ impl TrafficGeometry {
             }
             self.roads.insert(
                 id,
-                std::sync::Arc::new(RoadGeometry {
+                Arc::new(RoadGeometry {
                     line: LineIndex::new(&road.points),
                     src: road.src,
                     dst: road.dst,
@@ -1060,17 +1061,14 @@ impl NearestDriving {
 
     fn finish(
         &mut self,
-        map: &Map,
+        spatial: &SpatialMap,
         geometry: &TrafficGeometry,
         pos: Vec3,
         meter: &mut WorkMeter,
     ) -> Poll<Option<(LaneID, f32)>> {
         loop {
             let Some(road_id) = self.road else {
-                let next = match self
-                    .spatial
-                    .next(map.spatial_map(), ProjectFilter::ROAD, meter)
-                {
+                let next = match self.spatial.next(spatial, ProjectFilter::ROAD, meter) {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(Some(ProjectKind::Road(id))) => id,
                     Poll::Ready(_) => {
@@ -1219,7 +1217,9 @@ impl UserProbe {
                 (lane, *direction)
             }
             ContactProbe::Nearest(nearest) => {
-                let Poll::Ready(selected) = nearest.finish(map, geometry, self.pos, meter) else {
+                let Poll::Ready(selected) =
+                    nearest.finish(map.spatial_map(), geometry, self.pos, meter)
+                else {
                     return Poll::Pending;
                 };
                 let Some((id, distance)) = selected else {
@@ -1683,7 +1683,6 @@ enum FlowKey {
 #[derive(Default)]
 struct Coverage {
     ticks: u64,
-    gap: bool,
 }
 
 type NumericKey = (u64, u64, FlowKey); // minute, geometry revision, series
@@ -1772,23 +1771,24 @@ impl LaneContactProbe {
 }
 
 struct RoadWork {
-    geometry: std::sync::Arc<TrafficGeometry>,
+    geometry: Arc<TrafficGeometry>,
     owner: Owner,
     mode: RoadUserKind,
-    event: RoadMotion,
+    accepted: CommittedMovement,
+    run: Option<PassengerRun>,
     reset: Option<bool>,
     retire_after: bool,
-    probe: LaneContactProbe,
+    probe: Option<Box<LaneContactProbe>>,
     numeric: Option<(NumericKey, NumericKey)>,
 }
 
 enum MotionWork {
     Road(Box<RoadWork>),
-    Track(MovementEvent),
+    Track(Box<MovementEvent>),
 }
 
 struct SampleWork {
-    lane: std::sync::Arc<LaneGeometry>,
+    lane: Arc<LaneGeometry>,
     key: NumericKey,
     pos: Vec3,
     projection: LaneProjection,
@@ -1797,12 +1797,43 @@ struct SampleWork {
     count_queue: bool,
 }
 
+struct NearestSample {
+    geometry: Arc<TrafficGeometry>,
+    spatial: SharedGeometry<SpatialMap>,
+    nearest: NearestDriving,
+    minute: u64,
+    pos: Vec3,
+    speed: Option<VehicleSpeedSample>,
+}
+
+impl SampleWork {
+    fn new(
+        minute: u64,
+        directed: DirectedLane,
+        lane: Arc<LaneGeometry>,
+        pos: Vec3,
+        speed: Option<SpeedObservation>,
+        reserved: bool,
+        count_queue: bool,
+    ) -> Self {
+        Self {
+            key: (minute, lane.revision, FlowKey::Lane(directed)),
+            lane,
+            pos,
+            projection: LaneProjection::default(),
+            speed,
+            reserved,
+            count_queue,
+        }
+    }
+}
+
 pub(crate) struct MovementObservation {
     stamp: Option<ViewStamp>,
     valid_from: u64,
     revision: u64,
     finished: Option<u64>,
-    geometry: std::sync::Arc<TrafficGeometry>,
+    geometry: Arc<TrafficGeometry>,
     contacts: BTreeMap<Owner, ContactState>,
     resets: BTreeMap<Owner, bool>,
     latest_motion: BTreeMap<Owner, (usize, MotionOrder)>,
@@ -1818,8 +1849,10 @@ pub(crate) struct MovementObservation {
     incomplete: BTreeSet<NumericKey>,
     unsettled: BTreeMap<NumericKey, u64>,
     rows: BTreeMap<NumericKey, TrafficTotals>,
-    samples: std::collections::VecDeque<SampleWork>,
+    samples: VecDeque<SampleWork>,
     nearest_work: WorkMeter,
+    nearest_pending: VecDeque<NearestSample>,
+    unattributed: BTreeMap<u64, u64>,
 }
 
 impl Default for MovementObservation {
@@ -1847,6 +1880,8 @@ impl Default for MovementObservation {
             rows: BTreeMap::new(),
             samples: Default::default(),
             nearest_work: WorkMeter::new(Work::uniform(MOVEMENT_WORK_PER_STREAM)),
+            nearest_pending: Default::default(),
+            unattributed: BTreeMap::new(),
         }
     }
 }
@@ -1865,11 +1900,7 @@ impl MovementObservation {
             self.revision += 1;
             let effective_tick =
                 stamp.elapsed_tick + u64::from(self.finished == Some(stamp.elapsed_tick));
-            std::sync::Arc::make_mut(&mut self.geometry).reconcile(
-                map,
-                effective_tick,
-                self.revision,
-            );
+            Arc::make_mut(&mut self.geometry).reconcile(map, effective_tick, self.revision);
         }
         self.stamp = Some(stamp);
         changed
@@ -1919,6 +1950,7 @@ impl MovementObservation {
             None,
             DELIVERY_PER_STREAM,
         );
+        self.finish_nearest(cutoff);
         self.finish_samples();
 
         // Sparse numeric storage is ordered by expiry, including affected
@@ -1966,6 +1998,9 @@ impl MovementObservation {
             let Some(mut item) = self.pending[stream].first_entry() else {
                 break;
             };
+            if !meter.spend(WorkKind::Membership, 1) {
+                break;
+            }
             let order = *item.key();
             let event = match item.get_mut() {
                 MotionWork::Road(work) => {
@@ -2005,10 +2040,10 @@ impl MovementObservation {
                     MovementEvent::Road(event)
                 }
                 MotionWork::Track(event) => {
-                    if let MovementEvent::Track { motion, .. } = *event {
+                    if let MovementEvent::Track { motion, .. } = **event {
                         self.tracks.publish(motion);
                     }
-                    *event
+                    **event
                 }
             };
             self.pending[stream].pop_first();
@@ -2138,22 +2173,17 @@ impl MovementObservation {
             self.hold(road);
         }
         let reset = self.resets.remove(&owner);
-        let event = RoadMotion {
-            accepted,
-            departure,
-            lane_entered: None,
-            road_passage: None,
-        };
         self.pending[stream].insert(
             order,
             MotionWork::Road(Box::new(RoadWork {
                 geometry: self.geometry.clone(),
                 owner,
                 mode,
-                event,
+                accepted,
+                run,
                 reset,
                 retire_after: false,
-                probe: LaneContactProbe::default(),
+                probe: None,
                 numeric,
             })),
         );
@@ -2199,13 +2229,13 @@ impl MovementObservation {
         let departure = run.map(|run| DepartureMotion { run, accepted });
         self.departure_pending
             .extend(departure.map(|departure| (order, departure)));
-        self.pending[TRACK_STREAM]
-            .entry(order)
-            .or_insert(MotionWork::Track(MovementEvent::Track {
+        self.pending[TRACK_STREAM].entry(order).or_insert_with(|| {
+            MotionWork::Track(Box::new(MovementEvent::Track {
                 accepted,
                 motion,
                 departure,
-            }));
+            }))
+        });
     }
 
     pub(crate) fn sample_vehicle(
@@ -2223,6 +2253,9 @@ impl MovementObservation {
             return;
         };
         let pos = ent.trans.pos;
+        let speed = (!is_dwelling(transit, vehicle, ent))
+            .then(|| VehicleSpeedSample::capture(ent))
+            .flatten();
         let (id, dir) = if let Some(spot) = pose.parking {
             let Some(lane) = map.parking_to_drive(spot) else {
                 return;
@@ -2237,13 +2270,23 @@ impl MovementObservation {
             let Some(mut nearest) = NearestDriving::new(pos) else {
                 return;
             };
-            match nearest.finish(map, &self.geometry, pos, &mut self.nearest_work) {
+            match nearest.finish(
+                map.spatial_map(),
+                &self.geometry,
+                pos,
+                &mut self.nearest_work,
+            ) {
                 Poll::Pending => {
-                    // Without a resolved lane there is no narrower numeric scope.
-                    self.coverage
-                        .entry(tick / TICKS_PER_MINUTE)
-                        .or_default()
-                        .gap = true;
+                    let minute = tick / TICKS_PER_MINUTE;
+                    *self.unattributed.entry(minute).or_default() += 1;
+                    self.nearest_pending.push_back(NearestSample {
+                        geometry: self.geometry.clone(),
+                        spatial: map.spatial_map.clone(),
+                        nearest,
+                        minute,
+                        pos,
+                        speed,
+                    });
                     return;
                 }
                 Poll::Ready(None) => return,
@@ -2256,9 +2299,7 @@ impl MovementObservation {
         else {
             return;
         };
-        let speed = (!is_dwelling(transit, vehicle, ent))
-            .then(|| speed_observation(ent, lane))
-            .flatten();
+        let speed = speed.and_then(|sample| sample.at_limit(lane.speed_limit));
         self.capture_sample(id, dir, pos, speed, pose.parking.is_some(), true);
     }
 
@@ -2296,24 +2337,70 @@ impl MovementObservation {
         let Some(lane) = self.geometry.lanes.get(&id).cloned() else {
             return;
         };
-        let key = (
-            self.stamp.unwrap().elapsed_tick / TICKS_PER_MINUTE,
-            lane.revision,
-            FlowKey::Lane(DirectedLane {
+        let minute = self.stamp.unwrap().elapsed_tick / TICKS_PER_MINUTE;
+        self.enqueue_sample(SampleWork::new(
+            minute,
+            DirectedLane {
                 lane: id,
                 direction,
-            }),
-        );
-        self.hold(key);
-        self.samples.push_back(SampleWork {
+            },
             lane,
-            key,
             pos,
-            projection: LaneProjection::default(),
             speed,
             reserved,
             count_queue,
-        });
+        ));
+    }
+
+    fn enqueue_sample(&mut self, sample: SampleWork) {
+        self.hold(sample.key);
+        self.samples.push_back(sample);
+    }
+
+    fn finish_nearest(&mut self, cutoff: u64) {
+        let mut meter = WorkMeter::new(Work::uniform(MOVEMENT_WORK_PER_STREAM));
+        for _ in 0..MOVEMENT_WORK_PER_STREAM {
+            let Some(sample) = self.nearest_pending.front_mut() else {
+                break;
+            };
+            let lane = if sample.minute < cutoff {
+                None
+            } else {
+                let Poll::Ready(lane) = sample.nearest.finish(
+                    &sample.spatial,
+                    &sample.geometry,
+                    sample.pos,
+                    &mut meter,
+                ) else {
+                    break;
+                };
+                lane
+            };
+            let sample = self.nearest_pending.pop_front().unwrap();
+            let entry = self.unattributed.get_mut(&sample.minute).unwrap();
+            *entry -= 1;
+            if *entry == 0 {
+                self.unattributed.remove(&sample.minute);
+            }
+            if let Some((id, _)) = lane {
+                let lane = sample.geometry.lanes[&id].clone();
+                let speed = sample
+                    .speed
+                    .and_then(|speed| speed.at_limit(lane.speed_limit));
+                self.enqueue_sample(SampleWork::new(
+                    sample.minute,
+                    DirectedLane {
+                        lane: id,
+                        direction: TraverseDirection::Forward,
+                    },
+                    lane,
+                    sample.pos,
+                    speed,
+                    false,
+                    true,
+                ));
+            }
+        }
     }
 
     fn finish_samples(&mut self) {
@@ -2377,7 +2464,7 @@ impl MovementObservation {
             return None;
         }
         let coverage = self.coverage.get(&minute)?;
-        if coverage.gap || coverage.ticks != TICKS_PER_MINUTE {
+        if self.unattributed.contains_key(&minute) || coverage.ticks != TICKS_PER_MINUTE {
             return None;
         }
         let numeric = (minute, revision, key);
@@ -2443,7 +2530,13 @@ impl LaneGeometry {
 
 impl RoadWork {
     fn finish(&mut self, state: &mut ContactState, meter: &mut WorkMeter) -> Poll<RoadMotion> {
-        let accepted = self.event.accepted;
+        let accepted = self.accepted;
+        let mut event = RoadMotion {
+            accepted,
+            departure: self.run.map(|run| DepartureMotion { run, accepted }),
+            lane_entered: None,
+            road_passage: None,
+        };
         let continuous = state.to.is_none_or(|to| to == accepted.from);
         let previous = state.last.filter(|previous| {
             self.reset.is_none()
@@ -2464,7 +2557,7 @@ impl RoadWork {
                 next.last = None;
             }
             *state = next;
-            return Poll::Ready(self.event);
+            return Poll::Ready(event);
         };
         let id = match traversal.kind {
             TraverseKind::Lane(id) => id,
@@ -2489,7 +2582,7 @@ impl RoadWork {
                         Some(lane.contact(origin, direction, true))
                     });
                 *state = next;
-                return Poll::Ready(self.event);
+                return Poll::Ready(event);
             }
         };
         let Some(lane) = self
@@ -2500,10 +2593,12 @@ impl RoadWork {
         else {
             next.last = None;
             *state = next;
-            return Poll::Ready(self.event);
+            return Poll::Ready(event);
         };
-        let Poll::Ready((reached, start_inside, end_inside)) =
-            self.probe.finish(lane, accepted, meter)
+        let Poll::Ready((reached, start_inside, end_inside)) = self
+            .probe
+            .get_or_insert_with(Default::default)
+            .finish(lane, accepted, meter)
         else {
             return Poll::Pending;
         };
@@ -2520,7 +2615,6 @@ impl RoadWork {
             previous.lane == contact.lane && !previous.on_turn && start_inside
         });
         let seed = previous.is_none() && !armed && start_inside;
-        let mut event = self.event;
         if reached && !was_same && !seed {
             let tick = accepted.boundary.elapsed_tick;
             let substep = accepted.substep;
@@ -2738,13 +2832,12 @@ impl Simulation {
             return super::Sample::Missing;
         }
         let minute = stamp.elapsed_tick / TICKS_PER_MINUTE;
-        let Some(coverage) = movement
-            .coverage
-            .get(&minute)
-            .filter(|coverage| !coverage.gap)
-        else {
+        let Some(coverage) = movement.coverage.get(&minute) else {
             return super::Sample::Missing;
         };
+        if movement.unattributed.contains_key(&minute) {
+            return super::Sample::Missing;
+        }
         let key = FlowKey::Lane(lane);
         let Some((valid_from, revision)) = movement.geometry.key_version(key) else {
             return super::Sample::Missing;
@@ -3239,6 +3332,45 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn p12_b1_fix_yielded_unrouted_lookup_recovers_minute_coverage() {
+        let (mut sim, _, [lane, unrelated], _) = city();
+        let pos = sim.map().get(lane).unwrap().points.point_along(32.0);
+        let car = spawn_driving_vehicle(&mut sim, VehicleKind::Car, Transform::new(pos)).unwrap();
+        let stamp = sim.info_view_stamp();
+        let tick = (stamp.elapsed_tick..stamp.elapsed_tick + 10)
+            .find(|&tick| in_shard(car, tick))
+            .unwrap();
+        let mut observed = MovementObservation::default();
+        let map = sim.map();
+        let transit = sim.read::<Transit>();
+        let minute = tick / TICKS_PER_MINUTE;
+        for elapsed_tick in minute * TICKS_PER_MINUTE..=(minute + 1) * TICKS_PER_MINUTE {
+            let at = ViewStamp {
+                elapsed_tick,
+                ..stamp
+            };
+            observed.begin(&map, at);
+            if elapsed_tick == tick {
+                observed.nearest_work = WorkMeter::new(Work::uniform(0));
+                observed.sample_vehicle(&map, &transit, car, &sim.world.vehicles[car]);
+            }
+            observed.finish();
+        }
+        let end = ViewStamp {
+            elapsed_tick: (minute + 1) * TICKS_PER_MINUTE,
+            ..stamp
+        };
+        let row = observed
+            .minute(end, FlowKey::Lane(forward(lane)), minute)
+            .unwrap();
+        assert_eq!(row.totals.presence_samples, 1);
+        let quiet = observed
+            .minute(end, FlowKey::Lane(forward(unrelated)), minute)
+            .unwrap();
+        assert_eq!(quiet.totals, TrafficTotals::default());
     }
 
     #[test]
