@@ -74,11 +74,12 @@ impl TramArmReport {
             .filter(|(id, run)| {
                 run.line == line
                     && sim.get(**id).is_some_and(|vehicle| {
-                        matches!(
-                            (kind, vehicle.vehicle.kind),
-                            (VehicleKind::Bus, VehicleKind::Bus)
-                                | (VehicleKind::Tram, VehicleKind::Tram)
-                        )
+                        !vehicle.vehicle.state.is_parked()
+                            && matches!(
+                                (kind, vehicle.vehicle.kind),
+                                (VehicleKind::Bus, VehicleKind::Bus)
+                                    | (VehicleKind::Tram, VehicleKind::Tram)
+                            )
                     })
             })
             .count();
@@ -153,7 +154,19 @@ fn matched_service(
     let trams = sim.read::<TramTransit>();
     let rail = sim.read::<RailTransit>();
     let corridor = &config.corridor_spec;
-    let service = transit.lines.iter().find_map(|(id, line)| {
+    // Detect extra service by stop membership, regardless of stop order or fleet target.
+    let mut corridor_lines = transit.lines.iter().filter(|(_, line)| {
+        !line.stops.is_empty()
+            && line.stops.iter().all(|&stop| {
+                transit.stops.get(stop).is_some_and(|stop| corridor.contains(&stop.pos))
+            })
+    });
+    let service = corridor_lines.next();
+    if corridor_lines.next().is_some() {
+        return Err("benchmark corridor has multiple lines".into());
+    }
+
+    let service = service.and_then(|(id, line)| {
         if line.target_vehicles != config.fleet
             || line.suspended
             || line.stops.len() != corridor.len()
@@ -1150,6 +1163,54 @@ mod tests {
         ) {
             Ok(_) => panic!("the empty tape produced a matched bus report"),
             Err(error) => assert!(error.contains("service"), "{error}"),
+        }
+    }
+
+    #[test]
+    fn scale_m0_rejects_extra_corridor_service() {
+        let mut config: TramArm = serde_json::from_str(r#"{
+            "arm": "control-bus",
+            "corridor_spec": [[5250, 896, 10], [5320, 896, 10]],
+            "fleet": 1,
+            "junctions": [{"idx": 1, "version": 1}],
+            "tape": [
+                [
+                    {"TransitAddStop": {"pos": [5250, 896, 10], "dir": 4575657221408423936}},
+                    {"TransitAddStop": {"pos": [5320, 896, 10], "dir": 4575657221408423936}}
+                ],
+                [{"TransitCreateLine": {"stops": [{"idx": 1, "version": 1}, {"idx": 2, "version": 1}]}}],
+                [{"TransitSetVehicles": {"line": {"idx": 1, "version": 1}, "n": 1}}]
+            ]
+        }"#).unwrap();
+        let run = |config: &TramArm| {
+            benchmark_layout_with_tram_arm(
+                PerfCase {
+                    agents: 1,
+                    warmup_ticks: 1,
+                    measured_ticks: 1,
+                    workers: 1,
+                },
+                PerfLayout::Compact,
+                PopulationScale::default(),
+                config,
+            )
+        };
+        let report = run(&config).unwrap();
+        assert_eq!(report.window.arm.fleet, 1);
+        assert_eq!(report.window.peak_active_vehicles, Some(1));
+
+        config.tape[1].push(serde_json::from_str(r#"{
+            "TransitCreateLine": {"stops": [{"idx": 2, "version": 1}, {"idx": 1, "version": 1}]}
+        }"#).unwrap());
+        config.tape[2].push(serde_json::from_str(r#"{
+            "TransitSetVehicles": {"line": {"idx": 2, "version": 1}, "n": 1}
+        }"#).unwrap());
+        match run(&config) {
+            Ok(report) => panic!(
+                "accepted two corridor lines with fleet {} and peak {:?}",
+                report.window.arm.fleet, report.window.peak_active_vehicles,
+            ),
+            Err(error) => assert!(error.contains("multiple lines"), "{error}"),
         }
     }
 

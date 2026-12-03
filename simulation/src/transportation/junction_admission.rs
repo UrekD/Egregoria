@@ -810,10 +810,14 @@ impl JunctionFrame {
                 }
             }
             #[cfg(feature = "junction-work")]
-            if super::junction_work::watches(Some(junction)) {
-                super::junction_work::query(capped);
-            }
+            let record_query = |capped| {
+                if super::junction_work::watches(Some(junction)) {
+                    super::junction_work::query(capped);
+                }
+            };
             if !complete || capped {
+                #[cfg(feature = "junction-work")]
+                record_query(capped);
                 deferred.insert(junction);
                 continue;
             }
@@ -914,7 +918,10 @@ impl JunctionFrame {
                     speed: actor.speed,
                 });
             }
-            if !complete || active_owners > MAX_LOCAL_OWNERS {
+            let capped = active_owners > MAX_LOCAL_OWNERS;
+            #[cfg(feature = "junction-work")]
+            record_query(capped);
+            if !complete || capped {
                 deferred.insert(junction);
                 continue;
             }
@@ -1953,5 +1960,64 @@ impl JunctionAdmission {
                 stopped_since: Some(0),
             },
         );
+    }
+}
+
+#[cfg(all(test, feature = "junction-work"))]
+#[test]
+fn p7_junction_counts_roundabout_queries_at_the_active_owner_limit() {
+    use super::{junction_work, transport_grid_synchronize, VehicleKind};
+    use crate::map::RoundaboutPolicy;
+    use crate::map_dynamic::Itinerary;
+    use crate::tests::TestCtx;
+    use geom::{vec3, Transform};
+
+    let mut ctx = TestCtx::new();
+    let position = vec3(260.0, 260.0, 0.0);
+    ctx.build_roads(&[vec3(90.0, 260.0, 0.0), position, vec3(430.0, 260.0, 0.0)]);
+    ctx.build_roads(&[position, vec3(260.0, 430.0, 0.0)]);
+    let junction = {
+        let mut map = ctx.g.map_mut();
+        let junction = map
+            .intersections()
+            .values()
+            .find(|inter| inter.pos == position)
+            .unwrap()
+            .id;
+        map.update_intersection(junction, |inter| {
+            inter.turn_policy.roundabout = Some(RoundaboutPolicy { radius: 28.0 });
+        });
+        assert!(map.is_yield_roundabout(junction));
+        junction
+    };
+    let spawn = |sim: &mut crate::Simulation| {
+        super::vehicle::spawn_admitted_driving_vehicle(
+            sim,
+            VehicleKind::Car,
+            Transform::new(position),
+            Itinerary::NONE,
+        );
+    };
+    for _ in 0..MAX_LOCAL_OWNERS {
+        spawn(&mut ctx.g);
+    }
+    for (owners, capped) in [(MAX_LOCAL_OWNERS, 0), (MAX_LOCAL_OWNERS + 1, 1)] {
+        if capped == 1 {
+            spawn(&mut ctx.g);
+        }
+        let (world, resources) = ctx.g.world_res();
+        transport_grid_synchronize(world, resources);
+        let map = resources.read::<Map>();
+        let grid = resources.read::<TransportGrid>();
+        let reach = Vec2::splat(map.intersections()[junction].radius + LOCAL_MARGIN);
+        let center = position.xy();
+        assert_eq!(grid.query(center - reach, center + reach).count(), owners);
+        assert!(owners < MAX_ROUNDABOUT_CANDIDATES);
+
+        junction_work::begin(&[junction]);
+        JunctionFrame::prepare(world, &map, &grid, &mut JunctionAdmission::default(), 0, &|_| false);
+        let work = junction_work::finish().unwrap();
+        assert_eq!(work.queries, 1, "{owners} active owners");
+        assert_eq!(work.capped_queries, capped, "{owners} active owners");
     }
 }

@@ -128,17 +128,12 @@ impl SweepIndex {
     }
 
     pub(crate) fn along(&self, from: Vec3, to: Vec3, radius: f32) -> impl Iterator<Item = &TramSweep> {
-        self.query_along::<false>(from, to, radius)
-    }
-
-    fn query_along<const MEASURE: bool>(
-        &self,
-        from: Vec3,
-        to: Vec3,
-        radius: f32,
-    ) -> impl Iterator<Item = &TramSweep> {
         let extent = Vec2::splat(radius);
-        self.in_bounds::<MEASURE>(from.xy().min(to.xy()) - extent, from.xy().max(to.xy()) + extent)
+        self.in_bounds(
+            from.xy().min(to.xy()) - extent,
+            from.xy().max(to.xy()) + extent,
+            None,
+        )
     }
 
     pub(crate) fn body_step(&self, from: Vec3, to: Vec3, body: Footprint) -> impl Iterator<Item = &TramSweep> {
@@ -146,10 +141,15 @@ impl SweepIndex {
             Footprint::Disc(_) => 0.0,
             Footprint::Sections(_) => from.distance(to) * 0.5,
         };
-        self.query_along::<true>(from, to, body.bound() + padding)
+        self.along(from, to, body.bound() + padding)
     }
 
-    fn in_bounds<const MEASURE: bool>(&self, min: Vec2, max: Vec2) -> impl Iterator<Item = &TramSweep> {
+    fn in_bounds(
+        &self,
+        min: Vec2,
+        max: Vec2,
+        _query_junction: Option<IntersectionID>,
+    ) -> impl Iterator<Item = &TramSweep> {
         let mut candidates = self.unavailable.clone();
         let ((left, bottom), (right, top)) = (Self::cell(min), Self::cell(max));
         let width = i64::from(right) - i64::from(left) + 1;
@@ -169,9 +169,12 @@ impl SweepIndex {
         }
         candidates.into_iter().filter_map(move |id| {
             let item @ (_, _, sweep) = &self.entries[&id];
+            // Charge the requesting junction, or the claim's junction for a spatial check.
             // A candidate still costs a probe when its bounds miss the movement.
             #[cfg(feature = "junction-work")]
-            if MEASURE && super::junction_work::watches(sweep.turn.map(|turn| turn.parent)) {
+            if super::junction_work::watches(
+                _query_junction.or_else(|| sweep.turn.map(|turn| turn.parent)),
+            ) {
                 super::junction_work::record(|work| work.grant_probes += 1);
             }
             (sweep.poses.is_empty() || !sweep.disjoint(min, max)).then_some(item)
@@ -210,7 +213,7 @@ impl TramGrants {
         };
         let bounds = movement.points.bbox().flatten().expand(VehicleKind::Car.width() * 0.5);
         self.blocks_entry(map, owner, turn, None)
-            || self.sweeps(map).in_bounds::<false>(bounds.ll, bounds.ur)
+            || self.sweeps(map).in_bounds(bounds.ll, bounds.ur, Some(turn.parent))
                 .any(|(id, _, sweep)| Some(*id) != owner && sweep.meets_turn(map, turn))
     }
 
@@ -230,9 +233,15 @@ impl TramGrants {
             return false;
         }
         let sweeps = self.sweeps(map);
+        #[cfg(feature = "junction-work")]
+        let measure = super::junction_work::watches(Some(turn.parent));
         conflicts.iter().any(|other| {
             sweeps.turns.get(other).is_some_and(|owners| {
                 owners.iter().any(|&id| {
+                    #[cfg(feature = "junction-work")]
+                    if measure {
+                        super::junction_work::record(|work| work.grant_probes += 1);
+                    }
                     if Some(id) == owner {
                         return false;
                     }
@@ -404,7 +413,7 @@ impl TramGrants {
         let sweeps = self.sweeps(map);
         sweeps.entries.values().all(|(owner, _, sweep)| {
             !sweep.poses.is_empty()
-                && sweeps.in_bounds::<false>(sweep.min, sweep.max)
+                && sweeps.in_bounds(sweep.min, sweep.max, None)
                     .filter(|(other, _, _)| other > owner)
                     .all(|(_, _, other)| !tram_movements_conflict(sweep, other))
         })
@@ -859,14 +868,8 @@ pub(crate) fn tram_grant_update(world: &mut World, resources: &mut Resources) {
                 continue;
             };
             if fire.conflicts_with_tram_sweep(&sweep)
-                || grants.sweep_cache.in_bounds::<false>(sweep.min, sweep.max)
-                    .any(|(_, _, other)| {
-                        #[cfg(feature = "junction-work")]
-                        if measure {
-                            super::junction_work::record(|work| work.grant_probes += 1);
-                        }
-                        tram_movements_conflict(&sweep, other)
-                    })
+                || grants.sweep_cache.in_bounds(sweep.min, sweep.max, Some(turn.parent))
+                    .any(|(_, _, other)| tram_movements_conflict(&sweep, other))
             {
                 continue;
             }
@@ -1732,7 +1735,63 @@ mod tests {
             let work = junction_work::finish().unwrap();
             assert_eq!(matches, 1);
             assert_eq!(work.grant_probes, 2);
+
+            junction_work::begin(&[turn.parent]);
+            let matches = dispersed.along(center, center + Vec3::Z, 1.0).count();
+            let work = junction_work::finish().unwrap();
+            assert_eq!(matches, 1);
+            assert_eq!(work.grant_probes, 2, "along");
+
+            junction_work::begin(&[turn.parent]);
+            let matches = dispersed.near(center, 1.0).count();
+            let work = junction_work::finish().unwrap();
+            assert_eq!(matches, 1);
+            assert_eq!(work.grant_probes, 2, "near");
         }
+    }
+
+    #[cfg(feature = "junction-work")]
+    #[test]
+    fn p8_tram_spine_grant_acquisition_counts_disjoint_candidates() {
+        use crate::transportation::junction_work;
+        use slotmapd::KeyData;
+
+        let (mut sim, turn) = crossing(true);
+        let id = place_tram(&mut sim, turn, 20.0, 11.0);
+        let measure = |sim: &mut Simulation| {
+            junction_work::begin(&[turn.parent]);
+            let (world, resources) = sim.world_res();
+            tram_grant_update(world, resources);
+            let work = junction_work::finish().unwrap();
+            assert!(sim.read::<TramTransit>().grants.claim(id).is_some());
+            work.grant_probes
+        };
+        let baseline = measure(&mut sim);
+        {
+            let map = sim.map();
+            let mut tram = sim.write::<TramTransit>();
+            tram.grants.release_all(id);
+            let mut disjoint = Sweep::new(&map, turn, 22.0).unwrap();
+            let point = [
+                (disjoint.min, disjoint.min - Vec2::X),
+                (disjoint.max, disjoint.max + Vec2::X),
+                (disjoint.min, disjoint.min - Vec2::Y),
+                (disjoint.max, disjoint.max + Vec2::Y),
+            ]
+            .into_iter()
+            .find_map(|(edge, point)| {
+                (SweepIndex::cell(edge) == SweepIndex::cell(point)).then_some(point)
+            })
+            .unwrap();
+            assert!(disjoint.disjoint(point, point));
+            disjoint.min = point;
+            disjoint.max = point;
+            // Acquisition charges the requesting junction, even for a claim from another junction.
+            disjoint.turn = Some(TurnID { parent: map.lanes()[turn.src].src, ..turn });
+            let other = VehicleID::from(KeyData::from_ffi((1 << 32) | 100));
+            tram.grants.sweep_cache.insert(other, ClaimState::Active, disjoint);
+        }
+        assert_eq!(measure(&mut sim), baseline + 1);
     }
 
     #[test]
