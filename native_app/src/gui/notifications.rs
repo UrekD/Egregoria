@@ -1,4 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::Bound::{Excluded, Unbounded};
+
+use itertools::Itertools;
 
 use prototypes::{DayTime, GameTime, ItemID, Money, Tick};
 use simulation::diagnostics::elapsed_tick;
@@ -8,6 +11,7 @@ use simulation::economy::{
     balance::{DEMAND_INTERVAL_TICKS, MIN_DEMAND_POPULATION},
     Budget, Government, ZoneDemand,
 };
+use simulation::garbage::{GarbageBlocker, GarbageDepot, GarbageFleet};
 use simulation::map::{BuildingID, JunctionRuleError, ZoneKind};
 use simulation::map_dynamic::{ElectricityFlow, LineID, SiteUtilityReader, Transit, UtilityStatus};
 use simulation::souls::events::{FireEventKind, Fires};
@@ -32,6 +36,7 @@ pub(crate) enum NotificationKind {
     Fire,
     FireCollapse,
     FireUnserved,
+    GarbageDepotFull,
     ClearanceBlocked,
     SuspendedLine,
     HighUnemployment,
@@ -53,6 +58,7 @@ impl NotificationKind {
             Self::Fire => "Fire",
             Self::FireCollapse => "Fire damage",
             Self::FireUnserved => "Fire awaiting response",
+            Self::GarbageDepotFull => "Garbage depot full",
             Self::ClearanceBlocked => "Clearance blocked",
             Self::SuspendedLine => "Suspended line",
             Self::HighUnemployment => "High unemployment",
@@ -69,7 +75,8 @@ impl NotificationKind {
             | Self::SuspendedLine
             | Self::HighUnemployment
             | Self::NoImportRoute
-            | Self::ImportsLagging => Severity::Warning,
+            | Self::ImportsLagging
+            | Self::GarbageDepotFull => Severity::Warning,
             _ => Severity::Error,
         }
     }
@@ -187,6 +194,27 @@ impl NetworkAlert {
     }
 }
 
+pub(super) fn garbage_depot_full(depot: &GarbageDepot) -> bool {
+    depot.vehicles().any(|(_, _, trip)| {
+        depot.blocker == GarbageBlocker::DepotFull
+            || trip.is_some_and(|trip| trip.blocker() == GarbageBlocker::DepotFull)
+    })
+}
+
+#[derive(Default)]
+struct GarbageAlerts {
+    started: Option<u64>,
+    after: Option<BuildingID>,
+    initial_pass_done: bool,
+    observed: BTreeMap<BuildingID, DepotObservation>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct DepotObservation {
+    full: bool,
+    unload_timeouts: u64,
+}
+
 /// The HUD observes even while hidden. The next visible frame publishes the
 /// bounded backlog to history and uses those notifications for the toast UI.
 #[derive(Default)]
@@ -196,6 +224,7 @@ pub(super) struct NotificationSampler {
     fire_cursor: Option<u64>,
     unserved_fires: Option<BTreeSet<u64>>,
     blocked_clearance: Option<BTreeSet<BuildingID>>,
+    garbage: GarbageAlerts,
     last_milestone: Option<u8>,
     last_sampled_tick: Option<Tick>,
     active: BTreeMap<AlertKey, ActiveAlert>,
@@ -205,6 +234,102 @@ pub(super) struct NotificationSampler {
 }
 
 impl NotificationSampler {
+    fn observe_garbage(&mut self, sim: &Simulation, now: SampleTime) {
+        use itertools::EitherOrBoth::{Both, Left, Right};
+
+        // Make progress even while paused. Merge by key so removed depots are
+        // retired within the same bounded pass as live depots.
+        const DEPOTS_PER_FRAME: usize = 32;
+        let fleet = sim.read::<GarbageFleet>();
+        let after = self.garbage.after.map_or(Unbounded, Excluded);
+        let sample: Vec<_> = fleet
+            .depots_after(self.garbage.after)
+            .merge_join_by(
+                self.garbage.observed.range((after, Unbounded)),
+                |(site, _), (previous, _)| site.cmp(previous),
+            )
+            .take(DEPOTS_PER_FRAME)
+            .map(|entry| match entry {
+                Left((site, depot)) | Both((site, depot), _) => (site, Some(depot)),
+                Right((&site, _)) => (site, None),
+            })
+            .collect();
+
+        self.garbage.started.get_or_insert(now.elapsed.0);
+        for &(site, depot) in &sample {
+            if let Some(depot) = depot {
+                self.record_garbage_depot(
+                    site,
+                    garbage_depot_full(depot),
+                    depot
+                        .last_unload_timeout
+                        .map(|tick| (depot.unload_timeouts, tick)),
+                    now,
+                );
+            } else {
+                self.garbage.observed.remove(&site);
+            }
+        }
+        if sample.len() < DEPOTS_PER_FRAME {
+            self.garbage.after = None;
+            self.garbage.initial_pass_done = true;
+        } else {
+            self.garbage.after = sample.last().map(|&(site, _)| site);
+        }
+    }
+
+    fn record_garbage_depot(
+        &mut self,
+        site: BuildingID,
+        full: bool,
+        timeout: Option<(u64, u64)>,
+        now: SampleTime,
+    ) {
+        let started = *self.garbage.started.get_or_insert(now.elapsed.0);
+        let timeout = timeout.filter(|&(_, tick)| tick > started);
+        let unload_timeouts = timeout.map_or(0, |(count, _)| count);
+        let previous = self
+            .garbage
+            .observed
+            .get(&site)
+            .copied()
+            .unwrap_or_default();
+        if full || unload_timeouts != 0 {
+            self.garbage.observed.insert(
+                site,
+                DepotObservation {
+                    full,
+                    unload_timeouts,
+                },
+            );
+        } else {
+            self.garbage.observed.remove(&site);
+        }
+        if previous.full {
+            return;
+        }
+
+        let new_timeout = timeout.filter(|&(count, _)| count > previous.unload_timeouts);
+        let (tick, text) = if let Some((_, tick)) = new_timeout {
+            (
+                Tick(tick),
+                "A garbage truck ran out of time to unload at a full depot",
+            )
+        } else if full && self.garbage.initial_pass_done {
+            (now.elapsed, "A garbage depot has no room to accept waste")
+        } else {
+            return;
+        };
+        self.emit(
+            NotificationKind::GarbageDepotFull,
+            tick,
+            now.daytime_at(tick),
+            None,
+            AlertTarget::Building(site),
+            text.into(),
+        );
+    }
+
     pub(super) fn observe(&mut self, sim: &Simulation) {
         let tick = elapsed_tick(sim);
         let now = SampleTime {
@@ -213,6 +338,7 @@ impl NotificationSampler {
         };
         self.observe_rejections(sim, now);
         self.observe_fires(sim, now);
+        self.observe_garbage(sim, now);
         let milestone = sim.read::<ProgressionState>().highest_milestone;
         if let Some(previous) = self.last_milestone.replace(milestone) {
             for reached in previous.saturating_add(1)..=milestone {
@@ -270,6 +396,7 @@ impl NotificationSampler {
             && self.fire_cursor.is_none()
             && self.unserved_fires.is_none()
             && self.blocked_clearance.is_none()
+            && self.garbage.started.is_none()
             && self.last_milestone.is_none()
             && self.last_sampled_tick.is_none()
             && self.active.is_empty()
@@ -720,6 +847,7 @@ fn command_label(command: &str) -> &'static str {
         "SetWarehousePolicy" => "Set warehouse policy",
         "SetWarehouseRestock" => "Set warehouse restock levels",
         "SetFreightTerminalPolicy" => "Set freight terminal policy",
+        "MapRetrofitServiceAccess" => "Restore service access",
         "SetLotLayout" => "Change plot layout",
         "MapMakeWalkingPath" => "Build footpath",
         "MapPlaceParkingLot" => "Build parking lot",
@@ -763,7 +891,7 @@ pub(crate) fn command_message(command: &str, reason: Rejection) -> std::borrow::
         ("MapPlaceParkingLot", InvalidBuilding) => {
             "This lot layout is not valid. Check its footprint and entrances."
         }
-        (_, ServiceAccess(_)) => "This provider has no service access to retrofit",
+        (_, ServiceAccess(_)) => "The service needs a usable truck apron and road access",
         (_, ParkingLotSite(fault)) => lot_fault_message(fault),
         ("MapPlaceParkingLot", BusyConflict) => {
             "A vehicle or another parking entrance blocks this lot"
@@ -906,6 +1034,37 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn p9b_1d_depot_full_episode_alerts_once_and_rearms_after_recovery() {
+        let (_, site) = city();
+        let mut sampler = NotificationSampler::default();
+        sampler.garbage.initial_pass_done = true;
+        let mut sample = |tick, full, timeout| {
+            let now = SampleTime {
+                elapsed: Tick(tick),
+                calendar: GameTime::new(Tick(tick)),
+            };
+            sampler.record_garbage_depot(site, full, timeout, now);
+            sampler
+                .drain()
+                .map(|notice| (notice.kind, notice.target))
+                .collect::<Vec<_>>()
+        };
+        let alert = [(
+            NotificationKind::GarbageDepotFull,
+            AlertTarget::Building(site),
+        )];
+        assert!(sample(10, false, Some((1, 8))).is_empty());
+        assert_eq!(sample(11, true, Some((1, 8))), alert);
+        assert!(sample(11, true, Some((1, 8))).is_empty());
+        assert!(sample(12, true, Some((2, 12))).is_empty());
+        assert!(sample(13, false, Some((2, 12))).is_empty());
+        assert_eq!(sample(14, true, Some((2, 12))), alert);
+        assert!(sample(15, false, Some((3, 15))).is_empty());
+        assert_eq!(sample(17, false, Some((4, 16))), alert);
+        assert!(sample(18, false, Some((4, 16))).is_empty());
+    }
+
     fn city() -> (ScenarioCtx, BuildingID) {
         let mut test = ScenarioCtx::new(SimulationOptions {
             terrain_size: 1,
@@ -916,6 +1075,56 @@ mod tests {
         let house = fill_houses(&mut test, 1)[0];
         test.run_ticks(1);
         (test, house)
+    }
+
+    #[test]
+    fn p9b_1d_live_unload_timeout_shares_the_full_depot_alert() {
+        use crate::gui::overlays::tests::{garbage_city, garbage_schedule, tick_to_garbage_phase};
+        use simulation::garbage::{seed_fixture_storage, ServiceTripPhase, UNLOAD_TIMEOUT};
+        use simulation::souls::development::{remove_site, RemovalCause};
+
+        let (mut sim, depot, generator) = garbage_city();
+        let mut schedule = garbage_schedule();
+        tick_to_garbage_phase(&mut sim, &mut schedule, depot, ServiceTripPhase::Returning);
+        let cargo = sim
+            .read::<GarbageFleet>()
+            .depot(depot)
+            .unwrap()
+            .vehicles()
+            .find_map(|(_, _, trip)| Some(trip?.onboard_q8))
+            .unwrap();
+        let mut sampler = NotificationSampler::default();
+        let alert_count = |sampler: &mut NotificationSampler| {
+            sampler
+                .drain()
+                .filter(|notice| notice.kind == NotificationKind::GarbageDepotFull)
+                .count()
+        };
+        sampler.observe(&sim);
+        assert_eq!(alert_count(&mut sampler), 0);
+        seed_fixture_storage(&sim, depot, 200 * 256 - cargo / 2).unwrap();
+        assert!(remove_site(&mut sim, generator, RemovalCause::Bulldoze));
+        tick_to_garbage_phase(&mut sim, &mut schedule, depot, ServiceTripPhase::Unloading);
+        sampler.observe(&sim);
+        assert_eq!(alert_count(&mut sampler), 1);
+        sampler.observe(&sim);
+        assert_eq!(alert_count(&mut sampler), 0);
+
+        for _ in 0..=UNLOAD_TIMEOUT {
+            sim.tick(&mut schedule, []);
+        }
+        assert_eq!(
+            sim.read::<GarbageFleet>()
+                .depot(depot)
+                .unwrap()
+                .unload_timeouts,
+            1
+        );
+        sampler.observe(&sim);
+        assert_eq!(alert_count(&mut sampler), 0);
+        let mut reopened_sampler = NotificationSampler::default();
+        reopened_sampler.observe(&sim);
+        assert_eq!(alert_count(&mut reopened_sampler), 0);
     }
 
     #[test]

@@ -682,6 +682,16 @@ impl GarbageFleet {
         self.depots.iter().map(|(&site, depot)| (site, depot))
     }
 
+    /// Visit commissioned or disconnected depots in key order after the given cursor.
+    pub fn depots_after(
+        &self,
+        after: Option<BuildingID>,
+    ) -> impl Iterator<Item = (BuildingID, &GarbageDepot)> {
+        self.depots
+            .range((after.map_or(Unbounded, Excluded), Unbounded))
+            .map(|(&site, depot)| (site, depot))
+    }
+
     pub fn vehicle_owner(sim: &Simulation, vehicle: VehicleID) -> Option<(BuildingID, u8)> {
         let registry = sim.read::<ClaimRegistry>();
         let claims = registry.read().unwrap();

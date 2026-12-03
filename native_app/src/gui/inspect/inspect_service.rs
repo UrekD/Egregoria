@@ -1,7 +1,16 @@
+use std::collections::BTreeMap;
+
 use geom::Vec3;
-use goryak::{button_secondary,error, mincolumn, minrow, on_secondary_container, textc, tooltip};
-use prototypes::{try_prototype, GoodsCompanyPrototype, Power, ServiceID, ServiceKind};
+use goryak::{
+    button_secondary, error, mincolumn, minrow, on_secondary_container, primary_link, textc,
+    tooltip,
+};
+use prototypes::{
+    try_prototype, GoodsCompanyPrototype, Money, Power, ServiceID, ServiceKind, WasteServiceSpec,
+    SECONDS_PER_DAY, SECONDS_PER_HOUR, SECONDS_PER_MINUTE, TICKS_PER_MINUTE,
+};
 use simulation::economy::TripPurpose;
+use simulation::garbage::{elapsed_ticks, GarbageBlocker, GarbageDepot, GarbageFleet};
 use simulation::map::{water_provider_site, Building, BuildingID, Map};
 use simulation::map_dynamic::{
     active_business, connected_site_network, effective_load, ActiveBusiness, BuildingInfos,
@@ -9,9 +18,11 @@ use simulation::map_dynamic::{
 };
 use simulation::souls::human::HumanDecisionKind;
 use simulation::transportation::{Location, VehicleKind};
+use simulation::world_command::{CommandOutcomes, Rejection, WorldCommand};
 use simulation::{CompanyID, HumanEnt, HumanID, PopulationScale, Simulation};
 
-use super::entity_link_named;
+use super::{entity_link_named, focus_building, focus_entity};
+use crate::gui::overlays::OverlayMode;
 use crate::uiworld::UiWorld;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,6 +45,7 @@ impl StaffActivity {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StaffState {
     AtWork,
+    Collecting,
     Commuting,
     AtHome,
     Other,
@@ -43,6 +55,7 @@ impl StaffState {
     fn label(self) -> &'static str {
         match self {
             Self::AtWork => "At work",
+            Self::Collecting => "On collection duty",
             Self::Commuting => "Commuting",
             Self::AtHome => "At home",
             Self::Other => "Other",
@@ -80,6 +93,19 @@ impl ServiceStaff {
 }
 
 fn service_staff(sim: &Simulation, building: &Building, slots: u32) -> ServiceStaff {
+    let fleet = sim.read::<GarbageFleet>();
+    let assigned_trucks = fleet
+        .depot(building.id)
+        .into_iter()
+        .flat_map(GarbageDepot::vehicles)
+        .filter_map(|(_, truck, trip)| Some((truck, trip?)))
+        .flat_map(|(truck, trip)| {
+            trip.crew()
+                .iter()
+                .flatten()
+                .map(move |&person| (person, truck))
+        })
+        .collect::<BTreeMap<_, _>>();
     let map = sim.map();
     let business = active_business(building, &sim.read::<BuildingInfos>(), sim.world());
     let slots = business.map_or(slots, |business| business.slots) as usize;
@@ -93,12 +119,19 @@ fn service_staff(sim: &Simulation, building: &Building, slots: u32) -> ServiceSt
                 Location::Vehicle(id) | Location::Transit(id) => sim.get(id),
                 _ => None,
             };
-            let state = staff_state(
-                human,
-                building.id,
-                business.map(|operator| operator.company),
-                vehicle.map(|vehicle| &vehicle.it),
-            );
+            let state = if assigned_trucks
+                .get(&id)
+                .is_some_and(|&truck| human.location == Location::Vehicle(truck))
+            {
+                StaffState::Collecting
+            } else {
+                staff_state(
+                    human,
+                    building.id,
+                    business.map(|operator| operator.company),
+                    vehicle.map(|vehicle| &vehicle.it),
+                )
+            };
             let location = match human.location {
                 Location::Building(at) => map.get(at).map_or_else(
                     || "Building unavailable".to_owned(),
@@ -250,7 +283,7 @@ pub(super) fn render(
     let at_work = staff
         .rows
         .iter()
-        .filter(|row| row.state == StaffState::AtWork)
+        .filter(|row| matches!(row.state, StaffState::AtWork | StaffState::Collecting))
         .count();
     let network = map.electricity.net_id(building.id);
     let road_connected = building
@@ -376,6 +409,11 @@ pub(super) fn render(
             None
         };
 
+        let garbage_shifts = try_prototype(ServiceID::from(company.id))
+            .and_then(|service| service.waste)
+            .map(|spec| render_garbage_depot(uiworld, sim, building, spec))
+            .unwrap_or_default();
+
         for row in staff.rows {
             minrow(8.0, || {
                 entity_link_named(uiworld, sim, row.id.into(), row.name);
@@ -389,10 +427,222 @@ pub(super) fn render(
                         _ => "Shift relief",
                     });
                 }
+                if let Some(shift) = garbage_shifts.get(&row.id) {
+                    label(shift.clone());
+                }
                 label(format!("{} · {}", row.state.label(), row.location));
             });
         }
     });
+}
+
+fn garbage_blocker_label(blocker: GarbageBlocker) -> Option<&'static str> {
+    Some(match blocker {
+        GarbageBlocker::None => return None,
+        GarbageBlocker::NoAccess => "Truck apron unavailable",
+        GarbageBlocker::Staffing => "Waiting for the on-duty crew at the depot",
+        GarbageBlocker::Power => "No power · Waste processing paused",
+        GarbageBlocker::DepotFull => "Depot full",
+        GarbageBlocker::NoReachableStop => "No reachable pickup ready",
+        GarbageBlocker::NoTruck => "Truck lost · Replacement needed",
+    })
+}
+
+fn garbage_shift_label(spec: WasteServiceSpec, seat: usize) -> String {
+    let shift = seat / (spec.vehicles * spec.crew_per_trip) as usize;
+    let boundary = |index: usize| {
+        let seconds = (index as i32 * SECONDS_PER_DAY / spec.shift_count as i32) % SECONDS_PER_DAY;
+        let hour = seconds / SECONDS_PER_HOUR;
+        let minute = (seconds % SECONDS_PER_HOUR) / SECONDS_PER_MINUTE;
+        format!("{hour:02}:{minute:02}")
+    };
+    format!("{}–{}", boundary(shift), boundary(shift + 1))
+}
+
+fn render_garbage_depot(
+    uiworld: &UiWorld,
+    sim: &Simulation,
+    building: &Building,
+    spec: WasteServiceSpec,
+) -> BTreeMap<HumanID, String> {
+    let fleet = sim.read::<GarbageFleet>();
+    let depot = fleet.depot(building.id);
+    let blocker = fleet.blocker(building.id);
+    let trucks = depot.map_or(0, |depot| depot.vehicles().count());
+    let needs_access = depot.is_none_or(|depot| !depot.has_access());
+    let map = sim.map();
+    let now = elapsed_ticks(sim);
+    mincolumn(4.0, || {
+        let stored = depot.map_or(0, GarbageDepot::stored_q8) as f64 / 256.0;
+        textc(
+            on_secondary_container(),
+            format!("Waste stored · {stored:.1} / {} units", spec.storage_units),
+        );
+
+        if needs_access {
+            let status = if depot.is_some() {
+                "Depot disconnected · Waste retained"
+            } else {
+                "Depot awaiting a truck apron"
+            };
+            textc(error(), status);
+        } else if let Some(reason) = garbage_blocker_label(blocker) {
+            textc(
+                if blocker == GarbageBlocker::DepotFull {
+                    error()
+                } else {
+                    on_secondary_container()
+                },
+                reason,
+            );
+        }
+
+        if let Some(depot) = depot {
+            if depot.has_access() {
+                textc(
+                    on_secondary_container(),
+                    format!("Garbage trucks · {trucks} / {}", spec.vehicles),
+                );
+                if trucks > 0 && trucks < spec.vehicles as usize {
+                    textc(error(), "Fleet has a missing truck · Replacement needed");
+                }
+            }
+            if depot.unload_timeouts != 0 {
+                let lost = depot.overflow_lost_q8() as f64 / 256.0;
+                textc(
+                    on_secondary_container(),
+                    format!(
+                        "{} unload timeouts · {lost:.1} units lost",
+                        depot.unload_timeouts
+                    ),
+                );
+            }
+            for (bay, truck, trip) in depot.vehicles() {
+                let title = format!("Garbage truck {}", u16::from(bay) + 1);
+                minrow(8.0, || {
+                    entity_link_named(uiworld, sim, truck.into(), title);
+                    if let Some(trip) = trip {
+                        let phase = match trip.phase {
+                            simulation::garbage::ServiceTripPhase::Outbound => "Driving to pickup",
+                            simulation::garbage::ServiceTripPhase::Merging => "Leaving depot",
+                            simulation::garbage::ServiceTripPhase::Returning => {
+                                "Returning to depot"
+                            }
+                            simulation::garbage::ServiceTripPhase::Docking => "Docking at depot",
+                            phase => trip_phase_label(phase),
+                        };
+                        textc(on_secondary_container(), phase);
+                    } else {
+                        textc(on_secondary_container(), "Idle at depot");
+                    }
+                });
+                let Some(trip) = trip else { continue };
+                let onboard = trip.onboard_q8 as f64 / 256.0;
+                textc(
+                    on_secondary_container(),
+                    format!("Onboard · {onboard:.1} / {} units", spec.payload_units),
+                );
+                if trip.blocker() == GarbageBlocker::DepotFull {
+                    let wait = trip.unload_deadline().map_or_else(
+                        || "Depot full · Waiting to unload".to_owned(),
+                        |deadline| {
+                            format!(
+                                "Depot full · Unload timeout in {} min",
+                                deadline.saturating_sub(now).div_ceil(TICKS_PER_MINUTE)
+                            )
+                        },
+                    );
+                    textc(error(), wait);
+                }
+                if let Some(site) = trip
+                    .stops()
+                    .nth(usize::from(trip.next_stop))
+                    .and_then(|stop| map.get(stop.site))
+                {
+                    if primary_link(format!(
+                        "Next stop · {}",
+                        super::inspect_building::building_title(site)
+                    )) {
+                        focus_building(uiworld, site.id, site.door_pos);
+                        *uiworld.write::<OverlayMode>() =
+                            OverlayMode::Coverage(ServiceKind::Garbage);
+                    }
+                }
+                if matches!(
+                    trip.phase,
+                    simulation::garbage::ServiceTripPhase::Boarding
+                        | simulation::garbage::ServiceTripPhase::Merging
+                        | simulation::garbage::ServiceTripPhase::Outbound
+                        | simulation::garbage::ServiceTripPhase::Servicing
+                        | simulation::garbage::ServiceTripPhase::Returning
+                ) && button_secondary("Show collection route").show().clicked
+                {
+                    focus_entity(uiworld, sim, truck.into());
+                    *uiworld.write::<OverlayMode>() = OverlayMode::Coverage(ServiceKind::Garbage);
+                }
+            }
+        }
+        if needs_access || trucks < spec.vehicles as usize {
+            render_garbage_retrofit(uiworld, sim, building.id, needs_access);
+        }
+    });
+
+    depot
+        .into_iter()
+        .flat_map(|depot| depot.roster().iter().enumerate())
+        .filter_map(|(seat, &person)| Some((person?, garbage_shift_label(spec, seat))))
+        .collect()
+}
+
+fn render_garbage_retrofit(
+    uiworld: &UiWorld,
+    sim: &Simulation,
+    site: BuildingID,
+    needs_access: bool,
+) {
+    // Refresh on edits and periodically as traffic clears the frontage.
+    let key = (
+        site,
+        sim.read::<CommandOutcomes>().sequence,
+        elapsed_ticks(sim) / TICKS_PER_MINUTE,
+        needs_access,
+    );
+    let quote = || {
+        WorldCommand::quote_service_access(sim, site)
+            .and_then(|command| command.preview(sim).map(|preview| (command, preview.cost)))
+    };
+    let cached = yakui::use_state(|| None);
+    if cached
+        .borrow()
+        .as_ref()
+        .is_none_or(|(previous, _)| *previous != key)
+    {
+        cached.set(Some((key, quote())));
+    }
+    let cached = cached.borrow();
+    let (_, quote) = cached.as_ref().unwrap();
+    match quote {
+        Ok((command, cost)) => {
+            let action = if needs_access {
+                "Install truck apron"
+            } else {
+                "Replace missing truck"
+            };
+            let label = if *cost == Money::ZERO {
+                action.into()
+            } else {
+                format!("{action} for {cost}")
+            };
+            if button_secondary(label).show().clicked {
+                uiworld.commands().push(command.clone());
+            }
+        }
+        Err(Rejection::ServiceAccess(reason)) => textc(error(), access_label(*reason)),
+        Err(Rejection::InsufficientFunds) => {
+            textc(error(), "Not enough money for the depot retrofit")
+        }
+        Err(_) => textc(error(), "Depot retrofit unavailable"),
+    }
 }
 
 fn power_output(map: &Map, building: &Building, business: Option<ActiveBusiness>) -> Option<Power> {
@@ -430,6 +680,216 @@ mod tests {
     use simulation::world_command::WorldCommand;
     use simulation::{SimulationOptions, SoulID};
     use slotmapd::Key;
+
+    #[test]
+    fn p9b_1d_staff_link_inspects_and_follows_a_working_garbage_crew_member() {
+        use crate::gui::follow::FollowEntity;
+        use crate::gui::overlays::tests::{garbage_city, garbage_schedule, tick_to_garbage_phase};
+        use crate::gui::InspectedEntity;
+        use simulation::garbage::{GarbageFleet, ServiceTripPhase};
+        use yakui::event::Event;
+        use yakui::input::MouseButton;
+        use yakui::widgets::ButtonWidget;
+
+        fn button_named(
+            ui: &yakui::Yakui,
+            id: yakui::WidgetId,
+            name: &str,
+        ) -> Option<yakui::WidgetId> {
+            let node = ui.dom().get(id)?;
+            if node
+                .widget
+                .downcast_ref::<ButtonWidget>()
+                .is_some_and(|button| format!("{button:?}").contains(name))
+            {
+                return Some(id);
+            }
+            node.children
+                .iter()
+                .find_map(|&child| button_named(ui, child, name))
+        }
+
+        let (mut sim, depot, _) = garbage_city();
+        tick_to_garbage_phase(
+            &mut sim,
+            &mut garbage_schedule(),
+            depot,
+            ServiceTripPhase::Outbound,
+        );
+        let person = sim
+            .read::<GarbageFleet>()
+            .depot(depot)
+            .unwrap()
+            .vehicles()
+            .find_map(|(_, _, trip)| trip?.crew().iter().flatten().copied().next())
+            .unwrap();
+        let map = sim.map();
+        let building = map.get(depot).unwrap();
+        let proto = GoodsCompanyID::new("garbage-depot").prototype();
+        let uiworld = UiWorld::with_defaults();
+        let mut ui = yakui::Yakui::new();
+        let viewport = yakui::Vec2::new(1200.0, 800.0);
+        ui.set_surface_size(viewport);
+        ui.set_unscaled_viewport(yakui::Rect::from_pos_size(yakui::Vec2::ZERO, viewport));
+        let frame = |ui: &mut yakui::Yakui| {
+            ui.start();
+            render(
+                &uiworld,
+                &sim,
+                building,
+                proto,
+                StaffActivity::Service(ServiceKind::Garbage),
+            );
+            ui.finish();
+        };
+        frame(&mut ui);
+        let name = sim.get(person).unwrap().personal_info.name.to_string();
+        let button = button_named(&ui, ui.dom().root(), &name).expect("staff link");
+        let rect = ui.layout_dom().get(button).unwrap().rect;
+        ui.handle_event(Event::CursorMoved(Some(rect.pos() + rect.size() * 0.5)));
+        frame(&mut ui);
+        ui.handle_event(Event::MouseButtonChanged {
+            button: MouseButton::One,
+            down: true,
+        });
+        ui.handle_event(Event::MouseButtonChanged {
+            button: MouseButton::One,
+            down: false,
+        });
+        frame(&mut ui);
+        assert_eq!(uiworld.read::<InspectedEntity>().e, Some(person.into()));
+        assert_eq!(uiworld.read::<FollowEntity>().0, Some(person.into()));
+        assert_eq!(
+            service_staff(&sim, building, proto.n_workers)
+                .rows
+                .into_iter()
+                .find(|row| row.id == person)
+                .unwrap()
+                .state
+                .label(),
+            "On collection duty",
+        );
+    }
+
+    fn has_label(ui: &yakui::Yakui, id: yakui::WidgetId, label: &str) -> bool {
+        let node = ui.dom().get(id).unwrap();
+        node.widget
+            .downcast_ref::<yakui::widgets::TextWidget>()
+            .is_some_and(|text| format!("{text:?}").contains(label))
+            || node
+                .widget
+                .downcast_ref::<yakui::widgets::ButtonWidget>()
+                .is_some_and(|button| format!("{button:?}").contains(label))
+            || node
+                .children
+                .iter()
+                .any(|&child| has_label(ui, child, label))
+    }
+
+    #[test]
+    fn p9b_1d_inspector_explains_why_a_depot_has_no_apron() {
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        use geom::vec3;
+        use simulation::map::LanePatternBuilder;
+
+        let sim = Simulation::new_authored_flat(1, 21).unwrap();
+        let road = {
+            let mut map = sim.write::<Map>();
+            let from = map.project(vec3(70.0, 95.0, 0.0), 0.0, ProjectFilter::ALL);
+            let to = map.project(vec3(420.0, 95.0, 0.0), 0.0, ProjectFilter::ALL);
+            let pattern = LanePatternBuilder::default().sidewalks(false).build();
+            map.try_connect(from, to, None, &pattern).unwrap().road
+        };
+        let proto = GoodsCompanyID::new("garbage-depot");
+        let site = sim
+            .write::<Map>()
+            .build_special_building(
+                &OBB::new(vec2(220.0, 127.0), Vec2::Y, 20.0, 20.0),
+                BuildingKind::GoodsCompany(proto),
+                BuildingGen::NoWalkway {
+                    door_pos: Vec2::ZERO,
+                },
+                None,
+                Some(road),
+            )
+            .unwrap();
+        let uiworld = UiWorld::with_defaults();
+        let mut ui = yakui::Yakui::new();
+        ui.start();
+        let map = sim.map();
+        render(
+            &uiworld,
+            &sim,
+            &map.buildings()[site],
+            proto.prototype(),
+            StaffActivity::Service(ServiceKind::Garbage),
+        );
+        ui.finish();
+        assert!(has_label(
+            &ui,
+            ui.dom().root(),
+            "No same-deck sidewalk access"
+        ));
+    }
+
+    #[test]
+    fn p9b_1d_inspector_explains_truck_replacement_and_retains_disconnected_stock() {
+        use crate::gui::overlays::tests::garbage_city;
+        use simulation::{ParCommandBuffer, VehicleEnt};
+
+        let (mut sim, depot, _) = garbage_city();
+        let (road, truck) = {
+            let map = sim.map();
+            let fleet = sim.read::<GarbageFleet>();
+            let truck = fleet.depot(depot).unwrap().vehicles().next().unwrap().1;
+            (map.get(depot).unwrap().connected_road.unwrap(), truck)
+        };
+        sim.read::<ParCommandBuffer<VehicleEnt>>().kill(truck);
+        sim.tick(&mut crate::gui::overlays::tests::garbage_schedule(), []);
+        let uiworld = UiWorld::with_defaults();
+        let mut ui = yakui::Yakui::new();
+        let frame = |ui: &mut yakui::Yakui, sim: &Simulation| {
+            let map = sim.map();
+            let proto = GoodsCompanyID::new("garbage-depot").prototype();
+            ui.start();
+            render(
+                &uiworld,
+                sim,
+                map.get(depot).unwrap(),
+                proto,
+                StaffActivity::Service(ServiceKind::Garbage),
+            );
+            ui.finish();
+        };
+        frame(&mut ui, &sim);
+        assert!(has_label(
+            &ui,
+            ui.dom().root(),
+            "Truck lost · Replacement needed"
+        ));
+        assert!(has_label(&ui, ui.dom().root(), "Replace missing truck"));
+
+        let quote = WorldCommand::quote_service_access(&sim, depot).unwrap();
+        sim.apply_commands([&quote]);
+        frame(&mut ui, &sim);
+        assert!(has_label(&ui, ui.dom().root(), "Garbage trucks · 1 / 1"));
+        assert!(!has_label(&ui, ui.dom().root(), "Replacement needed"));
+
+        simulation::garbage::seed_fixture_storage(&sim, depot, 20 * 256).unwrap();
+        sim.apply_commands([&WorldCommand::MapRemoveRoad(road)]);
+        frame(&mut ui, &sim);
+        assert!(has_label(
+            &ui,
+            ui.dom().root(),
+            "Depot disconnected · Waste retained"
+        ));
+        assert!(has_label(
+            &ui,
+            ui.dom().root(),
+            "Waste stored · 20.0 / 200 units"
+        ));
+    }
 
     #[test]
     fn p9_response_labels_explain_holds_and_swept_access() {

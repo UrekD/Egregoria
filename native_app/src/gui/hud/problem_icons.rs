@@ -4,6 +4,7 @@ use geom::{vec2, Camera, Intersect, Vec2, Vec3, AABB};
 use goryak::{minrow, padxy, pass_pointer, round_rect, secondary_container};
 use itertools::Either;
 use ordered_float::OrderedFloat;
+use simulation::garbage::{GarbageFleet, WasteBook};
 use simulation::map::{BuildingID, Map, ProjectFilter};
 use simulation::map_dynamic::{ElectricityFlow, SiteUtilityReader, UtilityStatus};
 use simulation::souls::events::ServiceIncidents;
@@ -14,10 +15,11 @@ use yakui::widget::{EventContext, Widget};
 use yakui::{reflow, Alignment, Color, Dim2, Pivot, TextureId};
 
 use super::toasts::{AdvisorFocus, ToastState};
-use crate::gui::notifications::{AlertTarget, NotificationKind};
-use crate::gui::overlays::view;
+use crate::gui::follow::FollowEntity;
+use crate::gui::notifications::{garbage_depot_full, AlertTarget, NotificationKind};
+use crate::gui::overlays::{view, OverlayMode};
 use crate::gui::textures::UiTextures;
-use crate::gui::Tool;
+use crate::gui::{InspectedBuilding, InspectedEntity, Tool};
 use crate::uiworld::UiWorld;
 
 const COMPACT_BADGE_DEPTH: f32 = 550.0;
@@ -33,6 +35,8 @@ enum BadgeKind {
     Disconnected,
     NoWater,
     NoSewage,
+    GarbageDepotFull,
+    WasteOverflow,
 }
 
 impl BadgeKind {
@@ -40,7 +44,8 @@ impl BadgeKind {
         match self {
             Self::Fire => 0,
             Self::Blackout => 1,
-            _ => 2,
+            Self::GarbageDepotFull => 2,
+            _ => 3,
         }
     }
 
@@ -51,18 +56,23 @@ impl BadgeKind {
             Self::Disconnected => ("Disconnected", "D", Color::rgb(210, 195, 255)),
             Self::NoWater => ("No water", "W", Color::rgb(135, 216, 255)),
             Self::NoSewage => ("No sewage", "S", Color::rgb(255, 212, 132)),
+            Self::GarbageDepotFull => ("Depot full", "Full", Color::rgb(255, 192, 106)),
+            Self::WasteOverflow => ("Waste overflow", "Waste", Color::rgb(232, 198, 129)),
         }
     }
 
-    /// The advisor notification that reports this problem. No notification reports a
-    /// disconnected building, so its badge has nothing to focus.
+    fn is_garbage(self) -> bool {
+        matches!(self, Self::GarbageDepotFull | Self::WasteOverflow)
+    }
+
+    /// The advisor notification that reports this problem.
     fn notification(self) -> Option<NotificationKind> {
         match self {
             Self::Fire => Some(NotificationKind::Fire),
             Self::Blackout => Some(NotificationKind::Blackout),
             Self::NoWater => Some(NotificationKind::NoWater),
             Self::NoSewage => Some(NotificationKind::NoSewage),
-            Self::Disconnected => None,
+            Self::Disconnected | Self::GarbageDepotFull | Self::WasteOverflow => None,
         }
     }
 }
@@ -213,7 +223,9 @@ fn capture_status(
     let fires = sim.read::<ServiceIncidents>();
     let power = sim.read::<ElectricityFlow>();
     let mut markers = Vec::new();
-    for &(id, pos, depth) in candidates {
+    let garbage = sim.read::<GarbageFleet>();
+    let waste = sim.read::<WasteBook>();
+    for (index, &(id, pos, depth)) in candidates.iter().enumerate() {
         let mut push = |kind| {
             markers.push(ProblemMarker {
                 pos,
@@ -232,6 +244,15 @@ fn capture_status(
             .is_some_and(|net| power.blackout(net))
         {
             push(BadgeKind::Blackout);
+        }
+
+        if index < MAX_CACHED_CANDIDATES {
+            if garbage.depot(id).is_some_and(garbage_depot_full) {
+                push(BadgeKind::GarbageDepotFull);
+            }
+            if waste.overflow(id) {
+                push(BadgeKind::WasteOverflow);
+            }
         }
 
         let Some(status) = utilities.status(id) else {
@@ -277,6 +298,7 @@ pub(super) fn render(uiworld: &UiWorld, markers: &[ProblemMarker], interactive: 
     // Other tools drag from a press on the world, so only the hand takes badge clicks.
     let hand = interactive && *uiworld.read::<Tool>() == Tool::Hand;
     let mut clicked = None;
+    let mut inspect_garbage = None;
     for PlacedBadge {
         badge,
         point,
@@ -290,14 +312,28 @@ pub(super) fn render(uiworld: &UiWorld, markers: &[ProblemMarker], interactive: 
             Dim2::pixels(point.x, point.y),
             || {
                 let focus = badge.advisor_focus().filter(|_| hand);
-                if show_badge(&badge, count, no_power_img, focus.is_some()) {
-                    clicked = focus;
+                let garbage = hand && badge.kind.is_garbage();
+                if show_badge(&badge, count, no_power_img, focus.is_some() || garbage) {
+                    if garbage {
+                        inspect_garbage = Some((badge.building, badge.kind));
+                    } else {
+                        clicked = focus;
+                    }
                 }
             },
         );
     }
     if let Some(focus) = clicked {
         uiworld.write::<ToastState>().open_advisor(focus);
+    }
+    if let Some((site, kind)) = inspect_garbage {
+        uiworld.write::<InspectedBuilding>().e = Some(site);
+        uiworld.write::<InspectedEntity>().e = None;
+        uiworld.write::<FollowEntity>().0 = None;
+        if kind == BadgeKind::WasteOverflow {
+            *uiworld.write::<OverlayMode>() =
+                OverlayMode::Coverage(prototypes::ServiceKind::Garbage);
+        }
     }
 }
 
@@ -552,6 +588,8 @@ mod tests {
             (BadgeKind::Fire, true),
             (BadgeKind::Fire, false),
             (BadgeKind::NoWater, true),
+            (BadgeKind::GarbageDepotFull, true),
+            (BadgeKind::WasteOverflow, true),
         ] {
             let mut ui = yakui::Yakui::new();
             let viewport = yakui::Vec2::new(200.0, 100.0);
