@@ -320,6 +320,7 @@ pub fn company_system(world: &mut World, res: &mut Resources) {
         time: &time,
         cargo: &cargo,
         parking: &res.read(),
+        world_epoch: res.read::<crate::info_views::Observation>().world_epoch,
     };
 
     world.companies.iter_mut().for_each(|(me, c)| {
@@ -461,7 +462,7 @@ pub fn company_system(world: &mut World, res: &mut Resources) {
             }
         }
         if proto.storage.is_some() {
-            assign_fleet_drivers(c, &mut world.humans, &world.vehicles, &staffing);
+            assign_fleet_drivers(me, c, &mut world.humans, &world.vehicles, &staffing);
             return;
         }
         if c.comp.driver.is_some_and(|driver| {
@@ -488,7 +489,7 @@ pub fn company_system(world: &mut World, res: &mut Resources) {
                 || c.comp.trucks.len() > 1
                 || late_driver)
         {
-            let driver = assign_fleet_drivers(c, &mut world.humans, &world.vehicles, &staffing);
+            let driver = assign_fleet_drivers(me, c, &mut world.humans, &world.vehicles, &staffing);
             c.comp.driver = c.comp.driver.or(driver);
         }
 
@@ -529,6 +530,7 @@ struct FleetStaffing<'a> {
     /// Tells drivers bringing an empty truck back.
     cargo: &'a CargoBook,
     parking: &'a crate::map_dynamic::ParkingManagement,
+    world_epoch: u64,
 }
 
 impl FleetStaffing<'_> {
@@ -606,12 +608,24 @@ impl FleetStaffing<'_> {
 /// served first, then those with the shortest commute, then ID order. A parked
 /// truck whose driver is late goes to a worker who is already there.
 fn assign_fleet_drivers(
+    id: crate::CompanyID,
     company: &mut CompanyEnt,
     humans: &mut HumanStorage,
     vehicles: &slotmapd::HopSlotMap<VehicleID, VehicleEnt>,
     staffing: &FleetStaffing,
 ) -> Option<HumanID> {
     let building = company.comp.building;
+    let record = |truck, driver| {
+        staffing.cargo.manifest_drivers.lock().unwrap().assign(
+            staffing.world_epoch,
+            truck,
+            crate::info_views::freight::Assignment {
+                company: id,
+                depot: building,
+                driver,
+            },
+        );
+    };
     let work_at = |humans: &HumanStorage, worker: HumanID| {
         humans
             .get(worker)
@@ -701,6 +715,7 @@ fn assign_fleet_drivers(
                 load: None,
             };
         });
+        record(truck, replacement);
         if company.comp.driver == Some(late) {
             company.comp.driver = Some(replacement);
         }
@@ -717,6 +732,7 @@ fn assign_fleet_drivers(
                 load: None,
             };
         });
+        record(truck, worker);
     }
     first
 }

@@ -13,11 +13,13 @@ use super::{
     bounded_transfer, CargoBook, Endpoint, ImportDesk, ImportOrderKey, LoadId, ShipmentId,
     TRAIN_CAPACITY,
 };
+use crate::info_views::freight::{ManifestData, ManifestItems, ManifestState, RailActivation};
 use crate::map::{
-    Building, BuildingID, Lane, LaneID, LaneKind, Map, ProjectFilter, ProjectKind, TraverseKind,
+    Building, BuildingID, BuildingKind, Lane, LaneID, LaneKind, Map, ProjectFilter, ProjectKind,
+    TraverseKind,
 };
-use crate::map_dynamic::Itinerary;
-use crate::{CompanyID, TrainID, VehicleID};
+use crate::map_dynamic::{BuildingInfos, Itinerary};
+use crate::{CompanyID, SoulID, TrainID, VehicleID, World};
 
 const POSITION_TOLERANCE: f32 = 0.04;
 const MAX_HISTORY: usize = 65_536;
@@ -177,7 +179,7 @@ impl RailAnchor {
     const MIN_HEADING_DOT: f32 = 0.8;
     const DECK_TOLERANCE: f32 = 4.0;
 
-    fn project(lane: &Lane, hint: Vec3) -> Option<Self> {
+    pub(super) fn project(lane: &Lane, hint: Vec3) -> Option<Self> {
         let track = &lane.points;
         let (position, segment) = track.project_segment_2d(hint.xy());
         if segment == 0 || position.distance2(hint) > Self::SNAP_RADIUS.powi(2) {
@@ -1251,6 +1253,49 @@ impl FreightTrace {
         })
     }
 
+    pub(crate) fn live_rail_manifest(
+        &self,
+        world: &World,
+        map: &Map,
+        infos: &BuildingInfos,
+        train: TrainID,
+    ) -> ManifestData<'_> {
+        let Some(call) = self.calls.get(&train) else {
+            return ManifestData::default();
+        };
+        let terminal = call.key.terminal;
+        let outside = call.key.outside_gate;
+        let SoulID::FreightStation(id) = terminal.soul else {
+            return ManifestData::default();
+        };
+        if !terminal.live(world, map, infos)
+            || !map
+                .get(outside)
+                .is_some_and(|gate| gate.kind == BuildingKind::ExternalTrading)
+            || !world.freight_stations[id].f.has_call(train)
+        {
+            return ManifestData::default();
+        }
+        let (destination, fragments) = match call.leg {
+            RailLeg::Positioning | RailLeg::Inbound | RailLeg::InboundStarted => {
+                (terminal.building, &call.imports)
+            }
+            RailLeg::Loading { .. } | RailLeg::Outbound => (outside, &call.exports),
+        };
+        let active = call.departed && (call.leg.inbound() || call.leg == RailLeg::Outbound);
+        let state = match (active, fragments.is_empty()) {
+            (true, false) => ManifestState::Loaded,
+            (true, true) => ManifestState::EmptyReturn,
+            (false, _) => ManifestState::Planned,
+        };
+        ManifestData {
+            state,
+            destination: Some(destination),
+            items: ManifestItems::Fragments(fragments),
+            ..ManifestData::default()
+        }
+    }
+
     /// Use the current receiver because pooled imports can go to a different
     /// buyer than the one that originally ordered the rail shipment.
     pub fn truck_shipment(
@@ -1494,10 +1539,9 @@ impl FreightTrace {
         from: Vec3,
         to: Vec3,
         now: u64,
-    ) {
-        let Some(call) = self.calls.get_mut(&train) else {
-            return;
-        };
+    ) -> Option<RailActivation> {
+        let call = self.calls.get_mut(&train)?;
+        let was_departed = call.departed;
         call.last_motion = now;
         if call.leg == RailLeg::Inbound {
             call.leg = RailLeg::InboundStarted;
@@ -1506,7 +1550,7 @@ impl FreightTrace {
             RailLeg::Positioning => call.gate.passed(traversal, from, to),
             RailLeg::Inbound | RailLeg::InboundStarted => call.berth.reached(traversal, from, to),
             RailLeg::Outbound => call.gate.passed(traversal, from, to),
-            RailLeg::Loading { .. } => return,
+            RailLeg::Loading { .. } => return None,
         };
         if call.leg.inbound()
             && traversal == TraverseKind::Lane(call.gate_departure.lane)
@@ -1517,6 +1561,10 @@ impl FreightTrace {
         if matches!(call.leg, RailLeg::Outbound) && (from != to) {
             call.departed = true;
         }
+        (!was_departed && call.departed).then_some(RailActivation {
+            call: call.key,
+            inbound: call.leg.inbound(),
+        })
     }
 
     pub(crate) fn mark_departed(&mut self, call: &CallManifest, now: u64) {

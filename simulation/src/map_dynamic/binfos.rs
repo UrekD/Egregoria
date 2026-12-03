@@ -288,6 +288,20 @@ impl BuildingInfos {
         self.assignment.get(building).and_then(|x| x.owner)
     }
 
+    pub(crate) fn next_freight_company(
+        &self,
+        after: Option<crate::CompanyID>,
+    ) -> Option<crate::CompanyID> {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+
+        let first = SoulID::GoodsCompany(slotmapd::KeyData::from_ffi(0).into());
+        let start = after.map_or(Included(first), |id| Excluded(SoulID::GoodsCompany(id)));
+        match self.owners.range((start, Unbounded)).next()?.0 {
+            &SoulID::GoodsCompany(id) => Some(id),
+            _ => None,
+        }
+    }
+
     pub fn get_in(&mut self, building: BuildingID, e: SoulID) {
         let b = unwrap_ret!(self.get_mut(building));
         if cfg!(debug_assertions) && b.inside.contains(&e) {

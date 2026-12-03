@@ -1,4 +1,5 @@
 pub(crate) mod cache;
+mod freight;
 mod ground;
 pub(crate) mod land_tiles;
 mod legend;
@@ -210,8 +211,12 @@ pub(crate) fn capture_info_view(
         fence.observe(Some(ticket));
         let mut meter = cache::reference_frame_meter();
         let _ = sim.maintain_info_views(&mut meter);
-        let page = cache::stub_page(ticket, fence);
-        STUB_STATUS.with_borrow_mut(|status| *status = Some((mode, page.status)));
+        let read = if mode == OverlayMode::Freight {
+            freight::history_page(ticket, fence).status
+        } else {
+            cache::stub_page(ticket, fence).status
+        };
+        STUB_STATUS.with_borrow_mut(|status| *status = Some((mode, read)));
     });
 }
 

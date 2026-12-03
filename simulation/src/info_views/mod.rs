@@ -1,3 +1,4 @@
+pub mod freight;
 pub mod history;
 pub mod traffic;
 
@@ -215,7 +216,7 @@ impl WorkMeter {
         self.spent
     }
 
-    fn remaining(&self, kind: WorkKind) -> u32 {
+    pub(crate) fn remaining(&self, kind: WorkKind) -> u32 {
         self.limit.count(kind) - self.spent.count(kind)
     }
 }

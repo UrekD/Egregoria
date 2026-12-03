@@ -82,6 +82,10 @@ impl FreightStation {
     pub fn rail_trip(&self, train: TrainID) -> Option<&RailTrip> {
         self.rail_trips.trains.get(&train)
     }
+
+    pub(crate) fn has_call(&self, train: TrainID) -> bool {
+        self.trains.iter().any(|&(assigned, _)| assigned == train)
+    }
 }
 
 impl RailTrips {

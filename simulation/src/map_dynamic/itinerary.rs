@@ -58,6 +58,8 @@ pub struct Itinerary {
     #[inspect(skip)]
     accepted_motion: bool,
     #[inspect(skip)]
+    freight_motion_tick: Option<u64>,
+    #[inspect(skip)]
     departing_parking: bool,
 }
 
@@ -346,6 +348,7 @@ impl<'de> Deserialize<'de> for Itinerary {
             // The snapshot restores pending first motion for passenger runs
             // after loading their authoritative run tables.
             accepted_motion: true,
+            freight_motion_tick: None,
             departing_parking: false,
         })
     }
@@ -460,11 +463,16 @@ impl RerouteFailures {
 }
 
 impl Itinerary {
+    pub(crate) fn accepted_freight_motion_at(&self, tick: u64) -> bool {
+        self.freight_motion_tick == Some(tick)
+    }
+
     pub const NONE: Self = Self {
         kind: ItineraryKind::None,
         reversed_local_path: Vec::new(),
         road_approach: RoadApproach::Unchecked,
         accepted_motion: false,
+        freight_motion_tick: None,
         departing_parking: false,
     };
 
@@ -2324,6 +2332,7 @@ fn update_itineraries<const DRIVEWAYS: bool>(
         let new_route = !it.accepted_motion;
         let mut departure = passenger_run.filter(|_| new_route);
         let mut substep = 0;
+        let mut freight_moved = false;
         let start_pos = *pos;
         let move_on = (sweep_owner.is_some() || truck.is_some() || observe_motion).then_some(
             |traversal: Option<&Traversable>, from, to| {
@@ -2339,6 +2348,7 @@ fn update_itineraries<const DRIVEWAYS: bool>(
                 }
                 if let (Some(truck), Some(traversal)) = (truck, traversal) {
                     freight.observe_truck_motion(truck, traversal.kind, from, to);
+                    freight_moved |= from != to;
                 }
                 if let (true, Some(movement), Some(user), Some(kind)) =
                     (observe_motion, movement.as_deref_mut(), user, kind)
@@ -2385,6 +2395,9 @@ fn update_itineraries<const DRIVEWAYS: bool>(
             driveway,
         );
         it.accepted_motion |= speed > 0.0 && (start_pos != *pos || substep != 0);
+        if freight_moved {
+            it.freight_motion_tick = Some(tick);
+        }
         if DRIVEWAYS && driveway_held {
             return (Some(HoldReason::Conflict), None, None);
         }
@@ -2622,19 +2635,15 @@ fn update_itineraries<const DRIVEWAYS: bool>(
                             to,
                         );
                         train.leader.past.push(to);
-                        let was_departed = movement.is_some()
-                            && freight.calls.get(&id).is_some_and(|call| call.departed);
-                        freight.observe_motion(id, traversal.kind, from, to, tick);
+                        let activation = freight.observe_motion(id, traversal.kind, from, to, tick);
                         if let Some(traffic) = movement.as_deref_mut() {
-                            let departed = !was_departed
-                                && freight.calls.get(&id).is_some_and(|call| call.departed);
                             traffic.movement.track_motion(
                                 id,
                                 traversal,
                                 from,
                                 to,
                                 substep,
-                                departed,
+                                activation,
                                 departure.take(),
                             );
                             substep += 1;
@@ -3402,6 +3411,7 @@ mod tests {
                 reversed_local_path: vec![turn.points.last()],
                 road_approach: RoadApproach::Tracking(Some(from.parent)),
                 accepted_motion: false,
+                freight_motion_tick: None,
                 departing_parking: false,
             };
             (

@@ -1270,7 +1270,11 @@ struct GeometryRefresh {
     priority: Option<RoadRefresh>,
     requests: BTreeSet<RoadID>,
     cleaned: Option<RoadID>,
-    removing: Option<(RoadID, usize)>,
+    lane_keys: BTreeSet<LaneID>,
+    cleaned_lane: Option<LaneID>,
+    retired_revision: u64,
+    retirement_revision: Option<u64>,
+    retire_lane_next: bool,
     all_roads_visited: bool,
 }
 
@@ -1287,8 +1291,6 @@ impl GeometryRefresh {
         if let Some(priority) = self.priority.take() {
             self.requests.insert(priority.road);
         }
-        self.cleaned = None;
-        self.removing = None;
         self.all_roads_visited = false;
     }
 
@@ -1304,6 +1306,7 @@ impl GeometryRefresh {
         revision: u64,
         meter: &mut WorkMeter,
     ) -> bool {
+        self.retire_deleted(map, geometry, revision, meter);
         let mut published = false;
         loop {
             let priority = self.priority.is_some() || !self.requests.is_empty();
@@ -1355,7 +1358,15 @@ impl GeometryRefresh {
             .unwrap();
             let id = work.road;
             if work
-                .finish(map, geometry, &mut self.captured, tick, revision, meter)
+                .finish(
+                    map,
+                    geometry,
+                    &mut self.lane_keys,
+                    &mut self.captured,
+                    tick,
+                    revision,
+                    meter,
+                )
                 .is_pending()
             {
                 return published;
@@ -1369,42 +1380,56 @@ impl GeometryRefresh {
             published = true;
         }
 
-        // Retire missing generations without scanning or dropping the previous
-        // road's entire lane list in one charge.
+        published
+    }
+
+    fn retire_deleted(
+        &mut self,
+        map: &Map,
+        geometry: &mut TrafficGeometry,
+        revision: u64,
+        meter: &mut WorkMeter,
+    ) {
+        // Retirement depends on historical keys and has its own credits. The
+        // capture grant below depends only on the current road geometry.
+        if self.retired_revision == revision {
+            return;
+        }
+        let retiring = *self.retirement_revision.get_or_insert(revision);
         loop {
-            if let Some((id, index)) = self.removing {
-                let old = &geometry.roads[&id];
-                if let Some(&(lane, _)) = old.lanes.get(index) {
-                    if !meter.spend(WorkKind::Projection, 1) {
-                        break;
-                    }
-                    if map.get(lane).is_none() {
-                        geometry.lanes.remove(lane);
-                    }
-                    self.removing = Some((id, index + 1));
-                    continue;
-                }
-                geometry.roads.remove(id);
-                self.ready.remove(&id);
-                self.captured.remove(&id);
-                self.removing = None;
-            }
-            let Some((&id, _)) = self
+            let road = self
                 .captured
                 .range((self.cleaned.map_or(Unbounded, Excluded), Unbounded))
                 .next()
-            else {
-                break;
-            };
-            if !meter.spend(WorkKind::Projection, 1) {
-                break;
+                .map(|(&id, _)| id);
+            let lane = next_key(&self.lane_keys, self.cleaned_lane);
+            if road.is_none() && lane.is_none() {
+                self.retired_revision = retiring;
+                self.retirement_revision = None;
+                self.cleaned = None;
+                self.cleaned_lane = None;
+                return;
             }
-            self.cleaned = Some(id);
-            if map.get(id).is_none() {
-                self.removing = Some((id, 0));
+            if !meter.spend(WorkKind::Retire, 1) {
+                return;
+            }
+            if let Some(id) = road.filter(|_| lane.is_none() || !self.retire_lane_next) {
+                self.retire_lane_next = true;
+                self.cleaned = Some(id);
+                if map.get(id).is_none() {
+                    geometry.roads.remove(id);
+                    self.ready.remove(&id);
+                    self.captured.remove(&id);
+                }
+            } else if let Some(id) = lane {
+                self.retire_lane_next = false;
+                self.cleaned_lane = Some(id);
+                if map.get(id).is_none() {
+                    geometry.lanes.remove(id);
+                    self.lane_keys.remove(&id);
+                }
             }
         }
-        published
     }
 }
 
@@ -1418,16 +1443,46 @@ fn road_lane_at(road: &Road, i: usize) -> Option<(LaneID, LaneKind)> {
 }
 
 #[derive(Default)]
+struct CaptureComparison {
+    checked: usize,
+    different: bool,
+}
+
+impl CaptureComparison {
+    fn finish(
+        &mut self,
+        old: Option<&geom::PolyLine3>,
+        live: &geom::PolyLine3,
+        meter: &mut WorkMeter,
+    ) -> Poll<bool> {
+        let credits = meter.remaining(WorkKind::Projection);
+        let count = (live.len() - self.checked).min(credits as usize);
+        meter.spend(WorkKind::Projection, count as u32);
+        let end = self.checked + count;
+        if !self.different {
+            self.different = old.is_none_or(|old| {
+                old.len() != live.len()
+                    || (!old.shares_points(live) && (self.checked..end).any(|i| old[i] != live[i]))
+            });
+        }
+        self.checked = end;
+        if end == live.len() {
+            Poll::Ready(!self.different)
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+#[derive(Default)]
 struct RoadCapture {
     started: bool,
     lanes: Vec<(LaneID, LaneKind)>,
     replacements: Vec<(LaneID, Arc<LaneGeometry>)>,
-    removals: Vec<LaneID>,
     changed: bool,
     lane_started: bool,
-    lane_checked: usize,
-    road_checked: usize,
-    retired: usize,
+    lane_comparison: CaptureComparison,
+    road_comparison: CaptureComparison,
 }
 
 impl RoadCapture {
@@ -1436,6 +1491,7 @@ impl RoadCapture {
         road: &Road,
         map: &Map,
         geometry: &mut TrafficGeometry,
+        lane_keys: &mut BTreeSet<LaneID>,
         tick: u64,
         revision: u64,
         meter: &mut WorkMeter,
@@ -1456,16 +1512,15 @@ impl RoadCapture {
             }
             let lane = map.get(id).unwrap();
             let along_road = lane.src == road.src;
-            let keep = match geometry.lanes.get(&id) {
-                Some(old) if old.matches(lane, along_road) => {
-                    let Poll::Ready(same) =
-                        same_points(&old.points, &lane.points, &mut self.lane_checked, meter)
-                    else {
-                        return Poll::Pending;
-                    };
-                    same
-                }
-                _ => false,
+            let old = geometry
+                .lanes
+                .get(&id)
+                .filter(|old| old.matches(lane, along_road));
+            let Poll::Ready(keep) =
+                self.lane_comparison
+                    .finish(old.map(|old| &old.points), &lane.points, meter)
+            else {
+                return Poll::Pending;
             };
             if !keep {
                 self.replacements.push((
@@ -1482,37 +1537,20 @@ impl RoadCapture {
                 lane_revision > old.revision || old.lanes.get(self.lanes.len()) != Some(&lane_key)
             });
             self.lanes.push(lane_key);
-            self.lane_checked = 0;
+            self.lane_comparison = CaptureComparison::default();
             self.lane_started = false;
         }
-        if let Some(old) = old_road {
-            while let Some(&(id, _)) = old.lanes.get(self.retired) {
-                if !meter.spend(WorkKind::Projection, 1) {
-                    return Poll::Pending;
-                }
-                if map.get(id).is_none() {
-                    self.removals.push(id);
-                }
-                self.retired += 1;
-            }
-        }
-        let keep = match old_road {
-            Some(old) if !self.changed && old.matches(road) => {
-                let Poll::Ready(same) =
-                    same_points(&old.points, &road.points, &mut self.road_checked, meter)
-                else {
-                    return Poll::Pending;
-                };
-                same
-            }
-            _ => false,
+        let old = old_road.filter(|old| !self.changed && old.matches(road));
+        let Poll::Ready(keep) =
+            self.road_comparison
+                .finish(old.map(|old| &old.points), &road.points, meter)
+        else {
+            return Poll::Pending;
         };
         // Commit the captured geometry together after all comparisons finish.
         for (id, entry) in self.replacements.drain(..) {
+            lane_keys.insert(id);
             geometry.lanes.insert(id, entry);
-        }
-        for id in self.removals.drain(..) {
-            geometry.lanes.remove(id);
         }
         if !keep {
             geometry.roads.insert(
@@ -1554,6 +1592,7 @@ impl RoadRefresh {
         &mut self,
         map: &Map,
         geometry: &mut TrafficGeometry,
+        lane_keys: &mut BTreeSet<LaneID>,
         captured: &mut BTreeMap<RoadID, GeometryCapture>,
         tick: u64,
         revision: u64,
@@ -1568,6 +1607,7 @@ impl RoadRefresh {
                 map.get(self.road).unwrap(),
                 map,
                 geometry,
+                lane_keys,
                 tick,
                 revision,
                 meter,
@@ -2347,6 +2387,7 @@ pub enum MovementEvent {
         accepted: CommittedMovement,
         motion: TrackMotion,
         departure: Option<DepartureMotion>,
+        activation: Option<super::freight::RailActivation>,
     },
 }
 
@@ -2814,6 +2855,7 @@ impl MovementObservation {
                 road,
                 map,
                 Arc::make_mut(&mut self.geometry),
+                &mut self.geometry_refresh.lane_keys,
                 self.geometry_tick,
                 self.revision,
                 meter,
@@ -3072,7 +3114,7 @@ impl MovementObservation {
         from: Vec3,
         to: Vec3,
         substep: u32,
-        freight_departed: bool,
+        activation: Option<super::freight::RailActivation>,
         run: Option<PassengerRun>,
     ) {
         let boundary = self.stamp.unwrap().boundary();
@@ -3091,7 +3133,7 @@ impl MovementObservation {
             substep,
             from,
             to,
-            freight_departed,
+            freight_departed: activation.is_some(),
         };
         let order = motion_order(accepted);
         let departure = run.map(|run| DepartureMotion { run, accepted });
@@ -3102,6 +3144,7 @@ impl MovementObservation {
             accepted,
             motion,
             departure,
+            activation,
         };
         self.events.capture(order, event);
         self.freight.capture(order, event);
@@ -4103,8 +4146,10 @@ mod tests {
                 );
             }
             assert!(observed.begin(&map, stamp));
-            assert_eq!(observed.geometry.lanes[&lane].line.get().is_some(), warm);
             emit_entry(&mut observed, &map, VehicleID::default(), quiet, 0);
+            // A cold road can finish its point comparison on the first
+            // movement capture, after the indexing grant has yielded.
+            assert_eq!(observed.geometry.lanes[&lane].line.get().is_some(), warm);
             for substep in 1..=64 {
                 emit_entry(&mut observed, &map, VehicleID::default(), lane, substep);
             }
@@ -4140,6 +4185,69 @@ mod tests {
         assert_eq!(cold.1[0].unwrap().totals.lane_entries, 64);
         assert_eq!(cold.1[1].unwrap().totals.lane_entries, 1);
         assert_eq!(cold.1[2].unwrap().totals.road_passages, 64);
+    }
+
+    #[test]
+    fn p12_c1_contact_coverage_matches_across_prior_capture_histories() {
+        let (mut sim, _, [lane, _], _) = city();
+        let truck = spawn_driving_vehicle(
+            &mut sim,
+            VehicleKind::Truck,
+            Transform::new(vec3(100.0, 100.0, 0.0)),
+        )
+        .unwrap();
+        for points_len in [32_769, 4097] {
+            {
+                let mut map = sim.map_mut();
+                let points = &mut map.lanes.get_mut(lane).unwrap().points;
+                let (start, end) = (points.first(), points.last());
+                *points = (0..points_len)
+                    .map(|i| start.lerp(end, i as f32 / (points_len - 1) as f32))
+                    .collect::<Vec<_>>()
+                    .into();
+                map.driving_graph_changed();
+            }
+            let mut cold = MovementObservation::default();
+            let mut prior = MovementObservation::default();
+            prior.maintain_geometry(
+                &sim.map(),
+                sim.info_view_stamp(),
+                &mut WorkMeter::new(Work::uniform(500_000)),
+            );
+            {
+                let mut map = sim.map_mut();
+                let points = &mut map.lanes.get_mut(lane).unwrap().points;
+                *points = points.iter().copied().collect::<Vec<_>>().into();
+                map.driving_graph_changed();
+            }
+            let map = sim.map();
+            let stamp = sim.info_view_stamp();
+            let read = |state: &mut MovementObservation| {
+                assert!(state.begin(&map, stamp));
+                emit_entry(state, &map, truck, lane, 0);
+                state.finish();
+                let JournalRead::Changes(mut rows) = state.freight.read_after(0) else {
+                    panic!("expected a freight movement");
+                };
+                let Some((_, MovementEvent::Road(motion))) = rows.next() else {
+                    panic!("expected a road movement");
+                };
+                (
+                    motion.contact_coverage,
+                    motion.lane_entered.is_some(),
+                    motion.road_passage.is_some(),
+                    state.producer_work.work().count(WorkKind::Projection),
+                )
+            };
+            let result = read(&mut cold);
+            assert_eq!(result, read(&mut prior), "{points_len} points");
+            if points_len == 4097 {
+                assert_eq!(
+                    (result.0, result.1, result.2),
+                    (ContactCoverage::default(), true, true)
+                );
+            }
+        }
     }
 
     #[test]
@@ -4753,8 +4861,21 @@ mod tests {
             Some(run),
         );
         emit_entry(movement, &map, truck, lane, 0);
+        let train = TrainID::default();
+        let activation = super::super::freight::RailActivation {
+            call: crate::economy::cargo::FreightCallKey {
+                terminal: crate::economy::cargo::Endpoint {
+                    soul: crate::SoulID::FreightStation(crate::FreightStationID::default()),
+                    building: crate::map::BuildingID::default(),
+                },
+                train,
+                epoch: 1,
+                outside_gate: crate::map::BuildingID::default(),
+            },
+            inbound: false,
+        };
         movement.track_motion(
-            TrainID::default(),
+            train,
             Traversable {
                 kind: TraverseKind::Lane(lane),
                 dir: TraverseDirection::Forward,
@@ -4762,7 +4883,7 @@ mod tests {
             from,
             to,
             0,
-            true,
+            Some(activation),
             None,
         );
         movement.finish();
@@ -4773,7 +4894,7 @@ mod tests {
         sim.freight_movement_events(0, |read| {
             let JournalRead::Changes(mut events) = read else { panic!("freight gap") };
             assert!(matches!(events.next(), Some((_, MovementEvent::Road(motion))) if motion.road_passage.is_some()));
-            assert!(matches!(events.next(), Some((_, MovementEvent::Track { accepted, .. })) if accepted.freight_departed));
+            assert!(matches!(events.next(), Some((_, MovementEvent::Track { accepted, activation: Some(delivered), .. })) if accepted.freight_departed && *delivered == activation));
             assert!(events.next().is_none());
         });
         sim.passenger_departures(0, |read| {

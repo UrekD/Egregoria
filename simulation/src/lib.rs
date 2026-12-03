@@ -908,12 +908,21 @@ impl Simulation {
         budget: &mut info_views::WorkMeter,
     ) -> info_views::BoundaryStamp {
         let stamp = self.info_view_stamp();
-        let changed = self.info_observation_enabled()
-            && self
+        if self.info_observation_enabled() {
+            let freight = self
+                .write::<economy::cargo::CargoBook>()
+                .maintain_manifests(
+                    &self.world,
+                    &self.read::<map_dynamic::BuildingInfos>(),
+                    stamp.world_epoch,
+                    budget,
+                );
+            let traffic = self
                 .write::<info_views::traffic::TrafficObservation>()
                 .maintain(&self.world, &self.map(), stamp, budget);
-        if changed {
-            self.write::<info_views::Observation>().publication_seq += 1;
+            if freight || traffic {
+                self.write::<info_views::Observation>().publication_seq += 1;
+            }
         }
         stamp.boundary()
     }
