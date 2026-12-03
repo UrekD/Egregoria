@@ -154,12 +154,16 @@ fn matched_service(
     let trams = sim.read::<TramTransit>();
     let rail = sim.read::<RailTransit>();
     let corridor = &config.corridor_spec;
-    // Detect extra service by stop membership, regardless of stop order or fleet target.
+    // Sharing any leg between two corridor stops makes a line corridor service.
+    // Include the last-to-first leg because transit lines loop.
     let mut corridor_lines = transit.lines.iter().filter(|(_, line)| {
-        !line.stops.is_empty()
-            && line.stops.iter().all(|&stop| {
-                transit.stops.get(stop).is_some_and(|stop| corridor.contains(&stop.pos))
-            })
+        let next_stops = line.stops.iter().cycle().skip(1);
+        line.stops.iter().zip(next_stops).any(|(&from, &to)| {
+            from != to
+                && [from, to].into_iter().all(|stop| {
+                    transit.stops.get(stop).is_some_and(|stop| corridor.contains(&stop.pos))
+                })
+        })
     });
     let service = corridor_lines.next();
     if corridor_lines.next().is_some() {
@@ -1168,6 +1172,20 @@ mod tests {
 
     #[test]
     fn scale_m0_rejects_extra_corridor_service() {
+        assert_extra_corridor_service_rejected(&[2, 1]);
+    }
+
+    #[test]
+    fn scale_m0_rejects_extra_corridor_service_on_an_extended_line() {
+        assert_extra_corridor_service_rejected(&[2, 1, 3]);
+    }
+
+    #[test]
+    fn scale_m0_rejects_extra_corridor_service_on_the_loop_closing_leg() {
+        assert_extra_corridor_service_rejected(&[2, 3, 1]);
+    }
+
+    fn assert_extra_corridor_service_rejected(extra_stops: &[u32]) {
         let mut config: TramArm = serde_json::from_str(r#"{
             "arm": "control-bus",
             "corridor_spec": [[5250, 896, 10], [5320, 896, 10]],
@@ -1176,7 +1194,8 @@ mod tests {
             "tape": [
                 [
                     {"TransitAddStop": {"pos": [5250, 896, 10], "dir": 4575657221408423936}},
-                    {"TransitAddStop": {"pos": [5320, 896, 10], "dir": 4575657221408423936}}
+                    {"TransitAddStop": {"pos": [5320, 896, 10], "dir": 4575657221408423936}},
+                    {"TransitAddStop": {"pos": [5390, 896, 10], "dir": 4575657221408423936}}
                 ],
                 [{"TransitCreateLine": {"stops": [{"idx": 1, "version": 1}, {"idx": 2, "version": 1}]}}],
                 [{"TransitSetVehicles": {"line": {"idx": 1, "version": 1}, "n": 1}}]
@@ -1199,15 +1218,20 @@ mod tests {
         assert_eq!(report.window.arm.fleet, 1);
         assert_eq!(report.window.peak_active_vehicles, Some(1));
 
-        config.tape[1].push(serde_json::from_str(r#"{
-            "TransitCreateLine": {"stops": [{"idx": 2, "version": 1}, {"idx": 1, "version": 1}]}
-        }"#).unwrap());
+        let stops: Vec<_> = extra_stops
+            .iter()
+            .map(|&idx| serde_json::json!({ "idx": idx, "version": 1 }))
+            .collect();
+        config.tape[1].push(
+            serde_json::from_value(serde_json::json!({ "TransitCreateLine": { "stops": stops } }))
+                .unwrap(),
+        );
         config.tape[2].push(serde_json::from_str(r#"{
             "TransitSetVehicles": {"line": {"idx": 2, "version": 1}, "n": 1}
         }"#).unwrap());
         match run(&config) {
             Ok(report) => panic!(
-                "accepted two corridor lines with fleet {} and peak {:?}",
+                "accepted extra line {extra_stops:?} with fleet {} and peak {:?}",
                 report.window.arm.fleet, report.window.peak_active_vehicles,
             ),
             Err(error) => assert!(error.contains("multiple lines"), "{error}"),
