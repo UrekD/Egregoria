@@ -407,17 +407,31 @@ pub(crate) fn validate_tram_service_snapshot(sim: &Simulation) -> Result<(), Str
     }
     for human in world.humans.values() {
         let Location::Transit(vehicle) = human.location else {
+            if let Some(crate::map_dynamic::RoutingStep::WaitAtStop { stop, line, .. }) =
+                human.router.cur_step()
+            {
+                if lines.contains(line)
+                    && (!overlay.stops.contains(stop) || !transit.lines[*line].stops.contains(stop))
+                {
+                    return Err("Invalid saved tram waiting stop".into());
+                }
+            }
             continue;
         };
-        if !world
+        let vehicle_is_tram = world
             .vehicles
             .get(vehicle)
-            .is_some_and(|v| matches!(v.vehicle.kind, VehicleKind::Tram))
-        {
+            .is_some_and(|v| matches!(v.vehicle.kind, VehicleKind::Tram));
+        let step = human.router.cur_step();
+        let tram_ride = matches!(step, Some(crate::map_dynamic::RoutingStep::RideTransit { line, .. })
+            if lines.contains(line));
+        if !vehicle_is_tram && !tram_ride {
             continue;
         }
-        let run = &transit.runs[&vehicle];
-        if !matches!(human.router.cur_step(),
+        let Some(run) = transit.runs.get(&vehicle).filter(|_| vehicle_is_tram && tram_ride) else {
+            return Err("Invalid saved tram rider vehicle".into());
+        };
+        if !matches!(step,
             Some(crate::map_dynamic::RoutingStep::RideTransit { line, alight })
                 if *line == run.line && transit.lines[*line].stops.contains(alight))
         {

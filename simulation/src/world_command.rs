@@ -4400,7 +4400,9 @@ impl WorldCommand {
             } else {
                 (0, None)
             };
-            if let Some((topology, work)) = prepared.as_ref().zip(water_work.as_mut()) {
+            if let Some((topology, work)) = prepared.as_ref().zip(water_work.as_mut())
+                .filter(|_| map.has_tram_tracks())
+            {
                 batch.remaining = work.remaining;
                 let effects = &topology.tram_effects;
                 let guarded = transit::guard_prepared_tram_edit(
