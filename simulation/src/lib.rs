@@ -19,7 +19,7 @@ use common::FastMap;
 use derive_more::{From, TryInto};
 use economy::jobtiers::{self, JobTiers};
 use economy::progression::ProgressionMode;
-use economy::BudgetCategory;
+use economy::{BudgetCategory, EcoStats, Market};
 use geom::{Polygon, Vec2, Vec3};
 use prototypes::{prototype, ColorsPrototype, ColorsPrototypeID, GameTime, Tick};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -761,6 +761,8 @@ impl Simulation {
                 (s.f)(&mut sim);
             }
         }
+        sim.insert(Market::default());
+        sim.insert(EcoStats::default());
         sim
     }
 
@@ -2315,10 +2317,10 @@ impl SimulationDeser {
                     }
                     return Err(corrupt(format!("Missing resource {}", l.name)));
                 };
-                if schema.has_current_layout() && l.name == "map" {
-                    let map = Bincode::decode::<map::CurrentSnapshotMap>(data)
+                if l.name == "map" {
+                    let map = Map::decode_snapshot(data, !schema.has_current_layout())
                         .map_err(|error| corrupt(format!("Could not decode resource map: {error}")))?;
-                    sim.insert(map.0);
+                    sim.insert(map);
                     continue;
                 }
                 if l.name == "property_parking" && !has_property_parking(&self._header.version) {
@@ -2383,7 +2385,10 @@ impl SimulationDeser {
             return Err(corrupt("Recorded city contains fire scenario overrides".into()));
         }
         validate_loaded_prototypes(&sim).map_err(&corrupt)?;
-        // Rebuilding job slots requires the company prototypes to exist.
+        sim.map_mut().restore_prototype_indexes();
+        sim.write::<JobTiers>()
+            .restore_staged(&sim)
+            .map_err(|error| corrupt(format!("Could not decode resource job_tiers: {error}")))?;
         if sim.read::<JobTiers>().continuation.is_some() {
             jobtiers::rebuild_after_load(&sim);
         }

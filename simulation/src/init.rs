@@ -325,8 +325,9 @@ fn register_systems_and_resources() {
             }),
         });
     }
-    register_resource_default::<Market, Bincode>("market");
-    register_resource_default::<EcoStats, Bincode>("ecostats");
+    // Both resources are required in saves. Their defaults read prototypes for new games.
+    register_resource_noinit::<Market, Bincode>("market");
+    register_resource_noinit::<EcoStats, Bincode>("ecostats");
     register_resource_default::<CityStats, Bincode>("citystats");
     register_resource_default::<MultiplayerState, Bincode>("multiplayer_state");
     register_resource_default::<RandomVehicles, Bincode>("random_vehicles");
@@ -397,7 +398,7 @@ fn register_systems_and_resources() {
     register_optional_wire_resource_with::<crate::economy::jobtiers::JobTiers>(
         "job_tiers",
         crate::economy::jobtiers::JobTiers::save_staged,
-        crate::economy::jobtiers::JobTiers::load_staged,
+        |_, data| WireReader::decode(data),
     );
 }
 

@@ -1705,6 +1705,38 @@ mod tests {
     }
 
     #[test]
+    fn p10_jobs_slot_rejects_unknown_company_in_saved_pipe_sample() {
+        use crate::economy::market::PipeMatching;
+        use crate::SaveLoadError;
+        use common::saveload::SnapshotRevision;
+
+        let (mut ctx, _, _, pump) = warm_zoned_pump();
+        let building = ctx.g.world.companies[pump].comp.building;
+        let first = PipeMatching::network_first(&ctx.g.map(), building).unwrap();
+        let proto = GoodsCompanyID::new("p10-test-unknown-pipe-company");
+        let kind = BuildingKind::GoodsCompany(proto);
+        assert!(prototypes::try_prototype(proto).is_none());
+        ctx.g.world.companies[pump].comp.proto = proto;
+        {
+            let mut map = ctx.g.map_mut();
+            assert!(map.buildings[building].connected_road.is_some());
+            map.buildings[building].kind = kind;
+        }
+        let saved = ctx.g.read::<JobTiers>().pipes.saved(&ctx.g);
+        assert!(saved[&first].last.is_some_and(|last| last >= building));
+
+        let slot = ctx.g.encode_slot(SnapshotRevision::new(1)).unwrap();
+        let loaded = Simulation::load_compressed_snapshot(
+            &slot.into_snapshot_bytes(),
+            crate::MAX_SNAPSHOT_BYTES,
+        );
+        assert!(
+            matches!(loaded, Err(SaveLoadError::Corrupt { reason, .. })
+                if reason == format!("building {building:?} requires missing prototype {kind:?}"))
+        );
+    }
+
+    #[test]
     fn p10_jobs_active_save_refuses_inconsistent_pipe_totals() {
         let (ctx, _, _, _) = warm_zoned_pump();
         ctx.g.write::<JobTiers>().pipes.clear_test_demand();
@@ -1763,6 +1795,7 @@ mod tests {
             tiered_pass(&mut ctx.g);
         }
         let checkpoint = reopen(&ctx.g);
+        assert_eq!(ctx.g.hashes(), checkpoint.hashes());
         checkpoint
             .write::<JobTiers>()
             .pipes

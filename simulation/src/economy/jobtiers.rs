@@ -553,16 +553,13 @@ impl JobTiers {
         )
     }
 
-    pub(crate) fn load_staged(sim: &Simulation, data: &[u8]) -> std::io::Result<Self> {
-        let mut tiers = WireReader::decode::<Self>(data)?;
-        if tiers.continuation.is_some() || !tiers.assign.is_empty() || tiers.match_cursor.is_some()
-        {
-            tiers
-                .validate(sim, &sim.read::<Demography>())
+    /// Validate and restore the decoded checkpoint after validating its prototypes.
+    pub(crate) fn restore_staged(&mut self, sim: &Simulation) -> std::io::Result<()> {
+        if self.continuation.is_some() || !self.assign.is_empty() || self.match_cursor.is_some() {
+            self.validate(sim, &sim.read::<Demography>())
                 .map_err(|reason| std::io::Error::new(std::io::ErrorKind::InvalidData, reason))?;
         }
-        tiers.pipes.restore(sim)?;
-        Ok(tiers)
+        self.pipes.restore(sim)
     }
 
     fn rebuild_indexes(&mut self, sim: &Simulation) {
