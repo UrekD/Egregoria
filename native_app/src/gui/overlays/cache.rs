@@ -5,6 +5,10 @@ use simulation::info_views::{
 
 use super::OverlayMode;
 
+thread_local! {
+    pub(crate) static HUD_PAGE_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ViewTicket {
     pub session_generation: u64,
@@ -20,7 +24,6 @@ pub(crate) struct ViewTicket {
 impl ViewTicket {
     fn same_focus(self, other: Self) -> bool {
         self.session_generation == other.session_generation
-            && self.render_map_generation == other.render_map_generation
             && self.source.world() == other.source.world()
             && self.source.source_epoch == other.source.source_epoch
             && self.mode == other.mode
@@ -84,6 +87,42 @@ pub(super) fn stub_page(ticket: ViewTicket, fence: &ViewFence) -> ReadPage<()> {
         .accepts(ticket)
         .then_some(UnavailableReason::Unsupported);
     ReadPage::pending(ticket.source, unavailable)
+}
+
+pub(super) fn utility_display(
+    sim: &simulation::Simulation,
+    mode: OverlayMode,
+    network: Option<simulation::map::ElectricityNetworkID>,
+) -> simulation::map_dynamic::UtilityNetworkState {
+    use prototypes::Power;
+    use simulation::map_dynamic::{ElectricityFlow, UtilityNetworkState::*};
+    let Some(network) = network else {
+        return Disconnected;
+    };
+    if mode != OverlayMode::Power {
+        // The native consumer waits for E's topology- and site-stamped pipe rows.
+        return Updating;
+    }
+    let stats = sim.read::<ElectricityFlow>().network_stats(network);
+    if stats.consumed_power == Power::ZERO && stats.produced_power == Power::ZERO {
+        Idle
+    } else if stats.blackout || stats.produced_power <= Power::ZERO {
+        Shortage
+    } else {
+        Ok
+    }
+}
+
+pub(crate) fn utility_sample(
+    sim: &simulation::Simulation,
+    map: &simulation::map::Map,
+    network: simulation::map::ElectricityNetworkID,
+    meter: &mut WorkMeter,
+) -> Option<simulation::map_dynamic::UtilityNetworkReadout> {
+    use simulation::map_dynamic::{utility_network_readout, ElectricityFlow, UtilityFlow};
+    let flow = sim.read::<UtilityFlow>();
+    map.utility_sample_matches(&flow, network, meter)
+        .then(|| utility_network_readout(map, &sim.read::<ElectricityFlow>(), &flow, Some(network)))
 }
 
 /// A complete readout carries the stamp from the page that produced it.
@@ -150,6 +189,16 @@ impl<T> Comparison<T> {
         self.before.as_ref().map(|page| &page.value)
     }
 
+    pub fn observe_focus(&mut self, ticket: Option<ViewTicket>) {
+        if self
+            .before
+            .as_ref()
+            .is_some_and(|before| ticket.is_none_or(|current| !before.ticket.same_focus(current)))
+        {
+            *self = Self::default();
+        }
+    }
+
     pub fn mark_edit(&mut self, ticket: ViewTicket) {
         let Some(before) = self.before.as_ref() else {
             return;
@@ -159,7 +208,8 @@ impl<T> Comparison<T> {
             return;
         }
         let boundary = ticket.source.boundary();
-        if boundary.elapsed_tick >= before.interval.end_tick
+        if boundary.covers(before.ticket.source.boundary())
+            && ticket.source.publication_seq > before.ticket.source.publication_seq
             && self.edited.is_none_or(|prior| {
                 boundary.covers(prior.source.boundary())
                     && ticket.source.publication_seq >= prior.source.publication_seq
@@ -182,6 +232,7 @@ impl<T> Comparison<T> {
                     && read.publication_seq >= edited.source.publication_seq
                     && page.interval.resolution == before.interval.resolution
                     && page.interval.start_tick >= at.elapsed_tick
+                    && page.ticket.render_map_generation >= edited.render_map_generation
             })
     }
 }
@@ -308,6 +359,7 @@ mod tests {
             completeness: Completeness::Complete,
         };
         let page = |elapsed_tick, edit_seq, publication_seq, revision| ViewTicket {
+            render_map_generation: ticket.render_map_generation + edit_seq,
             target: Some((61, revision)),
             source: ViewStamp {
                 elapsed_tick,
@@ -352,6 +404,8 @@ mod tests {
         };
         assert!(!comparison.accepts_after(&capture(1100)));
         assert!(comparison.accepts_after(&capture(1200)));
+        comparison.observe_focus(Some(ViewTicket::test_ticket(5)));
+        assert_eq!(comparison.before_value(), None);
     }
 }
 

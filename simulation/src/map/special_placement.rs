@@ -1,12 +1,15 @@
-use geom::{Circle, Intersect, Polygon, Shape, Vec2, Vec3, OBB};
+use geom::{Circle, Intersect, Polygon, Segment, Shape, Vec2, Vec3, AABB, OBB};
 use ordered_float::OrderedFloat;
 use prototypes::Size2D;
 use std::collections::BTreeSet;
+use std::task::Poll;
 
+use crate::info_views::{WorkKind, WorkMeter};
 use crate::world_command::Rejection;
 
 use super::{
-    Building, Intersection, IntersectionID, Map, ProjectFilter, ProjectKind, Road, RoadID, Turn,
+    Building, Intersection, IntersectionID, Map, ProjectFilter, ProjectKind, Road, RoadID,
+    SpatialPickCursor, Turn,
 };
 
 const CURB_SETBACK_M: f32 = 0.25;
@@ -42,6 +45,99 @@ pub struct PlacementFailure {
 pub struct PlacementPose {
     pub obb: OBB,
     pub height: Option<f32>,
+}
+
+/// Road geometry for a provisional utility ghost. Authoritative placement
+/// still checks frontage, overlapping objects, siting and fallbacks.
+pub struct SpecialRoadPreview {
+    center: Vec2,
+    size: Size2D,
+    cursor: SpatialPickCursor,
+    seen: BTreeSet<RoadID>,
+    road: Option<(RoadID, usize)>,
+    best: Option<(OrderedFloat<f32>, RoadID, Vec2, Vec2)>,
+}
+
+impl SpecialRoadPreview {
+    pub fn new(center: Vec2, size: Size2D) -> Option<Self> {
+        let reach = size.diag() * 0.5;
+        if !center.is_finite() || !reach.is_finite() || reach <= 0.0 {
+            return None;
+        }
+        let cursor = SpatialPickCursor::new(AABB::centered(center, Vec2::splat(reach * 2.0)))?;
+        Some(Self {
+            center,
+            size,
+            cursor,
+            seen: BTreeSet::new(),
+            road: None,
+            best: None,
+        })
+    }
+
+    pub fn resume(&mut self, map: &Map, meter: &mut WorkMeter) -> Poll<Option<(OBB, RoadID)>> {
+        loop {
+            if self.road.is_none() {
+                match self
+                    .cursor
+                    .next(map.spatial_map(), ProjectFilter::ROAD, meter)
+                {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(None) => break,
+                    Poll::Ready(Some(ProjectKind::Road(id))) if self.seen.insert(id) => {
+                        if !map.roads()[id].is_walking_path() {
+                            self.road = Some((id, 0));
+                        }
+                    }
+                    Poll::Ready(Some(_)) => {}
+                }
+            }
+            let Some((id, segment)) = &mut self.road else {
+                continue;
+            };
+            let road = &map.roads()[*id];
+            let points = road.points().as_slice();
+            while let Some(points) = points.get(*segment..*segment + 2) {
+                if !meter.spend(WorkKind::Projection, 1) {
+                    return Poll::Pending;
+                }
+                *segment += 1;
+                let edge = Segment::new(points[0].xy(), points[1].xy());
+                let Some(tangent) = (edge.dst - edge.src).try_normalize() else {
+                    continue;
+                };
+                let projected = edge.project(self.center);
+                let distance = OrderedFloat(projected.distance2(self.center));
+                let limit = self.size.diag() * 0.5 + road.width * 0.5;
+                if distance.0 <= limit * limit
+                    && self
+                        .best
+                        .is_none_or(|(old, road, _, _)| (distance, *id) < (old, road))
+                {
+                    self.best = Some((distance, *id, projected, tangent));
+                }
+            }
+            self.road = None;
+        }
+        Poll::Ready(self.best.map(|(_, id, projected, tangent)| {
+            let normal = tangent.perpendicular();
+            let normal = if (self.center - projected).dot(normal) > 0.0 {
+                normal
+            } else {
+                -normal
+            };
+            let setback = self.size.w * 0.5 + map.roads()[id].width * 0.5 + CURB_SETBACK_M;
+            (
+                OBB::new(
+                    projected + normal * setback,
+                    normal,
+                    self.size.w,
+                    self.size.h,
+                ),
+                id,
+            )
+        }))
+    }
 }
 
 impl From<PlacementError> for PlacementFailure {

@@ -1,12 +1,15 @@
 use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::task::Poll;
 
 use geom::{vec2, Camera, Intersect, Vec2, Vec3, AABB};
 use goryak::{minrow, padxy, pass_pointer, round_rect, secondary_container};
-use itertools::Either;
 use ordered_float::OrderedFloat;
-use simulation::map::{BuildingID, Map, ProjectFilter};
-use simulation::map_dynamic::{ElectricityFlow, SiteUtilityReader, UtilityStatus};
+use simulation::info_views::WorkKind;
+use simulation::map::{BuildingID, ProjectFilter, ProjectKind, SpatialPickCursor};
+use simulation::map_dynamic::{active_business, effective_load, BuildingInfos, ElectricityFlow};
 use simulation::souls::events::ServiceIncidents;
+use simulation::souls::residence::Residences;
 use simulation::Simulation;
 use yakui::event::{EventInterest, EventResponse, WidgetEvent};
 use yakui::input::MouseButton;
@@ -113,6 +116,7 @@ struct PlacedBadge {
 
 const MAX_PROBLEM_MARKERS: usize = 4096;
 
+#[derive(Clone, Copy)]
 pub(crate) struct ProblemMarker {
     pos: Vec3,
     depth: f32,
@@ -130,52 +134,46 @@ impl ProblemMarker {
     }
 }
 
-const MAX_CACHED_CANDIDATES: usize = 16_384;
-
 #[derive(PartialEq)]
 struct CandidateKey {
     world: u64,
     map_epoch: u64,
-    projection: [f32; 16],
-    viewport: Vec2,
+    bounds: AABB,
 }
 
-type Candidates = Vec<(BuildingID, Vec3, f32)>;
+struct CandidatePage {
+    key: CandidateKey,
+    cursor: Option<SpatialPickCursor>,
+    seen: BTreeSet<BuildingID>,
+    building: Option<BuildingID>,
+    markers: BTreeMap<(u8, OrderedFloat<f32>, BuildingID, u8), ProblemMarker>,
+    completed: Vec<ProblemMarker>,
+}
+
+impl CandidatePage {
+    fn new(key: CandidateKey) -> Self {
+        Self {
+            cursor: SpatialPickCursor::new(key.bounds),
+            key,
+            seen: BTreeSet::new(),
+            building: None,
+            markers: BTreeMap::new(),
+            completed: Vec::new(),
+        }
+    }
+
+    fn keep(&mut self, marker: ProblemMarker) {
+        let (priority, depth, building) = marker.rank();
+        self.markers
+            .insert((priority, depth, building, marker.kind as u8), marker);
+        if self.markers.len() > MAX_PROBLEM_MARKERS {
+            self.markers.pop_last();
+        }
+    }
+}
 
 thread_local! {
-    static CANDIDATES: RefCell<Option<(CandidateKey, Candidates)>> = const { RefCell::new(None) };
-}
-
-fn candidates(map: &Map, camera: &Camera, viewport: Vec2) -> Candidates {
-    let Some(bounds) = view::bounds(camera, map) else {
-        return Vec::new();
-    };
-    let screen = AABB::new_ll_ur(Vec2::ZERO, viewport);
-    let buildings = map.buildings();
-    // For a wide view of a compact city, walk building storage directly.
-    // The broad spatial query also traverses roads, intersections and lots.
-    let candidates = if bounds.area() >= 1_000_000.0 && buildings.len() <= MAX_CACHED_CANDIDATES {
-        Either::Left(buildings.values().filter(|building| {
-            building.zone.as_ref().map_or_else(
-                || bounds.intersects(&building.obb),
-                |zone| bounds.intersects(&zone.poly),
-            )
-        }))
-    } else {
-        Either::Right(
-            map.spatial_map()
-                .query(bounds, ProjectFilter::BUILDING)
-                .filter_map(|project| buildings.get(project.as_building()?)),
-        )
-    };
-    candidates
-        .filter_map(|building| {
-            let pos = building.obb.center().z(building.height + 27.0);
-            let (point, depth) = camera.project(pos);
-            (depth.is_finite() && depth > 0.0 && point.is_finite() && screen.contains(point))
-                .then_some((building.id, pos, depth))
-        })
-        .collect()
+    static CANDIDATES: RefCell<Option<CandidatePage>> = const { RefCell::new(None) };
 }
 
 pub(super) fn capture(
@@ -184,70 +182,117 @@ pub(super) fn capture(
     generation: u64,
     map_epoch: u64,
 ) -> Vec<ProblemMarker> {
+    use crate::gui::overlays::cache::HUD_PAGE_PENDING;
+    HUD_PAGE_PENDING.set(false);
     let map = sim.map();
+    let Some(visible) = view::bounds(camera, &map) else {
+        return Vec::new();
+    };
+    let floor = |v: f32| (v / 256.0).floor() * 256.0;
+    let ceil = |v: f32| (v / 256.0).ceil() * 256.0;
+    let bounds = AABB::new_ll_ur(
+        vec2(floor(visible.ll.x), floor(visible.ll.y)),
+        vec2(ceil(visible.ur.x), ceil(visible.ur.y)),
+    );
     let key = CandidateKey {
         world: generation,
         map_epoch,
-        projection: *camera.proj_cache.as_ref(),
-        viewport: vec2(camera.viewport_w, camera.viewport_h),
+        bounds,
     };
+    let screen = AABB::new_ll_ur(Vec2::ZERO, vec2(camera.viewport_w, camera.viewport_h));
     CANDIDATES.with_borrow_mut(|cache| {
-        if let Some((previous, candidates)) = cache.as_ref() {
-            if *previous == key {
-                return capture_status(sim, &map, candidates);
+        let page = if let Some(page) = cache.as_mut().filter(|page| page.key == key) {
+            page
+        } else {
+            cache.insert(CandidatePage::new(key))
+        };
+        let mut meter = crate::gui::overlays::cache::reference_frame_meter();
+        let fires = sim.read::<ServiceIncidents>();
+        let power = sim.read::<ElectricityFlow>();
+        let infos = sim.read::<BuildingInfos>();
+        let homes = sim.read::<Residences>();
+        let mut pipes = BTreeMap::new();
+        if page.cursor.is_none() {
+            page.cursor = SpatialPickCursor::new(page.key.bounds);
+        }
+        while let Some(cursor) = &mut page.cursor {
+            if page.building.is_none() {
+                match cursor.next(map.spatial_map(), ProjectFilter::BUILDING, &mut meter) {
+                    Poll::Pending => break,
+                    Poll::Ready(None) => {
+                        page.completed = std::mem::take(&mut page.markers).into_values().collect();
+                        page.seen.clear();
+                        page.cursor = None;
+                        break;
+                    }
+                    Poll::Ready(Some(ProjectKind::Building(id))) if page.seen.insert(id) => {
+                        page.building = Some(id);
+                    }
+                    Poll::Ready(Some(_)) => continue,
+                }
+            }
+            if !meter.spend(WorkKind::Projection, 1) {
+                break;
+            }
+            let id = page.building.take().unwrap();
+            let building = &map.buildings()[id];
+            let pos = building.obb.center().z(building.height + 27.0);
+            let (point, depth) = camera.project(pos);
+            if !(depth.is_finite() && depth > 0.0 && point.is_finite() && screen.contains(point)) {
+                continue;
+            }
+            let mut push = |kind| {
+                page.keep(ProblemMarker {
+                    pos,
+                    depth,
+                    building: id,
+                    kind,
+                })
+            };
+            if fires.incident(id).is_some() {
+                push(BadgeKind::Fire);
+            }
+            let network = map
+                .electricity
+                .net_id(id)
+                .filter(|_| !building.is_orphaned());
+            if network.is_some_and(|net| power.blackout(net)) {
+                push(BadgeKind::Blackout);
+            }
+            let load = effective_load(
+                building,
+                homes.by_building.get(&id),
+                active_business(building, &infos, sim.world()),
+            );
+            if load.water_demand() == 0.0 && load.sewage_demand() == 0.0 {
+                continue;
+            }
+            let Some(network) = network else {
+                push(BadgeKind::Disconnected);
+                continue;
+            };
+            let totals = pipes.entry(network).or_insert_with(|| {
+                crate::gui::overlays::cache::utility_sample(sim, &map, network, &mut meter)
+                    .and_then(|sample| sample.utility_totals)
+            });
+            if let Some(totals) = totals {
+                if !totals.has_water() {
+                    push(BadgeKind::NoWater);
+                } else if !totals.has_sewage() {
+                    push(BadgeKind::NoSewage);
+                }
             }
         }
-        let candidates = candidates(&map, camera, key.viewport);
-        let markers = capture_status(sim, &map, &candidates);
-        *cache = (candidates.len() <= MAX_CACHED_CANDIDATES).then_some((key, candidates));
-        markers
+        HUD_PAGE_PENDING.set(page.cursor.is_some());
+        if page.cursor.is_some() && page.completed.is_empty() {
+            page.markers.values().copied().collect()
+        } else {
+            page.completed.clone()
+        }
     })
 }
 
-fn capture_status(
-    sim: &Simulation,
-    map: &Map,
-    candidates: &[(BuildingID, Vec3, f32)],
-) -> Vec<ProblemMarker> {
-    let mut utilities = SiteUtilityReader::for_display(sim);
-    let fires = sim.read::<ServiceIncidents>();
-    let power = sim.read::<ElectricityFlow>();
-    let mut markers = Vec::new();
-    for &(id, pos, depth) in candidates {
-        let mut push = |kind| {
-            markers.push(ProblemMarker {
-                pos,
-                depth,
-                kind,
-                building: id,
-            })
-        };
-
-        if fires.incident(id).is_some() {
-            push(BadgeKind::Fire);
-        }
-        if map
-            .electricity
-            .net_id(id)
-            .is_some_and(|net| power.blackout(net))
-        {
-            push(BadgeKind::Blackout);
-        }
-
-        let Some(status) = utilities.status(id) else {
-            continue;
-        };
-        let kind = match (status.water, status.sewage) {
-            (UtilityStatus::Disconnected, _) => BadgeKind::Disconnected,
-            (UtilityStatus::Shortage, _) => BadgeKind::NoWater,
-            (_, UtilityStatus::Shortage) => BadgeKind::NoSewage,
-            _ => continue,
-        };
-        push(kind);
-    }
-    limit_markers(markers)
-}
-
+#[cfg(test)]
 fn limit_markers(mut markers: Vec<ProblemMarker>) -> Vec<ProblemMarker> {
     if markers.len() > MAX_PROBLEM_MARKERS {
         markers.select_nth_unstable_by_key(MAX_PROBLEM_MARKERS, ProblemMarker::rank);

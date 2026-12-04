@@ -119,6 +119,13 @@ pub(crate) struct WorldInput {
 }
 
 impl WorldInput {
+    pub(crate) fn select_mouse_button(&self) -> Option<engine::MouseButton> {
+        match self.select_press {
+            Some(UnitInput::Mouse(button)) => Some(button),
+            _ => None,
+        }
+    }
+
     pub(crate) fn just_pressed(&self, action: InputAction) -> bool {
         self.just_act.contains(&action)
     }

@@ -7,9 +7,8 @@ use goryak::{button_primary, primary_link};
 use inspect_building::inspect_building;
 use inspect_human::inspect_human;
 use inspect_vehicle::inspect_vehicle;
-use simulation::map::BuildingID;
+use simulation::map::{BuildingID, BuildingKind};
 use simulation::{AnyEntity, Simulation};
-use slotmapd::Key;
 
 mod inspect_building;
 mod inspect_human;
@@ -91,10 +90,24 @@ pub fn new_inspector(uiworld: &UiWorld, sim: &Simulation) {
 }
 
 pub fn building_link(uiworld: &UiWorld, sim: &Simulation, b: BuildingID) {
-    if primary_link(format!("{:?}", b.data())) {
-        if let Some(b) = sim.map().buildings().get(b) {
-            focus_building(uiworld, b.id, b.door_pos);
+    let map = sim.map();
+    let Some(b) = map.get(b) else { return };
+    let label = match b.kind {
+        BuildingKind::House => "Residence",
+        BuildingKind::GoodsCompany(company) => {
+            prototypes::try_prototype(company).map_or("Business", |proto| &proto.label)
         }
+        BuildingKind::RailFreightStation(station) => {
+            prototypes::try_prototype(station).map_or("Freight station", |proto| &proto.label)
+        }
+        BuildingKind::TrainStation => "Train station",
+        BuildingKind::ExternalTrading => "External market",
+        BuildingKind::ParkingGarage(kind) => kind.label(),
+        BuildingKind::ParkingLot { .. } => "Surface parking lot",
+        BuildingKind::SiteRemnant => "Closed site",
+    };
+    if primary_link(label) {
+        focus_building(uiworld, b.id, b.door_pos);
     }
 }
 
@@ -114,13 +127,18 @@ fn entity_link_inner(uiworld: &UiWorld, sim: &Simulation, e: AnyEntity) {
             if let Some(human) = sim.world().humans.get(id) {
                 human.personal_info.name.to_string()
             } else {
-                "???".to_string()
+                return;
             }
         }
-        _ => format!("{}", e),
+        AnyEntity::VehicleID(_) => "Vehicle".into(),
+        AnyEntity::TrainID(_) => "Train".into(),
+        AnyEntity::WagonID(_) => "Rail car".into(),
+        AnyEntity::FreightStationID(_) => "Freight station".into(),
+        AnyEntity::CompanyID(_) => "Business".into(),
     };
-
-    entity_link_named(uiworld, sim, e, linkname);
+    if sim.world().contains(e) {
+        entity_link_named(uiworld, sim, e, linkname);
+    }
 }
 
 fn entity_link_named(uiworld: &UiWorld, sim: &Simulation, e: AnyEntity, name: String) {
@@ -130,6 +148,9 @@ fn entity_link_named(uiworld: &UiWorld, sim: &Simulation, e: AnyEntity, name: St
 }
 
 pub(crate) fn focus_entity(uiworld: &UiWorld, sim: &Simulation, e: AnyEntity) {
+    if !sim.world().contains(e) {
+        return;
+    }
     uiworld.write::<InspectedEntity>().e = Some(e);
     if sim.pos_any(e).is_some() {
         uiworld.write::<FollowEntity>().0 = Some(e);

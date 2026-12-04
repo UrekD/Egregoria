@@ -17,10 +17,11 @@ use prototypes::{
 use simulation::info_views::{WorkKind, WorkMeter};
 use simulation::map::{
     Building, BuildingID, BuildingKind, Buildings, Map, ProjectFilter, ProjectKind, RenderMap,
-    Road, RoadID, SpatialMap, SpatialPickCursor,
+    Road, RoadID, Roads, SpatialMap, SpatialPickCursor,
 };
 use simulation::transportation::VehicleKind;
 use simulation::{AnyEntity, Simulation, VehicleEnt, VehicleID, WagonEnt, WagonID};
+use std::cell::RefCell;
 use std::collections::{BTreeSet, VecDeque};
 use std::ops::RangeInclusive;
 use std::path::Path;
@@ -257,6 +258,7 @@ pub(crate) struct VehiclePicker {
     presented: Option<(ViewStamp, Camera, Arc<RenderMap>)>,
     displayed: Arc<DisplayedActors>,
     pub(crate) hand_hit: Option<HandTarget>,
+    hover_pick: RefCell<Option<HandPick>>,
     snapshot: Option<(u64, usize, usize)>,
     grid: Grid<AnyEntity, Vec2>,
     radius: f32,
@@ -272,6 +274,7 @@ impl Default for VehiclePicker {
             presented: None,
             displayed: Arc::default(),
             hand_hit: None,
+            hover_pick: RefCell::default(),
             snapshot: None,
             grid: Grid::new(64),
             radius: 0.0,
@@ -289,6 +292,7 @@ impl VehiclePicker {
         picker.presented = None;
         picker.displayed = Arc::default();
         picker.hand_hit = None;
+        *picker.hover_pick.get_mut() = None;
         picker.snapshot = None;
         drop(picker.grid.clear());
         picker.radius = 0.0;
@@ -323,6 +327,7 @@ impl VehiclePicker {
             projection: SurfaceProjection::new(map.environment(), ray),
             surfaces: None,
             stage: HandStage::Vehicles(ActorSearch::default()),
+            vehicle_only: false,
         })
     }
 
@@ -353,12 +358,44 @@ impl VehiclePicker {
         camera.unproj_ray(screen)
     }
 
-    #[cfg(test)]
     pub(crate) fn pick_displayed(&self, ray: Ray3, generation: u64) -> Option<VehicleHit> {
+        let ray = normalize_pick_ray(ray)?;
         let (stamp, _, map) = self.presented.as_ref()?;
         if stamp.generation != generation {
+            self.hover_pick.replace(None);
             return None;
         }
+        let mut pending = self.hover_pick.borrow_mut();
+        if pending.as_ref().is_none_or(|pick| {
+            pick.ray.from != ray.from || pick.ray.dir != ray.dir || !Arc::ptr_eq(&pick.map, map)
+        }) {
+            let mut pick = self.hand_pick(ray, generation)?;
+            pick.vehicle_only = true;
+            *pending = Some(pick);
+        }
+        let result = pending.as_mut()?.resume(
+            self,
+            &mut super::super::overlays::cache::reference_frame_meter(),
+        );
+        match result {
+            Poll::Pending => None,
+            Poll::Ready((_, _, target)) => {
+                *pending = None;
+                match target {
+                    HandTarget::Vehicle(hit) => Some(hit),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    pub(crate) fn cancel_hover(&self) {
+        self.hover_pick.replace(None);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pick_displayed_oracle(&self, ray: Ray3) -> Option<VehicleHit> {
+        let (_, _, map) = self.presented.as_ref()?;
         self.pick_displayed_in(map, ray)
     }
 
@@ -627,6 +664,7 @@ pub(crate) struct HandPick {
     projection: SurfaceProjection,
     surfaces: Option<SurfaceHits>,
     stage: HandStage,
+    vehicle_only: bool,
 }
 
 enum HandStage {
@@ -695,6 +733,9 @@ impl HandPick {
                         best = found;
                     }
                     if best.is_none() {
+                        if self.vehicle_only {
+                            return done(HandTarget::Empty);
+                        }
                         if let Some(ground) = ground {
                             self.stage = HandStage::Humans(ActorSearch::default(), ground);
                             continue;
@@ -742,6 +783,7 @@ impl HandPick {
                     }
                     match (*vehicle, building, ground) {
                         (Some((hit, _)), None, _) => return done(HandTarget::Vehicle(hit)),
+                        _ if self.vehicle_only => return done(HandTarget::Empty),
                         // An occluded vehicle allows a nearby pedestrian to win.
                         (Some(_), Some(_), Some(ground)) => {
                             HandStage::Humans(ActorSearch::default(), ground)
@@ -757,9 +799,13 @@ impl HandPick {
                     let segment = Segment::new(*ground, *ground);
                     loop {
                         if search.candidate.is_none() {
-                            let Poll::Ready(candidate) =
-                                search.next(map, segment, 0.0, ProjectFilter::BUILDING, meter)
-                            else {
+                            let Poll::Ready(candidate) = search.next(
+                                map.spatial_map(),
+                                segment,
+                                0.0,
+                                ProjectFilter::BUILDING,
+                                meter,
+                            ) else {
                                 return Poll::Pending;
                             };
                             search.candidate = candidate;
@@ -779,12 +825,14 @@ impl HandPick {
                     HandStage::Roads(SpatialSearch::default())
                 }
                 HandStage::Roads(search) => {
-                    let Some((start, end)) = clip_pick_ray(ray, bounds, road_limit) else {
-                        return done(HandTarget::Empty);
-                    };
-                    let segment = ray_segment(ray, start, end);
-                    let Poll::Ready(road) = search.roads(map, ray, segment, road_limit, meter)
-                    else {
+                    let Poll::Ready(road) = search.roads(
+                        map.spatial_map(),
+                        map.roads(),
+                        ray,
+                        bounds,
+                        road_limit,
+                        meter,
+                    ) else {
                         return Poll::Pending;
                     };
                     return done(road.map_or(HandTarget::Empty, HandTarget::Road));
@@ -906,7 +954,7 @@ struct SpatialSearch {
 impl SpatialSearch {
     fn next(
         &mut self,
-        map: &RenderMap,
+        spatial: &SpatialMap,
         segment: Segment,
         padding: f32,
         filter: ProjectFilter,
@@ -922,12 +970,7 @@ impl SpatialSearch {
                     return Poll::Ready(None);
                 }
             }
-            match self
-                .cursor
-                .as_mut()
-                .unwrap()
-                .next(map.spatial_map(), filter, meter)
-            {
+            match self.cursor.as_mut().unwrap().next(spatial, filter, meter) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Some(kind)) if self.seen.insert(kind) => {
                     return Poll::Ready(Some(kind))
@@ -961,7 +1004,7 @@ impl SpatialSearch {
         loop {
             if self.candidate.is_none() {
                 let Poll::Ready(kind) = self.next(
-                    map,
+                    map.spatial_map(),
                     segment,
                     picker.prefab_radius,
                     ProjectFilter::BUILDING,
@@ -993,18 +1036,23 @@ impl SpatialSearch {
 
     fn roads(
         &mut self,
-        map: &RenderMap,
+        spatial: &SpatialMap,
+        roads: &Roads,
         ray: Ray3,
-        segment: Segment,
+        bounds: AABB,
         limit: f32,
         meter: &mut WorkMeter,
     ) -> Poll<Option<RoadID>> {
+        let Some((start, end)) = clip_pick_ray(ray, bounds, limit) else {
+            return Poll::Ready(None);
+        };
+        let segment = ray_segment(ray, start, end);
         loop {
             if self.candidate.is_none() {
                 let Poll::Ready(kind) = self.next(
-                    map,
+                    spatial,
                     segment,
-                    map.road_pick_padding(),
+                    spatial.road_pick_padding(),
                     ProjectFilter::ROAD,
                     meter,
                 ) else {
@@ -1019,7 +1067,7 @@ impl SpatialSearch {
                     _ => None,
                 }));
             };
-            let Poll::Ready(depth) = self.road.resume(&map.roads()[id], ray, limit, meter) else {
+            let Poll::Ready(depth) = self.road.resume(&roads[id], ray, limit, meter) else {
                 return Poll::Pending;
             };
             self.keep(depth, kind);
@@ -1241,7 +1289,9 @@ impl RoadProbe {
                 return Poll::Pending;
             }
             if self.joins == 0 {
-                self.edges.push_back(self.first);
+                let normal = self.first[0] - points[0];
+                let point = points[self.point - 1];
+                self.edges.push_back([point + normal, point - normal]);
             }
             let point = points[self.point];
             let join =
@@ -1663,33 +1713,46 @@ pub(crate) fn face_fan(vertices: usize) -> impl Iterator<Item = [usize; 3]> {
     (1..vertices.saturating_sub(1)).map(|i| [0, i, i + 1])
 }
 
-pub(crate) fn pick_road(map: &Map, ray: Ray3, terrain: Option<Vec3>) -> Option<RoadID> {
-    let limit = terrain.map_or(f32::INFINITY, |pos| {
-        (pos - ray.from).dot(ray.dir) / ray.dir.mag2()
-    });
-    let ray_xy = terrain.map(|_| Segment::new(ray.from.xy(), (ray.from + ray.dir * limit).xy()));
-    let mut vertices = Vec::new();
-    let mut indices = Vec::new();
-    let mut mesh = Tesselator::new(&mut vertices, &mut indices, None, 1.0);
+/// Resumable exact deck hit for consumers outside the hand tool. Each page must
+/// use the same map source and ray.
+#[derive(Default)]
+pub(crate) struct RoadPick(SpatialSearch);
 
-    map.roads()
-        .values()
-        .filter(|road| {
-            // The tessellator caps a join's miter at ten times the half-width.
-            // The spatial index uses the centerline and plain half-width.
-            ray_xy.is_none_or(|ray| {
-                road.interfaced_points()
-                    .bbox()
-                    .flatten()
-                    .expand(5.0 * road.width)
-                    .intersects(&ray)
-            })
-        })
-        .filter_map(|road| road_hit(road, ray, limit, &mut mesh).map(|depth| (depth, road.id)))
-        .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
-        .map(|(_, id)| id)
+impl RoadPick {
+    pub(crate) fn resume(
+        &mut self,
+        map: &Map,
+        ray: Ray3,
+        surface: Option<Vec3>,
+        meter: &mut WorkMeter,
+    ) -> Poll<Option<RoadID>> {
+        let Some(ray) = normalize_pick_ray(ray) else {
+            return Poll::Ready(None);
+        };
+        let limit = surface.map_or(f32::MAX, |pos| (pos - ray.from).dot(ray.dir));
+        self.0.roads(
+            map.spatial_map(),
+            map.roads(),
+            ray,
+            map.environment().bounds(),
+            limit,
+            meter,
+        )
+    }
 }
 
+/// Compatibility entry point for single-shot scripted and direct callers.
+pub(crate) fn pick_road(map: &Map, ray: Ray3, terrain: Option<Vec3>) -> Option<RoadID> {
+    let mut pick = RoadPick::default();
+    loop {
+        let mut meter = crate::gui::overlays::cache::reference_frame_meter();
+        if let Poll::Ready(hit) = pick.resume(map, ray, terrain, &mut meter) {
+            return hit;
+        }
+    }
+}
+
+#[cfg(test)]
 fn road_hit(road: &Road, ray: Ray3, limit: f32, mesh: &mut Tesselator<'_>) -> Option<f32> {
     let points = road.interfaced_points();
     let first = points.first_dir()?.xy();

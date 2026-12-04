@@ -107,6 +107,31 @@ pub(super) fn read_status(status: simulation::info_views::ReadStatus) {
     goryak::textc(goryak::on_secondary_container(), text);
 }
 
+pub(super) fn live_manifest(page: &simulation::info_views::freight::ManifestPage) {
+    use simulation::info_views::freight::ManifestState;
+    let state = match page.state {
+        ManifestState::Planned => "Pickup planned",
+        ManifestState::Collecting => "Collecting cargo",
+        ManifestState::Loaded => "Carrying cargo",
+        ManifestState::EmptyReturn => "Returning empty",
+        ManifestState::Unknown => "Cargo status unavailable",
+        ManifestState::IndexBuilding => "Loading cargo details…",
+    };
+    textc(on_secondary_container(), state);
+    for row in &page.items {
+        let label = row
+            .item
+            .and_then(try_prototype)
+            .map_or("Unknown item", |item| &item.label);
+        textc(on_secondary_container(), format!("{label} × {}", row.units));
+    }
+    if page.next.is_some() {
+        textc(on_secondary_container(), "Showing first cargo items");
+    } else if page.breakdown == simulation::info_views::Completeness::Partial {
+        read_status(page.status);
+    }
+}
+
 pub(super) fn render(mode: OverlayMode, label: &str, empty: bool, uiw: &UiWorld) {
     if mode == OverlayMode::Traffic {
         super::traffic::legend(uiw);

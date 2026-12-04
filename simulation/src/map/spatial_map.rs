@@ -405,6 +405,27 @@ impl Default for SpatialMap {
 }
 
 impl SpatialMap {
+    /// Ordered traversal of existing building memberships for city summaries.
+    pub fn next_building(&self, after: Option<BuildingID>) -> Option<BuildingID> {
+        use std::ops::Bound::{Excluded, Included};
+
+        let first = BuildingID::from(slotmapd::KeyData::from_ffi(0));
+        let start = after.map_or(Included(ProjectKind::Building(first)), |building| {
+            Excluded(ProjectKind::Building(building))
+        });
+        match self
+            .ids
+            .range((
+                start,
+                Included(ProjectKind::Building(BuildingID::default())),
+            ))
+            .next()
+        {
+            Some((ProjectKind::Building(id), _)) => Some(*id),
+            _ => None,
+        }
+    }
+
     pub(crate) fn next_road(&self, after: Option<RoadID>) -> Option<RoadID> {
         use std::ops::Bound::{Excluded, Included};
 

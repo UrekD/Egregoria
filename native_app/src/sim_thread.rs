@@ -538,6 +538,10 @@ impl WorldView {
         self.replaced.swap(false, Ordering::AcqRel)
     }
 
+    pub(crate) fn replacement_pending(&self) -> bool {
+        self.replaced.load(Ordering::Acquire)
+    }
+
     pub(crate) fn set_redraw_waker<F: Fn() + Send + Sync + 'static>(
         &self,
         waker: impl FnOnce() -> F,

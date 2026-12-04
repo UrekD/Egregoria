@@ -7,7 +7,7 @@ use simulation::map::{RenderMap, SubscriberChunkID};
 
 const CSIZE: u32 = simulation::map::Heightmap::SIZE;
 const CRESO: usize = simulation::map::Heightmap::RESOLUTION;
-const GROUND_OVERLAY_UPLOAD_INTERVAL: Duration = Duration::from_millis(500);
+const GROUND_OVERLAY_UPLOAD_INTERVAL: Duration = Duration::from_millis(250);
 
 struct GroundOverlayUpload {
     revision: u64,

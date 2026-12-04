@@ -8,8 +8,12 @@ use simulation::economy::{
     balance::{DEMAND_INTERVAL_TICKS, MIN_DEMAND_POPULATION},
     Budget, Government, ZoneDemand,
 };
-use simulation::map::{BuildingID, JunctionRuleError, ZoneKind};
-use simulation::map_dynamic::{ElectricityFlow, LineID, SiteUtilityReader, Transit, UtilityStatus};
+use simulation::info_views::{WorkKind, WorldToken};
+use simulation::map::{BuildingID, ElectricityNetworkID, JunctionRuleError, ZoneKind};
+use simulation::map_dynamic::{
+    active_business, effective_load, BuildingInfos, ElectricityFlow, LineID, Transit, UtilityFlow,
+    UtilityTotals,
+};
 use simulation::souls::events::{FireEventKind, Fires};
 use simulation::souls::residence::Residences;
 use simulation::world_command::{CommandOutcomes, Rejection};
@@ -174,16 +178,87 @@ struct NetworkAlert {
 
 impl NetworkAlert {
     fn add_affected(&mut self, id: BuildingID) {
-        self.first.get_or_insert(id);
+        self.first = Some(self.first.map_or(id, |previous| previous.min(id)));
         self.count += 1;
     }
+}
 
-    fn record_status(&mut self, id: BuildingID, status: UtilityStatus) {
-        match status {
-            UtilityStatus::Shortage => self.add_affected(id),
-            UtilityStatus::Unknown => self.awaiting_refresh = true,
-            UtilityStatus::Served | UtilityStatus::Disconnected => {}
+struct NetworkPage {
+    key: (WorldToken, u64, u64, u64),
+    after: Option<BuildingID>,
+    sampled: BTreeMap<ElectricityNetworkID, Option<UtilityTotals>>,
+    blackout: NetworkAlert,
+    water: NetworkAlert,
+    sewage: NetworkAlert,
+}
+
+impl NetworkPage {
+    fn new(sim: &Simulation, map: &simulation::map::Map) -> Self {
+        Self {
+            key: Self::key(sim, map),
+            after: None,
+            sampled: BTreeMap::new(),
+            blackout: NetworkAlert::default(),
+            water: NetworkAlert::default(),
+            sewage: NetworkAlert::default(),
         }
+    }
+
+    fn key(sim: &Simulation, map: &simulation::map::Map) -> (WorldToken, u64, u64, u64) {
+        (
+            sim.info_world_token(),
+            map.subscribers.geometry_revision(),
+            UtilityFlow::topology_revision(map),
+            map.environment().water_revision(),
+        )
+    }
+
+    fn resume(&mut self, sim: &Simulation, map: &simulation::map::Map) -> bool {
+        let mut meter = crate::gui::overlays::cache::reference_frame_meter();
+        let power = sim.read::<ElectricityFlow>();
+        let infos = sim.read::<BuildingInfos>();
+        let homes = sim.read::<simulation::souls::residence::Residences>();
+        while meter.spend(WorkKind::Projection, 1) && meter.spend(WorkKind::Membership, 1) {
+            let Some(id) = map.spatial_map().next_building(self.after) else {
+                return true;
+            };
+            self.after = Some(id);
+            let building = &map.buildings()[id];
+            let Some(network) = map
+                .electricity
+                .net_id(id)
+                .filter(|_| !building.is_orphaned())
+            else {
+                continue;
+            };
+            if power.blackout(network) {
+                self.blackout.add_affected(id);
+            }
+            let load = effective_load(
+                building,
+                homes.by_building.get(&id),
+                active_business(building, &infos, sim.world()),
+            );
+            if load.water_demand() == 0.0 && load.sewage_demand() == 0.0 {
+                continue;
+            }
+            let totals = self.sampled.entry(network).or_insert_with(|| {
+                crate::gui::overlays::cache::utility_sample(sim, map, network, &mut meter)
+                    .and_then(|sample| sample.utility_totals)
+            });
+            if let Some(totals) = totals {
+                if !totals.has_water() {
+                    self.water.add_affected(id);
+                }
+                if !totals.has_water() || !totals.has_sewage() {
+                    self.sewage.add_affected(id);
+                }
+            } else {
+                self.water.awaiting_refresh = true;
+                self.sewage.awaiting_refresh = true;
+            }
+        }
+        false
     }
 }
 
@@ -198,6 +273,7 @@ pub(super) struct NotificationSampler {
     blocked_clearance: Option<BTreeSet<BuildingID>>,
     last_milestone: Option<u8>,
     last_sampled_tick: Option<Tick>,
+    network_page: Option<NetworkPage>,
     active: BTreeMap<AlertKey, ActiveAlert>,
     operating_balance: Option<i128>,
     operating_losses: u8,
@@ -228,16 +304,23 @@ impl NotificationSampler {
                 }
             }
         }
-        if self
+        let sampled = self
             .last_sampled_tick
-            .is_none_or(|previous| tick.0.saturating_sub(previous.0) >= SAMPLE_INTERVAL)
-        {
+            .is_none_or(|previous| tick.0.saturating_sub(previous.0) >= SAMPLE_INTERVAL);
+        if sampled {
             self.last_sampled_tick = Some(tick);
             self.sample(sim, now);
             self.observe_unserved_fires(sim, now);
             self.observe_clearance(sim, now);
-            // The sampling interval gives recovered conditions a cooldown before
-            // they can recur. Resolved or deleted sources keep no state.
+            if self.network_page.is_none() {
+                self.network_page = Some(NetworkPage::new(sim, &sim.map()));
+            }
+        }
+        if self.network_page.is_some() {
+            self.sample_networks(sim, now);
+        }
+        if sampled {
+            // Resolved sources can notify again after the next sampling interval.
             self.active.retain(|_, active| active.last_seen == tick);
         }
     }
@@ -582,7 +665,6 @@ impl NotificationSampler {
                 },
             );
         }
-        self.sample_networks(sim, now);
     }
 
     /// Imports come by train and station truck. Businesses that cannot get
@@ -637,26 +719,27 @@ impl NotificationSampler {
         use NotificationKind::*;
 
         let map = sim.map();
-        let power = sim.read::<ElectricityFlow>();
-        let mut utilities = SiteUtilityReader::new(sim);
-        let mut blackout = NetworkAlert::default();
-        let mut water = NetworkAlert::default();
-        let mut sewage = NetworkAlert::default();
-        for network in map.electricity.networks() {
-            let in_blackout = power.blackout(network.id);
-            for &id in &network.buildings {
-                if map.get(id).is_none_or(|building| building.is_orphaned()) {
-                    continue;
-                }
-                if in_blackout {
-                    blackout.add_affected(id);
-                }
-                if let Some(status) = utilities.status(id) {
-                    water.record_status(id, status.water);
-                    sewage.record_status(id, status.sewage);
+        let page = self.network_page.as_mut().unwrap();
+        if page.key != NetworkPage::key(sim, &map) {
+            *page = NetworkPage::new(sim, &map);
+        }
+        if !page.resume(sim, &map) {
+            for kind in [Blackout, NoWater, NoSewage] {
+                if let Some(active) = self.active.get_mut(&AlertKey {
+                    kind,
+                    source: AlertSource::CityWide,
+                }) {
+                    active.last_seen = now.elapsed;
                 }
             }
+            return;
         }
+        let NetworkPage {
+            blackout,
+            water,
+            sewage,
+            ..
+        } = self.network_page.take().unwrap();
         for (kind, alert, issue) in [
             (Blackout, blackout, "power"),
             (NoWater, water, "water"),
@@ -664,7 +747,11 @@ impl NotificationSampler {
         ] {
             // The graph ID is the lowest member and can change while an outage persists.
             let source = AlertSource::CityWide;
-            if let Some(building) = alert.first {
+            if alert.awaiting_refresh {
+                if let Some(active) = self.active.get_mut(&AlertKey { kind, source }) {
+                    active.last_seen = now.elapsed;
+                }
+            } else if let Some(building) = alert.first {
                 let count = alert.count;
                 let (buildings, verb) = if count == 1 {
                     ("building", "lacks")
@@ -679,11 +766,8 @@ impl NotificationSampler {
                     format!("{count} {buildings} {verb} {issue}"),
                     || format!("{count} {buildings} lacked {issue}"),
                 );
-            } else if alert.awaiting_refresh {
-                // Utility totals can lag a topology edit until the next utility pass.
-                if let Some(active) = self.active.get_mut(&AlertKey { kind, source }) {
-                    active.last_seen = now.elapsed;
-                }
+            } else {
+                self.active.remove(&AlertKey { kind, source });
             }
         }
     }
@@ -1008,7 +1092,7 @@ mod tests {
         builders::{fill_houses, grid_city},
         ScenarioCtx,
     };
-    use simulation::map_dynamic::{electricity_flow_system, utility_flow_update};
+    use simulation::map_dynamic::{electricity_flow_system, utility_flow_update, UtilityStatus};
     use simulation::world_command::WorldCommand;
     use simulation::SimulationOptions;
 

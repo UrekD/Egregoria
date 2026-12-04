@@ -280,12 +280,14 @@ impl TrafficNetwork {
 /// A detached, read-only source for presentation geometry.
 pub struct RenderMap {
     map: Map,
+    pick_revision: u64,
     parking_pavement: BTreeMap<BuildingID, Vec<[Vec3; 2]>>,
 }
 
 impl RenderMap {
     pub fn matches_pick_source(&self, map: &Map) -> bool {
         self.map.identity() == map.identity()
+            && self.pick_revision == map.subscribers.geometry_revision()
             && self.map.directed_route_revision() == map.directed_route_revision()
             && self.map.environment.base_revision == map.environment.base_revision
             && self.map.environment().water_revision() == map.environment().water_revision()
@@ -493,6 +495,7 @@ impl Map {
     /// The source has independent subscribers for the renderer's dirty chunks.
     pub fn render_snapshot(&self) -> RenderMap {
         RenderMap {
+            pick_revision: self.subscribers.geometry_revision(),
             map: Self {
                 land_ownership: self.land_ownership.clone(),
                 no_frontage: self.no_frontage.clone(),
@@ -513,8 +516,50 @@ impl Map {
         }
     }
 
-    pub(crate) fn identity(&self) -> u64 {
+    pub fn identity(&self) -> u64 {
         self.identity
+    }
+
+    pub fn terrain_view_revision(&self) -> (u64, u64) {
+        (
+            self.environment.base_revision,
+            self.environment.water_revision(),
+        )
+    }
+
+    /// A cheap dry-chunk rejection for the paged hydrology compositor.
+    pub fn water_chunk_may_be_wet(&self, chunk: TerrainChunkID) -> bool {
+        self.environment.water.sea_level_dm.is_some()
+            || self.environment.water.fresh.contains_key(&chunk)
+    }
+
+    /// Proof for the legacy utility publication until stamped point rows are
+    /// available. A cold or large component can stay pending within the grant.
+    pub fn utility_sample_matches(
+        &self,
+        flow: &crate::map_dynamic::UtilityFlow,
+        id: super::ElectricityNetworkID,
+        meter: &mut crate::info_views::WorkMeter,
+    ) -> bool {
+        use crate::info_views::WorkKind;
+        if flow.water_pending(self) {
+            return false;
+        }
+        let Some((sampled, network)) = flow
+            .sampled_members
+            .get(&id)
+            .zip(self.electricity.networks.get(&id))
+        else {
+            return false;
+        };
+        // Reserve both the member proof and the stock point reader's check.
+        let work = sampled.len().saturating_mul(4);
+        sampled.len() == network.objects.len()
+            && meter.spend(
+                WorkKind::Membership,
+                u32::try_from(work).unwrap_or(u32::MAX),
+            )
+            && sampled == &network.objects
     }
 
     /// Borrow the live terrain. Water edits go through the simulation dispatcher.

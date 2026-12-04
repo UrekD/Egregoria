@@ -1,13 +1,15 @@
 use crate::gui::notifications::command_message;
 use crate::gui::{ErrorTooltip, PendingPlacement, PlacementPreview, PotentialCommands, Tool};
-use crate::inputmap::{InputAction, InputMap};
+use crate::inputmap::{InputAction, InputMap, UnitInput};
 use crate::rendering::immediate::{ImmediateDraw, ImmediateSound};
 use crate::uiworld::UiWorld;
 use engine::AudioKind;
-use geom::{Degrees, Intersect, OBB};
-use prototypes::{GoodsCompanyID, RenderAsset, Size2D};
+use geom::{Degrees, Intersect, Vec2, OBB};
+use prototypes::{try_prototype, GoodsCompanyID, RenderAsset, ServiceID, ServiceKind, Size2D};
 use simulation::economy::progression::{can_build, BuildCapability};
-use simulation::map::special_placement::{snap_special_building, PlacementError};
+use simulation::map::special_placement::{
+    snap_special_building, PlacementError, SpecialRoadPreview,
+};
 use simulation::map::{ProjectFilter, RoadID};
 use simulation::world_command::{CommandOutcomes, Rejection, WorldCommand};
 use simulation::Simulation;
@@ -38,6 +40,16 @@ pub struct SpecialBuildingResource {
     frame: u64,
     /// Reason the last submitted placement was rejected, and the frame it arrived on.
     rejection: Option<(Cow<'static, str>, u64)>,
+    utility_preview: Option<(UtilityPreviewKey, SpecialRoadPreview)>,
+    utility_press: Option<(engine::MouseButton, UtilityPreviewKey)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct UtilityPreviewKey {
+    world: simulation::info_views::WorldToken,
+    geometry: u64,
+    company: GoodsCompanyID,
+    at: Vec2,
 }
 
 pub(crate) fn reject_local_batch(
@@ -70,12 +82,15 @@ pub fn specialbuilding(sim: &Simulation, uiworld: &UiWorld) {
 fn specialbuilding_input(sim: &Simulation, uiworld: &UiWorld, is_local: impl FnOnce() -> bool) {
     profiling::scope!("gui::specialbuilding");
     let mut state = uiworld.write::<SpecialBuildingResource>();
+    let state = &mut *state;
     let tool = *uiworld.read::<Tool>();
     let mut preview = uiworld.write::<PlacementPreview>();
     if tool != Tool::SpecialBuilding {
         state.opt = None;
         state.last_obb = None;
         state.rejection = None;
+        state.utility_preview = None;
+        state.utility_press = None;
         *preview = PlacementPreview::default();
         return;
     }
@@ -158,6 +173,7 @@ fn specialbuilding_input(sim: &Simulation, uiworld: &UiWorld, is_local: impl FnO
     let inp = uiworld.read::<InputMap>();
     if goryak::pointer_over_ui(inp.screen.x, inp.screen.y) || engine::pointer_over_egui(inp.screen)
     {
+        state.utility_press = None;
         return;
     }
     let map = sim.map();
@@ -178,11 +194,15 @@ fn specialbuilding_input(sim: &Simulation, uiworld: &UiWorld, is_local: impl FnO
 
     let mpos = unwrap_ret!(inp.unprojected);
     let hover_obb = OBB::new(mpos.xy(), state.rotation.vec2(), size.w, size.h);
+    let utility = company
+        .and_then(|id| try_prototype(ServiceID::from(id)).map(|proto| (id, proto.service_kind)))
+        .filter(|&(_, kind)| matches!(kind, ServiceKind::WaterPump | ServiceKind::SewageOutlet))
+        .filter(|_| road_snap);
 
     let mut draw = |obb: OBB, height, red| {
         let col = if red {
             simulation::colors().gui_danger.adjust_luminosity(1.3)
-        } else if road_snap {
+        } else if road_snap && utility.is_none() {
             simulation::colors().gui_success.adjust_luminosity(1.5)
         } else {
             simulation::colors().gui_primary.adjust_luminosity(1.5)
@@ -210,6 +230,68 @@ fn specialbuilding_input(sim: &Simulation, uiworld: &UiWorld, is_local: impl FnO
         *uiworld.write::<ErrorTooltip>() =
             ErrorTooltip::new(format!("Unlocks at {} citizens", lock.population));
         return;
+    }
+
+    let mut commit = inp.just_act.contains(&InputAction::Select);
+    if let Some((company, _)) = utility {
+        let key = UtilityPreviewKey {
+            world: sim.info_world_token(),
+            geometry: map.subscribers.geometry_revision(),
+            company,
+            at: mpos.xy(),
+        };
+        let pointer = engine::pointer_frame();
+        if pointer.blocked || pointer.interrupted {
+            state.utility_press = None;
+            return;
+        }
+        if let Some(UnitInput::Mouse(button)) = inp.select_press() {
+            state.utility_press = Some((button, key));
+            commit = false;
+        }
+        if let Some((button, pressed)) = state.utility_press {
+            if (pressed.world, pressed.geometry, pressed.company)
+                != (key.world, key.geometry, key.company)
+            {
+                state.utility_press = None;
+            } else if pointer.released_buttons.contains(&button) {
+                state.utility_press = None;
+                commit = true;
+            }
+        }
+        if !commit {
+            if state
+                .utility_preview
+                .as_ref()
+                .is_none_or(|(previous, _)| *previous != key)
+            {
+                state.utility_preview = SpecialRoadPreview::new(key.at, size).map(|job| (key, job));
+            }
+            let result = state.utility_preview.as_mut().map(|(_, job)| {
+                job.resume(
+                    &map,
+                    &mut crate::gui::overlays::cache::reference_frame_meter(),
+                )
+            });
+            let (obb, height, status) = match result {
+                Some(std::task::Poll::Ready(Some((obb, road)))) => {
+                    preview.ghost = Some((obb, road));
+                    (
+                        obb,
+                        map.environment().height(obb.center()).unwrap_or(mpos.z),
+                        "Siting checked on placement",
+                    )
+                }
+                Some(std::task::Poll::Pending) => (hover_obb, mpos.z, "Finding a road…"),
+                _ => (hover_obb, mpos.z, "No road nearby"),
+            };
+            draw(obb, height, false);
+            *uiworld.write::<ErrorTooltip>() = ErrorTooltip::new(status);
+            return;
+        }
+    } else {
+        state.utility_preview = None;
+        state.utility_press = None;
     }
 
     let (obb, height, cmds, road, using_fallback) = if road_snap {
@@ -301,7 +383,7 @@ fn specialbuilding_input(sim: &Simulation, uiworld: &UiWorld, is_local: impl FnO
             ErrorTooltip::new("Placement uses a nearby road because the closest road is blocked");
     }
 
-    if inp.just_act.contains(&InputAction::Select) {
+    if commit {
         if let Some(WorldCommand::MapBuildSpecialBuilding { kind, .. }) = cmds.last() {
             preview.pending = Some(PendingPlacement {
                 kind: *kind,
