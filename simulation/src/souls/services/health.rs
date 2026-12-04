@@ -154,7 +154,7 @@ impl Case {
             && self.walk_in.is_none()
     }
 
-    pub(crate) fn walk_in_clinic(self) -> Option<BuildingID> {
+    pub fn walk_in_clinic(self) -> Option<BuildingID> {
         self.walk_in.map(|walk| walk.clinic)
     }
 }
@@ -1498,6 +1498,10 @@ impl AmbulanceTrip {
         self.crew.iter().flatten().copied()
     }
 
+    pub fn stop_site(&self) -> Option<BuildingID> {
+        self.stop.map(|stop| stop.site)
+    }
+
     fn set_phase(&mut self, phase: ServiceTripPhase, now: Tick, duration: u64) {
         self.phase = phase;
         self.wake_at = deadline(now, 1);
@@ -1631,6 +1635,20 @@ impl HealthFleet {
 
     pub fn is_commissioned(&self, site: BuildingID) -> bool {
         self.depots.contains_key(&site)
+    }
+
+    pub fn vehicle_owner(sim: &Simulation, vehicle: VehicleID) -> Option<(BuildingID, u8)> {
+        let registry = sim.read::<ClaimRegistry>();
+        let claims = registry.read().unwrap();
+        let owner = claims.owner(ClaimKey::Vehicle(vehicle))?;
+        (owner.fleet == ServiceKind::Health).then_some((owner.site, owner.bay))
+    }
+
+    /// Assigned staff in seat order, including any hires beyond the ambulance shifts.
+    pub fn roster(&self, site: BuildingID) -> &[HumanID] {
+        self.depots
+            .get(&site)
+            .map_or(&[], |depot| depot.roster.as_slice())
     }
 
     pub fn ambulances(

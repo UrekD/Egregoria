@@ -4,6 +4,7 @@ pub mod determinism;
 mod economy_loop;
 mod fire;
 mod garbage;
+mod health;
 pub mod growth_basic;
 pub mod pathpark;
 pub mod perf;
@@ -50,6 +51,7 @@ pub const SCENARIOS: &[(Scenario, SimulationOptions)] = &[
     fire::RESUME,
     garbage::CORRIDOR,
     garbage::DEPOT_FULL,
+    health::CARE,
     growth_basic::SCENARIO,
     pathpark::BASIC,
     pathpark::PRESSURE,

@@ -6,13 +6,15 @@ use goryak::{
     tooltip,
 };
 use prototypes::{
-    try_prototype, GoodsCompanyPrototype, Money, Power, ServiceID, ServiceKind, WasteServiceSpec,
-    SECONDS_PER_DAY, SECONDS_PER_HOUR, SECONDS_PER_MINUTE, TICKS_PER_MINUTE,
+    try_prototype, CareServiceSpec, GameTime, GoodsCompanyPrototype, Money, Power, ServiceID,
+    ServiceKind, WasteServiceSpec, SECONDS_PER_DAY, SECONDS_PER_HOUR, SECONDS_PER_MINUTE,
+    TICKS_PER_MINUTE,
 };
 use simulation::economy::TripPurpose;
 use simulation::garbage::{
     elapsed_ticks, GarbageBlocker, GarbageDepot, GarbageFleet, GarbageTrip, ServiceTripPhase,
 };
+use simulation::health::{Conditions, HealthFleet};
 use simulation::map::{water_provider_site, Building, BuildingID, Map};
 use simulation::map_dynamic::{
     active_business, connected_site_network, effective_load, ActiveBusiness, BuildingInfos,
@@ -24,7 +26,7 @@ use simulation::world_command::{CommandOutcomes, Rejection, WorldCommand};
 use simulation::{CompanyID, HumanEnt, HumanID, PopulationScale, Simulation};
 
 use super::{entity_link_named, focus_building, focus_entity};
-use crate::gui::overlays::OverlayMode;
+use crate::gui::overlays::{clinic_spec, with_health_readout, OverlayMode};
 use crate::uiworld::UiWorld;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +50,8 @@ impl StaffActivity {
 enum StaffState {
     AtWork,
     Collecting,
+    Responding,
+    Sick,
     Commuting,
     AtHome,
     Other,
@@ -58,6 +62,8 @@ impl StaffState {
         match self {
             Self::AtWork => "At work",
             Self::Collecting => "On collection duty",
+            Self::Responding => "On ambulance duty",
+            Self::Sick => "On sick leave",
             Self::Commuting => "Commuting",
             Self::AtHome => "At home",
             Self::Other => "Other",
@@ -95,8 +101,9 @@ impl ServiceStaff {
 }
 
 fn service_staff(sim: &Simulation, building: &Building, slots: u32) -> ServiceStaff {
+    let health = clinic_spec(building).is_some();
     let fleet = sim.read::<GarbageFleet>();
-    let assigned_trucks = fleet
+    let mut vehicle_duties = fleet
         .depot(building.id)
         .into_iter()
         .flat_map(GarbageDepot::vehicles)
@@ -105,9 +112,22 @@ fn service_staff(sim: &Simulation, building: &Building, slots: u32) -> ServiceSt
             trip.crew()
                 .iter()
                 .flatten()
-                .map(move |&person| (person, truck))
+                .map(move |&person| (person, (truck, StaffState::Collecting)))
         })
         .collect::<BTreeMap<_, _>>();
+    if health {
+        let fleet = sim.read::<HealthFleet>();
+        vehicle_duties.extend(
+            fleet
+                .ambulances(building.id)
+                .filter_map(|(_, vehicle, trip)| Some((vehicle?, trip?)))
+                .flat_map(|(vehicle, trip)| {
+                    trip.crew()
+                        .map(move |person| (person, (vehicle, StaffState::Responding)))
+                }),
+        );
+    }
+    let conditions = health.then(|| sim.read::<Conditions>());
     let map = sim.map();
     let business = active_business(building, &sim.read::<BuildingInfos>(), sim.world());
     let slots = business.map_or(slots, |business| business.slots) as usize;
@@ -121,11 +141,16 @@ fn service_staff(sim: &Simulation, building: &Building, slots: u32) -> ServiceSt
                 Location::Vehicle(id) | Location::Transit(id) => sim.get(id),
                 _ => None,
             };
-            let state = if assigned_trucks
+            let duty = vehicle_duties
                 .get(&id)
-                .is_some_and(|&truck| human.location == Location::Vehicle(truck))
+                .filter(|(vehicle, _)| human.location == Location::Vehicle(*vehicle));
+            let state = if let Some((_, duty)) = duty {
+                *duty
+            } else if conditions
+                .as_ref()
+                .is_some_and(|conditions| conditions.is_sick(id))
             {
-                StaffState::Collecting
+                StaffState::Sick
             } else {
                 staff_state(
                     human,
@@ -151,12 +176,15 @@ fn service_staff(sim: &Simulation, building: &Building, slots: u32) -> ServiceSt
                     },
                 ),
                 Location::Vehicle(_) | Location::Transit(_) => {
-                    let label =
+                    let label = if duty.is_some_and(|(_, duty)| *duty == StaffState::Responding) {
+                        "In an ambulance"
+                    } else {
                         vehicle.map_or("In a vehicle", |vehicle| match vehicle.vehicle.kind {
                             VehicleKind::Car => "In a car",
                             VehicleKind::Truck => "In a truck",
                             VehicleKind::Bus => "On a bus",
-                        });
+                        })
+                    };
                     position_label(label, vehicle.map_or(human.trans.pos, |v| v.trans.pos))
                 }
                 Location::Outside => {
@@ -295,12 +323,18 @@ pub(super) fn render(
     activity: StaffActivity,
 ) {
     let map = sim.map();
+    let health = clinic_spec(building);
     let staff = service_staff(sim, building, company.n_workers);
     let scale = sim.population_scale();
     let at_work = staff
         .rows
         .iter()
-        .filter(|row| matches!(row.state, StaffState::AtWork | StaffState::Collecting))
+        .filter(|row| {
+            matches!(
+                row.state,
+                StaffState::AtWork | StaffState::Collecting | StaffState::Responding
+            )
+        })
         .count();
     let network = map.electricity.net_id(building.id);
     let road_connected = building
@@ -430,6 +464,9 @@ pub(super) fn render(
             .and_then(|service| service.waste)
             .map(|spec| render_garbage_depot(uiworld, sim, building, spec))
             .unwrap_or_default();
+        let ambulance_shifts = health
+            .map(|spec| render_clinic(uiworld, sim, building, spec))
+            .unwrap_or_default();
 
         for row in staff.rows {
             minrow(8.0, || {
@@ -445,6 +482,9 @@ pub(super) fn render(
                     });
                 }
                 if let Some(shift) = garbage_shifts.get(&row.id) {
+                    label(shift.clone());
+                }
+                if let Some(shift) = ambulance_shifts.get(&row.id) {
                     label(shift.clone());
                 }
                 label(format!("{} · {}", row.state.label(), row.location));
@@ -467,13 +507,167 @@ fn garbage_blocker_label(blocker: GarbageBlocker) -> Option<&'static str> {
 
 fn garbage_shift_label(spec: WasteServiceSpec, seat: usize) -> String {
     let shift = seat / (spec.vehicles * spec.crew_per_trip) as usize;
+    staff_shift_label(shift, spec.shift_count)
+}
+
+fn staff_shift_label(shift: usize, shift_count: u32) -> String {
     let boundary = |index: usize| {
-        let seconds = (index as i32 * SECONDS_PER_DAY / spec.shift_count as i32) % SECONDS_PER_DAY;
+        let seconds = (index as i64 * i64::from(SECONDS_PER_DAY) / i64::from(shift_count))
+            % i64::from(SECONDS_PER_DAY);
+        let seconds = seconds as i32;
         let hour = seconds / SECONDS_PER_HOUR;
         let minute = (seconds % SECONDS_PER_HOUR) / SECONDS_PER_MINUTE;
         format!("{hour:02}:{minute:02}")
     };
     format!("{}–{}", boundary(shift), boundary(shift + 1))
+}
+
+fn ambulance_trip_phase(phase: ServiceTripPhase) -> &'static str {
+    use ServiceTripPhase::*;
+    match phase {
+        Boarding => "Crew boarding",
+        Merging => "Leaving clinic",
+        Outbound => "Driving to patient",
+        Servicing => "Picking up patient",
+        LeavingScene => "Taking patient to clinic",
+        Handover => "Handing patient over for treatment",
+        Unloading => "Waiting for a clinic bed",
+        Returning => "Returning to clinic",
+        Docking => "Docking at clinic",
+        _ => "Ambulance on duty",
+    }
+}
+
+fn render_clinic(
+    uiworld: &UiWorld,
+    sim: &Simulation,
+    building: &Building,
+    spec: CareServiceSpec,
+) -> BTreeMap<HumanID, String> {
+    let fleet = sim.read::<HealthFleet>();
+    let map = sim.map();
+    let conditions = sim.read::<Conditions>();
+    let site = building.id;
+    let shifts = with_health_readout(sim, |health| {
+        let clinic = health.clinics.get(&site).copied().unwrap_or_default();
+        let beds = conditions.occupied_beds(site);
+        let full = health.full_clinics.contains(&site);
+        textc(
+            if full {
+                error()
+            } else {
+                on_secondary_container()
+            },
+            format!(
+                "{} · {beds} / {} beds claimed",
+                if full { "Clinic full" } else { "Clinic open" },
+                spec.beds,
+            ),
+        );
+        textc(
+            on_secondary_container(),
+            format!(
+                "{} waiting for this clinic · {} reserved · {} in treatment",
+                clinic.waiting,
+                clinic.assigned + clinic.aboard,
+                clinic.in_care,
+            ),
+        );
+        textc(
+            on_secondary_container(),
+            format!(
+                "Citywide · {} waiting · {} recovering · {} treated",
+                health.city.waiting,
+                health.city.recovering,
+                conditions.ledger().treated,
+            ),
+        );
+        if let Some(wait) = conditions.bed_wait_p95_minutes() {
+            let suffix = if wait == 31 { "+" } else { "" };
+            textc(
+                on_secondary_container(),
+                format!("Citywide bed wait · 95% within {wait}{suffix} min"),
+            );
+        }
+
+        let seats = (spec.ambulance_bays * spec.crew_per_trip) as usize;
+        if !fleet.is_commissioned(site) || seats == 0 {
+            if spec.ambulance_bays > 0 {
+                textc(
+                    on_secondary_container(),
+                    "Ambulance service unavailable · No commissioned apron",
+                );
+            }
+            return BTreeMap::new();
+        }
+        let shift_count = u64::from(spec.shift_count);
+        let daysec = sim.read::<GameTime>().daytime.daysec() as u64;
+        let shift = (((daysec + 1) * shift_count - 1) / SECONDS_PER_DAY as u64) as usize;
+        let ready = fleet
+            .ambulances(site)
+            .filter(|(_, vehicle, trip)| vehicle.is_some() && trip.is_none())
+            .count();
+        textc(
+            on_secondary_container(),
+            format!(
+                "Ambulance bays · {ready} of {} idle · {} shift",
+                spec.ambulance_bays,
+                staff_shift_label(shift, spec.shift_count),
+            ),
+        );
+        for (bay, vehicle, trip) in fleet.ambulances(site) {
+            let name = format!("Ambulance {}", u16::from(bay) + 1);
+            minrow(8.0, || {
+                if let Some(vehicle) = vehicle {
+                    entity_link_named(uiworld, sim, vehicle.into(), name);
+                } else {
+                    textc(on_secondary_container(), name);
+                }
+                let phase = trip
+                    .map(|trip| ambulance_trip_phase(trip.phase()))
+                    .unwrap_or_else(|| {
+                        if vehicle.is_some() {
+                            "Idle at clinic"
+                        } else {
+                            "Awaiting replacement"
+                        }
+                    });
+                textc(on_secondary_container(), phase);
+            });
+            if let Some(trip) = trip {
+                if let Some(stop) = trip.stop_site().and_then(|stop| map.get(stop)) {
+                    textc(
+                        on_secondary_container(),
+                        position_label(
+                            super::inspect_building::building_title(stop),
+                            stop.door_pos,
+                        ),
+                    );
+                }
+                if let Some(patient) = trip.patient().and_then(|id| sim.get(id)) {
+                    textc(
+                        on_secondary_container(),
+                        format!("Patient · {}", patient.personal_info.name),
+                    );
+                }
+            }
+        }
+        fleet
+            .roster(site)
+            .iter()
+            .enumerate()
+            .map(|(index, &person)| {
+                let shift = index / seats;
+                let label = if shift < shift_count as usize {
+                    staff_shift_label(shift, spec.shift_count)
+                } else {
+                    "Clinic duties".into()
+                };
+                (person, label)
+            })
+            .collect()
+    });
+    shifts
 }
 
 fn render_garbage_depot(

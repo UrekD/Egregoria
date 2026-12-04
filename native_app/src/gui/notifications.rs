@@ -16,7 +16,7 @@ use simulation::map_dynamic::{ElectricityFlow, LineID, SiteUtilityReader, Transi
 use simulation::souls::events::{FireEventKind, Fires};
 use simulation::souls::residence::Residences;
 use simulation::world_command::{CommandOutcomes, Rejection};
-use simulation::{PopulationScale, Simulation};
+use simulation::{HumanID, PopulationScale, Simulation};
 use slotmapd::Key;
 
 const CAPACITY: usize = 200;
@@ -36,6 +36,8 @@ pub(crate) enum NotificationKind {
     FireCollapse,
     FireUnserved,
     GarbageDepotFull,
+    ClinicOverloaded,
+    SevereCaseUntreated,
     ClearanceBlocked,
     SuspendedLine,
     HighUnemployment,
@@ -58,6 +60,8 @@ impl NotificationKind {
             Self::FireCollapse => "Fire damage",
             Self::FireUnserved => "Fire awaiting response",
             Self::GarbageDepotFull => "Garbage depot full",
+            Self::ClinicOverloaded => "Clinic overloaded",
+            Self::SevereCaseUntreated => "Severe case awaiting care",
             Self::ClearanceBlocked => "Clearance blocked",
             Self::SuspendedLine => "Suspended line",
             Self::HighUnemployment => "High unemployment",
@@ -75,6 +79,7 @@ impl NotificationKind {
             | Self::HighUnemployment
             | Self::NoImportRoute
             | Self::ImportsLagging
+            | Self::ClinicOverloaded
             | Self::GarbageDepotFull => Severity::Warning,
             _ => Severity::Error,
         }
@@ -199,6 +204,13 @@ struct GarbageAlerts {
     alerted: BTreeMap<BuildingID, u64>,
 }
 
+#[derive(Default)]
+struct HealthAlerts {
+    observed_revision: Option<u64>,
+    full_clinics: BTreeSet<BuildingID>,
+    notified_cases: BTreeMap<HumanID, Tick>,
+}
+
 /// The HUD observes even while hidden. The next visible frame publishes the
 /// bounded backlog to history and uses those notifications for the toast UI.
 #[derive(Default)]
@@ -209,6 +221,7 @@ pub(super) struct NotificationSampler {
     unserved_fires: Option<BTreeSet<u64>>,
     blocked_clearance: Option<BTreeSet<BuildingID>>,
     garbage: GarbageAlerts,
+    health: HealthAlerts,
     last_milestone: Option<u8>,
     last_sampled_tick: Option<Tick>,
     active: BTreeMap<AlertKey, ActiveAlert>,
@@ -219,6 +232,19 @@ pub(super) struct NotificationSampler {
 
 impl NotificationSampler {
     pub(super) fn track_garbage(&mut self, sim: &Simulation) {
+        self.subscribe_garbage(sim);
+        // This is the fresh world installation boundary, before the next
+        // worker step can move an already waiting patient to another phase.
+        self.observe_health(
+            sim,
+            SampleTime {
+                elapsed: elapsed_tick(sim),
+                calendar: *sim.read::<GameTime>(),
+            },
+        );
+    }
+
+    fn subscribe_garbage(&mut self, sim: &Simulation) {
         self.garbage = GarbageAlerts {
             events: Some(sim.read::<GarbageFleet>().subscribe_depot_events()),
             ..Default::default()
@@ -227,7 +253,7 @@ impl NotificationSampler {
 
     fn observe_garbage(&mut self, sim: &Simulation, now: SampleTime) {
         let Some(reader) = &self.garbage.events else {
-            self.track_garbage(sim);
+            self.subscribe_garbage(sim);
             return;
         };
         for event in reader.take_events() {
@@ -267,6 +293,46 @@ impl NotificationSampler {
         );
     }
 
+    fn observe_health(&mut self, sim: &Simulation, now: SampleTime) {
+        super::overlays::with_health_readout(sim, |health| {
+            if self.health.observed_revision.replace(health.revision) == Some(health.revision) {
+                return;
+            }
+            self.health
+                .full_clinics
+                .retain(|site| health.full_clinics.contains(site));
+            for &site in &health.full_clinics {
+                if self.health.full_clinics.insert(site) {
+                    self.emit(
+                        NotificationKind::ClinicOverloaded,
+                        now.elapsed,
+                        now.calendar.daytime,
+                        None,
+                        AlertTarget::Building(site),
+                        "All clinic beds are claimed by patients".into(),
+                    );
+                }
+            }
+            // Case identity survives transport, retries and detached copies.
+            // Keep a delivered notice until that case leaves the sparse table.
+            self.health
+                .notified_cases
+                .retain(|person, since| health.severe_episodes.get(person) == Some(since));
+            for &(person, since, site) in &health.severe_untreated {
+                if self.health.notified_cases.insert(person, since) != Some(since) {
+                    self.emit(
+                        NotificationKind::SevereCaseUntreated,
+                        now.elapsed,
+                        now.calendar.daytime,
+                        None,
+                        site.map_or(AlertTarget::CityWide, AlertTarget::Building),
+                        "A resident with a severe case is awaiting care".into(),
+                    );
+                }
+            }
+        });
+    }
+
     pub(super) fn observe(&mut self, sim: &Simulation) {
         let tick = elapsed_tick(sim);
         let now = SampleTime {
@@ -276,6 +342,7 @@ impl NotificationSampler {
         self.observe_rejections(sim, now);
         self.observe_fires(sim, now);
         self.observe_garbage(sim, now);
+        self.observe_health(sim, now);
         let milestone = sim.read::<ProgressionState>().highest_milestone;
         if let Some(previous) = self.last_milestone.replace(milestone) {
             for reached in previous.saturating_add(1)..=milestone {
@@ -334,6 +401,9 @@ impl NotificationSampler {
             && self.unserved_fires.is_none()
             && self.blocked_clearance.is_none()
             && self.garbage.events.is_none()
+            && self.health.observed_revision.is_none()
+            && self.health.full_clinics.is_empty()
+            && self.health.notified_cases.is_empty()
             && self.last_milestone.is_none()
             && self.last_sampled_tick.is_none()
             && self.active.is_empty()
@@ -970,6 +1040,68 @@ mod tests {
     use simulation::SimulationOptions;
 
     use super::*;
+
+    #[test]
+    fn p9b_2c_loaded_severe_case_is_reported_once_across_a_detached_edit() {
+        use crate::sim_thread::tests::apply_detached_map_batch;
+        use simulation::health::{CaseOrigin, Conditions, Severity as CaseSeverity};
+        use simulation::map::{LanePatternBuilder, MapProject};
+        use simulation::souls::human::spawn_human;
+        use simulation::world_command::WorldCommands;
+
+        let (mut town, home) = city();
+        let patient = spawn_human(&mut town.sim, home).unwrap();
+        assert!(Conditions::register_case(
+            &town.sim,
+            patient,
+            CaseSeverity::Severe,
+            CaseOrigin::Illness { site: home },
+        ));
+        let snapshot = town
+            .sim
+            .encode_slot(simulation::SnapshotRevision::new(1))
+            .unwrap();
+        let loaded =
+            Simulation::load_compressed_snapshot(&snapshot.into_snapshot_bytes(), usize::MAX)
+                .unwrap();
+        let notices = |sampler: &mut NotificationSampler| {
+            sampler
+                .drain()
+                .filter(|notice| {
+                    notice.kind == NotificationKind::SevereCaseUntreated
+                        && notice.target == AlertTarget::Building(home)
+                })
+                .count()
+        };
+        let edit = || {
+            WorldCommands::from(vec![WorldCommand::MapMakeConnection {
+                from: MapProject::ground(geom::vec3(500.0, 500.0, 0.0)),
+                to: MapProject::ground(geom::vec3(600.0, 500.0, 0.0)),
+                inter: None,
+                pat: LanePatternBuilder::default().build(),
+            }])
+        };
+        let snapshot = loaded
+            .encode_slot(simulation::SnapshotRevision::new(1))
+            .unwrap()
+            .into_snapshot_bytes();
+        for already_visible in [false, true] {
+            let loaded = Simulation::load_compressed_snapshot(&snapshot, usize::MAX).unwrap();
+            let mut sampler = NotificationSampler::default();
+            sampler.track_garbage(&loaded);
+            if already_visible {
+                sampler.observe(&loaded);
+                assert_eq!(notices(&mut sampler), 1);
+            }
+            let (view, applied) = apply_detached_map_batch(loaded, edit());
+            assert_eq!(applied.accepted_indices, [0], "{:?}", applied.rejections);
+            let published = view.try_read().unwrap();
+            sampler.observe(&published);
+            assert_eq!(notices(&mut sampler), usize::from(!already_visible));
+            sampler.observe(&published);
+            assert_eq!(notices(&mut sampler), 0);
+        }
+    }
 
     #[test]
     fn p9b_1d_missed_recovery_does_not_absorb_later_timeout() {

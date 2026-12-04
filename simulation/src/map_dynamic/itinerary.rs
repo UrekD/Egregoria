@@ -1285,6 +1285,44 @@ impl Itinerary {
         (path.len() > 1).then_some(path)
     }
 
+    /// Remaining directed stop route in travel order, with each traversal separate.
+    /// Missing traversals leave gaps and the last lane stops at the booked offset.
+    pub fn remaining_directed_segments(&self, map: &Map, position: Vec3) -> Vec<Vec<Vec3>> {
+        let ItineraryKind::Route(route, kind) = &self.kind else {
+            return Vec::new();
+        };
+        let ItineraryTarget::DirectedLane(lane, offset) = route.target else {
+            return Vec::new();
+        };
+        let mut segments = Vec::new();
+        if route.cur.raw_points(map).is_some() && !self.local_path().is_empty() {
+            let mut local = vec![position];
+            local.extend(self.local_path().iter().rev().copied());
+            segments.push(local);
+        }
+        for (index, leg) in route.reversed_route.iter().enumerate().rev() {
+            let Some(points) = leg.raw_points(map) else {
+                continue;
+            };
+            if index == 0 {
+                if let Some(clipped) =
+                    directed_lane_points(map, lane, offset, *kind).and_then(|points| {
+                        directed_local_path(points, points.first(), offset, route.end_pos)
+                    })
+                {
+                    segments.push(clipped);
+                }
+            } else {
+                let points = match leg.dir {
+                    TraverseDirection::Forward => points.iter().copied().collect(),
+                    TraverseDirection::Backward => points.iter().rev().copied().collect(),
+                };
+                segments.push(points);
+            }
+        }
+        segments
+    }
+
     pub fn prepend_local_path(&mut self, points: impl IntoIterator<Item = Vec3>) {
         self.reversed_local_path.extend(points);
     }

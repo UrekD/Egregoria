@@ -9,19 +9,22 @@ pub(crate) mod view;
 mod water_bodies;
 
 use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use common::{ChunkID_256, FastMap};
 use geom::{InfiniteFrustrum, Intersect3, LinearColor, Radians, Shape, AABB, AABB3, OBB};
 use goryak::{combo_box, tooltip};
 use prototypes::{
-    try_prototype, GoodsCompanyID, Power, ServiceID, ServiceKind, TICKS_PER_HOUR, TICKS_PER_MINUTE,
+    try_prototype, CareServiceSpec, GoodsCompanyID, Power, ServiceID, ServiceKind, Tick,
+    TICKS_PER_HOUR, TICKS_PER_MINUTE,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use simulation::economy::balance::DEMAND_INTERVAL_TICKS;
 use simulation::garbage::{
     accepts_waste_collection, elapsed_ticks, GarbageFleet, SiteWaste, StopClaim, WasteBook,
 };
+use simulation::health::{CaseLedger, CaseOrigin, CaseStatus, Conditions, HealthFleet, Severity};
 use simulation::map::{Building, BuildingID, BuildingKind, Map, MapSubscriber, UpdateType};
 use simulation::map_dynamic::{
     active_business, city_field_tick, effective_load, service_reach_sources, service_reach_version,
@@ -31,7 +34,8 @@ use simulation::map_dynamic::{
 use simulation::souls::events::{fire_incident, FireEventKind, Fires, ServiceIncidents};
 use simulation::souls::residence::{self, Residences};
 use simulation::souls::service_dispatch::{service_station, FireFleet, FireResponseEventKind};
-use simulation::{AnyEntity, Simulation, VehicleID};
+use simulation::transportation::Location;
+use simulation::{AnyEntity, HumanID, Simulation, VehicleID};
 
 use crate::gui::{InspectedBuilding, InspectedEntity, PlacementPreview, Tool};
 use crate::rendering::immediate::ImmediateDraw;
@@ -120,6 +124,7 @@ struct OverlayCache {
     profiled_power_sites: Vec<BuildingID>,
     fire_summary: String,
     garbage_summary: Vec<String>,
+    health_summary: Vec<String>,
     projection: [f32; 16],
     tiles: TileIndex,
 }
@@ -187,6 +192,10 @@ thread_local! {
 
 pub(crate) fn reset_world_cache() {
     CACHE.with_borrow_mut(|cache| *cache = OverlayCache::default());
+    HEALTH.with_borrow_mut(|cache| {
+        cache.changes = None;
+        cache.revision = None;
+    });
     view::reset_world_cache();
     ground::reset_world_cache();
     water_bodies::reset();
@@ -208,6 +217,9 @@ impl OverlayMode {
             Self::Off | Self::Traffic | Self::WaterBodies => 0,
             Self::Power => power_version(map, &sim.read::<ElectricityFlow>()),
             Self::Transit => transit::invalidation_key(&sim.read::<Transit>()),
+            Self::Coverage(ServiceKind::Health) => {
+                sim.read::<CoverageGrid>().revision(ServiceKind::Health)
+            }
             Self::Coverage(kind) => service_reach_version(sim, kind),
             Self::Water | Self::Sewage => {
                 let mut hash = DefaultHasher::new();
@@ -371,6 +383,29 @@ pub(crate) fn draw(sim: &Simulation, uiworld: &UiWorld) {
             cache.garbage_summary = garbage_summary(sim, selected_site);
             if let Some(truck) = selected_truck {
                 draw_garbage_route(sim, &map, truck, &mut draw);
+            }
+        }
+        if mode == OverlayMode::Coverage(ServiceKind::Health) {
+            let selected_site = uiworld.read::<InspectedBuilding>().e;
+            let selected_vehicle = match uiworld.read::<InspectedEntity>().e {
+                Some(AnyEntity::VehicleID(vehicle)) => Some(vehicle),
+                _ => None,
+            };
+            cache.health_summary = health_summary(
+                sim,
+                &map,
+                selected_site
+                    .or_else(|| Some(HealthFleet::vehicle_owner(sim, selected_vehicle?)?.0)),
+            );
+            if let Some(vehicle) = selected_vehicle {
+                draw_ambulance_route(sim, &map, vehicle, &mut draw);
+            } else if let Some(site) = selected_site {
+                let fleet = sim.read::<HealthFleet>();
+                for (_, vehicle, _) in fleet.ambulances(site) {
+                    if let Some(vehicle) = vehicle {
+                        draw_ambulance_route(sim, &map, vehicle, &mut draw);
+                    }
+                }
             }
         }
         if let OverlayMode::Coverage(kind) = mode {
@@ -674,40 +709,284 @@ fn draw_garbage_route(sim: &Simulation, map: &Map, truck: VehicleID, draw: &mut 
     }
 }
 
-fn garbage_legend(uiworld: &UiWorld) {
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CaseCounts {
+    pub(crate) waiting: usize,
+    pub(crate) assigned: usize,
+    pub(crate) aboard: usize,
+    pub(crate) in_care: usize,
+    pub(crate) recovering: usize,
+    pub(crate) severe_untreated: usize,
+}
+
+impl CaseCounts {
+    fn add(&mut self, status: CaseStatus, severe_untreated: bool) {
+        match status {
+            CaseStatus::Waiting => self.waiting += 1,
+            CaseStatus::Assigned { .. } => self.assigned += 1,
+            CaseStatus::Boarded { .. } | CaseStatus::ReturningAboard { .. } => self.aboard += 1,
+            CaseStatus::InCare { .. } => self.in_care += 1,
+            CaseStatus::Recovering { .. } => self.recovering += 1,
+        }
+        self.severe_untreated += usize::from(severe_untreated);
+    }
+
+    fn lines(self) -> [String; 2] {
+        [
+            format!(
+                "{} waiting · {} assigned · {} aboard",
+                self.waiting, self.assigned, self.aboard
+            ),
+            format!(
+                "{} in treatment · {} recovering",
+                self.in_care, self.recovering
+            ),
+        ]
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct HealthReadout {
+    pub(crate) revision: u64,
+    pub(crate) addresses: BTreeMap<BuildingID, CaseCounts>,
+    pub(crate) clinics: BTreeMap<BuildingID, CaseCounts>,
+    pub(crate) full_clinics: BTreeSet<BuildingID>,
+    pub(crate) severe_at: BTreeSet<BuildingID>,
+    pub(crate) severe_episodes: BTreeMap<HumanID, Tick>,
+    pub(crate) severe_untreated: Vec<(HumanID, Tick, Option<BuildingID>)>,
+    pub(crate) city: CaseCounts,
+}
+
+#[derive(Default)]
+struct HealthCache {
+    map: usize,
+    changes: Option<MapSubscriber>,
+    revision: Option<(u64, CaseLedger)>,
+    readout: HealthReadout,
+}
+
+thread_local! {
+    static HEALTH: RefCell<HealthCache> = RefCell::new(HealthCache::default());
+}
+
+pub(crate) fn with_health_readout<R>(
+    sim: &Simulation,
+    read: impl FnOnce(&HealthReadout) -> R,
+) -> R {
+    let map = sim.map();
+    let cases = sim.read::<Conditions>();
+    let revision = (elapsed_ticks(sim), cases.ledger());
+    HEALTH.with_borrow_mut(|cache| {
+        let map_id = std::ptr::from_ref(&map.subscribers) as usize;
+        if map_id != cache.map || cache.changes.is_none() {
+            cache.map = map_id;
+            cache.changes = Some(map.subscribers.subscribe_limited(UpdateType::Building, 1));
+            cache.revision = None;
+        }
+        let changes = cache.changes.as_mut().unwrap();
+        let cleared = changes.take_cleared();
+        let edited = changes.take_updated_chunks().next().is_some();
+        if cleared || edited || cache.revision != Some(revision) {
+            cache.revision = Some(revision);
+            let next = cache.readout.revision.wrapping_add(1);
+            cache.readout = collect_health(sim, &map, &cases);
+            cache.readout.revision = next;
+        }
+        read(&cache.readout)
+    })
+}
+
+pub(crate) fn clinic_spec(building: &Building) -> Option<CareServiceSpec> {
+    try_prototype(ServiceID::from(building.kind.as_goods_company()?))?.care
+}
+
+fn collect_health(sim: &Simulation, map: &Map, cases: &Conditions) -> HealthReadout {
+    let mut readout = HealthReadout::default();
+    // The health table is sparse. Build address and bed indexes once for every
+    // consumer of this world revision, without walking the city population.
+    for (person, case) in cases.cases() {
+        let Some(human) = sim.get(person) else {
+            continue;
+        };
+        let origin = match case.origin {
+            CaseOrigin::Illness { site } | CaseOrigin::Injury { site } => site,
+        };
+        let current = match human.location {
+            Location::Building(site) => Some(site),
+            _ => None,
+        };
+        let bed = case.status.bed();
+        let clinic = bed.map(|bed| bed.clinic).or_else(|| case.walk_in_clinic());
+        let severe = case.severity == Severity::Severe;
+        let untreated = severe
+            && matches!(
+                case.status,
+                CaseStatus::Waiting | CaseStatus::ReturningAboard { .. }
+            );
+        readout.city.add(case.status, untreated);
+        if let Some(clinic) = clinic {
+            readout
+                .clinics
+                .entry(clinic)
+                .or_default()
+                .add(case.status, untreated);
+        }
+        let addresses = [current, Some(human.home.house), Some(origin), clinic];
+        for (index, address) in addresses.iter().copied().enumerate() {
+            if let Some(site) = address.filter(|_| !addresses[..index].contains(&address)) {
+                readout
+                    .addresses
+                    .entry(site)
+                    .or_default()
+                    .add(case.status, untreated);
+            }
+        }
+        if severe {
+            readout.severe_episodes.insert(person, case.since);
+        }
+        if untreated {
+            let address = addresses.into_iter().flatten().find(|&site| {
+                map.get(site)
+                    .is_some_and(|building| building.kind != BuildingKind::SiteRemnant)
+            });
+            readout.severe_untreated.push((person, case.since, address));
+            if let Some(site) = address {
+                readout.severe_at.insert(site);
+            }
+        }
+    }
+    for &site in readout.clinics.keys() {
+        if let Some(spec) = map.get(site).and_then(clinic_spec) {
+            if cases.occupied_beds(site) >= spec.beds as usize {
+                readout.full_clinics.insert(site);
+            }
+        }
+    }
+    readout
+}
+
+fn health_summary(sim: &Simulation, map: &Map, site: Option<BuildingID>) -> Vec<String> {
+    with_health_readout(sim, |health| {
+        let Some(building) = site.and_then(|site| map.get(site)) else {
+            return vec![
+                format!(
+                    "Citywide · {} waiting · {} in treatment",
+                    health.city.waiting, health.city.in_care
+                ),
+                "Select a building to see cases at its address".into(),
+            ];
+        };
+        let mut lines = Vec::new();
+        if let Some(spec) = clinic_spec(building) {
+            let beds = sim.read::<Conditions>().occupied_beds(building.id);
+            let status = if health.full_clinics.contains(&building.id) {
+                "Clinic full"
+            } else {
+                "Clinic open"
+            };
+            lines.push(format!("{status} · {beds} / {} beds claimed", spec.beds));
+        } else if building.kind == BuildingKind::SiteRemnant {
+            use simulation::souls::demolition::{demolition_quote, SiteRemnantCause::*};
+            if let Ok(preview) = demolition_quote(sim, building.id) {
+                if preview
+                    .original_kind
+                    .as_goods_company()
+                    .and_then(|id| try_prototype(ServiceID::from(id)))
+                    .is_some_and(|service| service.care.is_some())
+                {
+                    if let Some(cause) = preview.cause {
+                        lines.push(
+                            match cause {
+                                Fire => "Clinic closed · Fire damage",
+                                Decline => "Clinic closed · Building abandoned",
+                                PlayerDemolition => "Clinic closed · Demolition",
+                            }
+                            .into(),
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(counts) = health.addresses.get(&building.id) {
+            lines.push("Cases linked to this address".into());
+            lines.extend(counts.lines());
+            if counts.severe_untreated > 0 {
+                lines.push(format!("{} severe awaiting care", counts.severe_untreated));
+            }
+        } else {
+            lines.push("No active cases at this address".into());
+        }
+        lines
+    })
+}
+
+fn draw_ambulance_route(sim: &Simulation, map: &Map, vehicle: VehicleID, draw: &mut ImmediateDraw) {
+    use simulation::garbage::ServiceTripPhase::{LeavingScene, Outbound, Returning};
+
+    let Some((site, bay)) = HealthFleet::vehicle_owner(sim, vehicle) else {
+        return;
+    };
+    let fleet = sim.read::<HealthFleet>();
+    let moving = fleet.ambulances(site).any(|(index, id, trip)| {
+        index == bay
+            && id == Some(vehicle)
+            && trip.is_some_and(|trip| matches!(trip.phase(), Outbound | LeavingScene | Returning))
+    });
+    if let Some(ambulance) = sim.get(vehicle).filter(|_| moving) {
+        let color = LinearColor::new(0.30, 0.88, 1.0, 1.0);
+        for segment in ambulance
+            .it
+            .remaining_directed_segments(map, ambulance.trans.pos)
+        {
+            if segment.len() >= 2 {
+                draw.polyline(
+                    segment
+                        .into_iter()
+                        .map(|point| point.up(0.8))
+                        .collect::<Vec<_>>(),
+                    1.25,
+                    false,
+                )
+                .color(color);
+            }
+        }
+    }
+}
+
+fn service_legend(
+    uiworld: &UiWorld,
+    icon: crate::service_icon::ServiceIcon,
+    title: &'static str,
+    lines: &[String],
+) {
     use goryak::{
         blur_bg, mincolumn, minrow, on_secondary_container, padxy, secondary_container, textc,
     };
     use yakui::{reflow, Alignment, Dim2, Pivot};
 
-    CACHE.with_borrow(|cache| {
-        reflow(
-            Alignment::TOP_LEFT,
-            Pivot::TOP_LEFT,
-            Dim2::pixels(12.0, 286.0),
-            || {
-                blur_bg(secondary_container().with_alpha(0.94), 8.0, || {
-                    padxy(10.0, 6.0, || {
-                        mincolumn(4.0, || {
-                            minrow(6.0, || {
-                                let textures = uiworld.read::<crate::gui::textures::UiTextures>();
-                                if let Some(icon) =
-                                    textures.service_icon(crate::service_icon::ServiceIcon::Garbage)
-                                {
-                                    yakui::widgets::Image::new(icon, yakui::Vec2::splat(18.0))
-                                        .show();
-                                }
-                                textc(on_secondary_container(), "Waste collection");
-                            });
-                            for line in &cache.garbage_summary {
-                                textc(on_secondary_container(), line.clone());
+    reflow(
+        Alignment::TOP_LEFT,
+        Pivot::TOP_LEFT,
+        Dim2::pixels(12.0, 286.0),
+        || {
+            blur_bg(secondary_container().with_alpha(0.94), 8.0, || {
+                padxy(10.0, 6.0, || {
+                    mincolumn(4.0, || {
+                        minrow(6.0, || {
+                            let textures = uiworld.read::<crate::gui::textures::UiTextures>();
+                            if let Some(icon) = textures.service_icon(icon) {
+                                yakui::widgets::Image::new(icon, yakui::Vec2::splat(18.0)).show();
                             }
+                            textc(on_secondary_container(), title);
                         });
+                        for line in lines {
+                            textc(on_secondary_container(), line.clone());
+                        }
                     });
                 });
-            },
-        );
-    });
+            });
+        },
+    );
 }
 
 fn profiled_sites(map: &Map) -> impl Iterator<Item = BuildingID> + '_ {
@@ -865,9 +1144,26 @@ pub(crate) fn selector(uiworld: &UiWorld, show_unfinished_ui: bool) {
                 .find_map(|&(option, label)| (option == mode).then_some(label))
                 .unwrap_or(labels[selected]);
             legend::render(mode, label, empty, uiworld);
-            if mode == OverlayMode::Coverage(ServiceKind::Garbage) {
-                garbage_legend(uiworld);
-            }
+            use crate::service_icon::ServiceIcon;
+            CACHE.with_borrow(|cache| match mode {
+                OverlayMode::Coverage(ServiceKind::Garbage) => {
+                    service_legend(
+                        uiworld,
+                        ServiceIcon::Garbage,
+                        "Waste collection",
+                        &cache.garbage_summary,
+                    );
+                }
+                OverlayMode::Coverage(ServiceKind::Health) => {
+                    service_legend(
+                        uiworld,
+                        ServiceIcon::Clinic,
+                        "Patient care",
+                        &cache.health_summary,
+                    );
+                }
+                _ => {}
+            });
             if mode == OverlayMode::Coverage(ServiceKind::Fire) {
                 CACHE.with_borrow(|cache| {
                     if !cache.fire_summary.is_empty() {
@@ -883,6 +1179,81 @@ pub(crate) fn selector(uiworld: &UiWorld, show_unfinished_ui: bool) {
 pub(crate) mod tests {
     use super::*;
     use geom::{vec2, Vec2};
+
+    #[test]
+    fn p9b_2c_directed_route_clips_at_the_stop_and_leaves_deleted_legs_open() {
+        use geom::vec3;
+        use simulation::map::{LaneKind, LanePatternBuilder, ProjectFilter, TraverseKind};
+        use simulation::map_dynamic::Itinerary;
+
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let sim = Simulation::new_authored_flat(1, 0).unwrap();
+        let mut map = sim.write::<Map>();
+        let points = [
+            vec3(80.0, 100.0, 0.0),
+            vec3(350.0, 100.0, 0.0),
+            vec3(350.0, 300.0, 0.0),
+            vec3(80.0, 300.0, 0.0),
+        ];
+        let roads: Vec<_> = points
+            .windows(2)
+            .map(|pair| {
+                let from = map.project(pair[0], 0.0, ProjectFilter::ALL);
+                let to = map.project(pair[1], 0.0, ProjectFilter::ALL);
+                map.try_connect(from, to, None, &LanePatternBuilder::default().build())
+                    .unwrap()
+                    .road
+            })
+            .collect();
+        let along = |map: &Map, road: simulation::map::RoadID, direction: Vec2| {
+            map.get(road)
+                .unwrap()
+                .lanes_iter()
+                .find_map(|(id, kind)| {
+                    let lane = &map.lanes()[id];
+                    (kind == LaneKind::Driving
+                        && (lane.points.last() - lane.points.first())
+                            .xy()
+                            .dot(direction)
+                            > 0.0)
+                        .then_some(id)
+                })
+                .unwrap()
+        };
+        let start = along(&map, roads[0], Vec2::X);
+        let destination = along(&map, roads[2], -Vec2::X);
+        let middle = along(&map, roads[1], Vec2::Y);
+        let position = map.lanes()[start].points.point_along(70.0);
+        let stop = map.lanes()[destination].points.point_along(90.0);
+        let itinerary =
+            Itinerary::route_to_lane(Tick(0), position, &map, destination, 90.0).unwrap();
+        assert!(itinerary
+            .get_route()
+            .unwrap()
+            .reversed_route
+            .iter()
+            .any(|leg| leg.kind == TraverseKind::Lane(middle)));
+        let intact = itinerary.remaining_directed_segments(&map, position);
+        assert!(intact.first().unwrap()[0].is_close(position, 0.01));
+        assert!(intact.last().unwrap().last().unwrap().is_close(stop, 0.01));
+        assert!(
+            intact
+                .last()
+                .unwrap()
+                .last()
+                .unwrap()
+                .distance(map.lanes()[destination].points.last())
+                > 10.0
+        );
+
+        assert!(map.remove_road(roads[1]).is_some());
+        let edited = itinerary.remaining_directed_segments(&map, position);
+        assert!(edited.len() < intact.len());
+        assert!(edited
+            .windows(2)
+            .any(|pair| { pair[0].last().unwrap().distance(pair[1][0]) > 50.0 }));
+    }
 
     pub(crate) fn garbage_city() -> (Simulation, BuildingID, BuildingID) {
         garbage_city_with_idle_depots(0)
