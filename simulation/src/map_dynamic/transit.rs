@@ -47,7 +47,7 @@ pub fn with_tram_benchmark<T>(run: impl FnOnce() -> T) -> T {
     run()
 }
 
-pub(crate) fn tram_enabled() -> bool {
+pub fn tram_enabled() -> bool {
     #[cfg(feature = "tram-benchmark")]
     if TRAM_BENCHMARK.get() {
         return true;
@@ -475,7 +475,7 @@ impl Transit {
         log::warn!("Transit line {line:?} suspended after losing scheduled service");
     }
 
-    pub(crate) fn stored_stop_lane(&self, stop: StopID) -> Option<(LaneID, f32)> {
+    pub fn stored_stop_lane(&self, stop: StopID) -> Option<(LaneID, f32)> {
         self.berths.get(&stop).copied().map(Berth::lane_offset)
     }
 
@@ -857,7 +857,16 @@ pub fn preview_tram_stop(
     pos: Vec3,
     dir: Vec3,
 ) -> Result<(Vec3, Vec3, Vec2), Rejection> {
-    let mut work = crate::map::MAX_WATER_BATCH_WORK;
+    preview_tram_stop_with_work(sim, pos, dir, crate::map::MAX_WATER_BATCH_WORK)
+}
+
+pub fn preview_tram_stop_with_work(
+    sim: &Simulation,
+    pos: Vec3,
+    dir: Vec3,
+    mut work: usize,
+) -> Result<(Vec3, Vec3, Vec2), Rejection> {
+    work = work.min(crate::map::MAX_WATER_BATCH_WORK);
     let Prepared::Stop(_, walk, berth) = prepare_command(
         sim,
         &WorldCommand::TransitAddTramStop { pos, dir },

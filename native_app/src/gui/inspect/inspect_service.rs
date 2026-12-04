@@ -115,6 +115,31 @@ fn service_staff(sim: &Simulation, building: &Building, slots: u32) -> ServiceSt
                         }
                     },
                 ),
+                Location::Transit(id)
+                    if vehicle.is_some_and(|v| matches!(v.vehicle.kind, VehicleKind::Tram)) =>
+                {
+                    let transit = sim.read::<simulation::map_dynamic::Transit>();
+                    transit
+                        .runs
+                        .get(&id)
+                        .and_then(|run| transit.lines.get(run.line))
+                        .map_or_else(
+                            || {
+                                position_label(
+                                    "On a tram",
+                                    vehicle.map_or(human.trans.pos, |v| v.trans.pos),
+                                )
+                            },
+                            |line| {
+                                format!(
+                                    "On {}",
+                                    crate::gui::hud::toolbox::transit::tram_line_name(
+                                        &transit, line
+                                    )
+                                )
+                            },
+                        )
+                }
                 Location::Vehicle(_) | Location::Transit(_) => {
                     let label =
                         vehicle.map_or("In a vehicle", |vehicle| match vehicle.vehicle.kind {

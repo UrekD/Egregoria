@@ -3,15 +3,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use engine::MeshInstance;
-use geom::Camera;
-use geom::{LinearColor, Vec3};
+use geom::{Camera, LinearColor, Transform, Vec3};
 use prototypes::{GameDuration, GameTime, Money, RollingStockID};
 use simulation::economy::Government;
 use simulation::map::{Map, MapSubscriber, RenderMap, SubscriberChunkID, UpdateType};
 use simulation::map_dynamic::{Itinerary, Transit};
 use simulation::multiplayer::chat::Message;
 use simulation::multiplayer::MultiplayerState;
-use simulation::transportation::{Location, VehicleKind};
+use simulation::transportation::{Location, TransportGrid, VehicleKind};
 use simulation::{AnyEntity, HumanID, Simulation, TrainID, VehicleID, WagonID};
 
 use crate::gui::{capture_problem_markers, DemandSnapshot, ProblemMarker, ToolboxSnapshot};
@@ -151,9 +150,14 @@ pub(crate) struct WorldView {
     pub applied_batch: Option<BatchId>,
     pub command_sequence: u64,
     pub paused: bool,
-    pub transit_stops: Arc<[Vec3]>,
+    pub transit_stops: Arc<[TransitStopMarker]>,
     pub transit_revision: u64,
     tick: u64,
+}
+
+pub(crate) struct TransitStopMarker {
+    pub pos: Vec3,
+    pub tram: bool,
 }
 
 #[derive(Default)]
@@ -319,7 +323,17 @@ impl SnapshotSource {
         let transit_stops = latest
             .filter(|view| same_map && view.transit_revision == transit.revision)
             .map_or_else(
-                || transit.stops.values().map(|stop| stop.walk_pos).collect(),
+                || {
+                    let tram = sim.read::<simulation::map_dynamic::transit::TramTransit>();
+                    transit
+                        .stops
+                        .values()
+                        .map(|stop| TransitStopMarker {
+                            pos: stop.walk_pos,
+                            tram: tram.stops.contains(&stop.id),
+                        })
+                        .collect()
+                },
                 |view| view.transit_stops.clone(),
             );
 
@@ -417,6 +431,7 @@ impl SnapshotSource {
 pub(crate) enum ActorId {
     Human(HumanID),
     Vehicle(VehicleID),
+    TramSection(VehicleID, u8),
     Wagon(WagonID),
 }
 
@@ -424,7 +439,7 @@ impl ActorId {
     pub(crate) fn entity(self) -> AnyEntity {
         match self {
             Self::Human(id) => id.into(),
-            Self::Vehicle(id) => id.into(),
+            Self::Vehicle(id) | Self::TramSection(id, _) => id.into(),
             Self::Wagon(id) => id.into(),
         }
     }
@@ -447,14 +462,14 @@ impl SelectionView {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) enum ActorKind {
     Pedestrian,
     Car,
     Bus,
     Truck,
     RollingStock(RollingStockID),
-    Tram,
+    TramSection { length: f32 },
 }
 
 pub(crate) struct ActorSample {
@@ -514,6 +529,31 @@ impl ActorSample {
             tint: self.pose.tint,
         }
     }
+}
+
+pub(crate) fn tram_section_poses(
+    grid: &TransportGrid,
+    vehicle: &simulation::VehicleEnt,
+) -> Option<[(Transform, f32); 3]> {
+    let sections = grid.tram_body_sections(vehicle)?;
+    let heading = vehicle.trans.dir;
+    let grade = heading.xy().try_normalize().unwrap_or(geom::Vec2::ZERO)
+        * (heading.z / heading.xy().mag().max(0.01));
+    Some(sections.map(|section| {
+        let along = section.axis()[1];
+        let (dir, length) = along.dir_dist().unwrap_or((geom::Vec2::X, 0.001));
+        let center = section.center();
+        let dz = center.dot(grade);
+        (
+            Transform::new_dir(vehicle.trans.pos + center.z(dz), dir.z0()),
+            length,
+        )
+    }))
+}
+
+pub(crate) fn tram_section_bounds(length: f32) -> geom::AABB3 {
+    let half = length * 0.5;
+    geom::AABB3::new(geom::vec3(-half, -1.51, 0.0), geom::vec3(half, 1.51, 3.65))
 }
 
 #[derive(Default)]
@@ -578,7 +618,27 @@ impl EntitySamples {
                 VehicleKind::Car => (ActorKind::Car, v.vehicle.tint.into()),
                 VehicleKind::Truck => (ActorKind::Truck, v.vehicle.tint.into()),
                 VehicleKind::Bus => (ActorKind::Bus, service_tint()),
-                VehicleKind::Tram => (ActorKind::Tram, service_tint()),
+                VehicleKind::Tram => {
+                    if let Some(sections) = tram_section_poses(&sim.read::<TransportGrid>(), v) {
+                        let tint = service_tint();
+                        for (index, (pose, length)) in sections.into_iter().enumerate() {
+                            self.actors.push(ActorSample {
+                                id: ActorId::TramSection(id, index as u8),
+                                kind: ActorKind::TramSection {
+                                    length,
+                                },
+                                pose: MeshInstance {
+                                    pos: pose.pos,
+                                    dir: pose.dir,
+                                    tint,
+                                },
+                                leader: None,
+                                parked: v.vehicle.state.is_parked(),
+                            });
+                        }
+                    }
+                    continue;
+                }
             };
             self.actors.push(ActorSample {
                 id: ActorId::Vehicle(id),
@@ -896,5 +956,186 @@ mod tests {
             latest.interpolation_from(previous, between + Duration::from_secs(1), false),
             1.0
         );
+    }
+
+    #[test]
+    #[ignore = "requires a native build with EGREGORIA_DEV_TRAMS set"]
+    fn tram_ui_running_sections_and_route_follow_the_installed_track() {
+        use crate::gui::road_options::{tram_leg_points, TramTrack};
+        use geom::{vec2, Spline};
+        use simulation::map::import::{ImportedCity, ImportedJunction, ImportedLink};
+        use simulation::map::{LandMode, LaneKind, LightPolicy};
+        use simulation::map_dynamic::transit::{preview_tram_stop, LineMode, RailTransit, TramTransit};
+        use simulation::world_command::{CommandOutcomes, WorldCommand};
+        use simulation::{MapPreset, NewGameOptions, SlotId, SnapshotRevision};
+
+        assert!(simulation::map_dynamic::transit::tram_enabled());
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let geometry: Vec<_> = (0..6)
+            .map(|index| {
+                let (sin, cos) = (index as f32 * std::f32::consts::TAU / 6.0).sin_cos();
+                (
+                    vec2(500.0 + cos * 260.0, 500.0 + sin * 260.0),
+                    vec2(-sin, cos),
+                )
+            })
+            .collect();
+        let junctions = geometry
+            .iter()
+            .enumerate()
+            .map(|(id, &(position, _))| ImportedJunction {
+                id,
+                position,
+                roundabout_radius: None,
+                light_policy: LightPolicy::Auto,
+            })
+            .collect();
+        let links = geometry
+            .iter()
+            .zip(geometry.iter().cycle().skip(1))
+            .enumerate()
+            .map(|(index, (&(start, entry), &(end, exit)))| {
+                let a = start + 40.0 * entry;
+                let b = end - 40.0 * exit;
+                let chord = a.distance(b);
+                let arc = Spline {
+                    from: a,
+                    to: b,
+                    from_derivative: entry * chord,
+                    to_derivative: exit * chord,
+                };
+                let points = std::iter::once(start)
+                    .chain(arc.smart_points(0.1, 0.0, 1.0))
+                    .chain(std::iter::once(end))
+                    .collect();
+                ImportedLink {
+                    source_way_ids: vec![index as u64 + 1],
+                    from: index,
+                    to: (index + 1) % geometry.len(),
+                    points,
+                    pattern: TramTrack::Dedicated.pattern(),
+                    frontage: false,
+                }
+            })
+            .collect();
+        let (mut sim, network) = Simulation::from_imported_city(
+            &ImportedCity {
+                junctions,
+                links,
+                boundary_stubs: Vec::new(),
+            },
+            &NewGameOptions {
+                preset: MapPreset::Flat,
+                terrain_chunks: NewGameOptions::MIN_TERRAIN_CHUNKS,
+                land_mode: LandMode::Unrestricted,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let shots = std::env::var_os("EGREGORIA_TRAM_FIXTURE_DIR").map(std::path::PathBuf::from);
+        let save = |sim: &Simulation, name| {
+            if let Some(root) = &shots {
+                std::fs::create_dir_all(root).unwrap();
+                sim.save_to_slot(root, &SlotId::new(name).unwrap(), SnapshotRevision::new(1))
+                    .unwrap();
+            }
+        };
+        save(&sim, "tram-ui-loop");
+        let apply = |sim: &mut Simulation, command: WorldCommand| {
+            command.preview(sim).unwrap();
+            sim.apply_commands([&command]);
+            assert!(
+                sim.read::<CommandOutcomes>().last.is_empty(),
+                "{:?}",
+                sim.read::<CommandOutcomes>().last
+            );
+        };
+        for index in [0, 1] {
+            let (pos, dir) = {
+                let map = sim.map();
+                let road = map.get(network.roads[&index]).unwrap();
+                let lane = road
+                    .outgoing_lanes_from(network.junctions[&index])
+                    .iter()
+                    .find(|(_, kind)| *kind == LaneKind::Tram)
+                    .unwrap()
+                    .0;
+                map.get(lane).unwrap().points.point_dir_along(80.0)
+            };
+            let (walk, berth, _) = preview_tram_stop(&sim, pos, dir).unwrap();
+            apply(&mut sim, WorldCommand::TransitAddTramStop { pos, dir });
+            let transit = sim.read::<Transit>();
+            let stop = transit.stops.values().last().unwrap();
+            assert_eq!((stop.walk_pos, stop.berth), (walk, berth));
+            println!("TRAM_UI_STOP {index} {} {} {}", pos.x, pos.y, pos.z);
+        }
+        let stops: Vec<_> = sim.read::<Transit>().stops.keys().collect();
+        {
+            let transit = sim.read::<Transit>();
+            for (from, to) in [(stops[0], stops[1]), (stops[1], stops[0])] {
+                let mut work = simulation::map::MAX_WATER_BATCH_WORK;
+                let points = tram_leg_points(&sim.map(), &transit, from, to, &mut work).unwrap();
+                assert!(points.len() > 2);
+                assert!(points[0].is_close(transit.stops[from].berth, 0.1));
+                assert!(points
+                    .last()
+                    .unwrap()
+                    .is_close(transit.stops[to].berth, 0.1));
+            }
+        }
+        apply(&mut sim, WorldCommand::TransitCreateLine { stops });
+        let line = sim.read::<Transit>().lines.keys().next().unwrap();
+        assert_eq!(
+            sim.read::<Transit>().line_mode(
+                &sim.read::<TramTransit>(),
+                &sim.read::<RailTransit>(),
+                line
+            ),
+            LineMode::Tram
+        );
+        apply(&mut sim, WorldCommand::TransitSetVehicles { line, n: 1 });
+        let mut schedule = Simulation::schedule();
+        for _ in 0..2200 {
+            sim.tick(&mut schedule, &[]);
+            let Some((id, vehicle)) = sim
+                .world()
+                .vehicles
+                .iter()
+                .find(|(_, v)| matches!(v.vehicle.kind, VehicleKind::Tram))
+            else {
+                continue;
+            };
+            let grid = sim.read::<TransportGrid>();
+            let sections = tram_section_poses(&grid, vehicle).unwrap();
+            if vehicle.speed.0 < 1.0 || sections[0].0.dir.dot(sections[2].0.dir) > 0.999 {
+                continue;
+            }
+            for ((pose, length), collision) in sections
+                .into_iter()
+                .zip(grid.tram_body_sections(vehicle).unwrap())
+            {
+                assert!(pose
+                    .pos
+                    .xy()
+                    .is_close(vehicle.trans.pos.xy() + collision.center(), 0.001));
+                assert!((length - collision.axis()[1].mag()).abs() < 0.001);
+            }
+            let mut entities = EntitySamples::default();
+            entities.capture(&sim, &sim.read::<Transit>());
+            assert_eq!(
+                entities
+                    .actors
+                    .iter()
+                    .filter(|actor| actor.entity() == id.into())
+                    .count(),
+                3
+            );
+            let at = vehicle.trans.pos;
+            println!("TRAM_UI_VEHICLE {} {} {}", at.x, at.y, at.z);
+            save(&sim, "tram-ui-running");
+            return;
+        }
+        panic!("the tram did not reach a curve under service");
     }
 }

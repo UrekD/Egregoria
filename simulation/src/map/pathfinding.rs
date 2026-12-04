@@ -485,7 +485,7 @@ impl Pathfinder for RailPath {
 
 struct TramPath;
 
-pub(crate) fn tram_path(
+pub fn tram_path(
     map: &Map,
     start: Traversable,
     end: LaneID,

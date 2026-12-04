@@ -2,7 +2,9 @@ use crate::gui::follow::FollowEntity;
 use crate::gui::{InspectedBuilding, InspectedEntity, InspectedRoad, Tool};
 use crate::inputmap::{InputAction, InputMap, SurfaceHits};
 use crate::rendering::immediate::ImmediateDraw;
-use crate::rendering::world_snapshot::{ActorKind, ViewStamp};
+use crate::rendering::world_snapshot::{
+    tram_section_bounds, tram_section_poses, ActorKind, ViewStamp,
+};
 use crate::uiworld::UiWorld;
 use common::{FastMap, FastSet};
 use engine::{GfxContext, Tesselator};
@@ -18,7 +20,7 @@ use simulation::map::{
     Building, BuildingID, BuildingKind, Buildings, Map, ProjectFilter, ProjectKind, RenderMap,
     Road, RoadID, SpatialMap,
 };
-use simulation::transportation::VehicleKind;
+use simulation::transportation::{TransportGrid, VehicleKind};
 use simulation::{AnyEntity, Simulation, VehicleEnt, VehicleID, WagonEnt, WagonID};
 use std::collections::BTreeSet;
 use std::ops::RangeInclusive;
@@ -260,7 +262,9 @@ impl VehiclePicker {
                     ActorKind::Car => self.road_bounds(VehicleKind::Car),
                     ActorKind::Truck => self.road_bounds(VehicleKind::Truck),
                     ActorKind::Bus => self.road_bounds(VehicleKind::Bus),
-                    ActorKind::Tram => self.road_bounds(VehicleKind::Tram),
+                    ActorKind::TramSection { length } => {
+                        tram_section_bounds(length)
+                    }
                     ActorKind::RollingStock(stock) => *self.rail_bounds.get(&stock)?,
                     ActorKind::Pedestrian => return None,
                 };
@@ -342,9 +346,9 @@ impl VehiclePicker {
             VehicleKind::Car => (0, 2.8, 1.1, 1.9),
             VehicleKind::Truck => (1, 4.0, 1.4, 3.7),
             VehicleKind::Bus => (2, 6.0, 2.1, 5.6),
-            // TRAM-AUDIT: use the section poses once the articulated actor is rendered.
             VehicleKind::Tram => {
-                return AABB3::new(vec3(-11.0, -1.5, 0.0), vec3(11.0, 1.5, 3.5));
+                // Conservative broad phase around the vehicle centre. Narrow-phase hits use sections.
+                return tram_section_bounds(VehicleKind::Tram.body_length() + 3.0);
             }
         };
         self.road_bounds[index]
@@ -454,8 +458,17 @@ impl VehiclePicker {
                     return None;
                 }
                 let vehicle = sim.get(id)?;
-                let bounds = self.road_bounds(vehicle.vehicle.kind);
-                (part, instance_depth(ray, vehicle.trans, bounds)?)
+                let depth = if matches!(vehicle.vehicle.kind, VehicleKind::Tram) {
+                    tram_section_poses(&sim.read::<TransportGrid>(), vehicle)?
+                        .into_iter()
+                        .filter_map(|(pose, length)| {
+                            instance_depth(ray, pose, tram_section_bounds(length))
+                        })
+                        .min_by(f32::total_cmp)?
+                } else {
+                    instance_depth(ray, vehicle.trans, self.road_bounds(vehicle.vehicle.kind))?
+                };
+                (part, depth)
             }
             AnyEntity::WagonID(id) => {
                 let wagon = sim.get(id)?;

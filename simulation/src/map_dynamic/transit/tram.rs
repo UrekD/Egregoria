@@ -19,7 +19,11 @@ use crate::utils::resources::Resources;
 use crate::world_command::Rejection;
 use crate::{Simulation, VehicleEnt, VehicleID};
 
-pub(crate) const TRAM_ENABLED: bool = false;
+// Opt in at build time for native development and screenshots. Stock builds omit this setting.
+pub(crate) const TRAM_ENABLED: bool = match option_env!("EGREGORIA_DEV_TRAMS") {
+    Some(value) => matches!(value.as_bytes(), b"1"),
+    None => false,
+};
 pub const MAX_TRAM_STOPS: usize = 256;
 pub const MAX_TRAM_LINES: usize = 64;
 pub const MAX_TRAM_RUNS: usize = MAX_TRAM_LINES * 10;
@@ -184,7 +188,7 @@ impl TramTransit {
         }
     }
 
-    pub(super) fn stop_mode(&self, rail: &RailTransit, id: StopID) -> LineMode {
+    pub fn stop_mode(&self, rail: &RailTransit, id: StopID) -> LineMode {
         if rail.platforms.contains_key(&id) {
             LineMode::Rail
         } else if self.stops.contains(&id) {

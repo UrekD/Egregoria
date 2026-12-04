@@ -12,7 +12,7 @@ use simulation::transportation::traffic_metrics::{
     road_is_elevated, road_network_revision, sample_road_users, RoadSampler, RoadTraffic,
     RoadUsers, TruckCargo,
 };
-use simulation::transportation::RoadThroughput;
+use simulation::transportation::{RoadThroughput, RoadUserKind};
 use simulation::Simulation;
 use slotmapd::Key;
 use yakui::widgets::Pad;
@@ -40,7 +40,7 @@ pub(crate) fn inspect_road(uiw: &UiWorld, sim: &Simulation, road: RoadID) -> boo
         return false;
     };
     let details = RoadDetails::new(&map, segment);
-    let has_vehicles = details.driving > 0;
+    let has_vehicles = details.driving > 0 || details.tram > 0;
     let has_pedestrians = details.walking > 0;
     let has_traffic = has_vehicles || has_pedestrians;
 
@@ -72,7 +72,11 @@ pub(crate) fn inspect_road(uiw: &UiWorld, sim: &Simulation, road: RoadID) -> boo
         let RoadSample { users, traffic, .. } = cached.as_ref().unwrap();
 
         Window {
-            title: format!("Road {:?}", road.data()).into(),
+            title: if details.tram > 0 {
+                "Track inspector".into()
+            } else {
+                format!("Road {:?}", road.data()).into()
+            },
             pad: Pad::all(14.0),
             radius: 10.0,
             opened: &mut opened,
@@ -82,32 +86,53 @@ pub(crate) fn inspect_road(uiw: &UiWorld, sim: &Simulation, road: RoadID) -> boo
             VertScrollSize::Fixed(465.0).show(|| {
                 mincolumn(12.0, || {
                     details.render();
-                    crate::gui::traffic_repair::render_road(uiw, sim, &map, segment);
+                    if details.tram == 0 {
+                        crate::gui::traffic_repair::render_road(uiw, sim, &map, segment);
+                    }
                     if has_traffic {
-                        let (entries, duration) = sim.read::<RoadThroughput>().current_window(road);
+                        let throughput = sim.read::<RoadThroughput>();
+                        let (mut entries, duration) = throughput.current_window(road);
+                        let trams = (details.tram > 0).then(|| {
+                            throughput.recent_count(
+                                road,
+                                RoadUserKind::Tram,
+                                simulation::map_dynamic::transit::simulation_elapsed_ticks(sim).0,
+                            )
+                        });
+                        entries[2] = entries[2].saturating_sub(trams.unwrap_or_default());
                         mincolumn(3.0, || {
                             textc(on_primary_container(), "On this road now");
                             traffic_counts(
                                 [users.cars, users.trucks, users.buses, users.pedestrians],
-                                has_vehicles,
+                                details.driving > 0,
                                 has_pedestrians,
                             );
+                            if details.tram > 0 {
+                                textc(on_secondary_container(), format!("Trams {}", users.trams));
+                            }
                         });
                         mincolumn(3.0, || {
                             textc(on_primary_container(), history_label(duration));
-                            traffic_counts(entries, has_vehicles, has_pedestrians);
+                            traffic_counts(entries, details.driving > 0, has_pedestrians);
+                            if let Some(trams) = trams {
+                                textc(on_secondary_container(), format!("Trams {trams}"));
+                            }
                         });
                     }
                     if has_vehicles {
                         mincolumn(3.0, || {
                             textc(on_primary_container(), speed_label(*traffic));
-                            for note in speed_snapshot_notes() {
+                            let mut notes = speed_snapshot_notes();
+                            if details.tram > 0 {
+                                notes[2] = "Passenger stops count toward occupancy only".into();
+                            }
+                            for note in notes {
                                 textc(on_secondary_container(), note);
                             }
                         });
                     }
                     inspect_utility::render(sim, road);
-                    truck_cargo(&map, users);
+                    truck_cargo(&map, users, details.tram > 0);
                 });
             });
         });
@@ -164,6 +189,7 @@ struct RoadDetails {
     driving: u32,
     biking: u32,
     rail: u32,
+    tram: u32,
     walking: u32,
     limit: f32,
 }
@@ -173,6 +199,7 @@ impl RoadDetails {
         let mut driving = 0;
         let mut biking = 0;
         let mut rail = 0;
+        let mut tram = 0;
         let mut walking = 0;
         let mut driving_limit: f32 = 0.0;
         let mut other_limit: f32 = 0.0;
@@ -192,17 +219,29 @@ impl RoadDetails {
                     other_limit = other_limit.max(limit);
                 }
                 LaneKind::Walking => walking += 1,
-                // TRAM-AUDIT: show tram tracks as their own type when enabled.
-                LaneKind::Parking | LaneKind::Tram => {}
+                LaneKind::Tram => {
+                    tram += 1;
+                    other_limit = other_limit.max(limit);
+                }
+                LaneKind::Parking => {}
             }
         }
-        let kind = match (driving + biking > 0, rail > 0, road_is_elevated(road)) {
-            (true, _, false) => "Street",
-            (true, _, true) => "Road bridge",
-            (false, true, false) => "Railway",
-            (false, true, true) => "Rail bridge",
-            (false, false, false) => "Footpath",
-            (false, false, true) => "Footbridge",
+        let kind = match (
+            driving + biking > 0,
+            rail > 0,
+            tram > 0,
+            road_is_elevated(road),
+        ) {
+            (true, _, true, false) => "Street-running tram track",
+            (true, _, true, true) => "Road bridge with tram tracks",
+            (false, _, true, false) => "Dedicated tram track",
+            (false, _, true, true) => "Tram bridge",
+            (true, _, false, false) => "Street",
+            (true, _, false, true) => "Road bridge",
+            (false, true, false, false) => "Railway",
+            (false, true, false, true) => "Rail bridge",
+            (false, false, false, false) => "Footpath",
+            (false, false, false, true) => "Footbridge",
         };
         let limit = if driving > 0 {
             driving_limit
@@ -214,6 +253,7 @@ impl RoadDetails {
             driving,
             biking,
             rail,
+            tram,
             walking,
             limit,
         }
@@ -224,6 +264,7 @@ impl RoadDetails {
             (self.driving, "traffic"),
             (self.biking, "biking"),
             (self.rail, "rail"),
+            (self.tram, "tram"),
             (self.walking, "walking"),
         ]
         .into_iter()
@@ -263,13 +304,13 @@ fn traffic_counts(
     }
 }
 
-fn truck_cargo(map: &Map, users: &RoadUsers) {
+fn truck_cargo(map: &Map, users: &RoadUsers, track_road: bool) {
     if users.cargo.is_empty() {
         return;
     }
     mincolumn(4.0, || {
         textc(on_primary_container(), "Truck cargo");
-        for row in &users.cargo {
+        for (index, row) in users.cargo.iter().enumerate() {
             let destination =
                 row.destination
                     .and_then(|id| map.get(id))
@@ -283,7 +324,11 @@ fn truck_cargo(map: &Map, users: &RoadUsers) {
                         BuildingKind::ParkingGarage(kind) => kind.label(),
                         BuildingKind::ParkingLot { .. } => "Surface parking lot",
                     });
-            let truck = format!("Truck {:?}", row.truck.data());
+            let truck = if track_road {
+                format!("Truck {}", index + 1)
+            } else {
+                format!("Truck {:?}", row.truck.data())
+            };
             match &row.cargo {
                 TruckCargo::Manifest(items) => {
                     textc(on_secondary_container(), truck);

@@ -3,16 +3,22 @@ use geom::{Camera, Line, LinearColor, Radians, Ray, Spline};
 use geom::{PolyLine3, Vec2, Vec3};
 use itertools::Itertools;
 use ordered_float::OrderedFloat;
-use simulation::map::{
-    LanePattern, LanePatternBuilder, Map, MapProject, ProjectFilter, ProjectKind, PylonPosition,
-    RoadDrawnSpan, ROAD_Z_OFFSET, ZONE_CELL_SIZE,
+use simulation::map::road_edit::{
+    preview_road_upgrade, road_edit_stamp, RoadUpgrade, RoadUpgradePreview,
 };
-use simulation::world_command::{ActionPreview, Rejection, WorldCommand, WorldCommands};
+use simulation::map::{
+    LaneKind, LanePattern, LanePatternBuilder, Map, MapProject, ProjectFilter, ProjectKind,
+    PylonPosition, RoadDrawnSpan, RoadID, ROAD_Z_OFFSET, ZONE_CELL_SIZE,
+};
+use simulation::world_command::{
+    ActionPreview, PrepareBudget, Rejection, WorldCommand, WorldCommands,
+};
 use simulation::Simulation;
 use std::time::{Duration, Instant};
 use BuildState::{Curved, CurvedConnection, Hover, Start, StartCurved};
 use ProjectKind::{Building, Ground, Intersection, Road};
 
+use crate::gui::road_options::{street_tram_enabled, TramClick, TramPreview, TramTrack};
 use crate::gui::{ErrorTooltip, PotentialCommands, Tool};
 use crate::inputmap::{DeckPicker, InputAction, InputMap};
 use crate::rendering::immediate::{ImmediateDraw, ImmediateSound};
@@ -52,6 +58,8 @@ pub fn roadbuild(sim: &Simulation, uiworld: &UiWorld) {
         state.build_state = Hover;
         state.height_offset = 0.0;
         state.preview.clear();
+        state.tram_click = TramClick::default();
+        state.tram_readout = None;
         return;
     }
 
@@ -68,6 +76,30 @@ pub fn roadbuild(sim: &Simulation, uiworld: &UiWorld) {
     } else {
         state.pattern_builder
     };
+    let tram = state.tram_track.filter(|track| {
+        tool != Tool::LocalOneWay
+            && simulation::map_dynamic::transit::tram_enabled()
+            && (*track == TramTrack::Dedicated || street_tram_enabled())
+    });
+    let click = if let Some(track) = tram {
+        let Some(released) = state.tram_click.released((tool, track), &inp) else {
+            return;
+        };
+        released
+    } else {
+        state.tram_click = TramClick::default();
+        inp.just_act.contains(&InputAction::Select)
+    };
+    state.tram_readout = None;
+    if tram == Some(TramTrack::Retrofit) {
+        if let Some(command) = state.preview_retrofit(sim, &map, &inp, immdraw, click) {
+            commands.push(command);
+            immsound.play("road_lay", AudioKind::Ui);
+        }
+        return;
+    }
+    let tram_pattern = tram.map(TramTrack::pattern);
+    let is_rail = tram.is_none() && builder.rail;
     let grid_size = 20.0;
     let nosnapping = inp.act.contains(&InputAction::NoSnapping);
     let precision = !nosnapping
@@ -96,7 +128,7 @@ pub fn roadbuild(sim: &Simulation, uiworld: &UiWorld) {
         Snapping::SnapToGrid => state.grid_mouse_height(map, unproj, grid_size),
         Snapping::SnapToAngle => {
             interpolation_points = state
-                .possible_interpolations_for(map, unproj, builder.rail)
+                .possible_interpolations_for(map, unproj, is_rail)
                 .unwrap_or_default();
             state.mouse_height(
                 map,
@@ -122,7 +154,12 @@ pub fn roadbuild(sim: &Simulation, uiworld: &UiWorld) {
     // If a road was placed recently (as it is async with networking) prepare the next road.
     if !state.suppress_chaining {
         for command in uiworld.received_commands().iter() {
-            if let WorldCommand::MapMakeConnection { to, .. } = command {
+            if let WorldCommand::MapMakeConnection { to, pat, .. } = command {
+                if pat.has_tram() != tram.is_some()
+                    || tram_pattern.as_ref().is_some_and(|pattern| pattern != pat)
+                {
+                    continue;
+                }
                 if let proj @ MapProject {
                     kind: Intersection(_),
                     ..
@@ -156,7 +193,9 @@ pub fn roadbuild(sim: &Simulation, uiworld: &UiWorld) {
         MapProject::ground(mousepos)
     };
 
-    let patwidth = builder.width();
+    let patwidth = tram_pattern
+        .as_ref()
+        .map_or_else(|| builder.width(), LanePattern::width);
 
     if let Road(r_id) = cur_proj.kind {
         let r = &map.roads()[r_id];
@@ -200,8 +239,6 @@ pub fn roadbuild(sim: &Simulation, uiworld: &UiWorld) {
         measurement = Some((anchor, snap));
     }
 
-    let is_rail = builder.rail;
-    let click = inp.just_act.contains(&InputAction::Select);
     let incompatible = |src, dst| {
         (!compatible(map, src, dst))
             .then_some("Choose two separate road endpoints at least 10 m apart")
@@ -220,9 +257,7 @@ pub fn roadbuild(sim: &Simulation, uiworld: &UiWorld) {
                     from_derivative: (control - src.pos.xy()) * std::f32::consts::FRAC_1_SQRT_2,
                     to_derivative: (dst.pos.xy() - control) * std::f32::consts::FRAC_1_SQRT_2,
                 };
-                curve
-                    .is_steep(builder.width())
-                    .then_some("Make the bend gentler")
+                curve.is_steep(patwidth).then_some("Make the bend gentler")
             })
     };
     let local_refusal = match (state.build_state, cur_proj.kind) {
@@ -239,11 +274,16 @@ pub fn roadbuild(sim: &Simulation, uiworld: &UiWorld) {
         _ => None,
     };
     let mut is_valid = local_refusal.is_none();
+    let mut refusal = local_refusal.map(std::borrow::Cow::Borrowed);
     if let Some(reason) = local_refusal {
-        *uiworld.write::<ErrorTooltip>() = ErrorTooltip::new(reason);
+        if tram.is_none() {
+            *uiworld.write::<ErrorTooltip>() = ErrorTooltip::new(reason);
+        }
     }
     let build_pattern = || {
-        if tool == Tool::LocalOneWay {
+        if let Some(pattern) = &tram_pattern {
+            pattern.clone()
+        } else if tool == Tool::LocalOneWay {
             simulation::map::SmallRoadPreset::LocalOneWay {
                 curb_parking: state.local_curb_parking,
             }
@@ -282,7 +322,7 @@ pub fn roadbuild(sim: &Simulation, uiworld: &UiWorld) {
         let selecting = is_valid && click;
         let (quote, pending) = state.preview(sim, &command, selecting);
         match quote {
-            Ok(quote) => {
+            Some(Ok(quote)) => {
                 let preview = quote.road.as_ref().expect("connection preview has a deck");
                 points = Some(preview.deck.clone());
                 drawn_span = preview.drawn_span;
@@ -312,15 +352,26 @@ pub fn roadbuild(sim: &Simulation, uiworld: &UiWorld) {
                     }
                 }
             }
-            Err(reason) => {
+            Some(Err(reason)) => {
                 if local_refusal.is_none() {
-                    let message = placement_refusal("MapMakeConnection", *reason, selecting);
-                    *uiworld.write::<ErrorTooltip>() = ErrorTooltip::new(message);
+                    let message = if tram.is_some() {
+                        crate::gui::notifications::command_message("MapMakeConnection", *reason)
+                    } else {
+                        placement_refusal("MapMakeConnection", *reason, selecting)
+                    };
+                    refusal = Some(message.clone());
+                    if tram.is_none() {
+                        *uiworld.write::<ErrorTooltip>() = ErrorTooltip::new(message);
+                    }
                     if pending {
                         detail = Some("Updating preview…".into());
                     }
                 }
                 is_valid = false;
+            }
+            None => {
+                is_valid = false;
+                detail = Some("Checking track placement…".into());
             }
         }
         if points.is_none() {
@@ -339,8 +390,11 @@ pub fn roadbuild(sim: &Simulation, uiworld: &UiWorld) {
         && map.environment().is_water(cur_proj.pos.xy())
     {
         is_valid = false;
-        *uiworld.write::<ErrorTooltip>() =
-            ErrorTooltip::new("Start on dry land or attach to an elevated deck");
+        let message = "Start on dry land or attach to an elevated deck";
+        refusal = Some(message.into());
+        if tram.is_none() {
+            *uiworld.write::<ErrorTooltip>() = ErrorTooltip::new(message);
+        }
     }
 
     if let Some((anchor, _)) = &measurement {
@@ -351,7 +405,11 @@ pub fn roadbuild(sim: &Simulation, uiworld: &UiWorld) {
             |quote| format!("{measurement}\n{quote}"),
         ));
     }
-    if let Some(detail) = detail {
+    if tram.is_some() {
+        state.tram_readout = refusal
+            .map(|message| (true, message.into_owned()))
+            .or_else(|| detail.map(|message| (false, message)));
+    } else if let Some(detail) = detail {
         let mut tooltip = uiworld.write::<ErrorTooltip>();
         tooltip.detail = Some(detail);
         tooltip.isworld = true;
@@ -372,7 +430,7 @@ pub fn roadbuild(sim: &Simulation, uiworld: &UiWorld) {
         snap.draw(immdraw, anchor, cur_proj.pos, patwidth);
     }
 
-    if is_valid && inp.just_act.contains(&InputAction::Select) {
+    if is_valid && click {
         log::info!(
             "left clicked with state {:?} and {:?}",
             state.build_state,
@@ -705,6 +763,12 @@ pub struct RoadBuildResource {
     pub snapping: Snapping,
     pub height_offset: f32,
     pub height_reference: HeightReference,
+    pub(crate) tram_track: Option<TramTrack>,
+    pub(crate) tram_readout: Option<(bool, String)>,
+    tram_click: TramClick<(Tool, TramTrack)>,
+    tram_preview: TramPreview<((u64, u64, u64, u64, usize), RoadPreviewKey), ActionPreview>,
+    retrofit_preview:
+        TramPreview<((u64, u64, u64, u64, usize), RoadID), (LanePattern, RoadUpgradePreview)>,
     suppress_chaining: bool,
     preview: ConstructionPreviewCache<RoadPreviewKey>,
 }
@@ -794,12 +858,132 @@ pub(super) fn placement_refusal(
 }
 
 impl RoadBuildResource {
+    fn preview_retrofit(
+        &mut self,
+        sim: &Simulation,
+        map: &Map,
+        input: &InputMap,
+        draw: &mut ImmediateDraw,
+        released: bool,
+    ) -> Option<WorldCommand> {
+        use simulation::economy::progression::{can_build, BuildCapability};
+
+        let Some(MapProject { kind: Road(id), .. }) = input.visible_deck(map) else {
+            return None;
+        };
+        let road = map.get(id)?;
+        let preview =
+            self.retrofit_preview
+                .get((map.road_preview_revision(), id), released, |work| {
+                    can_build(sim, BuildCapability::BusService).map_err(|lock| {
+                        Rejection::Locked {
+                            milestone: lock.milestone,
+                        }
+                    })?;
+                    let mut pattern = road.pattern(map.lanes());
+                    if pattern.has_tram() {
+                        return Err(Rejection::InvalidRoadPattern);
+                    }
+                    for side in [&mut pattern.lanes_forward, &mut pattern.lanes_backward] {
+                        side.retain(|&(kind, _)| kind != LaneKind::Parking);
+                        let Some((LaneKind::Walking, _)) = side.last() else {
+                            return Err(Rejection::InvalidRoadPattern);
+                        };
+                        if side.len() < 2 {
+                            return Err(Rejection::InvalidRoadPattern);
+                        }
+                        side.insert(
+                            side.len() - 1,
+                            (LaneKind::Tram, LanePatternBuilder::new().speed_limit),
+                        );
+                    }
+                    let change = RoadUpgrade::TramEdit(pattern.clone());
+                    let mut budget = PrepareBudget::for_preview(work);
+                    let stamp = road_edit_stamp(sim, id, &mut budget)?;
+                    let quote = preview_road_upgrade(sim, id, stamp, &change, &mut budget)?;
+                    Ok((pattern, quote))
+                });
+        match preview {
+            Some(Ok((pattern, quote))) => {
+                if quote.cost > prototypes::Money::ZERO
+                    && sim.read::<simulation::economy::Government>().money < quote.cost
+                {
+                    self.tram_readout =
+                        Some((true, "Not enough money for this track conversion".into()));
+                    return None;
+                }
+                crate::gui::road_options::draw_lane_stripes(draw, pattern, &quote.deck);
+                if let Some(topology) = &quote.projected_topology {
+                    for outline in &topology.junctions {
+                        draw.polyline(
+                            outline.iter().map(|p| p.up(0.65)).collect::<Vec<_>>(),
+                            1.0,
+                            true,
+                        )
+                        .color(simulation::colors().gui_primary);
+                    }
+                }
+                self.tram_readout = Some((false, format!("{} · Track conversion", quote.cost)));
+                if released {
+                    let command = WorldCommand::MapUpgradeRoad {
+                        road: id,
+                        expected: quote.stamp,
+                        change: RoadUpgrade::TramEdit(pattern.clone()),
+                        quote: quote.quote,
+                    };
+                    match command.preview(sim) {
+                        Ok(_) => return Some(command),
+                        Err(reason) => {
+                            self.tram_readout = Some((
+                                true,
+                                crate::gui::notifications::command_message(command.kind(), reason)
+                                    .into_owned(),
+                            ))
+                        }
+                    }
+                }
+            }
+            Some(Err(reason)) => {
+                draw.polyline(
+                    road.interfaced_points()
+                        .iter()
+                        .map(|p| p.up(0.4))
+                        .collect::<Vec<_>>(),
+                    1.5,
+                    false,
+                )
+                .color(simulation::colors().gui_danger);
+                self.tram_readout = Some((
+                    true,
+                    if *reason == Rejection::InvalidRoadPattern {
+                        "Choose a two-way street with sidewalks, up to two driving lanes in each direction, and room for tracks.".into()
+                    } else {
+                        crate::gui::notifications::command_message("MapUpgradeRoad", *reason)
+                            .into_owned()
+                    },
+                ));
+            }
+            None => self.tram_readout = Some((false, "Checking track conversion…".into())),
+        }
+        None
+    }
+
+    pub(crate) fn set_tram_track(&mut self, track: Option<TramTrack>) {
+        if self.tram_track != track {
+            self.cancel_placement();
+            self.suppress_chaining = true;
+            self.tram_click = TramClick::default();
+            self.tram_readout = None;
+            self.tram_track = track;
+        }
+    }
+
     fn preview(
         &mut self,
         sim: &Simulation,
         command: &WorldCommand,
         selecting: bool,
-    ) -> (&Result<ActionPreview, Rejection>, bool) {
+    ) -> (Option<&Result<ActionPreview, Rejection>>, bool) {
         let WorldCommand::MapMakeConnection {
             from,
             to,
@@ -815,7 +999,18 @@ impl RoadBuildResource {
             *inter,
             pat.clone(),
         );
-        self.preview.get(sim, key, command, selecting)
+        if pat.has_tram() {
+            let revision = sim.map().road_preview_revision();
+            (
+                self.tram_preview.get((revision, key), selecting, |budget| {
+                    command.preview_with_work_limit(sim, budget)
+                }),
+                false,
+            )
+        } else {
+            let (result, pending) = self.preview.get(sim, key, command, selecting);
+            (Some(result), pending)
+        }
     }
 
     fn grid_mouse_height(&self, map: &Map, unprojected: Vec3, grid_size: f32) -> Vec3 {
@@ -845,6 +1040,7 @@ impl RoadBuildResource {
     }
 
     pub(crate) fn cancel_placement(&mut self) -> bool {
+        self.tram_click = TramClick::default();
         if matches!(self.build_state, Hover) {
             return false;
         }
@@ -1211,12 +1407,21 @@ mod tests {
         };
         let (first, updating) = state.preview(&sim, &command(100.0), false);
         assert!(!updating);
-        let first = first.as_ref().unwrap().road.as_ref().unwrap().deck.clone();
+        let first = first
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .road
+            .as_ref()
+            .unwrap()
+            .deck
+            .clone();
         state.preview.cached.as_mut().unwrap().at = Instant::now();
         let (pending, updating) = state.preview(&sim, &command(145.0), false);
         assert!(updating);
         assert_eq!(
             pending
+                .unwrap()
                 .as_ref()
                 .unwrap()
                 .road
@@ -1230,6 +1435,7 @@ mod tests {
         assert!(!updating);
         assert_ne!(
             selected
+                .unwrap()
                 .as_ref()
                 .unwrap()
                 .road

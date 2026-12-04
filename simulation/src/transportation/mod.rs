@@ -245,6 +245,16 @@ impl TransportGrid {
         self.tram_bodies.insert(handle, body);
     }
 
+    /// The three collision sections relative to the simulated vehicle centre.
+    pub fn tram_body_sections(&self, vehicle: &crate::VehicleEnt) -> Option<[geom::OBB; 3]> {
+        if !matches!(vehicle.vehicle.kind, VehicleKind::Tram) {
+            return None;
+        }
+        let handle = vehicle.collider?.0;
+        let (_, state) = self.grid.get(handle)?;
+        self.body(handle, state).sections(Vec2::ZERO)
+    }
+
     pub(crate) fn body(&self, handle: GridHandle, state: &TransportState) -> Footprint {
         if state.radius <= tram_footprint::BUS_RADIUS {
             return Footprint::Disc(state.radius);

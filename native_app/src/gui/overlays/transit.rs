@@ -11,6 +11,7 @@ use simulation::map_dynamic::transit::RailTransit;
 use simulation::map_dynamic::Transit;
 use yakui::{colored_box_container, reflow, Alignment, Color, Dim2, Pivot};
 
+use crate::gui::road_options::{tram_leg_points, TRAM_TRACK_COLOR};
 use crate::rendering::immediate::ImmediateDraw;
 
 pub(super) fn invalidation_key(transit: &Transit) -> u64 {
@@ -19,13 +20,25 @@ pub(super) fn invalidation_key(transit: &Transit) -> u64 {
 
 pub(super) fn draw(map: &Map, transit: &Transit, rail: &RailTransit, draw: &mut ImmediateDraw) {
     for line in transit.lines.values() {
+        let is_tram = line
+            .stops
+            .first()
+            .and_then(|&stop| transit.stored_stop_lane(stop))
+            .and_then(|(lane, _)| map.get(lane))
+            .is_some_and(|lane| lane.kind == LaneKind::Tram);
+        let mut work = simulation::map::MAX_WATER_BATCH_WORK;
         for (&from, &to) in line.stops.iter().zip(line.stops.iter().cycle().skip(1)) {
             let platform_pair = rail.platforms.get(&from).zip(rail.platforms.get(&to));
+            let tram_points = is_tram.then(|| tram_leg_points(map, transit, from, to, &mut work));
             let (Some(from), Some(to)) = (transit.stops.get(from), transit.stops.get(to)) else {
                 continue;
             };
-            let mut points = leg_points(map, from.berth, to.berth, platform_pair)
-                .unwrap_or_else(|| vec![from.berth, to.berth]);
+            let mut points = match tram_points {
+                Some(Ok(points)) => points,
+                Some(Err(_)) => continue,
+                None => leg_points(map, from.berth, to.berth, platform_pair)
+                    .unwrap_or_else(|| vec![from.berth, to.berth]),
+            };
             points.dedup_by(|a, b| a.distance2(*b) < 0.01);
             if points.len() >= 2 {
                 for point in &mut points {
@@ -39,13 +52,22 @@ pub(super) fn draw(map: &Map, transit: &Transit, rail: &RailTransit, draw: &mut 
     }
 
     for stop in transit.stops.values() {
-        if rail.platforms.contains_key(&stop.id) {
+        let tram = transit
+            .stored_stop_lane(stop.id)
+            .and_then(|(lane, _)| map.get(lane))
+            .is_some_and(|lane| lane.kind == LaneKind::Tram);
+        let marker = if tram {
+            TRAM_TRACK_COLOR.into()
+        } else {
+            LinearColor::WHITE
+        };
+        if tram || rail.platforms.contains_key(&stop.id) {
             draw.line(stop.walk_pos.up(0.85), stop.berth.up(0.85), 0.8)
-                .color(LinearColor::WHITE)
+                .color(marker)
                 .persistent();
         }
         draw.circle(stop.walk_pos.up(0.85), 4.0)
-            .color(LinearColor::WHITE)
+            .color(marker)
             .persistent();
         draw.circle(stop.walk_pos.up(0.9), 2.4)
             .color(LinearColor::BLACK)
@@ -67,7 +89,6 @@ fn leg_points(
     let (mode, start, end) = match platform_pair {
         Some((from, to)) => (PathKind::Rail, from.lane, to.lane),
         None => (
-            // TRAM-AUDIT: preview tram lines using their own lane projection and route graph.
             PathKind::Vehicle,
             map.nearest_lane(from, LaneKind::Driving, Some(4.0))?,
             map.nearest_lane(to, LaneKind::Driving, Some(4.0))?,
@@ -121,6 +142,14 @@ pub(super) fn legend(empty: bool) {
                             });
                             textc(color, "Transit stop or platform entrance");
                         });
+                        if simulation::map_dynamic::transit::tram_enabled() {
+                            minrow(6.0, || {
+                                colored_box_container(Color::rgb(89, 230, 199), || {
+                                    fixed_spacer((8.0, 8.0));
+                                });
+                                textc(color, "Tram stop entrance");
+                            });
+                        }
                     });
                 });
             });
