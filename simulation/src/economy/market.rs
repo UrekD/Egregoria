@@ -655,6 +655,17 @@ impl Market {
         capital
     }
 
+    /// Cancel the remaining vacancies after an authored setup fills every job.
+    pub fn clear_job_openings(&mut self, company: CompanyID) {
+        let employer = SoulID::GoodsCompany(company);
+        if let Some(jobs) = self.markets.get_mut(&ItemID::new("job-opening")) {
+            jobs.sell_orders.remove(&employer);
+            if let Some(vacancies) = jobs.capital.get_mut(&employer) {
+                *vacancies = 0;
+            }
+        }
+    }
+
     /// Registers a soul to the market, not obligatory
     pub fn register(&mut self, soul: SoulID, kind: ItemID) {
         self.m(kind).capital.entry(soul).or_default();

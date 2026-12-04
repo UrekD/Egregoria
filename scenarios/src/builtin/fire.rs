@@ -1014,9 +1014,45 @@ fn prepare_scale_city(ctx: &mut ScenarioCtx) -> Result<Vec<ResponseDistrict>, St
             160.0 + (i % 8) as f32 * 750.0,
             160.0 + (i / 8) as f32 * 475.0,
         );
-        districts.push(response_district(ctx, origin, 342.0, false)?);
+        districts.push(scale_response_district(ctx, origin)?);
     }
     Ok(districts)
+}
+
+fn scale_response_district(
+    ctx: &mut ScenarioCtx,
+    origin: geom::Vec2,
+) -> Result<ResponseDistrict, String> {
+    use simulation::economy::Market;
+    use simulation::map_dynamic::BuildingInfos;
+    use simulation::SoulID;
+
+    let district = response_district(ctx, origin, 342.0, false)?;
+    let Some(SoulID::GoodsCompany(operator)) =
+        ctx.sim.read::<BuildingInfos>().owner(district.station)
+    else {
+        return Err("scale district lost its fire station operator".into());
+    };
+    // The authored crew already fills every job in this district.
+    ctx.sim.write::<Market>().clear_job_openings(operator);
+    Ok(district)
+}
+
+#[cfg(test)]
+#[test]
+fn p9b_fs_scale_crew_fills_station_job_openings() {
+    use prototypes::ItemID;
+    use simulation::economy::Market;
+    use simulation::map_dynamic::BuildingInfos;
+
+    ScenarioCtx::initialize();
+    let mut ctx = ScenarioCtx::from_sim(Simulation::new_authored_flat(2, 0).unwrap());
+    let district = scale_response_district(&mut ctx, vec2(160.0, 160.0)).unwrap();
+    let employer = ctx.sim.read::<BuildingInfos>().owner(district.station).unwrap();
+    let jobs = ItemID::new("job-opening");
+    let market = ctx.sim.read::<Market>();
+    assert_eq!(market.capital(employer, jobs), 0);
+    assert!(market.inner()[&jobs].sell_order(employer).is_none());
 }
 
 fn offer_scale_incidents(sim: &Simulation, districts: &[&ResponseDistrict]) -> Result<(), String> {
