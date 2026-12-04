@@ -2,6 +2,7 @@ use geom::Vec3;
 use goryak::{button_secondary,error, mincolumn, minrow, on_secondary_container, textc, tooltip};
 use prototypes::{try_prototype, GoodsCompanyPrototype, Power, ServiceID, ServiceKind};
 use simulation::economy::TripPurpose;
+use simulation::info_views::fields::{RegionalMode, UtilitySiting};
 use simulation::map::{water_provider_site, Building, BuildingID, Map};
 use simulation::map_dynamic::{
     active_business, connected_site_network, effective_load, ActiveBusiness, BuildingInfos,
@@ -264,6 +265,18 @@ pub(super) fn render(
         StaffActivity::Power => power_output(&map, building, staff.business),
         StaffActivity::Service(_) => None,
     };
+    let siting = if matches!(
+        activity,
+        StaffActivity::Service(ServiceKind::WaterPump | ServiceKind::SewageOutlet)
+    ) {
+        if sim.regional_mode_enabled(RegionalMode::Utilities) {
+            sim.utility_siting_at(building.id)
+        } else {
+            water_provider_site(&map, building.id).map(UtilitySiting::Ready)
+        }
+    } else {
+        None
+    };
     let blocker = if matches!(activity, StaffActivity::Service(_)) && !road_connected {
         Some("Disconnected from the road")
     } else if staff.business.is_none() {
@@ -272,9 +285,12 @@ pub(super) fn render(
         match activity {
             StaffActivity::Power if generation.is_none() => Some("No electricity network"),
             StaffActivity::Service(ServiceKind::WaterPump | ServiceKind::SewageOutlet)
-                if water_provider_site(&map, building.id).is_some_and(|site| site.is_err()) =>
+                if matches!(siting, Some(UtilitySiting::Ready(Err(_)))) =>
             {
                 Some("Invalid utility site")
+            }
+            StaffActivity::Service(_) if siting == Some(UtilitySiting::Pending) => {
+                Some("Utility siting updating")
             }
             StaffActivity::Service(kind)
                 if kind != ServiceKind::SewageOutlet
@@ -335,8 +351,14 @@ pub(super) fn render(
                 textc(on_secondary_container(), "Coverage inactive");
             }
             StaffActivity::Service(kind) => {
-                let coverage = sim.read::<CoverageGrid>();
-                if let Some(allocation) = coverage.service_allocation(building.id, kind) {
+                let allocation = if sim.regional_mode_enabled(RegionalMode::Coverage) {
+                    sim.service_display_at(kind, building.id)
+                        .and_then(|row| row.allocation)
+                } else {
+                    sim.read::<CoverageGrid>()
+                        .service_allocation(building.id, kind)
+                };
+                if let Some(allocation) = allocation {
                     tooltip(
                         "Demand includes residents and workers at each address. A person can count at home and at a separate workplace.",
                         || label(coverage_summary(allocation, scale)),

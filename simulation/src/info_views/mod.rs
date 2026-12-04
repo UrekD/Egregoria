@@ -1,3 +1,4 @@
+pub mod fields;
 pub mod freight;
 pub mod history;
 pub mod traffic;

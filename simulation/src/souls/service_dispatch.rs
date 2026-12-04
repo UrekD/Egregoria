@@ -211,6 +211,8 @@ pub struct FireFleet {
     assignments: BTreeMap<u64, BuildingID>,
     #[serde(deserialize_with = "decode_history")]
     history: VecDeque<FireResponseEvent>,
+    #[serde(skip)]
+    response_written: u64,
     #[serde(deserialize_with = "decode_alarms")]
     alarms: BTreeMap<(Tick, BuildingID, u64), Alarm>,
     dispatch_at: Tick,
@@ -461,7 +463,18 @@ impl FireFleet {
             .then_some(trip.phase_since)
     }
 
+    pub(crate) fn retained_response_range(&self) -> std::ops::Range<u64> {
+        let length = self.history.len() as u64;
+        let end = self.response_written.max(length);
+        end - length..end
+    }
+
+    pub(crate) fn response_event_at(&self, index: usize) -> Option<&FireResponseEvent> {
+        self.history.get(index)
+    }
+
     fn record(&mut self, station: BuildingID, trip: &Trip, now: Tick, kind: FireResponseEventKind) {
+        self.response_written = self.retained_response_range().end + 1;
         if self.history.len() == HISTORY_LIMIT {
             self.history.pop_front();
         }
@@ -495,6 +508,19 @@ impl FireFleet {
             phase: trip.phase,
             arrived: trip.phase == ServiceTripPhase::Working || trip.suppressed,
         })
+    }
+
+    pub(crate) fn station_truck(&self, id: BuildingID) -> Option<VehicleID> {
+        Some(self.stations.get(&id)?.truck)
+    }
+
+    pub(crate) fn incident_blocker(
+        &self,
+        incident: super::events::FireIncidentView,
+    ) -> Option<FireResponseBlocker> {
+        self.alarms
+            .get(&(incident.alarm_tick, incident.site, incident.id))?
+            .blocker
     }
 
     pub fn station_ids(&self) -> impl Iterator<Item = BuildingID> + '_ {
@@ -1465,6 +1491,18 @@ fn event(
     now: Tick,
     kind: FireResponseEventKind,
 ) {
+    if kind == FireResponseEventKind::Arrived
+        && sim.regional_mode_enabled(crate::info_views::fields::RegionalMode::Fire)
+    {
+        sim.initialize_fire_history();
+        if let Some(incident) =
+            fire_incident(sim, trip.site).filter(|incident| incident.id == trip.incident)
+        {
+            if let Some(mut history) = sim.fire_history_write() {
+                history.arrive(incident, now);
+            }
+        }
+    }
     sim.resources
         .write::<FireFleet>()
         .record(station, trip, now, kind);
@@ -1925,6 +1963,18 @@ pub(crate) fn restore_fire_fleet(sim: &Simulation) -> Result<(), &'static str> {
     let map = sim.map();
     let revision = access_revision(&map);
     let mut fleet = sim.resources.write::<FireFleet>();
+    if fleet
+        .history
+        .iter()
+        .any(|event| event.tick > now || event.incident == 0 || !event.position.is_finite())
+        || fleet
+            .history
+            .iter()
+            .zip(fleet.history.iter().skip(1))
+            .any(|(a, b)| a.tick > b.tick)
+    {
+        return Err("invalid persisted fire response history");
+    }
     let current = std::mem::take(&mut fleet.routes.current);
     fleet.routes.graph = Some(revision);
     let mut trucks = BTreeSet::new();
@@ -2114,6 +2164,77 @@ mod tests {
     use crate::transportation::road::{vehicle_decision_system, vehicle_state_update_system};
     use geom::{vec2, vec3, Vec2, OBB};
     use prototypes::{BuildingGen, DELTA};
+
+    #[test]
+    fn p12_e1_fire_replacement_after_evicted_arrival() {
+        use common::saveload::{Bincode, Encoder};
+
+        let (mut test, station, target, _) = staffed_fire_at_alarm();
+        test.g.set_info_observation(true);
+        for _ in 0..28_000 {
+            test.tick_fast();
+            if service_station(&test.g, station).unwrap().phase == Some(ServiceTripPhase::Working) {
+                break;
+            }
+        }
+        let incident = fire_incident(&test.g, target).unwrap();
+        let now = elapsed_tick(&test.g);
+        let mut fleet = test.g.write::<FireFleet>();
+        let mut trip = fleet
+            .stations
+            .get_mut(&station)
+            .unwrap()
+            .trip
+            .take()
+            .unwrap();
+        assert_eq!(trip.phase, ServiceTripPhase::Working);
+        let arrival_tick = fleet
+            .events()
+            .find(|e| e.incident == incident.id && e.kind == FireResponseEventKind::Arrived)
+            .unwrap()
+            .tick;
+        // Release the failed assignment and roll the first arrival out of the saved tail.
+        trip.failed = true;
+        fleet.assignments.remove(&incident.id);
+        for _ in 0..HISTORY_LIMIT {
+            fleet.record(station, &trip, now, FireResponseEventKind::Held);
+        }
+        fleet.stations.get_mut(&station).unwrap().trip = Some(trip);
+        drop(fleet);
+
+        let reopened: Simulation = Bincode::decode(&Bincode::encode(&test.g).unwrap()).unwrap();
+        assert!(fire_incident(&reopened, target).is_some());
+        reopened.set_info_observation(true);
+        let mut fleet = reopened.write::<FireFleet>();
+        let mut replacement = fleet
+            .stations
+            .get_mut(&station)
+            .unwrap()
+            .trip
+            .take()
+            .unwrap();
+        assert!(!fleet
+            .events()
+            .any(|e| e.incident == incident.id && e.kind == FireResponseEventKind::Arrived));
+        drop(fleet);
+        replacement.failed = false;
+        replacement.phase = ServiceTripPhase::Working;
+        event(
+            &reopened,
+            station,
+            &replacement,
+            now,
+            FireResponseEventKind::Arrived,
+        );
+
+        let live = test.g.fire_history().unwrap();
+        assert_eq!(live.verified_arrivals, 1);
+        assert_eq!(live.p50_ticks, Some(arrival_tick.0 - incident.alarm_tick.0));
+        assert_eq!(live.p95_ticks, live.p50_ticks);
+        let reopened = reopened.fire_history().unwrap();
+        assert_eq!(reopened.verified_arrivals, 0);
+        assert!(!reopened.complete);
+    }
 
     #[test]
     fn p9_round2_stock_parking_yields_to_an_active_sweep() {

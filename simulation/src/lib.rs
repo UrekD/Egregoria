@@ -856,11 +856,14 @@ impl Simulation {
 
     pub fn set_info_observation(&self, enabled: bool) {
         let mut observation = self.resources.write::<info_views::Observation>();
-        if observation.enabled != enabled {
-            observation.reset(transit::elapsed_ticks(&self.resources).0, enabled, false);
-            self.world.humans.poses.lock().unwrap().enabled = enabled;
-            self.world.vehicles.poses.lock().unwrap().enabled = enabled;
+        if observation.enabled == enabled {
+            return;
         }
+        observation.reset(transit::elapsed_ticks(&self.resources).0, enabled, false);
+        self.world.humans.poses.lock().unwrap().enabled = enabled;
+        self.world.vehicles.poses.lock().unwrap().enabled = enabled;
+        drop(observation);
+        self.initialize_fire_history();
     }
 
     pub fn info_observation_enabled(&self) -> bool {
@@ -948,6 +951,10 @@ impl Simulation {
             self.maintain_info_views(&mut info_views::WorkMeter::new(info_views::Work::uniform(
                 256,
             )));
+            self.maintain_regional_views(
+                self.info_view_stamp(),
+                &mut info_views::WorkMeter::new(info_views::Work::uniform(256)),
+            );
         }
     }
 

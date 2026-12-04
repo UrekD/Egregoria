@@ -634,6 +634,7 @@ pub struct PrepareBudget {
     reject_surface: bool,
     pub(crate) shared_topology: bool,
     preview_topology: bool,
+    preview_siting: Option<crate::map::WaterSitingProof>,
     pub(crate) authored_connections: bool,
     demolition_preparations: u8,
     remaining: usize,
@@ -646,6 +647,7 @@ impl PrepareBudget {
             reject_surface: false,
             shared_topology: false,
             preview_topology: false,
+            preview_siting: None,
             authored_connections: false,
             demolition_preparations: 32,
             remaining: work_units.min(MAX_WATER_BATCH_WORK),
@@ -680,6 +682,7 @@ impl PrepareBudget {
                 .iter()
                 .any(|command| command.shares_topology_work()),
             preview_topology: false,
+            preview_siting: None,
             authored_connections: false,
             demolition_preparations: 32,
             remaining: MAX_WATER_BATCH_WORK,
@@ -3099,6 +3102,26 @@ impl WorldCommand {
         sim: &Simulation,
         work_limit: usize,
     ) -> Result<ActionPreview, Rejection> {
+        self.preview_internal(sim, work_limit, None)
+    }
+
+    pub fn preview_with_water_siting(
+        &self,
+        sim: &Simulation,
+        siting: crate::map::WaterSitingProof,
+    ) -> Result<ActionPreview, Rejection> {
+        if !matches!(self, MapBuildSpecialBuilding { .. }) {
+            return Err(Rejection::WaterWorkLimit);
+        }
+        self.preview_internal(sim, MAX_WATER_BATCH_WORK, Some(siting))
+    }
+
+    fn preview_internal(
+        &self,
+        sim: &Simulation,
+        work_limit: usize,
+        siting: Option<crate::map::WaterSitingProof>,
+    ) -> Result<ActionPreview, Rejection> {
         if let Some(error) = self.wire_error() {
             return Err(error.unwrap_or_else(|error| Rejection::water_error(&error)));
         }
@@ -3106,6 +3129,7 @@ impl WorldCommand {
         let mut budget = PrepareBudget::new(&[self], map.environment());
         budget.remaining = budget.remaining.min(work_limit);
         budget.preview_topology = true;
+        budget.preview_siting = siting;
         self.guard_driveways(sim, &mut budget.remaining)?;
         self.admitted(map.land_ownership().is_tiled(), &budget)?;
         drop(map);
@@ -4464,8 +4488,14 @@ impl WorldCommand {
             connected_road,
         } = self
         {
-            let building =
-                map.prepare_special_building(*pos, *kind, *gen, zone.clone(), *connected_road)?;
+            let building = map.prepare_special_building_with_siting(
+                *pos,
+                *kind,
+                *gen,
+                zone.clone(),
+                *connected_road,
+                budget.preview_siting,
+            )?;
             let (apron, extra) = if is_fire_station(*kind) {
                 let (road, door, footprint) = building.fire_frontage();
                 let (apron, price) = prepare_new_apron(

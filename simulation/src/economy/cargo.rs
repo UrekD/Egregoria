@@ -4395,8 +4395,8 @@ pub(crate) enum CargoRemoval {
 pub(crate) fn cancel_removed(sim: &mut Simulation, removal: CargoRemoval) {
     let (world, resources) = sim.world_res();
     let mut book = resources.write::<CargoBook>();
-    // The existing lifecycle adapter owns cancellations for site and owner
-    // teardown. Live reads also validate the current owner at the endpoint.
+    // The regional lifecycle producer delivers site and owner teardown here
+    // before the endpoint's identity is cleared from the city.
     match removal {
         CargoRemoval::Driver(driver) => book
             .manifest_drivers

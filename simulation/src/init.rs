@@ -266,6 +266,9 @@ fn register_systems_and_resources() {
 
     register_resource_noserialize::<crate::world_command::CommandOutcomes>();
     register_resource_noserialize::<crate::info_views::Observation>();
+    register_resource_noserialize::<crate::info_views::fields::RegionalModes>();
+    register_resource_noserialize::<crate::info_views::fields::FireHistory>();
+    register_resource_noserialize::<crate::info_views::fields::RegionalState>();
     register_resource_noserialize::<crate::info_views::traffic::TrafficObservation>();
     register_resource_noserialize::<ParCommandBuffer<VehicleEnt>>();
     register_resource_noserialize::<ParCommandBuffer<TrainEnt>>();

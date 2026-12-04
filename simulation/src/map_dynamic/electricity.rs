@@ -166,11 +166,11 @@ impl CachedSitePower {
         infos: &BuildingInfos,
         residences: &Residences,
         world: &World,
-    ) -> bool {
+    ) -> (bool, bool) {
         let building = &map.buildings[self.id];
         let inputs = SitePowerInputs::new(building, infos, residences, world);
         if self.inputs.as_ref() == Some(&inputs) {
-            return false;
+            return (false, false);
         }
         self.inputs = Some(inputs);
         let (consumed, produced) = if building.development().is_some()
@@ -193,7 +193,7 @@ impl CachedSitePower {
         let changed = self.consumed_watts != consumed || self.produced_power != produced;
         self.consumed_watts = consumed;
         self.produced_power = produced;
-        changed
+        (changed, true)
     }
 }
 
@@ -307,7 +307,11 @@ fn update_electricity_flow(world: &World, resources: &Resources) {
         // Compare live inputs without resolving prototypes or recomputing loads.
         // Between the two power passes the market can change staffing directly.
         for site in &mut loads.live_sites {
-            loads.dirty |= site.refresh(&map, &infos, &residences, world);
+            let (power_changed, inputs_changed) = site.refresh(&map, &infos, &residences, world);
+            loads.dirty |= power_changed;
+            if inputs_changed {
+                crate::info_views::fields::regional_address_changed(resources, site.id);
+            }
         }
         if !std::mem::take(&mut loads.dirty) {
             continue;

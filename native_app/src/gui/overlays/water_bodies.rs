@@ -4,12 +4,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use engine::WaterOverviewAtlas;
-use geom::{Camera, InfiniteFrustrum, Intersect3, LinearColor, Vec2, Vec3, AABB3};
+use geom::{Camera, InfiniteFrustrum, Intersect3, LinearColor, Vec2, Vec3, AABB, AABB3};
 use goryak::{blur_bg, mincolumn, on_secondary_container, padxy, secondary_container, textc};
 use simulation::map::{
     Environment, Heightmap, Map, MapSubscriber, TerrainChunkID, UpdateType, WaterBodyId, WaterKind,
 };
 
+use simulation::info_views::fields::{RegionalMode, RegionalRevision, WaterChunkCursor};
+use simulation::info_views::{ReadStatus, WorkKind, WorkMeter};
+use simulation::Simulation;
 use yakui::{reflow, Alignment, Dim2, Pivot};
 
 use crate::rendering::immediate::ImmediateDraw;
@@ -35,6 +38,7 @@ struct WaterOverview {
     wet_chunks: BTreeMap<TerrainChunkID, BTreeSet<WaterBodyId>>,
     changes: MapSubscriber,
     arrows: BTreeMap<WaterBodyId, BTreeMap<TerrainChunkID, Vec<RiverArrow>>>,
+    paged: Option<PagedWater>,
 }
 
 struct RiverArrow {
@@ -54,7 +58,10 @@ pub(super) fn world_cache_is_clear() -> bool {
 /// Snapshot only CPU-side coverage and arrow changes from this world revision.
 pub(super) fn prepare(map: &Map, world: u64) -> Option<Arc<WaterOverviewAtlas>> {
     OVERVIEW.with_borrow_mut(|cached| {
-        let overview = if let Some(overview) = cached.as_mut().filter(|c| c.world == world) {
+        let overview = if let Some(overview) = cached
+            .as_mut()
+            .filter(|c| c.world == world && c.paged.is_none())
+        {
             overview.refresh(map.environment());
             overview
         } else {
@@ -67,16 +74,21 @@ pub(super) fn prepare(map: &Map, world: u64) -> Option<Arc<WaterOverviewAtlas>> 
 impl WaterOverview {
     fn new(map: &Map, world: u64) -> Self {
         let env = map.environment();
-        let mut overview = Self {
+        let mut overview = Self::empty(map, world);
+        overview.rebuild(env);
+        overview
+    }
+
+    fn empty(map: &Map, world: u64) -> Self {
+        Self {
             world,
-            water_revision: env.water_revision(),
+            water_revision: map.environment().water_revision(),
             atlas: None,
             wet_chunks: BTreeMap::new(),
             changes: map.subscribe(UpdateType::Water),
             arrows: BTreeMap::new(),
-        };
-        overview.rebuild(env);
-        overview
+            paged: None,
+        }
     }
 
     fn refresh(&mut self, env: &Environment) {
@@ -140,6 +152,17 @@ impl WaterOverview {
             tile_pools[y][x][kind_index(tile.sample.kind)] += 1;
             bodies.insert(tile.sample.body);
         }
+        self.publish_chunk(env, chunk, tile_pools, bodies, dirty_bodies);
+    }
+
+    fn publish_chunk(
+        &mut self,
+        env: &Environment,
+        chunk: TerrainChunkID,
+        tile_pools: TilePools,
+        bodies: BTreeSet<WaterBodyId>,
+        dirty_bodies: &mut BTreeSet<WaterBodyId>,
+    ) {
         let previous = self.wet_chunks.remove(&chunk);
         if previous.is_none() && bodies.is_empty() {
             return;
@@ -172,6 +195,226 @@ impl WaterOverview {
     }
 }
 
+type TilePools = [[[u8; 3]; POOLS_PER_CHUNK]; POOLS_PER_CHUNK];
+
+struct PagedWater {
+    revision: RegionalRevision,
+    viewport: (TerrainChunkID, TerrainChunkID),
+    chunk: Option<TerrainChunkID>,
+    cursor: Option<WaterChunkCursor>,
+    pools: TilePools,
+    bodies: BTreeSet<WaterBodyId>,
+    complete_chunks: BTreeSet<TerrainChunkID>,
+    after_body: Option<WaterBodyId>,
+    arrow: Option<PagedArrows>,
+    arrows_complete: bool,
+}
+
+struct PagedArrows {
+    body: WaterBodyId,
+    position: usize,
+    distance: f32,
+    any: bool,
+    longest: (f32, Vec2, Vec2),
+}
+
+pub(super) fn prepare_for_display(
+    sim: &Simulation,
+    world: u64,
+    bounds: Option<AABB>,
+) -> Option<Arc<WaterOverviewAtlas>> {
+    let map = sim.map();
+    if !sim.regional_mode_enabled(RegionalMode::Hydrology) {
+        return prepare(&map, world);
+    }
+    let env = map.environment();
+    let bounds = bounds?.intersection(env.bounds());
+    let first = TerrainChunkID::new(bounds.ll);
+    let last = TerrainChunkID::new(bounds.ur - Vec2::splat(0.125)).max(first);
+    let revision = sim.hydrology_revision();
+    OVERVIEW.with_borrow_mut(|cache| {
+        if cache.as_ref().is_none_or(|value| {
+            value.world != world
+                || value
+                    .paged
+                    .as_ref()
+                    .is_none_or(|page| page.revision != revision)
+        }) {
+            let mut overview = WaterOverview::empty(&map, world);
+            overview.paged = Some(PagedWater {
+                revision,
+                viewport: (first, last),
+                chunk: env.has_water_configuration().then_some(first),
+                cursor: None,
+                pools: Default::default(),
+                bodies: BTreeSet::new(),
+                complete_chunks: BTreeSet::new(),
+                after_body: None,
+                arrow: None,
+                arrows_complete: false,
+            });
+            *cache = Some(overview);
+        }
+        let overview = cache.as_mut().unwrap();
+        let mut page = overview.paged.take().unwrap();
+        if page.viewport != (first, last) {
+            page.viewport = (first, last);
+            page.chunk = env.has_water_configuration().then_some(first);
+            page.pools = Default::default();
+            page.bodies.clear();
+            page.cursor = None;
+        }
+        super::fields::with_render_meter(|meter| {
+            page.advance_tiles(sim, env, overview, meter);
+            page.advance_arrows(env, &mut overview.arrows, meter);
+        });
+        overview.paged = Some(page);
+        overview.atlas.clone()
+    })
+}
+
+impl PagedWater {
+    fn next_chunk(&mut self, current: TerrainChunkID) {
+        let (first, last) = self.viewport;
+        self.chunk = if current == last {
+            None
+        } else if current.0 < last.0 {
+            Some(TerrainChunkID::new_i16(current.0 + 1, current.1))
+        } else {
+            Some(TerrainChunkID::new_i16(first.0, current.1 + 1))
+        };
+    }
+
+    fn advance_tiles(
+        &mut self,
+        sim: &Simulation,
+        env: &Environment,
+        overview: &mut WaterOverview,
+        meter: &mut WorkMeter,
+    ) {
+        while let Some(chunk) = self.chunk {
+            if self.complete_chunks.contains(&chunk) {
+                if !meter.spend(WorkKind::Expansion, 1) {
+                    break;
+                }
+                self.next_chunk(chunk);
+                continue;
+            }
+
+            let result = sim.water_chunk(chunk, &mut self.cursor, meter);
+            for tile in result.rows {
+                let local = tile.tile.local_index();
+                let x = (local % Heightmap::RESOLUTION) / WATER_OVERVIEW_POOL;
+                let y = (local / Heightmap::RESOLUTION) / WATER_OVERVIEW_POOL;
+                self.pools[y][x][kind_index(tile.sample.kind)] += 1;
+                self.bodies.insert(tile.sample.body);
+            }
+            if result.status != ReadStatus::Ready {
+                if matches!(result.status, ReadStatus::Unavailable(_)) {
+                    self.next_chunk(chunk);
+                    continue;
+                }
+                break;
+            }
+            self.complete_chunks.insert(chunk);
+            overview.publish_chunk(
+                env,
+                chunk,
+                std::mem::take(&mut self.pools),
+                std::mem::take(&mut self.bodies),
+                &mut BTreeSet::new(),
+            );
+            self.next_chunk(chunk);
+        }
+    }
+
+    fn advance_arrows(
+        &mut self,
+        env: &Environment,
+        arrows: &mut BTreeMap<WaterBodyId, BTreeMap<TerrainChunkID, Vec<RiverArrow>>>,
+        meter: &mut WorkMeter,
+    ) {
+        while !self.arrows_complete {
+            if self.arrow.is_none() {
+                if !meter.spend(WorkKind::Expansion, 1) {
+                    return;
+                }
+                let Some(body) = env.freshwater_body_after(self.after_body) else {
+                    self.arrows_complete = true;
+                    return;
+                };
+                self.after_body = Some(body);
+                if env.river_centerline(body).is_none() {
+                    continue;
+                }
+                self.arrow = Some(PagedArrows {
+                    body,
+                    position: 0,
+                    distance: ARROW_INTERVAL * 0.5,
+                    any: false,
+                    longest: (0.0, Vec2::ZERO, Vec2::ZERO),
+                });
+            }
+            let arrow = self.arrow.as_mut().unwrap();
+            let line = env.river_centerline(arrow.body).unwrap();
+            let rows = arrows.entry(arrow.body).or_default();
+            if let Some(segment) = line.get(arrow.position..arrow.position + 2) {
+                if !meter.spend(WorkKind::Expansion, 1) {
+                    return;
+                }
+                let delta = segment[1] - segment[0];
+                let length = delta.mag();
+                if length <= 0.0 {
+                    arrow.position += 1;
+                    continue;
+                }
+                let dir = delta / length;
+                if length > arrow.longest.0 {
+                    arrow.longest = (length, segment[0] + delta * 0.5, dir);
+                }
+                if arrow.distance < length {
+                    arrow.any |= push_river_arrow(
+                        env,
+                        rows,
+                        arrow.body,
+                        segment[0] + arrow.distance * dir,
+                        dir,
+                    );
+                    arrow.distance += ARROW_INTERVAL;
+                } else {
+                    arrow.distance -= length;
+                    arrow.position += 1;
+                }
+            } else {
+                if !arrow.any && arrow.longest.0 > 0.0 {
+                    push_river_arrow(env, rows, arrow.body, arrow.longest.1, arrow.longest.2);
+                }
+                self.arrow = None;
+            }
+        }
+    }
+}
+
+fn push_river_arrow(
+    env: &Environment,
+    arrows: &mut BTreeMap<TerrainChunkID, Vec<RiverArrow>>,
+    body: WaterBodyId,
+    point: Vec2,
+    direction: Vec2,
+) -> bool {
+    let Some(sample) = env.water_at(point).filter(|sample| sample.body == body) else {
+        return false;
+    };
+    arrows
+        .entry(TerrainChunkID::new(point))
+        .or_default()
+        .push(RiverArrow {
+            point: point.z(sample.surface_z + 0.35),
+            direction,
+        });
+    true
+}
+
 fn kind_index(kind: WaterKind) -> usize {
     match kind {
         WaterKind::Sea => 0,
@@ -202,19 +445,8 @@ fn river_arrows(
     let mut remaining = ARROW_INTERVAL * 0.5;
     let mut any = false;
     let mut longest = (0.0, Vec2::ZERO, Vec2::ZERO);
-    let mut push = |point: Vec2, direction: Vec2| {
-        let Some(sample) = env.water_at(point).filter(|sample| sample.body == id) else {
-            return false;
-        };
-        arrows
-            .entry(TerrainChunkID::new(point))
-            .or_default()
-            .push(RiverArrow {
-                point: point.z(sample.surface_z + 0.35),
-                direction,
-            });
-        true
-    };
+    let mut push =
+        |point: Vec2, direction: Vec2| push_river_arrow(env, &mut arrows, id, point, direction);
     for segment in line.windows(2) {
         let delta = segment[1] - segment[0];
         let length = delta.mag();

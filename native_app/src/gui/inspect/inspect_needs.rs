@@ -160,7 +160,7 @@ fn needs(sim: &Simulation, id: BuildingID, diagnostics: &BuildingDiagnostics) ->
             );
             list.push(Need {
                 label,
-                met: Some(status == UtilityStatus::Served),
+                met: (status != UtilityStatus::Unknown).then_some(status == UtilityStatus::Served),
                 detail,
             });
         }
@@ -179,7 +179,17 @@ fn needs(sim: &Simulation, id: BuildingID, diagnostics: &BuildingDiagnostics) ->
             list.push(Need {
                 label,
                 met: None,
-                detail: format!("{:.0}%", coverage.coverage(id, kind)),
+                detail: if sim
+                    .regional_mode_enabled(simulation::info_views::fields::RegionalMode::Coverage)
+                {
+                    match sim.service_coverage_at(kind, id) {
+                        simulation::info_views::Sample::Covered(score) => format!("{score:.0}%"),
+                        simulation::info_views::Sample::CoveredZero => "0%".to_owned(),
+                        _ => "Awaiting coverage refresh".to_owned(),
+                    }
+                } else {
+                    format!("{:.0}%", coverage.coverage(id, kind))
+                },
             });
         }
 

@@ -23,6 +23,10 @@ pub struct BuildingInfos {
     vacancies: Option<Vacancies>,
     #[serde(skip)]
     vacancy_changes: BTreeSet<BuildingID>,
+    #[serde(skip)]
+    utility_owner_revision: u64,
+    #[serde(skip)]
+    coverage_occupancy_revision: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -49,6 +53,14 @@ impl VacancyTarget {
 }
 
 impl BuildingInfos {
+    pub(crate) fn utility_owner_revision(&self) -> u64 {
+        self.utility_owner_revision
+    }
+
+    pub(crate) fn coverage_occupancy_revision(&self) -> u64 {
+        self.coverage_occupancy_revision
+    }
+
     pub fn insert(&mut self, building: BuildingID) {
         if self.assignment.get(building).is_none() {
             self.assignment.insert(building, BuildingInfo::default());
@@ -70,6 +82,7 @@ impl BuildingInfos {
         self.business_addresses.remove(&building);
         self.mark_vacancy_changed(building);
         if let Some(owner) = info.owner {
+            self.utility_owner_revision = self.utility_owner_revision.wrapping_add(1);
             if self.owners.get(&owner) == Some(&building) {
                 self.owners.remove(&owner);
             }
@@ -96,6 +109,7 @@ impl BuildingInfos {
     pub(crate) fn remove_soul_affiliations(&mut self, soul: SoulID) {
         self.remove_resident(soul);
         if let Some(building) = self.owners.remove(&soul) {
+            self.utility_owner_revision = self.utility_owner_revision.wrapping_add(1);
             if let Some(info) = self.get_mut(building) {
                 if info.owner == Some(soul) {
                     info.owner = None;
@@ -128,6 +142,7 @@ impl BuildingInfos {
         if self.get(building).is_none() || self.residence_of(soul) == Some(building) {
             return;
         }
+        self.coverage_occupancy_revision = self.coverage_occupancy_revision.wrapping_add(1);
         self.remove_resident(soul);
         self.residences.insert(soul, building);
         let info = self.get_mut(building).expect("registered residence");
@@ -143,6 +158,9 @@ impl BuildingInfos {
             return BTreeSet::new();
         };
         let residents = std::mem::take(&mut info.residents);
+        if !residents.is_empty() {
+            self.coverage_occupancy_revision = self.coverage_occupancy_revision.wrapping_add(1);
+        }
         if info.owner.is_some_and(|owner| residents.contains(&owner)) {
             self.clear_owner(building);
         }
@@ -157,6 +175,7 @@ impl BuildingInfos {
         let Some(building) = self.residences.remove(&soul) else {
             return;
         };
+        self.coverage_occupancy_revision = self.coverage_occupancy_revision.wrapping_add(1);
         let Some(info) = self.get_mut(building) else {
             return;
         };
@@ -175,6 +194,7 @@ impl BuildingInfos {
     pub(crate) fn clear_owner(&mut self, building: BuildingID) {
         if let Some(owner) = self.get_mut(building).and_then(|info| info.owner.take()) {
             self.owners.remove(&owner);
+            self.utility_owner_revision = self.utility_owner_revision.wrapping_add(1);
             self.mark_vacancy_changed(building);
         }
     }
@@ -190,6 +210,7 @@ impl BuildingInfos {
             self.owners.remove(&previous);
         }
         self.owners.insert(soul, building);
+        self.utility_owner_revision = self.utility_owner_revision.wrapping_add(1);
         self.mark_vacancy_changed(building);
     }
 

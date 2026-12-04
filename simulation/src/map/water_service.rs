@@ -13,9 +13,9 @@ use prototypes::{
 use crate::map::{spend_water_work, Building, BuildingID, BuildingKind, Map, RoadID, Roads};
 
 use super::{
-    intersects_tiles, Environment, Occupant, PreparedWaterEdit, ShoreContact, TerrainChunkID,
-    TileBounds, TileMask, WaterBodyId, WaterDirtyChunks, WaterEditError, WaterKind, WaterTileCoord,
-    CELL_SIZE, DIRECTIONS, TILES_PER_CHUNK,
+    intersects_tiles, span_axis, Environment, Occupant, PreparedWaterEdit, ShoreContact,
+    TerrainChunkID, TileBounds, TileMask, WaterBodyId, WaterDirtyChunks, WaterEditError, WaterKind,
+    WaterTileCoord, CELL_SIZE, DIRECTIONS, TILES_PER_CHUNK,
 };
 
 pub const MIN_RIVER_SEPARATION_M: u16 = 32;
@@ -51,6 +51,17 @@ pub struct WaterSiteRequest {
     pub max_water_distance_m: f32,
     pub building: Option<BuildingID>,
     pub purpose: WaterSitePurpose,
+}
+
+impl PartialEq for WaterSiteRequest {
+    fn eq(&self, other: &Self) -> bool {
+        self.role == other.role
+            && self.footprint.corners == other.footprint.corners
+            && self.connected_road == other.connected_road
+            && self.max_water_distance_m == other.max_water_distance_m
+            && self.building == other.building
+            && self.purpose == other.purpose
+    }
 }
 
 impl WaterSiteRequest {
@@ -290,6 +301,7 @@ pub(crate) struct WaterServiceCache {
 struct ProviderIndex {
     prototypes: Option<&'static prototypes::Prototypes>,
     summary: Arc<RiverSiteSummary>,
+    revision: u64,
     requests: BTreeMap<BuildingID, WaterSiteRequest>,
     chunks: BTreeMap<TerrainChunkID, BTreeSet<BuildingID>>,
 }
@@ -299,6 +311,7 @@ impl Default for ProviderIndex {
         Self {
             prototypes: prototypes::try_prototypes(),
             summary: Arc::default(),
+            revision: 0,
             requests: BTreeMap::new(),
             chunks: BTreeMap::new(),
         }
@@ -321,6 +334,7 @@ impl ProviderIndex {
             self.chunks.entry(chunk).or_default().insert(building.id);
         }
         self.requests.insert(building.id, request);
+        self.revision = self.revision.wrapping_add(1);
         shores.sync(env);
         let mut remaining = usize::MAX;
         let site = shores
@@ -346,6 +360,7 @@ impl ProviderIndex {
             }
         }
         Arc::make_mut(&mut self.summary).remove(id);
+        self.revision = self.revision.wrapping_add(1);
     }
 
     fn affected_buildings(
@@ -492,6 +507,27 @@ pub fn validate_water_service_placement(
         }
     }
     Ok(())
+}
+
+/// Point read from the index updated by normal placement, frontage and water edits.
+pub(crate) fn indexed_water_provider_site(map: &Map, id: BuildingID) -> Option<SiteResult> {
+    let request = WaterSiteRequest::for_building(map.get(id)?)?;
+    if map.environment().strict_water_siting() {
+        let index = map.water_services.providers.lock().unwrap();
+        return index.summary.provider_site(id);
+    }
+    Some(
+        request
+            .connected_road
+            .filter(|&road| {
+                map.roads()
+                    .get(road)
+                    .is_some_and(|road| !road.is_walking_path())
+            })
+            .map_or(Err(WaterSiteError::MissingRoad), |road| {
+                Ok(WaterSite::Legacy { road })
+            }),
+    )
 }
 
 /// Current physical site status for an installed provider, irrespective of staffing or power.
@@ -787,43 +823,11 @@ impl ShoreIndex {
             return Ok(Err(WaterSiteError::WetFootprint));
         }
 
-        let sides = obb.segments();
-        let mut best = None;
+        let mut nearest = NearestShore::new(request, reach);
         self.visit_edges(terrain, bbox.expand(reach), remaining, |edge| {
-            if !request.role.accepts(edge.contact.kind) {
-                return;
-            }
-            let (distance2, closest) = footprint_distance(edge.segment, &sides);
-            if distance2 > reach.powi(2) {
-                return;
-            }
-            let key = (
-                OrderedFloat(distance2),
-                edge.contact.body,
-                OrderedFloat(edge.segment.src.x),
-                OrderedFloat(edge.segment.src.y),
-                edge.segment.src.x == edge.segment.dst.x,
-            );
-            if best.is_none_or(|(previous, _)| key < previous) {
-                best = Some((
-                    key,
-                    ShoreContact {
-                        point: closest,
-                        ..edge.contact
-                    },
-                ));
-            }
+            nearest.consider(edge)
         })?;
-        Ok(best.map_or_else(
-            || Err(WaterSiteError::NoEligibleShore(request.role)),
-            |((distance2, ..), contact)| {
-                Ok(WaterSite::Shore {
-                    contact,
-                    distance_m: distance2.0.sqrt(),
-                    road,
-                })
-            },
-        ))
+        Ok(nearest.site(road))
     }
 
     fn visit_edges(
@@ -881,30 +885,99 @@ fn build_shore_chunk(
                 spend_water_work(remaining, 8)?;
                 let tile = WaterTileCoord::from_local(chunk, index);
                 let water = terrain.occupant(tile).expect("wet tile in shore index");
-                let dry = tile.neighbor(direction);
-                let lower = tile.corner().max(dry.corner());
-                let upper = lower
-                    + if dx != 0 {
-                        vec2(0.0, CELL_SIZE)
-                    } else {
-                        vec2(CELL_SIZE, 0.0)
-                    };
-                edges.push(ShoreEdge {
-                    segment: Segment::new(lower, upper),
-                    contact: ShoreContact {
-                        body: water.body,
-                        kind: water.kind,
-                        surface_z: f32::from(water.level_dm) / 10.0,
-                        point: (lower + upper) * 0.5,
-                        dry_tile: dry,
-                        wet_tile: tile,
-                        reach_m: water.reach,
-                    },
-                });
+                edges.push(shore_edge(tile, direction, water));
             }
         }
     }
     Ok(edges.into_boxed_slice())
+}
+
+type ShoreRank = (
+    OrderedFloat<f32>,
+    WaterBodyId,
+    OrderedFloat<f32>,
+    OrderedFloat<f32>,
+    bool,
+);
+
+struct NearestShore {
+    role: WaterServiceRole,
+    sides: [Segment; 4],
+    reach_squared: f32,
+    best: Option<(ShoreRank, ShoreContact)>,
+}
+
+impl NearestShore {
+    fn new(request: WaterSiteRequest, reach: f32) -> Self {
+        Self {
+            role: request.role,
+            sides: request.footprint.segments(),
+            reach_squared: reach.powi(2),
+            best: None,
+        }
+    }
+
+    fn consider(&mut self, edge: &ShoreEdge) {
+        if !self.role.accepts(edge.contact.kind) {
+            return;
+        }
+        let (distance2, closest) = footprint_distance(edge.segment, &self.sides);
+        if distance2 > self.reach_squared {
+            return;
+        }
+        let key = (
+            OrderedFloat(distance2),
+            edge.contact.body,
+            OrderedFloat(edge.segment.src.x),
+            OrderedFloat(edge.segment.src.y),
+            edge.segment.src.x == edge.segment.dst.x,
+        );
+        if self.best.is_none_or(|(previous, _)| key < previous) {
+            self.best = Some((
+                key,
+                ShoreContact {
+                    point: closest,
+                    ..edge.contact
+                },
+            ));
+        }
+    }
+
+    fn site(&self, road: RoadID) -> SiteResult {
+        self.best.map_or_else(
+            || Err(WaterSiteError::NoEligibleShore(self.role)),
+            |((distance2, ..), contact)| {
+                Ok(WaterSite::Shore {
+                    contact,
+                    distance_m: distance2.0.sqrt(),
+                    road,
+                })
+            },
+        )
+    }
+}
+
+fn shore_edge(tile: WaterTileCoord, direction: usize, water: Occupant) -> ShoreEdge {
+    let dry = tile.neighbor(direction);
+    let lower = tile.corner().max(dry.corner());
+    let upper = lower
+        + if DIRECTIONS[direction].0 != 0 {
+            vec2(0.0, CELL_SIZE)
+        } else {
+            vec2(CELL_SIZE, 0.0)
+        };
+    ShoreEdge {
+        segment: Segment::new(lower, upper),
+        contact: ShoreContact {
+            body: water.body,
+            kind: water.kind,
+            surface_z: f32::from(water.level_dm) / 10.0,
+            point: (lower + upper) * 0.5,
+            dry_tile: dry,
+            wet_tile: tile,
+            reach_m: water.reach,
+        },
+    }
 }
 
 fn footprint_distance(edge: Segment, sides: &[Segment; 4]) -> (f32, Vec2) {
@@ -1584,4 +1657,196 @@ mod tests {
         assert_eq!(test.g.read::<CommandOutcomes>().accepted, [1]);
         assert_eq!(test.g.map().buildings().len(), 1);
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SitingRevision {
+    world: u64,
+    graph: u64,
+    topology: (u64, u64),
+    water: u64,
+    providers: u64,
+}
+
+impl SitingRevision {
+    fn new(map: &Map, index: &ProviderIndex) -> Self {
+        Self {
+            world: map.identity(),
+            graph: map.electricity.generation(),
+            topology: map.directed_route_revision(),
+            water: map.environment().water_revision(),
+            providers: index.revision,
+        }
+    }
+}
+
+/// A completed display sample is bound to the exact candidate and physical source.
+#[derive(Clone, Copy, Debug)]
+pub struct WaterSitingProof {
+    request: WaterSiteRequest,
+    revision: SitingRevision,
+    result: SiteResult,
+}
+
+impl WaterSitingProof {
+    pub fn result(self) -> Result<WaterSite, WaterSiteError> {
+        self.result
+    }
+
+    pub fn matches(self, map: &Map, request: WaterSiteRequest) -> bool {
+        let index = map.water_services.providers.lock().unwrap();
+        request == self.request && self.revision == SitingRevision::new(map, &index)
+    }
+
+    pub(crate) fn for_placement(
+        self,
+        map: &Map,
+        kind: BuildingKind,
+        footprint: OBB,
+        connected_road: Option<RoadID>,
+    ) -> Option<SiteResult> {
+        let request = WaterSiteRequest::for_placement(kind, footprint, connected_road)?;
+        self.matches(map, request).then_some(self.result)
+    }
+}
+
+/// Resumes by raw wet/dry tile. It uses the same canonical edge ordering as
+/// the authoritative shore index, with a work schedule independent of cache warmth.
+pub struct WaterSitingCursor {
+    request: WaterSiteRequest,
+    revision: SitingRevision,
+    offset: usize,
+    dry_checked: bool,
+    tile: Option<(usize, Option<Occupant>)>,
+    nearest: NearestShore,
+}
+
+pub fn water_siting_page(
+    map: &Map,
+    request: WaterSiteRequest,
+    cursor: &mut Option<WaterSitingCursor>,
+    meter: &mut crate::info_views::WorkMeter,
+) -> std::task::Poll<WaterSitingProof> {
+    use crate::info_views::WorkKind;
+    use std::task::Poll;
+
+    let env = map.environment();
+    let index = map.water_services.providers.lock().unwrap();
+    let revision = SitingRevision::new(map, &index);
+    let proof = |result| {
+        Poll::Ready(WaterSitingProof {
+            request,
+            revision,
+            result,
+        })
+    };
+    let Some(road) = request.connected_road.filter(|&id| {
+        map.roads()
+            .get(id)
+            .is_some_and(|road| !road.is_walking_path())
+    }) else {
+        *cursor = None;
+        return proof(Err(WaterSiteError::MissingRoad));
+    };
+    if !env.strict_water_siting() {
+        *cursor = None;
+        return proof(Ok(WaterSite::Legacy { road }));
+    }
+    let obb = request.footprint;
+    if obb.corners.iter().any(|point| !point.is_finite())
+        || obb
+            .axis()
+            .iter()
+            .any(|axis| !axis.mag2().is_finite() || axis.mag2() == 0.0)
+    {
+        *cursor = None;
+        return proof(Err(WaterSiteError::InvalidFootprint));
+    }
+    let reach = request
+        .max_water_distance_m
+        .min(MAX_WATER_SERVICE_DISTANCE_M);
+    if !request.max_water_distance_m.is_finite() || reach <= 0.0 {
+        *cursor = None;
+        return proof(Err(WaterSiteError::NoEligibleShore(request.role)));
+    }
+    let state = match &mut *cursor {
+        Some(state) if state.request == request && state.revision == revision => state,
+        slot => slot.insert(WaterSitingCursor {
+            request,
+            revision,
+            offset: 0,
+            dry_checked: false,
+            tile: None,
+            nearest: NearestShore::new(request, reach),
+        }),
+    };
+    let terrain = WaterTerrain::new(env, None);
+    let footprint = Polygon::from(obb.corners.as_slice());
+    let bbox = obb.bbox();
+    let search = bbox.expand(reach);
+    let area = if state.dry_checked {
+        search.expand(CELL_SIZE)
+    } else {
+        bbox
+    };
+    let (x0, x1) = span_axis(f64::from(area.ll.x), f64::from(area.ur.x), terrain.bounds.w);
+    let (y0, y1) = span_axis(f64::from(area.ll.y), f64::from(area.ur.y), terrain.bounds.h);
+    let width = (x1 - x0).max(0) as usize;
+    let count = width * (y1 - y0).max(0) as usize;
+    while state.offset < count {
+        let tile = WaterTileCoord(
+            x0 + (state.offset % width) as i16,
+            y0 + (state.offset / width) as i16,
+        );
+        if state.tile.is_none() {
+            if !meter.spend(WorkKind::RawCell, 1) {
+                return Poll::Pending;
+            }
+            let water = terrain.occupant(tile);
+            if !state.dry_checked {
+                state.offset += 1;
+                if water.is_some() && super::polygon_overlaps_water_tile(&footprint, tile) {
+                    *cursor = None;
+                    return proof(Err(WaterSiteError::WetFootprint));
+                }
+                continue;
+            }
+            state.tile = Some((0, water));
+        }
+        let (direction, water) = state.tile.as_mut().unwrap();
+        while *direction < DIRECTIONS.len() {
+            if !meter.spend(WorkKind::RawCell, 1) {
+                return Poll::Pending;
+            }
+            let edge_index = *direction;
+            *direction += 1;
+            let Some(water) = *water else { continue };
+            let neighbor = tile.neighbor(edge_index);
+            if terrain.bounds.contains(neighbor) && terrain.occupant(neighbor).is_none() {
+                let edge = shore_edge(tile, edge_index, water);
+                let bbox = edge.segment.bbox();
+                if search.ll.x <= bbox.ur.x
+                    && bbox.ll.x <= search.ur.x
+                    && search.ll.y <= bbox.ur.y
+                    && bbox.ll.y <= search.ur.y
+                {
+                    state.nearest.consider(&edge);
+                }
+            }
+        }
+        state.tile = None;
+        state.offset += 1;
+    }
+    if !state.dry_checked {
+        state.dry_checked = true;
+        state.offset = 0;
+        return Poll::Pending;
+    }
+    let site = state.nearest.site(road);
+    *cursor = None;
+    proof(
+        index
+            .summary
+            .check_order(site, request.role, request.building, request.purpose),
+    )
 }

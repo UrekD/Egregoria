@@ -4,14 +4,19 @@ use crate::inputmap::{InputAction, InputMap};
 use crate::rendering::immediate::{ImmediateDraw, ImmediateSound};
 use crate::uiworld::UiWorld;
 use engine::AudioKind;
-use geom::{Degrees, Intersect, OBB};
+use geom::{Degrees, Intersect, Vec3, OBB};
 use prototypes::{GoodsCompanyID, RenderAsset, Size2D};
 use simulation::economy::progression::{can_build, BuildCapability};
-use simulation::map::special_placement::{snap_special_building, PlacementError};
-use simulation::map::{ProjectFilter, RoadID};
+use simulation::info_views::fields::RegionalMode;
+use simulation::info_views::WorldToken;
+use simulation::map::special_placement::{snap_special_building_preview, PlacementError};
+use simulation::map::{
+    BuildingKind, Map, ProjectFilter, RoadID, WaterSiteRequest, WaterSitingCursor, WaterSitingProof,
+};
 use simulation::world_command::{CommandOutcomes, Rejection, WorldCommand};
 use simulation::Simulation;
 use std::borrow::Cow;
+use std::task::Poll;
 
 const MP_PLACEMENT_TIMEOUT_FRAMES: u64 = 300;
 const REJECTION_TOOLTIP_FRAMES: u64 = 180;
@@ -38,6 +43,51 @@ pub struct SpecialBuildingResource {
     frame: u64,
     /// Reason the last submitted placement was rejected, and the frame it arrived on.
     rejection: Option<(Cow<'static, str>, u64)>,
+    siting: PlacementSiting,
+}
+
+#[derive(Default)]
+struct PlacementSiting {
+    aim: Option<(WorldToken, Vec3, GoodsCompanyID)>,
+    cursor: Option<WaterSitingCursor>,
+    checked: Vec<(WaterSiteRequest, WaterSitingProof)>,
+}
+
+impl PlacementSiting {
+    fn check(
+        &mut self,
+        sim: &Simulation,
+        map: &Map,
+        pointer: Vec3,
+        company: GoodsCompanyID,
+        request: WaterSiteRequest,
+    ) -> Poll<WaterSitingProof> {
+        let aim = Some((sim.info_world_token(), pointer, company));
+        if self.aim != aim {
+            *self = Self {
+                aim,
+                ..Self::default()
+            };
+        }
+        self.checked
+            .retain(|&(candidate, proof)| proof.matches(map, candidate));
+        if let Some((_, proof)) = self
+            .checked
+            .iter()
+            .find(|(candidate, _)| *candidate == request)
+        {
+            return Poll::Ready(*proof);
+        }
+        let result = crate::gui::overlays::fields::with_render_meter(|meter| {
+            sim.placement_siting_page(request, &mut self.cursor, meter)
+        });
+        if let Some(Poll::Ready(proof)) = result {
+            self.checked.push((request, proof));
+            Poll::Ready(proof)
+        } else {
+            Poll::Pending
+        }
+    }
 }
 
 pub(crate) fn reject_local_batch(
@@ -76,6 +126,7 @@ fn specialbuilding_input(sim: &Simulation, uiworld: &UiWorld, is_local: impl FnO
         state.opt = None;
         state.last_obb = None;
         state.rejection = None;
+        state.siting = PlacementSiting::default();
         *preview = PlacementPreview::default();
         return;
     }
@@ -168,6 +219,7 @@ fn specialbuilding_input(sim: &Simulation, uiworld: &UiWorld, is_local: impl FnO
         state.rotation.normalize();
     }
 
+    let state = &mut *state;
     let SpecialBuildKind {
         company,
         size,
@@ -213,17 +265,58 @@ fn specialbuilding_input(sim: &Simulation, uiworld: &UiWorld, is_local: impl FnO
     }
 
     let (obb, height, cmds, road, using_fallback) = if road_snap {
+        let gated = sim.regional_mode_enabled(RegionalMode::Placement);
         let build_commands = |args: &simulation::map::special_placement::SpecialBuildArgs| {
             let cmds = make(&SpecialBuildArgs {
                 obb: args.obb,
                 connected_road: Some(args.connected_road),
             });
             for cmd in &cmds {
-                cmd.validate_and_price(sim)?;
+                let proof = if let WorldCommand::MapBuildSpecialBuilding {
+                    pos,
+                    kind: BuildingKind::GoodsCompany(id),
+                    connected_road,
+                    ..
+                } = cmd
+                {
+                    if gated {
+                        if let Some(request) = WaterSiteRequest::for_placement(
+                            BuildingKind::GoodsCompany(*id),
+                            *pos,
+                            *connected_road,
+                        ) {
+                            match state.siting.check(sim, &map, mpos, *id, request) {
+                                Poll::Pending => return Poll::Pending,
+                                Poll::Ready(proof) => Some(proof),
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Err(reason) = match proof {
+                    Some(proof) => cmd
+                        .preview_with_water_siting(sim, proof)
+                        .map(|preview| preview.cost),
+                    None => cmd.validate_and_price(sim),
+                } {
+                    return Poll::Ready(Err(reason));
+                }
             }
-            Ok(cmds)
+            Poll::Ready(Ok(cmds))
         };
-        match snap_special_building(&map, mpos, size, build_commands) {
+        let result = match snap_special_building_preview(&map, mpos, size, build_commands) {
+            Poll::Ready(result) => result,
+            Poll::Pending => {
+                *uiworld.write::<ErrorTooltip>() = ErrorTooltip::new("Checking utility site");
+                return;
+            }
+        };
+        match result {
             Ok((snap, cmds)) => (
                 snap.obb,
                 snap.height,

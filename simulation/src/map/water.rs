@@ -1871,6 +1871,16 @@ impl Environment {
             .map(|(&id, body)| (id, body.kind(), body.level_dm))
     }
 
+    pub fn freshwater_body_after(&self, after: Option<WaterBodyId>) -> Option<WaterBodyId> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let lower = after.map_or(Unbounded, Excluded);
+        self.water
+            .bodies
+            .range((lower, Unbounded))
+            .next()
+            .map(|(&id, _)| id)
+    }
+
     pub fn river_centerline(&self, id: WaterBodyId) -> Option<&[Vec2]> {
         match &self.water.bodies.get(&id)?.shape {
             BodyShape::River { stroke, .. } => Some(stroke.points()),
@@ -2267,6 +2277,22 @@ impl Environment {
 
     pub fn water_body_kind(&self, xy: Vec2) -> Option<WaterKind> {
         Some(self.water_at(xy)?.kind)
+    }
+
+    pub fn has_wet_chunk(&self, chunk: TerrainChunkID) -> bool {
+        let bounds = TileBounds::new(&self.heightmap);
+        bounds.contains_chunk(chunk)
+            && (self
+                .water
+                .fresh_masks
+                .0
+                .get(&chunk)
+                .is_some_and(|mask| !mask.is_empty())
+                || self
+                    .water
+                    .sea
+                    .get(bounds.index(chunk))
+                    .is_some_and(|mask| !mask.is_empty()))
     }
 
     pub fn water_tiles(&self, chunk: TerrainChunkID) -> impl Iterator<Item = WaterTile> + '_ {

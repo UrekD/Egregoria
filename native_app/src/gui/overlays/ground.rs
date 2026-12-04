@@ -15,14 +15,14 @@ use simulation::map_dynamic::{
 use simulation::souls::happiness::Happiness;
 use simulation::Simulation;
 
-use super::{current_overlay, legend, placement_overlay, OverlayMode};
+use super::{current_overlay, fields, legend, placement_overlay, view, OverlayMode};
 use crate::gui::{PlacementPreview, Tool};
 use crate::rendering::MapRenderer;
 use crate::uiworld::UiWorld;
 
-const PITCH: f32 = EnvGrid::CELL_SIZE;
+pub(super) const PITCH: f32 = EnvGrid::CELL_SIZE;
 const FIELD_INTERVAL: Duration = Duration::from_millis(500);
-const SCORE_RADIUS: f32 = 128.0;
+pub(super) const SCORE_RADIUS: f32 = 128.0;
 
 #[derive(Default)]
 struct GroundCache {
@@ -34,13 +34,17 @@ struct GroundCache {
     revision: u64,
     empty: bool,
     placement_network: Option<UtilityNetworkReadout>,
+    regional: Option<fields::RegionalRaster>,
+    regional_key: Option<fields::RasterKey>,
+    regional_loading: bool,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(PartialEq)]
 struct FieldKey {
     topology: u64,
     data: u64,
     focus: Option<ElectricityNetworkID>,
+    regional: Option<fields::RasterKey>,
 }
 
 thread_local! {
@@ -56,6 +60,8 @@ pub(crate) fn invalidate_ground_epoch() -> bool {
     CACHE.with_borrow_mut(|cache| {
         cache.key = None;
         cache.last_upload = None;
+        cache.regional = None;
+        cache.regional_key = None;
         cache.mode.scale().is_some()
     })
 }
@@ -67,6 +73,10 @@ pub(super) fn world_cache_is_clear() -> bool {
 
 pub(super) fn is_empty(mode: OverlayMode) -> bool {
     CACHE.with_borrow(|cache| cache.mode == mode && cache.empty)
+}
+
+pub(super) fn regional_loading(mode: OverlayMode) -> bool {
+    CACHE.with_borrow(|cache| cache.mode == mode && cache.regional_loading)
 }
 
 pub(super) fn placement_network() -> Option<UtilityNetworkReadout> {
@@ -104,7 +114,11 @@ pub(crate) fn prepare_ground(uiw: &UiWorld, sim: &Simulation, world_generation: 
     let mode = current_overlay(*uiw.read::<OverlayMode>(), uiw);
     let mut prep = GroundPrep {
         water: (mode == OverlayMode::WaterBodies)
-            .then(|| super::water_bodies::prepare(&sim.map(), world_generation))
+            .then(|| {
+                let map = sim.map();
+                let bounds = view::bounds(&uiw.camera().camera, &map);
+                super::water_bodies::prepare_for_display(sim, world_generation, bounds)
+            })
             .flatten(),
         ..GroundPrep::default()
     };
@@ -141,6 +155,59 @@ pub(crate) fn prepare_ground(uiw: &UiWorld, sim: &Simulation, world_generation: 
         };
 
         let map = sim.map();
+        if let Some(source) = fields::ground_revision(sim, mode) {
+            let camera = uiw.camera().camera;
+            let Some(bounds) = view::bounds(&camera, &map) else {
+                prep.clear = true;
+                cache.key = None;
+                cache.regional = None;
+                return;
+            };
+            let region = fields::RasterKey::new(mode, source, bounds, &map, focus);
+            let key = FieldKey {
+                topology: source.graph,
+                data: source.data,
+                focus,
+                regional: Some(region),
+            };
+            cache.mode = mode;
+            if cache.key.as_ref() == Some(&key) {
+                return;
+            }
+
+            if cache.regional_key != Some(region) {
+                prep.clear = true;
+                cache.regional = None;
+                cache.regional_key = Some(region);
+                cache.key = None;
+            }
+            cache.regional_loading = true;
+            fields::with_render_meter(|meter| {
+                if cache.regional.is_none() {
+                    cache.regional = fields::RegionalRaster::start(region, meter);
+                }
+                if cache
+                    .regional
+                    .as_mut()
+                    .is_some_and(|job| job.advance(sim, &map, meter))
+                    && meter.spend(simulation::info_views::WorkKind::Upload, 1)
+                {
+                    let (atlas, pending) = cache.regional.take().unwrap().finish();
+                    cache.regional_loading = pending;
+                    if atlas.len() == 0 {
+                        cache.key = Some(key);
+                        prep.clear = true;
+                    } else {
+                        cache.revision = cache.revision.wrapping_add(1);
+                        prep.upload = Some((atlas, key, cache.revision, true));
+                    }
+                }
+            });
+            return;
+        }
+        cache.regional_loading = false;
+        cache.regional = None;
+        cache.regional_key = None;
         let changes = cache.changes.get_or_insert_with(|| {
             map.subscribe(UpdateType::Building | UpdateType::Road | UpdateType::Terrain)
         });
@@ -154,6 +221,7 @@ pub(crate) fn prepare_ground(uiw: &UiWorld, sim: &Simulation, world_generation: 
             topology: UtilityFlow::topology_revision(&map),
             data: mode.data_version(sim, &map),
             focus,
+            regional: None,
         };
         if !mode_changed
             && (cache.key.as_ref() == Some(&key)
@@ -258,24 +326,25 @@ pub(super) fn preview_disc(preview: &PlacementPreview) -> Option<GroundOverlayDi
     })
 }
 
-struct Atlas {
-    layout: AtlasLayout,
-    rgba: Vec<u8>,
+pub(super) struct Atlas {
+    pub(super) layout: AtlasLayout,
+    pub(super) rgba: Vec<u8>,
 }
 
-struct AtlasLayout {
-    origin: Vec2,
-    extent: Vec2,
-    size: [u32; 2],
+pub(super) struct AtlasLayout {
+    pub(super) origin: Vec2,
+    pub(super) extent: Vec2,
+    pub(super) size: [u32; 2],
+    pub(super) pitch: f32,
 }
 
 impl AtlasLayout {
-    fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         self.size[0] as usize * self.size[1] as usize
     }
 
-    fn center(&self, x: i32, y: i32) -> Vec2 {
-        self.origin + vec2(x as f32 + 0.5, y as f32 + 0.5) * PITCH
+    pub(super) fn center(&self, x: i32, y: i32) -> Vec2 {
+        self.origin + vec2(x as f32 + 0.5, y as f32 + 0.5) * self.pitch
     }
 
     fn visit(&self, min: Vec2, max: Vec2, mut sample: impl FnMut(usize, Vec2)) {
@@ -305,6 +374,7 @@ impl Atlas {
             origin,
             extent,
             size,
+            pitch: PITCH,
         };
         let rgba = vec![0; layout.len() * 4];
         Self { layout, rgba }
@@ -370,11 +440,11 @@ impl Atlas {
     }
 }
 
-fn alpha_byte(alpha: f32) -> u8 {
+pub(super) fn alpha_byte(alpha: f32) -> u8 {
     (255.0 * alpha.clamp(0.0, 1.0)).round() as u8
 }
 
-fn encode(out: &mut [u8], [r, g, b, opacity]: [f32; 4], weight: f32) {
+pub(super) fn encode(out: &mut [u8], [r, g, b, opacity]: [f32; 4], weight: f32) {
     let alpha = (opacity * weight).clamp(0.0, 1.0);
     out.copy_from_slice(&[
         alpha_byte(r * alpha),

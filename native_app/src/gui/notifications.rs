@@ -636,27 +636,36 @@ impl NotificationSampler {
     fn sample_networks(&mut self, sim: &Simulation, now: SampleTime) {
         use NotificationKind::*;
 
-        let map = sim.map();
-        let power = sim.read::<ElectricityFlow>();
-        let mut utilities = SiteUtilityReader::new(sim);
-        let mut blackout = NetworkAlert::default();
-        let mut water = NetworkAlert::default();
-        let mut sewage = NetworkAlert::default();
-        for network in map.electricity.networks() {
-            let in_blackout = power.blackout(network.id);
-            for &id in &network.buildings {
-                if map.get(id).is_none_or(|building| building.is_orphaned()) {
-                    continue;
-                }
-                if in_blackout {
-                    blackout.add_affected(id);
-                }
-                if let Some(status) = utilities.status(id) {
-                    water.record_status(id, status.water);
-                    sewage.record_status(id, status.sewage);
+        let [blackout, water, sewage] = if let Some(summary) = sim.utility_alert_summary() {
+            [summary.power, summary.water, summary.sewage].map(|alert| NetworkAlert {
+                first: alert.first,
+                count: alert.count as usize,
+                awaiting_refresh: alert.pending,
+            })
+        } else {
+            let map = sim.map();
+            let power = sim.read::<ElectricityFlow>();
+            let mut utilities = SiteUtilityReader::new(sim);
+            let mut blackout = NetworkAlert::default();
+            let mut water = NetworkAlert::default();
+            let mut sewage = NetworkAlert::default();
+            for network in map.electricity.networks() {
+                let in_blackout = power.blackout(network.id);
+                for &id in &network.buildings {
+                    if map.get(id).is_none_or(|building| building.is_orphaned()) {
+                        continue;
+                    }
+                    if in_blackout {
+                        blackout.add_affected(id);
+                    }
+                    if let Some(status) = utilities.status(id) {
+                        water.record_status(id, status.water);
+                        sewage.record_status(id, status.sewage);
+                    }
                 }
             }
-        }
+            [blackout, water, sewage]
+        };
         for (kind, alert, issue) in [
             (Blackout, blackout, "power"),
             (NoWater, water, "water"),

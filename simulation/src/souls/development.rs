@@ -14,7 +14,7 @@ use crate::map::{
     PreparedGrowableAppearance,
 };
 use crate::map_dynamic::{
-    active_business, connected_site_network, projected_site_load, ActiveBusiness,
+    active_business, connected_site_network, effective_load, projected_site_load, ActiveBusiness,
     ActiveRetailIndex, BuildingInfos, CoverageGrid, EnvGrid, NetworkLoad, NetworkReservations,
     SiteLoad, UtilityAdmission, UtilityFlow,
 };
@@ -96,7 +96,18 @@ pub(crate) fn requirements_with_retail(
     let mut admission_blocker = None;
     if let Some(level) = next_level {
         let business = active_business(building, &infos, sim.world());
-        let services = network_services(sim, &map, building, &mut BTreeMap::new());
+        let display = sim.regional_mode_enabled(crate::info_views::fields::RegionalMode::Utilities);
+        let services = if display {
+            connected_site_network(&map, building)
+                .and_then(|id| sim.regional_network_load(&map, id))
+                .map_or_else(Services::default, |(load, sampled)| Services {
+                    power: load.has_power(),
+                    water: sampled && load.pipes.has_water(),
+                    sewage: sampled && load.pipes.has_site_sewage(),
+                })
+        } else {
+            network_services(sim, &map, building, &mut BTreeMap::new())
+        };
         requirements = context.requirements(
             building,
             business,
@@ -109,9 +120,19 @@ pub(crate) fn requirements_with_retail(
         );
         if requirements.iter().all(|requirement| requirement.met) {
             if let Some(upgrade) = prepare_upgrade(&context, building, business, level) {
-                admission_blocker = NetworkReservations::new(&map)
-                    .try_reserve(sim, id, upgrade.load)
-                    .err();
+                admission_blocker = if display {
+                    connected_site_network(&map, building)
+                        .and_then(|network| sim.regional_network_load(&map, network))
+                        .and_then(|(mut load, _)| {
+                            let current =
+                                effective_load(building, residences.by_building.get(&id), business);
+                            load.reserve(current, upgrade.load).err()
+                        })
+                } else {
+                    NetworkReservations::new(&map)
+                        .try_reserve(sim, id, upgrade.load)
+                        .err()
+                };
             } else {
                 requirements.push(Requirement::available("Compatible shell", false));
             }

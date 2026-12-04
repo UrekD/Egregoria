@@ -241,6 +241,7 @@ pub(crate) fn relocate_garage(
 }
 
 pub(crate) fn reanchor_moved_site(sim: &mut Simulation, id: BuildingID) {
+    crate::info_views::fields::regional_address_changed(&sim.resources, id);
     use crate::map_dynamic::Destination;
 
     let (door, center) = {
@@ -314,7 +315,7 @@ fn remove_building(
     cause: Option<super::demolition::SiteRemnantCause>,
 ) -> Vec<HumanID> {
     let id = building.id;
-    cancel_removed(sim, CargoRemoval::Building(id));
+    crate::info_views::fields::regional_site_removed(sim, id);
     let departing = if building.has_residential_use() {
         let (world, resources) = sim.world_res();
         let infos = resources.read::<BuildingInfos>();
@@ -553,7 +554,7 @@ pub(crate) fn company_dropped(sim: &mut Simulation, id: CompanyID, company: Comp
         mark_business_closed(sim, id, building);
     }
     sim.write::<ParkingManagement>().release_bays(building);
-    cancel_removed(sim, CargoRemoval::Soul(SoulID::GoodsCompany(id)));
+    crate::info_views::fields::regional_owner_removed(sim, building, SoulID::GoodsCompany(id));
     sim.write::<CargoBook>().forget_company(id);
     sim.write::<FreightTrace>().depots.remove(&id);
     write_off_physical_stock(sim, SoulID::GoodsCompany(id), company.comp.proto);
@@ -656,7 +657,11 @@ pub(crate) fn freight_station_dropped(
 ) {
     sim.write::<ParkingManagement>()
         .release_bays(station.f.building);
-    cancel_removed(sim, CargoRemoval::Soul(SoulID::FreightStation(id)));
+    crate::info_views::fields::regional_owner_removed(
+        sim,
+        station.f.building,
+        SoulID::FreightStation(id),
+    );
     clear_soul_references(sim, SoulID::FreightStation(id));
     clear_building_references(sim, station.f.building, None);
     let (world, resources) = sim.world_res();

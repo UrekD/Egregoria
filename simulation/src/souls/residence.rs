@@ -550,7 +550,7 @@ pub(crate) fn requirements_with_stores(
         |stores| has_retail_access(stores, door),
     );
     let pipes = connected_site_network(&map, building)
-        .and_then(|network| SiteUtilityReader::new(sim).network_pipes(network))
+        .and_then(|network| SiteUtilityReader::for_display(sim).network_pipes(network))
         .unwrap_or_default();
     Progression {
         map: &map,

@@ -131,6 +131,10 @@ pub(super) fn render(mode: OverlayMode, label: &str, empty: bool, uiw: &UiWorld)
                 padxy(10.0, 6.0, || {
                     mincolumn(4.0, || {
                         textc(on_secondary_container(), label.to_owned());
+                        let loading = ground::regional_loading(mode);
+                        if loading {
+                            textc(on_secondary_container(), "Updating visible area");
+                        }
                         if mode.is_utility() {
                             utility_legend(mode, placement.and_then(|preview| preview.company));
                             return;
@@ -147,7 +151,7 @@ pub(super) fn render(mode: OverlayMode, label: &str, empty: bool, uiw: &UiWorld)
                         });
                         match mode {
                             OverlayMode::Coverage(_) => {
-                                legend_item(REACH_COLOR, "Served area");
+                                legend_item(REACH_COLOR, "Estimated reach");
                                 legend_item(MAX_REACH_COLOR, "Max reach (ring)");
                                 legend_item(COVERAGE_PROVIDER_COLOR, "Active provider");
                                 legend_item(INACTIVE_PROVIDER_COLOR, "Inactive provider");
@@ -156,12 +160,12 @@ pub(super) fn render(mode: OverlayMode, label: &str, empty: bool, uiw: &UiWorld)
                                     "Building colors show actual service",
                                 );
                             }
-                            OverlayMode::Pollution if empty => {
+                            OverlayMode::Pollution if empty && !loading => {
                                 textc(on_secondary_container(), "No pollution recorded");
                             }
                             OverlayMode::LandValue | OverlayMode::Happiness => {
                                 textc(on_secondary_container(), "Estimated between buildings");
-                                if empty {
+                                if empty && !loading {
                                     textc(on_secondary_container(), "No building scores yet");
                                 }
                             }
