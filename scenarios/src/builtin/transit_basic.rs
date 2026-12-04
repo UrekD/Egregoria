@@ -5,7 +5,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use geom::vec2;
 use prototypes::{Money, Tick, TICKS_PER_HOUR};
-use simulation::economy::{Budget, BudgetCategory, TransitStats, TripStats, TICKS_PER_BUDGET_DAY};
+use simulation::economy::{
+    Budget, BudgetCategory, DailyEconomyMetrics, TransitStats, TripPurpose, TripStats,
+    TICKS_PER_BUDGET_DAY,
+};
 use simulation::map::{BuildingID, LaneKind};
 use simulation::map_dynamic::transit::GIVE_UP_TICKS;
 use simulation::map_dynamic::{Destination, LineID, RoutingStep, Transit};
@@ -38,6 +41,7 @@ fn compare_branches(ctx: &mut ScenarioCtx) -> Result<Simulation, String> {
     (super::growth_basic::SCENARIO.0.run)(ctx)?;
     let start_tick = ctx.sim.get_tick();
     let start = elapsed_tick(&mut ctx.sim);
+    let start_day = start / TICKS_PER_BUDGET_DAY;
     let mut branches = fork(&ctx.sim, 2)?;
     ctx.sim = branches.pop().unwrap();
     let mut with_line = Commutes::new(&ctx.sim);
@@ -46,17 +50,17 @@ fn compare_branches(ctx: &mut ScenarioCtx) -> Result<Simulation, String> {
 
     let mut control = ScenarioCtx::new(SCENARIO.1);
     control.sim = branches.pop().unwrap();
-    let control_start = totals(&control.sim);
+    let control_start = totals(&control.sim, start_day);
     for now in start + 1..=start + TICKS_PER_BUDGET_DAY {
         control.run_ticks(1);
         without_line.observe(&control.sim, now, true);
     }
-    let control_totals = totals(&control.sim).since(control_start);
+    let control_totals = totals(&control.sim, start_day).since(control_start);
     let control_sample = control.sample("without_transit");
     ctx.samples.push(control_sample);
     without_line.finish(&mut control, start + TICKS_PER_BUDGET_DAY);
 
-    let transit_start = totals(&ctx.sim);
+    let transit_start = totals(&ctx.sim, start_day);
     let mut resume = None;
     let mut running_buses = 0;
     let mut bus_ticks = 0;
@@ -78,7 +82,9 @@ fn compare_branches(ctx: &mut ScenarioCtx) -> Result<Simulation, String> {
             resume = Some((day_tick, fork(&ctx.sim, 1)?.pop().unwrap()));
         }
     }
-    let transit = totals(&ctx.sim).since(transit_start);
+    let transit = totals(&ctx.sim, start_day).since(transit_start);
+    let transit_passengers = transit.passenger_trips()?;
+    let control_passengers = control_totals.passenger_trips()?;
     let (boards, max_wait) = {
         let stats = ctx.sim.read::<TransitStats>();
         (
@@ -100,13 +106,24 @@ fn compare_branches(ctx: &mut ScenarioCtx) -> Result<Simulation, String> {
     let wait_attempts = boards + transit.give_ups;
     let expected_upkeep = -i128::from(settled_bus_ticks) * i128::from(Money::new_bucks(25).inner())
         / i128::from(TICKS_PER_BUDGET_DAY);
+    let mode_share = format!(
+        "passenger car share={:.2}%/{:.2}% ({}/{} vs {}/{}) freight drives={}/{}",
+        transit_passengers.car_share() * 100.0,
+        control_passengers.car_share() * 100.0,
+        transit_passengers.car,
+        transit_passengers.total,
+        control_passengers.car,
+        control_passengers.total,
+        transit.freight,
+        control_totals.freight,
+    );
     let summary = format!(
-        "bus trips={} car trips={}/{} carless commute={commute_b:.1}/{commute_a:.1} ticks (matched={matched}, matched means={matched_b:.1}/{matched_a:.1}, missing={missing_b}/{missing_a}, pending={pending_b}/{pending_a}, expired={expired_b}/{expired_a}) boardings={boards} max wait={max_wait} give-ups={}/{wait_attempts} upkeep={}/{} (inner units)",
+        "bus trips={} car trips={}/{} {mode_share} carless commute={commute_b:.1}/{commute_a:.1} ticks (matched={matched}, matched means={matched_b:.1}/{matched_a:.1}, missing={missing_b}/{missing_a}, pending={pending_b}/{pending_a}, expired={expired_b}/{expired_a}) boardings={boards} max wait={max_wait} give-ups={}/{wait_attempts} upkeep={}/{} (inner units)",
         transit.bus, transit.car, control_totals.car, transit.give_ups, transit.upkeep, expected_upkeep,
     );
     if running_buses != usize::from(FLEET_SIZE)
         || transit.bus < 50
-        || transit.car >= control_totals.car
+        || !transit_passengers.reduces_car_share(control_passengers)
         || commute_b > commute_a * MAX_ALL_ATTEMPT_COMMUTE_RATIO
         || matched_b >= matched_a
         || boards == 0
@@ -141,6 +158,11 @@ fn compare_branches(ctx: &mut ScenarioCtx) -> Result<Simulation, String> {
         (
             "car_trips_without_transit".into(),
             control_totals.car as f64,
+        ),
+        ("passenger_car_share".into(), transit_passengers.car_share()),
+        (
+            "passenger_car_share_without_transit".into(),
+            control_passengers.car_share(),
         ),
         ("matched_carless_commutes".into(), matched as f64),
         ("mean_matched_carless_commute_ticks".into(), matched_b),
@@ -312,15 +334,32 @@ fn fork(sim: &Simulation, count: usize) -> Result<Vec<Simulation>, String> {
 struct Totals {
     car: u64,
     bus: u64,
+    walk: u64,
+    freight: u64,
     give_ups: u64,
     upkeep: i128,
 }
 
-fn totals(sim: &Simulation) -> Totals {
+fn totals(sim: &Simulation, start_day: u64) -> Totals {
     let stats = sim.read::<TripStats>();
+    let freight = sim
+        .read::<DailyEconomyMetrics>()
+        .days
+        .range(start_day..)
+        .flat_map(|(_, day)| &day.trips_by_purpose)
+        .filter(|(purpose, _)| {
+            matches!(
+                purpose,
+                TripPurpose::FreightOutbound | TripPurpose::FreightReturn
+            )
+        })
+        .map(|(_, trips)| trips.completed)
+        .sum();
     Totals {
         car: stats.car.completed,
         bus: stats.transit.completed,
+        walk: stats.walk.completed,
+        freight,
         give_ups: stats.give_ups,
         upkeep: sim.read::<Budget>().total(BudgetCategory::TransitUpkeep),
     }
@@ -331,9 +370,44 @@ impl Totals {
         Self {
             car: self.car - before.car,
             bus: self.bus - before.bus,
+            walk: self.walk - before.walk,
+            freight: self.freight - before.freight,
             give_ups: self.give_ups - before.give_ups,
             upkeep: self.upkeep - before.upkeep,
         }
+    }
+
+    fn passenger_trips(self) -> Result<PassengerTrips, String> {
+        // The router counts delivery trucks in the road mode as well.
+        let car = self.car.checked_sub(self.freight).ok_or_else(|| {
+            format!(
+                "{} freight drives exceed {} road trips",
+                self.freight, self.car
+            )
+        })?;
+        Ok(PassengerTrips {
+            car,
+            total: car + self.walk + self.bus,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PassengerTrips {
+    car: u64,
+    total: u64,
+}
+
+impl PassengerTrips {
+    fn car_share(self) -> f64 {
+        self.car as f64 / self.total as f64
+    }
+
+    fn reduces_car_share(self, control: Self) -> bool {
+        self.total > 0
+            && control.total > 0
+            && u128::from(self.car) * u128::from(control.total)
+                < u128::from(control.car) * u128::from(self.total)
     }
 }
 
@@ -498,6 +572,30 @@ impl Commutes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn p9b_fs_transit_mode_share_accounts_for_passenger_trip_volume() {
+        let trips = |car, bus, walk, freight| {
+            Totals {
+                car,
+                bus,
+                walk,
+                freight,
+                give_ups: 0,
+                upkeep: 0,
+            }
+            .passenger_trips()
+            .unwrap()
+        };
+        let with_line = trips(330, 100, 930, 57);
+        let control = trips(328, 0, 1017, 56);
+        assert_eq!((with_line.car, with_line.total), (273, 1303));
+        assert_eq!((control.car, control.total), (272, 1289));
+        assert!(with_line.reduces_car_share(control));
+        assert!(!control.reduces_car_share(with_line));
+        assert!(!with_line.reduces_car_share(with_line));
+        assert!(!trips(0, 0, 0, 0).reduces_car_share(control));
+    }
 
     #[test]
     fn p3c_commute_comparison_counts_missing_pending_and_expired_attempts() {
