@@ -14,16 +14,142 @@ pub(crate) fn tram_successors(map: &Map, lane: LaneID) -> impl Iterator<Item = L
         .into_iter()
         .filter_map(|lane| map.get(lane.dst))
         .flat_map(move |junction| {
-            junction.turns().filter_map(move |turn| {
-                (turn.kind == TurnKind::Tram
-                    && turn.id.src == lane
-                    && !turn.id.bidirectional
-                    && map
-                        .get(turn.id.dst)
-                        .is_some_and(|dst| dst.kind.is_tram() && dst.src == junction.id))
-                .then_some(turn.id.dst)
-            })
+            junction
+                .turns()
+                .filter_map(move |turn| is_tram_successor(map, lane, turn).then_some(turn.id.dst))
         })
+}
+
+fn is_tram_successor(map: &Map, source: LaneID, turn: &crate::map::Turn) -> bool {
+    turn.kind == TurnKind::Tram
+        && turn.id.src == source
+        && !turn.id.bidirectional
+        && map
+            .get(turn.id.dst)
+            .is_some_and(|lane| lane.kind.is_tram() && lane.src == turn.id.parent)
+}
+
+/// Adjacency retained across preview legs for one topology revision. Populate
+/// only the lanes a preview visits, and count each inspected turn once.
+#[derive(Default)]
+pub struct TramPreviewGraph {
+    edges: BTreeMap<LaneID, PreviewEdges>,
+}
+
+#[derive(Default)]
+struct PreviewEdges {
+    after: Option<crate::map::TurnID>,
+    next: Vec<LaneID>,
+    complete: bool,
+}
+
+impl TramPreviewGraph {
+    fn successors(&mut self, map: &Map, lane: LaneID, work: &mut usize) -> Option<&[LaneID]> {
+        let edges = self.edges.entry(lane).or_default();
+        let junction = map.get(lane).and_then(|lane| map.get(lane.dst));
+        while !edges.complete {
+            *work = work.checked_sub(1)?;
+            if let Some(turn) = junction.and_then(|junction| junction.next_turn(edges.after)) {
+                edges.after = Some(turn.id);
+                if is_tram_successor(map, lane, turn) {
+                    edges.next.push(turn.id.dst);
+                }
+            } else {
+                edges.complete = true;
+            }
+        }
+        Some(&edges.next)
+    }
+}
+
+/// The same directed lane costs and tie ordering as the live tram router.
+/// The result contains the lanes after `from`, with the first lane at the end
+/// so geometry can consume them one at a time.
+pub struct TramPreviewSearch {
+    to: LaneID,
+    remaining: usize,
+    queue: BinaryHeap<Reverse<(OrderedFloat<f32>, LaneID)>>,
+    visited: BTreeMap<LaneID, (OrderedFloat<f32>, Option<LaneID>)>,
+    expanding: Option<(LaneID, usize, f32, Option<LaneID>)>,
+    result: Vec<LaneID>,
+}
+
+impl TramPreviewSearch {
+    pub fn new(from: LaneID, to: LaneID) -> Self {
+        Self {
+            to,
+            remaining: MAX_TRAM_EXPANSIONS,
+            queue: BinaryHeap::new(),
+            visited: BTreeMap::new(),
+            expanding: Some((from, 0, 0.0, None)),
+            result: Vec::new(),
+        }
+    }
+
+    pub fn advance(
+        &mut self,
+        map: &Map,
+        graph: &mut TramPreviewGraph,
+        work: &mut usize,
+    ) -> Option<Result<Vec<LaneID>, TramRouteError>> {
+        while *work > 0 {
+            if let Some(&lane) = self.result.last() {
+                *work -= 1;
+                if let Some(parent) = self.visited[&lane].1 {
+                    self.result.push(parent);
+                    continue;
+                }
+                return Some(Ok(std::mem::take(&mut self.result)));
+            }
+            if let Some((lane, index, distance, parent)) = &mut self.expanding {
+                let edges = graph.successors(map, *lane, work)?;
+                if let Some(&next) = edges.get(*index) {
+                    if *work == 0 {
+                        return None;
+                    }
+                    if self.remaining == 0 {
+                        return Some(Err(TramRouteError::Budget));
+                    }
+                    *work -= 1;
+                    self.remaining -= 1;
+                    *index += 1;
+                    let next_lane = &map.lanes()[next];
+                    let score =
+                        OrderedFloat(*distance + next_lane.points.length() / next_lane.speed_limit);
+                    let entry = self
+                        .visited
+                        .entry(next)
+                        .or_insert((OrderedFloat(f32::INFINITY), None));
+                    if score < entry.0 {
+                        *entry = (score, *parent);
+                        self.queue.push(Reverse((score, next)));
+                    }
+                    continue;
+                }
+                self.expanding = None;
+            }
+            if *work == 0 {
+                return None;
+            }
+            let Some(Reverse((distance, lane))) = self.queue.pop() else {
+                return Some(Err(TramRouteError::NoRoute));
+            };
+            if self.remaining == 0 {
+                return Some(Err(TramRouteError::Budget));
+            }
+            *work -= 1;
+            self.remaining -= 1;
+            if distance != self.visited[&lane].0 {
+                continue;
+            }
+            if lane == self.to {
+                self.result.push(lane);
+            } else {
+                self.expanding = Some((lane, 0, distance.0, Some(lane)));
+            }
+        }
+        None
+    }
 }
 
 pub(crate) struct TramRoutes {

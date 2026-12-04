@@ -86,9 +86,7 @@ pub(crate) fn inspect_road(uiw: &UiWorld, sim: &Simulation, road: RoadID) -> boo
             VertScrollSize::Fixed(465.0).show(|| {
                 mincolumn(12.0, || {
                     details.render();
-                    if details.tram == 0 {
-                        crate::gui::traffic_repair::render_road(uiw, sim, &map, segment);
-                    }
+                    crate::gui::traffic_repair::render_road(uiw, sim, &map, segment);
                     if has_traffic {
                         let throughput = sim.read::<RoadThroughput>();
                         let (mut entries, duration) = throughput.current_window(road);

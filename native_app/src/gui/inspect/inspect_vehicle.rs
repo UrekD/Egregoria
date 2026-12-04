@@ -23,7 +23,6 @@ use simulation::transportation::{Location, VehicleKind, VehicleState};
 use simulation::{AnyEntity, HumanID, Simulation, TrainID, VehicleID};
 use slotmapd::Key;
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant};
 use yakui::widgets::Pad;
 
 #[derive(Default)]
@@ -132,7 +131,6 @@ impl VehicleRouteFrame {
 pub(crate) struct VehicleOperators {
     snapshot: Option<(u64, usize)>,
     by_vehicle: FastMap<VehicleID, VehicleOperator>,
-    tram_load: Option<(u64, VehicleID, Instant, Vec<HumanID>)>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -142,30 +140,6 @@ struct VehicleOperator {
 }
 
 impl VehicleOperators {
-    fn tram_passengers(&mut self, sim: &Simulation, id: VehicleID) -> Vec<HumanID> {
-        let city = sim.map().road_preview_revision().0;
-        if self
-            .tram_load
-            .as_ref()
-            .is_none_or(|(old_city, old_id, at, _)| {
-                *old_city != city || *old_id != id || at.elapsed() >= Duration::from_millis(250)
-            })
-        {
-            self.tram_load = Some((city, id, Instant::now(), road_passengers(sim, id)));
-        }
-        self.tram_load
-            .as_ref()
-            .unwrap()
-            .3
-            .iter()
-            .copied()
-            .filter(|&rider| {
-                sim.get(rider)
-                    .is_some_and(|human| human.location == Location::Transit(id))
-            })
-            .collect()
-    }
-
     fn get(&mut self, sim: &Simulation, id: VehicleID) -> VehicleOperator {
         let humans = &sim.world().humans;
         let snapshot = (sim.get_tick(), humans.len());
@@ -401,7 +375,7 @@ fn road_trip(
             if details {
                 let passengers = match mode {
                     ServiceMode::Bus => road_passengers(sim, id),
-                    ServiceMode::Tram => operators.tram_passengers(sim, id),
+                    ServiceMode::Tram => sim.world().humans.transit_riders(id).collect(),
                 };
                 let scale = sim.population_scale();
                 view.passengers = Some((
@@ -649,7 +623,7 @@ fn road_service_trip(
             ServiceMode::Bus => format!("Bus line {}", run.line.data().as_ffi() as u32),
             ServiceMode::Tram => transit.lines.get(run.line).map_or_else(
                 || "Tram line".into(),
-                |line| crate::gui::hud::toolbox::transit::tram_line_name(&transit, line),
+                |line| crate::gui::hud::toolbox::transit::tram_line_name(line),
             ),
         });
         view.operator = Some("Operator: City transit".into());
@@ -1340,4 +1314,40 @@ mod tests {
             .join("\n");
         (tooltip, inspector)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn tram_ui_passenger_index_follows_boarding_transfer_and_alighting() {
+    use simulation::map::{LanePatternBuilder, MapProject};
+    use simulation::souls::human::spawn_human;
+    use simulation::world_command::WorldCommand;
+    use slotmapd::KeyData;
+
+    scenarios::ensure_repo_root_cwd();
+    crate::init::init();
+    let mut sim = Simulation::new_authored_flat(1, 6042).unwrap();
+    sim.apply_commands([&WorldCommand::MapMakeConnection {
+        from: MapProject::ground(geom::vec3(100.0, 200.0, 0.0)),
+        to: MapProject::ground(geom::vec3(500.0, 200.0, 0.0)),
+        inter: None,
+        pat: LanePatternBuilder::new().build(),
+    }]);
+    let lot = sim.map().lots().keys().next().expect("street with a lot");
+    sim.apply_commands([&WorldCommand::MapBuildHouse(lot)]);
+    let house = sim.map().buildings().keys().next().expect("house");
+    let rider = spawn_human(&mut sim, house).expect("resident");
+    let vehicles = [1, 2].map(|index| VehicleID::from(KeyData::from_ffi((1 << 32) | index)));
+    let world = sim.world_mut_unchecked();
+    world.reconcile_derived("test fixture");
+    for (index, vehicle) in vehicles.into_iter().enumerate() {
+        world.edit_human(rider, |human| human.location = Location::Transit(vehicle));
+        assert_eq!(
+            world.humans.transit_riders(vehicle).collect::<Vec<_>>(),
+            [rider]
+        );
+        assert_eq!(world.humans.transit_riders(vehicles[1 - index]).count(), 0);
+    }
+    world.edit_human(rider, |human| human.location = Location::Outside);
+    assert_eq!(world.humans.transit_riders(vehicles[1]).count(), 0);
 }

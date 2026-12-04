@@ -961,8 +961,9 @@ mod tests {
     #[test]
     #[ignore = "requires a native build with EGREGORIA_DEV_TRAMS set"]
     fn tram_ui_running_sections_and_route_follow_the_installed_track() {
-        use crate::gui::road_options::{tram_leg_points, TramTrack};
-        use geom::{vec2, Spline};
+        use crate::gui::road_options::{TramLeg, TramTrack};
+        use crate::gui::selectable::{DisplayedVehicle, VehiclePicker};
+        use geom::{vec2, Camera, Ray3, Spline};
         use simulation::map::import::{ImportedCity, ImportedJunction, ImportedLink};
         use simulation::map::{LandMode, LaneKind, LightPolicy};
         use simulation::map_dynamic::transit::{preview_tram_stop, LineMode, RailTransit, TramTransit};
@@ -1074,8 +1075,14 @@ mod tests {
         {
             let transit = sim.read::<Transit>();
             for (from, to) in [(stops[0], stops[1]), (stops[1], stops[0])] {
-                let mut work = simulation::map::MAX_WATER_BATCH_WORK;
-                let points = tram_leg_points(&sim.map(), &transit, from, to, &mut work).unwrap();
+                let map = sim.map();
+                let mut leg = TramLeg::new(&map, &transit, from, to).unwrap();
+                let mut graph = simulation::map::TramPreviewGraph::default();
+                assert!(leg.advance(&map, &mut graph, &mut 1).is_none());
+                let points = (0..100_000)
+                    .find_map(|_| leg.advance(&map, &mut graph, &mut 1))
+                    .expect("one-unit frames must eventually finish the route")
+                    .unwrap();
                 assert!(points.len() > 2);
                 assert!(points[0].is_close(transit.stops[from].berth, 0.1));
                 assert!(points
@@ -1094,6 +1101,34 @@ mod tests {
             ),
             LineMode::Tram
         );
+        let transit = sim.read::<Transit>();
+        assert_eq!(
+            crate::gui::toolbox::transit::tram_line_name(&transit.lines[line]),
+            "Tram line 1",
+        );
+        drop(transit);
+        {
+            use crate::gui::overlays::{self, OverlayMode};
+            use crate::gui::road_options::with_tram_route_work;
+            use crate::rendering::immediate::ImmediateDraw;
+            let mut ui = crate::uiworld::UiWorld::default();
+            ui.insert(crate::gui::Tool::Hand);
+            ui.insert(OverlayMode::Transit);
+            ui.insert(ImmediateDraw::default());
+            with_tram_route_work(|work| *work = 1);
+            overlays::draw(&sim, &ui);
+            assert_eq!(ui.read::<ImmediateDraw>().persistent_orders.len(), 6);
+            for _ in 0..2000 {
+                with_tram_route_work(|work| *work = 64);
+                overlays::draw(&sim, &ui);
+                if ui.read::<ImmediateDraw>().persistent_orders.len() == 8 {
+                    break;
+                }
+            }
+            assert_eq!(ui.read::<ImmediateDraw>().persistent_orders.len(), 8);
+            overlays::draw(&sim, &ui);
+            assert_eq!(ui.read::<ImmediateDraw>().persistent_orders.len(), 8);
+        }
         apply(&mut sim, WorldCommand::TransitSetVehicles { line, n: 1 });
         let mut schedule = Simulation::schedule();
         for _ in 0..2200 {
@@ -1131,6 +1166,42 @@ mod tests {
                     .count(),
                 3
             );
+            let stamp = ViewStamp {
+                generation: 1,
+                view_seq: 1,
+                completed_step: sim.get_tick(),
+                sample_time: Instant::now(),
+                map_epoch: 0,
+            };
+            let mut picker = VehiclePicker::default();
+            picker
+                .record_displayed(
+                    stamp,
+                    Camera::new(vehicle.trans.pos, 800.0, 600.0),
+                    Arc::new(sim.map().render_snapshot()),
+                )
+                .extend(
+                    entities
+                        .actors
+                        .iter()
+                        .filter(|actor| actor.entity() == id.into())
+                        .map(|actor| DisplayedVehicle {
+                            part: id.into(),
+                            entity: id.into(),
+                            kind: actor.kind,
+                            transform: geom::Transform::new_dir(actor.pose.pos, actor.pose.dir),
+                        }),
+                );
+            for (index, (pose, _)) in sections.into_iter().enumerate() {
+                let ray = Ray3::new(pose.pos.up(24.0), -Vec3::Z);
+                assert_eq!(
+                    picker
+                        .pick_displayed(ray, stamp.generation)
+                        .map(|hit| hit.entity),
+                    Some(id.into()),
+                    "section {index}"
+                );
+            }
             let at = vehicle.trans.pos;
             println!("TRAM_UI_VEHICLE {} {} {}", at.x, at.y, at.z);
             save(&sim, "tram-ui-running");

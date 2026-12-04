@@ -2,8 +2,9 @@ use goryak::{button_secondary, mincolumn, minrow, on_secondary_container, padxy,
 use simulation::map_dynamic::transit::{tram_enabled, LineMode, RailTransit, TramTransit};
 use simulation::map_dynamic::{Transit, TransitLine};
 use simulation::Simulation;
+use slotmapd::Key;
 
-use crate::gui::road_options::TramClick;
+use crate::gui::road_options::{TramClick, TransitStatus};
 use crate::gui::{GuiState, Tool};
 use crate::inputmap::InputMap;
 use crate::uiworld::UiWorld;
@@ -13,14 +14,8 @@ mod transit_line;
 #[path = "../../tools/transit_stop.rs"]
 mod transit_stop;
 
-pub(crate) fn tram_line_name(transit: &Transit, line: &TransitLine) -> String {
-    line.stops
-        .first()
-        .and_then(|&id| transit.stops.get(id))
-        .map_or_else(
-            || "Tram line".into(),
-            |stop| format!("Tram line · {:.0}, {:.0}", stop.walk_pos.x, stop.walk_pos.y),
-        )
+pub(crate) fn tram_line_name(line: &TransitLine) -> String {
+    format!("Tram line {}", line.id.data().as_ffi() as u32)
 }
 
 pub(crate) struct TransitTools {
@@ -28,9 +23,9 @@ pub(crate) struct TransitTools {
     remove_stops: bool,
     stop_mode: LineMode,
     platform_length: f64,
-    tram_click: TramClick<(Tool, bool)>,
+    tram_click: TramClick<(Tool, LineMode, bool)>,
     tram_stop: transit_stop::TramStopTool,
-    status: Option<String>,
+    status: Option<TransitStatus>,
 }
 
 impl Default for TransitTools {
@@ -109,6 +104,7 @@ pub(super) fn properties(uiworld: &UiWorld, tool: Tool) {
                     if old != state.stop_mode {
                         state.remove_stops = false;
                         state.tram_click = TramClick::default();
+                        state.tram_stop = Default::default();
                         state.status = None;
                     }
                     if state.stop_mode == LineMode::Rail {
@@ -151,6 +147,7 @@ pub(super) fn properties(uiworld: &UiWorld, tool: Tool) {
                     {
                         state.remove_stops = !state.remove_stops;
                         state.tram_click = TramClick::default();
+                        state.tram_stop = Default::default();
                         state.status = None;
                     }
                 } else {
@@ -207,12 +204,11 @@ pub(super) fn properties(uiworld: &UiWorld, tool: Tool) {
                 }
             });
             if let Some(message) = &state.status {
-                let color = if message.ends_with('…') {
-                    on_secondary_container()
-                } else {
-                    goryak::error()
+                let (color, message) = match message {
+                    TransitStatus::Pending(text) => (on_secondary_container(), *text),
+                    TransitStatus::Refused(text) => (goryak::error(), text.as_str()),
                 };
-                textc(color, message.clone());
+                textc(color, message.to_owned());
             }
         });
     });
@@ -236,44 +232,59 @@ pub(crate) fn update_tool(uiworld: &UiWorld, sim: &Simulation) {
     if tool != Tool::TransitStop {
         state.remove_stops = false;
     }
-    let tram = tram_enabled()
-        && match tool {
-            Tool::TransitStop => state.stop_mode == LineMode::Tram,
-            Tool::TransitLine => state.line.mode() == LineMode::Tram,
-            _ => false,
-        };
-    if tram {
+    if tool != Tool::TransitStop || state.stop_mode != LineMode::Tram {
+        state.tram_stop = Default::default();
+    }
+    let mode = if tool == Tool::TransitLine {
+        state.line.mode()
+    } else {
+        state.stop_mode
+    };
+    let tram = tram_enabled() && mode == LineMode::Tram;
+    let needs_release = (tool == Tool::TransitStop && state.remove_stops)
+        || (tram && matches!(tool, Tool::TransitStop | Tool::TransitLine));
+    let released = if needs_release {
         let input = uiworld.read::<InputMap>();
-        let Some(released) = state
+        state
             .tram_click
-            .released((tool, state.remove_stops), &input)
-        else {
-            return;
-        };
-        drop(input);
-        state.status = match tool {
-            Tool::TransitStop => state
-                .tram_stop
-                .update(sim, uiworld, state.remove_stops, released),
-            Tool::TransitLine => {
-                transit_line::update(sim, uiworld, &mut state.line, Some(released))
-            }
-            _ => unreachable!(),
-        };
+            .released((tool, mode, state.remove_stops), &input)
+    } else {
+        state.tram_click = TramClick::default();
+        None
+    };
+    if engine::pointer_frame().interrupted && needs_release {
+        state.tram_stop = Default::default();
+        state.line.interrupt_selection();
+        state.status = None;
         return;
     }
-    state.tram_click = TramClick::default();
-    state.status = None;
-    match tool {
-        Tool::TransitStop if state.stop_mode == LineMode::Rail && !state.remove_stops => {
-            transit_stop::update_rail(sim, uiworld, state.platform_length.max(45.0) as f32)
-        }
-        Tool::TransitStop => transit_stop::update(sim, uiworld, state.remove_stops),
-        Tool::TransitLine => {
-            transit_line::update(sim, uiworld, &mut state.line, None);
-        }
-        _ => {}
+    if tram && released.is_none() && !state.tram_stop.has_selection() && !state.line.has_selection()
+    {
+        return;
     }
+    state.status = match tool {
+        Tool::TransitStop if tram => {
+            state
+                .tram_stop
+                .update(sim, uiworld, state.remove_stops, released.unwrap_or(false))
+        }
+        Tool::TransitStop if state.stop_mode == LineMode::Rail && !state.remove_stops => {
+            transit_stop::update_rail(sim, uiworld, state.platform_length.max(45.0) as f32);
+            None
+        }
+        Tool::TransitStop => {
+            transit_stop::update(
+                sim,
+                uiworld,
+                state.stop_mode,
+                state.remove_stops,
+                released.unwrap_or(false),
+            );
+            None
+        }
+        Tool::TransitLine => transit_line::update(sim, uiworld, &mut state.line, released),
+        _ => None,
+    };
 }
 
 #[cfg(test)]

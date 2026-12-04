@@ -2,14 +2,17 @@ use geom::{Color, Vec2, Vec3};
 use ordered_float::OrderedFloat;
 use simulation::map::{BuildingKind, LaneKind, Map, ProjectFilter, ProjectKind};
 use simulation::map_dynamic::transit::{
-    preview_stop, preview_tram_stop_with_work, RailPlatformSpec, TramTransit, TransitStop,
+    preview_stop, preview_tram_stop, LineMode, RailPlatformSpec, RailTransit, TramTransit,
+    TransitStop,
 };
 use simulation::map_dynamic::{StopID, Transit};
 use simulation::world_command::{Rejection, WorldCommand};
 use simulation::Simulation;
 
 use crate::gui::overlays::land_tiles::{preview_edit, show_edit_error};
-use crate::gui::road_options::TramPreview;
+use crate::gui::road_options::{
+    released_target, TramPreview, TramPreviewWorker, TramRevision, TransitStatus,
+};
 use crate::inputmap::{InputAction, InputMap};
 use crate::rendering::immediate::ImmediateDraw;
 use crate::uiworld::UiWorld;
@@ -20,122 +23,146 @@ struct StopPreview {
     walk_pos: Option<Vec3>,
 }
 
-type TopologyRevision = (u64, u64, u64, u64, usize);
-
 #[derive(Default)]
 pub(super) struct TramStopTool {
-    placement: TramPreview<(TopologyRevision, u64, Vec3, Vec2), (Vec3, Vec3, Vec2)>,
-    removal: TramPreview<(TopologyRevision, u64, StopID), ()>,
+    placement: TramPreview<(Vec3, Vec2), (Vec3, Vec3, Vec2)>,
+    removal: TramPreview<StopID, ()>,
+    place_target: Option<(TramRevision, (Vec3, Vec2))>,
+    remove_target: Option<(TramRevision, StopID)>,
 }
 
 impl TramStopTool {
+    pub(super) fn has_selection(&self) -> bool {
+        self.place_target.is_some() || self.remove_target.is_some()
+    }
+
     pub(super) fn update(
         &mut self,
         sim: &Simulation,
         uiworld: &UiWorld,
         removing: bool,
         released: bool,
-    ) -> Option<String> {
+    ) -> Option<TransitStatus> {
         use simulation::economy::progression::{can_build, BuildCapability};
+        use TransitStatus::{Pending, Refused};
 
         let input = uiworld.read::<InputMap>();
         let map = sim.map();
         let deck = input.visible_deck(&map);
-        let pos = deck.map(|hit| hit.pos).or(input.unprojected)?;
-        let revision = map.road_preview_revision();
+        let pos = deck.map(|hit| hit.pos).or(input.unprojected);
         let transit = sim.read::<Transit>();
+        let revision = (map.road_preview_revision(), transit.revision);
         let tram = sim.read::<TramTransit>();
         let mut draw = uiworld.write::<ImmediateDraw>();
         let primary = simulation::colors().gui_primary;
         let danger = simulation::colors().gui_danger;
-        let hovered = tram_stop_at(&transit, &tram, pos).filter(|_| removing);
-        draw_tram_stops(&transit, &tram, &mut draw, hovered, danger);
+        let hovered = pos
+            .filter(|_| removing)
+            .and_then(|pos| tram_stop_at(&transit, &tram, pos));
+        let worker = uiworld.try_read::<TramPreviewWorker>();
 
-        let error = |reason| {
-            crate::gui::notifications::command_message("TransitAddTramStop", reason).into_owned()
-        };
         if removing {
-            let stop = hovered?;
-            let command = WorldCommand::TransitRemoveStop { stop };
-            return match self
-                .removal
-                .get((revision, transit.revision, stop), released, |work| {
-                    command.preview_with_work_limit(sim, work).map(|_| ())
-                }) {
+            let (target, selecting) =
+                released_target(&mut self.remove_target, revision, hovered, released);
+            draw_tram_stops(&transit, &tram, &mut draw, target, danger);
+            let stop = target?;
+            let request = WorldCommand::TransitRemoveStop { stop };
+            let result =
+                self.removal
+                    .get(worker.as_deref(), revision, stop, selecting, move |sim| {
+                        request.preview(sim).map(|_| ())
+                    });
+            if result.is_some() {
+                self.remove_target = None;
+            }
+            return match result {
                 Some(Ok(())) => {
-                    if released {
-                        uiworld.commands().push(command);
+                    if selecting {
+                        uiworld
+                            .commands()
+                            .push(WorldCommand::TransitRemoveStop { stop });
                     }
                     None
                 }
-                Some(Err(reason)) => Some(
-                    crate::gui::notifications::command_message(command.kind(), *reason)
+                Some(Err(reason)) => Some(Refused(
+                    crate::gui::notifications::command_message("TransitRemoveStop", *reason)
                         .into_owned(),
-                ),
-                None => Some("Checking stop removal…".into()),
+                )),
+                None => Some(Pending("Checking stop removal…")),
             };
         }
-
-        let road = match deck.map(|hit| hit.kind) {
-            Some(ProjectKind::Road(road)) => map.get(road),
-            _ => None,
-        };
-        let nearest = road.and_then(|road| {
-            road.lanes_iter()
+        draw_tram_stops(&transit, &tram, &mut draw, None, primary);
+        let hovered = pos.and_then(|pos| {
+            let ProjectKind::Road(road) = deck?.kind else {
+                return None;
+            };
+            let lane = map
+                .get(road)?
+                .lanes_iter()
                 .filter(|&(_, kind)| kind == LaneKind::Tram)
                 .filter_map(|(id, _)| map.get(id))
                 .filter(|lane| lane.points.len() >= 2)
-                .min_by_key(|lane| (OrderedFloat(lane.points.project_dist2(pos)), lane.id))
+                .min_by_key(|lane| (OrderedFloat(lane.points.project_dist2(pos)), lane.id))?;
+            let (berth, _, dir) = lane.points.project_segment_dir(pos);
+            Some((berth, dir.xy().try_normalize()?))
         });
-        let Some(lane) = nearest else {
-            draw.stroke_circle(pos.up(0.8), 3.2, 0.8).color(danger);
-            return Some("Choose a road with tram tracks.".into());
+        let (target, selecting) =
+            released_target(&mut self.place_target, revision, hovered, released);
+        let Some((berth, dir)) = target else {
+            draw.stroke_circle(pos?.up(0.8), 3.2, 0.8).color(danger);
+            return Some(Refused("Choose a road with tram tracks.".into()));
         };
-        let (berth, _, dir) = lane.points.project_segment_dir(pos);
-        let dir = dir.xy().try_normalize()?;
         let ghost = StopPreview {
             berth,
             dir,
             walk_pos: None,
         };
-        if let Err(lock) = can_build(sim, BuildCapability::BusService) {
-            ghost.draw(&mut draw, danger);
-            return Some(error(Rejection::Locked {
-                milestone: lock.milestone,
-            }));
+        let result = self.placement.get(
+            worker.as_deref(),
+            revision,
+            (berth, dir),
+            selecting,
+            move |sim| {
+                can_build(sim, BuildCapability::BusService).map_err(|lock| Rejection::Locked {
+                    milestone: lock.milestone,
+                })?;
+                preview_tram_stop(sim, berth, dir.z0())
+            },
+        );
+        if result.is_some() {
+            self.place_target = None;
         }
-        let command = WorldCommand::TransitAddTramStop {
-            pos: berth,
-            dir: dir.z0(),
-        };
-        match self
-            .placement
-            .get((revision, transit.revision, berth, dir), released, |work| {
-                preview_tram_stop_with_work(sim, berth, dir.z0(), work)
-            }) {
-            Some(Ok((walk, berth, dir))) => {
+        match result {
+            Some(Ok((walk, actual_berth, actual_dir))) => {
                 StopPreview {
-                    berth: *berth,
-                    dir: *dir,
+                    berth: *actual_berth,
+                    dir: *actual_dir,
                     walk_pos: Some(*walk),
                 }
                 .draw(&mut draw, primary);
-                if released {
-                    uiworld.commands().push(command);
+                if selecting {
+                    uiworld.commands().push(WorldCommand::TransitAddTramStop {
+                        pos: berth,
+                        dir: dir.z0(),
+                    });
                 }
                 None
             }
             Some(Err(reason)) => {
                 ghost.draw(&mut draw, danger);
-                Some(match reason {
+                Some(Refused(match reason {
                     Rejection::MissingReference => {
                         "Choose a longer section of track beside a sidewalk, away from junctions."
                             .into()
                     }
-                    _ => error(*reason),
-                })
+                    _ => crate::gui::notifications::command_message("TransitAddTramStop", *reason)
+                        .into_owned(),
+                }))
             }
-            None => Some("Checking tram stop placement…".into()),
+            None => {
+                ghost.draw(&mut draw, primary.a(0.6));
+                Some(Pending("Checking tram stop placement…"))
+            }
         }
     }
 }
@@ -246,10 +273,6 @@ impl StopPreview {
     }
 }
 
-pub(super) fn stop_at(transit: &Transit, pos: Vec3) -> Option<StopID> {
-    stop_at_where(transit, pos, |_| true)
-}
-
 pub(super) fn stop_at_where(
     transit: &Transit,
     pos: Vec3,
@@ -269,8 +292,9 @@ pub(super) fn draw_stops(
     draw: &mut ImmediateDraw,
     hovered: Option<StopID>,
     hover_color: Color,
+    accepts: impl Fn(StopID) -> bool,
 ) {
-    for (id, stop) in &transit.stops {
+    for (id, stop) in transit.stops.iter().filter(|(id, _)| accepts(*id)) {
         let color = if hovered == Some(id) {
             hover_color
         } else {
@@ -282,33 +306,35 @@ pub(super) fn draw_stops(
     }
 }
 
-pub(super) fn update(sim: &Simulation, uiworld: &UiWorld, removing: bool) {
+pub(super) fn update(
+    sim: &Simulation,
+    uiworld: &UiWorld,
+    mode: LineMode,
+    removing: bool,
+    released: bool,
+) {
     let input = uiworld.read::<InputMap>();
     let mut draw = uiworld.write::<ImmediateDraw>();
     let transit = sim.read::<Transit>();
+    let tram = sim.read::<TramTransit>();
+    let rail = sim.read::<RailTransit>();
+    let accepts = |stop| tram.stop_mode(&rail, stop) == mode;
     let hovered = input
         .unprojected
         .filter(|_| removing)
-        .and_then(|pos| stop_at(&transit, pos));
+        .and_then(|pos| stop_at_where(&transit, pos, accepts));
     let colors = simulation::colors();
-    let selected = input.just_act.contains(&InputAction::Select);
-    let removal = hovered.map(|stop| WorldCommand::TransitRemoveStop { stop });
-    let can_remove = removal
-        .as_ref()
-        .is_some_and(|command| preview_edit(sim, uiworld, command));
-    let hover_color = if can_remove {
-        colors.gui_danger
-    } else {
-        colors.gui_disabled
-    };
-    draw_stops(&transit, &mut draw, hovered, hover_color);
-
+    draw_stops(&transit, &mut draw, hovered, colors.gui_danger, accepts);
     if removing {
-        if let Some(command) = removal.filter(|_| selected && can_remove) {
-            uiworld.commands().push(command);
+        if let Some(stop) = hovered.filter(|_| released) {
+            let command = WorldCommand::TransitRemoveStop { stop };
+            if preview_edit(sim, uiworld, &command) {
+                uiworld.commands().push(command);
+            }
         }
         return;
     }
+    let selected = input.just_act.contains(&InputAction::Select);
     let Some(pos) = input.unprojected else {
         return;
     };
@@ -348,7 +374,10 @@ pub(super) fn update_rail(sim: &Simulation, uiworld: &UiWorld, length: f32) {
     let colors = simulation::colors();
     let mut draw = uiworld.write::<ImmediateDraw>();
     let transit = sim.read::<Transit>();
-    draw_stops(&transit, &mut draw, None, colors.gui_primary);
+    let rail = sim.read::<RailTransit>();
+    draw_stops(&transit, &mut draw, None, colors.gui_primary, |id| {
+        rail.platforms.contains_key(&id)
+    });
     let Some(lane) = map
         .nearest_lane(pos, LaneKind::Rail, Some(20.0))
         .and_then(|id| map.get(id))
@@ -397,5 +426,37 @@ pub(super) fn update_rail(sim: &Simulation, uiworld: &UiWorld, length: f32) {
     draw.stroke_circle(berth.up(0.8), 2.2, 0.8).color(color);
     if valid && input.just_act.contains(&InputAction::Select) {
         uiworld.commands().push(command);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tram_ui_bus_removal_picks_the_overlapping_bus_stop() {
+        let mut transit = Transit::default();
+        let mut add_stop = || {
+            transit.stops.insert_with_key(|id| TransitStop {
+                id,
+                pos: Vec3::ZERO,
+                dir: Vec2::X,
+                walk_pos: Vec3::ZERO,
+                berth: Vec3::ZERO,
+            })
+        };
+        let tram = add_stop();
+        let bus = add_stop();
+        let mut tram_stops = TramTransit::default();
+        tram_stops.stops.insert(tram);
+        let rail = RailTransit::default();
+        let pick = |mode| {
+            stop_at_where(&transit, Vec3::ZERO, |id| {
+                tram_stops.stop_mode(&rail, id) == mode
+            })
+        };
+        assert_eq!(pick(LineMode::Bus), Some(bus));
+        assert_eq!(pick(LineMode::Rail), None);
+        assert_eq!(pick(LineMode::Tram), Some(tram));
     }
 }

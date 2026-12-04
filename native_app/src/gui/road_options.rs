@@ -3,125 +3,290 @@ use crate::rendering::immediate::ImmediateDraw;
 use geom::{Color, PolyLine3, Vec3};
 use goryak::{minrow, on_secondary_container, selectable_label_primary, textc};
 use simulation::map::{
-    LaneKind, LanePattern, LanePatternBuilder, Map, PathKind, Pathfinder, RoadSides,
-    TramRouteError, Traversable, TraverseDirection, TraverseKind,
+    LaneID, LaneKind, LanePattern, LanePatternBuilder, Map, RoadSides, TramPreviewGraph,
+    TramPreviewSearch, TramRouteError, Traversable, TraverseDirection, TraverseKind, TurnID,
 };
 use simulation::map_dynamic::{StopID, Transit};
 
 use crate::inputmap::{InputMap, UnitInput};
 use simulation::world_command::Rejection;
+use simulation::Simulation;
 use std::time::{Duration, Instant};
 
 pub(crate) const TRAM_TRACK_COLOR: Color = Color::new(0.35, 0.9, 0.78, 1.0);
 
-/// Keep authoritative validation out of the paint path and coalesce moving-pointer requests.
-/// On a stable target, retry a work limit once using the live command's maximum budget.
+pub(crate) type TramRevision = ((u64, u64, u64, u64, usize), u64);
+
+pub(crate) fn tram_revision(sim: &Simulation) -> TramRevision {
+    (
+        sim.map().road_preview_revision(),
+        sim.read::<Transit>().revision,
+    )
+}
+
+type PreviewJob = Box<dyn FnOnce(&std::sync::RwLock<Simulation>) + Send>;
+
+/// The live validators are synchronous. Run one bounded request at a time on
+/// a worker and retain the result across frames. Dropped targets abandon queued
+/// requests before they take a read lease on the world.
+pub(crate) struct TramPreviewWorker(std::sync::mpsc::SyncSender<PreviewJob>);
+
+impl TramPreviewWorker {
+    pub(crate) fn new(world: &std::sync::Arc<std::sync::RwLock<Simulation>>) -> Self {
+        let (send, receive) = std::sync::mpsc::sync_channel::<PreviewJob>(1);
+        let world = std::sync::Arc::downgrade(world);
+        std::thread::Builder::new()
+            .name("tram-preview".into())
+            .spawn(move || {
+                while let Ok(job) = receive.recv() {
+                    let Some(world) = world.upgrade() else { break };
+                    job(&world);
+                }
+            })
+            .expect("start tram preview worker");
+        Self(send)
+    }
+}
+
+struct PreviewRequest<V> {
+    _live: std::sync::Arc<()>,
+    receiver: std::sync::mpsc::Receiver<Result<V, Rejection>>,
+}
+
 pub(crate) struct TramPreview<K, V> {
-    cached: Option<(K, Instant, bool, Result<V, Rejection>)>,
+    key: Option<(TramRevision, K)>,
+    request: Option<PreviewRequest<V>>,
+    result: Option<Result<V, Rejection>>,
+    sampled: Option<Instant>,
 }
 
 impl<K, V> Default for TramPreview<K, V> {
     fn default() -> Self {
-        Self { cached: None }
+        Self {
+            key: None,
+            request: None,
+            result: None,
+            sampled: None,
+        }
     }
 }
 
-impl<K: PartialEq, V> TramPreview<K, V> {
+impl<K: PartialEq, V: Send + 'static> TramPreview<K, V> {
     pub(crate) fn get(
         &mut self,
+        worker: Option<&TramPreviewWorker>,
+        revision: TramRevision,
         key: K,
         released: bool,
-        preview: impl FnOnce(usize) -> Result<V, Rejection>,
+        preview: impl FnOnce(&Simulation) -> Result<V, Rejection> + Send + 'static,
     ) -> Option<&Result<V, Rejection>> {
-        const NEXT_SAMPLE: Duration = Duration::from_millis(32);
-        const REFRESH: Duration = Duration::from_millis(250);
-        let mut full = false;
-        if let Some((old, at, was_full, result)) = &self.cached {
-            let limited = matches!(
-                result,
-                Err(Rejection::RoadWorkLimit
-                    | Rejection::TransitWorkLimit
-                    | Rejection::WaterWorkLimit)
-            );
-            let age = at.elapsed();
-            if old != &key {
-                if age < NEXT_SAMPLE && !released {
-                    return None;
+        let key = (revision, key);
+        if self.key.as_ref() != Some(&key) {
+            self.key = Some(key);
+            self.request = None;
+            self.result = None;
+        } else if let Some(request) = &self.request {
+            match request.receiver.try_recv() {
+                Ok(result) => {
+                    self.result = Some(result);
+                    self.sampled = Some(Instant::now());
                 }
-            } else {
-                full = *was_full || limited;
-                if limited && !*was_full {
-                    if age < NEXT_SAMPLE && !released {
-                        return None;
-                    }
-                } else if age < REFRESH && !released {
-                    return self.cached.as_ref().map(|(_, _, _, result)| result);
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    return if released { None } else { self.result.as_ref() };
                 }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => (),
             }
+            self.request = None;
         }
-        let budget = if full {
-            simulation::map::MAX_WATER_BATCH_WORK
+        let age = self.sampled.map(|sample| sample.elapsed());
+        // Refresh settled hover quotes for changes such as funds and active
+        // traffic that do not alter the topology or the transit revision.
+        if self.result.is_some() && age.is_some_and(|age| age < Duration::from_millis(250)) {
+            return self.result.as_ref();
+        }
+        if !released && age.is_some_and(|age| age < Duration::from_millis(32)) {
+            return self.result.as_ref();
+        }
+        let worker = worker?;
+        let (send, receiver) = std::sync::mpsc::channel();
+        let live = std::sync::Arc::new(());
+        let active = std::sync::Arc::downgrade(&live);
+        let job = Box::new(move |world: &std::sync::RwLock<Simulation>| {
+            while active.strong_count() > 0 {
+                if let Ok(sim) = world.try_read() {
+                    if tram_revision(&sim) == revision {
+                        let _ = send.send(preview(&sim));
+                    }
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        if worker.0.try_send(job).is_ok() {
+            self.request = Some(PreviewRequest {
+                _live: live,
+                receiver,
+            });
+            self.sampled = Some(Instant::now());
+        }
+        if released {
+            None
         } else {
-            262_144
-        };
-        let result = preview(budget);
-        let pending = !full
-            && matches!(
-                result,
-                Err(Rejection::RoadWorkLimit
-                    | Rejection::TransitWorkLimit
-                    | Rejection::WaterWorkLimit)
-            );
-        self.cached = Some((key, Instant::now(), full, result));
-        (!pending).then(|| &self.cached.as_ref().unwrap().3)
+            self.result.as_ref()
+        }
     }
 }
 
-pub(crate) fn tram_leg_points(
-    map: &Map,
-    transit: &Transit,
-    from: StopID,
-    to: StopID,
-    work: &mut usize,
-) -> Result<Vec<Vec3>, Rejection> {
-    let berth = |id| {
-        let stop = transit.stops.get(id)?;
-        let (lane, _) = transit.stored_stop_lane(id)?;
-        (map.get(lane)?.kind == LaneKind::Tram).then_some((stop.berth, lane))
-    };
-    let (from, start) = berth(from).ok_or(Rejection::MissingReference)?;
-    let (to, end) = berth(to).ok_or(Rejection::MissingReference)?;
-    if start == end {
-        if let Some(path) = PathKind::Tram.local_route(map, start, from, to) {
-            return Ok(path.into_vec());
+/// A release is kept until validation finishes, or the tool/revision changes.
+pub(crate) fn released_target<R: Copy + PartialEq, T: Copy>(
+    pending: &mut Option<(R, T)>,
+    revision: R,
+    hovered: Option<T>,
+    released: bool,
+) -> (Option<T>, bool) {
+    if pending.as_ref().is_some_and(|(old, _)| *old != revision) {
+        *pending = None;
+    }
+    if released && pending.is_none() {
+        *pending = hovered.map(|target| (revision, target));
+    }
+    (
+        pending.map(|(_, target)| target).or(hovered),
+        pending.is_some(),
+    )
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TransitStatus {
+    Pending(&'static str),
+    Refused(String),
+}
+
+/// All tram route geometry in a frame shares this allowance. Searches and
+/// partially copied spans retain their progress until the next update.
+// One sixteenth of the former first-pass allowance. The slice determines
+// latency per frame, while the route search keeps its existing total limit.
+const TRAM_ROUTE_FRAME_WORK: usize = 16_384;
+
+thread_local! {
+    static TRAM_ROUTE_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(TRAM_ROUTE_FRAME_WORK) };
+}
+
+pub(crate) fn begin_tram_route_frame() {
+    TRAM_ROUTE_WORK.set(TRAM_ROUTE_FRAME_WORK);
+}
+
+pub(crate) fn with_tram_route_work<T>(advance: impl FnOnce(&mut usize) -> T) -> T {
+    let mut work = TRAM_ROUTE_WORK.get();
+    let result = advance(&mut work);
+    TRAM_ROUTE_WORK.set(work);
+    result
+}
+
+pub(crate) struct TramLeg {
+    from: (LaneID, f32),
+    to: (LaneID, f32),
+    search: Option<TramPreviewSearch>,
+    following: Vec<LaneID>,
+    span: Traversable,
+    paid: usize,
+    points: Vec<Vec3>,
+}
+
+impl TramLeg {
+    pub(crate) fn new(
+        map: &Map,
+        transit: &Transit,
+        from: StopID,
+        to: StopID,
+    ) -> Result<Self, Rejection> {
+        let berth = |stop| {
+            let (lane, offset) = transit.stored_stop_lane(stop)?;
+            (map.get(lane)?.kind == LaneKind::Tram).then_some((lane, offset))
+        };
+        let from = berth(from).ok_or(Rejection::MissingReference)?;
+        let to = berth(to).ok_or(Rejection::MissingReference)?;
+        let local = from.0 == to.0 && from.1 <= to.1;
+        Ok(Self {
+            from,
+            to,
+            search: (!local).then(|| TramPreviewSearch::new(from.0, to.0)),
+            following: Vec::new(),
+            span: Self::forward(TraverseKind::Lane(from.0)),
+            paid: 0,
+            points: Vec::new(),
+        })
+    }
+
+    fn forward(kind: TraverseKind) -> Traversable {
+        Traversable::new(kind, TraverseDirection::Forward)
+    }
+
+    pub(crate) fn advance(
+        &mut self,
+        map: &Map,
+        graph: &mut TramPreviewGraph,
+        work: &mut usize,
+    ) -> Option<Result<Vec<Vec3>, Rejection>> {
+        if let Some(search) = &mut self.search {
+            match search.advance(map, graph, work)? {
+                Ok(following) => self.following = following,
+                Err(TramRouteError::Budget) => return Some(Err(Rejection::TransitWorkLimit)),
+                Err(_) => return Some(Err(Rejection::InvalidConnection)),
+            }
+            self.search = None;
         }
+        while *work > 0 {
+            let Some(path) = self.span.raw_points(map) else {
+                return Some(Err(Rejection::MissingReference));
+            };
+            let charge = (*work).min(path.len().saturating_sub(self.paid).max(1));
+            self.paid += charge;
+            *work -= charge;
+            if self.paid < path.len() {
+                return None;
+            }
+            self.paid = 0;
+            // No points have been emitted while the first span is still being copied.
+            let trim_start = if self.points.is_empty() {
+                self.from.1
+            } else {
+                0.0
+            };
+            let last = self.following.is_empty();
+            let trim_end = if last {
+                (path.length() - self.to.1).max(0.0)
+            } else {
+                0.0
+            };
+            let trimmed = path.cut(trim_start, trim_end);
+            for point in trimmed.into_vec() {
+                if self
+                    .points
+                    .last()
+                    .is_none_or(|last| last.distance2(point) >= 0.01)
+                {
+                    self.points.push(point);
+                }
+            }
+            if last {
+                return Some(Ok(std::mem::take(&mut self.points)));
+            }
+            self.span = match self.span.kind {
+                TraverseKind::Lane(from) => {
+                    let to = *self.following.last().unwrap();
+                    let Some(lane) = map.get(to) else {
+                        return Some(Err(Rejection::MissingReference));
+                    };
+                    Self::forward(TraverseKind::Turn(TurnID::new(lane.src, from, to, false)))
+                }
+                TraverseKind::Turn(_) => {
+                    Self::forward(TraverseKind::Lane(self.following.pop().unwrap()))
+                }
+            };
+        }
+        None
     }
-    let start = Traversable::new(TraverseKind::Lane(start), TraverseDirection::Forward);
-    let spans = simulation::map::tram_path(map, start, end, work).map_err(|error| match error {
-        TramRouteError::Budget => Rejection::TransitWorkLimit,
-        _ => Rejection::InvalidConnection,
-    })?;
-    let last = spans.len().saturating_sub(1);
-    let mut points = Vec::new();
-    for (index, span) in spans.into_iter().enumerate() {
-        let path = span.points(map).ok_or(Rejection::MissingReference)?;
-        *work = work
-            .checked_sub(path.len())
-            .ok_or(Rejection::TransitWorkLimit)?;
-        let trim_start = if index == 0 {
-            path.length_at_proj(from)
-        } else {
-            0.0
-        };
-        let trim_end = if index == last {
-            path.length() - path.length_at_proj(to)
-        } else {
-            0.0
-        };
-        points.extend(path.cut(trim_start, trim_end).into_vec());
-    }
-    points.dedup_by(|a, b| a.distance2(*b) < 0.01);
-    Ok(points)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -341,29 +506,55 @@ mod tests {
     use simulation::Simulation;
 
     #[test]
-    fn tram_ui_preview_retries_a_stable_target_without_releasing() {
-        let mut preview = TramPreview::<u8, u8>::default();
-        assert!(preview
-            .get(1, false, |work| {
-                assert!(work < simulation::map::MAX_WATER_BATCH_WORK);
-                Err(Rejection::TramCurve)
-            })
-            .is_some_and(|result| *result == Err(Rejection::TramCurve)));
-        assert!(preview
-            .get(2, false, |_| panic!("a moving target should wait"))
-            .is_none());
-        preview.cached.as_mut().unwrap().1 -= Duration::from_secs(1);
-        assert!(preview
-            .get(2, false, |_| Err(Rejection::RoadWorkLimit))
-            .is_none());
-        preview.cached.as_mut().unwrap().1 -= Duration::from_secs(1);
+    fn tram_ui_preview_keeps_a_released_target_while_pending() {
+        let mut pending = None;
         assert_eq!(
-            preview.get(2, false, |work| {
-                assert_eq!(work, simulation::map::MAX_WATER_BATCH_WORK);
-                Ok(2)
-            }),
-            Some(&Ok(2))
+            released_target(&mut pending, 1, Some(1), true),
+            (Some(1), true)
         );
+        assert_eq!(
+            released_target(&mut pending, 1, Some(2), false),
+            (Some(1), true)
+        );
+        assert_eq!(
+            released_target(&mut pending, 2, Some(2), false),
+            (Some(2), false)
+        );
+    }
+
+    #[test]
+    fn tram_ui_preview_completes_off_thread_without_restarting() {
+        use std::sync::{Arc, RwLock};
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let world = Arc::new(RwLock::new(Simulation::new_authored_flat(1, 6042).unwrap()));
+        let revision = tram_revision(&world.read().unwrap());
+        let worker = TramPreviewWorker::new(&world);
+        let mut preview = TramPreview::default();
+        let (unblock, blocked) = std::sync::mpsc::channel();
+        assert!(preview
+            .get(Some(&worker), revision, 1, true, move |_| {
+                blocked.recv().unwrap();
+                Ok(7)
+            })
+            .is_none());
+        assert!(preview
+            .get(Some(&worker), revision, 1, true, |_| panic!(
+                "work restarted"
+            ))
+            .is_none());
+        unblock.send(()).unwrap();
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(result) = preview.get(Some(&worker), revision, 1, true, |_| {
+                panic!("work restarted")
+            }) {
+                assert_eq!(*result, Ok(7));
+                break;
+            }
+            assert!(Instant::now() < until, "preview worker did not finish");
+            std::thread::yield_now();
+        }
     }
 
     #[test]

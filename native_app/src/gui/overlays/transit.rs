@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use geom::{LinearColor, Vec3};
 use goryak::{
     blur_bg, fixed_spacer, mincolumn, minrow, on_secondary_container, padxy, secondary_container,
@@ -5,57 +7,101 @@ use goryak::{
 };
 use prototypes::Tick;
 use simulation::map::{
-    LaneKind, Map, PathKind, Pathfinder, Traversable, TraverseDirection, TraverseKind,
+    LaneKind, Map, PathKind, Pathfinder, TramPreviewGraph, Traversable, TraverseDirection,
+    TraverseKind,
 };
-use simulation::map_dynamic::transit::RailTransit;
-use simulation::map_dynamic::Transit;
+use simulation::map_dynamic::transit::{LineMode, RailTransit, TramTransit};
+use simulation::map_dynamic::{StopID, Transit};
+use simulation::world_command::Rejection;
 use yakui::{colored_box_container, reflow, Alignment, Color, Dim2, Pivot};
 
-use crate::gui::road_options::{tram_leg_points, TRAM_TRACK_COLOR};
+use crate::gui::road_options::{with_tram_route_work, TramLeg, TramRevision, TRAM_TRACK_COLOR};
 use crate::rendering::immediate::ImmediateDraw;
 
 pub(super) fn invalidation_key(transit: &Transit) -> u64 {
     transit.revision
 }
 
-pub(super) fn draw(map: &Map, transit: &Transit, rail: &RailTransit, draw: &mut ImmediateDraw) {
+#[derive(Default)]
+pub(super) struct Routes {
+    pub(super) revision: Option<TramRevision>,
+    graph: TramPreviewGraph,
+    pending: VecDeque<(StopID, StopID, geom::Color)>,
+    active: Option<TramLeg>,
+    refused: Option<Rejection>,
+}
+
+impl Routes {
+    pub(super) fn advance(&mut self, map: &Map, transit: &Transit, draw: &mut ImmediateDraw) {
+        with_tram_route_work(|work| {
+            while *work > 0 {
+                let Some(&(from, to, color)) = self.pending.front() else {
+                    break;
+                };
+                if self.active.is_none() {
+                    *work -= 1;
+                    match TramLeg::new(map, transit, from, to) {
+                        Ok(leg) => self.active = Some(leg),
+                        Err(reason) => {
+                            self.refused.get_or_insert(reason);
+                            self.pending.pop_front();
+                            continue;
+                        }
+                    }
+                }
+                let Some(result) =
+                    self.active
+                        .as_mut()
+                        .unwrap()
+                        .advance(map, &mut self.graph, work)
+                else {
+                    break;
+                };
+                match result {
+                    Ok(points) => draw_leg(points, color, draw),
+                    Err(reason) => {
+                        self.refused.get_or_insert(reason);
+                    }
+                }
+                self.pending.pop_front();
+                self.active = None;
+            }
+        });
+    }
+}
+
+pub(super) fn draw(
+    map: &Map,
+    transit: &Transit,
+    rail: &RailTransit,
+    tram: &TramTransit,
+    routes: &mut Routes,
+    draw: &mut ImmediateDraw,
+) {
+    *routes = Routes {
+        revision: Some((map.road_preview_revision(), transit.revision)),
+        ..Routes::default()
+    };
     for line in transit.lines.values() {
-        let is_tram = line
-            .stops
-            .first()
-            .and_then(|&stop| transit.stored_stop_lane(stop))
-            .and_then(|(lane, _)| map.get(lane))
-            .is_some_and(|lane| lane.kind == LaneKind::Tram);
-        let mut work = simulation::map::MAX_WATER_BATCH_WORK;
+        let is_tram = transit.line_mode(tram, rail, line.id) == LineMode::Tram;
         for (&from, &to) in line.stops.iter().zip(line.stops.iter().cycle().skip(1)) {
+            if is_tram {
+                routes.pending.push_back((from, to, line.color));
+                continue;
+            }
             let platform_pair = rail.platforms.get(&from).zip(rail.platforms.get(&to));
-            let tram_points = is_tram.then(|| tram_leg_points(map, transit, from, to, &mut work));
             let (Some(from), Some(to)) = (transit.stops.get(from), transit.stops.get(to)) else {
                 continue;
             };
-            let mut points = match tram_points {
-                Some(Ok(points)) => points,
-                Some(Err(_)) => continue,
-                None => leg_points(map, from.berth, to.berth, platform_pair)
-                    .unwrap_or_else(|| vec![from.berth, to.berth]),
-            };
+            let mut points = leg_points(map, from.berth, to.berth, platform_pair)
+                .unwrap_or_else(|| vec![from.berth, to.berth]);
             points.dedup_by(|a, b| a.distance2(*b) < 0.01);
-            if points.len() >= 2 {
-                for point in &mut points {
-                    *point = point.up(0.65);
-                }
-                draw.polyline(points, 4.0, false)
-                    .color(line.color)
-                    .persistent();
-            }
+            draw_leg(points, line.color, draw);
         }
     }
 
     for stop in transit.stops.values() {
-        let tram = transit
-            .stored_stop_lane(stop.id)
-            .and_then(|(lane, _)| map.get(lane))
-            .is_some_and(|lane| lane.kind == LaneKind::Tram);
+        let tram = tram.stop_mode(rail, stop.id) == LineMode::Tram;
         let marker = if tram {
             TRAM_TRACK_COLOR.into()
         } else {
@@ -72,6 +118,15 @@ pub(super) fn draw(map: &Map, transit: &Transit, rail: &RailTransit, draw: &mut 
         draw.circle(stop.walk_pos.up(0.9), 2.4)
             .color(LinearColor::BLACK)
             .persistent();
+    }
+}
+
+fn draw_leg(mut points: Vec<Vec3>, color: geom::Color, draw: &mut ImmediateDraw) {
+    if points.len() >= 2 {
+        for point in &mut points {
+            *point = point.up(0.65);
+        }
+        draw.polyline(points, 4.0, false).color(color).persistent();
     }
 }
 
@@ -120,7 +175,7 @@ fn leg_points(
     Some(points)
 }
 
-pub(super) fn legend(empty: bool) {
+pub(super) fn legend(empty: bool, routes: &Routes) {
     reflow(
         Alignment::TOP_LEFT,
         Pivot::TOP_LEFT,
@@ -131,7 +186,20 @@ pub(super) fn legend(empty: bool) {
                     mincolumn(4.0, || {
                         let color = on_secondary_container();
                         textc(color, "Transit");
-                        if empty {
+                        if !routes.pending.is_empty() {
+                            textc(color, "Tracing tram routes…");
+                        }
+                        if let Some(reason) = routes.refused {
+                            textc(goryak::error(), "Some tram route geometry is unavailable.");
+                            textc(
+                                goryak::error(),
+                                crate::gui::notifications::command_message(
+                                    "TransitCreateLine",
+                                    reason,
+                                ),
+                            );
+                        }
+                        if empty && routes.pending.is_empty() && routes.refused.is_none() {
                             textc(color, "No transit routes or stops to display");
                             return;
                         }

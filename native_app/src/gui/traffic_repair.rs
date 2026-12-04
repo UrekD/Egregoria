@@ -606,6 +606,14 @@ pub(crate) fn render_road(uiw: &UiWorld, sim: &Simulation, map: &Map, road: &Roa
         }
     });
 
+    if road.lanes_iter().any(|(_, kind)| kind == LaneKind::Tram) {
+        textc(
+            on_secondary_container(),
+            "Road repair edits are unavailable on streets with tram tracks.",
+        );
+        return;
+    }
+
     mincolumn(4.0, || {
         textc(on_primary_container(), "Road repair");
         if state.pending.is_none() && uiw.can_author() {

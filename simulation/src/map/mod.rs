@@ -83,6 +83,7 @@ mod traffic_control;
 mod traversable;
 mod turn_policy;
 pub(crate) mod tram_routes;
+pub use tram_routes::{TramPreviewGraph, TramPreviewSearch};
 
 mod water;
 mod water_serde;

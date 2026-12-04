@@ -295,6 +295,9 @@ impl engine::framework::State for State {
 
         sim.map().dispatch_all();
         let world = Arc::new(RwLock::new(sim));
+        if simulation::map_dynamic::transit::tram_enabled() {
+            uiworld.insert(gui::road_options::TramPreviewWorker::new(&world));
+        }
         let driver = Some(SimThread::from_world(
             world.clone(),
             Simulation::schedule(),
@@ -924,6 +927,7 @@ impl State {
         world_draw: bool,
     ) -> bool {
         profiling::scope!("game_loop::update_world");
+        gui::road_options::begin_tram_route_frame();
         let mut commands_observed = false;
         let rejections = std::mem::take(&mut self.uiw.write::<ReceivedCommands>().rejections);
         for (sequence, rejected) in rejections {
@@ -2055,6 +2059,10 @@ impl State {
         ctx.gfx.update_simplelit_bg();
         let schedule = Simulation::schedule();
         self.sim = Arc::new(RwLock::new(sim));
+        if simulation::map_dynamic::transit::tram_enabled() {
+            self.uiw
+                .insert(gui::road_options::TramPreviewWorker::new(&self.sim));
+        }
         let threaded = crate::network::is_singleplayer(&self.uiw);
         let mut io = self.uiw.write::<SaveLoadState>();
         io.notice = save_notice;

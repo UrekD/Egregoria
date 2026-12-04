@@ -133,9 +133,7 @@ fn service_staff(sim: &Simulation, building: &Building, slots: u32) -> ServiceSt
                             |line| {
                                 format!(
                                     "On {}",
-                                    crate::gui::hud::toolbox::transit::tram_line_name(
-                                        &transit, line
-                                    )
+                                    crate::gui::hud::toolbox::transit::tram_line_name(line)
                                 )
                             },
                         )

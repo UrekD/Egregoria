@@ -112,6 +112,7 @@ struct OverlayCache {
     changes: Option<MapSubscriber>,
     tick: u64,
     data_version: u64,
+    transit_routes: transit::Routes,
     profiled_power_sites: Vec<BuildingID>,
     fire_summary: String,
     projection: [f32; 16],
@@ -321,8 +322,13 @@ pub(crate) fn draw(sim: &Simulation, uiworld: &UiWorld) {
         } else {
             mode.data_version(sim, &map)
         };
+        let map_rebuild = if mode == OverlayMode::Transit {
+            cache.transit_routes.revision != Some((map.road_preview_revision(), data_version))
+        } else {
+            map_changed
+        };
         let rebuild = mode != cache.mode
-            || map_changed
+            || map_rebuild
             || tick < cache.tick
             || data_version != cache.data_version;
         cache.tick = tick;
@@ -334,15 +340,19 @@ pub(crate) fn draw(sim: &Simulation, uiworld: &UiWorld) {
 
         match mode {
             OverlayMode::Transit => {
+                let transit = sim.read::<Transit>();
                 if rebuild {
                     draw.clear_persistent();
                     transit::draw(
                         &map,
-                        &sim.read::<Transit>(),
+                        &transit,
                         &sim.read::<simulation::map_dynamic::transit::RailTransit>(),
+                        &sim.read::<simulation::map_dynamic::transit::TramTransit>(),
+                        &mut cache.transit_routes,
                         &mut draw,
                     );
                 }
+                cache.transit_routes.advance(&map, &transit, &mut draw);
                 return;
             }
             OverlayMode::Traffic => {
@@ -719,7 +729,7 @@ pub(crate) fn selector(uiworld: &UiWorld, show_unfinished_ui: bool) {
         WaterBodies => water_bodies::legend(),
         Transit => {
             let empty = uiworld.read::<ImmediateDraw>().persistent_orders.is_empty();
-            transit::legend(empty);
+            CACHE.with_borrow(|cache| transit::legend(empty, &cache.transit_routes));
         }
         Traffic if !show_traffic => {}
         _ => {

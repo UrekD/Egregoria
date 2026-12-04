@@ -307,6 +307,7 @@ struct HumanTransportIndex {
     by_human: slotmapd::SecondaryMap<HumanID, HumanTransportRefs>,
     owners: BTreeMap<VehicleID, BTreeSet<HumanID>>,
     riders: BTreeMap<VehicleID, BTreeSet<HumanID>>,
+    transit_riders: BTreeMap<VehicleID, BTreeSet<HumanID>>,
 }
 
 #[derive(Default)]
@@ -314,6 +315,7 @@ struct HumanTransportRefs {
     curb: Vec<ParkingSpotID>,
     owned: Option<VehicleID>,
     riding: Option<VehicleID>,
+    transit: Option<VehicleID>,
 }
 
 impl HumanTransportIndex {
@@ -347,6 +349,25 @@ impl HumanTransportIndex {
         if human.is_none() {
             self.by_human.remove(id);
         }
+    }
+
+    fn update_transit(&mut self, id: HumanID, human: Option<&HumanEnt>) {
+        let transit = human.and_then(|human| match human.location {
+            Location::Transit(vehicle) => Some(vehicle),
+            _ => None,
+        });
+        if !self.by_human.contains_key(id) {
+            if transit.is_none() {
+                return;
+            }
+            self.by_human.insert(id, HumanTransportRefs::default());
+        }
+        Self::update_vehicle(
+            id,
+            &mut self.transit_riders,
+            &mut self.by_human[id].transit,
+            transit,
+        );
     }
 
     fn update_vehicle(
@@ -396,6 +417,7 @@ impl HumanActivity {
             self.slots.resize(slot + 1, (HumanID::null(), 0));
         }
         self.slots[slot].0 = id;
+        self.transport.update_transit(id, Some(human));
         self.transport.update(id, Some(human));
         self.set(slot, HumanWork::membership(human));
     }
@@ -413,6 +435,7 @@ impl HumanActivity {
     }
 
     fn refresh(&mut self, id: HumanID, human: &HumanEnt) {
+        self.transport.update_transit(id, Some(human));
         if !self.dirty {
             self.transport.update(id, Some(human));
             self.set(Self::slot(id), HumanWork::membership(human));
@@ -679,6 +702,21 @@ impl HumanStorage {
         (owner, riders)
     }
 
+    pub fn transit_riders(&self, vehicle: VehicleID) -> impl Iterator<Item = HumanID> + '_ {
+        self.activity
+            .transport
+            .transit_riders
+            .get(&vehicle)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(move |&id| {
+                self.entities
+                    .get(id)
+                    .is_some_and(|human| human.location == Location::Transit(vehicle))
+            })
+    }
+
     fn insert_indexed(&mut self, human: HumanEnt) -> HumanID {
         let id = self.entities.insert(human);
         if !self.activity.dirty {
@@ -689,6 +727,7 @@ impl HumanStorage {
 
     fn remove_indexed(&mut self, id: HumanID) -> Option<HumanEnt> {
         let human = self.entities.remove(id)?;
+        self.activity.transport.update_transit(id, None);
         if !self.activity.dirty {
             self.activity.transport.update(id, None);
             self.activity.set(HumanActivity::slot(id), 0);

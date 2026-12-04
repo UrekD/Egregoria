@@ -2123,23 +2123,24 @@ impl MapBuilders {
         let Some(last) = points.last_dir() else {
             return;
         };
-        tess.set_color(LinearColor::new(0.55, 0.62, 0.63, 1.0));
+        // Keep the rail pair legible against both asphalt and the track bed at city zoom.
+        tess.set_color(LinearColor::new(0.66, 0.70, 0.69, 1.0));
         for offset in [-0.66, 0.66] {
             tess.draw_polyline_full(
-                points.iter().map(|p| p.up(0.045)),
+                points.iter().map(|p| p.up(0.075)),
                 first.xy(),
                 last.xy(),
-                0.15,
+                0.38,
                 offset,
             );
         }
-        tess.set_color(LinearColor::new(0.18, 0.22, 0.23, 1.0));
+        tess.set_color(LinearColor::new(0.075, 0.095, 0.10, 1.0));
         let wire_height = 5.2;
         tess.draw_polyline_full(
             points.iter().map(|p| p.up(wire_height)),
             first.xy(),
             last.xy(),
-            0.11,
+            0.34,
             0.0,
         );
         if poles {
@@ -2149,9 +2150,9 @@ impl MapBuilders {
                 };
                 let mast = p + dir.perpendicular().z0() * -2.35;
                 let top = mast.up(wire_height + 0.24);
-                tess.draw_stroke_full(mast, top, dir, 0.17);
-                tess.draw_stroke_full(mast, top, dir.perpendicular(), 0.17);
-                tess.draw_stroke(top, p.up(wire_height), 0.12);
+                tess.draw_stroke_full(mast, top, dir, 0.38);
+                tess.draw_stroke_full(mast, top, dir.perpendicular(), 0.38);
+                tess.draw_stroke(top, p.up(wire_height), 0.33);
             }
         }
     }
@@ -2252,7 +2253,7 @@ impl MapBuilders {
                     match l.kind {
                         LaneKind::Walking => hig_col,
                         LaneKind::Parking => low_col,
-                        LaneKind::Tram => LinearColor::new(0.24, 0.27, 0.26, 1.0),
+                        LaneKind::Tram => LinearColor::new(0.12, 0.15, 0.14, 1.0),
                         _ => mid_col,
                     },
                     l.kind.width() - 0.25,

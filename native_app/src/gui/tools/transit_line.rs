@@ -1,12 +1,16 @@
 use geom::{Color, Vec3};
 use prototypes::RollingStockID;
+use simulation::map::{Map, TramPreviewGraph};
 use simulation::map_dynamic::transit::{LineMode, RailSchedule, RailTransit, TramTransit};
 use simulation::map_dynamic::{LineID, StopID, Transit};
 use simulation::world_command::{Rejection, WorldCommand};
 use simulation::Simulation;
 
 use crate::gui::overlays::land_tiles::preview_edit;
-use crate::gui::road_options::{tram_leg_points, TramPreview};
+use crate::gui::road_options::{
+    released_target, with_tram_route_work, TramLeg, TramPreview, TramPreviewWorker, TramRevision,
+    TransitStatus,
+};
 use crate::inputmap::{InputAction, InputMap};
 use crate::rendering::immediate::ImmediateDraw;
 use crate::uiworld::UiWorld;
@@ -14,18 +18,51 @@ use crate::uiworld::UiWorld;
 use super::transit_stop::{draw_stops, draw_tram_stops, tram_stop_at};
 
 const MAX_STOPS: usize = 30;
-type RouteRevision = ((u64, u64, u64, u64, usize), u64);
-type DraftLeg = Result<Vec<Vec3>, Rejection>;
+#[derive(Default)]
+struct DraftLeg {
+    pair: Option<(StopID, StopID)>,
+    work: Option<TramLeg>,
+    result: Option<Result<Vec<Vec3>, Rejection>>,
+}
+
+impl DraftLeg {
+    fn advance(
+        &mut self,
+        map: &Map,
+        transit: &Transit,
+        graph: &mut TramPreviewGraph,
+        pair: (StopID, StopID),
+    ) {
+        if self.pair != Some(pair) {
+            *self = Self {
+                pair: Some(pair),
+                ..Self::default()
+            };
+            match TramLeg::new(map, transit, pair.0, pair.1) {
+                Ok(work) => self.work = Some(work),
+                Err(reason) => self.result = Some(Err(reason)),
+            }
+        }
+        if let Some(leg) = &mut self.work {
+            self.result = with_tram_route_work(|work| leg.advance(map, graph, work));
+            if self.result.is_some() {
+                self.work = None;
+            }
+        }
+    }
+}
 
 pub(super) struct LineDraft {
     editing: Option<LineID>,
     stops: Vec<StopID>,
     mode: LineMode,
     consist: Vec<RollingStockID>,
-    tram_preview: TramPreview<(RouteRevision, Option<LineID>, Vec<StopID>), ()>,
-    hover_leg: TramPreview<(RouteRevision, StopID, StopID), Vec<Vec3>>,
-    built_legs: Vec<DraftLeg>,
-    route_revision: Option<RouteRevision>,
+    tram_preview: TramPreview<(Option<LineID>, Vec<StopID>), ()>,
+    hover_leg: DraftLeg,
+    built_legs: Vec<Result<Vec<Vec3>, Rejection>>,
+    graph: TramPreviewGraph,
+    route_revision: Option<TramRevision>,
+    released_stop: Option<(TramRevision, StopID)>,
 }
 
 impl Default for LineDraft {
@@ -38,7 +75,9 @@ impl Default for LineDraft {
             tram_preview: Default::default(),
             hover_leg: Default::default(),
             built_legs: Vec::new(),
+            graph: Default::default(),
             route_revision: None,
+            released_stop: None,
         }
     }
 }
@@ -63,7 +102,17 @@ impl LineDraft {
         self.tram_preview = Default::default();
         self.hover_leg = Default::default();
         self.built_legs.clear();
+        self.graph = Default::default();
         self.route_revision = None;
+        self.released_stop = None;
+    }
+
+    pub(super) fn has_selection(&self) -> bool {
+        self.released_stop.is_some()
+    }
+
+    pub(super) fn interrupt_selection(&mut self) {
+        self.released_stop = None;
     }
 
     pub(super) fn mode(&self) -> LineMode {
@@ -127,7 +176,7 @@ pub(super) fn update(
     uiworld: &UiWorld,
     draft: &mut LineDraft,
     tram_release: Option<bool>,
-) -> Option<String> {
+) -> Option<TransitStatus> {
     let transit = sim.read::<Transit>();
     if draft
         .editing
@@ -140,12 +189,12 @@ pub(super) fn update(
         draft.cancel();
         return None;
     }
-
     let input = uiworld.read::<InputMap>();
     let rail = sim.read::<RailTransit>();
     let tram = sim.read::<TramTransit>();
-    let tram_draft = draft.mode == LineMode::Tram;
     let map = sim.map();
+    let tram_draft = draft.mode == LineMode::Tram;
+    let accepts = |stop| tram.stop_mode(&rail, stop) == draft.mode;
     let pos = if tram_draft {
         input
             .visible_deck(&map)
@@ -158,100 +207,119 @@ pub(super) fn update(
         if tram_draft {
             tram_stop_at(&transit, &tram, pos)
         } else {
-            super::transit_stop::stop_at_where(&transit, pos, |stop| {
-                tram.stop_mode(&rail, stop) == draft.mode
-            })
+            super::transit_stop::stop_at_where(&transit, pos, accepts)
         }
     });
-
-    let closing = hovered.and_then(|stop| draft.close_command(stop));
-    let colors = simulation::colors();
-    let selected = tram_release.unwrap_or_else(|| input.just_act.contains(&InputAction::Select));
-    let mut status = None;
     let revision = (map.road_preview_revision(), transit.revision);
-    if tram_draft && draft.route_revision != Some(revision) {
-        draft.route_revision = Some(revision);
-        draft.built_legs.clear();
-    }
+    let (target, selected) = if tram_draft {
+        if draft.route_revision != Some(revision) {
+            draft.route_revision = Some(revision);
+            draft.built_legs.clear();
+            draft.hover_leg = Default::default();
+            draft.graph = Default::default();
+        }
+        released_target(
+            &mut draft.released_stop,
+            revision,
+            hovered,
+            tram_release.unwrap_or(false),
+        )
+    } else {
+        (hovered, input.just_act.contains(&InputAction::Select))
+    };
+    let closing = target.and_then(|stop| draft.close_command(stop));
+    let mut status = None;
     let mut next_leg = None;
+    let mut valid = true;
     if tram_draft {
-        let completed = draft.built_legs.len();
-        if let Some(pair) = draft.stops.get(completed..completed + 2) {
-            if let Some(result) =
-                draft
-                    .hover_leg
-                    .get((revision, pair[0], pair[1]), false, |mut work| {
-                        tram_leg_points(&map, &transit, pair[0], pair[1], &mut work)
-                    })
-            {
-                draft.built_legs.push(result.clone());
+        use TransitStatus::{Pending, Refused};
+        let complete = draft.built_legs.len();
+        if let Some(pair) = draft.stops.get(complete..complete + 2) {
+            draft
+                .hover_leg
+                .advance(&map, &transit, &mut draft.graph, (pair[0], pair[1]));
+            if let Some(result) = draft.hover_leg.result.take() {
+                draft.built_legs.push(result);
+                draft.hover_leg = Default::default();
             }
-            status = Some("Updating the tram route…".into());
+            status = Some(Pending("Updating the tram route…"));
         } else if let Some((from, to)) = draft
             .stops
             .last()
             .copied()
-            .zip(hovered)
+            .zip(target)
             .filter(|(from, to)| from != to)
         {
-            next_leg = draft
+            draft
                 .hover_leg
-                .get((revision, from, to), false, |mut work| {
-                    tram_leg_points(&map, &transit, from, to, &mut work)
-                });
+                .advance(&map, &transit, &mut draft.graph, (from, to));
+            next_leg = draft.hover_leg.result.as_ref();
             status = match next_leg {
                 Some(Ok(_)) => None,
-                Some(Err(Rejection::InvalidConnection)) => {
-                    Some("No tram track connects these stops in this direction.".into())
-                }
-                Some(Err(reason)) => Some(
+                Some(Err(Rejection::InvalidConnection)) => Some(Refused(
+                    "No tram track connects these stops in this direction.".into(),
+                )),
+                Some(Err(reason)) => Some(Refused(
                     crate::gui::notifications::command_message("TransitCreateLine", *reason)
                         .into_owned(),
-                ),
-                None => Some("Checking the track between stops…".into()),
+                )),
+                None => Some(Pending("Checking the track between stops…")),
             };
         }
+        if status.is_none() {
+            if let Some(reason) = draft.built_legs.iter().find_map(|leg| leg.as_ref().err()) {
+                status = Some(Refused(
+                    crate::gui::notifications::command_message("TransitCreateLine", *reason)
+                        .into_owned(),
+                ));
+            } else if let Some(command) = &closing {
+                let worker = uiworld.try_read::<TramPreviewWorker>();
+                let request = command.clone();
+                let key = (draft.editing, draft.stops.clone());
+                status = match draft.tram_preview.get(
+                    worker.as_deref(),
+                    revision,
+                    key,
+                    selected,
+                    move |sim| request.preview(sim).map(|_| ()),
+                ) {
+                    Some(Ok(())) => None,
+                    Some(Err(reason)) => Some(Refused(
+                        crate::gui::notifications::command_message(command.kind(), *reason)
+                            .into_owned(),
+                    )),
+                    None => Some(Pending("Checking the tram loop…")),
+                };
+            }
+        }
+        if !matches!(status, Some(Pending(_))) {
+            draft.released_stop = None;
+        }
+        valid = status.is_none();
+    } else if let Some(command) = &closing {
+        valid = preview_edit(sim, uiworld, command);
     }
-    let valid = closing.as_ref().is_none_or(|command| {
-        if !tram_draft {
-            return preview_edit(sim, uiworld, command);
-        }
-        if status.is_some() {
-            return false;
-        }
-        let key = (revision, draft.editing, draft.stops.clone());
-        status = match draft.tram_preview.get(key, selected, |work| {
-            command.preview_with_work_limit(sim, work).map(|_| ())
-        }) {
-            Some(Ok(())) => None,
-            Some(Err(reason)) => Some(
-                crate::gui::notifications::command_message(command.kind(), *reason).into_owned(),
-            ),
-            None => Some("Checking the tram loop…".into()),
-        };
-        status.is_none()
-    }) && status.is_none();
-    let color = if valid {
-        colors.gui_primary
-    } else {
-        colors.gui_danger
+
+    let colors = simulation::colors();
+    let color = match &status {
+        Some(TransitStatus::Pending(_)) => colors.gui_primary.a(0.65),
+        _ if valid => colors.gui_primary,
+        _ => colors.gui_danger,
     };
     let mut draw = uiworld.write::<ImmediateDraw>();
     if tram_draft {
-        draw_tram_stops(&transit, &tram, &mut draw, hovered, color);
+        draw_tram_stops(&transit, &tram, &mut draw, target, color);
     } else {
-        draw_stops(&transit, &mut draw, hovered, color);
+        draw_stops(&transit, &mut draw, target, color, accepts);
     }
-
     let point = |stop| transit.stops.get(stop).map(|stop| stop.walk_pos.up(1.0));
     let points: Vec<_> = draft.stops.iter().copied().filter_map(point).collect();
     for (index, &pos) in points.iter().enumerate() {
-        let color = if index == 0 {
+        draw.stroke_circle(pos, 6.0, 1.5).color(if index == 0 {
             Color::WHITE
         } else {
-            simulation::colors().gui_primary
-        };
-        draw.stroke_circle(pos, 6.0, 1.5).color(color);
+            colors.gui_primary
+        });
     }
     if tram_draft {
         for leg in draft
@@ -269,20 +337,18 @@ pub(super) fn update(
                 .color(color);
             }
         }
-    } else if points.len() >= 2 {
-        draw.polyline(points.clone(), 2.0, false)
-            .color(simulation::colors().gui_primary);
-    }
-
-    let Some(stop) = hovered else { return status };
-    if let (false, Some(&last), Some(next)) = (tram_draft, points.last(), point(stop)) {
-        if last.distance2(next) > 0.01 {
-            draw.line(last, next, 1.5).color(color.a(0.65));
+    } else {
+        if let (Some(&last), Some(next)) = (points.last(), target.and_then(point)) {
+            if last.distance2(next) > 0.01 {
+                draw.line(last, next, 1.5).color(color.a(0.65));
+            }
+        }
+        if points.len() >= 2 {
+            draw.polyline(points, 2.0, false).color(colors.gui_primary);
         }
     }
 
-    if valid && selected {
-        let leg = next_leg.cloned();
+    if let Some(stop) = target.filter(|_| valid && selected) {
         let previous_count = draft.stops.len();
         if let Some(command) = draft.select_stop(stop) {
             let mode = draft.mode;
@@ -291,12 +357,14 @@ pub(super) fn update(
                 draft.mode = mode;
             }
             uiworld.commands().push(command);
-        } else if draft.stops.len() > previous_count {
-            draft.built_legs.extend(leg);
+        } else if tram_draft && draft.stops.len() > previous_count {
+            draft.built_legs.extend(draft.hover_leg.result.take());
+            draft.hover_leg = Default::default();
         }
     }
     status
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
