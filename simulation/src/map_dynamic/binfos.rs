@@ -7,8 +7,14 @@ use ordered_float::OrderedFloat;
 use prototypes::{FreightStationPrototypeID, GoodsCompanyID};
 use serde::{Deserialize, Serialize};
 use slotmapd::SecondaryMap;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static EXIT_OCCUPANT_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[derive(Clone, Default, Serialize, Deserialize, Debug)]
 pub struct BuildingInfo {
@@ -18,51 +24,183 @@ pub struct BuildingInfo {
 }
 
 /// Keep the occupant order used by enumeration and snapshots alongside a
-/// membership index for attendance checks.
+/// position index for attendance checks and exits.
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(transparent)]
 pub struct BuildingOccupants {
     ordered: Vec<SoulID>,
     #[serde(skip)]
-    counts: FastMap<SoulID, usize>,
+    slots: FastMap<SoulID, OccupantSlots>,
+}
+
+#[derive(Clone, Debug)]
+enum OccupantSlots {
+    One(usize),
+    Many(Box<DuplicateSlots>),
+}
+
+/// Sparse radix tree of occupied positions for a soul that appears more than
+/// once. The position's word width bounds the depth, and each node holds
+/// at most one word's worth of children.
+#[derive(Clone, Debug, Default)]
+struct DuplicateSlots {
+    len: usize,
+    root: SlotNode,
+}
+
+impl DuplicateSlots {
+    fn insert(&mut self, slot: usize) {
+        self.len += 1;
+        self.root.insert(slot, SlotNode::ROOT_SHIFT);
+    }
+
+    fn remove(&mut self, slot: usize) {
+        self.len -= 1;
+        self.root.remove(slot, SlotNode::ROOT_SHIFT);
+    }
+
+    fn first(&self) -> usize {
+        self.root.first(SlotNode::ROOT_SHIFT)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct SlotNode {
+    mask: usize,
+    /// Internal nodes store the marked children in slot order.
+    /// At the last level, the mask marks the slots directly.
+    children: Vec<Self>,
+}
+
+impl SlotNode {
+    const RADIX_BITS: u32 = usize::BITS.trailing_zeros();
+    const ROOT_SHIFT: u32 = ((usize::BITS - 1) / Self::RADIX_BITS) * Self::RADIX_BITS;
+
+    fn bit(slot: usize, shift: u32) -> usize {
+        1 << ((slot >> shift) % usize::BITS as usize)
+    }
+
+    fn insert(&mut self, slot: usize, shift: u32) {
+        let bit = Self::bit(slot, shift);
+        if shift != 0 {
+            let child = (self.mask & (bit - 1)).count_ones() as usize;
+            if self.mask & bit == 0 {
+                self.children.insert(child, Self::default());
+            }
+            self.children[child].insert(slot, shift - Self::RADIX_BITS);
+        }
+        self.mask |= bit;
+    }
+
+    fn remove(&mut self, slot: usize, shift: u32) {
+        let bit = Self::bit(slot, shift);
+        if shift != 0 {
+            let child = (self.mask & (bit - 1)).count_ones() as usize;
+            self.children[child].remove(slot, shift - Self::RADIX_BITS);
+            if self.children[child].mask != 0 {
+                return;
+            }
+            self.children.remove(child);
+        }
+        self.mask &= !bit;
+    }
+
+    fn first(&self, shift: u32) -> usize {
+        let high = (self.mask.trailing_zeros() as usize) << shift;
+        if shift == 0 {
+            high
+        } else {
+            high | self.children[0].first(shift - Self::RADIX_BITS)
+        }
+    }
 }
 
 impl BuildingOccupants {
     pub fn contains(&self, soul: &SoulID) -> bool {
-        self.counts.contains_key(soul)
+        self.slots.contains_key(soul)
     }
 
     fn push(&mut self, soul: SoulID) {
-        *self.counts.entry(soul).or_default() += 1;
+        Self::index_slot(&mut self.slots, soul, self.ordered.len());
         self.ordered.push(soul);
     }
 
-    fn swap_remove(&mut self, index: usize) {
-        let soul = self.ordered.swap_remove(index);
-        Self::remove_one(&mut self.counts, &soul);
-    }
-
-    fn remove_one(counts: &mut FastMap<SoulID, usize>, soul: &SoulID) {
-        let count = counts.get_mut(soul).unwrap();
-        *count -= 1;
-        if *count == 0 {
-            counts.remove(soul);
+    fn index_slot(slots: &mut FastMap<SoulID, OccupantSlots>, soul: SoulID, slot: usize) {
+        match slots.entry(soul) {
+            Entry::Vacant(entry) => {
+                entry.insert(OccupantSlots::One(slot));
+            }
+            Entry::Occupied(mut entry) => match entry.get_mut() {
+                OccupantSlots::One(first) => {
+                    let mut duplicates = Box::<DuplicateSlots>::default();
+                    duplicates.insert(*first);
+                    duplicates.insert(slot);
+                    entry.insert(OccupantSlots::Many(duplicates));
+                }
+                OccupantSlots::Many(duplicates) => duplicates.insert(slot),
+            },
         }
     }
 
-    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&SoulID) -> bool) {
-        self.ordered.retain(|soul| {
-            let retained = keep(soul);
-            if !retained {
-                Self::remove_one(&mut self.counts, soul);
+    /// Remove the first matching slot and replace it with the tail, matching
+    /// the order produced by the original occupancy list.
+    fn swap_remove(&mut self, soul: SoulID) -> bool {
+        #[cfg(test)]
+        EXIT_OCCUPANT_PROBES.set(EXIT_OCCUPANT_PROBES.get() + 1);
+        let Entry::Occupied(mut entry) = self.slots.entry(soul) else {
+            return false;
+        };
+        let slot = match entry.get_mut() {
+            OccupantSlots::One(slot) => {
+                let slot = *slot;
+                entry.remove();
+                slot
             }
-            retained
-        });
+            OccupantSlots::Many(duplicates) => {
+                let slot = duplicates.first();
+                duplicates.remove(slot);
+                if duplicates.len == 1 {
+                    let remaining = duplicates.first();
+                    entry.insert(OccupantSlots::One(remaining));
+                }
+                slot
+            }
+        };
+
+        let tail = self.ordered.len() - 1;
+        self.ordered.swap_remove(slot);
+        if let Some(moved) = self.ordered.get(slot) {
+            #[cfg(test)]
+            EXIT_OCCUPANT_PROBES.set(EXIT_OCCUPANT_PROBES.get() + 1);
+            match self.slots.get_mut(moved).unwrap() {
+                OccupantSlots::One(index) => *index = slot,
+                OccupantSlots::Many(duplicates) => {
+                    duplicates.remove(tail);
+                    duplicates.insert(slot);
+                }
+            }
+        }
+        true
+    }
+
+    fn rebuild_slots(&mut self) {
+        self.slots.clear();
+        for (slot, &soul) in self.ordered.iter().enumerate() {
+            Self::index_slot(&mut self.slots, soul, slot);
+        }
+    }
+
+    pub(crate) fn retain(&mut self, keep: impl FnMut(&SoulID) -> bool) {
+        let original_len = self.ordered.len();
+        self.ordered.retain(keep);
+        if self.ordered.len() != original_len {
+            self.rebuild_slots();
+        }
     }
 
     pub(crate) fn clear(&mut self) {
         self.ordered.clear();
-        self.counts.clear();
+        self.slots.clear();
     }
 }
 
@@ -94,12 +232,12 @@ impl<'a> IntoIterator for &'a BuildingOccupants {
 
 impl<'de> Deserialize<'de> for BuildingOccupants {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let ordered = Vec::deserialize(d)?;
-        let mut counts = FastMap::default();
-        for &soul in &ordered {
-            *counts.entry(soul).or_default() += 1;
-        }
-        Ok(Self { ordered, counts })
+        let mut occupants = Self {
+            ordered: Vec::deserialize(d)?,
+            slots: FastMap::default(),
+        };
+        occupants.rebuild_slots();
+        Ok(occupants)
     }
 }
 
@@ -504,15 +642,65 @@ impl BuildingInfos {
 
     pub fn get_out(&mut self, building: BuildingID, e: SoulID) {
         let b = unwrap_ret!(self.get_mut(building));
-        let inside = &mut b.inside;
-        if let Some(i) = inside.iter().position(|v| *v == e) {
-            inside.swap_remove(i);
-        } else {
+        if !b.inside.swap_remove(e) {
             log::warn!(
                 "called get_out({:?}, {:?}) but it was not inside",
                 building,
                 e
             );
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn p9b_2b_followup_occupancy_preserves_legacy_exit_order() {
+    use common::saveload::{Bincode, Encoder};
+    use slotmapd::KeyData;
+
+    let soul = |id| SoulID::Human(KeyData::from_ffi((1_u64 << 32) | id).into());
+    let site = BuildingID::from(KeyData::from_ffi((1_u64 << 32) | 1));
+    let (first, second, absent) = (soul(1), soul(2), soul(3));
+    let mut expected: Vec<_> = (10..140).map(soul).collect();
+    expected[0] = first;
+    expected[3] = second;
+    expected[64] = first;
+    expected[128] = first;
+    expected[129] = second;
+    let removed = expected[4];
+
+    let mut live = BuildingInfos::default();
+    live.insert(site);
+    for &person in &expected {
+        live.get_in(site, person);
+    }
+    let mut loaded = BuildingInfos::default();
+    loaded.insert(site);
+    loaded.get_mut(site).unwrap().inside =
+        Bincode::decode(&Bincode::encode(&expected).unwrap()).unwrap();
+
+    for (step, leaving) in [first, first, second, absent, first, second, second]
+        .into_iter()
+        .enumerate()
+    {
+        if step == 3 {
+            expected.retain(|&person| person != removed);
+            expected.push(second);
+            for infos in [&mut live, &mut loaded] {
+                infos.remove_soul_occupancy(&BTreeSet::from([removed]));
+                infos.get_in(site, second);
+            }
+        }
+        if let Some(slot) = expected.iter().position(|&person| person == leaving) {
+            expected.swap_remove(slot);
+        }
+        let legacy_bytes = Bincode::encode(&expected).unwrap();
+        for infos in [&mut live, &mut loaded] {
+            infos.get_out(site, leaving);
+            let inside = &infos.get(site).unwrap().inside;
+            assert_eq!(inside.contains(&leaving), expected.contains(&leaving));
+            assert_eq!(inside.as_ref(), expected.as_slice());
+            assert_eq!(Bincode::encode(inside).unwrap(), legacy_bytes);
         }
     }
 }

@@ -3693,6 +3693,7 @@ mod tests {
     use prototypes::{BuildingGen, GameTime, GoodsCompanyID};
 
     use crate::map::{ProjectFilter, ProjectKind, ZoneKind};
+    use crate::map_dynamic::EXIT_OCCUPANT_PROBES;
     use crate::souls::desire::{Work, WorkKind};
     use crate::souls::goods_company::{company_soul, company_system};
     use crate::souls::human::{spawn_human, update_decision_system, HumanDecisionKind};
@@ -4099,6 +4100,7 @@ mod tests {
             let mut work = AccessBudget(8);
             CREW_PROBES.set(0);
             OCCUPANT_PROBES.set(0);
+            EXIT_OCCUPANT_PROBES.set(0);
             let result = dispatch(sim, patient, now, &mut work);
             assert!(CREW_PROBES.get() <= 8 - work.0, "unmetered roster work");
             assert!(
@@ -4107,6 +4109,16 @@ mod tests {
                 OCCUPANT_PROBES.get(),
                 CREW_PROBES.get()
             );
+            let boarding_probes = EXIT_OCCUPANT_PROBES.get();
+            if result == Ok(true) {
+                assert!(
+                    (crew.len()..=2 * crew.len()).contains(&boarding_probes),
+                    "boarding {} crew used {boarding_probes} occupant slots",
+                    crew.len()
+                );
+            } else {
+                assert_eq!(boarding_probes, 0);
+            }
             result
         };
         assert_eq!(callback(&mut city.g), Err(AccessError::WorkLimit));
