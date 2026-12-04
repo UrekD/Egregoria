@@ -631,6 +631,23 @@ impl Itinerary {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn rail_reverse_for_test(lane: LaneID, end_pos: Vec3) -> Self {
+        Self {
+            kind: ItineraryKind::Route(
+                Route {
+                    reversed_route: Vec::new(),
+                    end_pos,
+                    cur: Traversable::new(TraverseKind::Lane(lane), TraverseDirection::Backward),
+                    target: ItineraryTarget::Position(end_pos),
+                },
+                PathKind::Rail,
+            ),
+            reversed_local_path: vec![end_pos],
+            ..Self::default()
+        }
+    }
+
     fn route_to_target(
         tick: Tick,
         start: Vec3,

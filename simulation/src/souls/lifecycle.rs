@@ -1,6 +1,6 @@
 use crate::economy::cargo::{
-    cancel_removed, stored_items, CargoBook, CargoRemoval, Endpoint, FreightFailure, FreightTrace,
-    LoadId,
+    cancel_removed, owns_truck_assignment, stored_items, CargoBook, CargoRemoval, Endpoint,
+    FreightFailure, FreightTrace, LoadId,
 };
 use geom::{Transform, Vec3};
 use itertools::Itertools;
@@ -1655,8 +1655,8 @@ fn respawn_truck_at_depot(sim: &mut Simulation, truck: VehicleID, spot: SpotRese
     replace_truck(sim, company, truck, replacement);
 }
 
-fn replace_truck(sim: &mut Simulation, company: CompanyID, old: VehicleID, new: VehicleID) {
-    let company = sim.world.companies.get_mut(company).unwrap();
+fn replace_truck(sim: &mut Simulation, id: CompanyID, old: VehicleID, new: VehicleID) {
+    let company = sim.world.companies.get_mut(id).unwrap();
     let truck = company
         .comp
         .trucks
@@ -1664,18 +1664,43 @@ fn replace_truck(sim: &mut Simulation, company: CompanyID, old: VehicleID, new: 
         .find(|truck| **truck == old)
         .unwrap();
     *truck = new;
+    let depot = company.comp.building;
+    let mut transferred = None;
     // Its driver keeps the job with the new truck, so removing the old one does not
     // cancel whatever trip they are on now.
     for &driver in company.workers.0.iter().chain(&company.comp.driver) {
         sim.world.humans.edit(driver, |human| {
-            if let Some(WorkKind::Driver { truck, .. }) =
-                human.work.as_mut().map(|work| &mut work.kind)
-            {
+            if let Some(work) = &mut human.work {
+                let WorkKind::Driver { truck, .. } = &mut work.kind else {
+                    return;
+                };
                 if *truck == old {
                     *truck = new;
+                    if work.workplace == depot
+                        && work.employer.is_none_or(|employer| employer == id)
+                        && owns_truck_assignment(company, driver, new)
+                    {
+                        transferred = Some(driver);
+                    }
                 }
             }
         });
+    }
+    if let Some(driver) = transferred {
+        let epoch = sim.read::<crate::info_views::Observation>().world_epoch;
+        sim.read::<CargoBook>()
+            .manifest_drivers
+            .lock()
+            .unwrap()
+            .assign(
+                epoch,
+                new,
+                crate::info_views::freight::Assignment {
+                    company: id,
+                    depot,
+                    driver,
+                },
+            );
     }
     sim.read::<ParCommandBuffer<VehicleEnt>>().kill(old);
 }

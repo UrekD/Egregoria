@@ -869,31 +869,6 @@ impl LineBuild {
     }
 }
 
-/// Point equality can yield on a retained key rebuilt with identical geometry.
-fn same_points(
-    old: &geom::PolyLine3,
-    points: &geom::PolyLine3,
-    checked: &mut usize,
-    meter: &mut WorkMeter,
-) -> Poll<bool> {
-    if old.shares_points(points) {
-        return Poll::Ready(true);
-    }
-    if old.len() != points.len() {
-        return Poll::Ready(false);
-    }
-    while *checked < points.len() {
-        if !meter.spend(WorkKind::Projection, 1) {
-            return Poll::Pending;
-        }
-        if old[*checked] != points[*checked] {
-            return Poll::Ready(false);
-        }
-        *checked += 1;
-    }
-    Poll::Ready(true)
-}
-
 fn finish_line(
     line: &OnceLock<LineIndex>,
     points: &geom::PolyLine3,
@@ -1264,7 +1239,7 @@ impl TrafficGeometry {
 #[derive(Default)]
 struct GeometryRefresh {
     ready: BTreeMap<RoadID, u64>,
-    captured: BTreeMap<RoadID, GeometryCapture>,
+    captured: BTreeMap<RoadID, u64>,
     after: Option<RoadID>,
     background: Option<RoadRefresh>,
     priority: Option<RoadRefresh>,
@@ -1276,12 +1251,6 @@ struct GeometryRefresh {
     retirement_revision: Option<u64>,
     retire_lane_next: bool,
     all_roads_visited: bool,
-}
-
-struct GeometryCapture {
-    revision: u64,
-    credits: u32,
-    charged_to_producer: bool,
 }
 
 impl GeometryRefresh {
@@ -1570,7 +1539,6 @@ impl RoadCapture {
 struct RoadRefresh {
     road: RoadID,
     capture: RoadCapture,
-    capture_credits: u32,
     indexed_lanes: usize,
     lane_build: Option<LineBuild>,
     road_build: Option<LineBuild>,
@@ -1581,7 +1549,6 @@ impl RoadRefresh {
         Self {
             road,
             capture: RoadCapture::default(),
-            capture_credits: 0,
             indexed_lanes: 0,
             lane_build: None,
             road_build: None,
@@ -1593,37 +1560,28 @@ impl RoadRefresh {
         map: &Map,
         geometry: &mut TrafficGeometry,
         lane_keys: &mut BTreeSet<LaneID>,
-        captured: &mut BTreeMap<RoadID, GeometryCapture>,
+        captured: &mut BTreeMap<RoadID, u64>,
         tick: u64,
         revision: u64,
         meter: &mut WorkMeter,
     ) -> Poll<()> {
-        if !captured
-            .get(&self.road)
-            .is_some_and(|capture| capture.revision == revision)
-        {
-            let before = meter.work();
-            let result = self.capture.finish(
-                map.get(self.road).unwrap(),
-                map,
-                geometry,
-                lane_keys,
-                tick,
-                revision,
-                meter,
-            );
-            self.capture_credits += meter.work().since(before).count(WorkKind::Projection);
-            if result.is_pending() {
+        if captured.get(&self.road) != Some(&revision) {
+            if self
+                .capture
+                .finish(
+                    map.get(self.road).unwrap(),
+                    map,
+                    geometry,
+                    lane_keys,
+                    tick,
+                    revision,
+                    meter,
+                )
+                .is_pending()
+            {
                 return Poll::Pending;
             }
-            captured.insert(
-                self.road,
-                GeometryCapture {
-                    revision,
-                    credits: self.capture_credits,
-                    charged_to_producer: false,
-                },
-            );
+            captured.insert(self.road, revision);
         }
         let road = &geometry.roads[&self.road];
         while let Some(&(id, _)) = road.lanes.get(self.indexed_lanes) {
@@ -1766,7 +1724,7 @@ impl NearestDriving {
         &mut self,
         spatial: &SpatialMap,
         geometry: &TrafficGeometry,
-        network: Option<(&Roads, &Lanes)>,
+        (roads, lanes): (&Roads, &Lanes),
         version: (u64, u64),
         pos: Vec3,
         meter: &mut WorkMeter,
@@ -1792,17 +1750,12 @@ impl NearestDriving {
                 }
                 continue;
             };
-            let cached = geometry.roads.get(&road_id);
-            let raw = network.and_then(|(roads, _)| roads.get(road_id));
-            let (points, width) = if let Some(raw) = raw {
-                (&raw.points, raw.width)
-            } else if let Some(road) = cached {
-                (&road.points, road.width)
-            } else {
+            let Some(road) = roads.get(road_id) else {
                 self.road = None;
                 continue;
             };
-            let reach = width * 0.5 + LANE_SEARCH_RADIUS;
+            let points = &road.points;
+            let reach = road.width * 0.5 + LANE_SEARCH_RADIUS;
             while !self.in_range {
                 let next = self.road_walk.next(points, meter, |bounds| {
                     bounds
@@ -1836,12 +1789,7 @@ impl NearestDriving {
                 self.lane = None;
                 continue;
             }
-            let candidate = if let Some(raw) = raw {
-                road_lane_at(raw, self.lane_index)
-            } else {
-                cached.and_then(|road| road.lanes.get(self.lane_index).copied())
-            };
-            let Some((id, kind)) = candidate else {
+            let Some((id, kind)) = road_lane_at(road, self.lane_index) else {
                 self.road = None;
                 continue;
             };
@@ -1852,23 +1800,16 @@ impl NearestDriving {
             if kind != LaneKind::Driving {
                 continue;
             }
-            let cached_lane = geometry.lanes.get(&id);
-            let lane =
-                if let Some((raw, road)) = network.and_then(|(_, lanes)| lanes.get(id)).zip(raw) {
-                    let along = raw.src == road.src;
-                    cached_lane
-                        .filter(|lane| {
-                            lane.matches(raw, along) && lane.points.shares_points(&raw.points)
-                        })
-                        .cloned()
-                        .unwrap_or_else(|| {
-                            Arc::new(LaneGeometry::new(raw, along, version.0, version.1))
-                        })
-                } else if let Some(lane) = cached_lane {
-                    lane.clone()
-                } else {
-                    continue;
-                };
+            let Some(raw) = lanes.get(id) else {
+                continue;
+            };
+            let along = raw.src == road.src;
+            let lane = geometry
+                .lanes
+                .get(&id)
+                .filter(|lane| lane.matches(raw, along) && lane.points.shares_points(&raw.points))
+                .cloned()
+                .unwrap_or_else(|| Arc::new(LaneGeometry::new(raw, along, version.0, version.1)));
             self.lane = Some((id, lane, LaneProjection::default()));
         }
     }
@@ -1968,7 +1909,7 @@ impl UserProbe {
                 let Poll::Ready(selected) = nearest.finish(
                     map.spatial_map(),
                     geometry,
-                    Some((map.roads(), map.lanes())),
+                    (map.roads(), map.lanes()),
                     (0, 0),
                     self.pos,
                     meter,
@@ -2501,6 +2442,9 @@ type MotionOrder = (u64, u8, u64, u32); // elapsed tick, owner type, owner id, s
 // One delivery page always fits within the journal of a caught-up reader.
 const DELIVERY_PER_STREAM: u32 = JOURNAL_CAPACITY as u32 / 3;
 const MOVEMENT_WORK_PER_STREAM: u32 = LOGICAL_CHUNKS as u32 * capture_credits(Resolution::Numeric);
+// Oversized revision comparisons advance before movement under their own grant.
+// A long comparison can yield without spending the grant for following contacts.
+const LARGE_ROAD_CAPTURE_WORK: u32 = MOVEMENT_WORK_PER_STREAM / 4;
 const MOVEMENT_ITEM_CAPACITY: usize = MOVEMENT_WORK_PER_STREAM as usize;
 
 struct MovementFeed<T> {
@@ -2661,11 +2605,11 @@ struct SampleWork {
 struct NearestSample {
     geometry: Arc<TrafficGeometry>,
     spatial: SharedGeometry<SpatialMap>,
-    network: Option<TrafficNetwork>,
+    network: TrafficNetwork,
     version: (u64, u64),
     nearest: NearestDriving,
     selected: Option<(LaneID, Arc<LaneGeometry>)>,
-    checked: usize,
+    comparison: CaptureComparison,
     minute: u64,
     pos: Vec3,
     speed: Option<VehicleSpeedSample>,
@@ -2677,7 +2621,7 @@ impl NearestSample {
             self.selected = match self.nearest.finish(
                 &self.spatial,
                 &self.geometry,
-                self.network.as_ref().map(TrafficNetwork::stores),
+                self.network.stores(),
                 self.version,
                 self.pos,
                 meter,
@@ -2690,20 +2634,15 @@ impl NearestSample {
         let (id, captured) = self.selected.as_ref().unwrap();
         // Refresh can retain an older revision for a value-equal replacement.
         // Compare with the acceptance snapshot, even if maintenance has advanced.
-        if let Some((old, raw)) = self.geometry.lanes.get(id).zip(
-            self.network
-                .as_ref()
-                .and_then(|network| network.stores().1.get(*id)),
-        ) {
-            if old.matches(raw, captured.along_road) {
-                match same_points(&old.points, &captured.points, &mut self.checked, meter) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(true) => return Poll::Ready(Some((*id, old.clone()))),
-                    Poll::Ready(false) => {}
-                }
-            }
-        }
-        Poll::Ready(Some((*id, captured.clone())))
+        let raw = self.network.stores().1.get(*id).unwrap();
+        let old = self
+            .geometry
+            .lanes
+            .get(id)
+            .filter(|old| old.matches(raw, captured.along_road));
+        self.comparison
+            .finish(old.map(|old| &old.points), &raw.points, meter)
+            .map(|keep| Some((*id, if keep { old.unwrap() } else { captured }.clone())))
     }
 }
 
@@ -2729,12 +2668,78 @@ impl SampleWork {
     }
 }
 
+struct MovementCapture {
+    capture: Option<RoadCapture>,
+    remaining: usize,
+    large: bool,
+}
+
+impl MovementCapture {
+    fn new(map: &Map, road: &Road) -> Self {
+        let points: usize = road
+            .lanes_iter()
+            .map(|(lane, _)| map.get(lane).unwrap().points.len() + 1)
+            .sum();
+        let remaining = 1 + road.points.len() + points;
+        Self {
+            capture: None,
+            remaining,
+            large: remaining
+                > (MOVEMENT_WORK_PER_STREAM - capture_credits(Resolution::Numeric)) as usize,
+        }
+    }
+
+    fn finish(
+        &mut self,
+        map: &Map,
+        road: &Road,
+        geometry: &mut Arc<TrafficGeometry>,
+        refresh: &mut GeometryRefresh,
+        (tick, revision): (u64, u64),
+        meter: &mut WorkMeter,
+    ) -> bool {
+        let spent = if refresh.captured.get(&road.id) == Some(&revision) {
+            // Indexing may finish while the comparison is suspended. Consume
+            // only the unpaid part of the same proof.
+            let spent = self
+                .remaining
+                .min(meter.remaining(WorkKind::Projection) as usize);
+            meter.spend(WorkKind::Projection, spent as u32);
+            self.capture = None;
+            spent
+        } else {
+            let before = meter.work();
+            let capture = self.capture.get_or_insert_with(RoadCapture::default);
+            if capture
+                .finish(
+                    road,
+                    map,
+                    Arc::make_mut(geometry),
+                    &mut refresh.lane_keys,
+                    tick,
+                    revision,
+                    meter,
+                )
+                .is_ready()
+            {
+                refresh.captured.insert(road.id, revision);
+                self.capture = None;
+            }
+            meter.work().since(before).count(WorkKind::Projection) as usize
+        };
+        self.remaining -= spent;
+        self.remaining == 0
+    }
+}
+
 pub(crate) struct MovementObservation {
     stamp: Option<ViewStamp>,
     valid_from: u64,
     revision: u64,
     geometry_tick: u64,
     geometry_refresh: GeometryRefresh,
+    movement_captures: BTreeMap<RoadID, MovementCapture>,
+    large_captures: VecDeque<RoadID>,
     producer_work: WorkMeter,
     finished: Option<u64>,
     geometry: Arc<TrafficGeometry>,
@@ -2764,6 +2769,8 @@ impl Default for MovementObservation {
             revision: 0,
             geometry_tick: 0,
             geometry_refresh: GeometryRefresh::default(),
+            movement_captures: BTreeMap::new(),
+            large_captures: VecDeque::new(),
             producer_work: WorkMeter::new(Work::uniform(MOVEMENT_WORK_PER_STREAM)),
             finished: None,
             geometry: Default::default(),
@@ -2807,6 +2814,8 @@ impl MovementObservation {
             self.geometry_tick =
                 stamp.elapsed_tick + u64::from(self.finished == Some(stamp.elapsed_tick));
             self.geometry_refresh.restart();
+            self.movement_captures.clear();
+            self.large_captures.clear();
         }
         self.stamp = Some(stamp);
         changed
@@ -2824,55 +2833,53 @@ impl MovementObservation {
     }
 
     fn geometry_key_ready(&self, road: RoadID) -> bool {
-        self.geometry_refresh
-            .captured
-            .get(&road)
-            .is_some_and(|capture| capture.revision == self.revision)
+        self.geometry_refresh.captured.get(&road) == Some(&self.revision)
     }
 
     fn capture_geometry(&mut self, map: &Map, id: RoadID) -> bool {
-        let captures = &mut self.geometry_refresh.captured;
-        let meter = &mut self.producer_work;
-        if let Some(capture) = captures
-            .get_mut(&id)
-            .filter(|capture| capture.revision == self.revision)
-        {
-            if capture.charged_to_producer {
-                return true;
-            }
-            // A prebuilt index still costs the same geometry proof in the producer's grant.
-            let charged = capture.credits.min(meter.remaining(WorkKind::Projection));
-            meter.spend(WorkKind::Projection, charged);
-            capture.charged_to_producer = charged == capture.credits;
-            return capture.charged_to_producer;
-        }
         let Some(road) = map.get(id) else {
             return false;
         };
-        let before = meter.work();
-        if RoadCapture::default()
-            .finish(
-                road,
-                map,
-                Arc::make_mut(&mut self.geometry),
-                &mut self.geometry_refresh.lane_keys,
-                self.geometry_tick,
-                self.revision,
-                meter,
-            )
-            .is_pending()
-        {
-            return false;
+        let capture = self.movement_captures.entry(id).or_insert_with(|| {
+            let capture = MovementCapture::new(map, road);
+            if capture.large {
+                self.large_captures.push_back(id);
+            }
+            capture
+        });
+        if capture.remaining == 0 {
+            return true;
         }
-        captures.insert(
-            id,
-            GeometryCapture {
-                revision: self.revision,
-                credits: meter.work().since(before).count(WorkKind::Projection),
-                charged_to_producer: true,
-            },
-        );
-        true
+        !capture.large
+            && capture.finish(
+                map,
+                road,
+                &mut self.geometry,
+                &mut self.geometry_refresh,
+                (self.geometry_tick, self.revision),
+                &mut self.producer_work,
+            )
+    }
+
+    fn finish_large_captures(&mut self, map: &Map) {
+        let mut meter = WorkMeter::new(Work::uniform(LARGE_ROAD_CAPTURE_WORK));
+        for _ in 0..self.large_captures.len() {
+            if meter.remaining(WorkKind::Projection) == 0 {
+                break;
+            }
+            let id = self.large_captures.pop_front().unwrap();
+            let finished = self.movement_captures.get_mut(&id).unwrap().finish(
+                map,
+                map.get(id).unwrap(),
+                &mut self.geometry,
+                &mut self.geometry_refresh,
+                (self.geometry_tick, self.revision),
+                &mut meter,
+            );
+            if !finished {
+                self.large_captures.push_back(id);
+            }
+        }
     }
 
     pub(crate) fn begin(&mut self, map: &Map, stamp: ViewStamp) -> bool {
@@ -2891,6 +2898,7 @@ impl MovementObservation {
         );
         self.producer_work = WorkMeter::new(Work::uniform(MOVEMENT_WORK_PER_STREAM));
         self.producer_work.spend(WorkKind::Projection, indexing);
+        self.finish_large_captures(map);
         self.nearest_work = WorkMeter::new(Work::uniform(MOVEMENT_WORK_PER_STREAM));
         self.finished != Some(stamp.elapsed_tick)
     }
@@ -3183,12 +3191,11 @@ impl MovementObservation {
             let Some(mut nearest) = NearestDriving::new(pos) else {
                 return;
             };
-            let cold = !self.geometry_refresh.all_roads_visited;
             let version = (self.geometry_tick, self.revision);
             match nearest.finish(
                 map.spatial_map(),
                 &self.geometry,
-                cold.then(|| (map.roads(), map.lanes())),
+                (map.roads(), map.lanes()),
                 version,
                 pos,
                 &mut self.nearest_work,
@@ -3199,11 +3206,11 @@ impl MovementObservation {
                     self.nearest_pending.push_back(NearestSample {
                         geometry: self.geometry.clone(),
                         spatial: map.spatial_map.clone(),
-                        network: cold.then(|| map.traffic_network()),
+                        network: map.traffic_network(),
                         version,
                         nearest,
                         selected: None,
-                        checked: 0,
+                        comparison: CaptureComparison::default(),
                         minute,
                         pos,
                         speed,
@@ -4190,13 +4197,32 @@ mod tests {
     #[test]
     fn p12_c1_contact_coverage_matches_across_prior_capture_histories() {
         let (mut sim, _, [lane, _], _) = city();
+        let short_lane = {
+            let mut map = sim.map_mut();
+            let (_, road) = map
+                .make_connection(
+                    MapProject::ground(vec3(68.0, 270.0, 0.0)),
+                    MapProject::ground(vec3(140.0, 270.0, 0.0)),
+                    None,
+                    &LanePatternBuilder::default().build(),
+                )
+                .unwrap();
+            let lane = map
+                .get(road)
+                .unwrap()
+                .lanes_iter()
+                .find(|&(_, kind)| kind == LaneKind::Driving)
+                .unwrap()
+                .0;
+            lane
+        };
         let truck = spawn_driving_vehicle(
             &mut sim,
             VehicleKind::Truck,
             Transform::new(vec3(100.0, 100.0, 0.0)),
         )
         .unwrap();
-        for points_len in [32_769, 4097] {
+        for points_len in [40_001, 4097] {
             {
                 let mut map = sim.map_mut();
                 let points = &mut map.lanes.get_mut(lane).unwrap().points;
@@ -4223,31 +4249,124 @@ mod tests {
             let map = sim.map();
             let stamp = sim.info_view_stamp();
             let read = |state: &mut MovementObservation| {
-                assert!(state.begin(&map, stamp));
-                emit_entry(state, &map, truck, lane, 0);
-                state.finish();
-                let JournalRead::Changes(mut rows) = state.freight.read_after(0) else {
+                let mut spent = Vec::new();
+                for step in 0..8 {
+                    let elapsed_tick = stamp.elapsed_tick + step;
+                    assert!(state.begin(
+                        &map,
+                        ViewStamp {
+                            elapsed_tick,
+                            ..stamp
+                        }
+                    ));
+                    if step == 0 || step == 7 {
+                        state.reset_route(truck.into());
+                        emit_entry(state, &map, truck, lane, 0);
+                    }
+                    state.reset_route(truck.into());
+                    emit_entry(state, &map, truck, short_lane, 1);
+                    spent.push(state.producer_work.work().count(WorkKind::Projection));
+                    state.finish();
+                }
+                let JournalRead::Changes(rows) = state.freight.read_after(0) else {
                     panic!("expected a freight movement");
                 };
-                let Some((_, MovementEvent::Road(motion))) = rows.next() else {
-                    panic!("expected a road movement");
-                };
-                (
-                    motion.contact_coverage,
-                    motion.lane_entered.is_some(),
-                    motion.road_passage.is_some(),
-                    state.producer_work.work().count(WorkKind::Projection),
-                )
+                let contacts: Vec<_> = rows
+                    .map(|(_, event)| {
+                        let MovementEvent::Road(motion) = event else {
+                            panic!("expected a road movement");
+                        };
+                        (
+                            motion.contact_coverage,
+                            motion.lane_entered.is_some(),
+                            motion.road_passage.is_some(),
+                        )
+                    })
+                    .collect();
+                (contacts, spent)
             };
             let result = read(&mut cold);
-            assert_eq!(result, read(&mut prior), "{points_len} points");
+            let covered = (ContactCoverage::default(), true, true);
+            assert_eq!(result.0.len(), 10);
+            assert_eq!(
+                result.0[1], covered,
+                "short road behind {points_len} points"
+            );
+            assert_eq!(result.0[8], covered, "{points_len} points must complete");
             if points_len == 4097 {
-                assert_eq!(
-                    (result.0, result.1, result.2),
-                    (ContactCoverage::default(), true, true)
-                );
+                assert_eq!(result.0[0], covered, "the smaller road fits in one grant");
             }
+            assert_eq!(result, read(&mut prior), "{points_len} points");
         }
+    }
+
+    #[test]
+    fn p12_c1_deferred_nearest_coverage_matches_across_refresh_histories() {
+        let (mut sim, _, [lane, _], _) = city();
+        let pos = {
+            let mut map = sim.map_mut();
+            let points = &mut map.lanes.get_mut(lane).unwrap().points;
+            let (start, end) = (points.first(), points.last());
+            *points = (0..=32_768)
+                .map(|i| start.lerp(end, i as f32 / 32_768.0))
+                .collect::<Vec<_>>()
+                .into();
+            points.point_along(31.0)
+        };
+        let car = spawn_driving_vehicle(&mut sim, VehicleKind::Car, Transform::new(pos)).unwrap();
+        let mut deferred = MovementObservation::default();
+        let mut maintained = MovementObservation::default();
+        for state in [&mut deferred, &mut maintained] {
+            state.maintain_geometry(
+                &sim.map(),
+                sim.info_view_stamp(),
+                &mut WorkMeter::new(Work::uniform(500_000)),
+            );
+        }
+        {
+            let mut map = sim.map_mut();
+            let points = &mut map.lanes.get_mut(lane).unwrap().points;
+            *points = points.iter().copied().collect::<Vec<_>>().into();
+            map.driving_graph_changed();
+        }
+        let stamp = ViewStamp {
+            elapsed_tick: (0..crate::info_views::TRAFFIC_SHARD_TICKS)
+                .find(|&tick| in_shard(car, tick))
+                .unwrap(),
+            ..sim.info_view_stamp()
+        };
+        let map = sim.map();
+        let transit = sim.read::<Transit>();
+        maintained.maintain_geometry(&map, stamp, &mut WorkMeter::new(Work::uniform(500_000)));
+        let run = |state: &mut MovementObservation| {
+            state.sync(stamp);
+            state.nearest_work = WorkMeter::new(Work::uniform(0));
+            for _ in 0..2 {
+                state.sample_vehicle(&map, &transit, car, &sim.world.vehicles[car]);
+            }
+            assert_eq!(state.nearest_pending.len(), 2);
+            let mut pending = Vec::new();
+            for _ in 0..4 {
+                state.finish_nearest(0);
+                pending.push(state.nearest_pending.len());
+            }
+            assert!(state
+                .samples
+                .iter()
+                .all(|sample| { sample.key.1 == state.geometry.lanes[&lane].revision }));
+            assert_eq!(state.samples.len(), 2);
+            state.finish_samples();
+            let key = (
+                0,
+                state.geometry.lanes[&lane].revision,
+                FlowKey::Lane(forward(lane)),
+            );
+            assert_eq!(state.rows[&key].presence_samples, 2);
+            pending
+        };
+        let cold = run(&mut deferred);
+        assert_eq!(cold[0], 2, "the comparison must yield");
+        assert_eq!(cold, run(&mut maintained));
     }
 
     #[test]
@@ -4729,7 +4848,7 @@ mod tests {
             .finish(
                 map.spatial_map(),
                 &observed.geometry,
-                None,
+                (map.roads(), map.lanes()),
                 version,
                 pos,
                 &mut WorkMeter::new(Work::uniform(0)),
@@ -4738,11 +4857,11 @@ mod tests {
         observed.nearest_pending.push_back(NearestSample {
             geometry: observed.geometry.clone(),
             spatial: map.spatial_map.clone(),
-            network: None,
+            network: map.traffic_network(),
             version,
             nearest,
             selected: None,
-            checked: 0,
+            comparison: CaptureComparison::default(),
             minute: 0,
             pos,
             speed: None,

@@ -9,10 +9,11 @@ use super::{
     WorkKind, WorkMeter,
 };
 use crate::economy::cargo::{
-    CargoBook, FreightCallKey, FreightFragment, FreightTrace, ItemQuantity, LoadId, ShipmentId,
+    owns_truck_assignment, CargoBook, FreightCallKey, FreightFragment, FreightTrace, ItemQuantity,
+    LoadId, ShipmentId,
 };
 use crate::map::BuildingID;
-use crate::map_dynamic::BuildingInfos;
+use crate::map_dynamic::{BuildingInfos, ParkingManagement};
 use crate::souls::desire::WorkKind as Job;
 use crate::transportation::VehicleKind;
 use crate::{AnyEntity, CompanyID, HumanID, Simulation, VehicleID, World};
@@ -243,7 +244,12 @@ impl DriverIndex {
             return false;
         };
         work.workplace == depot
-            && world.vehicles.contains_key(truck)
+            && work.employer.is_none_or(|employer| employer == id)
+            && owns_truck_assignment(company, driver, truck)
+            && world
+                .vehicles
+                .get(truck)
+                .is_some_and(|v| matches!(v.vehicle.kind, VehicleKind::Truck))
             && self.assign(
                 epoch,
                 truck,
@@ -309,6 +315,7 @@ impl Simulation {
         let trace = self.read::<FreightTrace>();
         let map = self.map();
         let infos = self.read::<BuildingInfos>();
+        let parking = self.read::<ParkingManagement>();
         let world = self.world();
         let manifest = match owner {
             AnyEntity::VehicleID(truck)
@@ -322,6 +329,7 @@ impl Simulation {
                     world,
                     &map,
                     &infos,
+                    &parking,
                     truck,
                     stamp.world_epoch,
                 ))
