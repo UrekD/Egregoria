@@ -164,11 +164,14 @@ struct CachedObj {
     build: Vec<Arc<dyn Drawable>>,
     lots: Option<Mesh>,
     arrows: Option<SpriteBatch>,
+    /// Tram rails, wire and poles, one mesh per width tier. See `TRAM_LINE_SCALES`.
+    tram: [Option<Arc<Mesh>>; TRAM_LINE_SCALES.len()],
 }
 
 impl CachedObj {
     fn is_empty(&self) -> bool {
         self.road.is_empty()
+            && self.tram.iter().all(Option::is_none)
             && self.lots.is_none()
             && self.arrows.is_none()
             && self.build.is_empty()
@@ -186,6 +189,25 @@ struct MapBuilders {
     crosswalk_builder: MeshBuilder<false>,
     mesh_map: MeshBuilder<false>,
     mesh_lots: MeshBuilder<false>,
+    tram_lines: [MeshBuilder<false>; TRAM_LINE_SCALES.len()],
+}
+
+/// Widths of tram rails, overhead wire and poles are multiplied by one of these. Every tier is
+/// built once per chunk and `tram_line_tier` picks which one is drawn, so the lines never drop
+/// below `TRAM_LINE_MIN_PIXELS` on screen without rebuilding anything when the camera moves.
+const TRAM_LINE_SCALES: [f32; 5] = [1.0, 1.6, 2.6, 4.2, 6.8];
+const TRAM_LINE_MIN_PIXELS: f32 = 1.6;
+/// The thinnest tram line feature, the overhead wire.
+const TRAM_LINE_BASE_WIDTH: f32 = 0.34;
+
+fn tram_line_tier(cam: &Camera) -> usize {
+    let fovy = cam.fovy.to_radians();
+    let meters_per_pixel = 2.0 * (cam.dist / fovy.sin()) * (fovy * 0.5).tan() / cam.viewport_h;
+    let wanted = TRAM_LINE_MIN_PIXELS * meters_per_pixel / TRAM_LINE_BASE_WIDTH;
+    TRAM_LINE_SCALES
+        .iter()
+        .position(|&scale| scale >= wanted)
+        .unwrap_or(TRAM_LINE_SCALES.len() - 1)
 }
 
 const ZONING_OVERVIEW_DISTANCE: f32 = 900.0;
@@ -1523,6 +1545,7 @@ impl MapMeshHandler {
             buildmeshes,
             zonemeshes,
             mesh_lots: MeshBuilder::new(gfx.tess_material),
+            tram_lines: std::array::from_fn(|_| MeshBuilder::new(gfx.tess_material)),
         };
 
         let bus_stop_texture = ServiceIcon::BusStop.texture(gfx);
@@ -1634,6 +1657,9 @@ impl MapMeshHandler {
             }
 
             cached.lots = b.mesh_lots.build(gfx);
+            for (slot, builder) in cached.tram.iter_mut().zip(&mut b.tram_lines) {
+                *slot = builder.build(gfx).map(Arc::new);
+            }
             cached.arrows = b.arrow_builder.build(gfx);
         }
 
@@ -1693,11 +1719,21 @@ impl MapMeshHandler {
         }
     }
 
-    pub fn draw(&mut self, map: &RenderMap, options: MapRenderOptions, ctx: &mut FrameContext<'_>) {
+    pub fn draw(
+        &mut self,
+        map: &RenderMap,
+        cam: &Camera,
+        options: MapRenderOptions,
+        ctx: &mut FrameContext<'_>,
+    ) {
         profiling::scope!("prepare map mesh");
+        let tram_tier = tram_line_tier(cam);
         for v in self.cache.values() {
             ctx.draw(v.build.clone());
             ctx.draw(v.road.clone());
+            if let Some(ref x) = v.tram[tram_tier] {
+                ctx.draw(x.clone());
+            }
             if options.show_arrows {
                 if let Some(ref x) = v.arrows {
                     ctx.draw(x.clone());
@@ -2116,7 +2152,7 @@ impl MapBuilders {
         //}
     }
 
-    fn draw_tram_track(tess: &mut Tesselator, points: &PolyLine3, poles: bool) {
+    fn draw_tram_track(tess: &mut Tesselator, points: &PolyLine3, poles: bool, scale: f32) {
         let Some(first) = points.first_dir() else {
             return;
         };
@@ -2124,35 +2160,41 @@ impl MapBuilders {
             return;
         };
         // Keep the rail pair legible against both asphalt and the track bed at city zoom.
+        let rail_width = 0.38 * scale;
+        // Widen outwards so the gap between the rails stays the same.
+        let rail_offset = 0.66 + (rail_width - 0.38) * 0.5;
         tess.set_color(LinearColor::new(0.66, 0.70, 0.69, 1.0));
-        for offset in [-0.66, 0.66] {
+        for offset in [-rail_offset, rail_offset] {
             tess.draw_polyline_full(
                 points.iter().map(|p| p.up(0.075)),
                 first.xy(),
                 last.xy(),
-                0.38,
+                rail_width,
                 offset,
             );
         }
-        tess.set_color(LinearColor::new(0.075, 0.095, 0.10, 1.0));
+        // Pale copper stands out against both the dark asphalt and the grass.
+        tess.set_color(LinearColor::new(0.92, 0.72, 0.38, 1.0));
         let wire_height = 5.2;
         tess.draw_polyline_full(
             points.iter().map(|p| p.up(wire_height)),
             first.xy(),
             last.xy(),
-            0.34,
+            TRAM_LINE_BASE_WIDTH * scale,
             0.0,
         );
         if poles {
+            // Poles are fat enough already, only grow them half as fast.
+            let scale = scale.sqrt();
             for (p, dir) in points.equipoints_dir(32.0, true) {
                 let Some(dir) = dir.xy().try_normalize() else {
                     continue;
                 };
                 let mast = p + dir.perpendicular().z0() * -2.35;
                 let top = mast.up(wire_height + 0.24);
-                tess.draw_stroke_full(mast, top, dir, 0.38);
-                tess.draw_stroke_full(mast, top, dir.perpendicular(), 0.38);
-                tess.draw_stroke(top, p.up(wire_height), 0.33);
+                tess.draw_stroke_full(mast, top, dir, 0.38 * scale);
+                tess.draw_stroke_full(mast, top, dir.perpendicular(), 0.38 * scale);
+                tess.draw_stroke(top, p.up(wire_height), 0.33 * scale);
             }
         }
     }
@@ -2162,6 +2204,8 @@ impl MapBuilders {
         self.crosswalk_builder.clear();
         self.mesh_map.clear();
         self.mesh_lots.clear();
+        self.tram_lines.iter_mut().for_each(MeshBuilder::clear);
+        let tram_lines = &mut self.tram_lines;
 
         let mut tess_map = self.mesh_map.mk_tess();
         let mut tess_lots = self.mesh_lots.mk_tess();
@@ -2266,7 +2310,9 @@ impl MapBuilders {
                     l.dist_from_bottom - road.width * 0.5 + l.kind.width(),
                 );
                 if l.kind == LaneKind::Tram {
-                    Self::draw_tram_track(&mut tess_map, &l.points, true);
+                    for (builder, scale) in tram_lines.iter_mut().zip(TRAM_LINE_SCALES) {
+                        Self::draw_tram_track(&mut builder.mk_tess(), &l.points, true, scale);
+                    }
                 }
             }
         }
@@ -2325,7 +2371,9 @@ impl MapBuilders {
                 .filter(|turn| matches!(turn.kind, TurnKind::Rail | TurnKind::Tram))
             {
                 if turn.kind == TurnKind::Tram {
-                    Self::draw_tram_track(&mut tess_map, &turn.points, false);
+                    for (builder, scale) in tram_lines.iter_mut().zip(TRAM_LINE_SCALES) {
+                        Self::draw_tram_track(&mut builder.mk_tess(), &turn.points, false, scale);
+                    }
                 } else {
                     ppoly.clear_extend(turn.points.as_slice());
                     Self::draw_rail(&mut tess_map, &ppoly, 0.0, false);
@@ -2594,4 +2642,39 @@ pub(crate) fn intersection_mesh(
             add_idx(a as u32);
         });
     });
+}
+
+#[cfg(test)]
+mod tram_line_tests {
+    use super::*;
+
+    fn camera_at(dist: f32) -> Camera {
+        let mut cam = Camera::new(Vec3::ZERO, 1280.0, 720.0);
+        cam.dist = dist;
+        cam
+    }
+
+    #[test]
+    fn tram_lines_keep_a_minimum_screen_width() {
+        let mut previous = 0;
+        for dist in [20.0, 100.0, 175.0, 300.0, 490.0, 900.0] {
+            let cam = camera_at(dist);
+            let tier = tram_line_tier(&cam);
+            assert!(
+                tier >= previous,
+                "tier must not shrink as the camera pulls back"
+            );
+            previous = tier;
+
+            let fovy = cam.fovy.to_radians();
+            let meters_per_pixel = 2.0 * (dist / fovy.sin()) * (fovy * 0.5).tan() / 720.0;
+            let pixels = TRAM_LINE_BASE_WIDTH * TRAM_LINE_SCALES[tier] / meters_per_pixel;
+            if tier + 1 < TRAM_LINE_SCALES.len() {
+                assert!(pixels >= TRAM_LINE_MIN_PIXELS, "{dist}: {pixels} px");
+            }
+        }
+        assert_eq!(tram_line_tier(&camera_at(20.0)), 0);
+        assert_eq!(tram_line_tier(&camera_at(100.0)), 0);
+        assert!(tram_line_tier(&camera_at(490.0)) >= 3);
+    }
 }

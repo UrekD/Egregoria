@@ -246,7 +246,7 @@ impl MapRenderer {
         ctx.gfx.profile_elapsed(CpuPhase::Instances, instances_start);
 
         let map_start = ctx.gfx.profile_timer();
-        self.meshb.draw(map, options, ctx);
+        self.meshb.draw(map, cam, options, ctx);
 
         Self::signals_render(map, time, cam, &ctx.gfx.frustrum, draw);
         ctx.gfx.profile_elapsed(CpuPhase::MapMesh, map_start);
