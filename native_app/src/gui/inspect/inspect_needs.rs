@@ -160,7 +160,13 @@ fn needs(sim: &Simulation, id: BuildingID, diagnostics: &BuildingDiagnostics) ->
             );
             list.push(Need {
                 label,
-                met: (status != UtilityStatus::Unknown).then_some(status == UtilityStatus::Served),
+                met: if sim.regional_mode_enabled(
+                    simulation::info_views::fields::RegionalMode::Utilities,
+                ) {
+                    (status != UtilityStatus::Unknown).then_some(status == UtilityStatus::Served)
+                } else {
+                    Some(status == UtilityStatus::Served)
+                },
                 detail,
             });
         }

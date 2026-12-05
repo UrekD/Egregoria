@@ -121,13 +121,22 @@ pub(crate) fn requirements_with_retail(
         if requirements.iter().all(|requirement| requirement.met) {
             if let Some(upgrade) = prepare_upgrade(&context, building, business, level) {
                 admission_blocker = if display {
-                    connected_site_network(&map, building)
-                        .and_then(|network| sim.regional_network_load(&map, network))
-                        .and_then(|(mut load, _)| {
-                            let current =
-                                effective_load(building, residences.by_building.get(&id), business);
-                            load.reserve(current, upgrade.load).err()
-                        })
+                    // A site with no network is disconnected as in the legacy read; a
+                    // network whose row is still pending has no verdict yet.
+                    connected_site_network(&map, building).map_or(
+                        Some(UtilityAdmission::Disconnected),
+                        |network| {
+                            sim.regional_network_load(&map, network)
+                                .and_then(|(mut load, _)| {
+                                    let current = effective_load(
+                                        building,
+                                        residences.by_building.get(&id),
+                                        business,
+                                    );
+                                    load.reserve(current, upgrade.load).err()
+                                })
+                        },
+                    )
                 } else {
                     NetworkReservations::new(&map)
                         .try_reserve(sim, id, upgrade.load)

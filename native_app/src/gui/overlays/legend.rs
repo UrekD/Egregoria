@@ -151,7 +151,14 @@ pub(super) fn render(mode: OverlayMode, label: &str, empty: bool, uiw: &UiWorld)
                         });
                         match mode {
                             OverlayMode::Coverage(_) => {
-                                legend_item(REACH_COLOR, "Estimated reach");
+                                legend_item(
+                                    REACH_COLOR,
+                                    if ground::regional_active(mode) {
+                                        "Estimated reach"
+                                    } else {
+                                        "Served area"
+                                    },
+                                );
                                 legend_item(MAX_REACH_COLOR, "Max reach (ring)");
                                 legend_item(COVERAGE_PROVIDER_COLOR, "Active provider");
                                 legend_item(INACTIVE_PROVIDER_COLOR, "Inactive provider");

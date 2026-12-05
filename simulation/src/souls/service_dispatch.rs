@@ -2165,75 +2165,153 @@ mod tests {
     use geom::{vec2, vec3, Vec2, OBB};
     use prototypes::{BuildingGen, DELTA};
 
+    fn arrivals(sim: &Simulation, incident: u64) -> Vec<Tick> {
+        sim.read::<FireFleet>()
+            .events()
+            .filter(|e| e.incident == incident && e.kind == FireResponseEventKind::Arrived)
+            .map(|e| e.tick)
+            .collect()
+    }
+
+    fn page_history(sim: &Simulation) {
+        for _ in 0..64 {
+            let mut meter = crate::info_views::WorkMeter::new(crate::info_views::Work::uniform(256));
+            sim.maintain_regional_views(sim.info_view_stamp(), &mut meter);
+            if !sim.fire_history().unwrap().paging {
+                return;
+            }
+        }
+        panic!("fire history paging did not finish");
+    }
+
+    /// Coordinator row E: a replacement arrival after a failed crew. The first arrival
+    /// is the only provable one; its row leaves the saved tail before the reload, and
+    /// the replacement the dispatcher sends after the reload must not certify anything.
     #[test]
     fn p12_e1_fire_replacement_after_evicted_arrival() {
+        use crate::info_views::fields::RegionalMode;
         use common::saveload::{Bincode, Encoder};
+        use prototypes::TICKS_PER_HOUR;
 
-        let (mut test, station, target, _) = staffed_fire_at_alarm();
+        const WINDOW: u64 = 24 * TICKS_PER_HOUR;
+        let (mut test, station, target, crew) = staffed_fire_at_alarm();
+        test.g.set_regional_modes(&[RegionalMode::Fire]);
         test.g.set_info_observation(true);
+        let mut working = false;
         for _ in 0..28_000 {
+            crate::souls::events::hold_fixture_fire(&test.g, target);
             test.tick_fast();
-            if service_station(&test.g, station).unwrap().phase == Some(ServiceTripPhase::Working) {
+            working = service_station(&test.g, station).unwrap().phase == Some(ServiceTripPhase::Working);
+            if working {
                 break;
             }
         }
+        assert!(working, "the first crew reaches the fire");
         let incident = fire_incident(&test.g, target).unwrap();
-        let now = elapsed_tick(&test.g);
-        let mut fleet = test.g.write::<FireFleet>();
-        let mut trip = fleet
-            .stations
-            .get_mut(&station)
-            .unwrap()
-            .trip
-            .take()
-            .unwrap();
-        assert_eq!(trip.phase, ServiceTripPhase::Working);
-        let arrival_tick = fleet
-            .events()
-            .find(|e| e.incident == incident.id && e.kind == FireResponseEventKind::Arrived)
-            .unwrap()
-            .tick;
-        // Release the failed assignment and roll the first arrival out of the saved tail.
-        trip.failed = true;
-        fleet.assignments.remove(&incident.id);
-        for _ in 0..HISTORY_LIMIT {
-            fleet.record(station, &trip, now, FireResponseEventKind::Held);
-        }
-        fleet.stations.get_mut(&station).unwrap().trip = Some(trip);
-        drop(fleet);
-
-        let reopened: Simulation = Bincode::decode(&Bincode::encode(&test.g).unwrap()).unwrap();
-        assert!(fire_incident(&reopened, target).is_some());
-        reopened.set_info_observation(true);
-        let mut fleet = reopened.write::<FireFleet>();
-        let mut replacement = fleet
-            .stations
-            .get_mut(&station)
-            .unwrap()
-            .trip
-            .take()
-            .unwrap();
-        assert!(!fleet
-            .events()
-            .any(|e| e.incident == incident.id && e.kind == FireResponseEventKind::Arrived));
-        drop(fleet);
-        replacement.failed = false;
-        replacement.phase = ServiceTripPhase::Working;
-        event(
-            &reopened,
-            station,
-            &replacement,
-            now,
-            FireResponseEventKind::Arrived,
-        );
-
+        let first = arrivals(&test.g, incident.id);
+        assert_eq!(first.len(), 1);
+        let first_duration = first[0].0 - incident.alarm_tick.0;
         let live = test.g.fire_history().unwrap();
         assert_eq!(live.verified_arrivals, 1);
-        assert_eq!(live.p50_ticks, Some(arrival_tick.0 - incident.alarm_tick.0));
-        assert_eq!(live.p95_ticks, live.p50_ticks);
-        let reopened = reopened.fire_history().unwrap();
-        assert_eq!(reopened.verified_arrivals, 0);
-        assert!(!reopened.complete);
+        assert_eq!(live.p50_ticks, Some(first_duration));
+
+        // The failure is real: a responder leaves the door and the dispatcher releases the
+        // crew. Once it is flagged, the first arrival leaves the retained tail.
+        test.g.world.edit_human(crew[0], |human| human.trans.pos.y += 5.0);
+        for _ in 0..8 {
+            test.tick_fast();
+            let fleet = test.g.read::<FireFleet>();
+            if fleet.stations[&station].trip.as_ref().is_some_and(|trip| trip.failed) {
+                break;
+            }
+        }
+        {
+            let now = elapsed_tick(&test.g);
+            let mut fleet = test.g.write::<FireFleet>();
+            let trip = fleet.stations.get_mut(&station).unwrap().trip.take().unwrap();
+            assert!(trip.failed, "the displaced responder fails the crew");
+            for _ in 0..HISTORY_LIMIT {
+                fleet.record(station, &trip, now, FireResponseEventKind::Held);
+            }
+            fleet.stations.get_mut(&station).unwrap().trip = Some(trip);
+        }
+        let mut recovered = false;
+        for _ in 0..28_000 {
+            crate::souls::events::hold_fixture_fire(&test.g, target);
+            test.tick_fast();
+            recovered = service_station(&test.g, station).unwrap().recovered == 1;
+            if recovered {
+                break;
+            }
+        }
+        let trace = |sim: &Simulation| {
+            let fleet = sim.read::<FireFleet>();
+            let rows: Vec<_> = fleet.events().map(|e| (e.tick.0, e.kind)).skip(fleet.events().count().saturating_sub(6)).collect();
+            let fires: Vec<_> = sim.read::<crate::souls::events::Fires>().events_since(0).map(|e| (e.tick.0, e.kind)).collect();
+            format!("now {} station {:?} rows {rows:?} fires {fires:?}", elapsed_tick(sim).0, service_station(sim, station))
+        };
+        assert!(recovered, "the failed crew is recovered: {}", trace(&test.g));
+        assert!(
+            fire_incident(&test.g, target).is_some_and(|fire| fire.id == incident.id),
+            "the fire still burns: {}",
+            trace(&test.g)
+        );
+        assert!(arrivals(&test.g, incident.id).is_empty());
+
+        let mut reopened: Simulation = Bincode::decode(&Bincode::encode(&test.g).unwrap()).unwrap();
+        reopened.set_info_observation(true);
+        reopened.set_regional_modes(&[RegionalMode::Fire]);
+        let epoch = elapsed_tick(&reopened).0;
+        assert_eq!(reopened.fire_history().unwrap().verified_arrivals, 0);
+
+        let mut schedule = Simulation::schedule();
+        let mut second = None;
+        for _ in 0..60_000 {
+            crate::souls::events::hold_fixture_fire(&test.g, target);
+            crate::souls::events::hold_fixture_fire(&reopened, target);
+            test.tick_fast();
+            reopened.tick(&mut schedule, []);
+            if let [tick] = arrivals(&reopened, incident.id)[..] {
+                second = Some(tick);
+                break;
+            }
+        }
+        let second = second.unwrap_or_else(|| {
+            panic!(
+                "the dispatcher sends a replacement after the reload: {} / source {}",
+                trace(&reopened),
+                trace(&test.g)
+            )
+        });
+        assert!(second.0 > epoch);
+        assert_eq!(arrivals(&test.g, incident.id), [second]);
+
+        // Live, the incident keeps its first arrival; the replacement is not a second one.
+        let source = test.g.fire_history().unwrap();
+        assert_eq!(source.verified_arrivals, 1);
+        assert_eq!(source.p50_ticks, Some(first_duration));
+        assert_eq!(source.p95_ticks, Some(first_duration));
+
+        // After the reload the first arrival is unprovable: the replacement renews the
+        // gap, and the history is partial until that gap leaves the 24-hour window.
+        page_history(&reopened);
+        let history = reopened.fire_history().unwrap();
+        assert_eq!((history.verified_arrivals, history.p50_ticks, history.p95_ticks), (0, None, None));
+        assert!(!history.complete);
+        let at = |sim: &Simulation, tick: u64| {
+            let now = elapsed_tick(sim).0;
+            sim.write::<prototypes::GameTime>().tick = Tick(sim.get_tick() + tick.saturating_sub(now));
+            page_history(sim);
+            sim.fire_history().unwrap()
+        };
+        assert!(
+            !at(&reopened, epoch + WINDOW + 1).complete,
+            "the replacement renewed the gap after the epoch"
+        );
+        assert!(!at(&reopened, second.0 + WINDOW).complete);
+        let flipped = at(&reopened, second.0 + WINDOW + 1);
+        assert!(flipped.complete && !flipped.paging);
+        assert_eq!((flipped.verified_arrivals, flipped.p50_ticks), (0, None));
     }
 
     #[test]

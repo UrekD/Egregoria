@@ -315,7 +315,7 @@ fn remove_building(
     cause: Option<super::demolition::SiteRemnantCause>,
 ) -> Vec<HumanID> {
     let id = building.id;
-    crate::info_views::fields::regional_site_removed(sim, id);
+    crate::info_views::fields::regional_site_removed(sim, id, building.obb.center());
     let departing = if building.has_residential_use() {
         let (world, resources) = sim.world_res();
         let infos = resources.read::<BuildingInfos>();
@@ -469,6 +469,7 @@ pub(crate) fn human_dropped(sim: &mut Simulation, id: HumanID, human: &mut Human
         if entity.workers.0.len() == worker_count {
             return;
         }
+        crate::info_views::fields::regional_address_changed(resources, entity.comp.building);
 
         if let Some(building) = map.get(entity.comp.building) {
             let soul = SoulID::GoodsCompany(company);

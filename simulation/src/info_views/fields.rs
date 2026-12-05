@@ -35,15 +35,9 @@ impl RegionalMode {
     ];
 }
 
-const ALL_MODES: u8 = (1 << RegionalMode::ALL.len()) - 1;
-
+/// Every mode is off until a driver enables it with `set_regional_modes`.
+#[derive(Default)]
 pub(crate) struct RegionalModes(u8);
-
-impl Default for RegionalModes {
-    fn default() -> Self {
-        Self(ALL_MODES)
-    }
-}
 
 impl Simulation {
     /// Regional views opt in through the observation gate. A driver can exercise any subset.
@@ -80,7 +74,7 @@ impl Simulation {
         if history.epoch != boundary.source_epoch {
             let fires = self.read::<Fires>();
             let fleet = self.read::<FireFleet>();
-            *history = FireHistory {
+            let mut next = FireHistory {
                 epoch: boundary.source_epoch,
                 last_gap: boundary.elapsed_tick,
                 losses_cursor: fires.events.front().map(|event| event.seq),
@@ -93,6 +87,12 @@ impl Simulation {
                 responses_end: fleet.retained_response_range().end,
                 ..FireHistory::default()
             };
+            next.seed_active(
+                &fleet,
+                &self.read::<ServiceIncidents>(),
+                boundary.elapsed_tick.saturating_sub(FIRE_WINDOW),
+            );
+            *history = next;
         }
     }
 
@@ -219,6 +219,37 @@ impl FireHistory {
         self.seen.remove(&incident.id);
         if let Some(tick) = loss {
             self.add_loss(tick);
+        }
+    }
+
+    /// Bind the incidents already burning at the epoch to what the retained responses
+    /// prove. The tail is read once, a constant 1,024 rows plus the capped incident table.
+    /// An incident whose alarm precedes the tail may have had an earlier arrival, so any
+    /// arrival at it later is a gap, not a first arrival.
+    fn seed_active(&mut self, fleet: &FireFleet, incidents: &ServiceIncidents, since: u64) {
+        let oldest = fleet.events().next().map(|event| event.tick);
+        let mut first_arrival = BTreeMap::new();
+        for event in fleet
+            .events()
+            .filter(|event| event.kind == FireResponseEventKind::Arrived)
+        {
+            first_arrival.entry(event.incident).or_insert(event.tick);
+        }
+        for &incident in incidents.active() {
+            if oldest.is_some_and(|oldest| oldest >= incident.alarm_tick) {
+                continue;
+            }
+            match first_arrival.get(&incident.id) {
+                Some(&tick) => {
+                    self.seen.insert(incident.id);
+                    if tick.0 >= since {
+                        self.add_arrival(incident, tick);
+                    }
+                }
+                None => {
+                    self.live_alarms.insert(incident.id, incident.alarm_tick);
+                }
+            }
         }
     }
 
@@ -378,14 +409,14 @@ use crate::map_dynamic::{
 use crate::souls::residence::Residences;
 use crate::utils::resources::Resources;
 
+/// Inputs that discard the whole publication. Address, residence, owner and staffing
+/// edits are applied per address instead.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct UtilityRevision {
     world: super::WorldToken,
     source_epoch: u64,
     graph: u64,
     water: u64,
-    residences: u64,
-    owners: u64,
 }
 
 impl UtilityRevision {
@@ -398,18 +429,28 @@ impl UtilityRevision {
             source_epoch: sim.info_boundary().source_epoch,
             graph: map.electricity.generation(),
             water: map.environment().water_revision(),
-            residences: sim.read::<Residences>().generation(),
-            owners: sim.read::<BuildingInfos>().utility_owner_revision(),
         }
     }
 }
+
+/// Address edits are indexed by the latest edit in each square of this size, so the
+/// index never outgrows the map however many edits arrive.
+const EDIT_CELL_M: f32 = 64.0;
+/// A read that must decide whether a queued edit touches its network examines at most
+/// this many; beyond it the network reads as pending.
+const PENDING_SCAN: usize = 64;
 
 #[derive(Default)]
 pub(crate) struct RegionalState {
     utility: UtilityPublication,
     retiring_utilities: std::collections::VecDeque<UtilityPublication>,
     address_changes: BTreeSet<BuildingID>,
-    address_revision: u64,
+    address_cells: BTreeMap<(i32, i32), u64>,
+    /// Where each edited address was last seen, for edits reported after it is gone.
+    site_cells: BTreeMap<BuildingID, (i32, i32)>,
+    /// The latest edit whose position was unknown.
+    address_unknown: u64,
+    address_seq: u64,
     utility_revision: u64,
     track_epoch: u64,
     track_sequence: u64,
@@ -420,20 +461,124 @@ pub(crate) struct RegionalState {
 #[derive(Default)]
 struct UtilityPublication {
     revision: Option<UtilityRevision>,
+    /// The flow sample the row alerts were last summarized from.
     sample_revision: u64,
-    network_after: Option<ElectricityNetworkID>,
     bootstrapped: bool,
-    dirty_networks: BTreeSet<ElectricityNetworkID>,
-    current: Option<NetworkBuild>,
+    /// Alerts of the publication this one replaced, shown pending until it is built.
+    held: Option<[UtilityAlert; 3]>,
+    network_after: Option<ElectricityNetworkID>,
+    filling: Option<ElectricityNetworkID>,
+    refresh: Option<(u64, Option<ElectricityNetworkID>)>,
+    changed: bool,
+    site_network: BTreeMap<BuildingID, ElectricityNetworkID>,
     networks: BTreeMap<ElectricityNetworkID, NetworkRow>,
     alerts: AlertAccumulator,
 }
 
-struct NetworkBuild {
-    id: ElectricityNetworkID,
-    after: Option<BuildingID>,
-    rated: NetworkLoad,
-    sites: SiteCounts,
+// Contributions are kept exact so that a delta never accumulates rounding error:
+// every f64 rate is a multiple of 2^-80 well beyond any rate the game produces.
+const SCALE: f64 = (1_u128 << 80) as f64;
+
+fn fixed(value: f64) -> i128 {
+    (value * SCALE).round() as i128
+}
+
+fn real(value: i128) -> f64 {
+    value as f64 / SCALE
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Fixed {
+    power_supply: i128,
+    power_demand: i128,
+    water_demand: i128,
+    sewage_demand: i128,
+    water_production: i128,
+    sewage_capacity: i128,
+}
+
+impl Fixed {
+    fn new(load: NetworkLoad) -> Self {
+        Self {
+            power_supply: load.power_supply_watts,
+            power_demand: load.power_demand_watts,
+            water_demand: fixed(load.pipes.water_demand),
+            sewage_demand: fixed(load.pipes.sewage_demand),
+            water_production: fixed(load.pipes.water_production),
+            sewage_capacity: fixed(load.pipes.sewage_capacity),
+        }
+    }
+
+    fn add(&mut self, other: Self) {
+        self.power_supply = self.power_supply.saturating_add(other.power_supply);
+        self.power_demand = self.power_demand.saturating_add(other.power_demand);
+        self.water_demand = self.water_demand.saturating_add(other.water_demand);
+        self.sewage_demand = self.sewage_demand.saturating_add(other.sewage_demand);
+        self.water_production = self.water_production.saturating_add(other.water_production);
+        self.sewage_capacity = self.sewage_capacity.saturating_add(other.sewage_capacity);
+    }
+
+    fn sub(&mut self, other: Self) {
+        self.power_supply = self.power_supply.saturating_sub(other.power_supply);
+        self.power_demand = self.power_demand.saturating_sub(other.power_demand);
+        self.water_demand = self.water_demand.saturating_sub(other.water_demand);
+        self.sewage_demand = self.sewage_demand.saturating_sub(other.sewage_demand);
+        self.water_production = self.water_production.saturating_sub(other.water_production);
+        self.sewage_capacity = self.sewage_capacity.saturating_sub(other.sewage_capacity);
+    }
+
+    fn load(self) -> NetworkLoad {
+        NetworkLoad {
+            power_supply_watts: self.power_supply,
+            power_demand_watts: self.power_demand,
+            pipes: UtilityTotals {
+                water_production: real(self.water_production),
+                water_demand: real(self.water_demand),
+                sewage_capacity: real(self.sewage_capacity),
+                sewage_demand: real(self.sewage_demand),
+            },
+        }
+    }
+}
+
+/// The last contribution one address made to its network.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SiteContribution {
+    load: Fixed,
+    live: bool,
+    consumer: bool,
+}
+
+fn site_contribution(inputs: &UtilityInputs, id: BuildingID) -> Option<SiteContribution> {
+    let map = inputs.map;
+    let building = map.get(id)?;
+    let load = effective_load(
+        building,
+        inputs.residences.by_building.get(&id),
+        active_business(building, inputs.infos, inputs.sim.world()),
+    );
+    let mut rated = NetworkLoad::default();
+    rated.add_rated_site(map, building, load, || {
+        !map.environment().strict_water_siting()
+            || crate::map::indexed_water_provider_site(map, id).is_some_and(|site| site.is_ok())
+    });
+    let live = !building.is_orphaned();
+    Some(SiteContribution {
+        load: Fixed::new(rated),
+        live,
+        consumer: live
+            && (load.water_demand() > 0.0 || load.sewage_demand() > 0.0)
+            && connected_site_network(map, building).is_some(),
+    })
+}
+
+struct UtilityInputs<'a> {
+    sim: &'a Simulation,
+    map: &'a Map,
+    infos: &'a BuildingInfos,
+    residences: &'a Residences,
+    power: &'a ElectricityFlow,
+    flow: &'a UtilityFlow,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -443,22 +588,22 @@ struct SiteCount {
 }
 
 impl SiteCount {
-    fn add(&mut self, building: BuildingID) {
-        self.count += 1;
-        self.first = self.first.or(Some(building));
+    fn of(sites: &BTreeSet<BuildingID>) -> Self {
+        Self {
+            count: sites.len() as u64,
+            first: sites.first().copied(),
+        }
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct SiteCounts {
-    live: SiteCount,
-    consumers: SiteCount,
-}
-
+#[derive(Default)]
 struct NetworkRow {
-    revision: UtilityRevision,
-    rated: NetworkLoad,
-    sites: SiteCounts,
+    sites: BTreeMap<BuildingID, SiteContribution>,
+    sum: Fixed,
+    live: BTreeSet<BuildingID>,
+    consumers: BTreeSet<BuildingID>,
+    /// While the membership is read, only sites up to the cursor are accounted.
+    filling: Option<Option<BuildingID>>,
     alerts: [UtilityAlert; 3],
 }
 
@@ -485,18 +630,22 @@ struct AlertAccumulator {
 }
 
 impl AlertAccumulator {
-    fn remove(&mut self, id: ElectricityNetworkID, alerts: [UtilityAlert; 3]) {
-        for (index, alert) in alerts.into_iter().enumerate() {
+    /// Withdraw a row's old alerts before publishing its new ones; the two share
+    /// `(network, first)` keys when the first building did not change.
+    fn replace(
+        &mut self,
+        id: ElectricityNetworkID,
+        old: [UtilityAlert; 3],
+        new: [UtilityAlert; 3],
+    ) {
+        for (index, alert) in old.into_iter().enumerate() {
             self.count[index] -= alert.count;
             self.pending[index] -= u64::from(alert.pending);
             if let Some(first) = alert.first {
                 self.first[index].remove(&(id, first));
             }
         }
-    }
-
-    fn insert(&mut self, id: ElectricityNetworkID, alerts: [UtilityAlert; 3]) {
-        for (index, alert) in alerts.into_iter().enumerate() {
+        for (index, alert) in new.into_iter().enumerate() {
             self.count[index] += alert.count;
             self.pending[index] += u64::from(alert.pending);
             if let Some(first) = alert.first {
@@ -505,13 +654,7 @@ impl AlertAccumulator {
         }
     }
 
-    fn get(&self, index: usize, rebuilding: bool) -> UtilityAlert {
-        if rebuilding {
-            return UtilityAlert {
-                pending: true,
-                ..UtilityAlert::default()
-            };
-        }
+    fn get(&self, index: usize) -> UtilityAlert {
         UtilityAlert {
             count: self.count[index],
             first: self.first[index].first().map(|&(_, id)| id),
@@ -521,13 +664,36 @@ impl AlertAccumulator {
 }
 
 impl NetworkRow {
+    fn counted(&self, id: BuildingID) -> bool {
+        self.filling
+            .is_none_or(|cursor| cursor.is_some_and(|after| id <= after))
+    }
+
+    fn set(&mut self, id: BuildingID, contribution: Option<SiteContribution>) {
+        if let Some(old) = self.sites.remove(&id) {
+            self.sum.sub(old.load);
+            self.live.remove(&id);
+            self.consumers.remove(&id);
+        }
+        if let Some(new) = contribution {
+            self.sum.add(new.load);
+            if new.live {
+                self.live.insert(id);
+            }
+            if new.consumer {
+                self.consumers.insert(id);
+            }
+            self.sites.insert(id, new);
+        }
+    }
+
     fn pipes(
         &self,
         map: &Map,
         flow: &UtilityFlow,
         id: ElectricityNetworkID,
     ) -> Option<UtilityTotals> {
-        let mut rated = self.rated;
+        let mut rated = self.sum.load();
         rated.cap_pipe_supply(flow.regional_sample(map, id)?);
         Some(rated.pipes)
     }
@@ -540,6 +706,8 @@ impl NetworkRow {
         id: ElectricityNetworkID,
     ) {
         use crate::map_dynamic::UtilityStatus;
+        let live = SiteCount::of(&self.live);
+        let consumers = SiteCount::of(&self.consumers);
         let shortage = |count: SiteCount, status| UtilityAlert {
             count: if status == UtilityStatus::Shortage {
                 count.count
@@ -557,17 +725,110 @@ impl NetworkRow {
         self.alerts = [
             if power.blackout(id) {
                 UtilityAlert {
-                    count: self.sites.live.count,
-                    first: self.sites.live.first,
+                    count: live.count,
+                    first: live.first,
                     pending: false,
                 }
             } else {
                 UtilityAlert::default()
             },
-            shortage(self.sites.consumers, pipes.water),
-            shortage(self.sites.consumers, pipes.sewage),
+            shortage(consumers, pipes.water),
+            shortage(consumers, pipes.sewage),
         ];
     }
+}
+
+impl UtilityPublication {
+    /// Alerts for the last complete state, which stay visible while a rebuild is pending.
+    fn published_alerts(&self) -> [UtilityAlert; 3] {
+        if self.bootstrapped {
+            [0, 1, 2].map(|index| UtilityAlert {
+                pending: false,
+                ..self.alerts.get(index)
+            })
+        } else {
+            self.held.unwrap_or_default()
+        }
+    }
+
+    /// Release one unit of a retired publication.
+    fn retire_step(&mut self) -> bool {
+        if let Some(mut entry) = self.networks.first_entry() {
+            let row = entry.get_mut();
+            let progressed = row.sites.pop_first().is_some()
+                | row.live.pop_first().is_some()
+                | row.consumers.pop_first().is_some();
+            if !progressed {
+                entry.remove();
+            }
+            return true;
+        }
+        self.site_network.pop_first().is_some()
+            || self
+                .alerts
+                .first
+                .iter_mut()
+                .any(|ids| ids.pop_first().is_some())
+    }
+
+    /// Replace one address's contribution to a network row.
+    fn edit_row(
+        &mut self,
+        inputs: &UtilityInputs,
+        network: ElectricityNetworkID,
+        id: BuildingID,
+        contribution: Option<SiteContribution>,
+    ) {
+        let Some(row) = self.networks.get_mut(&network) else {
+            return;
+        };
+        let before = (row.sum, row.alerts);
+        row.set(id, contribution);
+        if row.filling.is_some() {
+            return;
+        }
+        let old = row.alerts;
+        row.summarize_alerts(inputs.map, inputs.power, inputs.flow, network);
+        self.alerts.replace(network, old, row.alerts);
+        self.changed |= (row.sum, row.alerts) != before;
+    }
+
+    fn apply_address(&mut self, inputs: &UtilityInputs, id: BuildingID) {
+        let map = inputs.map;
+        let old = self.site_network.get(&id).copied();
+        let new = map
+            .get(id)
+            .and_then(|_| map.electricity.net_id(id))
+            .filter(|network| map.electricity.networks.contains_key(network));
+        if let Some(old) = old.filter(|&old| Some(old) != new) {
+            self.edit_row(inputs, old, id, None);
+            self.site_network.remove(&id);
+        }
+        let Some(network) = new else {
+            return;
+        };
+        // A site the membership read has not reached is read fresh when it does.
+        if !self
+            .networks
+            .get(&network)
+            .is_some_and(|row| row.counted(id))
+        {
+            return;
+        }
+        let contribution = site_contribution(inputs, id);
+        match contribution {
+            Some(_) => self.site_network.insert(id, network),
+            None => self.site_network.remove(&id),
+        };
+        self.edit_row(inputs, network, id, contribution);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DirtySource {
+    Address,
+    Residence,
+    Owner,
 }
 
 impl Simulation {
@@ -628,30 +889,58 @@ impl Simulation {
             ))
     }
 
+    /// Whether a queued edit may still change `network`'s published row.
+    fn utility_edit_pending(&self, map: &Map, network: ElectricityNetworkID) -> bool {
+        let state = self.read::<RegionalState>();
+        let residences = self.read::<Residences>();
+        let infos = self.read::<BuildingInfos>();
+        let pending = state
+            .address_changes
+            .iter()
+            .copied()
+            .chain(residences.changes())
+            .chain(infos.owner_changes())
+            .take(PENDING_SCAN + 1)
+            .enumerate()
+            .any(|(seen, id)| {
+                seen == PENDING_SCAN
+                    || state.utility.site_network.get(&id) == Some(&network)
+                    || map.electricity.net_id(id) == Some(network)
+            });
+        pending
+    }
+
+    fn utility_row_current(&self, map: &Map, network: ElectricityNetworkID) -> bool {
+        let revision = UtilityRevision::new(self, map);
+        let published = {
+            let state = self.read::<RegionalState>();
+            state.utility.revision == Some(revision)
+                && state
+                    .utility
+                    .networks
+                    .get(&network)
+                    .is_some_and(|row| row.filling.is_none())
+        };
+        published && !self.utility_edit_pending(map, network)
+    }
+
     pub(crate) fn regional_network_load(
         &self,
         map: &Map,
         network: ElectricityNetworkID,
     ) -> Option<(NetworkLoad, bool)> {
-        let revision = UtilityRevision::new(self, map);
-        let state = self.read::<RegionalState>();
-        if state.utility.revision != Some(revision)
-            || state.utility.dirty_networks.contains(&network)
-            || state
-                .utility
-                .current
-                .as_ref()
-                .is_some_and(|build| build.id == network)
-            || !state.address_changes.is_empty()
-        {
+        if !self.utility_row_current(map, network) {
             return None;
         }
-        let row = state.utility.networks.get(&network)?;
-        if row.revision != revision {
-            return None;
-        }
+        let rated = self
+            .read::<RegionalState>()
+            .utility
+            .networks
+            .get(&network)?
+            .sum
+            .load();
         let sample = self.read::<UtilityFlow>().regional_sample(map, network);
-        let mut load = row.rated;
+        let mut load = rated;
         load.cap_pipe_supply(sample.unwrap_or_default());
         Some((load, sample.is_some()))
     }
@@ -679,21 +968,7 @@ impl Simulation {
             true,
         );
         if let Some(id) = readout.network {
-            let state = self.read::<RegionalState>();
-            let revision = UtilityRevision::new(self, &map);
-            if !state
-                .utility
-                .networks
-                .get(&id)
-                .is_some_and(|row| row.revision == revision)
-                || state.utility.dirty_networks.contains(&id)
-                || state
-                    .utility
-                    .current
-                    .as_ref()
-                    .is_some_and(|build| build.id == id)
-                || !state.address_changes.is_empty()
-            {
+            if !self.utility_row_current(&map, id) {
                 readout.electricity = UtilityNetworkState::Updating;
                 readout.power_totals = None;
             }
@@ -701,16 +976,17 @@ impl Simulation {
         readout
     }
 
+    /// The display key of the utility overlays. It changes when a published row's
+    /// output changes, not on every edit that leaves the output as it was.
     pub fn regional_utility_revision(&self) -> RegionalRevision {
         let map = self.map();
         let state = self.read::<RegionalState>();
-        let revision = UtilityRevision::new(self, &map);
         use std::hash::{Hash, Hasher};
         let mut hash = std::hash::DefaultHasher::new();
-        revision.residences.hash(&mut hash);
-        revision.owners.hash(&mut hash);
-        state.address_revision.hash(&mut hash);
         state.utility_revision.hash(&mut hash);
+        self.read::<UtilityFlow>()
+            .regional_sample_revision()
+            .hash(&mut hash);
         RegionalRevision::new(&map, self.info_view_stamp(), hash.finish())
     }
 
@@ -761,6 +1037,8 @@ impl Simulation {
         )
     }
 
+    /// Citywide alert totals. Edits and rebuilds mark the totals pending; they never
+    /// withdraw an alert that was active.
     pub fn utility_alert_summary(&self) -> Option<UtilityAlertSummary> {
         if !self.regional_mode_enabled(RegionalMode::Utilities) {
             return None;
@@ -769,17 +1047,27 @@ impl Simulation {
         let revision = UtilityRevision::new(self, &map);
         let state = self.read::<RegionalState>();
         let utilities = &state.utility;
-        let rebuilding = utilities.revision != Some(revision)
+        let edits = !state.address_changes.is_empty()
+            || self.read::<Residences>().first_change().is_some()
+            || self.read::<BuildingInfos>().first_owner_change().is_some();
+        let pending = utilities.revision != Some(revision)
             || !utilities.bootstrapped
-            || utilities.current.is_some()
-            || !utilities.dirty_networks.is_empty()
-            || !state.address_changes.is_empty()
-            || utilities.sample_revision != self.read::<UtilityFlow>().regional_sample_revision();
+            || utilities.sample_revision != self.read::<UtilityFlow>().regional_sample_revision()
+            || edits;
+        let alerts = if utilities.bootstrapped {
+            [0, 1, 2].map(|index| utilities.alerts.get(index))
+        } else {
+            utilities.published_alerts()
+        };
+        let [power, water, sewage] = alerts.map(|alert| UtilityAlert {
+            pending: alert.pending || pending,
+            ..alert
+        });
         Some(UtilityAlertSummary {
             stamp: self.info_view_stamp(),
-            power: utilities.alerts.get(0, rebuilding),
-            water: utilities.alerts.get(1, rebuilding),
-            sewage: utilities.alerts.get(2, rebuilding),
+            power,
+            water,
+            sewage,
         })
     }
 }
@@ -797,6 +1085,14 @@ pub enum UtilitySiting {
 }
 
 pub(crate) fn regional_address_changed(resources: &Resources, building: BuildingID) {
+    let position = resources
+        .try_read::<Map>()
+        .ok()
+        .and_then(|map| map.get(building).map(|site| site.obb.center()));
+    record_address_change(resources, building, position);
+}
+
+fn record_address_change(resources: &Resources, building: BuildingID, position: Option<Vec2>) {
     if !resources
         .try_read::<super::Observation>()
         .is_ok_and(|observation| observation.enabled)
@@ -808,12 +1104,66 @@ pub(crate) fn regional_address_changed(resources: &Resources, building: Building
     if modes & (1 << RegionalMode::Utilities as u8) != 0 {
         state.address_changes.insert(building);
     }
-    state.address_revision = state.address_revision.wrapping_add(1);
+    state.address_seq = state.address_seq.wrapping_add(1);
+    let seq = state.address_seq;
+    let cell = match position {
+        Some(position) => {
+            let cell = edit_cell(position);
+            state.site_cells.insert(building, cell);
+            Some(cell)
+        }
+        None => state.site_cells.get(&building).copied(),
+    };
+    match cell {
+        Some(cell) => {
+            state.address_cells.insert(cell, seq);
+        }
+        None => state.address_unknown = seq,
+    }
 }
 
-pub(crate) fn regional_site_removed(sim: &mut Simulation, building: BuildingID) {
+fn edit_cell(position: Vec2) -> (i32, i32) {
+    (
+        (position.x / EDIT_CELL_M).floor() as i32,
+        (position.y / EDIT_CELL_M).floor() as i32,
+    )
+}
+
+/// The position of the latest recorded address edit.
+pub(crate) fn regional_address_seq(sim: &Simulation) -> u64 {
+    sim.read::<RegionalState>().address_seq
+}
+
+/// Whether an address edit after `sample` may lie within `reach` of `center`. The
+/// index is conservative by up to one cell.
+pub(crate) fn regional_address_edit_near(
+    sim: &Simulation,
+    sample: u64,
+    center: Vec2,
+    reach: f32,
+) -> bool {
+    let state = sim.read::<RegionalState>();
+    if state.address_seq == sample {
+        return false;
+    }
+    if state.address_unknown > sample {
+        return true;
+    }
+    let (x0, y0) = edit_cell(center - Vec2::splat(reach));
+    let (x1, y1) = edit_cell(center + Vec2::splat(reach));
+    (x0..=x1).any(|x| {
+        (y0..=y1).any(|y| {
+            state
+                .address_cells
+                .get(&(x, y))
+                .is_some_and(|&seq| seq > sample)
+        })
+    })
+}
+
+pub(crate) fn regional_site_removed(sim: &mut Simulation, building: BuildingID, position: Vec2) {
     use crate::economy::cargo::{cancel_removed, CargoRemoval};
-    regional_address_changed(&sim.resources, building);
+    record_address_change(&sim.resources, building, Some(position));
     cancel_removed(sim, CargoRemoval::Building(building));
 }
 
@@ -828,6 +1178,22 @@ pub(crate) fn regional_owner_removed(
 }
 
 impl RegionalState {
+    fn next_dirty(&self, sim: &Simulation) -> Option<(DirtySource, BuildingID)> {
+        self.address_changes
+            .first()
+            .map(|&id| (DirtySource::Address, id))
+            .or_else(|| {
+                sim.read::<Residences>()
+                    .first_change()
+                    .map(|id| (DirtySource::Residence, id))
+            })
+            .or_else(|| {
+                sim.read::<BuildingInfos>()
+                    .first_owner_change()
+                    .map(|id| (DirtySource::Owner, id))
+            })
+    }
+
     fn maintain_utilities(
         &mut self,
         sim: &Simulation,
@@ -835,16 +1201,17 @@ impl RegionalState {
         revision: UtilityRevision,
         meter: &mut WorkMeter,
     ) {
-        let utilities = &mut self.utility;
         let flow = sim.read::<UtilityFlow>();
         let power = sim.read::<ElectricityFlow>();
         let sample_revision = flow.regional_sample_revision();
-        if utilities.revision != Some(revision) || utilities.sample_revision != sample_revision {
+        if self.utility.revision != Some(revision) {
+            let held = Some(self.utility.published_alerts());
             let previous = std::mem::replace(
-                utilities,
+                &mut self.utility,
                 UtilityPublication {
                     revision: Some(revision),
                     sample_revision,
+                    held,
                     ..UtilityPublication::default()
                 },
             );
@@ -855,122 +1222,123 @@ impl RegionalState {
             if !meter.spend(WorkKind::Retire, 1) {
                 break;
             }
-            if previous.networks.pop_first().is_some()
-                || previous.dirty_networks.pop_first().is_some()
-            {
-                continue;
+            if !previous.retire_step() {
+                self.retiring_utilities.pop_front();
             }
-            if previous
-                .alerts
-                .first
-                .iter_mut()
-                .any(|ids| ids.pop_first().is_some())
-            {
-                continue;
-            }
-            self.retiring_utilities.pop_front();
         }
-        while let Some(&building) = self.address_changes.first() {
+
+        while let Some((source, id)) = self.next_dirty(sim) {
             if !meter.spend(WorkKind::Expansion, 1) {
                 return;
             }
-            self.address_changes.pop_first();
-            let network = map.electricity.net_id(building);
-            if let Some(id) = network.filter(|id| map.electricity.networks.contains_key(id)) {
-                if utilities
-                    .current
-                    .as_ref()
-                    .is_some_and(|build| build.id == id)
-                {
-                    utilities.current = None;
-                    if utilities.network_after.is_some_and(|after| id <= after) {
-                        utilities.dirty_networks.insert(id);
-                    }
-                } else if utilities.network_after.is_some_and(|after| id <= after) {
-                    utilities.dirty_networks.insert(id);
+            match source {
+                DirtySource::Address => {
+                    self.address_changes.remove(&id);
                 }
+                DirtySource::Residence => sim.write::<Residences>().take_change(id),
+                DirtySource::Owner => sim.write::<BuildingInfos>().take_owner_change(id),
             }
+            let infos = sim.read::<BuildingInfos>();
+            let residences = sim.read::<Residences>();
+            let inputs = UtilityInputs {
+                sim,
+                map,
+                infos: &infos,
+                residences: &residences,
+                power: &power,
+                flow: &flow,
+            };
+            self.utility.apply_address(&inputs, id);
+        }
+        if std::mem::take(&mut self.utility.changed) {
+            self.utility_revision = self.utility_revision.wrapping_add(1);
         }
 
         let infos = sim.read::<BuildingInfos>();
         let residences = sim.read::<Residences>();
-        loop {
-            if utilities.current.is_none() {
-                let next_bootstrap = || {
+        let inputs = UtilityInputs {
+            sim,
+            map,
+            infos: &infos,
+            residences: &residences,
+            power: &power,
+            flow: &flow,
+        };
+        let utilities = &mut self.utility;
+        while !utilities.bootstrapped {
+            let id = match utilities.filling {
+                Some(id) => id,
+                None => {
                     let start = utilities.network_after.map_or(Unbounded, Excluded);
-                    map.electricity
+                    let next = map
+                        .electricity
                         .networks
                         .range((start, Unbounded))
                         .next()
-                        .map(|(&id, _)| id)
-                };
-                let dirty = utilities.dirty_networks.first().copied();
-                let next = if utilities.bootstrapped {
-                    dirty
-                } else {
-                    next_bootstrap().or(dirty)
-                };
-                let Some(id) = next else {
-                    utilities.bootstrapped = true;
-                    break;
-                };
-                if !meter.spend(WorkKind::Expansion, 1) {
-                    break;
+                        .map(|(&id, _)| id);
+                    let Some(id) = next else {
+                        utilities.bootstrapped = true;
+                        utilities.held = None;
+                        self.utility_revision = self.utility_revision.wrapping_add(1);
+                        break;
+                    };
+                    if !meter.spend(WorkKind::Expansion, 1) {
+                        return;
+                    }
+                    utilities.networks.insert(
+                        id,
+                        NetworkRow {
+                            filling: Some(None),
+                            ..NetworkRow::default()
+                        },
+                    );
+                    utilities.filling = Some(id);
+                    id
                 }
-                utilities.dirty_networks.remove(&id);
-                utilities.current = Some(NetworkBuild {
-                    id,
-                    after: None,
-                    rated: NetworkLoad::default(),
-                    sites: SiteCounts::default(),
-                });
-            }
-            let build = utilities.current.as_mut().unwrap();
-            let network = &map.electricity.networks[&build.id];
-            let mut sites = network
+            };
+            let row = utilities.networks.get_mut(&id).unwrap();
+            let after = row.filling.flatten();
+            let mut sites = map.electricity.networks[&id]
                 .buildings
-                .range((build.after.map_or(Unbounded, Excluded), Unbounded));
-            while let Some(&id) = sites.next() {
+                .range((after.map_or(Unbounded, Excluded), Unbounded));
+            while let Some(&site) = sites.next() {
                 if !meter.spend(WorkKind::Membership, 1) {
                     return;
                 }
-                build.after = Some(id);
-                let Some(building) = map.get(id) else {
-                    continue;
-                };
-                let load = effective_load(
-                    building,
-                    residences.by_building.get(&id),
-                    active_business(building, &infos, sim.world()),
-                );
-                build.rated.add_rated_site(map, building, load, || {
-                    !map.environment().strict_water_siting()
-                        || crate::map::indexed_water_provider_site(map, id)
-                            .is_some_and(|site| site.is_ok())
-                });
-                if !building.is_orphaned() {
-                    build.sites.live.add(id);
-                    if (load.water_demand() > 0.0 || load.sewage_demand() > 0.0)
-                        && connected_site_network(map, building).is_some()
-                    {
-                        build.sites.consumers.add(id);
-                    }
+                row.filling = Some(Some(site));
+                if let Some(contribution) = site_contribution(&inputs, site) {
+                    row.set(site, Some(contribution));
+                    utilities.site_network.insert(site, id);
                 }
             }
-            let build = utilities.current.take().unwrap();
-            utilities.network_after = utilities.network_after.max(Some(build.id));
-            let mut row = NetworkRow {
-                revision,
-                rated: build.rated,
-                sites: build.sites,
-                alerts: Default::default(),
+            row.filling = None;
+            let old = row.alerts;
+            row.summarize_alerts(map, &power, &flow, id);
+            utilities.alerts.replace(id, old, row.alerts);
+            utilities.network_after = Some(id);
+            utilities.filling = None;
+        }
+
+        // The flow sample moved: summarize each row's alerts again from its own sites.
+        if utilities.bootstrapped && utilities.sample_revision != sample_revision {
+            let mut after = match utilities.refresh {
+                Some((target, after)) if target == sample_revision => after,
+                _ => None,
             };
-            row.summarize_alerts(map, &power, &flow, build.id);
-            self.utility_revision = self.utility_revision.wrapping_add(1);
-            utilities.alerts.insert(build.id, row.alerts);
-            if let Some(old) = utilities.networks.insert(build.id, row) {
-                utilities.alerts.remove(build.id, old.alerts);
+            let start = after.map_or(Unbounded, Excluded);
+            for (&id, row) in utilities.networks.range_mut((start, Unbounded)) {
+                if !meter.spend(WorkKind::Expansion, 1) {
+                    utilities.refresh = Some((sample_revision, after));
+                    return;
+                }
+                let old = row.alerts;
+                row.summarize_alerts(map, &power, &flow, id);
+                utilities.alerts.replace(id, old, row.alerts);
+                after = Some(id);
             }
+            utilities.refresh = None;
+            utilities.sample_revision = sample_revision;
+            self.utility_revision = self.utility_revision.wrapping_add(1);
         }
     }
 }
@@ -1105,10 +1473,6 @@ pub struct ProviderCursor {
     spatial: RegionalCandidates,
 }
 
-pub(crate) fn regional_address_revision(sim: &Simulation) -> u64 {
-    sim.read::<RegionalState>().address_revision
-}
-
 impl Simulation {
     pub fn regional_field_revision(&self, layer: FieldLayer) -> RegionalRevision {
         let data = match layer {
@@ -1221,14 +1585,8 @@ impl Simulation {
     pub fn regional_coverage_revision(&self, kind: ServiceKind) -> RegionalRevision {
         use std::hash::{Hash, Hasher};
         let mut hash = std::hash::DefaultHasher::new();
+        // Currency is judged per row when it is read; an edit does not restart a page.
         self.read::<CoverageGrid>().revision(kind).hash(&mut hash);
-        regional_address_revision(self).hash(&mut hash);
-        self.read::<BuildingInfos>()
-            .utility_owner_revision()
-            .hash(&mut hash);
-        self.read::<BuildingInfos>()
-            .coverage_occupancy_revision()
-            .hash(&mut hash);
         RegionalRevision::new(&self.map(), self.info_view_stamp(), hash.finish())
     }
 
@@ -1302,7 +1660,7 @@ impl Simulation {
         }
         let coverage = self.read::<CoverageGrid>();
         if !self.regional_mode_enabled(RegionalMode::Coverage)
-            || !coverage.regional_current(self, &map, kind)
+            || !coverage.receiver_current(self, &map, kind, map.get(id).unwrap())
         {
             return Sample::Missing;
         }
@@ -1449,7 +1807,15 @@ impl Simulation {
             return RegionalPage::new(stamp, ReadStatus::Unavailable(UnavailableReason::Disabled));
         }
         let map = self.map();
-        let revision = RegionalRevision::new(&map, stamp, 0);
+        let data = {
+            use std::hash::{Hash, Hasher};
+            let mut hash = std::hash::DefaultHasher::new();
+            self.read::<ServiceIncidents>()
+                .table_revision()
+                .hash(&mut hash);
+            hash.finish()
+        };
+        let revision = RegionalRevision::new(&map, stamp, data);
         let state = match &mut *cursor {
             Some(state) if state.revision == revision && state.bounds == bounds => state,
             slot => slot.insert(FireCursor {
@@ -1692,9 +2058,27 @@ mod tests {
         assert_eq!(rows[0].value, 1.0);
         assert_eq!(rows[0].position, vec2(16.0, 16.0));
 
+        // A consumer is part-way through the chunk when the field changes under it.
+        let partial = sim.field_chunk(
+            FieldLayer::Pollution,
+            cell,
+            0,
+            &mut cursor,
+            &mut WorkMeter::new(super::super::Work::uniform(1)),
+        );
+        assert_eq!(partial.status, PAGING);
+        assert!(cursor.is_some());
+        let key = sim.regional_field_revision(FieldLayer::Pollution);
+
         let next = 30 * TICKS_PER_MINUTE + 2;
         sim.write::<GameTime>().tick = Tick(next);
         crate::map_dynamic::env_update(&mut sim);
+        assert!(sim.read::<EnvGrid>().cells.is_empty());
+        assert_ne!(
+            sim.regional_field_revision(FieldLayer::Pollution),
+            key,
+            "the removed cell moves the display key"
+        );
         let after = sim.field_chunk(
             FieldLayer::Pollution,
             cell,
@@ -1703,8 +2087,10 @@ mod tests {
             &mut WorkMeter::new(super::super::Work::uniform(64)),
         );
         assert_eq!(after.status, ReadStatus::Ready);
+        // The stale cursor was dropped: the page starts again from the first cell.
+        assert_eq!(after.rows.len(), 64);
+        assert_eq!(after.rows[0].position, vec2(16.0, 16.0));
         assert!(after.rows.iter().all(|row| row.value == 0.0));
-        assert!(sim.read::<EnvGrid>().cells.is_empty());
     }
 
     #[test]

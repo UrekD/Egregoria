@@ -79,6 +79,11 @@ pub(super) fn regional_loading(mode: OverlayMode) -> bool {
     CACHE.with_borrow(|cache| cache.mode == mode && cache.regional_loading)
 }
 
+/// Whether `mode` is drawn from the regional replacements rather than the legacy fields.
+pub(super) fn regional_active(mode: OverlayMode) -> bool {
+    CACHE.with_borrow(|cache| cache.mode == mode && cache.regional_key.is_some())
+}
+
 pub(super) fn placement_network() -> Option<UtilityNetworkReadout> {
     CACHE.with_borrow(|cache| cache.placement_network.clone())
 }

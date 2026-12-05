@@ -196,6 +196,11 @@ impl ServiceIncidents {
             .map(|(_, incident)| incident)
     }
 
+    /// Changes whenever an incident starts or ends, for pages that walk the active table.
+    pub(crate) fn table_revision(&self) -> (u64, usize) {
+        (self.next_id, self.active.len())
+    }
+
     pub fn active(&self) -> impl Iterator<Item = &FireIncidentView> {
         self.active.values()
     }
@@ -510,6 +515,14 @@ pub fn offer_fixture_fire(sim: &Simulation, site: BuildingID) -> bool {
         site,
     });
     true
+}
+
+/// Keep a fixture fire from collapsing while a slow scenario plays out.
+#[cfg(test)]
+pub(crate) fn hold_fixture_fire(sim: &Simulation, site: BuildingID) {
+    if let Some(incident) = sim.write::<ServiceIncidents>().active.get_mut(&site) {
+        incident.damage = 0;
+    }
 }
 
 #[cfg(test)]
