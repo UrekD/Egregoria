@@ -775,7 +775,7 @@ fn approach_side(map: &Map, junction: IntersectionID, road: RoadID) -> &'static 
     }
 }
 
-/// "Turn: East → North, lane 1 of 2": the side the traffic comes from, the side it leaves
+/// "Turn: East to North, lane 1 of 2": the side the traffic comes from, the side it leaves
 /// on, and the position of its lane among the driving lanes entering from that side.
 fn turn_label(map: &Map, turn: TurnID) -> String {
     let (Some(from), Some(to)) = (map.get(turn.src), map.get(turn.dst)) else {
@@ -807,7 +807,7 @@ fn turn_label(map: &Map, turn: TurnID) -> String {
         ""
     };
     format!(
-        "Turn: {from_side} → {to_side}{u_turn}{}",
+        "Turn: {from_side} to {to_side}{u_turn}{}",
         lane.unwrap_or_default()
     )
 }
@@ -2101,7 +2101,13 @@ pub(crate) fn script_select_junction(uiw: &UiWorld, sim: &Simulation) -> Result<
         turn_policy: junction.turn_policy,
         light_policy: junction.light_policy,
     });
-    frame_traffic_detail(uiw, junction.pos);
+    // A scripted run has no frame time for the camera to glide, so it jumps to the framing
+    // the window asks for.
+    uiw.camera_mut().targetdist = 155.0;
+    frame_junction_beside_window(uiw, junction.pos);
+    let mut orbit = uiw.camera_mut();
+    orbit.camera.pos = orbit.targetpos;
+    orbit.camera.dist = orbit.targetdist;
     Ok(())
 }
 
@@ -2306,13 +2312,13 @@ mod ux1516_tests {
             assert_no_raw_ids(label);
             assert!(label.starts_with("Turn: "), "{label}");
             assert!(
-                label.contains(" → ") && label.contains(", lane 1 of 1"),
+                label.contains(" to ") && label.contains(", lane 1 of 1"),
                 "{label}"
             );
         }
         assert!(
-            labels.contains(&"Turn: East → North, lane 1 of 1".to_string())
-                || labels.contains(&"Turn: North → East, lane 1 of 1".to_string()),
+            labels.contains(&"Turn: East to North, lane 1 of 1".to_string())
+                || labels.contains(&"Turn: North to East, lane 1 of 1".to_string()),
             "{labels:?}"
         );
 
@@ -2354,5 +2360,59 @@ mod ux1516_tests {
                 "{w}x{h}: {screen:?}"
             );
         }
+    }
+
+    #[test]
+    fn ux1516_opening_the_window_moves_the_camera_once_beside_it() {
+        use crate::rendering::OrbitCamera;
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let ctx = ScenarioCtx::new(SimulationOptions {
+            terrain_size: 4,
+            ..SimulationOptions::LEGACY
+        });
+        let junction = east_north_junction(&ctx);
+        let mut uiw = UiWorld::with_defaults();
+        uiw.insert(OrbitCamera::from_camera(Camera::new(
+            vec3(300.0, 300.0, 0.0),
+            1024.0,
+            576.0,
+        )));
+        *uiw.write::<Tool>() = Tool::RoadEditor;
+        let focus = ctx.sim.map().intersections()[junction].pos;
+        let mut ui = yakui::Yakui::new();
+        ui.set_surface_size(yakui::Vec2::new(1024.0, 576.0));
+        ui.set_unscaled_viewport(yakui::Rect::from_pos_size(
+            yakui::Vec2::ZERO,
+            yakui::Vec2::new(1024.0, 576.0),
+        ));
+        let mut frame = |ui: &mut yakui::Yakui| {
+            ui.start();
+            assert!(render_junction(&uiw, &ctx.sim, junction));
+            ui.finish();
+        };
+        frame(&mut ui);
+        let moved = uiw.camera().targetpos;
+        assert!(uiw.read::<TrafficRepairUi>().framed);
+        assert!(
+            moved.xy().distance(focus.xy()) > 1.0,
+            "{moved:?} vs {focus:?}"
+        );
+        // The target shows the junction where the framing wants it.
+        let mut at_target = uiw.camera().camera;
+        at_target.pos = moved;
+        at_target.dist = uiw.camera().targetdist;
+        at_target.yaw = uiw.camera().targetyaw;
+        at_target.pitch = uiw.camera().targetpitch;
+        at_target.update();
+        let (screen, _) = at_target.project(focus);
+        assert!(
+            screen.distance(vec2(1024.0 * FRAME_AT.x, 576.0 * FRAME_AT.y)) < 2.0,
+            "{screen:?}"
+        );
+        // The player can move the camera afterwards: the next frames leave it alone.
+        uiw.camera_mut().targetpos = vec3(10.0, 10.0, 0.0);
+        frame(&mut ui);
+        assert_eq!(uiw.camera().targetpos, vec3(10.0, 10.0, 0.0));
     }
 }
