@@ -159,9 +159,9 @@ fn speed_snapshot_notes() -> [Cow<'static, str>; 3] {
     ]
 }
 
-struct RoadDetails {
-    kind: &'static str,
-    driving: u32,
+pub(crate) struct RoadDetails {
+    pub(crate) kind: &'static str,
+    pub(crate) driving: u32,
     biking: u32,
     rail: u32,
     walking: u32,
@@ -169,7 +169,7 @@ struct RoadDetails {
 }
 
 impl RoadDetails {
-    fn new(map: &Map, road: &Road) -> Self {
+    pub(crate) fn new(map: &Map, road: &Road) -> Self {
         let mut driving = 0;
         let mut biking = 0;
         let mut rail = 0;

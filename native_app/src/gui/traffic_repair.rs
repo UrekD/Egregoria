@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use geom::{LinearColor, PolyLine3};
+use geom::{LinearColor, PolyLine3, Vec2};
 use goryak::{
     button_primary, button_secondary, mincolumn, minrow, on_primary_container,
     on_secondary_container, textc,
@@ -489,10 +489,12 @@ impl TrafficRepairUi {
             });
             if compare_clicked {
                 self.selected_comparison.result = None;
-                self.selected_comparison.request = self.quote.as_ref().map(|quote| quote.command.clone());
+                self.selected_comparison.request =
+                    self.quote.as_ref().map(|quote| quote.command.clone());
             }
         }
-        self.selected_comparison.render(uiw.read::<SessionState>().generation);
+        self.selected_comparison
+            .render(uiw.read::<SessionState>().generation);
     }
 }
 
@@ -518,7 +520,10 @@ pub(crate) fn reset(uiw: &UiWorld, _: u64) {
             current,
             result: None,
         },
-        selected_comparison: SelectedComparison { job: selected, ..Default::default() },
+        selected_comparison: SelectedComparison {
+            job: selected,
+            ..Default::default()
+        },
         ..Default::default()
     };
 }
@@ -643,7 +648,9 @@ pub(crate) fn render_road(uiw: &UiWorld, sim: &Simulation, map: &Map, road: &Roa
                 let fixed_sidewalks = pattern.local_one_way;
                 let picked = (
                     // Parking goes beside a driving lane, on whichever side that is.
-                    sides_picker("Parking", parking, |sides| pattern.allows_curb_parking(sides)),
+                    sides_picker("Parking", parking, |sides| {
+                        pattern.allows_curb_parking(sides)
+                    }),
                     if fixed_sidewalks {
                         textc(
                             on_secondary_container(),
@@ -655,10 +662,8 @@ pub(crate) fn render_road(uiw: &UiWorld, sim: &Simulation, map: &Map, road: &Roa
                     },
                 );
                 if picked.0.is_some() || picked.1.is_some() {
-                    let next = pattern.with_curbs(
-                        picked.0.unwrap_or(parking),
-                        picked.1.unwrap_or(sidewalks),
-                    );
+                    let next = pattern
+                        .with_curbs(picked.0.unwrap_or(parking), picked.1.unwrap_or(sidewalks));
                     if let Some(next) = next {
                         state.request(
                             sim,
@@ -754,16 +759,12 @@ fn junction_request(
     })
 }
 
-pub(crate) fn render_junction(uiw: &UiWorld, sim: &Simulation, id: IntersectionID) -> bool {
-    let map = sim.map();
+/// Roads that carry traffic into the junction, in the order the rules window cycles them.
+fn junction_approaches(map: &Map, id: IntersectionID) -> Vec<RoadID> {
     let Some(junction) = map.get(id) else {
-        return false;
+        return Vec::new();
     };
-    let target = EditTarget::Junction(id);
-    let mut state = uiw.write::<TrafficRepairUi>();
-    state.select(Some(target));
-    let rules = map.junction_rules(id).cloned().unwrap_or_default();
-    let approaches: Vec<_> = junction
+    junction
         .roads
         .iter()
         .copied()
@@ -775,7 +776,77 @@ pub(crate) fn render_junction(uiw: &UiWorld, sim: &Simulation, id: IntersectionI
             })
         })
         .take(32)
-        .collect();
+        .collect()
+}
+
+/// Eight-point compass name of a direction on the map, where +y is north.
+fn compass_name(dir: Vec2) -> &'static str {
+    const NAMES: [&str; 8] = [
+        "North",
+        "Northeast",
+        "East",
+        "Southeast",
+        "South",
+        "Southwest",
+        "West",
+        "Northwest",
+    ];
+    let bearing = dir.x.atan2(dir.y).to_degrees().rem_euclid(360.0);
+    NAMES[((bearing + 22.5) / 45.0) as usize % 8]
+}
+
+/// "North — Street (2 lanes)": where the road leaves the junction, what it is and how wide.
+/// Roads carry no names, so the kind stands in for one.
+fn approach_label(map: &Map, junction: IntersectionID, road: &Road) -> String {
+    let details = crate::gui::inspect::inspect_road::RoadDetails::new(map, road);
+    let lanes = match details.driving {
+        0 => String::new(),
+        1 => " (1 lane)".to_string(),
+        n if road.is_one_way() => format!(" ({n} lanes, one-way)"),
+        n => format!(" ({n} lanes)"),
+    };
+    format!(
+        "{} — {}{lanes}",
+        compass_name(road.dir_from(junction)),
+        details.kind
+    )
+}
+
+/// Tint the road being edited and point an arrow into the junction at its mouth.
+fn draw_approach(draw: &mut ImmediateDraw, map: &Map, junction: IntersectionID, road: RoadID) {
+    let Some(road) = map.get(road) else {
+        return;
+    };
+    let color: LinearColor = simulation::colors().gui_primary.into();
+    draw_path(draw, &road.points, road.width.max(2.0), color.a(0.35));
+    let away = road.dir_from(junction);
+    let mouth = if road.src == junction {
+        road.points.first()
+    } else {
+        road.points.last()
+    };
+    let size = (road.width * 0.6).clamp(3.0, 8.0);
+    let tip = mouth + away.z0() * 1.0;
+    let tail = tip + away.z0() * (size * 3.0);
+    let side = away.perpendicular().z0() * size * 0.7;
+    let head = tip + away.z0() * size;
+    draw.line(tail.up(0.8), tip.up(0.8), 0.7).color(color);
+    draw.line((head - side).up(0.8), tip.up(0.8), 0.7)
+        .color(color);
+    draw.line((head + side).up(0.8), tip.up(0.8), 0.7)
+        .color(color);
+}
+
+pub(crate) fn render_junction(uiw: &UiWorld, sim: &Simulation, id: IntersectionID) -> bool {
+    let map = sim.map();
+    let Some(junction) = map.get(id) else {
+        return false;
+    };
+    let target = EditTarget::Junction(id);
+    let mut state = uiw.write::<TrafficRepairUi>();
+    state.select(Some(target));
+    let rules = map.junction_rules(id).cloned().unwrap_or_default();
+    let approaches = junction_approaches(&map, id);
     let turns: Vec<_> = junction
         .turns()
         .filter(|turn| turn.kind == TurnKind::Driving)
@@ -802,10 +873,18 @@ pub(crate) fn render_junction(uiw: &UiWorld, sim: &Simulation, id: IntersectionI
                     Some(ApproachRole::Stop) => "Stop",
                     None => "Default",
                 };
+                let name = map.get(road).map_or_else(
+                    || format!("{:?}", road.data()),
+                    |r| approach_label(&map, id, r),
+                );
                 minrow(8.0, || {
                     textc(
                         on_primary_container(),
-                        format!("Approach {:?} · {role}", road.data()),
+                        format!(
+                            "Approach {} of {} · {name} · {role}",
+                            state.approach % approaches.len() + 1,
+                            approaches.len()
+                        ),
                     );
                     if approaches.len() > 1 && button_secondary("Next approach").show().clicked {
                         state.approach = (state.approach + 1) % approaches.len();
@@ -1073,6 +1152,12 @@ pub(crate) fn draw_selected(sim: &Simulation, uiw: &UiWorld, draw: &mut Immediat
         _ => None,
     };
     state.select(selected);
+    if let Some(EditTarget::Junction(id)) = selected {
+        let approaches = junction_approaches(&map, id);
+        if let Some(&road) = approaches.get(state.approach % approaches.len().max(1)) {
+            draw_approach(draw, &map, id, road);
+        }
+    }
     let requested = selected.and_then(|target| {
         let EditTarget::Road(id) = target else {
             return None;
@@ -1264,7 +1349,9 @@ impl SelectedComparison {
             let result = match job.reply.try_recv() {
                 Ok(result) => Some(result),
                 Err(mpsc::TryRecvError::Empty) => None,
-                Err(mpsc::TryRecvError::Disconnected) => Some(Err("Comparison worker stopped.".into())),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("Comparison worker stopped.".into()))
+                }
             };
             if let Some(result) = result {
                 if job.generation == generation && !job.cancel.load(Ordering::Relaxed) {
@@ -1318,7 +1405,9 @@ impl SelectedComparison {
 pub(crate) fn submit_comparison_capture(uiw: &UiWorld, driver: Option<&mut SimThread>) {
     let mut state = uiw.write::<TrafficRepairUi>();
     let selected = &mut state.selected_comparison;
-    let Some(edit) = selected.request.take() else { return };
+    let Some(edit) = selected.request.take() else {
+        return;
+    };
     let Some(driver) = driver else {
         selected.result = Some(Err("City comparison is available in local play.".into()));
         return;
@@ -1329,26 +1418,37 @@ pub(crate) fn submit_comparison_capture(uiw: &UiWorld, driver: Option<&mut SimTh
     };
     match driver.submit(capture) {
         Ok(id) => selected.pending = Some((id, edit)),
-        Err(_) => selected.result = Some(Err("The simulation could not queue a city snapshot.".into())),
+        Err(_) => {
+            selected.result = Some(Err("The simulation could not queue a city snapshot.".into()))
+        }
     }
 }
 
 pub(crate) fn receive_comparison_capture(
-    uiw: &UiWorld, id: BatchId, captured: Result<SlotCapture, String>,
+    uiw: &UiWorld,
+    id: BatchId,
+    captured: Result<SlotCapture, String>,
 ) {
     let generation = uiw.read::<SessionState>().generation;
     let mut state = uiw.write::<TrafficRepairUi>();
     let selected = &mut state.selected_comparison;
-    if !selected.pending.as_ref().is_some_and(|(request, _)| *request == id) {
+    if !selected
+        .pending
+        .as_ref()
+        .is_some_and(|(request, _)| *request == id)
+    {
         return;
     }
     let (_, edit) = selected.pending.take().unwrap();
     if id.generation != generation {
         return;
     }
-    match captured.and_then(|capture| ComparisonJob::spawn(generation, move |cancelled| {
-        compare_captured_city(capture, &edit, cancelled).map_err(|err| err.to_string())
-    }).map_err(|err| err.to_string())) {
+    match captured.and_then(|capture| {
+        ComparisonJob::spawn(generation, move |cancelled| {
+            compare_captured_city(capture, &edit, cancelled).map_err(|err| err.to_string())
+        })
+        .map_err(|err| err.to_string())
+    }) {
         Ok(job) => selected.job = Some(job),
         Err(err) => selected.result = Some(Err(err)),
     }
@@ -1507,7 +1607,9 @@ mod tests {
         crate::init::init();
         let sim = Simulation::new_authored_flat(1, 6042).unwrap();
         let (_, edit) = test_road_upgrade(&sim);
-        let expected = sim.capture_slot(crate::session::snapshot_revision()).unwrap();
+        let expected = sim
+            .capture_slot(crate::session::snapshot_revision())
+            .unwrap();
         let uiw = UiWorld::with_defaults();
         uiw.write::<SessionState>().generation = 7;
         uiw.write::<TrafficRepairUi>().selected_comparison.request = Some(edit.clone());
@@ -1524,8 +1626,17 @@ mod tests {
             assert!(Instant::now() < deadline, "missing comparison capture");
             std::thread::sleep(Duration::from_millis(2));
         }
-        let job = uiw.write::<TrafficRepairUi>().selected_comparison.job.take().unwrap();
-        let native = job.reply.recv_timeout(Duration::from_secs(120)).unwrap().unwrap();
+        let job = uiw
+            .write::<TrafficRepairUi>()
+            .selected_comparison
+            .job
+            .take()
+            .unwrap();
+        let native = job
+            .reply
+            .recv_timeout(Duration::from_secs(120))
+            .unwrap()
+            .unwrap();
         let headless = compare_captured_city(expected, &edit, &AtomicBool::new(false)).unwrap();
         assert_eq!(native, headless);
     }
@@ -1544,8 +1655,11 @@ mod tests {
         let next = pattern
             .with_curbs(RoadSides::Left, sidewalks)
             .expect("a two-way road parks on one side");
-        let quote = Quote::new(&sim, road_request(&sim, road, RoadUpgrade::Replace(next)).unwrap())
-            .expect("a curb edit quotes");
+        let quote = Quote::new(
+            &sim,
+            road_request(&sim, road, RoadUpgrade::Replace(next)).unwrap(),
+        )
+        .expect("a curb edit quotes");
         assert!(quote.summary.contains("Parking Left"), "{}", quote.summary);
         assert!(quote.committable());
         let RoadEditPreview::Upgrade(preview) = &quote.preview else {
@@ -1879,4 +1993,119 @@ fn frame_traffic_detail(uiw: &UiWorld, focus: geom::Vec3) {
     orbit.camera.pos = orbit.targetpos;
     orbit.targetdist = 155.0;
     orbit.camera.dist = 155.0;
+}
+
+#[cfg(test)]
+mod ux1516_tests {
+    use super::*;
+    use crate::gui::roadeditor::{IntersectionComponent, RoadEditorResource};
+    use crate::gui::Tool;
+    use crate::rendering::immediate::OrderKind;
+    use crate::uiworld::UiWorld;
+    use geom::{vec2, vec3};
+    use scenarios::ScenarioCtx;
+    use simulation::map::{LanePatternBuilder, MapProject, ProjectKind};
+    use simulation::SimulationOptions;
+
+    #[test]
+    fn ux1516_compass_names_follow_the_map_axes() {
+        assert_eq!(compass_name(Vec2::Y), "North");
+        assert_eq!(compass_name(Vec2::X), "East");
+        assert_eq!(compass_name(-Vec2::Y), "South");
+        assert_eq!(compass_name(-Vec2::X), "West");
+        assert_eq!(compass_name(vec2(1.0, 1.0)), "Northeast");
+        assert_eq!(compass_name(vec2(-1.0, -1.0)), "Southwest");
+    }
+
+    #[test]
+    fn ux1516_junction_window_names_and_highlights_the_edited_arm() {
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let ctx = ScenarioCtx::new(SimulationOptions {
+            terrain_size: 4,
+            ..SimulationOptions::LEGACY
+        });
+        let junction = {
+            let mut map = ctx.sim.write::<Map>();
+            let center = vec3(1500.0, 1500.0, 0.0);
+            let endpoint = |pos: geom::Vec3| MapProject {
+                pos: pos.xy().z(map.environment().height(pos.xy()).unwrap()),
+                kind: ProjectKind::Ground,
+            };
+            let center = endpoint(center);
+            let east = endpoint(center.pos + vec3(140.0, 0.0, 0.0));
+            let north = endpoint(center.pos + vec3(0.0, 140.0, 0.0));
+            let pattern = LanePatternBuilder::default().build();
+            let (junction, _) = map.make_connection(east, center, None, &pattern).unwrap();
+            let center = MapProject {
+                pos: center.pos,
+                kind: ProjectKind::Intersection(junction),
+            };
+            map.make_connection(north, center, None, &pattern).unwrap();
+            junction
+        };
+        let uiw = UiWorld::with_defaults();
+        *uiw.write::<Tool>() = Tool::RoadEditor;
+        let map = ctx.sim.map();
+        let inter = &map.intersections()[junction];
+        uiw.write::<RoadEditorResource>().inspect = Some(IntersectionComponent {
+            id: junction,
+            turn_policy: inter.turn_policy,
+            light_policy: inter.light_policy,
+        });
+        let approaches = junction_approaches(&map, junction);
+        assert_eq!(approaches.len(), 2);
+        let centre = inter.pos.xy();
+
+        let mut named = Vec::new();
+        for (index, &road) in approaches.iter().enumerate() {
+            uiw.write::<TrafficRepairUi>().approach = index;
+            let mut draw = ImmediateDraw::default();
+            draw_selected(&ctx.sim, &uiw, &mut draw);
+            let road = map.get(road).unwrap();
+            let label = approach_label(&map, junction, road);
+            let tint: Vec<_> = draw
+                .orders
+                .iter()
+                .filter_map(|order| match &order.kind {
+                    OrderKind::PolyLine { points, .. } if order.color.a < 1.0 => Some(points),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(tint.len(), 1, "exactly the edited arm is tinted: {label}");
+            let far = tint[0]
+                .iter()
+                .map(|p| p.xy())
+                .max_by(|a, b| a.distance(centre).total_cmp(&b.distance(centre)))
+                .unwrap();
+            assert_eq!(
+                far,
+                road.points
+                    .iter()
+                    .map(|p| p.xy())
+                    .max_by(|a, b| a.distance(centre).total_cmp(&b.distance(centre)))
+                    .unwrap()
+            );
+            assert!(
+                label.starts_with(compass_name(far - centre)),
+                "{label} must name the side the tinted road leaves on"
+            );
+            assert!(label.contains("Street"), "{label}");
+            assert!(label.contains("lanes") || label.contains("lane"), "{label}");
+            // An arrow into the junction accompanies the tint.
+            assert_eq!(
+                draw.orders
+                    .iter()
+                    .filter(|order| matches!(order.kind, OrderKind::Line { .. }))
+                    .count(),
+                3
+            );
+            named.push(label);
+        }
+        named.sort();
+        assert!(
+            named[0].starts_with("East") && named[1].starts_with("North"),
+            "{named:?}"
+        );
+    }
 }

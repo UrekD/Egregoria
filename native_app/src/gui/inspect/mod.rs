@@ -14,7 +14,7 @@ use slotmapd::Key;
 mod inspect_building;
 mod inspect_human;
 mod inspect_needs;
-mod inspect_road;
+pub(crate) mod inspect_road;
 mod inspect_service;
 mod inspect_utility;
 mod inspect_warehouse;
