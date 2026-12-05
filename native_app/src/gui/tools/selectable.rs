@@ -2,6 +2,7 @@ use crate::gui::follow::FollowEntity;
 use crate::gui::{InspectedBuilding, InspectedEntity, InspectedRoad, Tool};
 use crate::inputmap::{InputAction, InputMap, SurfaceHits};
 use crate::rendering::immediate::ImmediateDraw;
+use crate::rendering::service_mesh::render_asset;
 use crate::rendering::world_snapshot::{ActorKind, ViewStamp};
 use crate::uiworld::UiWorld;
 use common::{FastMap, FastSet};
@@ -20,6 +21,7 @@ use simulation::map::{
 };
 use simulation::transportation::VehicleKind;
 use simulation::{AnyEntity, Simulation, VehicleEnt, VehicleID, WagonEnt, WagonID};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::ops::RangeInclusive;
 use std::path::Path;
@@ -312,14 +314,16 @@ impl VehiclePicker {
 
         let kinds = GoodsCompanyPrototype::iter()
             .filter(|proto| legacy_growable(BuildingKind::GoodsCompany(proto.id)).is_none())
-            .map(|proto| (BuildingKind::GoodsCompany(proto.id), &proto.asset))
-            .chain(
-                FreightStationPrototype::iter()
-                    .map(|proto| (BuildingKind::RailFreightStation(proto.id), &proto.asset)),
-            );
+            .map(|proto| (BuildingKind::GoodsCompany(proto.id), render_asset(proto)))
+            .chain(FreightStationPrototype::iter().map(|proto| {
+                (
+                    BuildingKind::RailFreightStation(proto.id),
+                    Cow::Borrowed(&proto.asset),
+                )
+            }));
         self.building_meshes = kinds
             .filter_map(|(kind, asset)| {
-                let RenderAsset::Mesh { path } = asset else {
+                let RenderAsset::Mesh { path } = asset.as_ref() else {
                     return None;
                 };
                 Some((kind, PickMesh::load(assets, path)?))
@@ -679,7 +683,7 @@ fn building_depth(
         .any(|point| point.z > building.height + 0.2);
     let flat_sprite = match building.kind {
         BuildingKind::GoodsCompany(id) => try_prototype(id).is_some_and(|proto| {
-            matches!(proto.asset, RenderAsset::Sprite { .. })
+            render_asset(proto).is_sprite()
                 && proto.zone.is_none()
                 && proto.storage.is_none()
                 && try_prototype(ServiceID::from(id)).is_none()
@@ -1226,6 +1230,27 @@ pub(crate) mod tests {
             picker.pick(&sim, &input).map(|hit| (hit.entity, hit.part)),
             Some((train.into(), part.into())),
         );
+    }
+
+    #[test]
+    fn service_models_are_pickable_at_their_rendered_pose() {
+        use prototypes::GoodsCompanyID;
+
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let mut picker = VehiclePicker::default();
+        picker.load_pick_meshes(test_assets());
+        for name in ["fire-station", "police-station"] {
+            let kind = BuildingKind::GoodsCompany(GoodsCompanyID::new(name));
+            let mesh = picker
+                .building_meshes
+                .get(&kind)
+                .unwrap_or_else(|| panic!("{name} has no pick mesh"));
+            assert!(mesh.bounds.ur.z > 8.0, "{name}: {:?}", mesh.bounds);
+            let center = mesh.bounds.center();
+            let ray = Ray3::new(vec3(center.x, center.y, 40.0), -Vec3::Z);
+            assert!(mesh.depth(ray, 0.0..=40.0).is_some(), "{name}");
+        }
     }
 
     #[test]

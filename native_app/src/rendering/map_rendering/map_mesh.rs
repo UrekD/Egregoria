@@ -1,6 +1,7 @@
 use crate::gui::zoning::{density_name, zone_cell_color, zone_color, zone_name, ZoningPreview};
 use crate::rendering::immediate::ImmediateDraw;
 use crate::rendering::map_rendering::placeholder_color::placeholder_color;
+use crate::rendering::service_mesh::render_asset;
 use crate::rendering::MapRenderOptions;
 use crate::service_icon::ServiceIcon;
 use common::{ChunkID_32, FastMap, FastSet};
@@ -27,6 +28,7 @@ use simulation::map::{
     ZONE_CELL_SIZE,
 };
 use simulation::souls::growth::{check_growable_lot, GrowableLotError};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::hash_map::Entry;
 use std::ops::{Mul, Neg, Range};
@@ -1343,7 +1345,7 @@ fn building_badge(descr: &GoodsCompanyPrototype) -> Option<ServiceIcon> {
     if descr.power_production.is_some() {
         return Some(ServiceIcon::Power);
     }
-    if descr.zone.is_some() || !matches!(descr.asset, RenderAsset::Sprite { .. }) {
+    if descr.zone.is_some() || !render_asset(descr).is_sprite() {
         return None;
     }
     ServiceIcon::for_company(descr).filter(|_| placeholder_color(descr.id).is_some())
@@ -1376,7 +1378,10 @@ mod service_badge_tests {
         scenarios::ensure_repo_root_cwd();
         crate::init::init();
         for (name, expected) in [
-            ("fire-station", Some(ServiceIcon::Fire)),
+            // Modelled services carry no roof badge; the mesh is the marker.
+            ("fire-station", None),
+            ("police-station", None),
+            ("clinic", Some(ServiceIcon::Clinic)),
             ("coal-power-plant", Some(ServiceIcon::Power)),
             ("solar-panel", Some(ServiceIcon::Power)),
             ("cereal-farm", None),
@@ -1408,7 +1413,8 @@ impl MapMeshHandler {
             if descr.zone.is_some() || growable_company(descr.id).is_some() {
                 continue;
             }
-            let RenderAsset::Sprite { path } = &descr.asset else {
+            let asset = render_asset(descr);
+            let RenderAsset::Sprite { path } = asset.as_ref() else {
                 continue;
             };
 
@@ -1423,19 +1429,21 @@ impl MapMeshHandler {
 
         for (asset, bkind) in GoodsCompanyPrototype::iter()
             .filter(|descr| growable_company(descr.id).is_none())
-            .map(|descr| (&descr.asset, BuildingKind::GoodsCompany(descr.id)))
-            .chain(
-                FreightStationPrototype::iter()
-                    .map(|descr| (&descr.asset, BuildingKind::RailFreightStation(descr.id))),
-            )
+            .map(|descr| (render_asset(descr), BuildingKind::GoodsCompany(descr.id)))
+            .chain(FreightStationPrototype::iter().map(|descr| {
+                (
+                    Cow::Borrowed(&descr.asset),
+                    BuildingKind::RailFreightStation(descr.id),
+                )
+            }))
             .chain([(
-                &RenderAsset::Mesh {
+                Cow::Owned(RenderAsset::Mesh {
                     path: "external_trading.glb".into(),
-                },
+                }),
                 BuildingKind::ExternalTrading,
             )])
         {
-            let RenderAsset::Mesh { path } = asset else {
+            let RenderAsset::Mesh { path } = asset.as_ref() else {
                 continue;
             };
             let m = match gfx.mesh(path) {
