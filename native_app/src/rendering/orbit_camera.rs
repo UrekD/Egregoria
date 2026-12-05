@@ -382,7 +382,7 @@ impl OrbitCamera {
 
         let unprojected = self.unproject(screenpos, |_| Some(0.0));
 
-        if inps.act.contains(&InputAction::CameraRotate) {
+        if inps.act.contains(&InputAction::CameraRotate) && !inps.rotate_claimed {
             self.targetyaw -= Radians(delta_mouse.x / 100.0);
             self.targetpitch += Radians(delta_mouse.y / 100.0);
             self.targetpitch = self

@@ -71,6 +71,12 @@ pub struct ZoningState {
     drag_start: Option<Vec2>,
     last_brush: Option<Vec2>,
     over_controls: bool,
+    /// The current stroke belongs to the right button and unzones.
+    erasing: bool,
+    /// The right button was down last frame, to find its press.
+    right_was_held: bool,
+    /// The right button is bound to unzoning, so a click must not close the tool.
+    claims_right: bool,
     overlay_grid: Option<(u64, Arc<ZoneGrid>)>,
     preview_areas: Vec<OBB>,
     lot_layout: LotLayout,
@@ -88,6 +94,9 @@ impl Default for ZoningState {
             drag_start: None,
             last_brush: None,
             over_controls: false,
+            erasing: false,
+            right_was_held: false,
+            claims_right: false,
             overlay_grid: None,
             preview_areas: Vec::new(),
             lot_layout: LotLayout::default(),
@@ -140,11 +149,19 @@ impl ZoningState {
     fn cancel_stroke(&mut self) {
         self.drag_start = None;
         self.last_brush = None;
+        self.erasing = false;
     }
 
     pub(crate) fn cancel_gesture(&mut self) {
         self.cancel_stroke();
         self.over_controls = false;
+        self.claims_right = false;
+        self.right_was_held = false;
+    }
+
+    /// Right click unzones here instead of closing the tool.
+    pub(crate) fn claims_right_click(&self) -> bool {
+        self.claims_right
     }
 }
 
@@ -231,7 +248,11 @@ fn zone_picker(state: &mut ZoningState, width: f32) {
         .into_iter()
         .all(|density| registry.mixed_use_pair(density).is_some());
     let standard = ZoneKind::TAXABLE.as_slice();
-    let palette = if mixed_ready { &ZoneKind::ALL } else { standard };
+    let palette = if mixed_ready {
+        &ZoneKind::ALL
+    } else {
+        standard
+    };
 
     if width >= 740.0 {
         zone_row(state, palette, true);
@@ -299,6 +320,7 @@ pub fn zoning(sim: &Simulation, uiworld: &UiWorld) {
     let mut state = uiworld.write::<ZoningState>();
     if tool != Tool::Zoning {
         state.cancel_gesture();
+        uiworld.write::<InputMap>().rotate_claimed = false;
         if tool.show_lots() {
             let camera = uiworld.camera();
             MapRenderer::draw_zoned_lots(
@@ -320,30 +342,54 @@ pub fn zoning(sim: &Simulation, uiworld: &UiWorld) {
         Vec2::ZERO,
         vec2(camera.camera.viewport_w, camera.camera.viewport_h),
     );
+    // Shift + right drag moves the camera and Ctrl + right drag rotates it.
+    let right_held = input.secondary_held
+        && !input.act.contains(&InputAction::CameraMove)
+        && !input.act.contains(&InputAction::NoSnapping);
+    let claimed = right_held && viewport.contains(input.screen) && !state.over_controls;
     let pointer = input
         .unprojected
         .filter(|p| p.is_finite())
         .filter(|_| {
             viewport.contains(input.screen)
                 && !state.over_controls
-                && !input.act.contains(&InputAction::CameraRotate)
+                && (claimed || !input.act.contains(&InputAction::CameraRotate))
         })
         .map(|p| p.xy());
     if pointer.is_none() {
         state.cancel_stroke();
     }
-    let pressed = input.just_act.contains(&InputAction::Select);
-    let held = input.act.contains(&InputAction::Select);
+    let right_pressed = right_held && !state.right_was_held;
+    state.right_was_held = right_held;
+    state.claims_right = claimed || (state.claims_right && right_held);
+    let stroke_idle = state.drag_start.is_none() && state.last_brush.is_none();
+    if stroke_idle && pointer.is_some() {
+        if right_pressed && claimed {
+            state.erasing = true;
+        } else if input.just_act.contains(&InputAction::Select) {
+            state.erasing = false;
+        }
+    }
+    let erasing = state.erasing;
+    let (pressed, held) = if erasing {
+        (right_pressed && stroke_idle, right_held)
+    } else {
+        (
+            input.just_act.contains(&InputAction::Select),
+            input.act.contains(&InputAction::Select),
+        )
+    };
     let map = sim.map();
     let bounds = map.environment().bounds();
     let pitch = state.pitch();
     let mut areas = std::mem::take(&mut state.preview_areas);
     areas.clear();
 
-    if let Some(pointer) = pointer.filter(|_| state.selected_lock().is_none()) {
+    let kind = if erasing { None } else { state.kind };
+    let locked = !erasing && state.selected_lock().is_some();
+    if let Some(pointer) = pointer.filter(|_| !locked) {
         let cell = (pointer / pitch).floor();
         let mut commands = uiworld.commands();
-        let kind = state.kind;
         let density = state.density;
         let mut paint = |area| {
             commands.push(WorldCommand::ZonePaint {
@@ -395,6 +441,10 @@ pub fn zoning(sim: &Simulation, uiworld: &UiWorld) {
         }
     }
 
+    if erasing && !right_held {
+        state.erasing = false;
+    }
+
     let world = uiworld.read::<SessionState>().generation;
     let zones = sim.read::<ZoneGrid>();
     let grid = state
@@ -404,7 +454,7 @@ pub fn zoning(sim: &Simulation, uiworld: &UiWorld) {
         *grid = (world, Arc::new((*zones).clone()));
     }
     let grid = grid.1.clone();
-    let (stamp, denied) = ZoneGrid::preview_paint_stroke(&map, &areas, state.kind, state.density)
+    let (stamp, denied) = ZoneGrid::preview_paint_stroke(&map, &areas, kind, state.density)
         .unwrap_or_else(|denied| (EligiblePaintCells::default(), Some(denied)));
     let warning = MapRenderer::queue_zoning_overlay(
         &map,
@@ -425,11 +475,14 @@ pub fn zoning(sim: &Simulation, uiworld: &UiWorld) {
         },
     );
     state.preview_areas = areas;
+    let claims_right = state.claims_right;
+    let screen = input.screen;
+    drop(input);
+    uiworld.write::<InputMap>().rotate_claimed = claims_right;
     let warning = denied
         .map(|reason| crate::gui::notifications::command_message("ZonePaint", reason.into()))
         .or_else(|| warning.map(Into::into));
-    if let Some(warning) = warning.filter(|_| !goryak::pointer_over_ui(input.screen.x, input.screen.y))
-    {
+    if let Some(warning) = warning.filter(|_| !goryak::pointer_over_ui(screen.x, screen.y)) {
         *uiworld.write::<ErrorTooltip>() = ErrorTooltip::new(warning);
     }
 }
@@ -589,6 +642,86 @@ mod tests {
                 .unwrap();
             assert!(grid.cells().is_empty());
         }
+    }
+
+    fn zoning_frame(uiw: &UiWorld, sim: &Simulation, left: bool, right: bool, at: Vec2) {
+        let mut input = uiw.write::<InputMap>();
+        let was_left = input.act.contains(&InputAction::Select);
+        input.just_act.clear();
+        input.act.clear();
+        if left {
+            input.act.insert(InputAction::Select);
+            if !was_left {
+                input.just_act.insert(InputAction::Select);
+            }
+        }
+        input.secondary_held = right;
+        input.screen = vec2(640.0, 360.0);
+        input.unprojected = Some(geom::vec3(at.x, at.y, 0.0));
+        drop(input);
+        zoning(sim, uiw);
+    }
+
+    fn zone_commands(uiw: &UiWorld) -> Vec<(Option<ZoneKind>, Density)> {
+        uiw.commands()
+            .iter()
+            .filter_map(|command| match command {
+                WorldCommand::ZonePaint { kind, density, .. } => Some((*kind, *density)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn ux1516_right_click_unzones_with_the_brush_and_keeps_the_tool() {
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let ctx = scenarios::ScenarioCtx::new(simulation::SimulationOptions {
+            terrain_size: 4,
+            ..simulation::SimulationOptions::LEGACY
+        });
+        let sim = &ctx.sim;
+        let mut uiw = UiWorld::with_defaults();
+        uiw.insert(crate::rendering::OrbitCamera::from_camera(
+            geom::Camera::new(geom::Vec3::ZERO, 1280.0, 720.0),
+        ));
+        *uiw.write::<Tool>() = Tool::Zoning;
+        let at = Vec2::splat(1500.0);
+
+        zoning_frame(&uiw, sim, false, false, at);
+        assert!(zone_commands(&uiw).is_empty(), "hovering must not paint");
+        zoning_frame(&uiw, sim, false, true, at);
+        assert_eq!(zone_commands(&uiw), [(None, Density::Low)]);
+        assert!(uiw.read::<InputMap>().rotate_claimed);
+        // A right click that does not move is released as Cancel; the tool swallows it.
+        uiw.write::<InputMap>().just_act.insert(InputAction::Cancel);
+        crate::gui::tool_shortcuts(&uiw);
+        assert!(*uiw.read::<Tool>() == Tool::Zoning);
+        zoning_frame(&uiw, sim, false, false, at);
+        assert!(!uiw.read::<InputMap>().rotate_claimed);
+
+        // Dragging the held button unzones along the stroke.
+        *uiw.commands() = Default::default();
+        zoning_frame(&uiw, sim, false, true, at);
+        zoning_frame(&uiw, sim, false, true, at + Vec2::new(64.0, 0.0));
+        zoning_frame(&uiw, sim, false, false, at + Vec2::new(64.0, 0.0));
+        let commands = zone_commands(&uiw);
+        assert!(commands.len() >= 2 && commands.iter().all(|c| c.0.is_none()));
+
+        // Left click still paints, and a right click outside a stroke now closes nothing else.
+        *uiw.commands() = Default::default();
+        zoning_frame(&uiw, sim, true, false, at);
+        assert_eq!(
+            zone_commands(&uiw),
+            [(Some(ZoneKind::Residential), Density::Low)]
+        );
+        zoning_frame(&uiw, sim, false, false, at);
+        uiw.write::<InputMap>().just_act.insert(InputAction::Cancel);
+        crate::gui::tool_shortcuts(&uiw);
+        assert!(
+            *uiw.read::<Tool>() == Tool::Hand,
+            "a click with no unzone stroke still closes"
+        );
     }
 
     #[test]

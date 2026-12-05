@@ -104,6 +104,12 @@ pub struct InputMap {
     cancel_held: bool,
     /// Where the Cancel press started, until the pointer moves far enough to make it a drag.
     cancel_origin: Option<Vec2>,
+    /// The Cancel binding (right button) is down over the world, whether or not it turns into a click.
+    pub(crate) secondary_held: bool,
+    /// The Cancel binding went down this frame.
+    secondary_pressed: bool,
+    /// A tool uses the right button for itself, so it must not rotate the camera.
+    pub(crate) rotate_claimed: bool,
 }
 
 #[derive(Clone)]
@@ -116,6 +122,8 @@ pub(crate) struct WorldInput {
     held_select_inputs: FastSet<UnitInput>,
     keyboard_allowed: bool,
     mouse_allowed: bool,
+    secondary_held: bool,
+    secondary_pressed: bool,
 }
 
 impl WorldInput {
@@ -124,7 +132,7 @@ impl WorldInput {
     }
 
     pub(crate) fn has_edge(&self) -> bool {
-        self.select_press.is_some() || !self.just_act.is_empty()
+        self.select_press.is_some() || !self.just_act.is_empty() || self.secondary_pressed
     }
 }
 
@@ -523,8 +531,10 @@ impl Bindings {
 }
 
 fn added_later(action: &InputAction) -> bool {
-    matches!(action, Cancel | Bulldozer | OpenLandTiles | PrecisionRoad | UndoConstruction | RedoConstruction)
-        || SPEED_DEFAULTS.iter().any(|(speed, _, _)| speed == action)
+    matches!(
+        action,
+        Cancel | Bulldozer | OpenLandTiles | PrecisionRoad | UndoConstruction | RedoConstruction
+    ) || SPEED_DEFAULTS.iter().any(|(speed, _, _)| speed == action)
 }
 
 /// Right click cancels, while right drag moves the camera.
@@ -554,6 +564,8 @@ impl InputMap {
             held_select_inputs: self.held_select_inputs.clone(),
             keyboard_allowed: self.keyboard_allowed,
             mouse_allowed: self.mouse_allowed,
+            secondary_held: self.secondary_held,
+            secondary_pressed: self.secondary_pressed,
         }
     }
 
@@ -566,6 +578,8 @@ impl InputMap {
         self.held_select_inputs = input.held_select_inputs;
         self.keyboard_allowed = input.keyboard_allowed;
         self.mouse_allowed = input.mouse_allowed;
+        self.secondary_held = input.secondary_held;
+        self.secondary_pressed = input.secondary_pressed;
     }
 
     pub(crate) fn set_world_ray(&mut self, ray: Option<Ray3>, map: &Map, pick_deck: bool) {
@@ -658,6 +672,8 @@ impl InputMap {
         self.unprojected_normal = None;
         self.cancel_held = false;
         self.cancel_origin = None;
+        self.secondary_held = false;
+        self.secondary_pressed = false;
         self.require_fresh_pointer_press();
     }
 
@@ -821,6 +837,8 @@ impl InputMap {
                 self.just_act.insert(v.clone());
             }
         }
+        self.secondary_held = cancel_held && mouse;
+        self.secondary_pressed = self.secondary_held && !self.cancel_held;
         if self.cancel_clicked(cancel_held, input.mouse.screen, mouse) {
             self.just_act.insert(Cancel);
         }

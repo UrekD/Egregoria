@@ -33,7 +33,10 @@ pub fn tool_shortcuts(uiworld: &UiWorld) {
     let cancel = input.just_act.contains(&InputAction::Cancel);
     let bulldozer = input.just_act.contains(&InputAction::Bulldozer);
     drop(input);
-    if cancel {
+    // Right click unzones in the zoning tool; Escape and the toolbar still close it.
+    let unzoning = *uiworld.read::<Tool>() == Tool::Zoning
+        && uiworld.read::<ZoningState>().claims_right_click();
+    if cancel && !unzoning {
         cancel_interaction(uiworld);
     }
     if bulldozer {
