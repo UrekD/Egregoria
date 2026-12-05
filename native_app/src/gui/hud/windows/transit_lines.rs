@@ -1,4 +1,6 @@
+use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use goryak::{
     button_primary, button_secondary, error, fixed_spacer, mincolumn, minrow,
@@ -14,6 +16,7 @@ use simulation::map_dynamic::{LineID, Transit, TransitLine};
 use simulation::world_command::WorldCommand;
 use simulation::Simulation;
 use slotmapd::Key;
+use yakui::widget::{LayoutContext, Widget};
 use yakui::widgets::{List, Pad, Slider};
 use yakui::{
     colored_box_container, constrained, divider, draggable, Color, Constraints, MainAxisAlignment,
@@ -28,6 +31,13 @@ const DEFAULT_SIZE: Vec2 = Vec2::new(560.0, 520.0);
 const MIN_SIZE: Vec2 = Vec2::new(420.0, 300.0);
 /// Layout clamps the window to the viewport; this only bounds the stored value.
 const MAX_SIZE: Vec2 = Vec2::new(2400.0, 1600.0);
+/// Window padding, title and divider around the body. Measured, rounded up.
+const CHROME: Vec2 = Vec2::new(32.0, 60.0);
+/// The window is centered, so equal margins keep it clear of the top HUD and time controls
+/// above and the toolbar and shelf below. The sides only keep the grip off the edge.
+const MARGIN: Vec2 = Vec2::new(16.0, 100.0);
+/// The body never gets smaller than this, even in a tiny viewport.
+const FLOOR_SIZE: Vec2 = Vec2::new(240.0, 160.0);
 const GRIP: f32 = 16.0;
 const STATUS_ROW: f32 = 24.0;
 const BODY_SPACING: f32 = 8.0;
@@ -42,6 +52,45 @@ pub(crate) struct PanelState {
     size: Vec2,
     /// `size` when the current resize drag started.
     resize_from: Option<Vec2>,
+    /// Viewport seen by the last layout; zero until the first frame.
+    viewport: Rc<Cell<Vec2>>,
+}
+
+/// The body size to show: `size` kept inside the viewport minus the window chrome and
+/// margins, so the window never covers the HUD and the grip stays on screen.
+fn fit_body(size: Vec2, viewport: Vec2) -> Vec2 {
+    let size = size.max(MIN_SIZE).min(MAX_SIZE);
+    if viewport == Vec2::ZERO {
+        return size;
+    }
+    let room = (viewport - CHROME - MARGIN * 2.0).max(FLOOR_SIZE);
+    size.min(room)
+}
+
+/// Records the viewport size during layout, for the next frame's body size.
+#[derive(Debug)]
+struct ViewportProbe {
+    seen: Option<Rc<Cell<Vec2>>>,
+}
+
+impl Widget for ViewportProbe {
+    type Props<'a> = Rc<Cell<Vec2>>;
+    type Response = ();
+
+    fn new() -> Self {
+        Self { seen: None }
+    }
+
+    fn update(&mut self, props: Self::Props<'_>) -> Self::Response {
+        self.seen = Some(props);
+    }
+
+    fn layout(&self, ctx: LayoutContext<'_>, _: Constraints) -> Vec2 {
+        if let Some(seen) = &self.seen {
+            seen.set(ctx.layout.viewport().size());
+        }
+        Vec2::ZERO
+    }
 }
 
 impl Default for PanelState {
@@ -53,6 +102,7 @@ impl Default for PanelState {
             waiting: (0, 0),
             size: DEFAULT_SIZE,
             resize_from: None,
+            viewport: Rc::new(Cell::new(Vec2::ZERO)),
         }
     }
 }
@@ -151,6 +201,8 @@ impl super::GUIWindows {
 
 pub(super) fn transit_lines(uiworld: &UiWorld, opened: &mut bool) {
     let mut state = uiworld.write::<PanelState>();
+    yakui::util::widget::<ViewportProbe>(state.viewport.clone());
+    let viewport = state.viewport.get();
     let PanelState {
         lines,
         commands,
@@ -158,6 +210,7 @@ pub(super) fn transit_lines(uiworld: &UiWorld, opened: &mut bool) {
         waiting,
         size,
         resize_from,
+        ..
     } = &mut *state;
     let mut start_edit = false;
     let can_author = uiworld.can_author();
@@ -171,7 +224,7 @@ pub(super) fn transit_lines(uiworld: &UiWorld, opened: &mut bool) {
     .show(|| {
         // The window is centered and sized by its content, so any content-driven size
         // change moves it. A tight body keeps it still; the lists scroll instead.
-        let body = size.max(MIN_SIZE).min(MAX_SIZE);
+        let body = fit_body(*size, viewport);
         constrained(Constraints::tight(body), || {
             mincolumn(BODY_SPACING, || {
                 // Always one row, so a trip appearing or clearing does not shift the list.
@@ -215,10 +268,8 @@ pub(super) fn transit_lines(uiworld: &UiWorld, opened: &mut bool) {
                         // The window grows around its center, so the corner moves half as far
                         // as the size: double the drag to keep the grip under the pointer.
                         Some(drag) => {
-                            let from = *resize_from.get_or_insert(*size);
-                            *size = (from + (drag.current - drag.start) * 2.0)
-                                .max(MIN_SIZE)
-                                .min(MAX_SIZE);
+                            let from = *resize_from.get_or_insert(body);
+                            *size = fit_body(from + (drag.current - drag.start) * 2.0, viewport);
                         }
                         None => *resize_from = None,
                     }
@@ -414,8 +465,7 @@ impl PanelState {
             rail_full: 0,
         });
         self.edit = Some(line.id);
-        self.commands
-            .push(WorldCommand::TransitRemoveLine { line: line.id });
+        self.commands.push(WorldCommand::TransitRemoveLine { line: line.id });
     }
 
     pub(crate) fn is_clear(&self) -> bool {
@@ -504,19 +554,28 @@ mod ux1516_tests {
         found.first().copied()
     }
 
-    fn fixture() -> (UiWorld, Yakui) {
+    const HD: Vec2 = Vec2::new(1280.0, 720.0);
+    const BIG: Vec2 = Vec2::new(1920.0, 1080.0);
+    const SMALL: Vec2 = Vec2::new(1024.0, 576.0);
+
+    fn fixture(viewport: Vec2) -> (UiWorld, Yakui) {
         scenarios::ensure_repo_root_cwd();
         crate::init::init();
         let mut ui = Yakui::new();
-        let viewport = Vec2::new(1280.0, 720.0);
         ui.set_surface_size(viewport);
         ui.set_unscaled_viewport(Rect::from_pos_size(Vec2::ZERO, viewport));
-        (UiWorld::with_defaults(), ui)
+        let uiw = UiWorld::with_defaults();
+        // The viewport is learned during layout, as it is while the window is closed.
+        ui.start();
+        transit_lines(&uiw, &mut false);
+        ui.finish();
+        assert_eq!(uiw.read::<PanelState>().viewport.get(), viewport);
+        (uiw, ui)
     }
 
     #[test]
     fn ux1516_window_keeps_its_size_while_content_changes() {
-        let (uiw, mut ui) = fixture();
+        let (uiw, mut ui) = fixture(HD);
         let mut seen = Vec::new();
         for (lines, stops, waiting, boardings) in [
             (0, 0, 0, 0),
@@ -537,7 +596,9 @@ mod ux1516_tests {
                     .collect();
                 state.waiting = (waiting, 12_345);
             }
-            seen.push(frame(&mut ui, &uiw, DEFAULT_SIZE).expect("the body keeps its size"));
+            seen.push(
+                frame(&mut ui, &uiw, fit_body(DEFAULT_SIZE, HD)).expect("the body keeps its size"),
+            );
         }
         assert!(seen.windows(2).all(|pair| pair[0] == pair[1]), "{seen:?}");
         let viewport = Rect::from_pos_size(Vec2::ZERO, Vec2::new(1280.0, 720.0));
@@ -546,9 +607,9 @@ mod ux1516_tests {
 
     #[test]
     fn ux1516_dragging_the_grip_resizes_and_the_size_persists() {
-        let (uiw, mut ui) = fixture();
+        let (uiw, mut ui) = fixture(BIG);
         uiw.write::<PanelState>().lines = vec![line(3)];
-        let body = frame(&mut ui, &uiw, DEFAULT_SIZE).unwrap();
+        let body = frame(&mut ui, &uiw, fit_body(DEFAULT_SIZE, BIG)).unwrap();
         let mut grips = Vec::new();
         find(&ui, ui.dom().root(), Vec2::splat(GRIP), &mut grips);
         let grip = grips.last().copied().expect("resize grip");
@@ -558,7 +619,7 @@ mod ux1516_tests {
         );
 
         let step = |ui: &mut Yakui| {
-            let size = uiw.read::<PanelState>().size;
+            let size = fit_body(uiw.read::<PanelState>().size, BIG);
             frame(ui, &uiw, size);
         };
         let drag = |ui: &mut Yakui, from: Vec2, to: Vec2| {
@@ -589,7 +650,7 @@ mod ux1516_tests {
 
         // Content shrinking afterwards never shrinks the window.
         uiw.write::<PanelState>().lines.clear();
-        assert!(frame(&mut ui, &uiw, grown).is_some());
+        assert!(frame(&mut ui, &uiw, fit_body(grown, BIG)).is_some());
         assert_eq!(uiw.read::<PanelState>().size, grown);
 
         // The drag stops at the minimum.
@@ -598,5 +659,73 @@ mod ux1516_tests {
         let at = grips.last().unwrap().pos() + Vec2::splat(GRIP * 0.5);
         drag(&mut ui, at, at - Vec2::new(5000.0, 5000.0));
         assert_eq!(uiw.read::<PanelState>().size, MIN_SIZE);
+    }
+
+    /// The window is centered, so its half size must leave the margins free.
+    fn assert_clear_of_hud(viewport: Vec2, body: Rect) {
+        let free = viewport * 0.5 - (body.size() + CHROME) * 0.5;
+        assert!(
+            free.x >= MARGIN.x - 1.0 && free.y >= MARGIN.y - 1.0,
+            "{viewport:?} {body:?}"
+        );
+    }
+
+    #[test]
+    fn ux1516_default_and_stored_sizes_stay_clear_of_the_hud_in_small_viewports() {
+        for viewport in [SMALL, HD] {
+            let (uiw, mut ui) = fixture(viewport);
+            uiw.write::<PanelState>().lines = vec![line(3)];
+            let body = frame(&mut ui, &uiw, fit_body(DEFAULT_SIZE, viewport)).unwrap();
+            assert_clear_of_hud(viewport, body);
+
+            // A stored size from a larger window or a huge drag is clamped too.
+            uiw.write::<PanelState>().size = MAX_SIZE;
+            let body = frame(&mut ui, &uiw, fit_body(MAX_SIZE, viewport)).unwrap();
+            assert_clear_of_hud(viewport, body);
+            assert!(body.size().y < MAX_SIZE.y);
+
+            // The grip is inside the body, so it is always on screen and reachable.
+            let mut grips = Vec::new();
+            find(&ui, ui.dom().root(), Vec2::splat(GRIP), &mut grips);
+            let grip = grips.last().copied().expect("resize grip");
+            assert!(
+                body.contains_point(grip.pos()) && body.contains_point(grip.max()),
+                "{viewport:?} {body:?} {grip:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ux1516_dragging_past_the_viewport_keeps_the_grip_on_screen_and_shrinkable() {
+        let (uiw, mut ui) = fixture(SMALL);
+        uiw.write::<PanelState>().lines = vec![line(3)];
+        let fitted = |uiw: &UiWorld| fit_body(uiw.read::<PanelState>().size, SMALL);
+        frame(&mut ui, &uiw, fitted(&uiw)).unwrap();
+        let mut grips = Vec::new();
+        find(&ui, ui.dom().root(), Vec2::splat(GRIP), &mut grips);
+        let at = grips.last().unwrap().pos() + Vec2::splat(GRIP * 0.5);
+        let step = |ui: &mut Yakui| {
+            frame(ui, &uiw, fitted(&uiw));
+        };
+        ui.handle_event(Event::CursorMoved(Some(at)));
+        step(&mut ui);
+        ui.handle_event(Event::MouseButtonChanged {
+            button: MouseButton::One,
+            down: true,
+        });
+        step(&mut ui);
+        ui.handle_event(Event::CursorMoved(Some(at + Vec2::new(200.0, 30.0))));
+        step(&mut ui);
+        step(&mut ui);
+        ui.handle_event(Event::MouseButtonChanged {
+            button: MouseButton::One,
+            down: false,
+        });
+        step(&mut ui);
+        // The stored size never exceeds what fits, so the next shrink drag starts at the grip.
+        let stored = uiw.read::<PanelState>().size;
+        assert_eq!(stored, fit_body(stored, SMALL), "{stored:?}");
+        let body = frame(&mut ui, &uiw, fitted(&uiw)).unwrap();
+        assert_clear_of_hud(SMALL, body);
     }
 }
