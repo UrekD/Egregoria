@@ -4,6 +4,7 @@ pub mod determinism;
 mod economy_loop;
 mod fire;
 pub mod growth_basic;
+pub mod p8_tram;
 pub mod pathpark;
 mod pathpark_resume;
 pub mod perf;
