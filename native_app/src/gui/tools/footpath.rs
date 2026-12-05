@@ -7,7 +7,9 @@ use crate::uiworld::UiWorld;
 use geom::{Color, Vec2, Vec3};
 use goryak::{minrow, on_secondary_container, padxy, selectable_label_primary, textc};
 use simulation::map::building_parking::curb_edge;
-use simulation::map::{Map, MapProject, PathEndpoint, ProjectFilter, ProjectKind, RoadSide};
+use simulation::map::{
+    Map, MapProject, PathEndpoint, ProjectFilter, ProjectKind, RoadID, RoadSide,
+};
 use simulation::world_command::WorldCommand;
 use simulation::Simulation;
 
@@ -115,6 +117,61 @@ pub(crate) fn properties(uiw: &UiWorld) {
     });
 }
 
+/// A sidewalk attachment on `road` as near `pointer` as the map accepts, for a pointer that
+/// is too close to a road end for the exact spot to be legal.
+///
+/// The map refuses a sidewalk join closer to a junction than its interface plus the road width
+/// (`Map::path_station`), so the nearest legal station lies that far from the end. Rather than
+/// copy that rule, walk inward from the pointer until the map accepts a station, then back off
+/// in finer steps to the first accepted one.
+fn nearest_legal_sidewalk(map: &Map, road: RoadID, pointer: Vec2) -> Option<PathEndpoint> {
+    const COARSE_CM: i64 = 50;
+    const FINE_CM: i64 = 10;
+    let road = map.get(road)?;
+    if road.is_walking_path() || !road.allows_motor_access() || !road.has_sidewalks() {
+        return None;
+    }
+    let points = road.points();
+    let (center, end) = points.project_segment_2d(pointer);
+    let start = end.checked_sub(1)?;
+    let forward = (points[end] - points[start]).xy().try_normalize()?;
+    let station = points
+        .segments()
+        .take(start)
+        .map(|segment| segment.src.distance(segment.dst))
+        .sum::<f32>()
+        + points[start].distance(center);
+    let station_cm = (station * 100.0).round() as i64;
+    let side = if forward.perpendicular().dot(pointer - center.xy()) > 0.0 {
+        RoadSide::Right
+    } else {
+        RoadSide::Left
+    };
+    // The road end the pointer is nearest to; walk away from it, but no further than the
+    // nearest legal join could be.
+    let inward = if station * 2.0 <= road.length() {
+        1
+    } else {
+        -1
+    };
+    let reach = road.interface_from(if inward > 0 { road.src } else { road.dst })
+        + road.width.max(3.0)
+        + 2.0;
+    let pick = |offset_cm: i64| {
+        let at = u32::try_from(station_cm + inward * offset_cm).ok()?;
+        map.pick_path_sidewalk(road.id, side, at)
+    };
+    let limit_cm = (reach * 100.0) as i64;
+    let coarse = (0..=limit_cm)
+        .step_by(COARSE_CM as usize)
+        .find(|&o| pick(o).is_some())?;
+    let fine = (coarse - COARSE_CM + FINE_CM..=coarse)
+        .step_by(FINE_CM as usize)
+        .find(|&o| pick(o).is_some())
+        .unwrap_or(coarse);
+    pick(fine)
+}
+
 fn centimeters(point: Vec2) -> [i32; 2] {
     [
         (point.x * 100.0).round() as i32,
@@ -189,7 +246,13 @@ pub(crate) fn update(sim: &Simulation, uiw: &UiWorld) {
             })
         })
         .flatten();
-    let attachment = over_road.and_then(|hit| map.pick_path_attachment(hit.kind, pointer));
+    let attachment = over_road.and_then(|hit| {
+        map.pick_path_attachment(hit.kind, pointer)
+            .or_else(|| match hit.kind {
+                ProjectKind::Road(road) => nearest_legal_sidewalk(&map, road, pointer.xy()),
+                _ => None,
+            })
+    });
     // A road under the pointer that cannot take a footpath must not fall back to open
     // ground: that would put the path on the carriageway.
     let blocked = over_road.is_some() && attachment.is_none();
@@ -328,5 +391,73 @@ pub(crate) fn update(sim: &Simulation, uiw: &UiWorld) {
     } else if selecting && refusal.is_none() {
         uiw.commands().push(command);
         state.cancel();
+    }
+}
+
+#[cfg(test)]
+mod ux1516_tests {
+    use super::*;
+    use geom::{vec2, vec3};
+    use scenarios::ScenarioCtx;
+    use simulation::map::LanePatternBuilder;
+    use simulation::SimulationOptions;
+
+    /// A dead-end road running east from (1500, 1500).
+    fn dead_end(ctx: &ScenarioCtx) -> (simulation::map::IntersectionID, RoadID) {
+        let mut map = ctx.sim.write::<Map>();
+        let center = vec3(1500.0, 1500.0, 0.0);
+        let endpoint = |pos: Vec3| MapProject {
+            pos: pos.xy().z(map.environment().height(pos.xy()).unwrap()),
+            kind: ProjectKind::Ground,
+        };
+        let (a, b) = (endpoint(center), endpoint(center + vec3(140.0, 0.0, 0.0)));
+        let pattern = LanePatternBuilder::default().build();
+        let (joint, _) = map.make_connection(b, a, None, &pattern).unwrap();
+        let road = map.intersections()[joint].roads[0];
+        (joint, road)
+    }
+
+    #[test]
+    fn ux1516_road_end_sidewalk_attachment_is_the_nearest_legal_station() {
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let ctx = ScenarioCtx::new(SimulationOptions {
+            terrain_size: 4,
+            ..SimulationOptions::LEGACY
+        });
+        let (joint, road) = dead_end(&ctx);
+        let map = ctx.sim.map();
+        let end = map.intersections()[joint].pos;
+        let r = &map.roads()[road];
+        // The least distance from the junction at which the map accepts a sidewalk join.
+        let legal_minimum = r.interface_from(joint) + r.width.max(3.0);
+        for offset in [0.0, 5.0, 15.0, 30.0] {
+            for side in [-1.0, 1.0] {
+                let pointer = end.xy() + vec2(offset, side * r.width * 0.5);
+                let endpoint = nearest_legal_sidewalk(&map, road, pointer)
+                    .unwrap_or_else(|| panic!("no attachment at {offset} m"));
+                assert!(matches!(endpoint, PathEndpoint::Sidewalk(_)));
+                let at = map.path_endpoint_position(endpoint).unwrap();
+                let gap = at.xy().distance(end.xy());
+                assert!(
+                    gap >= legal_minimum - 0.11 && gap <= legal_minimum + 0.11,
+                    "{offset} m {side}: attached {gap} m out, the legal minimum is {legal_minimum}"
+                );
+                let PathEndpoint::Sidewalk(anchor) = endpoint else {
+                    unreachable!()
+                };
+                // Nothing closer to the junction is accepted. Stations count from `src`.
+                let closer = if r.dst == joint {
+                    anchor.station_cm + 15
+                } else {
+                    anchor.station_cm.saturating_sub(15)
+                };
+                assert!(map.pick_path_sidewalk(road, anchor.side, closer).is_none());
+            }
+        }
+        // A pointer already past the minimum is left where it is by the exact pick.
+        assert!(map
+            .pick_path_attachment(ProjectKind::Road(road), end + vec3(60.0, 0.0, 0.0))
+            .is_some_and(|e| matches!(e, PathEndpoint::Sidewalk(_))));
     }
 }
