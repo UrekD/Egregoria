@@ -248,11 +248,7 @@ fn zone_picker(state: &mut ZoningState, width: f32) {
         .into_iter()
         .all(|density| registry.mixed_use_pair(density).is_some());
     let standard = ZoneKind::TAXABLE.as_slice();
-    let palette = if mixed_ready {
-        &ZoneKind::ALL
-    } else {
-        standard
-    };
+    let palette = if mixed_ready { &ZoneKind::ALL } else { standard };
 
     if width >= 740.0 {
         zone_row(state, palette, true);
@@ -303,6 +299,10 @@ pub fn properties(uiworld: &UiWorld, width: f32) {
                 if !state.rectangle && narrow {
                     brush_hint(&state);
                 }
+                textc(
+                    on_secondary_container(),
+                    "Right-drag: unzone · Ctrl+right-drag: rotate",
+                );
                 lot_layout_picker(state.lot_layout, |layout| {
                     if uiworld.can_author() {
                         state.lot_layout = layout;

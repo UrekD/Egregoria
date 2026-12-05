@@ -490,10 +490,7 @@ fn construction_actions(uiworld: &UiWorld) {
                 .0
                 .get(&action)
                 .filter(|binding| !binding.0.is_empty())
-                .map_or_else(
-                    || label.to_owned(),
-                    |binding| format!("{label} ({binding})"),
-                );
+                .map_or_else(|| label.to_owned(), |binding| format!("{label} ({binding})"));
             if construction_button(label, tip, false) {
                 crate::gui::queue_construction_step(uiworld, redo);
             }
@@ -746,11 +743,7 @@ mod toolbar1_tests {
         }
     }
 
-    fn layout(
-        uiw: &UiWorld,
-        sim: &Simulation,
-        viewport: Vec2,
-    ) -> (Vec<Rect>, Vec<Rect>, Vec<Rect>) {
+    fn layout(uiw: &UiWorld, sim: &Simulation, viewport: Vec2) -> (Vec<Rect>, Vec<Rect>, Vec<Rect>) {
         let mut ui = Yakui::new();
         let fonts = ui.dom().get_global_or_init(Fonts::default);
         fonts.add(

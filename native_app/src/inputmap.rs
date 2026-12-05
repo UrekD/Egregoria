@@ -531,10 +531,8 @@ impl Bindings {
 }
 
 fn added_later(action: &InputAction) -> bool {
-    matches!(
-        action,
-        Cancel | Bulldozer | OpenLandTiles | PrecisionRoad | UndoConstruction | RedoConstruction
-    ) || SPEED_DEFAULTS.iter().any(|(speed, _, _)| speed == action)
+    matches!(action, Cancel | Bulldozer | OpenLandTiles | PrecisionRoad | UndoConstruction | RedoConstruction)
+        || SPEED_DEFAULTS.iter().any(|(speed, _, _)| speed == action)
 }
 
 /// Right click cancels, while right drag moves the camera.

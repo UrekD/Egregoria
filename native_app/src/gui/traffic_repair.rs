@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use geom::{LinearColor, PolyLine3, Vec2};
+use geom::{vec2, Camera, LinearColor, PolyLine3, Vec2, Vec3};
 use goryak::{
     button_primary, button_secondary, mincolumn, minrow, on_primary_container,
     on_secondary_container, textc,
@@ -28,6 +28,7 @@ use simulation::world_command::{
 };
 use simulation::{Simulation, SlotCapture};
 use slotmapd::Key;
+use yakui::{constrained, Constraints, Vec2 as UiVec2};
 
 use crate::gui::road_options::{curb_summary, draw_lane_stripes, sides_picker};
 use crate::gui::{notifications::command_message, InspectedRoad};
@@ -212,37 +213,7 @@ impl Quote {
                 junction, rules, ..
             } => {
                 let map = sim.map();
-                let current = map.junction_rules(*junction);
-                let mut changes = Vec::new();
-                for (road, role) in rules.approaches() {
-                    if current.and_then(|previous| previous.role(*road)) != Some(*role) {
-                        changes.push(format!("Approach {:?} becomes {role:?}", road.data()));
-                    }
-                }
-                for (road, _) in current.into_iter().flat_map(JunctionRules::approaches) {
-                    if rules.role(*road).is_none() {
-                        changes.push(format!("Approach {:?} returns to Default", road.data()));
-                    }
-                }
-                for turn in rules.forbidden() {
-                    if current.is_none_or(|previous| previous.allows(*turn)) {
-                        changes.push(format!(
-                            "Restrict lane {:?} to {:?}",
-                            turn.src.data(),
-                            turn.dst.data()
-                        ));
-                    }
-                }
-                for turn in current.into_iter().flat_map(JunctionRules::forbidden) {
-                    if rules.allows(*turn) {
-                        changes.push(format!(
-                            "Restore lane {:?} to {:?}",
-                            turn.src.data(),
-                            turn.dst.data()
-                        ));
-                    }
-                }
-                changes.join(" · ")
+                junction_rules_summary(&map, *junction, map.junction_rules(*junction), rules)
             }
             _ => unreachable!("traffic repair quote command"),
         };
@@ -309,6 +280,8 @@ pub(crate) struct TrafficRepairUi {
     watch: Option<(RoadID, LaneID)>,
     comparison: Comparison,
     selected_comparison: SelectedComparison,
+    /// The camera was moved beside the junction window for the current target.
+    framed: bool,
 }
 
 impl TrafficRepairUi {
@@ -321,6 +294,7 @@ impl TrafficRepairUi {
             self.approach = 0;
             self.movement = 0;
             self.sample = None;
+            self.framed = false;
         }
     }
 
@@ -489,12 +463,10 @@ impl TrafficRepairUi {
             });
             if compare_clicked {
                 self.selected_comparison.result = None;
-                self.selected_comparison.request =
-                    self.quote.as_ref().map(|quote| quote.command.clone());
+                self.selected_comparison.request = self.quote.as_ref().map(|quote| quote.command.clone());
             }
         }
-        self.selected_comparison
-            .render(uiw.read::<SessionState>().generation);
+        self.selected_comparison.render(uiw.read::<SessionState>().generation);
     }
 }
 
@@ -520,10 +492,7 @@ pub(crate) fn reset(uiw: &UiWorld, _: u64) {
             current,
             result: None,
         },
-        selected_comparison: SelectedComparison {
-            job: selected,
-            ..Default::default()
-        },
+        selected_comparison: SelectedComparison { job: selected, ..Default::default() },
         ..Default::default()
     };
 }
@@ -597,10 +566,10 @@ pub(crate) fn render_road(uiw: &UiWorld, sim: &Simulation, map: &Map, road: &Roa
             textc(
                 on_secondary_container(),
                 format!(
-                    "Lane {:?} · Junction {:?} to {:?}",
-                    lane.id.data(),
-                    lane.src.data(),
-                    lane.dst.data(),
+                    "Lane {} of {} · heading {}",
+                    selected + 1,
+                    lanes.len(),
+                    compass_name(lane.points.last_dir().map_or(Vec2::Y, |dir| dir.xy())),
                 ),
             );
         }
@@ -648,9 +617,7 @@ pub(crate) fn render_road(uiw: &UiWorld, sim: &Simulation, map: &Map, road: &Roa
                 let fixed_sidewalks = pattern.local_one_way;
                 let picked = (
                     // Parking goes beside a driving lane, on whichever side that is.
-                    sides_picker("Parking", parking, |sides| {
-                        pattern.allows_curb_parking(sides)
-                    }),
+                    sides_picker("Parking", parking, |sides| pattern.allows_curb_parking(sides)),
                     if fixed_sidewalks {
                         textc(
                             on_secondary_container(),
@@ -662,8 +629,10 @@ pub(crate) fn render_road(uiw: &UiWorld, sim: &Simulation, map: &Map, road: &Roa
                     },
                 );
                 if picked.0.is_some() || picked.1.is_some() {
-                    let next = pattern
-                        .with_curbs(picked.0.unwrap_or(parking), picked.1.unwrap_or(sidewalks));
+                    let next = pattern.with_curbs(
+                        picked.0.unwrap_or(parking),
+                        picked.1.unwrap_or(sidewalks),
+                    );
                     if let Some(next) = next {
                         state.request(
                             sim,
@@ -759,6 +728,90 @@ fn junction_request(
     })
 }
 
+/// What a rules change does, in the names the player sees in the window.
+fn junction_rules_summary(
+    map: &Map,
+    junction: IntersectionID,
+    current: Option<&JunctionRules>,
+    rules: &JunctionRules,
+) -> String {
+    let mut changes = Vec::new();
+    for (road, role) in rules.approaches() {
+        if current.and_then(|previous| previous.role(*road)) != Some(*role) {
+            changes.push(format!(
+                "{} approach becomes {role:?}",
+                approach_side(map, junction, *road)
+            ));
+        }
+    }
+    for (road, _) in current.into_iter().flat_map(JunctionRules::approaches) {
+        if rules.role(*road).is_none() {
+            changes.push(format!(
+                "{} approach returns to Default",
+                approach_side(map, junction, *road)
+            ));
+        }
+    }
+    for turn in rules.forbidden() {
+        if current.is_none_or(|previous| previous.allows(*turn)) {
+            changes.push(format!("Restrict {}", turn_label(map, *turn)));
+        }
+    }
+    for turn in current.into_iter().flat_map(JunctionRules::forbidden) {
+        if rules.allows(*turn) {
+            changes.push(format!("Restore {}", turn_label(map, *turn)));
+        }
+    }
+    changes.join(" · ")
+}
+
+/// Compass side of the junction a road leaves on, or a neutral word for a road that is gone.
+fn approach_side(map: &Map, junction: IntersectionID, road: RoadID) -> &'static str {
+    match map.get(road) {
+        Some(road) if road.src == junction || road.dst == junction => {
+            compass_name(road.dir_from(junction))
+        }
+        _ => "Removed",
+    }
+}
+
+/// "Turn: East → North, lane 1 of 2": the side the traffic comes from, the side it leaves
+/// on, and the position of its lane among the driving lanes entering from that side.
+fn turn_label(map: &Map, turn: TurnID) -> String {
+    let (Some(from), Some(to)) = (map.get(turn.src), map.get(turn.dst)) else {
+        return "Turn (road changed)".to_string();
+    };
+    let (from_side, to_side) = (
+        approach_side(map, turn.parent, from.parent),
+        approach_side(map, turn.parent, to.parent),
+    );
+    let lane = map
+        .get(from.parent)
+        .filter(|road| road.src == turn.parent || road.dst == turn.parent)
+        .map(|road| {
+            let driving: Vec<_> = road
+                .incoming_lanes_to(turn.parent)
+                .iter()
+                .filter(|&&(_, kind)| kind == LaneKind::Driving)
+                .collect();
+            let at = driving.iter().position(|&&(id, _)| id == turn.src);
+            format!(
+                ", lane {} of {}",
+                at.map_or(1, |at| at + 1),
+                driving.len().max(1)
+            )
+        });
+    let u_turn = if from.parent == to.parent {
+        " (U-turn)"
+    } else {
+        ""
+    };
+    format!(
+        "Turn: {from_side} → {to_side}{u_turn}{}",
+        lane.unwrap_or_default()
+    )
+}
+
 /// Roads that carry traffic into the junction, in the order the rules window cycles them.
 fn junction_approaches(map: &Map, id: IntersectionID) -> Vec<RoadID> {
     let Some(junction) = map.get(id) else {
@@ -812,29 +865,111 @@ fn approach_label(map: &Map, junction: IntersectionID, road: &Road) -> String {
     )
 }
 
-/// Tint the road being edited and point an arrow into the junction at its mouth.
+/// Tint the road being edited, outline its edges and point an arrow into the junction at
+/// the mouth, where the road meets the junction surface.
 fn draw_approach(draw: &mut ImmediateDraw, map: &Map, junction: IntersectionID, road: RoadID) {
     let Some(road) = map.get(road) else {
         return;
     };
     let color: LinearColor = simulation::colors().gui_primary.into();
-    draw_path(draw, &road.points, road.width.max(2.0), color.a(0.35));
+    let points = road.interfaced_points();
+    let width = road.width.max(2.0);
+    draw_path(draw, points, width, color.a(0.5));
+    draw_edges(draw, points, width * 0.5, 0.9, color);
     let away = road.dir_from(junction);
     let mouth = if road.src == junction {
-        road.points.first()
+        points.first()
     } else {
-        road.points.last()
+        points.last()
     };
     let size = (road.width * 0.6).clamp(3.0, 8.0);
-    let tip = mouth + away.z0() * 1.0;
+    let tip = mouth;
     let tail = tip + away.z0() * (size * 3.0);
     let side = away.perpendicular().z0() * size * 0.7;
     let head = tip + away.z0() * size;
-    draw.line(tail.up(0.8), tip.up(0.8), 0.7).color(color);
-    draw.line((head - side).up(0.8), tip.up(0.8), 0.7)
+    draw.line(tail.up(0.9), tip.up(0.9), 1.0).color(color);
+    draw.line((head - side).up(0.9), tip.up(0.9), 1.0)
         .color(color);
-    draw.line((head + side).up(0.8), tip.up(0.8), 0.7)
+    draw.line((head + side).up(0.9), tip.up(0.9), 1.0)
         .color(color);
+}
+
+/// Opaque lines `half` metres either side of `points`.
+fn draw_edges(
+    draw: &mut ImmediateDraw,
+    points: &PolyLine3,
+    half: f32,
+    width: f32,
+    color: LinearColor,
+) {
+    let stride = points.len().div_ceil(127).max(1);
+    let mut sample: Vec<_> = points.iter().step_by(stride).copied().collect();
+    let last = points.last();
+    if sample.last().copied() != Some(last) {
+        sample.push(last);
+    }
+    if sample.len() < 2 {
+        return;
+    }
+    let normals: Vec<_> = (0..sample.len())
+        .map(|i| {
+            let before = sample[i.saturating_sub(1)];
+            let after = sample[(i + 1).min(sample.len() - 1)];
+            (after - before)
+                .xy()
+                .try_normalize()
+                .unwrap_or(Vec2::X)
+                .perpendicular()
+                .z0()
+        })
+        .collect();
+    for side in [-half, half] {
+        let edge: Vec<_> = sample
+            .iter()
+            .zip(&normals)
+            .map(|(&p, &n)| (p + n * side).up(0.7))
+            .collect();
+        draw.polyline(edge, width, false).color(color);
+    }
+}
+
+/// Fraction of the screen where the junction is put, beside the centered rules window.
+const FRAME_AT: Vec2 = Vec2::new(0.15, 0.42);
+/// The rules window keeps this width, so its buttons do not move as its text changes.
+const WINDOW_WIDTH: f32 = 520.0;
+
+/// Camera target that shows `focus` at `FRAME_AT` on screen, for the camera as it will be
+/// once it reaches its target.
+fn junction_frame_target(camera: &Camera, focus: Vec3) -> Option<Vec3> {
+    let mut at_focus = *camera;
+    at_focus.pos = focus;
+    at_focus.update();
+    let ray = at_focus.unproj_ray(vec2(
+        at_focus.viewport_w * FRAME_AT.x,
+        at_focus.viewport_h * FRAME_AT.y,
+    ))?;
+    if ray.dir.z.abs() < 1e-3 {
+        return None;
+    }
+    let t = (focus.z - ray.from.z) / ray.dir.z;
+    if t <= 0.0 {
+        return None;
+    }
+    // The ground point now at `FRAME_AT` has to move to the focus.
+    Some(focus * 2.0 - (ray.from + ray.dir * t))
+}
+
+fn frame_junction_beside_window(uiw: &UiWorld, focus: Vec3) {
+    let mut orbit = uiw.camera_mut();
+    orbit.targetdist = orbit.targetdist.clamp(40.0, 220.0);
+    let mut target = orbit.camera;
+    target.pos = orbit.targetpos;
+    target.yaw = orbit.targetyaw;
+    target.pitch = orbit.targetpitch;
+    target.dist = orbit.targetdist;
+    if let Some(pos) = junction_frame_target(&target, focus) {
+        orbit.targetpos = pos;
+    }
 }
 
 pub(crate) fn render_junction(uiw: &UiWorld, sim: &Simulation, id: IntersectionID) -> bool {
@@ -845,6 +980,10 @@ pub(crate) fn render_junction(uiw: &UiWorld, sim: &Simulation, id: IntersectionI
     let target = EditTarget::Junction(id);
     let mut state = uiw.write::<TrafficRepairUi>();
     state.select(Some(target));
+    if !state.framed {
+        state.framed = true;
+        frame_junction_beside_window(uiw, junction.pos);
+    }
     let rules = map.junction_rules(id).cloned().unwrap_or_default();
     let approaches = junction_approaches(&map, id);
     let turns: Vec<_> = junction
@@ -857,111 +996,125 @@ pub(crate) fn render_junction(uiw: &UiWorld, sim: &Simulation, id: IntersectionI
 
     let mut opened = true;
     goryak::Window {
-        title: format!("Junction rules (Experimental) {:?}", id.data()).into(),
+        title: "Junction rules (Experimental)".into(),
         pad: yakui::widgets::Pad::all(14.0),
         radius: 10.0,
         opened: &mut opened,
         child_spacing: 10.0,
     }
     .show(|| {
-        let author = uiw.can_author() && state.pending.is_none();
-        if let Some(&road) = approaches.get(state.approach % approaches.len().max(1)) {
-            mincolumn(4.0, || {
-                let role = match rules.role(road) {
-                    Some(ApproachRole::Priority) => "Priority",
-                    Some(ApproachRole::Yield) => "Yield",
-                    Some(ApproachRole::Stop) => "Stop",
-                    None => "Default",
-                };
-                let name = map.get(road).map_or_else(
-                    || format!("{:?}", road.data()),
-                    |r| approach_label(&map, id, r),
-                );
-                minrow(8.0, || {
-                    textc(
-                        on_primary_container(),
-                        format!(
-                            "Approach {} of {} · {name} · {role}",
-                            state.approach % approaches.len() + 1,
-                            approaches.len()
-                        ),
-                    );
-                    if approaches.len() > 1 && button_secondary("Next approach").show().clicked {
-                        state.approach = (state.approach + 1) % approaches.len();
-                    }
-                });
-                if author {
-                    minrow(6.0, || {
-                        for (role, label) in [
-                            (None, "Default"),
-                            (Some(ApproachRole::Priority), "Priority"),
-                            (Some(ApproachRole::Yield), "Yield"),
-                            (Some(ApproachRole::Stop), "Stop"),
-                        ] {
-                            if button_secondary(label).show().clicked {
-                                let mut approaches = rules.approaches().to_vec();
-                                approaches.retain(|&(approach, _)| approach != road);
-                                if let Some(role) = role {
-                                    approaches.push((road, role));
-                                }
-                                state.request(
-                                    sim,
-                                    target,
-                                    junction_request(
-                                        sim,
-                                        id,
-                                        approaches,
-                                        rules.forbidden().to_vec(),
-                                    ),
-                                );
+        constrained(
+            Constraints {
+                min: UiVec2::new(WINDOW_WIDTH, 0.0),
+                max: UiVec2::new(WINDOW_WIDTH, f32::INFINITY),
+            },
+            || {
+                mincolumn(10.0, || {
+                    let author = uiw.can_author() && state.pending.is_none();
+                    if let Some(&road) = approaches.get(state.approach % approaches.len().max(1)) {
+                        mincolumn(4.0, || {
+                            let role = match rules.role(road) {
+                                Some(ApproachRole::Priority) => "Priority",
+                                Some(ApproachRole::Yield) => "Yield",
+                                Some(ApproachRole::Stop) => "Stop",
+                                None => "Default",
+                            };
+                            let name = map.get(road).map_or_else(
+                                || "Removed road".to_string(),
+                                |r| approach_label(&map, id, r),
+                            );
+                            textc(
+                                on_primary_container(),
+                                format!(
+                                    "Approach {} of {} · {name} · {role}",
+                                    state.approach % approaches.len() + 1,
+                                    approaches.len()
+                                ),
+                            );
+                            if approaches.len() > 1
+                                && button_secondary("Next approach").show().clicked
+                            {
+                                state.approach = (state.approach + 1) % approaches.len();
                             }
-                        }
-                    });
-                }
-            });
-        }
-        if let Some(&turn) = turns.get(state.movement % turns.len().max(1)) {
-            mincolumn(4.0, || {
-                let allowed = rules.allows(turn);
-                textc(
-                    on_primary_container(),
-                    format!(
-                        "Lane {:?} to {:?} · {}",
-                        turn.src.data(),
-                        turn.dst.data(),
-                        if allowed { "Allowed" } else { "Restricted" }
-                    ),
-                );
-                minrow(6.0, || {
-                    if turns.len() > 1 && button_secondary("Next turn").show().clicked {
-                        state.movement = (state.movement + 1) % turns.len();
+                            if author {
+                                minrow(6.0, || {
+                                    for (role, label) in [
+                                        (None, "Default"),
+                                        (Some(ApproachRole::Priority), "Priority"),
+                                        (Some(ApproachRole::Yield), "Yield"),
+                                        (Some(ApproachRole::Stop), "Stop"),
+                                    ] {
+                                        if button_secondary(label).show().clicked {
+                                            let mut approaches = rules.approaches().to_vec();
+                                            approaches.retain(|&(approach, _)| approach != road);
+                                            if let Some(role) = role {
+                                                approaches.push((road, role));
+                                            }
+                                            state.request(
+                                                sim,
+                                                target,
+                                                junction_request(
+                                                    sim,
+                                                    id,
+                                                    approaches,
+                                                    rules.forbidden().to_vec(),
+                                                ),
+                                            );
+                                        }
+                                    }
+                                });
+                            }
+                        });
                     }
-                    let action = if allowed {
-                        "Restrict turn"
-                    } else {
-                        "Restore turn"
-                    };
-                    if author && button_secondary(action).show().clicked {
-                        let mut forbidden = rules.forbidden().to_vec();
-                        if allowed {
-                            forbidden.push(turn);
-                        } else {
-                            forbidden.retain(|&old| old != turn);
-                        }
-                        state.request(
-                            sim,
-                            target,
-                            junction_request(sim, id, rules.approaches().to_vec(), forbidden),
-                        );
+                    if let Some(&turn) = turns.get(state.movement % turns.len().max(1)) {
+                        mincolumn(4.0, || {
+                            let allowed = rules.allows(turn);
+                            textc(
+                                on_primary_container(),
+                                format!(
+                                    "{} · {}",
+                                    turn_label(&map, turn),
+                                    if allowed { "Allowed" } else { "Restricted" }
+                                ),
+                            );
+                            minrow(6.0, || {
+                                if turns.len() > 1 && button_secondary("Next turn").show().clicked {
+                                    state.movement = (state.movement + 1) % turns.len();
+                                }
+                                let action = if allowed {
+                                    "Restrict turn"
+                                } else {
+                                    "Restore turn"
+                                };
+                                if author && button_secondary(action).show().clicked {
+                                    let mut forbidden = rules.forbidden().to_vec();
+                                    if allowed {
+                                        forbidden.push(turn);
+                                    } else {
+                                        forbidden.retain(|&old| old != turn);
+                                    }
+                                    state.request(
+                                        sim,
+                                        target,
+                                        junction_request(
+                                            sim,
+                                            id,
+                                            rules.approaches().to_vec(),
+                                            forbidden,
+                                        ),
+                                    );
+                                }
+                            });
+                        });
                     }
+                    state.show_result(sim, uiw, target);
+                    let can_start = !state.selected_comparison.is_running();
+                    state
+                        .comparison
+                        .render(uiw.read::<SessionState>().generation, can_start);
                 });
-            });
-        }
-        state.show_result(sim, uiw, target);
-        let can_start = !state.selected_comparison.is_running();
-        state
-            .comparison
-            .render(uiw.read::<SessionState>().generation, can_start);
+            },
+        );
     });
     opened
 }
@@ -992,11 +1145,7 @@ fn render_diagnostics(uiw: &UiWorld, sim: &Simulation, sample: &DirectedSample) 
     if let Some(turn) = queue.requested_turn {
         textc(
             on_secondary_container(),
-            format!(
-                "Requested turn · Lane {:?} to {:?}",
-                turn.src.data(),
-                turn.dst.data()
-            ),
+            format!("Requested {}", turn_label(&sim.map(), turn)),
         );
     }
     if let Some(reason) = queue.reason {
@@ -1047,7 +1196,7 @@ fn render_diagnostics(uiw: &UiWorld, sim: &Simulation, sample: &DirectedSample) 
     for turn in &queue.alternatives {
         textc(
             on_secondary_container(),
-            format!("Open receiving lane · {:?}", turn.dst.data()),
+            format!("Open alternative · {}", turn_label(&sim.map(), *turn)),
         );
     }
     if let Some(parking) = sample.parking {
@@ -1349,9 +1498,7 @@ impl SelectedComparison {
             let result = match job.reply.try_recv() {
                 Ok(result) => Some(result),
                 Err(mpsc::TryRecvError::Empty) => None,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    Some(Err("Comparison worker stopped.".into()))
-                }
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err("Comparison worker stopped.".into())),
             };
             if let Some(result) = result {
                 if job.generation == generation && !job.cancel.load(Ordering::Relaxed) {
@@ -1405,9 +1552,7 @@ impl SelectedComparison {
 pub(crate) fn submit_comparison_capture(uiw: &UiWorld, driver: Option<&mut SimThread>) {
     let mut state = uiw.write::<TrafficRepairUi>();
     let selected = &mut state.selected_comparison;
-    let Some(edit) = selected.request.take() else {
-        return;
-    };
+    let Some(edit) = selected.request.take() else { return };
     let Some(driver) = driver else {
         selected.result = Some(Err("City comparison is available in local play.".into()));
         return;
@@ -1418,37 +1563,26 @@ pub(crate) fn submit_comparison_capture(uiw: &UiWorld, driver: Option<&mut SimTh
     };
     match driver.submit(capture) {
         Ok(id) => selected.pending = Some((id, edit)),
-        Err(_) => {
-            selected.result = Some(Err("The simulation could not queue a city snapshot.".into()))
-        }
+        Err(_) => selected.result = Some(Err("The simulation could not queue a city snapshot.".into())),
     }
 }
 
 pub(crate) fn receive_comparison_capture(
-    uiw: &UiWorld,
-    id: BatchId,
-    captured: Result<SlotCapture, String>,
+    uiw: &UiWorld, id: BatchId, captured: Result<SlotCapture, String>,
 ) {
     let generation = uiw.read::<SessionState>().generation;
     let mut state = uiw.write::<TrafficRepairUi>();
     let selected = &mut state.selected_comparison;
-    if !selected
-        .pending
-        .as_ref()
-        .is_some_and(|(request, _)| *request == id)
-    {
+    if !selected.pending.as_ref().is_some_and(|(request, _)| *request == id) {
         return;
     }
     let (_, edit) = selected.pending.take().unwrap();
     if id.generation != generation {
         return;
     }
-    match captured.and_then(|capture| {
-        ComparisonJob::spawn(generation, move |cancelled| {
-            compare_captured_city(capture, &edit, cancelled).map_err(|err| err.to_string())
-        })
-        .map_err(|err| err.to_string())
-    }) {
+    match captured.and_then(|capture| ComparisonJob::spawn(generation, move |cancelled| {
+        compare_captured_city(capture, &edit, cancelled).map_err(|err| err.to_string())
+    }).map_err(|err| err.to_string())) {
         Ok(job) => selected.job = Some(job),
         Err(err) => selected.result = Some(Err(err)),
     }
@@ -1607,9 +1741,7 @@ mod tests {
         crate::init::init();
         let sim = Simulation::new_authored_flat(1, 6042).unwrap();
         let (_, edit) = test_road_upgrade(&sim);
-        let expected = sim
-            .capture_slot(crate::session::snapshot_revision())
-            .unwrap();
+        let expected = sim.capture_slot(crate::session::snapshot_revision()).unwrap();
         let uiw = UiWorld::with_defaults();
         uiw.write::<SessionState>().generation = 7;
         uiw.write::<TrafficRepairUi>().selected_comparison.request = Some(edit.clone());
@@ -1626,17 +1758,8 @@ mod tests {
             assert!(Instant::now() < deadline, "missing comparison capture");
             std::thread::sleep(Duration::from_millis(2));
         }
-        let job = uiw
-            .write::<TrafficRepairUi>()
-            .selected_comparison
-            .job
-            .take()
-            .unwrap();
-        let native = job
-            .reply
-            .recv_timeout(Duration::from_secs(120))
-            .unwrap()
-            .unwrap();
+        let job = uiw.write::<TrafficRepairUi>().selected_comparison.job.take().unwrap();
+        let native = job.reply.recv_timeout(Duration::from_secs(120)).unwrap().unwrap();
         let headless = compare_captured_city(expected, &edit, &AtomicBool::new(false)).unwrap();
         assert_eq!(native, headless);
     }
@@ -1655,11 +1778,8 @@ mod tests {
         let next = pattern
             .with_curbs(RoadSides::Left, sidewalks)
             .expect("a two-way road parks on one side");
-        let quote = Quote::new(
-            &sim,
-            road_request(&sim, road, RoadUpgrade::Replace(next)).unwrap(),
-        )
-        .expect("a curb edit quotes");
+        let quote = Quote::new(&sim, road_request(&sim, road, RoadUpgrade::Replace(next)).unwrap())
+            .expect("a curb edit quotes");
         assert!(quote.summary.contains("Parking Left"), "{}", quote.summary);
         assert!(quote.committable());
         let RoadEditPreview::Upgrade(preview) = &quote.preview else {
@@ -2073,6 +2193,22 @@ mod ux1516_tests {
                 })
                 .collect();
             assert_eq!(tint.len(), 1, "exactly the edited arm is tinted: {label}");
+            // The tint is the road between its junction mouths, edged by two opaque outlines.
+            let outlines = draw
+                .orders
+                .iter()
+                .filter(|order| {
+                    matches!(order.kind, OrderKind::PolyLine { .. }) && order.color.a == 1.0
+                })
+                .count();
+            assert_eq!(outlines, 2, "{label}");
+            assert!(
+                tint[0].iter().all(|p| road
+                    .interfaced_points()
+                    .iter()
+                    .any(|q| q.xy().distance(p.xy()) < 0.01)),
+                "{label}: tint follows the interfaced points"
+            );
             let far = tint[0]
                 .iter()
                 .map(|p| p.xy())
@@ -2080,7 +2216,7 @@ mod ux1516_tests {
                 .unwrap();
             assert_eq!(
                 far,
-                road.points
+                road.interfaced_points()
                     .iter()
                     .map(|p| p.xy())
                     .max_by(|a, b| a.distance(centre).total_cmp(&b.distance(centre)))
@@ -2092,14 +2228,26 @@ mod ux1516_tests {
             );
             assert!(label.contains("Street"), "{label}");
             assert!(label.contains("lanes") || label.contains("lane"), "{label}");
-            // An arrow into the junction accompanies the tint.
-            assert_eq!(
-                draw.orders
-                    .iter()
-                    .filter(|order| matches!(order.kind, OrderKind::Line { .. }))
-                    .count(),
-                3
-            );
+            // An arrow into the junction accompanies the tint, its tip at the road's interface
+            // with the junction and not at the junction centre.
+            let tips: Vec<_> = draw
+                .orders
+                .iter()
+                .filter_map(|order| match &order.kind {
+                    OrderKind::Line { to, .. } => Some(to.xy()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(tips.len(), 3);
+            let interface = road.interface_from(junction);
+            assert!(interface > 3.0, "the fixture has a real interface");
+            for tip in tips {
+                assert!(
+                    (tip.distance(centre) - interface).abs() < 0.5,
+                    "{label}: arrow tip {} m out, interface {interface}",
+                    tip.distance(centre)
+                );
+            }
             named.push(label);
         }
         named.sort();
@@ -2107,5 +2255,104 @@ mod ux1516_tests {
             named[0].starts_with("East") && named[1].starts_with("North"),
             "{named:?}"
         );
+    }
+
+    /// The raw slotmap ids print as `4v3`: never in player text.
+    fn assert_no_raw_ids(text: &str) {
+        let bytes: Vec<char> = text.chars().collect();
+        let raw = bytes
+            .windows(3)
+            .any(|w| w[0].is_ascii_digit() && w[1] == 'v' && w[2].is_ascii_digit());
+        assert!(!raw, "raw id in player text: {text}");
+    }
+
+    fn east_north_junction(ctx: &ScenarioCtx) -> IntersectionID {
+        let mut map = ctx.sim.write::<Map>();
+        let endpoint = |pos: geom::Vec3| MapProject {
+            pos: pos.xy().z(map.environment().height(pos.xy()).unwrap()),
+            kind: ProjectKind::Ground,
+        };
+        let center = endpoint(vec3(1500.0, 1500.0, 0.0));
+        let east = endpoint(center.pos + vec3(140.0, 0.0, 0.0));
+        let north = endpoint(center.pos + vec3(0.0, 140.0, 0.0));
+        let pattern = LanePatternBuilder::default().build();
+        let (junction, _) = map.make_connection(east, center, None, &pattern).unwrap();
+        let center = MapProject {
+            pos: center.pos,
+            kind: ProjectKind::Intersection(junction),
+        };
+        map.make_connection(north, center, None, &pattern).unwrap();
+        junction
+    }
+
+    #[test]
+    fn ux1516_turns_and_rule_changes_use_player_names_not_ids() {
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let ctx = ScenarioCtx::new(SimulationOptions {
+            terrain_size: 4,
+            ..SimulationOptions::LEGACY
+        });
+        let junction = east_north_junction(&ctx);
+        let map = ctx.sim.map();
+        let turns: Vec<_> = map.intersections()[junction]
+            .turns()
+            .filter(|turn| turn.kind == TurnKind::Driving)
+            .map(|turn| turn.id)
+            .collect();
+        assert!(!turns.is_empty());
+        let labels: Vec<_> = turns.iter().map(|&turn| turn_label(&map, turn)).collect();
+        for label in &labels {
+            assert_no_raw_ids(label);
+            assert!(label.starts_with("Turn: "), "{label}");
+            assert!(
+                label.contains(" → ") && label.contains(", lane 1 of 1"),
+                "{label}"
+            );
+        }
+        assert!(
+            labels.contains(&"Turn: East → North, lane 1 of 1".to_string())
+                || labels.contains(&"Turn: North → East, lane 1 of 1".to_string()),
+            "{labels:?}"
+        );
+
+        let road = junction_approaches(&map, junction)[0];
+        let rules = JunctionRules::new(vec![(road, ApproachRole::Yield)], vec![turns[0]]).unwrap();
+        let summary = junction_rules_summary(&map, junction, None, &rules);
+        assert_no_raw_ids(&summary);
+        assert!(summary.contains("approach becomes Yield"), "{summary}");
+        assert!(summary.contains("Restrict Turn: "), "{summary}");
+        let back = junction_rules_summary(&map, junction, Some(&rules), &JunctionRules::default());
+        assert_no_raw_ids(&back);
+        assert!(
+            back.contains("returns to Default") && back.contains("Restore Turn: "),
+            "{back}"
+        );
+    }
+
+    #[test]
+    fn ux1516_junction_is_framed_beside_the_window_above_the_toolbar() {
+        for (w, h) in [(1024.0, 576.0), (1280.0, 720.0), (1920.0, 1080.0)] {
+            let mut camera = Camera::new(vec3(300.0, 300.0, 0.0), w, h);
+            camera.dist = 150.0;
+            camera.pitch = geom::Radians(0.9);
+            camera.update();
+            let focus = vec3(1500.0, 1500.0, 0.0);
+            let target = junction_frame_target(&camera, focus).expect("a target");
+            camera.pos = target;
+            camera.update();
+            let (screen, _) = camera.project(focus);
+            let want = vec2(w * FRAME_AT.x, h * FRAME_AT.y);
+            assert!(
+                screen.distance(want) < 1.5,
+                "{w}x{h}: {screen:?} vs {want:?}"
+            );
+            // Left of the centered window, below the HUD and above the toolbar.
+            assert!(screen.x < (w - WINDOW_WIDTH) * 0.5, "{w}x{h}: {screen:?}");
+            assert!(
+                screen.y > 0.25 * h && screen.y < 0.6 * h,
+                "{w}x{h}: {screen:?}"
+            );
+        }
     }
 }
