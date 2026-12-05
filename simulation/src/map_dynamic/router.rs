@@ -1046,6 +1046,7 @@ fn routing_changed(
                     |work| matches!(work.kind, WorkKind::Driver { truck, .. } if truck == car),
                 );
                 if !truck {
+                    crate::diagnostics::record_park_fail_walk();
                     if h.location == Location::Vehicle(car) {
                         let recover_in_place = checked_property || has_public_parking;
                         let exit_pos = world.vehicles.get(car).map_or(h.trans.pos, |v| {
@@ -2476,7 +2477,12 @@ impl Router {
             steps.push(RoutingStep::WalkTo(destination));
             steps
         };
-        let fallback = || source.filter(|_| allow_shared).map(|_| walk());
+        let fallback = || {
+            source.filter(|_| allow_shared).map(|_| {
+                crate::diagnostics::record_property_walk();
+                walk()
+            })
+        };
         let retry = matches!(self.last_error, Some(RouterError::PropertyParkingBlocked));
         let from = properties
             .release(car)
@@ -2669,6 +2675,28 @@ impl Router {
                     }
                 }
                 ParkingSource::Done => break,
+            }
+        }
+        // A car already standing at the destination's own site has nowhere to be driven to.
+        let at_destination = source.is_some() && source == building;
+        if selected.is_none() && allow_shared && !at_destination && budget.deferred.is_none() {
+            // The bounded search found nothing. The curb nearest the destination, as the plain
+            // route would pick it, is tried with a search of its own before the owner walks.
+            let mut rescue = PropertyBudget::new(Tick(0), None);
+            selected = parking
+                .reserve_near_radius(destination, map, NEAR_PARKING_RADIUS)
+                .or_else(|_| {
+                    parking.reserve_near_radius(destination, map, PERSONAL_CAR_ACCESS_RADIUS)
+                })
+                .ok()
+                .and_then(|reservation| {
+                    let spot = reservation.id();
+                    parking.free(reservation);
+                    bay(spot, parking, &mut rescue)
+                })
+                .filter(|_| rescue.deferred.is_none());
+            if selected.is_some() {
+                crate::diagnostics::record_property_curb_rescue();
             }
         }
         let Some((plan, park, egress)) = selected else {
@@ -4490,5 +4518,121 @@ mod tests {
         routing_changed(world, resources, |_, _| None);
         let steps = std::mem::take(&mut world.humans[human].router.steps);
         assert_parks_and_walks(&steps, car, destination);
+    }
+
+    /// An owner at home whose car stands in the house's driveway. The property search budget of
+    /// the trip is already spent, so only the curb is left to try.
+    fn mse_driveway_owner() -> (TestCtx, HumanID, VehicleID, Vec3) {
+        let mut ctx = TestCtx::new();
+        ctx.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(900.0, 100.0, 0.0)]);
+        let lot = {
+            let map = ctx.g.map();
+            map.lots()
+                .values()
+                .filter(|lot| !crate::map::Lot::footprint_obstructed(&map, lot.shape, false))
+                .min_by_key(|lot| lot.shape.center().distance2(vec2(300.0, 135.0)) as i32)
+                .unwrap()
+                .id
+        };
+        let house = ctx
+            .g
+            .place_zoned_growable(
+                lot,
+                crate::map::ZoneCell {
+                    kind: crate::map::ZoneKind::Residential,
+                    density: crate::map::Density::Low,
+                },
+            )
+            .unwrap()
+            .building;
+        let human = spawn_human(&mut ctx.g, house).unwrap();
+        let car = crate::map::building_parking::spawn_at_home(&mut ctx.g, house, human)
+            .or_else(|| ctx.g.world.humans[human].router.personal_car)
+            .expect("the house has a driveway slot");
+        ctx.g.world.humans[human].router = Router::new(Some(car));
+        assert!(ctx
+            .g
+            .read::<DrivewayTraffic>()
+            .properties
+            .parked_at(car)
+            .is_some());
+        let destination = RouteFixture::sidewalk_at(&ctx, vec3(550.0, 100.0, 0.0));
+        let spent = PendingPropertySearch {
+            target: Destination::Outside(destination),
+            car,
+            expires: Tick(0),
+            work_left: PROPERTY_WORK_PER_INTENT,
+            checked: Vec::new(),
+            pickup: None,
+            selection: ParkingSelection::default(),
+            stage: ParkingSearchStage::Selection,
+        };
+        ctx.g
+            .write::<DrivewayTraffic>()
+            .properties
+            .suspend_search(human, spent);
+        (ctx, human, car, destination)
+    }
+
+    fn mse_drives(steps: &[RoutingStep]) -> bool {
+        steps.iter().any(|step| {
+            matches!(
+                step,
+                RoutingStep::DriveTo(..) | RoutingStep::DriveProperty(..)
+            )
+        })
+    }
+
+    #[test]
+    fn mse_an_owner_whose_property_search_ran_out_drives_to_a_free_curb() {
+        let (mut ctx, human, _, destination) = mse_driveway_owner();
+        let steps = traffic1_plan(&mut ctx, human, destination);
+        assert!(mse_drives(&steps), "walked although the curb is free: {steps:?}");
+    }
+
+    #[test]
+    fn mse_an_owner_walks_when_no_curb_is_free() {
+        let (mut ctx, human, _, destination) = mse_driveway_owner();
+        {
+            let map = ctx.g.map();
+            let mut parking = ctx.g.write::<ParkingManagement>();
+            while let Ok(spot) = parking.reserve_near_radius(destination, &map, 400.0) {
+                std::mem::forget(spot);
+            }
+        }
+        let steps = traffic1_plan(&mut ctx, human, destination);
+        assert!(!mse_drives(&steps), "{steps:?}");
+        assert!(
+            matches!(steps.first(), Some(RoutingStep::WalkTo(end)) if *end == destination),
+            "{steps:?}"
+        );
+    }
+
+    #[test]
+    fn mse_a_carless_resident_still_walks() {
+        let (mut ctx, human, _, destination) = mse_driveway_owner();
+        ctx.g.world.humans[human].router = Router::new(None);
+        let steps = traffic1_plan(&mut ctx, human, destination);
+        assert!(!mse_drives(&steps), "{steps:?}");
+    }
+
+    #[test]
+    fn mse_the_rescued_trip_counts_as_a_car_trip() {
+        let (mut ctx, human, _, destination) = mse_driveway_owner();
+        ctx.g.world.humans[human]
+            .router
+            .go_to(Destination::Outside(destination));
+        let before = ctx.g.read::<crate::economy::TripStats>().car.completed;
+        let arrived = (0..6000).any(|_| {
+            parkfix_tick(&mut ctx, human);
+            ctx.g.read::<crate::economy::TripStats>().car.completed > before
+        });
+        assert!(
+            arrived,
+            "no car trip completed: {:?} {:?} {:?}",
+            ctx.g.world.humans[human].location,
+            ctx.g.world.humans[human].router.cur_step(),
+            ctx.g.world.humans[human].router.last_error,
+        );
     }
 }
