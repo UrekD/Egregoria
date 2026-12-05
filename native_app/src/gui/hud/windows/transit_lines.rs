@@ -14,18 +14,47 @@ use simulation::map_dynamic::{LineID, Transit, TransitLine};
 use simulation::world_command::WorldCommand;
 use simulation::Simulation;
 use slotmapd::Key;
-use yakui::widgets::{Pad, Slider};
-use yakui::{colored_box_container, divider, Color, Vec4};
+use yakui::widgets::{List, Pad, Slider};
+use yakui::{
+    colored_box_container, constrained, divider, draggable, Color, Constraints, MainAxisAlignment,
+    MainAxisSize, Vec2, Vec4,
+};
 
 use crate::uiworld::UiWorld;
 
-#[derive(Default)]
+/// Content size of the window: wide enough for a line's longest row and tall enough for
+/// a few lines at 1280×720. It is fixed, so counters changing never resize the window.
+const DEFAULT_SIZE: Vec2 = Vec2::new(560.0, 520.0);
+const MIN_SIZE: Vec2 = Vec2::new(420.0, 300.0);
+/// Layout clamps the window to the viewport; this only bounds the stored value.
+const MAX_SIZE: Vec2 = Vec2::new(2400.0, 1600.0);
+const GRIP: f32 = 16.0;
+const STATUS_ROW: f32 = 24.0;
+const BODY_SPACING: f32 = 8.0;
+
 pub(crate) struct PanelState {
     lines: Vec<LineDetails>,
     commands: Vec<WorldCommand>,
     edit: Option<LineID>,
     /// Trips waiting for a passenger route search, and how long the oldest has.
     waiting: (usize, u64),
+    /// Content size the player chose; kept while the app runs.
+    size: Vec2,
+    /// `size` when the current resize drag started.
+    resize_from: Option<Vec2>,
+}
+
+impl Default for PanelState {
+    fn default() -> Self {
+        Self {
+            lines: Vec::new(),
+            commands: Vec::new(),
+            edit: None,
+            waiting: (0, 0),
+            size: DEFAULT_SIZE,
+            resize_from: None,
+        }
+    }
 }
 
 /// What the window shows of a rail line. The line itself also holds the
@@ -127,6 +156,8 @@ pub(super) fn transit_lines(uiworld: &UiWorld, opened: &mut bool) {
         commands,
         edit,
         waiting,
+        size,
+        resize_from,
     } = &mut *state;
     let mut start_edit = false;
     let can_author = uiworld.can_author();
@@ -138,32 +169,60 @@ pub(super) fn transit_lines(uiworld: &UiWorld, opened: &mut bool) {
         child_spacing: 8.0,
     }
     .show(|| {
-        if lines.is_empty() {
-            textc(on_secondary_container(), "No transit lines");
-            return;
-        }
-        if waiting.0 > 0 {
-            let minute = prototypes::TICKS_PER_MINUTE as f64;
-            textc(
-                on_secondary_container(),
-                format!(
-                    "{} trips waiting for a route · oldest {:.1} min",
-                    waiting.0,
-                    waiting.1 as f64 / minute
-                ),
-            );
-        }
-        VertScrollSize::Fixed(440.0).show(|| {
-            mincolumn(10.0, || {
-                for (index, details) in lines.iter().enumerate() {
-                    if index != 0 {
-                        divider(outline().with_alpha(0.4), 2.0, 1.0);
+        // The window is centered and sized by its content, so any content-driven size
+        // change moves it. A tight body keeps it still; the lists scroll instead.
+        let body = size.max(MIN_SIZE).min(MAX_SIZE);
+        constrained(Constraints::tight(body), || {
+            mincolumn(BODY_SPACING, || {
+                // Always one row, so a trip appearing or clearing does not shift the list.
+                let status = if lines.is_empty() {
+                    "No transit lines".to_string()
+                } else if waiting.0 > 0 {
+                    let minute = prototypes::TICKS_PER_MINUTE as f64;
+                    format!(
+                        "{} trips waiting for a route · oldest {:.1} min",
+                        waiting.0,
+                        waiting.1 as f64 / minute
+                    )
+                } else {
+                    "No trips waiting for a route".to_string()
+                };
+                textc(on_secondary_container(), status);
+                let list = body.y - STATUS_ROW - GRIP - 2.0 * BODY_SPACING;
+                VertScrollSize::Exact(list).show(|| {
+                    mincolumn(10.0, || {
+                        for (index, details) in lines.iter().enumerate() {
+                            if index != 0 {
+                                divider(outline().with_alpha(0.4), 2.0, 1.0);
+                            }
+                            if render_line(details, commands, can_author) {
+                                *edit = Some(details.line.id);
+                                start_edit = true;
+                            }
+                        }
+                    });
+                });
+                let mut strip = List::row();
+                strip.main_axis_size = MainAxisSize::Max;
+                strip.main_axis_alignment = MainAxisAlignment::End;
+                strip.show(|| {
+                    let grip = draggable(|| {
+                        colored_box_container(outline().with_alpha(0.8), || {
+                            fixed_spacer((GRIP, GRIP));
+                        });
+                    });
+                    match grip.dragging {
+                        // The window grows around its center, so the corner moves half as far
+                        // as the size: double the drag to keep the grip under the pointer.
+                        Some(drag) => {
+                            let from = *resize_from.get_or_insert(*size);
+                            *size = (from + (drag.current - drag.start) * 2.0)
+                                .max(MIN_SIZE)
+                                .min(MAX_SIZE);
+                        }
+                        None => *resize_from = None,
                     }
-                    if render_line(details, commands, can_author) {
-                        *edit = Some(details.line.id);
-                        start_edit = true;
-                    }
-                }
+                });
             });
         });
     });
@@ -355,7 +414,8 @@ impl PanelState {
             rail_full: 0,
         });
         self.edit = Some(line.id);
-        self.commands.push(WorldCommand::TransitRemoveLine { line: line.id });
+        self.commands
+            .push(WorldCommand::TransitRemoveLine { line: line.id });
     }
 
     pub(crate) fn is_clear(&self) -> bool {
@@ -389,5 +449,154 @@ mod status_tests {
         );
         assert_eq!(bus_status_text(None, false), None);
         assert_eq!(bus_status_text(None, true).as_deref(), Some("Suspended"));
+    }
+}
+
+#[cfg(test)]
+mod ux1516_tests {
+    use super::*;
+    use simulation::map_dynamic::StopID;
+    use yakui::event::Event;
+    use yakui::input::MouseButton;
+    use yakui::{Rect, WidgetId, Yakui};
+
+    fn line(stops: usize) -> LineDetails {
+        LineDetails {
+            line: TransitLine {
+                id: LineID::default(),
+                stops: vec![StopID::default(); stops],
+                target_vehicles: 3,
+                fare: Money::new_cents(150),
+                color: Default::default(),
+                suspended: false,
+            },
+            bus_status: None,
+            running: 0,
+            boardings: 0,
+            journeys: LineJourneyStats::default(),
+            rail: None,
+            rail_aboard: 0,
+            rail_full: 0,
+        }
+    }
+
+    fn with_size(rect: &Rect, size: Vec2) -> bool {
+        (rect.size() - size).abs().max_element() < 0.5
+    }
+
+    fn find(ui: &Yakui, id: WidgetId, size: Vec2, out: &mut Vec<Rect>) {
+        let rect = ui.layout_dom().get(id).unwrap().rect;
+        if with_size(&rect, size) {
+            out.push(rect);
+        }
+        for &child in &ui.dom().get(id).unwrap().children {
+            find(ui, child, size, out);
+        }
+    }
+
+    fn frame(ui: &mut Yakui, uiw: &UiWorld, size: Vec2) -> Option<Rect> {
+        let mut opened = true;
+        ui.start();
+        transit_lines(uiw, &mut opened);
+        ui.finish();
+        let mut found = Vec::new();
+        find(ui, ui.dom().root(), size, &mut found);
+        found.first().copied()
+    }
+
+    fn fixture() -> (UiWorld, Yakui) {
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let mut ui = Yakui::new();
+        let viewport = Vec2::new(1280.0, 720.0);
+        ui.set_surface_size(viewport);
+        ui.set_unscaled_viewport(Rect::from_pos_size(Vec2::ZERO, viewport));
+        (UiWorld::with_defaults(), ui)
+    }
+
+    #[test]
+    fn ux1516_window_keeps_its_size_while_content_changes() {
+        let (uiw, mut ui) = fixture();
+        let mut seen = Vec::new();
+        for (lines, stops, waiting, boardings) in [
+            (0, 0, 0, 0),
+            (1, 2, 0, 3),
+            (8, 8, 12, 99_999),
+            (3, 20, 1, 7),
+            (0, 0, 0, 0),
+            (2, 4, 400, 1),
+        ] {
+            {
+                let mut state = uiw.write::<PanelState>();
+                state.lines = (0..lines)
+                    .map(|_| {
+                        let mut details = line(stops);
+                        details.boardings = boardings;
+                        details
+                    })
+                    .collect();
+                state.waiting = (waiting, 12_345);
+            }
+            seen.push(frame(&mut ui, &uiw, DEFAULT_SIZE).expect("the body keeps its size"));
+        }
+        assert!(seen.windows(2).all(|pair| pair[0] == pair[1]), "{seen:?}");
+        let viewport = Rect::from_pos_size(Vec2::ZERO, Vec2::new(1280.0, 720.0));
+        assert!(viewport.contains_point(seen[0].pos()) && viewport.contains_point(seen[0].max()));
+    }
+
+    #[test]
+    fn ux1516_dragging_the_grip_resizes_and_the_size_persists() {
+        let (uiw, mut ui) = fixture();
+        uiw.write::<PanelState>().lines = vec![line(3)];
+        let body = frame(&mut ui, &uiw, DEFAULT_SIZE).unwrap();
+        let mut grips = Vec::new();
+        find(&ui, ui.dom().root(), Vec2::splat(GRIP), &mut grips);
+        let grip = grips.last().copied().expect("resize grip");
+        assert!(
+            body.contains_point(grip.pos() + grip.size() * 0.5),
+            "{body:?} {grips:?}"
+        );
+
+        let step = |ui: &mut Yakui| {
+            let size = uiw.read::<PanelState>().size;
+            frame(ui, &uiw, size);
+        };
+        let drag = |ui: &mut Yakui, from: Vec2, to: Vec2| {
+            ui.handle_event(Event::CursorMoved(Some(from)));
+            step(ui);
+            ui.handle_event(Event::MouseButtonChanged {
+                button: MouseButton::One,
+                down: true,
+            });
+            step(ui);
+            ui.handle_event(Event::CursorMoved(Some(to)));
+            step(ui);
+            step(ui);
+            ui.handle_event(Event::MouseButtonChanged {
+                button: MouseButton::One,
+                down: false,
+            });
+            step(ui);
+        };
+        let at = grip.pos() + grip.size() * 0.5;
+        drag(&mut ui, at, at + Vec2::new(30.0, 20.0));
+        let grown = uiw.read::<PanelState>().size;
+        assert!(
+            grown.x > DEFAULT_SIZE.x && grown.y > DEFAULT_SIZE.y,
+            "{grown:?}"
+        );
+        assert!(uiw.read::<PanelState>().resize_from.is_none());
+
+        // Content shrinking afterwards never shrinks the window.
+        uiw.write::<PanelState>().lines.clear();
+        assert!(frame(&mut ui, &uiw, grown).is_some());
+        assert_eq!(uiw.read::<PanelState>().size, grown);
+
+        // The drag stops at the minimum.
+        let mut grips = Vec::new();
+        find(&ui, ui.dom().root(), Vec2::splat(GRIP), &mut grips);
+        let at = grips.last().unwrap().pos() + Vec2::splat(GRIP * 0.5);
+        drag(&mut ui, at, at - Vec2::new(5000.0, 5000.0));
+        assert_eq!(uiw.read::<PanelState>().size, MIN_SIZE);
     }
 }
