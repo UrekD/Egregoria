@@ -750,10 +750,14 @@ fn utility_marker(
                 .and_then(|p| p.water_consumption)
                 .is_some_and(|rate| rate > 0.0),
         }
-        let network = map
-            .electricity
-            .net_id(building.id)
-            .filter(|_| !building.is_orphaned());
+    };
+    if !provider && !consumer {
+        return None;
+    }
+    let network = map
+        .electricity
+        .net_id(building.id)
+        .filter(|_| !building.is_orphaned());
     Some((marker_footprint(building), provider, network))
 }
 
