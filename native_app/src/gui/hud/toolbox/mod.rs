@@ -112,6 +112,29 @@ pub(super) fn render(
     });
 }
 
+/// The bulldozer's own switches. "Confirm before bulldozing" is the Settings window's
+/// field, so the two always agree.
+fn bulldozer_options(settings: &mut Settings) {
+    padxy(10.0, 5.0, || {
+        minrow(16.0, || {
+            tooltip("Hold Select and sweep over roads and buildings", || {
+                checkbox_value(
+                    &mut settings.bulldozer_drag,
+                    on_secondary_container(),
+                    "Drag to bulldoze",
+                );
+            });
+            tooltip("Ask before demolishing; also in Settings", || {
+                checkbox_value(
+                    &mut settings.confirm_before_bulldozing,
+                    on_secondary_container(),
+                    "Confirm before bulldozing",
+                );
+            });
+        });
+    });
+}
+
 fn tool_properties(uiw: &UiWorld, sim: &Simulation, yakui_width: f32) -> bool {
     let tool = *uiw.read::<Tool>();
 
@@ -120,19 +143,13 @@ fn tool_properties(uiw: &UiWorld, sim: &Simulation, yakui_width: f32) -> bool {
         Tool::MoveBuilding => crate::gui::move_building::properties(uiw),
         Tool::Bulldozer => {
             let mut settings = uiw.write::<Settings>();
-            let before = settings.bulldozer_drag;
-            padxy(10.0, 5.0, || {
-                tooltip("Hold Select and sweep over roads and buildings", || {
-                    checkbox_value(
-                        &mut settings.bulldozer_drag,
-                        on_secondary_container(),
-                        "Drag to bulldoze",
-                    );
-                });
-            });
-            if before != settings.bulldozer_drag {
-                settings.save();
+            let before = *settings;
+            bulldozer_options(&mut settings);
+            if before.bulldozer_drag != settings.bulldozer_drag {
                 uiw.write::<BulldozerState>().reset_gesture();
+            }
+            if before != *settings {
+                settings.save();
             }
             drop(settings);
             crate::gui::bulldozer::demolition_controls(uiw);
@@ -473,7 +490,10 @@ fn construction_actions(uiworld: &UiWorld) {
                 .0
                 .get(&action)
                 .filter(|binding| !binding.0.is_empty())
-                .map_or_else(|| label.to_owned(), |binding| format!("{label} ({binding})"));
+                .map_or_else(
+                    || label.to_owned(),
+                    |binding| format!("{label} ({binding})"),
+                );
             if construction_button(label, tip, false) {
                 crate::gui::queue_construction_step(uiworld, redo);
             }
@@ -726,7 +746,11 @@ mod toolbar1_tests {
         }
     }
 
-    fn layout(uiw: &UiWorld, sim: &Simulation, viewport: Vec2) -> (Vec<Rect>, Vec<Rect>, Vec<Rect>) {
+    fn layout(
+        uiw: &UiWorld,
+        sim: &Simulation,
+        viewport: Vec2,
+    ) -> (Vec<Rect>, Vec<Rect>, Vec<Rect>) {
         let mut ui = Yakui::new();
         let fonts = ui.dom().get_global_or_init(Fonts::default);
         fonts.add(
@@ -859,5 +883,58 @@ mod toolbar1_tests {
             .0
             .clear();
         assert_eq!(category_tooltip(&uiw, ToolCategory::Roads), "Roads");
+    }
+
+    #[test]
+    fn ux1516_bulldozer_panel_toggle_round_trips_the_confirmation_setting() {
+        use common::saveload::{Encoder, JSONPretty, JSON};
+        use yakui::event::Event;
+        use yakui::input::MouseButton;
+        use yakui::widgets::CheckboxWidget;
+
+        let mut settings = Settings::default();
+        assert!(settings.confirm_before_bulldozing);
+        let mut ui = Yakui::new();
+        let viewport = Vec2::new(1280.0, 720.0);
+        ui.set_surface_size(viewport);
+        ui.set_unscaled_viewport(Rect::from_pos_size(Vec2::ZERO, viewport));
+        let frame = |ui: &mut Yakui, settings: &mut Settings| {
+            ui.start();
+            bulldozer_options(settings);
+            ui.finish();
+            let mut boxes = Vec::new();
+            widget_rects::<CheckboxWidget>(ui, ui.dom().root(), &mut boxes);
+            boxes
+        };
+        let click = |ui: &mut Yakui, settings: &mut Settings, at: Vec2| {
+            ui.handle_event(Event::CursorMoved(Some(at)));
+            frame(ui, settings);
+            for down in [true, false] {
+                ui.handle_event(Event::MouseButtonChanged {
+                    button: MouseButton::One,
+                    down,
+                });
+                frame(ui, settings);
+            }
+            frame(ui, settings);
+        };
+
+        let boxes = frame(&mut ui, &mut settings);
+        assert_eq!(boxes.len(), 2, "drag and confirm checkboxes");
+        let confirm = boxes[1].pos() + boxes[1].size() * 0.5;
+        click(&mut ui, &mut settings, confirm);
+        assert!(!settings.confirm_before_bulldozing);
+        assert!(!settings.bulldozer_drag, "the other switch is untouched");
+        let saved = JSONPretty::encode(&settings).unwrap();
+        let loaded: Settings = JSON::decode(&saved).unwrap();
+        assert!(!loaded.confirm_before_bulldozing);
+
+        // The Settings window writes the same field, and the panel shows it.
+        settings.confirm_before_bulldozing = true;
+        frame(&mut ui, &mut settings);
+        click(&mut ui, &mut settings, confirm);
+        assert!(!settings.confirm_before_bulldozing);
+        click(&mut ui, &mut settings, confirm);
+        assert!(settings.confirm_before_bulldozing);
     }
 }
