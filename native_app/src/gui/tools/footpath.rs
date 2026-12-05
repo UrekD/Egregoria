@@ -154,9 +154,14 @@ fn nearest_legal_sidewalk(map: &Map, road: RoadID, pointer: Vec2) -> Option<Path
     } else {
         -1
     };
-    let reach = road.interface_from(if inward > 0 { road.src } else { road.dst })
-        + road.width.max(3.0)
-        + 2.0;
+    // Past the end margin a refusal has another cause (water, ground height), which must
+    // stay a refusal instead of snapping towards the middle of the road.
+    let margin =
+        road.interface_from(if inward > 0 { road.src } else { road.dst }) + road.width.max(3.0);
+    if station.min(road.length() - station) > margin {
+        return None;
+    }
+    let reach = margin + 2.0;
     let pick = |offset_cm: i64| {
         let at = u32::try_from(station_cm + inward * offset_cm).ok()?;
         map.pick_path_sidewalk(road.id, side, at)
@@ -459,5 +464,115 @@ mod ux1516_tests {
         assert!(map
             .pick_path_attachment(ProjectKind::Road(road), end + vec3(60.0, 0.0, 0.0))
             .is_some_and(|e| matches!(e, PathEndpoint::Sidewalk(_))));
+    }
+
+    /// Road `a` of `dead_end` plus a sidewalk-less road north of its junction, so the
+    /// junction attach is refused and only the sidewalk can take a footpath.
+    fn refused_junction(ctx: &ScenarioCtx) -> (simulation::map::IntersectionID, RoadID) {
+        let (joint, road) = dead_end(ctx);
+        let mut map = ctx.sim.write::<Map>();
+        let pos = map.intersections()[joint].pos;
+        let north = pos + vec3(0.0, 140.0, 0.0);
+        let pattern = LanePatternBuilder {
+            sidewalks: simulation::map::RoadSides::None,
+            ..LanePatternBuilder::default()
+        }
+        .build();
+        let north_z = map.environment().height(north.xy()).unwrap();
+        map.make_connection(
+            MapProject {
+                pos: north.xy().z(north_z),
+                kind: ProjectKind::Ground,
+            },
+            MapProject {
+                pos,
+                kind: ProjectKind::Intersection(joint),
+            },
+            None,
+            &pattern,
+        )
+        .unwrap();
+        assert!(map.pick_path_junction(joint).is_none());
+        (joint, road)
+    }
+
+    fn click_at(ctx: &ScenarioCtx, uiw: &UiWorld, at: Vec2) {
+        let z = ctx.sim.map().environment().height(at).unwrap();
+        {
+            let mut input = uiw.write::<InputMap>();
+            input.just_act.clear();
+            input.just_act.insert(InputAction::Select);
+            input.screen = geom::vec2(640.0, 360.0);
+            input.unprojected = Some(at.z(z));
+        }
+        *uiw.write::<ErrorTooltip>() = ErrorTooltip::default();
+        update(&ctx.sim, uiw);
+        uiw.write::<FootpathTool>().preview.clear();
+    }
+
+    #[test]
+    fn ux1516_refused_junction_attaches_at_the_nearest_legal_station_through_update() {
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let ctx = ScenarioCtx::new(SimulationOptions {
+            terrain_size: 4,
+            ..SimulationOptions::LEGACY
+        });
+        let (joint, road) = refused_junction(&ctx);
+        let mut uiw = UiWorld::with_defaults();
+        uiw.insert(crate::rendering::OrbitCamera::from_camera(
+            geom::Camera::new(Vec3::ZERO, 1280.0, 720.0),
+        ));
+        *uiw.write::<Tool>() = Tool::Footpath;
+        let (end, legal_minimum) = {
+            let map = ctx.sim.map();
+            let r = &map.roads()[road];
+            (
+                map.intersections()[joint].pos,
+                r.interface_from(joint) + r.width.max(3.0),
+            )
+        };
+
+        // Beside the carriageway, past the junction ring but inside the refused margin.
+        let width = ctx.sim.map().roads()[road].width;
+        let inside = end.xy() + vec2(legal_minimum - 12.0, width * 0.5);
+        click_at(&ctx, &uiw, inside);
+        let pick = uiw.read::<FootpathTool>().start;
+        let pick = pick.expect("a refused junction must not block the whole end zone");
+        let PathEndpoint::Sidewalk(_) = pick.endpoint else {
+            panic!("expected a sidewalk attachment")
+        };
+        let at = ctx.sim.map().path_endpoint_position(pick.endpoint).unwrap();
+        let gap = at.xy().distance(end.xy());
+        assert!(
+            (gap - legal_minimum).abs() <= 0.11,
+            "attached {gap} m out, the legal minimum is {legal_minimum}"
+        );
+        assert!(uiw.read::<ErrorTooltip>().msg.is_none());
+    }
+
+    #[test]
+    fn ux1516_fallback_stays_within_the_end_margin() {
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let ctx = ScenarioCtx::new(SimulationOptions {
+            terrain_size: 4,
+            ..SimulationOptions::LEGACY
+        });
+        let (joint, road) = dead_end(&ctx);
+        let map = ctx.sim.map();
+        let end = map.intersections()[joint].pos;
+        let r = &map.roads()[road];
+        let margin = r.interface_from(joint) + r.width.max(3.0);
+        let side = r.width * 0.5;
+        // Beyond the margin (here: mid-road) a refusal is a refusal for another reason; the
+        // fallback must not snap towards the end.
+        for offset in [margin + 1.0, margin + 10.0, 70.0] {
+            assert!(
+                nearest_legal_sidewalk(&map, road, end.xy() + vec2(offset, side)).is_none(),
+                "{offset} m"
+            );
+        }
+        assert!(nearest_legal_sidewalk(&map, road, end.xy() + vec2(margin - 1.0, side)).is_some());
     }
 }
