@@ -259,7 +259,7 @@ impl SnapshotSchema {
                 version.split_once('+'),
                 Some((release, "commands.7")) if pre_passenger_release(release)
             ),
-            Self::PrePatch => version == "0.15.0+commands.9",
+            Self::PrePatch => matches!(version, "0.15.0+commands.9" | "0.15.0+commands.8"),
             Self::P9Wave1 => version == "0.13.0+commands.3",
             Self::PathPark => version == match snapshot_version {
                 PRE_PROPERTY_PARKING_VERSION => "0.12.0+commands.3",

@@ -1084,10 +1084,21 @@ fn hotfix_release_rejects_old_replays_and_loads_their_snapshots() {
 #[cfg(test)]
 #[test]
 fn v0_15_0_snapshots_load_and_their_replays_are_discarded() {
+    v0_15_0_snapshot_discards_its_recording("0.15.0+commands.9");
+}
+
+#[cfg(test)]
+#[test]
+fn v0_15_0_dev_build_snapshots_with_pre_roof_replays_still_load() {
+    v0_15_0_snapshot_discards_its_recording(PRE_ROOF_REPLAY_VERSION);
+}
+
+#[cfg(test)]
+fn v0_15_0_snapshot_discards_its_recording(replay_version: &str) {
     let sim = crate::tests::TestCtx::new().g;
     let registry = prototypes::prototypes().fingerprint();
     let mut prior = Replay {
-        version: "0.15.0+commands.9".to_owned(),
+        version: replay_version.to_owned(),
         enabled: true,
         registry: Some(registry),
         ..Replay::default()

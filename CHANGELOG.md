@@ -5,7 +5,7 @@
 Changes since v0.15.0.
 
 ### Changed
-- Zoning: a right click unzones, and the zoning panel says so.
+- Zoning: right-dragging unzones (Ctrl+right-drag rotates), and the zoning panel says so.
 - The transit lines window has a fixed size, can be resized and stays on screen, so it no longer flickers.
 - The junction rules popup names approaches and turns in player terms and highlights the approach being edited; the camera frames it.
 - The bulldozer confirmation can be switched in the tool panel.
