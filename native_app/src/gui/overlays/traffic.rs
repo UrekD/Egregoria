@@ -473,8 +473,9 @@ impl TrafficOverlay {
             pass.live = None;
             pass.unknown.clear();
         };
+        // The legend counts what is measured so far, not only after a whole pass.
+        self.refresh_status();
         if finished {
-            self.refresh_status();
             if std::mem::take(&mut self.queues_changed) {
                 self.paint_queues(draw);
             }

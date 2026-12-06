@@ -474,9 +474,12 @@ pub(crate) fn inspect_road(uiw: &UiWorld, sim: &Simulation, road: RoadID) -> boo
         VertScrollSize::Fixed(465.0).show(|| {
             mincolumn(12.0, || {
                 details.render();
+                if let Some(readout) = &readout {
+                    readout.render_summary();
+                }
                 crate::gui::traffic_repair::render_road(uiw, sim, &map, segment);
                 if let Some(readout) = &readout {
-                    readout.render(uiw, sim);
+                    readout.render_vehicles(uiw, sim);
                 }
                 if history {
                     let (entries, duration) = sim.read::<RoadThroughput>().current_window(road);
@@ -675,7 +678,7 @@ pub(crate) fn direction_lines(
             .stopped_percent()
             .map_or(String::new(), |stopped| format!(" · {stopped:.0}% stopped"));
         lines.push(format!(
-            "{name}: {} lane entries ({entries:.1}/min) · {speed}{stopped}",
+            "{name}: {} entries ({entries:.1}/min) · {speed}{stopped}",
             summary.entries
         ));
     }
@@ -709,7 +712,8 @@ fn lane_heading(
 }
 
 impl Readout {
-    fn render(&self, uiw: &UiWorld, sim: &Simulation) {
+    /// Who is here and what recently passed: the first thing the window answers.
+    fn render_summary(&self) {
         mincolumn(3.0, || {
             for (index, line) in self.users.iter().enumerate() {
                 let color = if index == 0 {
@@ -720,27 +724,6 @@ impl Readout {
                 textc(color, line.clone());
             }
         });
-        if !self.vehicles.is_empty() {
-            mincolumn(4.0, || {
-                textc(on_primary_container(), "Vehicles here");
-                for row in &self.vehicles {
-                    mincolumn(2.0, || {
-                        minrow(6.0, || {
-                            textc(
-                                on_secondary_container(),
-                                format!("{} · {}", row.label, row.detail),
-                            );
-                            if button_secondary("Inspect").show().clicked {
-                                super::focus_entity(uiw, sim, row.entity);
-                            }
-                        });
-                        for line in &row.cargo {
-                            textc(on_secondary_container(), line.clone());
-                        }
-                    });
-                }
-            });
-        }
         mincolumn(3.0, || {
             for (index, line) in self.flow.iter().enumerate() {
                 let color = if index == 0 {
@@ -749,6 +732,32 @@ impl Readout {
                     on_secondary_container()
                 };
                 textc(color, line.clone());
+            }
+        });
+    }
+
+    /// The listed vehicles with their links and cargo.
+    fn render_vehicles(&self, uiw: &UiWorld, sim: &Simulation) {
+        if self.vehicles.is_empty() {
+            return;
+        }
+        mincolumn(4.0, || {
+            textc(on_primary_container(), "Vehicles here");
+            for row in &self.vehicles {
+                mincolumn(2.0, || {
+                    minrow(6.0, || {
+                        textc(
+                            on_secondary_container(),
+                            format!("{} · {}", row.label, row.detail),
+                        );
+                        if button_secondary("Inspect").show().clicked {
+                            super::focus_entity(uiw, sim, row.entity);
+                        }
+                    });
+                    for line in &row.cargo {
+                        textc(on_secondary_container(), line.clone());
+                    }
+                });
             }
         });
     }
