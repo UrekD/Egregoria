@@ -131,33 +131,43 @@ impl NetworkLoad {
             let Some(building) = map.get(id) else {
                 continue;
             };
-            let connected = connected_site_network(map, building).is_some();
             let load = effective_load(
                 building,
                 residences.by_building.get(&id),
                 active_business(building, infos, world),
             );
-            if connected || building.development().is_none() {
-                total.power_demand_watts += load.power_demand_watts();
-                total.power_supply_watts += i128::from(load.power_production.watts());
-            }
-            if connected {
-                total.pipes.water_demand += load.water_demand();
-                total.pipes.sewage_demand += load.sewage_demand();
-                if (load.water_production > 0.0 || load.sewage_capacity > 0.0)
-                    && water_sites.as_ref().is_none_or(|sites| {
-                        sites.provider_site(id).is_some_and(|site| site.is_ok())
-                    })
-                {
-                    total.pipes.water_production += load.water_production;
-                    total.pipes.sewage_capacity += load.sewage_capacity;
-                }
-            }
+            total.add_rated_site(map, building, load, || {
+                water_sites
+                    .as_ref()
+                    .is_none_or(|sites| sites.provider_site(id).is_some_and(|site| site.is_ok()))
+            });
         }
         Some(total)
     }
 
-    fn cap_pipe_supply(&mut self, sampled: UtilityTotals) {
+    pub(crate) fn add_rated_site(
+        &mut self,
+        map: &Map,
+        building: &Building,
+        load: SiteLoad,
+        valid_provider: impl FnOnce() -> bool,
+    ) {
+        let connected = connected_site_network(map, building).is_some();
+        if connected || building.development().is_none() {
+            self.power_demand_watts += load.power_demand_watts();
+            self.power_supply_watts += i128::from(load.power_production.watts());
+        }
+        if connected {
+            self.pipes.water_demand += load.water_demand();
+            self.pipes.sewage_demand += load.sewage_demand();
+            if (load.water_production > 0.0 || load.sewage_capacity > 0.0) && valid_provider() {
+                self.pipes.water_production += load.water_production;
+                self.pipes.sewage_capacity += load.sewage_capacity;
+            }
+        }
+    }
+
+    pub(crate) fn cap_pipe_supply(&mut self, sampled: UtilityTotals) {
         self.pipes.water_production = self.pipes.water_production.min(sampled.water_production);
         self.pipes.sewage_capacity = self.pipes.sewage_capacity.min(sampled.sewage_capacity);
         if self.blackout() {
@@ -180,7 +190,11 @@ impl NetworkLoad {
         self.power_supply_watts > 0 && !self.blackout()
     }
 
-    fn reserve(&mut self, current: SiteLoad, projected: SiteLoad) -> Result<(), UtilityAdmission> {
+    pub(crate) fn reserve(
+        &mut self,
+        current: SiteLoad,
+        projected: SiteLoad,
+    ) -> Result<(), UtilityAdmission> {
         let mut next = *self;
         let power = projected.power_demand_watts();
         let water = projected.water_demand();
@@ -221,6 +235,7 @@ pub struct SiteUtilityReader<'a> {
     world: &'a World,
     networks: NetworkReadouts,
     display_revision: Option<(u64, u64, u64, u64)>,
+    regional_display: Option<&'a Simulation>,
 }
 
 impl<'a> SiteUtilityReader<'a> {
@@ -234,12 +249,17 @@ impl<'a> SiteUtilityReader<'a> {
             world: sim.world(),
             networks: BTreeMap::new(),
             display_revision: None,
+            regional_display: None,
         }
     }
 
     /// Reuse validated network results while rendering the same world state.
     pub fn for_display(sim: &'a Simulation) -> Self {
         let mut reader = Self::new(sim);
+        if sim.regional_mode_enabled(crate::info_views::fields::RegionalMode::Utilities) {
+            reader.regional_display = Some(sim);
+            return reader;
+        }
         reader.display_revision = Some((
             sim.get_tick(),
             sim.read::<crate::world_command::CommandOutcomes>().sequence,
@@ -261,6 +281,9 @@ impl<'a> SiteUtilityReader<'a> {
         &mut self,
         network: ElectricityNetworkID,
     ) -> Option<(NetworkLoad, bool)> {
+        if let Some(sim) = self.regional_display {
+            return sim.regional_network_load(&self.map, network);
+        }
         if let Some(&result) = self.networks.get(&network) {
             return result;
         }
@@ -283,6 +306,9 @@ impl<'a> SiteUtilityReader<'a> {
     }
 
     pub(crate) fn network_pipes(&mut self, network: ElectricityNetworkID) -> Option<UtilityTotals> {
+        if let Some(sim) = self.regional_display {
+            return sim.regional_pipes(&self.map, network);
+        }
         self.network_load(network)
             .and_then(|(load, sampled)| sampled.then_some(load.pipes))
     }
@@ -291,6 +317,9 @@ impl<'a> SiteUtilityReader<'a> {
         &mut self,
         network: Option<ElectricityNetworkID>,
     ) -> UtilityNetworkReadout {
+        if let Some(sim) = self.regional_display {
+            return sim.regional_network_readout(network);
+        }
         let pipes = network.and_then(|id| self.network_pipes(id));
         crate::map_dynamic::utilities::network_readout(
             &self.map,
@@ -298,6 +327,7 @@ impl<'a> SiteUtilityReader<'a> {
             &self.flow,
             network,
             |_| pipes,
+            false,
         )
     }
 
@@ -354,7 +384,7 @@ impl UtilityFlow {
     }
 }
 
-fn pipe_status(
+pub(crate) fn pipe_status(
     network: Option<ElectricityNetworkID>,
     read: impl FnOnce(ElectricityNetworkID) -> Option<UtilityTotals>,
 ) -> BuildingUtilityStatus {

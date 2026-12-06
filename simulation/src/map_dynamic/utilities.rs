@@ -33,6 +33,8 @@ pub struct UtilityFlow {
     #[serde(skip)]
     publication: u64,
     #[serde(skip)]
+    regional_sample_revision: u64,
+    #[serde(skip)]
     pub(super) display_readouts: Mutex<super::electricity::DisplayUtilityReadouts>,
 }
 
@@ -84,6 +86,10 @@ pub struct UtilityNetworkReadout {
 
 /// A missing road has no readout. A live road outside the utility graph is disconnected.
 pub fn utility_network_at_road(sim: &Simulation, road: RoadID) -> Option<UtilityNetworkReadout> {
+    use crate::info_views::fields::{RegionalMode, UtilityTarget};
+    if sim.regional_mode_enabled(RegionalMode::Utilities) {
+        return sim.utility_display_at(UtilityTarget::Road(road));
+    }
     let map = sim.map();
     map.get(road)?;
     Some(SiteUtilityReader::new(sim).network_readout(map.electricity.net_id(road)))
@@ -96,15 +102,23 @@ pub fn utility_network_readout(
     flow: &UtilityFlow,
     network: Option<ElectricityNetworkID>,
 ) -> UtilityNetworkReadout {
-    network_readout(map, power, flow, network, |id| flow.current_totals(map, id))
+    network_readout(
+        map,
+        power,
+        flow,
+        network,
+        |id| flow.current_totals(map, id),
+        false,
+    )
 }
 
-pub(in crate::map_dynamic) fn network_readout(
+pub(crate) fn network_readout(
     map: &Map,
     power: &ElectricityFlow,
     flow: &UtilityFlow,
     network: Option<ElectricityNetworkID>,
     pipes: impl FnOnce(ElectricityNetworkID) -> Option<UtilityTotals>,
+    regional: bool,
 ) -> UtilityNetworkReadout {
     use UtilityNetworkState::{Disconnected, Idle, Ok, Shortage, Updating};
 
@@ -143,7 +157,7 @@ pub(in crate::map_dynamic) fn network_readout(
             Shortage
         }
     };
-    let utility_totals = if water_pending {
+    let utility_totals = if water_pending && !regional {
         flow.current_totals(map, id)
     } else {
         pipes(id)
@@ -184,6 +198,22 @@ impl UtilityFlow {
 
     pub fn topology_revision(map: &Map) -> u64 {
         map.electricity.generation()
+    }
+
+    pub(crate) fn regional_sample_revision(&self) -> u64 {
+        self.regional_sample_revision
+    }
+
+    /// Regional reads require a published sample for the current graph and
+    /// water revision. A stale member set is never compared in a UI read.
+    pub(crate) fn regional_sample(
+        &self,
+        map: &Map,
+        id: ElectricityNetworkID,
+    ) -> Option<UtilityTotals> {
+        (self.sampled_generation == Some(map.electricity.generation()) && !self.water_pending(map))
+            .then(|| self.by_network.get(&id).copied())
+            .flatten()
     }
 
     pub(super) fn sampled_pipes(&self, map: &Map, id: ElectricityNetworkID) -> Option<UtilityTotals> {
@@ -484,6 +514,7 @@ pub fn utility_flow_update(sim: &mut Simulation) {
     let mut flow = sim.write::<UtilityFlow>();
     flow.sampled_water_revision = map.environment().water_revision();
     flow.publication += 1;
+    flow.regional_sample_revision = flow.regional_sample_revision.wrapping_add(1);
     let generation = map.electricity.generation();
     let topology_changed = flow.sampled_generation != Some(generation);
     if topology_changed {

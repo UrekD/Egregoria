@@ -205,6 +205,10 @@ impl Environment {
             .map(|((x, y), c)| (TerrainChunkID::new_i16(x as i16, y as i16), c))
     }
 
+    pub fn terrain_revision(&self) -> u64 {
+        self.base_revision
+    }
+
     pub fn covered_chunks(&self, bounds: AABB) -> impl Iterator<Item = TerrainChunkID> {
         self.heightmap
             .covered_chunks(bounds)

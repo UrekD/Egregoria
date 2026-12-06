@@ -2801,6 +2801,18 @@ impl Map {
         zone: Option<Zone>,
         connected_road: Option<RoadID>,
     ) -> Result<PreparedSpecialBuilding, crate::world_command::Rejection> {
+        self.prepare_special_building_with_siting(obb, kind, gen, zone, connected_road, None)
+    }
+
+    pub(crate) fn prepare_special_building_with_siting(
+        &self,
+        obb: OBB,
+        kind: BuildingKind,
+        gen: BuildingGen,
+        zone: Option<Zone>,
+        connected_road: Option<RoadID>,
+        siting: Option<super::WaterSitingProof>,
+    ) -> Result<PreparedSpecialBuilding, crate::world_command::Rejection> {
         use crate::world_command::Rejection;
         let zone = zone
             .map(|zone| zone.normalized().ok_or(Rejection::InvalidZone))
@@ -2812,8 +2824,17 @@ impl Map {
         if !Building::dry_footprint(&self.environment, &obb, zone.as_ref()) {
             return Err(Rejection::WetFootprint);
         }
-        super::validate_water_service_placement(self, kind, obb, connected_road)
-            .map_err(Rejection::WaterServiceSite)?;
+        if let Some(siting) = siting {
+            let result = siting
+                .for_placement(self, kind, obb, connected_road)
+                .ok_or(Rejection::WaterWorkLimit)?;
+            if self.environment.strict_water_siting() {
+                result.map_err(Rejection::WaterServiceSite)?;
+            }
+        } else {
+            super::validate_water_service_placement(self, kind, obb, connected_road)
+                .map_err(Rejection::WaterServiceSite)?;
+        }
         if let Some(road) = connected_road {
             let road = self.roads.get(road).ok_or(Rejection::MissingReference)?;
             if road.is_walking_path() {

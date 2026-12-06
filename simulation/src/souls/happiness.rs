@@ -25,6 +25,8 @@ pub(crate) const UPDATE_OFFSET: u64 = 3;
 #[derive(Default, Serialize, Deserialize)]
 pub struct Happiness {
     pub by_building: BTreeMap<BuildingID, u8>,
+    #[serde(skip)]
+    pub(crate) regional_revision: u64,
 }
 
 impl Happiness {
@@ -115,5 +117,7 @@ pub fn happiness_update(sim: &mut Simulation) {
             + commute_score / employed.max(1) as f32 * HAPPINESS_COMMUTE;
         scores.insert(id, score.round().clamp(0.0, 100.0) as u8);
     }
-    sim.write::<Happiness>().by_building = scores;
+    let mut happiness = sim.write::<Happiness>();
+    happiness.by_building = scores;
+    happiness.regional_revision = happiness.regional_revision.wrapping_add(1);
 }

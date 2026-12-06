@@ -733,32 +733,44 @@ impl NotificationSampler {
     fn sample_networks(&mut self, sim: &Simulation, now: SampleTime) {
         use NotificationKind::*;
 
-        let map = sim.map();
-        let page = self.network_page.as_mut().unwrap();
-        if page.key != NetworkPage::key(sim, &map) {
-            *page = NetworkPage::new(sim, &map);
-        }
-        if !page.resume(
-            sim,
-            &map,
-            &mut crate::gui::overlays::cache::reference_frame_meter(),
-        ) {
-            for kind in [Blackout, NoWater, NoSewage] {
-                if let Some(active) = self.active.get_mut(&AlertKey {
-                    kind,
-                    source: AlertSource::CityWide,
-                }) {
-                    active.last_seen = now.elapsed;
-                }
+        let [blackout, water, sewage] = if let Some(summary) = sim.utility_alert_summary() {
+            // Stamped rows from the utility producer; a restarted fallback pass
+            // reads against the current graph.
+            self.network_page = None;
+            [summary.power, summary.water, summary.sewage].map(|alert| NetworkAlert {
+                first: alert.first,
+                count: alert.count as usize,
+                awaiting_refresh: alert.pending,
+            })
+        } else {
+            let map = sim.map();
+            let page = self.network_page.as_mut().unwrap();
+            if page.key != NetworkPage::key(sim, &map) {
+                *page = NetworkPage::new(sim, &map);
             }
-            return;
-        }
-        let NetworkPage {
-            blackout,
-            water,
-            sewage,
-            ..
-        } = self.network_page.take().unwrap();
+            if !page.resume(
+                sim,
+                &map,
+                &mut crate::gui::overlays::cache::reference_frame_meter(),
+            ) {
+                for kind in [Blackout, NoWater, NoSewage] {
+                    if let Some(active) = self.active.get_mut(&AlertKey {
+                        kind,
+                        source: AlertSource::CityWide,
+                    }) {
+                        active.last_seen = now.elapsed;
+                    }
+                }
+                return;
+            }
+            let NetworkPage {
+                blackout,
+                water,
+                sewage,
+                ..
+            } = self.network_page.take().unwrap();
+            [blackout, water, sewage]
+        };
         for (kind, alert, issue) in [
             (Blackout, blackout, "power"),
             (NoWater, water, "water"),

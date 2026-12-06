@@ -166,9 +166,22 @@ pub fn snap_special_building<T>(
     size: Size2D,
     mut validate: impl FnMut(&SpecialBuildArgs) -> Result<T, Rejection>,
 ) -> Result<(SpecialBuildArgs, T), PlacementFailure> {
+    match snap_special_building_preview(map, cursor, size, |args| Poll::Ready(validate(args))) {
+        Poll::Ready(result) => result,
+        Poll::Pending => unreachable!("ordinary placement validates each candidate synchronously"),
+    }
+}
+
+/// A pending nearer candidate retains priority over its fallback candidates.
+pub fn snap_special_building_preview<T>(
+    map: &Map,
+    cursor: Vec3,
+    size: Size2D,
+    mut validate: impl FnMut(&SpecialBuildArgs) -> Poll<Result<T, Rejection>>,
+) -> Poll<Result<(SpecialBuildArgs, T), PlacementFailure>> {
     let reach = size.diag() * 0.5;
     if !cursor.is_finite() || !reach.is_finite() || size.w <= 0.0 || size.h <= 0.0 {
-        return Err(PlacementError::InvalidTerrain.into());
+        return Poll::Ready(Err(PlacementError::InvalidTerrain.into()));
     }
 
     let cursor = cursor.xy();
@@ -189,7 +202,7 @@ pub fn snap_special_building<T>(
     candidates.sort_unstable_by_key(|&(distance, id, _)| (distance, id));
 
     let Some(&(OrderedFloat(nearest_distance), nearest_id, _)) = candidates.first() else {
-        return Err(PlacementError::NoRoad.into());
+        return Poll::Ready(Err(PlacementError::NoRoad.into()));
     };
     let fallback_limit = (nearest_distance * FALLBACK_DISTANCE_RATIO)
         .min(nearest_distance + FALLBACK_EXTRA_DISTANCE_M);
@@ -199,25 +212,31 @@ pub fn snap_special_building<T>(
         if distance > fallback_limit {
             break;
         }
-        let placement = snap_to_road(map, cursor, size, road).and_then(|mut args| {
-            args.using_fallback = id != nearest_id;
-            match validate(&args) {
-                Ok(payload) => Ok((args, payload)),
-                Err(reason) => Err(PlacementPose {
-                    obb: args.obb,
-                    height: Some(args.height),
+        let placement = match snap_to_road(map, cursor, size, road) {
+            Ok(mut args) => {
+                args.using_fallback = id != nearest_id;
+                match validate(&args) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(payload)) => Ok((args, payload)),
+                    Poll::Ready(Err(reason)) => Err(PlacementPose {
+                        obb: args.obb,
+                        height: Some(args.height),
+                    }
+                    .failure(PlacementError::CommandRejected(reason))),
                 }
-                .failure(PlacementError::CommandRejected(reason))),
             }
-        });
+            Err(error) => Err(error),
+        };
         match placement {
-            Ok(placement) => return Ok(placement),
+            Ok(placement) => return Poll::Ready(Ok(placement)),
             Err(error) => {
                 nearest_error.get_or_insert(error);
             }
         }
     }
-    Err(nearest_error.unwrap_or_else(|| PlacementError::NoRoad.into()))
+    Poll::Ready(Err(
+        nearest_error.unwrap_or_else(|| PlacementError::NoRoad.into())
+    ))
 }
 
 fn snap_to_road(

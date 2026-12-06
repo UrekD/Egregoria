@@ -19,13 +19,13 @@ use simulation::souls::happiness::Happiness;
 use simulation::Simulation;
 
 use super::cache::GEOMETRY_EDITS;
-use super::{current_overlay, legend, placement_overlay, OverlayMode};
+use super::{current_overlay, fields, legend, placement_overlay, OverlayMode};
 use crate::gui::{PlacementPreview, Tool};
 use crate::rendering::MapRenderer;
 use crate::uiworld::UiWorld;
 
-const PITCH: f32 = EnvGrid::CELL_SIZE;
-const SCORE_RADIUS: f32 = 128.0;
+pub(super) const PITCH: f32 = EnvGrid::CELL_SIZE;
+pub(super) const SCORE_RADIUS: f32 = 128.0;
 
 #[derive(Default)]
 struct GroundCache {
@@ -42,6 +42,18 @@ struct GroundCache {
     revision: u64,
     empty: bool,
     placement_network: Option<UtilityNetworkReadout>,
+    regional: Option<fields::RegionalRaster>,
+    regional_key: Option<fields::RasterKey>,
+    regional_image: Option<(FieldKey, Arc<Atlas>, u64)>,
+    regional_loading: bool,
+}
+
+#[derive(PartialEq)]
+struct FieldKey {
+    topology: u64,
+    data: u64,
+    focus: Option<simulation::map::ElectricityNetworkID>,
+    regional: fields::RasterKey,
 }
 
 thread_local! {
@@ -56,6 +68,9 @@ pub(super) fn reset_world_cache() {
 pub(crate) fn invalidate_ground_epoch() -> bool {
     CACHE.with_borrow_mut(|cache| {
         cache.scalar_uploaded = None;
+        cache.regional = None;
+        cache.regional_key = None;
+        cache.regional_image = None;
         cache.mode.scale().is_some()
     })
 }
@@ -67,6 +82,15 @@ pub(super) fn world_cache_is_clear() -> bool {
 
 pub(super) fn is_empty(mode: OverlayMode) -> bool {
     CACHE.with_borrow(|cache| cache.mode == mode && cache.empty)
+}
+
+pub(super) fn regional_loading(mode: OverlayMode) -> bool {
+    CACHE.with_borrow(|cache| cache.mode == mode && cache.regional_loading)
+}
+
+/// Whether `mode` is drawn from the regional replacements rather than the legacy fields.
+pub(super) fn regional_active(mode: OverlayMode) -> bool {
+    CACHE.with_borrow(|cache| cache.mode == mode && cache.regional_key.is_some())
 }
 
 pub(super) fn placement_network() -> Option<UtilityNetworkReadout> {
@@ -174,8 +198,20 @@ pub(crate) fn prepare_ground(
             prep.retired = cache.scalar_job.take();
         }
         cache.mode = mode;
-        if scalar_mode(mode) {
-            cache.prepare_scalar(sim, &map, visible, meter, &mut prep);
+        if let Some(source) = fields::ground_revision(sim, mode) {
+            let focus = cache
+                .placement_network
+                .as_ref()
+                .and_then(|network| network.network);
+            cache.prepare_regional(sim, &map, visible, source, focus, meter, &mut prep);
+        } else {
+            cache.regional_loading = false;
+            cache.regional = None;
+            cache.regional_key = None;
+            cache.regional_image = None;
+            if scalar_mode(mode) {
+                cache.prepare_scalar(sim, &map, visible, meter, &mut prep);
+            }
         }
     });
     prep
@@ -288,6 +324,73 @@ impl OverlayMode {
 }
 
 impl GroundCache {
+    /// The regional replacement for the legacy fields: one paged raster per
+    /// visible region and source revision, shown until its successor is whole.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_regional(
+        &mut self,
+        sim: &Simulation,
+        map: &Map,
+        visible: Option<geom::AABB>,
+        source: simulation::info_views::fields::RegionalRevision,
+        focus: Option<simulation::map::ElectricityNetworkID>,
+        meter: &mut WorkMeter,
+        prep: &mut GroundPrep,
+    ) {
+        let Some(bounds) = visible.filter(|visible| visible.area() > 0.0) else {
+            prep.clear = true;
+            self.scalar_uploaded = None;
+            self.regional = None;
+            self.regional_image = None;
+            return;
+        };
+        let region = fields::RasterKey::new(self.mode, source, bounds, map, focus);
+        let key = FieldKey {
+            topology: source.graph,
+            data: source.data,
+            focus,
+            regional: region,
+        };
+        if self.regional_key != Some(region) {
+            prep.clear = true;
+            self.scalar_uploaded = None;
+            self.regional = None;
+            self.regional_key = Some(region);
+            self.regional_image = None;
+        }
+        if self
+            .regional_image
+            .as_ref()
+            .is_none_or(|(shown, _, _)| *shown != key)
+        {
+            self.regional_loading = true;
+            if self.regional.is_none() {
+                self.regional = fields::RegionalRaster::start(region, meter);
+            }
+            if self
+                .regional
+                .as_mut()
+                .is_some_and(|job| job.advance(sim, map, meter))
+            {
+                let (atlas, pending) = self.regional.take().unwrap().finish();
+                self.regional_loading = pending;
+                self.revision = self.revision.wrapping_add(1);
+                self.empty = atlas.rgba.chunks_exact(4).all(|pixel| pixel[3] == 0);
+                self.regional_image = Some((key, Arc::new(atlas), self.revision));
+            }
+        }
+        if let Some((_, atlas, revision)) = &self.regional_image {
+            if atlas.len() == 0 {
+                prep.clear = true;
+            } else if self.scalar_uploaded != Some(*revision)
+                && meter.spend(WorkKind::Upload, 1)
+                && meter.spend(WorkKind::CopiedByte, atlas.rgba.len() as u32)
+            {
+                prep.scalar = Some((atlas.clone(), *revision, self.scalar_uploaded.is_none()));
+            }
+        }
+    }
+
     fn prepare_scalar(
         &mut self,
         sim: &Simulation,
@@ -755,24 +858,24 @@ pub(super) fn preview_disc(preview: &PlacementPreview) -> Option<GroundOverlayDi
     })
 }
 
-struct Atlas {
-    layout: AtlasLayout,
-    rgba: Vec<u8>,
+pub(super) struct Atlas {
+    pub(super) layout: AtlasLayout,
+    pub(super) rgba: Vec<u8>,
 }
 
-struct AtlasLayout {
-    origin: Vec2,
-    extent: Vec2,
-    pitch: f32,
-    size: [u32; 2],
+pub(super) struct AtlasLayout {
+    pub(super) origin: Vec2,
+    pub(super) extent: Vec2,
+    pub(super) size: [u32; 2],
+    pub(super) pitch: f32,
 }
 
 impl AtlasLayout {
-    fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         self.size[0] as usize * self.size[1] as usize
     }
 
-    fn center(&self, x: i32, y: i32) -> Vec2 {
+    pub(super) fn center(&self, x: i32, y: i32) -> Vec2 {
         self.origin + vec2(x as f32 + 0.5, y as f32 + 0.5) * self.pitch
     }
 
@@ -872,11 +975,11 @@ impl Atlas {
     }
 }
 
-fn alpha_byte(alpha: f32) -> u8 {
+pub(super) fn alpha_byte(alpha: f32) -> u8 {
     (255.0 * alpha.clamp(0.0, 1.0)).round() as u8
 }
 
-fn encode(out: &mut [u8], [r, g, b, opacity]: [f32; 4], weight: f32) {
+pub(super) fn encode(out: &mut [u8], [r, g, b, opacity]: [f32; 4], weight: f32) {
     let alpha = (opacity * weight).clamp(0.0, 1.0);
     out.copy_from_slice(&[
         alpha_byte(r * alpha),

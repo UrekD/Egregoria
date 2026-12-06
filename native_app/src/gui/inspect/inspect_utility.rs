@@ -1,4 +1,5 @@
 use goryak::{mincolumn, on_secondary_container, textc, tooltip};
+use simulation::info_views::fields::{RegionalMode, UtilitySiting};
 use simulation::map::{water_provider_site, BuildingID, RoadID, WaterKind, WaterSite};
 use simulation::map_dynamic::{utility_network_at_road, UtilityFlow, UtilityNetworkState};
 
@@ -67,16 +68,24 @@ pub(crate) fn section(sim: &Simulation, building: BuildingID) {
         let road = building
             .connected_road
             .filter(|&road| map.get(road).is_some());
-        (road, water_provider_site(&map, building.id))
+        let site = if sim.regional_mode_enabled(RegionalMode::Utilities) {
+            sim.utility_siting_at(building.id)
+        } else {
+            water_provider_site(&map, building.id).map(UtilitySiting::Ready)
+        };
+        (road, site)
     };
     if let Some(site) = site {
         let line = match site {
-            Ok(WaterSite::Legacy { .. }) => "Site valid · legacy dry siting".to_owned(),
-            Ok(WaterSite::Shore {
+            UtilitySiting::Pending => "Utility siting updating".to_owned(),
+            UtilitySiting::Ready(Ok(WaterSite::Legacy { .. })) => {
+                "Site valid · legacy dry siting".to_owned()
+            }
+            UtilitySiting::Ready(Ok(WaterSite::Shore {
                 contact,
                 distance_m,
                 ..
-            }) => {
+            })) => {
                 let shore = match contact.kind {
                     WaterKind::River => "river bank",
                     WaterKind::Lake => "lake shore",
@@ -84,7 +93,7 @@ pub(crate) fn section(sim: &Simulation, building: BuildingID) {
                 };
                 format!("Site valid · {shore} {distance_m:.1} m away")
             }
-            Err(reason) => format!("Site invalid · {reason}"),
+            UtilitySiting::Ready(Err(reason)) => format!("Site invalid · {reason}"),
         };
         textc(on_secondary_container(), line);
     }

@@ -1,4 +1,5 @@
 pub(crate) mod cache;
+pub(crate) mod fields;
 mod freight;
 mod ground;
 pub(crate) mod land_tiles;
@@ -30,7 +31,7 @@ use simulation::map_dynamic::{
     Transit, UtilityFlow, UtilityNetworkReadout, UtilityNetworkState,
 };
 use simulation::souls::events::{fire_incident, ServiceIncidents};
-use simulation::souls::residence::Residences;
+use simulation::souls::residence::{self, Residences};
 use simulation::souls::service_dispatch::{service_station, FireFleet};
 use simulation::Simulation;
 use slotmapd::Key;
@@ -148,6 +149,7 @@ pub(crate) fn capture_info_view(
     render_map_generation: u64,
     meter: &mut WorkMeter,
 ) {
+    fields::configure(sim);
     let mode = current_overlay(*uiworld.read::<OverlayMode>(), uiworld);
     if !matches!(mode, OverlayMode::Traffic | OverlayMode::Freight) && !mode.is_stub() {
         clear_info_view();
@@ -229,6 +231,7 @@ pub(crate) fn reset_world_cache() {
     view::reset_world_cache();
     ground::reset_world_cache();
     water_bodies::reset();
+    fields::reset();
 }
 
 #[cfg(test)]
@@ -336,6 +339,10 @@ pub(crate) fn draw_frame(sim: &Simulation, uiworld: &UiWorld, meter: &mut WorkMe
         // A different view or world discards what was drawn. Edits and new
         // rows only queue a replacement: the old marks stay until it is whole.
         let reset = mode != cache.mode || cache.identity != identity || tick < cache.tick;
+        if mode != cache.mode {
+            fields::reset_markers();
+        }
+        let fields_view = fields::ground_revision(sim, mode).is_some();
         let facility_mode = matches!(
             mode,
             OverlayMode::Coverage(_)
@@ -366,6 +373,23 @@ pub(crate) fn draw_frame(sim: &Simulation, uiworld: &UiWorld, meter: &mut WorkMe
             ),
             OverlayMode::Traffic => traffic::draw(sim, &map, uiworld, &mut draw, rebuild),
             OverlayMode::WaterBodies => water_bodies::draw(&camera(), &mut draw, reset, meter),
+            _ if fields_view => {
+                if let Some(bounds) = view::bounds(&camera(), &map) {
+                    fields::draw_markers(sim, &map, mode, bounds, &mut draw, meter);
+                    if mode == OverlayMode::Coverage(ServiceKind::Fire) {
+                        cache.fire_summary = if sim.regional_mode_enabled(
+                            simulation::info_views::fields::RegionalMode::Fire,
+                        ) {
+                            fields::draw_fire(sim, uiworld, bounds, &mut draw, meter)
+                        } else {
+                            draw_fire_response(sim, uiworld, &map, bounds, &mut draw)
+                        };
+                    }
+                }
+                if let OverlayMode::Coverage(kind) = mode {
+                    draw_selected_service_ring(uiworld, &map, kind, &mut draw);
+                }
+            }
             _ if facility_mode => {
                 if let Some(visible) = view::bounds(&camera(), &map) {
                     let bounds = quantize_bounds(visible);
@@ -776,6 +800,49 @@ fn profiled_consumer(
         OverlayMode::Sewage => load.sewage_demand() > 0.0,
         _ => unreachable!(),
     }
+}
+
+fn utility_site(
+    sim: &Simulation,
+    map: &Map,
+    mode: OverlayMode,
+    building: &Building,
+) -> Option<(OBB, bool, Option<simulation::map::ElectricityNetworkID>)> {
+    let infos = sim.read::<BuildingInfos>();
+    let residences = sim.read::<Residences>();
+    let company = building.kind.as_goods_company().and_then(try_prototype);
+    let service = company.and_then(|proto| try_prototype(ServiceID::from(proto.id)));
+    let provider = match mode {
+        OverlayMode::Power => company
+            .and_then(|proto| proto.power_production)
+            .is_some_and(|supply| supply > Power::ZERO),
+        OverlayMode::Water => service.is_some_and(|p| p.service_kind == ServiceKind::WaterPump),
+        OverlayMode::Sewage => service.is_some_and(|p| p.service_kind == ServiceKind::SewageOutlet),
+        _ => unreachable!(),
+    };
+    let consumer = if building.development().is_some() {
+        profiled_consumer(sim, building, &infos, &residences, mode)
+    } else if mode == OverlayMode::Power {
+        matches!(
+            building.kind,
+            BuildingKind::House | BuildingKind::GoodsCompany(_)
+        )
+    } else {
+        match building.kind {
+            BuildingKind::House => residence::uses_water(sim, building.id),
+            _ => company
+                .and_then(|p| p.water_consumption)
+                .is_some_and(|rate| rate > 0.0),
+        }
+    };
+    if !provider && !consumer {
+        return None;
+    }
+    let network = map
+        .electricity
+        .net_id(building.id)
+        .filter(|_| !building.is_orphaned());
+    Some((marker_footprint(building), provider, network))
 }
 
 fn marker_footprint(building: &Building) -> OBB {
