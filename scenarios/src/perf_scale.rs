@@ -804,71 +804,129 @@ mod tests {
         );
     }
 
-    #[test]
-    #[ignore = "requires generated showcase_city and lesce_osm slots in EGR_L3_SLOT_ROOT"]
-    fn scale_l3_saved_slots_match_across_worker_counts() {
-        use simulation::transportation::RoadThroughput;
+    type Case = (usize, simulation::utils::scheduler::ParPolicy, Option<usize>);
 
+    /// Every worker count and both forced policies, each also with one
+    /// save/resume on another worker count.
+    fn full_matrix() -> Vec<Case> {
+        use simulation::utils::scheduler::ParPolicy;
+
+        const WORKERS: [usize; 6] = [1, 2, 3, 5, 8, 16];
+        let mut cases = Vec::new();
+        for (index, &workers) in WORKERS.iter().enumerate() {
+            let resume_on = WORKERS[(index + 1) % WORKERS.len()];
+            for policy in [ParPolicy::Always, ParPolicy::Never] {
+                for resume in [None, Some(resume_on)] {
+                    cases.push((workers, policy, resume));
+                }
+            }
+        }
+        cases
+    }
+
+    /// Each case against the serial run: world hashes at every checkpoint,
+    /// and the road throughput windows when the run is not reloaded (the
+    /// windows are not part of a save). `ticks` is a multiple of 200.
+    fn assert_matches_across_workers_and_policies(
+        name: &str,
+        ticks: u64,
+        cases: &[Case],
+        fresh: impl Fn() -> ScenarioCtx,
+    ) {
+        use simulation::transportation::RoadThroughput;
+        use simulation::utils::scheduler::ParPolicy;
+
+        let trace = |workers: usize, policy: ParPolicy, resume_on: Option<usize>| {
+            let mut ctx = fresh();
+            ctx.set_sim_workers(NonZeroUsize::new(workers).unwrap())
+                .unwrap();
+            ctx.set_sim_policy(policy);
+            let mut checkpoints = Vec::new();
+            for step in 1..=ticks / 100 {
+                ctx.run_ticks(100);
+                if let Some(resume_on) = resume_on.filter(|_| step == ticks / 200) {
+                    ctx.set_sim_workers(NonZeroUsize::new(resume_on).unwrap())
+                        .unwrap();
+                    ctx.reload().unwrap();
+                }
+                let roads: BTreeMap<_, _> = if resume_on.is_some() {
+                    BTreeMap::new()
+                } else {
+                    let throughput = ctx.sim.read::<RoadThroughput>();
+                    let map = ctx.sim.map();
+                    map.roads()
+                        .keys()
+                        .map(|road| (road, throughput.current_window(road)))
+                        .collect()
+                };
+                checkpoints.push((ctx.sim.get_tick(), ctx.sim.hashes(), roads));
+            }
+            (checkpoints, ctx.kernel_stats())
+        };
+        let (expected, serial) = trace(1, ParPolicy::Never, None);
+        assert!(serial.values().all(|stat| stat.parallel_runs == 0), "{name}");
+        let mut parallel_runs = 0;
+        for &(workers, policy, resume) in cases {
+            let (actual, kernels) = trace(workers, policy, resume);
+            assert_eq!(actual.len(), expected.len());
+            for (actual, expected) in actual.iter().zip(&expected) {
+                let label = format!(
+                    "{name}: {workers} workers, {policy:?}, resume on {resume:?}, tick {}",
+                    expected.0
+                );
+                assert_eq!(actual.0, expected.0, "{label}");
+                assert_eq!(actual.1, expected.1, "{label}");
+                if resume.is_none() {
+                    assert_eq!(actual.2, expected.2, "{label}");
+                }
+            }
+            if policy == ParPolicy::Always && workers > 1 {
+                parallel_runs += kernels.values().map(|k| k.parallel_runs).sum::<u64>();
+            }
+        }
+        assert!(parallel_runs > 0, "{name}: no kernel ever ran pooled");
+    }
+
+    #[test]
+    fn scale_s6_paris_hashes_ignore_workers_policy_and_resume() {
+        use simulation::utils::scheduler::ParPolicy::{Always, Never};
+
+        let cases = [
+            (2, Always, None),
+            (3, Always, None),
+            (5, Always, None),
+            (8, Always, None),
+            (16, Always, None),
+            (16, Never, None),
+            (3, Always, Some(8)),
+            (16, Always, Some(1)),
+            (2, Never, Some(5)),
+        ];
+        assert_matches_across_workers_and_policies("paris", 400, &cases, || {
+            let mut ctx = ScenarioCtx::new(perf::OPTIONS);
+            setup_paris(&mut ctx, 1_500).unwrap();
+            ctx
+        });
+    }
+
+    #[test]
+    #[ignore = "requires generated showcase_city, lesce_osm and lesce_town slots in EGR_L3_SLOT_ROOT; EGR_S6_TICKS sets the length (multiple of 200)"]
+    fn scale_mt_saved_worlds_match_across_worker_counts() {
         let root = std::path::absolute(
             std::env::var_os("EGR_L3_SLOT_ROOT")
                 .expect("set EGR_L3_SLOT_ROOT to the slot directory"),
         )
         .unwrap();
+        let ticks = std::env::var("EGR_S6_TICKS")
+            .ok()
+            .and_then(|ticks| ticks.parse().ok())
+            .unwrap_or(2_000);
         ScenarioCtx::initialize();
-
-        let trace = |slot: &SlotId, workers| {
-            let mut sim = Simulation::load_from_slot(&root, slot).unwrap();
-            let mut schedule = Simulation::schedule_with_workers(workers).unwrap();
-            for _ in 0..500 {
-                sim.tick(&mut schedule, &[]);
-            }
-            let mut checkpoints = Vec::new();
-            for _ in 0..30 {
-                for _ in 0..100 {
-                    sim.tick(&mut schedule, &[]);
-                }
-                let throughput = sim.read::<RoadThroughput>();
-                let road_entries: BTreeMap<_, _> = sim
-                    .map()
-                    .roads()
-                    .keys()
-                    .map(|road| (road, throughput.current_window(road)))
-                    .collect();
-                checkpoints.push((sim.get_tick(), sim.hashes(), road_entries));
-            }
-            let stats: BTreeMap<_, _> = schedule.kernel_stats().collect();
-            (checkpoints, stats)
-        };
-
-        for name in ["showcase_city", "lesce_osm"] {
+        for name in ["showcase_city", "lesce_osm", "lesce_town"] {
             let slot = SlotId::new(name).unwrap();
-            let (serial, stats) = trace(&slot, NonZeroUsize::MIN);
-            assert!(stats.values().all(|stat| stat.serial_runs == 3_500));
-            for workers in [2, 4, 8] {
-                let (parallel, stats) = trace(&slot, NonZeroUsize::new(workers).unwrap());
-                assert_eq!(parallel.len(), serial.len());
-                for ((tick, hashes, roads), (expected_tick, expected_hashes, expected_roads)) in
-                    parallel.iter().zip(&serial)
-                {
-                    assert_eq!(tick, expected_tick, "{name}, {workers} workers");
-                    assert_eq!(
-                        hashes, expected_hashes,
-                        "{name}, {workers} workers, tick {tick}"
-                    );
-                    assert_eq!(
-                        roads, expected_roads,
-                        "{name}, {workers} workers, tick {tick}"
-                    );
-                }
-                if name == "lesce_osm" {
-                    let vehicles = stats["vehicle_decision_system"];
-                    assert!(vehicles.parallel_runs > 0, "{workers} workers");
-                    assert!(vehicles.fallback_runs > 0, "{workers} workers");
-                }
-                eprintln!(
-                    "{name}, {workers} workers: 3,000 ticks, 30 matched checkpoints, {stats:?}"
-                );
-            }
+            assert_matches_across_workers_and_policies(name, ticks, &full_matrix(), || {
+                ScenarioCtx::from_sim(Simulation::load_from_slot(&root, &slot).unwrap())
+            });
         }
     }
 

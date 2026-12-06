@@ -1106,8 +1106,7 @@ pub(crate) fn vehicle_decision_kernel(
     resources: &mut Resources,
     kernel: KernelCtx<'_>,
 ) -> KernelRun {
-    const MIN_BATCH: usize = 768;
-    let KernelCtx::Pool(pool) = kernel else {
+    let KernelCtx::Pool(_) = kernel else {
         vehicle_decision_system(world, resources);
         return KernelRun::Serial;
     };
@@ -1131,8 +1130,7 @@ pub(crate) fn vehicle_decision_kernel(
     drop(admission);
     let roundabouts = RoundaboutAreas::new(map);
     world.vehicles.edit_vehicle_colliders_in_pool(
-        pool,
-        MIN_BATCH,
+        kernel,
         |id, it, trans, speed, vehicle, collider| {
             let area = roundabouts.at(it, trans.pos);
             vehicle_decision_traced::<false>(

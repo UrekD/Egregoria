@@ -1,6 +1,45 @@
 use crate::world::Entity;
 use crate::Simulation;
+use std::cell::Cell;
 use std::sync::Mutex;
+
+/// Who is enqueueing: `chunk` 0 is the owner outside any pooled pass, chunk
+/// `i + 1` is chunk `i` of a pooled pass, `seq` counts this thread's pushes.
+/// The owner's counter never resets, so its pushes keep enqueue order; a
+/// chunk's counter restarts at zero for every chunk it runs.
+#[derive(Clone, Copy, Default)]
+struct Producer {
+    chunk: u32,
+    seq: u64,
+}
+
+thread_local! {
+    static PRODUCER: Cell<Producer> = const { Cell::new(Producer { chunk: 0, seq: 0 }) };
+}
+
+fn next_key() -> (u32, u64) {
+    PRODUCER.with(|producer| {
+        let mut state = producer.get();
+        let key = (state.chunk, state.seq);
+        state.seq += 1;
+        producer.set(state);
+        key
+    })
+}
+
+/// Tags every command pushed on this thread with chunk `index` until dropped.
+pub(crate) struct ChunkProducer(Producer);
+
+pub(crate) fn enter_chunk(index: usize) -> ChunkProducer {
+    let chunk = u32::try_from(index + 1).expect("chunk index");
+    ChunkProducer(PRODUCER.with(|producer| producer.replace(Producer { chunk, seq: 0 })))
+}
+
+impl Drop for ChunkProducer {
+    fn drop(&mut self) {
+        PRODUCER.with(|producer| producer.set(self.0));
+    }
+}
 
 pub trait SimDrop: Entity {
     fn sim_drop(self, id: Self::ID, sim: &mut Simulation);
@@ -10,7 +49,7 @@ type ExecType = Box<dyn for<'a> FnOnce(&'a mut Simulation) + Send>;
 
 pub struct ParCommandBuffer<E: SimDrop> {
     to_kill: Mutex<Vec<E::ID>>,
-    exec_ent: Mutex<Vec<(E::ID, ExecType)>>,
+    exec_ent: Mutex<Vec<(E::ID, (u32, u64), ExecType)>>,
 }
 
 impl<E: SimDrop> Default for ParCommandBuffer<E> {
@@ -33,7 +72,8 @@ impl<E: SimDrop> ParCommandBuffer<E> {
     }
 
     pub fn exec_ent(&self, e: E::ID, f: impl for<'a> FnOnce(&'a mut Simulation) + 'static + Send) {
-        self.exec_ent.lock().unwrap().push((e, Box::new(f)));
+        let key = next_key();
+        self.exec_ent.lock().unwrap().push((e, key, Box::new(f)));
     }
 
     pub fn exec_on<T: Send + Sync + 'static>(
@@ -77,9 +117,11 @@ impl<E: SimDrop> ParCommandBuffer<E> {
         );
 
         let had_callbacks = !exec_ent.is_empty();
-        exec_ent.sort_unstable_by_key(|(id, _)| *id);
+        // Callbacks run by entity, then by producer (chunk, push order): the
+        // order never depends on which thread enqueued first.
+        exec_ent.sort_by_key(|(id, key, _)| (*id, *key));
 
-        for (_, exec) in exec_ent {
+        for (_, _, exec) in exec_ent {
             exec(sim);
         }
         had_kills || had_callbacks
@@ -94,7 +136,7 @@ mod tests {
     use slotmapd::HopSlotMap;
 
     #[test]
-    fn scale_t0_serial_callback_order() {
+    fn scale_s6_callbacks_run_by_entity_then_push_order() {
         let mut sim = TestCtx::new().g;
         sim.insert(Vec::<usize>::new());
 
@@ -122,16 +164,14 @@ mod tests {
             }
         }
         sim.apply_commands([]);
-        // Captured from the pre-T0 serial drain with Rust 1.95. Some repeated keys
-        // run out of enqueue order when the queue is this large.
-        assert_eq!(
-            sim.read::<Vec<usize>>().as_slice(),
-            [
-                0, 63, 7, 14, 21, 28, 35, 42, 49, 56, 30, 16, 23, 9, 2, 37, 44, 51, 58, 3, 17, 31,
-                10, 38, 24, 45, 52, 59, 34, 41, 48, 13, 55, 6, 27, 62, 20, 5, 33, 19, 40, 12, 47,
-                26, 54, 61, 29, 36, 50, 15, 1, 22, 57, 8, 43, 25, 11, 4, 53, 39, 60, 32, 18, 46,
-            ],
-        );
+        // Callbacks run by entity, and by push order within an entity.
+        let mut sorted = keys;
+        sorted.sort();
+        let expected: Vec<usize> = sorted
+            .iter()
+            .flat_map(|&key| (0..64).filter(move |ordinal| keys[(ordinal * 5) % keys.len()] == key))
+            .collect();
+        assert_eq!(sim.read::<Vec<usize>>().as_slice(), expected);
 
         sim.write::<Vec<usize>>().clear();
         sim.read::<ParCommandBuffer<VehicleEnt>>()

@@ -104,14 +104,11 @@ pub(crate) fn pedestrian_decision_kernel(
             pedestrian_decision_system(world, resources);
             KernelRun::Serial
         }
-        KernelCtx::Pool(pool) => {
+        KernelCtx::Pool(_) => {
             profiling::scope!("transportation::pedestrian_decision_system");
-            world.humans.edit_active_movement_in_pool(
-                HumanWork::Pedestrian,
-                pool,
-                1_024,
-                decide_pedestrian,
-            )
+            world
+                .humans
+                .edit_active_movement_in_pool(HumanWork::Pedestrian, kernel, decide_pedestrian)
         }
     }
 }

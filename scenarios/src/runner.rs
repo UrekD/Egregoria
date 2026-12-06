@@ -7,7 +7,7 @@ use simulation::economy::Government;
 use simulation::map_dynamic::{Destination, ParkingManagement, RoutingStep};
 use simulation::transportation::{Location, VehicleKind, VehicleState};
 use simulation::utils::rand_provider::RandProvider;
-use simulation::utils::scheduler::{KernelStats, SeqSchedule};
+use simulation::utils::scheduler::{KernelStats, ParPolicy, SeqSchedule};
 use simulation::world_command::WorldCommand;
 use simulation::{EntityID, Simulation, SimulationOptions};
 use std::collections::{BTreeMap, BTreeSet};
@@ -386,6 +386,15 @@ impl ScenarioCtx {
             .map_err(|error| format!("could not start {workers} simulation workers: {error}"))
     }
 
+    pub(crate) fn kernel_stats(&self) -> BTreeMap<&'static str, KernelStats> {
+        self.sched.kernel_stats().collect()
+    }
+
+    /// Force kernels serial or parallel. Results must not depend on it.
+    pub fn set_sim_policy(&mut self, policy: ParPolicy) {
+        self.sched.set_policy(policy);
+    }
+
     /// Queue commands in order for the next tick.
     pub fn submit(&mut self, cmds: &[WorldCommand]) {
         self.queued.extend_from_slice(cmds);
@@ -684,8 +693,9 @@ impl ScenarioCtx {
 
     pub(crate) fn reload(&mut self) -> Result<(), String> {
         let sim = self.round_tripped()?;
-        let schedule = Simulation::schedule_with_workers(self.sched.workers())
+        let mut schedule = Simulation::schedule_with_workers(self.sched.workers())
             .map_err(|error| format!("could not restore simulation schedule: {error}"))?;
+        schedule.set_policy(self.sched.policy());
         self.sim = sim;
         self.sched = schedule;
         Ok(())

@@ -8,7 +8,7 @@ use rayon::{ThreadPool, ThreadPoolBuildError, ThreadPoolBuilder};
 use std::num::NonZeroUsize;
 use std::time::Instant;
 
-pub use super::par::KernelStats;
+pub use super::par::{KernelStats, ParPolicy};
 
 pub(crate) type KernelFn = fn(&mut World, &mut Resources, KernelCtx<'_>) -> KernelRun;
 
@@ -36,6 +36,7 @@ impl<F: Fn(&mut Simulation) + Send> RunnableSystem for RunnableFn<F> {
 pub struct SeqSchedule {
     systems: Vec<ScheduledSystem>,
     pool: Option<ThreadPool>,
+    policy: ParPolicy,
 }
 
 enum Dispatch {
@@ -86,6 +87,16 @@ impl SeqSchedule {
         });
     }
 
+    pub fn policy(&self) -> ParPolicy {
+        self.policy
+    }
+
+    /// Force kernels serial or parallel, or leave the choice to the controller.
+    /// Results never depend on it; only the timing does.
+    pub fn set_policy(&mut self, policy: ParPolicy) {
+        self.policy = policy;
+    }
+
     pub fn workers(&self) -> NonZeroUsize {
         self.pool.as_ref().map_or(NonZeroUsize::MIN, |pool| {
             NonZeroUsize::new(pool.current_num_threads()).unwrap()
@@ -123,10 +134,10 @@ impl SeqSchedule {
     #[inline(never)]
     pub fn execute(&mut self, sim: &mut Simulation) {
         profiling::scope!("scheduler::execute");
-        let kernel = self
-            .pool
-            .as_ref()
-            .map_or(KernelCtx::Serial, KernelCtx::Pool);
+        let kernel = match (&self.pool, self.policy) {
+            (Some(pool), ParPolicy::Auto | ParPolicy::Always) => KernelCtx::Pool(pool),
+            _ => KernelCtx::Serial,
+        };
         for system in &mut self.systems {
             let start = Instant::now();
 
@@ -152,10 +163,10 @@ impl SeqSchedule {
         sim: &mut Simulation,
         mut observe: impl FnMut(&'static str, &mut Simulation),
     ) {
-        let kernel = self
-            .pool
-            .as_ref()
-            .map_or(KernelCtx::Serial, KernelCtx::Pool);
+        let kernel = match (&self.pool, self.policy) {
+            (Some(pool), ParPolicy::Auto | ParPolicy::Always) => KernelCtx::Pool(pool),
+            _ => KernelCtx::Serial,
+        };
         for system in &self.systems {
             match &system.dispatch {
                 Dispatch::Ordinary(sys) => sys.run(sim),
