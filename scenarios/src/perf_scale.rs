@@ -781,11 +781,14 @@ mod tests {
     use crate::builders::grid_city;
     use crate::builtin::smoke;
     use geom::vec2;
+    use simulation::utils::scheduler::KernelStats;
 
     #[test]
     fn scale_l3_parallel_benchmark_preserves_world_checkpoints() {
+        use simulation::utils::scheduler::ParPolicy;
+
         let case = PerfCase {
-            agents: 512,
+            agents: 1_500,
             warmup_ticks: 500,
             measured_ticks: 1_500,
             workers: 1,
@@ -799,6 +802,9 @@ mod tests {
                 run_perf_case(ctx, case)
             })
             .unwrap();
+        // Forced pooled: under the Auto policy this size is below the agent
+        // floor and every kernel would run serial, proving nothing.
+        parallel.set_sim_policy(ParPolicy::Always);
         parallel
             .run_with_hashes("parallel-paris", &mut actual, |ctx| {
                 run_perf_case(ctx, PerfCase { workers: 4, ..case })
@@ -808,6 +814,22 @@ mod tests {
             String::from_utf8(actual).unwrap(),
             String::from_utf8(expected).unwrap()
         );
+        assert_every_kernel_pooled("parallel-paris", &parallel.kernel_stats());
+    }
+
+    /// Each kernel ran pooled at least once, so none of the regions is only
+    /// proved by the others.
+    fn assert_every_kernel_pooled(
+        name: &str,
+        kernels: &BTreeMap<&'static str, KernelStats>,
+    ) {
+        assert!(!kernels.is_empty(), "{name}: no kernels registered");
+        for (kernel, stat) in kernels {
+            assert!(
+                stat.parallel_runs > 0,
+                "{name}: {kernel} never ran pooled ({stat:?})"
+            );
+        }
     }
 
     type Case = (usize, simulation::utils::scheduler::ParPolicy, Option<usize>);
@@ -871,7 +893,7 @@ mod tests {
         };
         let (expected, serial) = trace(1, ParPolicy::Never, None);
         assert!(serial.values().all(|stat| stat.parallel_runs == 0), "{name}");
-        let mut parallel_runs = 0;
+        let mut pooled: BTreeMap<&'static str, KernelStats> = BTreeMap::new();
         for &(workers, policy, resume) in cases {
             let (actual, kernels) = trace(workers, policy, resume);
             assert_eq!(actual.len(), expected.len());
@@ -887,10 +909,12 @@ mod tests {
                 }
             }
             if policy == ParPolicy::Always && workers > 1 {
-                parallel_runs += kernels.values().map(|k| k.parallel_runs).sum::<u64>();
+                for (kernel, stat) in kernels {
+                    pooled.entry(kernel).or_default().parallel_runs += stat.parallel_runs;
+                }
             }
         }
-        assert!(parallel_runs > 0, "{name}: no kernel ever ran pooled");
+        assert_every_kernel_pooled(name, &pooled);
     }
 
     #[test]

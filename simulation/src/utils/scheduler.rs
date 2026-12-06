@@ -132,7 +132,7 @@ impl SeqSchedule {
             .thread_name(|index| format!("sim-kernel-{index}"))
             .build()?;
         let cost = cost.unwrap_or_else(|| par::pool_cost(&pool, workers.get()));
-        self.adaptive = Some(Adaptive::new(cost.dispatch_ns, cost.speedup));
+        self.adaptive = Some(Adaptive::new(cost.dispatch_ns));
         self.pool = Some(pool);
         Ok(())
     }
@@ -462,7 +462,9 @@ mod tests {
             let (world, resources) = batched.world_res();
             let run = reroute_batch_kernel(world, resources, KernelCtx::Pool(&pool));
             if tick == 0 {
-                assert!(matches!(run, KernelRun::Parallel { items, .. } if items > 0));
+                // Three vehicles share each start and two targets alternate:
+                // 24 askers, at most 16 distinct searches.
+                assert!(matches!(run, KernelRun::Parallel { items, .. } if (1..24).contains(&items)));
             }
             itinerary_update(world, resources);
             assert_eq!(serial.hashes(), batched.hashes(), "tick {tick}");

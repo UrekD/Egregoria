@@ -425,7 +425,6 @@ pub(crate) struct PreparedReroutes {
 const ROUTE_CHUNK_ITEMS: usize = 2;
 
 struct RouteRequest {
-    vehicle: VehicleID,
     key: RerouteKey,
     start: Vec3,
     target: ItineraryTarget,
@@ -449,7 +448,13 @@ pub(crate) fn reroute_batch_kernel(
     let failures = &mut parking.reroute_failures;
     failures.sync_map(map);
 
-    let mut requests = Vec::new();
+    // The movement pass refuses searches for fleet trucks, so none is answered.
+    let fleet = resources.read::<crate::souls::service_dispatch::FireFleet>();
+    // One search per distinct key; the vehicles that share it get a copy. The
+    // pass would repeat an identical search, or hit the failure cache.
+    let mut requests: Vec<RouteRequest> = Vec::new();
+    let mut asked: BTreeMap<RerouteKey, usize> = BTreeMap::new();
+    let mut askers: Vec<(VehicleID, usize)> = Vec::new();
     let mut collect = |id: VehicleID, vehicle: &VehicleEnt| {
         if let ItineraryKind::WaitForReroute {
             kind: kind @ PathKind::Vehicle,
@@ -458,13 +463,19 @@ pub(crate) fn reroute_batch_kernel(
         } = vehicle.it.kind
         {
             let key = RerouteKey::new(kind, vehicle.trans.pos, target);
-            if vehicle.it.reversed_local_path.is_empty() && !failures.entries.contains_key(&key) {
-                requests.push(RouteRequest {
-                    vehicle: id,
-                    key,
-                    start: vehicle.trans.pos,
-                    target,
+            if vehicle.it.reversed_local_path.is_empty()
+                && !failures.entries.contains_key(&key)
+                && !fleet.owns_truck(id)
+            {
+                let index = *asked.entry(key.clone()).or_insert_with(|| {
+                    requests.push(RouteRequest {
+                        key,
+                        start: vehicle.trans.pos,
+                        target,
+                    });
+                    requests.len() - 1
                 });
+                askers.push((id, index));
             }
         }
     };
@@ -501,17 +512,18 @@ pub(crate) fn reroute_batch_kernel(
             })
             .collect::<Vec<_>>()
     });
-    for (request, result) in requests.into_iter().zip(results.into_iter().flatten()) {
+    let results: Vec<_> = results.into_iter().flatten().collect();
+    for (vehicle, index) in askers {
         prepared.routes.insert(
-            request.vehicle,
+            vehicle,
             PreparedRoute {
                 tick,
-                key: request.key,
-                result,
+                key: requests[index].key.clone(),
+                result: results[index].clone(),
             },
         );
     }
-    let items = prepared.routes.len();
+    let items = requests.len();
     match kernel {
         KernelCtx::Serial => KernelRun::serial(items),
         KernelCtx::Pool(_) => KernelRun::Parallel {

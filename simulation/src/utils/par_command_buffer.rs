@@ -32,7 +32,11 @@ pub(crate) struct ChunkProducer(Producer);
 
 pub(crate) fn enter_chunk(index: usize) -> ChunkProducer {
     let chunk = u32::try_from(index + 1).expect("chunk index");
-    ChunkProducer(PRODUCER.with(|producer| producer.replace(Producer { chunk, seq: 0 })))
+    let outer = PRODUCER.with(|producer| producer.replace(Producer { chunk, seq: 0 }));
+    // A nested pass would reset the tag, and ties would then fall back to
+    // completion order.
+    debug_assert_eq!(outer.chunk, 0, "pooled passes do not nest");
+    ChunkProducer(outer)
 }
 
 impl Drop for ChunkProducer {

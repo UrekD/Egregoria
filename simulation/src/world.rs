@@ -20,7 +20,7 @@ use crate::transportation::train::{Locomotive, LocomotiveReservation, RailWagon}
 use crate::transportation::{
     Location, Pedestrian, Speed, TransportGrid, Transporter, Vehicle, VehicleKind, VehicleState,
 };
-use crate::utils::par::{for_each_chunk, KernelCtx, KernelRun, CHUNK_ITEMS};
+use crate::utils::par::{for_each_chunk, KernelCtx, KernelRun, MIN_POOLED_ITEMS};
 use crate::utils::par_command_buffer::SimDrop;
 use crate::{impl_entity, impl_trans, Simulation};
 use common::iter::chain;
@@ -811,7 +811,7 @@ impl HumanStorage {
     ) -> KernelRun {
         let mut ids = Vec::new();
         self.collect_active(kind, &mut ids);
-        let run = if ids.len() <= CHUNK_ITEMS {
+        let run = if ids.len() <= MIN_POOLED_ITEMS {
             for &id in &ids {
                 self.edit(id, &edit);
             }
@@ -1290,7 +1290,7 @@ impl VehicleStorage {
         let slots: Vec<usize> = self.activity.sets[VehicleWork::Collider as usize]
             .active_slots()
             .collect();
-        if slots.len() <= CHUNK_ITEMS {
+        if slots.len() <= MIN_POOLED_ITEMS {
             self.edit_vehicle_colliders(|id, it, trans, speed, vehicle, collider| {
                 edit(id, it, trans, speed, vehicle, collider)
             });
@@ -1306,10 +1306,16 @@ impl VehicleStorage {
                 }
             }
         }
-        debug_assert_eq!(batch.len(), slots.len());
+        // The results are paired with `slots` by position, so a stale member
+        // must stop here as the serial pass does, not shift the bookkeeping.
+        assert_eq!(batch.len(), slots.len());
         // A worker panic can leave a partially edited batch. Rebuild the
-        // derived index if the caller catches it and reuses the world.
+        // activity sets and the collider-change queue if the caller catches it
+        // and reuses the world.
+        // `batch` borrows the entities, so this is `invalidate_index` by field.
+        let was_invalidated = self.collider_changes.invalidated;
         self.activity.dirty = true;
+        self.collider_changes.invalidated = true;
         for_each_chunk(kernel, &mut batch, |_, chunk| {
             for (id, entity, result) in chunk {
                 let before = vehicle_collider_state(entity);
@@ -1337,6 +1343,7 @@ impl VehicleStorage {
             }
         }
         self.activity.dirty = false;
+        self.collider_changes.invalidated = was_invalidated;
         KernelRun::parallel(slots.len())
     }
 
@@ -2001,6 +2008,33 @@ mod tests {
         assert!(active.is_empty());
         assert_eq!(world.humans.employed(), 1);
         assert_eq!(world.humans.work_released(), released);
+    }
+
+    #[test]
+    fn scale_s6_panicking_pooled_vehicle_edit_leaves_derived_state_invalidated() {
+        use crate::transportation::{spawn_driving_vehicle, VehicleKind};
+        use geom::{Transform, Vec3};
+
+        let mut ctx = TestCtx::new_fast();
+        ctx.build_roads(&[vec3(70.0, 180.0, 0.0), vec3(470.0, 180.0, 0.0)]);
+        for index in 0..MIN_POOLED_ITEMS + 8 {
+            let pos = vec3(60.0 + (index % 35) as f32 * 11.0, 400.0 + (index / 35) as f32 * 11.0, 0.0);
+            spawn_driving_vehicle(&mut ctx.g, VehicleKind::Car, Transform::new_dir(pos, Vec3::X))
+                .unwrap();
+        }
+        let vehicles = &mut ctx.g.world.vehicles;
+        let run = vehicles.edit_vehicle_colliders_in_pool(KernelCtx::Serial, |_, _, _, _, _, _| {});
+        assert!(matches!(run, KernelRun::Parallel { .. }));
+        vehicles.clear_collider_changes();
+        assert!(!vehicles.collider_changes_invalidated());
+
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            vehicles.edit_vehicle_colliders_in_pool(KernelCtx::Serial, |_, _, _, _, _, _| {
+                panic!("edit failed")
+            })
+        }));
+        assert!(caught.is_err());
+        assert!(vehicles.collider_changes_invalidated());
     }
 
     #[test]

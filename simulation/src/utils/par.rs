@@ -88,8 +88,9 @@ pub(crate) mod adaptive {
     /// A kernel goes parallel once its estimated serial cost is at least this
     /// many dispatch costs (overhead at most about 12 %).
     pub(crate) const K: f64 = 8.0;
-    /// A parallel kernel stays parallel until the estimate falls under this
-    /// fraction of the entry threshold.
+    /// A serial kernel that has already been timed pooled re-enters only when
+    /// the pooled cost per item was at most this fraction of the serial one; a
+    /// pooled kernel stays until it is no faster than serial.
     pub(crate) const HYSTERESIS: f64 = 0.7;
     /// Ticks a kernel stays in a mode before it may change.
     pub(crate) const MIN_DWELL: u32 = 3;
@@ -100,33 +101,44 @@ pub(crate) mod adaptive {
     pub(crate) const AGENTS_FLOOR: usize = 8_000;
     /// Weight of the newest sample in the per-item cost.
     pub(crate) const EWMA_ALPHA: f64 = 0.2;
+    /// A pooled kernel runs one tick serial this often, so the serial cost it
+    /// is compared with does not go stale (about 1.5 % of its ticks).
+    pub(crate) const PROBE_INTERVAL: u32 = 64;
+    /// A pooled cost older than this many serial ticks is forgotten, so a
+    /// kernel that lost to serial is tried again after the workload changed.
+    pub(crate) const POOLED_EXPIRY: u32 = 256;
 }
 
 #[derive(Default)]
 struct KernelControl {
     /// Serial nanoseconds per item.
-    ewma: Option<f64>,
+    serial: Option<f64>,
+    /// Wall nanoseconds per item of a pooled run, dispatch included.
+    pooled: Option<f64>,
     items: usize,
     parallel: bool,
     dwell: u32,
+    /// Pooled ticks since the last serial sample.
+    pooled_ticks: u32,
+    /// Serial ticks since the last pooled sample.
+    serial_ticks: u32,
 }
 
 /// Per-kernel serial/parallel controller. It owns no clock: the scheduler
 /// passes in the elapsed time of whichever path ran, so tests drive it with
-/// made-up numbers.
+/// made-up numbers. Each mode keeps its own EWMA of what a run really cost;
+/// nothing is converted between them, so the comparison holds whatever speed-up
+/// the kernel actually gets.
 pub(crate) struct Adaptive {
     dispatch_ns: f64,
-    /// Measured speed-up of a pooled pass over the same work run serially.
-    speedup: f64,
     agents_floor: usize,
     kernels: std::collections::BTreeMap<&'static str, KernelControl>,
 }
 
 impl Adaptive {
-    pub(crate) fn new(dispatch_ns: u64, speedup: f64) -> Self {
+    pub(crate) fn new(dispatch_ns: u64) -> Self {
         Self {
             dispatch_ns: dispatch_ns as f64,
-            speedup: speedup.max(1.0),
             agents_floor: adaptive::AGENTS_FLOOR,
             kernels: Default::default(),
         }
@@ -138,28 +150,50 @@ impl Adaptive {
         self
     }
 
+    /// The mode `name` is in, apart from the single serial probe ticks.
+    #[cfg(test)]
+    pub(crate) fn mode(&self, name: &'static str) -> bool {
+        self.kernels.get(name).is_some_and(|control| control.parallel)
+    }
+
     /// Whether `name` should run pooled this tick, given the agent count.
     pub(crate) fn decide(&mut self, name: &'static str, agents: usize) -> bool {
         let control = self.kernels.entry(name).or_default();
         let enter = adaptive::K * self.dispatch_ns;
         let below_floor = agents < self.agents_floor;
-        let estimate = control.items as f64 * control.ewma.unwrap_or(0.0);
+        let serial = control.serial.unwrap_or(0.0);
         let want = !below_floor
             && if control.parallel {
-                estimate >= adaptive::HYSTERESIS * enter
+                control.pooled.map_or(true, |pooled| pooled <= serial)
             } else {
-                estimate >= enter
+                control.items as f64 * serial >= enter
+                    && control
+                        .pooled
+                        .map_or(true, |pooled| pooled <= adaptive::HYSTERESIS * serial)
             };
         // Falling under the agent floor is a regime change, not a flap.
         if want != control.parallel && (below_floor || control.dwell >= adaptive::MIN_DWELL) {
             control.parallel = want;
             control.dwell = 0;
+            control.pooled_ticks = 0;
         }
         control.dwell = control.dwell.saturating_add(1);
+        if control.parallel {
+            if control.pooled_ticks >= adaptive::PROBE_INTERVAL {
+                control.pooled_ticks = 0;
+                return false;
+            }
+            control.pooled_ticks += 1;
+        } else {
+            control.serial_ticks = control.serial_ticks.saturating_add(1);
+            if control.serial_ticks >= adaptive::POOLED_EXPIRY {
+                control.pooled = None;
+            }
+        }
         control.parallel
     }
 
-    /// Fold in a run's cost, normalised to serial nanoseconds per item.
+    /// Fold in a run's wall cost, per item, into the EWMA of the path it took.
     pub(crate) fn observe(&mut self, name: &'static str, run: &KernelRun, elapsed_ns: u64) {
         let items = run.items();
         let control = self.kernels.entry(name).or_default();
@@ -167,17 +201,23 @@ impl Adaptive {
         if items == 0 {
             return;
         }
-        let serial_ns = match run {
-            KernelRun::Parallel { .. } => {
-                (elapsed_ns as f64 - self.dispatch_ns).max(0.0) * self.speedup
-            }
-            _ => elapsed_ns as f64,
+        let sample = elapsed_ns as f64 / items as f64;
+        let fold = |ewma: Option<f64>| {
+            Some(match ewma {
+                Some(previous) => previous + adaptive::EWMA_ALPHA * (sample - previous),
+                None => sample,
+            })
         };
-        let sample = serial_ns / items as f64;
-        control.ewma = Some(match control.ewma {
-            Some(previous) => previous + adaptive::EWMA_ALPHA * (sample - previous),
-            None => sample,
-        });
+        if matches!(run, KernelRun::Parallel { .. }) {
+            control.pooled = fold(control.pooled);
+            control.serial_ticks = 0;
+        } else if control.parallel {
+            // A probe of a pooled kernel: the old serial cost is stale, so the
+            // fresh sample replaces it.
+            control.serial = Some(sample);
+        } else {
+            control.serial = fold(control.serial);
+        }
     }
 }
 
@@ -303,6 +343,18 @@ pub(crate) fn pool_cost(pool: &ThreadPool, workers: usize) -> PoolCost {
     measure_pool(pool, workers, iterations, serial, Instant::now() + Duration::from_millis(25))
 }
 
+/// The worker counts calibration tries: 2, 4, 8, ... and `max_workers` itself,
+/// so a limit that is not a power of two (6) is reached too.
+fn calibration_counts(max_workers: usize) -> Vec<usize> {
+    let mut counts: Vec<usize> = std::iter::successors(Some(2usize), |&count| count.checked_mul(2))
+        .take_while(|&count| count < max_workers)
+        .collect();
+    if max_workers >= 2 {
+        counts.push(max_workers);
+    }
+    counts
+}
+
 /// The worker count and pool costs to use, measured within `budget`.
 pub(crate) fn calibrate(max_workers: usize, budget: std::time::Duration) -> (usize, PoolCost) {
     use rayon::ThreadPoolBuilder;
@@ -319,8 +371,7 @@ pub(crate) fn calibrate(max_workers: usize, budget: std::time::Duration) -> (usi
     };
     let mut samples = Vec::new();
     let mut costs = Vec::new();
-    let mut workers = 2;
-    while workers <= max_workers {
+    for workers in calibration_counts(max_workers) {
         let Ok(pool) = ThreadPoolBuilder::new().num_threads(workers - 1).build() else {
             break;
         };
@@ -334,7 +385,6 @@ pub(crate) fn calibrate(max_workers: usize, budget: std::time::Duration) -> (usi
         if Instant::now() >= deadline {
             break;
         }
-        workers *= 2;
     }
     let chosen = choose_workers(&samples);
     let cost = costs
@@ -390,8 +440,9 @@ impl ThreadSetting {
         }
     }
 
-    /// The environment's setting, if any. An invalid value is an error rather
-    /// than a silent fallback.
+    /// The environment's setting, if any. An invalid value is an error; the
+    /// caller decides what to do with it (scenarios stop, the native app warns
+    /// and uses `Auto`).
     pub fn from_env() -> Result<Option<Self>, String> {
         match std::env::var(Self::ENV) {
             Ok(text) => Self::parse(&text).map(Some),
@@ -404,7 +455,14 @@ impl ThreadSetting {
 /// Items per chunk of every pooled pass. Chunks are cut by item count alone, so
 /// the partition, the order outputs are merged in and the order effects are
 /// tagged in never depend on the worker count, the policy or timing.
-pub(crate) const CHUNK_ITEMS: usize = 256;
+pub(crate) const CHUNK_ITEMS: usize = 64;
+
+/// A batch of this many items or fewer is not offered to the pool: under about
+/// two chunks there is nothing to balance, and the dispatch would cost more
+/// than it saves. Separate from `CHUNK_ITEMS` so the partition can be finer
+/// than the point where pooling starts to pay. Every mode takes the same path
+/// for a batch of a given size, so this cannot make results depend on workers.
+pub(crate) const MIN_POOLED_ITEMS: usize = 2 * CHUNK_ITEMS;
 
 /// Whether the scheduler may hand kernels a pool. `Auto` is the adaptive
 /// controller; the other two force a mode for tests and `--threads`.
@@ -491,7 +549,7 @@ fn run_tasks<T: Send>(
 #[cfg(test)]
 mod tests {
     use super::{
-        adaptive, choose_workers, for_each_chunk, map_chunks, Adaptive, KernelCtx, KernelRun,
+        adaptive, calibration_counts, choose_workers, for_each_chunk, map_chunks, Adaptive, KernelCtx, KernelRun,
         ThreadSetting, WorkerSample, CHUNK_ITEMS,
     };
     use crate::tests::TestCtx;
@@ -583,13 +641,20 @@ mod tests {
     const DISPATCH_NS: u64 = 50_000;
     const SPEEDUP: f64 = 4.0;
 
+    fn controller() -> Adaptive {
+        Adaptive::new(DISPATCH_NS).with_agents_floor(0)
+    }
+
     /// Drive the controller with a cost model instead of a clock: `cost_ns`
-    /// is the serial cost per item on each tick. Returns the mode per tick.
+    /// is the serial cost per item on each tick and `speedup` is what a pooled
+    /// run really gets, whatever the calibration measured. Returns the mode
+    /// per tick.
     fn drive(
         controller: &mut Adaptive,
         ticks: usize,
         items: usize,
         agents: usize,
+        speedup: f64,
         cost_ns: impl Fn(usize) -> f64,
     ) -> Vec<bool> {
         (0..ticks)
@@ -597,7 +662,7 @@ mod tests {
                 let parallel = controller.decide("kernel", agents);
                 let serial = items as f64 * cost_ns(tick);
                 let run = if parallel {
-                    let elapsed = DISPATCH_NS as f64 + serial / SPEEDUP;
+                    let elapsed = DISPATCH_NS as f64 + serial / speedup;
                     (KernelRun::parallel(items), elapsed)
                 } else {
                     (KernelRun::serial(items), serial)
@@ -608,6 +673,18 @@ mod tests {
             .collect()
     }
 
+    /// A pooled kernel runs one serial probe tick now and then; fold those
+    /// single ticks back into the mode they interrupt.
+    fn without_probes(modes: &[bool]) -> Vec<bool> {
+        let mut out = modes.to_vec();
+        for index in 1..modes.len().saturating_sub(1) {
+            if !modes[index] && modes[index - 1] && modes[index + 1] {
+                out[index] = true;
+            }
+        }
+        out
+    }
+
     fn switches(modes: &[bool]) -> usize {
         modes.windows(2).filter(|pair| pair[0] != pair[1]).count()
     }
@@ -615,13 +692,14 @@ mod tests {
     #[test]
     fn scale_s6_controller_keeps_cheap_kernels_serial_and_moves_costly_ones_after_dwell() {
         let enter = adaptive::K * DISPATCH_NS as f64;
-        let mut cheap = Adaptive::new(DISPATCH_NS, SPEEDUP).with_agents_floor(0);
+        let mut cheap = controller();
         // 1,000 items at 0.3 of the entry cost per tick.
-        let modes = drive(&mut cheap, 100, 1_000, 20_000, |_| 0.3 * enter / 1_000.0);
+        let modes = drive(&mut cheap, 100, 1_000, 20_000, SPEEDUP, |_| 0.3 * enter / 1_000.0);
         assert!(modes.iter().all(|&parallel| !parallel));
 
-        let mut costly = Adaptive::new(DISPATCH_NS, SPEEDUP).with_agents_floor(0);
-        let modes = drive(&mut costly, 100, 1_000, 20_000, |_| 4.0 * enter / 1_000.0);
+        let mut costly = controller();
+        let modes = drive(&mut costly, 100, 1_000, 20_000, SPEEDUP, |_| 4.0 * enter / 1_000.0);
+        let modes = without_probes(&modes);
         // The first tick has no estimate, then the mode waits out its dwell.
         let first_parallel = modes.iter().position(|&parallel| parallel).unwrap();
         assert_eq!(first_parallel, adaptive::MIN_DWELL as usize);
@@ -631,21 +709,56 @@ mod tests {
     #[test]
     fn scale_s6_controller_does_not_flap_inside_the_hysteresis_band() {
         let enter = adaptive::K * DISPATCH_NS as f64;
-        // Serial cost wobbles between 0.8 and 1.2 times the entry threshold;
-        // a parallel run is priced back to serial, so the estimate wobbles too.
+        // Serial cost wobbles between 0.8 and 1.2 times the entry threshold.
         let wobble = |tick: usize| enter * if tick % 2 == 0 { 0.8 } else { 1.2 } / 1_000.0;
-        let mut controller = Adaptive::new(DISPATCH_NS, SPEEDUP).with_agents_floor(0);
-        let modes = drive(&mut controller, 400, 1_000, 20_000, wobble);
+        let mut controller = controller();
+        let modes = drive(&mut controller, 400, 1_000, 20_000, SPEEDUP, wobble);
+        let modes = without_probes(&modes);
         assert!(switches(&modes) <= 2, "{} switches", switches(&modes));
 
         // A kernel that ran parallel and settles at 0.8 of entry stays there.
-        let mut controller = Adaptive::new(DISPATCH_NS, SPEEDUP).with_agents_floor(0);
-        drive(&mut controller, 20, 1_000, 20_000, |_| 3.0 * enter / 1_000.0);
-        let modes = drive(&mut controller, 200, 1_000, 20_000, |_| 0.8 * enter / 1_000.0);
-        assert!(modes.iter().skip(40).all(|&parallel| parallel));
-        // Under 0.7 of entry it leaves.
-        let modes = drive(&mut controller, 200, 1_000, 20_000, |_| 0.4 * enter / 1_000.0);
+        let mut controller = self::controller();
+        drive(&mut controller, 20, 1_000, 20_000, SPEEDUP, |_| 3.0 * enter / 1_000.0);
+        let modes = drive(&mut controller, 200, 1_000, 20_000, SPEEDUP, |_| 0.8 * enter / 1_000.0);
+        assert!(without_probes(&modes).iter().skip(40).all(|&parallel| parallel));
+        // Where a pooled run is no faster than serial (cost under dispatch / (1 - 1 / 4)) it leaves.
+        let modes = drive(&mut controller, 300, 1_000, 20_000, SPEEDUP, |_| 0.1 * enter / 1_000.0);
         assert!(modes.last() == Some(&false));
+    }
+
+    #[test]
+    fn scale_s6_controller_leaves_pooled_when_serial_beats_the_real_speedup() {
+        let enter = adaptive::K * DISPATCH_NS as f64;
+        // The kernel really gets 1.5x, far from the 4x of an ideal spin.
+        let mut controller = controller();
+        drive(&mut controller, 30, 1_000, 20_000, 1.5, |_| 4.0 * enter / 1_000.0);
+        assert!(controller.decide("kernel", 20_000));
+        // Serial costs 2 dispatches: pooled is 2.33, so serial wins.
+        let cost = |_| 2.0 * DISPATCH_NS as f64 / 1_000.0;
+        let modes = drive(&mut controller, 300, 1_000, 20_000, 1.5, cost);
+        let modes = without_probes(&modes);
+        assert!(modes.iter().skip(100).all(|&parallel| !parallel), "still pooled");
+    }
+
+    #[test]
+    fn scale_s6_controller_does_not_flap_while_pooled_stays_ahead() {
+        let enter = adaptive::K * DISPATCH_NS as f64;
+        // Cost 10 dispatches serial, 3.5 pooled: pooled stays ahead throughout.
+        let mut controller = controller();
+        let modes = drive(&mut controller, 400, 1_000, 20_000, 4.0, |_| 1.25 * enter / 1_000.0);
+        let modes = without_probes(&modes);
+        assert!(switches(&modes) <= 1, "{} switches", switches(&modes));
+        assert!(modes.last() == Some(&true));
+    }
+
+    #[test]
+    fn scale_s6_controller_retries_a_kernel_that_lost_to_serial_only_rarely() {
+        let enter = adaptive::K * DISPATCH_NS as f64;
+        // Pooled is slower than serial at every cost: 0.8x.
+        let mut controller = controller();
+        let modes = drive(&mut controller, 1_000, 1_000, 20_000, 0.8, |_| 1.25 * enter / 1_000.0);
+        let pooled = modes.iter().filter(|&&parallel| parallel).count();
+        assert!(pooled * 20 < modes.len(), "pooled {pooled} of {} ticks", modes.len());
     }
 
     #[test]
@@ -653,8 +766,9 @@ mod tests {
         let enter = adaptive::K * DISPATCH_NS as f64;
         // Cost alternates far above and far below the threshold each tick.
         let swing = |tick: usize| enter * if tick % 2 == 0 { 20.0 } else { 0.01 } / 1_000.0;
-        let mut controller = Adaptive::new(DISPATCH_NS, SPEEDUP).with_agents_floor(0);
-        let modes = drive(&mut controller, 300, 1_000, 20_000, swing);
+        let mut controller = controller();
+        let modes = drive(&mut controller, 300, 1_000, 20_000, SPEEDUP, swing);
+        let modes = without_probes(&modes);
         let mut run = 0;
         for pair in modes.windows(2) {
             run += 1;
@@ -668,15 +782,23 @@ mod tests {
     #[test]
     fn scale_s6_controller_stays_serial_below_the_agent_floor() {
         let enter = adaptive::K * DISPATCH_NS as f64;
-        let mut controller = Adaptive::new(DISPATCH_NS, SPEEDUP);
+        let mut controller = Adaptive::new(DISPATCH_NS);
         let costly = |_| 50.0 * enter / 1_000.0;
-        let modes = drive(&mut controller, 50, 1_000, adaptive::AGENTS_FLOOR - 1, costly);
+        let modes = drive(&mut controller, 50, 1_000, adaptive::AGENTS_FLOOR - 1, SPEEDUP, costly);
         assert!(modes.iter().all(|&parallel| !parallel));
-        let modes = drive(&mut controller, 50, 1_000, adaptive::AGENTS_FLOOR, costly);
+        let modes = drive(&mut controller, 50, 1_000, adaptive::AGENTS_FLOOR, SPEEDUP, costly);
         assert!(modes.last() == Some(&true));
         // Dropping under the floor leaves at once, without waiting out a dwell.
-        let modes = drive(&mut controller, 1, 1_000, adaptive::AGENTS_FLOOR - 1, costly);
+        let modes = drive(&mut controller, 1, 1_000, adaptive::AGENTS_FLOOR - 1, SPEEDUP, costly);
         assert_eq!(modes, [false]);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "do not nest")]
+    fn scale_s6_nested_chunk_passes_are_rejected() {
+        let _outer = crate::utils::par_command_buffer::enter_chunk(0);
+        let _inner = crate::utils::par_command_buffer::enter_chunk(1);
     }
 
     #[test]
@@ -699,6 +821,16 @@ mod tests {
         assert_eq!(choose_workers(&hybrid), 4);
         assert_eq!(choose_workers(&[sample(2, 1.05, 1.0)]), 1);
         assert_eq!(choose_workers(&[]), 1);
+    }
+
+    #[test]
+    fn scale_s6_calibration_tries_every_doubling_and_the_limit() {
+        assert_eq!(calibration_counts(0), Vec::<usize>::new());
+        assert_eq!(calibration_counts(1), Vec::<usize>::new());
+        assert_eq!(calibration_counts(2), [2]);
+        assert_eq!(calibration_counts(6), [2, 4, 6]);
+        assert_eq!(calibration_counts(8), [2, 4, 8]);
+        assert_eq!(calibration_counts(14), [2, 4, 8, 14]);
     }
 
     #[test]
