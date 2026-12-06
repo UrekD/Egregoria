@@ -198,7 +198,7 @@ pub struct FireFleet {
     #[serde(deserialize_with = "decode_stations")]
     stations: BTreeMap<BuildingID, Station>,
     #[serde(skip)]
-    deployed: BTreeSet<HumanID>,
+    deployed: BTreeMap<HumanID, BuildingID>,
     #[serde(skip)]
     outbound: BTreeMap<VehicleID, (BuildingID, u64, [HumanID; 2])>,
     #[serde(skip)]
@@ -407,7 +407,7 @@ impl FireFleet {
     }
 
     pub(crate) fn deployed(&self, id: HumanID) -> bool {
-        self.deployed.contains(&id)
+        self.deployed.contains_key(&id)
     }
 
     pub(crate) fn has_deployed(&self) -> bool {
@@ -983,7 +983,7 @@ pub(crate) fn dispatch_fire(sim: &mut Simulation) {
     };
     let mut fleet = sim.resources.write::<FireFleet>();
     fleet.record(station_id, &trip, now, FireResponseEventKind::Assigned);
-    fleet.deployed.extend(crew);
+    fleet.deployed.extend(crew.map(|id| (id, station_id)));
     fleet.active_stations.insert(station_id);
     fleet.assignments.insert(incident, station_id);
     fleet.stations.get_mut(&station_id).unwrap().trip = Some(trip);
@@ -1087,7 +1087,7 @@ fn dispatch_crew(
         return Err(FireResponseBlocker::Staffing);
     }
     let crew = available_crew(sim, id, station)?;
-    if crew.iter().any(|id| fleet.deployed.contains(id)) {
+    if crew.iter().any(|id| fleet.deployed.contains_key(id)) {
         return Err(FireResponseBlocker::Staffing);
     }
     Ok(crew)
@@ -1321,6 +1321,32 @@ fn event(
         .record(station, trip, now, kind);
 }
 
+/// Settle a crew loss before the removal tick can be saved.
+pub(crate) fn on_human_removed(sim: &Simulation, id: HumanID) {
+    let mut fleet = sim.write::<FireFleet>();
+    let Some(&site) = fleet.deployed.get(&id) else {
+        return;
+    };
+    let mut station = fleet.stations.remove(&site).expect("deployed fire crew");
+    crew_lost(&mut fleet, site, &mut station, id);
+    fleet.stations.insert(site, station);
+}
+
+fn crew_lost(fleet: &mut FireFleet, site: BuildingID, station: &mut Station, id: HumanID) {
+    let trip = station.trip.as_mut().expect("active response");
+    for seat in trip.crew.iter_mut().chain(&mut station.roster) {
+        if *seat == Some(id) {
+            *seat = None;
+        }
+    }
+    trip.failed = true;
+    fleet.deployed.remove(&id);
+    fleet.outbound.remove(&station.truck);
+    if fleet.assignments.get(&trip.incident) == Some(&site) {
+        fleet.assignments.remove(&trip.incident);
+    }
+}
+
 pub(crate) fn advance_fire_trips(sim: &mut Simulation) {
     if sim.resources.read::<FireFleet>().active_stations.is_empty() {
         return;
@@ -1340,6 +1366,14 @@ pub(crate) fn advance_fire_trips(sim: &mut Simulation) {
     let mut sweep_checks = SWEEP_CHECKS_PER_TICK;
     for site in stations {
         let mut station = sim.write::<FireFleet>().stations.remove(&site).expect("active station");
+        let crew = station.trip.as_ref().expect("active response").crew;
+        for id in crew
+            .into_iter()
+            .flatten()
+            .filter(|&id| sim.get(id).is_none())
+        {
+            crew_lost(&mut sim.write::<FireFleet>(), site, &mut station, id);
+        }
         let mut trip = station.trip.take().expect("active response");
         let mut recovery = recoveries.remove(&station.truck);
         let allowance = recovery_work.min(CANDIDATE_ROUTE_WORK);
@@ -1412,15 +1446,6 @@ fn step_trip(
 ) -> bool {
     use ServiceTripPhase::*;
 
-    for seat in &mut trip.crew {
-        if seat.is_some_and(|id| sim.get(id).is_none()) {
-            sim.resources
-                .write::<FireFleet>()
-                .deployed
-                .remove(&seat.take().unwrap());
-            trip.failed = true;
-        }
-    }
     let active = fire_incident(sim, trip.site).is_some_and(|fire| fire.id == trip.incident);
     if trip.phase == Outbound && (!active || trip.failed) {
         sim.resources.write::<FireFleet>().outbound.remove(&truck);
@@ -1780,7 +1805,7 @@ pub(crate) fn restore_fire_fleet(sim: &Simulation) -> Result<(), &'static str> {
     fleet.routes.graph = Some(revision);
     let mut trucks = BTreeSet::new();
     let mut parking_claims = BTreeMap::new();
-    let mut crew = BTreeSet::new();
+    let mut crew = BTreeMap::new();
     let mut active = BTreeSet::new();
     let mut outbound = BTreeMap::new();
     let mut sweeps = BTreeMap::new();
@@ -1872,7 +1897,7 @@ pub(crate) fn restore_fire_fleet(sim: &Simulation) -> Result<(), &'static str> {
             || (trip.scene_reserved && !scenes.insert(trip.site))
             || !trip.failed && assignments.insert(trip.incident, site).is_some()
             || trip.crew.iter().flatten().any(|&id| {
-                !crew.insert(id)
+                crew.insert(id, site).is_some()
                     || sim.get(id).is_none_or(|human| match trip.phase {
                         ServiceTripPhase::Merging
                         | ServiceTripPhase::Outbound
@@ -1937,10 +1962,14 @@ pub(crate) fn restore_fire_fleet(sim: &Simulation) -> Result<(), &'static str> {
     {
         return Err("orphaned fire route work");
     }
-    if !trucks.is_empty() && sim.world().humans.iter().any(|(human, actor)| {
-        let Location::Vehicle(vehicle) = actor.location else { return false };
-        trucks.contains(&vehicle) && !crew.contains(&human)
-    }) {
+    if !trucks.is_empty()
+        && sim.world().humans.iter().any(|(human, actor)| {
+            let Location::Vehicle(vehicle) = actor.location else {
+                return false;
+            };
+            trucks.contains(&vehicle) && !crew.contains_key(&human)
+        })
+    {
         return Err("fire truck has an unassigned occupant");
     }
     sim.write::<ParkingManagement>().restore_service_curb(parking_claims, sim.world())?;

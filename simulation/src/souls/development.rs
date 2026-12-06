@@ -477,14 +477,13 @@ impl Upgrade {
         }
         if let Some((company, delta)) = self.opening {
             sim.world.companies[company].comp.max_workers = slots;
-            if delta > 0 {
+            if !jobtiers::on_slots_changed(sim, company, slots) && delta > 0 {
                 let seller = SoulID::GoodsCompany(company);
                 let item = ItemID::new("job-opening");
                 let mut market = sim.write::<Market>();
                 market.produce(seller, item, delta);
                 market.sell_all(seller, door.xy(), item, 0);
             }
-            jobtiers::on_slots_changed(sim, company, slots);
         }
     }
 }

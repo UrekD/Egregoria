@@ -261,6 +261,10 @@ fn register_systems_and_resources() {
     register_system("random_vehicles", random_vehicles_update);
     register_system("update_map", |_, res| res.write::<Map>().update());
 
+    register_system_sim(
+        "demography_update",
+        crate::souls::demography::demography_update,
+    );
     register_system_sim("add_souls_to_empty_buildings", add_souls_to_empty_buildings);
     register_system_sim("citystats_update", citystats_update);
     register_system_sim("progression_update", progression_update);
@@ -382,7 +386,11 @@ fn register_systems_and_resources() {
     register_optional_resource::<crate::map_dynamic::transit::RailRefresh>(
         "passenger_rail_refresh",
     );
-    register_optional_wire_resource::<crate::souls::demography::Demography>("demography");
+    register_optional_wire_resource_with(
+        "demography",
+        crate::souls::demography::Demography::save_staged,
+        crate::souls::demography::Demography::load_staged,
+    );
     // Both the map and its land ownership have been restored before this entry.
     register_optional_wire_resource_with_restore::<crate::map::districts::Districts>(
         "districts",

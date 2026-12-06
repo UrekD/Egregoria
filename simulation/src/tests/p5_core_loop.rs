@@ -875,6 +875,84 @@ fn p5_core_loop_priority_hires_unemployed_before_crossing_donor_floor() {
 }
 
 #[test]
+fn p10_fix_pending_retiree_cannot_transfer_after_truck_loss_on_a_demography_only_slot() {
+    use crate::economy::jobtiers::JobTiers;
+    use crate::souls::demography::{Demography, LIFE_YEAR_DAYS, RETIRE_PENDING};
+    use crate::souls::desire::WorkKind;
+    use crate::transportation::{spawn_parked_vehicle, VehicleKind};
+    use crate::utils::par_command_buffer::ParCommandBuffer;
+    use crate::VehicleEnt;
+
+    let mut test = TestCtx::new_fast();
+    test.build_roads(&[vec3(60.0, 250.0, 0.0), vec3(490.0, 250.0, 0.0)]);
+    let road = test
+        .g
+        .map()
+        .roads()
+        .iter()
+        .find(|(_, road)| road.points().first().y == 250.0)
+        .unwrap()
+        .0;
+    let home = test.build_house_near(vec2(120.0, 275.0));
+    test.g
+        .write::<residence::Residences>()
+        .by_building
+        .get_mut(&home)
+        .unwrap()
+        .capacity = 12;
+    test.g.write::<Demography>().start_at(0);
+    let (shop, donor) = place_company(&mut test, "commercial-l1", vec2(90.0, 225.0), road);
+    for _ in 0..12 {
+        spawn_human(&mut test.g, home).unwrap();
+    }
+    hire(&mut test.g);
+    assert_eq!(test.g.world.companies[donor].workers.0.len(), 12);
+    let workers = test.g.world.companies[donor].workers.0.clone();
+    let driver = workers[0];
+    let truck =
+        spawn_parked_vehicle(&mut test.g, VehicleKind::Truck, vec3(90.0, 250.0, 0.0)).unwrap();
+    for &worker in &workers[1..] {
+        test.g.world.humans[worker].work = None;
+    }
+    let company = &mut test.g.world.companies[donor].comp;
+    company.trucks.push(truck);
+    company.driver = Some(driver);
+    let work = test.g.world.humans[driver].work.as_mut().unwrap();
+    assert_eq!(work.workplace, shop);
+    work.kind = WorkKind::Driver {
+        truck,
+        load: None,
+        deliver_order: None,
+    };
+    {
+        let mut demo = test.g.write::<Demography>();
+        let life = demo.lives.get_mut(&driver).unwrap();
+        life.born_life_day = -65 * i64::from(LIFE_YEAR_DAYS);
+        life.flags = RETIRE_PENDING;
+        let old = life.retire_event.take().unwrap();
+        demo.due.remove(&old);
+        demo.retiring
+            .insert(driver, crate::souls::demography::RETIRE_GRACE_SLICES);
+    }
+
+    test.g.read::<ParCommandBuffer<VehicleEnt>>().kill(truck);
+    test.g.apply_commands([]);
+    assert!(matches!(
+        test.g.get(driver).unwrap().work.as_ref().unwrap().kind,
+        WorkKind::Worker
+    ));
+    assert_eq!(test.g.world.companies[donor].comp.driver, None);
+    assert!(!test.g.read::<JobTiers>().indexed);
+    let (_, school) = place_company(&mut test, "school", vec2(355.0, 225.0), road);
+    test.g.write::<GameTime>().tick.0 = INITIAL_TICK + TICKS_PER_HOUR + 1;
+    let (world, res) = test.g.world_res();
+    market_update(world, res);
+
+    assert!(test.g.world.companies[school].workers.0.is_empty());
+    assert!(test.g.world.companies[donor].workers.0.contains(&driver));
+}
+
+#[test]
 fn p5_core_loop_priority_transfer_retargets_work_and_preserves_shopping() {
     let mut test = TestCtx::new_fast();
     test.build_roads(&[vec3(60.0, 250.0, 0.0), vec3(490.0, 250.0, 0.0)]);
