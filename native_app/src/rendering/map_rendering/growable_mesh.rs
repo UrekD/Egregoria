@@ -33,6 +33,36 @@ pub(super) fn append(
     });
 }
 
+/// The concrete the simulation lays around a shell: its walkway and retaining skirts. A model
+/// replaces the walls and roof but stands on this ground. The colour is the one
+/// `GrowableFormFit` meshes them in (`growable_shell.rs`, `let concrete`).
+const GROUND_COLOR: [f32; 4] = [0.37, 0.37, 0.37, 1.0];
+
+/// Append only the shell's ground: no walls, roof, panels or details.
+pub(super) fn append_ground(builder: &mut MeshBuilder<false>, shell: &PreparedShell<'_>) {
+    builder.extend_with(None, |vertices, add_index| {
+        let mut offset = 0;
+        for (face, normal, color) in shell.faces() {
+            if <[f32; 4]>::from(color) != GROUND_COLOR {
+                continue;
+            }
+            vertices.extend(face.iter().map(|&position| MeshVertex {
+                position: position.into(),
+                normal,
+                uv: [0.0; 2],
+                color: color.into(),
+                tangent: [0.0; 4],
+            }));
+            for triangle in face_fan(face.len()) {
+                for index in triangle {
+                    add_index(offset + index as u32);
+                }
+            }
+            offset += face.len() as u32;
+        }
+    });
+}
+
 fn emit_shell(
     shell: &PreparedShell<'_>,
     site: &GrowableDevelopment,

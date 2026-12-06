@@ -1,4 +1,5 @@
 use crate::gui::zoning::{density_name, zone_cell_color, zone_color, zone_name, ZoningPreview};
+use crate::rendering::building_models::{self, BuildingModels};
 use crate::rendering::immediate::ImmediateDraw;
 use crate::rendering::map_rendering::placeholder_color::placeholder_color;
 use crate::rendering::service_mesh::{instance_dir, render_asset};
@@ -9,7 +10,7 @@ use common::{ChunkID_32, FastMap, FastSet};
 use engine::earcut::earcut;
 use engine::MeshBuilder;
 use engine::{
-    Drawable, FrameContext, GfxContext, InstancedMeshBuilder, LodSelect, Material, Mesh,
+    Drawable, FrameContext, GfxContext, InstancedMesh, InstancedMeshBuilder, LodSelect, Material, Mesh,
     MeshInstance, MeshVertex, MetallicRoughness, SpriteBatch, SpriteBatchBuilder, Tesselator,
 };
 use geom::{
@@ -33,6 +34,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::hash_map::Entry;
 use std::ops::{Mul, Neg, Range};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -180,6 +182,10 @@ struct MapBuilders {
     power_marker_heights: FastMap<BuildingKind, f32>,
     buildsprites: FastMap<BuildingKind, SpriteBatchBuilder<false>>,
     buildmeshes: FastMap<BuildingKind, InstancedMeshBuilder<false>>,
+    /// The zoned lots' generated models: this chunk's instances by model, and the builders
+    /// made when a model is first drawn.
+    model_instances: FastMap<usize, Vec<MeshInstance>>,
+    model_builders: FastMap<usize, InstancedMeshBuilder<false>>,
     houses_mesh: MeshBuilder<false>,
     zonemeshes: FastMap<BuildingKind, (MeshBuilder<false>, InstancedMeshBuilder<false>, bool)>,
     arrow_builder: SpriteBatchBuilder<false>,
@@ -1535,6 +1541,8 @@ impl MapMeshHandler {
             mesh_map: MeshBuilder::new(gfx.tess_material),
             houses_mesh: MeshBuilder::new(houses_mat),
             buildmeshes,
+            model_instances: FastMap::default(),
+            model_builders: FastMap::default(),
             zonemeshes,
             mesh_lots: MeshBuilder::new(gfx.tess_material),
         };
@@ -1638,11 +1646,12 @@ impl MapMeshHandler {
             cached.build.clear();
             cached.build.reserve(4);
 
-            let buildmeshes = b
+            let mut buildmeshes = b
                 .buildmeshes
                 .values_mut()
                 .flat_map(|x| x.build(gfx))
                 .collect::<Vec<_>>();
+            buildmeshes.extend(b.build_models(gfx));
 
             if !buildmeshes.is_empty() {
                 cached.build.push(Arc::new(buildmeshes));
@@ -1810,7 +1819,9 @@ impl MapBuilders {
             v.1.instances.clear();
         }
         self.houses_mesh.clear();
+        self.model_instances.clear();
 
+        let models = BuildingModels::get();
         let buildings = &map.buildings();
         for building in map
             .spatial_map()
@@ -1846,6 +1857,22 @@ impl MapBuilders {
                 self.houses_mesh.extend_with(None, |vertices, indices| {
                     append_building_face(&face, LinearColor::gray(0.24), vertices, indices);
                 });
+            }
+            if let Some(placed) = building_models::placement(models, building) {
+                if placed.keeps_ground {
+                    if let Some(shell) = crate::gui::selectable::PreparedShell::new(building) {
+                        growable_mesh::append_ground(&mut self.houses_mesh, &shell);
+                    }
+                }
+                self.model_instances
+                    .entry(placed.model)
+                    .or_default()
+                    .push(MeshInstance {
+                        pos: placed.pos,
+                        dir: placed.dir,
+                        tint: placed.tint,
+                    });
+                continue;
             }
             if append_profiled_building(&mut self.houses_mesh, building) {
                 continue;
@@ -1935,6 +1962,35 @@ impl MapBuilders {
                 );
             }
         }
+    }
+
+    /// The meshes of this chunk's zoned-lot models. A model's mesh is loaded when it is first
+    /// drawn; one that does not load is logged once and its lots stay empty.
+    fn build_models(&mut self, gfx: &mut GfxContext) -> Vec<InstancedMesh> {
+        let models = BuildingModels::get();
+        let mut built = Vec::with_capacity(self.model_instances.len());
+        for (&index, instances) in &mut self.model_instances {
+            let builder = match self.model_builders.entry(index) {
+                Entry::Occupied(builder) => builder.into_mut(),
+                Entry::Vacant(slot) => {
+                    let file = &models.model(index).file;
+                    let mesh = match gfx.mesh(Path::new(file)) {
+                        Ok(mesh) => mesh,
+                        Err(error) => {
+                            log::error!("Failed to load building model {file}: {error:?}");
+                            continue;
+                        }
+                    };
+                    slot.insert(InstancedMeshBuilder::new_ref(&mesh).with_lod(LodSelect::Batch(
+                        vec![BUILDING_LOD_DISTANCE, BUILDING_LOD2_DISTANCE],
+                    )))
+                }
+            };
+            std::mem::swap(&mut builder.instances, instances);
+            built.extend(builder.build(gfx));
+            builder.instances.clear();
+        }
+        built
     }
 
     /// Returns the roof height.

@@ -2,6 +2,7 @@ pub use entity_render::*;
 pub use map_rendering::*;
 pub use orbit_camera::*;
 
+pub(crate) mod building_models;
 mod entity_render;
 pub mod immediate;
 mod map_rendering;
