@@ -58,10 +58,12 @@ pub mod procgen {
 }
 
 mod authored;
+pub mod blocks;
 mod change_detection;
 mod electricity_cache;
 mod height_override;
 pub mod import;
+pub mod infill;
 pub(crate) mod land_frontage;
 mod land_ownership;
 mod land_site;
