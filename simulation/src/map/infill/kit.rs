@@ -1,22 +1,24 @@
 //! The props kit: prop kinds with their manifest size and facing (INFILL I3, plan B.2).
 //!
-//! The table is baked from `/home/durek/blender/out/egregoria/manifest.json` (`size_m`, `front`).
-//! A test compares it against the manifest whenever that file exists.
+//! The table is baked from the asset manifest (`size_m`, `front`). A test compares it against the
+//! manifest named by `EGR_ASSET_MANIFEST` and prints a note when the variable is not set.
 use serde::{Deserialize, Serialize};
 
+/// The discriminants are explicit and never reused: they feed placement seeds (`thin_rank`) and
+/// index `KIT`. Add new kinds at the end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum PropKind {
-    AcUnit,
-    Bench,
-    BikeRack,
-    Bollard,
-    Dumpster,
-    FenceSegment,
-    HedgeSegment,
-    LitterBin,
-    Planter,
-    SignPost,
-    SmallTree,
+    AcUnit = 0,
+    Bench = 1,
+    BikeRack = 2,
+    Bollard = 3,
+    Dumpster = 4,
+    FenceSegment = 5,
+    HedgeSegment = 6,
+    LitterBin = 7,
+    Planter = 8,
+    SignPost = 9,
+    SmallTree = 10,
 }
 
 /// Which local axis of the model is its front. Every kit prop faces `-y`: a prop with direction
@@ -127,32 +129,93 @@ mod tests {
         assert_eq!(PropKind::SignPost.clearance_radius(), 0.35);
     }
 
-    /// Text of the manifest object of `name`, up to the next `"category"` key after its `front`.
-    fn field<'a>(text: &'a str, name: &str, key: &str) -> &'a str {
-        let at = text
-            .find(&format!("\"{name}\": {{"))
-            .expect("asset in manifest");
-        let rest = &text[at..];
-        let k = rest.find(&format!("\"{key}\"")).expect("key in asset");
-        let after = &rest[k + key.len() + 2..];
-        &after[after.find(':').unwrap() + 1..]
+    /// Manifests larger than this are not read (the real one is a few tens of KiB).
+    const MAX_MANIFEST_BYTES: u64 = 4 << 20;
+
+    /// The text of the manifest object of asset `name`: from its `{` to the matching `}`, so a
+    /// lookup can never read a key that belongs to the next asset.
+    fn asset<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+        let open = text.find(&format!("\"{name}\": {{"))? + format!("\"{name}\": ").len();
+        let mut depth = 0usize;
+        let mut in_string = false;
+        let mut escaped = false;
+        for (i, ch) in text[open..].char_indices() {
+            if in_string {
+                match (escaped, ch) {
+                    (true, _) => escaped = false,
+                    (false, '\\') => escaped = true,
+                    (false, '"') => in_string = false,
+                    _ => {}
+                }
+                continue;
+            }
+            match ch {
+                '"' => in_string = true,
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(&text[open..open + i + 1]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// The raw text after `"key":` inside one asset object.
+    fn field<'a>(text: &'a str, name: &str, key: &str) -> Option<&'a str> {
+        let obj = asset(text, name)?;
+        let at = obj.find(&format!("\"{key}\""))?;
+        let rest = &obj[at + key.len() + 2..];
+        Some(&rest[rest.find(':')? + 1..])
     }
 
     #[test]
-    fn table_matches_the_manifest_when_present() {
-        let path = "/home/durek/blender/out/egregoria/manifest.json";
-        let Ok(text) = std::fs::read_to_string(path) else {
-            eprintln!("manifest not present, skipping");
+    fn manifest_lookup_stays_inside_one_asset() {
+        let text = r#"{"assets": {
+            "a": {"category": "props", "front": "-y"},
+            "b": {"category": "props", "size_m": [1.0, 2.0, 3.0], "front": "+x", "note": "}"}
+        }}"#;
+        assert!(
+            field(text, "a", "size_m").is_none(),
+            "must not read b's size_m"
+        );
+        assert!(field(text, "b", "size_m")
+            .unwrap()
+            .trim_start()
+            .starts_with('['));
+        assert!(field(text, "b", "front")
+            .unwrap()
+            .trim_start()
+            .starts_with("\"+x\""));
+        assert!(field(text, "c", "front").is_none());
+        assert!(field(text, "a", "front")
+            .unwrap()
+            .trim_start()
+            .starts_with("\"-y\""));
+    }
+
+    #[test]
+    fn table_matches_the_manifest_when_given() {
+        let Some(path) = std::env::var_os("EGR_ASSET_MANIFEST") else {
+            eprintln!("EGR_ASSET_MANIFEST is not set: skipping the kit manifest check");
             return;
         };
+        let len = std::fs::metadata(&path)
+            .map(|m| m.len())
+            .unwrap_or(u64::MAX);
+        assert!(len <= MAX_MANIFEST_BYTES, "manifest is {len} bytes");
+        let text = std::fs::read_to_string(&path).expect("EGR_ASSET_MANIFEST is readable");
         for e in KIT {
-            let front = field(&text, e.name, "front");
+            let front = field(&text, e.name, "front").expect("front in asset");
             assert!(
                 front.trim_start().starts_with("\"-y\""),
                 "{}: {front:.20}",
                 e.name
             );
-            let size = field(&text, e.name, "size_m");
+            let size = field(&text, e.name, "size_m").expect("size_m in asset");
             let open = size.find('[').unwrap();
             let close = size.find(']').unwrap();
             let v: Vec<f32> = size[open + 1..close]
@@ -160,7 +223,7 @@ mod tests {
                 .map(|s| s.trim().parse().unwrap())
                 .collect();
             assert_eq!(v, e.size_m.to_vec(), "{}", e.name);
-            let cat = field(&text, e.name, "category");
+            let cat = field(&text, e.name, "category").expect("category in asset");
             assert!(cat.trim_start().starts_with("\"props\""), "{}", e.name);
         }
     }

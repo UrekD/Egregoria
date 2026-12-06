@@ -88,9 +88,15 @@ impl RoadEdge {
         })
     }
 
-    /// None for roads the block graph ignores: elevated spans and degenerate geometry.
-    pub fn from_road(road: &Road) -> Option<Self> {
-        if road.elevated_span() {
+    /// None for roads the block graph ignores: water decks and degenerate geometry. A bridge that
+    /// lands on dry ground at either end is a block edge like any other road.
+    pub fn from_road(map: &Map, road: &Road) -> Option<Self> {
+        let wet = |id: IntersectionID| {
+            map.intersections()
+                .get(id)
+                .is_some_and(|i| map.environment().is_water(i.pos.xy()))
+        };
+        if is_water_deck(road.elevated_span(), wet(road.src), wet(road.dst)) {
             return None;
         }
         Self::new(
@@ -141,6 +147,12 @@ impl RoadEdge {
     fn curb_offset(&self) -> f32 {
         self.width * 0.5 + FRONT_SETBACK_M
     }
+}
+
+/// An elevated span with both ends over water is a deck, not frontage: nothing can be parcelled
+/// beside it. A span with a dry end is a land-ended bridge and does bound blocks.
+pub fn is_water_deck(elevated_span: bool, src_wet: bool, dst_wet: bool) -> bool {
+    elevated_span && src_wet && dst_wet
 }
 
 /// A parcellable face: the area inside the curbs.
@@ -205,6 +217,12 @@ pub struct BlockIndex {
     owner: BTreeMap<HalfEdge, Cycle>,
     by_road: BTreeMap<RoadID, [Option<BlockKey>; 2]>,
     by_chunk: BTreeMap<SubscriberChunkID, BTreeSet<BlockKey>>,
+    /// Host block of every outer boundary (`None`: open frontage), keyed like `outers`.
+    hosts: BTreeMap<HalfEdge, Option<BlockKey>>,
+    /// Faces and outer boundaries inserted or removed since the last `assign_holes`. Always empty
+    /// between public calls.
+    dirty_faces: BTreeSet<BlockKey>,
+    dirty_outers: BTreeSet<HalfEdge>,
 }
 
 impl BlockIndex {
@@ -213,7 +231,7 @@ impl BlockIndex {
         let edges = map
             .roads()
             .iter()
-            .filter_map(|(id, road)| Some((id, RoadEdge::from_road(road)?)))
+            .filter_map(|(id, road)| Some((id, RoadEdge::from_road(map, road)?)))
             .collect();
         Self::from_edges(edges)
     }
@@ -243,13 +261,25 @@ impl BlockIndex {
     pub fn refresh(&mut self, map: &Map, touched: &BTreeSet<RoadID>) {
         let changes = touched
             .iter()
-            .map(|&id| (id, map.roads().get(id).and_then(RoadEdge::from_road)))
+            .map(|&id| {
+                (
+                    id,
+                    map.roads()
+                        .get(id)
+                        .and_then(|road| RoadEdge::from_road(map, road)),
+                )
+            })
             .collect();
         self.update(changes);
     }
 
     /// Applies new geometry (`None` removes the road) and refreshes the affected faces.
     pub fn update(&mut self, changes: BTreeMap<RoadID, Option<RoadEdge>>) {
+        self.update_counted(changes);
+    }
+
+    /// `update`, returning how many component boundaries had to be re-hosted.
+    fn update_counted(&mut self, changes: BTreeMap<RoadID, Option<RoadEdge>>) -> usize {
         let mut dirty: BTreeSet<IntersectionID> = BTreeSet::new();
         let mut stale: BTreeSet<RoadID> = BTreeSet::new();
         for (road, new) in changes {
@@ -291,7 +321,7 @@ impl BlockIndex {
             .flat_map(|&node| self.outgoing(node, &mut cache).clone())
             .collect();
         self.trace(starts);
-        self.assign_holes();
+        self.assign_holes()
     }
 
     /// The half-edges leaving `node`, counter-clockwise by current geometry, ties by `RoadID`.
@@ -480,6 +510,7 @@ impl BlockIndex {
             self.by_chunk.entry(chunk).or_default().insert(key);
         }
         self.faces.insert(key, block);
+        self.dirty_faces.insert(key);
     }
 
     fn insert_outer(&mut self, edges: Vec<HalfEdge>) {
@@ -490,6 +521,7 @@ impl BlockIndex {
         for &edge in &edges {
             self.owner.insert(edge, Cycle::Outer(key));
         }
+        self.dirty_outers.insert(key);
         self.outers.insert(
             key,
             Outer {
@@ -507,6 +539,7 @@ impl BlockIndex {
                 let Some(block) = self.faces.remove(&key) else {
                     return;
                 };
+                self.dirty_faces.insert(key);
                 for edge in &block.edges {
                     self.owner.remove(edge);
                     self.set_by_road(*edge, None);
@@ -569,26 +602,71 @@ impl BlockIndex {
     }
 
     /// Gives every component boundary to the block that contains it, or leaves it open.
-    fn assign_holes(&mut self) {
-        for block in self.faces.values_mut() {
-            block.holes.clear();
-            block.hole_runs.clear();
+    ///
+    /// Local: only boundaries that are new, whose host changed, or that lie inside a face that was
+    /// just (re)built are re-hosted, and only the blocks involved get their hole lists rewritten.
+    /// The scan over all boundaries is an AABB test per fresh face, no polygon work.
+    fn assign_holes(&mut self) -> usize {
+        let dirty_faces = std::mem::take(&mut self.dirty_faces);
+        let dirty_outers = std::mem::take(&mut self.dirty_outers);
+        let mut affected: BTreeSet<BlockKey> = dirty_faces.clone();
+        let gone: Vec<HalfEdge> = self
+            .hosts
+            .keys()
+            .filter(|key| !self.outers.contains_key(key))
+            .copied()
+            .collect();
+        for key in gone {
+            if let Some(Some(old)) = self.hosts.remove(&key) {
+                affected.insert(old);
+            }
         }
-        let hosts: Vec<(HalfEdge, Option<BlockKey>)> = self
+        let fresh: Vec<AABB> = dirty_faces
+            .iter()
+            .filter_map(|key| self.faces.get(key))
+            .map(|block| block.aabb)
+            .collect();
+        let rehost: Vec<HalfEdge> = self
             .outers
             .iter()
-            .map(|(&key, outer)| (key, self.host_of(outer)))
+            .filter(|(key, outer)| {
+                let old = self.hosts.get(key).copied();
+                old.is_none()
+                    || dirty_outers.contains(key)
+                    || old
+                        .flatten()
+                        .is_some_and(|host| dirty_faces.contains(&host))
+                    || fresh.iter().any(|aabb| aabb.contains(outer.probe))
+            })
+            .map(|(&key, _)| key)
             .collect();
-        for (key, host) in hosts {
-            let outer = self.outers[&key].clone();
-            for &edge in &outer.edges {
+        let rehosted = rehost.len();
+        for key in rehost {
+            let host = self.host_of(&self.outers[&key]);
+            if let Some(Some(old)) = self.hosts.insert(key, host) {
+                affected.insert(old);
+            }
+            affected.extend(host);
+            let edges = self.outers[&key].edges.clone();
+            for edge in edges {
                 self.set_by_road(edge, host);
             }
-            if let Some(block) = host.and_then(|host| self.faces.get_mut(&host)) {
-                block.holes.push(outer.curb);
-                block.hole_runs.extend(outer.edges);
+        }
+        for key in affected {
+            let Some(block) = self.faces.get_mut(&key) else {
+                continue;
+            };
+            block.holes.clear();
+            block.hole_runs.clear();
+            for (outer_key, host) in &self.hosts {
+                if *host == Some(key) {
+                    let outer = &self.outers[outer_key];
+                    block.holes.push(outer.curb.clone());
+                    block.hole_runs.extend(outer.edges.iter().copied());
+                }
             }
         }
+        rehosted
     }
 
     pub fn get(&self, key: BlockKey) -> Option<&Block> {
@@ -829,6 +907,32 @@ mod tests {
             self.index.update([(id, None)].into());
         }
 
+        /// A new road id and its edge, not yet in the index (for batched updates).
+        fn new_edge(
+            &mut self,
+            a: IntersectionID,
+            b: IntersectionID,
+            via: &[Vec2],
+            w: f32,
+        ) -> (RoadID, Option<RoadEdge>) {
+            let id = self.roads.insert(());
+            let pts = std::iter::once(self.pos[&a])
+                .chain(via.iter().copied())
+                .chain(std::iter::once(self.pos[&b]));
+            (id, RoadEdge::new(a, b, pts, w))
+        }
+
+        /// One `update` call for several changes, as `split_road` or a merge emits them.
+        fn apply(&mut self, changes: Vec<(RoadID, Option<RoadEdge>)>) {
+            for (id, edge) in &changes {
+                match edge {
+                    Some(edge) => self.edges.insert(*id, edge.clone()),
+                    None => self.edges.remove(id),
+                };
+            }
+            self.index.update(changes.into_iter().collect());
+        }
+
         /// A closed polygon of straight roads through `pts`.
         fn ring(&mut self, pts: &[Vec2]) -> Vec<RoadID> {
             let ids: Vec<_> = pts.iter().map(|p| self.node(p.x, p.y)).collect();
@@ -847,6 +951,7 @@ mod tests {
             assert_eq!(a.owner, b.owner, "owner");
             assert_eq!(a.by_road, b.by_road, "by_road");
             assert_eq!(a.by_chunk, b.by_chunk, "by_chunk");
+            assert_eq!(a.hosts, b.hosts, "hosts");
         }
     }
 
@@ -901,7 +1006,7 @@ mod tests {
     fn snapshot(map: &Map) -> BTreeMap<RoadID, RoadEdge> {
         map.roads()
             .iter()
-            .filter_map(|(id, road)| Some((id, RoadEdge::from_road(road)?)))
+            .filter_map(|(id, road)| Some((id, RoadEdge::from_road(map, road)?)))
             .collect()
     }
 
@@ -1226,7 +1331,7 @@ mod tests {
                 .collect();
             let mut live: Vec<RoadID> = Vec::new();
             for _ in 0..120 {
-                match rng.below(5) {
+                match rng.below(9) {
                     0 | 1 => {
                         let (a, b) = (nodes[rng.below(nodes.len())], nodes[rng.below(nodes.len())]);
                         if f.pos[&a] != f.pos[&b] {
@@ -1272,6 +1377,80 @@ mod tests {
                         f.remove(id);
                         live.push(f.road_via(old.src, m, &[], old.width));
                         live.push(f.road_via(m, old.dst, &[], old.width));
+                    }
+                    5 if !live.is_empty() => {
+                        // Batched split, as `split_road` emits it: 1 removal + 2 additions in
+                        // one update.
+                        let id = live.swap_remove(rng.below(live.len()));
+                        let old = f.edges[&id].clone();
+                        let mid = (f.pos[&old.src] + f.pos[&old.dst]) * 0.5;
+                        let m = f.node(mid.x, mid.y);
+                        let (a, ea) = f.new_edge(old.src, m, &[], old.width);
+                        let (b, eb) = f.new_edge(m, old.dst, &[], old.width);
+                        f.apply(vec![(id, None), (a, ea), (b, eb)]);
+                        live.extend([a, b]);
+                    }
+                    6 => {
+                        // Merge: a node with exactly two roads is dissolved into one road.
+                        let mut degree: BTreeMap<IntersectionID, Vec<RoadID>> = BTreeMap::new();
+                        for (&id, e) in &f.edges {
+                            degree.entry(e.src).or_default().push(id);
+                            degree.entry(e.dst).or_default().push(id);
+                        }
+                        let pairs: Vec<_> = degree
+                            .values()
+                            .filter(|v| v.len() == 2 && v[0] != v[1])
+                            .cloned()
+                            .collect();
+                        if !pairs.is_empty() {
+                            let pair = &pairs[rng.below(pairs.len())];
+                            let (e0, e1) = (f.edges[&pair[0]].clone(), f.edges[&pair[1]].clone());
+                            let other = |e: &RoadEdge, shared: IntersectionID| {
+                                if e.src == shared {
+                                    e.dst
+                                } else {
+                                    e.src
+                                }
+                            };
+                            let shared = [e0.src, e0.dst]
+                                .into_iter()
+                                .find(|n| *n == e1.src || *n == e1.dst)
+                                .unwrap();
+                            let (a, b) = (other(&e0, shared), other(&e1, shared));
+                            if a != b && f.pos[&a] != f.pos[&b] {
+                                let (m, em) = f.new_edge(a, b, &[], e0.width);
+                                f.apply(vec![(pair[0], None), (pair[1], None), (m, em)]);
+                                live.retain(|r| *r != pair[0] && *r != pair[1]);
+                                live.push(m);
+                            }
+                        }
+                    }
+                    7 => {
+                        // An island ring (a hole candidate) in one update.
+                        let (cx, cy) = (rng.below(8) as f32 * 80.0, rng.below(8) as f32 * 80.0);
+                        let ids: Vec<_> = rect(cx - 15.0, cy - 15.0, cx + 15.0, cy + 15.0)
+                            .iter()
+                            .map(|p| f.node(p.x, p.y))
+                            .collect();
+                        let changes: Vec<_> = (0..4)
+                            .map(|i| f.new_edge(ids[i], ids[(i + 1) % 4], &[], 6.0))
+                            .collect();
+                        live.extend(changes.iter().map(|c| c.0));
+                        f.apply(changes);
+                    }
+                    8 if live.len() >= 2 => {
+                        // A mixed batch: remove two roads and add one in one update.
+                        let a = live.swap_remove(rng.below(live.len()));
+                        let b = live.swap_remove(rng.below(live.len()));
+                        let (n0, n1) =
+                            (nodes[rng.below(nodes.len())], nodes[rng.below(nodes.len())]);
+                        let mut changes = vec![(a, None), (b, None)];
+                        if f.pos[&n0] != f.pos[&n1] {
+                            let (id, edge) = f.new_edge(n0, n1, &[], 10.0);
+                            live.push(id);
+                            changes.push((id, edge));
+                        }
+                        f.apply(changes);
                     }
                     _ => {}
                 }
@@ -1326,7 +1505,54 @@ mod tests {
     }
 
     #[test]
-    fn elevated_spans_are_not_graph_edges() {
+    fn only_spans_with_both_ends_over_water_are_decks() {
+        assert!(is_water_deck(true, true, true));
+        assert!(!is_water_deck(true, true, false), "land-ended at dst");
+        assert!(!is_water_deck(true, false, true), "land-ended at src");
+        assert!(
+            !is_water_deck(true, false, false),
+            "a flyover over dry land"
+        );
+        assert!(
+            !is_water_deck(false, true, true),
+            "a ground road is never a deck"
+        );
+    }
+
+    #[test]
+    fn hole_assignment_only_touches_boundaries_near_the_edit() {
+        // A 4 x 4 grid of separate rings, each with a small island inside.
+        let mut f = Fixture::new();
+        let mut centres = Vec::new();
+        for gy in 0..4 {
+            for gx in 0..4 {
+                let (x, y) = (gx as f32 * 200.0, gy as f32 * 200.0);
+                f.ring(&rect(x, y, x + 180.0, y + 180.0));
+                centres.push((x + 90.0, y + 90.0));
+            }
+        }
+        let n_islands = centres.len();
+        for (cx, cy) in centres {
+            f.ring(&rect(cx - 15.0, cy - 15.0, cx + 15.0, cy + 15.0));
+        }
+        f.assert_consistent();
+        assert_eq!(f.index.outers.len(), 2 * n_islands);
+        // Add an unconnected road outside every ring: at most a few boundaries may be re-hosted.
+        let a = f.node(850.0, 850.0);
+        let b = f.node(790.0, 790.0);
+        let (id, edge) = f.new_edge(a, b, &[], 8.0);
+        f.edges.insert(id, edge.clone().unwrap());
+        let rehosted = f.index.update_counted([(id, edge)].into());
+        f.assert_consistent();
+        assert!(
+            rehosted <= 3,
+            "{rehosted} of {} boundaries re-hosted",
+            f.index.outers.len()
+        );
+    }
+
+    #[test]
+    fn land_ended_water_bridges_are_graph_edges() {
         let mut environment = Environment::new(1, 1);
         environment.terrain_apply(environment.bounds(), |_| 4.0);
         environment
@@ -1344,11 +1570,13 @@ mod tests {
             )
             .unwrap();
         assert!(map.roads()[bridge].elevated_span());
-        assert!(RoadEdge::from_road(&map.roads()[bridge]).is_none());
         let index = BlockIndex::rebuild(&map);
-        assert!(index.edge(bridge).is_none());
-        for (id, road) in map.roads() {
-            assert_eq!(index.edge(id).is_some(), !road.elevated_span());
+        assert!(
+            index.edge(bridge).is_some(),
+            "a bridge between dry banks bounds blocks"
+        );
+        for (id, _) in map.roads() {
+            assert!(index.edge(id).is_some());
         }
     }
 

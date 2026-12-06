@@ -20,32 +20,35 @@
 use crate::map::infill::kit::PropKind;
 use crate::map::infill::policy::{InfillDensity, InfillMode, InfillPolicy, InfillStyle};
 use crate::map::infill::voids::{
-    dm, world_cell, Cell, LineRole, Void, VoidClass, VoidKind, YardRole,
+    cell_order, dm, world_cell, Cell, LineRole, Void, VoidClass, VoidKind, YardRole,
 };
 use common::mix64;
 use geom::{vec2, Polygon, Vec2, Vec3};
 use prototypes::{Density, ZoneKind};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Props per hectare of void.
 pub const PROPS_PER_HA: f32 = 250.0;
 /// Hard cap per fill.
 pub const MAX_PROPS_PER_FILL: usize = 400;
-/// Floor of the per-fill cap (80 = 250 per ha at 0.32 ha), so a 150 m^2 pocket park is not stripped
-/// to a handful of props. Deviation from the literal 250 per ha, flagged in the I3 report.
-pub const MIN_PROPS_PER_FILL: usize = 80;
+/// Side of the world-anchored tiles thinning works in, in metres.
+pub const THIN_TILE_M: f32 = 16.0;
+/// Share of the plan budget the tile quotas spend. The rest absorbs rounding, so the global cap
+/// below is a guard that almost never fires and never decides which props survive.
+const TILE_BUDGET_SHARE: f32 = 0.8;
 /// Side of the square park the Develop button builds (`services.lua:43`).
 pub const PARK_SIZE_M: u32 = 20;
 /// Smallest free square a suggested surface parking lot needs (heuristic: 10 stalls).
 pub const PARKING_MIN_SQUARE_M: u32 = 12;
 
+/// The discriminants feed placement seeds through `id`, so they are explicit and never reused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum GroundKind {
-    Grass,
-    Paving,
-    Gravel,
-    Soil,
-    Path,
+    Grass = 0,
+    Paving = 1,
+    Gravel = 2,
+    Soil = 3,
+    Path = 4,
 }
 
 impl GroundKind {
@@ -54,15 +57,16 @@ impl GroundKind {
     }
 }
 
+/// The discriminants feed placement seeds through `id`, so they are explicit and never reused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FillType {
-    Backyard,
-    ServiceYard,
-    FrontGarden,
-    Verge,
-    PocketPark,
-    Plaza,
-    CommunityGarden,
+    Backyard = 0,
+    ServiceYard = 1,
+    FrontGarden = 2,
+    Verge = 3,
+    PocketPark = 4,
+    Plaza = 5,
+    CommunityGarden = 6,
 }
 
 impl FillType {
@@ -132,12 +136,12 @@ fn unit(h: u64) -> f32 {
     (h >> 40) as f32 / (1u64 << 24) as f32
 }
 
-/// Per-fill cap on props for a void of `area_m2`: 250 per hectare of void, floored at
-/// `MIN_PROPS_PER_FILL`, never above `MAX_PROPS_PER_FILL`.
-/// Adapted in spirit from Placemaker `ObjectBudget.cs:20-28` (per-ha budget with a minimum cap).
+/// Per-fill cap on props for a void of `area_m2`: 250 per hectare of void, rounded up, never above
+/// `MAX_PROPS_PER_FILL`. No floor: a small void gets a small budget.
+/// Adapted in spirit from Placemaker `ObjectBudget.cs:20-28` (per-ha budget).
 pub fn budget_cap(area_m2: u32) -> usize {
     let per_ha = (u64::from(area_m2) * PROPS_PER_HA as u64).div_ceil(10_000) as usize;
-    per_ha.clamp(MIN_PROPS_PER_FILL, MAX_PROPS_PER_FILL)
+    per_ha.min(MAX_PROPS_PER_FILL)
 }
 
 /// Stable thinning rank of a placement: higher is thinned first. Position-only.
@@ -145,50 +149,117 @@ pub fn thin_rank(p: &PropPlacement) -> u64 {
     mix64(pack(dm(p.pos.x), dm(p.pos.y)), p.kind as u64 + 1)
 }
 
-/// Thin `props` to `cap`: trees first (highest rank first), then every 2nd hedge (odd ordinals,
-/// one at a time), then optional furniture (highest rank first), then, as a last resort, the tail
-/// of the list. The order of the survivors is kept.
-pub fn thin_to_budget(props: &mut Vec<PropPlacement>, cap: usize) {
-    if props.len() <= cap {
-        return;
-    }
-    let mut excess = props.len() - cap;
-    let mut removed = vec![false; props.len()];
-    let take = |idx: usize, excess: &mut usize, removed: &mut Vec<bool>| {
-        if *excess > 0 && !removed[idx] {
-            removed[idx] = true;
-            *excess -= 1;
-        }
+/// Odd lattice pieces of a hedge line. The index is the piece's slot on the world-anchored lattice
+/// along its own axis (as `lattice_pieces` lays them out), so the parity does not depend on which
+/// other pieces exist.
+fn hedge_is_odd(p: &PropPlacement) -> bool {
+    let axis = vec2(p.dir.x, p.dir.y);
+    let Some(u) = axis.try_normalize() else {
+        return false;
     };
-    let by_rank = |kind_filter: &dyn Fn(PropKind) -> bool| {
-        let mut v: Vec<usize> = (0..props.len())
-            .filter(|&i| kind_filter(props[i].kind))
-            .collect();
-        v.sort_by_key(|&i| (std::cmp::Reverse(thin_rank(&props[i])), i));
-        v
-    };
-    for i in by_rank(&|k| k == PropKind::SmallTree) {
-        take(i, &mut excess, &mut removed);
+    let piece = PropKind::HedgeSegment.entry().size_m[0];
+    let t = dm(vec2(p.pos.x, p.pos.y).dot(u)) as f32 / 10.0;
+    ((t / piece).floor() as i32).rem_euclid(2) == 1
+}
+
+/// Phase in which a prop is dropped: trees, every 2nd hedge piece, optional furniture, the other
+/// fence and hedge pieces, then everything else.
+fn thin_phase(p: &PropPlacement) -> u8 {
+    match p.kind {
+        PropKind::SmallTree => 0,
+        PropKind::HedgeSegment if hedge_is_odd(p) => 1,
+        k if k.is_optional_furniture() => 2,
+        k if k.is_segment() => 3,
+        _ => 4,
     }
-    let hedges: Vec<usize> = (0..props.len())
-        .filter(|&i| props[i].kind == PropKind::HedgeSegment)
-        .collect();
-    for (n, &i) in hedges.iter().enumerate() {
-        if n % 2 == 1 {
-            take(i, &mut excess, &mut removed);
-        }
-    }
-    for i in by_rank(&|k| k.is_optional_furniture()) {
-        take(i, &mut excess, &mut removed);
-    }
-    for i in (0..props.len()).rev() {
-        take(i, &mut excess, &mut removed);
-    }
+}
+
+/// The props of `idx` (indices into `props`) in the order thinning drops them.
+fn drop_order(props: &[PropPlacement], idx: &[usize]) -> Vec<usize> {
+    let mut order = idx.to_vec();
+    order.sort_by_key(|&i| {
+        (
+            thin_phase(&props[i]),
+            std::cmp::Reverse(thin_rank(&props[i])),
+            i,
+        )
+    });
+    order
+}
+
+fn retain_unmarked(props: &mut Vec<PropPlacement>, removed: &[bool]) {
     let mut n = 0;
     props.retain(|_| {
         n += 1;
         !removed[n - 1]
     });
+}
+
+/// Thin `props` to `cap` as one group: trees first (highest position rank first), then every 2nd
+/// hedge piece, then optional furniture, then the remaining fence and hedge pieces, then the rest.
+/// The order of the survivors is kept. This is the final guard of `compose`; the normal path is
+/// `thin_tiles`, whose result for one tile never depends on another.
+pub fn thin_to_budget(props: &mut Vec<PropPlacement>, cap: usize) {
+    if props.len() <= cap {
+        return;
+    }
+    let all: Vec<usize> = (0..props.len()).collect();
+    let mut removed = vec![false; props.len()];
+    for &i in drop_order(props, &all).iter().take(props.len() - cap) {
+        removed[i] = true;
+    }
+    retain_unmarked(props, &removed);
+}
+
+/// The world-anchored thinning tile of a point.
+fn tile_of(p: Vec3) -> (i32, i32) {
+    (
+        (p.x / THIN_TILE_M).floor() as i32,
+        (p.y / THIN_TILE_M).floor() as i32,
+    )
+}
+
+/// Thin every tile of `props` down to `quota(tile)` with the same drop order as `thin_to_budget`.
+/// Tiles are the world lattice of `THIN_TILE_M`, so a prop is thinned or kept by what is inside
+/// its own tile and nothing else: editing one end of a void cannot change the other end.
+pub fn thin_tiles(props: &mut Vec<PropPlacement>, quota: &dyn Fn((i32, i32)) -> usize) {
+    let mut tiles: BTreeMap<(i32, i32), Vec<usize>> = BTreeMap::new();
+    for (i, p) in props.iter().enumerate() {
+        tiles.entry(tile_of(p.pos)).or_default().push(i);
+    }
+    let mut removed = vec![false; props.len()];
+    for (tile, idx) in tiles {
+        let q = quota(tile);
+        if idx.len() > q {
+            for &i in drop_order(props, &idx).iter().take(idx.len() - q) {
+                removed[i] = true;
+            }
+        }
+    }
+    retain_unmarked(props, &removed);
+}
+
+/// Void area (1 m^2 cells) per thinning tile.
+fn tile_areas(v: &Void) -> BTreeMap<(i32, i32), u32> {
+    let mut areas = BTreeMap::new();
+    for j in 0..v.raster.h as i32 {
+        for i in 0..v.raster.w as i32 {
+            if v.cell(i, j).is_void() {
+                let c = v.raster.center(i, j);
+                *areas.entry(tile_of(Vec3::new(c.x, c.y, 0.0))).or_insert(0) += 1;
+            }
+        }
+    }
+    areas
+}
+
+/// Props one tile may keep: `TILE_BUDGET_SHARE` of the per-ha budget over the tile's void area,
+/// rounded by a hash of the tile so rounding is unbiased and position-only.
+fn tile_quota(areas: &BTreeMap<(i32, i32), u32>, tile: (i32, i32), salt: u64) -> usize {
+    let area = areas.get(&tile).copied().unwrap_or(0) as f32;
+    let per_m2 = PROPS_PER_HA / 10_000.0 * TILE_BUDGET_SHARE;
+    let frac = unit(mix64(pack(tile.0, tile.1), salt ^ 0x71e));
+    (area * per_m2 + frac).floor() as usize
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -216,7 +287,7 @@ fn garden_ok(v: &Void) -> bool {
 /// Where the path spine starts: the curb-touching cell nearest the pole (ties to the lower world
 /// cell). `None` for voids without curb contact.
 pub fn entrance_pos(void: &Void) -> Option<Vec2> {
-    let mut best: Option<(f32, (i32, i32), Vec2)> = None;
+    let mut best: Option<(f32, (u64, i32, i32), Vec2)> = None;
     for j in 0..void.raster.h as i32 {
         for i in 0..void.raster.w as i32 {
             if void.cell(i, j) != Cell::Free
@@ -225,10 +296,7 @@ pub fn entrance_pos(void: &Void) -> Option<Vec2> {
                 continue;
             }
             let c = void.raster.center(i, j);
-            let key = (c.distance2(void.pole_pos), {
-                let w = world_cell(c);
-                (w.1, w.0)
-            });
+            let key = (c.distance2(void.pole_pos), cell_order(world_cell(c)));
             if best.map_or(true, |(d, w, _)| key.0 < d || (key.0 == d && key.1 < w)) {
                 best = Some((key.0, key.1, c));
             }
@@ -276,23 +344,34 @@ pub fn select_fill(
 /// Style weights of (park, plaza, garden). Pocket parks and gardens are Green, plazas Urban.
 fn style_weights(style: InfillStyle) -> (u64, u64, u64) {
     match style {
-        InfillStyle::Green => (4, 1, 4),
+        InfillStyle::Green => (4, 1, 6),
         InfillStyle::Urban => (1, 4, 1),
         InfillStyle::Balanced | InfillStyle::Off => (2, 2, 2),
     }
 }
 
+/// Weight of leaving an interior core as bare grass when it could be a community garden.
+const BARE_CORE_WEIGHT: u64 = 2;
+
+/// The auto choice of a block void. Geometry decides what is eligible, the neighbours rule out the
+/// clearly wrong one (no park among mostly urban neighbours, no plaza among mostly residential
+/// ones, nothing without any zoned neighbour), and the style weights choose among what is left.
+/// Mixed neighbourhoods keep park and plaza both open, so style steers them; an interior core
+/// is a garden or bare grass, so style steers that too.
 fn auto_block_fill(void: &Void, policy: &InfillPolicy, salt: u64) -> FillType {
     let (wp, wl, wg) = style_weights(policy.style);
     let mut cands: Vec<(FillType, u64)> = Vec::new();
-    if park_ok(void) && void.votes.mostly_residential() {
-        cands.push((FillType::PocketPark, wp));
-    }
-    if plaza_ok(void) && void.votes.mostly_urban() {
-        cands.push((FillType::Plaza, wl));
-    }
-    if !void.touches_curb() && garden_ok(void) && void.votes.mostly_residential() {
-        cands.push((FillType::CommunityGarden, wg));
+    if void.votes.total() > 0 {
+        if park_ok(void) && !void.votes.mostly_urban() {
+            cands.push((FillType::PocketPark, wp));
+        }
+        if plaza_ok(void) && !void.votes.mostly_residential() {
+            cands.push((FillType::Plaza, wl));
+        }
+        if !void.touches_curb() && garden_ok(void) && !void.votes.mostly_urban() {
+            cands.push((FillType::CommunityGarden, wg));
+            cands.push((FillType::Verge, BARE_CORE_WEIGHT));
+        }
     }
     let total: u64 = cands.iter().map(|c| c.1).sum();
     if total == 0 {
@@ -587,6 +666,8 @@ struct Composer<'a> {
     reserved: Reserved,
     ground: Vec<(Polygon, GroundKind)>,
     props: Vec<PropPlacement>,
+    /// Tree pits: index into `ground` and the position of the tree that owns the pit.
+    pits: Vec<(usize, Vec2)>,
 }
 
 impl<'a> Composer<'a> {
@@ -656,6 +737,23 @@ impl<'a> Composer<'a> {
         self.void.trees.iter().any(|t| t.pos.distance(p) < within)
     }
 
+    /// Is the capsule `a -> b` of radius `r` clear of every existing tree's disc?
+    fn clear_of_trees(&self, a: Vec2, b: Vec2, r: f32) -> bool {
+        self.void
+            .trees
+            .iter()
+            .all(|t| point_segment_distance(t.pos, a, b) >= t.radius() + r)
+    }
+
+    /// A fence or hedge piece `a -> b` when its middle is on free ground and it keeps clear of
+    /// trees along its whole length.
+    fn put_piece(&mut self, kind: PropKind, a: Vec2, b: Vec2) {
+        let mid = (a + b) * 0.5;
+        if self.void.free_at(mid) && self.clear_of_trees(a, b, kind.entry().size_m[1] * 0.5) {
+            self.put_segment(kind, a, b);
+        }
+    }
+
     /// Jittered scatter on a world-anchored lattice of `pitch` (frame axes, from the world
     /// origin), clearance `edge_clear` from the void edge. Candidates are visited in lattice order
     /// and each one's jitter, scale and facing come from its own position seed.
@@ -720,10 +818,7 @@ impl<'a> Composer<'a> {
                 if gap_in > 0 && mix64(self.seed(mid), 10) % gap_in == 0 {
                     continue;
                 }
-                if !self.void.free_at(mid) {
-                    continue;
-                }
-                self.put_segment(kind, pa, pb);
+                self.put_piece(kind, pa, pb);
             }
         }
     }
@@ -743,10 +838,13 @@ fn tree_keep(density: InfillDensity) -> f32 {
     }
 }
 
-pub fn compose(void: &Void, ctx: &ComposeCtx, policy: &InfillPolicy) -> InfillLayout {
-    let Some(fill) = select_fill(void, policy, ctx.mode, ctx.salt) else {
-        return InfillLayout::default();
-    };
+/// Runs the recipe layers for the void's fill, before any budget thinning.
+fn lay_out<'a>(
+    void: &'a Void,
+    ctx: &'a ComposeCtx<'a>,
+    policy: &InfillPolicy,
+) -> Option<Composer<'a>> {
+    let fill = select_fill(void, policy, ctx.mode, ctx.salt)?;
     let mut c = Composer {
         void,
         ctx,
@@ -756,6 +854,7 @@ pub fn compose(void: &Void, ctx: &ComposeCtx, policy: &InfillPolicy) -> InfillLa
         reserved: Reserved::new(),
         ground: Vec::new(),
         props: Vec::new(),
+        pits: Vec::new(),
     };
     // Existing trees stay: everything keeps clear of their discs.
     for t in &void.trees {
@@ -768,12 +867,47 @@ pub fn compose(void: &Void, ctx: &ComposeCtx, policy: &InfillPolicy) -> InfillLa
         FillType::CommunityGarden => community_garden(&mut c),
         FillType::Backyard | FillType::ServiceYard | FillType::FrontGarden => yard(&mut c),
     }
+    Some(c)
+}
+
+pub fn compose(void: &Void, ctx: &ComposeCtx, policy: &InfillPolicy) -> InfillLayout {
+    let Some(mut c) = lay_out(void, ctx, policy) else {
+        return InfillLayout::default();
+    };
     let mut props = std::mem::take(&mut c.props);
+    let areas = tile_areas(void);
+    thin_tiles(&mut props, &|tile| tile_quota(&areas, tile, ctx.salt));
+    // Guard: the tile quotas leave slack, so this only trims rounding overshoot and voids larger
+    // than the per-fill ceiling.
     thin_to_budget(&mut props, budget_cap(void.area_m2));
-    InfillLayout {
+    // A tree that was thinned away takes its pit with it.
+    let gone: BTreeSet<usize> = c
+        .pits
+        .iter()
+        .filter(|(_, at)| {
+            !props
+                .iter()
+                .any(|p| p.kind == PropKind::SmallTree && p.pos.x == at.x && p.pos.y == at.y)
+        })
+        .map(|(i, _)| *i)
+        .collect();
+    let ground = c
+        .ground
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| !gone.contains(i))
+        .map(|(_, g)| g)
+        .collect();
+    InfillLayout { ground, props }
+}
+
+/// The layout before budget thinning, for tests of the recipes themselves.
+#[cfg(test)]
+fn compose_unthinned(void: &Void, ctx: &ComposeCtx, policy: &InfillPolicy) -> InfillLayout {
+    lay_out(void, ctx, policy).map_or_else(InfillLayout::default, |c| InfillLayout {
         ground: c.ground,
-        props,
-    }
+        props: c.props,
+    })
 }
 
 /// Pocket park. Our own rules: perimeter hedge with gaps (and a gap at the gate), a path spine
@@ -799,13 +933,16 @@ fn pocket_park(c: &mut Composer) {
     if let Some(g) = gate {
         if let Some((dir, len)) = (v.pole_pos - g).dir_dist() {
             let mut reach = 0.0;
-            while reach + 0.5 <= len && v.raster.get_at(g + dir * (reach + 0.5)).is_void() {
+            let half = 0.8;
+            while reach + 0.5 <= len
+                && v.raster.get_at(g + dir * (reach + 0.5)).is_void()
+                && c.clear_of_trees(g, g + dir * (reach + 0.5), half)
+            {
                 reach += 0.5;
             }
             if reach >= 2.0 {
                 let end = g + dir * reach;
                 let n = vec2(-dir.y, dir.x);
-                let half = 0.8;
                 c.overlay(
                     Polygon(vec![
                         g + n * half,
@@ -900,6 +1037,7 @@ fn plaza(c: &mut Composer) {
                     continue;
                 }
                 let seed = c.seed(p);
+                c.pits.push((c.ground.len(), p));
                 c.overlay(square_polygon(p, ax, ay, 0.6), GroundKind::Soil);
                 c.put(
                     PropKind::SmallTree,
@@ -917,7 +1055,14 @@ fn plaza(c: &mut Composer) {
 fn community_garden(c: &mut Composer) {
     c.base_ground(GroundKind::Grass);
     let v = c.void;
-    for poly in cell_polygons(v, &|i, j| v.radius_at(i, j) >= 2.0) {
+    // Soil keeps clear of existing trees (a cell is within 0.71 m of its centre).
+    let off_trees = |i: i32, j: i32| {
+        let centre = v.raster.center(i, j);
+        v.trees
+            .iter()
+            .all(|t| centre.distance(t.pos) >= t.radius() + 0.71)
+    };
+    for poly in cell_polygons(v, &|i, j| v.radius_at(i, j) >= 2.0 && off_trees(i, j)) {
         c.overlay(poly, GroundKind::Soil);
     }
     let gate = entrance_pos(v);
@@ -1027,9 +1172,7 @@ fn yard(c: &mut Composer) {
                         continue;
                     }
                 }
-                if v.free_at(mid) {
-                    c.put_segment(kind, pa, pb);
-                }
+                c.put_piece(kind, pa, pb);
             }
         }
     }
@@ -1228,14 +1371,26 @@ mod tests {
     }
 
     #[test]
-    fn budget_cap_is_per_hectare_with_a_floor_and_a_ceiling() {
-        // Floor 80 holds up to 0.32 ha.
+    fn budget_cap_is_250_per_hectare_with_a_ceiling_and_no_floor() {
         assert_eq!(budget_cap(10_000), 250);
         assert_eq!(budget_cap(20_000), 400);
         assert_eq!(budget_cap(1_000_000), 400);
-        assert_eq!(budget_cap(100), MIN_PROPS_PER_FILL);
-        assert_eq!(budget_cap(6_400), 160);
+        assert_eq!(budget_cap(100), 3);
+        assert_eq!(budget_cap(1_152), 29);
         assert_eq!(budget_cap(3_200), 80);
+        assert_eq!(budget_cap(6_400), 160);
+    }
+
+    #[test]
+    fn small_voids_stay_inside_the_plan_budget() {
+        let r = park_raster(vec2(100.0, 200.0), vec2(148.0, 224.0));
+        let v = park_void(&r, &[]);
+        let h = flat;
+        let l = compose(&v, &ctx(&h), &green());
+        // 250 per ha of 1152 m^2, rounded up: the plan number, not a floor.
+        assert_eq!(v.area_m2, 1152);
+        assert!(l.props.len() <= 29, "{} > 29", l.props.len());
+        assert!(!l.props.is_empty());
     }
 
     fn prop(kind: PropKind, i: usize) -> PropPlacement {
@@ -1252,11 +1407,17 @@ mod tests {
     }
 
     fn sample_props() -> Vec<PropPlacement> {
-        // 6 trees, 8 hedges, 3 bins, 2 benches, interleaved by layer order.
+        // 6 trees, 8 hedges, 3 bins, 2 benches, interleaved by layer order. Hedge `h` is the
+        // lattice piece `h` of a line along +x (2 m pieces), so odd `h` are the odd pieces.
         let mut v = Vec::new();
         let mut n = 0;
-        for _ in 0..8 {
-            v.push(prop(PropKind::HedgeSegment, n));
+        for h in 0..8 {
+            v.push(PropPlacement {
+                kind: PropKind::HedgeSegment,
+                pos: vec3_of(2.0 * h as f32 + 1.0, 0.0),
+                dir: Vec3::new(1.0, 0.0, 0.0),
+                scale: 1.0,
+            });
             n += 1;
         }
         for _ in 0..3 {
@@ -1303,7 +1464,7 @@ mod tests {
 
     #[test]
     fn thinning_then_drops_every_second_hedge_then_optional_furniture() {
-        // After the 6 trees (13 left), hedges 1, 3, ... go one at a time.
+        // After the 6 trees (13 left), odd lattice hedge pieces go, highest rank first.
         let mut v = sample_props();
         thin_to_budget(&mut v, 11);
         assert_eq!(kinds(&v, PropKind::SmallTree), 0);
@@ -1314,8 +1475,13 @@ mod tests {
             .iter()
             .filter(|p| p.kind == PropKind::HedgeSegment)
             .collect();
-        assert!(!v.contains(hedges[1]) && !v.contains(hedges[3]));
-        assert!(v.contains(hedges[0]) && v.contains(hedges[2]) && v.contains(hedges[4]));
+        let mut odd: Vec<_> = [1usize, 3, 5, 7].map(|h| hedges[h]).to_vec();
+        odd.sort_by_key(|p| std::cmp::Reverse(thin_rank(p)));
+        assert!(!v.contains(odd[0]) && !v.contains(odd[1]));
+        assert!(v.contains(odd[2]) && v.contains(odd[3]));
+        for even in [0usize, 2, 4, 6] {
+            assert!(v.contains(hedges[even]), "even piece {even} stays");
+        }
         // Down to 7: all odd hedges gone (4), then optional furniture goes before benches.
         let mut v = sample_props();
         thin_to_budget(&mut v, 7);
@@ -1364,15 +1530,16 @@ mod tests {
             style: InfillStyle::Off,
             density: InfillDensity::Normal,
         };
-        // Only one candidate is eligible in each case, so style weights cannot change it.
+        // Mostly residential neighbours rule the plaza out, mostly urban ones the park, so one
+        // candidate is left on a street void; a core is a garden or bare grass by style weight.
         assert_eq!(
             select_fill(&res_street, &green(), None, 0),
             Some(FillType::PocketPark)
         );
-        assert_eq!(
+        assert!(matches!(
             select_fill(&res_core, &green(), None, 0),
-            Some(FillType::CommunityGarden)
-        );
+            Some(FillType::CommunityGarden | FillType::Verge)
+        ));
         assert_eq!(
             select_fill(&com_street, &urban, None, 0),
             Some(FillType::Plaza)
@@ -1412,12 +1579,73 @@ mod tests {
         assert_eq!(select_fill(&sliver, &off, None, 0), None);
     }
 
+    /// A 30 x 30 void with its curb on the west side, shifted `sx` cells east, whose neighbours
+    /// are residential on its west half and commercial on its east half: park and plaza are both
+    /// eligible and neither neighbour vote wins, so only the style weights decide.
+    fn mixed_void(sx: i32) -> Void {
+        let run = [(vec2(sx as f32, 0.0), vec2(sx as f32, 30.0))];
+        let split = sx as f32 + 15.0;
+        let zone = move |p: Vec2| {
+            Some(if p.x < split {
+                ZoneKind::Residential
+            } else {
+                ZoneKind::Commercial
+            })
+        };
+        one_void(&rect_raster((sx, 0), 30, 30), &run, &[], &zone)
+    }
+
+    #[test]
+    fn style_weights_change_the_fill_choice() {
+        let policy = |style| InfillPolicy {
+            style,
+            density: InfillDensity::Normal,
+        };
+        let tally = |style| {
+            let (mut parks, mut plazas) = (0, 0);
+            for sx in 0..64 {
+                match select_fill(&mixed_void(sx), &policy(style), None, 0) {
+                    Some(FillType::PocketPark) => parks += 1,
+                    Some(FillType::Plaza) => plazas += 1,
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            (parks, plazas)
+        };
+        let (gp, gl) = tally(InfillStyle::Green);
+        let (up, ul) = tally(InfillStyle::Urban);
+        let (bp, bl) = tally(InfillStyle::Balanced);
+        assert!(gp > gl && ul > up, "green {gp}/{gl}, urban {up}/{ul}");
+        assert!(gp > bp && bp > up, "park share: {gp} {bp} {up}");
+        assert!(ul > bl && bl > gl, "plaza share: {ul} {bl} {gl}");
+        // Neither style is a hard switch: both fills still appear.
+        assert!(gl > 0 && up > 0, "{gl} {up}");
+    }
+
+    #[test]
+    fn urban_style_leaves_most_interior_cores_bare() {
+        let policy = |style| InfillPolicy {
+            style,
+            density: InfillDensity::Normal,
+        };
+        let gardens = |style| {
+            (0..64)
+                .filter(|&sx| {
+                    let core = one_void(&rect_raster((sx, 0), 30, 30), &[], &[], &residential);
+                    select_fill(&core, &policy(style), None, 0) == Some(FillType::CommunityGarden)
+                })
+                .count()
+        };
+        let (g, u) = (gardens(InfillStyle::Green), gardens(InfillStyle::Urban));
+        assert!(g > u + 10 && u > 0 && g < 64, "green {g}, urban {u}");
+    }
+
     #[test]
     fn park_layers_ground_edges_path_furniture_trees() {
         let r = park_raster(vec2(100.0, 200.0), vec2(148.0, 224.0));
         let v = park_void(&r, &[]);
         let h = flat;
-        let l = compose(&v, &ctx(&h), &green());
+        let l = compose_unthinned(&v, &ctx(&h), &green());
         // Ground: grass covers the whole void; a path polygon lies on top.
         let grass: f32 = l
             .ground
@@ -1436,8 +1664,7 @@ mod tests {
         assert!(count(&l, PropKind::Bench) >= 1);
         assert!(count(&l, PropKind::LitterBin) >= 1);
         assert!(count(&l, PropKind::SmallTree) >= 6);
-        // Everything is inside the void and respects its budget.
-        assert!(l.props.len() <= budget_cap(v.area_m2));
+        // Everything is inside the void.
         for p in &l.props {
             let q = vec2(p.pos.x, p.pos.y);
             assert!(
@@ -1483,28 +1710,53 @@ mod tests {
         assert!(!a.props.is_empty());
     }
 
-    #[test]
-    fn far_end_is_unchanged_by_occupying_the_min_cell_end() {
-        let r = park_raster(vec2(100.0, 200.0), vec2(148.0, 224.0));
-        let h = flat;
-        let base = compose(&park_void(&r, &[]), &ctx(&h), &green());
-        // Occupy a block of cells at the min end (south-west corner area).
+    /// Occupies the 4 x 6 cells at the min corner of a raster whose origin cell is `(ox, oy)`.
+    fn occupy_min_corner(r: &Raster) -> Raster {
         let mut built = r.clone();
         for j in 0..6 {
             for i in 0..4 {
                 built.set(i, j, Cell::Occupied);
             }
         }
+        built
+    }
+
+    #[test]
+    fn far_end_is_unchanged_by_occupying_the_min_cell_end() {
+        let r = park_raster(vec2(100.0, 200.0), vec2(148.0, 224.0));
+        let h = flat;
+        let base = compose(&park_void(&r, &[]), &ctx(&h), &green());
+        let built = occupy_min_corner(&r);
         let after = compose(&park_void(&built, &[]), &ctx(&h), &green());
         assert_ne!(base, after);
-        assert!(
-            base.props.len() < budget_cap(1152),
-            "test void must be under budget: {}",
-            base.props.len()
-        );
+        // Both are inside the plan budget, with no floor to hide behind.
+        assert!(base.props.len() <= 29, "{}", base.props.len());
+        assert!(after.props.len() <= 29, "{}", after.props.len());
         let f0 = far(&base, 128.0);
-        assert!(f0.len() > 8, "{}", f0.len());
+        assert!(f0.len() >= 4, "{}", f0.len());
         assert_eq!(f0, far(&after, 128.0));
+    }
+
+    #[test]
+    fn far_end_is_unchanged_when_the_void_is_over_budget() {
+        // 90 x 90 m: the uncapped layout has several hundred props, so thinning is active.
+        let mut r = Raster::covering(vec2(1.0, 0.0), vec2(0.0, 0.0), vec2(90.0, 90.0), Cell::Free);
+        r.mark_outside(&Polygon::rect(90.0, 90.0));
+        let run = [(vec2(0.0, 0.0), vec2(0.0, 90.0))];
+        let h = flat;
+        let base = compose(&one_void(&r, &run, &[], &residential), &ctx(&h), &green());
+        let built = occupy_min_corner(&r);
+        let after = compose(
+            &one_void(&built, &run, &[], &residential),
+            &ctx(&h),
+            &green(),
+        );
+        assert_ne!(base, after);
+        assert!(base.props.len() <= 203, "{}", base.props.len());
+        assert!(after.props.len() <= 203, "{}", after.props.len());
+        let f0 = far(&base, 64.0);
+        assert!(f0.len() > 20, "{}", f0.len());
+        assert_eq!(f0, far(&after, 64.0));
     }
 
     #[test]
@@ -1530,22 +1782,22 @@ mod tests {
         let r = park_raster(vec2(100.0, 200.0), vec2(148.0, 224.0));
         let v = park_void(&r, &[]);
         let h = flat;
-        let a = compose(&v, &ctx(&h), &green());
+        let a = compose_unthinned(&v, &ctx(&h), &green());
         let salted = ComposeCtx {
             height: &h,
             salt: 5,
             mode: None,
         };
-        let b = compose(&v, &salted, &green());
+        let b = compose_unthinned(&v, &salted, &green());
         assert_ne!(far(&a, 0.0), far(&b, 0.0));
-        assert_eq!(b, compose(&v, &salted, &green()));
+        assert_eq!(b, compose_unthinned(&v, &salted, &green()));
     }
 
     #[test]
     fn existing_trees_are_kept_and_not_overlapped() {
         let r = park_raster(vec2(100.0, 200.0), vec2(148.0, 224.0));
         let h = flat;
-        let base = compose(&park_void(&r, &[]), &ctx(&h), &green());
+        let base = compose_unthinned(&park_void(&r, &[]), &ctx(&h), &green());
         let planted = base
             .props
             .iter()
@@ -1557,7 +1809,7 @@ mod tests {
         };
         let v = park_void(&r, &[tree]);
         assert_eq!(v.trees, vec![tree]);
-        let l = compose(&v, &ctx(&h), &green());
+        let l = compose_unthinned(&v, &ctx(&h), &green());
         for p in &l.props {
             let d = vec2(p.pos.x - tree.pos.x, p.pos.y - tree.pos.y).mag();
             if p.kind == PropKind::SmallTree {
@@ -1577,11 +1829,183 @@ mod tests {
         assert_eq!(far(&base, 140.0), far(&l, 140.0));
     }
 
+    /// Smallest distance from `p` to the segment `a -> b`.
+    fn seg_dist(p: Vec2, a: Vec2, b: Vec2) -> f32 {
+        point_segment_distance(p, a, b)
+    }
+
+    /// Smallest distance from `p` to the polygon (zero inside).
+    fn poly_dist(p: Vec2, poly: &Polygon) -> f32 {
+        if poly.contains(p) {
+            return 0.0;
+        }
+        let n = poly.0.len();
+        (0..n)
+            .map(|i| seg_dist(p, poly.0[i], poly.0[(i + 1) % n]))
+            .fold(f32::MAX, f32::min)
+    }
+
+    /// Nothing a layout places may overlap an existing tree's disc: solid props, the whole
+    /// capsule of every fence or hedge piece, and every non-base ground polygon.
+    fn assert_trees_untouched(l: &InfillLayout, trees: &[ExistingTree]) {
+        for t in trees {
+            for p in &l.props {
+                let q = vec2(p.pos.x, p.pos.y);
+                if p.kind.is_segment() {
+                    let half = p.scale * p.kind.entry().size_m[0] * 0.5;
+                    let axis = vec2(p.dir.x, p.dir.y)
+                        .try_normalize()
+                        .unwrap_or(vec2(1.0, 0.0));
+                    let d = seg_dist(t.pos, q - axis * half, q + axis * half);
+                    let need = t.radius() + p.kind.entry().size_m[1] * 0.5;
+                    assert!(d >= need - 1e-3, "{p:?} crosses a tree: {d} < {need}");
+                } else {
+                    let d = q.distance(t.pos);
+                    let need = t.radius() + p.kind.clearance_radius();
+                    assert!(d >= need - 1e-3, "{p:?} d={d} < {need}");
+                }
+            }
+            for (poly, kind) in &l.ground {
+                if matches!(kind, GroundKind::Path | GroundKind::Soil) {
+                    let d = poly_dist(t.pos, poly);
+                    assert!(
+                        d >= t.radius() - 1e-3,
+                        "{kind:?} ground overlaps a tree: {d} < {}",
+                        t.radius()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn trees_are_not_crossed_by_hedges_paths_or_the_spine() {
+        let r = park_raster(vec2(100.0, 200.0), vec2(148.0, 224.0));
+        let h = flat;
+        let base = compose_unthinned(&park_void(&r, &[]), &ctx(&h), &green());
+        // One tree on the west hedge line, one on the path spine, one on the north hedge.
+        let gate = entrance_pos(&park_void(&r, &[])).unwrap();
+        let spine_mid = {
+            let v = park_void(&r, &[]);
+            gate + (v.pole_pos - gate) * 0.5
+        };
+        let trees = [
+            ExistingTree {
+                pos: vec2(100.4, 205.0),
+                size: 3.0,
+            },
+            ExistingTree {
+                pos: spine_mid,
+                size: 3.0,
+            },
+            ExistingTree {
+                pos: vec2(120.0, 223.6),
+                size: 3.0,
+            },
+        ];
+        let v = park_void(&r, &trees);
+        let l = compose_unthinned(&v, &ctx(&h), &green());
+        assert_ne!(base, l);
+        assert_trees_untouched(&l, &trees);
+        // The spine still exists, it just stops short of the tree.
+        assert!(l.ground.iter().any(|(_, k)| *k == GroundKind::Path));
+    }
+
+    #[test]
+    fn garden_soil_and_plaza_pits_keep_off_trees() {
+        let mut r = Raster::covering(vec2(1.0, 0.0), vec2(0.0, 0.0), vec2(24.0, 24.0), Cell::Free);
+        r.mark_outside(&Polygon::rect(24.0, 24.0));
+        let trees = [ExistingTree {
+            pos: vec2(12.0, 12.0),
+            size: 3.0,
+        }];
+        let h = flat;
+        let garden = ComposeCtx {
+            height: &h,
+            salt: 0,
+            mode: Some(InfillMode::Garden),
+        };
+        let v = one_void(&r, &[], &trees, &residential);
+        let l = compose_unthinned(&v, &garden, &green());
+        assert!(l.ground.iter().any(|(_, k)| *k == GroundKind::Soil));
+        assert_trees_untouched(&l, &trees);
+        let run = [(vec2(0.0, 0.0), vec2(24.0, 0.0))];
+        let plaza = ComposeCtx {
+            height: &h,
+            salt: 0,
+            mode: Some(InfillMode::Plaza),
+        };
+        let v = one_void(&r, &run, &trees, &commercial);
+        let l = compose_unthinned(&v, &plaza, &green());
+        assert_trees_untouched(&l, &trees);
+    }
+
+    #[test]
+    fn thinning_a_plaza_tree_takes_its_soil_pit_with_it() {
+        let mut r = Raster::covering(vec2(1.0, 0.0), vec2(0.0, 0.0), vec2(40.0, 40.0), Cell::Free);
+        r.mark_outside(&Polygon::rect(40.0, 40.0));
+        let run = [(vec2(0.0, 0.0), vec2(40.0, 0.0))];
+        let v = one_void(&r, &run, &[], &commercial);
+        let h = flat;
+        let plaza = ComposeCtx {
+            height: &h,
+            salt: 0,
+            mode: Some(InfillMode::Plaza),
+        };
+        let l = compose(&v, &plaza, &green());
+        let trees: Vec<_> = l
+            .props
+            .iter()
+            .filter(|p| p.kind == PropKind::SmallTree)
+            .collect();
+        let pits: Vec<_> = l
+            .ground
+            .iter()
+            .filter(|(_, k)| *k == GroundKind::Soil)
+            .collect();
+        assert_eq!(pits.len(), trees.len(), "one pit per surviving tree");
+        for (poly, _) in &pits {
+            let c = poly.0.iter().fold(Vec2::ZERO, |a, p| a + *p) * 0.25;
+            assert!(
+                trees
+                    .iter()
+                    .any(|t| vec2(t.pos.x, t.pos.y).distance(c) < 1e-3),
+                "pit at {c:?} has no tree"
+            );
+        }
+        // The layout is thinned (otherwise this test proves nothing).
+        let unthinned_trees = 5 * 5;
+        assert!(trees.len() < unthinned_trees);
+    }
+
+    #[test]
+    fn enum_discriminants_that_feed_seeds_are_pinned() {
+        use GroundKind::*;
+        assert_eq!(
+            [Grass, Paving, Gravel, Soil, Path].map(GroundKind::id),
+            [0, 1, 2, 3, 4]
+        );
+        use FillType::*;
+        assert_eq!(
+            [
+                Backyard,
+                ServiceYard,
+                FrontGarden,
+                Verge,
+                PocketPark,
+                Plaza,
+                CommunityGarden
+            ]
+            .map(FillType::id),
+            [0, 1, 2, 3, 4, 5, 6]
+        );
+    }
+
     #[test]
     fn segment_props_follow_the_slope_with_pitch_in_dir() {
         let r = park_raster(vec2(100.0, 200.0), vec2(148.0, 224.0));
         let h = |p: Vec2| 0.1 * p.x;
-        let l = compose(&park_void(&r, &[]), &ctx(&h), &green());
+        let l = compose_unthinned(&park_void(&r, &[]), &ctx(&h), &green());
         let segs: Vec<_> = l.props.iter().filter(|p| p.kind.is_segment()).collect();
         assert!(segs.len() > 10);
         let mut uphill = 0;
@@ -1619,9 +2043,11 @@ mod tests {
         );
         assert!(l.props.len() <= MAX_PROPS_PER_FILL);
         assert!(l.props.len() > 50);
-        // Thinning started with trees: hedges of the whole perimeter are all there.
-        let uncapped = 4 * 90 / 2;
-        assert!(count(&l, PropKind::HedgeSegment) > uncapped / 2 - 10);
+        // Thinning is active, and it started with the trees: the perimeter hedge is mostly kept.
+        let raw = compose_unthinned(&v, &ctx(&h), &green());
+        assert!(raw.props.len() > budget_cap(v.area_m2));
+        assert!(count(&l, PropKind::SmallTree) < count(&raw, PropKind::SmallTree));
+        assert!(count(&l, PropKind::HedgeSegment) > 50);
     }
 
     #[test]
@@ -1635,7 +2061,7 @@ mod tests {
             density: InfillDensity::Normal,
         };
         let h = flat;
-        let l = compose(&v, &ctx(&h), &urban);
+        let l = compose_unthinned(&v, &ctx(&h), &urban);
         assert_eq!(select_fill(&v, &urban, None, 0), Some(FillType::Plaza));
         let bollards: Vec<_> = l
             .props
@@ -1663,9 +2089,14 @@ mod tests {
         r.mark_outside(&Polygon::rect(24.0, 24.0));
         let v = one_void(&r, &[], &[], &residential);
         let h = flat;
-        let l = compose(&v, &ctx(&h), &green());
+        let garden = ComposeCtx {
+            height: &h,
+            salt: 0,
+            mode: Some(InfillMode::Garden),
+        };
+        let l = compose_unthinned(&v, &garden, &green());
         assert_eq!(
-            select_fill(&v, &green(), None, 0),
+            select_fill(&v, &green(), Some(InfillMode::Garden), 0),
             Some(FillType::CommunityGarden)
         );
         assert!(
@@ -1683,14 +2114,17 @@ mod tests {
     fn verge_is_grass_only() {
         let v = verge_strip(vec2(100.0, 200.0), vec2(120.0, 200.0), vec2(0.0, 1.0)).unwrap();
         let h = flat;
-        let l = compose(&v, &ctx(&h), &green());
+        let l = compose_unthinned(&v, &ctx(&h), &green());
         assert!(l.props.is_empty());
         assert!(!l.ground.is_empty() && l.ground.iter().all(|(_, k)| *k == GroundKind::Grass));
         let off = InfillPolicy {
             style: InfillStyle::Off,
             density: InfillDensity::Normal,
         };
-        assert_eq!(compose(&v, &ctx(&h), &off), InfillLayout::default());
+        assert_eq!(
+            compose_unthinned(&v, &ctx(&h), &off),
+            InfillLayout::default()
+        );
     }
 
     fn lot(
@@ -1772,8 +2206,8 @@ mod tests {
             Density::Medium,
         );
         let h = flat;
-        let la = compose(back_yard(&a), &ctx(&h), &green());
-        let lb = compose(back_yard(&b), &ctx(&h), &green());
+        let la = compose_unthinned(back_yard(&a), &ctx(&h), &green());
+        let lb = compose_unthinned(back_yard(&b), &ctx(&h), &green());
         let shared_a = along_x(&la, 120.0);
         let shared_b = along_x(&lb, 120.0);
         assert!(shared_a >= 3, "lower id draws the shared line: {shared_a}");
@@ -1791,7 +2225,7 @@ mod tests {
             ZoneKind::Residential,
             Density::Medium,
         );
-        let la2 = compose(back_yard(&a2), &ctx(&h), &green());
+        let la2 = compose_unthinned(back_yard(&a2), &ctx(&h), &green());
         assert_eq!(along_x(&la2, 120.0), 0);
     }
 
@@ -1810,7 +2244,7 @@ mod tests {
                 ZoneKind::Residential,
                 Density::High,
             );
-            let l = compose(back_yard(&v), &ctx(&h), &green());
+            let l = compose_unthinned(back_yard(&v), &ctx(&h), &green());
             l.props
                 .iter()
                 .filter(|p| {
@@ -1836,7 +2270,7 @@ mod tests {
             ZoneKind::Residential,
             Density::Medium,
         );
-        let l = compose(back_yard(&r), &ctx(&h), &green());
+        let l = compose_unthinned(back_yard(&r), &ctx(&h), &green());
         assert!(l.ground.iter().all(|(_, k)| *k == GroundKind::Grass));
         assert!(count(&l, PropKind::FenceSegment) + count(&l, PropKind::HedgeSegment) > 0);
         assert!(count(&l, PropKind::SmallTree) <= 2);
@@ -1852,7 +2286,7 @@ mod tests {
             ZoneKind::Residential,
             Density::Low,
         );
-        let l = compose(back_yard(&r), &ctx(&h), &green());
+        let l = compose_unthinned(back_yard(&r), &ctx(&h), &green());
         assert_eq!(count(&l, PropKind::AcUnit), 0);
         // Commercial back yard is a service yard.
         let c = lot(
@@ -1864,7 +2298,7 @@ mod tests {
             ZoneKind::Commercial,
             Density::Medium,
         );
-        let l = compose(back_yard(&c), &ctx(&h), &green());
+        let l = compose_unthinned(back_yard(&c), &ctx(&h), &green());
         assert!(l
             .ground
             .iter()
@@ -1884,7 +2318,7 @@ mod tests {
             ZoneKind::Industrial,
             Density::Medium,
         );
-        let l = compose(back_yard(&i), &ctx(&h), &green());
+        let l = compose_unthinned(back_yard(&i), &ctx(&h), &green());
         assert_eq!(count(&l, PropKind::BikeRack), 0);
     }
 
@@ -1901,7 +2335,7 @@ mod tests {
             ZoneKind::Residential,
             Density::Low,
         );
-        let l = compose(front_yard(&r), &ctx(&h), &green());
+        let l = compose_unthinned(front_yard(&r), &ctx(&h), &green());
         assert!(l.ground.iter().all(|(_, k)| *k == GroundKind::Grass));
         assert!(count(&l, PropKind::HedgeSegment) >= 3);
         assert_eq!(count(&l, PropKind::Planter), 0);
@@ -1914,7 +2348,7 @@ mod tests {
             ZoneKind::MixedUse,
             Density::Medium,
         );
-        let l = compose(front_yard(&m), &ctx(&h), &green());
+        let l = compose_unthinned(front_yard(&m), &ctx(&h), &green());
         assert!(l.ground.iter().all(|(_, k)| *k == GroundKind::Paving));
         assert_eq!(
             count(&l, PropKind::Planter),
@@ -1944,15 +2378,18 @@ mod tests {
         };
         // A painted plaza does not turn a yard into one.
         assert_eq!(
-            compose(by, &plaza, &green()),
-            compose(by, &ctx(&h), &green())
+            compose_unthinned(by, &plaza, &green()),
+            compose_unthinned(by, &ctx(&h), &green())
         );
         let off = ComposeCtx {
             height: &h,
             salt: 0,
             mode: Some(InfillMode::Off),
         };
-        assert_eq!(compose(by, &off, &green()), InfillLayout::default());
+        assert_eq!(
+            compose_unthinned(by, &off, &green()),
+            InfillLayout::default()
+        );
         assert_eq!(select_fill(by, &green(), None, 0), Some(FillType::Backyard));
     }
 }

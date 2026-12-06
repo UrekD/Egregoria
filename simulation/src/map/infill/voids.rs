@@ -46,6 +46,20 @@ pub fn world_cell(p: Vec2) -> (i32, i32) {
     (p.x.floor() as i32, p.y.floor() as i32)
 }
 
+/// Tie-break key of a world cell: a hash, so no end of a plateau is preferred and the winner
+/// depends only on the cell's own position.
+#[inline]
+pub fn cell_hash(c: (i32, i32)) -> u64 {
+    let packed = (u64::from(c.0 as u32) << 32) | u64::from(c.1 as u32);
+    common::mix64(packed, 0x901e_5eed)
+}
+
+/// Orders world cells by `cell_hash`, then by `(y, x)` in the (vanishingly rare) case of a collision.
+#[inline]
+pub fn cell_order(c: (i32, i32)) -> (u64, i32, i32) {
+    (cell_hash(c), c.1, c.0)
+}
+
 #[inline]
 fn quantised(p: Vec2) -> Vec2 {
     vec2(dm(p.x) as f32 / 10.0, dm(p.y) as f32 / 10.0)
@@ -663,11 +677,12 @@ fn finish_void(
             area += 1;
             let d = dist[(j * w + i) as usize];
             let wc = world_cell(raster.center(i, j));
-            // Highest distance wins; ties go to the lowest world cell (y, x), so the pole does not
-            // depend on the raster extent or its scan order.
+            // Highest distance wins; ties go to the world cell with the smallest hash, so the pole
+            // depends neither on the raster extent nor its scan order, and does not sit at the
+            // min end of a plateau.
             let better = match best {
                 None => true,
-                Some((bd, _, bw)) => d > bd || (d == bd && (wc.1, wc.0) < (bw.1, bw.0)),
+                Some((bd, _, bw)) => d > bd || (d == bd && cell_order(wc) < cell_order(bw)),
             };
             if better {
                 best = Some((d, (i, j), wc));
@@ -1152,6 +1167,40 @@ mod tests {
     }
 
     #[test]
+    fn pole_tie_break_does_not_favour_the_min_end_of_a_plateau() {
+        // A 40 x 8 strip has a long plateau of equal distances. Slid along the world lattice, the
+        // pole must land on many different offsets (never always the lowest cell).
+        let offsets: std::collections::BTreeSet<i32> = (0..40)
+            .map(|k| {
+                let sx = k * 7;
+                let v = voids_of(&rect_raster((sx, 30), 40, 8), &[], &[]);
+                v[0].pole_cell.0 - sx
+            })
+            .collect();
+        assert!(offsets.len() >= 8, "{offsets:?}");
+        // And not hugging one end either: both halves of the plateau are used.
+        assert!(offsets.iter().any(|&o| o < 14) && offsets.iter().any(|&o| o > 25));
+    }
+
+    #[test]
+    fn pole_survives_a_min_end_edit_that_leaves_it_on_the_plateau() {
+        // An edit that leaves the winning cell at maximum distance cannot move the pole.
+        let base = rect_raster((100, 200), 48, 24);
+        let v0 = voids_of(&base, &[], &[]);
+        let mut built = base.clone();
+        for j in 0..6 {
+            for i in 0..4 {
+                built.set(i, j, Cell::Occupied);
+            }
+        }
+        let v1 = voids_of(&built, &[], &[]);
+        assert_eq!(v0[0].inscribed_m, v1[0].inscribed_m);
+        let still_top = v1[0].radius_at_pos(v0[0].pole_pos) == v0[0].inscribed_m;
+        assert!(still_top, "pole {:?} fell off the plateau", v0[0].pole_cell);
+        assert_eq!(v0[0].pole_cell, v1[0].pole_cell);
+    }
+
+    #[test]
     fn classification_verge_core_and_curb_causes() {
         // 3 x 3 = 9 m2: below the area minimum.
         let tiny = voids_of(&rect_raster((0, 0), 3, 3), &[], &[]);
@@ -1263,7 +1312,7 @@ mod tests {
         let v = voids_of(&r, &[], &[]);
         assert_eq!(v[0].area_m2, 4);
         assert!(v[0].raster.w <= 4 && v[0].raster.h <= 4);
-        assert_eq!(v[0].pole_cell.0, 104);
+        assert!((104..=105).contains(&v[0].pole_cell.0));
         assert!(v[0].pole_cell.1 == 201 || v[0].pole_cell.1 == 202);
     }
 
