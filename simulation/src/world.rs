@@ -2027,6 +2027,46 @@ mod tests {
         ctx
     }
 
+    /// Cost of the pass that gathers the active set's entities: it walks the
+    /// storage in slot order up to the last active slot. Measures a quarter of
+    /// 20,000 humans active. Run with `--release --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing probe, not a check"]
+    fn scale_s6_active_walk_cost() {
+        const HUMANS: usize = 20_000;
+        const REPS: u32 = 500;
+        let (mut ctx, humans) = city();
+        let template = Bincode::encode(&ctx.g.world.humans[humans[0]]).unwrap();
+        for _ in humans.len()..HUMANS {
+            let mut human: HumanEnt = Bincode::decode(&template).unwrap();
+            human.collider = None;
+            ctx.g.world.insert(human);
+        }
+        let entities = &mut ctx.g.world.humans.entities;
+        let ids: Vec<HumanID> = entities.keys().step_by(4).collect();
+        let start = std::time::Instant::now();
+        let mut found = 0;
+        for _ in 0..REPS {
+            let mut active = ids.iter().peekable();
+            for (id, _) in &mut *entities {
+                if active.next_if_eq(&&id).is_some() {
+                    found += 1;
+                    if active.peek().is_none() {
+                        break;
+                    }
+                }
+            }
+        }
+        let per_pass = start.elapsed() / REPS;
+        assert_eq!(found, REPS as usize * ids.len());
+        eprintln!(
+            "walk of {} entities for {} active: {per_pass:?} per pass; HumanEnt is {} bytes",
+            entities.len(),
+            ids.len(),
+            std::mem::size_of::<HumanEnt>()
+        );
+    }
+
     #[test]
     fn scale_s6_pooled_vehicle_edit_queues_the_collider_changes_it_makes() {
         let mut ctx = many_cars();
