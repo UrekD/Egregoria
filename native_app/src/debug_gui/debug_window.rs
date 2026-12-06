@@ -207,6 +207,11 @@ fn debug(window: egui::Window<'_>, ui: &egui::Context, uiworld: &UiWorld, sim: &
         ui.label(format!("{} drawcalls", counters.total_drawcalls));
         ui.label(format!("{}k triangles", counters.total_triangles / 1000));
         ui.add_space(5.0);
+        ui.label(format!(
+            "fire truck cache {} hits / {} misses",
+            counters.fire_truck_hits, counters.fire_truck_misses
+        ));
+        ui.add_space(5.0);
         ui.label(format!("{} depth drawcalls", counters.depth_drawcalls));
         ui.label(format!(
             "{}k depth triangles",

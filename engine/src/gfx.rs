@@ -1036,8 +1036,11 @@ impl GfxContext {
 
         sun_shadow_pass.set_bind_group(0, &u.bg, &[]);
 
+        let proj = &u.value().proj;
+        // `cascade_index` matches `proj` by address: a copy would draw vehicles in every cascade.
+        debug_assert!(self.cascade_index(proj).is_some());
         for obj in objsref.iter() {
-            obj.draw_depth(self, &mut sun_shadow_pass, Some(&u.value().proj));
+            obj.draw_depth(self, &mut sun_shadow_pass, Some(proj));
         }
     }
 

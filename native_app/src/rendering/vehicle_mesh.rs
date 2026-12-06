@@ -96,6 +96,8 @@ pub fn fire_trucks(sim: &Simulation) -> BTreeSet<VehicleID> {
 pub struct FireTruckCache {
     key: Option<(u64, Vec<BuildingID>)>,
     trucks: Arc<BTreeSet<VehicleID>>,
+    hits: u64,
+    misses: u64,
     #[cfg(test)]
     refreshes: u32,
 }
@@ -104,19 +106,40 @@ impl FireTruckCache {
     pub fn get(&mut self, sim: &Simulation) -> Arc<BTreeSet<VehicleID>> {
         // The stations, not their count: a station bulldozed and another commissioned within
         // one paused tick leaves the count alone.
-        let key = (
-            sim.get_tick(),
-            sim.read::<FireFleet>().station_ids().collect::<Vec<_>>(),
-        );
+        let stations = sim.read::<FireFleet>().station_ids().collect();
+        self.get_for(sim, sim.get_tick(), stations)
+    }
+
+    pub(crate) fn get_for(
+        &mut self,
+        sim: &Simulation,
+        tick: u64,
+        stations: Vec<BuildingID>,
+    ) -> Arc<BTreeSet<VehicleID>> {
+        let key = (tick, stations);
         if self.key.as_ref() != Some(&key) {
+            self.misses += 1;
             self.trucks = Arc::new(fire_trucks(sim));
             self.key = Some(key);
             #[cfg(test)]
             {
                 self.refreshes += 1;
             }
+        } else {
+            self.hits += 1;
         }
         self.trucks.clone()
+    }
+
+    /// The lookups answered from the cache and those that recomputed, since the last call.
+    pub fn take_counts(&mut self) -> (u64, u64) {
+        (std::mem::take(&mut self.hits), std::mem::take(&mut self.misses))
+    }
+
+    /// Forget the trucks, for a world that replaced the one they were found in.
+    pub fn reset(&mut self) {
+        self.key = None;
+        self.trucks = Arc::default();
     }
 
     #[cfg(test)]

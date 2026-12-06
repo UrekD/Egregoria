@@ -447,6 +447,10 @@ impl engine::framework::State for State {
                 };
             }
         }
+        if let Some(view) = &driver_view {
+            let (hits, misses) = view.fire_truck_lookups();
+            ctx.gfx.perf.set_fire_truck_lookups(hits, misses);
+        }
         if driver_view.is_some() && !acquired {
             if let Some(profile) = &mut ctx.gfx.frame_profile {
                 profile.record_sim_read_lease(Duration::ZERO);
@@ -2363,12 +2367,14 @@ impl State {
         let counters = ctx.gfx.perf.as_static();
         if self.report_frame_times {
             eprintln!(
-                "perf_counters drawcalls {} triangles {} depth_drawcalls {} shadow_drawcalls {} shadow_triangles {}",
+                "perf_counters drawcalls {} triangles {} depth_drawcalls {} shadow_drawcalls {} shadow_triangles {} fire_truck_hits {} fire_truck_misses {}",
                 counters.total_drawcalls,
                 counters.total_triangles,
                 counters.depth_drawcalls,
                 counters.shadows_drawcalls,
                 counters.shadows_triangles,
+                counters.fire_truck_hits,
+                counters.fire_truck_misses,
             );
         }
         self.uiw.insert(counters);

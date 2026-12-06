@@ -14,6 +14,10 @@ pub struct PerfCounters {
     heightmap_triangles: AtomicUsize,
     heightmap_depth_triangles: AtomicUsize,
     heightmap_shadows_triangles: AtomicUsize,
+
+    // Cumulative since start; `clear` leaves them, a hit rate needs the whole run.
+    fire_truck_hits: AtomicUsize,
+    fire_truck_misses: AtomicUsize,
 }
 
 pub struct PerfCountersStatic {
@@ -29,6 +33,9 @@ pub struct PerfCountersStatic {
     pub heightmap_triangles: usize,
     pub heightmap_depth_triangles: usize,
     pub heightmap_shadows_triangles: usize,
+
+    pub fire_truck_hits: usize,
+    pub fire_truck_misses: usize,
 }
 
 impl PerfCounters {
@@ -47,6 +54,8 @@ impl PerfCounters {
             heightmap_triangles: *self.heightmap_triangles.get_mut(),
             heightmap_depth_triangles: *self.heightmap_depth_triangles.get_mut(),
             heightmap_shadows_triangles: *self.heightmap_shadows_triangles.get_mut(),
+            fire_truck_hits: *self.fire_truck_hits.get_mut(),
+            fire_truck_misses: *self.fire_truck_misses.get_mut(),
         }
     }
 
@@ -60,6 +69,12 @@ impl PerfCounters {
         *self.heightmap_triangles.get_mut() = 0;
         *self.heightmap_depth_triangles.get_mut() = 0;
         *self.heightmap_shadows_triangles.get_mut() = 0;
+    }
+
+    /// Totals of the renderer's fire-truck lookups, counted on the simulation thread.
+    pub fn set_fire_truck_lookups(&mut self, hits: u64, misses: u64) {
+        *self.fire_truck_hits.get_mut() = hits.try_into().unwrap_or(usize::MAX);
+        *self.fire_truck_misses.get_mut() = misses.try_into().unwrap_or(usize::MAX);
     }
 
     pub fn drawcall(&self, triangles: impl TryInto<usize>) {
