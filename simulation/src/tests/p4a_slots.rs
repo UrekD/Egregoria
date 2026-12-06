@@ -49,6 +49,8 @@ fn l8_golden_city() -> Simulation {
 
     drop(super::TestCtx::new());
     let mut city = Simulation::with_initial_resources();
+    // The golden slot predates households.
+    city.deactivate_households();
     let options = SimulationOptions {
         terrain_size: 0,
         save_replay: true,

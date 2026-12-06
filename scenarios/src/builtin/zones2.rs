@@ -10,6 +10,7 @@ use prototypes::{
 };
 use simulation::economy::balance::DEMAND_INTERVAL_TICKS;
 use simulation::economy::cargo::{CargoBook, RoadDeadlineCounts};
+use simulation::economy::jobtiers::JobTiers;
 use simulation::economy::progression::{utility_served_fraction, ProgressionMode};
 use simulation::economy::{Budget, DailyEconomyMetrics, Market, TripPurpose, ZoneDemand};
 use simulation::map::Density::{self, High, Low, Medium};
@@ -1511,9 +1512,18 @@ fn resumed_checkpoint(
     label: &'static str,
 ) -> Result<ReplayCheckpoint, String> {
     let (_, checkpoint) = snapshot_checkpoint(&live.sim, root, label)?;
-    if resumed.sim.hashes() != checkpoint.hashes {
+    let hashes = resumed.sim.hashes();
+    if hashes != checkpoint.hashes {
+        let differing: Vec<_> = checkpoint
+            .hashes
+            .keys()
+            .chain(hashes.keys())
+            .filter(|name| checkpoint.hashes.get(*name) != hashes.get(*name))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         return Err(format!(
-            "{label}: resumed world diverged from uninterrupted play"
+            "{label}: resumed world diverged from uninterrupted play in {differing:?}"
         ));
     }
     Ok(checkpoint)
@@ -1581,9 +1591,16 @@ fn verify_decoded(root: &Path, checkpoints: &[ReplayCheckpoint]) -> Result<(), S
             }
             current = next;
         }
-        if playback.hashes() != point.hashes {
+        let hashes = playback.hashes();
+        if hashes != point.hashes {
+            let differing: BTreeSet<_> = point
+                .hashes
+                .keys()
+                .chain(hashes.keys())
+                .filter(|name| point.hashes.get(*name) != hashes.get(*name))
+                .collect();
             return Err(format!(
-                "{}: decoded sidecar diverged from uninterrupted play",
+                "{}: decoded sidecar diverged from uninterrupted play in {differing:?}",
                 point.label
             ));
         }
@@ -1696,6 +1713,9 @@ struct DistrictCapacity {
     housing_slots: f64,
     available_jobs: f64,
     filled_jobs: f64,
+    /// Planned and held jobs of the Basic, Skilled and Professional tiers.
+    tier_slots: [f64; 3],
+    tier_filled: [f64; 3],
 }
 
 fn observe_days(ctx: &mut ScenarioCtx) -> Result<Observation, String> {
@@ -1716,6 +1736,10 @@ fn observe_days(ctx: &mut ScenarioCtx) -> Result<Observation, String> {
             result.capacity.housing_slots += capacity.housing_slots;
             result.capacity.available_jobs += capacity.available_jobs;
             result.capacity.filled_jobs += capacity.filled_jobs;
+            for tier in 0..3 {
+                result.capacity.tier_slots[tier] += capacity.tier_slots[tier];
+                result.capacity.tier_filled[tier] += capacity.tier_filled[tier];
+            }
             let mut progress: Vec<_> = mixed_sellers(&ctx.sim)
                 .filter_map(|seller| {
                     let SoulID::GoodsCompany(id) = seller else {
@@ -1814,6 +1838,8 @@ fn observe_days(ctx: &mut ScenarioCtx) -> Result<Observation, String> {
     result.capacity.housing_slots /= hours;
     result.capacity.available_jobs /= hours;
     result.capacity.filled_jobs /= hours;
+    result.capacity.tier_slots = result.capacity.tier_slots.map(|slots| slots / hours);
+    result.capacity.tier_filled = result.capacity.tier_filled.map(|filled| filled / hours);
     println!(
         "operating window: {:.2} resident-days, {} filled/{} due baskets, {} external arrivals, {} local pickups, {:.2} food stockout hours, utilities {:.2}/{}",
         result.resident_days(), result.baskets_filled, result.baskets_due, result.external_shops,
@@ -1871,12 +1897,17 @@ fn district_capacity(sim: &Simulation) -> DistrictCapacity {
             capacity.housing_slots += f64::from(home.capacity);
         }
     }
-    for company in sim.world().companies.values().filter(|company| {
+    let tiers = sim.read::<JobTiers>();
+    for (id, company) in sim.world().companies.iter().filter(|(_, company)| {
         try_prototype(prototypes::GrowableCompanyID::from(company.comp.proto))
             .is_some_and(|proto| proto.growable)
     }) {
         capacity.available_jobs += f64::from(company.comp.max_workers);
         capacity.filled_jobs += company.workers.0.len() as f64;
+        for tier in 0..3 {
+            capacity.tier_slots[tier] += tiers.slots.get(&id).map_or(0.0, |slots| f64::from(slots[tier]));
+            capacity.tier_filled[tier] += tiers.occupied.get(&id).map_or(0.0, |held| f64::from(held[tier]));
+        }
     }
     capacity
 }
@@ -1891,14 +1922,21 @@ fn mixed_sellers(sim: &Simulation) -> impl Iterator<Item = SoulID> + '_ {
 
 fn check_control_capacity(mixed: DistrictCapacity, pure: DistrictCapacity) -> Result<(), String> {
     let matched = |a: f64, b: f64| a > 0.0 && b > 0.0 && (a - b).abs() <= 0.05 * b;
+    // Offices only offer Skilled jobs, which residents without secondary
+    // education cannot take, and Mixed Use offers only Basic jobs. The control
+    // matches total jobs, so the jobs it fills can differ by the Basic jobs its
+    // tier mix lacks. That allowance comes from the two cities' own slots.
+    let tier_gap = (mixed.tier_slots[0] - pure.tier_slots[0]).abs();
+    let filled_matched = |a: f64, b: f64| a > 0.0 && b > 0.0 && (a - b).abs() <= 0.05 * b + tier_gap;
     let capacities = format!(
-        "housing {}/{}, available jobs {}/{}, filled jobs {}/{} (MX/pure)",
+        "housing {}/{}, available jobs {}/{}, filled jobs {}/{} (MX/pure); tier slots {:?}/{:?}, tier filled {:?}/{:?}",
         mixed.housing_slots, pure.housing_slots, mixed.available_jobs, pure.available_jobs,
-        mixed.filled_jobs, pure.filled_jobs
+        mixed.filled_jobs, pure.filled_jobs, mixed.tier_slots, pure.tier_slots,
+        mixed.tier_filled, pure.tier_filled
     );
     if !matched(mixed.housing_slots, pure.housing_slots)
         || !matched(mixed.available_jobs, pure.available_jobs)
-        || !matched(mixed.filled_jobs, pure.filled_jobs)
+        || !filled_matched(mixed.filled_jobs, pure.filled_jobs)
     {
         return Err(format!("pure control outside 5%: {capacities}"));
     }
@@ -1942,6 +1980,31 @@ fn compare_economies(mixed: &Observation, pure: &Observation) -> Result<(), Stri
         return Err(evidence);
     }
     Ok(())
+}
+
+#[test]
+fn zones2_control_filled_jobs_may_differ_by_the_basic_jobs_its_tier_mix_lacks() {
+    let mixed = DistrictCapacity {
+        housing_slots: 746.0,
+        available_jobs: 548.0,
+        filled_jobs: 548.0,
+        tier_slots: [356.0, 192.0, 0.0],
+        tier_filled: [356.0, 192.0, 0.0],
+    };
+    let pure = DistrictCapacity {
+        housing_slots: 735.0,
+        available_jobs: 544.0,
+        filled_jobs: 489.0,
+        tier_slots: [292.0, 252.0, 0.0],
+        tier_filled: [292.0, 197.0, 0.0],
+    };
+    check_control_capacity(mixed, pure).unwrap();
+    // The same shortfall without a tier-mix difference is still a mismatch.
+    let same_mix = DistrictCapacity {
+        tier_slots: mixed.tier_slots,
+        ..pure
+    };
+    assert!(check_control_capacity(mixed, same_mix).is_err());
 }
 
 #[test]
@@ -1990,6 +2053,7 @@ fn assert_shopping_gate_boundary(
             housing_slots: 100.0,
             available_jobs: 100.0,
             filled_jobs: 100.0,
+            ..DistrictCapacity::default()
         },
         ..Observation::default()
     };
@@ -2041,6 +2105,7 @@ fn zones2_freight_gate_counts_cancelled_loads() {
             housing_slots: 10.0,
             available_jobs: 10.0,
             filled_jobs: 10.0,
+            ..DistrictCapacity::default()
         },
         ..Observation::default()
     };
@@ -2069,6 +2134,7 @@ fn zones2_freight_gate_counts_an_overdue_final_day_load() {
             housing_slots: 10.0,
             available_jobs: 10.0,
             filled_jobs: 10.0,
+            ..DistrictCapacity::default()
         },
         ..Observation::default()
     };

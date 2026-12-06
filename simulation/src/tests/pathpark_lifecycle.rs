@@ -545,7 +545,10 @@ fn pathpark_stock_snapshot_imports_without_driveway_resource() {
     assert!(imported.read::<crate::Replay>().migrated_city());
     let mut expected = ctx.g.hashes();
     let mut actual = imported.hashes();
-    expected.remove("replay");
-    actual.remove("replay");
+    // The import has no driveway resource, so it has no saved route revision.
+    for hashes in [&mut expected, &mut actual] {
+        hashes.remove("replay");
+        hashes.remove("driveway_traffic");
+    }
     assert_eq!(expected, actual);
 }

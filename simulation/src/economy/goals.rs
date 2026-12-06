@@ -106,6 +106,8 @@ pub struct GoalInputs {
     pub people: u64,
     pub employed: u64,
     pub workforce: u64,
+    /// Whether the tiered matcher publishes `slots`. A legacy city never does.
+    pub jobs_indexed: bool,
     /// `(open, total)` slots for Basic, Skilled and Professional jobs.
     pub slots: [(u64, u64); 3],
     pub professional_enabled: bool,
@@ -145,13 +147,20 @@ impl GoalInputs {
             _ => Reading::Skip,
         };
         let [basic, skilled, professional] = self.slots;
+        let vacancy = |slots: (u64, u64)| {
+            if self.jobs_indexed {
+                ratio(slots.0, slots.1)
+            } else {
+                Reading::Skip
+            }
+        };
         match goal.metric {
             Metric::People => Reading::Value(self.people),
             Metric::EmploymentShare => ratio(self.employed, self.workforce),
-            Metric::VacancyShareBasic => ratio(basic.0, basic.1),
-            Metric::VacancyShareSkilled => ratio(skilled.0, skilled.1),
+            Metric::VacancyShareBasic => vacancy(basic),
+            Metric::VacancyShareSkilled => vacancy(skilled),
             Metric::VacancyShareProfessional if !self.professional_enabled => Reading::NotListed,
-            Metric::VacancyShareProfessional => ratio(professional.0, professional.1),
+            Metric::VacancyShareProfessional => vacancy(professional),
             Metric::SecondaryShare => ratio(self.secondary, self.agents),
             Metric::MedianBurden => share(self.median_burden, self.burden_homes),
             Metric::SchoolCoverageShare => share(self.coverage_share, self.children),
@@ -188,7 +197,7 @@ pub fn sample_goals(sim: &Simulation, life_day: i64) {
     sim.write::<Goals>().apply_sample(life_day, &inputs);
 }
 
-fn collect_inputs(sim: &Simulation, life_day: i64) -> GoalInputs {
+pub fn collect_inputs(sim: &Simulation, life_day: i64) -> GoalInputs {
     let city = sim.read::<CityStatsP10>().latest.unwrap_or_default();
     let demography = sim.read::<Demography>();
     let workforce = workforce_counts(sim);
@@ -198,7 +207,7 @@ fn collect_inputs(sim: &Simulation, life_day: i64) -> GoalInputs {
     );
     let workforce_agents = employed + pending + u64::from(workforce.unemployed);
     let mut slots = [(0, 0); 3];
-    {
+    let jobs_indexed = {
         let tiers = sim.read::<JobTiers>();
         for (company, total) in &tiers.slots {
             let occupied = tiers.occupied.get(company).copied().unwrap_or_default();
@@ -207,7 +216,8 @@ fn collect_inputs(sim: &Simulation, life_day: i64) -> GoalInputs {
                 slots[tier].1 += u64::from(total[tier]);
             }
         }
-    }
+        tiers.indexed
+    };
     let income = sim.read::<IncomeSnapshot>();
     let burden_homes = income
         .by_building
@@ -237,6 +247,7 @@ fn collect_inputs(sim: &Simulation, life_day: i64) -> GoalInputs {
         people: city.people,
         employed,
         workforce: workforce_agents,
+        jobs_indexed,
         slots,
         professional_enabled: professional_enabled(),
         secondary,
@@ -435,6 +446,7 @@ mod tests {
             people: 1234,
             employed: 90,
             workforce: 100,
+            jobs_indexed: true,
             slots: [(15, 100), (2, 40), (2, 20)],
             professional_enabled: true,
             secondary: 40,
@@ -534,6 +546,91 @@ mod tests {
         assert_eq!(goals.samples_skipped[&7], 1);
         assert_eq!(streak(&goals, 7), 0);
         assert!(!goals.done.contains(&7));
+    }
+
+    #[test]
+    fn goal_defs_are_frozen_at_the_recorded_baselines() {
+        // Frozen by P10-A after `scenarios goal-baselines` recorded every metric on
+        // three stock seeds at game day 30 and on the zones2 core fixture
+        // (scenarios/baselines/p10_goal_baselines.json). Changing a row needs new baselines.
+        use Cmp::*;
+        use Metric::*;
+        let frozen = [
+            (1, People, AtLeast, 1000, 1, 0),
+            (2, People, AtLeast, 5000, 1, 0),
+            (3, EmploymentShare, AtLeast, 900, 3, 50),
+            (4, VacancyShareBasic, AtMost, 150, 3, 40),
+            (5, VacancyShareSkilled, AtMost, 150, 3, 20),
+            (6, SecondaryShare, AtLeast, 400, 3, 50),
+            (7, MedianBurden, AtMost, 350, 3, 20),
+            (8, SchoolCoverageShare, AtLeast, 700, 3, 20),
+            (9, SeatCoverageShare, AtLeast, 700, 3, 20),
+            (10, DependencyRatio, Between(300, 900), 0, 5, 50),
+            (11, DistrictsWithTaxDelta, AtLeast, 1, 1, 0),
+            (12, VacancyShareProfessional, AtMost, 150, 3, 20),
+        ];
+        assert_eq!(
+            GOAL_DEFS.map(|goal| (
+                goal.id,
+                goal.metric,
+                goal.cmp,
+                goal.threshold,
+                goal.streak_days,
+                goal.min_denominator
+            )),
+            frozen
+        );
+    }
+
+    #[test]
+    fn vacancy_goals_skip_until_the_matcher_publishes_slots() {
+        let mut goals = Goals::default();
+        // No open slots would pass every vacancy goal if a legacy city counted.
+        let legacy = GoalInputs {
+            slots: [(0, 100), (0, 40), (0, 20)],
+            professional_enabled: true,
+            ..GoalInputs::default()
+        };
+        goals.apply_sample(0, &legacy);
+        for id in [4, 5, 12] {
+            assert_eq!(goals.samples_skipped[&id], 1, "{id}");
+            assert_eq!(streak(&goals, id), 0, "{id}");
+        }
+        goals.apply_sample(
+            1,
+            &GoalInputs {
+                jobs_indexed: true,
+                ..legacy
+            },
+        );
+        for id in [4, 5, 12] {
+            assert_eq!(goals.samples_skipped[&id], 1, "{id}");
+            assert_eq!(streak(&goals, id), 1, "{id}");
+        }
+    }
+
+    #[test]
+    fn a_loaded_city_publishes_job_slots_before_its_first_goal_sample() {
+        use crate::economy::jobtiers::migrate_filled_jobs;
+        use crate::SnapshotRevision;
+
+        let (ctx, _, company) = crate::map_dynamic::accounting_site(false);
+        migrate_filled_jobs(&ctx.g);
+        let planned = ctx.g.read::<JobTiers>().slots[&company];
+        let bytes = ctx
+            .g
+            .encode_slot(SnapshotRevision::new(1))
+            .unwrap()
+            .into_snapshot_bytes();
+        let loaded = Simulation::load_compressed_snapshot(&bytes, usize::MAX).unwrap();
+        // Derived slots are not saved, yet nothing has ticked since the load.
+        assert_eq!(loaded.read::<JobTiers>().slots[&company], planned);
+        let inputs = collect_inputs(&loaded, 0);
+        assert!(inputs.jobs_indexed);
+        assert_eq!(
+            inputs.slots.map(|(_, total)| total).into_iter().sum::<u64>(),
+            planned.into_iter().map(u64::from).sum::<u64>()
+        );
     }
 
     #[test]

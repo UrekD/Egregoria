@@ -1032,7 +1032,7 @@ fn p7_snapshot_discards_active_or_nonempty_p6_replay() {
 fn hotfix_release_rejects_old_replays_and_loads_their_snapshots() {
     let sim = crate::tests::TestCtx::new().g;
     let registry = crate::STOCK_PRE_FIRE_REGISTRY;
-    assert_eq!(replay_version(), "0.15.0+commands.8");
+    assert_eq!(replay_version(), "0.16.0+commands.9");
     for release in ["0.12.0", "0.12.9", "0.13.0", "0.13.1"] {
         let mut prior = Replay {
             version: format!("{release}+commands.2"),
@@ -1059,7 +1059,10 @@ fn hotfix_release_rejects_old_replays_and_loads_their_snapshots() {
         for name in [
             "service_incidents", "site_remnants", "fire_fleet", "driveway_traffic", "property_parking",
             "surface_lots", "passenger_journey_stats", "passenger_rail", "passenger_rail_refresh",
-        ] {
+        ]
+        .into_iter()
+        .chain(crate::HOUSEHOLD_RESOURCES)
+        {
             resources.remove(name);
         }
         resources.insert("prototype_registry".into(), common::saveload::Bincode::encode(&registry).unwrap());
@@ -1107,7 +1110,10 @@ fn pre_passenger_snapshot_of_the_stock_release_discards_its_recording() {
         registry,
     };
     let mut resources = sim.snapshot_resources(true, usize::MAX).unwrap();
-    for name in ["passenger_journey_stats", "passenger_rail", "passenger_rail_refresh"] {
+    for name in ["passenger_journey_stats", "passenger_rail", "passenger_rail_refresh"]
+        .into_iter()
+        .chain(crate::HOUSEHOLD_RESOURCES)
+    {
         resources.remove(name);
     }
     resources.insert("prototype_registry".into(), common::saveload::Bincode::encode(&registry).unwrap());

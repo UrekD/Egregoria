@@ -1240,7 +1240,8 @@ mod tests {
         );
         spawn_human(&mut ctx.g, house).unwrap();
         tiered_pass(&mut ctx.g);
-        assert_eq!(ctx.g.read::<JobMatchWork>().network_buildings, allowance);
+        // A capacity-only edit keeps the sampled prefix.
+        assert_eq!(ctx.g.read::<JobMatchWork>().network_buildings, 0);
     }
 
     #[test]
@@ -1466,6 +1467,15 @@ mod tests {
 
     #[test]
     fn p10_jobs_unresolved_water_precedes_sewage_on_a_ready_grid() {
+        unresolved_water_on_a_ready_grid(false);
+    }
+
+    #[test]
+    fn p10_jobs_capacity_only_residence_edits_keep_the_pipe_prefix() {
+        unresolved_water_on_a_ready_grid(true);
+    }
+
+    fn unresolved_water_on_a_ready_grid(edit_every_pass: bool) {
         use crate::souls::desire::{Work, WorkKind};
 
         let mut ctx = TestCtx::new_fast();
@@ -1519,10 +1529,16 @@ mod tests {
         tiered_pass(&mut ctx.g);
         let mut resumed = reopen(&ctx.g);
         assert_eq!(ctx.g.hashes(), resumed.hashes());
-        for _ in 0..passes {
+        for pass in 0..passes {
             assert!(ctx.g.world.companies[outlet].workers.0.is_empty());
             if !ctx.g.world.companies[water].workers.0.is_empty() {
                 break;
+            }
+            if edit_every_pass {
+                // The prototype, and so the pipe demand, never changes.
+                edit_pipe_fixture_home(&ctx.g, house, 4 + (pass % 2) as u32);
+                tiered_pass(&mut ctx.g);
+                continue;
             }
             tiered_pass(&mut ctx.g);
             tiered_pass(&mut resumed);

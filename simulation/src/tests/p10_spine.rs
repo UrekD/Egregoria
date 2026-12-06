@@ -14,32 +14,40 @@ const RESOURCES: [&str; 7] = [
 ];
 
 #[test]
-fn p10_resources_are_optional_and_defaults_preserve_hashes() {
+fn p10_resources_are_required_and_only_the_active_ones_change_the_hash() {
     init_test_simulation();
     let sim = Simulation::new(false);
     let bytes = Bincode::encode(&sim).unwrap();
-    let mut snapshot: SimulationDeser = Bincode::decode(&bytes).unwrap();
     for name in RESOURCES {
+        let mut snapshot: SimulationDeser = Bincode::decode(&bytes).unwrap();
+        assert!(snapshot.res.remove(name).is_some(), "{name} was never saved");
+        let error = snapshot.into_sim().err().expect(name).to_string();
         assert!(
-            snapshot.res.remove(name).is_some(),
-            "{name} was never saved"
+            error.contains(name) && error.contains("presence or absence"),
+            "{error}"
         );
-        assert!(
-            !sim.hashes().contains_key(name),
-            "{name} changed the base hash"
-        );
-    }
-    assert_eq!(snapshot.into_sim().unwrap().hashes(), sim.hashes());
-    for name in RESOURCES {
         let mut malformed: SimulationDeser = Bincode::decode(&bytes).unwrap();
         malformed.res.get_mut(name).unwrap().push(0);
         let error = malformed.into_sim().err().expect(name).to_string();
+        // An active demography is followed by its vacancy index, so the stray
+        // byte can also truncate that section.
         assert!(
-            error.contains(name) && error.contains("trailing wire data"),
+            error.contains(name)
+                && (error.contains("trailing wire data")
+                    || (name == "demography" && error.contains("truncated wire data"))),
             "{error}"
         );
     }
 
+    // A new game runs the life course and the tiered matcher; the rest stay
+    // out of the hash map until they hold something.
+    let hashes = sim.hashes();
+    for name in ["demography", "job_tiers"] {
+        assert!(hashes.contains_key(name), "{name} is active in a new game");
+    }
+    for name in ["districts", "goals", "demand_p10", "citystats_p10", "income_snapshot"] {
+        assert!(!hashes.contains_key(name), "{name} changed the base hash");
+    }
     sim.write::<crate::economy::goals::Goals>().done.insert(1);
     let restored: Simulation = Bincode::decode(&Bincode::encode(&sim).unwrap()).unwrap();
     assert!(restored.hashes().contains_key("goals"));
@@ -891,7 +899,7 @@ fn p10_rejects_staged_district_variants_in_versioned_replays() {
     let envelope = |command: &WorldCommand| {
         let command = String::from_utf8(JSON::encode(command).unwrap()).unwrap();
         format!(
-            r#"{{"version":"0.15.0+commands.8","registry":{registry},"revision":1,"enabled":true,"commands":[[1,{command}]],"last_tick_recorded":1}}"#
+            r#"{{"version":"0.16.0+commands.9","registry":{registry},"revision":1,"enabled":true,"commands":[[1,{command}]],"last_tick_recorded":1}}"#
         )
     };
     let ordinary = envelope(&WorldCommand::MapLoadParis);
@@ -1305,6 +1313,7 @@ fn validate_households_rejects_each_negative_fixture() {
     let mut ctx = crate::tests::TestCtx::new();
     ctx.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(440.0, 100.0, 0.0)]);
     let home = ctx.build_house_near(vec2(250.0, 130.0));
+    ctx.g.write::<Demography>().start_at(0);
     let parent = crate::souls::human::spawn_human(&mut ctx.g, home).unwrap();
     let sim = &ctx.g;
     let cohort = CohortId(0);
@@ -1594,4 +1603,121 @@ fn validate_households_rejects_each_negative_fixture() {
     sim.write::<IncomeSnapshot>().by_building.clear();
     sim.write::<IncomeSnapshot>().median_burden = Some(MAX_BURDEN + 1);
     rejects(sim, "median burden above cap", "median burden");
+}
+
+fn reopen_slot(sim: &Simulation) -> Simulation {
+    let bytes = sim
+        .encode_slot(SnapshotRevision::new(1))
+        .unwrap()
+        .into_snapshot_bytes();
+    Simulation::load_compressed_snapshot(&bytes, usize::MAX).unwrap()
+}
+
+#[test]
+fn new_games_run_the_life_course_and_the_tiered_matcher() {
+    init_test_simulation();
+    let sim = Simulation::new_game(&NewGameOptions {
+        preset: MapPreset::Flat,
+        terrain_chunks: NewGameOptions::MIN_TERRAIN_CHUNKS,
+        ..NewGameOptions::default()
+    })
+    .unwrap();
+    assert!(sim.read::<Demography>().is_active());
+    let tiers = sim.read::<JobTiers>();
+    assert!(tiers.indexed && tiers.is_tiered_checkpoint());
+    drop(tiers);
+    validate_households(&sim).unwrap();
+
+    let mut ctx = crate::tests::TestCtx::new_active();
+    ctx.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(440.0, 100.0, 0.0)]);
+    let home = ctx.build_house_near(vec2(250.0, 130.0));
+    let resident = crate::souls::human::spawn_human(&mut ctx.g, home).unwrap();
+    assert!(ctx.g.read::<Demography>().lives.contains_key(&resident));
+    validate_households(&ctx.g).unwrap();
+}
+
+#[test]
+fn an_indexed_city_without_assignments_reloads_tiered() {
+    init_test_simulation();
+    let mut sim = Simulation::new_authored_flat(1, 0).unwrap();
+    assert!(sim.read::<JobTiers>().assign.is_empty());
+    let mut resumed = reopen_slot(&sim);
+    assert!(resumed.read::<JobTiers>().indexed, "reloaded untiered");
+    assert_eq!(resumed.hashes(), sim.hashes());
+    let (mut schedule, mut resumed_schedule) = (Simulation::schedule(), Simulation::schedule());
+    for _ in 0..TICKS_PER_DAY / 4 {
+        sim.tick(&mut schedule, []);
+        resumed.tick(&mut resumed_schedule, []);
+    }
+    assert!(resumed.read::<JobTiers>().indexed);
+    assert_eq!(resumed.hashes(), sim.hashes());
+}
+
+#[test]
+fn a_pre_p10_release_is_refused_as_an_older_version() {
+    // The released v0.15.0 wrote no household resources and is not migrated.
+    assert!(!crate::compatible_save_version("0.15.0"));
+    let error = crate::SaveLoadError::Incompatible {
+        version: "0.15.0".into(),
+    };
+    assert!(error.to_string().contains("older"), "{error}");
+    assert!(crate::compatible_save_version(crate::VERSION));
+}
+
+#[test]
+fn older_layouts_load_without_households_and_reject_them() {
+    init_test_simulation();
+    let older = || {
+        let bytes = Bincode::encode(&Simulation::new(false)).unwrap();
+        let mut snapshot: SimulationDeser = Bincode::decode(&bytes).unwrap();
+        for name in ["passenger_journey_stats", "passenger_rail", "passenger_rail_refresh"] {
+            snapshot.res.remove(name).unwrap();
+        }
+        snapshot._header.version = crate::PRE_PASSENGER_VERSION.to_owned();
+        snapshot.res.insert(
+            "prototype_registry".to_owned(),
+            Bincode::encode(&crate::STOCK_PRE_PASSENGER_REGISTRY).unwrap(),
+        );
+        let mut replay = crate::Replay::default();
+        replay.version = format!("{}+commands.7", crate::PRE_PASSENGER_VERSION);
+        snapshot
+            .res
+            .insert("replay".to_owned(), JSON::encode(&replay).unwrap());
+        snapshot
+    };
+    let error = older().into_sim().err().expect("household resources").to_string();
+    assert!(error.contains("presence or absence"), "{error}");
+
+    let mut snapshot = older();
+    for name in RESOURCES {
+        snapshot.res.remove(name).unwrap();
+    }
+    let legacy = snapshot.into_sim().unwrap();
+    assert!(!legacy.read::<Demography>().is_active());
+    assert!(!legacy.read::<JobTiers>().indexed);
+}
+
+#[test]
+fn reload_restores_the_route_search_revision_counters() {
+    init_test_simulation();
+    let mut ctx = crate::tests::TestCtx::new();
+    ctx.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(440.0, 100.0, 0.0)]);
+    ctx.build_roads(&[vec3(440.0, 100.0, 0.0), vec3(440.0, 400.0, 0.0)]);
+    let saved = ctx.g.map().directed_route_revision();
+    assert_ne!(saved, (0, 0), "the edits must have moved the counters");
+    let loaded = reopen_slot(&ctx.g);
+    assert_eq!(loaded.map().directed_route_revision(), saved);
+    // A later edit continues from the same counters in both runs.
+    let edit = |sim: &mut Simulation| {
+        let mut map = sim.map_mut();
+        map.driving_graph_changed();
+    };
+    let mut live = ctx.g;
+    let mut resumed = loaded;
+    edit(&mut live);
+    edit(&mut resumed);
+    assert_eq!(
+        live.map().directed_route_revision(),
+        resumed.map().directed_route_revision()
+    );
 }

@@ -482,6 +482,7 @@ fn batch_charges_successful_links_only_and_is_deterministic_for_equal_costs() {
             assert_eq!(current, first);
         }
         test.g = Simulation::new_with_options(options);
+        test.g.deactivate_households();
     }
 }
 

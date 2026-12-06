@@ -35,6 +35,15 @@ pub struct Residence {
     pub capacity: u32,
 }
 
+impl Residence {
+    /// The raw water demand that pipe matching samples for a house.
+    fn water_demand(&self) -> Option<u32> {
+        try_prototype(self.prototype)
+            .and_then(|proto| proto.water_consumption)
+            .map(f32::to_bits)
+    }
+}
+
 impl From<&ResidencePrototype> for Residence {
     fn from(proto: &ResidencePrototype) -> Self {
         Self {
@@ -113,21 +122,26 @@ impl Residences {
         self.pipe_changes.replace(BTreeSet::new())
     }
 
-    fn residence_changed(&mut self, building: BuildingID) {
+    /// `pipe_demand_changed` is false when the edit leaves the building's water
+    /// demand as it was, such as a capacity change. Such an edit must not discard
+    /// the sampled prefix of a large network.
+    fn residence_changed(&mut self, building: BuildingID, pipe_demand_changed: bool) {
         self.residence_generation = next_residence_generation();
-        if let Some(changes) = &mut self.pipe_changes {
+        if let Some(changes) = self.pipe_changes.as_mut().filter(|_| pipe_demand_changed) {
             changes.insert(building);
         }
     }
 
     pub(crate) fn insert(&mut self, building: BuildingID, residence: Residence) {
+        let before = self.entries.by_building.get(&building).map(Residence::water_demand);
+        let changed = before != Some(residence.water_demand());
         self.entries.by_building.insert(building, residence);
-        self.residence_changed(building);
+        self.residence_changed(building, changed);
     }
 
     fn remove(&mut self, building: BuildingID) {
         if self.entries.by_building.remove(&building).is_some() {
-            self.residence_changed(building);
+            self.residence_changed(building, true);
         }
         self.checks.remove(&building);
     }
@@ -142,8 +156,9 @@ impl Residences {
             .by_building
             .get_mut(&building)
             .expect("registered residence");
+        let changed = residence.water_demand() != next.water_demand();
         *residence = next;
-        self.residence_changed(building);
+        self.residence_changed(building, changed);
     }
 
     pub fn is_abandoned(&self, building: BuildingID) -> bool {
@@ -215,6 +230,11 @@ pub(crate) fn register(sim: &Simulation, building: BuildingID, proto: &Residence
 pub fn on_building_removed(sim: &mut Simulation, building: BuildingID) {
     sim.write::<Residences>().remove(building);
     sim.write::<Happiness>().by_building.remove(&building);
+    // The published record would otherwise outlive its home until the next
+    // hourly publish and fail validation if saved in between.
+    sim.write::<crate::economy::income::IncomeSnapshot>()
+        .by_building
+        .remove(&building);
 }
 
 pub(crate) fn evict_residents(
@@ -787,6 +807,40 @@ mod tests {
     use crate::tests::TestCtx;
     use geom::{vec2, vec3};
     use prototypes::GameTime;
+
+    #[test]
+    fn pipe_changes_record_only_edits_that_change_the_water_demand() {
+        let test = TestCtx::new();
+        test.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(400.0, 100.0, 0.0)]);
+        let (low, medium) = (
+            test.build_house_near(vec2(150.0, 125.0)),
+            test.build_house_near(vec2(250.0, 125.0)),
+        );
+        let residence = |name: &str, capacity| {
+            let proto = try_prototype(ResidencePrototypeID::new(name)).unwrap();
+            Residence {
+                capacity,
+                ..Residence::from(proto)
+            }
+        };
+        let mut residences = Residences::default();
+        residences.insert(low, residence("residence-low-l1", 2));
+        assert_eq!(residences.take_pipe_changes(), None);
+        // The first take starts tracking; a new residence changes the demand.
+        residences.insert(medium, residence("residence-low-l1", 2));
+        assert_eq!(residences.take_pipe_changes(), Some(BTreeSet::from([medium])));
+        // The same prototype with another capacity keeps the sampled prefix.
+        residences.insert(low, residence("residence-low-l1", 3));
+        residences.replace(medium, residence("residence-low-l1", 1));
+        assert_eq!(residences.take_pipe_changes(), Some(BTreeSet::new()));
+        // Another prototype draws another amount of water.
+        residences.replace(low, residence("residence-low-l2", 4));
+        residences.remove(medium);
+        assert_eq!(
+            residences.take_pipe_changes(),
+            Some(BTreeSet::from([low, medium]))
+        );
+    }
 
     #[test]
     fn legacy_employment_gates_use_the_workforce() {

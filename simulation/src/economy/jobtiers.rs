@@ -555,11 +555,19 @@ impl JobTiers {
 
     /// Validate and restore the decoded checkpoint after validating its prototypes.
     pub(crate) fn restore_staged(&mut self, sim: &Simulation) -> std::io::Result<()> {
-        if self.continuation.is_some() || !self.assign.is_empty() || self.match_cursor.is_some() {
-            self.validate(sim, &sim.read::<Demography>())
-                .map_err(|reason| std::io::Error::new(std::io::ErrorKind::InvalidData, reason))?;
-        }
         self.pipes.restore(sim)
+    }
+
+    /// Whether the checkpoint comes from a city that ran the tiered matcher. Only
+    /// such a city is validated and re-indexed on load; others stay on the legacy matcher.
+    pub(crate) fn is_tiered_checkpoint(&self) -> bool {
+        self.continuation.is_some() || !self.assign.is_empty() || self.match_cursor.is_some()
+    }
+
+    /// Index an empty city: companies register as they are created.
+    pub(crate) fn activate(&mut self) {
+        self.indexed = true;
+        self.continuation.get_or_insert_with(Default::default);
     }
 
     fn rebuild_indexes(&mut self, sim: &Simulation) {
@@ -588,6 +596,9 @@ impl JobTiers {
             }
         }
         self.indexed = true;
+        // Only a saved continuation marks a reloaded city as tiered, so an
+        // indexed city must always carry one, even with no assignments yet.
+        self.continuation.get_or_insert_with(Default::default);
     }
 
     fn set_company(

@@ -386,24 +386,24 @@ fn register_systems_and_resources() {
     register_optional_resource::<crate::map_dynamic::transit::RailRefresh>(
         "passenger_rail_refresh",
     );
-    register_optional_wire_resource_with(
+    register_wire_resource_with(
         "demography",
         crate::souls::demography::Demography::save_staged,
         crate::souls::demography::Demography::load_staged,
     );
     // Both the map and its land ownership have been restored before this entry.
-    register_optional_wire_resource_with_restore::<crate::map::districts::Districts>(
+    register_wire_resource_with_restore::<crate::map::districts::Districts>(
         "districts",
         |sim, districts| districts.restore(&sim.map()),
     );
-    register_optional_wire_resource::<crate::economy::goals::Goals>("goals");
-    register_optional_wire_resource::<crate::economy::income::DemandP10>("demand_p10");
-    register_optional_wire_resource::<crate::economy::goals::CityStatsP10>("citystats_p10");
-    register_optional_wire_resource_with_restore::<crate::economy::income::IncomeSnapshot>(
+    register_wire_resource::<crate::economy::goals::Goals>("goals");
+    register_wire_resource::<crate::economy::income::DemandP10>("demand_p10");
+    register_wire_resource::<crate::economy::goals::CityStatsP10>("citystats_p10");
+    register_wire_resource_with_restore::<crate::economy::income::IncomeSnapshot>(
         "income_snapshot",
         |sim, snapshot| snapshot.restore_staged(sim),
     );
-    register_optional_wire_resource_with::<crate::economy::jobtiers::JobTiers>(
+    register_wire_resource_with::<crate::economy::jobtiers::JobTiers>(
         "job_tiers",
         crate::economy::jobtiers::JobTiers::save_staged,
         |_, data| WireReader::decode(data),
@@ -551,10 +551,10 @@ fn register_driveway_traffic() {
             optional: true, // Required by the PathPark snapshot schema in SimulationDeser.
             hash_default: None,
             save: Box::new(|sim, output| {
-                let traffic = sim.read::<DrivewayTraffic>();
-                let revision = (!traffic.proof_is_empty() || traffic.properties.has_searches())
-                    .then(|| sim.map().directed_route_revision());
-                traffic.save(revision, output)
+                // Searches started after a reload record these counters, so a
+                // reload must restore them even when nothing references them yet.
+                let revision = sim.map().directed_route_revision();
+                sim.read::<DrivewayTraffic>().save(Some(revision), output)
             }),
             load: Box::new(|sim, data| {
                 let (traffic, revision) = DrivewayTraffic::load(data)?;
@@ -968,19 +968,19 @@ fn register_optional_resource<T: 'static + Default + Send + Sync + Serialize + D
     }
 }
 
-fn register_optional_wire_resource<T: 'static + Default + Send + Sync + Serialize + WireDecode>(
+fn register_wire_resource<T: 'static + Default + Send + Sync + Serialize + WireDecode>(
     name: &'static str,
 ) {
-    register_optional_wire_resource_with_restore::<T>(name, |_, _| Ok(()));
+    register_wire_resource_with_restore::<T>(name, |_, _| Ok(()));
 }
 
-fn register_optional_wire_resource_with_restore<
+fn register_wire_resource_with_restore<
     T: 'static + Default + Send + Sync + Serialize + WireDecode,
 >(
     name: &'static str,
     restore: fn(&Simulation, &mut T) -> io::Result<()>,
 ) {
-    register_optional_wire_resource_with::<T>(
+    register_wire_resource_with::<T>(
         name,
         |sim, output| Bincode::encode_writer(&*sim.read::<T>(), output),
         move |sim, data| {
@@ -991,7 +991,7 @@ fn register_optional_wire_resource_with_restore<
     );
 }
 
-fn register_optional_wire_resource_with<T: 'static + Default + Send + Sync + Serialize>(
+fn register_wire_resource_with<T: 'static + Default + Send + Sync + Serialize>(
     name: &'static str,
     save: fn(&Simulation, &mut crate::SlotBuffer) -> io::Result<()>,
     decode: impl Fn(&Simulation, &[u8]) -> io::Result<T> + 'static,
@@ -1000,7 +1000,7 @@ fn register_optional_wire_resource_with<T: 'static + Default + Send + Sync + Ser
     unsafe {
         SAVELOAD_FUNCS.push(SaveLoadFunc {
             name,
-            optional: true,
+            optional: false,
             hash_default: Some(Bincode::encode(&T::default()).unwrap()),
             save: Box::new(save),
             load: Box::new(move |sim, data| {

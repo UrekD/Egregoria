@@ -16,8 +16,11 @@ pub(crate) fn pre_fire_snapshot(test: &TestCtx, replay: &str) -> SimulationDeser
     snapshot.res.remove("service_incidents").unwrap();
     snapshot.res.remove("site_remnants").unwrap();
     snapshot.res.remove("fire_fleet").unwrap();
-    // No older layout has passenger resources.
-    for name in ["passenger_journey_stats", "passenger_rail", "passenger_rail_refresh"] {
+    // No older layout has passenger or household resources.
+    for name in ["passenger_journey_stats", "passenger_rail", "passenger_rail_refresh"]
+        .into_iter()
+        .chain(crate::HOUSEHOLD_RESOURCES)
+    {
         snapshot.res.remove(name).unwrap();
     }
     snapshot.res.insert(
@@ -190,6 +193,7 @@ pub(crate) fn fire_station_on_parking_loop() -> (TestCtx, crate::map::BuildingID
 
     let mut test = TestCtx::new_fast();
     test.g = Simulation::new_authored_flat(1, 0).unwrap();
+    test.g.deactivate_households();
     test.build_roads(&[
         vec3(70.0, 95.0, 0.0),
         vec3(420.0, 95.0, 0.0),

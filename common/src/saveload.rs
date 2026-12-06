@@ -443,7 +443,7 @@ fn invalid_wire(reason: &'static str) -> WireError {
     io::Error::new(ErrorKind::InvalidData, reason)
 }
 /// Command compatibility is versioned separately from the snapshot schema.
-pub const COMMAND_PROTOCOL_REVISION: &str = "commands.8";
+pub const COMMAND_PROTOCOL_REVISION: &str = "commands.9";
 
 pub struct CompressedBincode;
 

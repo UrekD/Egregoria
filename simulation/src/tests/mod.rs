@@ -457,14 +457,23 @@ impl TestCtx {
         INIT_LOGGER.call_once(MyLog::init);
         init_test_simulation();
 
-        let g = Simulation::new_with_options(SimulationOptions {
+        let mut g = Simulation::new_with_options(SimulationOptions {
             terrain_size: 1,
             save_replay: false,
             ..SimulationOptions::LEGACY
         });
+        // Fixtures opt in to households with `Demography::start_at` and `activate_households`.
+        g.deactivate_households();
         let sched = Simulation::schedule();
 
         Self { g, sched }
+    }
+
+    /// A context in which new games' households are active, as in a new game.
+    pub(crate) fn new_active() -> Self {
+        let mut ctx = Self::new();
+        ctx.g.activate_households();
+        ctx
     }
 
     pub(crate) fn new_fast() -> Self {

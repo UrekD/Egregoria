@@ -3,6 +3,9 @@
 ## Unreleased
 
 - Added optional household, job-tier, district, income, and goal save resources and reserved the district command shapes for future activation.
+- New games now run the household life course and match workers to jobs by education tier. Saves made by v0.15.0 or earlier P10-less builds of that version are refused as made with an older version; the save version is 0.16.0 and the command protocol is commands.9.
+- Capacity-only residence edits no longer restart a utility network's pipe-demand scan, so a large water network can finish its staffing check while its homes change.
+- Reloading a city now restores the route-search revision counters even when no search was pending, so a search started after a reload matches the uninterrupted run.
 
 ## v0.14.0
 
