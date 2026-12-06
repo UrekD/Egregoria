@@ -10,7 +10,7 @@ use slotmapd::{Key, KeyData};
 
 use crate::economy::balance::periodic_tick;
 use crate::economy::{
-    goals::{CityStatsP10, Goals},
+    goals::{sample_goals, CityStatsP10, Goals},
     income::{DemandP10, IncomeSnapshot},
     jobtiers::{professional_enabled, JobTiers},
     population::PopulationScale,
@@ -850,6 +850,16 @@ fn advance_slices(sim: &mut Simulation, target: u64, inspect_budget: &mut Vacanc
     while demography.slice <= target && slices != 0 {
         match demography.stage {
             SliceStage::Events => {
+                let day = life_day(demography.slice);
+                if sim
+                    .read::<Goals>()
+                    .last_sample_day
+                    .is_none_or(|last| last < day)
+                {
+                    drop(demography);
+                    sample_goals(sim, day);
+                    demography = sim.write::<Demography>();
+                }
                 if let Some((&key, &event)) = demography
                     .due
                     .first_key_value()
@@ -1734,6 +1744,27 @@ mod life_course_tests {
             .insert(graduation, LifeEvent::ComeOfAge(cohort));
         demography.due.insert(retirement, LifeEvent::Retire(parent));
         (parent, cohort)
+    }
+
+    #[test]
+    fn p10_goal_sample_hook_runs_in_events_once_per_day_and_survives_reload() {
+        let (mut ctx, _home) = city();
+        assert_eq!(ctx.g.read::<Goals>().last_sample_day, None);
+        activate(&ctx.g);
+        demography_update(&mut ctx.g);
+        {
+            let goals = ctx.g.read::<Goals>();
+            assert_eq!(goals.last_sample_day, Some(0));
+            assert_eq!(goals.samples_skipped[&3], 1);
+            assert_eq!(ctx.g.read::<CityStatsP10>().history.len(), 1);
+        }
+        let mut resumed = roundtrip_slot(&ctx.g, "p10-goal-sample").unwrap();
+        for sim in [&mut ctx.g, &mut resumed] {
+            sim.write::<Demography>().stage = SliceStage::Events;
+            demography_update(sim);
+            assert_eq!(sim.read::<Goals>().samples_skipped[&3], 1);
+        }
+        assert_eq!(resumed.hashes(), ctx.g.hashes());
     }
 
     #[test]

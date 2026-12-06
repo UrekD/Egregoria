@@ -1,7 +1,14 @@
 use prototypes::{Money, TICKS_PER_HOUR, TICKS_PER_MINUTE};
 use serde::{Deserialize, Deserializer, Serialize};
 
+use std::collections::BTreeMap;
+
+use super::goals::{CityStatsP10, CityStatsP10Sample, CITYSTATS_P10_HISTORY_DAYS};
 use super::{Government, LEVEL_NAMES};
+use crate::map::BuildingID;
+use crate::souls::demography::{CohortStage, DemoTotals, Demography, LIFE_YEAR_DAYS};
+use crate::souls::education::{coverage_metrics, education_access, EduTier};
+use crate::souls::residence::Residences;
 use crate::Simulation;
 
 const SAMPLES_PER_LEVEL: usize = 10;
@@ -106,6 +113,104 @@ pub fn citystats_update(sim: &mut Simulation) {
         money: stats.money,
     };
     stats.history.record(tick, sample);
+}
+
+/// Births and deaths recorded during `day`, from the cumulative ledger.
+fn ledger_day(demography: &Demography, day: i64) -> DemoTotals {
+    let at = |day| {
+        demography
+            .ledger
+            .days
+            .range(..=day)
+            .next_back()
+            .map_or_else(DemoTotals::default, |(_, totals)| *totals)
+    };
+    let (end, start) = (at(day), at(day.saturating_sub(1)));
+    DemoTotals {
+        births: end.births.saturating_sub(start.births),
+        deaths: end.deaths.saturating_sub(start.deaths),
+        ..DemoTotals::default()
+    }
+}
+
+/// Take the daily P10 city sample for `life_day`, once per day. Dependents,
+/// wards and waiting graduates are cohort members, counted in agents. Orphans
+/// are the wards plus the waiting graduates that lost their parents. Coverage
+/// is the school-age share of dependents and wards whose home reaches a school.
+pub fn citystats_p10_update(sim: &Simulation, life_day: i64) {
+    if sim
+        .read::<CityStatsP10>()
+        .latest
+        .is_some_and(|latest| latest.life_day >= life_day)
+    {
+        return;
+    }
+    let demography = sim.read::<Demography>();
+    let mut sample = CityStatsP10Sample {
+        life_day,
+        people: demography.people(sim.world().humans.len(), sim.population_scale()),
+        ..CityStatsP10Sample::default()
+    };
+    let previous = ledger_day(&demography, life_day - 1);
+    sample.births = previous.births.min(u64::from(u32::MAX)) as u32;
+    sample.deaths = previous.deaths.min(u64::from(u32::MAX)) as u32;
+    let mut children = Vec::new();
+    let mut dependents_by_home = BTreeMap::<BuildingID, u32>::new();
+    for cohort in demography.cohorts.values() {
+        let n = u32::from(cohort.n);
+        let home = match cohort.stage {
+            CohortStage::Dependent { parent } => {
+                sample.dependents += n;
+                let home = sim.get(parent).map(|human| human.home.house);
+                if let Some(home) = home {
+                    *dependents_by_home.entry(home).or_default() += n;
+                }
+                home
+            }
+            CohortStage::Ward { origin, .. } => {
+                sample.wards += n;
+                sample.orphans += n;
+                Some(origin)
+            }
+            CohortStage::Waiting { orphan, .. } => {
+                sample.waiting += n;
+                sample.orphans += if orphan { n } else { 0 };
+                continue;
+            }
+        };
+        let age = life_day.saturating_sub(cohort.born_life_day) / i64::from(LIFE_YEAR_DAYS);
+        let tier = match age {
+            12.. => EduTier::Secondary,
+            6..12 => EduTier::Primary,
+            _ => continue,
+        };
+        let covered = home
+            .map(|home| education_access(sim, home, tier))
+            .unwrap_or_default();
+        children.push((covered, cohort.n));
+    }
+    sample.coverage_share = coverage_metrics(children).coverage_share;
+    {
+        let residences = sim.read::<Residences>();
+        let infos = sim.read::<crate::map_dynamic::BuildingInfos>();
+        sample.overcrowded_homes = residences
+            .by_building
+            .iter()
+            .filter(|&(&home, residence)| {
+                let residents = infos.get(home).map_or(0, |info| info.residents.len());
+                let occupants =
+                    residents + dependents_by_home.get(&home).copied().unwrap_or(0) as usize;
+                2 * occupants > 3 * residence.capacity as usize
+            })
+            .count() as u32;
+    }
+    drop(demography);
+    let mut stats = sim.write::<CityStatsP10>();
+    stats.history.push_back(sample);
+    while stats.history.len() > CITYSTATS_P10_HISTORY_DAYS {
+        stats.history.pop_front();
+    }
+    stats.latest = Some(sample);
 }
 
 #[cfg(test)]
