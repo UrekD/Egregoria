@@ -210,6 +210,9 @@ pub(crate) struct SnapshotSource {
     last_hud: Option<Instant>,
     last_view: Option<Instant>,
     actor_pool: Vec<Arc<EntitySamples>>,
+    /// One for all pooled `EntitySamples`: a capture only runs when the boundary or the
+    /// transit changes, so a cache per slot would almost never see the same tick twice.
+    fire_trucks: FireTruckCache,
 }
 
 #[derive(Default)]
@@ -307,7 +310,7 @@ impl SnapshotSource {
             latest.unwrap().entities.clone()
         } else {
             let (entities, buffer_grows) =
-                Self::capture_actors(&mut self.actor_pool, sim, &transit);
+                Self::capture_actors(&mut self.actor_pool, &mut self.fire_trucks, sim, &transit);
             work.actor_scan = true;
             work.buffer_grows = buffer_grows;
             work.actor_pool_bytes = self
@@ -383,17 +386,18 @@ impl SnapshotSource {
 
     fn capture_actors(
         pool: &mut Vec<Arc<EntitySamples>>,
+        fire_trucks: &mut FireTruckCache,
         sim: &Simulation,
         transit: &Transit,
     ) -> (Arc<EntitySamples>, u64) {
         for slot in pool.iter_mut() {
             if let Some(samples) = Arc::get_mut(slot) {
-                let grows = samples.capture(sim, transit);
+                let grows = samples.capture(sim, transit, fire_trucks);
                 return (slot.clone(), grows);
             }
         }
         let mut samples = EntitySamples::default();
-        let grows = samples.capture(sim, transit);
+        let grows = samples.capture(sim, transit, fire_trucks);
         let samples = Arc::new(samples);
         if pool.len() < ACTOR_POOL_SIZE {
             pool.push(samples.clone());
@@ -464,7 +468,7 @@ pub(crate) struct ActorSample {
     pub kind: ActorKind,
     pub pose: MeshInstance,
     pub leader: Option<TrainID>,
-    parked: bool,
+    pub(super) parked: bool,
 }
 
 impl ActorSample {
@@ -522,7 +526,6 @@ impl ActorSample {
 pub(crate) struct EntitySamples {
     pub actors: Vec<ActorSample>,
     pub reroutes: Vec<(AnyEntity, Vec3, u16)>,
-    fire_trucks: FireTruckCache,
 }
 
 impl EntitySamples {
@@ -537,7 +540,12 @@ impl EntitySamples {
         }
     }
 
-    fn capture(&mut self, sim: &Simulation, transit: &Transit) -> u64 {
+    fn capture(
+        &mut self,
+        sim: &Simulation,
+        transit: &Transit,
+        fire_trucks: &mut FireTruckCache,
+    ) -> u64 {
         let world = sim.world();
         let actor_capacity = self.actors.capacity();
         let reroute_capacity = self.reroutes.capacity();
@@ -561,7 +569,7 @@ impl EntitySamples {
                 });
             }
         }
-        let fire_trucks = self.fire_trucks.get(sim);
+        let fire_trucks = fire_trucks.get(sim);
         for (id, v) in world.vehicles.iter() {
             if matches!(v.vehicle.kind, VehicleKind::Car)
                 && v.vehicle.state.is_parked()
@@ -720,7 +728,7 @@ mod tests {
 
     #[test]
     fn a_commissioned_station_shows_its_truck_as_a_fire_truck() {
-        use crate::rendering::vehicle_mesh::fire_trucks;
+        use crate::rendering::vehicle_mesh::{fire_trucks, FireTruckCache};
         use scenarios::ScenarioCtx;
         use simulation::map_dynamic::Transit;
         use simulation::souls::service_dispatch::service_station;
@@ -736,7 +744,8 @@ mod tests {
         ctx.sim = Simulation::new_authored_flat(2, 0).unwrap();
         assert!(fire_trucks(&ctx.sim).is_empty());
         let mut samples = EntitySamples::default();
-        samples.capture(&ctx.sim, &Transit::default());
+        let mut cache = FireTruckCache::default();
+        samples.capture(&ctx.sim, &Transit::default(), &mut cache);
         assert!(samples
             .actors
             .iter()
@@ -747,7 +756,7 @@ mod tests {
         assert_eq!(fire_trucks(&ctx.sim), BTreeSet::from([truck]));
 
         // Nothing was dispatched: the truck stands in its bay and is drawn as the engine.
-        samples.capture(&ctx.sim, &Transit::default());
+        samples.capture(&ctx.sim, &Transit::default(), &mut cache);
         let engines: Vec<_> = samples
             .actors
             .iter()
@@ -771,6 +780,21 @@ mod tests {
         for _ in 0..5 {
             assert!(cache.get(&sim).is_empty());
         }
+        assert_eq!(cache.refreshes(), 1);
+    }
+
+    #[test]
+    fn captures_into_different_pool_slots_share_one_fire_truck_lookup() {
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let sim = Simulation::new_authored_flat(2, 0).unwrap();
+        let transit = Transit::default();
+        let mut pool = Vec::new();
+        let mut cache = FireTruckCache::default();
+        // The first capture is still held by a view, so the second takes another slot.
+        let (first, _) = SnapshotSource::capture_actors(&mut pool, &mut cache, &sim, &transit);
+        let (second, _) = SnapshotSource::capture_actors(&mut pool, &mut cache, &sim, &transit);
+        assert!(!Arc::ptr_eq(&first, &second));
         assert_eq!(cache.refreshes(), 1);
     }
 

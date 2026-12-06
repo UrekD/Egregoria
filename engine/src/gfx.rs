@@ -180,6 +180,11 @@ pub struct Encoders {
 
 pub const N_CASCADES: usize = 4;
 
+/// The index of the projection that is `proj` itself, by address.
+fn cascade_of<'a>(mut projs: impl Iterator<Item = &'a Matrix4>, proj: &Matrix4) -> Option<usize> {
+    projs.position(|candidate| std::ptr::eq(candidate, proj))
+}
+
 #[derive(Copy, Clone)]
 #[repr(C)]
 pub struct RenderParams {
@@ -977,11 +982,12 @@ impl GfxContext {
         Some(pbr_enc.finish())
     }
 
-    /// The shadow cascade a pass drawing with this projection renders.
+    /// The shadow cascade a pass drawing with this projection renders. `proj` must be the
+    /// reference `shadow_map_pass` hands to `Drawable::draw_depth`: it is matched by address, not
+    /// by value, because cascades can share a value. Anything else is `None`, which meshes
+    /// treat as "draw in every cascade".
     pub(crate) fn cascade_index(&self, proj: &Matrix4) -> Option<usize> {
-        self.sun_params
-            .iter()
-            .position(|u| std::ptr::eq(&u.value().proj, proj))
+        cascade_of(self.sun_params.iter().map(|u| &u.value().proj), proj)
     }
 
     fn shadow_map_pass<'a>(
@@ -1395,3 +1401,19 @@ const SCREEN_UV_VERTICES: &[UvVertex] = &[
 ];
 
 const UV_INDICES: &[IndexType] = &[0, 1, 2, 0, 2, 3];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cascade_is_found_by_address_not_by_value() {
+        // Every cascade has the same value, as before the sun is set: only the address tells them apart.
+        let projs = [Matrix4::zero(); N_CASCADES];
+        for (i, proj) in projs.iter().enumerate() {
+            assert_eq!(cascade_of(projs.iter(), proj), Some(i));
+        }
+        let copy = projs[1];
+        assert_eq!(cascade_of(projs.iter(), &copy), None);
+    }
+}

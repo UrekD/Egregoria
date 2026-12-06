@@ -5,7 +5,7 @@ use prototypes::{RenderAsset, RollingStockID, RollingStockPrototype};
 use std::time::Instant;
 
 use super::vehicle_mesh::{load_vehicle_mesh, vehicle_model};
-use super::world_snapshot::{ActorKind, SelectionView, WorldView};
+use super::world_snapshot::{ActorKind, ActorSample, SelectionView, WorldView};
 use crate::gui::selectable::DisplayedVehicle;
 
 /// Vehicles farther than this from the camera draw their second LOD, in meters.
@@ -21,6 +21,19 @@ const CULL_MARGIN: f32 = 25.0;
 /// Whether an actor at `pos` can show in the view, or in its shadows.
 pub fn in_view(frustum: &InfiniteFrustrum, pos: Vec3) -> bool {
     frustum.intersects(&AABB3::centered(pos, Vec3::splat(2.0 * CULL_MARGIN)))
+}
+
+/// Whether an actor drawn at `pos` goes into this frame. Rolling stock is long and few, and
+/// the selected and followed actor are in view: those are never culled.
+fn drawn(
+    actor: &ActorSample,
+    pos: Vec3,
+    selection: SelectionView,
+    frustum: &InfiniteFrustrum,
+) -> bool {
+    matches!(actor.kind, ActorKind::RollingStock(_))
+        || in_view(frustum, pos)
+        || selection.contains(actor)
 }
 
 pub struct InstancedRender {
@@ -140,11 +153,7 @@ impl InstancedRender {
                 .map_or(actor.pose, |previous| {
                     actor.pose_from(previous, elapsed_steps, fraction)
                 });
-            // Rolling stock is long and few. The selected and followed actor are in view.
-            if !matches!(actor.kind, ActorKind::RollingStock(_))
-                && !in_view(frustum, instance.pos)
-                && !selection.contains(actor)
-            {
+            if !drawn(actor, instance.pos, selection, frustum) {
                 continue;
             }
             let builder = match actor.kind {
@@ -216,7 +225,11 @@ impl InstancedRender {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rendering::world_snapshot::ActorId;
+    use engine::MeshInstance;
     use geom::Plane;
+    use simulation::VehicleID;
+    use slotmapd::SlotMap;
 
     /// The unit square extruded up from the ground.
     fn frustum() -> InfiniteFrustrum {
@@ -251,6 +264,86 @@ mod tests {
             &frustum,
             Vec3::new(1.0 + CULL_MARGIN + 5.0, 0.5, 0.5)
         ));
+    }
+
+    fn sample(id: ActorId, kind: ActorKind) -> ActorSample {
+        ActorSample {
+            id,
+            kind,
+            pose: MeshInstance {
+                pos: Vec3::ZERO,
+                dir: Vec3::X,
+                tint: LinearColor::WHITE,
+            },
+            leader: None,
+            parked: false,
+        }
+    }
+
+    fn vehicle_ids() -> (VehicleID, VehicleID) {
+        let mut ids = SlotMap::<VehicleID, ()>::with_key();
+        (ids.insert(()), ids.insert(()))
+    }
+
+    const FAR: Vec3 = Vec3::new(5000.0, 0.5, 0.5);
+
+    #[test]
+    fn a_far_actor_is_culled_unless_selected_or_followed() {
+        let frustum = frustum();
+        let (car, other) = vehicle_ids();
+        let actor = sample(ActorId::Vehicle(car), ActorKind::Car);
+        let none = SelectionView {
+            selected: None,
+            followed: None,
+        };
+        assert!(!drawn(&actor, FAR, none, &frustum));
+        let unrelated = SelectionView {
+            selected: Some(other.into()),
+            followed: Some(other.into()),
+        };
+        assert!(!drawn(&actor, FAR, unrelated, &frustum));
+        let selected = SelectionView {
+            selected: Some(car.into()),
+            followed: None,
+        };
+        assert!(drawn(&actor, FAR, selected, &frustum));
+        let followed = SelectionView {
+            selected: None,
+            followed: Some(car.into()),
+        };
+        assert!(drawn(&actor, FAR, followed, &frustum));
+    }
+
+    #[test]
+    fn rolling_stock_is_never_culled() {
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let frustum = frustum();
+        let (car, _) = vehicle_ids();
+        let stock = RollingStockPrototype::iter().next().unwrap().id;
+        let actor = sample(ActorId::Vehicle(car), ActorKind::RollingStock(stock));
+        let none = SelectionView {
+            selected: None,
+            followed: None,
+        };
+        assert!(drawn(&actor, FAR, none, &frustum));
+        assert!(!drawn(
+            &sample(ActorId::Vehicle(car), ActorKind::Truck),
+            FAR,
+            none,
+            &frustum
+        ));
+    }
+
+    #[test]
+    fn an_actor_in_view_is_drawn_unselected() {
+        let (car, _) = vehicle_ids();
+        let none = SelectionView {
+            selected: None,
+            followed: None,
+        };
+        let actor = sample(ActorId::Vehicle(car), ActorKind::Car);
+        assert!(drawn(&actor, Vec3::new(0.5, 0.5, 0.5), none, &frustum()));
     }
 
     #[test]

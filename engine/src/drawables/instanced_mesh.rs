@@ -9,7 +9,10 @@ use std::sync::Arc;
 use wgpu::{BufferUsages, IndexFormat, RenderPass, VertexAttribute, VertexBufferLayout};
 
 /// Cascade mask of a mesh that casts shadows in every cascade.
-pub const ALL_CASCADES: u8 = 0b1111;
+pub const ALL_CASCADES: u8 = {
+    assert!(crate::N_CASCADES <= u8::BITS as usize);
+    ((1u16 << crate::N_CASCADES) - 1) as u8
+};
 
 #[derive(Copy, Clone)]
 #[repr(C)]
@@ -61,7 +64,12 @@ pub fn lod_for_distance(thresholds: &[f32], n_lods: usize, dist: f32) -> usize {
 /// Whether a mesh whose `cascade_mask` has bit `i` set for cascade `i` is drawn in this pass.
 /// `None` is not a shadow pass, which always draws.
 pub fn casts_shadow(cascade_mask: u8, cascade: Option<usize>) -> bool {
-    cascade.is_none_or(|cascade| cascade_mask & (1 << cascade) != 0)
+    cascade.is_none_or(|cascade| {
+        u32::try_from(cascade)
+            .ok()
+            .and_then(|cascade| cascade_mask.checked_shr(cascade))
+            .is_some_and(|shifted| shifted & 1 != 0)
+    })
 }
 
 /// Sorts `instances` into `out` by LOD and returns each LOD's range of `out`.
@@ -402,6 +410,13 @@ mod tests {
         for cascade in 0..crate::N_CASCADES {
             assert!(casts_shadow(ALL_CASCADES, Some(cascade)));
         }
+        assert_eq!(ALL_CASCADES.count_ones() as usize, crate::N_CASCADES);
+    }
+
+    #[test]
+    fn a_cascade_beyond_the_mask_width_does_not_panic() {
+        assert!(!casts_shadow(ALL_CASCADES, Some(8)));
+        assert!(!casts_shadow(u8::MAX, Some(usize::MAX)));
     }
 
     #[test]

@@ -3,6 +3,7 @@ use crate::gui::selectable::PickMesh;
 use engine::meshload::{load_scaled_mesh, LoadMeshError};
 use engine::{GfxContext, Mesh};
 use geom::AABB3;
+use simulation::map::BuildingID;
 use simulation::souls::service_dispatch::{service_station, FireFleet};
 use simulation::transportation::VehicleKind;
 use simulation::{Simulation, VehicleID};
@@ -89,11 +90,11 @@ pub fn fire_trucks(sim: &Simulation) -> BTreeSet<VehicleID> {
         .collect()
 }
 
-/// [`fire_trucks`] for callers that ask every frame. A station's truck only changes when the
-/// simulation does, and finding it costs a crew lookup per idle station.
+/// [`fire_trucks`] for callers that ask more than once per tick. A station's truck only changes
+/// when the simulation does, and finding it costs a crew lookup per idle station.
 #[derive(Default)]
 pub struct FireTruckCache {
-    key: Option<(u64, usize)>,
+    key: Option<(u64, Vec<BuildingID>)>,
     trucks: Arc<BTreeSet<VehicleID>>,
     #[cfg(test)]
     refreshes: u32,
@@ -101,11 +102,13 @@ pub struct FireTruckCache {
 
 impl FireTruckCache {
     pub fn get(&mut self, sim: &Simulation) -> Arc<BTreeSet<VehicleID>> {
+        // The stations, not their count: a station bulldozed and another commissioned within
+        // one paused tick leaves the count alone.
         let key = (
             sim.get_tick(),
-            sim.read::<FireFleet>().station_ids().count(),
+            sim.read::<FireFleet>().station_ids().collect::<Vec<_>>(),
         );
-        if self.key != Some(key) {
+        if self.key.as_ref() != Some(&key) {
             self.trucks = Arc::new(fire_trucks(sim));
             self.key = Some(key);
             #[cfg(test)]

@@ -553,6 +553,11 @@ mod tests {
             "school.glb",
             "garbage_depot.glb",
             "water_pump.glb",
+            "park.glb",
+            "sewage_outlet.glb",
+            "bus.glb",
+            "fire_truck.glb",
+            "delivery_van.glb",
         ] {
             let lods = lods_of(model);
             let levels: Vec<_> = lods.iter().map(|lod| lod.0).collect();
@@ -568,7 +573,7 @@ mod tests {
 
     #[test]
     fn models_without_lods_have_one() {
-        let lods = lods_of("delivery_van.glb");
+        let lods = lods_of("simple_car.glb");
         assert_eq!(lods.iter().map(|lod| lod.0).collect::<Vec<_>>(), [0]);
     }
 }
