@@ -56,6 +56,10 @@ const PROPERTY_FEASIBILITY_CHECKS: usize = 8;
 const PROPERTY_WORK_PER_SLICE: usize = 1_024;
 const PROPERTY_WORK_PER_INTENT: usize = 2_048;
 const PROPERTY_SEARCH_DEADLINE: u64 = 64;
+// Lanes a rescue's radius lookup may visit. A lane costs one work unit. The near lookup covers
+// 100 m of road network and the far one 400 m, which is a small multiple of the lanes there.
+const RESCUE_NEAR_LANES: usize = 96;
+const RESCUE_FAR_LANES: usize = 384;
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum ParkingCandidate {
@@ -172,6 +176,14 @@ struct ParkingSelection {
 }
 
 impl ParkingSelection {
+    /// Whether the search has moved on to the curb rescue.
+    fn rescuing(&self) -> bool {
+        matches!(
+            self.source,
+            ParkingSource::RescueNear | ParkingSource::RescueFar
+        )
+    }
+
     fn valid(&self) -> bool {
         let shared = self.allow_shared == Some(true);
         (shared || self.street.is_empty())
@@ -202,6 +214,10 @@ enum ParkingSource {
     Garages,
     Street,
     Done,
+    // Appended after `Done` to keep the saved variant numbers. The curb nearest the
+    // destination, as the plain route would pick it, within the near and then the far radius.
+    RescueNear,
+    RescueFar,
 }
 
 /// Whether walking `path` from `gate` is not much longer than going straight to `destination`.
@@ -234,7 +250,12 @@ impl PendingPropertySearch {
     }
 
     pub(crate) fn validate(&mut self, map: &Map) -> bool {
-        let pickup_work = self.pickup.as_ref().map_or(0, ParkingWalkPlan::spent);
+        // The pickup walk was paid for by the search before the rescue.
+        let pickup_work = self
+            .pickup
+            .as_ref()
+            .filter(|_| !self.selection.rescuing())
+            .map_or(0, ParkingWalkPlan::spent);
         let stage_work = match &self.stage {
             ParkingSearchStage::Pickup(walk) | ParkingSearchStage::Egress(_, walk) => walk.spent(),
             ParkingSearchStage::Drive(_, _, egress) => {
@@ -302,6 +323,7 @@ struct PropertyBudget {
     slice: usize,
     work: usize,
     expires: Tick,
+    now: Tick,
     previous: Option<ParkingSearchStage>,
     deferred: Option<ParkingSearchStage>,
     exhausted: bool,
@@ -319,6 +341,7 @@ impl PropertyBudget {
                 slice: PROPERTY_WORK_PER_SLICE,
                 work: PROPERTY_WORK_PER_SLICE,
                 expires,
+                now,
                 previous: None,
                 deferred: None,
                 exhausted: false,
@@ -334,10 +357,32 @@ impl PropertyBudget {
             slice,
             work: if expired { 0 } else { slice },
             expires: pending.expires,
+            now,
             previous: (!expired).then_some(pending.stage),
             deferred: None,
             exhausted: expired,
         }
+    }
+
+    fn rescuing(&self) -> bool {
+        self.selection.rescuing()
+    }
+
+    /// Starts the curb rescue after the search ran dry. The rescue is a search of its own, with
+    /// a whole intent's work (the pickup walk is already paid for), a new deadline and no bays
+    /// checked.
+    /// It spends the work of the current slice that is left, never a slice of its own, and
+    /// continues over later ticks like any other stage.
+    fn start_rescue(&mut self) {
+        self.exhausted = false;
+        // The work this slice has spent so far is charged to the old search. Suspending charges
+        // it again, so it is added here and the rescue keeps its whole allowance.
+        self.work_left = PROPERTY_WORK_PER_INTENT + (self.slice - self.work);
+        self.expires = Tick(self.now.0.saturating_add(PROPERTY_SEARCH_DEADLINE));
+        self.checked.clear();
+        self.selection.nearby.clear();
+        self.selection.street.clear();
+        self.selection.source = ParkingSource::RescueNear;
     }
 
     fn check(&mut self, candidate: ParkingCandidate) -> Option<()> {
@@ -2477,9 +2522,12 @@ impl Router {
             steps.push(RoutingStep::WalkTo(destination));
             steps
         };
-        let fallback = || {
+        // A search that is only deferred has not given up on driving: its walk is discarded.
+        let fallback = |budget: &PropertyBudget| {
             source.filter(|_| allow_shared).map(|_| {
-                crate::diagnostics::record_property_walk();
+                if budget.deferred.is_none() {
+                    crate::diagnostics::record_property_walk();
+                }
                 walk()
             })
         };
@@ -2500,14 +2548,14 @@ impl Router {
                 }
             });
         let Some(origin) = from else {
-            return fallback();
+            return fallback(budget);
         };
 
         let needs_pickup = *location != Location::Vehicle(car);
         let pickup_gate = needs_pickup.then(|| properties.pedestrian_gate(car)).flatten();
         if pickup_gate.is_some_and(|gate| budget.prepare_pickup(map, pedestrian, gate).is_none())
         {
-            return fallback();
+            return fallback(budget);
         }
 
         // A public site tried ahead of the curb must also be a short walk, not a trip around the
@@ -2594,117 +2642,141 @@ impl Router {
             _ => None,
         };
         budget.previous = None;
-        while selected.is_none() && budget.deferred.is_none() && !budget.exhausted {
-            if budget.work == 0 {
-                budget.defer(ParkingSearchStage::Selection);
-                break;
-            }
-            match budget.selection.source {
-                ParkingSource::Property => {
-                    budget.selection.source = if allow_shared {
-                        ParkingSource::DiscoverCurb
-                    } else {
-                        ParkingSource::DiscoverGarages
-                    };
-                    selected = building
-                        .filter(|_| !retry)
-                        .and_then(|site| garage(site, None, false, properties, budget));
-                    if selected.is_none() && allow_shared && !retry && budget.deferred.is_none() {
-                        selected = preferred_site
-                            .filter(|&site| Some(site) != building)
-                            .and_then(|site| garage(site, None, true, properties, budget));
-                    }
+        // A car already standing at the destination's own site has nowhere to be driven to.
+        let at_destination = source.is_some()
+            && matches!(self.target_dest, Some(Destination::Building(site)) if Some(site) == source);
+        loop {
+            while selected.is_none() && budget.deferred.is_none() && !budget.exhausted {
+                if budget.work == 0 {
+                    budget.defer(ParkingSearchStage::Selection);
+                    break;
                 }
-                ParkingSource::DiscoverCurb => {
-                    // The bounded curb scan uses up to 192 projection and 48
-                    // bay units. Keep its ranking whole when another slice exists.
-                    if budget.work < 240 && budget.work_left > budget.slice {
-                        budget.defer(ParkingSearchStage::Selection);
-                        break;
+                match budget.selection.source {
+                    ParkingSource::Property => {
+                        budget.selection.source = if allow_shared {
+                            ParkingSource::DiscoverCurb
+                        } else {
+                            ParkingSource::DiscoverGarages
+                        };
+                        selected = building
+                            .filter(|_| !retry)
+                            .and_then(|site| garage(site, None, false, properties, budget));
+                        if selected.is_none() && allow_shared && !retry && budget.deferred.is_none() {
+                            selected = preferred_site
+                                .filter(|&site| Some(site) != building)
+                                .and_then(|site| garage(site, None, true, properties, budget));
+                        }
                     }
-                    let (curb, street) =
-                        parking.property_curb_candidates(map, destination, &mut budget.work);
-                    budget.selection.nearby = curb
-                        .into_iter()
-                        .take(3)
-                        .map(ParkingCandidate::Bay)
-                        .collect();
-                    budget.selection.nearby.reverse();
-                    budget.selection.street = street;
-                    budget.selection.street.reverse();
-                    budget.selection.source = ParkingSource::Curb;
-                }
-                ParkingSource::Curb | ParkingSource::Garages => {
-                    match budget.selection.nearby.pop() {
-                        Some(ParkingCandidate::Bay(spot)) => selected = bay(spot, parking, budget),
-                        Some(ParkingCandidate::Facility(site)) => {
-                            if properties.is_public_parking(site) {
-                                selected = garage(site, None, false, properties, budget);
+                    ParkingSource::DiscoverCurb => {
+                        // The bounded curb scan uses up to 192 projection and 48
+                        // bay units. Keep its ranking whole when another slice exists.
+                        if budget.work < 240 && budget.work_left > budget.slice {
+                            budget.defer(ParkingSearchStage::Selection);
+                            break;
+                        }
+                        let (curb, street) =
+                            parking.property_curb_candidates(map, destination, &mut budget.work);
+                        budget.selection.nearby = curb
+                            .into_iter()
+                            .take(3)
+                            .map(ParkingCandidate::Bay)
+                            .collect();
+                        budget.selection.nearby.reverse();
+                        budget.selection.street = street;
+                        budget.selection.street.reverse();
+                        budget.selection.source = ParkingSource::Curb;
+                    }
+                    ParkingSource::Curb | ParkingSource::Garages => {
+                        match budget.selection.nearby.pop() {
+                            Some(ParkingCandidate::Bay(spot)) => selected = bay(spot, parking, budget),
+                            Some(ParkingCandidate::Facility(site)) => {
+                                if properties.is_public_parking(site) {
+                                    selected = garage(site, None, false, properties, budget);
+                                }
+                            }
+                            Some(ParkingCandidate::SurfaceStall(..)) => {
+                                unreachable!("only facilities are queued")
+                            }
+                            None => {
+                                budget.selection.source =
+                                    if matches!(budget.selection.source, ParkingSource::Curb) {
+                                        ParkingSource::DiscoverGarages
+                                    } else {
+                                        ParkingSource::Street
+                                    };
                             }
                         }
-                        Some(ParkingCandidate::SurfaceStall(..)) => {
-                            unreachable!("only facilities are queued")
+                    }
+                    ParkingSource::DiscoverGarages => {
+                        let limit = if allow_shared { 16 } else { 64 };
+                        budget.selection.nearby = properties
+                            .nearby_public_parking(destination, limit)
+                            .into_iter()
+                            .filter(|&site| Some(site) != building)
+                            .take(3)
+                            .map(ParkingCandidate::Facility)
+                            .collect();
+                        budget.selection.nearby.reverse();
+                        budget.selection.source = ParkingSource::Garages;
+                    }
+                    ParkingSource::Street => {
+                        if let Some(spot) = budget.selection.street.pop() {
+                            selected = bay(spot, parking, budget);
+                        } else {
+                            budget.selection.source = ParkingSource::Done;
                         }
-                        None => {
-                            budget.selection.source =
-                                if matches!(budget.selection.source, ParkingSource::Curb) {
-                                    ParkingSource::DiscoverGarages
-                                } else {
-                                    ParkingSource::Street
-                                };
+                    }
+                    ParkingSource::Done => break,
+                    ParkingSource::RescueNear | ParkingSource::RescueFar => {
+                        let near = matches!(budget.selection.source, ParkingSource::RescueNear);
+                        let (radius, cap) = if near {
+                            (NEAR_PARKING_RADIUS, RESCUE_NEAR_LANES)
+                        } else {
+                            (PERSONAL_CAR_ACCESS_RADIUS, RESCUE_FAR_LANES)
+                        };
+                        // Keep the lookup whole when another slice exists.
+                        if budget.work < cap && budget.work_left > budget.slice {
+                            budget.defer(ParkingSearchStage::Selection);
+                            break;
+                        }
+                        let mut lanes = cap.min(budget.work);
+                        let allowed = lanes;
+                        let found =
+                            parking.peek_near_radius(destination, map, radius, &mut lanes, |spot| {
+                                budget.checked.contains(&ParkingCandidate::Bay(spot))
+                            });
+                        budget.work -= allowed - lanes;
+                        match found {
+                            Some(spot) => {
+                                selected = bay(spot, parking, budget);
+                                let candidate = ParkingCandidate::Bay(spot);
+                                if selected.is_none() && !budget.checked.contains(&candidate) {
+                                    // Never offer the same bay twice.
+                                    budget.checked.push(candidate);
+                                }
+                            }
+                            None if near => budget.selection.source = ParkingSource::RescueFar,
+                            None => budget.exhausted = true,
                         }
                     }
                 }
-                ParkingSource::DiscoverGarages => {
-                    let limit = if allow_shared { 16 } else { 64 };
-                    budget.selection.nearby = properties
-                        .nearby_public_parking(destination, limit)
-                        .into_iter()
-                        .filter(|&site| Some(site) != building)
-                        .take(3)
-                        .map(ParkingCandidate::Facility)
-                        .collect();
-                    budget.selection.nearby.reverse();
-                    budget.selection.source = ParkingSource::Garages;
-                }
-                ParkingSource::Street => {
-                    if let Some(spot) = budget.selection.street.pop() {
-                        selected = bay(spot, parking, budget);
-                    } else {
-                        budget.selection.source = ParkingSource::Done;
-                    }
-                }
-                ParkingSource::Done => break,
             }
-        }
-        // A car already standing at the destination's own site has nowhere to be driven to.
-        let at_destination = source.is_some() && source == building;
-        if selected.is_none() && allow_shared && !at_destination && budget.deferred.is_none() {
-            // The bounded search found nothing. The curb nearest the destination, as the plain
-            // route would pick it, is tried with one more search before the owner walks. It gets
-            // a whole intent's work in this tick: a slice is too small to finish the egress walk
-            // and the drive, and a deferred search would leave the owner walking regardless.
-            let mut rescue = PropertyBudget::new(Tick(0), None);
-            rescue.slice = PROPERTY_WORK_PER_INTENT;
-            rescue.work = PROPERTY_WORK_PER_INTENT;
-            selected = parking
-                .reserve_near_radius(destination, map, NEAR_PARKING_RADIUS)
-                .or_else(|_| {
-                    parking.reserve_near_radius(destination, map, PERSONAL_CAR_ACCESS_RADIUS)
-                })
-                .ok()
-                .and_then(|reservation| {
-                    let spot = reservation.id();
-                    parking.free(reservation);
-                    bay(spot, parking, &mut rescue)
-                })
-                .filter(|_| rescue.deferred.is_none());
-            if selected.is_some() {
-                crate::diagnostics::record_property_curb_rescue();
+            // The search ran dry. The curb nearest the destination, as the plain route would pick
+            // it, is tried before the owner walks. It is a search stage like the others, so it
+            // shares their work per tick.
+            if selected.is_none()
+                && allow_shared
+                && !at_destination
+                && budget.deferred.is_none()
+                && !budget.rescuing()
+            {
+                budget.start_rescue();
+                continue;
             }
+            break;
         }
         let Some((plan, park, egress)) = selected else {
-            return fallback();
+            return fallback(budget);
         };
         if needs_pickup {
             if let Some(gate) = pickup_gate {
@@ -2715,7 +2787,7 @@ impl Router {
                         RoutingStep::ParkProperty(..) => properties.release_arrival(car),
                         _ => unreachable!(),
                     }
-                    return fallback();
+                    return fallback(budget);
                 };
                 steps.push(RoutingStep::WalkProperty(gate, Box::new(pickup)));
             } else {
@@ -2739,6 +2811,9 @@ impl Router {
         steps.push(park);
         steps.push(RoutingStep::GetOutVehicle(car));
         steps.push(egress);
+        if budget.rescuing() {
+            crate::diagnostics::record_property_curb_rescue();
+        }
         Some(steps)
     }
 
@@ -4561,21 +4636,61 @@ mod tests {
             .parked_at(car)
             .is_some());
         let destination = RouteFixture::sidewalk_at(&ctx, vec3(550.0, 100.0, 0.0));
-        let spent = PendingPropertySearch {
+        mse_spend_search(&mut ctx, human, car, destination);
+        (ctx, human, car, destination)
+    }
+
+    /// Hands `human` a property search whose deadline has passed.
+    fn mse_spend_search(ctx: &mut TestCtx, human: HumanID, car: VehicleID, destination: Vec3) {
+        mse_suspend(ctx, human, car, destination, Tick(0), Vec::new(), ParkingSource::Property);
+    }
+
+    fn mse_suspend(
+        ctx: &mut TestCtx,
+        human: HumanID,
+        car: VehicleID,
+        destination: Vec3,
+        expires: Tick,
+        checked: Vec<ParkingCandidate>,
+        source: ParkingSource,
+    ) {
+        let search = PendingPropertySearch {
             target: Destination::Outside(destination),
             car,
-            expires: Tick(0),
+            expires,
             work_left: PROPERTY_WORK_PER_INTENT,
-            checked: Vec::new(),
+            checked,
             pickup: None,
-            selection: ParkingSelection::default(),
+            selection: ParkingSelection {
+                source,
+                ..ParkingSelection::default()
+            },
             stage: ParkingSearchStage::Selection,
         };
         ctx.g
             .write::<DrivewayTraffic>()
             .properties
-            .suspend_search(human, spent);
-        (ctx, human, car, destination)
+            .suspend_search(human, search);
+    }
+
+    /// Plans the trip, resuming the owner's search over as many ticks as it takes. Returns the
+    /// steps and how many planning passes it needed.
+    fn mse_plan(ctx: &mut TestCtx, human: HumanID, destination: Vec3) -> (Vec<RoutingStep>, usize) {
+        ctx.g.world.humans[human]
+            .router
+            .go_to(Destination::Outside(destination));
+        for pass in 1..=8 {
+            let (world, resources) = ctx.g.world_res();
+            routing_changed(world, resources, |_, _| None);
+            let steps = std::mem::take(&mut world.humans[human].router.steps);
+            if !steps.is_empty() {
+                return (steps, pass);
+            }
+        }
+        panic!(
+            "no plan after 8 passes: {:?}",
+            ctx.g.world.humans[human].router.last_error
+        );
     }
 
     fn mse_drives(steps: &[RoutingStep]) -> bool {
@@ -4590,7 +4705,7 @@ mod tests {
     #[test]
     fn mse_an_owner_whose_property_search_ran_out_drives_to_a_free_curb() {
         let (mut ctx, human, _, destination) = mse_driveway_owner();
-        let steps = traffic1_plan(&mut ctx, human, destination);
+        let steps = mse_plan(&mut ctx, human, destination).0;
         assert!(mse_drives(&steps), "walked although the curb is free: {steps:?}");
     }
 
@@ -4604,7 +4719,7 @@ mod tests {
                 std::mem::forget(spot);
             }
         }
-        let steps = traffic1_plan(&mut ctx, human, destination);
+        let steps = mse_plan(&mut ctx, human, destination).0;
         assert!(!mse_drives(&steps), "{steps:?}");
         assert!(
             matches!(steps.first(), Some(RoutingStep::WalkTo(end)) if *end == destination),
@@ -4616,7 +4731,7 @@ mod tests {
     fn mse_a_carless_resident_still_walks() {
         let (mut ctx, human, _, destination) = mse_driveway_owner();
         ctx.g.world.humans[human].router = Router::new(None);
-        let steps = traffic1_plan(&mut ctx, human, destination);
+        let steps = mse_plan(&mut ctx, human, destination).0;
         assert!(!mse_drives(&steps), "{steps:?}");
     }
 
@@ -4638,5 +4753,245 @@ mod tests {
             ctx.g.world.humans[human].router.cur_step(),
             ctx.g.world.humans[human].router.last_error,
         );
+    }
+
+    fn mse_work() -> crate::diagnostics::BenchmarkWork {
+        crate::diagnostics::end_benchmark_work()
+    }
+
+    #[test]
+    fn mse_the_rescue_is_counted_once_and_the_walk_not_at_all() {
+        let (mut ctx, human, _, destination) = mse_driveway_owner();
+        crate::diagnostics::begin_benchmark_work();
+        let steps = mse_plan(&mut ctx, human, destination).0;
+        let work = mse_work();
+        assert!(mse_drives(&steps), "{steps:?}");
+        assert_eq!(work.property_curb_rescues, 1);
+        assert_eq!(work.property_walks, 0);
+        assert_eq!(work.park_fail_walks, 0);
+    }
+
+    #[test]
+    fn mse_a_walk_is_not_counted_as_a_rescue() {
+        let (mut ctx, human, _, destination) = mse_driveway_owner();
+        mse_fill_curbs(&mut ctx, destination, 400.0);
+        crate::diagnostics::begin_benchmark_work();
+        let steps = mse_plan(&mut ctx, human, destination).0;
+        let work = mse_work();
+        assert!(!mse_drives(&steps), "{steps:?}");
+        assert_eq!(work.property_curb_rescues, 0);
+        assert_eq!(work.property_walks, 1);
+    }
+
+    /// Takes every free curb bay within `radius` of `near`.
+    fn mse_fill_curbs(ctx: &mut TestCtx, near: Vec3, radius: f32) {
+        let map = ctx.g.map();
+        let mut parking = ctx.g.write::<ParkingManagement>();
+        while let Ok(spot) = parking.reserve_near_radius(near, &map, radius) {
+            std::mem::forget(spot);
+        }
+    }
+
+    #[test]
+    fn mse_a_rescue_shares_the_per_tick_property_work() {
+        let (mut ctx, human, _, destination) = mse_driveway_owner();
+        ctx.g.world.humans[human]
+            .router
+            .go_to(Destination::Outside(destination));
+        let (world, resources) = ctx.g.world_res();
+        routing_changed(world, resources, |_, _| None);
+        assert!(
+            world.humans[human].router.steps.is_empty(),
+            "the rescue was planned in the same tick as the spent search"
+        );
+        assert!(
+            resources.read::<DrivewayTraffic>().properties.has_search(human),
+            "the rescue is not kept as a pending search"
+        );
+    }
+
+    #[test]
+    fn mse_the_far_curb_is_tried_when_the_near_curbs_are_taken() {
+        let (mut ctx, human, _, destination) = mse_driveway_owner();
+        mse_fill_curbs(&mut ctx, destination, NEAR_PARKING_RADIUS);
+        let steps = mse_plan(&mut ctx, human, destination).0;
+        assert!(mse_drives(&steps), "{steps:?}");
+    }
+
+    #[test]
+    fn mse_a_curb_parked_owner_with_a_spent_search_is_rescued_too() {
+        let (mut ctx, human, car, destination) = traffic1_owner_with_car_on(100.0, 100.0);
+        mse_spend_search(&mut ctx, human, car, destination);
+        let steps = mse_plan(&mut ctx, human, destination).0;
+        assert!(mse_drives(&steps), "{steps:?}");
+        assert!(
+            steps.iter().any(|step| matches!(step, RoutingStep::Unpark(c) if *c == car)),
+            "{steps:?}"
+        );
+    }
+
+    #[test]
+    fn mse_an_owner_in_the_car_with_a_spent_search_is_rescued_too() {
+        let (mut ctx, human, car, destination) = traffic1_owner_with_car_on(100.0, 100.0);
+        crate::transportation::unpark(&mut ctx.g, car);
+        ctx.g.world.humans[human].location = Location::Vehicle(car);
+        mse_spend_search(&mut ctx, human, car, destination);
+        let steps = mse_plan(&mut ctx, human, destination).0;
+        assert!(mse_drives(&steps), "{steps:?}");
+    }
+
+    #[test]
+    fn mse_a_search_that_used_its_eight_checks_still_gets_the_rescue() {
+        let (mut ctx, human, car, destination) = mse_driveway_owner();
+        ctx.g.write::<DrivewayTraffic>().properties.take_search(human);
+        let spots = {
+            let map = ctx.g.map();
+            let mut parking = ctx.g.write::<ParkingManagement>();
+            let held: Vec<_> = (0..PROPERTY_FEASIBILITY_CHECKS)
+                .map(|_| parking.reserve_near_radius(destination, &map, 400.0).unwrap())
+                .collect();
+            let ids: Vec<_> = held.iter().map(|spot| spot.id()).collect();
+            for spot in held {
+                parking.free(spot);
+            }
+            ids
+        };
+        // Eight other bays were tried and failed. The search is still in date.
+        let checked = spots.into_iter().map(ParkingCandidate::Bay).collect();
+        mse_suspend(&mut ctx, human, car, destination, Tick(u64::MAX), checked, ParkingSource::Curb);
+        crate::diagnostics::begin_benchmark_work();
+        let steps = mse_plan(&mut ctx, human, destination).0;
+        assert!(mse_drives(&steps), "{steps:?}");
+        assert_eq!(mse_work().property_curb_rescues, 1);
+    }
+
+    #[test]
+    fn mse_a_search_that_ran_through_every_source_gets_the_rescue() {
+        let (mut ctx, human, car, destination) = mse_driveway_owner();
+        ctx.g.write::<DrivewayTraffic>().properties.take_search(human);
+        mse_suspend(&mut ctx, human, car, destination, Tick(u64::MAX), Vec::new(), ParkingSource::Done);
+        crate::diagnostics::begin_benchmark_work();
+        let steps = mse_plan(&mut ctx, human, destination).0;
+        assert!(mse_drives(&steps), "{steps:?}");
+        assert_eq!(mse_work().property_curb_rescues, 1);
+    }
+
+    #[test]
+    fn mse_a_rescue_finds_nothing_on_a_road_with_every_curb_taken() {
+        let (mut ctx, human, car, destination) = mse_driveway_owner();
+        ctx.g.write::<DrivewayTraffic>().properties.take_search(human);
+        mse_fill_curbs(&mut ctx, destination, 400.0);
+        mse_suspend(&mut ctx, human, car, destination, Tick(u64::MAX), Vec::new(), ParkingSource::Done);
+        let (steps, passes) = mse_plan(&mut ctx, human, destination);
+        assert!(!mse_drives(&steps), "{steps:?}");
+        assert!(passes <= 3, "the rescue kept the owner waiting for {passes} passes");
+    }
+
+    #[test]
+    fn mse_a_lookup_leaves_the_curb_free_and_the_search_statistics_alone() {
+        let (mut ctx, _, _, destination) = mse_driveway_owner();
+        let map = ctx.g.map();
+        let road = {
+            let lane = map
+                .nearest_lane(destination, crate::map::LaneKind::Driving, None)
+                .unwrap();
+            map.lanes()[lane].parent
+        };
+        let mut parking = ctx.g.write::<ParkingManagement>();
+        assert!(parking.watch_search(&map, road));
+        let mut lanes = RESCUE_NEAR_LANES;
+        let spot = parking
+            .peek_near_radius(destination, &map, NEAR_PARKING_RADIUS, &mut lanes, |_| false)
+            .expect("a free curb within 100 m");
+        assert!(lanes < RESCUE_NEAR_LANES, "the lookup was not charged");
+        assert!(parking.is_curb_open(spot), "the lookup took the bay");
+        assert_eq!(parking.search_stats(&map, road).unwrap().attempts, 0);
+        let skipped = parking
+            .peek_near_radius(destination, &map, NEAR_PARKING_RADIUS, &mut { RESCUE_NEAR_LANES }, |s| s == spot)
+            .unwrap();
+        assert_ne!(skipped, spot);
+        let reserved = parking
+            .reserve_near_radius(destination, &map, NEAR_PARKING_RADIUS)
+            .unwrap();
+        assert_eq!(reserved.id(), spot, "the lookup names the bay a search would take");
+        assert_eq!(parking.search_stats(&map, road).unwrap().attempts, 1);
+    }
+
+    #[test]
+    fn mse_a_lookup_visits_no_more_lanes_than_it_is_given() {
+        let (mut ctx, _, _, destination) = mse_driveway_owner();
+        let map = ctx.g.map();
+        let mut parking = ctx.g.write::<ParkingManagement>();
+        let mut none = 0;
+        assert!(parking
+            .peek_near_radius(destination, &map, PERSONAL_CAR_ACCESS_RADIUS, &mut none, |_| false)
+            .is_none());
+        assert_eq!(none, 0);
+    }
+
+    #[test]
+    fn mse_a_rescue_continues_inside_the_slice_that_is_left() {
+        let mut budget = PropertyBudget::new(Tick(100), None);
+        budget.exhausted = true;
+        budget.work = 7;
+        budget.checked = vec![ParkingCandidate::Facility(BuildingID::default())];
+        budget.start_rescue();
+        assert_eq!(budget.work, 7, "the rescue got work beyond the current slice");
+        assert_eq!(budget.slice, PROPERTY_WORK_PER_SLICE);
+        // Suspending charges the slice's spent work once more: the rescue keeps a whole intent.
+        let charged = budget.slice - budget.work;
+        assert_eq!(budget.work_left - charged, PROPERTY_WORK_PER_INTENT);
+        assert_eq!(budget.expires, Tick(100 + PROPERTY_SEARCH_DEADLINE));
+        assert!(!budget.exhausted && budget.checked.is_empty() && budget.rescuing());
+    }
+
+    #[test]
+    fn mse_a_car_stored_on_an_ineligible_destination_site_stays_there() {
+        let mut ctx = TestCtx::new();
+        ctx.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(900.0, 100.0, 0.0)]);
+        let mut house = |x: f32| {
+            let lot = {
+                let map = ctx.g.map();
+                map.lots()
+                    .values()
+                    .filter(|lot| !crate::map::Lot::footprint_obstructed(&map, lot.shape, false))
+                    .min_by_key(|lot| lot.shape.center().distance2(vec2(x, 135.0)) as i32)
+                    .unwrap()
+                    .id
+            };
+            let zone = crate::map::ZoneCell {
+                kind: crate::map::ZoneKind::Residential,
+                density: crate::map::Density::Low,
+            };
+            ctx.g.place_zoned_growable(lot, zone).unwrap().building
+        };
+        let (home, other) = (house(300.0), house(700.0));
+        let human = spawn_human(&mut ctx.g, home).unwrap();
+        // The car is a neighbour's visitor: stored at a house that is not the owner's home, on a
+        // trip that is not to work or shopping there, so the site is not eligible for it.
+        let car = crate::map::building_parking::spawn_at_home(&mut ctx.g, other, human)
+            .expect("the house has a driveway slot");
+        ctx.g.world.humans[human].router = Router::new(Some(car));
+        let search = PendingPropertySearch {
+            target: Destination::Building(other),
+            car,
+            expires: Tick(0),
+            work_left: PROPERTY_WORK_PER_INTENT,
+            checked: Vec::new(),
+            pickup: None,
+            selection: ParkingSelection::default(),
+            stage: ParkingSearchStage::Selection,
+        };
+        ctx.g.write::<DrivewayTraffic>().properties.suspend_search(human, search);
+        ctx.g.world.humans[human].router.go_to(Destination::Building(other));
+        crate::diagnostics::begin_benchmark_work();
+        for _ in 0..4 {
+            let (world, resources) = ctx.g.world_res();
+            routing_changed(world, resources, |_, _| None);
+        }
+        let work = mse_work();
+        let steps = &ctx.g.world.humans[human].router.steps;
+        assert!(!mse_drives(steps), "the car was driven off its own site: {steps:?}");
+        assert_eq!(work.property_curb_rescues, 0);
     }
 }

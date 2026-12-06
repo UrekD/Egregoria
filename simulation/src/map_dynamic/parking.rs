@@ -578,7 +578,7 @@ impl ParkingManagement {
         near: Vec3,
         map: &Map,
     ) -> Result<SpotReservation, ParkingReserveError> {
-        self.reserve_near_inner(near, map, None, 7, |_| true, None)
+        self.reserve_near_inner(near, map, None, 7, |_| true, None, None)
     }
 
     pub fn reserve_near_radius(
@@ -629,6 +629,7 @@ impl ParkingManagement {
                 usize::MAX,
                 |_| true,
                 Some(&mut search),
+                None,
             );
             if matches!(result, Err(ParkingReserveError::NoSpotFoundAfterSearch))
                 && search.curbs.len() <= MAX_CACHED_CURBS
@@ -644,6 +645,43 @@ impl ParkingManagement {
         };
         self.radius_searches = cache;
         result
+    }
+
+    /// The curb bay [`Self::reserve_near_radius`] would reserve, left free and out of the search
+    /// statistics. `skip` rules bays out. The search visits at most `lanes` lanes and leaves the
+    /// number it did not need in `lanes`.
+    pub(crate) fn peek_near_radius(
+        &mut self,
+        near: Vec3,
+        map: &Map,
+        radius: f32,
+        lanes: &mut usize,
+        skip: impl Fn(ParkingSpotID) -> bool,
+    ) -> Option<ParkingSpotID> {
+        let key = [
+            near.x.to_bits(),
+            near.y.to_bits(),
+            near.z.to_bits(),
+            radius.to_bits(),
+        ];
+        let cached = self.radius_searches.searches.get(&key).filter(|_| {
+            self.radius_searches.revision
+                == (
+                    map.identity(),
+                    map.directed_route_revision(),
+                    map.parking.revision(),
+                )
+        });
+        if let Some(search) = cached {
+            return search
+                .curbs
+                .iter()
+                .map(|&(spot, _)| spot)
+                .find(|&spot| self.is_curb_open(spot) && !skip(spot));
+        }
+        self.reserve_near_inner(near, map, Some(radius), usize::MAX, |s| !skip(s), None, Some(lanes))
+            .ok()
+            .map(|spot| spot.id())
     }
 
     fn try_reserve_curb(
@@ -679,6 +717,7 @@ impl ParkingManagement {
         depth: usize,
         accept: impl Fn(ParkingSpotID) -> bool,
         mut search: Option<&mut RadiusSearch>,
+        mut peek: Option<&mut usize>,
     ) -> Result<SpotReservation, ParkingReserveError> {
         use ParkingReserveError as E;
         let lane = map
@@ -699,11 +738,17 @@ impl ParkingManagement {
         let mut visited = BTreeSet::new();
         let intersections = map.intersections();
         let roads = map.roads();
-        for _ in 0..depth {
+        'levels: for _ in 0..depth {
             if potential.is_empty() {
                 break;
             }
             for lane in potential.iter() {
+                if let Some(lanes) = peek.as_deref_mut() {
+                    if *lanes == 0 {
+                        break 'levels;
+                    }
+                    *lanes -= 1;
+                }
                 let lane = lane.0;
                 if !visited.insert(lane.id)
                     || max_dist2.is_some_and(|max| {
@@ -746,7 +791,12 @@ impl ParkingManagement {
                                 search.curbs.push((spot, other_road));
                             }
                         }
-                        if self.try_reserve_curb(spot, &accept) {
+                        if peek.is_some() {
+                            // A lookup: the bay is neither taken nor counted as a search.
+                            if self.is_curb_open(spot) && accept(spot) {
+                                return Ok(SpotReservation(spot));
+                            }
+                        } else if self.try_reserve_curb(spot, &accept) {
                             self.finish_search(map, start_road, Some(other_road));
                             return Ok(SpotReservation(spot));
                         }
@@ -756,7 +806,9 @@ impl ParkingManagement {
             std::mem::swap(&mut potential, &mut next);
             next.clear();
         }
-        self.finish_search(map, start_road, None);
+        if peek.is_none() {
+            self.finish_search(map, start_road, None);
+        }
         Err(E::NoSpotFoundAfterSearch)
     }
 }
@@ -1220,7 +1272,7 @@ impl ParkingManagement {
                 return Ok(spot);
             }
         }
-        let reserved = self.reserve_near_inner(near, map, None, 7, accept, None);
+        let reserved = self.reserve_near_inner(near, map, None, 7, accept, None, None);
         if let Ok(spot) = &reserved {
             self.truck_reservations.insert(spot.id());
         } else {

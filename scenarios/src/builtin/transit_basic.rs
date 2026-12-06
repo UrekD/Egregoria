@@ -39,8 +39,12 @@ const MAX_ALL_ATTEMPT_COMMUTE_RATIO: f64 = 1.05;
 // not adding cars. Two days together decide, so a single day cannot land on the noise.
 const CAR_TRIP_DAYS: u64 = 2;
 /// Car trips are counted events, so two branches of the same demand differ by about the square
-/// root of the count, the difference of two counts by about a further 1.4. Twice the root
-/// of the control's trips is the allowance over the days together, scaling with the scenario.
+/// root of the count, and the difference of two independent counts by a further 1.4: twice the
+/// root of the control's trips is about 1.4 standard deviations of that difference. It scales
+/// with the scenario. The branches share their history up to the fork and differ far less than
+/// that (+3 and 0 trips against an allowance of about 56), so the gate catches a line that adds
+/// about 7 % cars, not one that removes none. MS-PLAN should replace it with a gate on the
+/// trips that cross the line's catchment, where the effect is not diluted by the rest.
 const CAR_TRIP_NOISE_SIGMAS: u64 = 2;
 /// Residents' trips by all modes must stay this close to the control's: the
 /// comparison is between branches with the same passenger demand.
@@ -254,6 +258,11 @@ fn judge_car_trips(days: &[(Trips, Trips)]) -> Result<(), String> {
     };
     let ((car, control_car), (passengers, control_passengers)) =
         (pooled(|trips| trips.car), pooled(|trips| trips.passengers));
+    if control_passengers == 0 {
+        return Err(format!(
+            "the control branch made no trips, so there is no demand to compare (days: {days:?})"
+        ));
+    }
     let tolerance = PASSENGER_DEMAND_TOLERANCE_PERCENT;
     if passengers * 100 < control_passengers * (100 - tolerance)
         || passengers * 100 > control_passengers * (100 + tolerance)
@@ -677,6 +686,10 @@ mod tests {
             (day(390, 1380), day(390, 1383)),
         ];
         assert_eq!(judge_car_trips(&measured), Ok(()));
+        // No trips at all is a broken run, not a pass.
+        assert!(judge_car_trips(&[(day(0, 0), day(0, 0))])
+            .unwrap_err()
+            .contains("no trips"));
         // A line that fewer residents drive past is fine, however few cars it removes.
         assert_eq!(
             judge_car_trips(&[(day(300, 1400), day(300, 1400))]),

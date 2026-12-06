@@ -165,6 +165,9 @@ impl ParkingWorkload {
             ),
             ("offered_service_work", work.service_offers),
             ("completed_service_work", work.service_completions),
+            ("property_walks", work.property_walks),
+            ("property_curb_rescues", work.property_curb_rescues),
+            ("park_fail_walks", work.park_fail_walks),
         ]
         .into_iter()
         .map(|(key, count)| (key.to_owned(), count as f64))
@@ -1020,6 +1023,19 @@ mod tests {
     use serde_json::{json, Value};
     use simulation::map::LaneKind;
     use simulation::map_dynamic::{Transit, TransitLine, TransitStop};
+
+    #[test]
+    fn mse_the_parking_workload_reports_how_car_owners_were_planned() {
+        let (_, options) = crate::builtin::SCENARIOS
+            .iter()
+            .find(|(scenario, _)| scenario.name == "smoke")
+            .unwrap();
+        let ctx = ScenarioCtx::new(*options);
+        let extra = ParkingWorkload::new(&ctx.sim).finish(&ctx.sim);
+        for key in ["property_walks", "property_curb_rescues", "park_fail_walks"] {
+            assert_eq!(extra.get(key), Some(&0.0), "{key} is not reported: {extra:?}");
+        }
+    }
 
     #[test]
     fn p3b_no_transit_matches_frozen_projections() {
