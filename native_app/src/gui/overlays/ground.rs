@@ -10,9 +10,7 @@ use engine::{GfxContext, WaterOverviewAtlas};
 use geom::{vec2, LinearColor, Vec2, OBB};
 use prototypes::{try_prototype, ServiceID, ServiceKind, ServicePrototype};
 use simulation::info_views::{WorkKind, WorkMeter};
-use simulation::map::{
-    Building, ElectricityNetworkID, Map, ProjectFilter, ProjectKind, RoadID, SpatialPickCursor,
-};
+use simulation::map::{Building, Map, ProjectFilter, ProjectKind, RoadID, SpatialPickCursor};
 use simulation::map_dynamic::{
     active_business, BuildingInfos, CoverageGrid, ElectricityFlow, EnvGrid, UtilityNetworkReadout,
     POLLUTION_RADIUS,
@@ -20,6 +18,7 @@ use simulation::map_dynamic::{
 use simulation::souls::happiness::Happiness;
 use simulation::Simulation;
 
+use super::cache::GEOMETRY_EDITS;
 use super::{current_overlay, legend, placement_overlay, OverlayMode};
 use crate::gui::{PlacementPreview, Tool};
 use crate::rendering::MapRenderer;
@@ -34,6 +33,10 @@ struct GroundCache {
     scalar_job: Option<ScalarJob>,
     scalar_image: Option<(ScalarKey, Arc<Atlas>, u64)>,
     scalar_uploaded: Option<u64>,
+    /// The shown image read geometry that has since changed under it.
+    scalar_stale: bool,
+    watch: Option<super::cache::DirtyWatch>,
+    placement_samples: super::cache::UtilitySamples,
     preview: Option<PreviewJob>,
     mode: OverlayMode,
     revision: u64,
@@ -114,26 +117,10 @@ pub(crate) fn prepare_ground(
     let preview = (*uiw.read::<Tool>() == Tool::SpecialBuilding && !crate::session::modal(uiw))
         .then(|| uiw.read::<PlacementPreview>());
     let preview = preview.as_deref();
-    let placement_network = preview
+    let placement_road = preview
         .filter(|_| mode.is_utility())
         .and_then(|preview| preview.ghost.map(|(_, road)| road))
-        .filter(|&road| map.get(road).is_some())
-        .map(|road| {
-            let network = map.electricity.net_id(road);
-            if let Some(sample) =
-                network.and_then(|id| super::cache::utility_sample(sim, &map, id, meter))
-            {
-                return sample;
-            }
-            UtilityNetworkReadout {
-                network,
-                electricity: super::cache::utility_display(sim, OverlayMode::Power, network),
-                water: super::cache::utility_display(sim, OverlayMode::Water, network),
-                sewage: super::cache::utility_display(sim, OverlayMode::Sewage, network),
-                power_totals: network.map(|id| sim.read::<ElectricityFlow>().network_stats(id)),
-                utility_totals: None,
-            }
-        });
+        .filter(|&road| map.get(road).is_some());
     CACHE.with_borrow_mut(|cache| {
         let world = Some((world_generation, map.identity()));
         let new_world = cache.world != world;
@@ -144,7 +131,24 @@ pub(crate) fn prepare_ground(
                 ..GroundCache::default()
             };
         }
-        cache.placement_network = placement_network;
+        cache.placement_network = placement_road.map(|road| {
+            let network = map.electricity.net_id(road);
+            let sample =
+                network.and_then(
+                    |id| match cache.placement_samples.sample(sim, &map, id, meter) {
+                        Poll::Ready(sample) => sample,
+                        Poll::Pending => None,
+                    },
+                );
+            sample.unwrap_or_else(|| UtilityNetworkReadout {
+                network,
+                electricity: super::cache::utility_display(sim, OverlayMode::Power, network),
+                water: super::cache::utility_display(sim, OverlayMode::Water, network),
+                sewage: super::cache::utility_display(sim, OverlayMode::Sewage, network),
+                power_totals: network.map(|id| sim.read::<ElectricityFlow>().network_stats(id)),
+                utility_totals: None,
+            })
+        });
         if let Some(disc) = preview.and_then(preview_disc) {
             let revision = map.terrain_view_revision();
             if cache.preview.as_ref().is_none_or(|job| {
@@ -253,9 +257,34 @@ impl PreviewJob {
 #[derive(PartialEq)]
 struct ScalarKey {
     mode: OverlayMode,
-    geometry: u64,
     data: u64,
     clip: [i32; 4],
+}
+
+impl ScalarKey {
+    /// The clip with the distance a source outside it can still paint inside it.
+    fn reach(&self) -> geom::AABB {
+        let [left, bottom, right, top] = self.clip;
+        geom::AABB::new_ll_ur(
+            vec2(left as f32, bottom as f32) * 256.0,
+            vec2(right as f32, top as f32) * 256.0,
+        )
+        .expand(self.mode.reach())
+    }
+}
+
+impl OverlayMode {
+    fn reach(self) -> f32 {
+        match self {
+            Self::Pollution => 0.0,
+            mode if mode.is_utility() => 96.0,
+            Self::Coverage(kind) => ServicePrototype::iter()
+                .filter(|proto| proto.service_kind == kind)
+                .map(|proto| proto.radius_m)
+                .fold(0.0, f32::max),
+            _ => SCORE_RADIUS,
+        }
+    }
 }
 
 impl GroundCache {
@@ -273,19 +302,37 @@ impl GroundCache {
             return;
         };
         let key = scalar_key(sim, map, self.mode, visible);
-        if self.scalar_image.as_ref().is_some_and(|(previous, _, _)| {
-            previous.geometry != key.geometry || previous.clip != key.clip
-        }) {
-            prep.clear = true;
-            self.scalar_image = None;
-            self.scalar_uploaded = None;
-        }
-        let needs_update = self
+        // Only edits inside what the page reads restart it, and the shown
+        // image stays up until its replacement is complete.
+        let dirty = self
+            .watch
+            .get_or_insert_with(|| super::cache::DirtyWatch::new(map))
+            .drain(map);
+        if self
             .scalar_image
             .as_ref()
-            .is_none_or(|(shown, _, _)| *shown != key);
+            .is_some_and(|(shown, _, _)| dirty.touches(shown.reach(), GEOMETRY_EDITS))
+        {
+            self.scalar_stale = true;
+        }
+        if let Some(job) = self.scalar_job.as_mut() {
+            // An edit under a running job cannot starve it: it finishes, is
+            // shown, and the next job starts from the edited map.
+            job.dirtied |= dirty.touches(job.key.reach(), GEOMETRY_EDITS);
+        }
+        let needs_update = self.scalar_stale
+            || self
+                .scalar_image
+                .as_ref()
+                .is_none_or(|(shown, _, _)| *shown != key);
         if needs_update {
-            if self.scalar_job.as_ref().is_none_or(|job| job.key != key) {
+            // A data-only change lets the running job finish: the next job then
+            // starts from the newer rows, and the page can never be starved.
+            if self
+                .scalar_job
+                .as_ref()
+                .is_none_or(|job| job.key.mode != key.mode || job.key.clip != key.clip)
+            {
                 if prep.retired.is_none() {
                     prep.retired = self.scalar_job.take();
                 }
@@ -295,6 +342,7 @@ impl GroundCache {
                 let job = self.scalar_job.take().unwrap();
                 self.revision = self.revision.wrapping_add(1);
                 self.empty = !job.has_color;
+                self.scalar_stale = job.dirtied;
                 let ScalarJob { key, atlas, .. } = job;
                 self.scalar_image = Some((key, Arc::new(atlas), self.revision));
             }
@@ -313,7 +361,8 @@ impl GroundCache {
 pub(super) fn scalar_pending(mode: OverlayMode) -> bool {
     scalar_mode(mode)
         && CACHE.with_borrow(|cache| {
-            cache.mode != mode || cache.scalar_uploaded.is_none() || cache.scalar_job.is_some()
+            // A replacement job under a shown image is not a loading state.
+            cache.mode != mode || cache.scalar_uploaded.is_none()
         })
 }
 
@@ -323,7 +372,10 @@ struct ScalarJob {
     candidates: Option<SpatialPickCursor>,
     seen: BTreeSet<ProjectKind>,
     road: Option<RoadPaint>,
-    networks: common::FastMap<ElectricityNetworkID, Option<UtilityNetworkReadout>>,
+    dirtied: bool,
+    samples: super::cache::UtilitySamples,
+    /// A road whose utility sample is still being proven.
+    waiting: Option<RoadID>,
     painted: common::FastMap<usize, [u8; 4]>,
     contribution: Option<Contribution>,
     values: common::FastMap<usize, [f32; 2]>,
@@ -433,12 +485,7 @@ fn scalar_key(sim: &Simulation, map: &Map, mode: OverlayMode, visible: geom::AAB
         }
         _ => mode.data_version(sim, map),
     };
-    ScalarKey {
-        mode,
-        geometry: map.subscribers.geometry_revision(),
-        data,
-        clip,
-    }
+    ScalarKey { mode, data, clip }
 }
 
 impl ScalarJob {
@@ -456,15 +503,7 @@ impl ScalarJob {
                 (extent.y / pitch).ceil() as u32,
             ],
         };
-        let pad = match key.mode {
-            OverlayMode::Pollution => 0.0,
-            mode if mode.is_utility() => 96.0,
-            OverlayMode::Coverage(kind) => ServicePrototype::iter()
-                .filter(|proto| proto.service_kind == kind)
-                .map(|proto| proto.radius_m)
-                .fold(0.0, f32::max),
-            _ => SCORE_RADIUS,
-        };
+        let pad = key.mode.reach();
         let candidates = if key.mode == OverlayMode::Pollution {
             None
         } else {
@@ -477,7 +516,9 @@ impl ScalarJob {
             candidates,
             seen: BTreeSet::new(),
             road: None,
-            networks: common::FastMap::default(),
+            dirtied: false,
+            samples: Default::default(),
+            waiting: None,
             painted: common::FastMap::default(),
             contribution: None,
             values: common::FastMap::default(),
@@ -543,6 +584,32 @@ impl ScalarJob {
                 }
                 self.road = None;
             }
+            if let Some(id) = self.waiting {
+                let network = map.electricity.net_id(id);
+                let state = if mode == OverlayMode::Power {
+                    super::cache::utility_display(sim, mode, network)
+                } else {
+                    let sample = match network {
+                        Some(network) => match self.samples.sample(sim, map, network, meter) {
+                            Poll::Ready(sample) => sample,
+                            // Still proving: resume here with the next grant.
+                            Poll::Pending => return false,
+                        },
+                        None => None,
+                    };
+                    sample.map_or_else(
+                        || super::cache::utility_display(sim, mode, network),
+                        |sample| mode.utility_state(&sample),
+                    )
+                };
+                self.waiting = None;
+                self.road = Some(RoadPaint {
+                    id,
+                    segment: 0,
+                    color: legend::utility_color(state),
+                });
+                continue;
+            }
             let filter = if mode.is_utility() {
                 ProjectFilter::ROAD
             } else {
@@ -552,29 +619,7 @@ impl ScalarJob {
                 Poll::Pending => return false,
                 Poll::Ready(None) => self.candidates = None,
                 Poll::Ready(Some(kind @ ProjectKind::Road(id))) if self.seen.insert(kind) => {
-                    let network = map.electricity.net_id(id);
-                    let state = if mode == OverlayMode::Power {
-                        super::cache::utility_display(sim, mode, network)
-                    } else {
-                        network
-                            .and_then(|network| {
-                                self.networks
-                                    .entry(network)
-                                    .or_insert_with(|| {
-                                        super::cache::utility_sample(sim, map, network, meter)
-                                    })
-                                    .as_ref()
-                            })
-                            .map_or_else(
-                                || super::cache::utility_display(sim, mode, network),
-                                |sample| mode.utility_state(sample),
-                            )
-                    };
-                    self.road = Some(RoadPaint {
-                        id,
-                        segment: 0,
-                        color: legend::utility_color(state),
-                    });
+                    self.waiting = Some(id);
                 }
                 Poll::Ready(Some(kind @ ProjectKind::Building(id))) if self.seen.insert(kind) => {
                     let building = &map.buildings()[id];
@@ -924,12 +969,17 @@ mod tests {
         let road = grid_city(&mut fixture, vec2(580.0, 720.0), 2, 1, 200.0).roads[0];
         let network = fixture.sim.map().electricity.net_id(road).unwrap();
         let sample = |sim: &Simulation| {
-            super::super::cache::utility_sample(
+            // Each ask is a new page, as when the overlay is first opened.
+            let mut samples = super::super::cache::UtilitySamples::default();
+            match samples.sample(
                 sim,
                 &sim.map(),
                 network,
                 &mut super::super::cache::reference_frame_meter(),
-            )
+            ) {
+                Poll::Ready(sample) => sample,
+                Poll::Pending => panic!("a two-road network proves in one frame"),
+            }
         };
         assert!(sample(&fixture.sim).is_none());
         *fixture.sim.write::<GameTime>() = GameTime::new(Tick(DEMAND_INTERVAL_TICKS + 1));
@@ -948,6 +998,86 @@ mod tests {
         *fixture.sim.write::<GameTime>() = GameTime::new(Tick(2 * DEMAND_INTERVAL_TICKS + 1));
         utility_flow_update(&mut fixture.sim);
         assert!(sample(&fixture.sim).is_some());
+    }
+
+    #[test]
+    fn p12_f1_scalar_overlay_completes_while_the_city_grows_elsewhere() {
+        use scenarios::ScenarioCtx;
+        use simulation::SimulationOptions;
+
+        use super::super::cache::fixtures::{view_ui, FarGrowth};
+
+        let mut ctx = ScenarioCtx::new(SimulationOptions {
+            terrain_size: 4,
+            ..SimulationOptions::LEGACY
+        });
+        let mut growth = FarGrowth::new(&mut ctx);
+        let mode = OverlayMode::LandValue;
+        let ui = view_ui(vec2(700.0, 700.0), 250.0, mode);
+        reset_world_cache();
+        let mut grown = 0;
+        let mut ready = None;
+        for frame in 0..400 {
+            if grown < 30 {
+                grown += usize::from(growth.grow(&mut ctx));
+            }
+            let prep = prepare_ground(
+                &ui,
+                &ctx.sim,
+                1,
+                &mut super::super::cache::reference_frame_meter(),
+            );
+            if prep.scalar.is_some() {
+                ready = Some((frame, grown));
+                break;
+            }
+        }
+        let (frame, grown) = ready.expect("the page never reached Ready");
+        assert!(
+            (4..30).contains(&grown),
+            "{grown} buildings were added during {frame} frames: the page waited for growth to stop"
+        );
+    }
+
+    #[test]
+    fn p12_f1_scalar_overlay_keeps_its_image_until_the_replacement_is_whole() {
+        use scenarios::builders::{grid_city, place_company};
+        use scenarios::ScenarioCtx;
+        use simulation::SimulationOptions;
+
+        use super::super::cache::fixtures::view_ui;
+
+        let mut ctx = ScenarioCtx::new(SimulationOptions {
+            terrain_size: 4,
+            ..SimulationOptions::LEGACY
+        });
+        grid_city(&mut ctx, vec2(700.0, 700.0), 2, 2, 200.0);
+        let mode = OverlayMode::LandValue;
+        let ui = view_ui(vec2(800.0, 800.0), 300.0, mode);
+        reset_world_cache();
+        let mut frame = |ctx: &ScenarioCtx| {
+            prepare_ground(
+                &ui,
+                &ctx.sim,
+                1,
+                &mut super::super::cache::reference_frame_meter(),
+            )
+        };
+        let first = (0..400)
+            .find_map(|_| frame(&ctx).scalar.map(|(_, revision, _)| revision))
+            .expect("the first image never completed");
+        CACHE.with_borrow_mut(|cache| cache.scalar_uploaded = Some(first));
+        place_company(&mut ctx, "bakery", vec2(760.0, 700.0)).unwrap();
+        let mut replaced = None;
+        for _ in 0..400 {
+            let prep = frame(&ctx);
+            assert!(!prep.clear, "the shown image was wiped by an edit under it");
+            if let Some((_, revision, _)) = prep.scalar {
+                replaced = Some(revision);
+                break;
+            }
+        }
+        assert_ne!(replaced.expect("the replacement never completed"), first);
     }
 
     #[test]

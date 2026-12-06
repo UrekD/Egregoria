@@ -13,10 +13,6 @@ mod water_bodies;
 use std::cell::RefCell;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-#[cfg(test)]
-use common::{ChunkID_256, FastMap};
-#[cfg(test)]
-use geom::AABB3;
 use geom::{Intersect, LinearColor, Radians, Shape, AABB, OBB};
 use goryak::{combo_box, tooltip};
 use prototypes::{try_prototype, GoodsCompanyID, Power, ServiceID, ServiceKind, TICKS_PER_HOUR};
@@ -25,25 +21,22 @@ use simulation::economy::balance::DEMAND_INTERVAL_TICKS;
 use simulation::info_views::freight::ManifestPage;
 use simulation::info_views::traffic::{RoadReadCursor, RoadUserCounts};
 use simulation::info_views::{ReadStatus, WorkMeter};
+use simulation::map::UpdateType;
 use simulation::map::{
     Building, BuildingID, BuildingKind, Map, ProjectFilter, ProjectKind, SpatialPickCursor,
 };
 use simulation::map_dynamic::{
-    active_business, city_field_tick, effective_load, BuildingInfos, CoverageGrid, Transit,
-    UtilityFlow, UtilityNetworkReadout, UtilityNetworkState,
+    active_business, city_field_tick, effective_load, BuildingInfos, CoverageGrid, ElectricityFlow,
+    Transit, UtilityFlow, UtilityNetworkReadout, UtilityNetworkState,
 };
-#[cfg(test)]
-use simulation::map_dynamic::{service_reach_sources, ElectricityFlow, SiteUtilityReader};
-use simulation::souls::events::fire_incident;
-#[cfg(test)]
-use simulation::souls::residence;
+use simulation::souls::events::{fire_incident, ServiceIncidents};
 use simulation::souls::residence::Residences;
 use simulation::souls::service_dispatch::{service_station, FireFleet};
 use simulation::Simulation;
 use slotmapd::Key;
 
 use crate::gui::{InspectedBuilding, PlacementPreview, Tool};
-use crate::rendering::immediate::ImmediateDraw;
+use crate::rendering::immediate::{ImmediateDraw, ImmediateOrder};
 
 use crate::uiworld::UiWorld;
 
@@ -126,60 +119,12 @@ fn deserialize_coverage<'de, D: Deserializer<'de>>(
 #[derive(Default)]
 struct OverlayCache {
     mode: OverlayMode,
-    geometry: Option<(u64, u64)>,
+    identity: Option<u64>,
+    watch: Option<cache::DirtyWatch>,
     facilities: Option<FacilityPage>,
+    fire_summary: String,
     tick: u64,
     data_version: u64,
-}
-
-#[derive(Default)]
-#[cfg(test)]
-struct TileIndex {
-    chunks: FastMap<ChunkID_256, Vec<Tile>>,
-    padding: f32,
-}
-
-#[cfg(test)]
-struct Tile {
-    footprint: OBB,
-    bounds: AABB3,
-    color: [f32; 4],
-}
-
-#[cfg(test)]
-impl TileIndex {
-    fn clear(&mut self) {
-        self.chunks.clear();
-        self.padding = 0.0;
-    }
-
-    fn push(&mut self, footprint: OBB, z: f32, color: [f32; 4]) {
-        let bounds = footprint.bbox();
-        self.padding = self.padding.max(bounds.w().max(bounds.h()) * 0.5);
-        self.chunks
-            .entry(ChunkID_256::new(footprint.center()))
-            .or_default()
-            .push(Tile {
-                footprint,
-                bounds: AABB3::new(bounds.ll.z(z), bounds.ur.z(z)),
-                color,
-            });
-    }
-
-    fn push_outline(&mut self, footprint: OBB, z: f32, color: [f32; 4]) {
-        const WIDTH: f32 = 5.0;
-        let corners = footprint.corners;
-        for (start, end) in corners.into_iter().zip(corners.into_iter().cycle().skip(1)) {
-            let edge = end - start;
-            let strip = OBB::new(
-                (start + end) * 0.5,
-                edge.normalize(),
-                edge.mag() + WIDTH,
-                WIDTH,
-            );
-            self.push(strip, z, color);
-        }
-    }
 }
 
 thread_local! {
@@ -288,7 +233,7 @@ pub(crate) fn reset_world_cache() {
 
 #[cfg(test)]
 pub(crate) fn world_cache_is_clear() -> bool {
-    CACHE.with_borrow(|cache| cache.geometry.is_none() && cache.facilities.is_none())
+    CACHE.with_borrow(|cache| cache.identity.is_none() && cache.facilities.is_none())
         && READOUTS.with_borrow(|reads| {
             reads.mode_status.is_none() && reads.road.is_none() && reads.manifest.is_none()
         })
@@ -309,7 +254,7 @@ impl OverlayMode {
             | Self::Noise
             | Self::PopulationDensity
             | Self::Employment => 0,
-            Self::Power => sim.get_tick() / prototypes::TICKS_PER_REALTIME_SECOND,
+            Self::Power => power_version(sim, map),
             Self::Transit => transit::invalidation_key(&sim.read::<Transit>()),
             Self::Coverage(kind) => sim.read::<CoverageGrid>().revision(kind),
             Self::Water | Self::Sewage => {
@@ -353,8 +298,10 @@ fn environment_version(sim: &Simulation) -> u64 {
     city_field_tick(sim).saturating_sub(2) / DEMAND_INTERVAL_TICKS
 }
 
-#[cfg(test)]
-fn power_version(map: &Map, power: &ElectricityFlow) -> u64 {
+/// The network state the Power markers show, plus a coarse staffing epoch:
+/// a profiled site can start drawing power without changing network totals.
+fn power_version(sim: &Simulation, map: &Map) -> u64 {
+    let power = sim.read::<ElectricityFlow>();
     let mut hash = DefaultHasher::new();
     UtilityFlow::topology_revision(map).hash(&mut hash);
     for network in map.electricity.networks() {
@@ -364,26 +311,7 @@ fn power_version(map: &Map, power: &ElectricityFlow) -> u64 {
         totals.produced_power.cmp(&Power::ZERO).hash(&mut hash);
         (totals.consumed_power == Power::ZERO).hash(&mut hash);
     }
-    hash.finish()
-}
-
-#[cfg(test)]
-fn power_marker_version(sim: &Simulation, map: &Map, profiled_sites: &[BuildingID]) -> u64 {
-    let network_version = power_version(map, &sim.read::<ElectricityFlow>());
-    if profiled_sites.is_empty() {
-        return network_version;
-    }
-
-    let mut hash = DefaultHasher::new();
-    network_version.hash(&mut hash);
-    let infos = sim.read::<BuildingInfos>();
-    let homes = sim.read::<Residences>();
-    for &id in profiled_sites {
-        let building = map.get(id).expect("profiled power site");
-        if profiled_consumer(sim, building, &infos, &homes, OverlayMode::Power) {
-            id.hash(&mut hash);
-        }
-    }
+    (sim.get_tick() / (4 * prototypes::TICKS_PER_REALTIME_SECOND)).hash(&mut hash);
     hash.finish()
 }
 
@@ -398,19 +326,35 @@ pub(crate) fn draw_frame(sim: &Simulation, uiworld: &UiWorld, meter: &mut WorkMe
     let map = sim.map();
     let camera = || uiworld.camera().camera;
     CACHE.with_borrow_mut(|cache| {
-        let geometry = (map.identity(), map.subscribers.geometry_revision());
+        let identity = Some(map.identity());
         let tick = sim.get_tick();
         let data = mode.data_version(sim, &map);
-        let rebuild = mode != cache.mode
-            || cache.geometry != Some(geometry)
-            || tick < cache.tick
-            || data != cache.data_version;
+        let dirty = cache
+            .watch
+            .get_or_insert_with(|| cache::DirtyWatch::new(&map))
+            .drain(&map);
+        // A different view or world discards what was drawn. Edits and new
+        // rows only queue a replacement: the old marks stay until it is whole.
+        let reset = mode != cache.mode || cache.identity != identity || tick < cache.tick;
+        let facility_mode = matches!(
+            mode,
+            OverlayMode::Coverage(_)
+                | OverlayMode::Power
+                | OverlayMode::Water
+                | OverlayMode::Sewage
+        );
+        let rebuild = reset
+            || data != cache.data_version
+            || (matches!(mode, OverlayMode::Transit | OverlayMode::Traffic)
+                && dirty.any(UpdateType::Road | UpdateType::Terrain | UpdateType::Water));
         cache.mode = mode;
-        cache.geometry = Some(geometry);
+        cache.identity = identity;
         cache.tick = tick;
         cache.data_version = data;
-        if rebuild {
+        if reset || (rebuild && !facility_mode) {
             draw.clear_persistent();
+        }
+        if reset {
             cache.facilities = None;
         }
         match mode {
@@ -421,31 +365,33 @@ pub(crate) fn draw_frame(sim: &Simulation, uiworld: &UiWorld, meter: &mut WorkMe
                 &mut draw,
             ),
             OverlayMode::Traffic => traffic::draw(sim, &map, uiworld, &mut draw, rebuild),
-            OverlayMode::WaterBodies => water_bodies::draw(&camera(), &mut draw, rebuild, meter),
-            OverlayMode::Coverage(_)
-            | OverlayMode::Power
-            | OverlayMode::Water
-            | OverlayMode::Sewage => {
+            OverlayMode::WaterBodies => water_bodies::draw(&camera(), &mut draw, reset, meter),
+            _ if facility_mode => {
                 if let Some(visible) = view::bounds(&camera(), &map) {
                     let bounds = quantize_bounds(visible);
+                    if let Some(page) = cache.facilities.as_mut() {
+                        page.dirtied |= dirty.touches(page.bounds, cache::GEOMETRY_EDITS);
+                    }
                     if cache
                         .facilities
                         .as_ref()
-                        .is_none_or(|page| page.bounds != bounds)
+                        .is_none_or(|page| page.outdated(bounds, data))
                     {
-                        draw.clear_persistent();
-                        cache.facilities = Some(FacilityPage::new(bounds));
+                        cache.facilities = Some(FacilityPage::new(bounds, data));
                     }
                     cache
                         .facilities
                         .as_mut()
                         .unwrap()
-                        .draw(sim, &map, mode, &mut draw, meter);
+                        .advance(sim, &map, mode, &mut draw, meter);
                 }
                 if let OverlayMode::Coverage(kind) = mode {
                     draw_selected_service_ring(uiworld, &map, kind, &mut draw);
                     if kind == ServiceKind::Fire {
-                        draw_selected_fire_response(sim, uiworld, &map, &mut draw, meter);
+                        if let Some(visible) = view::bounds(&camera(), &map) {
+                            cache.fire_summary =
+                                draw_fire_response(sim, uiworld, &map, visible, &mut draw);
+                        }
                     }
                 }
             }
@@ -465,18 +411,69 @@ fn quantize_bounds(visible: AABB) -> AABB {
     )
 }
 
+/// One paged pass over the buildings in `bounds`, built beside the marks on
+/// screen and swapped in whole. Edits inside the bounds, newer data, or a
+/// proof that ran out of grant never throw away work already done.
 struct FacilityPage {
     bounds: AABB,
+    data: u64,
     cursor: Option<SpatialPickCursor>,
     seen: std::collections::BTreeSet<BuildingID>,
+    /// A building whose utility sample is still being proven.
+    waiting: Option<BuildingID>,
+    samples: cache::UtilitySamples,
+    /// Marks of the pass in progress.
+    orders: Vec<ImmediateOrder>,
+    /// A map edit landed inside the bounds while this pass ran.
+    dirtied: bool,
 }
 
 impl FacilityPage {
-    fn new(bounds: AABB) -> Self {
+    fn new(bounds: AABB, data: u64) -> Self {
         Self {
             bounds,
+            data,
             cursor: SpatialPickCursor::new(bounds),
             seen: Default::default(),
+            waiting: None,
+            samples: Default::default(),
+            orders: Vec::new(),
+            dirtied: false,
+        }
+    }
+
+    fn is_complete(&self) -> bool {
+        self.cursor.is_none()
+    }
+
+    /// The pass in progress is never replaced by a newer one; once whole, it
+    /// is replaced by anything that made it older than the map.
+    fn outdated(&self, bounds: AABB, data: u64) -> bool {
+        self.bounds != bounds || (self.is_complete() && (self.dirtied || self.data != data))
+    }
+
+    /// Spend this frame's grant, keeping the marks on screen until this pass is whole.
+    fn advance(
+        &mut self,
+        sim: &Simulation,
+        map: &Map,
+        mode: OverlayMode,
+        draw: &mut ImmediateDraw,
+        meter: &mut WorkMeter,
+    ) {
+        if self.is_complete() {
+            return;
+        }
+        let shown = std::mem::replace(
+            &mut draw.persistent_orders,
+            std::mem::take(&mut self.orders),
+        );
+        self.draw(sim, map, mode, draw, meter);
+        let building = std::mem::replace(&mut draw.persistent_orders, shown);
+        if self.is_complete() {
+            draw.persistent_orders = building;
+        } else {
+            self.orders = building;
         }
     }
 
@@ -486,27 +483,32 @@ impl FacilityPage {
         map: &Map,
         mode: OverlayMode,
         draw: &mut ImmediateDraw,
-        meter: &mut simulation::info_views::WorkMeter,
+        meter: &mut WorkMeter,
     ) {
         use simulation::info_views::WorkKind;
         use std::task::Poll;
-        let Some(cursor) = &mut self.cursor else {
-            return;
-        };
         let coverage = sim.read::<CoverageGrid>();
         while meter.spend(WorkKind::Vertex, 20) {
-            let id = match cursor.next(map.spatial_map(), ProjectFilter::BUILDING, meter) {
-                Poll::Pending => return,
-                Poll::Ready(None) => {
-                    self.cursor = None;
-                    self.seen.clear();
+            let id = if let Some(id) = self.waiting {
+                id
+            } else {
+                let Some(cursor) = &mut self.cursor else {
                     return;
+                };
+                match cursor.next(map.spatial_map(), ProjectFilter::BUILDING, meter) {
+                    Poll::Pending => return,
+                    Poll::Ready(None) => {
+                        self.cursor = None;
+                        self.seen.clear();
+                        return;
+                    }
+                    Poll::Ready(Some(ProjectKind::Building(id))) if self.seen.insert(id) => id,
+                    Poll::Ready(Some(_)) => continue,
                 }
-                Poll::Ready(Some(ProjectKind::Building(id))) if self.seen.insert(id) => id,
-                Poll::Ready(Some(_)) => continue,
             };
             let building = &map.buildings()[id];
             if !self.bounds.intersects(&building.obb.bbox()) {
+                self.waiting = None;
                 continue;
             }
             if let OverlayMode::Coverage(kind) = mode {
@@ -532,21 +534,31 @@ impl FacilityPage {
                         color,
                     );
                 }
-            } else if let Some((state, provider)) = utility_marker(sim, map, mode, building, meter)
-            {
-                let footprint = marker_footprint(building);
-                draw.obb(footprint, building.height + 0.35)
-                    .color(legend::utility_color(state))
-                    .persistent();
-                if provider {
-                    draw_outline(
-                        draw,
-                        footprint.expand(FOOTPRINT_PADDING),
-                        building.height + 0.45,
-                        legend::COVERAGE_PROVIDER_COLOR,
-                    );
+            } else {
+                match utility_marker(sim, map, mode, building, &mut self.samples, meter) {
+                    Poll::Pending => {
+                        // Resume on this building with the next frame's grant.
+                        self.waiting = Some(id);
+                        return;
+                    }
+                    Poll::Ready(Some((state, provider))) => {
+                        let footprint = marker_footprint(building);
+                        draw.obb(footprint, building.height + 0.35)
+                            .color(legend::utility_color(state))
+                            .persistent();
+                        if provider {
+                            draw_outline(
+                                draw,
+                                footprint.expand(FOOTPRINT_PADDING),
+                                building.height + 0.45,
+                                legend::COVERAGE_PROVIDER_COLOR,
+                            );
+                        }
+                    }
+                    Poll::Ready(None) => {}
                 }
             }
+            self.waiting = None;
         }
     }
 }
@@ -562,8 +574,10 @@ fn utility_marker(
     map: &Map,
     mode: OverlayMode,
     building: &Building,
+    samples: &mut cache::UtilitySamples,
     meter: &mut simulation::info_views::WorkMeter,
-) -> Option<(UtilityNetworkState, bool)> {
+) -> std::task::Poll<Option<(UtilityNetworkState, bool)>> {
+    use std::task::Poll;
     let company = building.kind.as_goods_company().and_then(try_prototype);
     let service = company.and_then(|proto| try_prototype(ServiceID::from(proto.id)));
     let provider = match mode {
@@ -572,7 +586,7 @@ fn utility_marker(
             .is_some_and(|supply| supply > Power::ZERO),
         OverlayMode::Water => service.is_some_and(|p| p.service_kind == ServiceKind::WaterPump),
         OverlayMode::Sewage => service.is_some_and(|p| p.service_kind == ServiceKind::SewageOutlet),
-        _ => return None,
+        _ => return Poll::Ready(None),
     };
     let consumer = profiled_consumer(
         sim,
@@ -582,7 +596,7 @@ fn utility_marker(
         mode,
     );
     if !provider && !consumer {
-        return None;
+        return Poll::Ready(None);
     }
     let network = map
         .electricity
@@ -591,56 +605,116 @@ fn utility_marker(
     let state = if mode == OverlayMode::Power {
         cache::utility_display(sim, mode, network)
     } else {
-        network
-            .and_then(|id| cache::utility_sample(sim, map, id, meter))
-            .map_or_else(
-                || cache::utility_display(sim, mode, network),
-                |sample| mode.utility_state(&sample),
-            )
+        let sample = match network {
+            Some(id) => match samples.sample(sim, map, id, meter) {
+                Poll::Ready(sample) => sample,
+                Poll::Pending => return Poll::Pending,
+            },
+            None => None,
+        };
+        sample.map_or_else(
+            || cache::utility_display(sim, mode, network),
+            |sample| mode.utility_state(&sample),
+        )
     };
-    Some((state, provider))
+    Poll::Ready(Some((state, provider)))
 }
 
-fn draw_selected_fire_response(
+/// The live Fire view: incident and station markers in view, the selected
+/// truck's route, and the live counts. Only E's 24 h history is unavailable.
+fn draw_fire_response(
     sim: &Simulation,
     uiworld: &UiWorld,
     map: &Map,
+    bounds: AABB,
     draw: &mut ImmediateDraw,
-    meter: &mut simulation::info_views::WorkMeter,
-) {
-    use simulation::info_views::WorkKind;
+) -> String {
+    let incidents = sim.read::<ServiceIncidents>();
+    let fleet = sim.read::<FireFleet>();
     let selected = uiworld.read::<InspectedBuilding>().e;
-    let Some(site) = selected.and_then(|id| map.get(id)) else {
-        return;
-    };
     let colors = simulation::colors();
-    if let Some(incident) = fire_incident(sim, site.id) {
-        let fleet = sim.read::<FireFleet>();
-        let on_scene = fleet
-            .response(site.id, incident.id)
-            .is_some_and(|response| response.arrived);
-        let color = if on_scene {
-            colors.gui_success
-        } else {
-            colors.gui_danger
-        };
-        if meter.spend(WorkKind::Vertex, 64) {
+    let now = simulation::diagnostics::elapsed_tick(sim);
+    let mut on_scene = 0;
+    let mut unresolved = 0;
+    let mut oldest_pending = 0;
+    let mut active = 0;
+    for incident in incidents.active() {
+        active += 1;
+        let response = fleet.response(incident.site, incident.id);
+        let working = response.is_some_and(|response| response.arrived);
+        on_scene += usize::from(working);
+        unresolved += usize::from(!working);
+        if !working {
+            oldest_pending = oldest_pending.max(now.0.saturating_sub(incident.alarm_tick.0));
+        }
+        if bounds.contains(incident.position.xy()) {
+            let color = if working {
+                colors.gui_success
+            } else {
+                colors.gui_danger
+            };
             draw.stroke_circle(incident.position.up(0.4), 4.0, 1.0)
                 .color(color);
         }
-    } else if let Some(station) = service_station(sim, site.id) {
-        let color = if station.blocker.is_some() {
-            colors.gui_danger.into()
-        } else if station.phase.is_some() {
-            LinearColor::new(1.0, 0.70, 0.20, 1.0)
-        } else {
-            colors.gui_success.into()
+    }
+    let mut selected_truck = selected.and_then(|site| {
+        let incident = fire_incident(sim, site)?;
+        fleet
+            .response(site, incident.id)
+            .map(|response| response.truck)
+    });
+    for site in fleet.station_ids() {
+        let Some(building) = map.get(site) else {
+            continue;
         };
-        if meter.spend(WorkKind::Vertex, 64) {
-            draw.stroke_circle(site.door_pos.up(0.5), 2.5, 0.7)
+        let Some(station) = service_station(sim, site) else {
+            continue;
+        };
+        if selected == Some(site) {
+            selected_truck = Some(station.truck);
+        }
+        if bounds.contains(building.door_pos.xy()) {
+            let color = if station.blocker.is_some() {
+                colors.gui_danger.into()
+            } else if station.phase.is_some() {
+                LinearColor::new(1.0, 0.70, 0.20, 1.0)
+            } else {
+                colors.gui_success.into()
+            };
+            draw.stroke_circle(building.door_pos.up(0.5), 2.5, 0.7)
                 .color(color);
         }
     }
+    if let Some(truck) = selected_truck.and_then(|id| sim.get(id)) {
+        let color = LinearColor::new(1.0, 0.70, 0.20, 1.0);
+        if let Some(point) = truck.it.get_point() {
+            draw.line(truck.trans.pos.up(0.5), point.up(0.5), 0.7)
+                .color(color);
+        }
+        if let Some(route) = truck.it.get_route() {
+            for traversal in route.reversed_route.iter().rev() {
+                if let Some(points) = traversal.raw_points(map) {
+                    draw.polyline(
+                        points.iter().map(|point| point.up(0.5)).collect::<Vec<_>>(),
+                        0.7,
+                        false,
+                    )
+                    .color(color);
+                }
+            }
+        }
+    }
+    let minutes = |ticks| ticks as f64 / prototypes::TICKS_PER_MINUTE as f64;
+    let mut summary = format!(
+        "{active} active fires · {on_scene} crews on scene · {unresolved} awaiting arrival"
+    );
+    if unresolved != 0 {
+        summary.push_str(&format!(
+            " · Oldest wait {:.1} min",
+            minutes(oldest_pending)
+        ));
+    }
+    summary
 }
 
 fn draw_selected_service_ring(
@@ -682,55 +756,6 @@ fn draw_selected_service_ring(
         .color(LinearColor::new(r, g, b, a));
 }
 
-#[cfg(test)]
-fn collect_tiles(sim: &Simulation, map: &Map, mode: OverlayMode, tiles: &mut TileIndex) {
-    profiling::scope!("overlays::collect_tiles");
-    tiles.clear();
-    let Some(scale) = mode.scale() else {
-        return;
-    };
-
-    if let OverlayMode::Coverage(kind) = mode {
-        let coverage = sim.read::<CoverageGrid>();
-        for source in service_reach_sources(sim, kind) {
-            let building = &map.buildings()[source.building];
-            let color = if source.effective_capacity > 0.0 {
-                legend::COVERAGE_PROVIDER_COLOR
-            } else {
-                legend::INACTIVE_PROVIDER_COLOR
-            };
-            tiles.push_outline(
-                building.obb.expand(2.0 * FOOTPRINT_PADDING),
-                building.height + 0.35,
-                color,
-            );
-        }
-        for building in map
-            .buildings()
-            .values()
-            .filter(|b| is_coverage_receiver(b.kind))
-        {
-            tiles.push(
-                building.obb.expand(FOOTPRINT_PADDING),
-                building.height + 0.35,
-                scale.color(coverage.coverage(building.id, kind)),
-            );
-        }
-    }
-
-    if mode.is_utility() {
-        collect_utility_markers(sim, map, mode, tiles);
-    }
-}
-
-#[cfg(test)]
-fn profiled_sites(map: &Map) -> impl Iterator<Item = BuildingID> + '_ {
-    map.buildings()
-        .values()
-        .filter(|building| building.development().is_some())
-        .map(|building| building.id)
-}
-
 fn profiled_consumer(
     sim: &Simulation,
     building: &Building,
@@ -750,63 +775,6 @@ fn profiled_consumer(
         OverlayMode::Water => load.water_demand() > 0.0,
         OverlayMode::Sewage => load.sewage_demand() > 0.0,
         _ => unreachable!(),
-    }
-}
-
-#[cfg(test)]
-fn collect_utility_markers(sim: &Simulation, map: &Map, mode: OverlayMode, tiles: &mut TileIndex) {
-    let mut utilities = SiteUtilityReader::for_display(sim);
-    let mut states = FastMap::default();
-    let infos = sim.read::<BuildingInfos>();
-    let residences = sim.read::<Residences>();
-    for building in map.buildings().values() {
-        let company = building.kind.as_goods_company().and_then(try_prototype);
-        let service = company.and_then(|proto| try_prototype(ServiceID::from(proto.id)));
-        let provider = match mode {
-            OverlayMode::Power => company
-                .and_then(|proto| proto.power_production)
-                .is_some_and(|supply| supply > Power::ZERO),
-            OverlayMode::Water => service.is_some_and(|p| p.service_kind == ServiceKind::WaterPump),
-            OverlayMode::Sewage => {
-                service.is_some_and(|p| p.service_kind == ServiceKind::SewageOutlet)
-            }
-            _ => unreachable!(),
-        };
-        let consumer = if building.development().is_some() {
-            profiled_consumer(sim, building, &infos, &residences, mode)
-        } else if mode == OverlayMode::Power {
-            matches!(
-                building.kind,
-                BuildingKind::House | BuildingKind::GoodsCompany(_)
-            )
-        } else {
-            match building.kind {
-                BuildingKind::House => residence::uses_water(sim, building.id),
-                _ => company
-                    .and_then(|p| p.water_consumption)
-                    .is_some_and(|rate| rate > 0.0),
-            }
-        };
-        if !provider && !consumer {
-            continue;
-        }
-        let network = map
-            .electricity
-            .net_id(building.id)
-            .filter(|_| !building.is_orphaned());
-        let state = *states
-            .entry(network)
-            .or_insert_with(|| mode.utility_state(&utilities.network_readout(network)));
-        let color = legend::utility_color(state);
-        let footprint = marker_footprint(building);
-        tiles.push(footprint, building.height + 0.35, color);
-        if provider {
-            tiles.push_outline(
-                footprint.expand(FOOTPRINT_PADDING),
-                building.height + 0.35,
-                legend::COVERAGE_PROVIDER_COLOR,
-            );
-        }
     }
 }
 
@@ -892,6 +860,11 @@ pub(crate) fn selector(uiworld: &UiWorld, show_unfinished_ui: bool) {
                 legend::read_status(ReadStatus::Loading);
             }
             if mode == OverlayMode::Coverage(ServiceKind::Fire) {
+                CACHE.with_borrow(|cache| {
+                    if !cache.fire_summary.is_empty() {
+                        goryak::textc(goryak::on_secondary_container(), cache.fire_summary.clone());
+                    }
+                });
                 goryak::textc(
                     goryak::on_secondary_container(),
                     "Verified response history unavailable",
@@ -936,6 +909,178 @@ pub(crate) fn selector(uiworld: &UiWorld, show_unfinished_ui: bool) {
 mod tests {
     use super::*;
     use geom::{vec2, Vec2};
+
+    use crate::rendering::immediate::OrderKind;
+
+    /// Run the production `FacilityPage` over the whole map until it is whole.
+    fn facility_marks(sim: &Simulation, mode: OverlayMode) -> Vec<ImmediateOrder> {
+        let map = sim.map();
+        let mut page = FacilityPage::new(map.environment().bounds(), 0);
+        let mut draw = ImmediateDraw::default();
+        for _ in 0..4096 {
+            page.advance(
+                sim,
+                &map,
+                mode,
+                &mut draw,
+                &mut cache::reference_frame_meter(),
+            );
+            if page.is_complete() {
+                return draw.persistent_orders;
+            }
+        }
+        panic!("the page never completed");
+    }
+
+    fn page_complete() -> bool {
+        CACHE.with_borrow(|cache| {
+            cache
+                .facilities
+                .as_ref()
+                .is_some_and(|page| page.cursor.is_none())
+        })
+    }
+
+    fn solar_city(ctx: &mut scenarios::ScenarioCtx) {
+        use scenarios::builders::{grid_city, place_company};
+        grid_city(ctx, vec2(700.0, 700.0), 3, 3, 200.0);
+        for i in 0..3 {
+            place_company(ctx, "solar-panel", vec2(740.0 + 60.0 * i as f32, 700.0)).unwrap();
+        }
+    }
+
+    #[test]
+    fn p12_f1_facility_markers_complete_while_the_city_grows_elsewhere() {
+        use cache::fixtures::{view_ui, FarGrowth};
+        use scenarios::ScenarioCtx;
+        use simulation::SimulationOptions;
+
+        let mut ctx = ScenarioCtx::new(SimulationOptions {
+            terrain_size: 4,
+            ..SimulationOptions::LEGACY
+        });
+        solar_city(&mut ctx);
+        let mut growth = FarGrowth::new(&mut ctx);
+        let ui = view_ui(vec2(700.0, 700.0), 250.0, OverlayMode::Power);
+        reset_world_cache();
+        let (mut grown, mut done) = (0, None);
+        for frame in 0..400 {
+            if grown < 30 {
+                grown += usize::from(growth.grow(&mut ctx));
+            }
+            draw_frame(&ctx.sim, &ui, &mut cache::reference_frame_meter());
+            if page_complete() {
+                done = Some((frame, grown));
+                break;
+            }
+        }
+        let (frame, grown) = done.expect("the page never reached Ready");
+        assert!(
+            (4..30).contains(&grown),
+            "{grown} buildings were added in {frame} frames: the page waited for growth to stop"
+        );
+        assert!(ui.read::<ImmediateDraw>().persistent_orders.len() >= 3);
+    }
+
+    #[test]
+    fn p12_f1_facility_marks_stay_up_until_the_replacement_is_whole() {
+        use cache::fixtures::view_ui;
+        use scenarios::builders::place_company;
+        use scenarios::ScenarioCtx;
+        use simulation::SimulationOptions;
+
+        let mut ctx = ScenarioCtx::new(SimulationOptions {
+            terrain_size: 4,
+            ..SimulationOptions::LEGACY
+        });
+        solar_city(&mut ctx);
+        let ui = view_ui(vec2(700.0, 700.0), 250.0, OverlayMode::Power);
+        reset_world_cache();
+        let marks = |ui: &UiWorld| ui.read::<ImmediateDraw>().persistent_orders.len();
+        for _ in 0..400 {
+            draw_frame(&ctx.sim, &ui, &mut cache::reference_frame_meter());
+            if page_complete() {
+                break;
+            }
+        }
+        assert!(page_complete());
+        let before = marks(&ui);
+        assert!(before >= 3);
+        // An edit under the page queues a replacement that adds one more marker.
+        place_company(&mut ctx, "solar-panel", vec2(740.0, 760.0)).unwrap();
+        let mut grew = false;
+        for _ in 0..400 {
+            draw_frame(&ctx.sim, &ui, &mut cache::reference_frame_meter());
+            let shown = marks(&ui);
+            assert!(
+                shown >= before,
+                "{shown} marks shown, {before} before the edit"
+            );
+            if shown > before {
+                grew = true;
+                break;
+            }
+        }
+        assert!(grew, "the replacement never replaced the old marks");
+    }
+
+    #[test]
+    fn p12_f1_fire_view_keeps_live_markers_and_counts() {
+        use geom::{Vec2, OBB};
+        use prototypes::BuildingGen;
+        use scenarios::ScenarioCtx;
+        use simulation::souls::events::{events_update, offer_fixture_fire};
+        use simulation::SimulationOptions;
+
+        let mut ctx = ScenarioCtx::new(SimulationOptions {
+            terrain_size: 4,
+            ..SimulationOptions::LEGACY
+        });
+        let site = ctx
+            .sim
+            .write::<Map>()
+            .build_special_building(
+                &OBB::new(vec2(700.0, 700.0), Vec2::X, 20.0, 20.0),
+                BuildingKind::House,
+                BuildingGen::House,
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(offer_fixture_fire(&ctx.sim, site));
+        events_update(&mut ctx.sim);
+        assert!(fire_incident(&ctx.sim, site).is_some());
+
+        let ui = UiWorld::with_defaults();
+        let mut draw = ImmediateDraw::default();
+        let around = |at: Vec2| AABB::new_ll_ur(at - Vec2::splat(200.0), at + Vec2::splat(200.0));
+        let summary = draw_fire_response(
+            &ctx.sim,
+            &ui,
+            &ctx.sim.map(),
+            around(vec2(700.0, 700.0)),
+            &mut draw,
+        );
+        assert!(
+            summary.starts_with("1 active fires · 0 crews on scene · 1 awaiting arrival"),
+            "{summary}"
+        );
+        assert!(draw
+            .orders
+            .iter()
+            .any(|order| matches!(order.kind, OrderKind::StrokeCircle { .. })));
+        // A marker outside the view is not drawn, but it is still counted.
+        let mut elsewhere = ImmediateDraw::default();
+        let summary = draw_fire_response(
+            &ctx.sim,
+            &ui,
+            &ctx.sim.map(),
+            around(vec2(3000.0, 3000.0)),
+            &mut elsewhere,
+        );
+        assert!(summary.starts_with("1 active fires"));
+        assert!(elsewhere.orders.is_empty());
+    }
 
     #[test]
     fn water_w4_overlay_toggles_keep_the_original_subscription() {
@@ -1056,31 +1201,34 @@ mod tests {
             .or_default()
             .insert(buildings[0].0, 95.0);
 
-        let mut tiles = TileIndex::default();
         let mode = OverlayMode::Coverage(ServiceKind::School);
         let scale = mode.scale().unwrap();
-        collect_tiles(&test.sim, &test.sim.map(), mode, &mut tiles);
-        let color_at = |index: usize| {
-            tiles
-                .chunks
-                .values()
-                .flatten()
-                .find(|tile| tile.footprint.center() == buildings[index].1)
-                .map(|tile| tile.color)
+        let marks = facility_marks(&test.sim, mode);
+        let rgba = |color: LinearColor| [color.r, color.g, color.b, color.a];
+        let tint_at = |index: usize| {
+            marks.iter().find_map(|mark| match mark.kind {
+                OrderKind::OBB { obb, .. } if obb.center() == buildings[index].1 => {
+                    Some(rgba(mark.color))
+                }
+                _ => None,
+            })
         };
-        assert_eq!(color_at(0), Some(scale.color(95.0)));
-        assert_eq!(color_at(1), Some(scale.color(0.0)));
-        let outlines: Vec<_> = tiles
-            .chunks
-            .values()
-            .flatten()
-            .filter(|tile| tile.color == legend::INACTIVE_PROVIDER_COLOR)
-            .collect();
-        assert_eq!(outlines.len(), 4);
-        assert!(outlines
+        assert_eq!(tint_at(0), Some(rgba(scale.color(95.0).into())));
+        assert_eq!(tint_at(1), Some(rgba(scale.color(0.0).into())));
+        let near = |mark: &ImmediateOrder, index: usize| match &mark.kind {
+            OrderKind::PolyLine { points, .. } => {
+                points[0].xy().distance(buildings[index].1) < 40.0
+            }
+            _ => false,
+        };
+        let outlines: Vec<_> = marks
             .iter()
-            .all(|tile| tile.footprint.center().distance(buildings[2].1) < 25.0));
-        assert_eq!(color_at(3), None);
+            .filter(|mark| rgba(mark.color) == rgba(legend::INACTIVE_PROVIDER_COLOR.into()))
+            .collect();
+        assert_eq!(outlines.len(), 1);
+        assert!(near(outlines[0], 2));
+        assert_eq!(tint_at(3), None);
+        assert!(!marks.iter().any(|mark| near(mark, 3)));
     }
 
     #[test]
@@ -1100,30 +1248,46 @@ mod tests {
             ("vegetable-farm", vec2(400.0, 450.0)),
             ("cereal-farm", vec2(550.0, 450.0)),
         ];
+        let mut farms = Vec::new();
         for (prototype, center) in sites {
-            map.build_special_building(
-                &OBB::new(center, Vec2::X, 100.0, 100.0),
-                BuildingKind::GoodsCompany(GoodsCompanyID::new(prototype)),
-                BuildingGen::CenteredDoor {
-                    vertical_factor: 1.0,
-                },
-                None,
-                Some(grid.roads[0]),
-            )
-            .unwrap();
+            let id = map
+                .build_special_building(
+                    &OBB::new(center, Vec2::X, 100.0, 100.0),
+                    BuildingKind::GoodsCompany(GoodsCompanyID::new(prototype)),
+                    BuildingGen::CenteredDoor {
+                        vertical_factor: 1.0,
+                    },
+                    None,
+                    Some(grid.roads[0]),
+                )
+                .unwrap();
+            farms.push((id, GoodsCompanyID::new(prototype)));
         }
         drop(map);
+        // Only a staffed business draws power, so the farms need companies and workers.
+        for (id, prototype) in farms {
+            test.sim.write::<BuildingInfos>().insert(id);
+            let Some(simulation::SoulID::GoodsCompany(company)) =
+                simulation::souls::goods_company::company_soul(&mut test.sim, id, prototype)
+            else {
+                panic!("expected the farm to open");
+            };
+            test.sim.world_mut_unchecked().companies[company]
+                .workers
+                .0
+                .push(simulation::HumanID::default());
+        }
 
-        let mut tiles = TileIndex::default();
-        collect_tiles(&test.sim, &test.sim.map(), OverlayMode::Power, &mut tiles);
+        let marks = facility_marks(&test.sim, OverlayMode::Power);
         for (prototype, center) in sites {
-            let tile = tiles
-                .chunks
-                .values()
-                .flatten()
-                .find(|tile| tile.footprint.center() == center)
+            let footprint = marks
+                .iter()
+                .find_map(|mark| match mark.kind {
+                    OrderKind::OBB { obb, .. } if obb.center() == center => Some(obb),
+                    _ => None,
+                })
                 .unwrap();
-            assert!(tile.footprint.bbox().w() > 100.0, "{prototype}");
+            assert!(footprint.bbox().w() > 100.0, "{prototype}");
         }
     }
 
@@ -1193,48 +1357,35 @@ mod tests {
         assert_eq!(sim.map().electricity.net_id(house), Some(net));
 
         let mode = OverlayMode::Power;
-        let profiled_sites = profiled_sites(&sim.map()).collect::<Vec<_>>();
-        assert_eq!(profiled_sites, [store]);
         let sample = |sim: &mut Simulation| {
             let (world, resources) = sim.unrestricted_world_res().unwrap();
             electricity_flow_system(world, resources);
-            let map = sim.map();
             let stats = sim.read::<ElectricityFlow>().network_stats(net);
-            let mut tiles = TileIndex::default();
-            collect_tiles(sim, &map, mode, &mut tiles);
-            let center = map.get(store).unwrap().obb.center();
-            let marked = tiles
-                .chunks
-                .values()
-                .flatten()
-                .any(|tile| tile.footprint.center() == center);
-            (
-                power_marker_version(sim, &map, &profiled_sites),
-                marked,
-                stats,
-            )
+            let center = sim.map().get(store).unwrap().obb.center();
+            let marked = facility_marks(sim, mode).iter().any(
+                |mark| matches!(mark.kind, OrderKind::OBB { obb, .. } if obb.center() == center),
+            );
+            (marked, stats)
         };
-        let (unfilled, marked, before) = sample(&mut sim);
+        let (marked, before) = sample(&mut sim);
         assert!(!marked);
         sim.world_mut_unchecked().companies[company]
             .workers
             .0
             .push(HumanID::default());
-        let (filled, marked, after) = sample(&mut sim);
+        let (marked, after) = sample(&mut sim);
         assert!(marked);
         assert!(before.consumed_power > Power::ZERO && after.consumed_power > Power::ZERO);
         assert_eq!(
             (before.blackout, before.produced_power),
             (after.blackout, after.produced_power)
         );
-        assert_ne!(unfilled, filled);
         sim.world_mut_unchecked().companies[company]
             .workers
             .0
             .clear();
-        let (vacated, marked, _) = sample(&mut sim);
+        let (marked, _) = sample(&mut sim);
         assert!(!marked);
-        assert_eq!(vacated, unfilled);
     }
 
     #[test]

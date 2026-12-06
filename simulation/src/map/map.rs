@@ -277,17 +277,31 @@ impl TrafficNetwork {
     }
 }
 
+/// The resumable position of one utility sample proof.
+#[derive(Clone, Debug, Default)]
+pub struct UtilityProof {
+    key: Option<(u64, u64)>,
+    after: Option<super::NetworkObjectID>,
+    checked: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UtilityProofStatus {
+    /// The grant ran out before the members were compared. Never cache this.
+    Pending,
+    Match,
+    Mismatch,
+}
+
 /// A detached, read-only source for presentation geometry.
 pub struct RenderMap {
     map: Map,
-    pick_revision: u64,
     parking_pavement: BTreeMap<BuildingID, Vec<[Vec3; 2]>>,
 }
 
 impl RenderMap {
     pub fn matches_pick_source(&self, map: &Map) -> bool {
         self.map.identity() == map.identity()
-            && self.pick_revision == map.subscribers.geometry_revision()
             && self.map.directed_route_revision() == map.directed_route_revision()
             && self.map.environment.base_revision == map.environment.base_revision
             && self.map.environment().water_revision() == map.environment().water_revision()
@@ -495,7 +509,6 @@ impl Map {
     /// The source has independent subscribers for the renderer's dirty chunks.
     pub fn render_snapshot(&self) -> RenderMap {
         RenderMap {
-            pick_revision: self.subscribers.geometry_revision(),
             map: Self {
                 land_ownership: self.land_ownership.clone(),
                 no_frontage: self.no_frontage.clone(),
@@ -534,32 +547,68 @@ impl Map {
     }
 
     /// Proof for the legacy utility publication until stamped point rows are
-    /// available. A cold or large component can stay pending within the grant.
-    pub fn utility_sample_matches(
+    /// available. A cold or large component proves across frames: `Pending`
+    /// keeps the cursor in `proof`, only `Mismatch` means the sample is stale.
+    pub fn prove_utility_sample(
         &self,
         flow: &crate::map_dynamic::UtilityFlow,
         id: super::ElectricityNetworkID,
+        proof: &mut UtilityProof,
         meter: &mut crate::info_views::WorkMeter,
-    ) -> bool {
+    ) -> UtilityProofStatus {
         use crate::info_views::WorkKind;
+        use std::ops::Bound::{Excluded, Unbounded};
         if flow.water_pending(self) {
-            return false;
+            return UtilityProofStatus::Mismatch;
         }
         let Some((sampled, network)) = flow
             .sampled_members
             .get(&id)
             .zip(self.electricity.networks.get(&id))
         else {
-            return false;
+            return UtilityProofStatus::Mismatch;
         };
+        if flow.sampled_topology_is_current(self) {
+            return UtilityProofStatus::Match;
+        }
+        let key = (
+            self.electricity.generation(),
+            self.environment().water_revision(),
+        );
+        if proof.key != Some(key) {
+            *proof = UtilityProof {
+                key: Some(key),
+                ..UtilityProof::default()
+            };
+        }
+        if sampled.len() != network.objects.len() {
+            return UtilityProofStatus::Mismatch;
+        }
+        let left = sampled.len() - proof.checked;
         // Reserve both the member proof and the stock point reader's check.
-        let work = sampled.len().saturating_mul(4);
-        sampled.len() == network.objects.len()
-            && meter.spend(
-                WorkKind::Membership,
-                u32::try_from(work).unwrap_or(u32::MAX),
-            )
-            && sampled == &network.objects
+        let step = left.min(meter.remaining(WorkKind::Membership) as usize / 4);
+        if left > 0 && step == 0 {
+            return UtilityProofStatus::Pending;
+        }
+        let from = proof.after.map_or(Unbounded, Excluded);
+        let spent = u32::try_from(step * 4).unwrap_or(u32::MAX);
+        assert!(meter.spend(WorkKind::Membership, spent));
+        let mut theirs = sampled.range((from, Unbounded));
+        let mut ours = network.objects.range((from, Unbounded));
+        for _ in 0..step {
+            match (theirs.next(), ours.next()) {
+                (Some(a), Some(b)) if a == b => {
+                    proof.after = Some(*a);
+                    proof.checked += 1;
+                }
+                _ => return UtilityProofStatus::Mismatch,
+            }
+        }
+        if proof.checked == sampled.len() {
+            UtilityProofStatus::Match
+        } else {
+            UtilityProofStatus::Pending
+        }
     }
 
     /// Borrow the live terrain. Water edits go through the simulation dispatcher.

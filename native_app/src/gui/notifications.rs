@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::task::Poll;
 
 use prototypes::{DayTime, GameTime, ItemID, Money, Tick};
 use simulation::diagnostics::elapsed_tick;
@@ -9,10 +10,9 @@ use simulation::economy::{
     Budget, Government, ZoneDemand,
 };
 use simulation::info_views::{WorkKind, WorldToken};
-use simulation::map::{BuildingID, ElectricityNetworkID, JunctionRuleError, ZoneKind};
+use simulation::map::{BuildingID, JunctionRuleError, ZoneKind};
 use simulation::map_dynamic::{
-    active_business, effective_load, BuildingInfos, ElectricityFlow, LineID, Transit, UtilityFlow,
-    UtilityTotals,
+    active_business, effective_load, BuildingInfos, ElectricityFlow, LineID, Transit,
 };
 use simulation::souls::events::{FireEventKind, Fires};
 use simulation::souls::residence::Residences;
@@ -184,9 +184,11 @@ impl NetworkAlert {
 }
 
 struct NetworkPage {
-    key: (WorldToken, u64, u64, u64),
+    key: (WorldToken, u64),
     after: Option<BuildingID>,
-    sampled: BTreeMap<ElectricityNetworkID, Option<UtilityTotals>>,
+    /// A building whose network sample is still being proven.
+    waiting: Option<BuildingID>,
+    samples: crate::gui::overlays::cache::UtilitySamples,
     blackout: NetworkAlert,
     water: NetworkAlert,
     sewage: NetworkAlert,
@@ -197,33 +199,43 @@ impl NetworkPage {
         Self {
             key: Self::key(sim, map),
             after: None,
-            sampled: BTreeMap::new(),
+            waiting: None,
+            samples: Default::default(),
             blackout: NetworkAlert::default(),
             water: NetworkAlert::default(),
             sewage: NetworkAlert::default(),
         }
     }
 
-    fn key(sim: &Simulation, map: &simulation::map::Map) -> (WorldToken, u64, u64, u64) {
-        (
-            sim.info_world_token(),
-            map.subscribers.geometry_revision(),
-            UtilityFlow::topology_revision(map),
-            map.environment().water_revision(),
-        )
+    /// Building and topology edits never restart the pass: it reads each
+    /// building once, and every network sample proves itself against the rows.
+    fn key(sim: &Simulation, map: &simulation::map::Map) -> (WorldToken, u64) {
+        (sim.info_world_token(), map.environment().water_revision())
     }
 
-    fn resume(&mut self, sim: &Simulation, map: &simulation::map::Map) -> bool {
-        let mut meter = crate::gui::overlays::cache::reference_frame_meter();
+    fn resume(
+        &mut self,
+        sim: &Simulation,
+        map: &simulation::map::Map,
+        meter: &mut simulation::info_views::WorkMeter,
+    ) -> bool {
         let power = sim.read::<ElectricityFlow>();
         let infos = sim.read::<BuildingInfos>();
         let homes = sim.read::<simulation::souls::residence::Residences>();
         while meter.spend(WorkKind::Projection, 1) && meter.spend(WorkKind::Membership, 1) {
-            let Some(id) = map.spatial_map().next_building(self.after) else {
-                return true;
+            let (id, resumed) = match self.waiting.take() {
+                Some(id) => (id, true),
+                None => {
+                    let Some(id) = map.spatial_map().next_building(self.after) else {
+                        return true;
+                    };
+                    self.after = Some(id);
+                    (id, false)
+                }
             };
-            self.after = Some(id);
-            let building = &map.buildings()[id];
+            let Some(building) = map.buildings().get(id) else {
+                continue;
+            };
             let Some(network) = map
                 .electricity
                 .net_id(id)
@@ -231,7 +243,7 @@ impl NetworkPage {
             else {
                 continue;
             };
-            if power.blackout(network) {
+            if power.blackout(network) && !resumed {
                 self.blackout.add_affected(id);
             }
             let load = effective_load(
@@ -242,10 +254,13 @@ impl NetworkPage {
             if load.water_demand() == 0.0 && load.sewage_demand() == 0.0 {
                 continue;
             }
-            let totals = self.sampled.entry(network).or_insert_with(|| {
-                crate::gui::overlays::cache::utility_sample(sim, map, network, &mut meter)
-                    .and_then(|sample| sample.utility_totals)
-            });
+            let totals = match self.samples.sample(sim, map, network, meter) {
+                Poll::Ready(sample) => sample.and_then(|sample| sample.utility_totals),
+                Poll::Pending => {
+                    self.waiting = Some(id);
+                    return false;
+                }
+            };
             if let Some(totals) = totals {
                 if !totals.has_water() {
                     self.water.add_affected(id);
@@ -723,7 +738,11 @@ impl NotificationSampler {
         if page.key != NetworkPage::key(sim, &map) {
             *page = NetworkPage::new(sim, &map);
         }
-        if !page.resume(sim, &map) {
+        if !page.resume(
+            sim,
+            &map,
+            &mut crate::gui::overlays::cache::reference_frame_meter(),
+        ) {
             for kind in [Blackout, NoWater, NoSewage] {
                 if let Some(active) = self.active.get_mut(&AlertKey {
                     kind,
@@ -1108,6 +1127,58 @@ mod tests {
         let house = fill_houses(&mut test, 1)[0];
         test.run_ticks(1);
         (test, house)
+    }
+
+    #[test]
+    fn p12_f1_network_page_survives_unrelated_edits_and_resumes_a_pending_proof() {
+        use geom::{Vec2, OBB};
+        use prototypes::{GoodsCompanyID, Tick};
+        use simulation::economy::balance::DEMAND_INTERVAL_TICKS;
+        use simulation::info_views::WorkMeter;
+        use simulation::map::{BuildingKind, Map};
+
+        let (mut test, house) = city();
+        *test.sim.write::<GameTime>() = GameTime::new(Tick(DEMAND_INTERVAL_TICKS + 1));
+        let (world, resources) = test.sim.unrestricted_world_res().unwrap();
+        electricity_flow_system(world, resources);
+        utility_flow_update(&mut test.sim);
+        let key = NetworkPage::key(&test.sim, &test.sim.map());
+        // A solar panel on no road changes the graph and the geometry, not this network.
+        let panel = GoodsCompanyID::new("solar-panel");
+        test.sim
+            .write::<Map>()
+            .build_special_building(
+                &OBB::new(vec2(60.0, 60.0), Vec2::X, 20.0, 20.0),
+                BuildingKind::GoodsCompany(panel),
+                panel.prototype().bgen,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(NetworkPage::key(&test.sim, &test.sim.map()), key);
+
+        let map = test.sim.map();
+        let mut page = NetworkPage::new(&test.sim, &map);
+        let mut waited = false;
+        let mut frames = 0;
+        // A grant too small to prove the network in one frame.
+        while {
+            frames += 1;
+            assert!(frames < 64, "the page never finished");
+            let mut meter = WorkMeter::new(
+                crate::gui::overlays::cache::reference_work().with(WorkKind::Membership, 24),
+            );
+            !page.resume(&test.sim, &map, &mut meter)
+        } {
+            waited |= page.waiting.is_some();
+            assert!(
+                !page.water.awaiting_refresh,
+                "a pending proof is not a stale verdict"
+            );
+        }
+        assert!(waited, "the proof was never pending");
+        assert_eq!(page.water.count, 1);
+        assert_eq!(page.water.first, Some(house));
     }
 
     #[test]

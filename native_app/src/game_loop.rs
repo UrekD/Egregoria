@@ -182,12 +182,28 @@ type SaveResult = Result<(CityProgress, simulation::SavePhase), String>;
 
 const DEFERRED_INPUT_LIMIT: usize = 8;
 
+enum HandStep {
+    Dropped,
+    Pending,
+    Click(
+        geom::Ray3,
+        crate::inputmap::SurfaceHits,
+        gui::selectable::HandTarget,
+    ),
+}
+
 struct WorldInputSample {
     generation: u64,
     input: WorldInput,
     pointer: engine::PointerFrame,
     ray: Option<geom::Ray3>,
     hand_pick: Option<gui::selectable::HandPick>,
+    /// The click's winner, kept until the button is released.
+    hand_result: Option<(
+        geom::Ray3,
+        crate::inputmap::SurfaceHits,
+        gui::selectable::HandTarget,
+    )>,
     overlay: gui::overlays::OverlayMode,
     press_events: Vec<egui::Event>,
     tool: Tool,
@@ -216,6 +232,54 @@ impl DragView {
 impl WorldInputSample {
     fn is_hand_click(&self) -> bool {
         self.tool == Tool::Hand && self.input.just_pressed(InputAction::Select)
+    }
+
+    /// Page a pending hand click from its press. The winner waits for the
+    /// release, and a map edit elsewhere never discards it: the target is
+    /// validated against the live map when the click is dispatched.
+    fn advance_hand_click(
+        &mut self,
+        sim: &Simulation,
+        picker: &gui::selectable::VehiclePicker,
+        released: bool,
+    ) -> HandStep {
+        let Some(pick) = self.hand_pick.as_mut() else {
+            return HandStep::Dropped;
+        };
+        if !pick.matches(sim) {
+            return HandStep::Dropped;
+        }
+        if self.hand_result.is_none() {
+            let mut meter = gui::overlays::cache::reference_frame_meter();
+            if let std::task::Poll::Ready(result) = pick.resume(picker, &mut meter) {
+                self.hand_result = Some(result);
+            }
+        }
+        match self.hand_result.take() {
+            Some((ray, surfaces, target)) if released => HandStep::Click(ray, surfaces, target),
+            result => {
+                self.hand_result = result;
+                HandStep::Pending
+            }
+        }
+    }
+
+    /// This frame as the UI systems see it while a click is still pending:
+    /// no press edge and no pick, so only the click's own dispatch selects.
+    fn ongoing(&self) -> Self {
+        Self {
+            generation: self.generation,
+            input: self.input.without_press(),
+            pointer: self.pointer.clone(),
+            ray: self.ray,
+            hand_pick: None,
+            hand_result: None,
+            overlay: self.overlay,
+            press_events: Vec::new(),
+            tool: self.tool,
+            company: self.company,
+            drag_view: self.drag_view,
+        }
     }
 
     fn same_tool(&self, current: &Self) -> bool {
@@ -1187,6 +1251,7 @@ impl State {
             pointer,
             ray,
             hand_pick,
+            hand_result: None,
             overlay,
             press_events,
             tool,
@@ -1230,7 +1295,8 @@ impl State {
     }
 
     fn apply_world_input(&mut self, sim: &Simulation, sample: WorldInputSample) {
-        let released = if sample.is_hand_click() {
+        let click = sample.is_hand_click();
+        let released = if click {
             sample.hand_release(&sample.pointer)
         } else {
             self.pending_hand.as_mut().is_some_and(|pending| {
@@ -1242,42 +1308,40 @@ impl State {
                 pending.hand_release(&pending.pointer)
             })
         };
-        if sample.is_hand_click() {
-            self.pending_hand = Some(sample);
-        } else if self.pending_hand.is_none() {
+        if !click && self.pending_hand.is_none() {
             self.dispatch_world_input(sim, sample);
             return;
         }
-
-        let mut sample = self.pending_hand.take().unwrap();
-        let Some(pick) = sample.hand_pick.as_mut() else {
-            return;
-        };
-        if !pick.matches(sim) {
-            return;
-        }
-        if !released {
+        // The pick pages from the press on, and the UI keeps running while the
+        // button is held: the selection aura, shortcuts and hover stay live.
+        let ongoing = if click {
+            let ongoing = sample.ongoing();
             self.pending_hand = Some(sample);
-            return;
-        }
-        let mut meter = gui::overlays::cache::reference_frame_meter();
-        let result = pick.resume(
+            ongoing
+        } else {
+            sample
+        };
+        let mut pending = self.pending_hand.take().unwrap();
+        let step = pending.advance_hand_click(
+            sim,
             &self.uiw.read::<gui::selectable::VehiclePicker>(),
-            &mut meter,
+            released,
         );
-        match result {
-            std::task::Poll::Pending => self.pending_hand = Some(sample),
-            std::task::Poll::Ready((ray, surfaces, target)) => {
-                dispatch_hand_click(
-                    sim,
-                    &self.uiw,
-                    sample.input,
-                    sample.pointer,
-                    ray,
-                    surfaces,
-                    target,
-                );
+        match step {
+            HandStep::Click(ray, surfaces, target) => dispatch_hand_click(
+                sim,
+                &self.uiw,
+                pending.input,
+                pending.pointer,
+                ray,
+                surfaces,
+                target,
+            ),
+            HandStep::Pending => {
+                self.pending_hand = Some(pending);
+                self.dispatch_world_input(sim, ongoing);
             }
+            HandStep::Dropped => self.dispatch_world_input(sim, ongoing),
         }
     }
 
@@ -3047,6 +3111,104 @@ mod p4_fix_esc_tests {
     }
 
     #[test]
+    fn p12_f1_hand_click_pages_while_held_and_survives_unrelated_building_changes() {
+        use crate::gui::selectable::{HandTarget, VehiclePicker};
+        use crate::rendering::world_snapshot::ViewStamp;
+        use geom::{vec2, vec3, Ray3, Vec2, OBB};
+        use prototypes::BuildingGen;
+        use simulation::map::{BuildingKind, Map};
+
+        let mut uiw = playing_ui();
+        *uiw.write::<Tool>() = Tool::Hand;
+        let sim = Simulation::new_authored_flat(2, 41).unwrap();
+        let build = |center: Vec2| {
+            sim.write::<Map>()
+                .build_special_building(
+                    &OBB::new(center, Vec2::X, 20.0, 20.0),
+                    BuildingKind::House,
+                    BuildingGen::House,
+                    None,
+                    None,
+                )
+                .unwrap()
+        };
+        let house = build(vec2(300.0, 300.0));
+        let top = sim.map().buildings()[house].height + 40.0;
+        let ray = Ray3::new(vec3(300.0, 300.0, top), vec3(0.0, 0.0, -1.0));
+        let stamp = ViewStamp {
+            generation: 1,
+            view_seq: 1,
+            completed_step: 0,
+            sample_time: Instant::now(),
+            map_epoch: 1,
+        };
+        let camera = Camera::new(ray.from, 800.0, 600.0);
+        uiw.insert(camera);
+        uiw.insert(OrbitCamera::from_camera(camera));
+        let mut picker = uiw.write::<VehiclePicker>();
+        picker.record_displayed(stamp, camera, Arc::new(sim.map().render_snapshot()));
+        let pick = picker.hand_pick(ray, stamp.generation).unwrap();
+        drop(picker);
+
+        let mut input = InputMap::default();
+        input.just_act.insert(InputAction::Select);
+        input.act.insert(InputAction::Select);
+        let mut sample = WorldInputSample {
+            generation: 1,
+            input: input.world_input(),
+            pointer: Default::default(),
+            ray: Some(ray),
+            hand_pick: Some(pick),
+            hand_result: None,
+            overlay: gui::overlays::OverlayMode::Off,
+            press_events: Vec::new(),
+            tool: Tool::Hand,
+            company: None,
+            drag_view: None,
+        };
+        // The UI systems see the held button, not a second press.
+        let ongoing = sample.ongoing();
+        assert!(sample.is_hand_click() && !ongoing.is_hand_click());
+        assert!(ongoing.input.select_held() && ongoing.hand_pick.is_none());
+
+        let step = |sample: &mut WorldInputSample, released| {
+            let picker = uiw.read::<VehiclePicker>();
+            sample.advance_hand_click(&sim, &picker, released)
+        };
+        // The pick pages from the press, and holding never dispatches it.
+        for _ in 0..64 {
+            assert!(matches!(step(&mut sample, false), HandStep::Pending));
+            if sample.hand_result.is_some() {
+                break;
+            }
+        }
+        assert!(
+            sample.hand_result.is_some(),
+            "the pick never resolved while held"
+        );
+        assert_eq!(uiw.read::<gui::InspectedBuilding>().e, None);
+
+        // Growth elsewhere in the city does not drop the click.
+        build(vec2(1500.0, 1500.0));
+        assert!(sample.hand_pick.as_mut().unwrap().matches(&sim));
+        assert!(matches!(step(&mut sample, false), HandStep::Pending));
+        let HandStep::Click(ray, surfaces, target) = step(&mut sample, true) else {
+            panic!("the release did not commit the click");
+        };
+        assert!(matches!(target, HandTarget::Building(id) if id == house));
+        dispatch_hand_click(
+            &sim,
+            &uiw,
+            sample.input,
+            Default::default(),
+            ray,
+            surfaces,
+            target,
+        );
+        assert_eq!(uiw.read::<gui::InspectedBuilding>().e, Some(house));
+    }
+
+    #[test]
     fn client_max_missed_lease_preserves_confirm_button_release() {
         use yakui::event::Event;
         use yakui::input::MouseButton;
@@ -3103,6 +3265,7 @@ mod p4_fix_esc_tests {
             pointer: Default::default(),
             ray: None,
             hand_pick: None,
+            hand_result: None,
             overlay: gui::overlays::OverlayMode::Off,
             press_events: Vec::new(),
             tool: Tool::SpecialBuilding,
@@ -3127,6 +3290,7 @@ mod p4_fix_esc_tests {
             pointer: Default::default(),
             ray: None,
             hand_pick: None,
+            hand_result: None,
             overlay: gui::overlays::OverlayMode::Off,
             press_events: Vec::new(),
             tool: Tool::Bulldozer,

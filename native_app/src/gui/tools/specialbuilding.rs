@@ -47,7 +47,6 @@ pub struct SpecialBuildingResource {
 #[derive(Clone, Copy, PartialEq)]
 struct UtilityPreviewKey {
     world: simulation::info_views::WorldToken,
-    geometry: u64,
     company: GoodsCompanyID,
     at: Vec2,
 }
@@ -236,7 +235,6 @@ fn specialbuilding_input(sim: &Simulation, uiworld: &UiWorld, is_local: impl FnO
     if let Some((company, _)) = utility {
         let key = UtilityPreviewKey {
             world: sim.info_world_token(),
-            geometry: map.subscribers.geometry_revision(),
             company,
             at: mpos.xy(),
         };
@@ -250,9 +248,9 @@ fn specialbuilding_input(sim: &Simulation, uiworld: &UiWorld, is_local: impl FnO
             commit = false;
         }
         if let Some((button, pressed)) = state.utility_press {
-            if (pressed.world, pressed.geometry, pressed.company)
-                != (key.world, key.geometry, key.company)
-            {
+            // Building edits elsewhere never cancel a press: placement is
+            // validated against the live map when the button is released.
+            if (pressed.world, pressed.company) != (key.world, key.company) {
                 state.utility_press = None;
             } else if pointer.released_buttons.contains(&button) {
                 state.utility_press = None;
@@ -273,19 +271,30 @@ fn specialbuilding_input(sim: &Simulation, uiworld: &UiWorld, is_local: impl FnO
                     &mut crate::gui::overlays::cache::reference_frame_meter(),
                 )
             });
-            let (obb, height, status) = match result {
+            preview.ghost = None;
+            let (obb, height, status, red) = match result {
                 Some(std::task::Poll::Ready(Some((obb, road)))) => {
-                    preview.ghost = Some((obb, road));
-                    (
+                    let height = map.environment().height(obb.center()).unwrap_or(mpos.z);
+                    let rejected = make(&SpecialBuildArgs {
                         obb,
-                        map.environment().height(obb.center()).unwrap_or(mpos.z),
-                        "Siting checked on placement",
-                    )
+                        connected_road: Some(road),
+                    })
+                    .iter()
+                    .find_map(|cmd| cmd.validate_and_price(sim).err());
+                    if let Some(rejection) = rejected {
+                        let message = placement_message(PlacementError::CommandRejected(rejection));
+                        (obb, height, message, true)
+                    } else {
+                        preview.ghost = Some((obb, road));
+                        (obb, height, "Siting checked on placement".into(), false)
+                    }
                 }
-                Some(std::task::Poll::Pending) => (hover_obb, mpos.z, "Finding a road…"),
-                _ => (hover_obb, mpos.z, "No road nearby"),
+                Some(std::task::Poll::Pending) => {
+                    (hover_obb, mpos.z, "Finding a road…".into(), false)
+                }
+                _ => (hover_obb, mpos.z, "No road nearby".into(), true),
             };
-            draw(obb, height, false);
+            draw(obb, height, red);
             *uiworld.write::<ErrorTooltip>() = ErrorTooltip::new(status);
             return;
         }
@@ -314,35 +323,7 @@ fn specialbuilding_input(sim: &Simulation, uiworld: &UiWorld, is_local: impl FnO
                 snap.using_fallback,
             ),
             Err(failure) => {
-                let message = match failure.error {
-                    PlacementError::NoRoad => Cow::Borrowed("No road nearby"),
-                    PlacementError::NoSidewalk => Cow::Borrowed("Sidewalk required"),
-                    PlacementError::InsufficientFrontage {
-                        required_m,
-                        available_m,
-                    } => Cow::Owned(format!(
-                        "Needs {required_m:.1} m of road frontage, this road has {available_m:.1} m — use a longer road"
-                    )),
-                    PlacementError::IntersectionOverlap | PlacementError::Occupied => {
-                        Cow::Borrowed("Intersecting with something")
-                    }
-                    PlacementError::InvalidTerrain => Cow::Borrowed("Invalid terrain"),
-                    PlacementError::CommandRejected(Rejection::InvalidBuilding) => {
-                        Cow::Borrowed("Building entrance needs road access")
-                    }
-                    PlacementError::CommandRejected(Rejection::WaterServiceSite(reason)) => {
-                        Cow::Owned(reason.to_string())
-                    }
-                    PlacementError::CommandRejected(Rejection::InsufficientFunds) => {
-                        Cow::Borrowed("Not enough money to build here")
-                    }
-                    PlacementError::CommandRejected(reason @ Rejection::LandDenied(_)) => {
-                        crate::gui::notifications::command_message("MapBuildSpecialBuilding", reason)
-                    }
-                    PlacementError::CommandRejected(_) => {
-                        Cow::Borrowed("Cannot place this building here")
-                    }
-                };
+                let message = placement_message(failure.error);
                 *uiworld.write::<ErrorTooltip>() = ErrorTooltip::new(message);
                 return if let Some(pose) = failure.attempted {
                     draw(pose.obb, pose.height.unwrap_or(mpos.z), true);
@@ -403,6 +384,38 @@ fn specialbuilding_input(sim: &Simulation, uiworld: &UiWorld, is_local: impl FnO
     } else if let Some(last) = cmds.last() {
         uiworld.write::<PotentialCommands>().set(last.clone());
     }
+}
+
+fn placement_message(error: PlacementError) -> Cow<'static, str> {
+    match error {
+            PlacementError::NoRoad => Cow::Borrowed("No road nearby"),
+            PlacementError::NoSidewalk => Cow::Borrowed("Sidewalk required"),
+            PlacementError::InsufficientFrontage {
+                required_m,
+                available_m,
+            } => Cow::Owned(format!(
+                "Needs {required_m:.1} m of road frontage, this road has {available_m:.1} m — use a longer road"
+            )),
+            PlacementError::IntersectionOverlap | PlacementError::Occupied => {
+                Cow::Borrowed("Intersecting with something")
+            }
+            PlacementError::InvalidTerrain => Cow::Borrowed("Invalid terrain"),
+            PlacementError::CommandRejected(Rejection::InvalidBuilding) => {
+                Cow::Borrowed("Building entrance needs road access")
+            }
+            PlacementError::CommandRejected(Rejection::WaterServiceSite(reason)) => {
+                Cow::Owned(reason.to_string())
+            }
+            PlacementError::CommandRejected(Rejection::InsufficientFunds) => {
+                Cow::Borrowed("Not enough money to build here")
+            }
+            PlacementError::CommandRejected(reason @ Rejection::LandDenied(_)) => {
+                crate::gui::notifications::command_message("MapBuildSpecialBuilding", reason)
+            }
+            PlacementError::CommandRejected(_) => {
+                Cow::Borrowed("Cannot place this building here")
+            }
+        }
 }
 
 /// The most recent batch reports rejections by command index, including
@@ -479,6 +492,88 @@ mod tests {
         assert!(uiw.read::<PlacementPreview>().pending.is_none());
         assert!(uiw.read::<SpecialBuildingResource>().last_obb.is_none());
         assert_eq!(uiw.read::<PlacementPreview>().company, Some(company));
+    }
+
+    #[test]
+    fn p12_f1_utility_press_commits_on_release_despite_unrelated_building_edits() {
+        use crate::inputmap::UnitInput;
+        use engine::MouseButton;
+        use scenarios::builders::place_company;
+
+        let mut fixture = ScenarioCtx::new(SimulationOptions {
+            terrain_size: 4,
+            save_replay: false,
+            ..SimulationOptions::LEGACY
+        });
+        grid_city(&mut fixture, vec2(700.0, 700.0), 2, 2, 160.0);
+        crate::init::init();
+        let mut uiw = UiWorld::with_defaults();
+        let camera = Camera::new(vec3(770.0, 700.0, 0.0), 1024.0, 768.0);
+        uiw.insert(camera);
+        uiw.insert(OrbitCamera::from_camera(camera));
+        let company = GoodsCompanyID::new("water-pump");
+        let prototype = company.prototype();
+        let kind = BuildingKind::GoodsCompany(company);
+        *uiw.write::<Tool>() = Tool::SpecialBuilding;
+        uiw.write::<SpecialBuildingResource>().opt = Some(SpecialBuildKind {
+            company: Some(company),
+            make: Box::new(move |args: &SpecialBuildArgs| {
+                vec![WorldCommand::MapBuildSpecialBuilding {
+                    kind,
+                    pos: args.obb,
+                    gen: prototype.bgen,
+                    zone: None,
+                    connected_road: args.connected_road,
+                }]
+            }),
+            size: prototype.size,
+            asset: prototype.asset.clone(),
+            road_snap: true,
+        });
+        uiw.write::<InputMap>().unprojected = Some(vec3(770.0, 688.0, 0.0));
+        let tooltip = |uiw: &UiWorld| uiw.read::<ErrorTooltip>().msg.clone();
+        for _ in 0..64 {
+            specialbuilding(&fixture.sim, &uiw);
+            if tooltip(&uiw).as_deref() != Some("Finding a road…") {
+                break;
+            }
+        }
+
+        uiw.write::<InputMap>()
+            .set_select_press_for_test(Some(UnitInput::Mouse(MouseButton::Left)));
+        specialbuilding(&fixture.sim, &uiw);
+        uiw.write::<InputMap>().set_select_press_for_test(None);
+        assert!(uiw
+            .read::<SpecialBuildingResource>()
+            .utility_press
+            .is_some());
+        // The city grows elsewhere while the button is held.
+        place_company(&mut fixture, "bakery", vec2(780.0, 860.0)).unwrap();
+        specialbuilding(&fixture.sim, &uiw);
+        assert!(
+            uiw.read::<SpecialBuildingResource>()
+                .utility_press
+                .is_some(),
+            "an unrelated building edit cancelled the press"
+        );
+        engine::PointerFrame {
+            released_buttons: [MouseButton::Left].into_iter().collect(),
+            ..Default::default()
+        }
+        .publish();
+        specialbuilding(&fixture.sim, &uiw);
+        assert!(uiw
+            .read::<SpecialBuildingResource>()
+            .utility_press
+            .is_none());
+        // The release placed the pump, or live validation said why not. It never
+        // fell back to the unchecked preview text.
+        let placed = !uiw.commands().as_ref().is_empty();
+        assert!(
+            placed || tooltip(&uiw).as_deref() != Some("Siting checked on placement"),
+            "the release was dropped"
+        );
+        engine::PointerFrame::default().publish();
     }
 
     #[test]

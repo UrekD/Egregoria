@@ -65,8 +65,13 @@ pub struct ElectricityCache {
 }
 
 impl ElectricityCache {
-    pub(crate) fn generation(&self) -> u64 {
+    pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    #[cfg(test)]
+    pub(crate) fn topology_changed_for_test(&mut self) {
+        self.topology_changed();
     }
 
     pub(super) fn topology_changed(&mut self) {
@@ -597,5 +602,98 @@ mod tests {
         let e = &mut m.electricity;
         assert_eq!(e.networks.len(), 1);
         assert_eq!(e.networks[&e.net_id(b).unwrap()].buildings.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod utility_proof_tests {
+    use crate::info_views::{Work, WorkKind, WorkMeter};
+    use crate::map::{
+        ElectricityCache, Map, NetworkObjectID, RoadID, UtilityProof, UtilityProofStatus,
+    };
+    use crate::map_dynamic::UtilityFlow;
+    use slotmapd::KeyData;
+
+    fn frame_meter() -> WorkMeter {
+        WorkMeter::new(Work::uniform(0).with(WorkKind::Membership, 8192))
+    }
+
+    /// One component of `count` synthetic roads, published as a sample that
+    /// predates the current graph (as after a load or a topology edit).
+    fn stale_sample(count: u64) -> (Map, UtilityFlow, crate::map::ElectricityNetworkID) {
+        let mut cache = ElectricityCache::default();
+        let object = |i| NetworkObjectID::Road(RoadID::from(KeyData::from_ffi(i)));
+        for i in 1..=count {
+            cache.add_object(object(i));
+        }
+        for i in 2..=count {
+            cache.add_edge(object(i - 1), object(i));
+        }
+        let mut map = Map::empty();
+        map.electricity = cache;
+        let id = map.electricity.net_id(object(1)).unwrap();
+        let mut flow = UtilityFlow::default();
+        flow.sampled_members = map
+            .electricity
+            .networks()
+            .map(|network| (network.id, network.objects.clone()))
+            .collect();
+        (map, flow, id)
+    }
+
+    fn frames_to_resolve(
+        map: &Map,
+        flow: &UtilityFlow,
+        id: crate::map::ElectricityNetworkID,
+    ) -> (UtilityProofStatus, usize) {
+        let mut proof = UtilityProof::default();
+        for frame in 1..=64 {
+            match map.prove_utility_sample(flow, id, &mut proof, &mut frame_meter()) {
+                UtilityProofStatus::Pending => {}
+                done => return (done, frame),
+            }
+        }
+        panic!("the proof never resolved");
+    }
+
+    #[test]
+    fn p12_f1_utility_proof_resumes_across_frames_for_a_5000_object_network() {
+        let (map, flow, id) = stale_sample(5000);
+        assert_eq!(map.electricity.networks().count(), 1);
+        let (status, frames) = frames_to_resolve(&map, &flow, id);
+        assert_eq!(status, UtilityProofStatus::Match);
+        assert!(frames >= 3, "5000 objects cannot fit one 8192 grant");
+    }
+
+    #[test]
+    fn p12_f1_utility_proof_reports_a_changed_member_as_a_mismatch_not_pending() {
+        let (map, mut flow, id) = stale_sample(5000);
+        let members = flow.sampled_members.get_mut(&id).unwrap();
+        let last = *members.iter().next_back().unwrap();
+        members.remove(&last);
+        members.insert(NetworkObjectID::Road(RoadID::from(KeyData::from_ffi(9999))));
+        assert_eq!(
+            frames_to_resolve(&map, &flow, id).0,
+            UtilityProofStatus::Mismatch
+        );
+    }
+
+    #[test]
+    fn p12_f1_utility_proof_restarts_when_the_graph_changes_mid_proof() {
+        let (mut map, flow, id) = stale_sample(5000);
+        let mut proof = UtilityProof::default();
+        assert_eq!(
+            map.prove_utility_sample(&flow, id, &mut proof, &mut frame_meter()),
+            UtilityProofStatus::Pending
+        );
+        map.electricity.topology_changed_for_test();
+        // The restarted proof still resumes from the start, not from the old cursor.
+        let mut frames = 0;
+        while map.prove_utility_sample(&flow, id, &mut proof, &mut frame_meter())
+            == UtilityProofStatus::Pending
+        {
+            frames += 1;
+        }
+        assert!(frames >= 2);
     }
 }

@@ -29,6 +29,9 @@ pub struct UtilityFlow {
     pub(crate) sampled_members: BTreeMap<ElectricityNetworkID, BTreeSet<NetworkObjectID>>,
     #[serde(skip)]
     pub(crate) sampled_water_revision: u64,
+    /// Counts publications so a reader can drop readouts proven against older rows.
+    #[serde(skip)]
+    publication: u64,
     #[serde(skip)]
     pub(super) display_readouts: Mutex<super::electricity::DisplayUtilityReadouts>,
 }
@@ -166,6 +169,15 @@ pub fn city_field_tick(sim: &Simulation) -> u64 {
 impl UtilityFlow {
     pub fn water_pending(&self, map: &Map) -> bool {
         self.sampled_water_revision != map.environment().water_revision()
+    }
+
+    pub fn publication(&self) -> u64 {
+        self.publication
+    }
+
+    /// The member sets were sampled from the map's current graph, so they match.
+    pub(crate) fn sampled_topology_is_current(&self, map: &Map) -> bool {
+        self.sampled_generation == Some(map.electricity.generation())
     }
 
     pub(crate) const UPDATE_OFFSET: u64 = 1;
@@ -471,6 +483,7 @@ pub fn utility_flow_update(sim: &mut Simulation) {
     let residences = sim.read::<Residences>();
     let mut flow = sim.write::<UtilityFlow>();
     flow.sampled_water_revision = map.environment().water_revision();
+    flow.publication += 1;
     let generation = map.electricity.generation();
     let topology_changed = flow.sampled_generation != Some(generation);
     if topology_changed {

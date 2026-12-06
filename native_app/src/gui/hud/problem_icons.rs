@@ -146,6 +146,7 @@ struct CandidatePage {
     cursor: Option<SpatialPickCursor>,
     seen: BTreeSet<BuildingID>,
     building: Option<BuildingID>,
+    pipes: crate::gui::overlays::cache::UtilitySamples,
     markers: BTreeMap<(u8, OrderedFloat<f32>, BuildingID, u8), ProblemMarker>,
     completed: Vec<ProblemMarker>,
 }
@@ -157,6 +158,7 @@ impl CandidatePage {
             key,
             seen: BTreeSet::new(),
             building: None,
+            pipes: Default::default(),
             markers: BTreeMap::new(),
             completed: Vec::new(),
         }
@@ -182,6 +184,22 @@ pub(super) fn capture(
     generation: u64,
     map_epoch: u64,
 ) -> Vec<ProblemMarker> {
+    capture_with(
+        sim,
+        camera,
+        generation,
+        map_epoch,
+        &mut crate::gui::overlays::cache::reference_frame_meter(),
+    )
+}
+
+fn capture_with(
+    sim: &Simulation,
+    camera: &Camera,
+    generation: u64,
+    map_epoch: u64,
+    meter: &mut simulation::info_views::WorkMeter,
+) -> Vec<ProblemMarker> {
     use crate::gui::overlays::cache::HUD_PAGE_PENDING;
     HUD_PAGE_PENDING.set(false);
     let map = sim.map();
@@ -206,18 +224,16 @@ pub(super) fn capture(
         } else {
             cache.insert(CandidatePage::new(key))
         };
-        let mut meter = crate::gui::overlays::cache::reference_frame_meter();
         let fires = sim.read::<ServiceIncidents>();
         let power = sim.read::<ElectricityFlow>();
         let infos = sim.read::<BuildingInfos>();
         let homes = sim.read::<Residences>();
-        let mut pipes = BTreeMap::new();
         if page.cursor.is_none() {
             page.cursor = SpatialPickCursor::new(page.key.bounds);
         }
         while let Some(cursor) = &mut page.cursor {
             if page.building.is_none() {
-                match cursor.next(map.spatial_map(), ProjectFilter::BUILDING, &mut meter) {
+                match cursor.next(map.spatial_map(), ProjectFilter::BUILDING, meter) {
                     Poll::Pending => break,
                     Poll::Ready(None) => {
                         page.completed = std::mem::take(&mut page.markers).into_values().collect();
@@ -241,23 +257,21 @@ pub(super) fn capture(
             if !(depth.is_finite() && depth > 0.0 && point.is_finite() && screen.contains(point)) {
                 continue;
             }
-            let mut push = |kind| {
-                page.keep(ProblemMarker {
-                    pos,
-                    depth,
-                    building: id,
-                    kind,
-                })
+            let marker = |kind| ProblemMarker {
+                pos,
+                depth,
+                building: id,
+                kind,
             };
             if fires.incident(id).is_some() {
-                push(BadgeKind::Fire);
+                page.keep(marker(BadgeKind::Fire));
             }
             let network = map
                 .electricity
                 .net_id(id)
                 .filter(|_| !building.is_orphaned());
             if network.is_some_and(|net| power.blackout(net)) {
-                push(BadgeKind::Blackout);
+                page.keep(marker(BadgeKind::Blackout));
             }
             let load = effective_load(
                 building,
@@ -268,18 +282,22 @@ pub(super) fn capture(
                 continue;
             }
             let Some(network) = network else {
-                push(BadgeKind::Disconnected);
+                page.keep(marker(BadgeKind::Disconnected));
                 continue;
             };
-            let totals = pipes.entry(network).or_insert_with(|| {
-                crate::gui::overlays::cache::utility_sample(sim, &map, network, &mut meter)
-                    .and_then(|sample| sample.utility_totals)
-            });
+            let totals = match page.pipes.sample(sim, &map, network, meter) {
+                Poll::Ready(sample) => sample.and_then(|sample| sample.utility_totals),
+                // Resume on this building once the proof has its next grant.
+                Poll::Pending => {
+                    page.building = Some(id);
+                    break;
+                }
+            };
             if let Some(totals) = totals {
                 if !totals.has_water() {
-                    push(BadgeKind::NoWater);
+                    page.keep(marker(BadgeKind::NoWater));
                 } else if !totals.has_sewage() {
-                    push(BadgeKind::NoSewage);
+                    page.keep(marker(BadgeKind::NoSewage));
                 }
             }
         }
@@ -681,6 +699,68 @@ mod tests {
                 "{kind:?} clickable={clickable} swallowed a right click"
             );
         }
+    }
+
+    #[test]
+    fn p12_f1_hud_badges_resume_a_pending_utility_proof() {
+        use crate::gui::overlays::cache::{fixtures::view_ui, reference_work, HUD_PAGE_PENDING};
+        use crate::gui::overlays::OverlayMode;
+        use geom::{Vec2, OBB};
+        use prototypes::{GameTime, GoodsCompanyID, Tick};
+        use scenarios::{
+            builders::{fill_houses, grid_city},
+            ScenarioCtx,
+        };
+        use simulation::economy::balance::DEMAND_INTERVAL_TICKS;
+        use simulation::info_views::WorkMeter;
+        use simulation::map::{BuildingKind, Map};
+        use simulation::map_dynamic::{electricity_flow_system, utility_flow_update};
+        use simulation::SimulationOptions;
+
+        let mut test = ScenarioCtx::new(SimulationOptions {
+            terrain_size: 1,
+            save_replay: false,
+            ..SimulationOptions::LEGACY
+        });
+        grid_city(&mut test, vec2(150.0, 150.0), 2, 2, 160.0);
+        let house = fill_houses(&mut test, 1)[0];
+        test.run_ticks(1);
+        *test.sim.write::<GameTime>() = GameTime::new(Tick(DEMAND_INTERVAL_TICKS + 1));
+        let (world, resources) = test.sim.unrestricted_world_res().unwrap();
+        electricity_flow_system(world, resources);
+        utility_flow_update(&mut test.sim);
+        // A solar panel on no road changes the graph, so the sample needs proving.
+        let panel = GoodsCompanyID::new("solar-panel");
+        test.sim
+            .write::<Map>()
+            .build_special_building(
+                &OBB::new(vec2(60.0, 60.0), Vec2::X, 20.0, 20.0),
+                BuildingKind::GoodsCompany(panel),
+                panel.prototype().bgen,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let ui = view_ui(vec2(310.0, 310.0), 300.0, OverlayMode::Off);
+        let camera = ui.camera().camera;
+        let (mut waited, mut markers) = (false, Vec::new());
+        for frame in 0..64 {
+            // A grant too small to prove the network in one frame.
+            let mut meter = WorkMeter::new(reference_work().with(WorkKind::Membership, 24));
+            markers = capture_with(&test.sim, &camera, 1, 1, &mut meter);
+            waited |= CANDIDATES
+                .with_borrow(|page| page.as_ref().is_some_and(|page| page.building.is_some()));
+            if !HUD_PAGE_PENDING.get() {
+                assert!(frame > 0);
+                break;
+            }
+        }
+        assert!(!HUD_PAGE_PENDING.get(), "the page never completed");
+        assert!(waited, "the proof was never pending");
+        assert!(markers
+            .iter()
+            .any(|marker| marker.kind == BadgeKind::NoWater && marker.building == house));
     }
 
     #[test]

@@ -1,7 +1,11 @@
+use std::task::Poll;
+
+use geom::Intersect;
 use simulation::info_views::{
     history, Completeness, ObservedInterval, ReadPage, UnavailableReason, ViewStamp, Work,
     WorkKind, WorkMeter, WorldToken,
 };
+use simulation::map::UpdateType;
 
 use super::OverlayMode;
 
@@ -68,18 +72,20 @@ impl ViewFence {
 /// P0 reference credits. Candidate, byte, expansion and retirement caps
 /// are provisional until the paired adapter sweep.
 pub fn reference_frame_meter() -> WorkMeter {
-    WorkMeter::new(
-        Work::uniform(0)
-            .with(WorkKind::RawCell, 64)
-            .with(WorkKind::Membership, 8192)
-            .with(WorkKind::Projection, 8192)
-            .with(WorkKind::Expansion, 1024)
-            .with(WorkKind::Payload, 8)
-            .with(WorkKind::CopiedByte, 512 * 512 * 4)
-            .with(WorkKind::Vertex, 32_000)
-            .with(WorkKind::Upload, 1)
-            .with(WorkKind::Retire, 64),
-    )
+    WorkMeter::new(reference_work())
+}
+
+pub(crate) fn reference_work() -> Work {
+    Work::uniform(0)
+        .with(WorkKind::RawCell, 64)
+        .with(WorkKind::Membership, 8192)
+        .with(WorkKind::Projection, 8192)
+        .with(WorkKind::Expansion, 1024)
+        .with(WorkKind::Payload, 8)
+        .with(WorkKind::CopiedByte, 512 * 512 * 4)
+        .with(WorkKind::Vertex, 32_000)
+        .with(WorkKind::Upload, 1)
+        .with(WorkKind::Retire, 64)
 }
 
 pub(super) fn stub_page(ticket: ViewTicket, fence: &ViewFence) -> ReadPage<()> {
@@ -113,16 +119,131 @@ pub(super) fn utility_display(
     }
 }
 
-pub(crate) fn utility_sample(
-    sim: &simulation::Simulation,
-    map: &simulation::map::Map,
-    network: simulation::map::ElectricityNetworkID,
-    meter: &mut WorkMeter,
-) -> Option<simulation::map_dynamic::UtilityNetworkReadout> {
-    use simulation::map_dynamic::{utility_network_readout, ElectricityFlow, UtilityFlow};
-    let flow = sim.read::<UtilityFlow>();
-    map.utility_sample_matches(&flow, network, meter)
-        .then(|| utility_network_readout(map, &sim.read::<ElectricityFlow>(), &flow, Some(network)))
+/// Utility readouts proven against the published rows, one network at a time.
+/// A proof that ran out of grant stays `Proving`; only a finished proof is kept.
+#[derive(Default)]
+pub(crate) struct UtilitySamples {
+    key: Option<(u64, u64, u64)>,
+    entries: common::FastMap<simulation::map::ElectricityNetworkID, SampleEntry>,
+}
+
+enum SampleEntry {
+    Proving(simulation::map::UtilityProof),
+    Done(Option<simulation::map_dynamic::UtilityNetworkReadout>),
+}
+
+impl UtilitySamples {
+    /// `Pending` is not an answer: ask again next frame under a fresh grant.
+    /// `Ready(None)` proves the published rows are stale for this network.
+    pub fn sample(
+        &mut self,
+        sim: &simulation::Simulation,
+        map: &simulation::map::Map,
+        network: simulation::map::ElectricityNetworkID,
+        meter: &mut WorkMeter,
+    ) -> Poll<Option<simulation::map_dynamic::UtilityNetworkReadout>> {
+        use simulation::map::UtilityProofStatus;
+        use simulation::map_dynamic::{utility_network_readout, ElectricityFlow, UtilityFlow};
+        let flow = sim.read::<UtilityFlow>();
+        let key = (
+            flow.publication(),
+            map.electricity.generation(),
+            map.environment().water_revision(),
+        );
+        if self.key != Some(key) {
+            self.key = Some(key);
+            self.entries.clear();
+        }
+        let entry = self
+            .entries
+            .entry(network)
+            .or_insert_with(|| SampleEntry::Proving(Default::default()));
+        let SampleEntry::Proving(proof) = entry else {
+            let SampleEntry::Done(readout) = entry else {
+                unreachable!()
+            };
+            return Poll::Ready(readout.clone());
+        };
+        let readout = match map.prove_utility_sample(&flow, network, proof, meter) {
+            UtilityProofStatus::Pending => return Poll::Pending,
+            UtilityProofStatus::Match => Some(utility_network_readout(
+                map,
+                &sim.read::<ElectricityFlow>(),
+                &flow,
+                Some(network),
+            )),
+            UtilityProofStatus::Mismatch => None,
+        };
+        *entry = SampleEntry::Done(readout.clone());
+        Poll::Ready(readout)
+    }
+}
+
+/// Map edits drained by one reader. Pages and picks are invalidated by the
+/// dirty buckets inside their own bounds, never by a world-wide revision.
+pub(crate) struct DirtyWatch {
+    identity: u64,
+    changes: simulation::map::MapSubscriber,
+}
+
+pub(crate) enum Dirty {
+    Clean,
+    All,
+    Chunks(std::collections::BTreeMap<simulation::map::SubscriberChunkID, UpdateType>),
+}
+
+/// Edits that move what a page reads from the map's geometry.
+pub(crate) const GEOMETRY_EDITS: UpdateType = UpdateType::Road
+    .union(UpdateType::Building)
+    .union(UpdateType::Terrain)
+    .union(UpdateType::Water);
+
+/// A building belongs to the bucket of its centre, so a footprint may reach this far over.
+const DIRTY_REACH: f32 = 128.0;
+
+impl DirtyWatch {
+    pub fn new(map: &simulation::map::Map) -> Self {
+        Self {
+            identity: map.identity(),
+            changes: map.subscribe(GEOMETRY_EDITS),
+        }
+    }
+
+    pub fn drain(&mut self, map: &simulation::map::Map) -> Dirty {
+        if self.identity != map.identity() {
+            *self = Self::new(map);
+            return Dirty::All;
+        }
+        let (cleared, chunks) = self.changes.take_typed_changes(usize::MAX);
+        if cleared {
+            Dirty::All
+        } else if chunks.is_empty() {
+            Dirty::Clean
+        } else {
+            Dirty::Chunks(chunks)
+        }
+    }
+}
+
+impl Dirty {
+    /// Any edit of these kinds anywhere in the world.
+    pub fn any(&self, kinds: UpdateType) -> bool {
+        match self {
+            Self::Clean => false,
+            Self::All => true,
+            Self::Chunks(chunks) => chunks.values().any(|changed| changed.intersects(kinds)),
+        }
+    }
+
+    pub fn touches(&self, bounds: geom::AABB, kinds: UpdateType) -> bool {
+        match self {
+            Self::Clean => false,
+            Self::All => true,
+            Self::Chunks(chunks) => chunks.iter().any(|(chunk, changed)| {
+                changed.intersects(kinds) && chunk.bbox().expand(DIRTY_REACH).intersects(&bounds)
+            }),
+        }
+    }
 }
 
 /// A complete readout carries the stamp from the page that produced it.
@@ -657,5 +778,193 @@ mod guard_tests {
         assert_eq!(sim.map().roads().len(), 1);
         assert_eq!(sim.hashes(), ordinary.hashes());
         assert_eq!(sim.hashes(), replayed.hashes());
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod fixtures {
+    use geom::{vec2, vec3, Camera, Radians, Vec2};
+    use scenarios::builders::{grid_city, place_company};
+    use scenarios::ScenarioCtx;
+
+    use super::OverlayMode;
+    use crate::rendering::OrbitCamera;
+    use crate::uiworld::UiWorld;
+
+    /// A UI whose camera looks down on `center` from `dist` metres.
+    pub(crate) fn view_ui(center: Vec2, dist: f32, mode: OverlayMode) -> UiWorld {
+        let mut camera = Camera::new(vec3(center.x, center.y, 0.0), 1600.0, 900.0);
+        camera.yaw = Radians(0.0);
+        camera.pitch = Radians(1.3);
+        camera.dist = dist;
+        camera.update();
+        let mut ui = UiWorld::with_defaults();
+        ui.insert(OrbitCamera::from_camera(camera));
+        *ui.write::<OverlayMode>() = mode;
+        ui
+    }
+
+    /// A small street grid far from the viewed area, and a way to build on it.
+    pub(crate) struct FarGrowth {
+        placed: usize,
+    }
+
+    impl FarGrowth {
+        pub(crate) fn new(ctx: &mut ScenarioCtx) -> Self {
+            grid_city(ctx, vec2(1500.0, 1500.0), 3, 3, 200.0);
+            Self { placed: 0 }
+        }
+
+        /// One more building on the far grid. Returns whether it was built.
+        pub(crate) fn grow(&mut self, ctx: &mut ScenarioCtx) -> bool {
+            let near = vec2(
+                1500.0 + 36.0 * (self.placed % 10) as f32,
+                1500.0 + 200.0 * ((self.placed / 10) % 3) as f32,
+            );
+            let built = place_company(ctx, "bakery", near).is_some();
+            self.placed += usize::from(built);
+            built
+        }
+    }
+}
+
+#[cfg(test)]
+mod f1_tests {
+    use std::collections::BTreeMap;
+
+    use geom::{vec2, AABB};
+    use prototypes::{GameTime, Tick};
+    use scenarios::builders::{grid_city, place_company};
+    use scenarios::ScenarioCtx;
+    use simulation::economy::balance::DEMAND_INTERVAL_TICKS;
+    use simulation::info_views::Work;
+    use simulation::map::SubscriberChunkID;
+    use simulation::map_dynamic::utility_flow_update;
+    use simulation::SimulationOptions;
+
+    use super::*;
+
+    #[test]
+    fn p12_f1_dirty_only_touches_bounds_with_a_matching_edit() {
+        let around =
+            |x: f32| AABB::new_ll_ur(vec2(x - 100.0, x - 100.0), vec2(x + 100.0, x + 100.0));
+        let chunks = BTreeMap::from([(
+            SubscriberChunkID::new(vec2(5000.0, 5000.0)),
+            UpdateType::Building,
+        )]);
+        let dirty = Dirty::Chunks(chunks);
+        assert!(dirty.touches(around(5000.0), GEOMETRY_EDITS));
+        assert!(!dirty.touches(around(1500.0), GEOMETRY_EDITS));
+        assert!(!dirty.touches(around(5000.0), UpdateType::Land));
+        assert!(dirty.any(UpdateType::Building) && !dirty.any(UpdateType::Road));
+        assert!(Dirty::All.touches(around(1500.0), UpdateType::Land));
+        assert!(
+            !Dirty::Clean.touches(around(1500.0), GEOMETRY_EDITS)
+                && !Dirty::Clean.any(UpdateType::all())
+        );
+    }
+
+    #[test]
+    fn p12_f1_dirty_watch_sees_a_building_only_near_it() {
+        let mut ctx = ScenarioCtx::new(SimulationOptions {
+            terrain_size: 4,
+            ..SimulationOptions::LEGACY
+        });
+        grid_city(&mut ctx, vec2(600.0, 600.0), 2, 2, 200.0);
+        let mut watch = DirtyWatch::new(&ctx.sim.map());
+        assert!(matches!(watch.drain(&ctx.sim.map()), Dirty::Clean));
+        let id = place_company(&mut ctx, "bakery", vec2(650.0, 600.0)).unwrap();
+        let center = ctx.sim.map().buildings()[id].obb.center();
+        let dirty = watch.drain(&ctx.sim.map());
+        let around = |at: geom::Vec2| AABB::new_ll_ur(at - vec2(64.0, 64.0), at + vec2(64.0, 64.0));
+        assert!(dirty.touches(around(center), GEOMETRY_EDITS));
+        assert!(!dirty.touches(around(vec2(3500.0, 3500.0)), GEOMETRY_EDITS));
+        assert!(matches!(watch.drain(&ctx.sim.map()), Dirty::Clean));
+    }
+
+    #[test]
+    fn p12_f1_utility_samples_prove_a_4000_object_network_across_frames() {
+        let mut ctx = ScenarioCtx::new(SimulationOptions {
+            terrain_size: 4,
+            ..SimulationOptions::LEGACY
+        });
+        let road = grid_city(&mut ctx, vec2(40.0, 40.0), 45, 45, 43.0).roads[0];
+        let network = ctx.sim.map().electricity.net_id(road).unwrap();
+        let objects = ctx
+            .sim
+            .map()
+            .electricity
+            .networks()
+            .find(|n| n.id == network)
+            .unwrap()
+            .objects
+            .len();
+        assert!(objects > 2048, "{objects} objects fit one 8192 grant");
+        *ctx.sim.write::<GameTime>() = GameTime::new(Tick(DEMAND_INTERVAL_TICKS + 1));
+        utility_flow_update(&mut ctx.sim);
+        // A lone building on no road changes the graph generation, not this network.
+        ctx.sim
+            .write::<simulation::map::Map>()
+            .build_special_building(
+                &geom::OBB::new(vec2(2000.0, 60.0), geom::Vec2::X, 20.0, 20.0),
+                simulation::map::BuildingKind::House,
+                prototypes::BuildingGen::House,
+                None,
+                None,
+            )
+            .unwrap();
+        let map = ctx.sim.map();
+
+        let mut starved = UtilitySamples::default();
+        assert!(starved
+            .sample(
+                &ctx.sim,
+                &map,
+                network,
+                &mut WorkMeter::new(Work::uniform(0))
+            )
+            .is_pending());
+        let mut frames = 0;
+        let readout = loop {
+            frames += 1;
+            assert!(frames < 64, "the proof never finished");
+            if let Poll::Ready(readout) =
+                starved.sample(&ctx.sim, &map, network, &mut reference_frame_meter())
+            {
+                break readout;
+            }
+        };
+        assert!(readout.is_some());
+        assert!(frames >= 2, "{objects} objects cannot prove in one frame");
+        // Done is kept: asking again costs nothing.
+        assert!(starved
+            .sample(
+                &ctx.sim,
+                &map,
+                network,
+                &mut WorkMeter::new(Work::uniform(0))
+            )
+            .is_ready());
+        drop(map);
+
+        // Cutting a street changes the network, so the published rows are
+        // stale: proven so, not pending.
+        ctx.sim
+            .apply_commands([&simulation::world_command::WorldCommand::MapRemoveRoad(
+                road,
+            )]);
+        let map = ctx.sim.map();
+        let mut after = UtilitySamples::default();
+        let mut frames = 0;
+        let stale = loop {
+            frames += 1;
+            assert!(frames < 64, "a stale network stayed pending");
+            if let Poll::Ready(readout) =
+                after.sample(&ctx.sim, &map, network, &mut reference_frame_meter())
+            {
+                break readout;
+            }
+        };
+        assert!(stale.is_none());
     }
 }

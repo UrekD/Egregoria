@@ -130,6 +130,14 @@ impl WorldInput {
         self.just_act.contains(&action)
     }
 
+    /// The same frame without the select press edge: held state only.
+    pub(crate) fn without_press(&self) -> Self {
+        let mut held = self.clone();
+        held.just_act.remove(&InputAction::Select);
+        held.select_press = None;
+        held
+    }
+
     pub(crate) fn select_held(&self) -> bool {
         self.act.contains(&InputAction::Select)
     }
@@ -697,6 +705,11 @@ impl InputMap {
 
     pub(crate) fn select_press(&self) -> Option<UnitInput> {
         self.select_press.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_select_press_for_test(&mut self, press: Option<UnitInput>) {
+        self.select_press = press;
     }
 
     pub(crate) fn select_input_allowed(&self, input: &UnitInput) -> bool {

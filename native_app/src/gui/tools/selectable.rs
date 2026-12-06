@@ -358,33 +358,40 @@ impl VehiclePicker {
         camera.unproj_ray(screen)
     }
 
-    pub(crate) fn pick_displayed(&self, ray: Ray3, generation: u64) -> Option<VehicleHit> {
-        let ray = normalize_pick_ray(ray)?;
-        let (stamp, _, map) = self.presented.as_ref()?;
+    /// `Pending` keeps the pick for the next frame; the caller keeps its last hit meanwhile.
+    pub(crate) fn pick_displayed(&self, ray: Ray3, generation: u64) -> Poll<Option<VehicleHit>> {
+        let Some(ray) = normalize_pick_ray(ray) else {
+            return Poll::Ready(None);
+        };
+        let Some((stamp, _, map)) = self.presented.as_ref() else {
+            return Poll::Ready(None);
+        };
         if stamp.generation != generation {
             self.hover_pick.replace(None);
-            return None;
+            return Poll::Ready(None);
         }
         let mut pending = self.hover_pick.borrow_mut();
         if pending.as_ref().is_none_or(|pick| {
             pick.ray.from != ray.from || pick.ray.dir != ray.dir || !Arc::ptr_eq(&pick.map, map)
         }) {
-            let mut pick = self.hand_pick(ray, generation)?;
+            let Some(mut pick) = self.hand_pick(ray, generation) else {
+                return Poll::Ready(None);
+            };
             pick.vehicle_only = true;
             *pending = Some(pick);
         }
-        let result = pending.as_mut()?.resume(
+        let result = pending.as_mut().unwrap().resume(
             self,
             &mut super::super::overlays::cache::reference_frame_meter(),
         );
         match result {
-            Poll::Pending => None,
+            Poll::Pending => Poll::Pending,
             Poll::Ready((_, _, target)) => {
                 *pending = None;
-                match target {
+                Poll::Ready(match target {
                     HandTarget::Vehicle(hit) => Some(hit),
                     _ => None,
-                }
+                })
             }
         }
     }
@@ -1263,9 +1270,19 @@ impl RoadProbe {
         limit: f32,
         meter: &mut WorkMeter,
     ) -> Poll<Option<f32>> {
-        let points = road.interfaced_points();
+        self.resume_polyline(road.interfaced_points(), road.width, ray, limit, meter)
+    }
+
+    fn resume_polyline(
+        &mut self,
+        points: &geom::PolyLine3,
+        width: f32,
+        ray: Ray3,
+        limit: f32,
+        meter: &mut WorkMeter,
+    ) -> Poll<Option<f32>> {
         let count = points.len();
-        let half_width = road.width * 0.5;
+        let half_width = width * 0.5;
         let edge = |point: Vec3, normal: Vec2| [point + normal.z0(), point - normal.z0()];
         if self.point == 0 {
             if !meter.spend(WorkKind::Projection, 1) {
@@ -1337,8 +1354,15 @@ fn quad_depth(ray: Ray3, limit: f32, triangles: [[Vec3; 3]; 2]) -> Option<f32> {
 
 fn normalize_pick_ray(ray: Ray3) -> Option<Ray3> {
     let length = ray.dir.mag();
-    (ray.from.is_finite() && length.is_finite() && length > 0.0)
-        .then(|| Ray3::new(ray.from, ray.dir / length))
+    if !(ray.from.is_finite() && length.is_finite() && length > 0.0) {
+        return None;
+    }
+    // A unit direction stays put: normalizing a second time would move it by
+    // an ulp and make a stored pick differ from the ray that asked for it.
+    if (length - 1.0).abs() <= 4.0 * f32::EPSILON {
+        return Some(ray);
+    }
+    Some(Ray3::new(ray.from, ray.dir / length))
 }
 
 #[derive(Clone, Copy)]
@@ -1759,13 +1783,22 @@ pub(crate) fn pick_road(map: &Map, ray: Ray3, terrain: Option<Vec3>) -> Option<R
 
 #[cfg(test)]
 fn road_hit(road: &Road, ray: Ray3, limit: f32, mesh: &mut Tesselator<'_>) -> Option<f32> {
-    let points = road.interfaced_points();
+    polyline_hit(road.interfaced_points(), road.width, ray, limit, mesh)
+}
+
+fn polyline_hit(
+    points: &geom::PolyLine3,
+    width: f32,
+    ray: Ray3,
+    limit: f32,
+    mesh: &mut Tesselator<'_>,
+) -> Option<f32> {
     let first = points.first_dir()?.xy();
     let last = points.last_dir()?.xy();
     // Use the renderer's tessellator so the triangles follow the deck's mitered joins and grade.
     mesh.vertices.clear();
     mesh.indices.clear();
-    mesh.draw_polyline_with_dir(points.as_slice(), first, last, road.width);
+    mesh.draw_polyline_with_dir(points.as_slice(), first, last, width);
 
     mesh.indices
         .chunks_exact(3)
@@ -2035,7 +2068,13 @@ pub(crate) mod tests {
         }
         assert!(hover.has_hit());
         sim.world_mut_unchecked().vehicles.remove(car);
-        hover.update_displayed(&picker, &sim, Some(ray), stamp.generation, now);
+        // The old hit stays up while the new pick pages, then is replaced.
+        for _ in 0..256 {
+            hover.update_displayed(&picker, &sim, Some(ray), stamp.generation, now);
+            if !hover.has_hit() {
+                break;
+            }
+        }
         assert!(!hover.has_hit());
         let hit = resume_displayed(&picker, ray, stamp.generation).unwrap();
         assert!(!hit.valid_in(&sim));
@@ -2043,7 +2082,12 @@ pub(crate) mod tests {
 
     /// The displayed pick yields on its frame grant; repeated calls resume it.
     fn resume_displayed(picker: &VehiclePicker, ray: Ray3, generation: u64) -> Option<VehicleHit> {
-        (0..256).find_map(|_| picker.pick_displayed(ray, generation))
+        (0..256)
+            .find_map(|_| match picker.pick_displayed(ray, generation) {
+                Poll::Ready(hit) => Some(hit),
+                Poll::Pending => None,
+            })
+            .flatten()
     }
 
     #[test]
@@ -2443,5 +2487,168 @@ pub(crate) mod tests {
         ui.write::<InputMap>().just_act.clear();
         selectable(&ctx.sim, &ui);
         assert_eq!(ui.read::<InspectedRoad>().0, None);
+    }
+
+    #[test]
+    fn p12_f1_road_probe_matches_the_tessellator_on_degenerate_joins() {
+        use geom::PolyLine3;
+
+        let paths: [&[Vec3]; 5] = [
+            // A plain bend.
+            &[
+                vec3(0.0, 0.0, 0.0),
+                vec3(40.0, 0.0, 0.0),
+                vec3(40.0, 40.0, 0.0),
+            ],
+            // A repeated first point: the renderer emits the first edge twice.
+            &[
+                vec3(0.0, 0.0, 0.0),
+                vec3(0.0, 0.0, 0.0),
+                vec3(30.0, 0.0, 0.0),
+                vec3(60.0, 20.0, 0.0),
+            ],
+            // Collinear points have no join to stitch.
+            &[
+                vec3(0.0, 0.0, 0.0),
+                vec3(20.0, 0.0, 0.0),
+                vec3(40.0, 0.0, 0.0),
+                vec3(60.0, 0.0, 1.0),
+                vec3(80.0, 0.0, 2.0),
+            ],
+            // A repeated middle point.
+            &[
+                vec3(0.0, 0.0, 0.0),
+                vec3(30.0, 0.0, 0.0),
+                vec3(30.0, 0.0, 0.0),
+                vec3(30.0, 30.0, 0.0),
+            ],
+            // A hairpin.
+            &[
+                vec3(0.0, 0.0, 0.0),
+                vec3(50.0, 0.0, 0.0),
+                vec3(0.0, 4.0, 0.0),
+            ],
+        ];
+        let mut agreed = 0;
+        for path in paths {
+            let points = PolyLine3::new(path.to_vec());
+            for width in [6.0, 14.0] {
+                for i in 0..400 {
+                    let at = vec3(
+                        -10.0 + 100.0 * ((i * 7 % 20) as f32 / 20.0),
+                        -20.0 + 60.0 * ((i * 13 % 20) as f32 / 20.0),
+                        0.0,
+                    );
+                    let ray = Ray3::new(
+                        at + vec3(0.0, 0.0, 50.0),
+                        vec3(
+                            ((i % 5) as f32 - 2.0) * 0.1,
+                            ((i % 3) as f32 - 1.0) * 0.1,
+                            -1.0,
+                        )
+                        .normalize(),
+                    );
+                    let (mut vertices, mut indices) = (Vec::new(), Vec::new());
+                    let mut mesh = Tesselator::new(&mut vertices, &mut indices, None, 1.0);
+                    let oracle = polyline_hit(&points, width, ray, 1000.0, &mut mesh);
+                    let mut probe = RoadProbe::default();
+                    let Poll::Ready(depth) = probe.resume_polyline(
+                        &points,
+                        width,
+                        ray,
+                        1000.0,
+                        &mut WorkMeter::new(simulation::info_views::Work::uniform(1 << 16)),
+                    ) else {
+                        panic!("a paged road probe never finished");
+                    };
+                    match (oracle, depth) {
+                        (None, None) => {}
+                        (Some(a), Some(b)) => {
+                            assert!((a - b).abs() < 1e-3, "{path:?} width {width}: {a} vs {b}");
+                            agreed += 1;
+                        }
+                        (a, b) => panic!("{path:?} width {width}: tessellator {a:?}, probe {b:?}"),
+                    }
+                }
+            }
+        }
+        assert!(agreed > 200, "the rays rarely hit the roads");
+    }
+
+    #[test]
+    fn p12_f1_a_normalized_pick_ray_is_stable_under_renormalization() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
+        };
+        let (mut moved, mut total) = (0, 0);
+        for _ in 0..20_000 {
+            let ray = Ray3::new(
+                vec3(
+                    next() * 4000.0,
+                    next() * 4000.0,
+                    40.0 + next().abs() * 800.0,
+                ),
+                vec3(next(), next(), -0.05 - next().abs()) * (0.1 + 3.0 * next().abs()),
+            );
+            let once = normalize_pick_ray(ray).unwrap();
+            let twice = normalize_pick_ray(once).unwrap();
+            total += 1;
+            moved += usize::from(once.dir != twice.dir || once.from != twice.from);
+        }
+        assert_eq!(
+            moved, 0,
+            "{moved} of {total} rays moved on the second normalization"
+        );
+    }
+
+    #[test]
+    fn p12_f1_a_static_hover_ray_finishes_across_frames() {
+        let ctx = ScenarioCtx::new(SimulationOptions {
+            terrain_size: 16,
+            save_replay: false,
+            ..SimulationOptions::LEGACY
+        });
+        // A ray whose direction an extra normalization would move by an ulp.
+        let unit = |ray: Ray3| Ray3::new(ray.from, ray.dir / ray.dir.mag());
+        let ray = (0..4000)
+            .map(|i| {
+                Ray3::new(
+                    vec3(100.0, 100.0, 30.0),
+                    vec3(1.0, 0.8 + i as f32 * 1e-4, -1e-4),
+                )
+            })
+            .find(|&ray| unit(unit(ray)).dir != unit(ray).dir)
+            .expect("some direction is not stable under renormalization");
+        let mut picker = VehiclePicker::default();
+        let stamp = ViewStamp {
+            generation: 1,
+            view_seq: 1,
+            completed_step: 0,
+            sample_time: std::time::Instant::now(),
+            map_epoch: 1,
+        };
+        let mut camera = Camera::new(ray.from, 800.0, 600.0);
+        camera.update();
+        picker.record_displayed(stamp, camera, Arc::new(ctx.sim.map().render_snapshot()));
+        let mut pending = 0;
+        for _ in 0..256 {
+            match picker.pick_displayed(ray, stamp.generation) {
+                Poll::Pending => {
+                    pending += 1;
+                    assert!(picker.hover_pending());
+                }
+                Poll::Ready(hit) => {
+                    assert!(hit.is_none());
+                    assert!(pending >= 1, "the ray never needed a second frame");
+                    assert!(!picker.hover_pending());
+                    return;
+                }
+            }
+        }
+        panic!("a static ray restarted its hover pick every frame");
     }
 }
