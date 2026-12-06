@@ -413,6 +413,29 @@ mod tests {
         }
     }
 
+    /// Edit the life that `spawn_human` registered. Reopened slots require a
+    /// valid demography, so the fixtures that reopen run it active.
+    fn set_life(sim: &Simulation, human: crate::HumanID, edu: EduLevel, flags: u8) {
+        {
+            let mut demography = sim.write::<Demography>();
+            let life = demography.lives.get_mut(&human).unwrap();
+            (life.edu, life.flags) = (edu, flags);
+            if flags & RETIRED != 0 {
+                // A retired resident is past retirement age with its event consumed.
+                life.born_life_day = -65 * i64::from(crate::souls::demography::LIFE_YEAR_DAYS);
+                let event = life.retire_event.take();
+                demography.due.retain(|&key, _| Some(key) != event);
+            }
+        }
+        if flags & RETIRED != 0 {
+            crate::economy::labor::withdraw_application(&sim.resources, human);
+        }
+    }
+
+    fn activate_demography(sim: &Simulation) {
+        sim.write::<Demography>().start_at(0);
+    }
+
     #[test]
     fn p10_income_rent_idx_monotonic_in_land_value() {
         for density in [Density::Low, Density::Medium, Density::High] {
@@ -568,12 +591,18 @@ mod tests {
         let (mut ctx, house) = city();
         sample_demand(&mut ctx.g, 0);
         assert_eq!(ctx.g.read::<DemandP10>().affordability, 0.0);
+        activate_demography(&ctx.g);
+        // An active demography admits immigrants into spare slots. Keep the
+        // home full so the resident stays the only agent.
+        ctx.g
+            .write::<Residences>()
+            .by_building
+            .get_mut(&house)
+            .unwrap()
+            .capacity = 1;
         migrate_filled_jobs(&ctx.g);
         let human = spawn_human(&mut ctx.g, house).unwrap();
-        ctx.g
-            .write::<Demography>()
-            .lives
-            .insert(human, life(EduLevel::Secondary, 0));
+        set_life(&ctx.g, human, EduLevel::Secondary, 0);
         set_elapsed(
             &ctx.g,
             TICKS_PER_HOUR + EnvGrid::UPDATE_OFFSET - INITIAL_TICK,
@@ -597,9 +626,7 @@ mod tests {
                 assert!(demand.affordability < 0.0);
                 demand.affordability
             };
-            sim.write::<Demography>()
-                .lives
-                .insert(human, life(EduLevel::None, RETIRED));
+            set_life(sim, human, EduLevel::None, RETIRED);
             let current = sim.read::<IncomeSnapshot>();
             assert_eq!(current.published_hour, Some(1));
             assert_eq!(current.by_building[&house].income_idx, 0);
@@ -644,6 +671,7 @@ mod tests {
     #[test]
     fn p10_income_wage_weight_zero_leaves_budget_unchanged() {
         let (mut ctx, workplace, company) = accounting_site(false);
+        activate_demography(&ctx.g);
         let home = ctx.build_house_near(vec2(385.0, 130.0));
         let human = spawn_human(&mut ctx.g, home).unwrap();
         ctx.g.world_mut_unchecked().humans[human].work =
@@ -652,10 +680,7 @@ mod tests {
             .workers
             .0
             .push(human);
-        ctx.g
-            .write::<Demography>()
-            .lives
-            .insert(human, life(EduLevel::Secondary, 0));
+        set_life(&ctx.g, human, EduLevel::Secondary, 0);
         let mut staged = reopen(&ctx.g);
         migrate_filled_jobs(&staged);
 
@@ -804,12 +829,10 @@ mod tests {
     #[test]
     fn p10_income_contradictory_home_burden_refused_on_reopen() {
         let (mut ctx, house) = city();
+        activate_demography(&ctx.g);
         migrate_filled_jobs(&ctx.g);
         let resident = spawn_human(&mut ctx.g, house).unwrap();
-        ctx.g
-            .write::<Demography>()
-            .lives
-            .insert(resident, life(EduLevel::None, RETIRED));
+        set_life(&ctx.g, resident, EduLevel::None, RETIRED);
         sample_hour(&mut ctx.g, 1);
         let burden = reopen(&ctx.g).read::<IncomeSnapshot>().by_building[&house]
             .burden
