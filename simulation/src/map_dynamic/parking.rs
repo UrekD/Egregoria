@@ -658,27 +658,8 @@ impl ParkingManagement {
         lanes: &mut usize,
         skip: impl Fn(ParkingSpotID) -> bool,
     ) -> Option<ParkingSpotID> {
-        let key = [
-            near.x.to_bits(),
-            near.y.to_bits(),
-            near.z.to_bits(),
-            radius.to_bits(),
-        ];
-        let cached = self.radius_searches.searches.get(&key).filter(|_| {
-            self.radius_searches.revision
-                == (
-                    map.identity(),
-                    map.directed_route_revision(),
-                    map.parking.revision(),
-                )
-        });
-        if let Some(search) = cached {
-            return search
-                .curbs
-                .iter()
-                .map(|&(spot, _)| spot)
-                .find(|&spot| self.is_curb_open(spot) && !skip(spot));
-        }
+        // Never answered from `radius_searches`: it is not saved, so a hit would charge less work
+        // than the same lookup after a load.
         self.reserve_near_inner(near, map, Some(radius), usize::MAX, |s| !skip(s), None, Some(lanes))
             .ok()
             .map(|spot| spot.id())

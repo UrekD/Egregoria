@@ -4792,6 +4792,39 @@ mod tests {
         }
     }
 
+    /// The lookup charges the same lanes and finds the same bay with a warm radius cache as
+    /// after a load, where the cache is gone.
+    #[test]
+    fn mse_a_lookup_is_the_same_before_and_after_a_save() {
+        let (mut ctx, _, _, destination) = mse_driveway_owner();
+        let map = ctx.g.map();
+        let mut parking = ctx.g.write::<ParkingManagement>();
+        let mut taken = vec![];
+        while let Ok(spot) = parking.reserve_near_radius(destination, &map, NEAR_PARKING_RADIUS) {
+            taken.push(spot);
+        }
+        assert!(!taken.is_empty());
+        // Warm: the search above stored its curbs. Free one bay for the lookup to find.
+        parking.free(taken.pop().unwrap());
+        let mut resumed: ParkingManagement =
+            Bincode::decode(&Bincode::encode(&*parking).unwrap()).unwrap();
+        let mut look = |parking: &mut ParkingManagement| {
+            let mut lanes = RESCUE_NEAR_LANES;
+            let spot = parking.peek_near_radius(
+                destination,
+                &map,
+                NEAR_PARKING_RADIUS,
+                &mut lanes,
+                |_| false,
+            );
+            (spot, lanes)
+        };
+        let uninterrupted = look(&mut parking);
+        assert!(uninterrupted.0.is_some());
+        assert_eq!(uninterrupted, look(&mut resumed));
+        std::mem::forget(taken);
+    }
+
     #[test]
     fn mse_a_rescue_shares_the_per_tick_property_work() {
         let (mut ctx, human, _, destination) = mse_driveway_owner();
