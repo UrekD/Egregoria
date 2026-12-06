@@ -152,6 +152,23 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: CHANGELOG.md
+          sparse-checkout-cone-mode: false
+
+      # The release body is the tag's CHANGELOG section ("## vX.Y.Z" up to the next "## ").
+      - name: Extract release notes
+        shell: bash
+        run: |
+          awk -v h="## $GITHUB_REF_NAME" '$0 == h { f = 1; next } /^## / { if (f) exit } f' \
+            CHANGELOG.md | sed '/./,$!d' > release-notes.md
+          if [[ ! -s release-notes.md ]]; then
+            printf 'CHANGELOG.md has no "## %s" section\n' "$GITHUB_REF_NAME" >&2
+            exit 1
+          fi
+
       - uses: actions/download-artifact@v4
         with:
           pattern: egregoria-*
@@ -197,6 +214,7 @@ jobs:
           verify_release_tag
           gh release create "$draft_tag" \
             --draft --repo "$GITHUB_REPOSITORY" --title "Release $GITHUB_REF_NAME" \
+            --notes-file release-notes.md \
             artifacts/linux.zip artifacts/windows.zip artifacts/cities.zip \
             artifacts/linux-headless.zip artifacts/windows-headless.zip
           verify_release_tag
