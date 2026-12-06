@@ -312,6 +312,7 @@ fn run_layout(ctx: &mut ScenarioCtx, longer: bool) -> Result<(), String> {
     let mut max_wait = 0;
     if !longer {
         check_walk_ins_and_full_clinic(ctx, &town)?;
+        check_severe_burst(ctx, &town)?;
     }
     for (index, &person) in town.patients.iter().enumerate() {
         let shift = index * 3 / CASES_PER_LAYOUT;
@@ -575,6 +576,51 @@ fn check_walk_ins_and_full_clinic(ctx: &ScenarioCtx, town: &Town) -> Result<(), 
         return Err("closing the full clinic did not discharge its patients".into());
     }
     save_shot(&closed.sim, "health-closed")
+}
+
+/// Several severe calls at once with one bay: each is served in turn. The
+/// fixture clinics have no walkway, so the walk-in fallback stalls and a
+/// queued case must stay eligible for the ambulance instead of going home.
+fn check_severe_burst(ctx: &ScenarioCtx, town: &Town) -> Result<(), String> {
+    const CALLS: usize = 3;
+    let mut branch = ScenarioCtx::from_sim(reopen(&ctx.sim)?);
+    branch.retain_systems(health_system);
+    set_shift(&mut branch.sim, 0);
+    let calls = &town.patients[..CALLS];
+    for &person in calls {
+        register(&branch.sim, person, Severity::Severe)?;
+    }
+    let created = elapsed_ticks(&branch.sim);
+    let mut treated_at: Vec<Option<u64>> = vec![None; CALLS];
+    while treated_at.iter().any(Option::is_none) {
+        let waited = elapsed_ticks(&branch.sim) - created;
+        if waited > 8 * RESPONSE_TARGET {
+            return Err(format!("severe burst not fully treated: {treated_at:?}"));
+        }
+        for (slot, &person) in treated_at.iter_mut().zip(calls) {
+            let status = branch
+                .sim
+                .read::<Conditions>()
+                .case(person)
+                .map(|case| case.status);
+            if slot.is_none() && matches!(status, Some(CaseStatus::InCare { .. })) {
+                *slot = Some(waited);
+            }
+        }
+        if branch.sim.read::<Conditions>().ledger().recovered_home != 0 {
+            return Err("a severe burst call went home untreated".into());
+        }
+        branch.run_ticks(1);
+    }
+    let mut waits: Vec<_> = treated_at.into_iter().flatten().collect();
+    waits.sort_unstable();
+    let p95 = waits[(waits.len() * 95).div_ceil(100) - 1];
+    eprintln!(
+        "health burst: {CALLS} severe calls, 1 bay, time to treatment {:?} min, p95 {:.2} min, 0 untreated",
+        waits.iter().map(|&wait| wait as f64 / TICKS_PER_MINUTE as f64).collect::<Vec<_>>(),
+        p95 as f64 / TICKS_PER_MINUTE as f64
+    );
+    Ok(())
 }
 
 #[derive(Debug)]

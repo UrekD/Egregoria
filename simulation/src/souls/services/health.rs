@@ -1171,6 +1171,19 @@ fn step_waiting(
         let Some(clinic) = next
             .or_else(|| retry_vacant_clinic(sim, cases, person, origin, case.clinic_after, None))
         else {
+            // Every clinic in reach failed on foot. A severe case keeps its
+            // claim on the fleet instead of going home untreated.
+            if case.severity == Severity::Severe
+                && cases.progress.stalled_clinics.contains_key(&person)
+                && !sim.read::<HealthFleet>().depots.is_empty()
+            {
+                case.stage_since = now;
+                case.clinic_after = None;
+                case.wake = Some(deadline(now, AMBULANCE_RETRY));
+                cases.progress.stalled_clinics.remove(&person);
+                cases.write_case(person, case);
+                return false;
+            }
             recover(person, case, cases, now, false);
             return false;
         };
@@ -3971,6 +3984,89 @@ mod tests {
             )),
             "dispatch search should finish under contention near {home:?}"
         );
+    }
+
+    /// Three severe calls at once with one bay: every case must reach care,
+    /// none may end in untreated home recovery.
+    fn burst_city(extra: usize) -> (TestCtx, BuildingID, Vec<HumanID>) {
+        let (mut city, _, clinic, patient, _) = ambulance_city();
+        let mut patients = vec![patient];
+        for index in 0..extra {
+            let home = city.build_house_near(vec2(150. - 25. * index as f32, 90.));
+            let other = spawn_human(&mut city.g, home).unwrap();
+            assert!(Conditions::register_case(
+                &city.g,
+                other,
+                Severity::Severe,
+                CaseOrigin::Illness { site: home },
+            ));
+            patients.push(other);
+        }
+        (city, clinic, patients)
+    }
+
+    #[test]
+    fn p9b_hwake_unreachable_clinic_keeps_severe_burst_eligible_for_ambulance() {
+        let (mut city, _, patients) = burst_city(2);
+        let mut schedule = ambulance_schedule();
+        let mut treated = vec![None; patients.len()];
+        for tick in 0..6 * 60 * TICKS_PER_MINUTE {
+            city.g.tick(&mut schedule, &[]);
+            let cases = city.g.read::<Conditions>();
+            for (slot, person) in treated.iter_mut().zip(&patients) {
+                let Some(case) = cases.case(*person) else {
+                    continue;
+                };
+                assert!(
+                    slot.is_some()
+                        || case.treated
+                        || !matches!(case.status, CaseStatus::Recovering { .. }),
+                    "{person:?} went home untreated at minute {}",
+                    tick / TICKS_PER_MINUTE
+                );
+                if slot.is_none() && matches!(case.status, CaseStatus::InCare { .. }) {
+                    *slot = Some(tick);
+                }
+            }
+            if treated.iter().all(Option::is_some) {
+                break;
+            }
+        }
+        // One bay and a slow fixture loop: the ambulance carries one patient
+        // per trip, so the last call is still queued when the shift ends.
+        let waiting = patients.iter().zip(&treated).filter(|(person, slot)| {
+            slot.is_none()
+                && city.g.read::<Conditions>().case(**person).unwrap().status == CaseStatus::Waiting
+        });
+        assert_eq!(
+            treated.iter().flatten().count() + waiting.count(),
+            patients.len(),
+            "every severe call is treated or still queued: {treated:?}"
+        );
+        assert!(
+            treated[1].is_some(),
+            "the second call reached care: {treated:?}"
+        );
+    }
+
+    #[test]
+    fn p9b_hwake_reload_mid_queue_continues_identically() {
+        let (mut city, _, _) = burst_city(2);
+        let mut schedule = ambulance_schedule();
+        // Past the first window: the queued calls are between ambulance
+        // windows and walk-in attempts.
+        for _ in 0..50 * TICKS_PER_MINUTE {
+            city.g.tick(&mut schedule, &[]);
+        }
+        let mut resumed = reopen(&city.g);
+        for tick in 0..120 * TICKS_PER_MINUTE {
+            city.g.tick(&mut schedule, &[]);
+            resumed.tick(&mut schedule, &[]);
+            if tick % 250 == 0 {
+                assert_eq!(city.g.hashes(), resumed.hashes());
+            }
+        }
+        assert_eq!(city.g.hashes(), resumed.hashes());
     }
 
     fn worker_home(city: &TestCtx, capacity: u32) -> BuildingID {
