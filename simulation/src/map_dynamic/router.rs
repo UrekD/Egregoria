@@ -2681,8 +2681,12 @@ impl Router {
         let at_destination = source.is_some() && source == building;
         if selected.is_none() && allow_shared && !at_destination && budget.deferred.is_none() {
             // The bounded search found nothing. The curb nearest the destination, as the plain
-            // route would pick it, is tried with a search of its own before the owner walks.
+            // route would pick it, is tried with one more search before the owner walks. It gets
+            // a whole intent's work in this tick: a slice is too small to finish the egress walk
+            // and the drive, and a deferred search would leave the owner walking regardless.
             let mut rescue = PropertyBudget::new(Tick(0), None);
+            rescue.slice = PROPERTY_WORK_PER_INTENT;
+            rescue.work = PROPERTY_WORK_PER_INTENT;
             selected = parking
                 .reserve_near_radius(destination, map, NEAR_PARKING_RADIUS)
                 .or_else(|_| {
