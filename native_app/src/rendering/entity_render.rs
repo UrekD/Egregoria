@@ -1,10 +1,10 @@
 use common::FastMap;
-use engine::meshload::load_scaled_mesh;
 use engine::{FrameContext, GfxContext, InstancedMeshBuilder, SpriteBatchBuilder};
 use geom::{LinearColor, Transform, Vec3, V3};
 use prototypes::{RenderAsset, RollingStockID, RollingStockPrototype};
 use std::time::Instant;
 
+use super::vehicle_mesh::{load_vehicle_mesh, vehicle_model};
 use super::world_snapshot::{ActorKind, SelectionView, WorldView};
 use crate::gui::selectable::DisplayedVehicle;
 
@@ -17,6 +17,7 @@ pub struct InstancedRender {
     // pub wagons_freight: InstancedMeshBuilder<true>,
     pub trucks: InstancedMeshBuilder<true>,
     pub buses: InstancedMeshBuilder<true>,
+    pub fire_trucks: InstancedMeshBuilder<true>,
     pub pedestrians: InstancedMeshBuilder<true>,
 }
 
@@ -43,7 +44,14 @@ impl InstancedRender {
                 rolling_stock.insert(id, InstancedMeshBuilder::new_ref(&mesh));
             });
 
-        let car = gfx.mesh("simple_car.glb".as_ref()).unwrap();
+        let mut vehicle = |kind| {
+            let model = vehicle_model(kind).expect("vehicle model");
+            InstancedMeshBuilder::new(load_vehicle_mesh(gfx, model).unwrap())
+        };
+        let cars = vehicle(ActorKind::Car);
+        let trucks = vehicle(ActorKind::Truck);
+        let buses = vehicle(ActorKind::Bus);
+        let fire_trucks = vehicle(ActorKind::FireTruck);
         InstancedRender {
             path_not_found: SpriteBatchBuilder::new(
                 &gfx.texture("assets/sprites/path_not_found.png", "path_not_found"),
@@ -52,14 +60,13 @@ impl InstancedRender {
 
             rolling_stock,
 
-            cars: InstancedMeshBuilder::new_ref(&car),
+            cars,
             // locomotives: InstancedMeshBuilder::new_ref(&gfx.mesh("train.glb".as_ref()).unwrap()),
             // wagons_freight: InstancedMeshBuilder::new_ref(&gfx.mesh("wagon_freight.glb".as_ref()).unwrap()),
             // wagons_passenger: InstancedMeshBuilder::new_ref(&gfx.mesh("wagon.glb".as_ref()).unwrap()),
-            trucks: InstancedMeshBuilder::new_ref(&gfx.mesh("truck.glb".as_ref()).unwrap()),
-            buses: InstancedMeshBuilder::new(
-                load_scaled_mesh(gfx, "truck.glb".as_ref(), 1.5).unwrap(),
-            ),
+            trucks,
+            buses,
+            fire_trucks,
             pedestrians: InstancedMeshBuilder::new_ref(
                 &gfx.mesh("pedestrian.glb".as_ref()).unwrap(),
             ),
@@ -78,6 +85,7 @@ impl InstancedRender {
         self.cars.instances.clear();
         self.trucks.instances.clear();
         self.buses.instances.clear();
+        self.fire_trucks.instances.clear();
         self.pedestrians.instances.clear();
         self.rolling_stock
             .values_mut()
@@ -118,6 +126,7 @@ impl InstancedRender {
                 ActorKind::Car => &mut self.cars,
                 ActorKind::Truck => &mut self.trucks,
                 ActorKind::Bus => &mut self.buses,
+                ActorKind::FireTruck => &mut self.fire_trucks,
                 ActorKind::Pedestrian => {
                     self.pedestrians.instances.push(instance);
                     continue;
@@ -162,6 +171,9 @@ impl InstancedRender {
             fctx.objs.push(Box::new(x));
         }
         if let Some(x) = self.buses.build(fctx.gfx) {
+            fctx.objs.push(Box::new(x));
+        }
+        if let Some(x) = self.fire_trucks.build(fctx.gfx) {
             fctx.objs.push(Box::new(x));
         }
         if let Some(x) = self.pedestrians.build(fctx.gfx) {

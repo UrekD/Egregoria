@@ -2,9 +2,10 @@ use crate::gui::notifications::command_message;
 use crate::gui::{ErrorTooltip, PendingPlacement, PlacementPreview, PotentialCommands, Tool};
 use crate::inputmap::{InputAction, InputMap};
 use crate::rendering::immediate::{ImmediateDraw, ImmediateSound};
+use crate::rendering::service_mesh::instance_dir;
 use crate::uiworld::UiWorld;
 use engine::AudioKind;
-use geom::{Degrees, Intersect, OBB};
+use geom::{Degrees, Intersect, Vec3, OBB};
 use prototypes::{GoodsCompanyID, RenderAsset, Size2D};
 use simulation::economy::progression::{can_build, BuildCapability};
 use simulation::map::special_placement::{snap_special_building, PlacementError};
@@ -193,7 +194,7 @@ fn specialbuilding_input(sim: &Simulation, uiworld: &UiWorld, is_local: impl FnO
                 draw.mesh(
                     path.to_string_lossy().to_string(),
                     obb.center().z(height),
-                    obb.axis()[0].normalize().z0(),
+                    instance_dir(&obb).unwrap_or(Vec3::X),
                 )
                 .color(col);
             }

@@ -16,6 +16,7 @@ use geom::{InfiniteFrustrum, Intersect3, LinearColor, Radians, Shape, AABB, AABB
 use goryak::{combo_box, tooltip};
 use simulation::souls::events::{fire_incident, FireEventKind, Fires, ServiceIncidents};
 use simulation::souls::service_dispatch::{service_station, FireFleet, FireResponseEventKind};
+use crate::rendering::service_mesh::render_asset;
 use prototypes::{try_prototype, GoodsCompanyID, Power, ServiceID, ServiceKind, TICKS_PER_HOUR};
 use serde::{Deserialize, Deserializer, Serialize};
 use simulation::economy::balance::DEMAND_INTERVAL_TICKS;
@@ -658,13 +659,16 @@ fn collect_utility_markers(sim: &Simulation, map: &Map, mode: OverlayMode, tiles
     }
 }
 
+/// Mesh and zoned buildings stand taller than their lot, so their overlay tiles are padded.
+fn marker_is_padded(company: GoodsCompanyID) -> bool {
+    company.is_growable()
+        || try_prototype(company)
+            .is_none_or(|proto| render_asset(proto).is_mesh() || proto.zone.is_some())
+}
+
 fn marker_footprint(building: &Building) -> OBB {
     match building.kind {
-        BuildingKind::GoodsCompany(company)
-            if company.is_growable()
-                || try_prototype(company)
-                    .is_none_or(|proto| proto.asset.is_mesh() || proto.zone.is_some()) =>
-        {
+        BuildingKind::GoodsCompany(company) if marker_is_padded(company) => {
             building.obb.expand(FOOTPRINT_PADDING)
         }
         _ => building.obb,
@@ -776,6 +780,25 @@ mod tests {
         assert!(!water_bodies::world_cache_is_clear());
         reset_world_cache();
         assert!(world_cache_is_clear());
+    }
+
+    #[test]
+    fn marker_padding_follows_the_rendered_asset() {
+
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        for name in [
+            "fire-station",
+            "police-station",
+            "clinic",
+            "school",
+            "garbage-depot",
+            "park",
+            "water-pump",
+            "sewage-outlet",
+        ] {
+            assert!(marker_is_padded(GoodsCompanyID::new(name)), "{name}");
+        }
     }
 
     #[test]

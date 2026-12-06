@@ -1,7 +1,7 @@
 use crate::gui::zoning::{density_name, zone_cell_color, zone_color, zone_name, ZoningPreview};
 use crate::rendering::immediate::ImmediateDraw;
 use crate::rendering::map_rendering::placeholder_color::placeholder_color;
-use crate::rendering::service_mesh::render_asset;
+use crate::rendering::service_mesh::{instance_dir, render_asset};
 use crate::rendering::MapRenderOptions;
 use crate::service_icon::ServiceIcon;
 use common::{ChunkID_32, FastMap, FastSet};
@@ -1381,7 +1381,9 @@ mod service_badge_tests {
             // Modelled services carry no roof badge; the mesh is the marker.
             ("fire-station", None),
             ("police-station", None),
-            ("clinic", Some(ServiceIcon::Clinic)),
+            ("clinic", None),
+            ("school", None),
+            ("park", None),
             ("coal-power-plant", Some(ServiceIcon::Power)),
             ("solar-panel", Some(ServiceIcon::Power)),
             ("cereal-farm", None),
@@ -1880,7 +1882,9 @@ impl MapBuilders {
                 x.push(c.z(sprite_z + 0.1), dir.z0(), LinearColor::WHITE, scale);
             } else if let Some(x) = self.buildmeshes.get_mut(&building.kind) {
                 let pos = building.obb.center().z(building.height);
-                let dir = building.obb.axis()[0].normalize().z0();
+                let Some(dir) = instance_dir(&building.obb) else {
+                    continue;
+                };
 
                 x.instances.push(MeshInstance {
                     pos,

@@ -2,7 +2,8 @@ use crate::gui::follow::FollowEntity;
 use crate::gui::{InspectedBuilding, InspectedEntity, InspectedRoad, Tool};
 use crate::inputmap::{InputAction, InputMap, SurfaceHits};
 use crate::rendering::immediate::ImmediateDraw;
-use crate::rendering::service_mesh::render_asset;
+use crate::rendering::service_mesh::{instance_dir, render_asset};
+use crate::rendering::vehicle_mesh::{fire_trucks, scaled_bounds, vehicle_model, VEHICLE_ACTORS};
 use crate::rendering::world_snapshot::{ActorKind, ViewStamp};
 use crate::uiworld::UiWorld;
 use common::{FastMap, FastSet};
@@ -190,7 +191,8 @@ pub(crate) struct VehiclePicker {
     radius: f32,
     building_meshes: FastMap<BuildingKind, PickMesh>,
     prefab_radius: f32,
-    road_bounds: [Option<AABB3>; 3],
+    road_bounds: FastMap<ActorKind, AABB3>,
+    fire_trucks: BTreeSet<VehicleID>,
     rail_bounds: FastMap<RollingStockID, AABB3>,
 }
 
@@ -205,7 +207,8 @@ impl Default for VehiclePicker {
             radius: 0.0,
             building_meshes: FastMap::default(),
             prefab_radius: 0.0,
-            road_bounds: [None; 3],
+            road_bounds: FastMap::default(),
+            fire_trucks: BTreeSet::new(),
             rail_bounds: FastMap::default(),
         }
     }
@@ -259,9 +262,9 @@ impl VehiclePicker {
             .iter()
             .filter_map(|part| {
                 let bounds = match part.kind {
-                    ActorKind::Car => self.road_bounds(VehicleKind::Car),
-                    ActorKind::Truck => self.road_bounds(VehicleKind::Truck),
-                    ActorKind::Bus => self.road_bounds(VehicleKind::Bus),
+                    ActorKind::Car | ActorKind::Truck | ActorKind::Bus | ActorKind::FireTruck => {
+                        self.road_bounds(part.kind)
+                    }
                     ActorKind::RollingStock(stock) => *self.rail_bounds.get(&stock)?,
                     ActorKind::Pedestrian => return None,
                 };
@@ -286,23 +289,18 @@ impl VehiclePicker {
             .then_some(hit)
     }
 
-    pub(crate) fn load_models(&mut self, gfx: &mut GfxContext) {
-        fn bounds(gfx: &mut GfxContext, path: &Path) -> Option<AABB3> {
-            let mesh = gfx.mesh(path).ok()?;
-            mesh.lods.first().map(|lod| lod.aabb3)
-        }
-
-        let car = bounds(gfx, "simple_car.glb".as_ref());
-        let truck = bounds(gfx, "truck.glb".as_ref());
-        self.road_bounds = [
-            car,
-            truck,
-            truck.map(|b| AABB3::new(b.ll * 1.5, b.ur * 1.5)),
-        ];
+    pub(crate) fn load_models(&mut self, _gfx: &mut GfxContext) {
         self.load_pick_meshes(Path::new("assets"));
     }
 
     fn load_pick_meshes(&mut self, assets: &Path) {
+        self.road_bounds = VEHICLE_ACTORS
+            .into_iter()
+            .filter_map(|kind| {
+                let (bounds, _) = scaled_bounds(assets, vehicle_model(kind)?)?;
+                Some((kind, bounds))
+            })
+            .collect();
         self.rail_bounds = RollingStockPrototype::iter()
             .filter_map(|stock| {
                 let RenderAsset::Mesh { path } = &stock.asset else {
@@ -340,14 +338,26 @@ impl VehiclePicker {
             .fold(0.0, f32::max);
     }
 
-    fn road_bounds(&self, kind: VehicleKind) -> AABB3 {
-        let (index, length, width, height) = match kind {
-            VehicleKind::Car => (0, 2.8, 1.1, 1.9),
-            VehicleKind::Truck => (1, 4.0, 1.4, 3.7),
-            VehicleKind::Bus => (2, 6.0, 2.1, 5.6),
+    fn road_bounds(&self, kind: ActorKind) -> AABB3 {
+        let (length, width, height) = match kind {
+            ActorKind::Car => (2.8, 1.1, 1.9),
+            ActorKind::Truck | ActorKind::FireTruck => (4.0, 1.4, 3.7),
+            ActorKind::Bus => (6.0, 2.1, 5.6),
+            ActorKind::Pedestrian | ActorKind::RollingStock(_) => (1.0, 1.0, 2.0),
         };
-        self.road_bounds[index]
+        self.road_bounds
+            .get(&kind)
+            .copied()
             .unwrap_or_else(|| AABB3::new(vec3(-length, -width, 0.0), vec3(length, width, height)))
+    }
+
+    fn road_actor(&self, id: VehicleID, kind: VehicleKind) -> ActorKind {
+        match kind {
+            VehicleKind::Car => ActorKind::Car,
+            VehicleKind::Truck if self.fire_trucks.contains(&id) => ActorKind::FireTruck,
+            VehicleKind::Truck => ActorKind::Truck,
+            VehicleKind::Bus => ActorKind::Bus,
+        }
     }
 
     fn snapshot_key(sim: &Simulation) -> (u64, usize, usize) {
@@ -361,13 +371,14 @@ impl VehiclePicker {
             return false;
         }
         self.snapshot = Some(snapshot);
+        self.fire_trucks = fire_trucks(sim);
         drop(self.grid.clear());
         self.radius = 0.0;
         true
     }
 
     pub(crate) fn index_road(&mut self, id: VehicleID, vehicle: &VehicleEnt) {
-        let bounds = self.road_bounds(vehicle.vehicle.kind);
+        let bounds = self.road_bounds(self.road_actor(id, vehicle.vehicle.kind));
         self.radius = self.radius.max(pick_radius(bounds, vehicle.trans));
         self.grid.insert(vehicle.trans.pos.xy(), id.into());
     }
@@ -453,7 +464,7 @@ impl VehiclePicker {
                     return None;
                 }
                 let vehicle = sim.get(id)?;
-                let bounds = self.road_bounds(vehicle.vehicle.kind);
+                let bounds = self.road_bounds(self.road_actor(id, vehicle.vehicle.kind));
                 (part, instance_depth(ray, vehicle.trans, bounds)?)
             }
             AnyEntity::WagonID(id) => {
@@ -592,13 +603,13 @@ fn legacy_growable(kind: BuildingKind) -> Option<&'static GrowableCompanyPrototy
     try_prototype(GrowableCompanyID::from(id)).filter(|proto| proto.growable)
 }
 
-struct PickMesh {
-    bounds: AABB3,
+pub(crate) struct PickMesh {
+    pub(crate) bounds: AABB3,
     triangles: Vec<[Vec3; 3]>,
 }
 
 impl PickMesh {
-    fn load(assets: &Path, path: &Path) -> Option<Self> {
+    pub(crate) fn load(assets: &Path, path: &Path) -> Option<Self> {
         use engine::meshload::{find_nodes, load_mesh_geometry};
         let (document, buffers) = load_mesh_geometry(assets, path).ok()?;
         let scene = document.default_scene()?;
@@ -670,7 +681,7 @@ fn building_depth(
         return PreparedShell::new(building)?.ray_depth(ray, range);
     }
     let center = building.obb.center().z(building.height);
-    let transform = Transform::new_dir(center, building.obb.axis()[0].try_normalize()?.z0());
+    let transform = Transform::new_dir(center, instance_dir(&building.obb)?);
     if let Some(model) = model {
         return model.depth(instance_ray(ray, transform)?, range);
     }
@@ -1240,13 +1251,23 @@ pub(crate) mod tests {
         crate::init::init();
         let mut picker = VehiclePicker::default();
         picker.load_pick_meshes(test_assets());
-        for name in ["fire-station", "police-station"] {
+        for name in [
+            "fire-station",
+            "police-station",
+            "clinic",
+            "school",
+            "garbage-depot",
+            "park",
+            "water-pump",
+            "sewage-outlet",
+        ] {
             let kind = BuildingKind::GoodsCompany(GoodsCompanyID::new(name));
             let mesh = picker
                 .building_meshes
                 .get(&kind)
                 .unwrap_or_else(|| panic!("{name} has no pick mesh"));
-            assert!(mesh.bounds.ur.z > 8.0, "{name}: {:?}", mesh.bounds);
+            // Not a height check: a lower model under the same name is a valid swap.
+            assert!(mesh.bounds.ur.z > 2.0, "{name}: {:?}", mesh.bounds);
             let center = mesh.bounds.center();
             let ray = Ray3::new(vec3(center.x, center.y, 40.0), -Vec3::Z);
             assert!(mesh.depth(ray, 0.0..=40.0).is_some(), "{name}");

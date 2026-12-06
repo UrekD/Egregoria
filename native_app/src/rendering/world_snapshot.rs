@@ -15,6 +15,7 @@ use simulation::transportation::{Location, VehicleKind};
 use simulation::{AnyEntity, HumanID, Simulation, TrainID, VehicleID, WagonID};
 
 use crate::gui::{capture_problem_markers, DemandSnapshot, ProblemMarker, ToolboxSnapshot};
+use crate::rendering::vehicle_mesh::fire_trucks;
 use crate::sim_thread::{BatchId, Boundary};
 
 const VIEW_INTERVAL: Duration = Duration::from_millis(16);
@@ -447,12 +448,14 @@ impl SelectionView {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
 pub(crate) enum ActorKind {
     Pedestrian,
     Car,
     Bus,
     Truck,
+    /// A fire station's engine. The simulation drives it as a `Truck`.
+    FireTruck,
     RollingStock(RollingStockID),
 }
 
@@ -557,6 +560,7 @@ impl EntitySamples {
                 });
             }
         }
+        let fire_trucks = fire_trucks(sim);
         for (id, v) in world.vehicles.iter() {
             if matches!(v.vehicle.kind, VehicleKind::Car)
                 && v.vehicle.state.is_parked()
@@ -568,6 +572,10 @@ impl EntitySamples {
             self.record_reroute(id.into(), v.trans.pos, &v.it);
             let (kind, tint) = match v.vehicle.kind {
                 VehicleKind::Car => (ActorKind::Car, v.vehicle.tint.into()),
+                // The engine keeps its own red, a tint would repaint it.
+                VehicleKind::Truck if fire_trucks.contains(&id) => {
+                    (ActorKind::FireTruck, LinearColor::WHITE)
+                }
                 VehicleKind::Truck => (ActorKind::Truck, v.vehicle.tint.into()),
                 VehicleKind::Bus => (
                     ActorKind::Bus,
