@@ -2389,7 +2389,8 @@ impl SimulationDeser {
         sim.write::<JobTiers>()
             .restore_staged(&sim)
             .map_err(|error| corrupt(format!("Could not decode resource job_tiers: {error}")))?;
-        if sim.read::<JobTiers>().continuation.is_some() {
+        let rebuilt_jobs = sim.read::<JobTiers>().continuation.is_some();
+        if rebuilt_jobs {
             jobtiers::rebuild_after_load(&sim);
         }
         crate::souls::demolition::restore_remnants(&mut sim).map_err(|reason| corrupt(reason.into()))?;
@@ -2471,7 +2472,8 @@ impl SimulationDeser {
         let has_tiered_jobs =
             jobs.continuation.is_some() || !jobs.assign.is_empty() || jobs.match_cursor.is_some();
         drop(jobs);
-        if has_tiered_jobs {
+        // A continuation was indexed above; nothing between changes its inputs.
+        if has_tiered_jobs && !rebuilt_jobs {
             economy::jobtiers::rebuild_after_load(&sim);
         }
         if sim.read::<souls::demography::Demography>().is_active() {

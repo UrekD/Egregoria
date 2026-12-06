@@ -518,6 +518,26 @@ fn p10_stage_roundtrip() {
 }
 
 #[test]
+fn p10_load_with_continuation_indexes_jobs_once_and_keeps_the_result() {
+    use common::saveload::SlotId;
+
+    init_test_simulation();
+    let mut sim = Simulation::new_authored_flat(1, 0).unwrap();
+    sim.write::<JobTiers>().continuation = Some(MatchContinuation::default());
+    let root = std::env::temp_dir().join(format!("egr-p10-jobs-once-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let slot = SlotId::new("jobs-once").unwrap();
+    sim.save_to_slot(&root, &slot, SnapshotRevision::new(1))
+        .unwrap();
+    let loaded = Simulation::load_from_slot(&root, &slot);
+    std::fs::remove_dir_all(&root).unwrap();
+    let loaded = loaded.unwrap();
+    assert!(loaded.read::<JobTiers>().indexed);
+    assert!(loaded.read::<JobTiers>().continuation.is_some());
+    assert_eq!(loaded.hashes(), sim.hashes());
+}
+
+#[test]
 fn p10_stage_load_rejects_unknown_company_prototype() {
     use crate::map::BuildingKind;
     use crate::souls::goods_company::GoodsCompanyState;

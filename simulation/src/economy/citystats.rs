@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use super::goals::{CityStatsP10, CityStatsP10Sample, CITYSTATS_P10_HISTORY_DAYS};
 use super::{Government, LEVEL_NAMES};
 use crate::map::BuildingID;
-use crate::souls::demography::{CohortStage, DemoTotals, Demography, LIFE_YEAR_DAYS};
+use crate::souls::demography::{Cohort, CohortStage, DemoTotals, Demography, LIFE_YEAR_DAYS};
 use crate::souls::education::{coverage_metrics, education_access, EduTier};
 use crate::souls::residence::Residences;
 use crate::Simulation;
@@ -133,6 +133,31 @@ fn ledger_day(demography: &Demography, day: i64) -> DemoTotals {
     }
 }
 
+fn school_tier(cohort: &Cohort, life_day: i64) -> Option<EduTier> {
+    let age = life_day.saturating_sub(cohort.born_life_day) / i64::from(LIFE_YEAR_DAYS);
+    match age {
+        12.. => Some(EduTier::Secondary),
+        6..12 => Some(EduTier::Primary),
+        _ => None,
+    }
+}
+
+/// The children the school coverage share is taken over: dependents and wards
+/// of school age. Goal 8 gates its minimum on this count, not on all children.
+pub(crate) fn school_age_children(demography: &Demography, life_day: i64) -> u64 {
+    demography
+        .cohorts
+        .values()
+        .filter(|cohort| {
+            matches!(
+                cohort.stage,
+                CohortStage::Dependent { .. } | CohortStage::Ward { .. }
+            ) && school_tier(cohort, life_day).is_some()
+        })
+        .map(|cohort| u64::from(cohort.n))
+        .sum()
+}
+
 /// Take the daily P10 city sample for `life_day`, once per day. Dependents,
 /// wards and waiting graduates are cohort members, counted in agents. Orphans
 /// are the wards plus the waiting graduates that lost their parents. Coverage
@@ -178,11 +203,8 @@ pub fn citystats_p10_update(sim: &Simulation, life_day: i64) {
                 continue;
             }
         };
-        let age = life_day.saturating_sub(cohort.born_life_day) / i64::from(LIFE_YEAR_DAYS);
-        let tier = match age {
-            12.. => EduTier::Secondary,
-            6..12 => EduTier::Primary,
-            _ => continue,
+        let Some(tier) = school_tier(cohort, life_day) else {
+            continue;
         };
         let covered = home
             .map(|home| education_access(sim, home, tier))

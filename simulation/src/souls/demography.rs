@@ -1768,6 +1768,33 @@ mod life_course_tests {
     }
 
     #[test]
+    fn sample_cursor_samples_once_per_life_day_under_backlog_and_reload() {
+        let (mut ctx, _home) = city();
+        activate(&ctx.g);
+        let target = 3 * SLICES_PER_DAY;
+        ctx.g.write::<GameTime>().tick = Tick(crate::INITIAL_TICK + target * TICKS_PER_SLICE);
+        advance_slices(&mut ctx.g, target);
+        let partial = ctx.g.read::<Demography>().slice;
+        assert!(partial <= target, "the first pass must leave a backlog");
+        let mut resumed = roundtrip_slot(&ctx.g, "p10-goal-backlog").unwrap();
+        for sim in [&mut ctx.g, &mut resumed] {
+            while sim.read::<Demography>().slice <= target {
+                advance_slices(sim, target);
+            }
+            let days: Vec<_> = sim
+                .read::<CityStatsP10>()
+                .history
+                .iter()
+                .map(|sample| sample.life_day)
+                .collect();
+            assert_eq!(days, [0, 1, 2, 3]);
+            assert_eq!(sim.read::<Goals>().last_sample_day, Some(3));
+            assert_eq!(sim.read::<Goals>().samples_skipped[&3], 4);
+        }
+        assert_eq!(resumed.hashes(), ctx.g.hashes());
+    }
+
+    #[test]
     fn p10_retirement_pending_sweep_checkpoints_and_resumes() {
         let (mut ctx, home) = city();
         activate(&ctx.g);

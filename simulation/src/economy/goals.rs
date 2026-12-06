@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use common::saveload::{WireDecode, WireError, WireReader};
 use serde::{Deserialize, Serialize};
 
-use crate::economy::citystats::citystats_p10_update;
+use crate::economy::citystats::{citystats_p10_update, school_age_children};
 use crate::economy::income::IncomeSnapshot;
 use crate::economy::jobtiers::{professional_enabled, JobTiers};
 use crate::economy::labor::workforce_counts;
@@ -184,11 +184,11 @@ pub fn sample_goals(sim: &Simulation, life_day: i64) {
         return;
     }
     citystats_p10_update(sim, life_day);
-    let inputs = collect_inputs(sim);
+    let inputs = collect_inputs(sim, life_day);
     sim.write::<Goals>().apply_sample(life_day, &inputs);
 }
 
-fn collect_inputs(sim: &Simulation) -> GoalInputs {
+fn collect_inputs(sim: &Simulation, life_day: i64) -> GoalInputs {
     let city = sim.read::<CityStatsP10>().latest.unwrap_or_default();
     let demography = sim.read::<Demography>();
     let workforce = workforce_counts(sim);
@@ -243,7 +243,7 @@ fn collect_inputs(sim: &Simulation) -> GoalInputs {
         agents: demography.lives.len() as u64,
         median_burden: income.median_burden,
         burden_homes,
-        children: u64::from(city.dependents) + u64::from(city.wards),
+        children: school_age_children(&demography, life_day),
         coverage_share: city.coverage_share,
         seat_coverage_share: city.seat_coverage_share,
         dependency_numerator: u64::from(city.dependents)
@@ -410,6 +410,8 @@ mod tests {
     use crate::souls::demography::Demography;
     use crate::tests::TestCtx;
     use common::saveload::{Bincode, Encoder};
+
+    const GOLDEN_PROGRESSION: &[u8] = &[0, 2, 1, 0, 1, 7, 1, 0, 3];
 
     fn goal(id: u16) -> GoalDef {
         *GOAL_DEFS.iter().find(|goal| goal.id == id).unwrap()
@@ -608,6 +610,120 @@ mod tests {
         // Shares are equal, so the share goals decide identically; the
         // 100-agent city sits below the 50-agent minimum for none of them.
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn goal_eight_gate_counts_only_school_age_children() {
+        use crate::souls::demography::{Cohort, CohortId, CohortStage, LIFE_YEAR_DAYS};
+        let ctx = TestCtx::new_fast();
+        let sim = &ctx.g;
+        let day = 100;
+        let ward = |born_life_day, n| Cohort {
+            born_life_day,
+            n,
+            school_days: 0,
+            edu: EduLevel::None,
+            stage: CohortStage::Ward {
+                since_slice: 0,
+                expires_slice: u64::MAX,
+                origin: Default::default(),
+                last_pos: Default::default(),
+            },
+            come_of_age: None,
+        };
+        {
+            let mut demography = sim.write::<Demography>();
+            // 25 infants and one 7-year-old: 26 children, one of school age.
+            demography.cohorts.insert(CohortId(0), ward(day, 25));
+            demography
+                .cohorts
+                .insert(CohortId(1), ward(day - 7 * i64::from(LIFE_YEAR_DAYS), 1));
+        }
+        sample_goals(sim, day);
+        assert_eq!(collect_inputs(sim, day).children, 1);
+        let goals = sim.read::<Goals>();
+        assert_eq!(goals.samples_skipped.get(&8), Some(&1));
+        assert_eq!(streak(&goals, 8), 0);
+    }
+
+    #[test]
+    fn existing_objectives_wire_layout_unchanged() {
+        use crate::economy::progression::{ObjectiveId, ProgressionMode, ProgressionState};
+        let state = ProgressionState {
+            mode: ProgressionMode::Guided,
+            highest_milestone: 2,
+            claimed: [ObjectiveId::PositiveBalance].into(),
+            last_processed_day: Some(7),
+            streaks: [(ObjectiveId::PositiveBalance, 3)].into(),
+        };
+        let bytes = Bincode::encode(&state).unwrap();
+        assert_eq!(bytes, GOLDEN_PROGRESSION, "{bytes:?}");
+        let decoded: ProgressionState = Bincode::decode(&bytes).unwrap();
+        assert_eq!(Bincode::encode(&decoded).unwrap(), bytes);
+    }
+
+    fn scaled_city(persons_per_agent: u16, agents: usize) -> Simulation {
+        use crate::map::{LanePatternBuilder, ProjectFilter};
+        use crate::map_dynamic::BuildingInfos;
+        use crate::souls::residence::Residences;
+        use crate::{tests::init_test_simulation, SimulationOptions};
+        use geom::vec3;
+        init_test_simulation();
+        let mut sim = Simulation::new_with_options(SimulationOptions {
+            terrain_size: 1,
+            save_replay: false,
+            persons_per_agent,
+            ..SimulationOptions::LEGACY
+        });
+        let home = {
+            let mut map = sim.map_mut();
+            let a = map.project(vec3(100.0, 100.0, 0.0), 0.0, ProjectFilter::ALL);
+            let b = map.project(vec3(440.0, 100.0, 0.0), 0.0, ProjectFilter::ALL);
+            map.make_connection(a, b, None, &LanePatternBuilder::default().build());
+            let lot = map.lots().values().next().unwrap().id;
+            map.build_house(lot).unwrap()
+        };
+        sim.write::<BuildingInfos>().insert(home);
+        crate::souls::residence::on_house_built(&sim, home);
+        sim.write::<Residences>()
+            .by_building
+            .get_mut(&home)
+            .unwrap()
+            .capacity = agents as u32;
+        sim.write::<Demography>().start_at(0);
+        for _ in 0..agents {
+            crate::souls::human::spawn_human(&mut sim, home).unwrap();
+        }
+        let mut demography = sim.write::<Demography>();
+        for (index, life) in demography.lives.values_mut().enumerate() {
+            life.born_life_day = -30 * i64::from(crate::souls::demography::LIFE_YEAR_DAYS);
+            life.edu = if index % 2 == 0 {
+                EduLevel::Secondary
+            } else {
+                EduLevel::None
+            };
+        }
+        drop(demography);
+        sim
+    }
+
+    #[test]
+    fn goals_equal_people_two_simulated_fixtures_complete_together() {
+        let (x, y) = (scaled_city(1, 800), scaled_city(8, 100));
+        for day in 0..3 {
+            sample_goals(&x, day);
+            sample_goals(&y, day);
+            let (a, b) = (collect_inputs(&x, day), collect_inputs(&y, day));
+            assert_eq!((a.people, b.people), (800, 800));
+            assert_eq!((a.agents, b.agents), (800, 100));
+            assert_eq!(a.secondary * 8, b.secondary * 64);
+            let people_goal = GoalDef::new(100, Metric::People, Cmp::AtLeast, 800, 1, 0);
+            assert_eq!(a.read(&people_goal), b.read(&people_goal));
+            for goal in &GOAL_DEFS {
+                assert_eq!(a.read(goal), b.read(goal), "goal {} day {day}", goal.id);
+            }
+            assert_eq!(*x.read::<Goals>(), *y.read::<Goals>(), "day {day}");
+        }
     }
 
     #[test]
