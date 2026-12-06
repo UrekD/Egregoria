@@ -1334,6 +1334,9 @@ impl VehicleStorage {
             }
         });
         let results: Vec<_> = batch.into_iter().map(|(_, _, result)| result).collect();
+        // `mark` ignores slots while the queue is invalidated, so the flag goes
+        // back to what it was before the results are recorded.
+        self.collider_changes.invalidated = was_invalidated;
         for (&slot, result) in slots.iter().zip(results) {
             if let Some(membership) = result.membership {
                 self.activity.set(slot, membership);
@@ -1343,7 +1346,6 @@ impl VehicleStorage {
             }
         }
         self.activity.dirty = false;
-        self.collider_changes.invalidated = was_invalidated;
         KernelRun::parallel(slots.len())
     }
 
@@ -2010,8 +2012,8 @@ mod tests {
         assert_eq!(world.humans.work_released(), released);
     }
 
-    #[test]
-    fn scale_s6_panicking_pooled_vehicle_edit_leaves_derived_state_invalidated() {
+    /// A world with more moving cars than the pooled edit's fallback size.
+    fn many_cars() -> TestCtx {
         use crate::transportation::{spawn_driving_vehicle, VehicleKind};
         use geom::{Transform, Vec3};
 
@@ -2022,6 +2024,28 @@ mod tests {
             spawn_driving_vehicle(&mut ctx.g, VehicleKind::Car, Transform::new_dir(pos, Vec3::X))
                 .unwrap();
         }
+        ctx
+    }
+
+    #[test]
+    fn scale_s6_pooled_vehicle_edit_queues_the_collider_changes_it_makes() {
+        let mut ctx = many_cars();
+        let vehicles = &mut ctx.g.world.vehicles;
+        vehicles.edit_vehicle_colliders_in_pool(KernelCtx::Serial, |_, _, _, _, _, _| {});
+        vehicles.clear_collider_changes();
+        assert_eq!(vehicles.collider_change_count(), 0);
+
+        let run = vehicles.edit_vehicle_colliders_in_pool(KernelCtx::Serial, |_, _, trans, _, _, _| {
+            trans.pos.x += 1.0;
+        });
+        assert!(matches!(run, KernelRun::Parallel { .. }));
+        assert!(!vehicles.collider_changes_invalidated());
+        assert_eq!(vehicles.collider_change_count(), MIN_POOLED_ITEMS + 8);
+    }
+
+    #[test]
+    fn scale_s6_panicking_pooled_vehicle_edit_leaves_derived_state_invalidated() {
+        let mut ctx = many_cars();
         let vehicles = &mut ctx.g.world.vehicles;
         let run = vehicles.edit_vehicle_colliders_in_pool(KernelCtx::Serial, |_, _, _, _, _, _| {});
         assert!(matches!(run, KernelRun::Parallel { .. }));
