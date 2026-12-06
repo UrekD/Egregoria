@@ -15,7 +15,7 @@ use simulation::transportation::{Location, VehicleKind};
 use simulation::{AnyEntity, HumanID, Simulation, TrainID, VehicleID, WagonID};
 
 use crate::gui::{capture_problem_markers, DemandSnapshot, ProblemMarker, ToolboxSnapshot};
-use crate::rendering::vehicle_mesh::fire_trucks;
+use crate::rendering::vehicle_mesh::FireTruckCache;
 use crate::sim_thread::{BatchId, Boundary};
 
 const VIEW_INTERVAL: Duration = Duration::from_millis(16);
@@ -522,6 +522,7 @@ impl ActorSample {
 pub(crate) struct EntitySamples {
     pub actors: Vec<ActorSample>,
     pub reroutes: Vec<(AnyEntity, Vec3, u16)>,
+    fire_trucks: FireTruckCache,
 }
 
 impl EntitySamples {
@@ -560,7 +561,7 @@ impl EntitySamples {
                 });
             }
         }
-        let fire_trucks = fire_trucks(sim);
+        let fire_trucks = self.fire_trucks.get(sim);
         for (id, v) in world.vehicles.iter() {
             if matches!(v.vehicle.kind, VehicleKind::Car)
                 && v.vehicle.state.is_parked()
@@ -715,6 +716,62 @@ mod tests {
         assert_eq!(old.spatial_map().objects().count(), old_objects);
         assert!(new.roads().len() > old_roads);
         assert!(new.spatial_map().objects().count() > old_objects);
+    }
+
+    #[test]
+    fn a_commissioned_station_shows_its_truck_as_a_fire_truck() {
+        use crate::rendering::vehicle_mesh::fire_trucks;
+        use scenarios::ScenarioCtx;
+        use simulation::map_dynamic::Transit;
+        use simulation::souls::service_dispatch::service_station;
+        use std::collections::BTreeSet;
+
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let mut ctx = ScenarioCtx::new(simulation::SimulationOptions {
+            terrain_size: 2,
+            save_replay: false,
+            ..simulation::SimulationOptions::LEGACY
+        });
+        ctx.sim = Simulation::new_authored_flat(2, 0).unwrap();
+        assert!(fire_trucks(&ctx.sim).is_empty());
+        let mut samples = EntitySamples::default();
+        samples.capture(&ctx.sim, &Transit::default());
+        assert!(samples
+            .actors
+            .iter()
+            .all(|actor| actor.kind != ActorKind::FireTruck));
+
+        let station = scenarios::builtin::commissioned_station(&mut ctx).unwrap();
+        let truck = service_station(&ctx.sim, station).unwrap().truck;
+        assert_eq!(fire_trucks(&ctx.sim), BTreeSet::from([truck]));
+
+        // Nothing was dispatched: the truck stands in its bay and is drawn as the engine.
+        samples.capture(&ctx.sim, &Transit::default());
+        let engines: Vec<_> = samples
+            .actors
+            .iter()
+            .filter(|actor| actor.kind == ActorKind::FireTruck)
+            .collect();
+        assert_eq!(engines.len(), 1);
+        assert!(engines[0].id == ActorId::Vehicle(truck));
+        let tint = engines[0].pose.tint;
+        assert_eq!([tint.r, tint.g, tint.b, tint.a], [1.0; 4]);
+        assert!(engines[0].parked);
+    }
+
+    #[test]
+    fn the_fire_truck_lookup_runs_once_per_tick() {
+        use crate::rendering::vehicle_mesh::FireTruckCache;
+
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let sim = Simulation::new_authored_flat(2, 0).unwrap();
+        let mut cache = FireTruckCache::default();
+        for _ in 0..5 {
+            assert!(cache.get(&sim).is_empty());
+        }
+        assert_eq!(cache.refreshes(), 1);
     }
 
     #[test]

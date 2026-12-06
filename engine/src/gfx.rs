@@ -977,6 +977,13 @@ impl GfxContext {
         Some(pbr_enc.finish())
     }
 
+    /// The shadow cascade a pass drawing with this projection renders.
+    pub(crate) fn cascade_index(&self, proj: &Matrix4) -> Option<usize> {
+        self.sun_params
+            .iter()
+            .position(|u| std::ptr::eq(&u.value().proj, proj))
+    }
+
     fn shadow_map_pass<'a>(
         &'a self,
         objsref: &'a [Box<dyn Drawable>],

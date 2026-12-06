@@ -3,13 +3,14 @@ use crate::rendering::immediate::ImmediateDraw;
 use crate::rendering::map_rendering::placeholder_color::placeholder_color;
 use crate::rendering::service_mesh::{instance_dir, render_asset};
 use crate::rendering::MapRenderOptions;
+use crate::rendering::BUILDING_LOD_DISTANCE;
 use crate::service_icon::ServiceIcon;
 use common::{ChunkID_32, FastMap, FastSet};
 use engine::earcut::earcut;
 use engine::MeshBuilder;
 use engine::{
-    Drawable, FrameContext, GfxContext, InstancedMeshBuilder, Material, Mesh, MeshInstance,
-    MeshVertex, MetallicRoughness, SpriteBatch, SpriteBatchBuilder, Tesselator,
+    Drawable, FrameContext, GfxContext, InstancedMeshBuilder, LodSelect, Material, Mesh,
+    MeshInstance, MeshVertex, MetallicRoughness, SpriteBatch, SpriteBatchBuilder, Tesselator,
 };
 use geom::{
     minmax, vec2, vec3, Camera, Circle, Color, Intersect, LinearColor, PolyLine3, Polygon, Radians,
@@ -1459,7 +1460,11 @@ impl MapMeshHandler {
             if let Some(height) = power_marker_heights.get_mut(&bkind) {
                 *height = mesh_height(&m);
             }
-            buildmeshes.insert(bkind, InstancedMeshBuilder::new_ref(&m));
+            buildmeshes.insert(
+                bkind,
+                InstancedMeshBuilder::new_ref(&m)
+                    .with_lod(LodSelect::Batch(vec![BUILDING_LOD_DISTANCE])),
+            );
         }
 
         for descr in GoodsCompanyPrototype::iter() {
@@ -1882,6 +1887,8 @@ impl MapBuilders {
                 x.push(c.z(sprite_z + 0.1), dir.z0(), LinearColor::WHITE, scale);
             } else if let Some(x) = self.buildmeshes.get_mut(&building.kind) {
                 let pos = building.obb.center().z(building.height);
+                // A degenerate lot has no frontage: no mesh, and its marker would be sized from
+                // the same zero-length axes, so it is skipped with the rest.
                 let Some(dir) = instance_dir(&building.obb) else {
                     continue;
                 };

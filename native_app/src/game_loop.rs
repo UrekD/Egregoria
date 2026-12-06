@@ -2360,7 +2360,18 @@ impl State {
 
         let sun = vec3(t.cos(), t.sin() * 0.5, t.sin() + 0.5).normalize();
 
-        self.uiw.insert(ctx.gfx.perf.as_static());
+        let counters = ctx.gfx.perf.as_static();
+        if self.report_frame_times {
+            eprintln!(
+                "perf_counters drawcalls {} triangles {} depth_drawcalls {} shadow_drawcalls {} shadow_triangles {}",
+                counters.total_drawcalls,
+                counters.total_triangles,
+                counters.depth_drawcalls,
+                counters.shadows_drawcalls,
+                counters.shadows_triangles,
+            );
+        }
+        self.uiw.insert(counters);
 
         let params = ctx.gfx.render_params.value_mut();
         params.time_always = self.uiw.time_always();

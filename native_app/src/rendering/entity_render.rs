@@ -1,12 +1,27 @@
 use common::FastMap;
-use engine::{FrameContext, GfxContext, InstancedMeshBuilder, SpriteBatchBuilder};
-use geom::{LinearColor, Transform, Vec3, V3};
+use engine::{FrameContext, GfxContext, InstancedMeshBuilder, LodSelect, SpriteBatchBuilder};
+use geom::{InfiniteFrustrum, Intersect3, LinearColor, Transform, Vec3, AABB3, V3};
 use prototypes::{RenderAsset, RollingStockID, RollingStockPrototype};
 use std::time::Instant;
 
 use super::vehicle_mesh::{load_vehicle_mesh, vehicle_model};
 use super::world_snapshot::{ActorKind, SelectionView, WorldView};
 use crate::gui::selectable::DisplayedVehicle;
+
+/// Vehicles farther than this from the camera draw their second LOD, in meters.
+pub const VEHICLE_LOD_DISTANCE: f32 = 150.0;
+/// Service buildings farther than this from the camera draw their second LOD, in meters.
+pub const BUILDING_LOD_DISTANCE: f32 = 400.0;
+/// Vehicles only cast shadows in the two nearest cascades: farther, they are a few pixels.
+pub const VEHICLE_SHADOW_CASCADES: u8 = 0b0011;
+/// How far outside the view a vehicle is still drawn, in meters. A vehicle is at most
+/// 12 m long, the rest is the shadow it throws into the view.
+const CULL_MARGIN: f32 = 25.0;
+
+/// Whether an actor at `pos` can show in the view, or in its shadows.
+pub fn in_view(frustum: &InfiniteFrustrum, pos: Vec3) -> bool {
+    frustum.intersects(&AABB3::centered(pos, Vec3::splat(2.0 * CULL_MARGIN)))
+}
 
 pub struct InstancedRender {
     pub path_not_found: SpriteBatchBuilder<true>,
@@ -47,6 +62,8 @@ impl InstancedRender {
         let mut vehicle = |kind| {
             let model = vehicle_model(kind).expect("vehicle model");
             InstancedMeshBuilder::new(load_vehicle_mesh(gfx, model).unwrap())
+                .with_lod(LodSelect::Instance(vec![VEHICLE_LOD_DISTANCE]))
+                .with_shadow_cascades(VEHICLE_SHADOW_CASCADES)
         };
         let cars = vehicle(ActorKind::Car);
         let trucks = vehicle(ActorKind::Truck);
@@ -115,6 +132,7 @@ impl InstancedRender {
             )
         });
 
+        let frustum = &fctx.gfx.frustrum;
         for actor in &view.entities.actors {
             let instance = previous_actors
                 .get(&actor.id)
@@ -122,6 +140,13 @@ impl InstancedRender {
                 .map_or(actor.pose, |previous| {
                     actor.pose_from(previous, elapsed_steps, fraction)
                 });
+            // Rolling stock is long and few. The selected and followed actor are in view.
+            if !matches!(actor.kind, ActorKind::RollingStock(_))
+                && !in_view(frustum, instance.pos)
+                && !selection.contains(actor)
+            {
+                continue;
+            }
             let builder = match actor.kind {
                 ActorKind::Car => &mut self.cars,
                 ActorKind::Truck => &mut self.trucks,
@@ -185,5 +210,69 @@ impl InstancedRender {
                 fctx.objs.push(Box::new(x));
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use geom::Plane;
+
+    /// The unit square extruded up from the ground.
+    fn frustum() -> InfiniteFrustrum {
+        InfiniteFrustrum::new([
+            Plane::new(Vec3::new(0.0, 0.0, 1.0), 0.0),
+            Plane::new(Vec3::new(1.0, 0.0, 0.0), 0.0),
+            Plane::new(Vec3::new(-1.0, 0.0, 0.0), -1.0),
+            Plane::new(Vec3::new(0.0, 1.0, 0.0), 0.0),
+            Plane::new(Vec3::new(0.0, -1.0, 0.0), -1.0),
+        ])
+    }
+
+    #[test]
+    fn vehicles_outside_the_view_are_culled() {
+        let frustum = frustum();
+        assert!(in_view(&frustum, Vec3::new(0.5, 0.5, 0.5)));
+        assert!(!in_view(&frustum, Vec3::new(500.0, 0.5, 0.5)));
+        assert!(!in_view(&frustum, Vec3::new(0.5, -500.0, 0.5)));
+        assert!(!in_view(&frustum, Vec3::new(0.5, 0.5, -500.0)));
+    }
+
+    #[test]
+    fn vehicles_just_outside_the_view_still_cast_their_shadow_in() {
+        let frustum = frustum();
+        assert!(in_view(&frustum, Vec3::new(-CULL_MARGIN + 1.0, 0.5, 0.5)));
+        assert!(in_view(
+            &frustum,
+            Vec3::new(1.0 + CULL_MARGIN - 1.0, 0.5, 0.5)
+        ));
+        assert!(!in_view(&frustum, Vec3::new(-CULL_MARGIN - 5.0, 0.5, 0.5)));
+        assert!(!in_view(
+            &frustum,
+            Vec3::new(1.0 + CULL_MARGIN + 5.0, 0.5, 0.5)
+        ));
+    }
+
+    #[test]
+    fn vehicles_cast_shadows_in_the_two_nearest_cascades() {
+        use engine::casts_shadow;
+        assert!(casts_shadow(VEHICLE_SHADOW_CASCADES, Some(0)));
+        assert!(casts_shadow(VEHICLE_SHADOW_CASCADES, Some(1)));
+        assert!(!casts_shadow(VEHICLE_SHADOW_CASCADES, Some(2)));
+        assert!(!casts_shadow(VEHICLE_SHADOW_CASCADES, Some(3)));
+        assert!(casts_shadow(VEHICLE_SHADOW_CASCADES, None));
+    }
+
+    #[test]
+    fn building_lods_switch_farther_than_vehicle_lods() {
+        use engine::lod_for_distance;
+        let vehicle = [VEHICLE_LOD_DISTANCE];
+        let building = [BUILDING_LOD_DISTANCE];
+        assert_eq!(lod_for_distance(&vehicle, 2, 149.0), 0);
+        assert_eq!(lod_for_distance(&vehicle, 2, 151.0), 1);
+        assert_eq!(lod_for_distance(&building, 2, 399.0), 0);
+        assert_eq!(lod_for_distance(&building, 2, 401.0), 1);
+        // A model without a second LOD draws as before, at any distance.
+        assert_eq!(lod_for_distance(&vehicle, 1, 1.0e5), 0);
     }
 }

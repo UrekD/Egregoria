@@ -8,6 +8,7 @@ use simulation::transportation::VehicleKind;
 use simulation::{Simulation, VehicleID};
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::Arc;
 
 /// Every vehicle the renderer draws as a mesh, in draw order.
 pub const VEHICLE_ACTORS: [ActorKind; 4] = [
@@ -65,7 +66,16 @@ pub fn scaled_bounds(assets: &Path, model: VehicleModel) -> Option<(AABB3, f32)>
 }
 
 pub fn load_vehicle_mesh(gfx: &mut GfxContext, model: VehicleModel) -> Result<Mesh, LoadMeshError> {
-    let scale = scaled_bounds(Path::new("assets"), model).map_or(1.0, |(_, scale)| scale);
+    let scale = scaled_bounds(Path::new("assets"), model).map_or_else(
+        || {
+            log::error!(
+                "cannot measure {}: drawn unscaled, but picked as a box",
+                model.file
+            );
+            1.0
+        },
+        |(_, scale)| scale,
+    );
     load_scaled_mesh(gfx, Path::new(model.file), scale)
 }
 
@@ -77,6 +87,39 @@ pub fn fire_trucks(sim: &Simulation) -> BTreeSet<VehicleID> {
         .into_iter()
         .filter_map(|station| Some(service_station(sim, station)?.truck))
         .collect()
+}
+
+/// [`fire_trucks`] for callers that ask every frame. A station's truck only changes when the
+/// simulation does, and finding it costs a crew lookup per idle station.
+#[derive(Default)]
+pub struct FireTruckCache {
+    key: Option<(u64, usize)>,
+    trucks: Arc<BTreeSet<VehicleID>>,
+    #[cfg(test)]
+    refreshes: u32,
+}
+
+impl FireTruckCache {
+    pub fn get(&mut self, sim: &Simulation) -> Arc<BTreeSet<VehicleID>> {
+        let key = (
+            sim.get_tick(),
+            sim.read::<FireFleet>().station_ids().count(),
+        );
+        if self.key != Some(key) {
+            self.trucks = Arc::new(fire_trucks(sim));
+            self.key = Some(key);
+            #[cfg(test)]
+            {
+                self.refreshes += 1;
+            }
+        }
+        self.trucks.clone()
+    }
+
+    #[cfg(test)]
+    pub fn refreshes(&self) -> u32 {
+        self.refreshes
+    }
 }
 
 #[cfg(test)]

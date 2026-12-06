@@ -316,6 +316,11 @@ fn response_district(
     })
 }
 
+/// A fire station commissioned on a service road, with its truck in the bay.
+pub fn commissioned_station(ctx: &mut ScenarioCtx) -> Result<simulation::map::BuildingID, String> {
+    Ok(response_district(ctx, geom::Vec2::ZERO, 362.0, true)?.station)
+}
+
 fn commission_shift(city: &mut Simulation, district: &ResponseDistrict, minutes: u64) {
     use prototypes::GameTime;
 

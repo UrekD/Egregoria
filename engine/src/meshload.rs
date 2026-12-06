@@ -255,6 +255,13 @@ fn mat_rot(node: &Node) -> (Matrix4, Quaternion) {
     (transform_mat, rot_qat)
 }
 
+/// The `MSFT_screencoverage` array of the node's extras, where the MSFT_lod spec puts it.
+fn extras_screencoverage(node: &Node) -> Option<gltf::json::Value> {
+    let extras = node.extras().as_ref()?;
+    let mut extras: gltf::json::Value = gltf::json::deserialize::from_str(extras.get()).ok()?;
+    Some(extras.get_mut("MSFT_screencoverage")?.take())
+}
+
 /// Returns a list of nodes, their LOD level, screen coverage and their global transforms
 pub fn find_nodes<'a>(
     scene: &'a Scene,
@@ -274,13 +281,14 @@ pub fn find_nodes<'a>(
         }
 
         if let Some(v) = node.extension_value("MSFT_lod") {
-            let coverage = v.get("screencoverage").map(|v| {
-                v.as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|v| v.as_f64().unwrap())
-                    .collect::<Vec<_>>()
-            });
+            let coverage = v
+                .get("screencoverage")
+                .cloned()
+                .or_else(|| extras_screencoverage(&node))
+                .and_then(|v| {
+                    v.as_array()
+                        .map(|a| a.iter().filter_map(|v| v.as_f64()).collect::<Vec<_>>())
+                });
 
             if let Some(coverage) = coverage {
                 let mut coverage_iter = coverage.into_iter();
@@ -350,33 +358,23 @@ fn mesh_asset_path(assets: &Path, asset_name: &Path, force_base_model: bool) -> 
     }
 }
 
-fn load_mesh_impl(
-    gfx: &mut GfxContext,
-    asset_name: &Path,
-    force_base_model: bool,
+/// The path of the `level`th LOD of the model at `path`: `bus.glb` -> `bus_LOD1.glb`.
+fn lod_sibling_path(path: &Path, level: usize) -> PathBuf {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    path.with_file_name(format!("{stem}_LOD{level}.glb"))
+}
+
+/// Adds the default scene of `doc` to `meshb`. `lod` puts all of it in that LOD, instead of
+/// the LODs the scene's MSFT_lod nodes declare.
+fn add_scene(
+    meshb: &mut MeshBuilder<false>,
+    doc: &Document,
+    data: &[gltf::buffer::Data],
+    mats: &[MaterialID],
     scale: f32,
-) -> Result<(Mesh, CPUMesh), LoadMeshError> {
-    let path = mesh_asset_path(Path::new("assets"), asset_name, force_base_model);
-
-    let t = Instant::now();
-
-    let (doc, data, images) =
-        gltf::import(&path).map_err(|e| LoadMeshError::GltfLoadError(Arc::new(e)))?;
-
-    let exts = doc
-        .extensions_used()
-        .filter(|x| !matches!(x, &"MSFT_lod"))
-        .fold(String::new(), |a, b| a + ", " + b);
-    if !exts.is_empty() {
-        log::warn!("extension not supported: {}", exts)
-    }
-
+    lod: Option<usize>,
+) -> Result<(), LoadMeshError> {
     let scene = doc.default_scene().ok_or(LoadMeshError::NoDefaultScene)?;
-
-    let (mats, needs_tangents) = load_materials(gfx, &doc, &images)?;
-
-    let mut meshb = MeshBuilder::<false>::new_without_mat();
-
     let getnode = |id| doc.nodes().nth(id).unwrap();
 
     for (node, lod_id, coverage, transform_mat, rot_qat) in find_nodes(&scene, getnode) {
@@ -384,7 +382,7 @@ fn load_mesh_impl(
         let mut primitives = mesh.primitives().collect::<Vec<_>>();
         primitives.sort_unstable_by_key(|x| x.material().index());
 
-        meshb.set_lod(lod_id, coverage);
+        meshb.set_lod(lod.unwrap_or(lod_id), coverage);
 
         for primitive in primitives {
             let bbox = primitive.bounding_box();
@@ -428,6 +426,63 @@ fn load_mesh_impl(
         }
     }
 
+    Ok(())
+}
+
+fn load_mesh_impl(
+    gfx: &mut GfxContext,
+    asset_name: &Path,
+    force_base_model: bool,
+    scale: f32,
+) -> Result<(Mesh, CPUMesh), LoadMeshError> {
+    let path = mesh_asset_path(Path::new("assets"), asset_name, force_base_model);
+
+    let t = Instant::now();
+
+    let (doc, data, images) =
+        gltf::import(&path).map_err(|e| LoadMeshError::GltfLoadError(Arc::new(e)))?;
+
+    let exts = doc
+        .extensions_used()
+        .filter(|x| !matches!(x, &"MSFT_lod"))
+        .fold(String::new(), |a, b| a + ", " + b);
+    if !exts.is_empty() {
+        log::warn!("extension not supported: {}", exts)
+    }
+
+    let (mats, mut needs_tangents) = load_materials(gfx, &doc, &images)?;
+
+    let mut meshb = MeshBuilder::<false>::new_without_mat();
+
+    add_scene(&mut meshb, &doc, &data, &mats, scale, None)?;
+
+    // Models without MSFT_lod may ship their LODs as `<name>_LOD1.glb`, `<name>_LOD2.glb`...
+    // next to them (the Blender pipeline's output).
+    if meshb.lods().len() == 1 {
+        for level in 1.. {
+            let sibling = lod_sibling_path(&path, level);
+            if !sibling.is_file() {
+                break;
+            }
+            let (lod_doc, lod_data, lod_images) =
+                gltf::import(&sibling).map_err(|e| LoadMeshError::GltfLoadError(Arc::new(e)))?;
+            let (lod_mats, lod_tangents) = load_materials(gfx, &lod_doc, &lod_images)?;
+            needs_tangents |= lod_tangents;
+            add_scene(
+                &mut meshb,
+                &lod_doc,
+                &lod_data,
+                &lod_mats,
+                scale,
+                Some(level),
+            )?;
+            if meshb.lods().len() <= level {
+                log::warn!("{sibling:?} has no geometry");
+                break;
+            }
+        }
+    }
+
     let props = CPUMesh {
         n_textures: images.len(),
         n_triangles: meshb.lods()[0].n_indices / 3,
@@ -449,4 +504,71 @@ fn load_mesh_impl(
     );
 
     Ok((m, props))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lod_files_sit_next_to_the_model() {
+        let path = Path::new("assets/models/delivery_van.glb");
+        assert_eq!(
+            lod_sibling_path(path, 1),
+            Path::new("assets/models/delivery_van_LOD1.glb")
+        );
+        assert_eq!(
+            lod_sibling_path(path, 2),
+            Path::new("assets/models/delivery_van_LOD2.glb")
+        );
+    }
+
+    /// (lod level, screen coverage, triangles) of every LOD of a model, as the loader sees it.
+    fn lods_of(model: &str) -> Vec<(usize, f64, usize)> {
+        let assets = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets"));
+        let (doc, _) = load_mesh_geometry(assets, Path::new(model)).unwrap();
+        let scene = doc.default_scene().unwrap();
+        let mut lods: Vec<_> = find_nodes(&scene, |id| doc.nodes().nth(id).unwrap())
+            .into_iter()
+            .filter_map(|(node, level, coverage, _, _)| {
+                let triangles = node
+                    .mesh()?
+                    .primitives()
+                    .filter_map(|primitive| primitive.indices().map(|accessor| accessor.count()))
+                    .sum::<usize>()
+                    / 3;
+                Some((level, coverage, triangles))
+            })
+            .collect();
+        lods.sort_by_key(|lod| lod.0);
+        lods
+    }
+
+    #[test]
+    fn generated_services_load_their_embedded_lods() {
+        for model in [
+            "fire_station.glb",
+            "police_station.glb",
+            "clinic.glb",
+            "school.glb",
+            "garbage_depot.glb",
+            "water_pump.glb",
+        ] {
+            let lods = lods_of(model);
+            let levels: Vec<_> = lods.iter().map(|lod| lod.0).collect();
+            assert_eq!(levels, [0, 1, 2], "{model}");
+            let coverage: Vec<_> = lods.iter().map(|lod| lod.1).collect();
+            assert_eq!(coverage, [0.25, 0.06, 0.0], "{model}");
+            assert!(
+                lods[0].2 > lods[1].2 && lods[1].2 > lods[2].2,
+                "{model}: {lods:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn models_without_lods_have_one() {
+        let lods = lods_of("delivery_van.glb");
+        assert_eq!(lods.iter().map(|lod| lod.0).collect::<Vec<_>>(), [0]);
+    }
 }

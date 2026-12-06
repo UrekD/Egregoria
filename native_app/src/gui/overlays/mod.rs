@@ -784,7 +784,6 @@ mod tests {
 
     #[test]
     fn marker_padding_follows_the_rendered_asset() {
-
         scenarios::ensure_repo_root_cwd();
         crate::init::init();
         for name in [
