@@ -326,10 +326,14 @@ pub(crate) fn capture(
     render_map_generation: u64,
     meter: &mut WorkMeter,
 ) {
+    // A hidden interface cancels the reads along with a deselection.
+    let hidden = uiworld
+        .try_read::<crate::gui::GuiState>()
+        .is_some_and(|gui| gui.hidden);
     let road = uiworld
         .read::<crate::gui::InspectedRoad>()
         .0
-        .filter(|&road| sim.map().get(road).is_some());
+        .filter(|&road| !hidden && sim.map().get(road).is_some());
     INSPECTION.with_borrow_mut(|inspection| {
         let Some(road) = road else {
             *inspection = Inspection::default();
@@ -1002,6 +1006,13 @@ mod tests {
         assert_eq!(users.counts.unwrap().cars, 1);
         assert_eq!(users.rows.len(), 1);
         assert_eq!(users.rows[0].owner, AnyEntity::VehicleID(car));
+        assert!(current_ticket(road).is_some());
+        // A hidden interface cancels the reads without losing the selection.
+        uiw.write::<crate::gui::GuiState>().hidden = true;
+        frame(&ctx, &uiw);
+        assert!(current_ticket(road).is_none());
+        uiw.write::<crate::gui::GuiState>().hidden = false;
+        frame(&ctx, &uiw);
         assert!(current_ticket(road).is_some());
         // Closing the window drops the reads with the selection.
         uiw.write::<crate::gui::InspectedRoad>().0 = None;

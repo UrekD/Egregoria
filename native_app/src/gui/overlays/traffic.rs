@@ -249,10 +249,11 @@ impl TrafficOverlay {
             self.road_bounds = road_geometry_bounds(map);
         }
         let projection = *camera.proj_cache.as_ref();
-        if rebuild || roads_changed || self.projection != projection {
+        let forced = rebuild || roads_changed;
+        if forced || self.projection != projection {
             self.projection = projection;
             let visible = visible_roads(camera, map, self.road_bounds);
-            self.rebuild_rows(map, visible);
+            self.rebuild_rows(map, visible, forced);
         }
         if self.shown && draw.persistent_orders.len() < self.rows.len() {
             // Something cleared the marks under us.
@@ -266,8 +267,8 @@ impl TrafficOverlay {
 
     /// Lay out the visible directed lanes. A lane keeps what it has proven while
     /// its road and the turns at its ends are unchanged.
-    fn rebuild_rows(&mut self, map: &Map, visible: Vec<RoadID>) {
-        if visible == self.visible && !self.rows.is_empty() {
+    fn rebuild_rows(&mut self, map: &Map, visible: Vec<RoadID>, forced: bool) {
+        if !forced && visible == self.visible && !self.rows.is_empty() {
             return;
         }
         let mut retained: BTreeMap<DirectedLane, LaneRow> = std::mem::take(&mut self.rows)
