@@ -814,21 +814,40 @@ mod tests {
             String::from_utf8(actual).unwrap(),
             String::from_utf8(expected).unwrap()
         );
-        assert_every_kernel_pooled("parallel-paris", &parallel.kernel_stats());
+        assert_kernels_pooled(
+            "parallel-paris",
+            &parallel.kernel_stats(),
+            &["pedestrian_decision_system", "reroute_batch", "transport_grid_synchronize"],
+        );
     }
 
-    /// Each kernel ran pooled at least once, so none of the regions is only
-    /// proved by the others.
-    fn assert_every_kernel_pooled(
+    /// Kernels with no pooled path: the movement pass shares its sinks across
+    /// users (region 5 of the plan, not done).
+    const SERIAL_BY_DESIGN: [&str; 1] = ["itinerary_update"];
+
+    /// Each kernel in `pooled` ran pooled at least once, so no region is only
+    /// proved by the others, and the serial-by-design kernels never did.
+    /// Paris at 1,500 agents never has more than `MIN_POOLED_ITEMS` vehicles
+    /// moving (vehicle_decision_system: 2,085 fallback runs, no pooled one) and
+    /// asks for no route search in 400 ticks, so those two are proved by
+    /// `scale_l3_decision_phases_match_legacy_order_with_reused_slots` and the
+    /// perf_10k hash gate instead.
+    fn assert_kernels_pooled(
         name: &str,
         kernels: &BTreeMap<&'static str, KernelStats>,
+        pooled: &[&str],
     ) {
-        assert!(!kernels.is_empty(), "{name}: no kernels registered");
-        for (kernel, stat) in kernels {
+        for kernel in pooled {
+            let stat = kernels
+                .get(kernel)
+                .unwrap_or_else(|| panic!("{name}: no kernel {kernel}"));
             assert!(
                 stat.parallel_runs > 0,
                 "{name}: {kernel} never ran pooled ({stat:?})"
             );
+        }
+        for kernel in SERIAL_BY_DESIGN {
+            assert_eq!(kernels[kernel].parallel_runs, 0, "{name}: {kernel}");
         }
     }
 
@@ -914,7 +933,11 @@ mod tests {
                 }
             }
         }
-        assert_every_kernel_pooled(name, &pooled);
+        assert_kernels_pooled(
+            name,
+            &pooled,
+            &["pedestrian_decision_system", "transport_grid_synchronize"],
+        );
     }
 
     #[test]
