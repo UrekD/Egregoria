@@ -120,14 +120,23 @@ fn p12_e1_coverage_pending_is_limited_to_the_edit_extent() {
     set_staff(&mut sim, remote, 1);
     sim.write::<BuildingInfos>()
         .add_resident(far, SoulID::Human(people(500, 1).next().unwrap()));
-    assert!(!pending(&sim), "an unrelated edit made the provider pending");
-    assert!(near_sample(&sim), "an unrelated edit hid a covered receiver");
+    assert!(
+        !pending(&sim),
+        "an unrelated edit made the provider pending"
+    );
+    assert!(
+        near_sample(&sim),
+        "an unrelated edit hid a covered receiver"
+    );
     assert_eq!(
         sim.regional_coverage_revision(ServiceKind::Park),
         key,
         "an edit does not restart a page"
     );
-    assert_eq!(sim.read::<CoverageGrid>().revision(ServiceKind::Park), revision);
+    assert_eq!(
+        sim.read::<CoverageGrid>().revision(ServiceKind::Park),
+        revision
+    );
 
     // Staffing the park itself, and a move-in inside its reach, are real changes.
     set_staff(&mut sim, park, 1);
@@ -140,7 +149,10 @@ fn p12_e1_coverage_pending_is_limited_to_the_edit_extent() {
     assert!(near_sample(&sim));
     sim.write::<BuildingInfos>()
         .add_resident(near, SoulID::Human(people(700, 1).next().unwrap()));
-    assert!(!near_sample(&sim), "a move-in in reach changes the receiver's inputs");
+    assert!(
+        !near_sample(&sim),
+        "a move-in in reach changes the receiver's inputs"
+    );
 }
 
 #[test]
@@ -161,10 +173,11 @@ fn p12_e1_steady_edits_elsewhere_never_make_coverage_pending() {
     for _ in 0..10_000 {
         regional_address_changed(&sim.resources, remote);
     }
-    assert!(!sim
-        .service_display_at(ServiceKind::Park, park)
-        .unwrap()
-        .pending);
+    assert!(
+        !sim.service_display_at(ServiceKind::Park, park)
+            .unwrap()
+            .pending
+    );
     assert!(sampled(sim.service_coverage_at(ServiceKind::Park, near)));
 }
 
@@ -214,7 +227,10 @@ fn p12_e1_coverage_follows_unstaffing_and_blackout_of_its_provider() {
         let (world, resources) = sim.world_res();
         electricity_flow_system(world, resources);
     }
-    assert!(pending(&sim, park), "the sample still has the powered provider");
+    assert!(
+        pending(&sim, park),
+        "the sample still has the powered provider"
+    );
     update(&mut sim, slot(5, PARK));
     assert!(!pending(&sim, park));
 }

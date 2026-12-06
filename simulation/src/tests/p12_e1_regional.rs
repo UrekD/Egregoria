@@ -88,7 +88,11 @@ fn p12_e1_alert_first_target_survives_a_network_rebuild() {
     enable(&test);
     ready(&test);
     let before = test.g.utility_alert_summary().unwrap();
-    assert_eq!(before.power.count, homes.len() as u64, "a blackout covers the homes");
+    assert_eq!(
+        before.power.count,
+        homes.len() as u64,
+        "a blackout covers the homes"
+    );
     let first = before.power.first.expect("a blackout names a building");
 
     // One hire inside the blacked-out network rebuilds its row.
@@ -96,7 +100,11 @@ fn p12_e1_alert_first_target_survives_a_network_rebuild() {
     ready(&test);
     let after = test.g.utility_alert_summary().unwrap();
     assert_eq!(after.power.count, before.power.count);
-    assert_eq!(after.power.first, Some(first), "the alert keeps its first target");
+    assert_eq!(
+        after.power.first,
+        Some(first),
+        "the alert keeps its first target"
+    );
     assert!(!after.power.pending);
 }
 
