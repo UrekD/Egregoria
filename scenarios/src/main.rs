@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Write};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -37,7 +38,7 @@ fn usage() -> String {
         ])
         .collect::<Vec<_>>()
         .join("|");
-    format!("Usage: scenarios <{names}> [--json out.json] [--hashes out.jsonl] [--check-projection baseline.json] [--twice | --gate (perf_10k only)] [--background-fire (perf_10k only)]\n       scenarios demo-cities --save-root <dir>\n       scenarios scaled-showcase --save-root <dir>\n       scenarios pathpark-fixture --save-root <dir>\n       scenarios water-fixtures --save-root <new-dir>\n       scenarios water-perf-fixtures --save-root <new-dir> [--allow-missing-bridge]\n       scenarios osm-city --input <overpass.json> --save-root <dir> [--replace] [--check]\n       scenarios citymap-schematic --out DIR [--input PATH] [--sava-input PATH]\n       scenarios citymap-spacing --json PATH [--jobs N] [--timing PATH]\n       scenarios citymap-build --out DIR [--input PATH] [--sava-input PATH] [--dry]\n       scenarios perf_scale --houses H --warmup W --ticks T [--sim-threads K]\n       scenarios perf-scale --agents N --layout compact|growing --warmup W --ticks T [--sim-threads K] [--persons-per-agent N]\n       scenarios traffic-repair compare --fixtures repair-cohort,repair-no-loss [--twice] [--resume] [--replay] [--json PATH]\n       scenarios traffic-repair compare --root DIR --fixtures ID --edit QUOTE.json [--twice] [--resume] [--replay] [--json PATH]\n       scenarios traffic-repair soak --root DIR --fixtures ID --days N [--twice] [--resume] [--replay] [--json PATH]\n       scenarios traffic-repair perf --agents N --layout compact|growing --warmup W --ticks T --pairs N --modes LIST [--manifest PATH] [--json PATH]\n       scenarios traffic-repair stage --manifest PATH --class release|diagnostic --out DIR [--bundle-root DIR] [--run-source SHA]\n       scenarios bench-slot --root DIR --slot ID --warmup W --ticks T [--sim-threads K] [--background-fire]")
+    format!("Usage: scenarios <{names}> [--json out.json] [--hashes out.jsonl] [--check-projection baseline.json] [--twice | --gate (perf_10k only)] [--background-fire (perf_10k only)] [--sim-threads K]\n       scenarios demo-cities --save-root <dir>\n       scenarios scaled-showcase --save-root <dir>\n       scenarios pathpark-fixture --save-root <dir>\n       scenarios water-fixtures --save-root <new-dir>\n       scenarios water-perf-fixtures --save-root <new-dir> [--allow-missing-bridge]\n       scenarios osm-city --input <overpass.json> --save-root <dir> [--replace] [--check]\n       scenarios citymap-schematic --out DIR [--input PATH] [--sava-input PATH]\n       scenarios citymap-spacing --json PATH [--jobs N] [--timing PATH]\n       scenarios citymap-build --out DIR [--input PATH] [--sava-input PATH] [--dry]\n       scenarios perf_scale --houses H --warmup W --ticks T [--sim-threads K]\n       scenarios perf-scale --agents N --layout compact|growing --warmup W --ticks T [--sim-threads K] [--persons-per-agent N]\n       scenarios traffic-repair compare --fixtures repair-cohort,repair-no-loss [--twice] [--resume] [--replay] [--json PATH]\n       scenarios traffic-repair compare --root DIR --fixtures ID --edit QUOTE.json [--twice] [--resume] [--replay] [--json PATH]\n       scenarios traffic-repair soak --root DIR --fixtures ID --days N [--twice] [--resume] [--replay] [--json PATH]\n       scenarios traffic-repair perf --agents N --layout compact|growing --warmup W --ticks T --pairs N --modes LIST [--manifest PATH] [--json PATH]\n       scenarios traffic-repair stage --manifest PATH --class release|diagnostic --out DIR [--bundle-root DIR] [--run-source SHA]\n       scenarios bench-slot --root DIR --slot ID --warmup W --ticks T [--sim-threads K] [--background-fire]")
 }
 
 fn main() -> ExitCode {
@@ -290,12 +291,19 @@ fn run() -> Result<(), String> {
     let mut twice = false;
     let mut gate = false;
     let mut background_fire = false;
+    let mut workers = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--twice") if !twice => twice = true,
             Some("--gate") if !gate => gate = true,
             Some("--background-fire") if name == PERF_10K.0.name && !background_fire => {
                 background_fire = true;
+            }
+            Some("--sim-threads") if workers.is_none() => {
+                workers = Some(
+                    NonZeroUsize::new(number_arg(&mut args, "--sim-threads")?)
+                        .ok_or("--sim-threads must be greater than zero")?,
+                );
             }
             Some("--json") if json.is_none() => {
                 json = Some(path_arg(&mut args, "--json", "an output path")?)
@@ -359,6 +367,9 @@ fn run() -> Result<(), String> {
             None => None,
         };
         let mut ctx = ScenarioCtx::new(*options);
+        if let Some(workers) = workers {
+            ctx.set_sim_workers(workers)?;
+        }
         if json.is_some() && matches!(scenario.name, "perf" | "perf_10k" | "pathpark_scale") {
             ctx.enable_perf_timings();
         }
@@ -509,7 +520,7 @@ mod tests {
     }
 
     #[test]
-    fn scale_m0_exposes_the_serial_worker_contract() {
+    fn scale_l3_rejects_zero_simulation_workers() {
         for (name, workload) in [
             ("perf_scale", vec!["--houses", "1"]),
             ("bench-slot", vec!["--root", ".", "--slot", "city"]),
@@ -517,12 +528,9 @@ mod tests {
             let args =
                 workload
                     .into_iter()
-                    .chain(["--warmup", "0", "--ticks", "1", "--sim-threads", "2"]);
+                    .chain(["--warmup", "0", "--ticks", "1", "--sim-threads", "0"]);
             let err = run_benchmark(name, args.map(OsString::from)).unwrap_err();
-            assert!(
-                err.contains("only one simulation worker is available"),
-                "{err}"
-            );
+            assert_eq!(err, "--sim-threads must be greater than zero");
         }
     }
 

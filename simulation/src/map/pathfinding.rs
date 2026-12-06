@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use slotmapd::Key;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 #[path = "../map_dynamic/route_cache.rs"]
 mod route_cache;
@@ -1199,6 +1200,16 @@ impl Map {
         if let Some(routes) = self.walking_routes.get_mut() {
             routes.clear_costs();
         }
+    }
+
+    pub(crate) fn prime_driving_reachability(&self) -> Option<Duration> {
+        if self.driving_reachability.get().is_some() {
+            return None;
+        }
+        let start = Instant::now();
+        self.driving_reachability
+            .get_or_init(|| super::reachability::DrivingReachability::build(self));
+        Some(start.elapsed())
     }
 
     fn driving_reachability(&self) -> &super::reachability::DrivingReachability {

@@ -17,6 +17,7 @@ use simulation::transportation::Location;
 use simulation::world_command::{CommandOutcomes, WorldCommand};
 use simulation::{HumanEnt, MapPreset, Simulation, SimulationOptions, SlotId, SnapshotRevision};
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::time::Instant;
 
@@ -35,7 +36,7 @@ pub fn run_perf_case(ctx: &mut ScenarioCtx, case: PerfCase) -> Result<(), String
 }
 
 fn run_paris(ctx: &mut ScenarioCtx, case: PerfCase) -> Result<MeasuredWindow, String> {
-    validate_case(case)?;
+    ctx.set_sim_workers(validate_case(case)?)?;
     setup_paris(ctx, case.agents)?;
     measure_windows(
         ctx,
@@ -89,7 +90,7 @@ pub fn bench_slot_with_fire_profile(
     workers: usize,
     background_fire: bool,
 ) -> Result<BenchmarkReport, String> {
-    validate_workers(workers)?;
+    let sim_workers = validate_workers(workers)?;
     validate_window(measured_ticks)?;
     // Resolve paths before initialization changes the current working directory.
     let root = std::path::absolute(root).map_err(|error| error.to_string())?;
@@ -120,6 +121,7 @@ pub fn bench_slot_with_fire_profile(
     if opening.is_some() && id.as_str() == "lesce_osm" {
         ctx.sim.use_curb_only_benchmark_parking();
     }
+    ctx.set_sim_workers(sim_workers)?;
     let window = measure_windows(
         &mut ctx,
         warmup_ticks,
@@ -152,23 +154,17 @@ pub fn bench_slot_with_fire_profile(
     )
 }
 
-fn validate_case(case: PerfCase) -> Result<(), String> {
-    validate_workers(case.workers)?;
+fn validate_case(case: PerfCase) -> Result<NonZeroUsize, String> {
+    let workers = validate_workers(case.workers)?;
     validate_window(case.measured_ticks)?;
     if case.agents == 0 {
         return Err("benchmark requires at least one resident".into());
     }
-    Ok(())
+    Ok(workers)
 }
 
-fn validate_workers(workers: usize) -> Result<(), String> {
-    match workers {
-        1 => Ok(()),
-        0 => Err("--sim-threads must be greater than zero".into()),
-        _ => {
-            Err("only one simulation worker is available until parallel schedules are wired".into())
-        }
-    }
+fn validate_workers(workers: usize) -> Result<NonZeroUsize, String> {
+    NonZeroUsize::new(workers).ok_or_else(|| "--sim-threads must be greater than zero".into())
 }
 
 fn validate_window(measured_ticks: u64) -> Result<(), String> {
@@ -462,7 +458,7 @@ pub fn benchmark_layout_with_scale(
     layout: PerfLayout,
     scale: PopulationScale,
 ) -> Result<BenchmarkReport, String> {
-    validate_case(case)?;
+    let workers = validate_case(case)?;
     if case.agents > MAX_LAYOUT_AGENTS {
         return Err(format!("--agents must be at most {MAX_LAYOUT_AGENTS}"));
     }
@@ -473,6 +469,7 @@ pub fn benchmark_layout_with_scale(
         persons_per_agent: scale.persons_per_agent(),
         ..perf::OPTIONS
     });
+    ctx.set_sim_workers(workers)?;
     setup_grid(&mut ctx, fixture.grid_side, case.agents)?;
     let window = measure_windows(
         &mut ctx,
@@ -778,6 +775,102 @@ mod tests {
     use crate::builders::grid_city;
     use crate::builtin::smoke;
     use geom::vec2;
+
+    #[test]
+    fn scale_l3_parallel_benchmark_preserves_world_checkpoints() {
+        let case = PerfCase {
+            agents: 512,
+            warmup_ticks: 500,
+            measured_ticks: 1_500,
+            workers: 1,
+        };
+        let mut serial = ScenarioCtx::new(perf::OPTIONS);
+        let mut parallel = ScenarioCtx::new(perf::OPTIONS);
+        let mut expected = Vec::new();
+        let mut actual = Vec::new();
+        serial
+            .run_with_hashes("parallel-paris", &mut expected, |ctx| {
+                run_perf_case(ctx, case)
+            })
+            .unwrap();
+        parallel
+            .run_with_hashes("parallel-paris", &mut actual, |ctx| {
+                run_perf_case(ctx, PerfCase { workers: 4, ..case })
+            })
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(actual).unwrap(),
+            String::from_utf8(expected).unwrap()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires generated showcase_city and lesce_osm slots in EGR_L3_SLOT_ROOT"]
+    fn scale_l3_saved_slots_match_across_worker_counts() {
+        use simulation::transportation::RoadThroughput;
+
+        let root = std::path::absolute(
+            std::env::var_os("EGR_L3_SLOT_ROOT")
+                .expect("set EGR_L3_SLOT_ROOT to the slot directory"),
+        )
+        .unwrap();
+        ScenarioCtx::initialize();
+
+        let trace = |slot: &SlotId, workers| {
+            let mut sim = Simulation::load_from_slot(&root, slot).unwrap();
+            let mut schedule = Simulation::schedule_with_workers(workers).unwrap();
+            for _ in 0..500 {
+                sim.tick(&mut schedule, &[]);
+            }
+            let mut checkpoints = Vec::new();
+            for _ in 0..30 {
+                for _ in 0..100 {
+                    sim.tick(&mut schedule, &[]);
+                }
+                let throughput = sim.read::<RoadThroughput>();
+                let road_entries: BTreeMap<_, _> = sim
+                    .map()
+                    .roads()
+                    .keys()
+                    .map(|road| (road, throughput.current_window(road)))
+                    .collect();
+                checkpoints.push((sim.get_tick(), sim.hashes(), road_entries));
+            }
+            let stats: BTreeMap<_, _> = schedule.kernel_stats().collect();
+            (checkpoints, stats)
+        };
+
+        for name in ["showcase_city", "lesce_osm"] {
+            let slot = SlotId::new(name).unwrap();
+            let (serial, stats) = trace(&slot, NonZeroUsize::MIN);
+            assert!(stats.values().all(|stat| stat.serial_runs == 3_500));
+            for workers in [2, 4, 8] {
+                let (parallel, stats) = trace(&slot, NonZeroUsize::new(workers).unwrap());
+                assert_eq!(parallel.len(), serial.len());
+                for ((tick, hashes, roads), (expected_tick, expected_hashes, expected_roads)) in
+                    parallel.iter().zip(&serial)
+                {
+                    assert_eq!(tick, expected_tick, "{name}, {workers} workers");
+                    assert_eq!(
+                        hashes, expected_hashes,
+                        "{name}, {workers} workers, tick {tick}"
+                    );
+                    assert_eq!(
+                        roads, expected_roads,
+                        "{name}, {workers} workers, tick {tick}"
+                    );
+                }
+                if name == "lesce_osm" {
+                    let vehicles = stats["vehicle_decision_system"];
+                    assert!(vehicles.parallel_runs > 0, "{workers} workers");
+                    assert!(vehicles.fallback_runs > 0, "{workers} workers");
+                }
+                eprintln!(
+                    "{name}, {workers} workers: 3,000 ticks, 30 matched checkpoints, {stats:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn scale_m0_positive_demand_seeds_one_resident_per_house() {

@@ -11,6 +11,7 @@ use crate::transportation::{
     TraversalOwner,
 };
 use crate::transportation::{Vehicle, VehicleKind, VehicleState, TIME_TO_PARK};
+use crate::utils::par::{KernelCtx, KernelRun};
 use crate::utils::resources::Resources;
 use crate::world::{VehicleEnt, VehicleID, VehicleWork};
 use crate::ParCommandBuffer;
@@ -978,6 +979,35 @@ fn roundabout_merge_limits(
     holds
 }
 
+fn apply_ring_caps(
+    merge_limits: &RoundaboutHolds,
+    id: VehicleID,
+    area: RoundaboutArea,
+    vehicle: &Vehicle,
+    speed: &mut Speed,
+) -> Option<QueueHoldReason> {
+    if !matches!(area, RoundaboutArea::Ring(_)) {
+        return None;
+    }
+    let mut hold = None;
+    let deceleration = vehicle.kind.deceleration();
+    if let Some((cap, blocker)) = merge_limits.entry_cap(id, deceleration) {
+        if speed.0 > cap {
+            speed.0 = cap;
+            hold = Some(QueueHoldReason::Conflict(Some(blocker)));
+        }
+    }
+    // Ring traffic asked to give way, and a driver kept off the ring after
+    // its hold line, stop as the hold line does.
+    if let Some((cap, blocker)) = merge_limits.ring_cap(id, deceleration) {
+        if speed.0 > cap {
+            speed.0 = cap;
+            hold = Some(QueueHoldReason::Conflict(Some(blocker)));
+        }
+    }
+    hold
+}
+
 pub fn vehicle_decision_system(world: &mut World, resources: &mut Resources) {
     profiling::scope!("transportation::vehicle_decision_system");
     let map = &*resources.read::<Map>();
@@ -1057,22 +1087,8 @@ pub fn vehicle_decision_system(world: &mut World, resources: &mut Resources) {
                 );
                 None
             };
-            if matches!(area, RoundaboutArea::Ring(_)) {
-                let deceleration = vehicle.kind.deceleration();
-                if let Some((cap, blocker)) = merge_limits.entry_cap(id, deceleration) {
-                    if speed.0 > cap {
-                        speed.0 = cap;
-                        hold = Some(QueueHoldReason::Conflict(Some(blocker)));
-                    }
-                }
-                // Ring traffic asked to give way, and a driver kept off the ring after
-                // its hold line, stop as the hold line does.
-                if let Some((cap, blocker)) = merge_limits.ring_cap(id, deceleration) {
-                    if speed.0 > cap {
-                        speed.0 = cap;
-                        hold = Some(QueueHoldReason::Conflict(Some(blocker)));
-                    }
-                }
+            if let Some(reason) = apply_ring_caps(&merge_limits, id, area, vehicle, speed) {
+                hold = Some(reason);
             }
             if let Some(reason) = hold.filter(|_| watched) {
                 diagnostics.record_hold(id, traversal, tick, reason);
@@ -1081,6 +1097,60 @@ pub fn vehicle_decision_system(world: &mut World, resources: &mut Resources) {
     if timing {
         resources.write::<FireWorkTiming>().movement += elapsed;
     }
+}
+
+/// Pooled vehicle decisions. Traced (diagnostics) and fire-sweep passes stay
+/// serial: they write shared state from inside the per-vehicle callback.
+pub(crate) fn vehicle_decision_kernel(
+    world: &mut World,
+    resources: &mut Resources,
+    kernel: KernelCtx<'_>,
+) -> KernelRun {
+    const MIN_BATCH: usize = 768;
+    let KernelCtx::Pool(pool) = kernel else {
+        vehicle_decision_system(world, resources);
+        return KernelRun::Serial;
+    };
+    if resources.read::<FireFleet>().has_sweeps() || resources.read::<QueueDiagnostics>().observing()
+    {
+        vehicle_decision_system(world, resources);
+        return KernelRun::Serial;
+    }
+    profiling::scope!("transportation::vehicle_decision_system");
+    let map = &*resources.read::<Map>();
+    let time = &*resources.read::<GameTime>();
+    let grid = &*resources.read::<TransportGrid>();
+    let admission = resources.read::<junction_admission::JunctionAdmission>();
+    let merge_limits = roundabout_merge_limits(
+        world,
+        map,
+        grid,
+        &admission,
+        crate::map_dynamic::transit::elapsed_ticks(resources).0,
+    );
+    drop(admission);
+    let roundabouts = RoundaboutAreas::new(map);
+    world.vehicles.edit_vehicle_colliders_in_pool(
+        pool,
+        MIN_BATCH,
+        |id, it, trans, speed, vehicle, collider| {
+            let area = roundabouts.at(it, trans.pos);
+            vehicle_decision_traced::<false>(
+                map,
+                time,
+                grid,
+                id,
+                it,
+                trans,
+                speed,
+                vehicle,
+                &collider,
+                area,
+                merge_limits.released(id),
+            );
+            apply_ring_caps(&merge_limits, id, area, vehicle, speed);
+        },
+    )
 }
 
 pub fn vehicle_decision(

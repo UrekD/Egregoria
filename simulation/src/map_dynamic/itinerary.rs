@@ -14,6 +14,7 @@ use crate::transportation::{
     put_pedestrian_in_transport_grid, Location, RoadThroughput, RoadUserKind, TransportGrid,
     VehicleKind,
 };
+use crate::utils::par::{KernelCtx, KernelRun};
 use crate::utils::resources::Resources;
 use crate::world::{TrainID, VehicleWork};
 use crate::{HumanWork, World};
@@ -2085,6 +2086,17 @@ struct MovementAdmission<'a> {
     hold: Option<HoldReason>,
     observe_discharge: bool,
     discharged: Option<crate::map::TurnID>,
+}
+
+/// Scheduler entry for `itinerary_update`. Movement shares sinks (grid,
+/// throughput, admission, reroute cache) across users, so it runs serially.
+pub(crate) fn itinerary_kernel(
+    world: &mut World,
+    resources: &mut Resources,
+    _kernel: KernelCtx<'_>,
+) -> KernelRun {
+    itinerary_update(world, resources);
+    KernelRun::Serial
 }
 
 pub fn itinerary_update(world: &mut World, resources: &mut Resources) {

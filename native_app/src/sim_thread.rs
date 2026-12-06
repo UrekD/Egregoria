@@ -12,7 +12,7 @@ use common::timestep::{debug_up_dt, MAX_WARP};
 use simulation::map::{LandTileId, TilePurchased, WaterEditError, WaterEditOutcome};
 use simulation::transportation::RoadThroughput;
 use simulation::utils::replay::{ReplayAdvance, ReplayBudget, ReplayNext, ReplayOperation};
-use simulation::utils::scheduler::SeqSchedule;
+use simulation::utils::scheduler::{KernelStats, SeqSchedule};
 use simulation::world_command::{
     CommandOutcomes, LinkOutcome, Rejection, WorldCommand, WorldCommands,
 };
@@ -182,6 +182,8 @@ pub(crate) struct SimStatus {
     pub achieved_warp: Option<(u32, f64)>,
     pub last_tick_duration: Duration,
     pub schedule_samples: Arc<[(String, f32)]>,
+    pub simulation_workers: usize,
+    pub kernel_stats: Arc<[(&'static str, KernelStats)]>,
     pub replay_progress: Option<ReplayProgress>,
 }
 
@@ -615,10 +617,18 @@ impl SimThread {
 
     pub(crate) fn from_world_with_replay(
         world: Arc<RwLock<Simulation>>,
-        schedule: SeqSchedule,
+        #[allow(unused_mut)] mut schedule: SeqSchedule,
         generation: u64,
         replay: Option<SimulationReplayLoader>,
     ) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let cpus = thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+            let workers = std::num::NonZeroUsize::new(cpus.saturating_sub(2).clamp(1, 8)).unwrap();
+            if let Err(error) = schedule.set_workers(workers) {
+                log::warn!("Could not start {workers} simulation workers: {error}");
+            }
+        }
         Self::from_view(
             Arc::new(WorldView::new(world)),
             schedule,
@@ -979,6 +989,7 @@ impl Worker {
     ) -> Self {
         let now = Instant::now();
         let replay_progress = replay.as_ref().map(Self::replay_progress);
+        let simulation_workers = schedule.workers().get();
         Self {
             schedule,
             status: SimStatus {
@@ -996,6 +1007,8 @@ impl Worker {
                 achieved_warp: None,
                 last_tick_duration: Duration::ZERO,
                 schedule_samples: Arc::from([]),
+                simulation_workers,
+                kernel_stats: Arc::from([]),
                 replay_progress,
             },
             clock: Clock::new(now),
@@ -1199,6 +1212,7 @@ impl Worker {
         self.status.achieved_warp = self.clock.achieved.map(|rate| (self.clock.warp, rate));
         if now >= self.next_sample {
             self.status.schedule_samples = self.schedule.times().into();
+            self.status.kernel_stats = self.schedule.kernel_stats().collect();
             self.next_sample = now + Duration::from_millis(250);
         }
         *status.lock().unwrap() = self.status.clone();

@@ -26,7 +26,7 @@ use crate::map_dynamic::transit::{
     transit_board_update, transit_dispatch_update, transit_stop_update,
 };
 use crate::map_dynamic::{
-    coverage_update, dispatch_system, electricity_flow_system, env_update, itinerary_update,
+    coverage_update, dispatch_system, electricity_flow_system, env_update, itinerary_kernel,
     routing_changed_system, routing_update_system, utility_flow_update, BuildingInfos,
     CoverageGrid, Destination, Dispatcher, ElectricityFlow, EnvGrid, ParkingManagement, Transit,
     UtilityFlow,
@@ -40,8 +40,8 @@ use crate::souls::happiness::{happiness_update, Happiness};
 use crate::souls::household::{household_update, HouseholdClaims};
 use crate::souls::human::update_decision_system;
 use crate::souls::service_dispatch::{advance_fire_trips, dispatch_fire, FireFleet};
-use crate::transportation::pedestrian_decision_system;
-use crate::transportation::road::{vehicle_decision_system, vehicle_state_update_system};
+use crate::transportation::pedestrian_decision_kernel;
+use crate::transportation::road::{vehicle_decision_kernel, vehicle_state_update_system};
 use crate::transportation::road_throughput::{road_throughput_update, RoadThroughput};
 use crate::transportation::testing_vehicles::{random_vehicles_update, RandomVehicles};
 use crate::transportation::train::{
@@ -50,14 +50,15 @@ use crate::transportation::train::{
 use crate::transportation::{transport_grid_synchronize, TransportGrid, TransportState};
 use crate::utils::replay::ReplayJson;
 use crate::utils::resources::Resources;
+use crate::utils::scheduler::{KernelFn, RunnableSystem, SeqSchedule};
 use crate::world::{
     CompanyEnt, FreightStationEnt, FreightStationID, HumanEnt, HumanID, TrainEnt, VehicleEnt,
     WagonEnt,
 };
 use crate::World;
 use crate::{
-    add_souls_to_empty_buildings, utils, ParCommandBuffer, RandProvider, Replay, RunnableSystem,
-    Simulation, SimulationOptions, INITIAL_TICK,
+    add_souls_to_empty_buildings, utils, ParCommandBuffer, RandProvider, Replay, Simulation,
+    SimulationOptions, INITIAL_TICK,
 };
 
 pub fn init() {
@@ -210,10 +211,10 @@ fn register_systems_and_resources() {
     register_system("update_decision_system", update_decision_system);
     register_system("household_update", household_update);
     register_system("company_system", company_system);
-    register_system("pedestrian_decision_system", pedestrian_decision_system);
+    register_kernel("pedestrian_decision_system", pedestrian_decision_kernel);
     register_system("transport_grid_synchronize", transport_grid_synchronize);
     register_system("locomotive_system", locomotive_system);
-    register_system("vehicle_decision_system", vehicle_decision_system);
+    register_kernel("vehicle_decision_system", vehicle_decision_kernel);
     register_system("vehicle_state_update_system", vehicle_state_update_system);
     register_system("transit_stop_update", transit_stop_update);
     register_system("transit_dispatch_update", transit_dispatch_update);
@@ -224,7 +225,7 @@ fn register_systems_and_resources() {
     });
     register_system("routing_changed_system", routing_changed_system);
     register_system("routing_update_system", routing_update_system);
-    register_system("itinerary_update", itinerary_update);
+    register_kernel("itinerary_update", itinerary_kernel);
     register_system("lane_scoring_update", crate::map::lane_scoring_update);
     register_system(
         "queue_diagnostics_update",
@@ -888,8 +889,20 @@ impl SaveLoadFunc {
     }
 }
 
-pub(crate) struct GSystem {
-    pub(crate) s: Box<dyn Fn() -> Box<dyn RunnableSystem>>,
+pub(crate) enum GSystem {
+    Ordinary(Box<dyn Fn() -> Box<dyn RunnableSystem>>),
+    Kernel(&'static str, KernelFn),
+}
+
+impl GSystem {
+    pub(crate) fn add_to(&self, schedule: &mut SeqSchedule) {
+        match self {
+            Self::Ordinary(factory) => {
+                schedule.add_system(factory());
+            }
+            Self::Kernel(name, run) => schedule.add_kernel(name, *run),
+        }
+    }
 }
 
 pub(crate) static mut INIT_FUNCS: Vec<InitFunc> = Vec::new();
@@ -906,22 +919,26 @@ pub(crate) static mut GSYSTEMS: Vec<GSystem> = Vec::new();
 
 fn register_system(name: &'static str, s: fn(&mut World, &mut Resources)) {
     unsafe {
-        GSYSTEMS.push(GSystem {
-            s: Box::new(move || {
-                Box::new(utils::scheduler::RunnableFn {
-                    f: move |sim| s(&mut sim.world, &mut sim.resources),
-                    name,
-                })
-            }),
-        });
+        GSYSTEMS.push(GSystem::Ordinary(Box::new(move || {
+            Box::new(utils::scheduler::RunnableFn {
+                f: move |sim| s(&mut sim.world, &mut sim.resources),
+                name,
+            })
+        })));
     }
 }
 
 fn register_system_sim(name: &'static str, s: fn(&mut Simulation)) {
     unsafe {
-        GSYSTEMS.push(GSystem {
-            s: Box::new(move || Box::new(utils::scheduler::RunnableFn { f: s, name })),
-        });
+        GSYSTEMS.push(GSystem::Ordinary(Box::new(move || {
+            Box::new(utils::scheduler::RunnableFn { f: s, name })
+        })));
+    }
+}
+
+fn register_kernel(name: &'static str, run: KernelFn) {
+    unsafe {
+        GSYSTEMS.push(GSystem::Kernel(name, run));
     }
 }
 

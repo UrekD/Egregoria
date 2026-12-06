@@ -7,7 +7,7 @@ use simulation::economy::Government;
 use simulation::map_dynamic::{Destination, ParkingManagement, RoutingStep};
 use simulation::transportation::{Location, VehicleKind, VehicleState};
 use simulation::utils::rand_provider::RandProvider;
-use simulation::utils::scheduler::SeqSchedule;
+use simulation::utils::scheduler::{KernelStats, SeqSchedule};
 use simulation::world_command::WorldCommand;
 use simulation::{EntityID, Simulation, SimulationOptions};
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,6 +15,7 @@ use std::fs;
 use std::hash::Hasher;
 use std::io::{ErrorKind, Write};
 use std::path::Path;
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Once;
 use std::time::Duration;
@@ -234,10 +235,13 @@ pub struct PerfTimings {
     system_timings: BTreeMap<&'static str, SystemTiming>,
     max_ms_per_tick: f64,
     max_tick: u64,
+    simulation_workers: usize,
+    kernel_stats: BTreeMap<&'static str, KernelStats>,
 }
 
 #[derive(Serialize)]
 struct SystemTiming {
+    mean_ms: f64,
     median_ms: f64,
     p99_ms: f32,
     max_ms: f32,
@@ -281,6 +285,8 @@ impl PerfTimingRecorder {
                     let p99_ms = samples[(n * 99).div_ceil(100) - 1].1;
                     let (max_tick, max_ms) = samples[n - 1];
                     let timing = SystemTiming {
+                        mean_ms: samples.iter().map(|(_, ms)| f64::from(*ms)).sum::<f64>()
+                            / n as f64,
                         median_ms,
                         p99_ms,
                         max_ms,
@@ -293,6 +299,8 @@ impl PerfTimingRecorder {
                 system_timings,
                 max_ms_per_tick: elapsed.as_secs_f64() * 1_000.0,
                 max_tick,
+                simulation_workers: 1,
+                kernel_stats: BTreeMap::new(),
             });
         }
         for samples in self.systems.values_mut() {
@@ -370,6 +378,12 @@ impl ScenarioCtx {
             return Err(format!("could not tear down fixture site {site:?}"));
         }
         Ok(())
+    }
+
+    pub fn set_sim_workers(&mut self, workers: NonZeroUsize) -> Result<(), String> {
+        self.sched
+            .set_workers(workers)
+            .map_err(|error| format!("could not start {workers} simulation workers: {error}"))
     }
 
     /// Queue commands in order for the next tick.
@@ -467,7 +481,10 @@ impl ScenarioCtx {
     }
 
     pub fn take_measured_timings(&mut self) -> Option<PerfTimings> {
-        self.perf_timings.as_mut()?.measured.take()
+        let mut timings = self.perf_timings.as_mut()?.measured.take()?;
+        timings.simulation_workers = self.sched.workers().get();
+        timings.kernel_stats = self.sched.kernel_stats().collect();
+        Some(timings)
     }
 
     /// Capture current world counts and tick throughput since the previous sample.
@@ -623,6 +640,7 @@ impl ScenarioCtx {
         self.determinism_pass = None;
         let first = first?;
         let mut second_ctx = Self::new(opts);
+        second_ctx.set_sim_workers(self.sched.workers())?;
         second_ctx.determinism_pass = Some(2);
         let second = second_ctx.record_checkpoints(&mut run)?;
 
@@ -653,6 +671,7 @@ impl ScenarioCtx {
 
         let midpoint = ticks / 2;
         let mut resumed = Self::new(opts);
+        resumed.set_sim_workers(self.sched.workers())?;
         run_for(&mut resumed, midpoint)?;
         resumed.reload()?;
         resumed.run_ticks(ticks - midpoint);
@@ -664,8 +683,11 @@ impl ScenarioCtx {
     }
 
     pub(crate) fn reload(&mut self) -> Result<(), String> {
-        self.sim = self.round_tripped()?;
-        self.sched = Simulation::schedule();
+        let sim = self.round_tripped()?;
+        let schedule = Simulation::schedule_with_workers(self.sched.workers())
+            .map_err(|error| format!("could not restore simulation schedule: {error}"))?;
+        self.sim = sim;
+        self.sched = schedule;
         Ok(())
     }
 
@@ -1169,10 +1191,18 @@ mod tests {
             json!(timings.measured.unwrap()),
             json!({
                 "system_timings": {
-                    "periodic": {"median_ms": 1.0, "p99_ms": 4.0, "max_ms": 20.0, "max_tick": 2}
+                    "periodic": {
+                        "mean_ms": 124.0 / 102.0,
+                        "median_ms": 1.0,
+                        "p99_ms": 4.0,
+                        "max_ms": 20.0,
+                        "max_tick": 2,
+                    }
                 },
                 "max_ms_per_tick": 40.0,
                 "max_tick": 3,
+                "simulation_workers": 1,
+                "kernel_stats": {},
             })
         );
     }

@@ -20,6 +20,7 @@ use crate::transportation::train::{Locomotive, LocomotiveReservation, RailWagon}
 use crate::transportation::{
     Location, Pedestrian, Speed, TransportGrid, Transporter, Vehicle, VehicleKind, VehicleState,
 };
+use crate::utils::par::{for_each_chunk, KernelRun};
 use crate::utils::par_command_buffer::SimDrop;
 use crate::{impl_entity, impl_trans, Simulation};
 use common::iter::chain;
@@ -27,6 +28,7 @@ use common::FastSet;
 use derive_more::{From, TryInto};
 use geom::{Transform, Vec2, Vec3};
 use prototypes::{GoodsCompanyID, MAX_PROFILED_SLOTS};
+use rayon::ThreadPool;
 use serde::Deserialize;
 use slotmapd::__impl::Serialize;
 use slotmapd::{new_key_type, HopSlotMap, Key};
@@ -786,6 +788,55 @@ impl HumanStorage {
         (owner, riders)
     }
 
+    pub(crate) fn edit_active_movement_in_pool(
+        &mut self,
+        kind: HumanWork,
+        pool: &ThreadPool,
+        min_batch: usize,
+        edit: impl Fn(&mut HumanEnt) + Send + Sync,
+    ) -> KernelRun {
+        let mut ids = Vec::new();
+        self.collect_active(kind, &mut ids);
+        let run = if ids.len() < min_batch {
+            for &id in &ids {
+                self.edit(id, &edit);
+            }
+            KernelRun::Fallback
+        } else {
+            let mut active = ids.iter().peekable();
+            let mut batch = Vec::with_capacity(ids.len());
+            for (id, human) in &mut self.entities {
+                if active.next_if_eq(&&id).is_some() {
+                    batch.push((id, human, 0));
+                    if active.peek().is_none() {
+                        break;
+                    }
+                }
+            }
+            debug_assert_eq!(batch.len(), ids.len());
+            // A worker panic can leave a partially edited batch. Rebuild the
+            // derived index if the caller catches it and reuses the world.
+            self.activity.dirty = true;
+            for_each_chunk(pool, &mut batch, 256, |chunk| {
+                for (_, human, membership) in chunk {
+                    edit(human);
+                    *membership = HumanWork::movement_membership(human);
+                }
+            });
+            for (id, _, membership) in batch {
+                let slot = HumanActivity::slot(id);
+                let previous = self.activity.slots[slot].1;
+                self.activity.set(
+                    slot,
+                    (previous & !HumanWork::ITINERARY_MEMBERSHIP) | membership,
+                );
+            }
+            self.activity.dirty = false;
+            KernelRun::parallel(ids.len())
+        };
+        run
+    }
+
     fn insert_indexed(&mut self, human: HumanEnt) -> HumanID {
         let id = self.entities.insert(human);
         if !self.activity.dirty {
@@ -856,6 +907,16 @@ impl VehicleWork {
             | (u8::from(Self::needs_parking_step(&vehicle.vehicle.state)) << Self::Parking as usize)
             | (u8::from(!vehicle.it.is_inert()) << Self::Moving as usize)
     }
+}
+
+/// Items per task of a pooled vehicle pass, fixed so chunking never depends on
+/// the worker count.
+const VEHICLE_CHUNK: usize = 128;
+
+#[derive(Default)]
+struct PooledVehicleEdit {
+    membership: Option<u8>,
+    collider_changed: bool,
 }
 
 /// Distinct touches kept before the sets are rebuilt from the storage instead.
@@ -1200,6 +1261,72 @@ impl VehicleStorage {
                 }
             },
         );
+    }
+
+    /// `edit_vehicle_colliders` over fixed chunks of the active set. Membership
+    /// and collider-change bookkeeping is applied serially in slot order, so the
+    /// derived index is identical for every pool size. Batches under `min_batch`
+    /// run on the caller's thread.
+    pub(crate) fn edit_vehicle_colliders_in_pool(
+        &mut self,
+        pool: &ThreadPool,
+        min_batch: usize,
+        edit: impl Fn(VehicleID, &Itinerary, &mut Transform, &mut Speed, &mut Vehicle, Transporter)
+            + Send
+            + Sync,
+    ) -> KernelRun {
+        self.activity.settle(&self.entities);
+        let slots: Vec<usize> = self.activity.sets[VehicleWork::Collider as usize]
+            .active_slots()
+            .collect();
+        if slots.len() < min_batch {
+            self.edit_vehicle_colliders(|id, it, trans, speed, vehicle, collider| {
+                edit(id, it, trans, speed, vehicle, collider)
+            });
+            return KernelRun::Fallback;
+        }
+        let mut active = slots.iter().map(|&slot| self.activity.slots[slot].0).peekable();
+        let mut batch = Vec::with_capacity(slots.len());
+        for (id, vehicle) in &mut self.entities {
+            if active.next_if_eq(&id).is_some() {
+                batch.push((id, vehicle, PooledVehicleEdit::default()));
+                if active.peek().is_none() {
+                    break;
+                }
+            }
+        }
+        debug_assert_eq!(batch.len(), slots.len());
+        // A worker panic can leave a partially edited batch. Rebuild the
+        // derived index if the caller catches it and reuses the world.
+        self.activity.dirty = true;
+        for_each_chunk(pool, &mut batch, VEHICLE_CHUNK, |chunk| {
+            for (id, entity, result) in chunk {
+                let before = vehicle_collider_state(entity);
+                let parking = VehicleWork::needs_parking_step(&entity.vehicle.state);
+                let VehicleEnt {
+                    trans,
+                    speed,
+                    vehicle,
+                    it,
+                    collider,
+                } = &mut **entity;
+                edit(*id, it, trans, speed, vehicle, collider.unwrap());
+                result.membership = (parking != VehicleWork::needs_parking_step(&vehicle.state))
+                    .then(|| VehicleWork::membership(entity));
+                result.collider_changed = before != vehicle_collider_state(entity);
+            }
+        });
+        let results: Vec<_> = batch.into_iter().map(|(_, _, result)| result).collect();
+        for (&slot, result) in slots.iter().zip(results) {
+            if let Some(membership) = result.membership {
+                self.activity.set(slot, membership);
+            }
+            if result.collider_changed {
+                self.collider_changes.mark(slot);
+            }
+        }
+        self.activity.dirty = false;
+        KernelRun::parallel(slots.len())
     }
 
     fn visit_active_mut(

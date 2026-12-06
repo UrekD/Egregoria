@@ -280,6 +280,12 @@ fn debug(window: egui::Window<'_>, ui: &egui::Context, uiworld: &UiWorld, sim: &
 
         ui.separator();
         ui.label("Game system times");
+        if timings.simulation_workers != 0 {
+            ui.label(format!(
+                "Simulation workers: {}",
+                timings.simulation_workers
+            ));
+        }
 
         ui.columns(2, |ui| {
             ui[0].label("Systen name");
@@ -290,6 +296,12 @@ fn debug(window: egui::Window<'_>, ui: &egui::Context, uiworld: &UiWorld, sim: &
                 ui[1].label(format!("{time:.3}"));
             }
         });
+        for (name, stats) in timings.kernel_stats.iter() {
+            ui.label(format!(
+                "{name}: {} pool runs ({} items), {} small batches, {} serial runs",
+                stats.parallel_runs, stats.parallel_items, stats.fallback_runs, stats.serial_runs,
+            ));
+        }
     });
 }
 
