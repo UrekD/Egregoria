@@ -10,8 +10,8 @@ use common::{ChunkID_32, FastMap, FastSet};
 use engine::earcut::earcut;
 use engine::MeshBuilder;
 use engine::{
-    Drawable, FrameContext, GfxContext, InstancedMesh, InstancedMeshBuilder, LodSelect, Material, Mesh,
-    MeshInstance, MeshVertex, MetallicRoughness, SpriteBatch, SpriteBatchBuilder, Tesselator,
+    Drawable, FrameContext, GfxContext, InstancedMesh, InstancedMeshBuilder, LodSelect, Material,
+    Mesh, MeshInstance, MeshVertex, MetallicRoughness, SpriteBatch, SpriteBatchBuilder, Tesselator,
 };
 use geom::{
     minmax, vec2, vec3, Camera, Circle, Color, Intersect, LinearColor, PolyLine3, Polygon, Radians,
@@ -1981,9 +1981,8 @@ impl MapBuilders {
                             continue;
                         }
                     };
-                    slot.insert(InstancedMeshBuilder::new_ref(&mesh).with_lod(LodSelect::Batch(
-                        vec![BUILDING_LOD_DISTANCE, BUILDING_LOD2_DISTANCE],
-                    )))
+                    let lod = LodSelect::Batch(vec![BUILDING_LOD_DISTANCE, BUILDING_LOD2_DISTANCE]);
+                    slot.insert(InstancedMeshBuilder::new_ref(&mesh).with_lod(lod))
                 }
             };
             std::mem::swap(&mut builder.instances, instances);

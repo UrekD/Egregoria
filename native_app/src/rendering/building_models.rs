@@ -16,6 +16,10 @@ const MANIFEST: &str = include_str!("../../../assets/models/buildings/manifest.t
 /// A model fits a footprint it matches to this much, in meters.
 const FIT_EPSILON_M: f32 = 0.01;
 
+/// How far a model may be shrunk to fit the ground the simulation graded for it. The shell is
+/// inset from the lot by the terrain, so the largest models only fit by a few percent.
+pub const PROFILED_MIN_SCALE: f32 = 0.85;
+
 /// Walls are darkened like the shell's own when the site is abandoned.
 const ABANDONED_TINT: f32 = 0.34;
 
@@ -96,7 +100,11 @@ impl BuildingModels {
                     .filter(|size| size.is_finite() && *size > 0.0)
                     .ok_or_else(|| at("size is not a positive number"))
             };
-            index.cells.entry((zone, dens.ordinal())).or_default().push(index.models.len());
+            index
+                .cells
+                .entry((zone, dens.ordinal()))
+                .or_default()
+                .push(index.models.len());
             index.models.push(BuildingModel {
                 file: format!("buildings/{name}.glb"),
                 width: size(width)?,
@@ -115,33 +123,43 @@ impl BuildingModels {
         &self.models
     }
 
-    /// The model for a `width` (frontage) by `depth` footprint of this zone: among the models
-    /// that fit, the largest footprint, then the one closest to the footprint's proportions;
-    /// models of that same footprint are told apart by `key`.
+    /// The model for a `width` (frontage) by `depth` footprint of this zone. A model fits when
+    /// it is no larger than the footprint, or shrinks uniformly to it by no more than
+    /// `min_scale` (1 for no shrinking). Of the models that fit, the one covering the most
+    /// ground wins, then the one closest to the footprint's proportions; models of that same
+    /// footprint are told apart by `key`.
     pub fn select(
         &self,
         zone: ZoneKind,
         density: Density,
         width: f32,
         depth: f32,
+        min_scale: f32,
         key: u64,
-    ) -> Option<usize> {
+    ) -> Option<Choice> {
         let candidates = self.cells.get(&(zone, density.ordinal()))?;
-        let fits = |&&index: &&usize| {
-            let model = &self.models[index];
-            model.width <= width + FIT_EPSILON_M && model.depth <= depth + FIT_EPSILON_M
+        let scale_of = |model: &BuildingModel| {
+            let fit = |room: f32, size: f32| {
+                if size <= room + FIT_EPSILON_M {
+                    1.0
+                } else {
+                    room / size
+                }
+            };
+            fit(width, model.width).min(fit(depth, model.depth))
         };
         let proportion = (width / depth).ln();
         let rank = |model: &BuildingModel| {
+            let scale = scale_of(model);
             (
-                model.width * model.depth,
+                model.width * model.depth * scale * scale,
                 -((model.width / model.depth).ln() - proportion).abs(),
             )
         };
         let best = candidates
             .iter()
-            .filter(fits)
             .map(|&index| &self.models[index])
+            .filter(|model| scale_of(model) >= min_scale)
             .max_by(|a, b| {
                 let (a, b) = (rank(a), rank(b));
                 a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))
@@ -154,8 +172,18 @@ impl BuildingModels {
                 model.width == best.width && model.depth == best.depth
             })
             .collect();
-        Some(same[(mix(key) % same.len() as u64) as usize])
+        Some(Choice {
+            index: same[(mix(key) % same.len() as u64) as usize],
+            scale: scale_of(best),
+        })
     }
+}
+
+/// A model chosen for a footprint, and how much it is shrunk to fit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Choice {
+    pub index: usize,
+    pub scale: f32,
 }
 
 /// Where and how to draw a model for a building.
@@ -163,6 +191,7 @@ impl BuildingModels {
 pub struct Placement {
     pub model: usize,
     pub pos: Vec3,
+    /// The model's +X along the frontage; its length is the uniform scale the model is drawn at.
     pub dir: Vec3,
     pub tint: LinearColor,
     /// The simulation's own shell stays under the model: its walkway and retaining skirts.
@@ -175,8 +204,24 @@ pub fn dir_towards(footprint: &OBB, door: Vec2) -> Option<Vec3> {
     let across = footprint.axis()[0].try_normalize()?;
     let outward = door - footprint.center();
     let street_side = Vec2::new(0.0, -1.0).rotated_by(across);
-    let across = if street_side.dot(outward) < 0.0 { -across } else { across };
+    let across = if street_side.dot(outward) < 0.0 {
+        -across
+    } else {
+        across
+    };
     Some(across.z0())
+}
+
+/// Where a model smaller than `ground` stands on it: on the street edge, as near the door as
+/// the ground's width allows, so its entrance meets the simulation's walkway.
+fn seated(ground: &OBB, dir: Vec3, door: Vec2, model: &BuildingModel, scale: f32) -> Vec2 {
+    let [width, depth] = ground.axis().map(Vec2::mag);
+    let along = dir.xy();
+    let street = Vec2::new(0.0, -1.0).rotated_by(along);
+    let slack = ((width - model.width * scale) * 0.5).max(0.0);
+    let lateral = (door - ground.center()).dot(along).clamp(-slack, slack);
+    let forward = ((depth - model.depth * scale) * 0.5).max(0.0);
+    ground.center() + street * forward + along * lateral
 }
 
 /// A building's model. A lot the simulation reserves as a plain rectangle takes the model of
@@ -189,7 +234,14 @@ pub fn placement(models: &BuildingModels, building: &Building) -> Option<Placeme
         let fit = site.frozen_shell.as_ref()?.fit();
         let ground = fit.footprint();
         let [width, depth] = ground.axis().map(Vec2::mag);
-        let model = models.select(site.zone.kind, site.zone.density, width, depth, key)?;
+        let chosen = models.select(
+            site.zone.kind,
+            site.zone.density,
+            width,
+            depth,
+            PROFILED_MIN_SCALE,
+            key,
+        )?;
         let abandoned = matches!(
             site.site,
             simulation::map::GrowableSiteState::Abandoned { .. }
@@ -199,10 +251,18 @@ pub fn placement(models: &BuildingModels, building: &Building) -> Option<Placeme
         } else {
             LinearColor::WHITE
         };
+        let dir = dir_towards(&ground, fit.door().xy())?;
+        let pos = seated(
+            &ground,
+            dir,
+            fit.door().xy(),
+            models.model(chosen.index),
+            chosen.scale,
+        );
         return Some(Placement {
-            model,
-            pos: ground.center().z(fit.base_z()),
-            dir: dir_towards(&ground, fit.door().xy())?,
+            model: chosen.index,
+            pos: pos.z(fit.base_z()),
+            dir: dir * chosen.scale,
             tint,
             keeps_ground: true,
         });
@@ -220,7 +280,7 @@ pub fn placement(models: &BuildingModels, building: &Building) -> Option<Placeme
         _ => return None,
     };
     let [width, depth] = building.obb.axis().map(Vec2::mag);
-    let model = models.select(zone, density, width, depth, key)?;
+    let model = models.select(zone, density, width, depth, 1.0, key)?.index;
     Some(Placement {
         model,
         pos: building.obb.center().z(building.height),
@@ -254,8 +314,8 @@ tower\toffice\thigh\t30\t30\t40
 
     fn pick(models: &BuildingModels, w: f32, d: f32, key: u64) -> Option<&str> {
         models
-            .select(ZoneKind::Residential, Density::Low, w, d, key)
-            .map(|index| models.model(index).file.as_str())
+            .select(ZoneKind::Residential, Density::Low, w, d, 1.0, key)
+            .map(|choice| models.model(choice.index).file.as_str())
     }
 
     #[test]
@@ -275,8 +335,14 @@ tower\toffice\thigh\t30\t30\t40
             ("a\tresidential\tlow\t1\t1", "line 1: expected 6 fields"),
             ("\na\tgarden\tlow\t1\t1\t1", "line 2: unknown zone"),
             ("a\toffice\tdense\t1\t1\t1", "line 1: unknown density"),
-            ("a\toffice\thigh\t0\t1\t1", "line 1: size is not a positive number"),
-            ("a\toffice\thigh\tx\t1\t1", "line 1: size is not a positive number"),
+            (
+                "a\toffice\thigh\t0\t1\t1",
+                "line 1: size is not a positive number",
+            ),
+            (
+                "a\toffice\thigh\tx\t1\t1",
+                "line 1: size is not a positive number",
+            ),
         ] {
             assert_eq!(BuildingModels::parse(text).unwrap_err(), error);
         }
@@ -287,7 +353,10 @@ tower\toffice\thigh\t30\t30\t40
         let models = fixture();
         assert_eq!(pick(&models, 17.0, 17.0, 0), Some("buildings/low_16.glb"));
         assert_eq!(pick(&models, 12.0, 12.0, 0), Some("buildings/low_12.glb"));
-        assert_eq!(pick(&models, 100.0, 100.0, 0).map(|f| f.contains("low_20")), Some(true));
+        assert_eq!(
+            pick(&models, 100.0, 100.0, 0).map(|f| f.contains("low_20")),
+            Some(true)
+        );
         // A hair under the footprint is the same lot, a visible amount is not.
         assert_eq!(pick(&models, 15.995, 16.0, 0), Some("buildings/low_16.glb"));
         assert_eq!(pick(&models, 15.9, 16.0, 0), Some("buildings/low_12.glb"));
@@ -298,10 +367,44 @@ tower\toffice\thigh\t30\t30\t40
         let models = fixture();
         // 16x24 has the larger area than 16x16 but the lot is only 20 deep.
         assert_eq!(pick(&models, 16.0, 20.0, 0), Some("buildings/low_16.glb"));
-        assert_eq!(pick(&models, 16.0, 24.0, 0), Some("buildings/low_16x24.glb"));
-        assert_eq!(pick(&models, 24.0, 16.0, 0), Some("buildings/low_24x16.glb"));
+        assert_eq!(
+            pick(&models, 16.0, 24.0, 0),
+            Some("buildings/low_16x24.glb")
+        );
+        assert_eq!(
+            pick(&models, 24.0, 16.0, 0),
+            Some("buildings/low_24x16.glb")
+        );
         assert_eq!(pick(&models, 11.9, 40.0, 0), None);
         assert_eq!(pick(&models, 40.0, 11.9, 0), None);
+    }
+
+    #[test]
+    fn a_model_shrinks_to_fit_by_no_more_than_the_minimum_scale() {
+        let models = fixture();
+        let scaled = |w: f32, d: f32, min: f32| {
+            models
+                .select(ZoneKind::Residential, Density::Low, w, d, min, 0)
+                .map(|choice| (models.model(choice.index).width, choice.scale))
+        };
+        // The 20 m models shrink to 0.9 for an 18 m footprint, when that is allowed...
+        let (width, scale) = scaled(18.0, 18.0, 0.85).unwrap();
+        assert_eq!(width, 20.0);
+        assert!((scale - 0.9).abs() < 1e-6);
+        // ...and the 16 m model at full size otherwise.
+        assert_eq!(scaled(18.0, 18.0, 1.0), Some((16.0, 1.0)));
+        // 0.85 of 20 m is 17 m: 17.1 shrinks, 16.9 does not.
+        assert!(scaled(17.1, 17.1, 0.85).unwrap().0 == 20.0);
+        assert_eq!(scaled(16.9, 16.9, 0.85), Some((16.0, 1.0)));
+        // The tighter axis sets the scale of both.
+        let (width, scale) = scaled(20.0, 18.0, 0.85).unwrap();
+        assert_eq!(width, 20.0);
+        assert!((scale - 0.9).abs() < 1e-6);
+        // A model that fits is never scaled up.
+        assert_eq!(
+            scaled(100.0, 100.0, 0.85).map(|(_, scale)| scale),
+            Some(1.0)
+        );
     }
 
     #[test]
@@ -319,16 +422,22 @@ tower\toffice\thigh\t30\t30\t40
     #[test]
     fn zone_and_density_select_the_set() {
         let models = fixture();
-        let office = |zone, density| models.select(zone, density, 50.0, 50.0, 0);
+        let office = |zone, density| {
+            models
+                .select(zone, density, 50.0, 50.0, 1.0, 0)
+                .map(|choice| choice.index)
+        };
         assert!(office(ZoneKind::Office, Density::High).is_some());
         assert!(office(ZoneKind::Office, Density::Low).is_none());
         assert!(office(ZoneKind::Industrial, Density::Low).is_none());
         assert_eq!(
-            models.model(office(ZoneKind::Commercial, Density::Low).unwrap()).file,
+            models
+                .model(office(ZoneKind::Commercial, Density::Low).unwrap())
+                .file,
             "buildings/shop.glb"
         );
         assert!(models
-            .select(ZoneKind::Office, Density::High, 29.9, 30.0, 0)
+            .select(ZoneKind::Office, Density::High, 29.9, 30.0, 1.0, 0)
             .is_none());
     }
 
@@ -348,7 +457,11 @@ tower\toffice\thigh\t30\t30\t40
         used.dedup();
         assert_eq!(
             used,
-            ["buildings/low_20_a.glb", "buildings/low_20_b.glb", "buildings/low_20_c.glb"]
+            [
+                "buildings/low_20_a.glb",
+                "buildings/low_20_b.glb",
+                "buildings/low_20_c.glb"
+            ]
         );
         // A different index built from the same text agrees.
         let other = fixture();
@@ -372,7 +485,16 @@ tower\toffice\thigh\t30\t30\t40
         let models = BuildingModels::parse(MANIFEST).unwrap();
         let picks: std::collections::BTreeSet<_> = (0..200u64)
             .filter_map(|id| {
-                models.select(ZoneKind::Residential, Density::Low, 16.0, 16.0, id << 32 | 1)
+                models
+                    .select(
+                        ZoneKind::Residential,
+                        Density::Low,
+                        16.0,
+                        16.0,
+                        1.0,
+                        id << 32 | 1,
+                    )
+                    .map(|choice| choice.index)
             })
             .collect();
         assert!(picks.len() >= 8, "{} variants of 16", picks.len());
@@ -459,7 +581,11 @@ tower\toffice\thigh\t30\t30\t40
     }
 
     /// A building grown on a profiled parcel, with the shell the simulation froze for it.
-    fn profiled(zone: ZoneKind, density: Density, site: simulation::map::GrowableSiteState) -> Building {
+    fn profiled(
+        zone: ZoneKind,
+        density: Density,
+        site: simulation::map::GrowableSiteState,
+    ) -> Building {
         use common::saveload::{Bincode, Encoder};
         use geom::vec3;
         use prototypes::GrowableMassingStyle;
@@ -491,7 +617,10 @@ tower\toffice\thigh\t30\t30\t40
         ))
         .unwrap();
         let development = GrowableDevelopment {
-            zone: ZoneCell { kind: zone, density },
+            zone: ZoneCell {
+                kind: zone,
+                density,
+            },
             level: 1,
             floors: 2,
             roof_z: 9.0,
@@ -530,19 +659,35 @@ tower\toffice\thigh\t30\t30\t40
         let building = profiled(ZoneKind::Residential, Density::Low, site);
         let placed = placement(models, &building).unwrap();
         let model = models.model(placed.model);
-        // 18 x 18 m of ground: not the 20 m lot the parcel reserves.
-        assert_eq!((model.width, model.depth), (16.0, 16.0));
+        // 18 x 18 m of ground, not the 20 m lot the parcel reserves: the 20 m models shrink to
+        // 0.9 rather than leave it to the 16 m ones.
+        assert_eq!((model.width, model.depth), (20.0, 20.0));
+        assert!(
+            (placed.dir.mag() - 0.9).abs() < 1e-6,
+            "{}",
+            placed.dir.mag()
+        );
         assert!(placed.keeps_ground);
-        assert_eq!(placed.pos, vec2(21.0, 50.0).z(3.0));
+        // The shrunk model fills the ground exactly, so it stands on its centre.
+        assert!(
+            placed.pos.distance(vec2(21.0, 50.0).z(3.0)) < 1e-4,
+            "{:?}",
+            placed.pos
+        );
         // The street (and the door) is on the -X side: -Y turns to -X.
-        let street_side = Vec2::new(0.0, -1.0).rotated_by(placed.dir.xy());
+        let street_side = Vec2::new(0.0, -1.0).rotated_by(placed.dir.xy().normalize());
         assert!(street_side.distance(-Vec2::X) < 1e-4, "{street_side:?}");
         assert_eq!(<[f32; 4]>::from(placed.tint), [1.0; 4]);
 
         // Abandonment darkens the model the way it darkens the shell.
-        let abandoned = GrowableSiteState::Abandoned { since_elapsed_tick: 9 };
-        let dark = placement(models, &profiled(ZoneKind::Residential, Density::Low, abandoned))
-            .unwrap();
+        let abandoned = GrowableSiteState::Abandoned {
+            since_elapsed_tick: 9,
+        };
+        let dark = placement(
+            models,
+            &profiled(ZoneKind::Residential, Density::Low, abandoned),
+        )
+        .unwrap();
         assert_eq!(dark.model, placed.model);
         assert!(dark.tint.r < 0.4 && dark.tint.r == dark.tint.g && dark.tint.g == dark.tint.b);
 
@@ -590,12 +735,50 @@ tower\toffice\thigh\t30\t30\t40
         };
         // industrial-l1, commercial-l1 and office-l1 are the low-density sectors; the medium
         // ones ask for the medium sets.
-        assert!(stem(file("industrial-l1", 20.0)).unwrap().starts_with("industrial_low"));
-        assert!(stem(file("commercial-l1", 20.0)).unwrap().starts_with("commercial_low"));
-        assert!(stem(file("office-l1", 20.0)).unwrap().starts_with("office_low"));
-        assert!(stem(file("industrial-medium-l1", 20.0)).unwrap().starts_with("industrial_medium"));
+        assert!(stem(file("industrial-l1", 20.0))
+            .unwrap()
+            .starts_with("industrial_low"));
+        assert!(stem(file("commercial-l1", 20.0))
+            .unwrap()
+            .starts_with("commercial_low"));
+        assert!(stem(file("office-l1", 20.0))
+            .unwrap()
+            .starts_with("office_low"));
+        assert!(stem(file("industrial-medium-l1", 20.0))
+            .unwrap()
+            .starts_with("industrial_medium"));
         // Nothing fits a lot smaller than the smallest model of the zone.
         assert!(file("industrial-l1", 10.0).is_none());
+    }
+
+    #[test]
+    fn a_smaller_model_stands_on_the_street_edge_by_the_door() {
+        let ground = OBB::new_corners([
+            vec2(30.0, 41.0),
+            vec2(30.0, 59.0),
+            vec2(12.0, 59.0),
+            vec2(12.0, 41.0),
+        ]);
+        let model = |side| BuildingModel {
+            file: String::new(),
+            width: side,
+            depth: side,
+            height: 8.0,
+        };
+        let door = vec2(12.0, 55.0);
+        let dir = dir_towards(&ground, door).unwrap();
+        // 12 m of 18: 3 m to spare each way. Street edge, and as far towards the door as it goes.
+        let pos = seated(&ground, dir, door, &model(12.0), 1.0);
+        assert!(pos.distance(vec2(18.0, 53.0)) < 1e-4, "{pos:?}");
+        // The door within reach is met exactly.
+        let pos = seated(&ground, dir, vec2(12.0, 51.5), &model(12.0), 1.0);
+        assert!(pos.distance(vec2(18.0, 51.5)) < 1e-4, "{pos:?}");
+        // No room to spare: the ground's centre.
+        let pos = seated(&ground, dir, door, &model(18.0), 1.0);
+        assert!(pos.distance(vec2(21.0, 50.0)) < 1e-4, "{pos:?}");
+        // A shrunk model counts at the size it is drawn: 20 m at 0.9 is the whole 18.
+        let pos = seated(&ground, dir, door, &model(20.0), 0.9);
+        assert!(pos.distance(vec2(21.0, 50.0)) < 1e-4, "{pos:?}");
     }
 
     #[test]
