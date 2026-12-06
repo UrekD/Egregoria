@@ -150,12 +150,6 @@ impl Adaptive {
         self
     }
 
-    /// The mode `name` is in, apart from the single serial probe ticks.
-    #[cfg(test)]
-    pub(crate) fn mode(&self, name: &'static str) -> bool {
-        self.kernels.get(name).is_some_and(|control| control.parallel)
-    }
-
     /// Whether `name` should run pooled this tick, given the agent count.
     pub(crate) fn decide(&mut self, name: &'static str, agents: usize) -> bool {
         let control = self.kernels.entry(name).or_default();
