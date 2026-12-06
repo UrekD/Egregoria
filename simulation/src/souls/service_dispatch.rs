@@ -2470,6 +2470,42 @@ mod tests {
         assert_eq!(history.p95_ticks, Some(second_duration));
     }
 
+    /// A save whose response history cannot have been written by the game is refused
+    /// with an error, never by aborting the process.
+    #[test]
+    fn p12_e1_fire_history_refuses_rows_the_game_cannot_have_written() {
+        use common::saveload::{Bincode, Encoder};
+
+        let (mut test, station) = crate::tests::p9_fire::fire_station_on_parking_loop();
+        test.g.write::<prototypes::GameTime>().tick.0 += 1_000;
+        let now = elapsed_tick(&test.g);
+        let row = |incident, tick: u64, position| FireResponseEvent {
+            station,
+            site: station,
+            incident,
+            position,
+            tick: Tick(tick),
+            kind: FireResponseEventKind::Held,
+        };
+        let reopens = |sim: &Simulation| Bincode::decode::<Simulation>(&Bincode::encode(sim).unwrap()).is_ok();
+        let set = |sim: &Simulation, rows: &[FireResponseEvent]| {
+            let mut fleet = sim.write::<FireFleet>();
+            fleet.history = rows.iter().copied().collect();
+            fleet.response_written = rows.len() as u64;
+        };
+        assert!(reopens(&test.g));
+        set(&test.g, &[row(1, 400, Vec3::ZERO), row(2, 500, Vec3::ZERO)]);
+        assert!(reopens(&test.g), "ordered rows with live incidents reopen");
+        set(&test.g, &[row(0, 400, Vec3::ZERO)]);
+        assert!(!reopens(&test.g), "incident 0 is never issued");
+        set(&test.g, &[row(1, now.0 + 1, Vec3::ZERO)]);
+        assert!(!reopens(&test.g), "a row cannot come from the future");
+        set(&test.g, &[row(1, 500, Vec3::ZERO), row(2, 400, Vec3::ZERO)]);
+        assert!(!reopens(&test.g), "rows are written in time order");
+        set(&test.g, &[row(1, 400, Vec3::new(f32::NAN, 0.0, 0.0))]);
+        assert!(!reopens(&test.g), "positions are finite");
+    }
+
     #[test]
     fn p9_round2_stock_parking_yields_to_an_active_sweep() {
         use crate::transportation::{spawn_driving_vehicle, VehicleState, TIME_TO_PARK};
