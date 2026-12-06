@@ -2314,6 +2314,162 @@ mod tests {
         assert_eq!((flipped.verified_arrivals, flipped.p50_ticks), (0, None));
     }
 
+    /// An incident already burning at the epoch is bound to the retained tail: a tail that
+    /// covers its whole life proves its first arrival (or that none has happened yet).
+    #[test]
+    fn p12_e1_fire_epoch_binds_active_incidents_to_the_retained_tail() {
+        use crate::info_views::fields::RegionalMode;
+
+        let (mut test, station, target, _) = staffed_fire_at_alarm();
+        for _ in 0..8 {
+            test.tick_fast();
+            if fire_incident(&test.g, target).is_some() {
+                break;
+            }
+        }
+        let incident = fire_incident(&test.g, target).unwrap();
+        assert!(incident.alarm_tick.0 > 0, "an older row can precede the alarm");
+        {
+            // One older response keeps the retained tail from starting inside the incident.
+            let mut fleet = test.g.write::<FireFleet>();
+            fleet.history.push_front(FireResponseEvent {
+                station,
+                site: target,
+                incident: 0,
+                position: Vec3::ZERO,
+                tick: Tick(0),
+                kind: FireResponseEventKind::Held,
+            });
+        }
+        let mut working = false;
+        for _ in 0..28_000 {
+            crate::souls::events::hold_fixture_fire(&test.g, target);
+            test.tick_fast();
+            working = service_station(&test.g, station).unwrap().phase == Some(ServiceTripPhase::Working);
+            if working {
+                break;
+            }
+        }
+        assert!(working);
+        let arrival = arrivals(&test.g, incident.id);
+        assert_eq!(arrival.len(), 1);
+
+        // Observation starts with the fire burning and its arrival already in the tail.
+        test.g.set_info_observation(true);
+        test.g.set_regional_modes(&[RegionalMode::Fire]);
+        let history = test.g.fire_history().unwrap();
+        assert_eq!(history.verified_arrivals, 1, "the tail proves the first arrival");
+        assert_eq!(history.p50_ticks, Some(arrival[0].0 - incident.alarm_tick.0));
+        assert!(history.paging, "the rest of the tail is still being read");
+        page_history(&test.g);
+        assert_eq!(test.g.fire_history().unwrap().verified_arrivals, 1);
+
+        // With nothing retained about it yet, a fire that starts burning before the epoch
+        // still has a provable first arrival.
+        let (mut test, station, target, _) = staffed_fire_at_alarm();
+        crate::souls::events::events_update(&mut test.g);
+        let incident = fire_incident(&test.g, target).unwrap();
+        test.g.set_info_observation(true);
+        test.g.set_regional_modes(&[RegionalMode::Fire]);
+        let mut working = false;
+        for _ in 0..28_000 {
+            crate::souls::events::hold_fixture_fire(&test.g, target);
+            test.tick_fast();
+            working = service_station(&test.g, station).unwrap().phase == Some(ServiceTripPhase::Working);
+            if working {
+                break;
+            }
+        }
+        assert!(working);
+        let arrival = arrivals(&test.g, incident.id)[0];
+        let history = test.g.fire_history().unwrap();
+        assert_eq!(history.verified_arrivals, 1);
+        assert_eq!(history.p50_ticks, Some(arrival.0 - incident.alarm_tick.0));
+    }
+
+    /// A second fire at the same site is its own incident: its arrival is bound by ID, and
+    /// the first fire's retained rows cannot stand in for it after a reload.
+    #[test]
+    fn p12_e1_fire_second_incident_at_one_site_binds_by_id_after_reload() {
+        use crate::info_views::fields::RegionalMode;
+        use common::saveload::{Bincode, Encoder};
+
+        let (mut test, station, target, _) = staffed_fire_at_alarm();
+        test.g.set_regional_modes(&[RegionalMode::Fire]);
+        test.g.set_info_observation(true);
+        let mut working = false;
+        for _ in 0..28_000 {
+            crate::souls::events::hold_fixture_fire(&test.g, target);
+            test.tick_fast();
+            working = service_station(&test.g, station).unwrap().phase == Some(ServiceTripPhase::Working);
+            if working {
+                break;
+            }
+        }
+        assert!(working);
+        let first = fire_incident(&test.g, target).unwrap();
+        let first_arrival = arrivals(&test.g, first.id)[0];
+        let first_duration = first_arrival.0 - first.alarm_tick.0;
+        assert_eq!(test.g.fire_history().unwrap().verified_arrivals, 1);
+
+        // The first fire ends and its rows leave the retained tail.
+        crate::souls::events::remove_incident(&test.g, target);
+        {
+            let now = elapsed_tick(&test.g);
+            let mut fleet = test.g.write::<FireFleet>();
+            let trip = fleet.stations.get_mut(&station).unwrap().trip.take().unwrap();
+            for _ in 0..HISTORY_LIMIT {
+                fleet.record(station, &trip, now, FireResponseEventKind::Held);
+            }
+            fleet.stations.get_mut(&station).unwrap().trip = Some(trip);
+        }
+        assert!(arrivals(&test.g, first.id).is_empty());
+
+        // The same building burns again.
+        test.tick_fast();
+        assert!(crate::souls::events::offer_fixture_fire(&test.g, target));
+        let mut second = None;
+        for _ in 0..16 {
+            test.tick_fast();
+            second = fire_incident(&test.g, target).filter(|fire| fire.id != first.id);
+            if second.is_some() {
+                break;
+            }
+        }
+        let second = second.expect("the site burns a second time");
+
+        let mut reopened: Simulation = Bincode::decode(&Bincode::encode(&test.g).unwrap()).unwrap();
+        reopened.set_info_observation(true);
+        reopened.set_regional_modes(&[RegionalMode::Fire]);
+        let mut schedule = Simulation::schedule();
+        let mut arrived = None;
+        for _ in 0..60_000 {
+            crate::souls::events::hold_fixture_fire(&test.g, target);
+            crate::souls::events::hold_fixture_fire(&reopened, target);
+            test.tick_fast();
+            reopened.tick(&mut schedule, []);
+            if let [tick] = arrivals(&reopened, second.id)[..] {
+                arrived = Some(tick);
+                break;
+            }
+        }
+        let arrived = arrived.unwrap_or_else(|| panic!("the second crew never arrived"));
+        let second_duration = arrived.0 - second.alarm_tick.0;
+
+        // Live, both incidents were certified once each, by their own alarm.
+        let source = test.g.fire_history().unwrap();
+        assert_eq!(source.verified_arrivals, 2);
+        assert_eq!(source.p50_ticks, Some(first_duration.min(second_duration)));
+        assert_eq!(source.p95_ticks, Some(first_duration.max(second_duration)));
+
+        // After the reload the first fire is gone; the second one is read from its own alarm.
+        page_history(&reopened);
+        let history = reopened.fire_history().unwrap();
+        assert_eq!(history.verified_arrivals, 1);
+        assert_eq!(history.p50_ticks, Some(second_duration));
+        assert_eq!(history.p95_ticks, Some(second_duration));
+    }
+
     #[test]
     fn p9_round2_stock_parking_yields_to_an_active_sweep() {
         use crate::transportation::{spawn_driving_vehicle, VehicleState, TIME_TO_PARK};
