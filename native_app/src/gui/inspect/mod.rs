@@ -18,7 +18,9 @@ mod inspect_service;
 mod inspect_utility;
 mod inspect_warehouse;
 mod inspect_vehicle;
+pub(crate) mod road_pick;
 
+pub(crate) use inspect_road::capture as capture_road;
 pub(crate) use inspect_vehicle::{
     draw_vehicle_route, vehicle_tooltip, ShowVehicleRoute, VehicleOperators, VehicleRouteFrame,
 };

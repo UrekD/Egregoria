@@ -15,7 +15,6 @@ use simulation::map_dynamic::{
     active_business, effective_load, BuildingInfos, ElectricityFlow, LineID, Transit,
 };
 use simulation::souls::events::{FireEventKind, Fires};
-use simulation::souls::residence::Residences;
 use simulation::world_command::{CommandOutcomes, Rejection};
 use simulation::{PopulationScale, Simulation};
 use slotmapd::Key;
@@ -1124,6 +1123,7 @@ mod tests {
         ScenarioCtx,
     };
     use simulation::map_dynamic::{electricity_flow_system, utility_flow_update, UtilityStatus};
+    use simulation::souls::residence::Residences;
     use simulation::world_command::WorldCommand;
     use simulation::SimulationOptions;
 

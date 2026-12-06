@@ -1,4 +1,5 @@
 use crate::gui::follow::FollowEntity;
+use crate::gui::inspect::road_pick::{nearer, DeckProbe};
 use crate::gui::{InspectedBuilding, InspectedEntity, InspectedRoad, Tool};
 use crate::inputmap::{InputAction, InputMap, SurfaceHits, SurfaceProjection};
 use crate::rendering::immediate::ImmediateDraw;
@@ -960,7 +961,7 @@ struct SpatialSearch {
     candidate: Option<ProjectKind>,
     best: Option<(f32, ProjectKind)>,
     building: BuildingProbe,
-    road: RoadProbe,
+    road: DeckProbe,
 }
 
 impl SpatialSearch {
@@ -995,10 +996,7 @@ impl SpatialSearch {
 
     fn keep(&mut self, hit: Option<f32>, kind: ProjectKind) {
         if let Some(depth) = hit {
-            if self
-                .best
-                .is_none_or(|(old, id)| depth.total_cmp(&old).then_with(|| kind.cmp(&id)).is_lt())
-            {
+            if self.best.is_none_or(|best| nearer((depth, kind), best)) {
                 self.best = Some((depth, kind));
             }
         }
@@ -1071,7 +1069,7 @@ impl SpatialSearch {
                     return Poll::Pending;
                 };
                 self.candidate = kind;
-                self.road = RoadProbe::default();
+                self.road = DeckProbe::default();
             }
             let Some(kind @ ProjectKind::Road(id)) = self.candidate else {
                 return Poll::Ready(self.best.and_then(|(_, kind)| match kind {
@@ -1250,106 +1248,6 @@ impl BuildingProbe {
             self.depth = Some(self.depth.map_or(depth, |old| old.min(depth)));
         }
     }
-}
-
-#[derive(Default)]
-struct RoadProbe {
-    point: usize,
-    first: [Vec3; 2],
-    last: [Vec3; 2],
-    edges: VecDeque<[Vec3; 2]>,
-    joins: usize,
-    depth: Option<f32>,
-}
-
-impl RoadProbe {
-    fn resume(
-        &mut self,
-        road: &Road,
-        ray: Ray3,
-        limit: f32,
-        meter: &mut WorkMeter,
-    ) -> Poll<Option<f32>> {
-        self.resume_polyline(road.interfaced_points(), road.width, ray, limit, meter)
-    }
-
-    fn resume_polyline(
-        &mut self,
-        points: &geom::PolyLine3,
-        width: f32,
-        ray: Ray3,
-        limit: f32,
-        meter: &mut WorkMeter,
-    ) -> Poll<Option<f32>> {
-        let count = points.len();
-        let half_width = width * 0.5;
-        let edge = |point: Vec3, normal: Vec2| [point + normal.z0(), point - normal.z0()];
-        if self.point == 0 {
-            if !meter.spend(WorkKind::Projection, 1) {
-                return Poll::Pending;
-            }
-            let Some(first) = points.first_dir() else {
-                return Poll::Ready(None);
-            };
-            let Some(last) = points.last_dir() else {
-                return Poll::Ready(None);
-            };
-            let normal = -first.xy().perpendicular() * half_width;
-            self.first = edge(points[0], normal);
-            if count == 2 {
-                let [a, b] = self.first;
-                let [d, c] = edge(points[1], normal);
-                return Poll::Ready(quad_depth(ray, limit, [[a, b, c], [a, c, d]]));
-            }
-            self.last = edge(points[count - 1], -last.xy().perpendicular() * half_width);
-            self.point = 1;
-        }
-        // Keep the renderer's edge emission and stitching order, including
-        // repeated first edges or missing joins on a degenerate polyline.
-        while self.point + 1 < count {
-            if !meter.spend(WorkKind::Projection, 1) {
-                return Poll::Pending;
-            }
-            if self.joins == 0 {
-                let normal = self.first[0] - points[0];
-                let point = points[self.point - 1];
-                self.edges.push_back([point + normal, point - normal]);
-            }
-            let point = points[self.point];
-            let join =
-                Tesselator::polyline_join(points[self.point - 1], point, points[self.point + 1]);
-            self.point += 1;
-            if let Some((scale, direction)) = join {
-                self.test_edge(edge(point, scale * direction * half_width), ray, limit);
-                self.joins += 1;
-            }
-        }
-        if self.point + 1 == count && self.joins == count - 2 {
-            if !meter.spend(WorkKind::Projection, 1) {
-                return Poll::Pending;
-            }
-            self.test_edge(self.last, ray, limit);
-            self.point += 1;
-        }
-        Poll::Ready(self.depth)
-    }
-
-    fn test_edge(&mut self, edge: [Vec3; 2], ray: Ray3, limit: f32) {
-        self.edges.push_back(edge);
-        let [a, b] = self.edges.pop_front().unwrap();
-        let [c, d] = self.edges[0];
-        if let Some(depth) = quad_depth(ray, limit, [[a, b, c], [d, c, b]]) {
-            self.depth = Some(self.depth.map_or(depth, |old| old.min(depth)));
-        }
-    }
-}
-
-fn quad_depth(ray: Ray3, limit: f32, triangles: [[Vec3; 3]; 2]) -> Option<f32> {
-    triangles
-        .into_iter()
-        .filter_map(|[a, b, c]| triangle_hit(ray, a, b, c, false))
-        .filter(|depth| (0.0..=limit).contains(depth))
-        .min_by(f32::total_cmp)
 }
 
 fn normalize_pick_ray(ray: Ray3) -> Option<Ray3> {
@@ -1810,7 +1708,13 @@ fn polyline_hit(
         .min_by(f32::total_cmp)
 }
 
-fn triangle_hit(ray: Ray3, a: Vec3, b: Vec3, c: Vec3, cull_backface: bool) -> Option<f32> {
+pub(crate) fn triangle_hit(
+    ray: Ray3,
+    a: Vec3,
+    b: Vec3,
+    c: Vec3,
+    cull_backface: bool,
+) -> Option<f32> {
     let ab = b - a;
     let ac = c - a;
     let cross = ray.dir.cross(ac);
@@ -2551,7 +2455,7 @@ pub(crate) mod tests {
                     let (mut vertices, mut indices) = (Vec::new(), Vec::new());
                     let mut mesh = Tesselator::new(&mut vertices, &mut indices, None, 1.0);
                     let oracle = polyline_hit(&points, width, ray, 1000.0, &mut mesh);
-                    let mut probe = RoadProbe::default();
+                    let mut probe = DeckProbe::default();
                     let Poll::Ready(depth) = probe.resume_polyline(
                         &points,
                         width,

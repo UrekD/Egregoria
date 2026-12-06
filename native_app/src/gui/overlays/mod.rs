@@ -6,7 +6,7 @@ pub(crate) mod land_tiles;
 mod legend;
 pub(crate) use ground::{invalidate_ground_epoch, prepare_ground, GroundPrep};
 pub(crate) use legend::UTILITY_EXPLANATION;
-mod traffic;
+pub(crate) mod traffic;
 mod transit;
 pub(crate) mod view;
 mod water_bodies;
@@ -154,6 +154,18 @@ pub(crate) fn capture_info_view(
     if !matches!(mode, OverlayMode::Traffic | OverlayMode::Freight) && !mode.is_stub() {
         clear_info_view();
         READOUTS.with_borrow_mut(|reads| reads.road_cursor = RoadReadCursor::default());
+        // An open road window reads under any view.
+        if uiworld.read::<crate::gui::InspectedRoad>().0.is_some() {
+            sim.set_info_observation(true);
+            sim.maintain_info_views(meter);
+        }
+        crate::gui::inspect::capture_road(
+            uiworld,
+            sim,
+            session_generation,
+            render_map_generation,
+            meter,
+        );
         return;
     }
     let road = (mode == OverlayMode::Traffic)
@@ -213,6 +225,7 @@ pub(crate) fn capture_info_view(
                 owner.map(|(owner, _, _)| (ticket, sim.manifest_at(owner, None, meter)));
         });
     });
+    crate::gui::inspect::capture_road(uiworld, sim, session_generation, render_map_generation, meter);
 }
 
 pub(crate) fn clear_info_view() {
@@ -371,7 +384,7 @@ pub(crate) fn draw_frame(sim: &Simulation, uiworld: &UiWorld, meter: &mut WorkMe
                 &sim.read::<simulation::map_dynamic::transit::RailTransit>(),
                 &mut draw,
             ),
-            OverlayMode::Traffic => traffic::draw(sim, &map, uiworld, &mut draw, rebuild),
+            OverlayMode::Traffic => traffic::draw(sim, &map, uiworld, &mut draw, rebuild, meter),
             OverlayMode::WaterBodies => water_bodies::draw(&camera(), &mut draw, reset, meter),
             _ if fields_view => {
                 if let Some(bounds) = view::bounds(&camera(), &map) {
