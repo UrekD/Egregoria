@@ -40,6 +40,8 @@ const ROUTE_STALL: u64 = 10 * TICKS_PER_MINUTE;
 const HOME_RECOVERY: [u64; 3] = [6 * TICKS_PER_HOUR, 12 * TICKS_PER_HOUR, 24 * TICKS_PER_HOUR];
 const AFTER_CARE: u64 = TICKS_PER_HOUR;
 const WAIT_BINS: usize = 32;
+/// The last bed-wait bucket holds this many minutes or more.
+pub const BED_WAIT_SATURATED_MINUTES: u64 = WAIT_BINS as u64 - 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Severity {
@@ -300,7 +302,7 @@ impl Conditions {
             .insert(bed.slot, person);
     }
 
-    /// In game minutes. The last histogram bucket represents 31 minutes or more.
+    /// In game minutes. The last histogram bucket represents [`BED_WAIT_SATURATED_MINUTES`] or more.
     pub fn bed_wait_p95_minutes(&self) -> Option<u64> {
         let count = self.waits.iter().map(|&n| u128::from(n)).sum::<u128>();
         if count == 0 {
@@ -471,7 +473,7 @@ impl Conditions {
         case.clinic_after = None;
         case.wake = Some(until);
         let minute = (now.0.saturating_sub(case.since.0)).div_ceil(TICKS_PER_MINUTE);
-        let bin = &mut self.waits[minute.min(WAIT_BINS as u64 - 1) as usize];
+        let bin = &mut self.waits[minute.min(BED_WAIT_SATURATED_MINUTES) as usize];
         *bin = bin.saturating_add(1);
         self.write_case(person, case);
     }

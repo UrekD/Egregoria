@@ -106,6 +106,9 @@ impl<'a> Window<'a> {
     }
 }
 
+/// Top-right corner reserved for the HUD clock panel, in logical pixels.
+pub const HUD_CLEAR: Vec2 = Vec2::new(280.0, 110.0);
+
 #[derive(Default, Debug)]
 struct WindowBase {
     props: (),
@@ -159,6 +162,10 @@ impl Widget for WindowBase {
         let overflow = (pos + size - vp).max(Vec2::ZERO);
         pos -= overflow;
         pos = pos.max(Vec2::ZERO);
+        // The persistent top-right HUD (date, time and speed) stays uncovered.
+        if pos.x + size.x > vp.x - HUD_CLEAR.x && pos.y < HUD_CLEAR.y {
+            pos.y = HUD_CLEAR.y.min((vp.y - size.y).max(0.0)).max(pos.y);
+        }
 
         ctx.layout.set_pos(child, pos);
 

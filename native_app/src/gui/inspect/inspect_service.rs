@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 
-use geom::Vec3;
 use goryak::{
     button_secondary, error, mincolumn, minrow, on_secondary_container, primary_link, textc,
     tooltip,
@@ -14,7 +13,7 @@ use simulation::economy::TripPurpose;
 use simulation::garbage::{
     elapsed_ticks, GarbageBlocker, GarbageDepot, GarbageFleet, GarbageTrip, ServiceTripPhase,
 };
-use simulation::health::{Conditions, HealthFleet};
+use simulation::health::{Conditions, HealthFleet, BED_WAIT_SATURATED_MINUTES};
 use simulation::map::{water_provider_site, Building, BuildingID, Map};
 use simulation::map_dynamic::{
     active_business, connected_site_network, effective_load, ActiveBusiness, BuildingInfos,
@@ -168,11 +167,7 @@ fn service_staff(sim: &Simulation, building: &Building, slots: u32) -> ServiceSt
                         } else {
                             super::inspect_building::building_title(current)
                         };
-                        if at == building.id {
-                            name.to_owned()
-                        } else {
-                            position_label(name, current.door_pos)
-                        }
+                        name.to_owned()
                     },
                 ),
                 Location::Vehicle(_) | Location::Transit(_) => {
@@ -185,7 +180,7 @@ fn service_staff(sim: &Simulation, building: &Building, slots: u32) -> ServiceSt
                             VehicleKind::Bus => "On a bus",
                         })
                     };
-                    position_label(label, vehicle.map_or(human.trans.pos, |v| v.trans.pos))
+                    label.to_owned()
                 }
                 Location::Outside => {
                     let label = if matches!(
@@ -196,7 +191,7 @@ fn service_staff(sim: &Simulation, building: &Building, slots: u32) -> ServiceSt
                     } else {
                         "Outdoors"
                     };
-                    position_label(label, human.trans.pos)
+                    label.to_owned()
                 }
             };
             Some(StaffRow {
@@ -311,10 +306,6 @@ pub(super) fn garbage_trip_phase(trip: Option<&GarbageTrip>) -> &'static str {
     }
 }
 
-fn position_label(label: &str, pos: Vec3) -> String {
-    format!("{label} ({:.0}, {:.0})", pos.x, pos.y)
-}
-
 pub(super) fn render(
     uiworld: &UiWorld,
     sim: &Simulation,
@@ -373,14 +364,28 @@ pub(super) fn render(
             StaffActivity::Power => "Power plant staff",
         };
         textc(on_secondary_container(), title);
-        tooltip("Assigned workers determine operating capacity", || {
-            label(format!(
-                "Staffed {} / {} · {} at work",
-                scale.persons(staff.rows.len()),
-                scale.persons(staff.slots),
-                scale.persons(at_work),
-            ));
-        });
+        if health.is_some() {
+            tooltip(
+                "Posts set the clinic's operating capacity. Staff beyond the posts still work shifts, and the ambulance crew is drawn from them.",
+                || {
+                    label(format!(
+                        "Staff {} ({} posts) · {} at work",
+                        scale.persons(staff.rows.len()),
+                        scale.persons(staff.slots),
+                        scale.persons(at_work),
+                    ));
+                },
+            );
+        } else {
+            tooltip("Assigned workers determine operating capacity", || {
+                label(format!(
+                    "Staffed {} / {} · {} at work",
+                    scale.persons(staff.rows.len()),
+                    scale.persons(staff.slots),
+                    scale.persons(at_work),
+                ));
+            });
+        }
         let color = if blocker.is_some() || staff.rows.len() < staff.slots {
             error()
         } else {
@@ -534,7 +539,9 @@ fn ambulance_trip_phase(phase: ServiceTripPhase) -> &'static str {
         Unloading => "Waiting for a clinic bed",
         Returning => "Returning to clinic",
         Docking => "Docking at clinic",
-        _ => "Ambulance on duty",
+        Parking | WalkingToSite | Working | WalkingToTruck | LeavingTruck | Staging => {
+            "Ambulance on duty"
+        }
     }
 }
 
@@ -548,7 +555,7 @@ fn render_clinic(
     let map = sim.map();
     let conditions = sim.read::<Conditions>();
     let site = building.id;
-    let shifts = with_health_readout(sim, |health| {
+    with_health_readout(sim, |health| {
         let clinic = health.clinics.get(&site).copied().unwrap_or_default();
         let beds = conditions.occupied_beds(site);
         let full = health.full_clinics.contains(&site);
@@ -583,7 +590,11 @@ fn render_clinic(
             ),
         );
         if let Some(wait) = conditions.bed_wait_p95_minutes() {
-            let suffix = if wait == 31 { "+" } else { "" };
+            let suffix = if wait >= BED_WAIT_SATURATED_MINUTES {
+                "+"
+            } else {
+                ""
+            };
             textc(
                 on_secondary_container(),
                 format!("Citywide bed wait · 95% within {wait}{suffix} min"),
@@ -603,6 +614,13 @@ fn render_clinic(
         let shift_count = u64::from(spec.shift_count);
         let daysec = sim.read::<GameTime>().daytime.daysec() as u64;
         let shift = (((daysec + 1) * shift_count - 1) / SECONDS_PER_DAY as u64) as usize;
+        textc(
+            on_secondary_container(),
+            format!(
+                "Ambulance crew · {seats} seats per shift · {shift_count} shifts · {} rostered",
+                fleet.roster(site).len(),
+            ),
+        );
         let ready = fleet
             .ambulances(site)
             .filter(|(_, vehicle, trip)| vehicle.is_some() && trip.is_none())
@@ -638,10 +656,7 @@ fn render_clinic(
                 if let Some(stop) = trip.stop_site().and_then(|stop| map.get(stop)) {
                     textc(
                         on_secondary_container(),
-                        position_label(
-                            super::inspect_building::building_title(stop),
-                            stop.door_pos,
-                        ),
+                        super::inspect_building::building_title(stop),
                     );
                 }
                 if let Some(patient) = trip.patient().and_then(|id| sim.get(id)) {
@@ -661,13 +676,12 @@ fn render_clinic(
                 let label = if shift < shift_count as usize {
                     staff_shift_label(shift, spec.shift_count)
                 } else {
-                    "Clinic duties".into()
+                    "Clinic staff · no ambulance seat".into()
                 };
                 (person, label)
             })
             .collect()
-    });
-    shifts
+    })
 }
 
 fn render_garbage_depot(
@@ -1193,8 +1207,8 @@ mod tests {
             "{}",
             staff.rows[1].location
         );
-        assert!(staff.rows[2].location.starts_with("Home ("));
-        assert!(staff.rows[3].location.starts_with("House ("));
+        assert_eq!(staff.rows[2].location, "Home");
+        assert_eq!(staff.rows[3].location, "House");
         assert!(workers
             .into_iter()
             .zip(&staff.rows)

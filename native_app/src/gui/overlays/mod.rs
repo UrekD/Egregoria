@@ -709,6 +709,10 @@ fn draw_garbage_route(sim: &Simulation, map: &Map, truck: VehicleID, draw: &mut 
     }
 }
 
+/// A severe case counts as untreated only after waiting this long, matching
+/// the fire response window, so alerts and badges skip the normal dispatch.
+pub(crate) const SEVERE_UNTREATED_WINDOW: u64 = 25 * TICKS_PER_MINUTE;
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct CaseCounts {
     pub(crate) waiting: usize,
@@ -802,6 +806,7 @@ pub(crate) fn clinic_spec(building: &Building) -> Option<CareServiceSpec> {
 
 fn collect_health(sim: &Simulation, map: &Map, cases: &Conditions) -> HealthReadout {
     let mut readout = HealthReadout::default();
+    let now = elapsed_ticks(sim);
     // The health table is sparse. Build address and bed indexes once for every
     // consumer of this world revision, without walking the city population.
     for (person, case) in cases.cases() {
@@ -822,7 +827,8 @@ fn collect_health(sim: &Simulation, map: &Map, cases: &Conditions) -> HealthRead
             && matches!(
                 case.status,
                 CaseStatus::Waiting | CaseStatus::ReturningAboard { .. }
-            );
+            )
+            && now.saturating_sub(case.since.0) >= SEVERE_UNTREATED_WINDOW;
         readout.city.add(case.status, untreated);
         if let Some(clinic) = clinic {
             readout

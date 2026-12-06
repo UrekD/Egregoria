@@ -207,8 +207,24 @@ struct GarbageAlerts {
 #[derive(Default)]
 struct HealthAlerts {
     observed_revision: Option<u64>,
-    full_clinics: BTreeSet<BuildingID>,
+    /// Clinics announced as full, with the last tick each was seen full.
+    full_clinics: BTreeMap<BuildingID, Tick>,
     notified_cases: BTreeMap<HumanID, Tick>,
+}
+
+impl HealthAlerts {
+    /// Returns the clinics that start a new full episode. An episode ends only
+    /// after the clinic stays below capacity for a sampling interval, so a bed
+    /// that turns over and refills does not announce the clinic again.
+    fn announce_full(&mut self, full: &BTreeSet<BuildingID>, now: Tick) -> Vec<BuildingID> {
+        self.full_clinics.retain(|site, seen| {
+            full.contains(site) || now.0.saturating_sub(seen.0) < SAMPLE_INTERVAL
+        });
+        full.iter()
+            .copied()
+            .filter(|&site| self.full_clinics.insert(site, now).is_none())
+            .collect()
+    }
 }
 
 /// The HUD observes even while hidden. The next visible frame publishes the
@@ -298,38 +314,51 @@ impl NotificationSampler {
             if self.health.observed_revision.replace(health.revision) == Some(health.revision) {
                 return;
             }
-            self.health
-                .full_clinics
-                .retain(|site| health.full_clinics.contains(site));
-            for &site in &health.full_clinics {
-                if self.health.full_clinics.insert(site) {
-                    self.emit(
-                        NotificationKind::ClinicOverloaded,
-                        now.elapsed,
-                        now.calendar.daytime,
-                        None,
-                        AlertTarget::Building(site),
-                        "All clinic beds are claimed by patients".into(),
-                    );
-                }
+            for site in self.health.announce_full(&health.full_clinics, now.elapsed) {
+                self.emit(
+                    NotificationKind::ClinicOverloaded,
+                    now.elapsed,
+                    now.calendar.daytime,
+                    None,
+                    AlertTarget::Building(site),
+                    "All clinic beds are claimed by patients".into(),
+                );
             }
             // Case identity survives transport, retries and detached copies.
             // Keep a delivered notice until that case leaves the sparse table.
             self.health
                 .notified_cases
                 .retain(|person, since| health.severe_episodes.get(person) == Some(since));
+            let mut newly_untreated = Vec::new();
             for &(person, since, site) in &health.severe_untreated {
                 if self.health.notified_cases.insert(person, since) != Some(since) {
-                    self.emit(
-                        NotificationKind::SevereCaseUntreated,
-                        now.elapsed,
-                        now.calendar.daytime,
-                        None,
-                        site.map_or(AlertTarget::CityWide, AlertTarget::Building),
-                        "A resident with a severe case is awaiting care".into(),
-                    );
+                    newly_untreated.push(site);
                 }
             }
+            let Some(&first) = newly_untreated.first() else {
+                return;
+            };
+            let (target, text) = match newly_untreated[..] {
+                [_] => (
+                    first.map_or(AlertTarget::CityWide, AlertTarget::Building),
+                    "A severe case has waited 25+ min for care".into(),
+                ),
+                _ => (
+                    AlertTarget::CityWide,
+                    format!(
+                        "{} severe cases have waited 25+ min for care",
+                        newly_untreated.len()
+                    ),
+                ),
+            };
+            self.emit(
+                NotificationKind::SevereCaseUntreated,
+                now.elapsed,
+                now.calendar.daytime,
+                None,
+                target,
+                text,
+            );
         });
     }
 
@@ -1040,6 +1069,7 @@ mod tests {
     use simulation::SimulationOptions;
 
     use super::*;
+    use crate::gui::overlays::SEVERE_UNTREATED_WINDOW;
 
     #[test]
     fn p9b_2c_loaded_severe_case_is_reported_once_across_a_detached_edit() {
@@ -1057,6 +1087,7 @@ mod tests {
             CaseSeverity::Severe,
             CaseOrigin::Illness { site: home },
         ));
+        idle_ticks(&mut town.sim, SEVERE_UNTREATED_WINDOW);
         let snapshot = town
             .sim
             .encode_slot(simulation::SnapshotRevision::new(1))
@@ -1101,6 +1132,70 @@ mod tests {
             sampler.observe(&published);
             assert_eq!(notices(&mut sampler), 0);
         }
+    }
+
+    #[test]
+    fn p9b_2c_severe_case_alerts_after_the_untreated_window_in_one_notice() {
+        use simulation::health::{CaseOrigin, Conditions, Severity as CaseSeverity};
+        use simulation::souls::human::spawn_human;
+
+        let (mut town, home) = city();
+        for _ in 0..2 {
+            let patient = spawn_human(&mut town.sim, home).unwrap();
+            assert!(Conditions::register_case(
+                &town.sim,
+                patient,
+                CaseSeverity::Severe,
+                CaseOrigin::Illness { site: home },
+            ));
+        }
+        let mut sampler = NotificationSampler::default();
+        let notices = |sampler: &mut NotificationSampler| {
+            sampler
+                .drain()
+                .filter(|notice| notice.kind == NotificationKind::SevereCaseUntreated)
+                .collect::<Vec<_>>()
+        };
+        sampler.observe(&town.sim);
+        assert!(notices(&mut sampler).is_empty(), "alert fired at onset");
+        let badged = |sim: &Simulation| {
+            crate::gui::overlays::with_health_readout(sim, |health| !health.severe_at.is_empty())
+        };
+        assert!(!badged(&town.sim), "badge shown at onset");
+        idle_ticks(&mut town.sim, SEVERE_UNTREATED_WINDOW - 100);
+        sampler.observe(&town.sim);
+        assert!(notices(&mut sampler).is_empty(), "alert fired before the window");
+        idle_ticks(&mut town.sim, 200);
+        sampler.observe(&town.sim);
+        let merged = notices(&mut sampler);
+        assert!(badged(&town.sim));
+        assert_eq!(merged.len(), 1, "{merged:?}");
+        assert_eq!(merged[0].target, AlertTarget::CityWide);
+        assert!(merged[0].text.starts_with("2 "), "{}", merged[0].text);
+        sampler.observe(&town.sim);
+        assert!(notices(&mut sampler).is_empty());
+    }
+
+    #[test]
+    fn p9b_2c_refilled_clinic_is_announced_once_per_episode() {
+        let (_, clinic) = city();
+        let full = BTreeSet::from([clinic]);
+        let none = BTreeSet::new();
+        let mut alerts = HealthAlerts::default();
+        assert_eq!(alerts.announce_full(&full, Tick(0)), [clinic]);
+        assert!(alerts.announce_full(&full, Tick(5)).is_empty());
+        // A bed turns over and refills inside the cooldown.
+        assert!(alerts.announce_full(&none, Tick(6)).is_empty());
+        assert!(alerts.announce_full(&full, Tick(7)).is_empty());
+        // Below capacity for a whole sampling interval ends the episode.
+        assert!(alerts.announce_full(&none, Tick(8)).is_empty());
+        assert!(alerts
+            .announce_full(&none, Tick(8 + SAMPLE_INTERVAL))
+            .is_empty());
+        assert_eq!(
+            alerts.announce_full(&full, Tick(9 + SAMPLE_INTERVAL)),
+            [clinic]
+        );
     }
 
     #[test]
@@ -1169,6 +1264,14 @@ mod tests {
                 .collect::<Vec<_>>(),
             [AlertTarget::Building(depot)]
         );
+    }
+
+    /// Advances the clock without running health, so a case stays waiting.
+    fn idle_ticks(sim: &mut Simulation, ticks: u64) {
+        let mut schedule = simulation::utils::scheduler::SeqSchedule::default();
+        for _ in 0..ticks {
+            sim.tick(&mut schedule, std::iter::empty());
+        }
     }
 
     fn city() -> (ScenarioCtx, BuildingID) {

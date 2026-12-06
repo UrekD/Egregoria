@@ -96,7 +96,9 @@ pub fn inspect_building(uiworld: &UiWorld, sim: &Simulation, id: BuildingID) -> 
         child_spacing: 5.0,
     }
     .show_with_icon(icon, || {
-        VertScrollSize::Fixed(610.0).show(|| {
+        // Leave room under the HUD clock for the window chrome.
+        let scroll = (uiworld.camera().camera.viewport_h - goryak::HUD_CLEAR.y - 100.0).clamp(200.0, 610.0);
+        VertScrollSize::Fixed(scroll).show(|| {
             mincolumn(5.0, || {
                 let freight_page = use_state(move || (id, BTreeMap::new()));
                 if freight_page.borrow().0 != id {
@@ -1101,9 +1103,17 @@ fn render_parking(uiw: &UiWorld, sim: &Simulation, building: &Building) {
             "{} reserved · {} masked",
             curb.reserved, curb.masked
         ));
+        let offset = curb.nearest_bay.xy() - building.door_pos.xy();
+        let compass = if offset.x.abs() >= offset.y.abs() {
+            if offset.x >= 0.0 { "east" } else { "west" }
+        } else if offset.y >= 0.0 {
+            "north"
+        } else {
+            "south"
+        };
         label(format!(
-            "Serving curb {:?} · nearest bay {:.0}, {:.0}",
-            curb.road, curb.nearest_bay.x, curb.nearest_bay.y
+            "Nearest bay · {:.0} m {compass}",
+            offset.mag()
         ));
     }
 }
