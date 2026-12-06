@@ -247,14 +247,12 @@ impl Dirty {
 }
 
 /// A complete readout carries the stamp from the page that produced it.
-#[allow(dead_code)] // Road/stop/facility readouts attach in later parts.
 pub(crate) struct ComparisonPage<T> {
     ticket: ViewTicket,
     interval: ObservedInterval,
     value: T,
 }
 
-#[allow(dead_code)]
 impl<T> ComparisonPage<T> {
     pub fn from_read(
         ticket: ViewTicket,
@@ -284,7 +282,6 @@ impl<T> ComparisonPage<T> {
 
 /// Baselines survive rolling history and same-target revisions. The after
 /// page must prove the most recent edit, even for multiple edits at pause.
-#[allow(dead_code)]
 pub(crate) struct Comparison<T> {
     before: Option<ComparisonPage<T>>,
     edited: Option<ViewTicket>,
@@ -299,7 +296,6 @@ impl<T> Default for Comparison<T> {
     }
 }
 
-#[allow(dead_code)]
 impl<T> Comparison<T> {
     pub fn pin(&mut self, page: ComparisonPage<T>) {
         self.before = Some(page);
@@ -370,7 +366,6 @@ fn full_window(interval: ObservedInterval) -> bool {
 #[derive(Default)]
 pub(crate) struct FrameGuard(pub Option<(usize, GuardedAction)>);
 
-#[allow(dead_code)] // P1 quote UI calls this after accepting a player action.
 pub(crate) fn queue_guarded_repair(
     uiw: &crate::uiworld::UiWorld,
     world: WorldToken,

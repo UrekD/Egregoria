@@ -50,7 +50,11 @@ pub(crate) fn render(sim: &Simulation, road: RoadID) {
                 )
             }),
         );
-        if network.network.is_some() && sim.read::<UtilityFlow>().water_pending(&sim.map()) {
+        // Stamped rows carry their own Updating state; only the legacy sample needs this note.
+        if network.network.is_some()
+            && !sim.regional_mode_enabled(RegionalMode::Utilities)
+            && sim.read::<UtilityFlow>().water_pending(&sim.map())
+        {
             textc(
                 on_secondary_container(),
                 "Water and sewage totals update on the next utility pass",

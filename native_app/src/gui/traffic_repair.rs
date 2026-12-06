@@ -23,12 +23,17 @@ use simulation::transportation::queue_diagnostics::{
     explain_queue, parking_pressure, BlockerChainEnd, ParkingAvailability, ParkingPressure,
     QueueCoverage, QueueExplanation, QueueHoldReason, QueueLimits, QueueRevision,
 };
+use simulation::info_views::ViewStamp;
 use simulation::world_command::{
     CommandOutcomes, PrepareBudget, Rejection, WorldCommand, WorldCommands,
 };
 use simulation::{Simulation, SlotCapture};
 use slotmapd::Key;
 
+use crate::gui::inspect::inspect_road::{
+    current_flow, current_ticket, direction_lines, heading_name, road_heading, FlowSnapshot, RoadFlow,
+};
+use crate::gui::overlays::cache::{Comparison as FlowComparison, ComparisonPage, ViewTicket};
 use crate::gui::road_options::{curb_summary, draw_lane_stripes, sides_picker};
 use crate::gui::{notifications::command_message, InspectedRoad};
 use crate::rendering::immediate::ImmediateDraw;
@@ -295,6 +300,70 @@ struct DirectedSample {
     parking: Option<ParkingPressure>,
 }
 
+/// The pinned before readout of the open road and the comparison against its
+/// first complete window after an edit.
+#[derive(Default)]
+pub(crate) struct FlowCompare {
+    comparison: FlowComparison<FlowSnapshot>,
+    /// A receipt arrived at this stamp; the edit counts from the next captured boundary.
+    edited_at: Option<ViewStamp>,
+    edited: bool,
+}
+
+impl FlowCompare {
+    pub(crate) fn before(&self) -> Option<&FlowSnapshot> {
+        self.comparison.before_value()
+    }
+
+    /// Called every frame with the open road's ticket. A different road or a
+    /// replaced world drops the baseline rather than comparing across them.
+    pub(crate) fn observe(&mut self, ticket: Option<ViewTicket>) {
+        self.comparison.observe_focus(ticket);
+        let Some(ticket) = ticket.filter(|_| self.before().is_some()) else {
+            *self = Self::default();
+            return;
+        };
+        if let Some(at) = self.edited_at {
+            let now = ticket.source;
+            if now.edit_seq > at.edit_seq || now.elapsed_tick > at.elapsed_tick {
+                self.comparison.mark_edit(ticket);
+                self.edited_at = None;
+            }
+        }
+    }
+
+    /// Freeze the complete window as the before readout.
+    pub(crate) fn pin(&mut self, ticket: ViewTicket, flow: &RoadFlow) -> bool {
+        let Some(page) = ComparisonPage::from_read(ticket, flow.page()) else {
+            return false;
+        };
+        self.comparison.pin(page);
+        self.edited_at = None;
+        self.edited = false;
+        true
+    }
+
+    /// The edit's receipt arrived. It counts once a newer boundary is captured,
+    /// so a window the edit only partly covers is never an after.
+    pub(crate) fn note_edit(&mut self, ticket: Option<ViewTicket>) {
+        if self.before().is_some() {
+            self.edited = true;
+            self.edited_at = ticket.map(|ticket| ticket.source);
+        }
+    }
+
+    pub(crate) fn edited(&self) -> bool {
+        self.edited
+    }
+
+    /// The current window, only when it is complete, equally covered and
+    /// entirely after the edit.
+    pub(crate) fn after(&self, ticket: ViewTicket, flow: &RoadFlow) -> Option<FlowSnapshot> {
+        let page = ComparisonPage::from_read(ticket, flow.page())?;
+        self.comparison.accepts_after(&page).then(|| flow.snapshot())
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct TrafficRepairUi {
     target: Option<EditTarget>,
@@ -309,6 +378,7 @@ pub(crate) struct TrafficRepairUi {
     watch: Option<(RoadID, LaneID)>,
     comparison: Comparison,
     selected_comparison: SelectedComparison,
+    flow: FlowCompare,
 }
 
 impl TrafficRepairUi {
@@ -357,15 +427,35 @@ impl TrafficRepairUi {
             return;
         }
         let key = EditKey::of(&quote.command).expect("traffic repair quote command");
-        let mut commands = uiw.commands();
+        let index = uiw.commands().as_ref().len();
+        // A local repair carries a guard: the driver re-checks the live world and
+        // the quoted target revision immediately before applying it. A networked
+        // session keeps the synchronized editor and its material-stamp checks.
+        let queued = if uiw
+            .try_read::<crate::network::NetworkState>()
+            .is_none_or(|state| matches!(*state, crate::network::NetworkState::Singleplayer(_)))
+        {
+            crate::gui::overlays::cache::queue_guarded_repair(
+                uiw,
+                sim.info_world_token(),
+                quote.command.clone(),
+            )
+        } else {
+            uiw.commands().push(quote.command.clone());
+            true
+        };
+        if !queued {
+            // The frame's guard slot is taken; the quote stays for the next frame.
+            self.quote = Some(quote);
+            return;
+        }
         self.pending = Some(Pending {
             generation: uiw.read::<SessionState>().generation,
             after_sequence: sim.read::<CommandOutcomes>().batch_seq(),
-            index: commands.as_ref().len(),
+            index,
             key,
             batch: None,
         });
-        commands.push(quote.command);
     }
 
     fn receive(&mut self, receipts: &[TrafficEditReceipt], batch: Option<BatchId>) {
@@ -375,6 +465,14 @@ impl TrafficRepairUi {
             .find(|receipt| pending.matches(receipt, batch))
         {
             self.pending = None;
+            if let (EditTarget::Road(road), Ok(TrafficEditResult::Road(applied))) =
+                (receipt.key.target, &receipt.result)
+            {
+                if applied.status == RoadEditStatus::Applied {
+                    self.flow
+                        .note_edit(crate::gui::inspect::inspect_road::current_ticket(road));
+                }
+            }
             self.receipt = Some(receipt.clone());
             self.sample = None;
         }
@@ -496,6 +594,115 @@ impl TrafficRepairUi {
     }
 }
 
+/// A lane in player words: its heading and its place among the road's traffic lanes.
+fn lane_name(map: &Map, lane: LaneID) -> String {
+    let Some(entity) = map.get(lane) else {
+        return "a lane that no longer exists".to_owned();
+    };
+    let heading = heading_name(entity.points.last().xy() - entity.points.first().xy());
+    let place = map.get(entity.parent).and_then(|road| {
+        road.lanes_iter()
+            .filter(|&(_, kind)| matches!(kind, LaneKind::Driving | LaneKind::Bus))
+            .position(|(id, _)| id == lane)
+    });
+    place.map_or_else(
+        || format!("{heading} lane"),
+        |place| format!("{heading} lane {}", place + 1),
+    )
+}
+
+fn owner_label(owner: simulation::transportation::TraversalOwner) -> &'static str {
+    use simulation::transportation::TraversalOwner::*;
+    match owner {
+        Human(_) => "a pedestrian",
+        Vehicle(_) => "another vehicle",
+        Train(_) => "a train",
+    }
+}
+
+impl TrafficRepairUi {
+    /// The before readout, the edit, and the first complete window after it.
+    fn render_flow(&mut self, road: &Road) {
+        let ticket = current_ticket(road.id);
+        self.flow.observe(ticket);
+        let flow = current_flow(road.id);
+        mincolumn(3.0, || {
+            textc(on_primary_container(), "Before and after");
+            let (Some(ticket), Some(flow)) = (ticket, flow.as_ref()) else {
+                textc(on_secondary_container(), "Reading traffic…");
+                return;
+            };
+            let Some(before) = self.flow.before().copied() else {
+                let ready = ComparisonPage::from_read(ticket, flow.page()).is_some();
+                textc(
+                    on_secondary_container(),
+                    if ready {
+                        "Ten complete game minutes are ready to pin"
+                    } else {
+                        "Needs ten complete game minutes of coverage"
+                    },
+                );
+                if ready && button_secondary("Pin traffic readout as before").show().clicked {
+                    self.flow.pin(ticket, flow);
+                }
+                return;
+            };
+            for line in comparison_lines("Before", &before, road) {
+                textc(on_secondary_container(), line);
+            }
+            match self.flow.after(ticket, flow) {
+                Some(after) => {
+                    for line in comparison_lines("After the edit", &after, road) {
+                        textc(on_secondary_container(), line);
+                    }
+                    for line in delta_lines(&before, &after, road) {
+                        textc(on_primary_container(), line);
+                    }
+                }
+                None if self.flow.edited() => textc(
+                    on_secondary_container(),
+                    "After the edit · waiting for ten complete game minutes since it",
+                ),
+                None => textc(on_secondary_container(), "Edit the road to compare"),
+            }
+            if button_secondary("Discard before readout").show().clicked {
+                self.flow = FlowCompare::default();
+            }
+        });
+    }
+}
+
+fn comparison_lines(label: &str, snapshot: &FlowSnapshot, road: &Road) -> Vec<String> {
+    let minutes = (snapshot.interval.end_tick - snapshot.interval.start_tick)
+        / prototypes::TICKS_PER_MINUTE;
+    let mut lines = vec![format!("{label} · {minutes} game min")];
+    lines.extend(direction_lines(snapshot.directions, snapshot.lanes, road));
+    lines
+}
+
+/// Speed and volume change per direction, only where both sides measured it.
+fn delta_lines(before: &FlowSnapshot, after: &FlowSnapshot, road: &Road) -> Vec<String> {
+    let forward = road_heading(road);
+    let mut lines = Vec::new();
+    for (side, heading) in [forward, -forward].into_iter().enumerate() {
+        if before.lanes[side] == 0 {
+            continue;
+        }
+        let (was, now) = (before.directions[side], after.directions[side]);
+        let mut parts = Vec::new();
+        if let Some((was, now)) = was.speed_percent().zip(now.speed_percent()) {
+            parts.push(format!("speed {was:.0}% → {now:.0}% of limit"));
+        }
+        if let Some((was, now)) = was.entries_per_minute().zip(now.entries_per_minute()) {
+            parts.push(format!("entries {was:.1} → {now:.1} per min"));
+        }
+        if !parts.is_empty() {
+            lines.push(format!("{}: {}", heading_name(heading), parts.join(" · ")));
+        }
+    }
+    lines
+}
+
 fn status_text(status: RoadEditStatus) -> &'static str {
     match status {
         RoadEditStatus::Applied => "Applied",
@@ -588,15 +795,10 @@ pub(crate) fn render_road(uiw: &UiWorld, sim: &Simulation, map: &Map, road: &Roa
             }
         });
         let lane = state.selected_lane.unwrap();
-        if let Some(lane) = map.get(lane) {
+        if map.get(lane).is_some() {
             textc(
                 on_secondary_container(),
-                format!(
-                    "Lane {:?} · Junction {:?} to {:?}",
-                    lane.id.data(),
-                    lane.src.data(),
-                    lane.dst.data(),
-                ),
+                format!("{} · {} of {}", lane_name(map, lane), selected + 1, lanes.len()),
             );
         }
         if let Some(sample) = &state.sample {
@@ -682,6 +884,7 @@ pub(crate) fn render_road(uiw: &UiWorld, sim: &Simulation, map: &Map, road: &Roa
             });
         }
         state.show_result(sim, uiw, target);
+        state.render_flow(road);
         let can_start = !state.selected_comparison.is_running();
         state
             .comparison
@@ -910,13 +1113,14 @@ fn render_diagnostics(uiw: &UiWorld, sim: &Simulation, sample: &DirectedSample) 
             crate::gui::inspect::focus_entity(uiw, sim, id.into());
         }
     }
+    let map = sim.map();
     if let Some(turn) = queue.requested_turn {
         textc(
             on_secondary_container(),
             format!(
-                "Requested turn · Lane {:?} to {:?}",
-                turn.src.data(),
-                turn.dst.data()
+                "Requested turn · {} to {}",
+                lane_name(&map, turn.src),
+                lane_name(&map, turn.dst)
             ),
         );
     }
@@ -932,14 +1136,15 @@ fn render_diagnostics(uiw: &UiWorld, sim: &Simulation, sample: &DirectedSample) 
             format!("{}{time}", hold_label(reason)),
         );
     }
-    for hop in &queue.chain {
+    for (place, hop) in queue.chain.iter().enumerate() {
         if let Some(blocker) = hop.blocker {
             textc(
                 on_secondary_container(),
                 format!(
-                    "Vehicle {:?} · {} · {blocker:?}",
-                    hop.vehicle.data(),
-                    hold_label(hop.reason)
+                    "Vehicle {} in the chain · {} · held by {}",
+                    place + 1,
+                    hold_label(hop.reason),
+                    owner_label(blocker)
                 ),
             );
         }
@@ -968,7 +1173,7 @@ fn render_diagnostics(uiw: &UiWorld, sim: &Simulation, sample: &DirectedSample) 
     for turn in &queue.alternatives {
         textc(
             on_secondary_container(),
-            format!("Open receiving lane · {:?}", turn.dst.data()),
+            format!("Open receiving lane · {}", lane_name(&map, turn.dst)),
         );
     }
     if let Some(parking) = sample.parking {
@@ -1528,6 +1733,197 @@ mod tests {
         let native = job.reply.recv_timeout(Duration::from_secs(120)).unwrap().unwrap();
         let headless = compare_captured_city(expected, &edit, &AtomicBool::new(false)).unwrap();
         assert_eq!(native, headless);
+    }
+
+    fn local_ui(generation: u64) -> UiWorld {
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let uiw = UiWorld::with_defaults();
+        *uiw.write::<crate::session::SessionScreen>() = crate::session::SessionScreen::Playing;
+        uiw.write::<SessionState>().generation = generation;
+        uiw
+    }
+
+    fn quoted(sim: &Simulation, uiw: &UiWorld) -> (RoadID, WorldCommand) {
+        let (road, command) = test_road_upgrade(sim);
+        let target = EditTarget::Road(road);
+        let WorldCommand::MapUpgradeRoad {
+            expected, change, ..
+        } = command.clone()
+        else {
+            unreachable!()
+        };
+        let mut state = uiw.write::<TrafficRepairUi>();
+        state.select(Some(target));
+        state.request(
+            sim,
+            target,
+            Ok(RoadEditRequest::Upgrade {
+                road,
+                expected,
+                change,
+            }),
+        );
+        (road, command)
+    }
+
+    #[test]
+    fn p12_g1_confirm_binds_the_quote_to_its_world_and_target_revision() {
+        use crate::gui::overlays::cache::{FrameGuard, RepairTarget};
+        let uiw = local_ui(7);
+        let sim = Simulation::new_game(&simulation::NewGameOptions {
+            preset: simulation::MapPreset::Flat,
+            ..Default::default()
+        })
+        .unwrap();
+        let (road, command) = quoted(&sim, &uiw);
+        let WorldCommand::MapUpgradeRoad { expected, .. } = command else {
+            unreachable!()
+        };
+        {
+            let mut state = uiw.write::<TrafficRepairUi>();
+            state.confirm(&sim, &uiw);
+            state.confirm(&sim, &uiw);
+        }
+        assert_eq!(uiw.commands().as_ref().len(), 1);
+        let guard = uiw.write::<FrameGuard>().0;
+        let (index, action) = guard.expect("a local repair carries its guard");
+        assert_eq!(index, 0);
+        assert_eq!(action.world_token, sim.info_world_token());
+        assert!(
+            matches!(action.target, RepairTarget::Road(id, revision) if id == road && revision == expected)
+        );
+    }
+
+    #[test]
+    fn p12_g1_a_replacement_world_expires_the_guarded_quote_and_asks_for_a_new_one() {
+        use crate::gui::overlays::cache::FrameGuard;
+        use simulation::world_command::CommandGuard;
+        let uiw = local_ui(7);
+        let original = Simulation::new_game(&simulation::NewGameOptions {
+            preset: simulation::MapPreset::Flat,
+            ..Default::default()
+        })
+        .unwrap();
+        let (road, _) = quoted(&original, &uiw);
+        uiw.write::<TrafficRepairUi>().confirm(&original, &uiw);
+        let commands = std::mem::take(&mut *uiw.commands());
+        let (index, action) = uiw.write::<FrameGuard>().0.take().unwrap();
+        // A load replaces the world; the same road ID exists in the replacement.
+        let mut replacement = Simulation::new_game(&simulation::NewGameOptions {
+            preset: simulation::MapPreset::Flat,
+            ..Default::default()
+        })
+        .unwrap();
+        let (same_id, _) = test_road_upgrade(&replacement);
+        assert_eq!(same_id, road);
+        let check =
+            |sim: &Simulation, command: &WorldCommand| action.matches(sim, command);
+        let guard = CommandGuard {
+            index,
+            check: &check,
+        };
+        replacement.apply_commands_with_guard(commands.as_ref(), Some(&guard));
+        let outcomes = replacement.read::<CommandOutcomes>();
+        assert_eq!(outcomes.expired_guards(), [0]);
+        let receipt = TrafficEditReceipt::from_outcome(
+            7,
+            replacement.get_tick(),
+            None,
+            0,
+            true,
+            0,
+            &commands.as_ref()[0],
+            &outcomes,
+        )
+        .unwrap();
+        assert_eq!(receipt.result, Err(Rejection::StaleRoadEdit));
+        let mut state = uiw.write::<TrafficRepairUi>();
+        state.receive(&[receipt], None);
+        assert!(state.pending.is_none(), "the expired quote stopped waiting");
+        let message = command_message("MapUpgradeRoad", Rejection::StaleRoadEdit);
+        assert!(message.contains("Preview the edit again"), "{message}");
+        assert!(replacement.map().get(road).is_some_and(|road| road.lanes_iter().count() > 0));
+    }
+
+    #[test]
+    fn p12_g1_before_readout_survives_rollover_and_compares_only_a_post_edit_window() {
+        use crate::gui::inspect::inspect_road::{capture, current_flow, current_ticket};
+        use crate::gui::overlays::cache::reference_frame_meter;
+        use geom::{vec2, Transform};
+        use scenarios::{builders::grid_city, ScenarioCtx};
+        use simulation::transportation::{spawn_driving_vehicle, VehicleKind};
+        use simulation::SimulationOptions;
+
+        let mut ctx = ScenarioCtx::new(SimulationOptions {
+            terrain_size: 4,
+            save_replay: false,
+            ..SimulationOptions::LEGACY
+        });
+        let road = grid_city(&mut ctx, vec2(700.0, 700.0), 2, 1, 160.0).roads[0];
+        let pos = {
+            let map = ctx.sim.map();
+            let lane = map
+                .get(road)
+                .unwrap()
+                .lanes_iter()
+                .find(|&(_, kind)| kind == LaneKind::Driving)
+                .unwrap()
+                .0;
+            map.get(lane).unwrap().points.point_along(55.0)
+        };
+        spawn_driving_vehicle(&mut ctx.sim, VehicleKind::Car, Transform::new(pos)).unwrap();
+        let uiw = local_ui(1);
+        uiw.write::<InspectedRoad>().0 = Some(road);
+        ctx.sim.set_info_observation(true);
+        let minutes = |ctx: &mut ScenarioCtx, count: u64| {
+            for _ in 0..count * 10 {
+                let mut meter = reference_frame_meter();
+                ctx.sim.maintain_info_views(&mut meter);
+                capture(&uiw, &ctx.sim, 1, 1, &mut meter);
+                ctx.run_ticks(10);
+            }
+            let mut meter = reference_frame_meter();
+            ctx.sim.maintain_info_views(&mut meter);
+            capture(&uiw, &ctx.sim, 1, 1, &mut meter);
+            (current_ticket(road).unwrap(), current_flow(road).unwrap())
+        };
+
+        let mut compare = FlowCompare::default();
+        let (ticket, flow) = minutes(&mut ctx, 13);
+        compare.observe(Some(ticket));
+        assert!(compare.pin(ticket, &flow), "a complete window pins");
+        let pinned = *compare.before().unwrap();
+        assert_eq!(pinned, flow.snapshot());
+        assert!(pinned.directions.iter().any(|side| side.presence > 0));
+
+        // History rolls past the pinned window; the readout stays as it was.
+        let (ticket, flow) = minutes(&mut ctx, 3);
+        compare.observe(Some(ticket));
+        assert_ne!(flow.interval, pinned.interval);
+        assert_eq!(compare.before(), Some(&pinned));
+        assert_eq!(compare.after(ticket, &flow), None, "no edit yet");
+
+        // The receipt lands; the edit counts from the next captured boundary.
+        compare.note_edit(Some(ticket));
+        let (ticket, flow) = minutes(&mut ctx, 1);
+        compare.observe(Some(ticket));
+        assert_eq!(
+            compare.after(ticket, &flow),
+            None,
+            "a window that still holds pre-edit minutes is not an after"
+        );
+        let (ticket, flow) = minutes(&mut ctx, 11);
+        compare.observe(Some(ticket));
+        let after = compare.after(ticket, &flow).expect("a full post-edit window");
+        assert_eq!(after.interval.end_tick - after.interval.start_tick, 1000);
+        assert!(after.interval.start_tick > pinned.interval.end_tick);
+
+        // Another road, or a replaced world, drops the baseline.
+        let mut other = ticket;
+        other.target = Some((ticket.target.unwrap().0 + 1, 0));
+        compare.observe(Some(other));
+        assert_eq!(compare.before(), None);
     }
 
     #[test]

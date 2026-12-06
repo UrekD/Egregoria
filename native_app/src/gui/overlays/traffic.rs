@@ -92,8 +92,8 @@ pub(crate) fn pool(rows: &[TrafficMinute], current: Sample<TrafficMinute>) -> La
         return LaneState::Idle;
     }
     let ratio = (totals.motion_samples != 0).then(|| {
-        let mean = totals.effective_ratio_millionths as f64
-            / (totals.motion_samples as f64 * 1_000_000.0);
+        let mean =
+            totals.effective_ratio_millionths as f64 / (totals.motion_samples as f64 * 1_000_000.0);
         mean.clamp(0.0, 1.0) as f32
     });
     let minutes = covered as f64 / TICKS_PER_MINUTE as f64;
@@ -286,7 +286,9 @@ impl TrafficOverlay {
                 if !matches!(kind, LaneKind::Driving | LaneKind::Bus) {
                     continue;
                 }
-                let Some(lane) = map.get(lane_id) else { continue };
+                let Some(lane) = map.get(lane_id) else {
+                    continue;
+                };
                 let directed = DirectedLane {
                     lane: lane_id,
                     direction: TraverseDirection::Forward,
@@ -296,8 +298,9 @@ impl TrafficOverlay {
                     row.signature.road_points == signature.road_points
                         && row.signature.turns == signature.turns
                 });
-                let (state, queue) =
-                    kept.map_or((LaneState::Unknown, Vec::new()), |row| (row.state, row.queue));
+                let (state, queue) = kept.map_or((LaneState::Unknown, Vec::new()), |row| {
+                    (row.state, row.queue)
+                });
                 self.rows.push(LaneRow {
                     lane: directed,
                     points,
@@ -381,7 +384,10 @@ impl TrafficOverlay {
                 }
                 let extent = lane.cut(from, (length - to).max(0.0));
                 draw.polyline(
-                    extent.iter().map(|p| p.up(QUEUE_LIFT - ROAD_LIFT)).collect::<Vec<_>>(),
+                    extent
+                        .iter()
+                        .map(|p| p.up(QUEUE_LIFT - ROAD_LIFT))
+                        .collect::<Vec<_>>(),
                     WIDE + 2.0,
                     false,
                 )
@@ -454,7 +460,11 @@ impl TrafficOverlay {
             if stalled {
                 break false;
             }
-            if !pass.unknown.is_empty() && self.read_live(sim, draw, &group, &mut pass, stamp, meter).is_pending() {
+            if !pass.unknown.is_empty()
+                && self
+                    .read_live(sim, draw, &group, &mut pass, stamp, meter)
+                    .is_pending()
+            {
                 break false;
             }
             pass.group += 1;
@@ -738,7 +748,10 @@ pub(super) fn legend(_uiw: &UiWorld) {
 
 fn status_line(status: Status) -> String {
     if let Some(reason) = status.unavailable {
-        return format!("Traffic measurement unavailable · {}", unavailable_text(reason));
+        return format!(
+            "Traffic measurement unavailable · {}",
+            unavailable_text(reason)
+        );
     }
     if status.total == 0 {
         return "No lanes in view".to_owned();
@@ -766,7 +779,6 @@ fn swatch([r, g, b, a]: [f32; 4], width: f32) {
         fixed_spacer((width, 9.0));
     });
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -860,12 +872,20 @@ mod tests {
     }
 
     fn lanes_of(overlay: &TrafficOverlay, road: RoadID) -> &[LaneRow] {
-        let group = overlay.groups.iter().find(|group| group.road == road).unwrap();
+        let group = overlay
+            .groups
+            .iter()
+            .find(|group| group.road == road)
+            .unwrap();
         &overlay.rows[group.lanes.clone()]
     }
 
     fn row(overlay: &TrafficOverlay, lane: LaneID) -> &LaneRow {
-        overlay.rows.iter().find(|row| row.lane.lane == lane).unwrap()
+        overlay
+            .rows
+            .iter()
+            .find(|row| row.lane.lane == lane)
+            .unwrap()
     }
 
     #[test]
@@ -946,10 +966,24 @@ mod tests {
         let mut now = Instant::now();
         // Geometry requests raised by the first reads are served while ticks run.
         for _ in 0..40 {
-            now = settle(&mut overlay, &ctx.sim, &mut draw, &camera, now, reference_frame_meter);
+            now = settle(
+                &mut overlay,
+                &ctx.sim,
+                &mut draw,
+                &camera,
+                now,
+                reference_frame_meter,
+            );
             ctx.run_ticks(10);
         }
-        now = settle(&mut overlay, &ctx.sim, &mut draw, &camera, now, reference_frame_meter);
+        now = settle(
+            &mut overlay,
+            &ctx.sim,
+            &mut draw,
+            &camera,
+            now,
+            reference_frame_meter,
+        );
         let _ = now;
         let stopped = row(&overlay, lane);
         assert_eq!(
@@ -961,7 +995,11 @@ mod tests {
             },
             "a car that never moves is measured at zero speed"
         );
-        let index = overlay.rows.iter().position(|row| row.lane.lane == lane).unwrap();
+        let index = overlay
+            .rows
+            .iter()
+            .position(|row| row.lane.lane == lane)
+            .unwrap();
         assert_eq!(
             <[f32; 4]>::from(draw.persistent_orders[index].color),
             speed_color(0.0)
@@ -984,10 +1022,24 @@ mod tests {
         let mut warm = (TrafficOverlay::default(), ImmediateDraw::default());
         let mut now = Instant::now();
         for _ in 0..40 {
-            now = settle(&mut warm.0, &ctx.sim, &mut warm.1, &camera, now, reference_frame_meter);
+            now = settle(
+                &mut warm.0,
+                &ctx.sim,
+                &mut warm.1,
+                &camera,
+                now,
+                reference_frame_meter,
+            );
             ctx.run_ticks(10);
         }
-        now = settle(&mut warm.0, &ctx.sim, &mut warm.1, &camera, now, reference_frame_meter);
+        now = settle(
+            &mut warm.0,
+            &ctx.sim,
+            &mut warm.1,
+            &camera,
+            now,
+            reference_frame_meter,
+        );
         // A fresh overlay with a few credits per frame reaches the same states.
         let small = || {
             WorkMeter::new(
@@ -998,9 +1050,15 @@ mod tests {
         };
         let mut paged = (TrafficOverlay::default(), ImmediateDraw::default());
         let map = ctx.sim.map();
-        paged
-            .0
-            .update(&ctx.sim, &map, &camera, &mut paged.1, false, now, &mut small());
+        paged.0.update(
+            &ctx.sim,
+            &map,
+            &camera,
+            &mut paged.1,
+            false,
+            now,
+            &mut small(),
+        );
         assert!(
             paged.0.pass.is_some() || !paged.0.shown,
             "a small grant must not finish the whole pass in one frame"
@@ -1008,7 +1066,11 @@ mod tests {
         drop(map);
         settle(&mut paged.0, &ctx.sim, &mut paged.1, &camera, now, small);
         let states = |overlay: &TrafficOverlay| {
-            overlay.rows.iter().map(|row| (row.lane, row.state)).collect::<Vec<_>>()
+            overlay
+                .rows
+                .iter()
+                .map(|row| (row.lane, row.state))
+                .collect::<Vec<_>>()
         };
         assert_eq!(states(&paged.0), states(&warm.0));
         assert!(paged.0.rows.len() >= 2);
@@ -1027,7 +1089,15 @@ mod tests {
         // No tick runs. Bounded maintenance at the pause serves the requests.
         for _ in 0..200 {
             ctx.sim.maintain_info_views(&mut reference_frame_meter());
-            overlay.update(&ctx.sim, &map, &camera, &mut draw, false, now, &mut reference_frame_meter());
+            overlay.update(
+                &ctx.sim,
+                &map,
+                &camera,
+                &mut draw,
+                false,
+                now,
+                &mut reference_frame_meter(),
+            );
             now += PASS_INTERVAL;
             if matches!(
                 row(&overlay, lane).state,
@@ -1036,7 +1106,11 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(ctx.sim.get_tick(), tick, "the cold read stepped the simulation");
+        assert_eq!(
+            ctx.sim.get_tick(),
+            tick,
+            "the cold read stepped the simulation"
+        );
         assert_eq!(
             row(&overlay, lane).state,
             LaneState::Busy {
@@ -1065,7 +1139,15 @@ mod tests {
         let map = ctx.sim.map();
         for _ in 0..200 {
             ctx.sim.maintain_info_views(&mut reference_frame_meter());
-            overlay.update(&ctx.sim, &map, &camera, &mut draw, false, now, &mut reference_frame_meter());
+            overlay.update(
+                &ctx.sim,
+                &map,
+                &camera,
+                &mut draw,
+                false,
+                now,
+                &mut reference_frame_meter(),
+            );
             now += PASS_INTERVAL;
             if row(&overlay, lane).state != LaneState::Unknown {
                 break;
@@ -1076,7 +1158,15 @@ mod tests {
         assert_ne!(proven, LaneState::Unknown);
         let update = |overlay: &mut TrafficOverlay, draw: &mut ImmediateDraw, now| {
             let map = ctx.sim.map();
-            overlay.update(&ctx.sim, &map, &camera, draw, false, now, &mut reference_frame_meter());
+            overlay.update(
+                &ctx.sim,
+                &map,
+                &camera,
+                draw,
+                false,
+                now,
+                &mut reference_frame_meter(),
+            );
         };
         {
             let mut map = ctx.sim.write::<Map>();
@@ -1232,8 +1322,7 @@ mod tests {
                     let along = 12.0 + 15.0 * (index / far.len()) as f32;
                     map.get(lane).unwrap().points.point_along(along)
                 };
-                spawn_driving_vehicle(&mut ctx.sim, VehicleKind::Car, Transform::new(pos))
-                    .unwrap();
+                spawn_driving_vehicle(&mut ctx.sim, VehicleKind::Car, Transform::new(pos)).unwrap();
             }
             ctx.sim.set_info_observation(true);
             let camera = camera(780.0, 700.0).camera;
@@ -1241,7 +1330,14 @@ mod tests {
             let mut draw = ImmediateDraw::default();
             let mut now = Instant::now();
             for _ in 0..30 {
-                now = settle(&mut overlay, &ctx.sim, &mut draw, &camera, now, reference_frame_meter);
+                now = settle(
+                    &mut overlay,
+                    &ctx.sim,
+                    &mut draw,
+                    &camera,
+                    now,
+                    reference_frame_meter,
+                );
                 ctx.run_ticks(10);
             }
             let map = ctx.sim.map();
@@ -1256,12 +1352,18 @@ mod tests {
                 now + PASS_INTERVAL,
                 &mut meter,
             );
-            assert!(overlay.pass.is_none(), "one full grant finishes a small pass");
+            assert!(
+                overlay.pass.is_none(),
+                "one full grant finishes a small pass"
+            );
             meter.work().count(WorkKind::Membership)
         };
         let alone = spent(0);
         let crowded = spent(180);
         assert!(alone > 0);
-        assert_eq!(alone, crowded, "a fleet outside the view changed the read work");
+        assert_eq!(
+            alone, crowded,
+            "a fleet outside the view changed the read work"
+        );
     }
 }

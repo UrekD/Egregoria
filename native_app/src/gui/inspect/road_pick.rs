@@ -130,10 +130,7 @@ mod tests {
     use std::task::Poll;
 
     fn ray_down(at: Vec3, lean: f32) -> Ray3 {
-        Ray3::new(
-            at + vec3(0.0, 0.0, 50.0),
-            vec3(lean, 0.0, -1.0).normalize(),
-        )
+        Ray3::new(at + vec3(0.0, 0.0, 50.0), vec3(lean, 0.0, -1.0).normalize())
     }
 
     fn renderer_depth(points: &PolyLine3, width: f32, ray: Ray3, limit: f32) -> Option<f32> {
@@ -147,14 +144,8 @@ mod tests {
                 let corner = |i: usize| {
                     Vec3::from(mesh.vertices[mesh.indices[3 * triangle + i] as usize].position)
                 };
-                crate::gui::selectable::triangle_hit(
-                    ray,
-                    corner(0),
-                    corner(1),
-                    corner(2),
-                    false,
-                )
-                .filter(|depth| (0.0..=limit).contains(depth))
+                crate::gui::selectable::triangle_hit(ray, corner(0), corner(1), corner(2), false)
+                    .filter(|depth| (0.0..=limit).contains(depth))
             })
             .min_by(f32::total_cmp)
     }

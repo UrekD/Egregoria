@@ -17,12 +17,12 @@ use simulation::info_views::history::COMPLETED_MINUTES;
 use simulation::info_views::traffic::{
     DirectedLane, DirectedRoad, RoadReadCursor, RoadUser, RoadUserCounts, TrafficMinute,
 };
-use simulation::transportation::road_throughput::RoadUserKind;
 use simulation::info_views::{
     BoundaryStamp, Completeness, ObservedInterval, PartialReason, ReadCursor, ReadPage, ReadStatus,
     Resolution, UnavailableReason, ViewStamp, WorkMeter, WorldToken,
 };
 use simulation::map::{BuildingKind, LaneKind, Map, Road, RoadID, TraverseDirection};
+use simulation::transportation::road_throughput::RoadUserKind;
 use simulation::transportation::road_throughput::ROAD_HISTORY_TICKS;
 use simulation::transportation::traffic_metrics::road_is_elevated;
 use simulation::transportation::RoadThroughput;
@@ -114,14 +114,30 @@ pub(crate) struct RoadFlow {
     pub status: ReadStatus,
 }
 
+/// A pinned or compared readout: the interval it covers and its pooled values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FlowSnapshot {
+    pub interval: ObservedInterval,
+    pub directions: [DirectionSummary; 2],
+    pub lanes: [u32; 2],
+}
+
 impl RoadFlow {
+    pub(crate) fn snapshot(&self) -> FlowSnapshot {
+        FlowSnapshot {
+            interval: self.interval,
+            directions: self.directions,
+            lanes: self.lanes,
+        }
+    }
+
     /// The complete-window page the shared comparison state accepts.
-    pub(crate) fn page(&self) -> ReadPage<(ObservedInterval, [DirectionSummary; 2])> {
+    pub(crate) fn page(&self) -> ReadPage<(ObservedInterval, FlowSnapshot)> {
         let ready = self.status == ReadStatus::Ready;
         ReadPage {
             stamp: self.stamp,
             rows: if ready {
-                vec![(self.interval, self.directions)]
+                vec![(self.interval, self.snapshot())]
             } else {
                 Vec::new()
             },
@@ -242,9 +258,13 @@ impl FlowRead {
             }
             let rows = std::mem::take(&mut self.rows);
             self.cursor = None;
-            let pooled = DirectionSummary::pool(&rows).and_then(|pooled| self.sums[slot].merge(pooled));
+            let pooled =
+                DirectionSummary::pool(&rows).and_then(|pooled| self.sums[slot].merge(pooled));
             self.sums[slot] = pooled.unwrap_or_default();
-            if self.status.is_none_or(|worst| rank(page.status) > rank(worst)) {
+            if self
+                .status
+                .is_none_or(|worst| rank(page.status) > rank(worst))
+            {
                 self.status = Some(page.status);
             }
             self.index += 1;
@@ -379,9 +399,8 @@ impl Inspection {
             .counts()
             .filter(|(counted, _, _)| counted.boundary() == stamp.boundary());
         self.users.counts = counts.map(|(_, counts, _)| counts);
-        self.users.exact = counts.is_some_and(|(counted, _, status)| {
-            counted == stamp && status == ReadStatus::Ready
-        });
+        self.users.exact = counts
+            .is_some_and(|(counted, _, status)| counted == stamp && status == ReadStatus::Ready);
         if let (true, Some(counts)) = (self.users.exact, self.users.counts) {
             self.users.last_exact = Some((counts, stamp.elapsed_tick));
         }
@@ -533,10 +552,10 @@ impl Inspection {
                 }
             })
             .collect();
-        let flow = self
-            .flow
-            .as_ref()
-            .map_or_else(|| vec!["Recent traffic · reading…".to_owned()], |flow| flow_lines(flow, road));
+        let flow = self.flow.as_ref().map_or_else(
+            || vec!["Recent traffic · reading…".to_owned()],
+            |flow| flow_lines(flow, road),
+        );
         Readout {
             users,
             vehicles,
@@ -620,13 +639,19 @@ fn flow_lines(flow: &RoadFlow, road: &Road) -> Vec<String> {
         }
     };
     let mut lines = vec![header];
+    lines.extend(direction_lines(flow.directions, flow.lanes, road));
+    lines
+}
+
+/// One line per direction: entries, speed against the limit, and how many stood still.
+pub(crate) fn direction_lines(
+    directions: [DirectionSummary; 2],
+    lanes: [u32; 2],
+    road: &Road,
+) -> Vec<String> {
     let forward = road_heading(road);
-    for ((summary, lanes), heading) in flow
-        .directions
-        .into_iter()
-        .zip(flow.lanes)
-        .zip([forward, -forward])
-    {
+    let mut lines = Vec::new();
+    for ((summary, lanes), heading) in directions.into_iter().zip(lanes).zip([forward, -forward]) {
         let name = heading_name(heading);
         if lanes == 0 {
             lines.push(format!("{name}: no traffic lane"));
@@ -653,7 +678,7 @@ fn flow_lines(flow: &RoadFlow, road: &Road) -> Vec<String> {
     lines
 }
 
-fn road_heading(road: &Road) -> Vec2 {
+pub(crate) fn road_heading(road: &Road) -> Vec2 {
     let points = road.interfaced_points();
     let (first, last) = (points.first().xy(), points.last().xy());
     if first.distance(last) > 1.0 {
@@ -663,7 +688,11 @@ fn road_heading(road: &Road) -> Vec2 {
     }
 }
 
-fn lane_heading(map: &Map, lane: simulation::map::LaneID, direction: TraverseDirection) -> &'static str {
+fn lane_heading(
+    map: &Map,
+    lane: simulation::map::LaneID,
+    direction: TraverseDirection,
+) -> &'static str {
     let Some(lane) = map.get(lane) else {
         return "Travelling";
     };
@@ -693,7 +722,10 @@ impl Readout {
                 for row in &self.vehicles {
                     mincolumn(2.0, || {
                         minrow(6.0, || {
-                            textc(on_secondary_container(), format!("{} · {}", row.label, row.detail));
+                            textc(
+                                on_secondary_container(),
+                                format!("{} · {}", row.label, row.detail),
+                            );
                             if button_secondary("Inspect").show().clicked {
                                 super::focus_entity(uiw, sim, row.entity);
                             }
@@ -739,7 +771,11 @@ pub(crate) fn heading_name(direction: Vec2) -> &'static str {
         "Westbound",
         "Northwestbound",
     ];
-    let degrees = direction.x.atan2(direction.y).to_degrees().rem_euclid(360.0);
+    let degrees = direction
+        .x
+        .atan2(direction.y)
+        .to_degrees()
+        .rem_euclid(360.0);
     NAMES[((degrees + 22.5) / 45.0) as usize % 8]
 }
 
@@ -848,19 +884,19 @@ fn traffic_counts(
 
 /// What a truck carries, as player words. Only a verified manifest names items.
 fn manifest_lines(map: &Map, page: &ManifestPage) -> Vec<String> {
-    let destination = page
-        .destination
-        .and_then(|id| map.get(id))
-        .map(|building| match building.kind {
-            BuildingKind::GoodsCompany(id) => id.prototype().label.as_str(),
-            BuildingKind::RailFreightStation(id) => id.prototype().label.as_str(),
-            BuildingKind::House => "House",
-            BuildingKind::TrainStation => "Train station",
-            BuildingKind::ExternalTrading => "External trading",
-            BuildingKind::SiteRemnant => "Closed site",
-            BuildingKind::ParkingGarage(kind) => kind.label(),
-            BuildingKind::ParkingLot { .. } => "Surface parking lot",
-        });
+    let destination =
+        page.destination
+            .and_then(|id| map.get(id))
+            .map(|building| match building.kind {
+                BuildingKind::GoodsCompany(id) => id.prototype().label.as_str(),
+                BuildingKind::RailFreightStation(id) => id.prototype().label.as_str(),
+                BuildingKind::House => "House",
+                BuildingKind::TrainStation => "Train station",
+                BuildingKind::ExternalTrading => "External trading",
+                BuildingKind::SiteRemnant => "Closed site",
+                BuildingKind::ParkingGarage(kind) => kind.label(),
+                BuildingKind::ParkingLot { .. } => "Surface parking lot",
+            });
     let to = destination.map_or(String::new(), |name| format!(" · To {name}"));
     let state = match page.state {
         ManifestState::Planned => "Pickup planned",
@@ -892,8 +928,7 @@ fn interval_minutes(interval: ObservedInterval) -> u64 {
 }
 
 fn window_ready(interval: ObservedInterval) -> bool {
-    interval_minutes(interval) >= COMPLETED_MINUTES
-        && interval.resolution == Resolution::Numeric
+    interval_minutes(interval) >= COMPLETED_MINUTES && interval.resolution == Resolution::Numeric
 }
 
 #[cfg(test)]
@@ -960,7 +995,10 @@ mod tests {
             }
         }
         let users = view();
-        assert!(users.exact, "a paused road must reach an exact count: {users:?}");
+        assert!(
+            users.exact,
+            "a paused road must reach an exact count: {users:?}"
+        );
         assert_eq!(users.counts.unwrap().cars, 1);
         assert_eq!(users.rows.len(), 1);
         assert_eq!(users.rows[0].owner, AnyEntity::VehicleID(car));
@@ -999,12 +1037,19 @@ mod tests {
                 backward
             }
         };
-        let other = if stopped == forward { backward } else { forward };
+        let other = if stopped == forward {
+            backward
+        } else {
+            forward
+        };
         assert!(stopped.presence > 0, "{flow:?}");
         assert_eq!(stopped.stopped_percent(), Some(100.0));
         assert_eq!(stopped.speed_percent(), Some(0.0));
         assert_eq!(other.presence, 0);
-        assert!(other.covered_ticks > 0, "a quiet direction is covered, not missing");
+        assert!(
+            other.covered_ticks > 0,
+            "a quiet direction is covered, not missing"
+        );
         assert_eq!(stopped.covered_ticks, other.covered_ticks);
     }
 
@@ -1027,8 +1072,7 @@ mod tests {
                     let along = 12.0 + 15.0 * (index / far.len()) as f32;
                     map.get(lane).unwrap().points.point_along(along)
                 };
-                spawn_driving_vehicle(&mut ctx.sim, VehicleKind::Car, Transform::new(pos))
-                    .unwrap();
+                spawn_driving_vehicle(&mut ctx.sim, VehicleKind::Car, Transform::new(pos)).unwrap();
             }
             let uiw = open(&ctx, road);
             for _ in 0..200 {
@@ -1041,10 +1085,18 @@ mod tests {
             let mut meter = reference_frame_meter();
             capture(&uiw, &ctx.sim, 1, 1, &mut meter);
             let work = meter.work();
-            [WorkKind::Membership, WorkKind::RawCell, WorkKind::Projection]
-                .map(|kind| work.count(kind))
+            [
+                WorkKind::Membership,
+                WorkKind::RawCell,
+                WorkKind::Projection,
+            ]
+            .map(|kind| work.count(kind))
         };
-        assert_eq!(spent(0), spent(180), "a fleet elsewhere changed the road's read work");
+        assert_eq!(
+            spent(0),
+            spent(180),
+            "a fleet elsewhere changed the road's read work"
+        );
     }
 
     #[test]
@@ -1091,13 +1143,15 @@ mod tests {
         let map = ctx.sim.map();
         let segment = map.get(road).unwrap();
         let text = |has_pedestrians| {
-            INSPECTION.with_borrow(|inspection| {
-                inspection.readout(&map, segment, true, has_pedestrians)
-            })
+            INSPECTION
+                .with_borrow(|inspection| inspection.readout(&map, segment, true, has_pedestrians))
         };
         let refused = text(false);
         assert!(
-            refused.users.iter().any(|line| line.contains("observation is off")),
+            refused
+                .users
+                .iter()
+                .any(|line| line.contains("observation is off")),
             "{:?}",
             refused.users
         );
@@ -1111,9 +1165,13 @@ mod tests {
         }
         let map = ctx.sim.map();
         let segment = map.get(road).unwrap();
-        let readout = INSPECTION
-            .with_borrow(|inspection| inspection.readout(&map, segment, true, true));
-        assert!(readout.users.iter().any(|line| line.contains("Cars 1")), "{:?}", readout.users);
+        let readout =
+            INSPECTION.with_borrow(|inspection| inspection.readout(&map, segment, true, true));
+        assert!(
+            readout.users.iter().any(|line| line.contains("Cars 1")),
+            "{:?}",
+            readout.users
+        );
         assert_eq!(readout.vehicles.len(), 1);
         assert_eq!(readout.vehicles[0].entity, AnyEntity::VehicleID(car));
         let all: Vec<&String> = readout
