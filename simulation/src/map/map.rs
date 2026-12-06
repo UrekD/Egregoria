@@ -4973,14 +4973,7 @@ impl Map {
     pub fn nearest_lane(&self, p: Vec3, kind: LaneKind, cutoff: Option<f32>) -> Option<LaneID> {
         let tryfind = |radius| {
             self.spatial_map()
-                .query_around(p.xy(), radius, ProjectFilter::ROAD)
-                .filter_map(|x| {
-                    if let ProjectKind::Road(id) = x {
-                        Some(id)
-                    } else {
-                        unsafe { std::hint::unreachable_unchecked() }
-                    }
-                })
+                .roads_around(p.xy(), radius)
                 .filter_map(|id| self.roads().get(id))
                 .flat_map(|road| road.lanes_iter())
                 .filter(|&(_, x)| x == kind)

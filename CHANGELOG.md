@@ -18,7 +18,7 @@ Changes since v0.14.2.
 - Houses keep their saved exterior and entrance when they upgrade; the walls and roof scale between residence levels instead of being regenerated.
 - Roof generation is bounded in time and memory. A malformed wavefront returns no roof instead of stalling or unwinding, and the fallback house is a closed, correctly wound shell.
 - House placement can generate different exteriors for some lots. To play an older replay, use the version that recorded it.
-- Performance: about 11% more instructions per agent and tick than v0.14.1 on the Lesce fixture (935 against 841 for each of its 2,903 agents). Freight driver staffing, parking claims, the transport index and passenger routing account for it.
+- Performance: about 1% fewer instructions per agent and tick than v0.14.1 on the Lesce fixture (833 against 841 for each of its 2,903 agents). Fleet staffing reuses its work buffers, parking searches reuse curb geometry, and the transport index and walking route search do less work.
 
 ### Fixed
 - Passenger saves stay loadable, headings stay finite and transit is not planned from nowhere.
@@ -27,9 +27,7 @@ Changes since v0.14.2.
 - Surface lots of up to 64 blocks can be placed: the work allowed for placing one grows with its blocks.
 - Fire trucks whose route is cut by an edit hold where they stand, a company truck an edit left beside the road is replaced at its depot, and a car left beside the road is unparked before its owner drives it to a property.
 - Rail spurs that leave a rail junction can cross the junction's other rail arms.
-
-### Known issues
-- Freight between two warehouses is slower than in v0.14.2. In the road-repair comparison fixture the slowest load of each direction takes 3,500 ticks or more after a repair, against 1,300 to 1,500 before, so the repair misses that fixture's 35-minute limit for freight.
+- Visiting freight trucks try the warehouse-side curb first. This avoids driving around the block and walking back from a bay across the road when there is room on the warehouse side.
 
 ## v0.14.2
 
