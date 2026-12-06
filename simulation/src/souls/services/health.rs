@@ -4050,6 +4050,31 @@ mod tests {
     }
 
     #[test]
+    fn zz_diag() {
+        use crate::map::{PathKind, Pathfinder};
+        use crate::map_dynamic::Itinerary;
+        let (mut city, clinic, patients) = burst_city(2);
+        let mut schedule = Simulation::schedule();
+        for tick in 0..40 * TICKS_PER_MINUTE {
+            city.g.tick(&mut schedule, &[]);
+            if tick % (5 * TICKS_PER_MINUTE) == 0 {
+                for p in &patients {
+                    let h = &city.g.world.humans[*p];
+                    eprintln!("t={} {:?} loc={:?} pos={:?} it={:?} case={:?}", tick / TICKS_PER_MINUTE, p, h.location, h.trans.pos, h.it, city.g.read::<Conditions>().case(*p).map(|c| c.status));
+                }
+            }
+        }
+        let map = &*city.g.map();
+        let door = map.get(clinic).unwrap().door_pos;
+        eprintln!("door {:?} nearest walking {:?}", door, PathKind::Pedestrian.nearest_lane(map, door));
+        for p in &patients {
+            let h = &city.g.world.humans[*p];
+            let r = Itinerary::route(Tick(city.g.get_tick()), h.trans.pos, door, map, PathKind::Pedestrian);
+            eprintln!("{:?} from {:?} nearest {:?} route {:?}", p, h.trans.pos, PathKind::Pedestrian.nearest_lane(map, h.trans.pos), r.is_some());
+        }
+    }
+
+    #[test]
     fn p9b_hwake_reload_mid_queue_continues_identically() {
         let (mut city, _, _) = burst_city(2);
         let mut schedule = ambulance_schedule();
@@ -4441,7 +4466,7 @@ mod tests {
                 Some(road),
             )
             .unwrap();
-        let map = city.g.map();
+        let map = &*city.g.map();
         let door = map.get(home).unwrap().door_pos;
         let nearest = map
             .nearest_lane(door, crate::map::LaneKind::Driving, Some(40.))
@@ -4467,7 +4492,7 @@ mod tests {
         let old_arrival = prior.arrival;
         city.build_roads(&[vec3(70., 115., 0.), vec3(25., 115., 0.)]);
         {
-            let map = city.g.map();
+            let map = &*city.g.map();
             assert!(map.changed_service_roads().any(|road| road == prior.road));
             assert!(super::super::fire::reanchor_idle_apron(
                 &map, clinic, &mut prior
