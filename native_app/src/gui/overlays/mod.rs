@@ -396,7 +396,7 @@ pub(crate) fn draw_frame(sim: &Simulation, uiworld: &UiWorld, meter: &mut WorkMe
     let mode = current_overlay(*uiworld.read::<OverlayMode>(), uiworld);
     let mut draw = uiworld.write::<ImmediateDraw>();
     let map = sim.map();
-    let camera = uiworld.camera().camera;
+    let camera = || uiworld.camera().camera;
     CACHE.with_borrow_mut(|cache| {
         let geometry = (map.identity(), map.subscribers.geometry_revision());
         let tick = sim.get_tick();
@@ -421,12 +421,12 @@ pub(crate) fn draw_frame(sim: &Simulation, uiworld: &UiWorld, meter: &mut WorkMe
                 &mut draw,
             ),
             OverlayMode::Traffic => traffic::draw(sim, &map, uiworld, &mut draw, rebuild),
-            OverlayMode::WaterBodies => water_bodies::draw(&camera, &mut draw, rebuild, meter),
+            OverlayMode::WaterBodies => water_bodies::draw(&camera(), &mut draw, rebuild, meter),
             OverlayMode::Coverage(_)
             | OverlayMode::Power
             | OverlayMode::Water
             | OverlayMode::Sewage => {
-                if let Some(visible) = view::bounds(&camera, &map) {
+                if let Some(visible) = view::bounds(&camera(), &map) {
                     let bounds = quantize_bounds(visible);
                     if cache
                         .facilities

@@ -74,6 +74,7 @@ impl VehicleHover {
             return;
         };
         if self.hit.is_none()
+            && !picker.hover_pending()
             && self
                 .last_pick
                 .is_some_and(|at| now.duration_since(at) < HOVER_REFRESH)

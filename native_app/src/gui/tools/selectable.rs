@@ -389,6 +389,11 @@ impl VehiclePicker {
         }
     }
 
+    /// A hover pick that yielded its grant and resumes on the next frame.
+    pub(crate) fn hover_pending(&self) -> bool {
+        self.hover_pick.borrow().is_some()
+    }
+
     pub(crate) fn cancel_hover(&self) {
         self.hover_pick.replace(None);
     }
@@ -2011,9 +2016,7 @@ pub(crate) mod tests {
         let ray = picker.displayed_ray(screen, stamp.generation).unwrap();
         assert!(picker.displayed_ray(screen, stamp.generation + 1).is_none());
         assert_eq!(
-            picker
-                .pick_displayed(ray, stamp.generation)
-                .map(|hit| hit.entity),
+            resume_displayed(&picker, ray, stamp.generation).map(|hit| hit.entity),
             Some(car.into())
         );
         let mut input = InputMap::default();
@@ -2024,16 +2027,23 @@ pub(crate) mod tests {
         assert_eq!((car_hit, train_hit), (Some(car.into()), Some(train.into())));
         let mut hover = crate::debug_gui::VehicleHover::default();
         let now = std::time::Instant::now();
-        hover.update_displayed(&picker, &sim, Some(ray), stamp.generation, now);
+        for _ in 0..256 {
+            hover.update_displayed(&picker, &sim, Some(ray), stamp.generation, now);
+            if hover.has_hit() {
+                break;
+            }
+        }
         assert!(hover.has_hit());
         sim.world_mut_unchecked().vehicles.remove(car);
         hover.update_displayed(&picker, &sim, Some(ray), stamp.generation, now);
         assert!(!hover.has_hit());
-        assert!(picker.pick_displayed(ray, stamp.generation).is_some());
-        assert!(!picker
-            .pick_displayed(ray, stamp.generation)
-            .unwrap()
-            .valid_in(&sim));
+        let hit = resume_displayed(&picker, ray, stamp.generation).unwrap();
+        assert!(!hit.valid_in(&sim));
+    }
+
+    /// The displayed pick yields on its frame grant; repeated calls resume it.
+    fn resume_displayed(picker: &VehiclePicker, ray: Ray3, generation: u64) -> Option<VehicleHit> {
+        (0..256).find_map(|_| picker.pick_displayed(ray, generation))
     }
 
     #[test]
