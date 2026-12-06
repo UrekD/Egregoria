@@ -1149,6 +1149,28 @@ fn routing_changed(
             TripMode::Walk
         };
         router.trip_mode.plan(mode);
+        if mode != TripMode::Transit {
+            let drives_own_car = router.personal_car.is_some()
+                && router.vehicle == router.personal_car
+                && !h.work.as_ref().is_some_and(|work| matches!(work.kind, WorkKind::Driver { .. }));
+            let car_pos = router
+                .personal_car
+                .and_then(|car| world.vehicles.get(car))
+                .map(|car| car.trans.pos.xy());
+            crate::map_dynamic::mode_choice::on_plan(
+                &mut resources.write(),
+                id,
+                router,
+                mode,
+                drives_own_car,
+                elapsed_ticks(resources),
+                h.trans.pos.xy(),
+                car_pos,
+                matches!(h.location, Location::Vehicle(_)),
+                pos.xy(),
+                h.pedestrian.walking_speed,
+            );
+        }
         if let Some(building) = building {
             router.steps.push(RoutingStep::GetInBuilding(building));
         }
@@ -1159,6 +1181,7 @@ fn routing_changed(
 
         router.steps.reverse();
     });
+    resources.write::<crate::map_dynamic::mode_choice::ModeCosts>().fold_samples();
 }
 
 fn suspend_property_route(
@@ -1640,6 +1663,14 @@ pub fn routing_update_system(world: &mut World, resources: &mut Resources) {
                         TripPurpose::Home if !h.household.carried.is_empty() => h.decision.wait = 0,
                         _ => {}
                     }
+                    crate::map_dynamic::mode_choice::observe_trip_arrival(
+                        resources,
+                        body,
+                        &h.router,
+                        h.home.house,
+                        h.pedestrian.walking_speed,
+                        map,
+                    );
                     on_arrival(&mut h.router, resources);
                 }
                 RoutingStep::GetOutBuilding(build) => {
@@ -1657,9 +1688,18 @@ pub fn routing_update_system(world: &mut World, resources: &mut Resources) {
                 RoutingStep::RideTransit { .. } => {}
             }
         } else if matches!(h.router.cur_dest, Some(Destination::Outside(_))) {
+            crate::map_dynamic::mode_choice::observe_trip_arrival(
+                resources,
+                body,
+                &h.router,
+                h.home.house,
+                h.pedestrian.walking_speed,
+                map,
+            );
             on_arrival(&mut h.router, resources);
         }
-    })
+    });
+    resources.write::<crate::map_dynamic::mode_choice::ModeCosts>().fold_samples();
 }
 
 fn walk_inside(body: HumanID, h: &mut HumanEnt, cbuf: &ParCommandBuffer<HumanEnt>) {
