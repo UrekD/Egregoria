@@ -39,6 +39,10 @@ const ROUTE_POLL: u64 = TICKS_PER_MINUTE;
 const ROUTE_STALL: u64 = 10 * TICKS_PER_MINUTE;
 const HOME_RECOVERY: [u64; 3] = [6 * TICKS_PER_HOUR, 12 * TICKS_PER_HOUR, 24 * TICKS_PER_HOUR];
 const AFTER_CARE: u64 = TICKS_PER_HOUR;
+/// A severe case that no clinic reaches on foot keeps its claim on the
+/// ambulance fleet for at most this long after onset (2 h: several ambulance
+/// round trips at fixture scale), then recovers at home untreated.
+const MAX_SEVERE_WAIT: u64 = 2 * TICKS_PER_HOUR;
 const WAIT_BINS: usize = 32;
 /// The last bed-wait bucket holds this many minutes or more.
 pub const BED_WAIT_SATURATED_MINUTES: u64 = WAIT_BINS as u64 - 1;
@@ -1175,6 +1179,7 @@ fn step_waiting(
             // claim on the fleet instead of going home untreated.
             if case.severity == Severity::Severe
                 && cases.progress.stalled_clinics.contains_key(&person)
+                && now.0.saturating_sub(case.since.0) < MAX_SEVERE_WAIT
                 && !sim.read::<HealthFleet>().depots.is_empty()
             {
                 case.stage_since = now;
@@ -3988,11 +3993,16 @@ mod tests {
 
     /// Three severe calls at once with one bay: every case must reach care,
     /// none may end in untreated home recovery.
-    fn burst_city(extra: usize) -> (TestCtx, BuildingID, Vec<HumanID>) {
+    ///
+    /// The extra homes sit at `home_y`. The loop fixture has no crosswalk at
+    /// its two-way corners, so only homes on the clinic's side (y > 115) reach
+    /// the door on foot; homes at y < 115 stand on the disconnected outer
+    /// sidewalk.
+    fn burst_city(extra: usize, home_y: f32) -> (TestCtx, BuildingID, Vec<HumanID>) {
         let (mut city, _, clinic, patient, _) = ambulance_city();
         let mut patients = vec![patient];
         for index in 0..extra {
-            let home = city.build_house_near(vec2(150. - 25. * index as f32, 90.));
+            let home = city.build_house_near(vec2(150. - 25. * index as f32, home_y));
             let other = spawn_human(&mut city.g, home).unwrap();
             assert!(Conditions::register_case(
                 &city.g,
@@ -4005,79 +4015,84 @@ mod tests {
         (city, clinic, patients)
     }
 
-    #[test]
-    fn p9b_hwake_unreachable_clinic_keeps_severe_burst_eligible_for_ambulance() {
-        let (mut city, _, patients) = burst_city(2);
-        let mut schedule = ambulance_schedule();
+    /// Minutes at which each patient first held a bed, under the full schedule
+    /// (decisions, routing and pedestrians on), plus the end-of-run statuses.
+    fn run_burst(
+        city: &mut TestCtx,
+        patients: &[HumanID],
+        minutes: u64,
+    ) -> (Vec<Option<u64>>, Vec<CaseStatus>) {
+        let mut schedule = Simulation::schedule();
         let mut treated = vec![None; patients.len()];
-        for tick in 0..6 * 60 * TICKS_PER_MINUTE {
+        for tick in 0..minutes * TICKS_PER_MINUTE {
             city.g.tick(&mut schedule, &[]);
             let cases = city.g.read::<Conditions>();
-            for (slot, person) in treated.iter_mut().zip(&patients) {
-                let Some(case) = cases.case(*person) else {
-                    continue;
-                };
-                assert!(
-                    slot.is_some()
-                        || case.treated
-                        || !matches!(case.status, CaseStatus::Recovering { .. }),
-                    "{person:?} went home untreated at minute {}",
-                    tick / TICKS_PER_MINUTE
-                );
-                if slot.is_none() && matches!(case.status, CaseStatus::InCare { .. }) {
-                    *slot = Some(tick);
+            for (slot, person) in treated.iter_mut().zip(patients) {
+                let in_care = cases
+                    .case(*person)
+                    .is_some_and(|case| matches!(case.status, CaseStatus::InCare { .. }));
+                if slot.is_none() && in_care {
+                    *slot = Some(tick / TICKS_PER_MINUTE);
                 }
             }
             if treated.iter().all(Option::is_some) {
                 break;
             }
         }
-        // One bay and a slow fixture loop: the ambulance carries one patient
-        // per trip, so the last call is still queued when the shift ends.
-        let waiting = patients.iter().zip(&treated).filter(|(person, slot)| {
-            slot.is_none()
-                && city.g.read::<Conditions>().case(**person).unwrap().status == CaseStatus::Waiting
-        });
-        assert_eq!(
-            treated.iter().flatten().count() + waiting.count(),
-            patients.len(),
-            "every severe call is treated or still queued: {treated:?}"
-        );
+        let cases = city.g.read::<Conditions>();
+        let status = patients
+            .iter()
+            .map(|person| {
+                cases
+                    .case(*person)
+                    .map_or(CaseStatus::Waiting, |c| c.status)
+            })
+            .collect();
+        (treated, status)
+    }
+
+    /// Three severe calls, one bay, everyone able to walk: all reach care
+    /// within the severe-wait cap. The ambulance leaves the depot facing away
+    /// from the first call and cannot turn on the one-lane-per-direction loop,
+    /// so it drives the whole ~850 m loop (about 90 game-minutes at fixture
+    /// speed); the walk-in fallback treats the later calls meanwhile.
+    #[test]
+    fn p9b_hwake_reachable_burst_is_treated_within_the_cap() {
+        let (mut city, _, patients) = burst_city(2, 135.);
+        let (treated, status) = run_burst(&mut city, &patients, 240);
+        eprintln!("hwake reachable burst: treated at {treated:?} min, {status:?}");
         assert!(
-            treated[1].is_some(),
-            "the second call reached care: {treated:?}"
+            treated.iter().all(Option::is_some),
+            "every severe call reached care: {treated:?} {status:?}"
+        );
+        let cap = MAX_SEVERE_WAIT / TICKS_PER_MINUTE;
+        assert!(
+            treated.iter().flatten().all(|minute| *minute < cap),
+            "every call is treated before the cap: {treated:?}"
         );
     }
 
+    /// Patients on a sidewalk the clinic cannot be walked to keep the ambulance
+    /// claim only up to `MAX_SEVERE_WAIT`, then go home untreated: no case
+    /// stays open for ever.
     #[test]
-    fn zz_diag() {
-        use crate::map::{PathKind, Pathfinder};
-        use crate::map_dynamic::Itinerary;
-        let (mut city, clinic, patients) = burst_city(2);
-        let mut schedule = Simulation::schedule();
-        for tick in 0..40 * TICKS_PER_MINUTE {
-            city.g.tick(&mut schedule, &[]);
-            if tick % (5 * TICKS_PER_MINUTE) == 0 {
-                for p in &patients {
-                    let h = &city.g.world.humans[*p];
-                    eprintln!("t={} {:?} loc={:?} pos={:?} it={:?} case={:?}", tick / TICKS_PER_MINUTE, p, h.location, h.trans.pos, h.it, city.g.read::<Conditions>().case(*p).map(|c| c.status));
-                }
-            }
-        }
-        let map = &*city.g.map();
-        let door = map.get(clinic).unwrap().door_pos;
-        eprintln!("door {:?} nearest walking {:?}", door, PathKind::Pedestrian.nearest_lane(map, door));
-        for p in &patients {
-            let h = &city.g.world.humans[*p];
-            let r = Itinerary::route(Tick(city.g.get_tick()), h.trans.pos, door, map, PathKind::Pedestrian);
-            eprintln!("{:?} from {:?} nearest {:?} route {:?}", p, h.trans.pos, PathKind::Pedestrian.nearest_lane(map, h.trans.pos), r.is_some());
+    fn p9b_hwake_unreachable_severe_case_is_bounded_by_case_age() {
+        let (mut city, _, patients) = burst_city(2, 90.);
+        let minutes = MAX_SEVERE_WAIT / TICKS_PER_MINUTE + 60;
+        let (treated, status) = run_burst(&mut city, &patients, minutes);
+        eprintln!("hwake unreachable burst: treated at {treated:?} min, {status:?}");
+        for (person, (slot, status)) in patients.iter().zip(treated.iter().zip(&status)) {
+            assert!(
+                slot.is_some() || matches!(status, CaseStatus::Recovering { .. }),
+                "{person:?} still open past the severe-wait cap: {status:?}"
+            );
         }
     }
 
     #[test]
     fn p9b_hwake_reload_mid_queue_continues_identically() {
-        let (mut city, _, _) = burst_city(2);
-        let mut schedule = ambulance_schedule();
+        let (mut city, _, _) = burst_city(2, 135.);
+        let mut schedule = Simulation::schedule();
         // Past the first window: the queued calls are between ambulance
         // windows and walk-in attempts.
         for _ in 0..50 * TICKS_PER_MINUTE {
