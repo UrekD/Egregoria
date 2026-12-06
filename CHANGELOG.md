@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.15.1
+
+Changes since v0.15.0.
+
+### Changed
+- Zoning: a right click unzones, and the zoning panel says so.
+- The transit lines window has a fixed size, can be resized and stays on screen, so it no longer flickers.
+- The junction rules popup names approaches and turns in player terms and highlights the approach being edited; the camera frames it.
+- The bulldozer confirmation can be switched in the tool panel.
+- Saves from v0.12.0 through v0.15.0 remain loadable. Recordings from v0.15.0 are discarded when opening a city, and standalone replays and multiplayer peers from earlier releases are refused.
+
+### Fixed
+- A footpath that ends at a road end the junction refuses to join attaches at the nearest legal sidewalk.
+
+### Known issues
+- A footpath on a plain dead end still attaches about the interface plus the road width from the end; a rule change is planned for v0.16.
+- Junction compass names are relative to the map.
+
 ## v0.15.0
 
 Changes since v0.14.2.

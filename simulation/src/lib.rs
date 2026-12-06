@@ -140,6 +140,8 @@ const PRE_FLEET_VERSION: &str = "0.13.0";
 /// The stock v0.14 releases, before passenger journeys and rail: v0.14.0 and its patch releases
 /// share one snapshot layout and prototype registry, and their replays are obsolete.
 const PRE_PASSENGER_VERSION: &str = "0.14.0";
+/// The release before v0.15.1: the same snapshot layout, its replays obsolete.
+const PRE_PATCH_VERSION: &str = "0.15.0";
 const STOCK_PRE_FIRE_REGISTRY: u64 = 0x3043_cb34_6553_1b7d;
 const STOCK_PRE_SCALE_REGISTRY: u64 = 0x72b8_f131_c320_71d4;
 /// The effective prototype registry of the released v0.14.0 build (tag v0.14.0, 65b92468).
@@ -169,6 +171,8 @@ enum SnapshotSchema {
     Current,
     /// Current layout before passenger journeys, rail and their saved search work.
     PrePassenger,
+    /// v0.15.0 snapshots share the current layout and carry obsolete replays.
+    PrePatch,
     P9Wave1,
     PathPark,
     P7P8,
@@ -182,6 +186,7 @@ impl SnapshotSchema {
         Some(match version {
             VERSION => Self::Current,
             version if pre_passenger_release(version) => Self::PrePassenger,
+            PRE_PATCH_VERSION => Self::PrePatch,
             PRE_P7_VERSION => Self::P6,
             PRE_ORIGIN_VERSION => Self::PreOrigin,
             PRE_SCALE_VERSION => Self::PreScale,
@@ -213,14 +218,14 @@ impl SnapshotSchema {
 
     /// Snapshots written with the current resource layout.
     fn has_current_layout(self) -> bool {
-        matches!(self, Self::Current | Self::PrePassenger)
+        matches!(self, Self::Current | Self::PrePassenger | Self::PrePatch)
     }
 
     fn registry(self) -> Result<u64, SaveLoadError> {
         let installed = prototypes::try_prototypes().ok_or(SaveLoadError::PrototypeRegistry)?;
         let projection = installed.pre_fire_fingerprint();
         match self {
-            Self::Current => Ok(installed.fingerprint()),
+            Self::Current | Self::PrePatch => Ok(installed.fingerprint()),
             Self::PrePassenger => Ok(installed.pre_passenger_fingerprint()),
             Self::P9Wave1 => Ok(installed.pre_parking_fingerprint()),
             Self::PathPark => Ok(installed.pathpark_fingerprint()),
@@ -254,6 +259,7 @@ impl SnapshotSchema {
                 version.split_once('+'),
                 Some((release, "commands.7")) if pre_passenger_release(release)
             ),
+            Self::PrePatch => version == "0.15.0+commands.9",
             Self::P9Wave1 => version == "0.13.0+commands.3",
             Self::PathPark => version == match snapshot_version {
                 PRE_PROPERTY_PARKING_VERSION => "0.12.0+commands.3",
@@ -2318,7 +2324,7 @@ impl SimulationDeser {
         let has_incidents = schema.has_current_layout() || schema == SnapshotSchema::P9Wave1;
         // Passenger journeys and rail postdate every other layout, which therefore
         // never carries them: they load as empty.
-        let has_passengers = schema == SnapshotSchema::Current;
+        let has_passengers = matches!(schema, SnapshotSchema::Current | SnapshotSchema::PrePatch);
         for (resource, required) in [
             ("service_incidents", has_incidents),
             ("site_remnants", has_incidents),

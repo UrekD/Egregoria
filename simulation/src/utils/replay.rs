@@ -1034,7 +1034,7 @@ fn p7_snapshot_discards_active_or_nonempty_p6_replay() {
 fn hotfix_release_rejects_old_replays_and_loads_their_snapshots() {
     let sim = crate::tests::TestCtx::new().g;
     let registry = crate::STOCK_PRE_FIRE_REGISTRY;
-    assert_eq!(replay_version(), "0.15.0+commands.9");
+    assert_eq!(replay_version(), "0.15.1+commands.9");
     for release in ["0.12.0", "0.12.9", "0.13.0", "0.13.1"] {
         let mut prior = Replay {
             version: format!("{release}+commands.2"),
@@ -1079,6 +1079,51 @@ fn hotfix_release_rejects_old_replays_and_loads_their_snapshots() {
         assert_eq!(loaded.get_tick(), sim.get_tick());
         assert!(loaded.read::<Replay>().obsolete_recording_discarded());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn v0_15_0_snapshots_load_and_their_replays_are_discarded() {
+    let sim = crate::tests::TestCtx::new().g;
+    let registry = prototypes::prototypes().fingerprint();
+    let mut prior = Replay {
+        version: "0.15.0+commands.9".to_owned(),
+        enabled: true,
+        registry: Some(registry),
+        ..Replay::default()
+    };
+    prior.push(Tick(INITIAL_TICK), WorldCommand::MapLoadParis);
+    let revision = SnapshotRevision::new(1);
+    let bytes = ReplayJson::encode_sidecar(&prior, revision).unwrap();
+    assert!(
+        matches!(
+            ReplayJson::decode_sidecar(&bytes, Some(revision)),
+            Err(SaveLoadError::IncompatibleReplay { version }) if version == prior.version
+        ),
+        "standalone replay from v0.15.0 should be refused"
+    );
+    let header = crate::RegistrySlotSnapshotHeader {
+        slot: crate::SlotSnapshotHeader {
+            magic: crate::REGISTRY_SLOT_MAGIC,
+            version: "0.15.0".to_owned(),
+            revision,
+        },
+        registry,
+    };
+    let mut resources = sim.snapshot_resources(true, usize::MAX).unwrap();
+    resources.insert("replay".to_owned(), bytes);
+    let payload = crate::SimulationSer {
+        header: crate::SaveHeader {
+            version: "0.15.0".to_owned(),
+        },
+        world: &sim.world,
+        res: resources,
+    };
+    let bytes = common::saveload::CompressedBincode::encode(&(header, payload)).unwrap();
+    let loaded = Simulation::load_compressed_snapshot(&bytes, crate::MAX_SNAPSHOT_BYTES).unwrap();
+    assert_eq!(loaded.get_tick(), sim.get_tick());
+    let replay = loaded.read::<Replay>();
+    assert!(replay.obsolete_recording_discarded() && replay.migrated_city() && !replay.enabled);
 }
 
 #[cfg(test)]
