@@ -288,6 +288,10 @@ impl ActivitySet {
         self.nonempty.clear();
     }
 
+    fn len(&self) -> usize {
+        self.words.iter().map(|word| word.count_ones() as usize).sum()
+    }
+
     fn active_slots(&self) -> impl Iterator<Item = usize> + '_ {
         self.nonempty
             .iter()
@@ -694,6 +698,18 @@ impl HumanStorage {
         );
     }
 
+    /// Members of a work set, or every human while the index is stale.
+    pub(crate) fn active_len(&self, kind: HumanWork) -> usize {
+        #[cfg(test)]
+        if self.activity.full_scan {
+            return self.entities.len();
+        }
+        if self.activity.dirty {
+            return self.entities.len();
+        }
+        self.activity.sets[kind as usize].len()
+    }
+
     /// The humans in a work set, in slot order, when the sets are current.
     /// A dirty index returns `None`: scan the storage instead.
     pub(crate) fn settled_active(&self, kind: HumanWork) -> Option<impl Iterator<Item = HumanID> + '_> {
@@ -799,7 +815,9 @@ impl HumanStorage {
             for &id in &ids {
                 self.edit(id, &edit);
             }
-            KernelRun::Fallback
+            KernelRun::Fallback {
+                items: ids.len(),
+            }
         } else {
             let mut active = ids.iter().peekable();
             let mut batch = Vec::with_capacity(ids.len());
@@ -1276,7 +1294,7 @@ impl VehicleStorage {
             self.edit_vehicle_colliders(|id, it, trans, speed, vehicle, collider| {
                 edit(id, it, trans, speed, vehicle, collider)
             });
-            return KernelRun::Fallback;
+            return KernelRun::Fallback { items: slots.len() };
         }
         let mut active = slots.iter().map(|&slot| self.activity.slots[slot].0).peekable();
         let mut batch = Vec::with_capacity(slots.len());
@@ -1356,6 +1374,14 @@ impl VehicleStorage {
                 }
             }
         }
+    }
+
+    /// Members of a work set, or every vehicle while the index is stale.
+    pub(crate) fn active_len(&self, kind: VehicleWork) -> usize {
+        if self.activity.dirty {
+            return self.entities.len();
+        }
+        self.activity.sets[kind as usize].len()
     }
 
     /// The vehicles in a work set, in slot order, when the sets are current.

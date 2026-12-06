@@ -16,6 +16,7 @@ use prototypes::{BuildingGen, GoodsCompanyID};
 use scenarios::builders::{self, CommandSink};
 use serde::{Deserialize, Serialize};
 use simulation::economy::cargo::CargoBook;
+use simulation::utils::scheduler::ThreadSetting;
 use simulation::economy::{Budget, CityStats, Government, ZoneDemand};
 use simulation::map::{
     BuildingKind, LandMode, LandTileId, Map, ProjectFilter, ProjectKind, RoadID, TraverseKind,
@@ -53,6 +54,7 @@ struct Arguments {
     script: Option<PathBuf>,
     exit_after_script: bool,
     save_dir: Option<PathBuf>,
+    threads: bool,
 }
 
 #[derive(Deserialize)]
@@ -484,6 +486,14 @@ impl Arguments {
                 }
                 Some("--exit-after-script") if !result.exit_after_script => {
                     result.exit_after_script = true;
+                }
+                Some("--threads") if !result.threads => {
+                    let value = args
+                        .next()
+                        .and_then(|value| value.into_string().ok())
+                        .ok_or("--threads requires auto or a thread count")?;
+                    ThreadSetting::set_override(ThreadSetting::parse(&value)?)?;
+                    result.threads = true;
                 }
                 _ => return Err(format!("unknown or repeated argument {arg:?}")),
             }

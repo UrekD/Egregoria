@@ -14,6 +14,7 @@ use simulation::map::{
 };
 use simulation::map_dynamic::BuildingInfos;
 use simulation::transportation::Location;
+use simulation::utils::scheduler::ThreadSetting;
 use simulation::world_command::{CommandOutcomes, WorldCommand};
 use simulation::{HumanEnt, MapPreset, Simulation, SimulationOptions, SlotId, SnapshotRevision};
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,7 +37,7 @@ pub fn run_perf_case(ctx: &mut ScenarioCtx, case: PerfCase) -> Result<(), String
 }
 
 fn run_paris(ctx: &mut ScenarioCtx, case: PerfCase) -> Result<MeasuredWindow, String> {
-    ctx.set_sim_workers(validate_case(case)?)?;
+    ctx.set_sim_threads(validate_case(case)?)?;
     setup_paris(ctx, case.agents)?;
     measure_windows(
         ctx,
@@ -121,7 +122,7 @@ pub fn bench_slot_with_fire_profile(
     if opening.is_some() && id.as_str() == "lesce_osm" {
         ctx.sim.use_curb_only_benchmark_parking();
     }
-    ctx.set_sim_workers(sim_workers)?;
+    ctx.set_sim_threads(sim_workers)?;
     let window = measure_windows(
         &mut ctx,
         warmup_ticks,
@@ -154,7 +155,7 @@ pub fn bench_slot_with_fire_profile(
     )
 }
 
-fn validate_case(case: PerfCase) -> Result<NonZeroUsize, String> {
+fn validate_case(case: PerfCase) -> Result<ThreadSetting, String> {
     let workers = validate_workers(case.workers)?;
     validate_window(case.measured_ticks)?;
     if case.agents == 0 {
@@ -163,8 +164,13 @@ fn validate_case(case: PerfCase) -> Result<NonZeroUsize, String> {
     Ok(workers)
 }
 
-fn validate_workers(workers: usize) -> Result<NonZeroUsize, String> {
-    NonZeroUsize::new(workers).ok_or_else(|| "--sim-threads must be greater than zero".into())
+/// A worker count of 0 asks for the calibrated, adaptive setting.
+pub fn thread_setting(workers: usize) -> ThreadSetting {
+    NonZeroUsize::new(workers).map_or(ThreadSetting::Auto, ThreadSetting::Fixed)
+}
+
+fn validate_workers(workers: usize) -> Result<ThreadSetting, String> {
+    Ok(thread_setting(workers))
 }
 
 fn validate_window(measured_ticks: u64) -> Result<(), String> {
@@ -469,7 +475,7 @@ pub fn benchmark_layout_with_scale(
         persons_per_agent: scale.persons_per_agent(),
         ..perf::OPTIONS
     });
-    ctx.set_sim_workers(workers)?;
+    ctx.set_sim_threads(workers)?;
     setup_grid(&mut ctx, fixture.grid_side, case.agents)?;
     let window = measure_windows(
         &mut ctx,
@@ -815,7 +821,7 @@ mod tests {
         let mut cases = Vec::new();
         for (index, &workers) in WORKERS.iter().enumerate() {
             let resume_on = WORKERS[(index + 1) % WORKERS.len()];
-            for policy in [ParPolicy::Always, ParPolicy::Never] {
+            for policy in [ParPolicy::Always, ParPolicy::Never, ParPolicy::Auto] {
                 for resume in [None, Some(resume_on)] {
                     cases.push((workers, policy, resume));
                 }
@@ -889,7 +895,7 @@ mod tests {
 
     #[test]
     fn scale_s6_paris_hashes_ignore_workers_policy_and_resume() {
-        use simulation::utils::scheduler::ParPolicy::{Always, Never};
+        use simulation::utils::scheduler::ParPolicy::{Always, Auto, Never};
 
         let cases = [
             (2, Always, None),
@@ -901,6 +907,7 @@ mod tests {
             (3, Always, Some(8)),
             (16, Always, Some(1)),
             (2, Never, Some(5)),
+            (4, Auto, Some(2)),
         ];
         assert_matches_across_workers_and_policies("paris", 400, &cases, || {
             let mut ctx = ScenarioCtx::new(perf::OPTIONS);

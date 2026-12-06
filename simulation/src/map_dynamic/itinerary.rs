@@ -2096,7 +2096,9 @@ pub(crate) fn itinerary_kernel(
     _kernel: KernelCtx<'_>,
 ) -> KernelRun {
     itinerary_update(world, resources);
-    KernelRun::Serial
+    KernelRun::serial(
+        world.humans.active_len(HumanWork::Itinerary) + world.vehicles.active_len(VehicleWork::Moving),
+    )
 }
 
 pub fn itinerary_update(world: &mut World, resources: &mut Resources) {

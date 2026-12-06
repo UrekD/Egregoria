@@ -11,7 +11,6 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Write};
-use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -62,6 +61,20 @@ fn path_arg(
         .ok_or_else(|| format!("{flag} requires {kind}"))?;
     // Prototype initialization changes the process working directory.
     std::path::absolute(Path::new(&path)).map_err(|err| err.to_string())
+}
+
+/// `--sim-threads`: `auto` is reported as 0, a count as itself.
+fn threads_arg(args: &mut impl Iterator<Item = OsString>) -> Result<usize, String> {
+    let value = args.next().ok_or("--sim-threads requires auto or a count")?;
+    let value = value.to_string_lossy();
+    if value == "auto" {
+        return Ok(0);
+    }
+    match value.parse::<usize>() {
+        Ok(0) => Err("--sim-threads must be greater than zero".into()),
+        Ok(workers) => Ok(workers),
+        Err(_) => Err("--sim-threads requires auto or a count".into()),
+    }
 }
 
 fn number_arg<T: std::str::FromStr>(
@@ -131,7 +144,7 @@ fn run_benchmark(name: &str, mut args: impl Iterator<Item = OsString>) -> Result
             }
             Some("--ticks") if ticks.is_none() => ticks = Some(number_arg(&mut args, "--ticks")?),
             Some("--sim-threads") if workers.is_none() => {
-                workers = Some(number_arg(&mut args, "--sim-threads")?)
+                workers = Some(threads_arg(&mut args)?)
             }
             Some("--persons-per-agent") if name == "perf-scale" && scale.is_none() => {
                 let n = number_arg(&mut args, "--persons-per-agent")?;
@@ -300,10 +313,7 @@ fn run() -> Result<(), String> {
                 background_fire = true;
             }
             Some("--sim-threads") if workers.is_none() => {
-                workers = Some(
-                    NonZeroUsize::new(number_arg(&mut args, "--sim-threads")?)
-                        .ok_or("--sim-threads must be greater than zero")?,
-                );
+                workers = Some(threads_arg(&mut args)?);
             }
             Some("--json") if json.is_none() => {
                 json = Some(path_arg(&mut args, "--json", "an output path")?)
@@ -368,7 +378,7 @@ fn run() -> Result<(), String> {
         };
         let mut ctx = ScenarioCtx::new(*options);
         if let Some(workers) = workers {
-            ctx.set_sim_workers(workers)?;
+            ctx.set_sim_threads(perf_scale::thread_setting(workers))?;
         }
         if json.is_some() && matches!(scenario.name, "perf" | "perf_10k" | "pathpark_scale") {
             ctx.enable_perf_timings();

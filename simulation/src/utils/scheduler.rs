@@ -1,4 +1,4 @@
-use super::par::{KernelCtx, KernelRun};
+use super::par::{self, Adaptive, KernelCtx, KernelRun, PoolCost};
 use super::resources::Resources;
 use crate::world::{CompanyEnt, HumanEnt, TrainEnt, VehicleEnt, WagonEnt};
 use crate::{FreightStationEnt, ParCommandBuffer, Simulation, World};
@@ -8,7 +8,7 @@ use rayon::{ThreadPool, ThreadPoolBuildError, ThreadPoolBuilder};
 use std::num::NonZeroUsize;
 use std::time::Instant;
 
-pub use super::par::{KernelStats, ParPolicy};
+pub use super::par::{KernelStats, ParPolicy, ThreadSetting};
 
 pub(crate) type KernelFn = fn(&mut World, &mut Resources, KernelCtx<'_>) -> KernelRun;
 
@@ -37,6 +37,9 @@ pub struct SeqSchedule {
     systems: Vec<ScheduledSystem>,
     pool: Option<ThreadPool>,
     policy: ParPolicy,
+    /// Present exactly when there is a pool. Decides serial or pooled per
+    /// kernel under `ParPolicy::Auto`, and learns from every run.
+    adaptive: Option<Adaptive>,
 }
 
 enum Dispatch {
@@ -97,28 +100,55 @@ impl SeqSchedule {
         self.policy = policy;
     }
 
+    /// Simulation threads: the pool's workers plus the caller, which runs the
+    /// first chunk of every pooled pass.
     pub fn workers(&self) -> NonZeroUsize {
         self.pool.as_ref().map_or(NonZeroUsize::MIN, |pool| {
-            NonZeroUsize::new(pool.current_num_threads()).unwrap()
+            NonZeroUsize::new(pool.current_num_threads() + 1).unwrap()
         })
     }
 
     /// Change the pool at an owner boundary. A build error leaves the current
     /// configuration intact. The one-worker path runs on the caller's thread.
     pub fn set_workers(&mut self, workers: NonZeroUsize) -> Result<(), ThreadPoolBuildError> {
-        if workers != self.workers() {
-            self.pool = if workers == NonZeroUsize::MIN {
-                None
-            } else {
-                Some(
-                    ThreadPoolBuilder::new()
-                        .num_threads(workers.get())
-                        .thread_name(|index| format!("sim-kernel-{index}"))
-                        .build()?,
-                )
-            };
+        self.set_workers_with_cost(workers, None)
+    }
+
+    fn set_workers_with_cost(
+        &mut self,
+        workers: NonZeroUsize,
+        cost: Option<PoolCost>,
+    ) -> Result<(), ThreadPoolBuildError> {
+        if workers == self.workers() && (cost.is_none() || workers == NonZeroUsize::MIN) {
+            return Ok(());
         }
+        if workers == NonZeroUsize::MIN {
+            self.pool = None;
+            self.adaptive = None;
+            return Ok(());
+        }
+        let pool = ThreadPoolBuilder::new()
+            .num_threads(workers.get() - 1)
+            .thread_name(|index| format!("sim-kernel-{index}"))
+            .build()?;
+        let cost = cost.unwrap_or_else(|| par::pool_cost(&pool, workers.get()));
+        self.adaptive = Some(Adaptive::new(cost.dispatch_ns, cost.speedup));
+        self.pool = Some(pool);
         Ok(())
+    }
+
+    /// Apply `--threads` / `EGREGORIA_SIM_THREADS`. `Auto` calibrates once,
+    /// within about 50 ms, and keeps the result in memory only.
+    pub fn use_threads(&mut self, setting: ThreadSetting) -> Result<(), ThreadPoolBuildError> {
+        match setting {
+            ThreadSetting::Fixed(workers) => self.set_workers(workers),
+            ThreadSetting::Auto => {
+                let cpus = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+                let max = cpus.saturating_sub(2).clamp(1, 8);
+                let (workers, cost) = par::calibrate(max, std::time::Duration::from_millis(50));
+                self.set_workers_with_cost(NonZeroUsize::new(workers).unwrap(), Some(cost))
+            }
+        }
     }
 
     /// Cumulative counts from this schedule, including configured serial runs.
@@ -134,18 +164,28 @@ impl SeqSchedule {
     #[inline(never)]
     pub fn execute(&mut self, sim: &mut Simulation) {
         profiling::scope!("scheduler::execute");
-        let kernel = match (&self.pool, self.policy) {
-            (Some(pool), ParPolicy::Auto | ParPolicy::Always) => KernelCtx::Pool(pool),
-            _ => KernelCtx::Serial,
-        };
         for system in &mut self.systems {
             let start = Instant::now();
 
             match &mut system.dispatch {
                 Dispatch::Ordinary(sys) => sys.run(sim),
-                Dispatch::Kernel { run, stats, .. } => {
+                Dispatch::Kernel { name, run, stats } => {
                     let (world, resources) = sim.world_res();
-                    stats.record(run(world, resources, kernel));
+                    let pooled = match (&self.pool, self.policy) {
+                        (None, _) | (_, ParPolicy::Never) => None,
+                        (Some(pool), ParPolicy::Always) => Some(pool),
+                        (Some(pool), ParPolicy::Auto) => self
+                            .adaptive
+                            .as_mut()
+                            .is_some_and(|adaptive| adaptive.decide(name, world.humans.len()))
+                            .then_some(pool),
+                    };
+                    let kernel = pooled.map_or(KernelCtx::Serial, KernelCtx::Pool);
+                    let run = run(world, resources, kernel);
+                    if let Some(adaptive) = &mut self.adaptive {
+                        adaptive.observe(name, &run, start.elapsed().as_nanos() as u64);
+                    }
+                    stats.record(run);
                 }
             }
 
@@ -306,6 +346,7 @@ mod tests {
         let mut parallel = fixture();
         let mut schedule = SeqSchedule::default();
         schedule.set_workers(NonZeroUsize::new(4).unwrap()).unwrap();
+        schedule.set_policy(super::ParPolicy::Always);
         schedule.add_kernel("pedestrian", pedestrian_decision_kernel);
         schedule.add_system(Box::new(RunnableFn {
             name: "grid",
@@ -334,6 +375,33 @@ mod tests {
                 _ => VEHICLES,
             };
             assert_eq!(stats.parallel_items, items, "{name}");
+        }
+    }
+
+    #[test]
+    fn scale_s6_auto_threads_calibrate_quickly_and_stay_serial_below_the_agent_floor() {
+        use super::ThreadSetting;
+        use std::time::Instant;
+
+        let mut sim = TestCtx::new_fast().g;
+        let mut schedule = Simulation::schedule();
+        let start = Instant::now();
+        schedule.use_threads(ThreadSetting::Auto).unwrap();
+        let elapsed = start.elapsed();
+        eprintln!(
+            "auto calibration: {} workers in {elapsed:?}",
+            schedule.workers()
+        );
+        // The budget is 50 ms; a loaded host may overrun it, a hang may not.
+        assert!(elapsed.as_secs() < 2, "{elapsed:?}");
+        for _ in 0..5 {
+            sim.tick(&mut schedule, []);
+        }
+        let stats: Vec<_> = schedule.kernel_stats().collect();
+        assert!(!stats.is_empty());
+        for (name, stat) in stats {
+            assert_eq!(stat.parallel_runs, 0, "{name}");
+            assert_eq!(stat.serial_runs + stat.fallback_runs, 5, "{name}");
         }
     }
 }

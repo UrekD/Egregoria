@@ -7,7 +7,7 @@ use simulation::economy::Government;
 use simulation::map_dynamic::{Destination, ParkingManagement, RoutingStep};
 use simulation::transportation::{Location, VehicleKind, VehicleState};
 use simulation::utils::rand_provider::RandProvider;
-use simulation::utils::scheduler::{KernelStats, ParPolicy, SeqSchedule};
+use simulation::utils::scheduler::{KernelStats, ParPolicy, SeqSchedule, ThreadSetting};
 use simulation::world_command::WorldCommand;
 use simulation::{EntityID, Simulation, SimulationOptions};
 use std::collections::{BTreeMap, BTreeSet};
@@ -358,9 +358,17 @@ impl ScenarioCtx {
     }
 
     pub(crate) fn from_sim(sim: Simulation) -> Self {
+        let mut sched = Simulation::schedule();
+        match ThreadSetting::configured() {
+            Ok(Some(setting)) => sched
+                .use_threads(setting)
+                .unwrap_or_else(|error| panic!("could not start simulation threads: {error}")),
+            Ok(None) => {}
+            Err(error) => panic!("{error}"),
+        }
         Self {
             sim,
-            sched: Simulation::schedule(),
+            sched,
             samples: Vec::new(),
             tick_times: Vec::new(),
             queued: Vec::new(),
@@ -388,6 +396,12 @@ impl ScenarioCtx {
 
     pub(crate) fn kernel_stats(&self) -> BTreeMap<&'static str, KernelStats> {
         self.sched.kernel_stats().collect()
+    }
+
+    pub fn set_sim_threads(&mut self, setting: ThreadSetting) -> Result<(), String> {
+        self.sched
+            .use_threads(setting)
+            .map_err(|error| format!("could not start simulation threads: {error}"))
     }
 
     /// Force kernels serial or parallel. Results must not depend on it.

@@ -102,7 +102,7 @@ pub(crate) fn pedestrian_decision_kernel(
     match kernel {
         KernelCtx::Serial => {
             pedestrian_decision_system(world, resources);
-            KernelRun::Serial
+            KernelRun::serial(world.humans.active_len(HumanWork::Pedestrian))
         }
         KernelCtx::Pool(_) => {
             profiling::scope!("transportation::pedestrian_decision_system");

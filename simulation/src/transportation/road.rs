@@ -1108,12 +1108,12 @@ pub(crate) fn vehicle_decision_kernel(
 ) -> KernelRun {
     let KernelCtx::Pool(_) = kernel else {
         vehicle_decision_system(world, resources);
-        return KernelRun::Serial;
+        return KernelRun::serial(world.vehicles.active_len(VehicleWork::Collider));
     };
     if resources.read::<FireFleet>().has_sweeps() || resources.read::<QueueDiagnostics>().observing()
     {
         vehicle_decision_system(world, resources);
-        return KernelRun::Serial;
+        return KernelRun::serial(world.vehicles.active_len(VehicleWork::Collider));
     }
     profiling::scope!("transportation::vehicle_decision_system");
     let map = &*resources.read::<Map>();

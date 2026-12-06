@@ -12,7 +12,7 @@ use common::timestep::{debug_up_dt, MAX_WARP};
 use simulation::map::{LandTileId, TilePurchased, WaterEditError, WaterEditOutcome};
 use simulation::transportation::RoadThroughput;
 use simulation::utils::replay::{ReplayAdvance, ReplayBudget, ReplayNext, ReplayOperation};
-use simulation::utils::scheduler::{KernelStats, SeqSchedule};
+use simulation::utils::scheduler::{KernelStats, SeqSchedule, ThreadSetting};
 use simulation::world_command::{
     CommandOutcomes, LinkOutcome, Rejection, WorldCommand, WorldCommands,
 };
@@ -623,10 +623,12 @@ impl SimThread {
     ) -> Self {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let cpus = thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-            let workers = std::num::NonZeroUsize::new(cpus.saturating_sub(2).clamp(1, 8)).unwrap();
-            if let Err(error) = schedule.set_workers(workers) {
-                log::warn!("Could not start {workers} simulation workers: {error}");
+            let setting = ThreadSetting::configured().unwrap_or_else(|error| {
+                log::warn!("{error}");
+                None
+            });
+            if let Err(error) = schedule.use_threads(setting.unwrap_or(ThreadSetting::Auto)) {
+                log::warn!("Could not start simulation workers: {error}");
             }
         }
         Self::from_view(
