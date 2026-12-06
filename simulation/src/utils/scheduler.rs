@@ -259,7 +259,10 @@ pub(crate) fn drain_commands(sim: &mut Simulation) {
 mod tests {
     use super::{RunnableFn, SeqSchedule};
     use crate::map::LaneKind;
-    use crate::map_dynamic::{itinerary_kernel, itinerary_update, Itinerary};
+    use crate::map_dynamic::{
+        itinerary_kernel, itinerary_update, reroute_batch_kernel, Itinerary,
+    };
+    use crate::utils::par::{KernelCtx, KernelRun};
     use crate::souls::human::spawn_human;
     use crate::tests::TestCtx;
     use crate::transportation::road::{vehicle_decision_kernel, vehicle_decision_system};
@@ -331,10 +334,13 @@ mod tests {
 
         let mut legacy = fixture();
         let mut expected = Vec::new();
-        let systems: [(&str, fn(&mut World, &mut Resources)); 4] = [
+        let systems: [(&str, fn(&mut World, &mut Resources)); 5] = [
             ("pedestrian", pedestrian_decision_system),
             ("grid", transport_grid_synchronize),
             ("vehicle", vehicle_decision_system),
+            ("reroute", |world, resources| {
+                reroute_batch_kernel(world, resources, KernelCtx::Serial);
+            }),
             ("itinerary", itinerary_update),
         ];
         for (name, system) in systems {
@@ -356,6 +362,7 @@ mod tests {
             },
         }));
         schedule.add_kernel("vehicle", vehicle_decision_kernel);
+        schedule.add_kernel("reroute", reroute_batch_kernel);
         schedule.add_kernel("itinerary", itinerary_kernel);
         let mut expected = expected.into_iter();
         schedule.execute_observed(&mut parallel, |name, sim| {
@@ -365,16 +372,21 @@ mod tests {
         schedule.execute(&mut fixture());
         for (name, stats) in schedule.kernel_stats() {
             if name == "itinerary" {
-                // Movement is serial; route batching joins the pooled regions later.
+                // Movement shares sinks across users and stays serial.
                 assert_eq!(stats.parallel_runs, 0, "{name}");
                 continue;
             }
             assert_eq!(stats.parallel_runs, 1, "{name}");
             let items = match name {
+                "reroute" => ROUTES,
                 "pedestrian" => VEHICLES + 1,
                 _ => VEHICLES,
             };
             assert_eq!(stats.parallel_items, items, "{name}");
+            if name == "reroute" {
+                assert_eq!(stats.driving_cache_primes, 1);
+                eprintln!("driving cache prime: {} ns", stats.driving_cache_prime_ns);
+            }
         }
     }
 
@@ -402,6 +414,58 @@ mod tests {
         for (name, stat) in stats {
             assert_eq!(stat.parallel_runs, 0, "{name}");
             assert_eq!(stat.serial_runs + stat.fallback_runs, 5, "{name}");
+        }
+    }
+
+    #[test]
+    fn scale_s6_batched_reroutes_match_serial_for_repeated_and_failing_endpoints() {
+        fn fixture() -> Simulation {
+            let mut ctx = TestCtx::new_fast();
+            ctx.build_roads(&[vec3(70.0, 180.0, 0.0), vec3(470.0, 180.0, 0.0)]);
+            let (lane, start) = {
+                let map = ctx.g.map();
+                let lane = map
+                    .lanes()
+                    .values()
+                    .find(|lane| lane.kind == LaneKind::Driving)
+                    .unwrap();
+                (lane.id, lane.points.point_along(10.0))
+            };
+            for index in 0..24u32 {
+                // Three vehicles share each start, so later ones meet the
+                // failure an earlier one recorded.
+                let pos = start + Vec3::X * (index / 3) as f32 * 7.0;
+                let spawn = vec3(100.0 + (index % 12) as f32 * 6.0, 200.0 + (index / 12) as f32 * 6.0, 0.0);
+                let vehicle = spawn_driving_vehicle(
+                    &mut ctx.g,
+                    VehicleKind::Car,
+                    Transform::new(spawn),
+                )
+                .unwrap();
+                let vehicle = &mut ctx.g.world.vehicles[vehicle];
+                vehicle.trans.pos = pos;
+                vehicle.it = if index % 2 == 0 {
+                    Itinerary::wait_for_reroute_to_lane(lane, 100.0)
+                } else {
+                    Itinerary::wait_for_reroute_to_lane(Default::default(), 0.0)
+                };
+            }
+            ctx.g
+        }
+
+        let mut serial = fixture();
+        let mut batched = fixture();
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
+        for tick in 0..3 {
+            let (world, resources) = serial.world_res();
+            itinerary_update(world, resources);
+            let (world, resources) = batched.world_res();
+            let run = reroute_batch_kernel(world, resources, KernelCtx::Pool(&pool));
+            if tick == 0 {
+                assert!(matches!(run, KernelRun::Parallel { items, .. } if items > 0));
+            }
+            itinerary_update(world, resources);
+            assert_eq!(serial.hashes(), batched.hashes(), "tick {tick}");
         }
     }
 }

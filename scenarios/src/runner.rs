@@ -366,6 +366,14 @@ impl ScenarioCtx {
             Ok(None) => {}
             Err(error) => panic!("{error}"),
         }
+        // A test knob: force every kernel serial or pooled to prove the results
+        // do not depend on the controller.
+        match std::env::var("EGREGORIA_SIM_PAR").as_deref() {
+            Ok("always") => sched.set_policy(ParPolicy::Always),
+            Ok("never") => sched.set_policy(ParPolicy::Never),
+            Ok("auto") | Err(_) => {}
+            Ok(other) => panic!("EGREGORIA_SIM_PAR must be auto, always or never, got {other:?}"),
+        }
         Self {
             sim,
             sched,

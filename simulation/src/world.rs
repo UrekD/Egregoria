@@ -1432,6 +1432,30 @@ impl VehicleStorage {
         }
     }
 
+    /// The queued changes without visiting them, as `(slot, owner)`, clearing
+    /// the queue. The owner is `None` when the slot no longer holds a vehicle.
+    pub(crate) fn drain_collider_changes(&mut self) -> Vec<(usize, Option<VehicleID>)> {
+        self.settle();
+        let changes = &mut self.collider_changes;
+        debug_assert!(!changes.invalidated);
+        let mut drained = Vec::with_capacity(changes.queued.len());
+        for slot in changes.queued.drain(..) {
+            changes.marked[slot] = false;
+            let id = self
+                .activity
+                .slots
+                .get(slot)
+                .map(|&(id, _)| id)
+                .filter(|&id| self.entities.contains_key(id));
+            drained.push((slot, id));
+        }
+        drained
+    }
+
+    pub(crate) fn collider_change_count(&self) -> usize {
+        self.collider_changes.queued.len()
+    }
+
     fn settle(&mut self) {
         self.activity.settle(&self.entities);
     }

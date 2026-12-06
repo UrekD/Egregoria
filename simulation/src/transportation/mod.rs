@@ -13,11 +13,12 @@ pub use vehicle::*;
 
 use crate::map::{BuildingID, Map, Traversable, TraverseDirection, TraverseKind};
 use crate::map_dynamic::Itinerary;
+use crate::utils::par::{map_chunks, KernelCtx, KernelRun};
 use crate::utils::resources::Resources;
 use crate::world::{HumanEnt, HumanID, HumanWork, TrainID, VehicleEnt, VehicleID, VehicleWork};
 use crate::{Simulation, World};
 use common::FastMap;
-use traffic_grid::SpatialGrid;
+use traffic_grid::{Probe, SpatialGrid};
 
 pub mod pedestrian;
 pub(crate) mod junction_admission;
@@ -414,6 +415,110 @@ impl TransportGrid {
         self.finish_sync(world);
     }
 
+    /// `synchronize_owners` with the comparison work spread over chunks. Each
+    /// chunk reads the grid and the world and reports only the colliders that
+    /// need a write or an ownership update; the owner applies them in chunk
+    /// order, which is the serial visiting order. A rebuild stays serial.
+    fn synchronize_owners_pooled(&mut self, world: &mut World, kernel: KernelCtx<'_>) {
+        if !self.initialized || world.vehicles.collider_changes_invalidated() {
+            self.synchronize_owners(world);
+            return;
+        }
+        let untracked = self.untracked_positions;
+        let changed = world.vehicles.drain_collider_changes();
+        let vehicle_diffs = {
+            let grid = &self.grid;
+            let vehicles = &world.vehicles;
+            map_chunks(kernel, &changed, |_, chunk| {
+                chunk
+                    .iter()
+                    .map(|&(slot, id)| {
+                        let entity = id.and_then(|id| Some((id, vehicles.get(id)?)));
+                        let owner = entity.and_then(|(id, vehicle)| {
+                            let collider = vehicle.collider?;
+                            let probe = grid.probe(
+                                collider.0,
+                                &vehicle.trans,
+                                &vehicle.speed,
+                                Some(vehicle.vehicle.flag),
+                                untracked,
+                            );
+                            (probe != Probe::Absent).then_some((id, collider, probe))
+                        });
+                        (slot, owner)
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        for (slot, owner) in vehicle_diffs.into_iter().flatten() {
+            let Some((id, collider, probe)) = owner else {
+                self.vehicles.set(slot, None);
+                continue;
+            };
+            if probe == Probe::Changed {
+                let vehicle = &world.vehicles[id];
+                self.grid.synchronize(
+                    collider.0,
+                    &vehicle.trans,
+                    &vehicle.speed,
+                    Some(vehicle.vehicle.flag),
+                    untracked,
+                );
+            }
+            self.vehicles.set(slot, Some((id, collider)));
+        }
+
+        let ids: Vec<HumanID> = match world.humans.settled_active(HumanWork::Collider) {
+            Some(ids) => ids.collect(),
+            None => world.humans.keys().collect(),
+        };
+        let human_diffs = {
+            let grid = &self.grid;
+            let humans = &world.humans;
+            let known = &self.humans;
+            map_chunks(kernel, &ids, |_, chunk| {
+                let mut present = 0;
+                let mut diffs = Vec::new();
+                for &id in chunk {
+                    let human = &humans[id];
+                    let Some(collider) = human.collider else {
+                        continue;
+                    };
+                    let probe = grid.probe(collider.0, &human.trans, &human.speed, None, untracked);
+                    if probe == Probe::Absent {
+                        continue;
+                    }
+                    present += 1;
+                    let slot = owner_slot(id);
+                    let recorded = known.by_slot.get(slot).copied().flatten() == Some((id, collider));
+                    if probe == Probe::Changed || !recorded {
+                        diffs.push((slot, id, collider, probe == Probe::Changed));
+                    }
+                }
+                (present, diffs)
+            })
+        };
+        let mut count = 0;
+        for (present, diffs) in human_diffs {
+            count += present;
+            for (slot, id, collider, write) in diffs {
+                if write {
+                    let human = &world.humans[id];
+                    self.grid.synchronize(
+                        collider.0,
+                        &human.trans,
+                        &human.speed,
+                        None,
+                        untracked,
+                    );
+                }
+                self.humans.set(slot, Some((id, collider)));
+            }
+        }
+        self.reconcile_humans(world, count);
+        self.finish_sync(world);
+    }
+
     fn rebuild_vehicle_owners(&mut self, world: &World) {
         self.vehicles = ActiveColliders::default();
         if let Some(ids) = world.vehicles.settled_active(VehicleWork::Collider) {
@@ -471,6 +576,10 @@ impl TransportGrid {
                 visit(id, human);
             }
         }
+        self.reconcile_humans(world, count);
+    }
+
+    fn reconcile_humans(&mut self, world: &World, count: usize) {
         // Normal lifecycle removals already updated the map. A fixture or
         // raw world edit can detach a collider without removing it.
         if self.humans.len != count {
@@ -637,11 +746,29 @@ pub fn transport_grid_synchronize(world: &mut World, resources: &mut Resources) 
     transport_grid.synchronize_owners(world);
 }
 
+pub(crate) fn transport_grid_sync_kernel(
+    world: &mut World,
+    resources: &mut Resources,
+    kernel: KernelCtx<'_>,
+) -> KernelRun {
+    world.reconcile_derived("transport grid synchronize");
+    let items = world.humans.active_len(HumanWork::Collider) + world.vehicles.collider_change_count();
+    let KernelCtx::Pool(_) = kernel else {
+        transport_grid_synchronize(world, resources);
+        return KernelRun::serial(items);
+    };
+    profiling::scope!("physics::transport_grid_synchronize");
+    let mut transport_grid = resources.write::<TransportGrid>();
+    transport_grid.synchronize_owners_pooled(world, kernel);
+    KernelRun::parallel(items)
+}
+
 #[cfg(test)]
 mod owner_sync_tests {
     use super::*;
     use crate::souls::human::spawn_human;
     use crate::tests::TestCtx;
+    use common::saveload::{Bincode, Encoder};
     use geom::{vec2, vec3, Transform, Vec3};
 
     fn scanned_vehicles(world: &World) -> Vec<(VehicleID, Transporter)> {
@@ -904,5 +1031,95 @@ mod owner_sync_tests {
         resources.write::<TransportGrid>().synchronize_owners(world);
         assert_owners_match_a_scan(sim, "stale index");
         assert_eq!(sim.read::<TransportGrid>().vehicles.by_handle.len(), 2);
+    }
+
+    /// Everything the grid holds and who owns it, in handle order.
+    fn grid_signature(sim: &Simulation) -> Vec<String> {
+        let grid = sim.read::<TransportGrid>();
+        let mut rows = grid.grid.signature();
+        rows.extend(grid.vehicles.by_slot.iter().map(|owner| format!("{owner:?}")));
+        rows.extend(grid.humans.by_slot.iter().map(|owner| format!("{owner:?}")));
+        rows
+    }
+
+    #[test]
+    fn scale_s6_pooled_sync_matches_serial_through_edits() {
+        use crate::utils::par::KernelCtx;
+        use rayon::ThreadPoolBuilder;
+
+        const VEHICLES: usize = 700;
+        const HUMANS: usize = 700;
+        fn fixture() -> (TestCtx, Vec<VehicleID>, Vec<HumanID>) {
+            let mut ctx = TestCtx::new();
+            ctx.build_roads(&[vec3(70.0, 180.0, 0.0), vec3(470.0, 180.0, 0.0)]);
+            let house = ctx.build_house_near(vec2(270.0, 200.0));
+            let sim = &mut ctx.g;
+            let first = spawn_human(sim, house).unwrap();
+            let template = Bincode::encode(&sim.world.humans[first]).unwrap();
+            let mut humans = vec![first];
+            while humans.len() < HUMANS {
+                let mut human: HumanEnt = Bincode::decode(&template).unwrap();
+                human.collider = None;
+                humans.push(sim.world.insert(human));
+            }
+            for (index, &human) in humans.iter().enumerate() {
+                let pos = vec3(60.0 + (index % 40) as f32 * 9.0, 100.0 + (index / 40) as f32 * 9.0, 0.0);
+                give_collider(sim, human, pos);
+            }
+            let cars = (0..VEHICLES)
+                .map(|index| {
+                    let pos = vec3(
+                        60.0 + (index % 35) as f32 * 11.0,
+                        400.0 + (index / 35) as f32 * 11.0,
+                        0.0,
+                    );
+                    spawn_driving_vehicle(sim, VehicleKind::Car, Transform::new_dir(pos, Vec3::X))
+                        .unwrap()
+                })
+                .collect();
+            (ctx, cars, humans)
+        }
+
+        let (mut serial, cars, humans) = fixture();
+        let (mut pooled, pooled_cars, pooled_humans) = fixture();
+        assert_eq!((&cars, &humans), (&pooled_cars, &pooled_humans));
+        let pool = ThreadPoolBuilder::new().num_threads(3).build().unwrap();
+        for step in 0..8usize {
+            for sim in [&mut serial.g, &mut pooled.g] {
+                // Move a different third of each population, change the speed
+                // of another, and detach/reattach a collider at step 5.
+                for (index, &car) in cars.iter().enumerate() {
+                    if (index + step) % 3 == 0 {
+                        let car = &mut sim.world.vehicles[car];
+                        car.trans.pos.x += 1.0 + step as f32;
+                    } else if (index + step) % 3 == 1 {
+                        sim.world.vehicles[car].speed.0 = step as f32;
+                    }
+                }
+                for (index, &human) in humans.iter().enumerate() {
+                    if (index + 2 * step) % 4 == 0 {
+                        sim.world.edit_human(human, |human| human.trans.pos.y += 0.5);
+                    } else if (index + step) % 5 == 0 {
+                        sim.world.edit_human(human, |human| human.speed.0 = 1.0 + step as f32);
+                    }
+                }
+                if step == 5 {
+                    let (a, b) = (cars[3], cars[4]);
+                    let (ca, cb) = (
+                        sim.world.vehicles[a].collider.unwrap(),
+                        sim.world.vehicles[b].collider.unwrap(),
+                    );
+                    sim.world.vehicles[a].collider = Some(cb);
+                    sim.world.vehicles[b].collider = Some(ca);
+                }
+            }
+            synchronize(&mut serial.g);
+            {
+                let (world, resources) = pooled.g.world_res();
+                transport_grid_sync_kernel(world, resources, KernelCtx::Pool(&pool));
+            }
+            assert_eq!(grid_signature(&serial.g), grid_signature(&pooled.g), "step {step}");
+            assert_owners_match_a_scan(&pooled.g, &format!("pooled step {step}"));
+        }
     }
 }

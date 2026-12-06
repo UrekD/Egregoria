@@ -436,8 +436,19 @@ pub(crate) fn map_chunks<T: Sync, O: Send>(
     items: &[T],
     run: impl Fn(usize, &[T]) -> O + Send + Sync,
 ) -> Vec<O> {
-    let mut out: Vec<Option<O>> = items.chunks(CHUNK_ITEMS).map(|_| None).collect();
-    let mut tasks: Vec<_> = items.chunks(CHUNK_ITEMS).zip(out.iter_mut()).collect();
+    map_chunks_of(kernel, CHUNK_ITEMS, items, run)
+}
+
+/// `map_chunks` with a chunk size fixed per region, for items that cost far
+/// more than an entity step (a route search is milliseconds).
+pub(crate) fn map_chunks_of<T: Sync, O: Send>(
+    kernel: KernelCtx<'_>,
+    chunk_items: usize,
+    items: &[T],
+    run: impl Fn(usize, &[T]) -> O + Send + Sync,
+) -> Vec<O> {
+    let mut out: Vec<Option<O>> = items.chunks(chunk_items).map(|_| None).collect();
+    let mut tasks: Vec<_> = items.chunks(chunk_items).zip(out.iter_mut()).collect();
     run_tasks(kernel, &mut tasks, |index, (chunk, slot)| {
         **slot = Some(run(index, chunk));
     });

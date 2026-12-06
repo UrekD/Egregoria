@@ -26,7 +26,7 @@ use crate::map_dynamic::transit::{
     transit_board_update, transit_dispatch_update, transit_stop_update,
 };
 use crate::map_dynamic::{
-    coverage_update, dispatch_system, electricity_flow_system, env_update, itinerary_kernel,
+    coverage_update, dispatch_system, electricity_flow_system, env_update, itinerary_kernel, reroute_batch_kernel,
     routing_changed_system, routing_update_system, utility_flow_update, BuildingInfos,
     CoverageGrid, Destination, Dispatcher, ElectricityFlow, EnvGrid, ParkingManagement, Transit,
     UtilityFlow,
@@ -47,7 +47,7 @@ use crate::transportation::testing_vehicles::{random_vehicles_update, RandomVehi
 use crate::transportation::train::{
     locomotive_system, train_reservations_update, TrainReservations,
 };
-use crate::transportation::{transport_grid_synchronize, TransportGrid, TransportState};
+use crate::transportation::{transport_grid_sync_kernel, TransportGrid, TransportState};
 use crate::utils::replay::ReplayJson;
 use crate::utils::resources::Resources;
 use crate::utils::scheduler::{KernelFn, RunnableSystem, SeqSchedule};
@@ -212,7 +212,7 @@ fn register_systems_and_resources() {
     register_system("household_update", household_update);
     register_system("company_system", company_system);
     register_kernel("pedestrian_decision_system", pedestrian_decision_kernel);
-    register_system("transport_grid_synchronize", transport_grid_synchronize);
+    register_kernel("transport_grid_synchronize", transport_grid_sync_kernel);
     register_system("locomotive_system", locomotive_system);
     register_kernel("vehicle_decision_system", vehicle_decision_kernel);
     register_system("vehicle_state_update_system", vehicle_state_update_system);
@@ -225,6 +225,7 @@ fn register_systems_and_resources() {
     });
     register_system("routing_changed_system", routing_changed_system);
     register_system("routing_update_system", routing_update_system);
+    register_kernel("reroute_batch", reroute_batch_kernel);
     register_kernel("itinerary_update", itinerary_kernel);
     register_system("lane_scoring_update", crate::map::lane_scoring_update);
     register_system(
@@ -266,6 +267,7 @@ fn register_systems_and_resources() {
     register_system_sim("progression_update", progression_update);
 
     register_resource_noserialize::<crate::world_command::CommandOutcomes>();
+    register_resource_noserialize::<crate::map_dynamic::PreparedReroutes>();
     register_resource_noserialize::<ParCommandBuffer<VehicleEnt>>();
     register_resource_noserialize::<ParCommandBuffer<TrainEnt>>();
     register_resource_noserialize::<ParCommandBuffer<HumanEnt>>();

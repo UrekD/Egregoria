@@ -18,6 +18,17 @@ struct StoredCollider {
 
 type Objects = SlotMap<GridHandle, StoredCollider>;
 
+/// The outcome `synchronize` would have for one collider.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Probe {
+    /// Not in the grid, or being removed: `synchronize` returns false.
+    Absent,
+    /// In the grid and already equal to the owner's pose.
+    Same,
+    /// In the grid and different, or a position write is forced.
+    Changed,
+}
+
 /// Transport's point grid uses the flat_spatial wire format and cell order.
 /// Its derived queue limits ordinary maintenance to source cells with edits.
 #[derive(Clone, Serialize, Deserialize)]
@@ -102,6 +113,60 @@ impl SpatialGrid {
             Self::queue_position(&mut self.storage, &mut self.dirty_cells, obj, pos);
         }
         true
+    }
+
+    /// Every stored object's pose and state, in handle order.
+    #[cfg(test)]
+    pub(super) fn signature(&self) -> Vec<String> {
+        self.objects
+            .iter()
+            .map(|(handle, obj)| {
+                format!(
+                    "{handle:?} {} {} {} {} {} {} {}",
+                    obj.pos.x.to_bits(),
+                    obj.pos.y.to_bits(),
+                    obj.obj.dir.x.to_bits(),
+                    obj.obj.dir.y.to_bits(),
+                    obj.obj.speed.to_bits(),
+                    obj.obj.height.to_bits(),
+                    obj.obj.flag,
+                )
+            })
+            .collect()
+    }
+
+    /// What `synchronize` would do for this pose, without doing it. Safe to
+    /// call from several threads while nothing edits the grid.
+    pub(super) fn probe(
+        &self,
+        handle: GridHandle,
+        trans: &Transform,
+        speed: &Speed,
+        flag: Option<u64>,
+        force_position: bool,
+    ) -> Probe {
+        let Some(obj) = self.objects.get(handle) else {
+            return Probe::Absent;
+        };
+        if matches!(obj.state, ObjectState::Removed) {
+            return Probe::Absent;
+        }
+        let bits = |value: f32| value.to_bits();
+        let pos = trans.pos.xy();
+        let dir = trans.dir.xy();
+        let same = !force_position
+            && bits(obj.pos.x) == bits(pos.x)
+            && bits(obj.pos.y) == bits(pos.y)
+            && bits(obj.obj.dir.x) == bits(dir.x)
+            && bits(obj.obj.dir.y) == bits(dir.y)
+            && bits(obj.obj.speed) == bits(speed.0)
+            && bits(obj.obj.height) == bits(trans.pos.z)
+            && flag.is_none_or(|flag| obj.obj.flag == flag);
+        if same {
+            Probe::Same
+        } else {
+            Probe::Changed
+        }
     }
 
     fn queue_position(
