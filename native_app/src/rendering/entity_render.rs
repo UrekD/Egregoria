@@ -12,6 +12,8 @@ use crate::gui::selectable::DisplayedVehicle;
 pub const VEHICLE_LOD_DISTANCE: f32 = 150.0;
 /// Service buildings farther than this from the camera draw their second LOD, in meters.
 pub const BUILDING_LOD_DISTANCE: f32 = 400.0;
+/// Service buildings farther than this draw their third LOD, in meters.
+pub const BUILDING_LOD2_DISTANCE: f32 = 900.0;
 /// Vehicles only cast shadows in the two nearest cascades: farther, they are a few pixels.
 pub const VEHICLE_SHADOW_CASCADES: u8 = 0b0011;
 /// How far outside the view a vehicle is still drawn, in meters. A vehicle is at most
@@ -360,11 +362,15 @@ mod tests {
     fn building_lods_switch_farther_than_vehicle_lods() {
         use engine::lod_for_distance;
         let vehicle = [VEHICLE_LOD_DISTANCE];
-        let building = [BUILDING_LOD_DISTANCE];
+        let building = [BUILDING_LOD_DISTANCE, BUILDING_LOD2_DISTANCE];
         assert_eq!(lod_for_distance(&vehicle, 2, 149.0), 0);
         assert_eq!(lod_for_distance(&vehicle, 2, 151.0), 1);
         assert_eq!(lod_for_distance(&building, 2, 399.0), 0);
         assert_eq!(lod_for_distance(&building, 2, 401.0), 1);
+        assert_eq!(lod_for_distance(&building, 3, 899.0), 1);
+        assert_eq!(lod_for_distance(&building, 3, 901.0), 2);
+        // Two LODs stop at the second, whatever the distance.
+        assert_eq!(lod_for_distance(&building, 2, 1.0e5), 1);
         // A model without a second LOD draws as before, at any distance.
         assert_eq!(lod_for_distance(&vehicle, 1, 1.0e5), 0);
     }

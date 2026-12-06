@@ -3,7 +3,7 @@ use crate::rendering::immediate::ImmediateDraw;
 use crate::rendering::map_rendering::placeholder_color::placeholder_color;
 use crate::rendering::service_mesh::{instance_dir, render_asset};
 use crate::rendering::MapRenderOptions;
-use crate::rendering::BUILDING_LOD_DISTANCE;
+use crate::rendering::{BUILDING_LOD2_DISTANCE, BUILDING_LOD_DISTANCE};
 use crate::service_icon::ServiceIcon;
 use common::{ChunkID_32, FastMap, FastSet};
 use engine::earcut::earcut;
@@ -1462,8 +1462,10 @@ impl MapMeshHandler {
             }
             buildmeshes.insert(
                 bkind,
-                InstancedMeshBuilder::new_ref(&m)
-                    .with_lod(LodSelect::Batch(vec![BUILDING_LOD_DISTANCE])),
+                InstancedMeshBuilder::new_ref(&m).with_lod(LodSelect::Batch(vec![
+                    BUILDING_LOD_DISTANCE,
+                    BUILDING_LOD2_DISTANCE,
+                ])),
             );
         }
 
