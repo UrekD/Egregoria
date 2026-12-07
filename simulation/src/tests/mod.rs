@@ -447,11 +447,20 @@ fn w3_water_test_context_reuses_base_prototypes() {
 }
 
 /// Seats workers that a fixture added to company rosters by hand in the tiered
-/// job book, by the rule that settles pending hires after a load. Legacy cities
-/// keep no job book, so this does nothing there.
+/// job book, with the legacy-city migration (`migrate_filled_jobs`). Production
+/// never does this for a live city: a load validates the book it reads and then
+/// rebuilds the indexes (`rebuild_after_load`), and a hire goes through the matcher.
+/// The migration rebuilds the book wholesale and falls back to Basic over capacity,
+/// so it could hide a book that a load would refuse: the result is validated here
+/// as a load would. Legacy cities keep no job book, so this does nothing there.
 pub(crate) fn reseat(sim: &Simulation) {
-    if sim.read::<crate::economy::jobtiers::JobTiers>().indexed {
-        crate::economy::jobtiers::migrate_filled_jobs(sim);
+    use crate::economy::jobtiers::{migrate_filled_jobs, JobTiers};
+    if sim.read::<JobTiers>().indexed {
+        migrate_filled_jobs(sim);
+        let demo = sim.read::<crate::souls::demography::Demography>();
+        if let Err(error) = sim.read::<JobTiers>().validate(sim, &demo) {
+            panic!("a hand-staffed fixture left a job book that a load would refuse: {error}");
+        }
     }
 }
 
@@ -1310,8 +1319,8 @@ fn zones2_profiled_business_slots_and_closure_are_authoritative() {
     use prototypes::{GameTime, ItemID, TICKS_PER_HOUR};
 
     let (mut test, building, company) = zones2_profiled_company();
-    // Legacy hiring: this test keeps the job-opening account by hand, which the tiered
-    // matcher also does.
+    // Legacy hiring: the tiered matcher keeps the job-opening account itself, so the
+    // account this test keeps by hand below would fight it.
     test.g.deactivate_households();
     let house = test.build_house_near(Vec2::new(250.0, 140.0));
     let worker = spawn_human(&mut test.g, house).unwrap();

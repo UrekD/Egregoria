@@ -393,7 +393,10 @@ fn slots_for(entity: &CompanyEnt, building: &Building) -> [u32; 3] {
     tier_slots(entity.comp.max_workers, split)
 }
 
-/// Eager legacy migration. Pending hires are already on a roster and follow the same rule.
+/// Eager legacy migration: seats every rostered worker in a fresh job book, over-capacity
+/// workers as Basic. No production path calls it (a load validates the book and calls
+/// `rebuild_after_load`); fixtures use it to staff by hand (`tests::reseat`) and to
+/// walk a legacy city through activation.
 pub fn migrate_filled_jobs(sim: &Simulation) {
     let mut tiers = sim.write::<JobTiers>();
     let demo = sim.read::<Demography>();

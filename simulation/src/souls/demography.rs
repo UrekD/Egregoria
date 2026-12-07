@@ -2267,6 +2267,7 @@ mod life_course_tests {
     fn p10_followup_activation_after_road_removal_matches_resumed_placement() {
         let mut ctx = TestCtx::new();
         ctx.g = Simulation::new_authored_flat(4, 0).unwrap();
+        // Legacy start: this test is the inactive-to-active transition itself (`activate`).
         ctx.g.deactivate_households();
         ctx.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(800.0, 100.0, 0.0)]);
         let road = ctx.g.map().roads().keys().next().unwrap();
@@ -2549,7 +2550,6 @@ mod life_course_tests {
     fn p10_r3_vacancy_updates_share_the_placement_budget_across_saves() {
         let mut ctx = TestCtx::new();
         ctx.g = Simulation::new_authored_flat(4, 0).unwrap();
-        ctx.g.deactivate_households();
         ctx.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(800.0, 100.0, 0.0)]);
         let road = ctx.g.map().roads().keys().next().unwrap();
         let homes = dense_homes(&ctx, road, vec2(150.0, 150.0), PLACEMENT_INSPECT + 1);
@@ -2633,7 +2633,6 @@ mod life_course_tests {
     fn p10_r2_empty_road_edit_keeps_dense_vacancy_search_local() {
         let mut ctx = TestCtx::new();
         ctx.g = Simulation::new_authored_flat(4, 0).unwrap();
-        ctx.g.deactivate_households();
         ctx.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(800.0, 100.0, 0.0)]);
         let home_road = ctx.g.map().roads().keys().next().unwrap();
         ctx.build_roads(&[vec3(100.0, 900.0, 0.0), vec3(800.0, 900.0, 0.0)]);
@@ -2696,7 +2695,6 @@ mod life_course_tests {
     fn p10_fix_expiring_cohort_resumes_search_after_loading() {
         let mut ctx = TestCtx::new();
         ctx.g = Simulation::new_authored_flat(4, 0).unwrap();
-        ctx.g.deactivate_households();
         ctx.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(1520.0, 100.0, 0.0)]);
         let home = ctx.build_house_near(vec2(250.0, 130.0));
         let origin = ctx.g.map().get(home).unwrap().door_pos.xy();
@@ -2766,7 +2764,6 @@ mod life_course_tests {
 
         let mut ctx = TestCtx::new();
         ctx.g = Simulation::new_authored_flat(1, 0).unwrap();
-        ctx.g.deactivate_households();
         ctx.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(440.0, 100.0, 0.0)]);
         let home = ctx.build_house_near(vec2(250.0, 130.0));
         set_capacity(&ctx.g, home, 1);

@@ -1919,6 +1919,73 @@ mod tests {
     }
 
     #[test]
+    fn p10_jobs_forward_transfer_keeps_a_company_driver() {
+        use crate::souls::desire::{Work, WorkKind};
+        use crate::transportation::{spawn_parked_vehicle, VehicleKind};
+
+        // Active households: the donor scan reads the job book and the life records.
+        let mut ctx = TestCtx::new_fast();
+        let roster_size = 8;
+        let house = home(&ctx, roster_size);
+        let road = road_at(&ctx, vec3(220.0, 100.0, 0.0));
+        let shop = company_at(
+            &mut ctx,
+            "commercial-l1",
+            roster_size,
+            vec2(155.0, 55.0),
+            Some(road),
+        );
+        let plant = company_at(
+            &mut ctx,
+            "coal-power-plant",
+            1,
+            vec2(240.0, 55.0),
+            Some(road),
+        );
+        let workplace = ctx.g.world.companies[shop].comp.building;
+        let mut roster = Vec::new();
+        for _ in 0..roster_size {
+            let worker = spawn_human(&mut ctx.g, house).unwrap();
+            set_education(&ctx, worker, EduLevel::Primary, vec2(155.0, 100.0));
+            labor::withdraw_application(&ctx.g.resources, worker);
+            crate::tests::staff(&mut ctx.g, shop, worker);
+            ctx.g.world.edit_human(worker, |human| {
+                human.work = Some(Work::new(workplace, WorkKind::Worker, 0.0));
+            });
+            roster.push(worker);
+        }
+        // The driver heads the roster, where the forward scan starts.
+        let driver = roster[0];
+        let truck =
+            spawn_parked_vehicle(&mut ctx.g, VehicleKind::Truck, vec3(155.0, 100.0, 0.0)).unwrap();
+        let company = &mut ctx.g.world.companies[shop].comp;
+        company.trucks.push(truck);
+        company.driver = Some(driver);
+        ctx.g.world.edit_human(driver, |human| {
+            human.work.as_mut().unwrap().kind = WorkKind::Driver {
+                truck,
+                load: None,
+                deliver_order: None,
+            };
+        });
+        crate::tests::reseat(&ctx.g);
+        set_fixture_power(&ctx, plant, 1, 0);
+        for hour in 1..=16 {
+            ctx.g.write::<GameTime>().tick.0 = crate::INITIAL_TICK + hour * TICKS_PER_HOUR + 1;
+            tiered_pass(&mut ctx.g);
+        }
+        let hired = ctx.g.world.companies[plant].workers.0.clone();
+        assert_eq!(hired.len(), 1, "the plant's opening was never filled by a transfer");
+        assert!(roster.contains(&hired[0]) && hired[0] != driver);
+        assert!(ctx.g.world.companies[shop].workers.0.contains(&driver));
+        assert_eq!(ctx.g.world.companies[shop].comp.driver, Some(driver));
+        let work = ctx.g.world.humans[driver].work.as_ref().unwrap();
+        assert_eq!(work.workplace, workplace);
+        assert!(matches!(work.kind, WorkKind::Driver { .. }));
+        assert_eq!(ctx.g.read::<JobTiers>().assign[&driver].company, shop);
+    }
+
+    #[test]
     fn p10_jobs_matcher_bounds_a_hundred_thousand_applications_on_one_axis() {
         use crate::economy::jobtiers::JobMatchWork;
         use crate::world::HumanEnt;

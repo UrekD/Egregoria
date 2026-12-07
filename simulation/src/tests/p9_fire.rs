@@ -193,7 +193,6 @@ pub(crate) fn fire_station_on_parking_loop() -> (TestCtx, crate::map::BuildingID
 
     let mut test = TestCtx::new_fast();
     test.g = Simulation::new_authored_flat(1, 0).unwrap();
-    test.g.deactivate_households();
     test.build_roads(&[
         vec3(70.0, 95.0, 0.0),
         vec3(420.0, 95.0, 0.0),
@@ -250,13 +249,7 @@ pub(crate) fn fire_station_on_parking_loop() -> (TestCtx, crate::map::BuildingID
     (test, site)
 }
 
-pub(crate) fn staffed_fire_at_alarm() -> (TestCtx, crate::map::BuildingID, crate::map::BuildingID, Vec<crate::HumanID>) {
-    staffed_fire_at_alarm_with_demography(false)
-}
-
-fn staffed_fire_at_alarm_with_demography(
-    active: bool,
-) -> (
+pub(crate) fn staffed_fire_at_alarm() -> (
     TestCtx,
     crate::map::BuildingID,
     crate::map::BuildingID,
@@ -307,11 +300,6 @@ fn staffed_fire_at_alarm_with_demography(
         )
         .unwrap();
     company_soul(&mut test.g, generator, power).unwrap();
-    if active {
-        test.g
-            .write::<crate::souls::demography::Demography>()
-            .start_at(0);
-    }
     let mut crew = Vec::new();
     for x in [185.0, 255.0] {
         let home = test.build_house_near(vec2(x, 435.0));
@@ -324,6 +312,7 @@ fn staffed_fire_at_alarm_with_demography(
         crew.push(worker);
     }
     test.g.world.companies[company].workers.0 = crew.clone();
+    super::reseat(&test.g);
     let target = test
         .g
         .map_mut()
@@ -424,7 +413,7 @@ fn p10_fix_departure_of_an_outbound_responder_reopens_the_same_tick() {
     use crate::souls::service_dispatch::{service_station, FireFleet, ServiceTripPhase};
     use crate::{SlotId, SnapshotRevision};
 
-    let (mut test, station, target, crew) = staffed_fire_at_alarm_with_demography(true);
+    let (mut test, station, target, crew) = staffed_fire_at_alarm();
     assert!((0..4_000).any(|_| {
         test.tick_fast();
         service_station(&test.g, station).unwrap().phase == Some(ServiceTripPhase::Outbound)

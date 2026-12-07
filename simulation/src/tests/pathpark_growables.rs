@@ -1620,7 +1620,6 @@ fn pathpark_wave3_idle_transit_line_keeps_its_through_lane() {
 
     let mut ctx = TestCtx::new();
     ctx.g = crate::Simulation::new_authored_flat(1, 0).unwrap();
-    ctx.g.deactivate_households();
     let (reversible, stop_road) = {
         let mut map = ctx.g.map_mut();
         let a = vec3(75., 100., 0.);
@@ -2081,7 +2080,6 @@ fn pathpark_fu_local_reversal_keeps_company_routes() {
 
     let mut ctx = TestCtx::new();
     ctx.g = crate::Simulation::new_authored_flat(1, 0).unwrap();
-    ctx.g.deactivate_households();
     let [reversible, ..] = local_loop(&ctx, vec3(75., 100., 0.), vec2(350., 265.));
     // One company beside each of the two roads that only the reversible road
     // connects in this direction.
@@ -2102,7 +2100,6 @@ fn pathpark_fu_local_reversal_allows_company_routes_with_a_bypass() {
 
     let mut ctx = TestCtx::new();
     ctx.g = crate::Simulation::new_authored_flat(1, 0).unwrap();
-    ctx.g.deactivate_households();
     let [reversible, ..] = local_loop(&ctx, vec3(75., 100., 0.), vec2(350., 265.));
     {
         // A second way from the loop's first corner to its second.
@@ -2131,7 +2128,6 @@ fn pathpark_fu_unrelated_transit_lines_do_not_spend_the_edit_budget() {
     let build = |lines: bool| {
         let mut ctx = TestCtx::new();
         ctx.g = crate::Simulation::new_authored_flat(1, 0).unwrap();
-        ctx.g.deactivate_households();
         let [reversible, ..] = local_loop(&ctx, vec3(75., 100., 0.), vec2(350., 265.));
         if lines {
             // A second loop with no connection to the edited one.
@@ -2282,7 +2278,6 @@ fn add_dead_end_spurs(ctx: &TestCtx) {
 fn grid_city_with_companies(companies: usize, spurs: bool) -> (TestCtx, crate::map::RoadID) {
     let mut ctx = TestCtx::new();
     ctx.g = crate::Simulation::new_authored_flat(2, 0).unwrap();
-    ctx.g.deactivate_households();
     ctx.g.write::<crate::economy::Government>().money = prototypes::Money::new_bucks(1_000_000_000);
     let reversible = grid_city(&ctx, 8, true);
     if spurs {
@@ -2320,7 +2315,6 @@ fn pathpark_fu_reversal_in_a_connected_city_is_not_charged_per_company() {
 fn pathpark_fu_company_beside_the_reversed_road_keeps_its_access() {
     let mut ctx = TestCtx::new();
     ctx.g = crate::Simulation::new_authored_flat(2, 0).unwrap();
-    ctx.g.deactivate_households();
     // The one-way road has no curb bays, so the company beside it parks its
     // trucks on a grid street and the reversal takes nothing from it, though
     // the road is the one nearest its door.
@@ -2345,7 +2339,6 @@ fn grid_city_with_lines(lines: bool, spurs: bool) -> (TestCtx, crate::map::RoadI
 
     let mut ctx = TestCtx::new();
     ctx.g = crate::Simulation::new_authored_flat(2, 0).unwrap();
-    ctx.g.deactivate_households();
     let reversible = grid_city(&ctx, 8, true);
     if spurs {
         add_dead_end_spurs(&ctx);
@@ -2449,7 +2442,6 @@ fn pathpark_fu_dead_end_spurs_do_not_make_unaffected_companies_spend_the_edit_bu
 fn pathpark_fu_company_on_the_reversed_road_keeps_access_through_its_replacement_lane() {
     let mut ctx = TestCtx::new();
     ctx.g = crate::Simulation::new_authored_flat(2, 0).unwrap();
-    ctx.g.deactivate_households();
     // This time the one-way road has curb bays: the depot beside it parks its
     // trucks there, on the very lane the reversal replaces, and the bays are
     // free. The reversed road's new lane serves it as the old one did, because
@@ -2469,7 +2461,6 @@ fn pathpark_fu_company_on_the_reversed_road_keeps_access_through_its_replacement
 fn pathpark_fu_depot_on_the_reversed_road_has_no_route_to_protect_in_another_network() {
     let mut ctx = TestCtx::new();
     ctx.g = crate::Simulation::new_authored_flat(2, 0).unwrap();
-    ctx.g.deactivate_households();
     let [reversible, ..] = local_loop(&ctx, vec3(75., 100., 0.), vec2(350., 265.));
     // The only company on the loop is beside the reversible road; the other
     // one is on a separate loop its trucks cannot reach, so the reversal
@@ -2491,7 +2482,6 @@ fn pathpark_fu_reversal_that_strands_a_company_on_the_road_is_still_denied() {
 
     let mut ctx = TestCtx::new();
     ctx.g = crate::Simulation::new_authored_flat(2, 0).unwrap();
-    ctx.g.deactivate_households();
     let [reversible, ..] = local_loop(&ctx, vec3(75., 100., 0.), vec2(350., 265.));
     // One company beside the reversible road and one across the loop from
     // it: once the road runs the other way the loop no longer closes, and
@@ -2513,7 +2503,6 @@ fn pathpark_fu_local_reversal_preview_fits_the_gui_budget() {
 
     let mut ctx = TestCtx::new();
     ctx.g = crate::Simulation::new_authored_flat(2, 0).unwrap();
-    ctx.g.deactivate_households();
     // The diagonal road joins two four-way streets: a realistic junction at
     // each end, with no service to protect.
     let road = grid_city(&ctx, 8, true);
@@ -2551,7 +2540,6 @@ fn pathpark_fu_local_reversal_keeps_routes_to_a_freight_terminal() {
 
     let mut ctx = TestCtx::new();
     ctx.g = crate::Simulation::new_authored_flat(1, 0).unwrap();
-    ctx.g.deactivate_households();
     let [reversible, ..] = local_loop(&ctx, vec3(75., 100., 0.), vec2(350., 265.));
     // A company beside one road and the terminal beside the road that
     // follows only the reversible one in this direction.
@@ -2572,7 +2560,6 @@ fn pathpark_fu_unrelated_companies_do_not_spend_a_real_cut_check() {
     let build = |others: usize| {
         let mut ctx = TestCtx::new();
         ctx.g = crate::Simulation::new_authored_flat(2, 0).unwrap();
-        ctx.g.deactivate_households();
         let [reversible, ..] = local_loop(&ctx, vec3(75., 100., 0.), vec2(350., 265.));
         place_factory(&mut ctx, vec2(380., 230.));
         place_factory(&mut ctx, vec2(120., 230.));
@@ -2684,7 +2671,6 @@ fn pathpark_fu_thousands_of_surface_lots_place_and_reload() {
     const LOTS: usize = 4_000;
     let mut ctx = TestCtx::new();
     ctx.g = crate::Simulation::new_authored_flat(4, 0).unwrap();
-    ctx.g.deactivate_households();
     assert_eq!(fill_surface_lot_city(&mut ctx, LOTS), LOTS);
     assert_eq!(ctx.g.map().surface_lot_count, LOTS);
 

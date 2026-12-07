@@ -291,8 +291,9 @@ fn response_district(
     }
     let world: &mut World = ctx.sim.world_mut_unchecked();
     world.companies[operator].workers.0.clone_from(&staff);
-    // The crew joined the roster by hand: seat it in the tiered job book too,
-    // as a pending hire is after a load, so the city saves and reloads.
+    // The crew joined the roster by hand: seat it in the tiered job book with the
+    // legacy-city migration (production loads validate the book instead), so the
+    // city passes save validation at activation.
     simulation::economy::jobtiers::migrate_filled_jobs(&ctx.sim);
     let site = |x| {
         ctx.sim
