@@ -385,6 +385,7 @@ fn p9b_staff_patrol_keeps_a_truck_and_crew_home_and_leaves_a_mark() {
         let patrolling: Vec<_> = view.units.iter().filter(|unit| unit.patrol).collect();
         assert_eq!(patrolling.len(), 1);
         assert_eq!((view.vehicles_home(), view.vehicles_out()), (1, 1));
+        assert_eq!((view.crews_home, view.crews_out, view.open_calls), (1, 1, 0));
         patrolling[0].incident.unwrap()
     };
     let stop_at = test.g.map().get(stop).unwrap().door_pos.xy();

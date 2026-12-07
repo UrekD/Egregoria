@@ -146,6 +146,12 @@ pub struct FireStationView {
     pub blocker: Option<FireResponseBlocker>,
     pub crew: Vec<Option<HumanID>>,
     pub units: Vec<FireUnitView>,
+    /// Complete crews indoors and ready to take a truck.
+    pub crews_home: usize,
+    /// Crews out on a call or a patrol, one per truck on the road.
+    pub crews_out: usize,
+    /// Alarms raised for buildings inside this station's response reach.
+    pub open_calls: usize,
     pub overtime_ticks: u64,
     pub returned: u64,
     pub recovered: u64,
@@ -1574,6 +1580,20 @@ pub fn service_station(sim: &Simulation, site: BuildingID) -> Option<FireStation
                 patrol: unit.trip.as_ref().is_some_and(is_patrol),
             })
             .collect(),
+        crews_home: home_crews(sim, site, station).map_or(0, |crews| crews.len()),
+        crews_out: station.units.iter().filter(|unit| unit.trip.is_some()).count(),
+        open_calls: fire_spec(&sim.map(), site).map_or(0, |spec| {
+            let map = sim.map();
+            let reach = f32::from(spec.max_response_m);
+            fleet
+                .alarms
+                .keys()
+                .filter_map(|(_, burning, _)| map.get(*burning))
+                .filter(|building| {
+                    building.door_pos.xy().distance(station.apron().door.xy()) <= reach
+                })
+                .count()
+        }),
         overtime_ticks: station.overtime_ticks,
         returned: station.returned,
         recovered: station.recovered,

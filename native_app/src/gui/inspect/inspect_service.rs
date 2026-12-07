@@ -435,8 +435,18 @@ pub(super) fn render(
         let station = if activity == StaffActivity::Service(ServiceKind::Fire) {
             use simulation::souls::service_dispatch::{fire_apron_quote, service_station};
             let station = service_station(sim, building.id);
-            if let Some(station) = station {
+            if let Some(station) = &station {
                 entity_link_named(uiworld, sim, station.truck.into(), "Fire truck".to_owned());
+                label(format!(
+                    "Crews {} home · {} out",
+                    station.crews_home, station.crews_out
+                ));
+                label(format!(
+                    "Trucks {} home · {} out",
+                    station.vehicles_home(),
+                    station.vehicles_out()
+                ));
+                label(format!("Open calls {}", station.open_calls));
                 if let Some(phase) = station.phase {
                     label(format!("Response · {}", trip_phase_label(phase)));
                 }
@@ -465,6 +475,7 @@ pub(super) fn render(
             None
         };
 
+        let fire_spec = try_prototype(ServiceID::from(company.id)).and_then(|service| service.fire);
         let garbage_shifts = try_prototype(ServiceID::from(company.id))
             .and_then(|service| service.waste)
             .map(|spec| render_garbage_depot(uiworld, sim, building, spec))
@@ -476,15 +487,17 @@ pub(super) fn render(
         for row in staff.rows {
             minrow(8.0, || {
                 entity_link_named(uiworld, sim, row.id.into(), row.name);
-                if let Some(seat) = station.and_then(|station| {
+                if let Some(seat) = station.as_ref().and_then(|station| {
                     station.crew.iter().position(|&worker| worker == Some(row.id))
                 }) {
-                    textc(on_secondary_container(), match seat {
-                        0..=1 => "00:00–08:00",
-                        2..=3 => "08:00–16:00",
-                        4..=5 => "16:00–00:00",
-                        _ => "Shift relief",
-                    });
+                    let label = match fire_spec {
+                        Some(spec) if seat < spec.shift_seats() => staff_shift_label(
+                            seat / (spec.crews_per_shift * spec.crew_per_trip) as usize,
+                            u32::from(spec.shift_count),
+                        ),
+                        _ => "Shift relief".to_owned(),
+                    };
+                    textc(on_secondary_container(), label);
                 }
                 if let Some(shift) = garbage_shifts.get(&row.id) {
                     label(shift.clone());
