@@ -26,7 +26,7 @@ const ABANDONED_TINT: f32 = 0.34;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct BuildingModel {
-    /// Under `assets/models`.
+    /// Under `assets/models`: the `.noprops.glb` when the model has one.
     pub file: String,
     /// Along the frontage, then away from the street, in meters.
     pub width: f32,
@@ -82,9 +82,11 @@ impl BuildingModels {
         })
     }
 
-    /// Tab separated `name zone density width depth height sha256` lines; `#` starts a comment.
-    /// The checksum belongs to `scripts/sync_building_models.py`, which keeps the files in sync
-    /// with the Blender output; it is only checked for being present.
+    /// Tab separated `name zone density width depth height sha256 noprops_sha256` lines; `#`
+    /// starts a comment. The checksums belong to `scripts/sync_building_models.py`, which keeps
+    /// the files in sync with the Blender output; they are only checked for being present. The
+    /// last one is `-` for a model without a `.noprops.glb`, whose props are baked into it:
+    /// the unbaked variant is the one drawn, its props instanced by `building_props`.
     pub fn parse(manifest: &str) -> Result<Self, String> {
         let mut index = Self::default();
         for (number, line) in manifest.lines().enumerate() {
@@ -93,11 +95,16 @@ impl BuildingModels {
             }
             let at = |what: &str| format!("line {}: {what}", number + 1);
             let fields: Vec<_> = line.split('\t').collect();
-            let [name, zone, dens, width, depth, height, sha] = fields[..] else {
-                return Err(at("expected 7 fields"));
+            let [name, zone, dens, width, depth, height, sha, noprops] = fields[..] else {
+                return Err(at("expected 8 fields"));
             };
-            if sha.len() != 64 || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            let is_sha =
+                |sha: &str| sha.len() == 64 && sha.bytes().all(|byte| byte.is_ascii_hexdigit());
+            if !is_sha(sha) {
                 return Err(at("sha256 is not 64 hex digits"));
+            }
+            if noprops != "-" && !is_sha(noprops) {
+                return Err(at("noprops sha256 is neither 64 hex digits nor -"));
             }
             let zone = zone_kind(zone).ok_or_else(|| at("unknown zone"))?;
             let dens = density(dens).ok_or_else(|| at("unknown density"))?;
@@ -115,7 +122,11 @@ impl BuildingModels {
                 .push(index.models.len());
             index.failed.push(AtomicBool::new(false));
             index.models.push(BuildingModel {
-                file: format!("buildings/{name}.glb"),
+                file: if noprops == "-" {
+                    format!("buildings/{name}.glb")
+                } else {
+                    format!("buildings/{name}.noprops.glb")
+                },
                 width: size(width)?,
                 depth: size(depth)?,
                 height: size(height)?,
@@ -359,7 +370,7 @@ tower\toffice\thigh\t30\t30\t40
                 if row.starts_with('#') || row.is_empty() {
                     format!("{row}\n")
                 } else {
-                    format!("{row}\t{SHA}\n")
+                    format!("{row}\t{SHA}\t-\n")
                 }
             })
             .collect()
@@ -378,8 +389,8 @@ tower\toffice\thigh\t30\t30\t40
     #[test]
     fn the_repository_manifest_indexes_every_model_file() {
         let models = BuildingModels::parse(MANIFEST).unwrap();
-        // 300 generated and 25 hand-made models, as `scripts/sync_building_models.py` lists them.
-        assert_eq!(models.models().len(), 325);
+        // 756 generated and 25 hand-made models, as `scripts/sync_building_models.py` lists them.
+        assert_eq!(models.models().len(), 781);
         let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/models");
         for model in models.models() {
             assert!(assets.join(&model.file).is_file(), "{}", model.file);
@@ -387,21 +398,39 @@ tower\toffice\thigh\t30\t30\t40
     }
 
     #[test]
+    fn a_model_with_an_unbaked_variant_is_drawn_from_it() {
+        let models = BuildingModels::parse(&format!(
+            "baked\tresidential\tlow\t12\t12\t8\t{SHA}\t-\nyard\tresidential\tlow\t12\t12\t8\t{SHA}\t{SHA}\n"
+        ))
+        .unwrap();
+        let files: Vec<_> = models.models().iter().map(|m| m.file.as_str()).collect();
+        assert_eq!(files, ["buildings/baked.glb", "buildings/yard.noprops.glb"]);
+    }
+
+    #[test]
     fn a_malformed_manifest_names_the_line() {
         for (text, error) in [
-            ("a\tresidential\tlow\t1\t1\t1", "line 1: expected 7 fields"),
-            ("\na\tgarden\tlow\t1\t1\t1\tSHA", "line 2: unknown zone"),
-            ("a\toffice\tdense\t1\t1\t1\tSHA", "line 1: unknown density"),
+            ("a\tresidential\tlow\t1\t1\t1", "line 1: expected 8 fields"),
+            ("a\toffice\thigh\t1\t1\t1\tSHA", "line 1: expected 8 fields"),
+            ("\na\tgarden\tlow\t1\t1\t1\tSHA\t-", "line 2: unknown zone"),
             (
-                "a\toffice\thigh\t0\t1\t1\tSHA",
+                "a\toffice\tdense\t1\t1\t1\tSHA\t-",
+                "line 1: unknown density",
+            ),
+            (
+                "a\toffice\thigh\t0\t1\t1\tSHA\t-",
                 "line 1: size is not a positive number",
             ),
             (
-                "a\toffice\thigh\tx\t1\t1\tSHA",
+                "a\toffice\thigh\tx\t1\t1\tSHA\t-",
                 "line 1: size is not a positive number",
             ),
             (
-                "a\toffice\thigh\t1\t1\t1\tabc",
+                "a\toffice\thigh\t1\t1\t1\tSHA\tabc",
+                "line 1: noprops sha256 is neither 64 hex digits nor -",
+            ),
+            (
+                "a\toffice\thigh\t1\t1\t1\tabc\t-",
                 "line 1: sha256 is not 64 hex digits",
             ),
         ] {
@@ -775,17 +804,22 @@ tower\toffice\thigh\t30\t30\t40
         assert_eq!(dark.model, placed.model);
         assert!(dark.tint.r < 0.4 && dark.tint.r == dark.tint.g && dark.tint.g == dark.tint.b);
 
-        // The 30 m towers do not fit 18 x 18 m, but the inset-sized high sets do, unshrunk.
-        let tower = placement(
-            models,
-            &profiled(ZoneKind::Residential, Density::High, site),
-        )
-        .unwrap();
-        let model = models.model(tower.model);
-        assert!(model.width <= 18.0 && model.depth <= 18.0, "{model:?}");
-        assert!((tower.dir.mag() - 1.0).abs() < 1e-6);
-        // No mixed-use model fits: the simulation's massing is drawn.
-        assert!(placement(models, &profiled(ZoneKind::MixedUse, Density::High, site)).is_none());
+        // The 30 m towers do not fit 18 x 18 m: what is drawn fits it, shrunk by no more than
+        // the minimum scale.
+        let fits = |zone, density| {
+            let placed = placement(models, &profiled(zone, density, site)).unwrap();
+            let model = models.model(placed.model);
+            let scale = placed.dir.mag();
+            assert!(
+                scale >= PROFILED_MIN_SCALE - 1e-6 && scale <= 1.0,
+                "{model:?} {scale}"
+            );
+            assert!(model.width * scale <= 18.0 + 1e-3, "{model:?} {scale}");
+            assert!(model.depth * scale <= 18.0 + 1e-3, "{model:?} {scale}");
+        };
+        fits(ZoneKind::Residential, Density::High);
+        // The mixed-use sets are inset-sized too.
+        fits(ZoneKind::MixedUse, Density::High);
     }
 
     #[test]
