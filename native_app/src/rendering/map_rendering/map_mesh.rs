@@ -1,5 +1,9 @@
 use crate::gui::zoning::{density_name, zone_cell_color, zone_color, zone_name, ZoningPreview};
 use crate::rendering::building_models::{self, BuildingModels};
+use crate::rendering::building_props::{
+    self, ChunkProps, PropCounts, PropKinds, PropPick, PropPoint, OPTIONAL_PROP_DISTANCE_M,
+    PROP_LOD_DISTANCES_M, PROP_SHADOW_CASCADES,
+};
 use crate::rendering::immediate::ImmediateDraw;
 use crate::rendering::map_rendering::placeholder_color::placeholder_color;
 use crate::rendering::service_mesh::{instance_dir, render_asset};
@@ -15,7 +19,7 @@ use engine::{
 };
 use geom::{
     minmax, vec2, vec3, Camera, Circle, Color, Intersect, LinearColor, PolyLine3, Polygon, Radians,
-    Shape, Vec2, Vec3, AABB, OBB,
+    Shape, Vec2, Vec3, AABB, AABB3, OBB,
 };
 use itertools::{EitherOrBoth, Itertools};
 use prototypes::{
@@ -164,6 +168,7 @@ pub struct MapMeshHandler {
 struct CachedObj {
     road: Vec<Arc<Mesh>>,
     build: Vec<Arc<dyn Drawable>>,
+    props: Arc<ChunkProps>,
     lots: Option<Mesh>,
     arrows: Option<SpriteBatch>,
 }
@@ -177,6 +182,15 @@ impl CachedObj {
     }
 }
 
+/// The instances of one prop model in a chunk: the props that stay drawn at any distance, and
+/// the optional ones, which a chunk drops once it is `OPTIONAL_PROP_DISTANCE_M` away.
+struct PropBuilders {
+    always: InstancedMeshBuilder<false>,
+    optional: InstancedMeshBuilder<false>,
+    /// The prop model's own bounds.
+    local: AABB3,
+}
+
 struct MapBuilders {
     power_markers: SpriteBatchBuilder<false>,
     power_marker_heights: FastMap<BuildingKind, f32>,
@@ -186,6 +200,13 @@ struct MapBuilders {
     /// made for every model that loaded when the handler was built.
     model_instances: FastMap<usize, Vec<MeshInstance>>,
     model_builders: FastMap<usize, InstancedMeshBuilder<false>>,
+    /// The props of the models whose props are not baked in, by model index.
+    model_props: FastMap<usize, Vec<PropPoint>>,
+    /// One per prop model, `None` when its file did not load. This chunk's prop instances sit in
+    /// the builders, and what a hover needs to find them in `prop_picks`.
+    prop_builders: Vec<Option<PropBuilders>>,
+    prop_picks: Vec<PropPick>,
+    prop_counts: PropCounts,
     houses_mesh: MeshBuilder<false>,
     zonemeshes: FastMap<BuildingKind, (MeshBuilder<false>, InstancedMeshBuilder<false>, bool)>,
     arrow_builder: SpriteBatchBuilder<false>,
@@ -1406,14 +1427,24 @@ mod service_badge_tests {
 /// Loads every building model once, at load, so a zoned lot coming into view never reads a file
 /// on the render thread. A file that does not load (a clone without git-lfs) is logged once and
 /// recorded in the index: its lots keep the simulation's massing.
-fn prewarm_models(gfx: &mut GfxContext) -> FastMap<usize, InstancedMeshBuilder<false>> {
+fn prewarm_models(
+    gfx: &mut GfxContext,
+) -> (
+    FastMap<usize, InstancedMeshBuilder<false>>,
+    FastMap<usize, Vec<PropPoint>>,
+) {
     let models = BuildingModels::get();
+    let kinds = PropKinds::get();
     let mut builders = FastMap::default();
+    let mut props = FastMap::default();
     for (index, model) in models.models().iter().enumerate() {
         match gfx.mesh(Path::new(&model.file)) {
             Ok(mesh) => {
                 let lod = LodSelect::Batch(vec![BUILDING_LOD_DISTANCE, BUILDING_LOD2_DISTANCE]);
                 builders.insert(index, InstancedMeshBuilder::new_ref(&mesh).with_lod(lod));
+                if let Some(points) = model_props(model, kinds) {
+                    props.insert(index, points);
+                }
             }
             Err(error) => {
                 if models.mark_failed(index) {
@@ -1422,7 +1453,56 @@ fn prewarm_models(gfx: &mut GfxContext) -> FastMap<usize, InstancedMeshBuilder<f
             }
         }
     }
-    builders
+    (builders, props)
+}
+
+/// The props a model leaves to the renderer: its `prop_*` empties, when it says (`props_baked`
+/// false) that its meshes do not carry them. A baked model, or one without empties, has none.
+fn model_props(model: &building_models::BuildingModel, kinds: &PropKinds) -> Option<Vec<PropPoint>> {
+    use engine::meshload::{attachments, load_mesh_geometry, props_baked};
+    let (document, _) = load_mesh_geometry(Path::new("assets"), Path::new(&model.file)).ok()?;
+    if props_baked(&document) {
+        return None;
+    }
+    let empties = attachments(&document).props;
+    let points: Vec<_> = empties
+        .iter()
+        .filter_map(|empty| {
+            let point = building_props::resolve(kinds, empty);
+            if point.is_none() {
+                log::warn!("{}: no prop model for {}", model.file, empty.name);
+            }
+            point
+        })
+        .collect();
+    (!points.is_empty()).then_some(points)
+}
+
+/// Loads the prop models once, with the building models. A file that does not load is logged
+/// once; its props are left out.
+fn prewarm_props(gfx: &mut GfxContext) -> Vec<Option<PropBuilders>> {
+    PropKinds::get()
+        .files()
+        .iter()
+        .map(|file| match gfx.mesh(Path::new(file)) {
+            Ok(mesh) => {
+                let batch = || {
+                    InstancedMeshBuilder::new_ref(&mesh)
+                        .with_lod(LodSelect::Batch(PROP_LOD_DISTANCES_M.to_vec()))
+                        .with_shadow_cascades(PROP_SHADOW_CASCADES)
+                };
+                Some(PropBuilders {
+                    always: batch(),
+                    optional: batch().with_max_distance(OPTIONAL_PROP_DISTANCE_M),
+                    local: mesh.lods[0].aabb3,
+                })
+            }
+            Err(error) => {
+                log::error!("Failed to load prop model {file}: {error:?}");
+                None
+            }
+        })
+        .collect()
 }
 
 impl MapMeshHandler {
@@ -1554,6 +1634,7 @@ impl MapMeshHandler {
             None,
         ));
         let power_texture = ServiceIcon::Power.texture(gfx);
+        let (model_builders, model_props) = prewarm_models(gfx);
         let builders = MapBuilders {
             power_markers: SpriteBatchBuilder::new(&power_texture, gfx),
             power_marker_heights,
@@ -1564,7 +1645,11 @@ impl MapMeshHandler {
             houses_mesh: MeshBuilder::new(houses_mat),
             buildmeshes,
             model_instances: FastMap::default(),
-            model_builders: prewarm_models(gfx),
+            model_builders,
+            model_props,
+            prop_builders: prewarm_props(gfx),
+            prop_picks: Vec::new(),
+            prop_counts: PropCounts::default(),
             zonemeshes,
             mesh_lots: MeshBuilder::new(gfx.tess_material),
         };
@@ -1618,6 +1703,22 @@ impl MapMeshHandler {
         if let Some(batch) = &self.bus_stop_batch {
             ctx.draw(batch.clone());
         }
+    }
+
+    /// The props the chunk drew, with the box of each: for hovering and removing a single prop.
+    #[allow(dead_code)] // The bulldozer's prop picking (MODELS-7) reads it.
+    pub(crate) fn chunk_props(&self, chunk: SubscriberChunkID) -> Option<&Arc<ChunkProps>> {
+        self.cache.get(&chunk).map(|cached| &cached.props)
+    }
+
+    /// What the drawn chunks made of their models' prop empties.
+    #[allow(dead_code)] // Read by the prop render tests and the screenshots' log line.
+    pub fn prop_counts(&self) -> PropCounts {
+        let mut total = PropCounts::default();
+        for cached in self.cache.values() {
+            total += cached.props.counts;
+        }
+        total
     }
 
     /// Tag this frame's map snapshot for the automation barrier.
@@ -1674,6 +1775,11 @@ impl MapMeshHandler {
                 .flat_map(|x| x.build(gfx))
                 .collect::<Vec<_>>();
             buildmeshes.extend(b.build_models(gfx));
+            buildmeshes.extend(b.build_props(gfx));
+            cached.props = Arc::new(ChunkProps {
+                picks: std::mem::take(&mut b.prop_picks),
+                counts: b.prop_counts,
+            });
 
             if !buildmeshes.is_empty() {
                 cached.build.push(Arc::new(buildmeshes));
@@ -1842,6 +1948,12 @@ impl MapBuilders {
         }
         self.houses_mesh.clear();
         self.model_instances.clear();
+        for builders in self.prop_builders.iter_mut().flatten() {
+            builders.always.instances.clear();
+            builders.optional.instances.clear();
+        }
+        self.prop_picks.clear();
+        self.prop_counts = PropCounts::default();
 
         let models = BuildingModels::get();
         let buildings = &map.buildings();
@@ -1894,6 +2006,33 @@ impl MapBuilders {
                         dir: placed.dir,
                         tint: placed.tint,
                     });
+                if let Some(points) = self.model_props.get(&placed.model) {
+                    let (props, counts) = building_props::place(
+                        points,
+                        building.id,
+                        placed.pos,
+                        placed.dir,
+                        placed.tint,
+                    );
+                    self.prop_counts += counts;
+                    for prop in props {
+                        let Some(Some(builders)) = self.prop_builders.get_mut(prop.kind) else {
+                            continue;
+                        };
+                        self.prop_picks.push(PropPick {
+                            building: prop.building,
+                            name: prop.name.clone(),
+                            kind: prop.kind,
+                            aabb: building_props::world_aabb(&prop.instance, &builders.local),
+                        });
+                        let builder = if prop.optional {
+                            &mut builders.optional
+                        } else {
+                            &mut builders.always
+                        };
+                        builder.instances.push(prop.instance);
+                    }
+                }
                 continue;
             }
             if append_profiled_building(&mut self.houses_mesh, building) {
@@ -1998,6 +2137,16 @@ impl MapBuilders {
             std::mem::swap(&mut builder.instances, instances);
             built.extend(builder.build(gfx));
             builder.instances.clear();
+        }
+        built
+    }
+
+    /// The props of this chunk's models, by prop model: what `buildings_mesh` placed.
+    fn build_props(&mut self, gfx: &mut GfxContext) -> Vec<InstancedMesh> {
+        let mut built = Vec::new();
+        for builders in self.prop_builders.iter_mut().flatten() {
+            built.extend(builders.always.build(gfx));
+            built.extend(builders.optional.build(gfx));
         }
         built
     }

@@ -1,0 +1,702 @@
+//! Props instanced around the generated building models.
+//!
+//! An unbaked building model (`.noprops.glb`, `props_baked: false`) carries `prop_<kind>_<nn>`
+//! empties where the baked one has the props in its meshes. The renderer draws each of them as
+//! an instance of the prop kind's own model, so the props share one mesh per kind, get LODs and
+//! culling, and can be told apart: a prop is identified by its building and the name of its empty
+//! (`prop_<kind>_<nn>`: the `nn` counts per kind, so it is the whole name that is unique).
+//!
+//! Everything here is render-only and pure: the placement is a function of the building's pose,
+//! its id and the model's empties, so a chunk rebuilt on a building change draws the same props.
+use crate::rendering::building_models::mix;
+use engine::meshload::PropAttachment;
+use engine::MeshInstance;
+use geom::{LinearColor, Vec2, Vec3, AABB3};
+use simulation::map::BuildingID;
+use slotmapd::Key;
+use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
+
+const MANIFEST: &str = include_str!("../../../assets/models/props/manifest.tsv");
+
+/// Optional props further from the camera than this are not drawn, in meters.
+pub const OPTIONAL_PROP_DISTANCE_M: f32 = 300.0;
+
+/// Distances at which a prop batch drops to its next LOD, in meters. The props are two meters
+/// across at most: their LODs go well before a building's (`BUILDING_LOD_DISTANCE`).
+pub const PROP_LOD_DISTANCES_M: [f32; 2] = [100.0, 220.0];
+
+/// How many optional props of a thinnable kind a building keeps, in percent.
+const KEPT_PERCENT: u64 = 85;
+
+/// The height the tree models are modelled at: a tree of `height` scales by `height / 6`.
+const TREE_MODEL_HEIGHT_M: f32 = 6.0;
+
+/// The length a fence segment is modelled at: a fence of `length` scales by `length / 2`.
+const FENCE_MODEL_LENGTH_M: f32 = 2.0;
+
+/// Props only cast shadows in the nearest cascade: they are small, and the farther cascades
+/// would pay a draw per prop kind per chunk for a shadow a pixel wide.
+pub const PROP_SHADOW_CASCADES: u8 = 0b1;
+
+/// The prop kinds of `assets/models/props/manifest.tsv`: several keys (`tree`, `tree_round`) can
+/// share one model, which is then one kind.
+#[derive(Debug, Default)]
+pub struct PropKinds {
+    /// Under `assets/models`, one per model.
+    files: Vec<String>,
+    by_key: BTreeMap<String, usize>,
+}
+
+impl PropKinds {
+    pub fn get() -> &'static Self {
+        static KINDS: OnceLock<PropKinds> = OnceLock::new();
+        KINDS.get_or_init(|| {
+            Self::parse(MANIFEST).unwrap_or_else(|error| {
+                log::error!("prop manifest: {error}");
+                Self::default()
+            })
+        })
+    }
+
+    /// Tab separated `key file sha256` lines; `#` starts a comment.
+    pub fn parse(manifest: &str) -> Result<Self, String> {
+        let mut kinds = Self::default();
+        for (number, line) in manifest.lines().enumerate() {
+            if line.trim().is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let at = |what: &str| format!("line {}: {what}", number + 1);
+            let fields: Vec<_> = line.split('\t').collect();
+            let [key, file, sha] = fields[..] else {
+                return Err(at("expected 3 fields"));
+            };
+            if sha.len() != 64 || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(at("sha256 is not 64 hex digits"));
+            }
+            let kind = match kinds.files.iter().position(|known| known == file) {
+                Some(kind) => kind,
+                None => {
+                    kinds.files.push(file.to_owned());
+                    kinds.files.len() - 1
+                }
+            };
+            if kinds.by_key.insert(key.to_owned(), kind).is_some() {
+                return Err(at("duplicate key"));
+            }
+        }
+        Ok(kinds)
+    }
+
+    /// The model files, by kind.
+    pub fn files(&self) -> &[String] {
+        &self.files
+    }
+
+    pub fn kind(&self, key: &str) -> Option<usize> {
+        self.by_key.get(key).copied()
+    }
+}
+
+/// Kinds that are runs or landmarks of a building: dropping one would leave a hole in a fence or
+/// take a slide off a playground, so they are never thinned.
+fn always_kept(kind: &str) -> bool {
+    matches!(
+        kind,
+        "fence_segment"
+            | "hedge_segment"
+            | "log_pile"
+            | "plank_stack"
+            | "fountain"
+            | "basketball_hoop"
+            | "climbing_frame"
+            | "slide"
+            | "swing_set"
+            | "sandbox"
+    )
+}
+
+/// An empty of a building model, resolved to a prop model and a scale.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PropPoint {
+    /// The empty's name, `prop_<kind>_<nn>`: with the building, the prop's identity.
+    pub name: Arc<str>,
+    /// The `nn` of the name; it counts per kind.
+    pub index: u32,
+    /// The prop model, as `PropKinds::files` index.
+    pub kind: usize,
+    pub optional: bool,
+    /// May be left out by `kept`: optional, and not part of a run or a landmark.
+    pub thinnable: bool,
+    /// In the building model's frame.
+    pub pos: Vec3,
+    pub yaw: f32,
+    /// Uniform, relative to the prop model as authored.
+    pub scale: f32,
+}
+
+/// Resolves an empty against the prop models, with the scale its extras ask for: trees by
+/// height, fence segments by length. `None` when no model exists for its kind (`prop`, when
+/// given, is tried first: it names the tree species).
+///
+/// The scale is uniform, as instancing is: a fence of another height than its model keeps the
+/// model's height and a log pile keeps its length.
+pub fn resolve(kinds: &PropKinds, empty: &PropAttachment) -> Option<PropPoint> {
+    let kind = empty
+        .prop
+        .as_deref()
+        .and_then(|key| kinds.kind(key))
+        .or_else(|| kinds.kind(&empty.kind))?;
+    let scale = match empty.kind.as_str() {
+        "small_tree" | "tree" => empty.height.map(|height| height / TREE_MODEL_HEIGHT_M),
+        "fence_segment" => empty.length.map(|length| length / FENCE_MODEL_LENGTH_M),
+        _ => None,
+    };
+    let scale = scale
+        .filter(|scale| scale.is_finite() && *scale > 0.0)
+        .unwrap_or(1.0);
+    Some(PropPoint {
+        name: empty.name.as_str().into(),
+        index: empty.index,
+        kind,
+        optional: empty.optional,
+        thinnable: empty.optional && !always_kept(&empty.kind),
+        pos: empty.pos,
+        yaw: empty.yaw,
+        scale,
+    })
+}
+
+/// FNV-1a: a hash of a name that is the same in every build, unlike `DefaultHasher`'s.
+fn name_hash(name: &str) -> u64 {
+    name.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// Whether `building` keeps its optional prop `name`: a fixed hash of the two, so the same
+/// building draws the same props in every session and after every chunk rebuild.
+pub fn kept(building: BuildingID, name: &str) -> bool {
+    let key = building.data().as_ffi();
+    mix(key ^ mix(name_hash(name))) % 100 < KEPT_PERCENT
+}
+
+/// A prop placed in the world.
+#[derive(Clone)]
+pub struct PlacedProp {
+    pub kind: usize,
+    pub building: BuildingID,
+    pub name: Arc<str>,
+    pub optional: bool,
+    pub instance: MeshInstance,
+}
+
+/// What a chunk made of its buildings' empties.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PropCounts {
+    /// Empties of the placed buildings' models.
+    pub empties: usize,
+    pub placed: usize,
+    /// Left out by `kept`.
+    pub thinned: usize,
+}
+
+impl std::ops::AddAssign for PropCounts {
+    fn add_assign(&mut self, other: Self) {
+        self.empties += other.empties;
+        self.placed += other.placed;
+        self.thinned += other.thinned;
+    }
+}
+
+/// Places the props of a building model on the building instance drawn at `pos` with `dir` (the
+/// model's +X, its length the uniform scale), the way the instanced mesh shader places the model.
+/// `tint` is the building's. Thinned props are counted and not returned.
+pub fn place(
+    points: &[PropPoint],
+    building: BuildingID,
+    pos: Vec3,
+    dir: Vec3,
+    tint: LinearColor,
+) -> (Vec<PlacedProp>, PropCounts) {
+    let mut counts = PropCounts {
+        empties: points.len(),
+        ..Default::default()
+    };
+    let scale = dir.mag();
+    let Some(along) = dir.xy().try_normalize() else {
+        return (Vec::new(), counts);
+    };
+    let across = Vec2::new(-along.y, along.x);
+    let mut placed = Vec::with_capacity(points.len());
+    for point in points {
+        if point.thinnable && !kept(building, &point.name) {
+            counts.thinned += 1;
+            continue;
+        }
+        let offset = (along * point.pos.x + across * point.pos.y) * scale;
+        let (sin, cos) = point.yaw.sin_cos();
+        let facing = Vec2::new(cos * along.x - sin * along.y, sin * along.x + cos * along.y);
+        placed.push(PlacedProp {
+            kind: point.kind,
+            building,
+            name: point.name.clone(),
+            optional: point.optional,
+            instance: MeshInstance {
+                pos: pos + offset.z(point.pos.z * scale),
+                dir: (facing * (scale * point.scale)).z0(),
+                tint,
+            },
+        });
+    }
+    counts.placed = placed.len();
+    (placed, counts)
+}
+
+/// A prop instance a chunk drew, for hovering and removing it: the world box of its model.
+#[derive(Debug, Clone)]
+pub struct PropPick {
+    pub building: BuildingID,
+    pub name: Arc<str>,
+    pub kind: usize,
+    pub aabb: AABB3,
+}
+
+/// The world box of a prop instance whose model fills `local` (the prop model's own bounds).
+pub fn world_aabb(instance: &MeshInstance, local: &AABB3) -> AABB3 {
+    let scale = instance.dir.mag();
+    let along = instance.dir.xy() / scale;
+    let across = Vec2::new(-along.y, along.x);
+    let corner = |x: f32, y: f32, z: f32| {
+        let offset = (along * x + across * y) * scale;
+        instance.pos + offset.z(z * scale)
+    };
+    let mut aabb: Option<AABB3> = None;
+    for x in [local.ll.x, local.ur.x] {
+        for y in [local.ll.y, local.ur.y] {
+            for z in [local.ll.z, local.ur.z] {
+                let point = corner(x, y, z);
+                aabb = Some(aabb.map_or(AABB3::new(point, point), |aabb| aabb.union_vec(point)));
+            }
+        }
+    }
+    aabb.unwrap()
+}
+
+/// The props one chunk draws, and what a hover needs to find them.
+#[derive(Debug, Default, Clone)]
+pub struct ChunkProps {
+    pub picks: Vec<PropPick>,
+    pub counts: PropCounts,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use geom::vec3;
+    use slotmapd::KeyData;
+
+    const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn building(n: u64) -> BuildingID {
+        BuildingID::from(KeyData::from_ffi(n << 32 | 1))
+    }
+
+    fn empty(kind: &str, index: u32) -> PropAttachment {
+        PropAttachment {
+            name: format!("prop_{kind}_{index:02}"),
+            index,
+            kind: kind.to_owned(),
+            optional: true,
+            prop: None,
+            height: None,
+            length: None,
+            pos: Vec3::ZERO,
+            yaw: 0.0,
+        }
+    }
+
+    fn kinds() -> PropKinds {
+        let rows = [
+            ("bench", "props/bench/bench.glb"),
+            ("bollard", "props/bollard/bollard.glb"),
+            ("fence_segment", "props/fence_segment/fence_segment.glb"),
+            ("small_tree", "props/small_tree/small_tree.glb"),
+            ("tree", "props/tree_round/tree_round.glb"),
+            ("tree_pine", "props/tree_pine/tree_pine.glb"),
+            ("tree_round", "props/tree_round/tree_round.glb"),
+        ];
+        let text: String = rows
+            .iter()
+            .map(|(key, file)| format!("{key}\t{file}\t{SHA}\n"))
+            .collect();
+        PropKinds::parse(&text).unwrap()
+    }
+
+    /// A prop that is always drawn (not optional).
+    fn point(kind: &str, index: u32, pos: Vec3, yaw: f32) -> PropPoint {
+        PropPoint {
+            optional: false,
+            thinnable: false,
+            ..optional_point(kind, index, pos, yaw)
+        }
+    }
+
+    fn optional_point(kind: &str, index: u32, pos: Vec3, yaw: f32) -> PropPoint {
+        resolve(
+            &kinds(),
+            &PropAttachment {
+                pos,
+                yaw,
+                ..empty(kind, index)
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn every_unbaked_model_resolves_all_its_props_to_unique_names() {
+        use crate::rendering::building_models::BuildingModels;
+        use engine::meshload::{attachments, load_mesh_geometry, props_baked};
+
+        let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
+        let kinds = PropKinds::get();
+        let (mut unbaked, mut props) = (0, 0);
+        for model in BuildingModels::get().models() {
+            if !model.file.ends_with(".noprops.glb") {
+                continue;
+            }
+            let (document, _) = load_mesh_geometry(&assets, std::path::Path::new(&model.file))
+                .unwrap_or_else(|error| panic!("{}: {error:?}", model.file));
+            assert!(!props_baked(&document), "{}", model.file);
+            let empties = attachments(&document).props;
+            // The `nn` counts per kind, so only the whole name tells two props apart.
+            let mut names: Vec<_> = empties.iter().map(|empty| empty.name.as_str()).collect();
+            names.sort_unstable();
+            names.dedup();
+            assert_eq!(
+                names.len(),
+                empties.len(),
+                "{}: prop names repeat",
+                model.file
+            );
+            for empty in &empties {
+                assert!(
+                    resolve(kinds, empty).is_some(),
+                    "{}: no prop model for {}",
+                    model.file,
+                    empty.name
+                );
+            }
+            unbaked += 1;
+            props += empties.len();
+        }
+        assert!(
+            unbaked > 400 && props > 1000,
+            "{unbaked} unbaked models, {props} props"
+        );
+    }
+
+    #[test]
+    fn keys_sharing_a_model_are_one_kind() {
+        let kinds = kinds();
+        assert_eq!(kinds.kind("tree"), kinds.kind("tree_round"));
+        assert_ne!(kinds.kind("tree_pine"), kinds.kind("tree_round"));
+        assert_eq!(kinds.files().len(), 6);
+        assert_eq!(kinds.kind("hedge_segment"), None);
+    }
+
+    #[test]
+    fn a_malformed_prop_manifest_names_the_line() {
+        for (text, error) in [
+            ("a\tb", "line 1: expected 3 fields"),
+            ("\na\tb\tabc", "line 2: sha256 is not 64 hex digits"),
+            ("a\tb\tSHA\na\tc\tSHA", "line 2: duplicate key"),
+        ] {
+            let text = text.replace("SHA", SHA);
+            assert_eq!(PropKinds::parse(&text).unwrap_err(), error);
+        }
+    }
+
+    #[test]
+    fn the_repository_manifest_lists_every_prop_model() {
+        let kinds = PropKinds::parse(MANIFEST).unwrap();
+        let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/models");
+        for file in kinds.files() {
+            assert!(assets.join(file).is_file(), "{file}");
+        }
+        for key in [
+            "bench",
+            "bollard",
+            "fence_segment",
+            "small_tree",
+            "tree",
+            "tree_pine",
+        ] {
+            assert!(kinds.kind(key).is_some(), "{key}");
+        }
+    }
+
+    #[test]
+    fn trees_scale_by_height_and_pick_their_species() {
+        let kinds = kinds();
+        let pine = PropAttachment {
+            prop: Some("tree_pine".to_owned()),
+            height: Some(9.0),
+            ..empty("small_tree", 1)
+        };
+        let resolved = resolve(&kinds, &pine).unwrap();
+        assert_eq!(Some(resolved.kind), kinds.kind("tree_pine"));
+        assert!((resolved.scale - 1.5).abs() < 1e-6);
+        // An unknown species falls back to the kind's own model.
+        let unknown = PropAttachment {
+            prop: Some("tree_palm".to_owned()),
+            height: Some(3.0),
+            ..empty("small_tree", 2)
+        };
+        let resolved = resolve(&kinds, &unknown).unwrap();
+        assert_eq!(Some(resolved.kind), kinds.kind("small_tree"));
+        assert!((resolved.scale - 0.5).abs() < 1e-6);
+        // No height, or a nonsensical one: as authored.
+        for height in [None, Some(0.0), Some(f32::NAN), Some(-4.0)] {
+            let tree = PropAttachment {
+                height,
+                ..empty("small_tree", 3)
+            };
+            assert_eq!(resolve(&kinds, &tree).unwrap().scale, 1.0, "{height:?}");
+        }
+    }
+
+    #[test]
+    fn fence_segments_scale_by_length_and_other_props_keep_their_size() {
+        let kinds = kinds();
+        let fence = PropAttachment {
+            length: Some(2.5),
+            height: Some(1.8),
+            ..empty("fence_segment", 4)
+        };
+        assert!((resolve(&kinds, &fence).unwrap().scale - 1.25).abs() < 1e-6);
+        let bench = PropAttachment {
+            length: Some(9.0),
+            height: Some(9.0),
+            ..empty("bench", 5)
+        };
+        assert_eq!(resolve(&kinds, &bench).unwrap().scale, 1.0);
+        assert!(resolve(&kinds, &empty("gnome", 6)).is_none());
+    }
+
+    #[test]
+    fn props_stand_where_the_model_puts_them() {
+        // The building drawn as authored, at (100, 50), 2 m up.
+        let pos = vec3(100.0, 50.0, 2.0);
+        let bench = point("bench", 1, vec3(3.0, -4.0, 0.0), 0.0);
+        let (placed, counts) = place(&[bench], building(1), pos, Vec3::X, LinearColor::WHITE);
+        assert_eq!(counts.placed, 1);
+        assert_eq!(&*placed[0].name, "prop_bench_01");
+        let instance = placed[0].instance;
+        assert!(
+            (instance.pos - vec3(103.0, 46.0, 2.0)).mag() < 1e-5,
+            "{:?}",
+            instance.pos
+        );
+        assert!((instance.dir - Vec3::X).mag() < 1e-5);
+    }
+
+    #[test]
+    fn props_follow_a_rotated_scaled_lot() {
+        // The model turned a quarter turn (its +X along world +Y, so its street side -Y faces
+        // +X) and shrunk to 0.9, standing at (10, 20).
+        let pos = vec3(10.0, 20.0, 3.0);
+        let dir = vec3(0.0, 0.9, 0.0);
+        // 5 m along the frontage and 8 m out the front (-Y) in the model's frame; the prop
+        // itself turned another quarter, and as high as it is wide.
+        let tree = PropPoint {
+            scale: 2.0,
+            ..point(
+                "small_tree",
+                7,
+                vec3(5.0, -8.0, 1.0),
+                std::f32::consts::FRAC_PI_2,
+            )
+        };
+        let (placed, _) = place(&[tree], building(2), pos, dir, LinearColor::WHITE);
+        let instance = placed[0].instance;
+        // +X -> world +Y and the model's +Y -> world -X: (5, -8) -> (8, 5), times 0.9.
+        assert!(
+            (instance.pos.x - (10.0 + 8.0 * 0.9)).abs() < 1e-5,
+            "{:?}",
+            instance.pos
+        );
+        assert!(
+            (instance.pos.y - (20.0 + 5.0 * 0.9)).abs() < 1e-5,
+            "{:?}",
+            instance.pos
+        );
+        assert!(
+            (instance.pos.z - (3.0 + 0.9)).abs() < 1e-5,
+            "{:?}",
+            instance.pos
+        );
+        // The prop's own quarter turn adds to the lot's: +X of the prop is world -X; its
+        // length is the lot's scale times its own.
+        assert!(
+            (instance.dir - vec3(-1.8, 0.0, 0.0)).mag() < 1e-5,
+            "{:?}",
+            instance.dir
+        );
+    }
+
+    #[test]
+    fn a_degenerate_building_direction_places_nothing() {
+        let bench = point("bench", 1, Vec3::ZERO, 0.0);
+        let (placed, counts) = place(
+            &[bench],
+            building(1),
+            Vec3::ZERO,
+            Vec3::ZERO,
+            LinearColor::WHITE,
+        );
+        assert!(placed.is_empty());
+        assert_eq!((counts.empties, counts.placed), (1, 0));
+    }
+
+    #[test]
+    fn the_tint_is_the_buildings() {
+        let tint = LinearColor::new(0.34, 0.34, 0.34, 1.0);
+        let bench = point("bench", 1, Vec3::ZERO, 0.0);
+        let (placed, _) = place(&[bench], building(1), Vec3::ZERO, Vec3::X, tint);
+        assert_eq!(
+            <[f32; 4]>::from(placed[0].instance.tint),
+            <[f32; 4]>::from(tint)
+        );
+    }
+
+    const PINNED: [bool; 12] = [
+        true, true, false, true, true, true, true, true, true, true, false, false,
+    ];
+
+    #[test]
+    fn optional_props_are_kept_by_a_fixed_hash_of_building_and_name() {
+        let name = |index: u32| format!("prop_bench_{index:02}");
+        // The same pair answers the same, and the answer does not depend on the other props.
+        for n in 0..50 {
+            for index in 1..8 {
+                assert_eq!(
+                    kept(building(n), &name(index)),
+                    kept(building(n), &name(index))
+                );
+            }
+        }
+        // Pinned values: a change of the hash or the rate re-rolls every save's yards.
+        let pinned: Vec<bool> = (1..=12)
+            .map(|index| kept(building(3), &name(index)))
+            .collect();
+        assert_eq!(pinned, PINNED, "{pinned:?}");
+        // The kind is part of the name: bench 1 and bollard 1 of a building are told apart.
+        let kinds: std::collections::BTreeSet<_> = (0..100)
+            .map(|n| {
+                (
+                    kept(building(n), "prop_bench_01"),
+                    kept(building(n), "prop_bollard_01"),
+                )
+            })
+            .collect();
+        assert_eq!(kinds.len(), 4);
+        // Over many pairs the rate is the configured one, and it differs between buildings.
+        let total = 20_000u64;
+        let kept_count = (0..total)
+            .filter(|&n| kept(building(n / 8), &name((n % 8) as u32 + 1)))
+            .count() as u64;
+        let percent = kept_count * 100 / total;
+        assert!(
+            (KEPT_PERCENT - 2..=KEPT_PERCENT + 2).contains(&percent),
+            "{percent}"
+        );
+        let patterns: std::collections::BTreeSet<Vec<bool>> = (0..200)
+            .map(|n| {
+                (1..=8)
+                    .map(|index| kept(building(n), &name(index)))
+                    .collect()
+            })
+            .collect();
+        assert!(patterns.len() > 20, "{}", patterns.len());
+    }
+
+    #[test]
+    fn runs_landmarks_and_required_props_are_never_thinned() {
+        let kinds = kinds();
+        let fence = resolve(&kinds, &empty("fence_segment", 1)).unwrap();
+        assert!(fence.optional && !fence.thinnable);
+        let required = resolve(
+            &kinds,
+            &PropAttachment {
+                optional: false,
+                ..empty("bench", 2)
+            },
+        )
+        .unwrap();
+        assert!(!required.thinnable);
+        assert!(resolve(&kinds, &empty("bench", 3)).unwrap().thinnable);
+        // A whole fence survives, whichever building it is on.
+        let run: Vec<_> = (1..=40)
+            .map(|index| point("fence_segment", index, vec3(index as f32, 0.0, 0.0), 0.0))
+            .collect();
+        for n in 0..30 {
+            let (placed, counts) =
+                place(&run, building(n), Vec3::ZERO, Vec3::X, LinearColor::WHITE);
+            assert_eq!((placed.len(), counts.thinned), (40, 0));
+        }
+    }
+
+    #[test]
+    fn the_counts_account_for_every_empty() {
+        let points: Vec<_> = (1..=200)
+            .map(|index| optional_point("bollard", index, vec3(index as f32, 0.0, 0.0), 0.0))
+            .collect();
+        let (placed, counts) = place(
+            &points,
+            building(5),
+            Vec3::ZERO,
+            Vec3::X,
+            LinearColor::WHITE,
+        );
+        assert_eq!(counts.empties, 200);
+        assert_eq!(counts.placed, placed.len());
+        assert_eq!(counts.placed + counts.thinned, 200);
+        assert!(counts.thinned > 0 && counts.placed > counts.thinned);
+        // Each placed prop is a pair (building, name) of the empties, once.
+        let mut names: Vec<_> = placed
+            .iter()
+            .map(|p| (p.building, p.name.clone()))
+            .collect();
+        names.dedup();
+        assert_eq!(names.len(), placed.len());
+        let mut total = PropCounts::default();
+        total += counts;
+        total += counts;
+        assert_eq!(total.empties, 400);
+    }
+
+    #[test]
+    fn a_pick_box_wraps_the_rotated_scaled_model() {
+        // A 2 x 1 x 3 m prop box, standing at (10, 10), turned a quarter and doubled.
+        let local = AABB3::new(vec3(-1.0, -0.5, 0.0), vec3(1.0, 0.5, 3.0));
+        let instance = MeshInstance {
+            pos: vec3(10.0, 10.0, 1.0),
+            dir: vec3(0.0, 2.0, 0.0),
+            tint: LinearColor::WHITE,
+        };
+        let aabb = world_aabb(&instance, &local);
+        // Its length now runs along Y (4 m) and its width along -X (2 m).
+        assert!(
+            (aabb.ll - vec3(9.0, 8.0, 1.0)).mag() < 1e-5,
+            "{:?}",
+            aabb.ll
+        );
+        assert!(
+            (aabb.ur - vec3(11.0, 12.0, 7.0)).mag() < 1e-5,
+            "{:?}",
+            aabb.ur
+        );
+    }
+}
