@@ -305,8 +305,13 @@ struct DirectedSample {
 #[derive(Default)]
 pub(crate) struct FlowCompare {
     comparison: FlowComparison<FlowSnapshot>,
+    /// Key of the road the before readout was pinned on.
+    pinned: Option<u64>,
     /// A receipt arrived at this stamp; the edit counts from the next captured boundary.
     edited_at: Option<ViewStamp>,
+    /// A receipt arrived while no road window was open to stamp it; the first
+    /// boundary captured afterwards is already past the edit and starts the after window.
+    unstamped: bool,
     edited: bool,
 }
 
@@ -323,6 +328,9 @@ impl FlowCompare {
             *self = Self::default();
             return;
         };
+        if std::mem::take(&mut self.unstamped) {
+            self.comparison.mark_edit(ticket);
+        }
         if let Some(at) = self.edited_at {
             let now = ticket.source;
             if now.edit_seq > at.edit_seq || now.elapsed_tick > at.elapsed_tick {
@@ -338,18 +346,24 @@ impl FlowCompare {
             return false;
         };
         self.comparison.pin(page);
+        self.pinned = ticket.target.map(|(key, _)| key);
         self.edited_at = None;
+        self.unstamped = false;
         self.edited = false;
         true
     }
 
-    /// The edit's receipt arrived. It counts once a newer boundary is captured,
-    /// so a window the edit only partly covers is never an after.
-    pub(crate) fn note_edit(&mut self, ticket: Option<ViewTicket>) {
-        if self.before().is_some() {
-            self.edited = true;
-            self.edited_at = ticket.map(|ticket| ticket.source);
+    /// The receipt of an applied edit of `road` arrived; `ticket` is the open
+    /// road window's, when there is one. It counts once a newer boundary is
+    /// captured, so a window the edit only partly covers is never an after. A
+    /// receipt for any other road than the pinned one is not this readout's edit.
+    pub(crate) fn note_edit(&mut self, road: RoadID, ticket: Option<ViewTicket>) {
+        if self.before().is_none() || self.pinned != Some(road.data().as_ffi()) {
+            return;
         }
+        self.edited = true;
+        self.edited_at = ticket.map(|ticket| ticket.source);
+        self.unstamped = ticket.is_none();
     }
 
     pub(crate) fn edited(&self) -> bool {
@@ -470,7 +484,7 @@ impl TrafficRepairUi {
             {
                 if applied.status == RoadEditStatus::Applied {
                     self.flow
-                        .note_edit(crate::gui::inspect::inspect_road::current_ticket(road));
+                        .note_edit(road, crate::gui::inspect::inspect_road::current_ticket(road));
                 }
             }
             self.receipt = Some(receipt.clone());
@@ -758,6 +772,15 @@ pub(crate) fn reject_local_batch(uiw: &UiWorld, commands: &WorldCommands) {
     if worker_batch_queued(uiw, commands) {
         uiw.write::<TrafficRepairUi>()
             .reject("The edit exceeds the simulation's batch limit.");
+    }
+}
+
+/// The worker would not take a staged batch (stopped, or the world was
+/// replaced): the repair is not coming back with a receipt.
+pub(crate) fn reject_unsent_batch(uiw: &UiWorld, commands: &WorldCommands) {
+    if worker_batch_queued(uiw, commands) {
+        uiw.write::<TrafficRepairUi>()
+            .reject("The simulation did not take the edit. Preview it again to retry.");
     }
 }
 
@@ -1846,51 +1869,71 @@ mod tests {
         assert!(replacement.map().get(road).is_some_and(|road| road.lanes_iter().count() > 0));
     }
 
-    #[test]
-    fn p12_g1_before_readout_survives_rollover_and_compares_only_a_post_edit_window() {
-        use crate::gui::inspect::inspect_road::{capture, current_flow, current_ticket};
-        use crate::gui::overlays::cache::reference_frame_meter;
-        use geom::{vec2, Transform};
-        use scenarios::{builders::grid_city, ScenarioCtx};
-        use simulation::transportation::{spawn_driving_vehicle, VehicleKind};
-        use simulation::SimulationOptions;
+    /// A one-road city with a car on it, the road window open on it, and a way
+    /// to run whole game minutes with the road reads captured every tick group.
+    struct FlowFixture {
+        ctx: scenarios::ScenarioCtx,
+        uiw: UiWorld,
+        road: RoadID,
+    }
 
-        let mut ctx = ScenarioCtx::new(SimulationOptions {
-            terrain_size: 4,
-            save_replay: false,
-            ..SimulationOptions::LEGACY
-        });
-        let road = grid_city(&mut ctx, vec2(700.0, 700.0), 2, 1, 160.0).roads[0];
-        let pos = {
-            let map = ctx.sim.map();
-            let lane = map
-                .get(road)
-                .unwrap()
-                .lanes_iter()
-                .find(|&(_, kind)| kind == LaneKind::Driving)
-                .unwrap()
-                .0;
-            map.get(lane).unwrap().points.point_along(55.0)
-        };
-        spawn_driving_vehicle(&mut ctx.sim, VehicleKind::Car, Transform::new(pos)).unwrap();
-        let uiw = local_ui(1);
-        uiw.write::<InspectedRoad>().0 = Some(road);
-        ctx.sim.set_info_observation(true);
-        let minutes = |ctx: &mut ScenarioCtx, count: u64| {
+    impl FlowFixture {
+        fn new() -> Self {
+            use geom::{vec2, Transform};
+            use scenarios::{builders::grid_city, ScenarioCtx};
+            use simulation::transportation::{spawn_driving_vehicle, VehicleKind};
+            use simulation::SimulationOptions;
+
+            let mut ctx = ScenarioCtx::new(SimulationOptions {
+                terrain_size: 4,
+                save_replay: false,
+                ..SimulationOptions::LEGACY
+            });
+            let road = grid_city(&mut ctx, vec2(700.0, 700.0), 2, 1, 160.0).roads[0];
+            let pos = {
+                let map = ctx.sim.map();
+                let lane = map
+                    .get(road)
+                    .unwrap()
+                    .lanes_iter()
+                    .find(|&(_, kind)| kind == LaneKind::Driving)
+                    .unwrap()
+                    .0;
+                map.get(lane).unwrap().points.point_along(55.0)
+            };
+            spawn_driving_vehicle(&mut ctx.sim, VehicleKind::Car, Transform::new(pos)).unwrap();
+            let uiw = local_ui(1);
+            uiw.write::<InspectedRoad>().0 = Some(road);
+            ctx.sim.set_info_observation(true);
+            Self { ctx, uiw, road }
+        }
+
+        fn minutes(&mut self, count: u64) -> (ViewTicket, crate::gui::inspect::inspect_road::RoadFlow) {
+            use crate::gui::inspect::inspect_road::{capture, current_flow, current_ticket};
+            use crate::gui::overlays::cache::reference_frame_meter;
             for _ in 0..count * 10 {
                 let mut meter = reference_frame_meter();
-                ctx.sim.maintain_info_views(&mut meter);
-                capture(&uiw, &ctx.sim, 1, 1, &mut meter);
-                ctx.run_ticks(10);
+                self.ctx.sim.maintain_info_views(&mut meter);
+                capture(&self.uiw, &self.ctx.sim, 1, 1, &mut meter);
+                self.ctx.run_ticks(10);
             }
             let mut meter = reference_frame_meter();
-            ctx.sim.maintain_info_views(&mut meter);
-            capture(&uiw, &ctx.sim, 1, 1, &mut meter);
-            (current_ticket(road).unwrap(), current_flow(road).unwrap())
-        };
+            self.ctx.sim.maintain_info_views(&mut meter);
+            capture(&self.uiw, &self.ctx.sim, 1, 1, &mut meter);
+            (
+                current_ticket(self.road).unwrap(),
+                current_flow(self.road).unwrap(),
+            )
+        }
+    }
+
+    #[test]
+    fn p12_g1_before_readout_survives_rollover_and_compares_only_a_post_edit_window() {
+        let mut fixture = FlowFixture::new();
+        let road = fixture.road;
 
         let mut compare = FlowCompare::default();
-        let (ticket, flow) = minutes(&mut ctx, 13);
+        let (ticket, flow) = fixture.minutes(13);
         compare.observe(Some(ticket));
         assert!(compare.pin(ticket, &flow), "a complete window pins");
         let pinned = *compare.before().unwrap();
@@ -1898,22 +1941,22 @@ mod tests {
         assert!(pinned.directions.iter().any(|side| side.presence > 0));
 
         // History rolls past the pinned window; the readout stays as it was.
-        let (ticket, flow) = minutes(&mut ctx, 3);
+        let (ticket, flow) = fixture.minutes(3);
         compare.observe(Some(ticket));
         assert_ne!(flow.interval, pinned.interval);
         assert_eq!(compare.before(), Some(&pinned));
         assert_eq!(compare.after(ticket, &flow), None, "no edit yet");
 
         // The receipt lands; the edit counts from the next captured boundary.
-        compare.note_edit(Some(ticket));
-        let (ticket, flow) = minutes(&mut ctx, 1);
+        compare.note_edit(road, Some(ticket));
+        let (ticket, flow) = fixture.minutes(1);
         compare.observe(Some(ticket));
         assert_eq!(
             compare.after(ticket, &flow),
             None,
             "a window that still holds pre-edit minutes is not an after"
         );
-        let (ticket, flow) = minutes(&mut ctx, 11);
+        let (ticket, flow) = fixture.minutes(11);
         compare.observe(Some(ticket));
         let after = compare.after(ticket, &flow).expect("a full post-edit window");
         assert_eq!(after.interval.end_tick - after.interval.start_tick, 1000);
@@ -1924,6 +1967,39 @@ mod tests {
         other.target = Some((ticket.target.unwrap().0 + 1, 0));
         compare.observe(Some(other));
         assert_eq!(compare.before(), None);
+    }
+
+    #[test]
+    fn p12_g1_a_receipt_with_no_road_window_open_still_starts_the_after_window() {
+        let mut fixture = FlowFixture::new();
+        let mut compare = FlowCompare::default();
+        let (ticket, flow) = fixture.minutes(13);
+        compare.observe(Some(ticket));
+        assert!(compare.pin(ticket, &flow));
+        // The window is hidden when the receipt lands, so there is no ticket.
+        compare.note_edit(fixture.road, None);
+        let (ticket, _) = fixture.minutes(1);
+        compare.observe(Some(ticket));
+        let (ticket, flow) = fixture.minutes(11);
+        compare.observe(Some(ticket));
+        assert!(
+            compare.after(ticket, &flow).is_some(),
+            "the readout waited forever for a boundary that was never stamped"
+        );
+    }
+
+    #[test]
+    fn p12_g1_a_receipt_for_another_road_does_not_mark_the_pinned_one_edited() {
+        let mut fixture = FlowFixture::new();
+        let mut compare = FlowCompare::default();
+        let (ticket, flow) = fixture.minutes(13);
+        compare.observe(Some(ticket));
+        assert!(compare.pin(ticket, &flow));
+        let other = RoadID::from(slotmapd::KeyData::from_ffi(fixture.road.data().as_ffi() + 1));
+        compare.note_edit(other, Some(ticket));
+        assert!(!compare.edited(), "road A's receipt marked road B's readout");
+        compare.note_edit(fixture.road, Some(ticket));
+        assert!(compare.edited());
     }
 
     #[test]
@@ -1949,6 +2025,46 @@ mod tests {
         };
         assert!(preview.cost > prototypes::Money::ZERO);
         assert!(preview.projected_topology.is_none());
+    }
+
+    #[test]
+    fn p12_g1_a_batch_the_worker_would_not_take_clears_the_waiting_state() {
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let sim = Simulation::new_game(&simulation::NewGameOptions {
+            preset: simulation::MapPreset::Flat,
+            ..Default::default()
+        })
+        .unwrap();
+        let uiw = local_ui(7);
+        let (road, command) = test_road_upgrade(&sim);
+        let target = EditTarget::Road(road);
+        let WorldCommand::MapUpgradeRoad {
+            expected, change, ..
+        } = command
+        else {
+            unreachable!()
+        };
+        {
+            let mut state = uiw.write::<TrafficRepairUi>();
+            state.select(Some(target));
+            state.request(
+                &sim,
+                target,
+                Ok(RoadEditRequest::Upgrade {
+                    road,
+                    expected,
+                    change,
+                }),
+            );
+            state.confirm(&sim, &uiw);
+            assert!(state.pending.is_some(), "the repair is waiting for a receipt");
+        }
+        let commands = std::mem::take(&mut *uiw.commands());
+        reject_unsent_batch(&uiw, &commands);
+        let state = uiw.read::<TrafficRepairUi>();
+        assert!(state.pending.is_none(), "the waiting state never cleared");
+        assert!(state.error.as_ref().is_some_and(|(edit, _)| *edit == target));
     }
 
     #[test]

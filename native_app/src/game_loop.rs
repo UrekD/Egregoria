@@ -1796,7 +1796,13 @@ impl State {
             Err(SubmitErrorWithRequest(SubmitError::Oversized, _)) => {
                 unreachable!("a sealed frame already passed admission")
             }
-            Err(_) => {}
+            Err(SubmitErrorWithRequest(_, request)) => {
+                // The worker will not answer this batch: clear the waiting repair.
+                if let Request::Batch(commands) | Request::GuardedBatch { commands, .. } = &request
+                {
+                    gui::traffic_repair::reject_unsent_batch(&self.uiw, commands);
+                }
+            }
         }
     }
 

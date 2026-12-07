@@ -151,11 +151,12 @@ pub(crate) fn capture_info_view(
 ) {
     fields::configure(sim);
     let mode = current_overlay(*uiworld.read::<OverlayMode>(), uiworld);
+    let road_window_open = uiworld.read::<crate::gui::InspectedRoad>().0.is_some();
     if !matches!(mode, OverlayMode::Traffic | OverlayMode::Freight) && !mode.is_stub() {
         clear_info_view();
         READOUTS.with_borrow_mut(|reads| reads.road_cursor = RoadReadCursor::default());
         // An open road window reads under any view.
-        if uiworld.read::<crate::gui::InspectedRoad>().0.is_some() {
+        if road_window_open {
             sim.set_info_observation(true);
             sim.maintain_info_views(meter);
         }
@@ -181,7 +182,8 @@ pub(crate) fn capture_info_view(
             simulation::AnyEntity::TrainID(id) => Some((owner, id.data().as_ffi(), 1)),
             _ => None,
         });
-    if matches!(mode, OverlayMode::Traffic | OverlayMode::Freight) {
+    // The other stub views (Noise, Population density, Employment) still read an open road window.
+    if matches!(mode, OverlayMode::Traffic | OverlayMode::Freight) || road_window_open {
         sim.set_info_observation(true);
         sim.maintain_info_views(meter);
     }
@@ -390,13 +392,8 @@ pub(crate) fn draw_frame(sim: &Simulation, uiworld: &UiWorld, meter: &mut WorkMe
                 if let Some(bounds) = view::bounds(&camera(), &map) {
                     fields::draw_markers(sim, &map, mode, bounds, &mut draw, meter);
                     if mode == OverlayMode::Coverage(ServiceKind::Fire) {
-                        cache.fire_summary = if sim.regional_mode_enabled(
-                            simulation::info_views::fields::RegionalMode::Fire,
-                        ) {
-                            fields::draw_fire(sim, uiworld, bounds, &mut draw, meter)
-                        } else {
-                            draw_fire_response(sim, uiworld, &map, bounds, &mut draw)
-                        };
+                        cache.fire_summary =
+                            draw_fire_view(sim, uiworld, &map, bounds, &mut draw, meter);
                     }
                 }
                 if let OverlayMode::Coverage(kind) = mode {
@@ -427,7 +424,7 @@ pub(crate) fn draw_frame(sim: &Simulation, uiworld: &UiWorld, meter: &mut WorkMe
                     if kind == ServiceKind::Fire {
                         if let Some(visible) = view::bounds(&camera(), &map) {
                             cache.fire_summary =
-                                draw_fire_response(sim, uiworld, &map, visible, &mut draw);
+                                draw_fire_view(sim, uiworld, &map, visible, &mut draw, meter);
                         }
                     }
                 }
@@ -659,6 +656,23 @@ fn utility_marker(
 
 /// The live Fire view: incident and station markers in view, the selected
 /// truck's route, and the live counts. Only E's 24 h history is unavailable.
+/// The Fire gate alone selects the metered history view; the Coverage gate only
+/// decides whether the ground field is drawn under it.
+fn draw_fire_view(
+    sim: &Simulation,
+    uiworld: &UiWorld,
+    map: &Map,
+    bounds: AABB,
+    draw: &mut ImmediateDraw,
+    meter: &mut WorkMeter,
+) -> String {
+    if sim.regional_mode_enabled(simulation::info_views::fields::RegionalMode::Fire) {
+        fields::draw_fire(sim, uiworld, bounds, draw, meter)
+    } else {
+        draw_fire_response(sim, uiworld, map, bounds, draw)
+    }
+}
+
 fn draw_fire_response(
     sim: &Simulation,
     uiworld: &UiWorld,
@@ -1102,6 +1116,64 @@ mod tests {
             }
         }
         assert!(grew, "the replacement never replaced the old marks");
+    }
+
+    #[test]
+    fn p12_g1_a_road_window_reads_under_the_stub_views() {
+        use scenarios::{builders::grid_city, ScenarioCtx};
+        use simulation::SimulationOptions;
+
+        let mut ctx = ScenarioCtx::new(SimulationOptions {
+            terrain_size: 4,
+            save_replay: false,
+            ..SimulationOptions::LEGACY
+        });
+        let road = grid_city(&mut ctx, vec2(700.0, 700.0), 2, 1, 160.0).roads[0];
+        crate::init::init();
+        for mode in [
+            OverlayMode::Noise,
+            OverlayMode::PopulationDensity,
+            OverlayMode::Employment,
+            OverlayMode::Off,
+        ] {
+            reset_world_cache();
+            ctx.sim.set_info_observation(false);
+            let ui = UiWorld::with_defaults();
+            *ui.write::<OverlayMode>() = mode;
+            ui.write::<crate::gui::InspectedRoad>().0 = Some(road);
+            capture_info_view(&ui, &ctx.sim, 1, 1, &mut cache::reference_frame_meter());
+            assert!(
+                ctx.sim.info_observation_enabled(),
+                "{mode:?}: the open road window reads nothing without observation"
+            );
+        }
+    }
+
+    #[test]
+    fn p12_g1_the_fire_gate_alone_draws_the_history_readout() {
+        use cache::fixtures::view_ui;
+        use scenarios::ScenarioCtx;
+        use simulation::info_views::fields::RegionalMode;
+        use simulation::SimulationOptions;
+
+        let ctx = ScenarioCtx::new(SimulationOptions {
+            terrain_size: 4,
+            ..SimulationOptions::LEGACY
+        });
+        crate::init::init();
+        // Only the Fire gate: the Coverage gate, and with it the fields view, is off.
+        ctx.sim.set_regional_modes(&[RegionalMode::Fire]);
+        ctx.sim.set_info_observation(true);
+        let ui = view_ui(vec2(700.0, 700.0), 250.0, OverlayMode::Coverage(ServiceKind::Fire));
+        reset_world_cache();
+        for _ in 0..8 {
+            draw_frame(&ctx.sim, &ui, &mut cache::reference_frame_meter());
+        }
+        let summary = CACHE.with_borrow(|cache| cache.fire_summary.clone());
+        assert!(
+            summary.contains("24-hour history") || summary.contains("24 game hours"),
+            "the 24-hour history line is missing: {summary:?}"
+        );
     }
 
     #[test]

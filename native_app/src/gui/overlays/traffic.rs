@@ -33,6 +33,10 @@ pub(super) const AVAILABLE: bool = true;
 /// Real time between passes over the visible lanes. A pass reads published
 /// rows and point queries only, so its cost follows the visible lanes.
 const PASS_INTERVAL: Duration = Duration::from_millis(500);
+/// A view of at most this many roads is laid out as the camera moves, frame by
+/// frame. A larger one waits for [`LAYOUT_INTERVAL`] between layouts.
+const CHEAP_LAYOUT_ROADS: usize = 256;
+const LAYOUT_INTERVAL: Duration = Duration::from_millis(250);
 /// Completed game minutes pooled with the current partial minute.
 const HISTORY_MINUTES: u64 = 2;
 const ROAD_LIFT: f32 = 0.55;
@@ -40,6 +44,8 @@ const QUEUE_LIFT: f32 = 0.75;
 const NO_DATA: [f32; 4] = [0.35, 0.38, 0.42, 1.0];
 const IDLE: [f32; 4] = [0.52, 0.68, 0.80, 1.0];
 const QUEUE: [f32; 4] = [0.55, 0.0, 0.12, 1.0];
+/// Covered time below which a lane is not given a volume.
+const MIN_RATE_TICKS: u64 = TICKS_PER_MINUTE / 2;
 /// Directed entries per game minute at which a lane is drawn at full width.
 const FULL_WIDTH_ENTRIES: f32 = 12.0;
 const THIN: f32 = 2.5;
@@ -64,7 +70,14 @@ pub(crate) enum LaneState {
 }
 
 /// Pool whole minutes by numerator and denominator, never by averaging averages.
-pub(crate) fn pool(rows: &[TrafficMinute], current: Sample<TrafficMinute>) -> LaneState {
+/// A quiet current minute carries no payload, so `elapsed` (ticks since the last
+/// completed minute) stands in for its covered time: the quiet time still counts
+/// toward the rate. Below half a covered minute no rate is stated.
+pub(crate) fn pool(
+    rows: &[TrafficMinute],
+    current: Sample<TrafficMinute>,
+    elapsed: u64,
+) -> LaneState {
     let covered_zero = current == Sample::CoveredZero;
     let current = match current {
         Sample::Covered(row) => Some(row),
@@ -73,6 +86,9 @@ pub(crate) fn pool(rows: &[TrafficMinute], current: Sample<TrafficMinute>) -> La
     let mut totals = TrafficTotals::default();
     let mut covered = 0u64;
     let mut seen = false;
+    if covered_zero {
+        covered += elapsed.min(TICKS_PER_MINUTE);
+    }
     for row in rows.iter().copied().chain(current) {
         let Some(merged) = totals.checked_merge(row.totals) else {
             return LaneState::Unknown;
@@ -96,9 +112,8 @@ pub(crate) fn pool(rows: &[TrafficMinute], current: Sample<TrafficMinute>) -> La
             totals.effective_ratio_millionths as f64 / (totals.motion_samples as f64 * 1_000_000.0);
         mean.clamp(0.0, 1.0) as f32
     });
-    let minutes = covered as f64 / TICKS_PER_MINUTE as f64;
-    let volume = if minutes > 0.0 {
-        (totals.lane_entries as f64 / minutes) as f32
+    let volume = if covered >= MIN_RATE_TICKS {
+        (totals.lane_entries as f64 * TICKS_PER_MINUTE as f64 / covered as f64) as f32
     } else {
         0.0
     };
@@ -142,6 +157,10 @@ struct LaneRow {
     state: LaneState,
     /// Sustained queue extents along the lane, in meters from its start.
     queue: Vec<[f32; 2]>,
+    /// The pass epoch this lane was last read in.
+    epoch: u64,
+    /// Its history proved nothing and the live read of its road is still owed.
+    awaiting_live: bool,
 }
 
 #[derive(Clone)]
@@ -165,6 +184,8 @@ struct Pass {
     live: Option<LivePage>,
     /// Lanes of this group whose history read proved nothing.
     unknown: Vec<usize>,
+    /// The lane `read` is paging, so a change of view can carry it over.
+    reading: Option<DirectedLane>,
     read: LaneRead,
 }
 
@@ -191,8 +212,24 @@ struct TrafficOverlay {
     pass: Option<Pass>,
     dirty: bool,
     queues_changed: bool,
-    last_pass: Option<Instant>,
+    /// When the pass epoch last advanced.
+    epoch_at: Option<Instant>,
+    /// Passes started on the timer. A lane read in this epoch is not read again
+    /// when a change of view only restarts the pass.
+    epoch: u64,
+    /// Every lane has been read in this epoch. The epoch only advances then, so
+    /// a view that keeps changing cannot keep a slow pass from ever finishing.
+    epoch_complete: bool,
+    /// When the view was last laid out.
+    layout_at: Option<Instant>,
+    /// The lane read, and the live road read, the last pass was in the middle of
+    /// when the view changed.
+    carried: Option<(DirectedLane, LaneRead)>,
+    carried_live: Option<LivePage>,
     status: Status,
+    /// Visible-set computations since the overlay was built.
+    #[cfg(test)]
+    layouts: u32,
 }
 
 fn road_turns<'a>(map: &'a Map, road: &'a Road) -> impl Iterator<Item = TurnID> + 'a {
@@ -250,8 +287,19 @@ impl TrafficOverlay {
         }
         let projection = *camera.proj_cache.as_ref();
         let forced = rebuild || roads_changed;
-        if forced || self.projection != projection {
+        // A large view is laid out a few times a second while the camera moves;
+        // the old marks stay until the replacement is whole.
+        let throttled = self.visible.len() > CHEAP_LAYOUT_ROADS
+            && self
+                .layout_at
+                .is_some_and(|at| now.saturating_duration_since(at) < LAYOUT_INTERVAL);
+        if forced || (self.projection != projection && !throttled) {
             self.projection = projection;
+            self.layout_at = Some(now);
+            #[cfg(test)]
+            {
+                self.layouts += 1;
+            }
             let visible = visible_roads(camera, map, self.road_bounds);
             self.rebuild_rows(map, visible, forced);
         }
@@ -299,9 +347,10 @@ impl TrafficOverlay {
                     row.signature.road_points == signature.road_points
                         && row.signature.turns == signature.turns
                 });
-                let (state, queue) = kept.map_or((LaneState::Unknown, Vec::new()), |row| {
-                    (row.state, row.queue)
-                });
+                let (state, queue, epoch, awaiting_live) =
+                    kept.map_or((LaneState::Unknown, Vec::new(), 0, false), |row| {
+                        (row.state, row.queue, row.epoch, row.awaiting_live)
+                    });
                 self.rows.push(LaneRow {
                     lane: directed,
                     points,
@@ -311,6 +360,8 @@ impl TrafficOverlay {
                     },
                     state,
                     queue,
+                    epoch,
+                    awaiting_live,
                 });
             }
             if self.rows.len() > start {
@@ -321,11 +372,15 @@ impl TrafficOverlay {
             }
         }
         self.visible = visible;
-        // What is on screen stays until the replacement is whole.
+        // What is on screen stays until the replacement is whole. The pass
+        // starts over, but skips the lanes already read this epoch.
         self.shown = false;
         self.staging.clear();
         self.built = 0;
-        self.pass = None;
+        if let Some(pass) = self.pass.take() {
+            self.carried = pass.reading.map(|lane| (lane, pass.read));
+            self.carried_live = pass.live;
+        }
         self.dirty = true;
         self.refresh_status();
     }
@@ -424,13 +479,19 @@ impl TrafficOverlay {
         now: Instant,
         meter: &mut WorkMeter,
     ) {
-        let due = self.dirty
-            || self
-                .last_pass
-                .is_none_or(|at| now.saturating_duration_since(at) >= PASS_INTERVAL);
-        if self.pass.is_none() && !self.rows.is_empty() && due {
-            self.pass = Some(Pass::default());
-            self.last_pass = Some(now);
+        let epoch_due = self.epoch_at.is_none_or(|at| {
+            self.epoch_complete && now.saturating_duration_since(at) >= PASS_INTERVAL
+        });
+        if self.pass.is_none() && !self.rows.is_empty() && (self.dirty || epoch_due) {
+            if epoch_due {
+                self.epoch += 1;
+                self.epoch_at = Some(now);
+                self.epoch_complete = false;
+            }
+            self.pass = Some(Pass {
+                live: self.carried_live.take(),
+                ..Pass::default()
+            });
             self.dirty = false;
         }
         let Some(mut pass) = self.pass.take() else {
@@ -444,12 +505,31 @@ impl TrafficOverlay {
             let mut index = *pass.lane.get_or_insert(group.lanes.start);
             let mut stalled = false;
             while index < group.lanes.end {
+                if self.rows[index].epoch == self.epoch {
+                    // Read since the last timer pass: a change of view keeps it.
+                    if self.rows[index].awaiting_live {
+                        pass.unknown.push(index);
+                    }
+                    index += 1;
+                    pass.lane = Some(index);
+                    continue;
+                }
                 let lane = self.rows[index].lane;
+                if pass.reading != Some(lane) {
+                    pass.reading = Some(lane);
+                    pass.read = match self.carried.take() {
+                        Some((carried, read)) if carried == lane => read,
+                        _ => LaneRead::default(),
+                    };
+                }
                 let Poll::Ready((state, queue)) = pass.read.resume(sim, lane, stamp, meter) else {
                     stalled = true;
                     break;
                 };
                 pass.read = LaneRead::default();
+                pass.reading = None;
+                self.rows[index].epoch = self.epoch;
+                self.rows[index].awaiting_live = state == LaneState::Unknown;
                 if state == LaneState::Unknown {
                     pass.unknown.push(index);
                 } else {
@@ -476,6 +556,7 @@ impl TrafficOverlay {
         // The legend counts what is measured so far, not only after a whole pass.
         self.refresh_status();
         if finished {
+            self.epoch_complete = true;
             if std::mem::take(&mut self.queues_changed) {
                 self.paint_queues(draw);
             }
@@ -564,6 +645,9 @@ impl TrafficOverlay {
             let queue = std::mem::take(&mut self.rows[index].queue);
             self.set_lane(draw, index, state, queue);
         }
+        for &index in &pass.unknown {
+            self.rows[index].awaiting_live = false;
+        }
         Poll::Ready(())
     }
 }
@@ -600,6 +684,7 @@ impl LaneRead {
                 return Poll::Pending;
             }
             let end = sim.traffic_completed_through();
+            let elapsed = stamp.elapsed_tick.saturating_sub(end);
             let start = end.saturating_sub(HISTORY_MINUTES * TICKS_PER_MINUTE);
             if end > start {
                 let page = sim.lane_flow(
@@ -622,7 +707,7 @@ impl LaneRead {
                     return Poll::Pending;
                 }
             }
-            self.state = Some(pool(&self.rows, sim.lane_current_sample(lane)));
+            self.state = Some(pool(&self.rows, sim.lane_current_sample(lane), elapsed));
         }
         let state = self.state.unwrap();
         if matches!(
@@ -818,6 +903,15 @@ mod tests {
         (ctx, road, lane, car)
     }
 
+    /// Looking down from high enough to see a whole large grid.
+    fn wide_camera(x: f32) -> OrbitCamera {
+        let mut camera = Camera::new(vec3(x, 1320.0, 0.0), 1600.0, 900.0);
+        camera.pitch = Radians(1.5);
+        camera.dist = 4000.0;
+        camera.update();
+        OrbitCamera::from_camera(camera)
+    }
+
     fn camera(x: f32, y: f32) -> OrbitCamera {
         let mut camera = Camera::new(vec3(x, y, 0.0), 1600.0, 900.0);
         camera.pitch = Radians(1.3);
@@ -860,6 +954,7 @@ mod tests {
     ) -> Instant {
         // Force a pass: `due` otherwise waits for real time.
         overlay.dirty = true;
+        overlay.epoch_at = None;
         for _ in 0..400 {
             // The capture seam serves pending requests before the overlay draws.
             sim.maintain_info_views(&mut reference_frame_meter());
@@ -899,7 +994,7 @@ mod tests {
             ratio,
             volume,
             live,
-        } = pool(&rows, Sample::Missing)
+        } = pool(&rows, Sample::Missing, 0)
         else {
             panic!("two observed minutes must be busy");
         };
@@ -908,7 +1003,7 @@ mod tests {
         assert!(!live);
         // The current partial minute joins by the same rule.
         let LaneState::Busy { ratio, volume, .. } =
-            pool(&rows, Sample::Covered(minute(40, 30_000_000, 12, 100)))
+            pool(&rows, Sample::Covered(minute(40, 30_000_000, 12, 100)), 0)
         else {
             panic!("a current minute keeps the lane busy");
         };
@@ -917,17 +1012,54 @@ mod tests {
     }
 
     #[test]
+    fn p12_g1_a_quiet_current_minute_still_counts_toward_the_rate() {
+        // Twelve entries in two completed minutes, then 99 quiet ticks: about
+        // four a minute over the whole window, not six.
+        let rows = [minute(10, 10_000_000, 6, 100), minute(10, 10_000_000, 6, 100)];
+        let LaneState::Busy { volume, .. } = pool(&rows, Sample::CoveredZero, 99) else {
+            panic!("two busy minutes stay busy");
+        };
+        assert!((volume - 12.0 * 100.0 / 299.0).abs() < 1e-4, "{volume}");
+        // The quiet time never exceeds one minute, and an unproven lane gains none.
+        let LaneState::Busy { volume, .. } = pool(&rows, Sample::CoveredZero, 10_000) else {
+            panic!();
+        };
+        assert_eq!(volume, 4.0);
+        let LaneState::Busy { volume, .. } = pool(&rows, Sample::Missing, 99) else {
+            panic!();
+        };
+        assert_eq!(volume, 6.0);
+    }
+
+    #[test]
+    fn p12_g1_one_covered_tick_does_not_size_a_lane() {
+        // One entry in one covered tick is not a hundred entries a minute.
+        let LaneState::Busy { volume, .. } = pool(&[], Sample::Covered(minute(1, 1_000_000, 1, 1)), 0)
+        else {
+            panic!("an entry is traffic");
+        };
+        assert_eq!(volume, 0.0, "too little covered time to state a rate");
+        // Half a covered minute is enough.
+        let LaneState::Busy { volume, .. } =
+            pool(&[], Sample::Covered(minute(1, 1_000_000, 1, TICKS_PER_MINUTE / 2)), 0)
+        else {
+            panic!("an entry is traffic");
+        };
+        assert_eq!(volume, 2.0);
+    }
+
+    #[test]
     fn p12_g1_pooling_keeps_unknown_idle_and_busy_apart() {
-        assert_eq!(pool(&[], Sample::Missing), LaneState::Unknown);
-        assert_eq!(pool(&[], Sample::InvalidKey), LaneState::Unknown);
-        assert_eq!(pool(&[], Sample::CoveredZero), LaneState::Idle);
+        assert_eq!(pool(&[], Sample::Missing, 0), LaneState::Unknown);
+        assert_eq!(pool(&[], Sample::InvalidKey, 0), LaneState::Unknown);
+        assert_eq!(pool(&[], Sample::CoveredZero, 0), LaneState::Idle);
         let empty = minute(0, 0, 0, 100);
-        assert_eq!(pool(&[empty, empty], Sample::Missing), LaneState::Idle);
+        assert_eq!(pool(&[empty, empty], Sample::Missing, 0), LaneState::Idle);
         // Presence without a speed observation is traffic, but has no speed.
         let mut dwell = minute(0, 0, 1, 100);
         dwell.totals.presence_samples = 5;
         assert_eq!(
-            pool(&[dwell], Sample::Missing),
+            pool(&[dwell], Sample::Missing, 0),
             LaneState::Busy {
                 ratio: None,
                 volume: 1.0,
@@ -1273,6 +1405,182 @@ mod tests {
         assert_eq!(orders(), lanes);
         ctx.sim.write::<Map>().remove_road(road).unwrap();
         assert_eq!(orders(), 0);
+    }
+
+    /// A grid of more roads than a cheap layout covers.
+    fn big_city() -> ScenarioCtx {
+        let mut ctx = ScenarioCtx::new(SimulationOptions {
+            terrain_size: 4,
+            save_replay: false,
+            ..SimulationOptions::LEGACY
+        });
+        grid_city(&mut ctx, vec2(300.0, 300.0), 18, 18, 120.0);
+        ctx
+    }
+
+    #[test]
+    fn p12_g1_panning_a_large_view_lays_out_a_few_times_a_second() {
+        let ctx = big_city();
+        ctx.sim.set_info_observation(true);
+        let map = ctx.sim.map();
+        let mut overlay = TrafficOverlay::default();
+        let mut draw = ImmediateDraw::default();
+        let mut now = Instant::now();
+        let start = now;
+        // Zoomed out over the whole grid, panned a little every 16 ms for a second.
+        for frame in 0..62u32 {
+            let camera = wide_camera(1320.0 + frame as f32).camera;
+            overlay.update(
+                &ctx.sim,
+                &map,
+                &camera,
+                &mut draw,
+                false,
+                now,
+                &mut reference_frame_meter(),
+            );
+            now += Duration::from_millis(16);
+        }
+        assert!(
+            overlay.visible.len() > CHEAP_LAYOUT_ROADS,
+            "the fixture must be a large view: {} roads",
+            overlay.visible.len()
+        );
+        let seconds = now.duration_since(start).as_secs_f32();
+        assert!(
+            overlay.layouts as f32 <= 1.0 + 4.0 * seconds,
+            "{} layouts in {seconds:.2} s of panning",
+            overlay.layouts
+        );
+    }
+
+    #[test]
+    fn p12_g1_roads_late_in_the_order_are_read_while_the_view_keeps_changing() {
+        let ctx = big_city();
+        ctx.sim.set_info_observation(true);
+        let map = ctx.sim.map();
+        let mut roads: Vec<RoadID> = map.roads().keys().collect();
+        roads.sort_unstable();
+        roads.truncate(24);
+        let camera = camera(700.0, 700.0).camera;
+        let mut overlay = TrafficOverlay::default();
+        let mut draw = ImmediateDraw::default();
+        let mut now = Instant::now();
+        // One lane read per frame, and the visible set alternates by one road
+        // every frame, as continuous panning does.
+        let small = || {
+            WorkMeter::new(
+                Work::uniform(4096)
+                    .with(WorkKind::Membership, 2)
+                    .with(WorkKind::Vertex, 4096),
+            )
+        };
+        for frame in 0..400 {
+            let mut visible = roads.clone();
+            if frame % 2 == 0 {
+                visible.pop();
+            }
+            overlay.rebuild_rows(&map, visible, false);
+            ctx.sim.maintain_info_views(&mut reference_frame_meter());
+            overlay.build_orders(&mut draw, &mut small());
+            overlay.advance(&ctx.sim, &mut draw, now, &mut small());
+            now += Duration::from_millis(16);
+        }
+        // The road that comes and goes is allowed to stay unread.
+        let stable: Vec<_> = overlay
+            .groups
+            .iter()
+            .filter(|group| group.road != *roads.last().unwrap())
+            .flat_map(|group| group.lanes.clone())
+            .collect();
+        let unread = stable
+            .iter()
+            .filter(|&&index| overlay.rows[index].state == LaneState::Unknown)
+            .count();
+        assert_eq!(
+            unread,
+            0,
+            "{unread} of {} lanes were never read: each change of view restarted the pass",
+            stable.len()
+        );
+    }
+
+    /// The retired sampler's 10k-city frame check, for the lane overlay. Gates
+    /// scale with what they measure rather than a fixed millisecond figure: a
+    /// frame that only advances reads is bounded by its grant, so its peak is held
+    /// to a multiple of the same run's median frame; a layout is not metered, so
+    /// it is held to a cost per visible road. Observed in release on perf_10k
+    /// (3,595 visible roads, 6,086 lanes): median 2.2 ms, peak 17.8 ms (8x), and
+    /// one layout of 127 ms (35 us per road). The limits keep roughly 1.5-3x that.
+    #[test]
+    #[ignore = "runs the release perf_10k city"]
+    fn p12_g1_traffic_overlay_perf_10k() {
+        let (scenario, options) = scenarios::builtin::PERF_10K;
+        let mut ctx = ScenarioCtx::new(options);
+        (scenario.run)(&mut ctx).unwrap();
+        ctx.sim.set_info_observation(true);
+        let mut camera = camera(12_000.0, 8_000.0).camera;
+        camera.dist = 3_400.0;
+        camera.update();
+        let mut overlay = TrafficOverlay::default();
+        let mut draw = ImmediateDraw::default();
+        let mut now = Instant::now();
+        let (mut steady, mut layouts) = (Vec::new(), Vec::new());
+        for ticks in [0, 300, 300] {
+            ctx.run_ticks(ticks);
+            for _ in 0..128 {
+                ctx.sim.maintain_info_views(&mut reference_frame_meter());
+                let map = ctx.sim.map();
+                let before = overlay.layouts;
+                let start = Instant::now();
+                overlay.update(
+                    &ctx.sim,
+                    &map,
+                    &camera,
+                    &mut draw,
+                    false,
+                    now,
+                    &mut reference_frame_meter(),
+                );
+                let ms = start.elapsed().as_secs_f64() * 1000.0;
+                if overlay.layouts == before {
+                    steady.push(ms);
+                } else {
+                    layouts.push(ms);
+                }
+                now += PASS_INTERVAL;
+            }
+            println!(
+                "tick {}, residents {}, visible roads {}, lanes {}, measured {}",
+                ctx.sim.get_tick(),
+                ctx.sim.world().humans.len(),
+                overlay.visible.len(),
+                overlay.rows.len(),
+                overlay.status.measured,
+            );
+        }
+        assert!(!overlay.rows.is_empty() && overlay.status.measured > 0);
+        steady.sort_unstable_by(f64::total_cmp);
+        let peak = steady.last().copied().unwrap_or_default();
+        println!(
+            "{} read frames, median {:.3} ms, peak {peak:.3} ms; {} layouts, worst {:.3} ms for {} roads",
+            steady.len(),
+            steady.get(steady.len() / 2).copied().unwrap_or_default(),
+            layouts.len(),
+            layouts.iter().copied().fold(0.0, f64::max),
+            overlay.visible.len(),
+        );
+        let median = steady.get(steady.len() / 2).copied().unwrap_or_default();
+        assert!(
+            peak <= 12.0 * median.max(0.1),
+            "a read frame took {peak:.3} ms against a median of {median:.3} ms"
+        );
+        let worst = layouts.iter().copied().fold(0.0, f64::max);
+        assert!(
+            worst <= 0.1 * overlay.visible.len() as f64,
+            "a layout cost {worst:.3} ms for {} visible roads",
+            overlay.visible.len()
+        );
     }
 
     #[test]

@@ -309,8 +309,85 @@ struct Inspection {
     users: UsersView,
     flow: Option<RoadFlow>,
     flow_read: FlowRead,
-    manifest_boundary: Option<BoundaryStamp>,
-    manifests: Vec<(AnyEntity, ManifestPage)>,
+    manifests: ManifestCache,
+}
+
+/// Append newly paged vehicle rows to the listed ones. A restarted query can
+/// page the same vehicle again inside one boundary.
+fn append_users(rows: &mut Vec<RoadUser>, page: Vec<RoadUser>) {
+    for row in page {
+        if rows.len() < MAX_ROWS
+            && matches!(row.owner, AnyEntity::VehicleID(_))
+            && !rows.iter().any(|listed| listed.owner == row.owner)
+        {
+            rows.push(row);
+        }
+    }
+}
+
+/// The cargo of the listed trucks. Each truck keeps its last page across
+/// boundaries; the frame's grant goes to trucks never read, then to partial
+/// pages and pages from an older boundary, least recently tried first.
+#[derive(Default)]
+struct ManifestCache {
+    entries: Vec<ManifestEntry>,
+    attempts: u64,
+}
+
+struct ManifestEntry {
+    owner: AnyEntity,
+    page: ManifestPage,
+    boundary: BoundaryStamp,
+    tried: u64,
+}
+
+impl ManifestCache {
+    /// `read` returns `None` when the frame's grant is spent.
+    fn refresh(
+        &mut self,
+        boundary: BoundaryStamp,
+        trucks: &[AnyEntity],
+        mut read: impl FnMut(AnyEntity) -> Option<ManifestPage>,
+    ) {
+        self.entries.retain(|entry| trucks.contains(&entry.owner));
+        let mut due: Vec<(Option<u64>, AnyEntity)> = trucks
+            .iter()
+            .filter_map(|&owner| {
+                match self.entries.iter().find(|entry| entry.owner == owner) {
+                    None => Some((None, owner)),
+                    Some(entry)
+                        if entry.boundary != boundary
+                            || matches!(entry.page.status, ReadStatus::Partial { .. }) =>
+                    {
+                        Some((Some(entry.tried), owner))
+                    }
+                    Some(_) => None,
+                }
+            })
+            .collect();
+        due.sort_by_key(|&(tried, _)| tried);
+        for (_, owner) in due {
+            let Some(page) = read(owner) else { break };
+            self.attempts += 1;
+            let fresh = ManifestEntry {
+                owner,
+                page,
+                boundary,
+                tried: self.attempts,
+            };
+            match self.entries.iter_mut().find(|entry| entry.owner == owner) {
+                Some(entry) => *entry = fresh,
+                None => self.entries.push(fresh),
+            }
+        }
+    }
+
+    fn page(&self, owner: AnyEntity) -> Option<&ManifestPage> {
+        self.entries
+            .iter()
+            .find(|entry| entry.owner == owner)
+            .map(|entry| &entry.page)
+    }
 }
 
 thread_local! {
@@ -393,11 +470,7 @@ impl Inspection {
             self.users.rows.clear();
         }
         self.users.status = Some(page.status);
-        for row in page.rows {
-            if self.users.rows.len() < MAX_ROWS && matches!(row.owner, AnyEntity::VehicleID(_)) {
-                self.users.rows.push(row);
-            }
-        }
+        append_users(&mut self.users.rows, page.rows);
         let counts = self
             .cursor
             .counts()
@@ -423,11 +496,7 @@ impl Inspection {
             }
         }
 
-        // What the trucks carry: the listed rows only, once per boundary.
-        if self.manifest_boundary != Some(stamp.boundary()) {
-            self.manifest_boundary = Some(stamp.boundary());
-            self.manifests.clear();
-        }
+        // What the trucks carry: the listed rows only.
         let trucks: Vec<AnyEntity> = self
             .users
             .rows
@@ -435,16 +504,12 @@ impl Inspection {
             .filter(|row| row.kind == RoadUserKind::Truck)
             .map(|row| row.owner)
             .collect();
-        for owner in trucks {
-            if self.manifests.iter().any(|(read, _)| *read == owner) {
-                continue;
-            }
+        self.manifests.refresh(stamp.boundary(), &trucks, |owner| {
             let page = sim.manifest_at(owner, None, meter);
-            if matches!(page.status, ReadStatus::Partial { .. }) && page.items.is_empty() {
-                break; // out of grant: the next frame resumes here
-            }
-            self.manifests.push((owner, page));
-        }
+            // Out of grant: the next frame resumes here.
+            (!matches!(page.status, ReadStatus::Partial { .. }) || !page.items.is_empty())
+                .then_some(page)
+        });
     }
 }
 
@@ -548,9 +613,8 @@ impl Inspection {
                 );
                 let cargo = self
                     .manifests
-                    .iter()
-                    .find(|(owner, _)| *owner == row.owner)
-                    .map_or_else(Vec::new, |(_, page)| manifest_lines(map, page));
+                    .page(row.owner)
+                    .map_or_else(Vec::new, |page| manifest_lines(map, page));
                 VehicleRow {
                     entity: row.owner,
                     label: kind.to_owned(),
@@ -995,6 +1059,101 @@ mod tests {
 
     fn view() -> UsersView {
         INSPECTION.with_borrow(|inspection| inspection.users.clone())
+    }
+
+    fn vehicle(n: u64) -> AnyEntity {
+        AnyEntity::VehicleID(VehicleID::from(slotmapd::KeyData::from_ffi((1 << 32) | n)))
+    }
+
+    fn user(owner: AnyEntity, kind: RoadUserKind) -> RoadUser {
+        RoadUser {
+            owner,
+            kind,
+            lane: LaneID::default(),
+            direction: TraverseDirection::Forward,
+            position: geom::Vec3::ZERO,
+            speed: None,
+        }
+    }
+
+    fn manifest(status: ReadStatus, items: usize) -> ManifestPage {
+        ManifestPage {
+            stamp: ViewStamp::default(),
+            status,
+            state: ManifestState::Loaded,
+            driver: None,
+            destination: None,
+            items: vec![
+                simulation::info_views::freight::ManifestItem {
+                    item: None,
+                    units: 1,
+                    fragment: None,
+                };
+                items
+            ],
+            breakdown: Completeness::Complete,
+            next: None,
+            work: Default::default(),
+        }
+    }
+
+    fn boundary(tick: u64) -> BoundaryStamp {
+        BoundaryStamp {
+            source_epoch: 1,
+            elapsed_tick: tick,
+            edit_seq: 0,
+        }
+    }
+
+    #[test]
+    fn p12_g1_a_restarted_road_query_never_lists_a_vehicle_twice() {
+        // `road_users` restarts its query when the pose index revises inside one
+        // boundary, so the same vehicle can arrive on two pages.
+        let mut rows = Vec::new();
+        append_users(
+            &mut rows,
+            vec![user(vehicle(1), RoadUserKind::Car), user(vehicle(2), RoadUserKind::Car)],
+        );
+        append_users(
+            &mut rows,
+            vec![user(vehicle(2), RoadUserKind::Car), user(vehicle(3), RoadUserKind::Truck)],
+        );
+        let owners: Vec<_> = rows.iter().map(|row| row.owner).collect();
+        assert_eq!(owners, [vehicle(1), vehicle(2), vehicle(3)]);
+    }
+
+    #[test]
+    fn p12_g1_cargo_reaches_every_listed_truck_when_the_grant_covers_one_per_frame() {
+        let trucks = [vehicle(1), vehicle(2), vehicle(3)];
+        let done = ReadStatus::Ready;
+        let mut cache = ManifestCache::default();
+        // A running game moves to a new boundary every frame, and the grant
+        // reads a single truck: later trucks must not starve behind the first.
+        for tick in 1..=3 {
+            let mut reads = 0;
+            cache.refresh(boundary(tick), &trucks, |_| {
+                reads += 1;
+                (reads == 1).then(|| manifest(done, 1))
+            });
+        }
+        for truck in trucks {
+            assert!(cache.page(truck).is_some(), "{truck:?} never showed its cargo");
+        }
+    }
+
+    #[test]
+    fn p12_g1_a_partial_cargo_page_is_retried_not_cached_for_the_boundary() {
+        let truck = [vehicle(1)];
+        let partial = ReadStatus::Partial {
+            reason: PartialReason::WorkLimit,
+            scope: Resolution::Items,
+        };
+        let mut cache = ManifestCache::default();
+        cache.refresh(boundary(1), &truck, |_| Some(manifest(partial, 2)));
+        assert!(cache.page(truck[0]).is_some_and(|page| page.status == partial));
+        // Paused: the boundary does not move, yet the next frame completes it.
+        cache.refresh(boundary(1), &truck, |_| Some(manifest(ReadStatus::Ready, 5)));
+        assert_eq!(cache.page(truck[0]).unwrap().items.len(), 5);
     }
 
     #[test]

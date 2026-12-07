@@ -18,7 +18,7 @@ Changes since v0.14.2.
 - Houses keep their saved exterior and entrance when they upgrade; the walls and roof scale between residence levels instead of being regenerated.
 - Roof generation is bounded in time and memory. A malformed wavefront returns no roof instead of stalling or unwinding, and the fallback house is a closed, correctly wound shell.
 - House placement can generate different exteriors for some lots. To play an older replay, use the version that recorded it.
-- Performance: about 1% fewer instructions per agent and tick than v0.14.1 on the Lesce fixture (833 against 841 for each of its 2,903 agents). Fleet staffing reuses its work buffers, parking searches reuse curb geometry, and the transport index and walking route search do less work.
+- Performance: about 1% fewer instructions per agent and tick than v0.14.1 on the Lesce fixture (833 against 841 for each of its 2,903 agents). Parking searches reuse curb geometry, and the transport index and walking route search do less work.
 
 ### Fixed
 - Passenger saves stay loadable, headings stay finite and transit is not planned from nowhere.
