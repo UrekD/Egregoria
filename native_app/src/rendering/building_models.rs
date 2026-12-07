@@ -8,8 +8,9 @@ use geom::{LinearColor, Vec2, Vec3, OBB};
 use prototypes::{try_prototype, GrowableCompanyID, GrowableZoneKind};
 use simulation::map::{Building, BuildingKind, Density, ZoneKind};
 use slotmapd::Key;
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, OnceLock};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 const MANIFEST: &str = include_str!("../../../assets/models/buildings/manifest.tsv");
 
@@ -38,7 +39,7 @@ pub struct BuildingModels {
     models: Vec<BuildingModel>,
     cells: BTreeMap<(ZoneKind, u8), Vec<usize>>,
     /// Models whose file did not load: their lots keep the simulation's massing.
-    failed: Mutex<BTreeSet<usize>>,
+    failed: Vec<AtomicBool>,
 }
 
 fn zone_kind(name: &str) -> Option<ZoneKind> {
@@ -112,6 +113,7 @@ impl BuildingModels {
                 .entry((zone, dens.ordinal()))
                 .or_default()
                 .push(index.models.len());
+            index.failed.push(AtomicBool::new(false));
             index.models.push(BuildingModel {
                 file: format!("buildings/{name}.glb"),
                 width: size(width)?,
@@ -132,11 +134,15 @@ impl BuildingModels {
 
     /// Records that a model's file did not load. True the first time, so the caller logs once.
     pub fn mark_failed(&self, index: usize) -> bool {
-        self.failed.lock().unwrap().insert(index)
+        self.failed
+            .get(index)
+            .is_some_and(|failed| !failed.swap(true, Ordering::Relaxed))
     }
 
     pub fn is_failed(&self, index: usize) -> bool {
-        self.failed.lock().unwrap().contains(&index)
+        self.failed
+            .get(index)
+            .is_some_and(|failed| failed.load(Ordering::Relaxed))
     }
 
     /// The model for a `width` (frontage) by `depth` footprint of this zone. A model fits when

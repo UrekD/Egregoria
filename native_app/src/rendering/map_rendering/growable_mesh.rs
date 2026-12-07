@@ -1,4 +1,4 @@
-use crate::gui::selectable::{face_fan, PreparedShell};
+use crate::gui::selectable::{face_fan, PreparedShell, GROUND_COLOR};
 use engine::{MeshBuilder, MeshVertex};
 use geom::{LinearColor, Vec3};
 use prototypes::{GROWABLE_FLOOR_HEIGHT_M, MIXED_USE_SHOP_FLOOR_HEIGHT_M};
@@ -32,11 +32,6 @@ pub(super) fn append(
         });
     });
 }
-
-/// The concrete the simulation lays around a shell: its walkway and retaining skirts. A model
-/// replaces the walls and roof but stands on this ground. The colour is the one
-/// `GrowableFormFit` meshes them in (`growable_shell.rs`, `let concrete`).
-const GROUND_COLOR: [f32; 4] = [0.37, 0.37, 0.37, 1.0];
 
 /// Append only the shell's ground: no walls, roof, panels or details.
 pub(super) fn append_ground(builder: &mut MeshBuilder<false>, shell: &PreparedShell<'_>) {

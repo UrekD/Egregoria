@@ -191,7 +191,7 @@ pub(crate) struct VehiclePicker {
     grid: Grid<AnyEntity, Vec2>,
     radius: f32,
     building_meshes: FastMap<BuildingKind, PickMesh>,
-    /// The zoned-lot models by index in `BuildingModels`, parsed when first picked: the
+    /// The zoned-lot models by index in `BuildingModels`, parsed with the other pick meshes: the
     /// geometry is the one the renderer draws, `None` when its file does not load.
     model_meshes: Vec<OnceLock<Option<PickMesh>>>,
     model_assets: PathBuf,
@@ -339,10 +339,11 @@ impl VehiclePicker {
                 .insert(BuildingKind::ExternalTrading, mesh);
         }
         self.model_assets = assets.to_path_buf();
+        // Parsed here, with the rest, so the first hover over a variant does not read its file.
         self.model_meshes = BuildingModels::get()
             .models()
             .iter()
-            .map(|_| OnceLock::new())
+            .map(|model| OnceLock::from(PickMesh::load(assets, Path::new(&model.file))))
             .collect();
         self.prefab_radius = self
             .building_meshes
@@ -715,7 +716,17 @@ fn building_depth(
     model: Option<(Transform, &PickMesh)>,
 ) -> Option<f32> {
     if let Some((transform, mesh)) = model {
-        return mesh.depth(instance_ray(ray, transform)?, range);
+        let on_model =
+            instance_ray(ray, transform).and_then(|local| mesh.depth(local, range.clone()));
+        // The model stands inside the ground the shell keeps drawn: its walkway and skirts
+        // are clickable too.
+        let on_ground = building
+            .development()
+            .and_then(|_| PreparedShell::new(building)?.ground_depth(ray, range));
+        return match (on_model, on_ground) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
     }
     if building.development().is_some() {
         return PreparedShell::new(building)?.ray_depth(ray, range);
@@ -805,6 +816,11 @@ fn clip_pick_ray(ray: Ray3, bounds: AABB, limit: f32) -> Option<(f32, f32)> {
     (start <= end).then_some((start, end))
 }
 
+/// The concrete the simulation lays around a shell: its walkway and retaining skirts. A model
+/// replaces the walls and roof but stands on this ground. The colour is the one
+/// `GrowableFormFit` meshes them in (`growable_shell.rs`, `let concrete`).
+pub(crate) const GROUND_COLOR: [f32; 4] = [0.37, 0.37, 0.37, 1.0];
+
 const MAX_SHELL_VERTICES: usize = 1_536;
 const MAX_SHELL_INDICES: usize = 2_304;
 
@@ -878,6 +894,16 @@ impl<'a> PreparedShell<'a> {
 
     fn ray_depth(&self, ray: Ray3, depth: RangeInclusive<f32>) -> Option<f32> {
         self.ray_hit(ray, depth).map(|(hit, _)| hit)
+    }
+
+    /// The nearest hit on the shell's ground alone, which a model leaves drawn.
+    fn ground_depth(&self, ray: Ray3, depth: RangeInclusive<f32>) -> Option<f32> {
+        self.faces()
+            .filter(|(_, _, color)| <[f32; 4]>::from(*color) == GROUND_COLOR)
+            .flat_map(|(face, _, _)| face_fan(face.len()).map(move |tri| tri.map(|i| face[i])))
+            .filter_map(|[a, b, c]| triangle_hit(ray, a, b, c, true))
+            .filter(|hit| depth.contains(hit))
+            .min_by(f32::total_cmp)
     }
 
     fn ray_hit(&self, ray: Ray3, depth: RangeInclusive<f32>) -> Option<(f32, Vec3)> {
@@ -1347,6 +1373,53 @@ pub(crate) mod tests {
             .map(|_| OnceLock::new())
             .collect();
         assert!(picker.drawn_model(&building).is_none());
+    }
+
+    #[test]
+    fn the_walkway_a_model_stands_in_is_picked_with_its_building() {
+        use crate::rendering::building_models::tests::profiled;
+
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let mut picker = VehiclePicker::default();
+        picker.load_pick_meshes(test_assets());
+        let mut building = profiled(
+            ZoneKind::Residential,
+            Density::Low,
+            GrowableSiteState::Active,
+        );
+        // The model stands on x 12..30; the shell keeps a walkway on the street side of it, and
+        // its own massing (not drawn: the model replaces it) well off to the other side.
+        let quad = |x: [f32; 2], z: f32| {
+            vec![
+                vec3(x[0], 41.0, z),
+                vec3(x[1], 41.0, z),
+                vec3(x[1], 59.0, z),
+                vec3(x[0], 59.0, z),
+            ]
+        };
+        building
+            .mesh
+            .faces
+            .push((quad([6.0, 12.0], 3.0), GROUND_COLOR.into()));
+        building
+            .mesh
+            .faces
+            .push((quad([40.0, 50.0], 9.0), LinearColor::WHITE));
+        let hit = |at: Vec2| {
+            building_depth(
+                &building,
+                Ray3::new(at.z(60.0), -Vec3::Z),
+                0.0..=100.0,
+                picker.drawn_model(&building),
+            )
+        };
+        assert!(picker.model_meshes.iter().all(|mesh| mesh.get().is_some()));
+        assert!(hit(vec2(21.0, 50.0)).is_some(), "the model itself");
+        let walkway = hit(vec2(9.0, 50.0)).expect("the walkway is picked with the building");
+        assert!((60.0 - walkway - 3.0).abs() < 1e-3, "{walkway}");
+        assert!(hit(vec2(45.0, 50.0)).is_none(), "the hidden massing is not");
+        assert!(hit(vec2(60.0, 50.0)).is_none());
     }
 
     #[test]
