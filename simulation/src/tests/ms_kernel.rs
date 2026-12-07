@@ -539,7 +539,7 @@ fn w_commute_seconds_unchanged() {
 
 #[test]
 fn ms_mode_costs_round_trip_hash_equal() {
-    let mut ctx = TestCtx::new();
+    let ctx = TestCtx::new();
     let ids = humans(3);
     {
         let mut c = ctx.g.write::<ModeCosts>();
