@@ -183,7 +183,7 @@ struct MapBuilders {
     buildsprites: FastMap<BuildingKind, SpriteBatchBuilder<false>>,
     buildmeshes: FastMap<BuildingKind, InstancedMeshBuilder<false>>,
     /// The zoned lots' generated models: this chunk's instances by model, and the builders
-    /// made when a model is first drawn.
+    /// made for every model that loaded when the handler was built.
     model_instances: FastMap<usize, Vec<MeshInstance>>,
     model_builders: FastMap<usize, InstancedMeshBuilder<false>>,
     houses_mesh: MeshBuilder<false>,
@@ -1403,6 +1403,28 @@ mod service_badge_tests {
     }
 }
 
+/// Loads every building model once, at load, so a zoned lot coming into view never reads a file
+/// on the render thread. A file that does not load (a clone without git-lfs) is logged once and
+/// recorded in the index: its lots keep the simulation's massing.
+fn prewarm_models(gfx: &mut GfxContext) -> FastMap<usize, InstancedMeshBuilder<false>> {
+    let models = BuildingModels::get();
+    let mut builders = FastMap::default();
+    for (index, model) in models.models().iter().enumerate() {
+        match gfx.mesh(Path::new(&model.file)) {
+            Ok(mesh) => {
+                let lod = LodSelect::Batch(vec![BUILDING_LOD_DISTANCE, BUILDING_LOD2_DISTANCE]);
+                builders.insert(index, InstancedMeshBuilder::new_ref(&mesh).with_lod(lod));
+            }
+            Err(error) => {
+                if models.mark_failed(index) {
+                    log::error!("Failed to load building model {}: {error:?}", model.file);
+                }
+            }
+        }
+    }
+    builders
+}
+
 impl MapMeshHandler {
     pub fn new(gfx: &mut GfxContext, changes: &MapSubscribers) -> Self {
         let arrow_builder = SpriteBatchBuilder::from_path(gfx, "assets/sprites/arrow_one_way.png");
@@ -1542,7 +1564,7 @@ impl MapMeshHandler {
             houses_mesh: MeshBuilder::new(houses_mat),
             buildmeshes,
             model_instances: FastMap::default(),
-            model_builders: FastMap::default(),
+            model_builders: prewarm_models(gfx),
             zonemeshes,
             mesh_lots: MeshBuilder::new(gfx.tess_material),
         };
@@ -1964,26 +1986,14 @@ impl MapBuilders {
         }
     }
 
-    /// The meshes of this chunk's zoned-lot models. A model's mesh is loaded when it is first
-    /// drawn; one that does not load is logged once and its lots stay empty.
+    /// The meshes of this chunk's zoned-lot models. Every model that loads was loaded with the
+    /// handler (`prewarm_models`), so nothing is read from disk while drawing; a lot whose model
+    /// did not load never gets an instance (`placement`) and keeps the simulation's massing.
     fn build_models(&mut self, gfx: &mut GfxContext) -> Vec<InstancedMesh> {
-        let models = BuildingModels::get();
         let mut built = Vec::with_capacity(self.model_instances.len());
-        for (&index, instances) in &mut self.model_instances {
-            let builder = match self.model_builders.entry(index) {
-                Entry::Occupied(builder) => builder.into_mut(),
-                Entry::Vacant(slot) => {
-                    let file = &models.model(index).file;
-                    let mesh = match gfx.mesh(Path::new(file)) {
-                        Ok(mesh) => mesh,
-                        Err(error) => {
-                            log::error!("Failed to load building model {file}: {error:?}");
-                            continue;
-                        }
-                    };
-                    let lod = LodSelect::Batch(vec![BUILDING_LOD_DISTANCE, BUILDING_LOD2_DISTANCE]);
-                    slot.insert(InstancedMeshBuilder::new_ref(&mesh).with_lod(lod))
-                }
+        for (index, instances) in &mut self.model_instances {
+            let Some(builder) = self.model_builders.get_mut(index) else {
+                continue;
             };
             std::mem::swap(&mut builder.instances, instances);
             built.extend(builder.build(gfx));

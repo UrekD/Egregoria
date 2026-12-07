@@ -282,6 +282,62 @@ mod tests {
         }
     }
 
+    /// `append_ground` finds the walkway and skirts by the colour the simulation meshes them in,
+    /// so a shell the simulation really builds has to have faces of it. If the simulation's
+    /// constant changes, this fails instead of the walkways silently vanishing under the models.
+    #[test]
+    fn a_simulation_built_shell_has_ground_faces_for_the_models_to_stand_on() {
+        use simulation::economy::progression::ProgressionMode;
+        use simulation::map::{LanePatternBuilder, LotLayout, MapProject};
+        use simulation::world_command::WorldCommand;
+        use simulation::{MapPreset, NewGameOptions, Simulation};
+
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let mut sim = Simulation::new_game_with_replay(&NewGameOptions {
+            preset: MapPreset::Flat,
+            terrain_chunks: NewGameOptions::MIN_TERRAIN_CHUNKS,
+            lot_layout: LotLayout::Uniform,
+            progression: ProgressionMode::FreeBuild,
+            ..NewGameOptions::default()
+        })
+        .unwrap();
+        sim.apply_commands([&WorldCommand::MapMakeConnection {
+            from: MapProject::ground(vec3(100.0, 260.0, 0.0)),
+            to: MapProject::ground(vec3(680.0, 260.0, 0.0)),
+            inter: None,
+            pat: LanePatternBuilder::new().build(),
+        }]);
+        let lots: Vec<_> = sim.map().lots().keys().collect();
+        let mut checked = 0;
+        for (kind, density) in [
+            (ZoneKind::Residential, Density::Low),
+            (ZoneKind::Residential, Density::Medium),
+            (ZoneKind::Commercial, Density::Low),
+        ] {
+            let zone = ZoneCell { kind, density };
+            let Some(placed) = lots
+                .iter()
+                .find_map(|&lot| sim.place_zoned_growable(lot, zone).ok())
+            else {
+                continue;
+            };
+            let map = sim.map();
+            let building = map.buildings().get(placed.building).unwrap();
+            let shell = PreparedShell::new(building).expect("a built shell is drawable");
+            let grounds = shell
+                .faces()
+                .filter(|(_, _, color)| <[f32; 4]>::from(*color) == GROUND_COLOR)
+                .count();
+            assert!(grounds >= 1, "{kind:?} {density:?}: no ground faces");
+            let mut mesh = MeshBuilder::<false>::new_without_mat();
+            append_ground(&mut mesh, &shell);
+            assert!(!mesh.mk_tess().vertices.is_empty());
+            checked += 1;
+        }
+        assert!(checked >= 1, "no zoned building could be placed");
+    }
+
     #[test]
     fn zones2_native_render_hook_consumes_rejected_profiled_houses() {
         let footprint = OBB::from(&AABB::new_ll_ur(Vec2::ZERO, Vec2::splat(12.0)));

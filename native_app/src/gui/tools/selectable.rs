@@ -1,6 +1,7 @@
 use crate::gui::follow::FollowEntity;
 use crate::gui::{InspectedBuilding, InspectedEntity, InspectedRoad, Tool};
 use crate::inputmap::{InputAction, InputMap, SurfaceHits};
+use crate::rendering::building_models::{placement, BuildingModels};
 use crate::rendering::immediate::ImmediateDraw;
 use crate::rendering::service_mesh::{instance_dir, render_asset};
 use crate::rendering::vehicle_mesh::{fire_trucks, scaled_bounds, vehicle_model, VEHICLE_ACTORS};
@@ -25,8 +26,8 @@ use simulation::{AnyEntity, Simulation, VehicleEnt, VehicleID, WagonEnt, WagonID
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::ops::RangeInclusive;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 pub fn select_radius(id: AnyEntity) -> f32 {
     match id {
@@ -190,6 +191,10 @@ pub(crate) struct VehiclePicker {
     grid: Grid<AnyEntity, Vec2>,
     radius: f32,
     building_meshes: FastMap<BuildingKind, PickMesh>,
+    /// The zoned-lot models by index in `BuildingModels`, parsed when first picked: the
+    /// geometry is the one the renderer draws, `None` when its file does not load.
+    model_meshes: Vec<OnceLock<Option<PickMesh>>>,
+    model_assets: PathBuf,
     prefab_radius: f32,
     road_bounds: FastMap<ActorKind, AABB3>,
     fire_trucks: BTreeSet<VehicleID>,
@@ -206,6 +211,8 @@ impl Default for VehiclePicker {
             grid: Grid::new(64),
             radius: 0.0,
             building_meshes: FastMap::default(),
+            model_meshes: Vec::new(),
+            model_assets: PathBuf::new(),
             prefab_radius: 0.0,
             road_bounds: FastMap::default(),
             fire_trucks: BTreeSet::new(),
@@ -331,6 +338,12 @@ impl VehiclePicker {
             self.building_meshes
                 .insert(BuildingKind::ExternalTrading, mesh);
         }
+        self.model_assets = assets.to_path_buf();
+        self.model_meshes = BuildingModels::get()
+            .models()
+            .iter()
+            .map(|_| OnceLock::new())
+            .collect();
         self.prefab_radius = self
             .building_meshes
             .values()
@@ -510,16 +523,40 @@ impl VehiclePicker {
             .into_iter()
             .filter_map(|id| {
                 let building = buildings.get(id)?;
-                let model = self
-                    .building_meshes
-                    .get(&building.kind)
-                    .filter(|_| building.development().is_none());
+                let model = self.drawn_model(building);
                 if model.is_none() && !building.obb.intersects(&segment) {
                     return None;
                 }
                 building_depth(building, ray, start..=end, model).map(|depth| (depth, id))
             })
             .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+    }
+}
+
+impl VehiclePicker {
+    /// The model a building is drawn with and the pose it is drawn at, so a click lands on what
+    /// the player sees: a service's own model, or the generated model standing in for a zoned
+    /// lot. `None` for a building drawn from its own massing, or whose model did not load.
+    fn drawn_model(&self, building: &Building) -> Option<(Transform, &PickMesh)> {
+        if building.development().is_none() {
+            if let Some(mesh) = self.building_meshes.get(&building.kind) {
+                let center = building.obb.center().z(building.height);
+                return Some((
+                    Transform::new_dir(center, instance_dir(&building.obb)?),
+                    mesh,
+                ));
+            }
+        }
+        let placed = placement(BuildingModels::get(), building)?;
+        let mesh = self
+            .model_meshes
+            .get(placed.model)?
+            .get_or_init(|| {
+                let file = &BuildingModels::get().model(placed.model).file;
+                PickMesh::load(&self.model_assets, Path::new(file))
+            })
+            .as_ref()?;
+        Some((Transform::new_dir(placed.pos, placed.dir), mesh))
     }
 }
 
@@ -675,15 +712,13 @@ fn building_depth(
     building: &Building,
     ray: Ray3,
     range: RangeInclusive<f32>,
-    model: Option<&PickMesh>,
+    model: Option<(Transform, &PickMesh)>,
 ) -> Option<f32> {
+    if let Some((transform, mesh)) = model {
+        return mesh.depth(instance_ray(ray, transform)?, range);
+    }
     if building.development().is_some() {
         return PreparedShell::new(building)?.ray_depth(ray, range);
-    }
-    let center = building.obb.center().z(building.height);
-    let transform = Transform::new_dir(center, instance_dir(&building.obb)?);
-    if let Some(model) = model {
-        return model.depth(instance_ray(ray, transform)?, range);
     }
     let growable = legacy_growable(building.kind);
     let has_shell = building
@@ -720,6 +755,8 @@ fn building_depth(
         vec3(-width * 0.5, -length * 0.5, 0.0),
         vec3(width * 0.5, length * 0.5, height),
     );
+    let center = building.obb.center().z(building.height);
+    let transform = Transform::new_dir(center, instance_dir(&building.obb)?);
     instance_depth(ray, transform, bounds).filter(|depth| range.contains(depth))
 }
 
@@ -1272,6 +1309,44 @@ pub(crate) mod tests {
             let ray = Ray3::new(vec3(center.x, center.y, 40.0), -Vec3::Z);
             assert!(mesh.depth(ray, 0.0..=40.0).is_some(), "{name}");
         }
+    }
+
+    #[test]
+    fn a_zoned_lot_is_picked_on_the_model_it_is_drawn_with() {
+        use crate::rendering::building_models::tests::profiled;
+
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let mut picker = VehiclePicker::default();
+        picker.load_pick_meshes(test_assets());
+        let building = profiled(
+            ZoneKind::Residential,
+            Density::Low,
+            GrowableSiteState::Active,
+        );
+        let placed = placement(BuildingModels::get(), &building).unwrap();
+        // The model is the whole house, 6 to 10 m of it standing on the 3 m grade at 0.9: a
+        // click on its upper floors hits, one beside the ground does not.
+        let down = |at: Vec2| Ray3::new(at.z(60.0), -Vec3::Z);
+        let hit = |at: Vec2| {
+            building_depth(
+                &building,
+                down(at),
+                0.0..=100.0,
+                picker.drawn_model(&building),
+            )
+        };
+        let depth = hit(placed.pos.xy()).expect("the model is pickable");
+        assert!(60.0 - depth > 3.0 + 3.0, "hit at z {}", 60.0 - depth);
+        assert!(hit(placed.pos.xy() + vec2(60.0, 0.0)).is_none());
+        // A model whose file cannot be read is not drawn, so it is not picked either.
+        picker.model_assets = PathBuf::from("/nonexistent");
+        picker.model_meshes = BuildingModels::get()
+            .models()
+            .iter()
+            .map(|_| OnceLock::new())
+            .collect();
+        assert!(picker.drawn_model(&building).is_none());
     }
 
     #[test]

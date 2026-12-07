@@ -8,8 +8,8 @@ use geom::{LinearColor, Vec2, Vec3, OBB};
 use prototypes::{try_prototype, GrowableCompanyID, GrowableZoneKind};
 use simulation::map::{Building, BuildingKind, Density, ZoneKind};
 use slotmapd::Key;
-use std::collections::BTreeMap;
-use std::sync::OnceLock;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Mutex, OnceLock};
 
 const MANIFEST: &str = include_str!("../../../assets/models/buildings/manifest.tsv");
 
@@ -37,6 +37,8 @@ pub struct BuildingModel {
 pub struct BuildingModels {
     models: Vec<BuildingModel>,
     cells: BTreeMap<(ZoneKind, u8), Vec<usize>>,
+    /// Models whose file did not load: their lots keep the simulation's massing.
+    failed: Mutex<BTreeSet<usize>>,
 }
 
 fn zone_kind(name: &str) -> Option<ZoneKind> {
@@ -79,7 +81,9 @@ impl BuildingModels {
         })
     }
 
-    /// Tab separated `name zone density width depth height` lines; `#` starts a comment.
+    /// Tab separated `name zone density width depth height sha256` lines; `#` starts a comment.
+    /// The checksum belongs to `scripts/sync_building_models.py`, which keeps the files in sync
+    /// with the Blender output; it is only checked for being present.
     pub fn parse(manifest: &str) -> Result<Self, String> {
         let mut index = Self::default();
         for (number, line) in manifest.lines().enumerate() {
@@ -88,9 +92,12 @@ impl BuildingModels {
             }
             let at = |what: &str| format!("line {}: {what}", number + 1);
             let fields: Vec<_> = line.split('\t').collect();
-            let [name, zone, dens, width, depth, height] = fields[..] else {
-                return Err(at("expected 6 fields"));
+            let [name, zone, dens, width, depth, height, sha] = fields[..] else {
+                return Err(at("expected 7 fields"));
             };
+            if sha.len() != 64 || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(at("sha256 is not 64 hex digits"));
+            }
             let zone = zone_kind(zone).ok_or_else(|| at("unknown zone"))?;
             let dens = density(dens).ok_or_else(|| at("unknown density"))?;
             let size = |value: &str| {
@@ -121,6 +128,15 @@ impl BuildingModels {
 
     pub fn models(&self) -> &[BuildingModel] {
         &self.models
+    }
+
+    /// Records that a model's file did not load. True the first time, so the caller logs once.
+    pub fn mark_failed(&self, index: usize) -> bool {
+        self.failed.lock().unwrap().insert(index)
+    }
+
+    pub fn is_failed(&self, index: usize) -> bool {
+        self.failed.lock().unwrap().contains(&index)
     }
 
     /// The model for a `width` (frontage) by `depth` footprint of this zone. A model fits when
@@ -229,10 +245,24 @@ fn seated(ground: &OBB, dir: Vec3, door: Vec2, model: &BuildingModel, scale: f32
 /// site takes the model that fits the ground its shell was graded for: the lot is larger, and
 /// the shell, door and walkway stay the simulation's.
 pub fn placement(models: &BuildingModels, building: &Building) -> Option<Placement> {
+    place(models, building).filter(|placed| {
+        !models.is_failed(placed.model) && placed.pos.is_finite() && placed.dir.is_finite()
+    })
+}
+
+fn place(models: &BuildingModels, building: &Building) -> Option<Placement> {
     let key = building.id.data().as_ffi();
     if let Some(site) = building.development() {
         let fit = site.frozen_shell.as_ref()?.fit();
         let ground = fit.footprint();
+        // A save can carry anything: `seated` would panic on a NaN and the instance would
+        // vanish into one.
+        if !(fit.door().is_finite()
+            && fit.base_z().is_finite()
+            && ground.corners.iter().all(|corner| corner.is_finite()))
+        {
+            return None;
+        }
         let [width, depth] = ground.axis().map(Vec2::mag);
         let chosen = models.select(
             site.zone.kind,
@@ -279,6 +309,11 @@ pub fn placement(models: &BuildingModels, building: &Building) -> Option<Placeme
         }
         _ => return None,
     };
+    if !(building.height.is_finite()
+        && building.obb.corners.iter().all(|corner| corner.is_finite()))
+    {
+        return None;
+    }
     let [width, depth] = building.obb.axis().map(Vec2::mag);
     let model = models.select(zone, density, width, depth, 1.0, key)?.index;
     Some(Placement {
@@ -291,12 +326,13 @@ pub fn placement(models: &BuildingModels, building: &Building) -> Option<Placeme
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use geom::vec2;
+    use geom::{vec2, vec3};
+    use std::collections::BTreeMap;
 
     const FIXTURE: &str = "\
-# name\tzone\tdensity\twidth_m\tdepth_m\theight_m
+# name\tzone\tdensity\twidth_m\tdepth_m\theight_m\tsha256
 low_12\tresidential\tlow\t12\t12\t8
 low_16\tresidential\tlow\t16\t16\t9
 low_20_a\tresidential\tlow\t20\t20\t10
@@ -308,8 +344,23 @@ shop\tcommercial\tlow\t20\t20\t7
 tower\toffice\thigh\t30\t30\t40
 ";
 
+    const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    /// `FIXTURE` rows end in the checksum column.
+    fn with_sha(rows: &str) -> String {
+        rows.lines()
+            .map(|row| {
+                if row.starts_with('#') || row.is_empty() {
+                    format!("{row}\n")
+                } else {
+                    format!("{row}\t{SHA}\n")
+                }
+            })
+            .collect()
+    }
+
     fn fixture() -> BuildingModels {
-        BuildingModels::parse(FIXTURE).unwrap()
+        BuildingModels::parse(&with_sha(FIXTURE)).unwrap()
     }
 
     fn pick(models: &BuildingModels, w: f32, d: f32, key: u64) -> Option<&str> {
@@ -321,8 +372,8 @@ tower\toffice\thigh\t30\t30\t40
     #[test]
     fn the_repository_manifest_indexes_every_model_file() {
         let models = BuildingModels::parse(MANIFEST).unwrap();
-        // 164 generated and 25 hand-made models.
-        assert_eq!(models.models().len(), 189);
+        // 300 generated and 25 hand-made models, as `scripts/sync_building_models.py` lists them.
+        assert_eq!(models.models().len(), 325);
         let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/models");
         for model in models.models() {
             assert!(assets.join(&model.file).is_file(), "{}", model.file);
@@ -332,19 +383,24 @@ tower\toffice\thigh\t30\t30\t40
     #[test]
     fn a_malformed_manifest_names_the_line() {
         for (text, error) in [
-            ("a\tresidential\tlow\t1\t1", "line 1: expected 6 fields"),
-            ("\na\tgarden\tlow\t1\t1\t1", "line 2: unknown zone"),
-            ("a\toffice\tdense\t1\t1\t1", "line 1: unknown density"),
+            ("a\tresidential\tlow\t1\t1\t1", "line 1: expected 7 fields"),
+            ("\na\tgarden\tlow\t1\t1\t1\tSHA", "line 2: unknown zone"),
+            ("a\toffice\tdense\t1\t1\t1\tSHA", "line 1: unknown density"),
             (
-                "a\toffice\thigh\t0\t1\t1",
+                "a\toffice\thigh\t0\t1\t1\tSHA",
                 "line 1: size is not a positive number",
             ),
             (
-                "a\toffice\thigh\tx\t1\t1",
+                "a\toffice\thigh\tx\t1\t1\tSHA",
                 "line 1: size is not a positive number",
+            ),
+            (
+                "a\toffice\thigh\t1\t1\t1\tabc",
+                "line 1: sha256 is not 64 hex digits",
             ),
         ] {
-            assert_eq!(BuildingModels::parse(text).unwrap_err(), error);
+            let text = text.replace("SHA", SHA);
+            assert_eq!(BuildingModels::parse(&text).unwrap_err(), error);
         }
     }
 
@@ -409,9 +465,9 @@ tower\toffice\thigh\t30\t30\t40
 
     #[test]
     fn equal_areas_prefer_the_lot_proportions() {
-        let models = BuildingModels::parse(
+        let models = BuildingModels::parse(&with_sha(
             "wide\tresidential\tlow\t24\t16\t10\ntall\tresidential\tlow\t16\t24\t10\n",
-        )
+        ))
         .unwrap();
         // Same area: the footprint closer to the lot's proportions wins, whatever the order.
         assert_eq!(pick(&models, 30.0, 26.0, 0), Some("buildings/wide.glb"));
@@ -531,6 +587,7 @@ tower\toffice\thigh\t30\t30\t40
 
     #[test]
     fn a_legacy_house_takes_the_model_of_its_lot() {
+        use common::saveload::{Bincode, Encoder};
         use scenarios::builders::{fill_houses, grid_city};
         use scenarios::ScenarioCtx;
         use simulation::SimulationOptions;
@@ -555,11 +612,24 @@ tower\toffice\thigh\t30\t30\t40
             let model = models.model(placed.model);
             assert!(model.width <= width + 0.01 && model.depth <= depth + 0.01);
             assert_eq!(placed.pos, house.obb.center().z(house.height));
-            assert_eq!(placed.dir, instance_dir(&house.obb).unwrap());
+            // The model's -Y, its street side, faces the door whatever way the lot is turned.
+            let street_side = Vec2::new(0.0, -1.0).rotated_by(placed.dir.xy().normalize());
+            let outward = house.door_pos.xy() - house.obb.center();
+            assert!(
+                street_side.dot(outward) > 0.0,
+                "{street_side:?} vs {outward:?} for {:?}",
+                house.obb.corners
+            );
+            assert!((placed.dir.mag() - 1.0).abs() < 1e-6);
             assert!(!placed.keeps_ground);
             assert_eq!(<[f32; 4]>::from(placed.tint), [1.0; 4]);
-            // The choice belongs to the building: asking again, or after a reload, agrees.
-            assert_eq!(placement(models, house).unwrap().model, placed.model);
+            // The choice belongs to the building: asking again, or after a save and load, agrees.
+            let reloaded: Building = Bincode::decode(&Bincode::encode(house).unwrap()).unwrap();
+            for building in [house, &reloaded] {
+                let again = placement(models, building).unwrap();
+                assert_eq!(again.model, placed.model);
+                assert_eq!((again.pos, again.dir), (placed.pos, placed.dir));
+            }
         }
     }
 
@@ -581,13 +651,22 @@ tower\toffice\thigh\t30\t30\t40
     }
 
     /// A building grown on a profiled parcel, with the shell the simulation froze for it.
-    fn profiled(
+    pub(crate) fn profiled(
         zone: ZoneKind,
         density: Density,
         site: simulation::map::GrowableSiteState,
     ) -> Building {
+        profiled_at(zone, density, site, vec3(12.0, 50.0, 3.0), 3.0)
+    }
+
+    pub(crate) fn profiled_at(
+        zone: ZoneKind,
+        density: Density,
+        site: simulation::map::GrowableSiteState,
+        door: Vec3,
+        base_z: f32,
+    ) -> Building {
         use common::saveload::{Bincode, Encoder};
-        use geom::vec3;
         use prototypes::GrowableMassingStyle;
         use simulation::map::{
             procgen::ColoredMesh, BuildingID, GrowableDevelopment, RoadID, ZoneCell,
@@ -602,13 +681,12 @@ tower\toffice\thigh\t30\t30\t40
             vec2(12.0, 59.0),
             vec2(12.0, 41.0),
         ]);
-        let door = vec3(12.0, 50.0, 3.0);
         // `FrozenGrowableShell`, field by field, as the save format has it.
         let shell = Bincode::encode(&(
             0u32,
             ground,
             ground,
-            3.0f32,
+            base_z,
             door,
             [door; 4],
             door,
@@ -639,7 +717,7 @@ tower\toffice\thigh\t30\t30\t40
                 BuildingKind::House,
                 ColoredMesh::default(),
                 lot,
-                3.0f32,
+                base_z,
                 None::<simulation::map::Zone>,
                 None::<RoadID>,
                 Some(development),
@@ -691,9 +769,17 @@ tower\toffice\thigh\t30\t30\t40
         assert_eq!(dark.model, placed.model);
         assert!(dark.tint.r < 0.4 && dark.tint.r == dark.tint.g && dark.tint.g == dark.tint.b);
 
-        // Towers have no model that fits 18 x 18 m: the simulation's massing is drawn.
-        let tower = profiled(ZoneKind::Residential, Density::High, site);
-        assert!(placement(models, &tower).is_none());
+        // The 30 m towers do not fit 18 x 18 m, but the inset-sized high sets do, unshrunk.
+        let tower = placement(
+            models,
+            &profiled(ZoneKind::Residential, Density::High, site),
+        )
+        .unwrap();
+        let model = models.model(tower.model);
+        assert!(model.width <= 18.0 && model.depth <= 18.0, "{model:?}");
+        assert!((tower.dir.mag() - 1.0).abs() < 1e-6);
+        // No mixed-use model fits: the simulation's massing is drawn.
+        assert!(placement(models, &profiled(ZoneKind::MixedUse, Density::High, site)).is_none());
     }
 
     #[test]
@@ -798,6 +884,128 @@ tower\toffice\thigh\t30\t30\t40
         );
         assert!(building.development().is_some());
         assert!(placement(BuildingModels::get(), &building).is_none());
+    }
+
+    #[test]
+    fn a_model_that_did_not_load_leaves_its_lot_to_the_massing() {
+        use simulation::map::GrowableSiteState;
+
+        init();
+        // Not the shared index: marking a model failed is for good.
+        let models = BuildingModels::parse(MANIFEST).unwrap();
+        let building = profiled(
+            ZoneKind::Residential,
+            Density::Low,
+            GrowableSiteState::Active,
+        );
+        let placed = placement(&models, &building).unwrap();
+        assert!(!models.is_failed(placed.model));
+        // True once, so the load error is logged once however often the chunk is rebuilt.
+        assert!(models.mark_failed(placed.model));
+        assert!(!models.mark_failed(placed.model));
+        assert!(models.is_failed(placed.model));
+        assert!(placement(&models, &building).is_none());
+        // The same variant stays out for every lot it was chosen for; other models are not
+        // affected by it.
+        let other = profiled(
+            ZoneKind::Commercial,
+            Density::Low,
+            GrowableSiteState::Active,
+        );
+        assert!(placement(&models, &other).is_none_or(|other| other.model != placed.model));
+    }
+
+    #[test]
+    fn corrupt_save_data_never_places_a_non_finite_instance() {
+        use simulation::map::GrowableSiteState;
+
+        init();
+        let models = BuildingModels::get();
+        let site = GrowableSiteState::Active;
+        let at = |door, base_z| {
+            placement(
+                models,
+                &profiled_at(ZoneKind::Residential, Density::Low, site, door, base_z),
+            )
+        };
+        let door = vec3(12.0, 50.0, 3.0);
+        assert!(at(door, 3.0).is_some());
+        assert!(at(door, f32::NAN).is_none());
+        assert!(at(door, f32::INFINITY).is_none());
+        assert!(at(vec3(f32::NAN, 50.0, 3.0), 3.0).is_none());
+        assert!(at(vec3(12.0, f32::INFINITY, 3.0), 3.0).is_none());
+        assert!(at(vec3(12.0, 50.0, f32::NAN), 3.0).is_none());
+    }
+
+    /// Measures how many of a saved city's profiled buildings the manifest covers, and prints
+    /// the (width, depth) histogram of their graded grounds, rounded to a metre, by zone and
+    /// density: what the Blender sets still have to cover. Not a check:
+    /// `EGR_SLOT_ROOT=<dir with the slots> EGR_SLOTS=showcase_city,zones2_city cargo test -p
+    /// native_app report_model_coverage -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "reads saved cities from EGR_SLOT_ROOT"]
+    fn report_model_coverage() {
+        use common::saveload::SlotId;
+        use simulation::Simulation;
+
+        init();
+        let root = std::env::var("EGR_SLOT_ROOT").expect("EGR_SLOT_ROOT");
+        let slots = std::env::var("EGR_SLOTS").expect("EGR_SLOTS");
+        let models = BuildingModels::get();
+        for slot in slots.split(',') {
+            let sim = Simulation::load_from_slot(
+                std::path::Path::new(&root),
+                &SlotId::new(slot).unwrap(),
+            )
+            .unwrap();
+            let map = sim.map();
+            // (zone, density) -> (covered, total), and the grounds by (zone, density, w, d).
+            let mut coverage: BTreeMap<(String, u8), (u32, u32)> = BTreeMap::new();
+            let mut grounds: BTreeMap<(String, u8, i32, i32), (u32, bool)> = BTreeMap::new();
+            let (mut profiled, mut shells) = (0, 0);
+            for building in map.buildings().values() {
+                let Some(site) = building.development() else {
+                    continue;
+                };
+                profiled += 1;
+                let Some(shell) = site.frozen_shell.as_ref() else {
+                    continue;
+                };
+                shells += 1;
+                let [width, depth] = shell.fit().footprint().axis().map(Vec2::mag);
+                let zone = format!("{:?}", site.zone.kind);
+                let density = site.zone.density.ordinal();
+                let key = building.id.data().as_ffi();
+                let covered = models
+                    .select(
+                        site.zone.kind,
+                        site.zone.density,
+                        width,
+                        depth,
+                        PROFILED_MIN_SCALE,
+                        key,
+                    )
+                    .is_some();
+                let cell = coverage.entry((zone.clone(), density)).or_default();
+                cell.0 += u32::from(covered);
+                cell.1 += 1;
+                // Depth along the frontage's perpendicular, so 16 x 18 and 18 x 16 are both
+                // seen as the model's frontage by depth.
+                let at = grounds
+                    .entry((zone, density, width.round() as i32, depth.round() as i32))
+                    .or_insert((0, covered));
+                at.0 += 1;
+                at.1 &= covered;
+            }
+            println!("== {slot}: {profiled} profiled buildings, {shells} with a frozen shell");
+            for ((zone, density), (covered, total)) in &coverage {
+                println!("coverage {zone} density={density}: {covered}/{total}");
+            }
+            for ((zone, density, width, depth), (count, covered)) in &grounds {
+                let mark = if *covered { "" } else { "  <- not all covered" };
+                println!("ground {zone} density={density} {width}x{depth} m: {count}{mark}");
+            }
+        }
     }
 
     #[test]
