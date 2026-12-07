@@ -254,6 +254,7 @@ pub fn place(
 }
 
 /// A prop instance a chunk drew, for hovering and removing it: the world box of its model.
+#[allow(dead_code)] // The bulldozer's prop picking (MODELS-7) reads these.
 #[derive(Debug, Clone)]
 pub struct PropPick {
     pub building: BuildingID,
@@ -286,6 +287,7 @@ pub fn world_aabb(instance: &MeshInstance, local: &AABB3) -> AABB3 {
 /// The props one chunk draws, and what a hover needs to find them.
 #[derive(Debug, Default, Clone)]
 pub struct ChunkProps {
+    #[allow(dead_code)] // The bulldozer's prop picking (MODELS-7) reads it.
     pub picks: Vec<PropPick>,
     pub counts: PropCounts,
 }
@@ -295,6 +297,7 @@ mod tests {
     use super::*;
     use geom::vec3;
     use slotmapd::KeyData;
+    use std::collections::BTreeMap;
 
     const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -395,6 +398,69 @@ mod tests {
             unbaked > 400 && props > 1000,
             "{unbaked} unbaked models, {props} props"
         );
+    }
+
+    /// What the props of a saved city come to: per building the model, its empties and what
+    /// `place` keeps, and the totals. Not a check:
+    /// `EGR_SLOT_ROOT=<dir with the slots> EGR_SLOTS=showcase_city cargo test -p native_app
+    /// report_props_in_saved_cities -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "reads saved cities from EGR_SLOT_ROOT"]
+    fn report_props_in_saved_cities() {
+        use crate::rendering::building_models::{placement, BuildingModels};
+        use common::saveload::SlotId;
+        use engine::meshload::{attachments, load_mesh_geometry, props_baked};
+        use simulation::Simulation;
+
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let root = std::env::var("EGR_SLOT_ROOT").expect("EGR_SLOT_ROOT");
+        let slots = std::env::var("EGR_SLOTS").expect("EGR_SLOTS");
+        let assets = std::path::Path::new("assets");
+        let (models, kinds) = (BuildingModels::get(), PropKinds::get());
+        for slot in slots.split(',') {
+            let sim = Simulation::load_from_slot(
+                std::path::Path::new(&root),
+                &SlotId::new(slot).unwrap(),
+            )
+            .unwrap();
+            let (mut buildings, mut total) = (0, PropCounts::default());
+            let mut per_kind: BTreeMap<usize, usize> = BTreeMap::new();
+            println!("== {slot}");
+            for building in sim.map().buildings().values() {
+                let Some(placed) = placement(models, building) else {
+                    continue;
+                };
+                let file = &models.model(placed.model).file;
+                let Ok((document, _)) = load_mesh_geometry(assets, std::path::Path::new(file))
+                else {
+                    continue;
+                };
+                if props_baked(&document) {
+                    continue;
+                }
+                let points: Vec<_> = attachments(&document)
+                    .props
+                    .iter()
+                    .filter_map(|empty| resolve(kinds, empty))
+                    .collect();
+                let (props, counts) =
+                    place(&points, building.id, placed.pos, placed.dir, placed.tint);
+                buildings += 1;
+                total += counts;
+                for prop in &props {
+                    *per_kind.entry(prop.kind).or_default() += 1;
+                }
+                println!(
+                    "building {file} at ({:.0}, {:.0}): {} empties, {} placed, {} thinned",
+                    placed.pos.x, placed.pos.y, counts.empties, counts.placed, counts.thinned
+                );
+            }
+            println!("total {slot}: {buildings} unbaked buildings, {total:?}");
+            for (kind, count) in per_kind {
+                println!("kind {}: {count}", kinds.files()[kind]);
+            }
+        }
     }
 
     #[test]
