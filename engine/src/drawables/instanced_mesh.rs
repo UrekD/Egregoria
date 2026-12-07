@@ -110,6 +110,11 @@ pub fn bucket_by_lod(
     ranges
 }
 
+/// Whether a batch `dist` meters away is drawn, given its optional `max_distance`.
+pub fn within_range(dist: f32, max_distance: Option<f32>) -> bool {
+    max_distance.is_none_or(|max| dist <= max)
+}
+
 /// Distance from `p` to the closest point of `bounds`, 0 inside.
 pub fn distance_to_bounds(bounds: &AABB3, p: Vec3) -> f32 {
     let closest = Vec3::new(
@@ -126,6 +131,7 @@ pub struct InstancedMeshBuilder<const PERSISTENT: bool> {
     pub instances: Vec<MeshInstance>,
     lod: LodSelect,
     shadow_cascades: u8,
+    max_distance: Option<f32>,
     sorted: Vec<MeshInstance>,
 }
 
@@ -137,6 +143,7 @@ impl<const PERSISTENT: bool> InstancedMeshBuilder<PERSISTENT> {
             ibuffer: PBuffer::new(BufferUsages::VERTEX),
             lod: LodSelect::Highest,
             shadow_cascades: ALL_CASCADES,
+            max_distance: None,
             sorted: Vec::new(),
         }
     }
@@ -154,6 +161,13 @@ impl<const PERSISTENT: bool> InstancedMeshBuilder<PERSISTENT> {
     /// Restricts the shadow cascades the meshes this builds are drawn in: bit `i` is cascade `i`.
     pub fn with_shadow_cascades(mut self, mask: u8) -> Self {
         self.shadow_cascades = mask;
+        self
+    }
+
+    /// Skips the whole batch once its nearest point is further than `meters` from the camera,
+    /// in every pass: for small static batches that are not worth drawing from afar.
+    pub fn with_max_distance(mut self, meters: f32) -> Self {
+        self.max_distance = Some(meters);
         self
     }
 
@@ -182,6 +196,14 @@ impl<const PERSISTENT: bool> InstancedMeshBuilder<PERSISTENT> {
                 batch = Some(Batch {
                     bounds: self.batch_bounds(),
                     distances: distances.clone().into(),
+                    max_distance: self.max_distance,
+                });
+            }
+            _ if self.max_distance.is_some() => {
+                batch = Some(Batch {
+                    bounds: self.batch_bounds(),
+                    distances: Arc::new([]),
+                    max_distance: self.max_distance,
                 });
             }
             _ => {}
@@ -224,6 +246,7 @@ impl<const PERSISTENT: bool> InstancedMeshBuilder<PERSISTENT> {
 struct Batch {
     bounds: AABB3,
     distances: Arc<[f32]>,
+    max_distance: Option<f32>,
 }
 
 #[derive(Clone)]
@@ -250,6 +273,9 @@ impl InstancedMesh {
                 return None;
             }
             let dist = distance_to_bounds(&batch.bounds, gfx.render_params.value().cam_pos);
+            if !within_range(dist, batch.max_distance) {
+                return None;
+            }
             let lod = lod_for_distance(&batch.distances, self.mesh.lods.len(), dist);
             Some((&self.mesh.lods[lod], 0..self.n_instances))
         });
@@ -350,6 +376,14 @@ mod tests {
         assert_eq!(lod_for_distance(&thresholds, 3, 399.9), 1);
         assert_eq!(lod_for_distance(&thresholds, 3, 400.0), 2);
         assert_eq!(lod_for_distance(&thresholds, 3, 1.0e6), 2);
+    }
+
+    #[test]
+    fn a_batch_past_its_max_distance_is_not_drawn() {
+        assert!(within_range(1.0e6, None));
+        assert!(within_range(299.9, Some(300.0)));
+        assert!(within_range(300.0, Some(300.0)));
+        assert!(!within_range(300.1, Some(300.0)));
     }
 
     #[test]

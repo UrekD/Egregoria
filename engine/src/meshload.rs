@@ -317,6 +317,121 @@ pub fn find_nodes<'a>(
     result
 }
 
+/// A `prop_<kind>_<nn>` empty of a building model: where the renderer instances a prop of that
+/// kind, in the model's own frame (Z up, the model's front towards -Y).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PropAttachment {
+    /// The node's name, `prop_<kind>_<nn>`.
+    pub name: String,
+    /// The `nn` of the name: stable per model, so a prop can be named as (building, index).
+    pub index: u32,
+    pub kind: String,
+    /// The prop may be left out (thinned out, or removed by the player).
+    pub optional: bool,
+    /// Which prop model draws it where it differs from `kind` (`tree_round`, `tree_pine`).
+    pub prop: Option<String>,
+    /// Trees: the height to scale the prop to, in meters.
+    pub height: Option<f32>,
+    /// Fences: the length to scale the segment to, in meters. Log piles and plank stacks: the
+    /// length of the pile.
+    pub length: Option<f32>,
+    pub pos: Vec3,
+    /// Rotation about Z, in radians.
+    pub yaw: f32,
+}
+
+/// A `{"marker": kind}` empty of a model: an entrance, a parking spot, a service point, an effect.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MarkerAttachment {
+    pub name: String,
+    pub index: u32,
+    /// `entry_ped`, `entry_veh`, `parking`, `service`, `fx_smoke`, `fx_light`.
+    pub kind: String,
+    /// For a `service` marker: `delivery`, `garbage`, `emergency_exit` or `loading`.
+    pub service: Option<String>,
+    pub pos: Vec3,
+    pub yaw: f32,
+}
+
+/// The empty nodes of a model's default scene, in node order.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Attachments {
+    pub props: Vec<PropAttachment>,
+    pub markers: Vec<MarkerAttachment>,
+}
+
+/// The `<nn>` a Blender attachment name ends in: `prop_bench_01` -> 1.
+fn attachment_index(name: &str) -> Option<u32> {
+    name.rsplit('_').next()?.parse().ok()
+}
+
+fn node_extras(node: &Node) -> Option<gltf::json::Value> {
+    gltf::json::deserialize::from_str(node.extras().as_ref()?.get()).ok()
+}
+
+/// The prop and marker empties of the document's default scene. Their pose is global: the
+/// translation of the node's world matrix and its rotation about Z. Nodes without a usable
+/// extras object or a `_<nn>` suffix are skipped.
+pub fn attachments(doc: &Document) -> Attachments {
+    let mut found = Attachments::default();
+    let Some(scene) = doc.default_scene() else {
+        return found;
+    };
+    for (node, lod, _, transform, rotation) in find_nodes(&scene, |id| doc.nodes().nth(id).unwrap())
+    {
+        if lod > 0 || node.mesh().is_some() {
+            continue;
+        }
+        let (Some(extras), Some(name)) = (node_extras(&node), node.name()) else {
+            continue;
+        };
+        let Some(index) = attachment_index(name) else {
+            continue;
+        };
+        let pos = transform * Vec3::ZERO.w(1.0);
+        let pos = pos.xyz() / pos.w;
+        let front = rotation * Vec3::X;
+        let yaw = front.y.atan2(front.x);
+        let text = |key: &str| extras.get(key)?.as_str().map(str::to_owned);
+        let number = |key: &str| extras.get(key)?.as_f64().map(|x| x as f32);
+        if let Some(kind) = text("marker") {
+            found.markers.push(MarkerAttachment {
+                name: name.to_owned(),
+                index,
+                kind,
+                service: text("service"),
+                pos,
+                yaw,
+            });
+        } else if let Some(kind) = text("kind").filter(|_| name.starts_with("prop_")) {
+            found.props.push(PropAttachment {
+                name: name.to_owned(),
+                index,
+                kind,
+                optional: extras
+                    .get("optional")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false),
+                prop: text("prop"),
+                height: number("height"),
+                length: number("length"),
+                pos,
+                yaw,
+            });
+        }
+    }
+    found
+}
+
+/// Whether the model's props are part of its meshes: the `props_baked` extra of the node that
+/// carries it (the LOD0 node, next to `MSFT_screencoverage`). Absent means baked.
+pub fn props_baked(doc: &Document) -> bool {
+    doc.nodes()
+        .filter_map(|node| node_extras(&node))
+        .find_map(|extras| extras.get("props_baked")?.as_bool())
+        .unwrap_or(true)
+}
+
 pub fn load_mesh(gfx: &mut GfxContext, asset_name: &Path) -> Result<Mesh, LoadMeshError> {
     load_mesh_with_properties(gfx, asset_name, false).map(|x| x.0)
 }
@@ -575,5 +690,142 @@ mod tests {
     fn models_without_lods_have_one() {
         let lods = lods_of("simple_car.glb");
         assert_eq!(lods.iter().map(|lod| lod.0).collect::<Vec<_>>(), [0]);
+    }
+
+    /// A glTF with no geometry: just the empties the Blender pipeline leaves for the renderer.
+    fn fixture(root_extras: &str) -> Document {
+        let json = format!(
+            r#"{{
+            "asset": {{"version": "2.0"}},
+            "scene": 0,
+            "scenes": [{{"nodes": [0, 1, 2, 3, 4, 5, 6, 8, 9]}}],
+            "nodes": [
+                {{"name": "house", "extras": {root_extras}}},
+                {{"name": "prop_bench_01", "translation": [1, 2, 0], "rotation": [0, 0, 0.70710678, 0.70710678],
+                  "extras": {{"kind": "bench", "optional": true}}}},
+                {{"name": "prop_small_tree_02", "translation": [-3, 4, 0],
+                  "extras": {{"kind": "small_tree", "optional": true, "prop": "tree_pine", "height": 7.0}}}},
+                {{"name": "prop_fence_segment_03", "translation": [0, -9, 0], "rotation": [0, 0, 1, 0],
+                  "extras": {{"kind": "fence_segment", "length": 2.5, "height": 1.4}}}},
+                {{"name": "entry_ped_01", "rotation": [0, 0, -0.70710678, 0.70710678], "translation": [0, -6, 0],
+                  "extras": {{"marker": "entry_ped"}}}},
+                {{"name": "service_02", "translation": [5, 0, 0],
+                  "extras": {{"marker": "service", "service": "delivery"}}}},
+                {{"name": "pivot", "translation": [10, 0, 0], "children": [7]}},
+                {{"name": "prop_bollard_04", "translation": [0, 5, 0],
+                  "extras": {{"kind": "bollard", "optional": true}}}},
+                {{"name": "prop_bollard_x", "extras": {{"kind": "bollard"}}}},
+                {{"name": "prop_bollard_05"}}
+            ]
+        }}"#
+        );
+        gltf::Gltf::from_slice(json.as_bytes()).unwrap().document
+    }
+
+    #[test]
+    fn prop_empties_are_parsed_with_their_pose_and_extras() {
+        let found = attachments(&fixture("{}"));
+        let names: Vec<_> = found
+            .props
+            .iter()
+            .map(|p| (p.name.as_str(), p.index))
+            .collect();
+        // The nameless-suffix and extras-less nodes are skipped; `pivot`'s child is global.
+        assert_eq!(
+            names,
+            [
+                ("prop_bench_01", 1),
+                ("prop_small_tree_02", 2),
+                ("prop_fence_segment_03", 3),
+                ("prop_bollard_04", 4)
+            ]
+        );
+        let [bench, tree, fence, bollard] = &found.props[..] else {
+            panic!()
+        };
+        assert_eq!((bench.kind.as_str(), bench.optional), ("bench", true));
+        assert!((bench.pos - Vec3::new(1.0, 2.0, 0.0)).mag() < 1e-5);
+        assert!(
+            (bench.yaw - std::f32::consts::FRAC_PI_2).abs() < 1e-5,
+            "{}",
+            bench.yaw
+        );
+        assert_eq!(
+            (tree.prop.as_deref(), tree.height, tree.length),
+            (Some("tree_pine"), Some(7.0), None)
+        );
+        assert_eq!(tree.yaw, 0.0);
+        assert_eq!((fence.length, fence.height), (Some(2.5), Some(1.4)));
+        assert!(
+            (fence.yaw.abs() - std::f32::consts::PI).abs() < 1e-5,
+            "{}",
+            fence.yaw
+        );
+        assert!(!fence.optional);
+        assert!(
+            (bollard.pos - Vec3::new(10.0, 5.0, 0.0)).mag() < 1e-5,
+            "{:?}",
+            bollard.pos
+        );
+    }
+
+    #[test]
+    fn marker_empties_are_parsed_generically() {
+        let found = attachments(&fixture("{}"));
+        let [entry, service] = &found.markers[..] else {
+            panic!("{:?}", found.markers)
+        };
+        assert_eq!(
+            (entry.kind.as_str(), entry.index, entry.service.clone()),
+            ("entry_ped", 1, None)
+        );
+        assert!(
+            (entry.yaw + std::f32::consts::FRAC_PI_2).abs() < 1e-5,
+            "{}",
+            entry.yaw
+        );
+        assert_eq!(
+            (
+                service.kind.as_str(),
+                service.index,
+                service.service.as_deref()
+            ),
+            ("service", 2, Some("delivery"))
+        );
+        assert!((service.pos - Vec3::new(5.0, 0.0, 0.0)).mag() < 1e-5);
+    }
+
+    #[test]
+    fn props_are_baked_unless_the_model_says_otherwise() {
+        assert!(props_baked(&fixture("{}")));
+        assert!(props_baked(&fixture(r#"{"props_baked": true}"#)));
+        assert!(!props_baked(&fixture(r#"{"props_baked": false}"#)));
+    }
+
+    #[test]
+    fn a_shipped_noprops_model_declares_its_props() {
+        let assets = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets"));
+        let name = "buildings/residential_high_16x16_s000";
+        let (doc, _) =
+            load_mesh_geometry(assets, Path::new(&format!("{name}.noprops.glb"))).unwrap();
+        assert!(!props_baked(&doc));
+        let found = attachments(&doc);
+        let bollards: Vec<_> = found
+            .props
+            .iter()
+            .map(|p| (p.kind.as_str(), p.index, p.pos.x, p.pos.y, p.optional))
+            .collect();
+        assert_eq!(
+            bollards,
+            [
+                ("bollard", 1, -2.0, -7.4, true),
+                ("bollard", 2, 2.0, -7.4, true)
+            ]
+        );
+        let kinds: Vec<_> = found.markers.iter().map(|m| m.kind.as_str()).collect();
+        assert_eq!(kinds, ["entry_ped", "fx_light"]);
+        // The baked file carries the props in its meshes.
+        let (baked, _) = load_mesh_geometry(assets, Path::new(&format!("{name}.glb"))).unwrap();
+        assert!(props_baked(&baked));
     }
 }
