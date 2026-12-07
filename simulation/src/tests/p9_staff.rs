@@ -1,0 +1,340 @@
+//! P9B-STAFF: crews per shift, several trucks per station, and only seating
+//! workers who can get to the station.
+use geom::{vec2, vec3, Vec2, OBB};
+use prototypes::{BuildingGen, GoodsCompanyID};
+
+use super::p9_fire::{fire_station_on_parking_loop, fire_station_on_parking_loop_with};
+use super::TestCtx;
+use crate::map::{BuildingID, BuildingKind};
+use crate::souls::desire::{Work, WorkKind};
+use crate::souls::events::{elapsed_tick, fire_incident, offer_fixture_fire};
+use crate::souls::goods_company::company_soul;
+use crate::souls::human::spawn_human;
+use crate::souls::service_dispatch::{service_station, FireFleet, ServiceTripPhase};
+use crate::transportation::Location;
+use crate::{HumanID, SoulID};
+
+/// The stock fire station with two crews per shift and two trucks.
+fn two_crew_prototypes() {
+    prototypes::test_prototypes(
+        r#"
+        package.path = "../base_mod/?.lua"
+        require("data")
+        for _, prototype in ipairs(data) do
+            if prototype.name == "fire-station" then
+                prototype.n_workers = 14
+                prototype.fleet.crews_per_shift = 2
+                prototype.fleet.bays = 2
+            end
+        end
+        "#,
+    );
+}
+
+/// Powers the station and opens its company. Returns the company's workers list owner.
+fn power_and_hire(test: &mut TestCtx, station: BuildingID) -> crate::CompanyID {
+    let road = test.g.map().get(station).unwrap().connected_road.unwrap();
+    let Some(SoulID::GoodsCompany(company)) =
+        company_soul(&mut test.g, station, GoodsCompanyID::new("fire-station"))
+    else {
+        panic!("fixture station must hire");
+    };
+    let power = GoodsCompanyID::new("solar-panel");
+    let road_end = test.g.map().get(road).unwrap().dst;
+    let power_road = test
+        .g
+        .map()
+        .get(road_end)
+        .unwrap()
+        .roads
+        .iter()
+        .copied()
+        .find(|id| *id != road)
+        .unwrap();
+    let generator = test
+        .g
+        .map_mut()
+        .build_special_building(
+            &OBB::new(vec2(370.0, 245.0), Vec2::Y, 20.0, 20.0),
+            BuildingKind::GoodsCompany(power),
+            BuildingGen::NoWalkway {
+                door_pos: Vec2::ZERO,
+            },
+            None,
+            Some(power_road),
+        )
+        .unwrap();
+    company_soul(&mut test.g, generator, power).unwrap();
+    company
+}
+
+fn seat_worker(test: &mut TestCtx, station: BuildingID, home: BuildingID) -> HumanID {
+    let worker = spawn_human(&mut test.g, home).unwrap();
+    test.g.world.edit_human(worker, |human| {
+        human.work = Some(Work::new(station, WorkKind::Worker, 0.0));
+        human.location = Location::Building(station);
+        human.decision.wait = 100;
+    });
+    worker
+}
+
+fn house_on_loop(test: &mut TestCtx, x: f32) -> BuildingID {
+    let road = test
+        .g
+        .map()
+        .roads()
+        .values()
+        .find(|road| road.points().first().y == 95.0 && road.points().last().y == 95.0)
+        .unwrap()
+        .id;
+    test.g
+        .map_mut()
+        .build_special_building(
+            &OBB::new(vec2(x, 129.0), Vec2::Y, 20.0, 20.0),
+            BuildingKind::House,
+            BuildingGen::NoWalkway {
+                door_pos: vec2(0.0, -9.0),
+            },
+            None,
+            Some(road),
+        )
+        .unwrap()
+}
+
+/// Midnight to eight is the first shift, so the first four roster seats are on duty.
+fn at_first_shift(test: &mut TestCtx) {
+    test.g
+        .apply_commands([&crate::world_command::WorldCommand::SetGameTime(
+            prototypes::GameTime::new(prototypes::Tick(16 * prototypes::TICKS_PER_HOUR + 1)),
+        )]);
+}
+
+struct TwoCrewStation {
+    test: TestCtx,
+    station: BuildingID,
+    crew: Vec<HumanID>,
+}
+
+/// A two-truck station with workers for two full crews, all indoors in the first shift.
+fn two_crew_station() -> TwoCrewStation {
+    let test = TestCtx::new_fast();
+    two_crew_prototypes();
+    let (mut test, station) = fire_station_on_parking_loop_with(test, 1);
+    let company = power_and_hire(&mut test, station);
+    let mut crew = Vec::new();
+    for x in [150.0, 185.0, 255.0, 290.0] {
+        let home = test.build_house_near(vec2(x, 435.0));
+        crew.push(seat_worker(&mut test, station, home));
+    }
+    test.g.world.companies[company].workers.0 = crew.clone();
+    at_first_shift(&mut test);
+    TwoCrewStation {
+        test,
+        station,
+        crew,
+    }
+}
+
+fn crew_home(test: &TestCtx, station: BuildingID) -> usize {
+    service_station(&test.g, station)
+        .unwrap()
+        .crew
+        .into_iter()
+        .flatten()
+        .filter(|&id| test.g.get(id).is_some_and(|human| human.location == Location::Building(station)))
+        .count()
+}
+
+#[test]
+fn p9b_staff_unreachable_worker_is_not_seated() {
+    let (mut test, station) = fire_station_on_parking_loop();
+    let company = power_and_hire(&mut test, station);
+    // A road inside the loop that nothing connects to it: neither a sidewalk
+    // nor a lane leads from its houses to the station.
+    test.build_roads(&[vec3(140.0, 250.0, 0.0), vec3(350.0, 250.0, 0.0)]);
+    let island = test.build_house_near(vec2(245.0, 282.0));
+    {
+        let map = test.g.map();
+        let home = map.get(island).unwrap();
+        let station_road = map.get(station).unwrap().connected_road;
+        assert!(
+            home.door_pos.y > 200.0 && home.door_pos.y < 300.0 && home.connected_road != station_road,
+            "the island house stands at {:?} on {:?}",
+            home.door_pos,
+            home.connected_road
+        );
+    }
+    // The stranded worker is spawned first, so the lowest id would take seat 0.
+    let stranded = seat_worker(&mut test, station, island);
+    let mut crew = Vec::new();
+    for x in [185.0, 255.0] {
+        let home = test.build_house_near(vec2(x, 435.0));
+        crew.push(seat_worker(&mut test, station, home));
+    }
+    assert!(stranded < crew[0], "the fixture must offer the stranded worker first");
+    let mut workers = vec![stranded];
+    workers.extend(&crew);
+    test.g.world.companies[company].workers.0 = workers;
+    for _ in 0..4 {
+        test.tick_fast();
+    }
+    let seated: Vec<_> = service_station(&test.g, station)
+        .unwrap()
+        .crew
+        .into_iter()
+        .flatten()
+        .collect();
+    assert!(!seated.contains(&stranded), "seated {seated:?}");
+    assert_eq!(seated, crew);
+}
+
+#[test]
+fn p9b_staff_stock_station_keeps_one_truck_and_eight_seats() {
+    let (test, station) = fire_station_on_parking_loop();
+    let view = service_station(&test.g, station).unwrap();
+    assert_eq!((view.crew.len(), view.units.len()), (8, 1));
+}
+
+#[test]
+fn p9b_staff_roster_and_trucks_follow_the_prototype() {
+    if !super::in_prototype_fixture_process(
+        module_path!(),
+        "p9b_staff_roster_and_trucks_follow_the_prototype",
+    ) {
+        return;
+    }
+    let TwoCrewStation { test, station, .. } = two_crew_station();
+    let view = service_station(&test.g, station).unwrap();
+    // Three shifts of two crews of two, plus the two relief seats.
+    assert_eq!(view.crew.len(), 14);
+    assert_eq!(view.units.len(), 2, "the frontage has room for a second bay");
+    assert_ne!(view.units[0].truck, view.units[1].truck);
+    assert_eq!((view.vehicles_home(), view.vehicles_out()), (2, 0));
+}
+
+#[test]
+fn p9b_staff_station_stays_manned_while_one_crew_is_out() {
+    if !super::in_prototype_fixture_process(
+        module_path!(),
+        "p9b_staff_station_stays_manned_while_one_crew_is_out",
+    ) {
+        return;
+    }
+    let TwoCrewStation {
+        mut test,
+        station,
+        crew,
+    } = two_crew_station();
+    test.tick_fast();
+    assert_eq!(service_station(&test.g, station).unwrap().crew[..4], crew.iter().map(|&id| Some(id)).collect::<Vec<_>>()[..]);
+    let target = house_on_loop(&mut test, 121.0);
+    assert!(offer_fixture_fire(&test.g, target));
+    let mut out = false;
+    for _ in 0..40_000 {
+        test.tick_fast();
+        let view = service_station(&test.g, station).unwrap();
+        if view.vehicles_out() > 0 {
+            out = true;
+            assert_eq!(view.vehicles_out(), 1);
+            assert!(
+                crew_home(&test, station) >= 2,
+                "the station emptied in {:?}",
+                view.phase
+            );
+        }
+        if out && view.returned == 1 {
+            break;
+        }
+    }
+    assert_eq!(service_station(&test.g, station).unwrap().returned, 1);
+}
+
+#[test]
+fn p9b_staff_two_simultaneous_fires_both_get_a_truck() {
+    if !super::in_prototype_fixture_process(
+        module_path!(),
+        "p9b_staff_two_simultaneous_fires_both_get_a_truck",
+    ) {
+        return;
+    }
+    let TwoCrewStation {
+        mut test, station, ..
+    } = two_crew_station();
+    test.tick_fast();
+    let first = house_on_loop(&mut test, 121.0);
+    let second = house_on_loop(&mut test, 330.0);
+    assert!(offer_fixture_fire(&test.g, first));
+    assert!(offer_fixture_fire(&test.g, second));
+    let mut trucks = None;
+    for _ in 0..40_000 {
+        test.tick_fast();
+        let (Some(a), Some(b)) = (fire_incident(&test.g, first), fire_incident(&test.g, second))
+        else {
+            continue;
+        };
+        let fleet = test.g.read::<FireFleet>();
+        if let (Some(a), Some(b)) = (fleet.response(first, a.id), fleet.response(second, b.id)) {
+            trucks = Some((a, b));
+            break;
+        }
+    }
+    let (a, b) = trucks.expect("both fires get a response");
+    assert_eq!((a.station, b.station), (station, station));
+    assert_ne!(a.truck, b.truck);
+    let view = service_station(&test.g, station).unwrap();
+    assert_eq!(view.vehicles_out(), 2);
+    // Both crews work their own fire: nobody is left in the building.
+    assert_eq!(crew_home(&test, station), 0);
+    for _ in 0..40_000 {
+        test.tick_fast();
+        let view = service_station(&test.g, station).unwrap();
+        if view.returned == 2 {
+            break;
+        }
+    }
+    let view = service_station(&test.g, station).unwrap();
+    assert_eq!(view.returned, 2, "phases {:?}", view.units);
+    assert_eq!(view.vehicles_out(), 0);
+    assert!(view.units.iter().all(|unit| unit.phase != Some(ServiceTripPhase::Working)));
+    let _ = elapsed_tick(&test.g);
+}
+
+#[test]
+fn p9b_staff_reload_mid_response_resumes_both_trucks() {
+    if !super::in_prototype_fixture_process(
+        module_path!(),
+        "p9b_staff_reload_mid_response_resumes_both_trucks",
+    ) {
+        return;
+    }
+    use common::saveload::{Bincode, Encoder};
+    let TwoCrewStation {
+        mut test, station, ..
+    } = two_crew_station();
+    test.tick_fast();
+    let first = house_on_loop(&mut test, 121.0);
+    let second = house_on_loop(&mut test, 330.0);
+    assert!(offer_fixture_fire(&test.g, first));
+    assert!(offer_fixture_fire(&test.g, second));
+    for _ in 0..40_000 {
+        test.tick_fast();
+        if service_station(&test.g, station).unwrap().vehicles_out() == 2 {
+            break;
+        }
+    }
+    assert_eq!(service_station(&test.g, station).unwrap().vehicles_out(), 2);
+    for cut in 0..3 {
+        for _ in 0..(300 * cut) {
+            test.tick_fast();
+        }
+        let mut restored =
+            crate::Simulation::decode_snapshot(&Bincode::encode(&test.g).unwrap()).unwrap();
+        assert_eq!(restored.hashes(), test.g.hashes(), "cut {cut}");
+        let mut schedule = crate::Simulation::schedule();
+        for tick in 0..200 {
+            test.tick_fast();
+            restored.tick(&mut schedule, []);
+            assert_eq!(restored.hashes(), test.g.hashes(), "cut {cut} tick {tick}");
+        }
+    }
+}

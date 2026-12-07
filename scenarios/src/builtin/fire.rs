@@ -410,7 +410,7 @@ fn response_once(
         .collect();
     let Some(id) = arrived else {
         let station = service_station(&ctx.sim, district.station);
-        let truck = station.and_then(|station| ctx.sim.get(station.truck));
+        let truck = station.as_ref().and_then(|station| ctx.sim.get(station.truck));
         return Err(format!(
             "response did not return: {station:?}; truck={:?}; {:?}; {events:?}",
             truck.map(|truck| (truck.trans.pos, truck.speed.0, &truck.it)),

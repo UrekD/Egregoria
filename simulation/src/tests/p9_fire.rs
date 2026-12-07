@@ -328,12 +328,19 @@ pub(crate) fn fire_station_on_parking_loop() -> (TestCtx, crate::map::BuildingID
 }
 
 fn fire_station_on_parking_loop_in(terrain_chunks: u16) -> (TestCtx, crate::map::BuildingID) {
+    fire_station_on_parking_loop_with(TestCtx::new_fast(), terrain_chunks)
+}
+
+/// The fixture on a caller's context, for tests that swap the prototype registry first.
+pub(crate) fn fire_station_on_parking_loop_with(
+    mut test: TestCtx,
+    terrain_chunks: u16,
+) -> (TestCtx, crate::map::BuildingID) {
     use crate::map::{BuildingKind, LaneKind};
     use crate::souls::service_access::preview_fire_apron;
     use geom::{vec3, Vec2, OBB};
     use prototypes::{BuildingGen, GoodsCompanyID};
 
-    let mut test = TestCtx::new_fast();
     test.g = Simulation::new_authored_flat(terrain_chunks, 0).unwrap();
     test.build_roads(&[
         vec3(70.0, 95.0, 0.0),

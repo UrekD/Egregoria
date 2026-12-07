@@ -45,20 +45,46 @@ impl<'lua> FromLua<'lua> for ServiceKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct FireServiceSpec {
     pub ignition_hourly_denominator: u32,
+    /// Fire trucks the station keeps, each on its own apron bay.
     pub bays: u8,
     pub crew_per_trip: u8,
     pub shift_count: u8,
+    // The keys below are outside the registry fingerprint: stations adapt to a
+    // changed value without a migration, and v0.14 registries keep their identity.
+    /// Crews of `crew_per_trip` on duty in every shift. Extra crews keep the
+    /// station manned while another crew is out.
+    #[serde(skip)]
+    pub crews_per_shift: u8,
     pub max_response_m: u16,
+    /// Idle crews on shift drive a short loop through the coverage area.
+    #[serde(skip)]
+    pub patrol: bool,
 }
 
+/// Seats that cover the staggered turnover between two shifts.
+const FIRE_RELIEF_SEATS: usize = 2;
+
 impl FireServiceSpec {
-    fn from_lua(table: Option<Table>) -> mlua::Result<Self> {
+    /// Roster seats: every crew of every shift, then the relief seats.
+    pub fn roster_seats(&self) -> usize {
+        self.shift_seats() + FIRE_RELIEF_SEATS
+    }
+
+    pub fn shift_seats(&self) -> usize {
+        usize::from(self.shift_count)
+            * usize::from(self.crews_per_shift)
+            * usize::from(self.crew_per_trip)
+    }
+
+    fn from_lua(table: Option<Table>, workers: u32) -> mlua::Result<Self> {
         let mut spec = Self {
             ignition_hourly_denominator: 20_000,
             bays: 1,
             crew_per_trip: 2,
             shift_count: 3,
+            crews_per_shift: 1,
             max_response_m: 1500,
+            patrol: false,
         };
         if let Some(table) = table {
             spec.ignition_hourly_denominator = table
@@ -71,11 +97,18 @@ impl FireServiceSpec {
             spec.shift_count = table
                 .get::<_, Option<u8>>("shift_count")?
                 .unwrap_or(spec.shift_count);
+            spec.crews_per_shift = table
+                .get::<_, Option<u8>>("crews_per_shift")?
+                .unwrap_or(spec.crews_per_shift);
             spec.max_response_m = table
                 .get::<_, Option<u16>>("max_response_m")?
                 .unwrap_or(spec.max_response_m);
+            spec.patrol = table
+                .get::<_, Option<bool>>("patrol")?
+                .unwrap_or(spec.patrol);
         }
-        if spec.bays != 1
+        if !(1..=MAX_FIRE_BAYS).contains(&spec.bays)
+            || !(1..=MAX_FIRE_CREWS_PER_SHIFT).contains(&spec.crews_per_shift)
             || spec.crew_per_trip != 2
             || spec.shift_count != 3
             || !(1..=1500).contains(&spec.max_response_m)
@@ -85,9 +118,17 @@ impl FireServiceSpec {
                 "invalid fire station fleet or ignition settings",
             ));
         }
+        if spec.shift_seats() as u64 > u64::from(workers) {
+            return Err(mlua::Error::external(
+                "n_workers must cover shift_count × crews_per_shift × crew_per_trip",
+            ));
+        }
         Ok(spec)
     }
 }
+
+pub const MAX_FIRE_BAYS: u8 = 4;
+pub const MAX_FIRE_CREWS_PER_SHIFT: u8 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct WasteServiceSpec {
@@ -270,7 +311,7 @@ impl Prototype for ServicePrototype {
             .transpose()?;
         let fire_options = get_lua_opt::<Table>(table, "fleet")?;
         let fire = match service_kind {
-            ServiceKind::Fire => Some(FireServiceSpec::from_lua(fire_options)?),
+            ServiceKind::Fire => Some(FireServiceSpec::from_lua(fire_options, base.n_workers)?),
             _ if fire_options.is_some() => {
                 return Err(mlua::Error::external(
                     "field fleet: only fire stations can set this field",
@@ -412,6 +453,55 @@ mod tests {
             Some(128.0)
         );
         table.set("service_kind", "park").unwrap();
+        assert!(ServicePrototype::from_lua(&table).is_err());
+    }
+
+    fn fire_station_table(lua: &Lua, workers: u32) -> Table<'_> {
+        let table: Table = lua
+            .load(
+                r#"return {
+                    name = "test-fire", label = "Test Fire", kind = "store",
+                    service_kind = "fire", radius_m = 1000, capacity = 1,
+                    upkeep_per_day = 1, bgen = "house", size = 20,
+                    asset = "assets/sprites/fire_station.png", price = 1,
+                    fleet = {},
+                }"#,
+            )
+            .eval()
+            .unwrap();
+        table.set("n_workers", workers).unwrap();
+        table
+    }
+
+    #[test]
+    fn p9b_staff_fire_staffing_keys_default_to_one_crew_and_one_vehicle() {
+        let lua = Lua::new();
+        let table = fire_station_table(&lua, 8);
+        let spec = ServicePrototype::from_lua(&table).unwrap().fire.unwrap();
+        assert_eq!((spec.crews_per_shift, spec.bays, spec.crew_per_trip), (1, 1, 2));
+        assert!(!spec.patrol);
+        assert_eq!(spec.roster_seats(), 8);
+    }
+
+    #[test]
+    fn p9b_staff_fire_staffing_keys_scale_the_roster_and_must_fit_the_workforce() {
+        let lua = Lua::new();
+        let table = fire_station_table(&lua, 12);
+        let fleet: Table = table.get("fleet").unwrap();
+        fleet.set("crews_per_shift", 2).unwrap();
+        fleet.set("bays", 2).unwrap();
+        fleet.set("patrol", true).unwrap();
+        let spec = ServicePrototype::from_lua(&table).unwrap().fire.unwrap();
+        assert_eq!((spec.crews_per_shift, spec.bays, spec.patrol), (2, 2, true));
+        assert_eq!(spec.roster_seats(), 14);
+        // Three shifts of two crews of two need twelve workers.
+        table.set("n_workers", 11).unwrap();
+        assert!(ServicePrototype::from_lua(&table).is_err());
+        table.set("n_workers", 12).unwrap();
+        fleet.set("crews_per_shift", 0).unwrap();
+        assert!(ServicePrototype::from_lua(&table).is_err());
+        fleet.set("crews_per_shift", 2).unwrap();
+        fleet.set("bays", 0).unwrap();
         assert!(ServicePrototype::from_lua(&table).is_err());
     }
 }
