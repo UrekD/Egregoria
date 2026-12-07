@@ -10,7 +10,7 @@ use prototypes::{
 };
 use simulation::economy::balance::DEMAND_INTERVAL_TICKS;
 use simulation::economy::cargo::{CargoBook, RoadDeadlineCounts};
-use simulation::economy::jobtiers::JobTiers;
+use simulation::economy::jobtiers::{professional_enabled, tier_slots, tier_split, JobTiers};
 use simulation::economy::progression::{utility_served_fraction, ProgressionMode};
 use simulation::economy::{Budget, DailyEconomyMetrics, Market, TripPurpose, ZoneDemand};
 use simulation::map::Density::{self, High, Low, Medium};
@@ -392,7 +392,6 @@ fn paint_core(ctx: &mut ScenarioCtx, mixed: bool) {
             BLOCK,
             [
                 (3, 4, Commercial, Medium),
-                (4, 2, Office, High),
                 (5, 3, Industrial, Medium),
                 (0, 4, Residential, Low),
                 (3, 5, Commercial, Low),
@@ -408,12 +407,22 @@ fn grow_pure_control(ctx: &mut ScenarioCtx, target: DistrictCapacity) -> Result<
     // sites from the same district using realized capacity, with room inside the
     // 5% band for normal development during the observation window. Offices
     // adjust jobs while retaining the shopping destinations and freight geometry.
-    // Two late commissioning passes leave time for residents to move in and
-    // workers to take jobs, and account for growth after the first adjustment.
-    for hours_left in [18, 6] {
+    // Several late commissioning passes leave time for residents to move in and
+    // workers to take jobs, account for growth after the first adjustment, and
+    // let a site that was busy at one pass drain before the next retires it.
+    for hours_left in [30, 18, 6, 2] {
         advance_to(ctx, COMMISSION_END - hours_left * TICKS_PER_HOUR)?;
-        match_pure_sites(&mut ctx.sim, Residential, target.housing_slots)?;
-        match_pure_sites(&mut ctx.sim, Office, target.available_jobs)?;
+        match_pure_sites(&mut ctx.sim, Residential, Metric::Housing, target.housing_slots)?;
+        // Commercial seats are mostly Basic and offices are all Skilled: match the
+        // Basic seats first, then trim or add offices until the Skilled seats match.
+        // The total job count follows from the two tiers.
+        match_pure_sites(&mut ctx.sim, Commercial, Metric::Tier(0), target.tier_slots[0])?;
+        match_pure_sites(&mut ctx.sim, Office, Metric::Tier(1), target.tier_slots[1])?;
+        println!(
+            "pure control {hours_left} h before commissioning: tier slots {:?} (target {:?})",
+            district_capacity(&ctx.sim).tier_slots,
+            target.tier_slots
+        );
     }
     advance_to(ctx, COMMISSION_END)?;
     check_control_capacity(target, district_capacity(&ctx.sim))
@@ -421,27 +430,52 @@ fn grow_pure_control(ctx: &mut ScenarioCtx, target: DistrictCapacity) -> Result<
     Ok(terminal)
 }
 
-fn match_pure_sites(sim: &mut Simulation, kind: ZoneKind, target: f64) -> Result<(), String> {
-    let slots = |sim: &Simulation| {
-        let capacity = district_capacity(sim);
-        if kind == Residential {
-            capacity.housing_slots
-        } else {
-            capacity.available_jobs
+/// What a pure-control adjustment matches against the Mixed Use district.
+#[derive(Clone, Copy)]
+enum Metric {
+    Housing,
+    /// Planned seats of one job tier.
+    Tier(usize),
+}
+
+impl Metric {
+    fn of(self, capacity: &DistrictCapacity) -> f64 {
+        match self {
+            Self::Housing => capacity.housing_slots,
+            Self::Tier(tier) => capacity.tier_slots[tier],
         }
-    };
+    }
+
+    /// The part of a site's `slots` (residents or workers) that counts here.
+    fn site_share(self, kind: ZoneKind, slots: u32) -> f64 {
+        match self {
+            Self::Housing => f64::from(slots),
+            Self::Tier(tier) => {
+                f64::from(tier_slots(slots, tier_split(kind, 0, professional_enabled()))[tier])
+            }
+        }
+    }
+}
+
+fn match_pure_sites(
+    sim: &mut Simulation,
+    kind: ZoneKind,
+    metric: Metric,
+    target: f64,
+) -> Result<(), String> {
+    let slots = |sim: &Simulation| metric.of(&district_capacity(sim));
     let margin = 0.02 * target;
     let mut current = slots(sim);
     if current < target - margin {
         while current < target - margin {
-            if !add_pure_site(sim, kind, target - current)? {
+            if !add_pure_site(sim, kind, metric, target - current)? {
                 break;
             }
             current = slots(sim);
         }
     } else {
         while current > target + margin {
-            if !remove_pure_site(sim, kind, current - target)? {
+            if !remove_pure_site(sim, kind, metric, current - target)? {
                 break;
             }
             current = slots(sim);
@@ -450,7 +484,12 @@ fn match_pure_sites(sim: &mut Simulation, kind: ZoneKind, target: f64) -> Result
     Ok(())
 }
 
-fn add_pure_site(sim: &mut Simulation, kind: ZoneKind, missing: f64) -> Result<bool, String> {
+fn add_pure_site(
+    sim: &mut Simulation,
+    kind: ZoneKind,
+    metric: Metric,
+    missing: f64,
+) -> Result<bool, String> {
     let focus = if kind == Residential {
         ORIGIN + vec2(2.5, 3.5) * BLOCK
     } else {
@@ -479,7 +518,7 @@ fn add_pure_site(sim: &mut Simulation, kind: ZoneKind, missing: f64) -> Result<b
                             || site.company.map_or(0, |proto| proto.n_workers),
                             |proto| proto.capacity,
                         );
-                        let error = (missing - f64::from(slots)).abs();
+                        let error = (missing - metric.site_share(kind, slots)).abs();
                         (error < missing).then_some((site, error, distance))
                     })
                     .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -512,7 +551,12 @@ fn add_pure_site(sim: &mut Simulation, kind: ZoneKind, missing: f64) -> Result<b
     Ok(true)
 }
 
-fn remove_pure_site(sim: &mut Simulation, kind: ZoneKind, surplus: f64) -> Result<bool, String> {
+fn remove_pure_site(
+    sim: &mut Simulation,
+    kind: ZoneKind,
+    metric: Metric,
+    surplus: f64,
+) -> Result<bool, String> {
     let candidate = {
         let map = sim.map();
         map.buildings()
@@ -523,7 +567,11 @@ fn remove_pure_site(sim: &mut Simulation, kind: ZoneKind, surplus: f64) -> Resul
                     return None;
                 }
                 // A matched control can retire a different site of the same capacity.
-                if sim.building_parking(id).is_some_and(|parking| parking.occupied != 0 || parking.held != 0) {
+                let busy = sim
+                    .building_parking(id)
+                    .is_some_and(|parking| parking.occupied != 0 || parking.held != 0);
+                // Housing keeps its idle-only rule; a job tier may need a busy site.
+                if busy && matches!(metric, Metric::Housing) {
                     return None;
                 }
                 let (slots, users) = if kind == Residential {
@@ -531,19 +579,29 @@ fn remove_pure_site(sim: &mut Simulation, kind: ZoneKind, surplus: f64) -> Resul
                 } else {
                     (site.active_job_slots, site.filled_jobs)
                 };
-                let error = (surplus - f64::from(slots)).abs();
+                let error = (surplus - metric.site_share(kind, slots)).abs();
                 let area = map.lot_origin(id)?.shape;
-                (error < surplus).then_some((id, area, error, users))
+                (error < surplus).then_some((id, area, (busy, error), users))
             })
             .min_by(|a, b| {
-                a.2.total_cmp(&b.2)
+                a.2 .0
+                    .cmp(&b.2 .0)
+                    .then_with(|| a.2 .1.total_cmp(&b.2 .1))
                     .then_with(|| a.3.cmp(&b.3))
                     .then_with(|| a.0.cmp(&b.0))
             })
     };
-    let Some((id, area, _, _)) = candidate else {
+    let Some((id, area, (busy, _), _)) = candidate else {
         return Ok(false);
     };
+    if busy {
+        // Retiring a site refuses while cars are parked and meanwhile closes its
+        // parking to new arrivals. The next commissioning pass retires it, idle.
+        simulation::souls::development::remove_site(
+            sim, id, simulation::souls::development::RemovalCause::Bulldoze,
+        );
+        return Ok(false);
+    }
     // Clear the parcel's zoning so automatic growth cannot replace the removed site.
     sim.apply_commands([
         &WorldCommand::ZonePaint {
@@ -1922,12 +1980,11 @@ fn mixed_sellers(sim: &Simulation) -> impl Iterator<Item = SoulID> + '_ {
 
 fn check_control_capacity(mixed: DistrictCapacity, pure: DistrictCapacity) -> Result<(), String> {
     let matched = |a: f64, b: f64| a > 0.0 && b > 0.0 && (a - b).abs() <= 0.05 * b;
-    // Offices only offer Skilled jobs, which residents without secondary
-    // education cannot take, and Mixed Use offers only Basic jobs. The control
-    // matches total jobs, so the jobs it fills can differ by the Basic jobs its
-    // tier mix lacks. That allowance comes from the two cities' own slots.
-    let tier_gap = (mixed.tier_slots[0] - pure.tier_slots[0]).abs();
-    let filled_matched = |a: f64, b: f64| a > 0.0 && b > 0.0 && (a - b).abs() <= 0.05 * b + tier_gap;
+    // Offices only offer Skilled jobs and Mixed Use only Basic ones, so equal job
+    // totals can still be different labour markets: every tier must match too.
+    let tiers_matched = (0..3).all(|tier| {
+        (mixed.tier_slots[tier] - pure.tier_slots[tier]).abs() <= 0.05 * mixed.tier_slots[tier]
+    });
     let capacities = format!(
         "housing {}/{}, available jobs {}/{}, filled jobs {}/{} (MX/pure); tier slots {:?}/{:?}, tier filled {:?}/{:?}",
         mixed.housing_slots, pure.housing_slots, mixed.available_jobs, pure.available_jobs,
@@ -1936,7 +1993,8 @@ fn check_control_capacity(mixed: DistrictCapacity, pure: DistrictCapacity) -> Re
     );
     if !matched(mixed.housing_slots, pure.housing_slots)
         || !matched(mixed.available_jobs, pure.available_jobs)
-        || !filled_matched(mixed.filled_jobs, pure.filled_jobs)
+        || !matched(mixed.filled_jobs, pure.filled_jobs)
+        || !tiers_matched
     {
         return Err(format!("pure control outside 5%: {capacities}"));
     }
@@ -1983,7 +2041,7 @@ fn compare_economies(mixed: &Observation, pure: &Observation) -> Result<(), Stri
 }
 
 #[test]
-fn zones2_control_filled_jobs_may_differ_by_the_basic_jobs_its_tier_mix_lacks() {
+fn zones2_control_must_match_the_job_tiers_not_only_the_totals() {
     let mixed = DistrictCapacity {
         housing_slots: 746.0,
         available_jobs: 548.0,
@@ -1991,20 +2049,28 @@ fn zones2_control_filled_jobs_may_differ_by_the_basic_jobs_its_tier_mix_lacks() 
         tier_slots: [356.0, 192.0, 0.0],
         tier_filled: [356.0, 192.0, 0.0],
     };
-    let pure = DistrictCapacity {
+    // Matched totals, but 64 fewer Basic and 60 more Skilled seats than Mixed Use.
+    let tier_gap = DistrictCapacity {
         housing_slots: 735.0,
         available_jobs: 544.0,
         filled_jobs: 489.0,
         tier_slots: [292.0, 252.0, 0.0],
         tier_filled: [292.0, 197.0, 0.0],
     };
-    check_control_capacity(mixed, pure).unwrap();
-    // The same shortfall without a tier-mix difference is still a mismatch.
-    let same_mix = DistrictCapacity {
-        tier_slots: mixed.tier_slots,
-        ..pure
+    assert!(check_control_capacity(mixed, tier_gap).is_err());
+    let tier_matched = DistrictCapacity {
+        filled_jobs: 541.0,
+        tier_slots: [352.0, 192.0, 0.0],
+        tier_filled: [350.0, 191.0, 0.0],
+        ..tier_gap
     };
-    assert!(check_control_capacity(mixed, same_mix).is_err());
+    check_control_capacity(mixed, tier_matched).unwrap();
+    // Matched seats that the control cannot fill are a mismatch as well.
+    let unfilled = DistrictCapacity {
+        filled_jobs: 489.0,
+        ..tier_matched
+    };
+    assert!(check_control_capacity(mixed, unfilled).is_err());
 }
 
 #[test]

@@ -640,7 +640,8 @@ mod tests {
     fn p10_fix_retirees_leave_demand_unemployment_on_a_demography_only_slot() {
         use crate::souls::demography::{Demography, LIFE_YEAR_DAYS, RETIRED};
 
-        let mut ctx = TestCtx::new_fast();
+        // Legacy matcher: the demand drivers here count legacy vacancies and hand-built rosters.
+        let mut ctx = TestCtx::new_legacy();
         ctx.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(450.0, 100.0, 0.0)]);
         let home = ctx.build_house_near(vec2(150.0, 130.0));
         ctx.g.write::<Demography>().start_at(0);
@@ -789,6 +790,9 @@ mod tests {
     }
 
     fn tiered_pass(sim: &mut Simulation) {
+        // These fixtures edit power, slots and rosters behind the lifecycle hooks, so
+        // each pass re-derives the job index from them, as a load does.
+        sim.write::<JobTiers>().indexed = false;
         let (world, res) = sim.world_res();
         crate::economy::market_update_tiered(world, res);
     }
@@ -915,7 +919,7 @@ mod tests {
         let employer = company_at(&mut ctx, "office-l1", 3, vec2(220.0, 60.0), Some(road));
         for worker in workers {
             set_education(&ctx, worker, EduLevel::Secondary, vec2(220.0, 100.0));
-            ctx.g.world.companies[employer].workers.0.push(worker);
+            crate::tests::staff(&mut ctx.g, employer, worker);
         }
         crate::economy::jobtiers::migrate_filled_jobs(&ctx.g);
         let assignment = ctx.g.read::<JobTiers>().assign.clone();
@@ -1510,7 +1514,7 @@ mod tests {
         set_education(&ctx, incumbent, EduLevel::Primary, vec2(240.0, 340.0));
         labor::withdraw_application(&ctx.g.resources, incumbent);
         let building = ctx.g.world.companies[ready_pump].comp.building;
-        ctx.g.world.companies[ready_pump].workers.0.push(incumbent);
+        crate::tests::staff(&mut ctx.g, ready_pump, incumbent);
         ctx.g.world.edit_human(incumbent, |human| {
             human.work = Some(Work::new(building, WorkKind::Worker, 0.0));
         });
@@ -1645,7 +1649,7 @@ mod tests {
         set_education(&ctx, incumbent, EduLevel::Primary, vec2(240.0, 100.0));
         labor::withdraw_application(&ctx.g.resources, incumbent);
         let building = ctx.g.world.companies[pump].comp.building;
-        ctx.g.world.companies[pump].workers.0.push(incumbent);
+        crate::tests::staff(&mut ctx.g, pump, incumbent);
         ctx.g.world.edit_human(incumbent, |human| {
             human.work = Some(Work::new(building, WorkKind::Worker, 0.0));
         });
@@ -1694,7 +1698,7 @@ mod tests {
         let worker = spawn_human(&mut ctx.g, house).unwrap();
         set_education(&ctx, worker, EduLevel::Primary, vec2(240.0, 100.0));
         labor::withdraw_application(&ctx.g.resources, worker);
-        ctx.g.world.companies[pump].workers.0.push(worker);
+        crate::tests::staff(&mut ctx.g, pump, worker);
         ctx.g.world.edit_human(worker, |human| {
             human.work = Some(Work::new(building, WorkKind::Worker, 0.0));
         });
@@ -1825,7 +1829,7 @@ mod tests {
             let worker = spawn_human(&mut ctx.g, house).unwrap();
             set_education(&ctx, worker, EduLevel::Secondary, vec2(240.0, 100.0));
             labor::withdraw_application(&ctx.g.resources, worker);
-            ctx.g.world.companies[pump].workers.0.push(worker);
+            crate::tests::staff(&mut ctx.g, pump, worker);
             ctx.g.world.edit_human(worker, |human| {
                 human.work = Some(Work::new(workplace, WorkKind::Worker, 0.0));
             });
@@ -1865,7 +1869,8 @@ mod tests {
         use crate::economy::jobtiers::JobMatchWork;
         use crate::souls::desire::{Work, WorkKind};
 
-        let mut ctx = TestCtx::new_fast();
+        // Legacy-style applicants: the donor order below assumes workers without a life record.
+        let mut ctx = TestCtx::new_legacy();
         let roster_size = 32;
         let house = home(&ctx, roster_size);
         let road = road_at(&ctx, vec3(220.0, 100.0, 0.0));
@@ -1887,7 +1892,7 @@ mod tests {
         for _ in 0..roster_size {
             let worker = spawn_human(&mut ctx.g, house).unwrap();
             labor::withdraw_application(&ctx.g.resources, worker);
-            ctx.g.world.companies[shop].workers.0.push(worker);
+            crate::tests::staff(&mut ctx.g, shop, worker);
             last = Some(worker);
         }
         let worker = last.unwrap();
@@ -1981,7 +1986,7 @@ mod tests {
         for worker in [basic, graduate] {
             set_education(&ctx, worker, EduLevel::Primary, vec2(170.0, 100.0));
             labor::withdraw_application(&ctx.g.resources, worker);
-            ctx.g.world.companies[donor].workers.0.push(worker);
+            crate::tests::staff(&mut ctx.g, donor, worker);
             ctx.g.world.edit_human(worker, |human| {
                 human.work = Some(Work::new(workplace, WorkKind::Worker, 0.0))
             });
@@ -2067,7 +2072,7 @@ mod tests {
             let worker = spawn_human(&mut ctx.g, house).unwrap();
             set_education(&ctx, worker, EduLevel::Secondary, vec2(170.0, 100.0));
             labor::withdraw_application(&ctx.g.resources, worker);
-            ctx.g.world.companies[donor].workers.0.push(worker);
+            crate::tests::staff(&mut ctx.g, donor, worker);
             ctx.g.world.edit_human(worker, |human| {
                 human.work = Some(Work::new(workplace, WorkKind::Worker, 0.0));
             });
@@ -2122,7 +2127,7 @@ mod tests {
             let worker = spawn_human(&mut ctx.g, house).unwrap();
             set_education(&ctx, worker, EduLevel::Secondary, vec2(170.0, 100.0));
             labor::withdraw_application(&ctx.g.resources, worker);
-            ctx.g.world.companies[donor].workers.0.push(worker);
+            crate::tests::staff(&mut ctx.g, donor, worker);
             ctx.g.world.edit_human(worker, |human| {
                 human.work = Some(Work::new(workplace, WorkKind::Worker, 0.0))
             });
@@ -2197,7 +2202,8 @@ mod tests {
 
     #[test]
     fn p1a_demand_bootstrap_and_ema_cadence() {
-        let mut ctx = TestCtx::new_fast();
+        // Legacy matcher: the demand drivers here count legacy vacancies and hand-built rosters.
+        let mut ctx = TestCtx::new_legacy();
         *ctx.g.write::<GameTime>() = GameTime::new(Tick(DEMAND_OFFSET_TICKS - 2));
         ctx.tick_fast();
         assert!(ctx.g.read::<ZoneDemand>().values.is_empty());
@@ -2259,7 +2265,8 @@ mod tests {
     fn demand_drivers_store_signed_terms_before_smoothing() {
         use ZoneKind::{Commercial, Industrial, Office, Residential};
 
-        let mut ctx = TestCtx::new_fast();
+        // Legacy matcher: the demand drivers here count legacy vacancies and hand-built rosters.
+        let mut ctx = TestCtx::new_legacy();
         assert!(ctx.g.read::<ZoneDemand>().drivers(Residential).is_none());
         sample(&mut ctx.g, 1);
         assert!(ctx.g.read::<ZoneDemand>().top_driver(Office).is_none());
@@ -2303,7 +2310,8 @@ mod tests {
     #[test]
     fn p1a_demand_deterministic_two_runs() {
         fn trajectory() -> Vec<BTreeMap<ZoneKind, f32>> {
-            let mut ctx = TestCtx::new_fast();
+            // Legacy matcher: the demand drivers here count legacy vacancies and hand-built rosters.
+            let mut ctx = TestCtx::new_legacy();
             let initial = sample(&mut ctx.g, 1);
             let house = home(&ctx, 1);
             let human = spawn_human(&mut ctx.g, house).unwrap();
@@ -2337,6 +2345,7 @@ mod tests {
             let (world, _) = ctx.g.world_res();
             let hired = world.companies[industrial].workers.0.pop().unwrap();
             world.companies[commercial].workers.0.push(hired);
+            crate::tests::reseat(&ctx.g);
             let staffed = sample(&mut ctx.g, 4);
 
             let raw_residential = 40.0 + K_JOBS * 10.0;

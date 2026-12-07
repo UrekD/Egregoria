@@ -39,72 +39,96 @@
         "id": 1,
         "metric": "People AtLeast",
         "threshold": 1000,
+        "streak_days": 1,
+        "min_denominator": 0,
         "reading": 481
       },
       {
         "id": 2,
         "metric": "People AtLeast",
         "threshold": 5000,
+        "streak_days": 1,
+        "min_denominator": 0,
         "reading": 481
       },
       {
         "id": 3,
         "metric": "EmploymentShare AtLeast",
         "threshold": 900,
+        "streak_days": 3,
+        "min_denominator": 50,
         "reading": 930
       },
       {
         "id": 4,
         "metric": "VacancyShareBasic AtMost",
         "threshold": 150,
+        "streak_days": 3,
+        "min_denominator": 40,
         "reading": 0
       },
       {
         "id": 5,
         "metric": "VacancyShareSkilled AtMost",
         "threshold": 150,
+        "streak_days": 3,
+        "min_denominator": 20,
         "reading": 0
       },
       {
         "id": 6,
         "metric": "SecondaryShare AtLeast",
         "threshold": 400,
+        "streak_days": 3,
+        "min_denominator": 50,
         "reading": 667
       },
       {
         "id": 7,
         "metric": "MedianBurden AtMost",
         "threshold": 350,
+        "streak_days": 3,
+        "min_denominator": 20,
         "reading": 16
       },
       {
         "id": 8,
         "metric": "SchoolCoverageShare AtLeast",
         "threshold": 700,
+        "streak_days": 3,
+        "min_denominator": 20,
         "reading": 851
       },
       {
         "id": 9,
         "metric": "SeatCoverageShare AtLeast",
         "threshold": 700,
+        "streak_days": 3,
+        "min_denominator": 20,
         "reading": "not_listed"
       },
       {
         "id": 10,
         "metric": "DependencyRatio Between(300, 900)",
         "threshold": 0,
+        "streak_days": 5,
+        "min_denominator": 50,
         "reading": 522
       },
       {
         "id": 11,
         "metric": "DistrictsWithTaxDelta AtLeast",
         "threshold": 1,
+        "streak_days": 1,
+        "min_denominator": 0,
         "reading": 0
       },
       {
         "id": 12,
         "metric": "VacancyShareProfessional AtMost",
         "threshold": 150,
+        "streak_days": 3,
+        "min_denominator": 20,
         "reading": "not_listed"
       }
     ]
@@ -149,72 +173,96 @@
         "id": 1,
         "metric": "People AtLeast",
         "threshold": 1000,
+        "streak_days": 1,
+        "min_denominator": 0,
         "reading": 554
       },
       {
         "id": 2,
         "metric": "People AtLeast",
         "threshold": 5000,
+        "streak_days": 1,
+        "min_denominator": 0,
         "reading": 554
       },
       {
         "id": 3,
         "metric": "EmploymentShare AtLeast",
         "threshold": 900,
+        "streak_days": 3,
+        "min_denominator": 50,
         "reading": 904
       },
       {
         "id": 4,
         "metric": "VacancyShareBasic AtMost",
         "threshold": 150,
+        "streak_days": 3,
+        "min_denominator": 40,
         "reading": 0
       },
       {
         "id": 5,
         "metric": "VacancyShareSkilled AtMost",
         "threshold": 150,
+        "streak_days": 3,
+        "min_denominator": 20,
         "reading": 0
       },
       {
         "id": 6,
         "metric": "SecondaryShare AtLeast",
         "threshold": 400,
+        "streak_days": 3,
+        "min_denominator": 50,
         "reading": 672
       },
       {
         "id": 7,
         "metric": "MedianBurden AtMost",
         "threshold": 350,
+        "streak_days": 3,
+        "min_denominator": 20,
         "reading": 16
       },
       {
         "id": 8,
         "metric": "SchoolCoverageShare AtLeast",
         "threshold": 700,
+        "streak_days": 3,
+        "min_denominator": 20,
         "reading": 830
       },
       {
         "id": 9,
         "metric": "SeatCoverageShare AtLeast",
         "threshold": 700,
+        "streak_days": 3,
+        "min_denominator": 20,
         "reading": "not_listed"
       },
       {
         "id": 10,
         "metric": "DependencyRatio Between(300, 900)",
         "threshold": 0,
+        "streak_days": 5,
+        "min_denominator": 50,
         "reading": 605
       },
       {
         "id": 11,
         "metric": "DistrictsWithTaxDelta AtLeast",
         "threshold": 1,
+        "streak_days": 1,
+        "min_denominator": 0,
         "reading": 0
       },
       {
         "id": 12,
         "metric": "VacancyShareProfessional AtMost",
         "threshold": 150,
+        "streak_days": 3,
+        "min_denominator": 20,
         "reading": "not_listed"
       }
     ]
@@ -259,72 +307,96 @@
         "id": 1,
         "metric": "People AtLeast",
         "threshold": 1000,
+        "streak_days": 1,
+        "min_denominator": 0,
         "reading": 508
       },
       {
         "id": 2,
         "metric": "People AtLeast",
         "threshold": 5000,
+        "streak_days": 1,
+        "min_denominator": 0,
         "reading": 508
       },
       {
         "id": 3,
         "metric": "EmploymentShare AtLeast",
         "threshold": 900,
+        "streak_days": 3,
+        "min_denominator": 50,
         "reading": 987
       },
       {
         "id": 4,
         "metric": "VacancyShareBasic AtMost",
         "threshold": 150,
+        "streak_days": 3,
+        "min_denominator": 40,
         "reading": 0
       },
       {
         "id": 5,
         "metric": "VacancyShareSkilled AtMost",
         "threshold": 150,
+        "streak_days": 3,
+        "min_denominator": 20,
         "reading": 84
       },
       {
         "id": 6,
         "metric": "SecondaryShare AtLeast",
         "threshold": 400,
+        "streak_days": 3,
+        "min_denominator": 50,
         "reading": 689
       },
       {
         "id": 7,
         "metric": "MedianBurden AtMost",
         "threshold": 350,
+        "streak_days": 3,
+        "min_denominator": 20,
         "reading": 16
       },
       {
         "id": 8,
         "metric": "SchoolCoverageShare AtLeast",
         "threshold": 700,
+        "streak_days": 3,
+        "min_denominator": 20,
         "reading": 849
       },
       {
         "id": 9,
         "metric": "SeatCoverageShare AtLeast",
         "threshold": 700,
+        "streak_days": 3,
+        "min_denominator": 20,
         "reading": "not_listed"
       },
       {
         "id": 10,
         "metric": "DependencyRatio Between(300, 900)",
         "threshold": 0,
+        "streak_days": 5,
+        "min_denominator": 50,
         "reading": 592
       },
       {
         "id": 11,
         "metric": "DistrictsWithTaxDelta AtLeast",
         "threshold": 1,
+        "streak_days": 1,
+        "min_denominator": 0,
         "reading": 0
       },
       {
         "id": 12,
         "metric": "VacancyShareProfessional AtMost",
         "threshold": 150,
+        "streak_days": 3,
+        "min_denominator": 20,
         "reading": "not_listed"
       }
     ]
@@ -369,72 +441,96 @@
         "id": 1,
         "metric": "People AtLeast",
         "threshold": 1000,
+        "streak_days": 1,
+        "min_denominator": 0,
         "reading": 805
       },
       {
         "id": 2,
         "metric": "People AtLeast",
         "threshold": 5000,
+        "streak_days": 1,
+        "min_denominator": 0,
         "reading": 805
       },
       {
         "id": 3,
         "metric": "EmploymentShare AtLeast",
         "threshold": 900,
+        "streak_days": 3,
+        "min_denominator": 50,
         "reading": 926
       },
       {
         "id": 4,
         "metric": "VacancyShareBasic AtMost",
         "threshold": 150,
+        "streak_days": 3,
+        "min_denominator": 40,
         "reading": 0
       },
       {
         "id": 5,
         "metric": "VacancyShareSkilled AtMost",
         "threshold": 150,
+        "streak_days": 3,
+        "min_denominator": 20,
         "reading": 0
       },
       {
         "id": 6,
         "metric": "SecondaryShare AtLeast",
         "threshold": 400,
+        "streak_days": 3,
+        "min_denominator": 50,
         "reading": 297
       },
       {
         "id": 7,
         "metric": "MedianBurden AtMost",
         "threshold": 350,
+        "streak_days": 3,
+        "min_denominator": 20,
         "reading": 48
       },
       {
         "id": 8,
         "metric": "SchoolCoverageShare AtLeast",
         "threshold": 700,
+        "streak_days": 3,
+        "min_denominator": 20,
         "reading": "skip"
       },
       {
         "id": 9,
         "metric": "SeatCoverageShare AtLeast",
         "threshold": 700,
+        "streak_days": 3,
+        "min_denominator": 20,
         "reading": "not_listed"
       },
       {
         "id": 10,
         "metric": "DependencyRatio Between(300, 900)",
         "threshold": 0,
+        "streak_days": 5,
+        "min_denominator": 50,
         "reading": 145
       },
       {
         "id": 11,
         "metric": "DistrictsWithTaxDelta AtLeast",
         "threshold": 1,
+        "streak_days": 1,
+        "min_denominator": 0,
         "reading": 0
       },
       {
         "id": 12,
         "metric": "VacancyShareProfessional AtMost",
         "threshold": 150,
+        "streak_days": 3,
+        "min_denominator": 20,
         "reading": "not_listed"
       }
     ]

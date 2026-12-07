@@ -549,40 +549,6 @@ mod tests {
     }
 
     #[test]
-    fn goal_defs_are_frozen_at_the_recorded_baselines() {
-        // Frozen by P10-A after `scenarios goal-baselines` recorded every metric on
-        // three stock seeds at game day 30 and on the zones2 core fixture
-        // (scenarios/baselines/p10_goal_baselines.json). Changing a row needs new baselines.
-        use Cmp::*;
-        use Metric::*;
-        let frozen = [
-            (1, People, AtLeast, 1000, 1, 0),
-            (2, People, AtLeast, 5000, 1, 0),
-            (3, EmploymentShare, AtLeast, 900, 3, 50),
-            (4, VacancyShareBasic, AtMost, 150, 3, 40),
-            (5, VacancyShareSkilled, AtMost, 150, 3, 20),
-            (6, SecondaryShare, AtLeast, 400, 3, 50),
-            (7, MedianBurden, AtMost, 350, 3, 20),
-            (8, SchoolCoverageShare, AtLeast, 700, 3, 20),
-            (9, SeatCoverageShare, AtLeast, 700, 3, 20),
-            (10, DependencyRatio, Between(300, 900), 0, 5, 50),
-            (11, DistrictsWithTaxDelta, AtLeast, 1, 1, 0),
-            (12, VacancyShareProfessional, AtMost, 150, 3, 20),
-        ];
-        assert_eq!(
-            GOAL_DEFS.map(|goal| (
-                goal.id,
-                goal.metric,
-                goal.cmp,
-                goal.threshold,
-                goal.streak_days,
-                goal.min_denominator
-            )),
-            frozen
-        );
-    }
-
-    #[test]
     fn vacancy_goals_skip_until_the_matcher_publishes_slots() {
         let mut goals = Goals::default();
         // No open slots would pass every vacancy goal if a legacy city counted.

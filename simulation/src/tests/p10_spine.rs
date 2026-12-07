@@ -1628,7 +1628,7 @@ fn new_games_run_the_life_course_and_the_tiered_matcher() {
     drop(tiers);
     validate_households(&sim).unwrap();
 
-    let mut ctx = crate::tests::TestCtx::new_active();
+    let mut ctx = crate::tests::TestCtx::new();
     ctx.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(440.0, 100.0, 0.0)]);
     let home = ctx.build_house_near(vec2(250.0, 130.0));
     let resident = crate::souls::human::spawn_human(&mut ctx.g, home).unwrap();
@@ -1654,14 +1654,51 @@ fn an_indexed_city_without_assignments_reloads_tiered() {
 }
 
 #[test]
-fn a_pre_p10_release_is_refused_as_an_older_version() {
-    // The released v0.15.0 wrote no household resources and is not migrated.
-    assert!(!crate::compatible_save_version("0.15.0"));
+fn the_v0_15_line_loads_as_a_legacy_city_and_older_unknown_versions_are_refused() {
+    init_test_simulation();
+    // A v0.15.x save is the current layout without the household resources.
+    let released = |version: &str, protocol: &str| {
+        let bytes = Bincode::encode(&Simulation::new(false)).unwrap();
+        let mut snapshot: SimulationDeser = Bincode::decode(&bytes).unwrap();
+        snapshot._header.version = version.to_owned();
+        let mut replay = crate::Replay::default();
+        replay.version = format!("{version}+{protocol}");
+        snapshot
+            .res
+            .insert("replay".to_owned(), JSON::encode(&replay).unwrap());
+        snapshot
+    };
+    for version in ["0.15.0", "0.15.1"] {
+        let error = released(version, "commands.9")
+            .into_sim()
+            .err()
+            .expect("household resources")
+            .to_string();
+        assert!(error.contains("presence or absence"), "{error}");
+
+        let mut snapshot = released(version, "commands.9");
+        for name in RESOURCES {
+            snapshot.res.remove(name).unwrap();
+        }
+        let legacy = snapshot.into_sim().unwrap();
+        assert!(!legacy.read::<Demography>().is_active(), "{version}");
+        assert!(!legacy.read::<JobTiers>().indexed, "{version}");
+    }
+    // The command protocol of the release must match its version.
+    let mut snapshot = released("0.15.0", "commands.3");
+    for name in RESOURCES {
+        snapshot.res.remove(name).unwrap();
+    }
+    assert!(snapshot.into_sim().is_err());
+
+    assert!(crate::compatible_save_version("0.15.1"));
+    assert!(crate::compatible_save_version(crate::VERSION));
+    assert!(!crate::compatible_save_version("0.15."));
+    assert!(!crate::compatible_save_version("0.9.0"));
     let error = crate::SaveLoadError::Incompatible {
-        version: "0.15.0".into(),
+        version: "0.9.0".into(),
     };
     assert!(error.to_string().contains("older"), "{error}");
-    assert!(crate::compatible_save_version(crate::VERSION));
 }
 
 #[test]
@@ -1720,4 +1757,56 @@ fn reload_restores_the_route_search_revision_counters() {
         live.map().directed_route_revision(),
         resumed.map().directed_route_revision()
     );
+}
+
+#[test]
+fn life_records_without_an_active_demography_are_refused() {
+    init_test_simulation();
+    let mut ctx = crate::tests::TestCtx::new();
+    ctx.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(440.0, 100.0, 0.0)]);
+    let home = ctx.build_house_near(vec2(250.0, 130.0));
+    let resident = crate::souls::human::spawn_human(&mut ctx.g, home).unwrap();
+    validate_households(&ctx.g).unwrap();
+    reopen_slot(&ctx.g);
+
+    // Inactive means an empty ledger. The decoder refuses life records behind it,
+    // so such a slot never reaches `validate_households`.
+    ctx.g.write::<Demography>().ledger.days.clear();
+    assert!(ctx.g.read::<Demography>().lives.contains_key(&resident));
+    let bytes = ctx
+        .g
+        .encode_slot(SnapshotRevision::new(1))
+        .unwrap()
+        .into_snapshot_bytes();
+    let error = Simulation::load_compressed_snapshot(&bytes, usize::MAX)
+        .err()
+        .expect("slot with lives and no active demography");
+    assert!(error.to_string().contains("without a ledger"), "{error}");
+}
+
+#[test]
+fn a_published_income_record_does_not_outlive_its_demolished_home() {
+    use crate::economy::income::{HomeEconomics, IncomeSnapshot};
+
+    init_test_simulation();
+    let mut ctx = crate::tests::TestCtx::new();
+    ctx.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(440.0, 100.0, 0.0)]);
+    let home = ctx.build_house_near(vec2(250.0, 130.0));
+    crate::souls::human::spawn_human(&mut ctx.g, home).unwrap();
+    {
+        // As the hourly pass leaves it.
+        let mut income = ctx.g.write::<IncomeSnapshot>();
+        income.published_hour = Some(0);
+        income.city_median_wage = 700;
+        income.by_building.insert(home, HomeEconomics::default());
+    }
+    validate_households(&ctx.g).unwrap();
+    reopen_slot(&ctx.g);
+
+    assert!(crate::souls::lifecycle::remove_site(&mut ctx.g, home));
+    assert!(!ctx.g.read::<IncomeSnapshot>().by_building.contains_key(&home));
+    // Saved before the next hourly pass, the city must still reload.
+    validate_households(&ctx.g).unwrap();
+    let resumed = reopen_slot(&ctx.g);
+    assert_eq!(resumed.hashes(), ctx.g.hashes());
 }

@@ -527,7 +527,8 @@ fn pathpark_snapshot_rejects_vehicle_stage_without_matching_claim() {
 
 #[test]
 fn pathpark_stock_snapshot_imports_without_driveway_resource() {
-    let ctx = TestCtx::new();
+    // A stock snapshot predates households and loads as a legacy city.
+    let ctx = TestCtx::new_legacy();
     let mut stock = super::p9_fire::pre_fire_snapshot(
         &ctx,
         r#"{"version":"0.13.1+commands.2","enabled":false,"commands":[]}"#,

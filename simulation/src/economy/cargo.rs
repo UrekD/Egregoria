@@ -4356,10 +4356,10 @@ mod lifecycle_tests {
             let SoulID::GoodsCompany(company) = source.soul else {
                 unreachable!()
             };
+            crate::tests::staff(&mut ctx.g, company, driver);
             let world = ctx.g.world_mut_unchecked();
             let source_company = &mut world.companies[company];
             let truck = source_company.comp.trucks[0];
-            source_company.workers.0.push(driver);
             source_company.comp.driver = Some(driver);
             let human = &mut world.humans[driver];
             human.location = Location::Building(source.building);
@@ -4439,32 +4439,28 @@ mod lifecycle_tests {
     }
 
     fn p10_retirement_driver_fixture() -> Fixture {
-        use crate::souls::demography::{
-            Demography, EduLevel, EventId, Life, LifeEvent, LIFE_YEAR_DAYS,
-        };
+        use crate::souls::demography::{Demography, EduLevel, EventId, LifeEvent, LIFE_YEAR_DAYS};
 
         let f = Fixture::new();
-        let driver = f.ctx.g.get(f.driver).unwrap();
-        let home_pos = f.ctx.g.map().get(driver.home.house).unwrap().door_pos.xy();
         {
+            // The driver already has the life record a new game gave them. Age them
+            // to retirement and move their retirement event to the first slice.
             let mut demo = f.ctx.g.write::<Demography>();
-            demo.start_at(0);
-            let event = (0, EventId(0));
-            demo.next_event = 1;
+            let demo = &mut *demo;
+            let life = demo.lives.get_mut(&f.driver).unwrap();
+            if let Some(old) = life.retire_event.take() {
+                demo.due.remove(&old);
+            }
+            if let Some(old) = life.senior_event.take() {
+                demo.due.remove(&old);
+            }
+            let event = (0, EventId(demo.next_event));
+            demo.next_event += 1;
             demo.due.insert(event, LifeEvent::Retire(f.driver));
-            demo.lives.insert(
-                f.driver,
-                Life {
-                    born_life_day: -65 * i64::from(LIFE_YEAR_DAYS),
-                    edu: EduLevel::None,
-                    adult_edu_days: 0,
-                    flags: 0,
-                    cohorts: [None; 3],
-                    retire_event: Some(event),
-                    senior_event: None,
-                    home_pos,
-                },
-            );
+            life.born_life_day = -65 * i64::from(LIFE_YEAR_DAYS);
+            life.edu = EduLevel::None;
+            life.flags = 0;
+            life.retire_event = Some(event);
         }
         crate::economy::labor::withdraw_application(&f.ctx.g.resources, f.driver);
         crate::economy::jobtiers::migrate_filled_jobs(&f.ctx.g);
@@ -4774,10 +4770,12 @@ mod lifecycle_tests {
         let SoulID::GoodsCompany(company) = endpoint.soul else {
             unreachable!()
         };
+        let truck = {
+            let company = &f.ctx.g.world.companies[company];
+            company.comp.trucks[company.workers.0.len()]
+        };
+        crate::tests::staff(&mut f.ctx.g, company, driver);
         let world = f.ctx.g.world_mut_unchecked();
-        let company = &mut world.companies[company];
-        let truck = company.comp.trucks[company.workers.0.len()];
-        company.workers.0.push(driver);
         let human = &mut world.humans[driver];
         human.location = Location::Building(endpoint.building);
         let mut work = Work::new(
@@ -5746,8 +5744,8 @@ mod lifecycle_tests {
 
         let house = f.ctx.build_house_near(vec2(100.0, 380.0));
         let second = spawn_human(&mut f.ctx.g, house).unwrap();
+        crate::tests::staff(&mut f.ctx.g, mill, second);
         let world = f.ctx.g.world_mut_unchecked();
-        world.companies[mill].workers.0.push(second);
         world.edit_human(second, |human| {
             let mut work = Work::new(workplace, WorkKind::Worker, 0.0);
             work.work_inter = RecTimeInterval::always();
@@ -6006,8 +6004,8 @@ mod lifecycle_tests {
         for i in 1..n_workers {
             let house = f.ctx.build_house_near(vec2(100.0, 210.0 + 10.0 * i as f32));
             let worker = spawn_human(&mut f.ctx.g, house).unwrap();
+            crate::tests::staff(&mut f.ctx.g, farm, worker);
             let world = f.ctx.g.world_mut_unchecked();
-            world.companies[farm].workers.0.push(worker);
             let truck = world.companies[farm].comp.trucks.get(i as usize).copied();
             world.edit_human(worker, |human| {
                 let kind = truck.map_or(WorkKind::Worker, |truck| WorkKind::Driver {

@@ -138,6 +138,8 @@ const PRE_FIRE_VERSION: &str = "0.12.0";
 const PRE_FLEET_VERSION: &str = "0.13.0";
 /// The stock v0.14.0 release, before passenger journeys and rail.
 const PRE_PASSENGER_VERSION: &str = "0.14.0";
+/// The released v0.15 line: the current layout before the P10 household resources.
+const PRE_HOUSEHOLDS_LINE: &str = "0.15.";
 const STOCK_PRE_FIRE_REGISTRY: u64 = 0x3043_cb34_6553_1b7d;
 const STOCK_PRE_SCALE_REGISTRY: u64 = 0x72b8_f131_c320_71d4;
 /// The effective prototype registry of the released v0.14.0 build (tag v0.14.0, 65b92468).
@@ -159,14 +161,15 @@ const SURFACE_LOT_SNAPSHOT_VERSION: &str = "0.12.0+pathpark.3";
 const PATHPARK_SNAPSHOT_VERSION: &str = "0.12.0+pathpark.4";
 
 fn has_property_parking(version: &str) -> bool {
-    matches!(
-        version,
-        VERSION
-            | PRE_PASSENGER_VERSION
-            | PROPERTY_PARKING_VERSION
-            | SURFACE_LOT_SNAPSHOT_VERSION
-            | PATHPARK_SNAPSHOT_VERSION
-    )
+    SnapshotSchema::is_pre_households(version)
+        || matches!(
+            version,
+            VERSION
+                | PRE_PASSENGER_VERSION
+                | PROPERTY_PARKING_VERSION
+                | SURFACE_LOT_SNAPSHOT_VERSION
+                | PATHPARK_SNAPSHOT_VERSION
+        )
 }
 
 fn pathpark_preview_snapshot(version: &str) -> bool {
@@ -184,6 +187,8 @@ enum SnapshotSchema {
     Current,
     /// Current layout before passenger journeys, rail and their saved search work.
     PrePassenger,
+    /// The v0.15.x layout: current, without the P10 household resources.
+    PreHouseholds,
     P9Wave1,
     PathPark,
     P7P8,
@@ -200,6 +205,7 @@ impl SnapshotSchema {
             PRE_P7_VERSION => Self::P6,
             PRE_ORIGIN_VERSION => Self::PreOrigin,
             PRE_SCALE_VERSION => Self::PreScale,
+            version if Self::is_pre_households(version) => Self::PreHouseholds,
             version if pathpark_preview_snapshot(version) => Self::PathPark,
             version if ["0.12.", "0.13."].iter().any(|prefix| {
                 version.strip_prefix(prefix).is_some_and(|patch| {
@@ -207,6 +213,12 @@ impl SnapshotSchema {
                 })
             }) => Self::P7P8,
             _ => return None,
+        })
+    }
+
+    fn is_pre_households(version: &str) -> bool {
+        version.strip_prefix(PRE_HOUSEHOLDS_LINE).is_some_and(|patch| {
+            !patch.is_empty() && patch.bytes().all(|byte| byte.is_ascii_digit())
         })
     }
 
@@ -228,14 +240,14 @@ impl SnapshotSchema {
 
     /// Snapshots written with the current resource layout.
     fn has_current_layout(self) -> bool {
-        matches!(self, Self::Current | Self::PrePassenger)
+        matches!(self, Self::Current | Self::PrePassenger | Self::PreHouseholds)
     }
 
     fn registry(self) -> Result<u64, SaveLoadError> {
         let installed = prototypes::try_prototypes().ok_or(SaveLoadError::PrototypeRegistry)?;
         let projection = installed.pre_fire_fingerprint();
         match self {
-            Self::Current => Ok(installed.fingerprint()),
+            Self::Current | Self::PreHouseholds => Ok(installed.fingerprint()),
             Self::PrePassenger => Ok(installed.pre_passenger_fingerprint()),
             Self::P9Wave1 => Ok(installed.pre_parking_fingerprint()),
             Self::PathPark => Ok(installed.pathpark_fingerprint()),
@@ -266,6 +278,11 @@ impl SnapshotSchema {
         match self {
             Self::Current => false,
             Self::PrePassenger => version.split_once('+') == Some((PRE_PASSENGER_VERSION, "commands.7")),
+            Self::PreHouseholds => {
+                version.split_once('+').is_some_and(|(release, protocol)| {
+                    release == snapshot_version && matches!(protocol, "commands.8" | "commands.9")
+                })
+            }
             Self::P9Wave1 => version == "0.13.0+commands.3",
             Self::PathPark => version == match snapshot_version {
                 PRE_PROPERTY_PARKING_VERSION => "0.12.0+commands.3",
@@ -2273,7 +2290,7 @@ impl SimulationDeser {
         let has_incidents = schema.has_current_layout() || schema == SnapshotSchema::P9Wave1;
         // Passenger journeys and rail postdate every other layout, which therefore
         // never carries them: they load as empty.
-        let has_passengers = schema == SnapshotSchema::Current;
+        let has_passengers = matches!(schema, SnapshotSchema::Current | SnapshotSchema::PreHouseholds);
         // The P10 household resources exist only in the current layout, which
         // requires all of them; older layouts load as cities without households.
         let has_households = schema == SnapshotSchema::Current;
@@ -2338,13 +2355,15 @@ impl SimulationDeser {
                         || (requires_driveways && l.name == "driveway_traffic")
                         || (has_property_parking(&self._header.version)
                             && l.name == "property_parking")
-                        || (matches!(
-                            self._header.version.as_str(),
-                            VERSION
-                                | PRE_PASSENGER_VERSION
-                                | PATHPARK_SNAPSHOT_VERSION
-                                | SURFACE_LOT_SNAPSHOT_VERSION
-                        ) && l.name == "surface_lots");
+                        || ((SnapshotSchema::is_pre_households(&self._header.version)
+                            || matches!(
+                                self._header.version.as_str(),
+                                VERSION
+                                    | PRE_PASSENGER_VERSION
+                                    | PATHPARK_SNAPSHOT_VERSION
+                                    | SURFACE_LOT_SNAPSHOT_VERSION
+                            ))
+                            && l.name == "surface_lots");
                     if l.optional && !required {
                         continue;
                     }
@@ -2518,12 +2537,19 @@ impl SimulationDeser {
         }
 
         // The map rebuilds above move the route-search counters. Searches that
-        // start after the load must record the values the saved city had.
-        if let Some((topology, policy)) = self
-            .res
-            .get("driveway_traffic")
-            .and_then(|bytes| transportation::DrivewayTraffic::load(bytes).ok())
-            .and_then(|(_, revision)| revision)
+        // start after the load must record the values the saved city had. The
+        // counters only ever grow, so nothing may have cached a result under a
+        // revision from the rebuild window.
+        debug_assert!(
+            sim.read::<ParkingManagement>().reroute_failures.is_empty()
+                && sim.read::<transportation::TransportGrid>().traversal_index_is_cold(),
+            "route-search caches were filled during the load"
+        );
+        // `Router` drive checks are per-entity and not serialized, so they start empty.
+        if let Some((topology, policy)) = sim
+            .write::<transportation::DrivewayTraffic>()
+            .loaded_revision
+            .take()
         {
             let mut map = sim.map_mut();
             map.walking_topology_generation = topology;

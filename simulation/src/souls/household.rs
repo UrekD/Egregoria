@@ -1201,6 +1201,9 @@ mod tests {
     #[test]
     fn e1_work_attendance_and_park_dwell() {
         let (mut test, id, _) = street();
+        // Legacy hiring: the matcher would employ the unemployed residents, whose extra
+        // work trips this test does not count.
+        test.g.deactivate_households();
         let (job, employer) = business(&mut test, 230.0, "commercial-l1");
         let (park, park_owner) = business(&mut test, 320.0, "park");
         business_at(&mut test, vec2(275.0, 65.0), "solar-panel");
@@ -1219,10 +1222,7 @@ mod tests {
         let SoulID::GoodsCompany(park_company) = owner else {
             panic!("missing park company")
         };
-        test.g.world_mut_unchecked().companies[park_company]
-            .workers
-            .0
-            .push(second);
+        crate::tests::staff(&mut test.g, park_company, second);
         let mut staff = Work::new(park, WorkKind::Worker, 0.0);
         staff.work_inter = prototypes::RecTimeInterval::never();
         test.g.world_mut_unchecked().humans[second].work = Some(staff);

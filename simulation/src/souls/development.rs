@@ -1127,7 +1127,7 @@ mod tests {
                 let pump = provider(sim, road, "water-pump", 450.0);
                 let outlet = provider(sim, road, "sewage-outlet", 510.0);
                 for company in [pump, outlet] {
-                    sim.world.companies[company].workers.0.push(worker);
+                    crate::tests::staff(sim, company, worker);
                 }
                 sim.write::<GameTime>().tick.0 = TICKS_PER_HOUR + UtilityFlow::UPDATE_OFFSET;
                 let (world, resources) = sim.world_res();
@@ -1519,7 +1519,7 @@ mod tests {
                         .has_access(door)
                 };
                 assert!(!access(&test.g));
-                test.g.world.companies[company].workers.0.push(shopper);
+                crate::tests::staff(&mut test.g, company, shopper);
                 assert!(
                     access(&test.g),
                     "a staffed shop with empty shelves provides retail access"
@@ -1604,6 +1604,9 @@ mod tests {
                     end
                 "#,
                 );
+                // Legacy hiring: the rosters below repeat one placeholder tenant, which a
+                // tiered job book cannot hold.
+                test.g.deactivate_households();
                 let sim = &mut test.g;
                 let site = place(sim, ZoneKind::MixedUse, 280.0);
                 let tenant = spawn_human(sim, site).unwrap();
@@ -1759,7 +1762,7 @@ mod tests {
                 };
                 let home = place(sim, ZoneKind::Residential, 350.0);
                 let worker = spawn_human(sim, home).unwrap();
-                sim.world.companies[company].workers.0.push(worker);
+                crate::tests::staff(sim, company, worker);
                 sim.world.companies[company].comp.progress = 0.5;
                 let jobs = ItemID::new("job-opening");
                 let stock = ItemID::new("groceries");
@@ -1842,6 +1845,8 @@ mod tests {
             ),
             || {
                 let (mut test, road) = street();
+                // Legacy hiring: the shops below are staffed by hand-built rosters.
+                test.g.deactivate_households();
                 let sim = &mut test.g;
                 let pure = place(sim, ZoneKind::Residential, 240.0);
                 let mixed = place(sim, ZoneKind::MixedUse, 285.0);
@@ -1887,10 +1892,12 @@ mod tests {
                             }
                         }
                     }
+                    crate::tests::reseat(sim);
                     let worker = sim.world.humans.keys().next().unwrap();
                     for company in [pump, sewage] {
                         sim.world.companies[company].workers.0 = vec![worker];
                     }
+                    crate::tests::reseat(sim);
                     let boundary = hour * TICKS_PER_HOUR - CITY_UPDATE_INTERVAL_TICKS;
                     *sim.write::<GameTime>() =
                         GameTime::new(Tick(boundary + UtilityFlow::UPDATE_OFFSET));
@@ -2058,7 +2065,7 @@ mod tests {
                         let pending = spawn_human(sim, id).unwrap();
                         let item = prototypes::ItemID::new("retail-goods");
                         let job = prototypes::ItemID::new("job-opening");
-                        sim.world.companies[company].workers.0.push(pending);
+                        crate::tests::staff(sim, company, pending);
                         sim.world.edit_human(pending, |human| {
                             human.bought.0.insert(
                                 job,
@@ -2416,7 +2423,7 @@ mod tests {
                 let shop = open(sim, mixed);
                 let driver = spawn_human(sim, mixed).unwrap();
                 let truck = sim.world.companies[supplier].comp.trucks[0];
-                sim.world.companies[supplier].workers.0.push(driver);
+                crate::tests::staff(sim, supplier, driver);
                 sim.world.companies[supplier].comp.driver = Some(driver);
                 sim.world.edit_human(driver, |human| {
                     human.location = Location::Building(source);

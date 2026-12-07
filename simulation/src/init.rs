@@ -557,7 +557,8 @@ fn register_driveway_traffic() {
                 sim.read::<DrivewayTraffic>().save(Some(revision), output)
             }),
             load: Box::new(|sim, data| {
-                let (traffic, revision) = DrivewayTraffic::load(data)?;
+                let (mut traffic, revision) = DrivewayTraffic::load(data)?;
+                traffic.loaded_revision = revision;
                 match (traffic.is_empty(), revision) {
                     (true, None) => {}
                     (_, Some((topology, policy)))

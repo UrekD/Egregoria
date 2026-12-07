@@ -1720,6 +1720,12 @@ mod life_course_tests {
         let retirement = (0, EventId(1));
         let home_pos = ctx.g.map().get(home).unwrap().door_pos.xy();
         let mut demography = ctx.g.write::<Demography>();
+        // Replace the life record that spawning gave the parent, with its events.
+        if let Some(spawned) = demography.lives.remove(&parent) {
+            for event in [spawned.retire_event, spawned.senior_event].into_iter().flatten() {
+                demography.due.remove(&event);
+            }
+        }
         demography.ledger.days.insert(0, DemoTotals::default());
         demography.next_cohort = 1;
         demography.next_event = 2;

@@ -365,7 +365,7 @@ mod tests {
         assert!(vacant.blockers.contains(&BuildingBlocker::NoRetailAccess));
 
         let worker = spawn_human(&mut test.g, site).unwrap();
-        test.g.world.companies[company].workers.0.push(worker);
+        crate::tests::staff(&mut test.g, company, worker);
         assert_eq!(
             building_diagnostics(&test.g, site).unwrap().retail_access,
             Some(true)
@@ -423,7 +423,7 @@ mod tests {
             else {
                 panic!("expected a retail company");
             };
-            test.g.world.companies[company].workers.0.push(worker);
+            crate::tests::staff(&mut test.g, company, worker);
             let before = test.g.hashes();
             let diagnostics = building_diagnostics(&test.g, house).unwrap();
             assert_eq!(diagnostics.retail_access, Some(met));
@@ -446,7 +446,7 @@ mod tests {
     fn z3_fix_road_cut_hides_staffed_retail_before_cleanup() {
         let (mut test, site, shop) = crate::map_dynamic::accounting_site(true);
         let worker = spawn_human(&mut test.g, site).unwrap();
-        test.g.world.companies[shop].workers.0.push(worker);
+        crate::tests::staff(&mut test.g, shop, worker);
         assert_eq!(
             building_diagnostics(&test.g, site).unwrap().retail_access,
             Some(true)

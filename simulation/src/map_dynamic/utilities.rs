@@ -622,7 +622,7 @@ mod tests {
                 panic!("failed to spawn {name}");
             };
             if proto.n_workers > 0 {
-                test.g.world.companies[company].workers.0.push(worker);
+                crate::tests::staff(&mut test.g, company, worker);
             }
         }
         refresh(&mut test.g, 3001);

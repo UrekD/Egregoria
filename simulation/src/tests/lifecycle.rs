@@ -482,7 +482,6 @@ fn batch_charges_successful_links_only_and_is_deterministic_for_equal_costs() {
             assert_eq!(current, first);
         }
         test.g = Simulation::new_with_options(options);
-        test.g.deactivate_households();
     }
 }
 
@@ -670,7 +669,48 @@ fn staffed_factory(
         0.0,
     ));
     world.humans.get_mut(worker).unwrap().work = Some(Work::new(factory, WorkKind::Worker, 0.0));
+    crate::tests::reseat(&test.g);
     (company, driver, worker, truck, customer)
+}
+
+#[test]
+fn households_on_a_lost_driver_leaves_a_valid_job_book_and_a_reloadable_city() {
+    use crate::economy::jobtiers::JobTiers;
+    use crate::souls::demography::validate_households;
+
+    // Households are active, as in a new game: jobs are tiered assignments.
+    let mut test = TestCtx::new();
+    let (company, driver, worker, _, _) = staffed_factory(&mut test);
+    assert!(test.g.read::<JobTiers>().indexed);
+    validate_households(&test.g).unwrap();
+
+    crate::souls::lifecycle::despawn_human(&mut test.g, driver);
+    for _ in 0..5 {
+        test.tick_fast();
+    }
+    validate_households(&test.g).unwrap();
+    {
+        let jobs = test.g.read::<JobTiers>();
+        assert!(!jobs.assign.contains_key(&driver));
+        assert!(jobs.assign.contains_key(&worker));
+    }
+    assert!(!test.g.get(company).unwrap().workers.0.contains(&driver));
+
+    // The city saves and reloads with the same state, and both then run on alike.
+    let bytes = test
+        .g
+        .encode_slot(common::saveload::SnapshotRevision::new(1))
+        .unwrap()
+        .into_snapshot_bytes();
+    let mut resumed = Simulation::load_compressed_snapshot(&bytes, usize::MAX).unwrap();
+    assert_eq!(resumed.hashes(), test.g.hashes());
+    let mut schedule = Simulation::schedule();
+    for _ in 0..5 {
+        test.tick_fast();
+        resumed.tick(&mut schedule, &[]);
+    }
+    assert_eq!(resumed.hashes(), test.g.hashes());
+    validate_households(&resumed).unwrap();
 }
 
 #[test]
@@ -1411,6 +1451,8 @@ fn pf_d_abandonment_batch_cleans_departing_workers_and_trade_references() {
     let employer = &mut test.g.world.companies[company];
     employer.workers.0.extend(departing.iter().copied());
     employer.comp.driver = Some(departing[1]);
+    crate::tests::reseat(&test.g);
+    let employer = &mut test.g.world.companies[company];
     employer.sold.0.push(trade(
         SoulID::Human(departing[1]),
         SoulID::GoodsCompany(company),
@@ -1544,7 +1586,8 @@ fn l1_roster_basket_and_route_trace(
     use crate::{HumanEnt, HumanWork, ParCommandBuffer, INITIAL_TICK};
     use prototypes::TICKS_PER_HOUR;
 
-    let mut test = TestCtx::new_fast();
+    // Legacy hiring: the donor roster order below is the legacy matcher's.
+    let mut test = TestCtx::new_legacy();
     if full_scan {
         test.g.world.use_legacy_human_scan();
     }

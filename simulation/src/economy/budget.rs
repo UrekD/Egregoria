@@ -443,6 +443,7 @@ mod tests {
             world.humans[worker].work = Some(Work::new(mixed, WorkKind::Worker, 0.0));
             world.companies[company].workers.0.push(worker);
         }
+        crate::tests::reseat(&ctx.g);
 
         let hour = |sim: &mut Simulation| {
             sim.write::<GameTime>().tick.0 += TICKS_PER_HOUR;
@@ -890,6 +891,7 @@ mod tests {
             world.humans[worker].work = Some(Work::new(building, WorkKind::Worker, 0.0));
             world.companies[company].workers.0.push(worker);
         }
+        crate::tests::reseat(&ctx.g);
 
         let (world, resources) = ctx.g.world_res();
         *resources.write::<GameTime>() = GameTime::new(Tick(INITIAL_TICK + TICKS_PER_HOUR));

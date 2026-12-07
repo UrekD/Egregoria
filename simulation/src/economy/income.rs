@@ -364,7 +364,8 @@ mod tests {
     use prototypes::GameTime;
 
     fn city() -> (TestCtx, BuildingID) {
-        let ctx = TestCtx::new_fast();
+        // Legacy start: these tests walk a city through activation (`activate_demography`, `migrate_filled_jobs`).
+        let ctx = TestCtx::new_legacy();
         ctx.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(400.0, 100.0, 0.0)]);
         let house = ctx.build_house_near(vec2(150.0, 125.0));
         (ctx, house)

@@ -34,6 +34,8 @@ struct GoalReading {
     id: u16,
     metric: String,
     threshold: u32,
+    streak_days: u16,
+    min_denominator: u32,
     reading: serde_json::Value,
 }
 
@@ -94,6 +96,8 @@ fn record(label: String, ctx: &ScenarioCtx) -> Run {
                 id: goal.id,
                 metric: format!("{:?} {:?}", goal.metric, goal.cmp),
                 threshold: goal.threshold,
+                streak_days: goal.streak_days,
+                min_denominator: goal.min_denominator,
                 reading: describe(inputs.read(goal)),
             })
             .collect(),
@@ -160,4 +164,38 @@ pub fn cli(mut args: impl Iterator<Item = OsString>) -> Result<(), String> {
     runs.push(zones2_core()?);
     let text = serde_json::to_string_pretty(&runs).map_err(|error| error.to_string())?;
     std::fs::write(&json, text + "\n").map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The thresholds were frozen against the readings in this file. Changing a
+    /// `GOAL_DEFS` row needs new baselines (`scenarios goal-baselines`).
+    #[test]
+    fn goal_defs_are_frozen_at_the_recorded_baselines() {
+        let runs: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../baselines/p10_goal_baselines.json")).unwrap();
+        assert_eq!(runs.len(), DEFAULT_SEEDS.len() + 1);
+        for run in &runs {
+            let goals = run["goals"].as_array().unwrap();
+            assert_eq!(goals.len(), GOAL_DEFS.len(), "{}", run["label"]);
+            for (recorded, goal) in goals.iter().zip(GOAL_DEFS) {
+                let expected = serde_json::json!({
+                    "id": goal.id,
+                    "metric": format!("{:?} {:?}", goal.metric, goal.cmp),
+                    "threshold": goal.threshold,
+                    "streak_days": goal.streak_days,
+                    "min_denominator": goal.min_denominator,
+                });
+                for key in ["id", "metric", "threshold", "streak_days", "min_denominator"] {
+                    assert_eq!(
+                        recorded[key], expected[key],
+                        "goal {} {key} in {}",
+                        goal.id, run["label"]
+                    );
+                }
+            }
+        }
+    }
 }

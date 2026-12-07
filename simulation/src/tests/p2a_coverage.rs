@@ -143,7 +143,8 @@ fn p2a_coverage_starts_promptly_after_staffing() {
 
 #[test]
 fn p2a_coverage_starts_promptly_for_an_additional_provider() {
-    let mut sim = TestCtx::new_fast().g;
+    // Legacy hiring: the roster is fabricated (placeholder workers), which a tiered city cannot save.
+    let mut sim = TestCtx::new_legacy().g;
     let road = road(
         &sim,
         vec2(100.0, 400.0),
@@ -364,7 +365,8 @@ fn p2a_coverage_requires_staff_and_power_and_serves_growables() {
 
 #[test]
 fn p2a_coverage_survives_save_load() {
-    let mut sim = TestCtx::new_fast().g;
+    // Legacy hiring: the roster is fabricated (placeholder workers), which a tiered city cannot save.
+    let mut sim = TestCtx::new_legacy().g;
     let road = road(
         &sim,
         vec2(100.0, 400.0),
