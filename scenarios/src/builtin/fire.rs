@@ -1014,9 +1014,75 @@ fn prepare_scale_city(ctx: &mut ScenarioCtx) -> Result<Vec<ResponseDistrict>, St
             160.0 + (i % 8) as f32 * 750.0,
             160.0 + (i / 8) as f32 * 475.0,
         );
-        districts.push(response_district(ctx, origin, 342.0, false)?);
+        districts.push(scale_response_district(ctx, origin)?);
     }
     Ok(districts)
+}
+
+fn scale_response_district(
+    ctx: &mut ScenarioCtx,
+    origin: geom::Vec2,
+) -> Result<ResponseDistrict, String> {
+    use prototypes::ItemID;
+    use simulation::economy::Market;
+    use simulation::map_dynamic::BuildingInfos;
+    use simulation::SoulID;
+
+    let district = response_district(ctx, origin, 342.0, false)?;
+    let Some(employer @ SoulID::GoodsCompany(_)) =
+        ctx.sim.read::<BuildingInfos>().owner(district.station)
+    else {
+        return Err("scale district lost its fire station operator".into());
+    };
+    // The company posts one vacancy per job at creation, but the fixture seats
+    // the authored crew directly. Retire one vacancy per authored hire so the
+    // job market cannot hire outsiders into seats the crew already holds.
+    let hired = i32::try_from(district.staff.len()).map_err(|error| error.to_string())?;
+    ctx.sim
+        .write::<Market>()
+        .produce(employer, ItemID::new("job-opening"), -hired);
+    Ok(district)
+}
+
+#[cfg(test)]
+#[test]
+fn p9b_fs_scale_crew_keeps_every_station_seat() {
+    use simulation::map_dynamic::BuildingInfos;
+    use simulation::souls::human::spawn_human;
+    use simulation::souls::service_dispatch::service_station;
+
+    ScenarioCtx::initialize();
+    let mut ctx = ScenarioCtx::from_sim(Simulation::new_authored_flat(42, 0).unwrap());
+    grant_money(&mut ctx, prototypes::Money::new_bucks(3_000_000));
+    let housing = grid_city(&mut ctx, vec2(9000.0, 8000.0), 4, 4, 160.0);
+    assert_eq!(housing.roads.len(), 2 * 4 * 3);
+    let houses = fill_houses(&mut ctx, 24);
+    assert!(!houses.is_empty());
+    let district = scale_response_district(&mut ctx, vec2(160.0, 160.0)).unwrap();
+    // Job seekers who would be hired into the station's stale vacancies.
+    let seekers: Vec<_> = houses
+        .iter()
+        .map(|&house| spawn_human(&mut ctx.sim, house).unwrap())
+        .collect();
+    ctx.run_ticks(12_000);
+
+    let employer = ctx
+        .sim
+        .read::<BuildingInfos>()
+        .owner(district.station)
+        .unwrap();
+    let simulation::SoulID::GoodsCompany(company) = employer else {
+        panic!("station owner is not a company");
+    };
+    let workers = ctx.sim.world().companies[company].workers.0.clone();
+    assert_eq!(workers, district.staff, "outsiders were hired into the station");
+    assert!(seekers.iter().all(|id| !workers.contains(id)));
+    let crew = service_station(&ctx.sim, district.station).unwrap().crew;
+    let mut seated: Vec<_> = crew.iter().flatten().copied().collect();
+    let mut authored = district.staff.clone();
+    seated.sort();
+    authored.sort();
+    assert_eq!(seated, authored, "roster seats are not the authored crew");
 }
 
 fn offer_scale_incidents(sim: &Simulation, districts: &[&ResponseDistrict]) -> Result<(), String> {
