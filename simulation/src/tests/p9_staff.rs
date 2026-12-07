@@ -375,6 +375,7 @@ fn p9b_staff_patrol_keeps_a_truck_and_crew_home_and_leaves_a_mark() {
     let TwoCrewStation {
         mut test, station, ..
     } = two_crew_station_with(true);
+    house_on_loop(&mut test, 121.0);
     assert!(
         tick_until(&mut test, 20_000, |test| patrol_unit(test, station).is_some()),
         "no patrol started"
@@ -475,6 +476,7 @@ fn p9b_staff_reload_mid_patrol_resumes_it() {
     let TwoCrewStation {
         mut test, station, ..
     } = two_crew_station_with(true);
+    house_on_loop(&mut test, 121.0);
     let mut phases = std::collections::BTreeSet::new();
     let mut tick = 0;
     while tick < 60_000 {
