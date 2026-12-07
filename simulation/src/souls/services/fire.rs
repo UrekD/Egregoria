@@ -5,7 +5,7 @@ use common::saveload::{Bincode, DecodeLimits, Encoder};
 use geom::{Shape, Vec2, Vec3};
 use ordered_float::OrderedFloat;
 use prototypes::{
-    try_prototype, FireServiceSpec, GameTime, Money, RecTimeInterval, ServiceID, ServiceKind, Tick, TICKS_PER_MINUTE,
+    try_prototype, FireServiceSpec, GameTime, Money, RecTimeInterval, ServiceID, ServiceKind, Tick, TICKS_PER_HOUR, TICKS_PER_MINUTE,
 };
 use serde::{Deserialize, Serialize};
 
@@ -56,6 +56,21 @@ const HOLD_DEADLINE: u64 = 30 * TICKS_PER_MINUTE;
 const RETRY_TICKS: u64 = TICKS_PER_MINUTE;
 const HISTORY_LIMIT: usize = 1024;
 pub(crate) const SUPPRESSION_MINUTES: u64 = 6;
+/// Patrol trips carry this bit in the trip's incident number, below which the
+/// bay and the start tick keep every patrol of a station distinct.
+const PATROL_MARK: u64 = 1 << 63;
+const PATROL_INTERVAL: u64 = 30 * TICKS_PER_MINUTE;
+const PATROL_STOP_ATTEMPTS: usize = 4;
+const PATROL_RADIUS_M: f32 = 500.0;
+const PATROL_RETRY: u64 = 5 * TICKS_PER_MINUTE;
+const PATROL_STARTS_PER_TICK: usize = 1;
+/// Prevention points a fresh visit adds to the cells around the stop. They
+/// fade over `PATROL_FADE` and never add up past the cap.
+const PATROL_GAIN: u32 = 12;
+const PATROL_CAP: u32 = 20;
+const PATROL_FADE: u64 = 4 * TICKS_PER_HOUR;
+const PATROL_CELL_METRES: f32 = 64.0;
+const PATROL_REACH_CELLS: i32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FireApronQuote {
@@ -95,11 +110,31 @@ pub struct FireResponseEvent {
     pub kind: FireResponseEventKind,
 }
 
+fn patrol_cell(position: Vec2) -> (i32, i32) {
+    (
+        (position.x / PATROL_CELL_METRES).floor() as i32,
+        (position.y / PATROL_CELL_METRES).floor() as i32,
+    )
+}
+
+impl PatrolCover {
+    /// The points left after the linear fade.
+    fn faded(&self, now: Tick) -> u32 {
+        let age = now.0.saturating_sub(self.at.0);
+        if age >= PATROL_FADE {
+            return 0;
+        }
+        (u64::from(self.points) * (PATROL_FADE - age) / PATROL_FADE) as u32
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct FireUnitView {
     pub truck: VehicleID,
     pub phase: Option<ServiceTripPhase>,
+    /// The burning building, or the stop of a patrol.
     pub incident: Option<BuildingID>,
+    pub patrol: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -147,6 +182,7 @@ struct Station {
 
 const WIRE_SEATS: usize = 8;
 const MAX_ROSTER_SEATS: usize = 256;
+const MAX_PATROL_CELLS: usize = 1 << 16;
 const MAX_EXTRA_UNITS: usize = prototypes::MAX_FIRE_BAYS as usize - 1;
 
 #[derive(Serialize)]
@@ -242,8 +278,30 @@ struct UnitExtensionRef<'a> {
     wake: Option<Tick>,
 }
 
+#[derive(Serialize)]
+struct FleetExtensionRef<'a> {
+    stations: BTreeMap<BuildingID, StationExtensionRef<'a>>,
+    patrol_next: &'a BTreeMap<BuildingID, Tick>,
+    patrol_cover: &'a BTreeMap<(i32, i32), PatrolCover>,
+}
+
+/// What follows the route trailer for stations beyond the v0.14 layout.
 #[derive(Deserialize)]
-struct StationExtensions(#[serde(deserialize_with = "decode_extensions")] BTreeMap<BuildingID, StationExtension>);
+struct FleetExtension {
+    #[serde(deserialize_with = "decode_extensions")]
+    stations: BTreeMap<BuildingID, StationExtension>,
+    #[serde(deserialize_with = "decode_patrol_schedule")]
+    patrol_next: BTreeMap<BuildingID, Tick>,
+    #[serde(deserialize_with = "decode_patrol_cover")]
+    patrol_cover: BTreeMap<(i32, i32), PatrolCover>,
+}
+
+/// Prevention points a patrol left in a map cell, and when.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PatrolCover {
+    points: u32,
+    at: Tick,
+}
 
 fn decode_extensions<'de, D: serde::Deserializer<'de>>(
     d: D,
@@ -251,13 +309,50 @@ fn decode_extensions<'de, D: serde::Deserializer<'de>>(
     decode_map(d, DecodeLimits::current().buildings)
 }
 
+fn decode_patrol_schedule<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<BuildingID, Tick>, D::Error> {
+    decode_map(d, DecodeLimits::current().buildings)
+}
+
+fn decode_patrol_cover<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<(i32, i32), PatrolCover>, D::Error> {
+    decode_map(d, MAX_PATROL_CELLS)
+}
+
+/// A patrol is a trip to a stop and back that no fire called for.
+fn is_patrol(trip: &Trip) -> bool {
+    trip.incident & PATROL_MARK != 0
+}
+
+impl Unit {
+    /// A patrol that can turn into a response from where it is. The last
+    /// metres of a return, and the walk back to the door, finish first.
+    fn recallable(&self) -> bool {
+        self.trip.as_ref().is_some_and(|trip| {
+            is_patrol(trip)
+                && !trip.failed
+                && matches!(
+                    trip.phase,
+                    ServiceTripPhase::Boarding
+                        | ServiceTripPhase::Outbound
+                        | ServiceTripPhase::Returning
+                )
+        })
+    }
+}
+
 impl Station {
     fn apron(&self) -> &FireApronPreview {
         &self.units[0].apron
     }
 
+    /// Whether a call could take a truck here now.
     fn idle(&self) -> bool {
-        self.units.iter().any(|unit| unit.trip.is_none())
+        self.units
+            .iter()
+            .any(|unit| unit.trip.is_none() || unit.recallable())
     }
 
     /// The apron of the truck a new call would take.
@@ -337,6 +432,12 @@ pub struct FireFleet {
     maintenance_loaded: bool,
     #[serde(skip)]
     wake_overrides: BTreeMap<UnitKey, Tick>,
+    /// When each patrolling station next sends a truck out. Carried by the fleet extension.
+    #[serde(skip)]
+    patrol_next: BTreeMap<BuildingID, Tick>,
+    /// Where patrols have lately passed. Carried by the fleet extension.
+    #[serde(skip)]
+    patrol_cover: BTreeMap<(i32, i32), PatrolCover>,
     #[serde(skip)]
     alarm_wake_cursor: Option<Option<AlarmKey>>,
     #[serde(skip)]
@@ -814,7 +915,7 @@ impl FireFleet {
             &mut output,
         )?;
         // Stations with one truck and eight seats stop at the route trailer.
-        let extensions: BTreeMap<_, _> = fleet
+        let stations: BTreeMap<_, _> = fleet
             .stations
             .iter()
             .filter(|(_, station)| station.units.len() > 1 || station.roster.len() > WIRE_SEATS)
@@ -841,10 +942,17 @@ impl FireFleet {
                 )
             })
             .collect();
-        if extensions.is_empty() {
+        if stations.is_empty() && fleet.patrol_next.is_empty() && fleet.patrol_cover.is_empty() {
             return Ok(());
         }
-        Bincode::encode_writer(&extensions, output)
+        Bincode::encode_writer(
+            &FleetExtensionRef {
+                stations,
+                patrol_next: &fleet.patrol_next,
+                patrol_cover: &fleet.patrol_cover,
+            },
+            output,
+        )
     }
 
     pub(crate) fn load(mut input: &[u8]) -> std::io::Result<Self> {
@@ -853,18 +961,20 @@ impl FireFleet {
             fleet.routes = Bincode::decode_bounded_prefix(&mut input)?;
         }
         if !input.is_empty() {
-            let extensions: StationExtensions = Bincode::decode_bounded(input)?;
-            fleet.apply_extensions(extensions.0)?;
+            let extension: FleetExtension = Bincode::decode_bounded(input)?;
+            fleet.apply_extension(extension)?;
         }
         Ok(fleet)
     }
 
-    fn apply_extensions(
-        &mut self,
-        extensions: BTreeMap<BuildingID, StationExtension>,
-    ) -> std::io::Result<()> {
+    fn apply_extension(&mut self, extension: FleetExtension) -> std::io::Result<()> {
         let invalid = |reason| std::io::Error::new(std::io::ErrorKind::InvalidData, reason);
-        for (site, extension) in extensions {
+        if extension.patrol_next.keys().any(|site| !self.stations.contains_key(site)) {
+            return Err(invalid("fire patrol schedule without a station"));
+        }
+        self.patrol_next = extension.patrol_next;
+        self.patrol_cover = extension.patrol_cover;
+        for (site, extension) in extension.stations {
             let station = self
                 .stations
                 .get_mut(&site)
@@ -1355,6 +1465,32 @@ impl FireFleet {
         }
     }
 
+    /// Fire prevention points that patrols lately earned around a position.
+    pub(crate) fn patrol_prevention(&self, position: Vec2, now: Tick) -> u64 {
+        self.patrol_cover
+            .get(&patrol_cell(position))
+            .map_or(0, |cover| u64::from(cover.faded(now)))
+    }
+
+    fn patrol_visit(&mut self, position: Vec2, now: Tick) {
+        let centre = patrol_cell(position);
+        self.patrol_cover.retain(|_, cover| cover.faded(now) > 0);
+        for dx in -PATROL_REACH_CELLS..=PATROL_REACH_CELLS {
+            for dy in -PATROL_REACH_CELLS..=PATROL_REACH_CELLS {
+                let ring = dx.abs().max(dy.abs()) as u32;
+                let cell = (centre.0 + dx, centre.1 + dy);
+                let kept = self.patrol_cover.get(&cell).map_or(0, |cover| cover.faded(now));
+                self.patrol_cover.insert(
+                    cell,
+                    PatrolCover {
+                        points: (kept + PATROL_GAIN / (1 + ring)).min(PATROL_CAP),
+                        at: now,
+                    },
+                );
+            }
+        }
+    }
+
     fn record(&mut self, station: BuildingID, trip: &Trip, now: Tick, kind: FireResponseEventKind) {
         if self.history.len() == HISTORY_LIMIT {
             self.history.pop_front();
@@ -1435,6 +1571,7 @@ pub fn service_station(sim: &Simulation, site: BuildingID) -> Option<FireStation
                 truck: unit.truck,
                 phase: unit.trip.as_ref().map(|trip| trip.phase),
                 incident: unit.trip.as_ref().map(|trip| trip.site),
+                patrol: unit.trip.as_ref().is_some_and(is_patrol),
             })
             .collect(),
         overtime_ticks: station.overtime_ticks,
@@ -1922,6 +2059,7 @@ pub(crate) fn release_station(sim: &mut Simulation, site: BuildingID) {
     {
         let mut fleet = sim.write::<FireFleet>();
         let was_ready = fleet.idle_ready.remove(&site);
+        fleet.patrol_next.remove(&site);
         fleet.roster_dirty.remove(&site);
         fleet.station_power.remove(&site);
         fleet.roster_cursor = None;
@@ -2068,7 +2206,9 @@ pub(crate) fn vehicle_dropped(sim: &mut Simulation, truck: VehicleID) {
                 fleet.incident_started(&fire, now);
             }
         }
-        fleet.record(site, &trip, now, FireResponseEventKind::Recovered);
+        if !is_patrol(&trip) {
+            fleet.record(site, &trip, now, FireResponseEventKind::Recovered);
+        }
         drop(fleet);
         for member in trip.crew.into_iter().flatten() {
             sim.world.edit_human(member, |human| {
@@ -2147,6 +2287,7 @@ fn update_rosters(sim: &mut Simulation, now: Tick) {
         fleet.roster_at = now;
     }
     let mut missing_trucks = Vec::new();
+    let mut patrols_due = Vec::new();
     for _ in 0..ROSTER_STEPS_PER_TICK {
         let site = if dirty {
             let Some(site) = fleet.roster_dirty.pop_first() else {
@@ -2228,6 +2369,13 @@ fn update_rosters(sim: &mut Simulation, now: Tick) {
             fleet.request_alarm_wakes();
         }
         fleet.refresh_station_grid(site);
+        if spec.patrol {
+            // Stations start their first patrol at staggered times.
+            let first = Tick(now.0 + slotmapd::Key::data(&site).as_ffi() % PATROL_INTERVAL);
+            if now >= *fleet.patrol_next.entry(site).or_insert(first) {
+                patrols_due.push(site);
+            }
+        }
     }
     drop(fleet);
     drop(map);
@@ -2237,6 +2385,155 @@ fn update_rosters(sim: &mut Simulation, now: Tick) {
     for site in missing_trucks {
         release_station(sim, site);
     }
+    for site in patrols_due.into_iter().take(PATROL_STARTS_PER_TICK) {
+        start_patrol(sim, now, site);
+    }
+}
+
+type PatrolPlan = (
+    u8,
+    [HumanID; 2],
+    BuildingID,
+    FireApronPreview,
+    Vec<Traversable>,
+    Vec<Traversable>,
+);
+
+/// Picks a free truck and crew, and a stop in the coverage area that a truck
+/// can reach and come back from. One truck and one crew always stay home.
+fn plan_patrol(sim: &Simulation, now: Tick, site: BuildingID) -> Option<PatrolPlan> {
+    let map = sim.map();
+    let spec = fire_spec(&map, site)?;
+    let (bay, crew, apron) = {
+        let fleet = sim.read::<FireFleet>();
+        let station = fleet.stations.get(&site)?;
+        let mut idle = station
+            .units
+            .iter()
+            .enumerate()
+            .filter(|(_, unit)| unit.trip.is_none() && sim.get(unit.truck).is_some())
+            .map(|(bay, _)| bay);
+        let (bay, _) = (idle.next()?, idle.next()?);
+        if fleet.apron_pending(station.units[bay].apron.road, site) {
+            return None;
+        }
+        let crews = home_crews(sim, site, station).ok()?;
+        let [crew, _, ..] = crews[..] else {
+            return None;
+        };
+        (bay as u8, crew, station.units[bay].apron.clone())
+    };
+    let radius = f32::from(spec.max_response_m).min(PATROL_RADIUS_M);
+    let area = geom::AABB::new_ll_ur(
+        apron.door.xy() - Vec2::splat(radius),
+        apron.door.xy() + Vec2::splat(radius),
+    );
+    let stops: BTreeSet<BuildingID> = map
+        .spatial_map()
+        .query(area, crate::map::ProjectFilter::BUILDING)
+        .filter_map(|object| match object {
+            crate::map::ProjectKind::Building(id) => Some(id),
+            _ => None,
+        })
+        .filter(|&id| {
+            id != site
+                && map.get(id).is_some_and(|building| {
+                    crate::souls::events::can_burn(building.kind)
+                        && building.connected_road.is_some()
+                        && building.door_pos.xy().distance(apron.door.xy()) <= radius
+                })
+        })
+        .collect();
+    let start = (now.0 / PATROL_INTERVAL) as usize;
+    for offset in 0..PATROL_STOP_ATTEMPTS.min(stops.len()) {
+        let stop = *stops.iter().nth((start + offset) % stops.len())?;
+        let building = map.get(stop)?;
+        let Ok(scene) = check_scene_apron(
+            sim,
+            building.connected_road,
+            building.door_pos,
+            &mut AccessBudget(APRON_WORK),
+        ) else {
+            continue;
+        };
+        let mut route = AccessBudget(DISPATCH_ROUTE_WORK);
+        let Ok((_, outbound)) = DriveSearch::new(apron.departure, scene.arrival).advance(&map, &mut route)
+        else {
+            continue;
+        };
+        let Ok((_, inbound)) = DriveSearch::new(scene.departure, apron.arrival).advance(&map, &mut route)
+        else {
+            continue;
+        };
+        return Some((bay, crew, stop, scene, outbound, inbound));
+    }
+    None
+}
+
+/// Sends an idle truck and crew on a short loop. A failed attempt retries later.
+fn start_patrol(sim: &mut Simulation, now: Tick, site: BuildingID) {
+    sim.write::<FireFleet>()
+        .patrol_next
+        .insert(site, Tick(now.0 + PATROL_RETRY));
+    let revision = access_revision(&sim.map());
+    let Some((bay, crew, stop, scene, outbound, inbound)) = plan_patrol(sim, now, site) else {
+        return;
+    };
+    let unit_key = (site, bay);
+    let (truck, apron) = {
+        let fleet = sim.read::<FireFleet>();
+        let unit = fleet.unit(unit_key).expect("planned patrol truck");
+        (unit.truck, unit.apron.clone())
+    };
+    let incident = PATROL_MARK | u64::from(bay) << 56 | now.0 & ((1 << 56) - 1);
+    let owner = response_owner(site, bay, incident);
+    let mut keys = vec![(ClaimKey::Vehicle(truck), owner)];
+    keys.extend(
+        crew.iter()
+            .enumerate()
+            .map(|(seat, &id)| (ClaimKey::Person(id), crew_owner(owner, seat))),
+    );
+    if sim
+        .read::<ClaimRegistry>()
+        .write()
+        .unwrap()
+        .assign(truck, bay_owner(site, bay), &keys, &[])
+        .is_err()
+    {
+        return;
+    }
+    sim.map_mut()
+        .active_service_frontages
+        .insert((apron.road, site, bay));
+    for (seat, &id) in crew.iter().enumerate() {
+        walk_to_pocket(sim, id, &apron, seat);
+    }
+    let position = sim.map().get(stop).expect("planned patrol stop").door_pos;
+    let trip = Trip {
+        site: stop,
+        incident,
+        position,
+        scene,
+        scene_reserved: false,
+        crew: crew.map(Some),
+        phase: ServiceTripPhase::Boarding,
+        phase_since: now,
+        last_progress: now,
+        last_positions: [Vec3::ZERO; 3],
+        outbound: Some(outbound),
+        inbound: Some(inbound),
+        graph: Some(revision),
+        failed: false,
+        suppressed: false,
+        hold_reported: false,
+        retry_at: now,
+    };
+    let mut fleet = sim.write::<FireFleet>();
+    fleet.patrol_next.insert(site, Tick(now.0 + PATROL_INTERVAL));
+    fleet.active_units.insert(unit_key);
+    fleet.wake_trip(unit_key, Tick(now.0 + 1));
+    fleet.unit_mut(unit_key).unwrap().trip = Some(trip);
+    fleet.refresh_station_grid(site);
 }
 
 /// Whether a worker living in `home` has a way to the station: a walking
@@ -2275,6 +2572,19 @@ fn available_crew(
     station: BuildingID,
     record: &Station,
 ) -> Result<[HumanID; 2], FireResponseBlocker> {
+    home_crews(sim, station, record)?
+        .into_iter()
+        .next()
+        .ok_or(FireResponseBlocker::Staffing)
+}
+
+/// Every crew that is indoors, on shift and free, best first. A whole crew
+/// rides together; relief seats and gaps fill in by seat order.
+fn home_crews(
+    sim: &Simulation,
+    station: BuildingID,
+    record: &Station,
+) -> Result<Vec<[HumanID; 2]>, FireResponseBlocker> {
     let map = sim.map();
     if map
         .get(station)
@@ -2310,16 +2620,19 @@ fn available_crew(
             .then_some(id)
         })
         .collect();
-    // A whole crew rides together; relief seats and gaps fill in by seat order.
     let size = usize::from(spec.crew_per_trip);
-    for crew in at_home[..spec.shift_seats()].chunks_exact(size) {
-        if let [Some(first), Some(second)] = *crew {
-            return Ok([first, second]);
+    let mut crews = Vec::new();
+    let mut left = Vec::new();
+    for (index, chunk) in at_home.chunks(size).enumerate() {
+        match *chunk {
+            [Some(first), Some(second)] if (index + 1) * size <= spec.shift_seats() => {
+                crews.push([first, second]);
+            }
+            _ => left.extend(chunk.iter().flatten().copied()),
         }
     }
-    let mut staffed = at_home.into_iter().flatten();
-    let mut next = || staffed.next().ok_or(FireResponseBlocker::Staffing);
-    Ok([next()?, next()?])
+    crews.extend(left.chunks_exact(size).map(|pair| [pair[0], pair[1]]));
+    Ok(crews)
 }
 
 fn access_revision(map: &Map) -> (u64, u64) {
@@ -2370,7 +2683,9 @@ fn dispatch_one(sim: &mut Simulation, now: Tick, revision: (u64, u64), key: Alar
     let result = prepare_trip(sim, key, &mut budget).and_then(|assignment| {
         let (station, bay, crew, ref scene, _, _) = assignment;
         let truck = sim.read::<FireFleet>().stations[&station].units[usize::from(bay)].truck;
-        acquire_response(
+        // A recalled patrol hands its claims back before the call takes them.
+        let patrol = release_patrol(sim, (station, bay));
+        let acquired = acquire_response(
             sim,
             (station, bay),
             truck,
@@ -2378,7 +2693,11 @@ fn dispatch_one(sim: &mut Simulation, now: Tick, revision: (u64, u64), key: Alar
             crew,
             scene,
             &mut budget.geometry,
-        )?;
+        );
+        if let (Err(_), Some(patrol)) = (&acquired, patrol) {
+            restore_patrol(sim, (station, bay), truck, patrol);
+        }
+        acquired?;
         Ok(assignment)
     });
     {
@@ -2410,13 +2729,25 @@ fn dispatch_one(sim: &mut Simulation, now: Tick, revision: (u64, u64), key: Alar
         (scene.road, site, bay),
         (station_apron.road, station_id, bay),
     ]);
-    let graph = Some(revision);
     let position = fire_incident(sim, site)
         .expect("active dispatch incident")
         .position;
-    for (seat, &id) in crew.iter().enumerate() {
-        walk_to_pocket(sim, id, &station_apron, seat);
+    // A patrol on the road is already past boarding and reroutes from where it is.
+    let recalled = sim
+        .read::<FireFleet>()
+        .unit(unit_key)
+        .and_then(|unit| unit.trip.as_ref().map(|trip| trip.phase));
+    let (phase, graph) = match recalled {
+        None => (ServiceTripPhase::Boarding, Some(revision)),
+        Some(ServiceTripPhase::Boarding) => (ServiceTripPhase::Boarding, Some(revision)),
+        Some(_) => (ServiceTripPhase::Outbound, None),
+    };
+    if recalled.is_none() {
+        for (seat, &id) in crew.iter().enumerate() {
+            walk_to_pocket(sim, id, &station_apron, seat);
+        }
     }
+    let truck = sim.read::<FireFleet>().stations[&station_id].units[usize::from(bay)].truck;
     let trip = Trip {
         site,
         incident,
@@ -2424,7 +2755,7 @@ fn dispatch_one(sim: &mut Simulation, now: Tick, revision: (u64, u64), key: Alar
         scene,
         scene_reserved: true,
         crew: crew.map(Some),
-        phase: ServiceTripPhase::Boarding,
+        phase,
         phase_since: now,
         last_progress: now,
         last_positions: [Vec3::ZERO; 3],
@@ -2441,9 +2772,49 @@ fn dispatch_one(sim: &mut Simulation, now: Tick, revision: (u64, u64), key: Alar
     fleet.active_units.insert(unit_key);
     fleet.wake_trip(unit_key, Tick(now.0 + 1));
     fleet.assignments.insert(incident, unit_key);
+    if phase == ServiceTripPhase::Outbound {
+        fleet.outbound.insert(truck, (site, incident, crew));
+    }
     fleet.unit_mut(unit_key).unwrap().trip = Some(trip);
     fleet.refresh_station_grid(station_id);
     fleet.dequeue(key);
+}
+
+/// The claims of a patrol that a call is about to take over.
+struct PatrolClaims {
+    owner: ClaimOwner,
+    keys: Vec<(ClaimKey, ClaimOwner)>,
+}
+
+fn release_patrol(sim: &Simulation, key: UnitKey) -> Option<PatrolClaims> {
+    let (truck, crew, incident) = {
+        let fleet = sim.read::<FireFleet>();
+        let unit = fleet.unit(key).filter(|unit| unit.recallable())?;
+        let trip = unit.trip.as_ref()?;
+        (unit.truck, trip.crew, trip.incident)
+    };
+    let owner = response_owner(key.0, key.1, incident);
+    let keys: Vec<_> = crew
+        .into_iter()
+        .enumerate()
+        .filter_map(|(seat, id)| Some((ClaimKey::Person(id?), crew_owner(owner, seat))))
+        .collect();
+    let registry = sim.read::<ClaimRegistry>();
+    let mut claims = registry.write().unwrap();
+    claims.release_all(ClaimTicket::keys(keys.clone()));
+    claims.finish_vehicle(truck, owner, bay_owner(key.0, key.1));
+    Some(PatrolClaims { owner, keys })
+}
+
+/// Undoes `release_patrol` when the call could not take the truck after all.
+fn restore_patrol(sim: &Simulation, key: UnitKey, truck: VehicleID, patrol: PatrolClaims) {
+    let mut keys = patrol.keys;
+    keys.push((ClaimKey::Vehicle(truck), patrol.owner));
+    sim.read::<ClaimRegistry>()
+        .write()
+        .unwrap()
+        .assign(truck, bay_owner(key.0, key.1), &keys, &[])
+        .expect("a released patrol takes its own claims back");
 }
 
 fn acquire_response(
@@ -2644,7 +3015,11 @@ fn prepare_trip(
     // A route was searched from the first idle bay; another bay on the same
     // lane drives it unchanged, otherwise the truck finds its own way.
     let apron = &station.units[usize::from(bay)].apron;
-    let (outbound, inbound) = if bay == 0
+    let recall = station.units[usize::from(bay)].trip.is_some();
+    let (outbound, inbound) = if recall {
+        // The truck is somewhere on the road: it routes from where it is.
+        (None, None)
+    } else if bay == 0
         || valid_saved_route(&map, apron.departure, search.scene.arrival, &best.outbound)
             && valid_saved_route(&map, search.scene.departure, apron.arrival, &best.inbound)
     {
@@ -2662,15 +3037,29 @@ fn dispatch_crew(
     id: BuildingID,
     station: &Station,
 ) -> Result<(u8, [HumanID; 2]), FireResponseBlocker> {
+    let alive = |unit: &Unit| sim.get(unit.truck).is_some();
+    // A patrol gives its truck up when no other one is free.
     let Some(bay) = station
         .units
         .iter()
-        .position(|unit| unit.trip.is_none() && sim.get(unit.truck).is_some())
+        .position(|unit| unit.trip.is_none() && alive(unit))
+        .or_else(|| {
+            station
+                .units
+                .iter()
+                .position(|unit| unit.recallable() && alive(unit))
+        })
     else {
         return Err(FireResponseBlocker::Staffing);
     };
     if fleet.apron_pending(station.units[bay].apron.road, id) {
         return Err(FireResponseBlocker::Route(AccessError::MissingFrontage));
+    }
+    if let Some(trip) = &station.units[bay].trip {
+        let [Some(first), Some(second)] = trip.crew else {
+            return Err(FireResponseBlocker::Staffing);
+        };
+        return Ok((bay as u8, [first, second]));
     }
     available_crew(sim, id, station).map(|crew| (bay as u8, crew))
 }
@@ -2835,6 +3224,9 @@ fn event(
     now: Tick,
     kind: FireResponseEventKind,
 ) {
+    if is_patrol(trip) {
+        return;
+    }
     sim.resources
         .write::<FireFleet>()
         .record(station, trip, now, kind);
@@ -2938,15 +3330,17 @@ pub(crate) fn advance_fire_trips(sim: &mut Simulation) {
             claims.finish_vehicle(truck, owner, bay_owner(site, unit_key.1));
             drop(claims);
             drop(registry);
-            let station = fleet.stations.get_mut(&site).unwrap();
-            let kind = if trip.failed {
-                station.recovered += 1;
-                FireResponseEventKind::Recovered
-            } else {
-                station.returned += 1;
-                FireResponseEventKind::Returned
-            };
-            fleet.record(site, &trip, now, kind);
+            if !is_patrol(&trip) {
+                let station = fleet.stations.get_mut(&site).unwrap();
+                let kind = if trip.failed {
+                    station.recovered += 1;
+                    FireResponseEventKind::Recovered
+                } else {
+                    station.returned += 1;
+                    FireResponseEventKind::Returned
+                };
+                fleet.record(site, &trip, now, kind);
+            }
             drop(fleet);
             if sim.get(truck).is_none() && !sim.read::<FireFleet>().stations[&site].busy() {
                 release_station(sim, site);
@@ -3035,7 +3429,8 @@ fn step_trip(
             }
         }
     }
-    let active = fire_incident(sim, trip.site).is_some_and(|fire| fire.id == trip.incident);
+    let active = is_patrol(trip)
+        || fire_incident(sim, trip.site).is_some_and(|fire| fire.id == trip.incident);
     if trip.phase == Outbound && (!active || trip.failed) {
         sim.resources.write::<FireFleet>().outbound.remove(&truck);
     }
@@ -3146,7 +3541,7 @@ fn step_trip(
                     release_scene(sim, unit_key, trip);
                 }
                 transition(trip, now, if outbound { Outbound } else { Returning });
-                if outbound {
+                if outbound && !is_patrol(trip) {
                     if let [Some(first), Some(second)] = crew {
                         sim.resources
                             .write::<FireFleet>()
@@ -3226,6 +3621,26 @@ fn step_trip(
             if vehicle.it.has_ended(0.0)
                 && vehicle.trans.pos.is_close(target.arrival_sweep[0], 0.35)
             {
+                if outbound && is_patrol(trip) {
+                    // The stop is a point on the road: note the visit and turn back.
+                    let position = vehicle.trans.pos.xy();
+                    let from = trip.scene.arrival;
+                    if route_from(
+                        sim,
+                        truck,
+                        trip,
+                        from,
+                        apron.arrival,
+                        false,
+                        now,
+                        recovery,
+                        &mut work.route,
+                    ) {
+                        sim.write::<FireFleet>().patrol_visit(position, now);
+                        transition(trip, now, Returning);
+                    }
+                    return false;
+                }
                 let sweep = target.arrival_sweep;
                 if !claim_sweep(
                     sim,
@@ -3663,14 +4078,16 @@ impl FireFleet {
                     || trip.retry_at.0 > now.0.saturating_add(HOLD_DEADLINE)
                     || !trip.position.is_finite()
                     || trip.last_positions.iter().any(|pos| !pos.is_finite())
-                    || needs_scene && !trip.scene_reserved
+                    || needs_scene && !trip.scene_reserved && !is_patrol(trip)
                     || trip.scene_reserved
                         && map.get(trip.site).is_none_or(|scene| {
                             scene.door_pos != trip.scene.door
                                 || scene.connected_road != Some(trip.scene.road)
                         })
                     || (!trip.failed && trip.crew.contains(&None))
-                    || !trip.failed && assignments.insert(trip.incident, unit_key).is_some()
+                    || !trip.failed
+                        && !is_patrol(trip)
+                        && assignments.insert(trip.incident, unit_key).is_some()
                 {
                     return Err("invalid persisted fire response");
                 }
@@ -3798,6 +4215,13 @@ impl FireFleet {
                 .any(|truck| !trucks.contains(truck))
         {
             return Err("orphaned fire route work");
+        }
+        if self
+            .patrol_cover
+            .values()
+            .any(|cover| cover.points > PATROL_CAP || cover.at > now)
+        {
+            return Err("invalid fire patrol cover");
         }
         let horizon = now.0.saturating_add(HOLD_DEADLINE);
         let incidents = sim.read::<ServiceIncidents>();

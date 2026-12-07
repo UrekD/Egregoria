@@ -409,6 +409,7 @@ fn sample_risk(sim: &Simulation, map: &crate::map::Map, incidents: &mut ServiceI
     ));
     let coverage = sim.read::<CoverageGrid>();
     let environment = sim.read::<EnvGrid>();
+    let patrols = sim.read::<super::service_dispatch::FireFleet>();
     let seed = sim.read::<SimulationOptions>().seed;
     let suppress_offers = sim.read::<FireScenarioRules>().suppress_incidental_offers;
     let denominator = prototypes::try_prototype(prototypes::ServiceID::new("fire-station"))
@@ -423,7 +424,10 @@ fn sample_risk(sim: &Simulation, map: &crate::map::Map, incidents: &mut ServiceI
         let pollution = environment
             .pollution_at(building.obb.center())
             .clamp(0.0, 100.0) as u64;
-        let prevention = coverage.coverage(site, ServiceKind::Fire).clamp(0.0, 100.0) as u64;
+        // Recent patrols add prevention points on top of station coverage.
+        let prevention = (coverage.coverage(site, ServiceKind::Fire).clamp(0.0, 100.0) as u64
+            + patrols.patrol_prevention(building.obb.center(), Tick(minute * TICKS_PER_MINUTE)))
+        .min(100);
         let threshold = ignition_threshold(denominator, pollution, prevention);
         let roll = [seed, minute / 60, site.data().as_ffi(), FIRE_IGNITION]
             .into_iter()

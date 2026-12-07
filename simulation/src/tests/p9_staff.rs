@@ -15,8 +15,8 @@ use crate::transportation::Location;
 use crate::{HumanID, SoulID};
 
 /// The stock fire station with two crews per shift and two trucks.
-fn two_crew_prototypes() {
-    prototypes::test_prototypes(
+fn two_crew_prototypes(patrol: bool) {
+    prototypes::test_prototypes(&format!(
         r#"
         package.path = "../base_mod/?.lua"
         require("data")
@@ -25,10 +25,11 @@ fn two_crew_prototypes() {
                 prototype.n_workers = 14
                 prototype.fleet.crews_per_shift = 2
                 prototype.fleet.bays = 2
+                prototype.fleet.patrol = {patrol}
             end
         end
-        "#,
-    );
+        "#
+    ));
 }
 
 /// Powers the station and opens its company. Returns the company's workers list owner.
@@ -117,8 +118,12 @@ struct TwoCrewStation {
 
 /// A two-truck station with workers for two full crews, all indoors in the first shift.
 fn two_crew_station() -> TwoCrewStation {
+    two_crew_station_with(false)
+}
+
+fn two_crew_station_with(patrol: bool) -> TwoCrewStation {
     let test = TestCtx::new_fast();
-    two_crew_prototypes();
+    two_crew_prototypes(patrol);
     let (mut test, station) = fire_station_on_parking_loop_with(test, 1);
     let company = power_and_hire(&mut test, station);
     let mut crew = Vec::new();
@@ -336,5 +341,166 @@ fn p9b_staff_reload_mid_response_resumes_both_trucks() {
             restored.tick(&mut schedule, []);
             assert_eq!(restored.hashes(), test.g.hashes(), "cut {cut} tick {tick}");
         }
+    }
+}
+
+/// The index of the unit on patrol and its phase, if any.
+fn patrol_unit(test: &TestCtx, station: BuildingID) -> Option<(usize, ServiceTripPhase)> {
+    service_station(&test.g, station)
+        .unwrap()
+        .units
+        .iter()
+        .enumerate()
+        .find_map(|(index, unit)| unit.patrol.then_some((index, unit.phase?)))
+}
+
+fn tick_until(test: &mut TestCtx, limit: usize, mut done: impl FnMut(&TestCtx) -> bool) -> bool {
+    for _ in 0..limit {
+        if done(test) {
+            return true;
+        }
+        test.tick_fast();
+    }
+    done(test)
+}
+
+#[test]
+fn p9b_staff_patrol_keeps_a_truck_and_crew_home_and_leaves_a_mark() {
+    if !super::in_prototype_fixture_process(
+        module_path!(),
+        "p9b_staff_patrol_keeps_a_truck_and_crew_home_and_leaves_a_mark",
+    ) {
+        return;
+    }
+    let TwoCrewStation {
+        mut test, station, ..
+    } = two_crew_station_with(true);
+    assert!(
+        tick_until(&mut test, 20_000, |test| patrol_unit(test, station).is_some()),
+        "no patrol started"
+    );
+    let stop = {
+        let view = service_station(&test.g, station).unwrap();
+        let patrolling: Vec<_> = view.units.iter().filter(|unit| unit.patrol).collect();
+        assert_eq!(patrolling.len(), 1);
+        assert_eq!((view.vehicles_home(), view.vehicles_out()), (1, 1));
+        patrolling[0].incident.unwrap()
+    };
+    let stop_at = test.g.map().get(stop).unwrap().door_pos.xy();
+    let mut seen_outbound = false;
+    let mut mark = 0;
+    assert!(
+        tick_until(&mut test, 40_000, |test| {
+            let Some((_, phase)) = patrol_unit(test, station) else {
+                return true;
+            };
+            seen_outbound |= phase == ServiceTripPhase::Outbound;
+            assert!(crew_home(test, station) >= 2, "the station emptied in {phase:?}");
+            let now = elapsed_tick(&test.g);
+            mark = mark.max(test.g.read::<FireFleet>().patrol_prevention(stop_at, now));
+            false
+        }),
+        "the patrol never returned"
+    );
+    assert!(seen_outbound);
+    assert!(mark > 0, "the patrol left no mark near its stop");
+    let view = service_station(&test.g, station).unwrap();
+    // A patrol is not a response to anything.
+    assert_eq!((view.returned, view.recovered), (0, 0));
+    assert!(view.units.iter().all(|unit| unit.phase.is_none()));
+}
+
+#[test]
+fn p9b_staff_patrol_yields_to_a_call() {
+    if !super::in_prototype_fixture_process(
+        module_path!(),
+        "p9b_staff_patrol_yields_to_a_call",
+    ) {
+        return;
+    }
+    let TwoCrewStation {
+        mut test, station, ..
+    } = two_crew_station_with(true);
+    let first = house_on_loop(&mut test, 121.0);
+    let second = house_on_loop(&mut test, 330.0);
+    assert!(tick_until(&mut test, 20_000, |test| matches!(
+        patrol_unit(test, station),
+        Some((_, ServiceTripPhase::Outbound))
+    )));
+    let (patrol_bay, _) = patrol_unit(&test, station).unwrap();
+    let patrol_truck = service_station(&test.g, station).unwrap().units[patrol_bay].truck;
+    // Two calls at once: the idle truck takes one and the patrol must take the other.
+    assert!(offer_fixture_fire(&test.g, first));
+    assert!(offer_fixture_fire(&test.g, second));
+    let mut responses = None;
+    assert!(tick_until(&mut test, 2_000, |test| {
+        let (Some(a), Some(b)) = (fire_incident(&test.g, first), fire_incident(&test.g, second))
+        else {
+            return false;
+        };
+        let fleet = test.g.read::<FireFleet>();
+        responses = fleet
+            .response(first, a.id)
+            .zip(fleet.response(second, b.id));
+        responses.is_some()
+    }));
+    let (a, b) = responses.unwrap();
+    assert!(
+        [a.truck, b.truck].contains(&patrol_truck),
+        "the patrol truck was not recalled"
+    );
+    assert_ne!(a.truck, b.truck);
+    assert!(service_station(&test.g, station)
+        .unwrap()
+        .units
+        .iter()
+        .all(|unit| !unit.patrol));
+    assert!(tick_until(&mut test, 60_000, |test| {
+        service_station(&test.g, station).unwrap().returned == 2
+    }));
+    let view = service_station(&test.g, station).unwrap();
+    assert_eq!(view.recovered, 0);
+    assert!(view.units.iter().all(|unit| unit.phase.is_none()));
+}
+
+#[test]
+fn p9b_staff_reload_mid_patrol_resumes_it() {
+    if !super::in_prototype_fixture_process(
+        module_path!(),
+        "p9b_staff_reload_mid_patrol_resumes_it",
+    ) {
+        return;
+    }
+    use common::saveload::{Bincode, Encoder};
+    let TwoCrewStation {
+        mut test, station, ..
+    } = two_crew_station_with(true);
+    let mut phases = std::collections::BTreeSet::new();
+    let mut tick = 0;
+    while tick < 60_000 {
+        test.tick_fast();
+        tick += 1;
+        let Some((_, phase)) = patrol_unit(&test, station) else {
+            if !phases.is_empty() {
+                break;
+            }
+            continue;
+        };
+        // Save and reload the first time each phase is reached.
+        if phases.insert(format!("{phase:?}")) {
+            let mut restored =
+                crate::Simulation::decode_snapshot(&Bincode::encode(&test.g).unwrap()).unwrap();
+            assert_eq!(restored.hashes(), test.g.hashes(), "{phase:?}");
+            let mut schedule = crate::Simulation::schedule();
+            for step in 0..120 {
+                test.tick_fast();
+                tick += 1;
+                restored.tick(&mut schedule, []);
+                assert_eq!(restored.hashes(), test.g.hashes(), "{phase:?} step {step}");
+            }
+        }
+    }
+    for phase in ["Boarding", "Outbound", "Returning"] {
+        assert!(phases.contains(phase), "never saved in {phase}: {phases:?}");
     }
 }
