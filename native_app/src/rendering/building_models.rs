@@ -34,6 +34,23 @@ pub struct BuildingModel {
     pub height: f32,
 }
 
+impl BuildingModel {
+    /// The manifest name, which a re-sync keeps: `office_high` for
+    /// `buildings/office_high.noprops.glb`.
+    pub fn name(&self) -> &str {
+        let file = self.file.strip_prefix("buildings/").unwrap_or(&self.file);
+        file.strip_suffix(".noprops.glb")
+            .or_else(|| file.strip_suffix(".glb"))
+            .unwrap_or(file)
+    }
+
+    /// The file with the props baked in, which is `file` itself for a model without a
+    /// `.noprops.glb`.
+    pub fn baked_file(&self) -> String {
+        format!("buildings/{}.glb", self.name())
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct BuildingModels {
     models: Vec<BuildingModel>,
@@ -344,6 +361,24 @@ fn place(models: &BuildingModels, building: &Building) -> Option<Placement> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn a_model_knows_its_manifest_name_and_its_baked_file() {
+        let unbaked = BuildingModel {
+            file: "buildings/office_high.noprops.glb".into(),
+            width: 1.0,
+            depth: 1.0,
+            height: 1.0,
+        };
+        assert_eq!(unbaked.name(), "office_high");
+        assert_eq!(unbaked.baked_file(), "buildings/office_high.glb");
+        let baked = BuildingModel {
+            file: "buildings/park_small.glb".into(),
+            ..unbaked
+        };
+        assert_eq!(baked.name(), "park_small");
+        assert_eq!(baked.baked_file(), baked.file);
+    }
+
     use super::*;
     use geom::{vec2, vec3};
     use std::collections::BTreeMap;

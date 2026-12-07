@@ -339,11 +339,12 @@ impl VehiclePicker {
                 .insert(BuildingKind::ExternalTrading, mesh);
         }
         self.model_assets = assets.to_path_buf();
-        // Parsed here, with the rest, so the first hover over a variant does not read its file.
+        // Parsed when a hover first needs one (`drawn_model`): the 781 files take seconds and
+        // hundreds of MB, and a map draws a few dozen of them.
         self.model_meshes = BuildingModels::get()
             .models()
             .iter()
-            .map(|model| OnceLock::from(PickMesh::load(assets, Path::new(&model.file))))
+            .map(|_| OnceLock::new())
             .collect();
         self.prefab_radius = self
             .building_meshes
@@ -1414,8 +1415,17 @@ pub(crate) mod tests {
                 picker.drawn_model(&building),
             )
         };
-        assert!(picker.model_meshes.iter().all(|mesh| mesh.get().is_some()));
+        // Nothing is parsed at load: the first hover over a model reads only that one.
+        let parsed = |picker: &VehiclePicker| {
+            picker
+                .model_meshes
+                .iter()
+                .filter(|mesh| mesh.get().is_some())
+                .count()
+        };
+        assert_eq!(parsed(&picker), 0);
         assert!(hit(vec2(21.0, 50.0)).is_some(), "the model itself");
+        assert_eq!(parsed(&picker), 1);
         let walkway = hit(vec2(9.0, 50.0)).expect("the walkway is picked with the building");
         assert!((60.0 - walkway - 3.0).abs() < 1e-3, "{walkway}");
         assert!(hit(vec2(45.0, 50.0)).is_none(), "the hidden massing is not");

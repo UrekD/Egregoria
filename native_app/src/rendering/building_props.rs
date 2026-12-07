@@ -186,6 +186,8 @@ pub fn kept(building: BuildingID, name: &str) -> bool {
 pub struct PlacedProp {
     pub kind: usize,
     pub building: BuildingID,
+    /// The building model the prop belongs to (its manifest name), as in `PropPick::model`.
+    pub model: Arc<str>,
     pub name: Arc<str>,
     pub optional: bool,
     pub instance: MeshInstance,
@@ -214,6 +216,7 @@ impl std::ops::AddAssign for PropCounts {
 /// `tint` is the building's. Thinned props are counted and not returned.
 pub fn place(
     points: &[PropPoint],
+    model: &Arc<str>,
     building: BuildingID,
     pos: Vec3,
     dir: Vec3,
@@ -240,6 +243,7 @@ pub fn place(
         placed.push(PlacedProp {
             kind: point.kind,
             building,
+            model: model.clone(),
             name: point.name.clone(),
             optional: point.optional,
             instance: MeshInstance {
@@ -258,6 +262,11 @@ pub fn place(
 #[derive(Debug, Clone)]
 pub struct PropPick {
     pub building: BuildingID,
+    /// The manifest name of the building's model (`BuildingModel::name`), not its index: the
+    /// index changes with a re-sync. A name is only unique within its model (a redo of the
+    /// model may renumber it), so a stored prop is (building, model, name) and is dropped when
+    /// the building's model is no longer the one it was stored for.
+    pub model: Arc<str>,
     pub name: Arc<str>,
     pub kind: usize,
     pub aabb: AABB3,
@@ -282,6 +291,45 @@ pub fn world_aabb(instance: &MeshInstance, local: &AABB3) -> AABB3 {
         }
     }
     aabb.unwrap()
+}
+
+/// Side of the square cells the props of a chunk are batched in, in meters. A batch is culled and
+/// given its LOD by its distance to the camera, so it has to be small next to the distances
+/// (`OPTIONAL_PROP_DISTANCE_M`, `PROP_LOD_DISTANCES_M`): a whole chunk is 1 km across.
+pub const PROP_CELL_M: f32 = 128.0;
+
+/// The cell of a prop at `pos`.
+pub fn prop_cell(pos: Vec3) -> (i32, i32) {
+    let cell = |meters: f32| (meters / PROP_CELL_M).floor() as i32;
+    (cell(pos.x), cell(pos.y))
+}
+
+/// The props of a model's document that the renderer is to instance, or why it cannot: `None`
+/// when the model carries its props baked (or has none), an error when one of its empties has
+/// no prop model that `loaded` says is drawable, in which case the model is better drawn baked
+/// than with a yard that is missing a bench.
+pub fn props_of(
+    document: &engine::gltf::Document,
+    kinds: &PropKinds,
+    loaded: impl Fn(usize) -> bool,
+) -> Result<Option<Vec<PropPoint>>, String> {
+    if engine::meshload::props_baked(document) {
+        return Ok(None);
+    }
+    let mut points = Vec::new();
+    for empty in &engine::meshload::attachments(document).props {
+        let point = resolve(kinds, empty)
+            .ok_or_else(|| format!("no prop model for {} ({})", empty.name, empty.kind))?;
+        if !loaded(point.kind) {
+            return Err(format!(
+                "the prop model {} of {} did not load",
+                kinds.files()[point.kind],
+                empty.name
+            ));
+        }
+        points.push(point);
+    }
+    Ok((!points.is_empty()).then_some(points))
 }
 
 /// The props one chunk draws, and what a hover needs to find them.
@@ -334,6 +382,10 @@ mod tests {
             .map(|(key, file)| format!("{key}\t{file}\t{SHA}\n"))
             .collect();
         PropKinds::parse(&text).unwrap()
+    }
+
+    fn model() -> Arc<str> {
+        "office_high".into()
     }
 
     /// A prop that is always drawn (not optional).
@@ -444,8 +496,14 @@ mod tests {
                     .iter()
                     .filter_map(|empty| resolve(kinds, empty))
                     .collect();
-                let (props, counts) =
-                    place(&points, building.id, placed.pos, placed.dir, placed.tint);
+                let (props, counts) = place(
+                    &points,
+                    &models.model(placed.model).name().into(),
+                    building.id,
+                    placed.pos,
+                    placed.dir,
+                    placed.tint,
+                );
                 buildings += 1;
                 total += counts;
                 for prop in &props {
@@ -461,6 +519,138 @@ mod tests {
                 println!("kind {}: {count}", kinds.files()[kind]);
             }
         }
+    }
+
+    #[test]
+    fn a_placed_prop_knows_its_building_model() {
+        let (placed, _) = place(
+            &[point("bench", 1, Vec3::ZERO, 0.0)],
+            &model(),
+            building(1),
+            Vec3::ZERO,
+            Vec3::X,
+            LinearColor::WHITE,
+        );
+        assert_eq!(&*placed[0].model, "office_high");
+    }
+
+    #[test]
+    fn cells_are_square_and_run_through_negative_coordinates() {
+        assert_eq!(PROP_CELL_M, 128.0);
+        assert_eq!(prop_cell(vec3(0.0, 0.0, 9.0)), (0, 0));
+        assert_eq!(prop_cell(vec3(127.9, 255.9, 0.0)), (0, 1));
+        assert_eq!(prop_cell(vec3(128.0, 256.0, 0.0)), (1, 2));
+        assert_eq!(prop_cell(vec3(-0.1, -128.1, 0.0)), (-1, -2));
+    }
+
+    /// The props of a building row along a 1 km chunk, batched in cells and drawn the way
+    /// `InstancedMeshBuilder::build` plans and `InstancedMesh::visible_lods` picks.
+    #[test]
+    fn a_camera_culls_and_levels_the_props_by_cell_not_by_chunk() {
+        use engine::{batch_lod, plan_draw, LodSelect};
+        use std::collections::BTreeMap;
+
+        let points: Vec<_> = (0..50)
+            .map(|index| point("bollard", index, vec3(index as f32 * 20.0, 0.0, 0.0), 0.0))
+            .collect();
+        let (placed, _) = place(
+            &points,
+            &model(),
+            building(3),
+            vec3(5.0, 40.0, 0.0),
+            Vec3::X,
+            LinearColor::WHITE,
+        );
+        let mut cells: BTreeMap<(i32, i32), Vec<MeshInstance>> = BTreeMap::new();
+        for prop in &placed {
+            cells
+                .entry(prop_cell(prop.instance.pos))
+                .or_default()
+                .push(prop.instance);
+        }
+        assert!(cells.len() >= 7, "{} cells", cells.len());
+        let lod = LodSelect::Batch(PROP_LOD_DISTANCES_M.to_vec());
+        let camera = vec3(5.0, 40.0, 1.7);
+        let (mut drawn, mut level0) = (0, 0);
+        for instances in cells.values() {
+            let (min, max) = instances
+                .iter()
+                .fold((f32::MAX, f32::MIN), |(min, max), i| {
+                    (min.min(i.pos.x), max.max(i.pos.x))
+                });
+            assert!(max - min < PROP_CELL_M, "a cell spans {} m", max - min);
+            let plan = plan_draw(
+                &lod,
+                Some(OPTIONAL_PROP_DISTANCE_M),
+                3,
+                instances,
+                1.0,
+                camera,
+                &mut Vec::new(),
+            );
+            let nearest = (min - camera.x).max(0.0);
+            match batch_lod(&plan.batch.unwrap(), 3, camera, true) {
+                Some(level) => {
+                    drawn += 1;
+                    level0 += usize::from(level == 0);
+                    assert!(nearest <= OPTIONAL_PROP_DISTANCE_M + 2.0, "{nearest}");
+                }
+                None => assert!(nearest > OPTIONAL_PROP_DISTANCE_M - 2.0, "{nearest}"),
+            }
+        }
+        // 300 m of a 1 km row, and 100 m at full detail.
+        assert!(
+            (3..=5).contains(&drawn),
+            "{drawn} of {} cells drawn",
+            cells.len()
+        );
+        assert!((1..=2).contains(&level0), "{level0} cells at LOD 0");
+    }
+
+    fn unbaked_model() -> (String, engine::gltf::Document) {
+        use crate::rendering::building_models::BuildingModels;
+
+        let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
+        let model = BuildingModels::get()
+            .models()
+            .iter()
+            .find(|model| model.file.ends_with(".noprops.glb"))
+            .unwrap();
+        let (document, _) =
+            engine::meshload::load_mesh_geometry(&assets, std::path::Path::new(&model.file))
+                .unwrap();
+        (model.baked_file(), document)
+    }
+
+    #[test]
+    fn an_unbaked_model_hands_over_its_props_when_every_prop_model_is_there() {
+        let (_, document) = unbaked_model();
+        let empties = engine::meshload::attachments(&document).props.len();
+        let points = props_of(&document, PropKinds::get(), |_| true)
+            .unwrap()
+            .expect("an unbaked model has props");
+        assert_eq!(points.len(), empties);
+    }
+
+    #[test]
+    fn a_model_whose_prop_model_is_missing_is_not_instanced() {
+        let (_, document) = unbaked_model();
+        let first = engine::meshload::attachments(&document).props[0].clone();
+        let kind = resolve(PropKinds::get(), &first).unwrap().kind;
+        let error = props_of(&document, PropKinds::get(), |loaded| loaded != kind)
+            .expect_err("a yard without its bench is not drawn");
+        assert!(error.contains(&first.name), "{error}");
+        // Nor when the manifest has no model for the kind at all.
+        assert!(props_of(&document, &PropKinds::default(), |_| true).is_err());
+    }
+
+    #[test]
+    fn a_baked_model_leaves_its_props_to_its_meshes() {
+        let (baked, _) = unbaked_model();
+        let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
+        let (document, _) =
+            engine::meshload::load_mesh_geometry(&assets, std::path::Path::new(&baked)).unwrap();
+        assert_eq!(props_of(&document, PropKinds::get(), |_| true), Ok(None));
     }
 
     #[test]
@@ -556,7 +746,14 @@ mod tests {
         // The building drawn as authored, at (100, 50), 2 m up.
         let pos = vec3(100.0, 50.0, 2.0);
         let bench = point("bench", 1, vec3(3.0, -4.0, 0.0), 0.0);
-        let (placed, counts) = place(&[bench], building(1), pos, Vec3::X, LinearColor::WHITE);
+        let (placed, counts) = place(
+            &[bench],
+            &model(),
+            building(1),
+            pos,
+            Vec3::X,
+            LinearColor::WHITE,
+        );
         assert_eq!(counts.placed, 1);
         assert_eq!(&*placed[0].name, "prop_bench_01");
         let instance = placed[0].instance;
@@ -585,7 +782,7 @@ mod tests {
                 std::f32::consts::FRAC_PI_2,
             )
         };
-        let (placed, _) = place(&[tree], building(2), pos, dir, LinearColor::WHITE);
+        let (placed, _) = place(&[tree], &model(), building(2), pos, dir, LinearColor::WHITE);
         let instance = placed[0].instance;
         // +X -> world +Y and the model's +Y -> world -X: (5, -8) -> (8, 5), times 0.9.
         assert!(
@@ -617,6 +814,7 @@ mod tests {
         let bench = point("bench", 1, Vec3::ZERO, 0.0);
         let (placed, counts) = place(
             &[bench],
+            &model(),
             building(1),
             Vec3::ZERO,
             Vec3::ZERO,
@@ -630,7 +828,7 @@ mod tests {
     fn the_tint_is_the_buildings() {
         let tint = LinearColor::new(0.34, 0.34, 0.34, 1.0);
         let bench = point("bench", 1, Vec3::ZERO, 0.0);
-        let (placed, _) = place(&[bench], building(1), Vec3::ZERO, Vec3::X, tint);
+        let (placed, _) = place(&[bench], &model(), building(1), Vec3::ZERO, Vec3::X, tint);
         assert_eq!(
             <[f32; 4]>::from(placed[0].instance.tint),
             <[f32; 4]>::from(tint)
@@ -708,8 +906,14 @@ mod tests {
             .map(|index| point("fence_segment", index, vec3(index as f32, 0.0, 0.0), 0.0))
             .collect();
         for n in 0..30 {
-            let (placed, counts) =
-                place(&run, building(n), Vec3::ZERO, Vec3::X, LinearColor::WHITE);
+            let (placed, counts) = place(
+                &run,
+                &model(),
+                building(n),
+                Vec3::ZERO,
+                Vec3::X,
+                LinearColor::WHITE,
+            );
             assert_eq!((placed.len(), counts.thinned), (40, 0));
         }
     }
@@ -721,6 +925,7 @@ mod tests {
             .collect();
         let (placed, counts) = place(
             &points,
+            &model(),
             building(5),
             Vec3::ZERO,
             Vec3::X,

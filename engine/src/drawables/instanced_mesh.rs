@@ -125,6 +125,94 @@ pub fn distance_to_bounds(bounds: &AABB3, p: Vec3) -> f32 {
     (p - closest).mag()
 }
 
+/// What a static batch (`LodSelect::Batch`, or any mesh with a `max_distance`) needs to be
+/// culled and given its LOD when drawn: the world bounds of its instances.
+#[derive(Clone)]
+pub struct StaticBatch {
+    pub bounds: AABB3,
+    pub distances: Arc<[f32]>,
+    pub max_distance: Option<f32>,
+}
+
+/// How a built mesh is drawn: the instances each LOD draws, or the static batch that picks one
+/// LOD for all of them.
+pub struct DrawPlan {
+    pub lod_ranges: Vec<Range<u32>>,
+    pub batch: Option<StaticBatch>,
+    /// Whether the instance buffer is `sorted` (by LOD) rather than the instances as given.
+    pub sorted: bool,
+}
+
+/// Plans the draw of `instances` of a mesh with `n_lods` LODs whose farthest point from its
+/// origin is `reach` away. `max_distance` only applies to a static batch: with
+/// `LodSelect::Instance` on a multi-LOD mesh no batch exists and it has no effect.
+pub fn plan_draw(
+    lod: &LodSelect,
+    max_distance: Option<f32>,
+    n_lods: usize,
+    instances: &[MeshInstance],
+    reach: f32,
+    cam_pos: Vec3,
+    sorted: &mut Vec<MeshInstance>,
+) -> DrawPlan {
+    let mut plan = DrawPlan {
+        lod_ranges: vec![0..instances.len() as u32],
+        batch: None,
+        sorted: false,
+    };
+    match lod {
+        LodSelect::Instance(distances) if n_lods > 1 => {
+            debug_assert!(
+                max_distance.is_none(),
+                "with_max_distance has no effect with LodSelect::Instance"
+            );
+            plan.lod_ranges = bucket_by_lod(instances, distances, n_lods, cam_pos, sorted);
+            plan.sorted = true;
+        }
+        LodSelect::Batch(distances) if n_lods > 1 => {
+            plan.batch = Some(StaticBatch {
+                bounds: batch_bounds(instances, reach),
+                distances: distances.clone().into(),
+                max_distance,
+            });
+        }
+        _ if max_distance.is_some() => {
+            plan.batch = Some(StaticBatch {
+                bounds: batch_bounds(instances, reach),
+                distances: Arc::new([]),
+                max_distance,
+            });
+        }
+        _ => {}
+    }
+    plan
+}
+
+/// World bounds of every instance, `reach` being the extent of the model around its origin.
+fn batch_bounds(instances: &[MeshInstance], reach: f32) -> AABB3 {
+    let around = |instance: &MeshInstance| AABB3::centered(instance.pos, Vec3::splat(2.0 * reach));
+    let mut bounds = around(&instances[0]);
+    for instance in &instances[1..] {
+        bounds = bounds.union(around(instance));
+    }
+    bounds
+}
+
+/// The LOD a static batch draws with the camera at `cam_pos`, `None` when it is skipped: out of
+/// view (`in_view`, the caller's frustum test of `batch.bounds`) or past its `max_distance`.
+pub fn batch_lod(
+    batch: &StaticBatch,
+    n_lods: usize,
+    cam_pos: Vec3,
+    in_view: bool,
+) -> Option<usize> {
+    if !in_view {
+        return None;
+    }
+    let dist = distance_to_bounds(&batch.bounds, cam_pos);
+    within_range(dist, batch.max_distance).then(|| lod_for_distance(&batch.distances, n_lods, dist))
+}
+
 pub struct InstancedMeshBuilder<const PERSISTENT: bool> {
     mesh: Mesh,
     ibuffer: PBuffer,
@@ -165,7 +253,10 @@ impl<const PERSISTENT: bool> InstancedMeshBuilder<PERSISTENT> {
     }
 
     /// Skips the whole batch once its nearest point is further than `meters` from the camera,
-    /// in every pass: for small static batches that are not worth drawing from afar.
+    /// in every pass: for small static batches that are not worth drawing from afar. The batch
+    /// is all the instances, so keep them close together. It needs a static batch
+    /// (`LodSelect::Batch`, or a single LOD): with `LodSelect::Instance` on a multi-LOD mesh no
+    /// batch is made and this has no effect.
     pub fn with_max_distance(mut self, meters: f32) -> Self {
         self.max_distance = Some(meters);
         self
@@ -178,36 +269,21 @@ impl<const PERSISTENT: bool> InstancedMeshBuilder<PERSISTENT> {
 
         let n_lods = self.mesh.lods.len();
         let cam_pos = gfx.render_params.value().cam_pos;
-        let mut lod_ranges = vec![0..self.instances.len() as u32];
-        let mut batch = None;
-        let mut data = &self.instances;
-        match &self.lod {
-            LodSelect::Instance(distances) if n_lods > 1 => {
-                lod_ranges = bucket_by_lod(
-                    &self.instances,
-                    distances,
-                    n_lods,
-                    cam_pos,
-                    &mut self.sorted,
-                );
-                data = &self.sorted;
-            }
-            LodSelect::Batch(distances) if n_lods > 1 => {
-                batch = Some(Batch {
-                    bounds: self.batch_bounds(),
-                    distances: distances.clone().into(),
-                    max_distance: self.max_distance,
-                });
-            }
-            _ if self.max_distance.is_some() => {
-                batch = Some(Batch {
-                    bounds: self.batch_bounds(),
-                    distances: Arc::new([]),
-                    max_distance: self.max_distance,
-                });
-            }
-            _ => {}
-        }
+        let sphere = self.mesh.lods[0].bounding_sphere;
+        let plan = plan_draw(
+            &self.lod,
+            self.max_distance,
+            n_lods,
+            &self.instances,
+            sphere.center.mag() + sphere.radius,
+            cam_pos,
+            &mut self.sorted,
+        );
+        let data = if plan.sorted {
+            &self.sorted
+        } else {
+            &self.instances
+        };
 
         let mut temp;
         let ibuffer;
@@ -224,29 +300,11 @@ impl<const PERSISTENT: bool> InstancedMeshBuilder<PERSISTENT> {
             mesh: self.mesh.clone(),
             instance_buffer: ibuffer.inner()?,
             n_instances: self.instances.len() as u32,
-            lod_ranges,
-            batch,
+            lod_ranges: plan.lod_ranges,
+            batch: plan.batch,
             shadow_cascades: self.shadow_cascades,
         })
     }
-
-    /// World bounds of every instance, including the extent of the model.
-    fn batch_bounds(&self) -> AABB3 {
-        let sphere = self.mesh.lods[0].bounding_sphere;
-        let reach = sphere.center.mag() + sphere.radius;
-        let mut bounds = AABB3::centered(self.instances[0].pos, Vec3::splat(2.0 * reach));
-        for instance in &self.instances[1..] {
-            bounds = bounds.union(AABB3::centered(instance.pos, Vec3::splat(2.0 * reach)));
-        }
-        bounds
-    }
-}
-
-#[derive(Clone)]
-struct Batch {
-    bounds: AABB3,
-    distances: Arc<[f32]>,
-    max_distance: Option<f32>,
 }
 
 #[derive(Clone)]
@@ -256,7 +314,7 @@ pub struct InstancedMesh {
     n_instances: u32,
     /// The instances each LOD draws.
     lod_ranges: Vec<Range<u32>>,
-    batch: Option<Batch>,
+    batch: Option<StaticBatch>,
     shadow_cascades: u8,
 }
 
@@ -269,14 +327,9 @@ impl InstancedMesh {
         cull: bool,
     ) -> impl Iterator<Item = (&'a MeshLod, Range<u32>)> + 'a {
         let batch = self.batch.as_ref().and_then(|batch| {
-            if cull && !gfx.frustrum.intersects(&batch.bounds) {
-                return None;
-            }
-            let dist = distance_to_bounds(&batch.bounds, gfx.render_params.value().cam_pos);
-            if !within_range(dist, batch.max_distance) {
-                return None;
-            }
-            let lod = lod_for_distance(&batch.distances, self.mesh.lods.len(), dist);
+            let in_view = !cull || gfx.frustrum.intersects(&batch.bounds);
+            let cam_pos = gfx.render_params.value().cam_pos;
+            let lod = batch_lod(batch, self.mesh.lods.len(), cam_pos, in_view)?;
             Some((&self.mesh.lods[lod], 0..self.n_instances))
         });
         let per_instance = self
@@ -462,5 +515,74 @@ mod tests {
             distance_to_bounds(&bounds, Vec3::new(203.0, 14.0, 1.0)),
             5.0
         );
+    }
+
+    fn plan(lod: &LodSelect, max_distance: Option<f32>, xs: &[f32]) -> DrawPlan {
+        let instances: Vec<_> = xs.iter().map(|&x| at(x)).collect();
+        plan_draw(
+            lod,
+            max_distance,
+            3,
+            &instances,
+            1.0,
+            Vec3::ZERO,
+            &mut Vec::new(),
+        )
+    }
+
+    fn lod_from(plan: &DrawPlan, cam_x: f32) -> Option<usize> {
+        let cam = Vec3::new(cam_x, 0.0, 0.0);
+        batch_lod(plan.batch.as_ref().unwrap(), 3, cam, true)
+    }
+
+    #[test]
+    fn a_batch_takes_its_lod_and_range_from_its_nearest_instance() {
+        let batch = LodSelect::Batch(vec![100.0, 220.0]);
+        // One batch over a whole 1 km chunk: a camera near one end draws every instance at
+        // LOD 0 and the far end is never out of range.
+        let chunk = plan(&batch, Some(300.0), &[0.0, 500.0, 1000.0]);
+        assert_eq!(lod_from(&chunk, 0.0), Some(0));
+        assert_eq!(lod_from(&chunk, 1.0e4), None);
+        assert_eq!(lod_from(&chunk, 600.0), Some(0));
+        // Binned in cells, the same camera draws the near cell and drops the far ones.
+        let near = plan(&batch, Some(300.0), &[0.0, 40.0]);
+        let mid = plan(&batch, Some(300.0), &[500.0, 540.0]);
+        let far = plan(&batch, Some(300.0), &[1000.0]);
+        assert_eq!(lod_from(&near, 0.0), Some(0));
+        assert_eq!(lod_from(&mid, 0.0), None);
+        assert_eq!(lod_from(&far, 0.0), None);
+        // Cell LODs follow the distance to the cell: 150 m from `near`'s nearest point.
+        assert_eq!(lod_from(&near, 190.0), Some(1));
+        assert_eq!(lod_from(&near, 270.0), Some(2));
+        assert_eq!(lod_from(&near, 400.0), None);
+    }
+
+    #[test]
+    fn a_batch_out_of_view_is_not_drawn() {
+        let batch = plan(&LodSelect::Batch(vec![100.0]), None, &[0.0]);
+        let batch = batch.batch.unwrap();
+        assert_eq!(batch_lod(&batch, 3, Vec3::ZERO, true), Some(0));
+        assert_eq!(batch_lod(&batch, 3, Vec3::ZERO, false), None);
+    }
+
+    #[test]
+    fn a_max_distance_alone_makes_a_batch_without_lods() {
+        let plan = plan(&LodSelect::Highest, Some(300.0), &[0.0]);
+        assert_eq!(lod_from(&plan, 200.0), Some(0));
+        assert_eq!(lod_from(&plan, 400.0), None);
+    }
+
+    #[test]
+    fn per_instance_lods_are_bucketed_and_make_no_batch() {
+        let plan = plan(&LodSelect::Instance(vec![100.0]), None, &[500.0, 10.0]);
+        assert!(plan.batch.is_none() && plan.sorted);
+        assert_eq!(plan.lod_ranges[..2], [0..1, 1..2]);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "no effect with LodSelect::Instance")]
+    fn a_max_distance_on_per_instance_lods_is_refused() {
+        plan(&LodSelect::Instance(vec![100.0]), Some(300.0), &[0.0]);
     }
 }
