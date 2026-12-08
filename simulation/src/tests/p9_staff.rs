@@ -7,7 +7,9 @@ use super::p9_fire::{fire_station_on_parking_loop, fire_station_on_parking_loop_
 use super::TestCtx;
 use crate::map::{BuildingID, BuildingKind};
 use crate::souls::desire::{Work, WorkKind};
-use crate::souls::events::{elapsed_tick, fire_incident, offer_fixture_fire};
+use crate::souls::events::{
+    elapsed_tick, fire_incident, fire_prevention, ignition_threshold, offer_fixture_fire,
+};
 use crate::souls::goods_company::company_soul;
 use crate::souls::human::spawn_human;
 use crate::souls::service_dispatch::{service_station, FireFleet, ServiceTripPhase};
@@ -33,7 +35,7 @@ fn two_crew_prototypes(patrol: bool) {
 }
 
 /// Powers the station and opens its company. Returns the company's workers list owner.
-fn power_and_hire(test: &mut TestCtx, station: BuildingID) -> crate::CompanyID {
+pub(crate) fn power_and_hire(test: &mut TestCtx, station: BuildingID) -> crate::CompanyID {
     let road = test.g.map().get(station).unwrap().connected_road.unwrap();
     let Some(SoulID::GoodsCompany(company)) =
         company_soul(&mut test.g, station, GoodsCompanyID::new("fire-station"))
@@ -69,7 +71,7 @@ fn power_and_hire(test: &mut TestCtx, station: BuildingID) -> crate::CompanyID {
     company
 }
 
-fn seat_worker(test: &mut TestCtx, station: BuildingID, home: BuildingID) -> HumanID {
+pub(crate) fn seat_worker(test: &mut TestCtx, station: BuildingID, home: BuildingID) -> HumanID {
     let worker = spawn_human(&mut test.g, home).unwrap();
     test.g.world.edit_human(worker, |human| {
         human.work = Some(Work::new(station, WorkKind::Worker, 0.0));
@@ -110,14 +112,14 @@ fn at_first_shift(test: &mut TestCtx) {
         )]);
 }
 
-struct TwoCrewStation {
-    test: TestCtx,
-    station: BuildingID,
-    crew: Vec<HumanID>,
+pub(crate) struct TwoCrewStation {
+    pub(crate) test: TestCtx,
+    pub(crate) station: BuildingID,
+    pub(crate) crew: Vec<HumanID>,
 }
 
 /// A two-truck station with workers for two full crews, all indoors in the first shift.
-fn two_crew_station() -> TwoCrewStation {
+pub(crate) fn two_crew_station() -> TwoCrewStation {
     two_crew_station_with(false)
 }
 
@@ -312,7 +314,6 @@ fn p9b_staff_reload_mid_response_resumes_both_trucks() {
     ) {
         return;
     }
-    use common::saveload::{Bincode, Encoder};
     let TwoCrewStation {
         mut test, station, ..
     } = two_crew_station();
@@ -328,6 +329,12 @@ fn p9b_staff_reload_mid_response_resumes_both_trucks() {
         }
     }
     assert_eq!(service_station(&test.g, station).unwrap().vehicles_out(), 2);
+    assert_reloads_resume(&mut test);
+}
+
+/// Saves at a few points of the running city; every reload must follow the original.
+fn assert_reloads_resume(test: &mut TestCtx) {
+    use common::saveload::{Bincode, Encoder};
     for cut in 0..3 {
         for _ in 0..(300 * cut) {
             test.tick_fast();
@@ -406,36 +413,44 @@ fn p9b_staff_patrol_keeps_a_truck_and_crew_home_and_leaves_a_mark() {
     );
     assert!(seen_outbound);
     assert!(mark > 0, "the patrol left no mark near its stop");
+    // The mark moves the ignition roll: a roll that ignites the stop under its
+    // station coverage alone no longer does under the patrol's prevention.
+    let denominator = 20_000;
+    let coverage = 40.0;
+    let plain = ignition_threshold(denominator, 0, fire_prevention(coverage, 0));
+    let patrolled = ignition_threshold(denominator, 0, fire_prevention(coverage, u64::from(mark)));
+    assert!(patrolled < plain, "{patrolled} < {plain}");
+    let roll = plain - 1;
+    assert!(roll < plain && roll >= patrolled);
+    // Prevention never exceeds the full 100 points, however much stacks up.
+    assert_eq!(fire_prevention(95.0, 20), 100);
     let view = service_station(&test.g, station).unwrap();
     // A patrol is not a response to anything.
     assert_eq!((view.returned, view.recovered), (0, 0));
     assert!(view.units.iter().all(|unit| unit.phase.is_none()));
 }
 
-#[test]
-fn p9b_staff_patrol_yields_to_a_call() {
-    if !super::in_prototype_fixture_process(
-        module_path!(),
-        "p9b_staff_patrol_yields_to_a_call",
-    ) {
-        return;
-    }
+/// A patrol in `phase` meets two calls at once: the idle truck takes one, the
+/// patrol must take the other. Returns the city with both trucks out.
+fn recall_patrol_in(phase: ServiceTripPhase) -> (TestCtx, BuildingID) {
     let TwoCrewStation {
         mut test, station, ..
     } = two_crew_station_with(true);
     let first = house_on_loop(&mut test, 121.0);
     let second = house_on_loop(&mut test, 330.0);
-    assert!(tick_until(&mut test, 20_000, |test| matches!(
-        patrol_unit(test, station),
-        Some((_, ServiceTripPhase::Outbound))
-    )));
+    assert!(
+        tick_until(&mut test, 20_000, |test| matches!(
+            patrol_unit(test, station),
+            Some((_, now)) if now == phase
+        )),
+        "the patrol never reached {phase:?}"
+    );
     let (patrol_bay, _) = patrol_unit(&test, station).unwrap();
     let patrol_truck = service_station(&test.g, station).unwrap().units[patrol_bay].truck;
-    // Two calls at once: the idle truck takes one and the patrol must take the other.
     assert!(offer_fixture_fire(&test.g, first));
     assert!(offer_fixture_fire(&test.g, second));
     let mut responses = None;
-    assert!(tick_until(&mut test, 2_000, |test| {
+    assert!(tick_until(&mut test, 6_000, |test| {
         let (Some(a), Some(b)) = (fire_incident(&test.g, first), fire_incident(&test.g, second))
         else {
             return false;
@@ -449,7 +464,7 @@ fn p9b_staff_patrol_yields_to_a_call() {
     let (a, b) = responses.unwrap();
     assert!(
         [a.truck, b.truck].contains(&patrol_truck),
-        "the patrol truck was not recalled"
+        "the patrol truck was not recalled from {phase:?}"
     );
     assert_ne!(a.truck, b.truck);
     assert!(service_station(&test.g, station)
@@ -457,12 +472,101 @@ fn p9b_staff_patrol_yields_to_a_call() {
         .units
         .iter()
         .all(|unit| !unit.patrol));
-    assert!(tick_until(&mut test, 60_000, |test| {
+    (test, station)
+}
+
+fn assert_recalled_patrol_finishes(test: &mut TestCtx, station: BuildingID) {
+    assert!(tick_until(test, 60_000, |test| {
         service_station(&test.g, station).unwrap().returned == 2
     }));
     let view = service_station(&test.g, station).unwrap();
     assert_eq!(view.recovered, 0);
     assert!(view.units.iter().all(|unit| unit.phase.is_none()));
+}
+
+macro_rules! patrol_yields {
+    ($name:ident, $phase:expr) => {
+        #[test]
+        fn $name() {
+            if !super::in_prototype_fixture_process(module_path!(), stringify!($name)) {
+                return;
+            }
+            let (mut test, station) = recall_patrol_in($phase);
+            assert_recalled_patrol_finishes(&mut test, station);
+        }
+    };
+}
+
+patrol_yields!(p9b_staff_patrol_yields_to_a_call, ServiceTripPhase::Outbound);
+patrol_yields!(p9b_staff_patrol_yields_to_a_call_while_boarding, ServiceTripPhase::Boarding);
+patrol_yields!(p9b_staff_patrol_yields_to_a_call_while_returning, ServiceTripPhase::Returning);
+
+#[test]
+fn p9b_staff_reload_after_a_recalled_patrol_resumes_both_trucks() {
+    if !super::in_prototype_fixture_process(
+        module_path!(),
+        "p9b_staff_reload_after_a_recalled_patrol_resumes_both_trucks",
+    ) {
+        return;
+    }
+    let (mut test, station) = recall_patrol_in(ServiceTripPhase::Outbound);
+    assert_eq!(service_station(&test.g, station).unwrap().vehicles_out(), 2);
+    assert_reloads_resume(&mut test);
+}
+
+#[test]
+fn p9b_staff_a_dropped_truck_does_not_strand_the_sibling_that_is_out() {
+    if !super::in_prototype_fixture_process(
+        module_path!(),
+        "p9b_staff_a_dropped_truck_does_not_strand_the_sibling_that_is_out",
+    ) {
+        return;
+    }
+    use common::saveload::{Bincode, Encoder};
+    let TwoCrewStation {
+        mut test, station, ..
+    } = two_crew_station();
+    test.tick_fast();
+    let target = house_on_loop(&mut test, 121.0);
+    assert!(offer_fixture_fire(&test.g, target));
+    assert!(tick_until(&mut test, 40_000, |test| {
+        service_station(&test.g, station).unwrap().vehicles_out() == 1
+    }));
+    let view = service_station(&test.g, station).unwrap();
+    let idle = view
+        .units
+        .iter()
+        .find(|unit| unit.phase.is_none())
+        .expect("a truck is at home")
+        .truck;
+    test.g
+        .read::<crate::ParCommandBuffer<crate::VehicleEnt>>()
+        .kill(idle);
+    crate::utils::scheduler::drain_commands(&mut test.g);
+    assert!(test.g.get(idle).is_none());
+    // The truck that is out keeps the station until it is back, and a save
+    // taken meanwhile loads.
+    assert_eq!(service_station(&test.g, station).unwrap().vehicles_out(), 1);
+    let mut restored =
+        crate::Simulation::decode_snapshot(&Bincode::encode(&test.g).unwrap()).unwrap();
+    assert_eq!(restored.hashes(), test.g.hashes());
+    let mut schedule = crate::Simulation::schedule();
+    for tick in 0..400 {
+        test.tick_fast();
+        restored.tick(&mut schedule, []);
+        assert_eq!(restored.hashes(), test.g.hashes(), "tick {tick}");
+    }
+    assert!(
+        tick_until(&mut test, 60_000, |test| {
+            service_station(&test.g, station).is_none_or(|view| view.returned == 1)
+        }),
+        "the response never came back"
+    );
+    // With the sibling home, the station without its second truck is closed.
+    for _ in 0..4_000 {
+        test.tick_fast();
+    }
+    assert!(service_station(&test.g, station).is_none());
 }
 
 #[test]

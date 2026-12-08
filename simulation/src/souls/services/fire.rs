@@ -1481,6 +1481,22 @@ impl FireFleet {
     fn patrol_visit(&mut self, position: Vec2, now: Tick) {
         let centre = patrol_cell(position);
         self.patrol_cover.retain(|_, cover| cover.faded(now) > 0);
+        // A save must stay loadable: the oldest cells make room.
+        let side = (2 * PATROL_REACH_CELLS + 1) as usize;
+        let excess = (self.patrol_cover.len() + side * side).saturating_sub(MAX_PATROL_CELLS);
+        if excess > 0 {
+            // Clear some headroom, so that this runs once in many visits.
+            let excess = excess + MAX_PATROL_CELLS / 16;
+            let mut oldest: Vec<_> = self
+                .patrol_cover
+                .iter()
+                .map(|(&cell, cover)| (cover.at, cell))
+                .collect();
+            oldest.sort_unstable();
+            for (_, cell) in oldest.into_iter().take(excess) {
+                self.patrol_cover.remove(&cell);
+            }
+        }
         for dx in -PATROL_REACH_CELLS..=PATROL_REACH_CELLS {
             for dy in -PATROL_REACH_CELLS..=PATROL_REACH_CELLS {
                 let ring = dx.abs().max(dy.abs()) as u32;
@@ -1897,13 +1913,44 @@ pub(crate) fn reconcile_idle_aprons(sim: &mut Simulation) {
             continue;
         }
         release_units_from(sim, site, kept);
-        let mut fleet = sim.write::<FireFleet>();
-        for (unit, apron) in fleet.stations.get_mut(&site).unwrap().units.iter_mut().zip(aprons) {
-            unit.apron = apron;
+        {
+            let mut fleet = sim.write::<FireFleet>();
+            for (unit, apron) in fleet.stations.get_mut(&site).unwrap().units.iter_mut().zip(aprons)
+            {
+                unit.apron = apron;
+            }
         }
+        regrow_bays(sim, site);
     }
     if let Some(start) = timer {
         sim.write::<FireWorkTiming>().access_edits += start.elapsed();
+    }
+}
+
+/// An edit may have made room for the bays the station lost to an earlier
+/// one, or never had room for.
+fn regrow_bays(sim: &mut Simulation, site: BuildingID) {
+    let Some(spec) = fire_spec(&sim.map(), site) else {
+        return;
+    };
+    loop {
+        let units = {
+            let fleet = sim.read::<FireFleet>();
+            let Some(station) = fleet.stations.get(&site).filter(|station| !station.busy()) else {
+                return;
+            };
+            if station.units.len() >= usize::from(spec.bays) {
+                return;
+            }
+            station.units.iter().map(|unit| unit.apron.clone()).collect::<Vec<_>>()
+        };
+        let bay = units.len() as u8;
+        let Some(unit) = add_bay(sim, site, bay, &units) else {
+            return;
+        };
+        let mut fleet = sim.write::<FireFleet>();
+        fleet.stations.get_mut(&site).unwrap().units.push(unit);
+        fleet.invalidate_routes();
     }
 }
 
@@ -1990,35 +2037,11 @@ pub(crate) fn commission(
     // too short for them leaves the station with the trucks that fit.
     let spec = fire_spec(&sim.map(), site).expect("commissioned fire prototype");
     for bay in 1..spec.bays {
-        let reserved: Vec<_> = units
-            .iter()
-            .flat_map(|unit| unit.apron.protected_footprints())
-            .collect();
-        let door = units[0].apron.door;
-        let Ok(extra) = check_garbage_apron(
-            sim,
-            Some(road),
-            door,
-            &reserved,
-            &mut AccessBudget(APRON_WORK),
-        ) else {
+        let aprons: Vec<_> = units.iter().map(|unit| unit.apron.clone()).collect();
+        let Some(unit) = add_bay(sim, site, bay, &aprons) else {
             break;
         };
-        let owner = bay_owner(site, bay);
-        if !sim
-            .read::<ParkingManagement>()
-            .can_reserve_service_curb(&extra.parking_displacements)
-            || sim
-                .read::<ClaimRegistry>()
-                .write()
-                .unwrap()
-                .try_claim_all(&curb_claims(&extra, owner), &apron_claims(&extra, owner))
-                .is_err()
-        {
-            break;
-        }
-        guard_frontage(sim, site, bay, &extra, curb_owner(site, bay));
-        units.push(commission_unit(sim, owner, extra));
+        units.push(unit);
     }
     let mut fleet = sim.resources.write::<FireFleet>();
     let range = station_range(&sim.map(), site).expect("commissioned fire prototype");
@@ -2045,6 +2068,44 @@ pub(crate) fn commission(
         .is_none());
     fleet.roster_at = Tick(0);
     Ok(())
+}
+
+/// Claims the next bay along the frontage of the station's first one and parks
+/// a truck on it. `None` when the frontage has no room left.
+fn add_bay(
+    sim: &mut Simulation,
+    site: BuildingID,
+    bay: u8,
+    aprons: &[FireApronPreview],
+) -> Option<Unit> {
+    let reserved: Vec<_> = aprons
+        .iter()
+        .flat_map(|apron| apron.protected_footprints())
+        .collect();
+    let first = &aprons[0];
+    let extra = check_garbage_apron(
+        sim,
+        Some(first.road),
+        first.door,
+        &reserved,
+        &mut AccessBudget(APRON_WORK),
+    )
+    .ok()?;
+    let owner = bay_owner(site, bay);
+    if !sim
+        .read::<ParkingManagement>()
+        .can_reserve_service_curb(&extra.parking_displacements)
+        || sim
+            .read::<ClaimRegistry>()
+            .write()
+            .unwrap()
+            .try_claim_all(&curb_claims(&extra, owner), &apron_claims(&extra, owner))
+            .is_err()
+    {
+        return None;
+    }
+    guard_frontage(sim, site, bay, &extra, curb_owner(site, bay));
+    Some(commission_unit(sim, owner, extra))
 }
 
 /// Parks a new truck on an apron whose curb and frontage are already claimed.
@@ -2265,7 +2326,11 @@ fn shift(seat: usize, spec: &FireServiceSpec, daytime: &prototypes::DayTime) -> 
     }
     // The relief seats cover staggered windows at the next turnover.
     let relief = seat - shift_seats;
-    assert!(relief < 2, "stock roster seats");
+    if seat >= spec.roster_seats() {
+        // A roster saved under a larger prototype: these seats are off duty
+        // until the roster is resized.
+        return RecTimeInterval::never();
+    }
     let seconds = daytime.daysec();
     let start = (seconds + 45 * 60) / (8 * 3600) * (8 * 3600);
     let start_before = if relief == 0 { 45 } else { 30 };
@@ -3039,15 +3104,29 @@ fn prepare_trip(
     let (outbound, inbound) = if recall {
         // The truck is somewhere on the road: it routes from where it is.
         (None, None)
-    } else if bay == 0
-        || valid_saved_route(&map, apron.departure, search.scene.arrival, &best.outbound)
-            && valid_saved_route(&map, search.scene.departure, apron.arrival, &best.inbound)
-    {
-        (Some(best.outbound), Some(best.inbound))
     } else {
-        (None, None)
+        saved_routes(&map, apron, &search.scene, best.outbound, best.inbound)
     };
     Ok((id, bay, crew, search.scene, outbound, inbound))
+}
+
+/// The searched routes, if the bay's truck can drive them unchanged. The search
+/// started from the first idle bay, which may not be the one that dispatches:
+/// every bay checks them against its own anchors.
+fn saved_routes(
+    map: &Map,
+    apron: &FireApronPreview,
+    scene: &FireApronPreview,
+    outbound: Vec<Traversable>,
+    inbound: Vec<Traversable>,
+) -> (Option<Vec<Traversable>>, Option<Vec<Traversable>>) {
+    if valid_saved_route(map, apron.departure, scene.arrival, &outbound)
+        && valid_saved_route(map, scene.departure, apron.arrival, &inbound)
+    {
+        (Some(outbound), Some(inbound))
+    } else {
+        (None, None)
+    }
 }
 
 /// The first idle truck and the crew that would ride it.
@@ -4314,6 +4393,12 @@ impl FireFleet {
         let map = sim.map();
         let now = elapsed_tick(sim);
         let revision = access_revision(&map);
+        // The prototype may have changed since the save: seat the roster by it.
+        for (&site, station) in &mut self.stations {
+            if let Some(spec) = fire_spec(&map, site) {
+                station.roster.resize(spec.roster_seats(), None);
+            }
+        }
         let current = std::mem::take(&mut self.routes.current);
         let current_extra = std::mem::take(&mut self.routes.current_extra);
         self.routes.graph = (!std::mem::take(&mut self.epoch_changed)).then_some(revision);
@@ -4447,6 +4532,7 @@ mod tests {
     };
     use super::*;
     use crate::tests::p9_fire::{fire_station_on_parking_loop, staffed_fire_at_alarm};
+    use crate::tests::p9_staff::{power_and_hire, seat_worker, two_crew_station, TwoCrewStation};
     use crate::transportation::junction_admission::EntryOwner;
     use crate::transportation::road::{vehicle_decision_system, vehicle_state_update_system};
     use geom::{vec2, vec3, Intersect, Transform, Vec2, OBB};
@@ -6422,5 +6508,106 @@ mod tests {
             fire_response_blocker(&test.g, key.1),
             Some(FireResponseBlocker::SceneAccess(AccessError::NoTruckFit))
         );
+    }
+
+    #[test]
+    fn p9b_staff_saved_routes_belong_to_the_dispatching_bay() {
+        let (test, station) = fire_station_on_parking_loop();
+        let apron = test.g.read::<FireFleet>().stations[&station].units[0].apron.clone();
+        let map = test.g.map();
+        let anchor = |offset_cm| DirectedLaneAnchor {
+            lane: apron.departure.lane,
+            offset_cm,
+        };
+        // A route searched from another bay's anchor, an empty one on this lane.
+        let mut scene = apron.clone();
+        scene.arrival = anchor(apron.departure.offset_cm + 100);
+        scene.departure = anchor(apron.arrival.offset_cm + 100);
+        let mut own = apron.clone();
+        own.arrival = anchor(scene.departure.offset_cm + 100);
+        assert_eq!(
+            saved_routes(&map, &own, &scene, Vec::new(), Vec::new()),
+            (Some(Vec::new()), Some(Vec::new()))
+        );
+        // The dispatching bay stands further down the lane than where the
+        // search started: the same route does not fit it, bay 0 included.
+        let mut later = own.clone();
+        later.departure = anchor(scene.arrival.offset_cm + 100);
+        assert_eq!(
+            saved_routes(&map, &later, &scene, Vec::new(), Vec::new()),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn p9b_staff_patrol_cover_stays_within_the_save_limit() {
+        let (test, _) = fire_station_on_parking_loop();
+        let now = elapsed_tick(&test.g);
+        let mut fleet = test.g.write::<FireFleet>();
+        // Visits five cells apart tile the map: nothing overlaps and nothing fades yet.
+        for x in 0..60 {
+            for y in 0..60 {
+                fleet.patrol_visit(vec2(x as f32, y as f32) * 5.0 * PATROL_CELL_METRES, now);
+                assert!(fleet.patrol_cover.len() <= MAX_PATROL_CELLS);
+            }
+        }
+        assert!(
+            fleet.patrol_cover.len() > MAX_PATROL_CELLS / 2,
+            "the map must have filled up to its limit"
+        );
+        drop(fleet);
+        // The save must still load.
+        let bytes = Bincode::encode(&test.g).unwrap();
+        Simulation::decode_snapshot(&bytes).unwrap();
+    }
+
+    #[test]
+    fn p9b_staff_a_roster_from_a_larger_prototype_is_off_duty_then_resized() {
+        let (mut test, station) = fire_station_on_parking_loop();
+        let company = power_and_hire(&mut test, station);
+        let home = test.build_house_near(vec2(185.0, 435.0));
+        let worker = seat_worker(&mut test, station, home);
+        test.g.world.companies[company].workers.0 = vec![worker];
+        // The save came from a station with two crews a shift: seat 12 is a
+        // relief seat there, and past the end of the stock roster.
+        {
+            let mut fleet = test.g.write::<FireFleet>();
+            let roster = &mut fleet.stations.get_mut(&station).unwrap().roster;
+            roster.resize(14, None);
+            roster[12] = Some(worker);
+        }
+        // Nothing resizes the roster yet; the stock prototype must not panic on it.
+        assert_eq!(service_station(&test.g, station).unwrap().crew.len(), 14);
+        let bytes = Bincode::encode(&test.g).unwrap();
+        let restored = Simulation::decode_snapshot(&bytes).unwrap();
+        // Loading seats the roster by the prototype in force.
+        assert_eq!(service_station(&restored, station).unwrap().crew.len(), 8);
+    }
+
+    #[test]
+    fn p9b_staff_a_lost_bay_comes_back_when_the_frontage_is_edited() {
+        if !crate::tests::in_prototype_fixture_process(
+            module_path!(),
+            "p9b_staff_a_lost_bay_comes_back_when_the_frontage_is_edited",
+        ) {
+            return;
+        }
+        let TwoCrewStation { mut test, station, .. } = two_crew_station();
+        let units = |test: &crate::tests::TestCtx| test.g.read::<FireFleet>().stations[&station].units.len();
+        assert_eq!(units(&test), 2);
+        // A road edit made the second bay fail to reanchor; it was given up.
+        release_units_from(&mut test.g, station, 1);
+        assert_eq!(units(&test), 1);
+        let road = test.g.read::<FireFleet>().stations[&station].apron().road;
+        test.g.write::<FireFleet>().changed_aprons.insert(road, None);
+        reconcile_idle_aprons(&mut test.g);
+        assert_eq!(units(&test), 2, "the frontage has room again");
+        let fleet = test.g.read::<FireFleet>();
+        let trucks: Vec<_> = fleet.stations[&station].units.iter().map(|unit| unit.truck).collect();
+        assert!(trucks.iter().all(|&truck| test.g.get(truck).is_some()));
+        assert_ne!(trucks[0], trucks[1]);
+        drop(fleet);
+        let bytes = Bincode::encode(&test.g).unwrap();
+        Simulation::decode_snapshot(&bytes).unwrap();
     }
 }

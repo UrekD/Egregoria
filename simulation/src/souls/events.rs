@@ -387,6 +387,11 @@ fn process_offers(
     }
 }
 
+/// Prevention points of a site: station coverage plus what patrols lately earned, at most 100.
+pub(crate) fn fire_prevention(coverage: f32, patrol_points: u64) -> u64 {
+    (coverage.clamp(0.0, 100.0) as u64 + patrol_points).min(100)
+}
+
 /// Hourly ignition threshold against a 64-bit roll. Quantize both inputs by rounding
 /// down to whole points. Pollution gives up to 3x risk and full prevention removes 35%
 /// of risk. Round the final threshold down.
@@ -425,9 +430,10 @@ fn sample_risk(sim: &Simulation, map: &crate::map::Map, incidents: &mut ServiceI
             .pollution_at(building.obb.center())
             .clamp(0.0, 100.0) as u64;
         // Recent patrols add prevention points on top of station coverage.
-        let prevention = (coverage.coverage(site, ServiceKind::Fire).clamp(0.0, 100.0) as u64
-            + patrols.patrol_prevention(building.obb.center(), Tick(minute * TICKS_PER_MINUTE)))
-        .min(100);
+        let prevention = fire_prevention(
+            coverage.coverage(site, ServiceKind::Fire),
+            patrols.patrol_prevention(building.obb.center(), Tick(minute * TICKS_PER_MINUTE)),
+        );
         let threshold = ignition_threshold(denominator, pollution, prevention);
         let roll = [seed, minute / 60, site.data().as_ffi(), FIRE_IGNITION]
             .into_iter()
