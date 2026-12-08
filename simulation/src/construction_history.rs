@@ -1,8 +1,9 @@
 use crate::economy::{BudgetCategory, Government};
 use crate::map::building_parking::ParkingLayout;
 use crate::map::{
-    BuildingID, BuildingKind, IntersectionID, LaneID, Map, MapPatch, ProjectFilter, ProjectKind,
-    RecordPatch, RoadID, SubscriberChunkID, TraverseKind, ZoneCell, ZoneCellCoord, ZoneGrid,
+    same_record, BuildingID, BuildingKind, IntersectionID, LaneID, Map, MapPatch, ProjectFilter,
+    ProjectKind, RecordPatch, RemovedProps, RemovedSet, RoadID, SubscriberChunkID, TraverseKind,
+    ZoneCell, ZoneCellCoord, ZoneGrid,
 };
 use crate::map_dynamic::{BuildingInfos, Itinerary, ItineraryTarget, ParkingManagement, Transit};
 use crate::souls::demolition::{demolition_quote, SiteRemnant, SiteRemnants};
@@ -122,6 +123,8 @@ impl SiteFrame {
 
 pub(crate) struct Frame {
     geometry: Option<SiteFrame>,
+    /// The removed props a prop command starts from: it records nothing else, and is cosmetic.
+    props: Option<(BuildingID, Option<RemovedSet>)>,
     zones: Vec<(ZoneCellCoord, Option<ZoneCell>)>,
     money: Money,
 }
@@ -144,8 +147,24 @@ impl Frame {
             | WorldCommand::MapStartDemolition { site: id, .. } => Some(id),
             _ => None,
         };
+        let props = match *command {
+            WorldCommand::RemoveProp { building, .. } | WorldCommand::RestoreProps { building } => {
+                Some((
+                    building,
+                    sim.read::<RemovedProps>().set_of(building).cloned(),
+                ))
+            }
+            _ => None,
+        };
         Self {
-            geometry: (!matches!(command, WorldCommand::ZonePaint { .. })).then(|| {
+            props,
+            geometry: (!matches!(
+                command,
+                WorldCommand::ZonePaint { .. }
+                    | WorldCommand::RemoveProp { .. }
+                    | WorldCommand::RestoreProps { .. }
+            ))
+            .then(|| {
                 sim.map_mut().begin_construction_recording();
                 sim.write::<DrivewayTraffic>()
                     .properties
@@ -216,6 +235,13 @@ impl Frame {
                 if old != new {
                     next.residences.0.insert(id, [old, new]);
                 }
+            }
+        }
+        if let Some((building, before)) = self.props {
+            let props = sim.read::<RemovedProps>();
+            let after = props.set_of(building);
+            if !same_record(before.as_ref(), after) {
+                next.props.0.insert(building, [before, after.cloned()]);
             }
         }
         if next.is_empty() {
@@ -376,6 +402,7 @@ pub(crate) struct Entry {
     aprons: RecordPatch<BuildingID, FireApronPreview>,
     remnants: RecordPatch<BuildingID, SiteRemnant>,
     residences: RecordPatch<BuildingID, Residence>,
+    props: RecordPatch<BuildingID, RemovedSet>,
     moved_sites: BTreeSet<BuildingID>,
     spent: i128,
     zone_debit: i128,
@@ -413,6 +440,7 @@ impl Entry {
             && self.aprons.0.is_empty()
             && self.remnants.0.is_empty()
             && self.residences.0.is_empty()
+            && self.props.0.is_empty()
     }
 
     pub(crate) fn measure_retained_bytes(&mut self) {
@@ -422,6 +450,7 @@ impl Entry {
             + self.aprons.bytes()
             + self.remnants.bytes()
             + self.residences.bytes()
+            + self.props.bytes()
             + self
                 .zone_sites
                 .values()
@@ -453,6 +482,7 @@ impl Entry {
         self.aprons.merge(next.aprons)?;
         self.remnants.merge(next.remnants)?;
         self.residences.merge(next.residences)?;
+        self.props.merge(next.props)?;
         self.moved_sites.extend(next.moved_sites);
         self.spent += next.spent;
         self.zone_debit += next.zone_debit;
@@ -461,6 +491,16 @@ impl Entry {
 
     fn apply(&mut self, sim: &mut Simulation, redo: bool) -> Result<(), Rejection> {
         let (from, to) = if redo { (0, 1) } else { (1, 0) };
+        {
+            // Cosmetic: only the set has to be the one the entry left, and its building alive.
+            let removed = sim.read::<RemovedProps>();
+            let map = sim.map();
+            if !self.props.matches(from, |id| removed.set_of(id))
+                || self.props.0.keys().any(|&id| map.get(id).is_none())
+            {
+                return Err(Rejection::ConstructionChanged);
+            }
+        }
         let mut debit = if redo { self.spent } else { -self.zone_debit };
         let lifecycle_sites = self.lifecycle_sites();
         let moved: BTreeSet<_> = self
@@ -642,6 +682,12 @@ impl Entry {
                 } else {
                     service_dispatch::commission(sim, id, apron.clone());
                 }
+            }
+        }
+        {
+            let mut removed = sim.write::<RemovedProps>();
+            for (&id, sides) in &self.props.0 {
+                removed.replace(id, sides[to].clone());
             }
         }
         WorldCommand::charge_construction(sim, cost, BudgetCategory::Construction);

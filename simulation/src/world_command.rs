@@ -1643,6 +1643,8 @@ impl WorldCommand {
                 | MapPlaceParkingLot { .. }
                 | MapForceParkingLot { .. }
                 | MoveBuilding { .. }
+                | RemoveProp { .. }
+                | RestoreProps { .. }
         )
     }
 

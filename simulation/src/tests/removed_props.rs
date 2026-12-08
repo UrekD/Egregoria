@@ -318,3 +318,93 @@ fn a_removal_previews_for_a_live_building_only() {
         );
     }
 }
+
+/// A player batch, marked for undo the way the native client sends it.
+fn player(test: &mut TestCtx, commands: &[WorldCommand]) {
+    let mut batch = crate::world_command::WorldCommands::from(commands.to_vec());
+    batch.track_construction(&test.g);
+    test.g.apply_commands(batch.iter());
+}
+
+fn undo(test: &mut TestCtx) -> Vec<(&'static str, Rejection)> {
+    outcomes(test, &[WorldCommand::UndoConstruction])
+}
+
+#[test]
+fn removing_a_prop_is_undone_and_redone() {
+    let (mut test, house) = city();
+    player(&mut test, &[remove(house, "house_2", "prop_tree_03")]);
+    player(&mut test, &[remove(house, "house_2", "prop_bench_01")]);
+    assert_eq!(
+        removed(&test, house, "house_2"),
+        ["prop_bench_01", "prop_tree_03"]
+    );
+
+    assert!(undo(&mut test).is_empty());
+    assert_eq!(removed(&test, house, "house_2"), ["prop_tree_03"]);
+    assert!(undo(&mut test).is_empty());
+    assert!(test.g.read::<RemovedProps>().is_empty());
+    assert_eq!(
+        undo(&mut test),
+        [("UndoConstruction", Rejection::NoConstructionHistory)]
+    );
+
+    assert!(outcomes(&mut test, &[WorldCommand::RedoConstruction]).is_empty());
+    assert!(outcomes(&mut test, &[WorldCommand::RedoConstruction]).is_empty());
+    assert_eq!(
+        removed(&test, house, "house_2"),
+        ["prop_bench_01", "prop_tree_03"]
+    );
+}
+
+#[test]
+fn restoring_props_is_undone() {
+    let (mut test, house) = city();
+    player(
+        &mut test,
+        &[
+            remove(house, "house_2", "prop_tree_03"),
+            remove(house, "house_2", "prop_bench_01"),
+        ],
+    );
+    player(&mut test, &[WorldCommand::RestoreProps { building: house }]);
+    assert!(test.g.read::<RemovedProps>().is_empty());
+    assert!(undo(&mut test).is_empty());
+    assert_eq!(
+        removed(&test, house, "house_2"),
+        ["prop_bench_01", "prop_tree_03"]
+    );
+    // A removal of a prop that is already removed changes nothing and records nothing: the
+    // next undo takes back the earlier batch.
+    player(&mut test, &[remove(house, "house_2", "prop_tree_03")]);
+    assert!(undo(&mut test).is_empty());
+    assert_eq!(removed(&test, house, "house_2").len(), 0);
+}
+
+#[test]
+fn an_undo_that_finds_the_set_changed_is_refused() {
+    let (mut test, house) = city();
+    player(&mut test, &[remove(house, "house_2", "prop_tree_03")]);
+    // The set moved on without the history (a command outside a tracked batch).
+    test.apply(&[remove(house, "house_2", "prop_bench_01")]);
+    assert_eq!(
+        undo(&mut test),
+        [("UndoConstruction", Rejection::ConstructionChanged)]
+    );
+    assert_eq!(
+        removed(&test, house, "house_2"),
+        ["prop_bench_01", "prop_tree_03"]
+    );
+}
+
+#[test]
+fn an_undo_for_a_demolished_building_is_refused() {
+    let (mut test, house) = city();
+    player(&mut test, &[remove(house, "house_2", "prop_tree_03")]);
+    test.remove_fixture_building(house);
+    assert_eq!(
+        undo(&mut test),
+        [("UndoConstruction", Rejection::ConstructionChanged)]
+    );
+    assert!(test.g.read::<RemovedProps>().is_empty());
+}

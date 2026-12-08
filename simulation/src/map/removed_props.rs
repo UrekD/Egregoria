@@ -119,6 +119,22 @@ impl RemovedProps {
             .map_or(0, |set| set.names.len())
     }
 
+    /// The stored set of `building`, whatever its model: what an undo puts back.
+    pub(crate) fn set_of(&self, building: BuildingID) -> Option<&RemovedSet> {
+        self.by_building.get(&building)
+    }
+
+    /// Puts `set` back as the whole entry of `building`: the undo of a removal or a restore.
+    pub(crate) fn replace(&mut self, building: BuildingID, set: Option<RemovedSet>) {
+        if self.by_building.contains_key(&building) || set.is_some() {
+            let by_building = Arc::make_mut(&mut self.by_building);
+            match set {
+                Some(set) => by_building.insert(building, set),
+                None => by_building.remove(&building),
+            };
+        }
+    }
+
     /// Drops the entry of a building that is gone.
     pub fn forget(&mut self, building: BuildingID) {
         if self.by_building.contains_key(&building) {
