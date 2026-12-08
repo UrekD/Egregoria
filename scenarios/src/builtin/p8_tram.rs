@@ -17,10 +17,10 @@ use simulation::map::{
 };
 use simulation::map_dynamic::transit::{simulation_elapsed_ticks, ModeSpec, ServiceMode};
 use simulation::map_dynamic::{Destination, LineID, RoutingStep, StopID, Transit};
-use simulation::transportation::Location;
+use simulation::transportation::{Location, VehicleState};
 use simulation::utils::scheduler::SeqSchedule;
 use simulation::world_command::{CommandOutcomes, PrepareBudget, Rejection, WorldCommand};
-use simulation::{HumanID, Simulation, SlotId};
+use simulation::{HumanID, Simulation, SlotId, SnapshotRevision};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
@@ -267,6 +267,8 @@ pub struct CandidateSearch {
     pub preview_rejections: BTreeMap<String, usize>,
     pub cycles_found: usize,
     pub work_cap_hit: bool,
+    /// Reason -> roads that cannot host a tram edit (structural report when no cycle exists).
+    pub rejected_roads: BTreeMap<String, Vec<String>>,
 }
 
 /// The tram track pattern the construction tool builds: parking removed, one tram lane
@@ -337,6 +339,11 @@ pub fn find_candidates(sim: &Simulation) -> (Vec<Candidate>, CandidateSearch) {
     search.roads = roads.len();
     for (id, src, dst, length) in roads {
         if length < MIN_ROAD_M || src == dst {
+            search
+                .rejected_roads
+                .entry("ShortOrSelfLoop".into())
+                .or_default()
+                .push(format!("{id:?}"));
             continue;
         }
         if served.contains(&id) {
@@ -350,10 +357,13 @@ pub fn find_candidates(sim: &Simulation) -> (Vec<Candidate>, CandidateSearch) {
                 graph.entry(dst).or_default().push((id, src, length));
             }
             Err(reason) => {
-                *search
-                    .preview_rejections
-                    .entry(format!("{reason:?}"))
-                    .or_default() += 1
+                let reason = format!("{reason:?}");
+                search
+                    .rejected_roads
+                    .entry(reason.clone())
+                    .or_default()
+                    .push(format!("{id:?}"));
+                *search.preview_rejections.entry(reason).or_default() += 1
             }
         }
     }
@@ -1106,6 +1116,153 @@ pub fn clock(sim: &Simulation) -> String {
 }
 
 // ---------------------------------------------------------------------------------------
+// Quiet-hour pin (TRAM-TRE0b)
+// ---------------------------------------------------------------------------------------
+
+/// First night hours (clock hour, inclusive) scanned for the quiet-hour copy.
+pub const QUIET_HOURS: std::ops::RangeInclusive<u32> = 1..=5;
+/// The quiet hour used when it qualifies.
+pub const QUIET_DEFAULT_HOUR: u32 = 3;
+
+/// Vehicles on the street: everything except parked, depot-parked and stored vehicles.
+pub fn in_flight_vehicles(sim: &Simulation) -> usize {
+    sim.world()
+        .vehicles
+        .values()
+        .filter(|ent| {
+            !matches!(
+                ent.vehicle.state,
+                VehicleState::Parked(_)
+                    | VehicleState::ParkedAtDepot
+                    | VehicleState::ParkedOffRoad
+            )
+        })
+        .count()
+}
+
+/// Vehicle count by `kind/state` for the manifest.
+pub fn vehicle_breakdown(sim: &Simulation) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    for ent in sim.world().vehicles.values() {
+        let state = format!("{:?}", ent.vehicle.state);
+        let state = state.split(['(', ' ', '{']).next().unwrap_or_default();
+        *counts
+            .entry(format!("{:?}/{state}", ent.vehicle.kind))
+            .or_default() += 1;
+    }
+    counts
+}
+
+/// Pick the quiet hour from `(clock hour, in-flight vehicles)` samples: `QUIET_DEFAULT_HOUR`
+/// when it has fewer than 5 % of `baseline`, else the first sampled hour that does.
+pub fn select_quiet_hour(baseline: usize, samples: &[(u32, usize)]) -> Option<u32> {
+    let quiet = |count: usize| count * 20 < baseline;
+    samples
+        .iter()
+        .find(|&&(hour, count)| hour == QUIET_DEFAULT_HOUR && quiet(count))
+        .or_else(|| samples.iter().find(|&&(_, count)| quiet(count)))
+        .map(|&(hour, _)| hour)
+}
+
+/// Advance `sim` to the next `hour:00:00` of the clock, which may be tomorrow.
+fn advance_to_clock_hour(sim: &mut Simulation, schedule: &mut SeqSchedule, hour: i32) -> Result<(), String> {
+    for _ in 0..2 * 24 * TICKS_PER_HOUR {
+        sim.tick(schedule, std::iter::empty());
+        let day = sim.read::<GameTime>().daytime;
+        if (day.hour, day.minute, day.second) == (hour, 0, 0) {
+            return Ok(());
+        }
+    }
+    Err(format!("clock never reached {hour:02}:00 ({})", clock(sim)))
+}
+
+/// Advance a disposable copy of `source_root`'s slot to the quiet hour (the first night after
+/// the slot), publish it as `slot` under `work_root` and return the pin. The slot itself is
+/// only read. The hour is sampled in one pass and re-reached in a second, whose state hash
+/// must equal the sampled one; the published copy must reload to the same hash.
+pub fn pin_quiet_hour(
+    source_root: &Path,
+    work_root: &Path,
+    slot: &str,
+) -> Result<serde_json::Value, String> {
+    use serde_json::json;
+    let id = SlotId::new(slot).map_err(|e| e.to_string())?;
+    let mut sim = load_slot(source_root, slot)?;
+    let mut schedule = Simulation::schedule();
+    let source_clock = clock(&sim);
+    let source_tick = simulation_elapsed_ticks(&sim).0;
+    let baseline = in_flight_vehicles(&sim);
+    let baseline_breakdown = vehicle_breakdown(&sim);
+    let mut samples = Vec::new();
+    let mut breakdowns = Vec::new();
+    let mut sampled_hashes = BTreeMap::new();
+    for hour in QUIET_HOURS {
+        advance_to_clock_hour(&mut sim, &mut schedule, hour as i32)?;
+        samples.push((hour, in_flight_vehicles(&sim)));
+        breakdowns.push(vehicle_breakdown(&sim));
+        sampled_hashes.insert(hour, hashes_digest(&sim)?);
+    }
+    let sample_json: Vec<_> = samples
+        .iter()
+        .zip(&breakdowns)
+        .map(|(&(hour, count), by_kind_state)| {
+            json!({ "hour": hour, "in_flight": count, "vehicles": by_kind_state })
+        })
+        .collect();
+    let sample_json = [vec![json!({"hour": "source", "in_flight": baseline, "vehicles": baseline_breakdown})], sample_json].concat();
+    // The 5 % bar is relative to the source in-flight count, and scheduled buses alone can
+    // exceed it. When no hour meets it the coordinator's default hour is used and the miss is
+    // recorded in the pin.
+    let criterion_hour = select_quiet_hour(baseline, &samples);
+    let hour = criterion_hour.unwrap_or(QUIET_DEFAULT_HOUR);
+    drop(sim);
+
+    let mut quiet = load_slot(source_root, slot)?;
+    let mut schedule = Simulation::schedule();
+    for next in *QUIET_HOURS.start()..=hour {
+        advance_to_clock_hour(&mut quiet, &mut schedule, next as i32)?;
+    }
+    let state_hash = hashes_digest(&quiet)?;
+    if state_hash != sampled_hashes[&hour] {
+        return Err(format!(
+            "second pass to {hour:02}:00 diverged from the sampled pass"
+        ));
+    }
+    let in_flight = in_flight_vehicles(&quiet);
+    let instant = json!({
+        "clock": clock(&quiet),
+        "elapsed_tick": simulation_elapsed_ticks(&quiet).0,
+        "game_tick": quiet.get_tick(),
+    });
+    std::fs::create_dir_all(work_root).map_err(|e| e.to_string())?;
+    quiet
+        .save_to_slot(work_root, &id, SnapshotRevision::new(1))
+        .map_err(|error| format!("publish quiet-hour copy: {error}"))?;
+    let paths = simulation::slot_paths(work_root, &id).map_err(|e| e.to_string())?;
+    let reloaded = load_slot(work_root, slot)?;
+    let reload_hash = hashes_digest(&reloaded)?;
+    if reload_hash != state_hash {
+        return Err("the published quiet-hour copy reloads to a different state hash".into());
+    }
+    Ok(json!({
+        "rule": "first night after the source slot; 03:00 when it has < 5 % of the source in-flight vehicles, else the first hour of 01:00-05:00 that does, else 03:00 anyway (criterion_met = false)",
+        "in_flight_definition": "vehicles whose state is not Parked, ParkedAtDepot or ParkedOffRoad",
+        "source_clock": source_clock,
+        "source_elapsed_tick": source_tick,
+        "source_in_flight": baseline,
+        "threshold_in_flight_lt": baseline.div_ceil(20),
+        "samples": sample_json,
+        "selected_hour": hour,
+        "criterion_met": criterion_hour.is_some(),
+        "instant": instant,
+        "in_flight": in_flight,
+        "state_hash_sha256": state_hash,
+        "reload_state_hash_sha256": reload_hash,
+        "copy_zip_sha256": sha256(&std::fs::read(&paths.zip).map_err(|e| e.to_string())?)?,
+    }))
+}
+
+// ---------------------------------------------------------------------------------------
 // Corridor evaluation
 // ---------------------------------------------------------------------------------------
 
@@ -1246,10 +1403,8 @@ fn percentile(sorted: &[u64], numerator: usize) -> Option<u64> {
     (!sorted.is_empty()).then(|| sorted[((sorted.len() - 1) * numerator).div_ceil(100)])
 }
 
-/// Run G-B0, G-C0 and the control day on copies of `slot_root`'s `lesce_town` and return the
-/// manifest. Never writes to the slot. The control day runs twice, once observed and once
-/// not, and the final hashes must match.
-pub fn record_tre0(slot_root: &Path, repo: &Path, slot: &str) -> Result<serde_json::Value, String> {
+/// Digests of the source slot, as pinned by the stage manifests.
+fn source_pins(slot_root: &Path, repo: &Path, slot: &str) -> Result<serde_json::Value, String> {
     use serde_json::json;
     let paths = simulation::slot_paths(slot_root, &SlotId::new(slot).map_err(|e| e.to_string())?)
         .map_err(|error| error.to_string())?;
@@ -1263,7 +1418,7 @@ pub fn record_tre0(slot_root: &Path, repo: &Path, slot: &str) -> Result<serde_js
     .map_err(|error| error.to_string())?;
     let header = Simulation::read_slot_snapshot_header(&paths.zip, simulation::SnapshotKind::Zip)
         .map_err(|error| error.to_string())?;
-    let pins = json!({
+    Ok(json!({
         "producer_head": git_head(repo),
         "slot": slot,
         "slot_zip_sha256": sha256(&zip_bytes)?,
@@ -1277,7 +1432,38 @@ pub fn record_tre0(slot_root: &Path, repo: &Path, slot: &str) -> Result<serde_js
         },
         "setup_tape_sha256": null,
         "setup_tape_note": "the slot is the setup: commissioning is baked into the zip, there is no setup tape",
-    });
+    }))
+}
+
+/// Run G-B0, G-C0 and the control day on copies of `slot_root`'s `lesce_town` and return the
+/// manifest. Never writes to the slot. The control day runs twice, once observed and once
+/// not, and the final hashes must match.
+pub fn record_tre0(slot_root: &Path, repo: &Path, slot: &str) -> Result<serde_json::Value, String> {
+    record_on(slot_root, slot, "TRAM-TRE0", source_pins(slot_root, repo, slot)?)
+}
+
+/// TRAM-TRE0b: the same record on a quiet-hour copy of the pinned slot, published under
+/// `work_root`. The source pin stays the 08:00 slot; the copy is an additional pin.
+pub fn record_tre0b(
+    slot_root: &Path,
+    work_root: &Path,
+    repo: &Path,
+    slot: &str,
+) -> Result<serde_json::Value, String> {
+    let pins = source_pins(slot_root, repo, slot)?;
+    let quiet = pin_quiet_hour(slot_root, work_root, slot)?;
+    let mut manifest = record_on(work_root, slot, "TRAM-TRE0b", pins)?;
+    manifest["quiet_hour"] = quiet;
+    Ok(manifest)
+}
+
+fn record_on(
+    slot_root: &Path,
+    slot: &str,
+    stage: &str,
+    pins: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    use serde_json::json;
 
     // The scale of the pinned opening.
     let mut base = load_slot(slot_root, slot)?;
@@ -1438,7 +1624,7 @@ pub fn record_tre0(slot_root: &Path, repo: &Path, slot: &str) -> Result<serde_js
         .filter(|i| i.arrival_tick.is_some())
         .count();
     Ok(json!({
-        "stage": "TRAM-TRE0",
+        "stage": stage,
         "pins": pins,
         "scale": scale,
         "base_hashes_sha256": base_hashes,

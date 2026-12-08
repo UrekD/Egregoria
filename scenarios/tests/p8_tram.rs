@@ -5,6 +5,9 @@
 //! P8_TRAM_SLOT_ROOT=/abs/slot/root cargo test --locked --release -p scenarios \
 //!     --features tram-benchmark --test p8_tram p8_tram_tre0_record -- --ignored --nocapture
 //! ```
+//!
+//! TRAM-TRE0b runs the same record on a quiet-hour copy (`p8_tram_tre0b_record`, same flags,
+//! plus `P8_TRAM_WORK_ROOT=/abs/scratch` where the advanced copy is published).
 
 use geom::{vec2, Vec2};
 use scenarios::builders::grid_city;
@@ -291,6 +294,55 @@ fn p8_tram_tre0_record() {
     std::fs::create_dir_all(out.parent().unwrap()).unwrap();
     std::fs::write(&out, format!("{text}\n")).unwrap();
     println!("tram_tre0 manifest written to {}", out.display());
+    assert_eq!(manifest["gate_b0"]["bus_lane_authorable"], false);
+    assert_eq!(manifest["control_run"]["observer_hash_neutral"], true);
+}
+
+#[test]
+fn quiet_hour_defaults_to_03_and_falls_back_to_the_first_quiet_hour() {
+    // 5 % of 1000 is 50: strictly fewer qualifies.
+    let hourly = |counts: [usize; 5]| -> Vec<(u32, usize)> {
+        QUIET_HOURS.zip(counts).collect()
+    };
+    assert_eq!(select_quiet_hour(1000, &hourly([40, 45, 30, 20, 10])), Some(3));
+    assert_eq!(select_quiet_hour(1000, &hourly([40, 45, 50, 49, 10])), Some(1));
+    assert_eq!(select_quiet_hour(1000, &hourly([90, 80, 50, 49, 10])), Some(4));
+    assert_eq!(select_quiet_hour(1000, &hourly([90, 80, 70, 60, 50])), None);
+    assert_eq!(select_quiet_hour(0, &hourly([0; 5])), None);
+}
+
+#[test]
+fn in_flight_counts_only_vehicles_on_the_street() {
+    assert_eq!(in_flight_vehicles(&grid(3, 2, 200.0).sim), 0);
+    let mut ctx = rider_city();
+    ctx.run_ticks(3_000);
+    let on_street = in_flight_vehicles(&ctx.sim);
+    assert!(on_street > 0, "the two buses are driving");
+    assert!(on_street <= ctx.sim.world().vehicles.len());
+}
+
+#[test]
+#[ignore = "needs the rebuilt lesce_town slot: set P8_TRAM_SLOT_ROOT and P8_TRAM_WORK_ROOT"]
+fn p8_tram_tre0b_record() {
+    let path = |name: &str| {
+        let path = std::path::PathBuf::from(
+            std::env::var_os(name).unwrap_or_else(|| panic!("set {name}")),
+        );
+        assert!(path.is_absolute());
+        path
+    };
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let manifest =
+        record_tre0b(&path("P8_TRAM_SLOT_ROOT"), &path("P8_TRAM_WORK_ROOT"), &repo, "lesce_town")
+            .unwrap();
+    let text = serde_json::to_string_pretty(&manifest).unwrap();
+    let out = std::env::var_os("P8_TRAM_MANIFEST_OUT").map_or_else(
+        || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/p8/tram/manifest.json"),
+        std::path::PathBuf::from,
+    );
+    std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+    std::fs::write(&out, format!("{text}\n")).unwrap();
+    println!("tram_tre0b manifest written to {}", out.display());
     assert_eq!(manifest["gate_b0"]["bus_lane_authorable"], false);
     assert_eq!(manifest["control_run"]["observer_hash_neutral"], true);
 }

@@ -1,104 +1,104 @@
 {
-  "base_hashes_sha256": "e17b4c749171a39f1a427bc42a4890361d18779c3023dfb352a4d6d863a728bd",
+  "base_hashes_sha256": "a6db8f23b9369833a8017481472b866eac238441fd4fd637527657858fb24a42",
   "control_run": {
-    "end_tick": 864000,
-    "final_hashes_sha256": "4682147d0e99f97d3add1d5dd916b82190bd52f121e8be1c3ca755c751c7c0b8",
-    "intents_finished": 12597,
-    "intents_offered": 13828,
+    "end_tick": 977999,
+    "final_hashes_sha256": "26284afb3011d2e174933eb137d31d90f37d540d62534e35bffb02e326fbf602",
+    "intents_finished": 12567,
+    "intents_offered": 14051,
     "legs": {
       "LineID(1v1):0": {
-        "peak_riders": 6,
-        "rider_ticks": 220914
+        "peak_riders": 10,
+        "rider_ticks": 338644
       },
       "LineID(1v1):1": {
-        "peak_riders": 8,
-        "rider_ticks": 272039
+        "peak_riders": 5,
+        "rider_ticks": 224530
       },
       "LineID(1v1):2": {
         "peak_riders": 3,
-        "rider_ticks": 51983
+        "rider_ticks": 75427
       },
       "LineID(1v1):3": {
-        "peak_riders": 5,
-        "rider_ticks": 69772
+        "peak_riders": 7,
+        "rider_ticks": 95656
       },
       "LineID(2v1):0": {
-        "peak_riders": 9,
-        "rider_ticks": 211319
+        "peak_riders": 7,
+        "rider_ticks": 130376
       },
       "LineID(2v1):1": {
-        "peak_riders": 9,
-        "rider_ticks": 226516
+        "peak_riders": 8,
+        "rider_ticks": 214505
       },
       "LineID(2v1):2": {
-        "peak_riders": 7,
-        "rider_ticks": 157608
+        "peak_riders": 8,
+        "rider_ticks": 230219
       }
     },
     "observer_hash_neutral": true,
     "offers_by_hour": [
-      3543,
-      377,
-      303,
-      259,
-      200,
-      202,
-      174,
-      195,
-      169,
-      504,
-      2299,
-      507,
-      676,
-      517,
-      497,
-      492,
-      464,
-      398,
-      377,
-      348,
+      1705,
       355,
       329,
       321,
-      322
+      322,
+      2488,
+      324,
+      258,
+      208,
+      202,
+      160,
+      143,
+      144,
+      163,
+      526,
+      2294,
+      613,
+      767,
+      663,
+      505,
+      420,
+      426,
+      357,
+      358
     ],
-    "start_tick": 720000,
+    "start_tick": 833999,
     "stops": {
       "StopID(1v1)": {
-        "offered_waits": 49,
-        "peak_waiting": 4,
-        "physical_arrivals": 58,
-        "wait_person_ticks": 72177
+        "offered_waits": 60,
+        "peak_waiting": 5,
+        "physical_arrivals": 59,
+        "wait_person_ticks": 133441
       },
       "StopID(2v1)": {
-        "offered_waits": 11,
+        "offered_waits": 14,
         "peak_waiting": 2,
-        "physical_arrivals": 21,
-        "wait_person_ticks": 25191
+        "physical_arrivals": 22,
+        "wait_person_ticks": 21663
       },
       "StopID(3v1)": {
         "offered_waits": 0,
         "peak_waiting": 0,
-        "physical_arrivals": 22,
+        "physical_arrivals": 21,
         "wait_person_ticks": 0
       },
       "StopID(4v1)": {
-        "offered_waits": 26,
+        "offered_waits": 33,
         "peak_waiting": 5,
-        "physical_arrivals": 23,
-        "wait_person_ticks": 77970
+        "physical_arrivals": 22,
+        "wait_person_ticks": 58876
       },
       "StopID(5v1)": {
-        "offered_waits": 42,
-        "peak_waiting": 7,
+        "offered_waits": 58,
+        "peak_waiting": 8,
         "physical_arrivals": 36,
-        "wait_person_ticks": 86764
+        "wait_person_ticks": 96902
       },
       "StopID(6v1)": {
-        "offered_waits": 38,
-        "peak_waiting": 6,
-        "physical_arrivals": 35,
-        "wait_person_ticks": 63261
+        "offered_waits": 25,
+        "peak_waiting": 3,
+        "physical_arrivals": 33,
+        "wait_person_ticks": 51350
       }
     },
     "ticks": 144000,
@@ -115,17 +115,253 @@
   },
   "gate_c0": {
     "candidate_search": {
-      "convertible_roads": 15,
+      "convertible_roads": 10,
       "cycles_found": 0,
       "preview_rejections": {
         "BuildingOverlap": 4,
-        "BusyConflict": 161,
+        "BusyConflict": 167,
         "InvalidRoadPattern": 31,
         "LandDenied(ProtectedGateway)": 3,
         "LandDenied(Unowned(LandTileId { x: 4, y: 7 }))": 1,
-        "RoadOverlap": 2,
+        "RoadOverlap": 1,
         "TramClearance": 1,
         "TramJunctionPolicy": 10
+      },
+      "rejected_roads": {
+        "BuildingOverlap": [
+          "RoadID(16v1)",
+          "RoadID(170v1)",
+          "RoadID(204v1)",
+          "RoadID(219v1)"
+        ],
+        "BusyConflict": [
+          "RoadID(1v1)",
+          "RoadID(2v1)",
+          "RoadID(3v1)",
+          "RoadID(5v1)",
+          "RoadID(6v1)",
+          "RoadID(7v1)",
+          "RoadID(8v1)",
+          "RoadID(9v1)",
+          "RoadID(10v1)",
+          "RoadID(11v1)",
+          "RoadID(12v1)",
+          "RoadID(13v1)",
+          "RoadID(14v1)",
+          "RoadID(15v1)",
+          "RoadID(17v1)",
+          "RoadID(25v1)",
+          "RoadID(26v1)",
+          "RoadID(28v1)",
+          "RoadID(29v1)",
+          "RoadID(30v1)",
+          "RoadID(31v1)",
+          "RoadID(33v1)",
+          "RoadID(34v1)",
+          "RoadID(35v1)",
+          "RoadID(37v1)",
+          "RoadID(38v1)",
+          "RoadID(39v1)",
+          "RoadID(40v1)",
+          "RoadID(41v1)",
+          "RoadID(42v1)",
+          "RoadID(43v1)",
+          "RoadID(44v1)",
+          "RoadID(45v1)",
+          "RoadID(46v1)",
+          "RoadID(51v1)",
+          "RoadID(52v1)",
+          "RoadID(55v1)",
+          "RoadID(56v1)",
+          "RoadID(57v1)",
+          "RoadID(58v1)",
+          "RoadID(62v1)",
+          "RoadID(63v1)",
+          "RoadID(64v1)",
+          "RoadID(65v1)",
+          "RoadID(68v1)",
+          "RoadID(69v1)",
+          "RoadID(70v1)",
+          "RoadID(71v1)",
+          "RoadID(72v1)",
+          "RoadID(74v1)",
+          "RoadID(75v1)",
+          "RoadID(76v1)",
+          "RoadID(77v1)",
+          "RoadID(78v1)",
+          "RoadID(79v1)",
+          "RoadID(80v1)",
+          "RoadID(81v1)",
+          "RoadID(82v1)",
+          "RoadID(83v1)",
+          "RoadID(84v1)",
+          "RoadID(85v1)",
+          "RoadID(86v1)",
+          "RoadID(87v1)",
+          "RoadID(88v1)",
+          "RoadID(89v1)",
+          "RoadID(90v1)",
+          "RoadID(91v1)",
+          "RoadID(94v1)",
+          "RoadID(95v1)",
+          "RoadID(96v1)",
+          "RoadID(97v1)",
+          "RoadID(98v1)",
+          "RoadID(99v1)",
+          "RoadID(100v1)",
+          "RoadID(101v1)",
+          "RoadID(102v1)",
+          "RoadID(104v1)",
+          "RoadID(105v1)",
+          "RoadID(106v1)",
+          "RoadID(107v1)",
+          "RoadID(108v1)",
+          "RoadID(109v1)",
+          "RoadID(111v1)",
+          "RoadID(112v1)",
+          "RoadID(115v1)",
+          "RoadID(116v1)",
+          "RoadID(117v1)",
+          "RoadID(118v1)",
+          "RoadID(119v1)",
+          "RoadID(120v1)",
+          "RoadID(121v1)",
+          "RoadID(122v1)",
+          "RoadID(123v1)",
+          "RoadID(124v1)",
+          "RoadID(125v1)",
+          "RoadID(130v1)",
+          "RoadID(131v1)",
+          "RoadID(140v1)",
+          "RoadID(141v1)",
+          "RoadID(142v1)",
+          "RoadID(143v1)",
+          "RoadID(145v1)",
+          "RoadID(146v1)",
+          "RoadID(148v1)",
+          "RoadID(151v1)",
+          "RoadID(152v1)",
+          "RoadID(153v1)",
+          "RoadID(154v1)",
+          "RoadID(155v1)",
+          "RoadID(156v1)",
+          "RoadID(157v1)",
+          "RoadID(163v1)",
+          "RoadID(164v1)",
+          "RoadID(166v1)",
+          "RoadID(167v1)",
+          "RoadID(168v1)",
+          "RoadID(169v1)",
+          "RoadID(171v1)",
+          "RoadID(172v1)",
+          "RoadID(173v1)",
+          "RoadID(174v1)",
+          "RoadID(175v1)",
+          "RoadID(176v1)",
+          "RoadID(177v1)",
+          "RoadID(178v1)",
+          "RoadID(179v1)",
+          "RoadID(180v1)",
+          "RoadID(181v1)",
+          "RoadID(182v1)",
+          "RoadID(183v1)",
+          "RoadID(185v1)",
+          "RoadID(186v1)",
+          "RoadID(187v1)",
+          "RoadID(188v1)",
+          "RoadID(189v1)",
+          "RoadID(190v1)",
+          "RoadID(191v1)",
+          "RoadID(192v1)",
+          "RoadID(194v1)",
+          "RoadID(195v1)",
+          "RoadID(201v1)",
+          "RoadID(203v1)",
+          "RoadID(205v1)",
+          "RoadID(206v1)",
+          "RoadID(208v1)",
+          "RoadID(209v1)",
+          "RoadID(212v1)",
+          "RoadID(213v1)",
+          "RoadID(214v1)",
+          "RoadID(215v1)",
+          "RoadID(216v1)",
+          "RoadID(217v1)",
+          "RoadID(218v1)",
+          "RoadID(220v1)",
+          "RoadID(221v1)",
+          "RoadID(222v1)",
+          "RoadID(223v1)",
+          "RoadID(225v1)",
+          "RoadID(226v1)",
+          "RoadID(227v1)",
+          "RoadID(228v1)",
+          "RoadID(229v1)",
+          "RoadID(230v1)",
+          "RoadID(231v1)",
+          "RoadID(232v1)",
+          "RoadID(233v1)",
+          "RoadID(234v1)"
+        ],
+        "InvalidRoadPattern": [
+          "RoadID(20v1)",
+          "RoadID(24v1)",
+          "RoadID(47v1)",
+          "RoadID(54v1)",
+          "RoadID(66v1)",
+          "RoadID(103v1)",
+          "RoadID(110v1)",
+          "RoadID(114v1)",
+          "RoadID(126v1)",
+          "RoadID(127v1)",
+          "RoadID(128v1)",
+          "RoadID(129v1)",
+          "RoadID(132v1)",
+          "RoadID(133v1)",
+          "RoadID(134v1)",
+          "RoadID(135v1)",
+          "RoadID(136v1)",
+          "RoadID(137v1)",
+          "RoadID(138v1)",
+          "RoadID(139v1)",
+          "RoadID(150v1)",
+          "RoadID(158v1)",
+          "RoadID(160v1)",
+          "RoadID(161v1)",
+          "RoadID(162v1)",
+          "RoadID(184v1)",
+          "RoadID(196v1)",
+          "RoadID(197v1)",
+          "RoadID(207v1)",
+          "RoadID(210v1)",
+          "RoadID(224v1)"
+        ],
+        "LandDenied(ProtectedGateway)": [
+          "RoadID(4v1)",
+          "RoadID(159v1)",
+          "RoadID(193v1)"
+        ],
+        "LandDenied(Unowned(LandTileId { x: 4, y: 7 }))": [
+          "RoadID(73v1)"
+        ],
+        "RoadOverlap": [
+          "RoadID(60v1)"
+        ],
+        "TramClearance": [
+          "RoadID(202v1)"
+        ],
+        "TramJunctionPolicy": [
+          "RoadID(18v1)",
+          "RoadID(21v1)",
+          "RoadID(22v1)",
+          "RoadID(32v1)",
+          "RoadID(49v1)",
+          "RoadID(50v1)",
+          "RoadID(92v1)",
+          "RoadID(144v1)",
+          "RoadID(199v1)",
+          "RoadID(200v1)"
+        ]
       },
       "roads": 234,
       "served_roads": 6,
@@ -137,7 +373,7 @@
   "pins": {
     "build_report_sha256": "e6e91602e9dab795801fee54d65e82d58c308458795bdd69a827cc991183155d",
     "opening_failures": [],
-    "producer_head": "c522ba24d3bc17b40a3d417897be03efc5e182a5",
+    "producer_head": "a8cdf5a06b49d738942c6f3f42fc5d69f6f7dd44",
     "provenance": {
       "lesce_sha256": "ba6bf6be50435cd00402f024f60adfafef6dbf8851ca5768c1beb322612150db",
       "sava_sha256": "a82e383d6b0a374685a31ecf13043a78ff4f1f04075a54461023f4ef6582512e"
@@ -149,11 +385,118 @@
     "slot_zip_sha256": "02747fff8f3e42e7c4cb96f37db7faca188ac97aa8463fbb69de8cb29e14880b",
     "snapshot_header_version": "0.16.0"
   },
+  "quiet_hour": {
+    "copy_zip_sha256": "63c7be2851f6c4d198623f55281bfe6f4936f3ee011280272b3de416260fe83a",
+    "criterion_met": false,
+    "in_flight": 96,
+    "in_flight_definition": "vehicles whose state is not Parked, ParkedAtDepot or ParkedOffRoad",
+    "instant": {
+      "clock": "day 7 03:00",
+      "elapsed_tick": 833999,
+      "game_tick": 834000
+    },
+    "reload_state_hash_sha256": "a6db8f23b9369833a8017481472b866eac238441fd4fd637527657858fb24a42",
+    "rule": "first night after the source slot; 03:00 when it has < 5 % of the source in-flight vehicles, else the first hour of 01:00-05:00 that does, else 03:00 anyway (criterion_met = false)",
+    "samples": [
+      {
+        "hour": "source",
+        "in_flight": 44,
+        "vehicles": {
+          "Bus/Driving": 14,
+          "Car/Driving": 24,
+          "Car/Parked": 1509,
+          "Car/ParkedAtDepot": 718,
+          "Truck/Driving": 6,
+          "Truck/Parked": 130,
+          "Truck/ParkedAtDepot": 39
+        }
+      },
+      {
+        "hour": 1,
+        "in_flight": 125,
+        "vehicles": {
+          "Bus/Driving": 14,
+          "Car/Driving": 79,
+          "Car/Parked": 1490,
+          "Car/ParkedAtDepot": 676,
+          "Car/RoadToPark": 6,
+          "Truck/Driving": 24,
+          "Truck/Parked": 116,
+          "Truck/ParkedAtDepot": 33,
+          "Truck/ReturningToDepot": 2
+        }
+      },
+      {
+        "hour": 2,
+        "in_flight": 98,
+        "vehicles": {
+          "Bus/Driving": 14,
+          "Car/Driving": 62,
+          "Car/Parked": 1502,
+          "Car/ParkedAtDepot": 687,
+          "Truck/Driving": 19,
+          "Truck/Parked": 120,
+          "Truck/ParkedAtDepot": 33,
+          "Truck/ReturningToDepot": 3
+        }
+      },
+      {
+        "hour": 3,
+        "in_flight": 96,
+        "vehicles": {
+          "Bus/Driving": 14,
+          "Car/Driving": 62,
+          "Car/Parked": 1496,
+          "Car/ParkedAtDepot": 693,
+          "Truck/Driving": 17,
+          "Truck/Parked": 122,
+          "Truck/ParkedAtDepot": 33,
+          "Truck/ReturningToDepot": 3
+        }
+      },
+      {
+        "hour": 4,
+        "in_flight": 80,
+        "vehicles": {
+          "Bus/Driving": 14,
+          "Car/Driving": 48,
+          "Car/Parked": 1496,
+          "Car/ParkedAtDepot": 703,
+          "Car/RoadToPark": 4,
+          "Truck/Driving": 11,
+          "Truck/Parked": 128,
+          "Truck/ParkedAtDepot": 33,
+          "Truck/ReturningToDepot": 3
+        }
+      },
+      {
+        "hour": 5,
+        "in_flight": 52,
+        "vehicles": {
+          "Bus/Driving": 14,
+          "Car/Driving": 29,
+          "Car/Parked": 1512,
+          "Car/ParkedAtDepot": 709,
+          "Car/RoadToPark": 1,
+          "Truck/Driving": 5,
+          "Truck/Parked": 133,
+          "Truck/ParkedAtDepot": 34,
+          "Truck/ReturningToDepot": 3
+        }
+      }
+    ],
+    "selected_hour": 3,
+    "source_clock": "day 6 08:00",
+    "source_elapsed_tick": 720000,
+    "source_in_flight": 44,
+    "state_hash_sha256": "a6db8f23b9369833a8017481472b866eac238441fd4fd637527657858fb24a42",
+    "threshold_in_flight_lt": 3
+  },
   "scale": {
     "buildings": 680,
-    "clock": "day 6 08:00",
-    "elapsed_tick": 720000,
-    "game_tick": 720001,
+    "clock": "day 7 03:00",
+    "elapsed_tick": 833999,
+    "game_tick": 834000,
     "humans": 3195,
     "lanes": 1244,
     "lines": 2,
@@ -164,5 +507,5 @@
     "frozen": null,
     "ranking": []
   },
-  "stage": "TRAM-TRE0"
+  "stage": "TRAM-TRE0b"
 }
