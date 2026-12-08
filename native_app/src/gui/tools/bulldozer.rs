@@ -404,11 +404,22 @@ fn remove_prop_command(prop: &PropPick) -> WorldCommand {
 /// What a click on `prop` sends. The simulation ignores a removal for another model than the one
 /// the building's removals were stored for, so removals of a model the building no longer has
 /// (an upgrade, a re-sync) are restored first: they are inert, and would block the new ones.
-fn remove_prop_commands(sim: &Simulation, prop: &PropPick) -> Vec<WorldCommand> {
+/// A batch carries at most one restore per building (`pending` are the commands already queued):
+/// a second restore would wipe the removals the first one made room for.
+fn remove_prop_commands(
+    sim: &Simulation,
+    prop: &PropPick,
+    pending: &[WorldCommand],
+) -> Vec<WorldCommand> {
     let stale = sim
         .read::<RemovedProps>()
         .is_stale(prop.building, &prop.model);
-    stale
+    let restore = stale
+        && !pending.iter().any(|command| {
+            matches!(command, WorldCommand::RestoreProps { building, .. }
+                if *building == prop.building)
+        });
+    restore
         .then_some(WorldCommand::RestoreProps {
             building: prop.building,
         })
@@ -500,7 +511,7 @@ pub fn bulldozer(sim: &Simulation, uiworld: &UiWorld) {
             // The click belongs to the prop: it must not start a stroke over what is behind it.
             state.cancel(held);
             if quoted {
-                let commands = remove_prop_commands(sim, &prop);
+                let commands = remove_prop_commands(sim, &prop, &state.pending_demolitions);
                 if !confirm_before_bulldozing {
                     uiworld.commands().extend(commands);
                 } else if state.pending_demolitions.len() < 32
@@ -1427,5 +1438,57 @@ mod tests {
             matches!(ui.commands().as_ref(), [WorldCommand::MapRemoveRoad(id)] if *id == road_b)
         );
         open().publish();
+    }
+
+    /// Two clicks queue the same building's stale restore twice; the second would wipe the
+    /// removal the first made room for, so a batch carries at most one restore per building.
+    #[test]
+    fn two_prop_removals_on_one_stale_building_both_survive_the_confirm_batch() {
+        let mut city = city();
+        let house = fill_houses(&mut city, 1)[0];
+        // The house holds removals of a model it no longer has: the next removal restores first.
+        assert!(city
+            .sim
+            .write::<RemovedProps>()
+            .remove(house, "house_1", "prop_tree_03"));
+
+        let pick = |name: &str| PropPick {
+            building: house,
+            model: "house_2".into(),
+            name: name.into(),
+            kind: 0,
+            optional: false,
+            instance: engine::MeshInstance {
+                pos: Vec3::ZERO,
+                dir: Vec3::X,
+                tint: LinearColor::WHITE,
+            },
+            local: geom::AABB3::default(),
+            aabb: geom::AABB3::default(),
+        };
+
+        // The confirm mode queues both clicks before anything runs.
+        let mut pending: Vec<WorldCommand> = Vec::new();
+        let first = remove_prop_commands(&city.sim, &pick("prop_bench_01"), &pending);
+        pending.extend(first);
+        let second = remove_prop_commands(&city.sim, &pick("prop_small_tree_02"), &pending);
+        pending.extend(second);
+        assert_eq!(
+            pending
+                .iter()
+                .filter(|command| matches!(command, WorldCommand::RestoreProps { .. }))
+                .count(),
+            1,
+            "one restore per building: {} restores queued",
+            pending
+                .iter()
+                .filter(|command| matches!(command, WorldCommand::RestoreProps { .. }))
+                .count()
+        );
+
+        city.sim.apply_commands(pending.iter());
+        let removed = city.sim.read::<RemovedProps>();
+        assert!(removed.is_removed(house, "house_2", "prop_bench_01"));
+        assert!(removed.is_removed(house, "house_2", "prop_small_tree_02"));
     }
 }
