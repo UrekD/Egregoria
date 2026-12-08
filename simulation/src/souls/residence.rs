@@ -188,6 +188,7 @@ pub(crate) fn register(sim: &Simulation, building: BuildingID, proto: &Residence
 pub fn on_building_removed(sim: &mut Simulation, building: BuildingID) {
     sim.write::<Residences>().remove(building);
     sim.write::<Happiness>().by_building.remove(&building);
+    sim.write::<crate::map::RemovedProps>().forget(building);
 }
 
 pub(crate) fn evict_residents(

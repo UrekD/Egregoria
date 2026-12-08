@@ -37,6 +37,7 @@ mod pathpark_resume;
 mod pathpark_walk;
 mod roadtools2;
 mod population_scale;
+mod removed_props;
 mod test_iso;
 mod vehicles;
 mod zone2_lot_layout;
