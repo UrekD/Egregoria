@@ -83,9 +83,11 @@ impl RemovedProps {
             && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
     }
 
-    /// Marks `name` of `building` drawn from `model` as removed. A set stored for another model
-    /// is stale and is dropped first. Returns false if nothing changed (already removed, invalid
-    /// name, the building's set is full, or too many buildings hold removed props).
+    /// Marks `name` of `building` drawn from `model` as removed. Returns false if nothing changed
+    /// (already removed, invalid name, the building's set is full, too many buildings hold
+    /// removed props, or the building's stored set is for another model: a command built against
+    /// a model the building no longer has must not wipe the removals of the current one, so the
+    /// stale set stays until `restore`).
     pub fn remove(&mut self, building: BuildingID, model: &str, name: &str) -> bool {
         if !Self::valid_model(model) || !Self::valid_name(name) {
             return false;
@@ -95,17 +97,15 @@ impl RemovedProps {
         {
             return false;
         }
-        let by_building = Arc::make_mut(&mut self.by_building);
-        if by_building
-            .get(&building)
-            .is_some_and(|set| set.model != model)
-        {
-            by_building.remove(&building);
+        if self.is_stale(building, model) {
+            return false;
         }
-        let set = by_building.entry(building).or_insert_with(|| RemovedSet {
-            model: model.to_owned(),
-            names: BTreeSet::new(),
-        });
+        let set = Arc::make_mut(&mut self.by_building)
+            .entry(building)
+            .or_insert_with(|| RemovedSet {
+                model: model.to_owned(),
+                names: BTreeSet::new(),
+            });
         set.names.len() < MAX_REMOVED_PER_BUILDING && set.names.insert(name.to_owned())
     }
 
@@ -133,6 +133,13 @@ impl RemovedProps {
             .get(&building)
             .filter(|set| set.model == model)
             .map(|set| &set.names)
+    }
+
+    /// Whether `building` holds removed props of another model than `model`.
+    pub fn is_stale(&self, building: BuildingID, model: &str) -> bool {
+        self.by_building
+            .get(&building)
+            .is_some_and(|set| set.model != model)
     }
 
     pub fn is_removed(&self, building: BuildingID, model: &str, name: &str) -> bool {

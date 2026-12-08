@@ -216,7 +216,7 @@ fn removing_the_building_prunes_its_props() {
 }
 
 #[test]
-fn a_model_change_makes_stale_entries_inert_and_the_next_command_prunes_them() {
+fn a_model_change_makes_stale_entries_inert_until_they_are_restored() {
     let (mut test, house) = city();
     test.apply(&[
         remove(house, "house_1", "prop_tree_03"),
@@ -228,10 +228,36 @@ fn a_model_change_makes_stale_entries_inert_and_the_next_command_prunes_them() {
         .read::<RemovedProps>()
         .is_removed(house, "house_2", "prop_tree_03"));
     assert_eq!(test.g.read::<RemovedProps>().count(house, "house_1"), 2);
+    assert!(test.g.read::<RemovedProps>().is_stale(house, "house_2"));
+    assert!(!test.g.read::<RemovedProps>().is_stale(house, "house_1"));
 
+    // A removal for another model than the stored one changes nothing: it must not wipe the
+    // removals the building's current model has.
     test.apply(&[remove(house, "house_2", "prop_bollard_02")]);
+    assert_eq!(
+        removed(&test, house, "house_1"),
+        ["prop_bench_01", "prop_tree_03"]
+    );
+    assert_eq!(test.g.read::<RemovedProps>().count(house, "house_2"), 0);
+
+    test.apply(&[
+        WorldCommand::RestoreProps { building: house },
+        remove(house, "house_2", "prop_bollard_02"),
+    ]);
     assert_eq!(removed(&test, house, "house_2"), ["prop_bollard_02"]);
     assert_eq!(test.g.read::<RemovedProps>().count(house, "house_1"), 0);
+}
+
+#[test]
+fn a_removal_for_a_stale_model_keeps_the_current_removals() {
+    let (mut test, house) = city();
+    test.apply(&[remove(house, "house_2", "prop_tree_03")]);
+    test.apply(&[remove(house, "house_1", "prop_bench_01")]);
+    assert_eq!(removed(&test, house, "house_2"), ["prop_tree_03"]);
+    assert!(!test
+        .g
+        .read::<RemovedProps>()
+        .is_removed(house, "house_1", "prop_bench_01"));
 }
 
 #[test]
