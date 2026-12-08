@@ -817,10 +817,9 @@ impl State {
         }
         if *self.uiw.read::<Tool>() == Tool::Bulldozer {
             if let Some(renderer) = &self.map_renderer {
-                let props = renderer.meshb.chunk_props();
                 self.uiw
                     .write::<gui::bulldozer::BulldozerState>()
-                    .set_drawn_props(props);
+                    .set_drawn_props(renderer.meshb.chunk_props());
             }
         }
     }

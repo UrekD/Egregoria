@@ -1752,12 +1752,11 @@ impl MapMeshHandler {
 
     /// The props every drawn chunk places, with the box of each: for hovering and removing a
     /// single prop. What is removed is not left out of them, see `ChunkProps`.
-    pub(crate) fn chunk_props(&self) -> Vec<Arc<ChunkProps>> {
+    pub(crate) fn chunk_props(&self) -> impl Iterator<Item = &Arc<ChunkProps>> + Clone + '_ {
         self.cache
             .values()
-            .filter(|cached| !cached.props.cells.is_empty())
-            .map(|cached| cached.props.clone())
-            .collect()
+            .map(|cached| &cached.props)
+            .filter(|props| !props.cells.is_empty())
     }
 
     /// Catches the drawn props up with the props the player removed: only the cells whose props

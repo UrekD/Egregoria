@@ -381,17 +381,18 @@ pub fn props_of(
 #[derive(Clone)]
 pub struct CellProps {
     pub bounds: AABB3,
-    /// The box around the origins of the optional props, which are culled with the cell's
-    /// optional batch (`OPTIONAL_PROP_DISTANCE_M` from the nearest of them).
-    pub optional_origins: Option<AABB3>,
+    /// The box around the origins of the optional props of each prop model: the cell has one
+    /// optional batch per model, and each is culled by its own box (`OPTIONAL_PROP_DISTANCE_M`
+    /// from the nearest origin).
+    pub optional_origins: BTreeMap<usize, AABB3>,
     pub picks: Vec<PropPick>,
 }
 
 impl CellProps {
-    /// Whether the optional props of this cell are drawn for a camera at `camera`: the renderer
-    /// culls their batch by its distance to the box around their origins.
-    fn optional_drawn(&self, camera: Vec3) -> bool {
-        self.optional_origins.is_some_and(|origins| {
+    /// Whether the optional props of prop model `kind` in this cell are drawn for a camera at
+    /// `camera`: the renderer culls their batch by its distance to the box around their origins.
+    fn optional_drawn(&self, kind: usize, camera: Vec3) -> bool {
+        self.optional_origins.get(&kind).is_some_and(|origins| {
             let nearest = Vec3::new(
                 camera.x.clamp(origins.ll.x, origins.ur.x),
                 camera.y.clamp(origins.ll.y, origins.ur.y),
@@ -420,18 +421,16 @@ impl ChunkProps {
                 .entry(prop_cell(pick.instance.pos))
                 .or_insert_with(|| CellProps {
                     bounds: pick.aabb,
-                    optional_origins: None,
+                    optional_origins: BTreeMap::new(),
                     picks: Vec::new(),
                 });
             cell.bounds = cell.bounds.union(pick.aabb);
             if pick.optional {
                 let origin = pick.instance.pos;
-                cell.optional_origins = Some(
-                    cell.optional_origins
-                        .map_or(AABB3::new(origin, origin), |origins| {
-                            origins.union_vec(origin)
-                        }),
-                );
+                cell.optional_origins
+                    .entry(pick.kind)
+                    .and_modify(|origins| *origins = origins.union_vec(origin))
+                    .or_insert(AABB3::new(origin, origin));
             }
             cell.picks.push(pick);
         }
@@ -478,10 +477,9 @@ impl ChunkProps {
             .values()
             .filter(|cell| hit(cell.bounds).is_some())
             .flat_map(|cell| {
-                let optional_drawn = cell.optional_drawn(ray.from);
                 cell.picks
                     .iter()
-                    .filter(move |pick| optional_drawn || !pick.optional)
+                    .filter(move |pick| !pick.optional || cell.optional_drawn(pick.kind, ray.from))
             })
             .filter(|pick| !pick.is_removed(removed))
             .filter_map(|pick| Some((hit(pick.aabb)?, pick)))
@@ -882,6 +880,20 @@ mod tests {
         let (document, _) =
             engine::meshload::load_mesh_geometry(&assets, std::path::Path::new(&baked)).unwrap();
         assert_eq!(props_of(&document, PropKinds::get(), |_| true), Ok(None));
+    }
+
+    #[test]
+    fn the_street_lamp_and_the_fire_hydrant_are_prop_kinds() {
+        let kinds = PropKinds::get();
+        let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/models");
+        for key in ["street_lamp", "fire_hydrant"] {
+            let kind = kinds
+                .kind(key)
+                .unwrap_or_else(|| panic!("no prop kind {key}"));
+            assert!(assets.join(&kinds.files()[kind]).is_file(), "{key}");
+            let point = resolve(kinds, &empty(key, 1)).unwrap();
+            assert_eq!(point.kind, kind);
+        }
     }
 
     #[test]
@@ -1420,6 +1432,107 @@ mod tests {
         // A ray that misses every box picks nothing, in the cell's box or its props'.
         let high = Ray3::new(vec3(0.0, 10.0, 5.0), Vec3::X);
         assert!(pick_prop([&chunk], &RemovedProps::default(), high, &range).is_none());
+    }
+
+    /// The models the blender-51 re-sync redid. Their old prop names are in the TSV (read from
+    /// the committed `.noprops.glb`s before the sync): a removal saved under a name that is gone
+    /// is inert (`PropPick::is_removed` only matches a name that is placed), a name that stays
+    /// is the same kind of prop, possibly moved. The test lists what changed and fails when a
+    /// re-sync changes the names again without the TSV being updated.
+    #[test]
+    fn redone_models_keep_or_rename_their_props() {
+        use crate::rendering::building_models::BuildingModels;
+        use engine::meshload::{attachments, load_mesh_geometry};
+
+        let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
+        let split = |names: &str| -> Vec<String> { names.split(',').map(str::to_owned).collect() };
+        let kind_of = |name: &str| name.rsplit_once('_').unwrap().0.to_owned();
+        let mut report = Vec::new();
+        for line in include_str!("redone_model_props.tsv")
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+        {
+            let [model, old, now] = line.split('\t').collect::<Vec<_>>()[..] else {
+                panic!("expected 3 fields: {line}");
+            };
+            let file = &BuildingModels::get()
+                .models()
+                .iter()
+                .find(|known| known.name() == model)
+                .unwrap_or_else(|| panic!("{model} left the manifest"))
+                .file;
+            assert!(file.ends_with(".noprops.glb"), "{model} is drawn baked");
+            let (document, _) = load_mesh_geometry(&assets, std::path::Path::new(file)).unwrap();
+            let mut current: Vec<_> = attachments(&document)
+                .props
+                .into_iter()
+                .map(|empty| empty.name)
+                .collect();
+            current.sort();
+            assert_eq!(
+                current,
+                split(now),
+                "{model}: its props changed since the TSV"
+            );
+            let old = split(old);
+            let vanished: Vec<_> = old.iter().filter(|name| !current.contains(name)).collect();
+            let added: Vec<_> = current.iter().filter(|name| !old.contains(name)).collect();
+            // A name that stays is the same kind of prop.
+            for name in old.iter().filter(|name| current.contains(name)) {
+                assert_eq!(
+                    kind_of(name),
+                    kind_of(current.iter().find(|n| *n == name).unwrap())
+                );
+            }
+            // A removal stored under a vanished name matches no placed prop.
+            let id = building(1);
+            let mut removed = RemovedProps::default();
+            for name in &vanished {
+                removed.remove(id, model, name);
+            }
+            let placed = current
+                .iter()
+                .filter(|name| removed.is_removed(id, model, name))
+                .count();
+            assert_eq!(placed, 0, "{model}");
+            report.push(format!("{model}: vanished {vanished:?}, added {added:?}"));
+        }
+        assert_eq!(report.len(), 7);
+        println!("{}", report.join("\n"));
+    }
+
+    /// A cell has one optional batch per prop model, and each is culled by its own origins: a far
+    /// bench cannot be picked because a tree of the same cell is near.
+    #[test]
+    fn an_optional_prop_is_pickable_by_the_distance_of_its_own_models_batch() {
+        let optional = |kind: usize, name: &str, pos: Vec3| PropPick {
+            kind,
+            optional: true,
+            ..pick(building(1), "house_2", name, pos)
+        };
+        let chunk = ChunkProps::new(
+            vec![
+                optional(0, "prop_tree_01", vec3(10.0, 10.0, 0.0)),
+                optional(1, "prop_bench_01", vec3(120.0, 10.0, 0.0)),
+            ],
+            PropCounts::default(),
+        );
+        assert_eq!(chunk.cells.len(), 1);
+        let cell = &chunk.cells[&(0, 0)];
+        assert_eq!(cell.optional_origins.len(), 2);
+        // From x = -200 the tree is 210 m away and drawn, the bench 320 m and culled.
+        let camera = vec3(-200.0, 10.0, 1.0);
+        assert!(cell.optional_drawn(0, camera));
+        assert!(!cell.optional_drawn(1, camera));
+        let ray = Ray3::new(camera, Vec3::X);
+        let (_, hit) = chunk
+            .pick(&RemovedProps::default(), ray, &(0.0..=1_000.0))
+            .unwrap();
+        assert_eq!(&*hit.name, "prop_tree_01");
+        // With the tree removed the bench is behind the ray, but it is not drawn: no hit.
+        let mut removed = RemovedProps::default();
+        removed.remove(building(1), "house_2", "prop_tree_01");
+        assert!(chunk.pick(&removed, ray, &(0.0..=1_000.0)).is_none());
     }
 
     #[test]

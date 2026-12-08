@@ -30,7 +30,7 @@ pub struct BulldozerState {
     press_order: Vec<MouseButton>,
     /// Demolitions and prop removals that wait for the player's confirmation.
     pending_demolitions: Vec<WorldCommand>,
-    /// The props the drawn chunks place, handed over by the renderer every frame.
+    /// The props the drawn chunks place, handed over by the renderer.
     props: Vec<Arc<ChunkProps>>,
 }
 
@@ -72,8 +72,21 @@ impl BulldozerState {
         }
     }
 
-    pub(crate) fn set_drawn_props(&mut self, props: Vec<Arc<ChunkProps>>) {
-        self.props = props;
+    /// Keeps the props the drawn chunks place. Called every frame while bulldozing, so the held
+    /// list is only rebuilt when a chunk's props are not the very ones it already has.
+    pub(crate) fn set_drawn_props<'a>(
+        &mut self,
+        props: impl Iterator<Item = &'a Arc<ChunkProps>> + Clone,
+    ) {
+        let same = self.props.len() == props.clone().count()
+            && self
+                .props
+                .iter()
+                .zip(props.clone())
+                .all(|(held, drawn)| Arc::ptr_eq(held, drawn));
+        if !same {
+            self.props = props.cloned().collect();
+        }
     }
 
     pub fn reset_gesture(&mut self) {
@@ -305,7 +318,13 @@ pub(crate) fn demolition_controls(uiworld: &UiWorld) {
         .iter()
         .filter(|command| matches!(command, WorldCommand::RemoveProp { .. }))
         .count();
-    let count = state.pending_demolitions.len() - props;
+    // The restore that precedes a removal under a new model is not a site.
+    let restores = state
+        .pending_demolitions
+        .iter()
+        .filter(|command| matches!(command, WorldCommand::RestoreProps { .. }))
+        .count();
+    let count = state.pending_demolitions.len() - props - restores;
     let total: prototypes::Money = state.pending_demolitions.iter().filter_map(|command| {
         match command {
             WorldCommand::MapStartDemolition { quote, .. } => Some(quote.price),
@@ -380,6 +399,22 @@ fn remove_prop_command(prop: &PropPick) -> WorldCommand {
         model: prop.model.to_string(),
         name: prop.name.to_string(),
     }
+}
+
+/// What a click on `prop` sends. The simulation ignores a removal for another model than the one
+/// the building's removals were stored for, so removals of a model the building no longer has
+/// (an upgrade, a re-sync) are restored first: they are inert, and would block the new ones.
+fn remove_prop_commands(sim: &Simulation, prop: &PropPick) -> Vec<WorldCommand> {
+    let stale = sim
+        .read::<RemovedProps>()
+        .is_stale(prop.building, &prop.model);
+    stale
+        .then_some(WorldCommand::RestoreProps {
+            building: prop.building,
+        })
+        .into_iter()
+        .chain([remove_prop_command(prop)])
+        .collect()
 }
 
 fn draw_prop_box(draw: &mut ImmediateDraw, prop: &PropPick, color: LinearColor) {
@@ -465,15 +500,16 @@ pub fn bulldozer(sim: &Simulation, uiworld: &UiWorld) {
             // The click belongs to the prop: it must not start a stroke over what is behind it.
             state.cancel(held);
             if quoted {
+                let commands = remove_prop_commands(sim, &prop);
                 if !confirm_before_bulldozing {
-                    uiworld.commands().push(command);
+                    uiworld.commands().extend(commands);
                 } else if state.pending_demolitions.len() < 32
                     && !state.pending_demolitions.iter().any(|pending| {
                         matches!(pending, WorldCommand::RemoveProp { building, name, .. }
                             if *building == prop.building && **name == *prop.name)
                     })
                 {
-                    state.pending_demolitions.push(command);
+                    state.pending_demolitions.extend(commands);
                 }
             }
         }

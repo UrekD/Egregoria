@@ -41,14 +41,15 @@ impl VehicleModel {
 /// The model for an actor. Pedestrians and rolling stock load their own assets.
 ///
 /// The simulation has no kind for service vehicles: the fire engine is a `Truck`, so it
-/// is sized as one. Ambulance, police car and garbage truck models exist but nothing in
-/// the simulation drives such vehicles, so they are not wired.
+/// is sized as one (the compact engine's 6.8 m is drawn at 0.88 for the truck's 6.0 m; the midi
+/// bus's 9.4 m at 0.96 for the bus's 9.0 m). Ambulance, police car and garbage truck models
+/// exist but nothing in the simulation drives such vehicles, so they are not wired.
 pub fn vehicle_model(kind: ActorKind) -> Option<VehicleModel> {
     let (file, sim) = match kind {
         ActorKind::Car => ("simple_car.glb", VehicleKind::Car),
         ActorKind::Truck => ("delivery_van.glb", VehicleKind::Truck),
-        ActorKind::Bus => ("bus.glb", VehicleKind::Bus),
-        ActorKind::FireTruck => ("fire_truck.glb", VehicleKind::Truck),
+        ActorKind::Bus => ("midi_bus.glb", VehicleKind::Bus),
+        ActorKind::FireTruck => ("compact_fire_engine.glb", VehicleKind::Truck),
         ActorKind::Pedestrian | ActorKind::RollingStock(_) => None?,
     };
     Some(VehicleModel { file, sim })

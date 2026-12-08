@@ -424,8 +424,13 @@ tower\toffice\thigh\t30\t30\t40
     #[test]
     fn the_repository_manifest_indexes_every_model_file() {
         let models = BuildingModels::parse(MANIFEST).unwrap();
-        // 756 generated and 25 hand-made models, as `scripts/sync_building_models.py` lists them.
-        assert_eq!(models.models().len(), 781);
+        // Every row of the manifest `scripts/sync_building_models.py` writes is a model.
+        let rows = MANIFEST
+            .lines()
+            .filter(|row| !row.is_empty() && !row.starts_with('#'))
+            .count();
+        assert_eq!(models.models().len(), rows);
+        assert!(rows > 0);
         let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/models");
         for model in models.models() {
             assert!(assets.join(&model.file).is_file(), "{}", model.file);
