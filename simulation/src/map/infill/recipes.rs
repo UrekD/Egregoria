@@ -482,6 +482,40 @@ impl Reserved {
         }
         true
     }
+
+    /// Is the capsule `a -> b` of radius `r` clear of every reserved disc (exact
+    /// `point_segment_distance`)? Discs whose centre lies on the piece's own line are exempt: they
+    /// are the joints of contiguous run pieces on that line, not overlaps.
+    fn capsule_is_free(&self, a: Vec2, b: Vec2, r: f32) -> bool {
+        let mid = a.lerp(b, 0.5);
+        // Circumscribed disc of the capsule plus headroom for any reserved disc radius.
+        let reach = r + a.distance(b) * 0.5 + 2.0;
+        let (x0, y0, x1, y1) = Self::range(mid, reach);
+        let ab = b - a;
+        let l2 = ab.mag2();
+        for by in y0..=y1 {
+            for bx in x0..=x1 {
+                if let Some(v) = self.buckets.get(&(bx, by)) {
+                    for &(q, rq) in v {
+                        if point_segment_distance(q, a, b) >= r + rq - 1e-4 {
+                            continue;
+                        }
+                        // Unclamped projection: the distance to the infinite line through a, b.
+                        let lateral = if l2 <= 1e-9 {
+                            q.distance(a)
+                        } else {
+                            (a + ab * ((q - a).dot(ab) / l2) - q).mag()
+                        };
+                        if lateral < 1e-2 {
+                            continue;
+                        }
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
 }
 
 const DIRS8: [Vec2; 8] = [
@@ -745,11 +779,16 @@ impl<'a> Composer<'a> {
             .all(|t| point_segment_distance(t.pos, a, b) >= t.radius() + r)
     }
 
-    /// A fence or hedge piece `a -> b` when its middle is on free ground and it keeps clear of
-    /// trees along its whole length.
+    /// A fence or hedge piece `a -> b` when its middle is on free ground, it keeps clear of trees
+    /// along its whole length, and its capsule does not cross reserved space (the piece's own line
+    /// is exempt, so contiguous run pieces survive).
     fn put_piece(&mut self, kind: PropKind, a: Vec2, b: Vec2) {
         let mid = (a + b) * 0.5;
-        if self.void.free_at(mid) && self.clear_of_trees(a, b, kind.entry().size_m[1] * 0.5) {
+        let half = kind.entry().size_m[1] * 0.5;
+        if self.void.free_at(mid)
+            && self.clear_of_trees(a, b, half)
+            && self.reserved.capsule_is_free(a, b, half.max(0.2))
+        {
             self.put_segment(kind, a, b);
         }
     }
@@ -1697,6 +1736,77 @@ mod tests {
                 assert!(d >= min - 1e-3, "{a:?} {b:?} d={d}");
             }
         }
+        // Segment pieces: no two capsules overlap, except pairs on the same line (contiguous run
+        // pieces share joints and are not overlaps).
+        let segs: Vec<(Vec2, Vec2, f32)> = l
+            .props
+            .iter()
+            .filter(|p| p.kind.is_segment())
+            .map(|p| {
+                let half = p.scale * p.kind.entry().size_m[0] * 0.5;
+                let d = Vec2::new(p.dir.x, p.dir.y);
+                let d = d.try_normalize().unwrap_or(vec2(1.0, 0.0));
+                let c = vec2(p.pos.x, p.pos.y);
+                (c - d * half, c + d * half, p.kind.entry().size_m[1] * 0.5)
+            })
+            .collect();
+        for (i, (a1, b1, r1)) in segs.iter().enumerate() {
+            for (a2, b2, r2) in &segs[i + 1..] {
+                let d1 = (*b1 - *a1).try_normalize().unwrap_or(vec2(1.0, 0.0));
+                let d2 = (*b2 - *a2).try_normalize().unwrap_or(vec2(1.0, 0.0));
+                let cross = d1.x * d2.y - d1.y * d2.x;
+                let same_line = cross.abs() < 1e-3
+                    && (point_segment_distance(*a2, *a1, *b1) < 0.1
+                        || point_segment_distance(*b2, *a1, *b1) < 0.1);
+                if same_line {
+                    continue;
+                }
+                let m1 = (*a1 + *b1) * 0.5;
+                let m2 = (*a2 + *b2) * 0.5;
+                let d = [
+                    point_segment_distance(*a1, *a2, *b2),
+                    point_segment_distance(*b1, *a2, *b2),
+                    point_segment_distance(*a2, *a1, *b1),
+                    point_segment_distance(*b2, *a1, *b1),
+                    point_segment_distance(m1, *a2, *b2),
+                    point_segment_distance(m2, *a1, *b1),
+                ]
+                .into_iter()
+                .fold(f32::MAX, f32::min);
+                assert!(
+                    d >= r1 + r2 - 1e-3,
+                    "segment overlap d={d} < {}",
+                    r1 + r2
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn put_piece_refuses_a_capsule_crossing_reserved_space_but_not_its_own_line() {
+        let r = park_raster(vec2(100.0, 200.0), vec2(148.0, 224.0));
+        let v = park_void(&r, &[]);
+        let h = flat;
+        let mut c = Composer {
+            void: &v,
+            ctx: &ctx(&h),
+            density: InfillDensity::Normal,
+            fill: FillType::PocketPark,
+            ground_id: 0,
+            reserved: Reserved::new(),
+            ground: Vec::new(),
+            props: Vec::new(),
+            pits: Vec::new(),
+        };
+        // A stamped run along x, like an already-placed hedge line.
+        c.reserved
+            .stamp_capsule(vec2(110.0, 205.0), vec2(120.0, 205.0), 0.35);
+        // A perpendicular piece crossing the run is refused.
+        c.put_piece(PropKind::HedgeSegment, vec2(115.0, 203.0), vec2(115.0, 207.0));
+        assert!(c.props.is_empty(), "crossing piece must be refused: {:?}", c.props);
+        // A contiguous piece on the same line is kept: its own line is exempt.
+        c.put_piece(PropKind::HedgeSegment, vec2(120.0, 205.0), vec2(126.0, 205.0));
+        assert_eq!(c.props.len(), 1);
     }
 
     #[test]
