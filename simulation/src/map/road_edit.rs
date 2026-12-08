@@ -16,6 +16,24 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 const MAX_PROFILE_POINTS: usize = 65_536;
 const MAX_LANES: usize = 32;
 
+thread_local! {
+    static REJECTION_SITE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// Names the check that refuses a road edit and passes the rejection on. Diagnostic only: the
+/// site never reaches simulation state, a replay or a hash. Read it back with
+/// [`take_rejection_site`].
+fn site(site: &'static str, reason: Rejection) -> Rejection {
+    REJECTION_SITE.with(|slot| slot.set(Some(site)));
+    reason
+}
+
+/// The check that produced the most recent refusal on this thread, `None` when none was named
+/// since the last call.
+pub fn take_rejection_site() -> Option<&'static str> {
+    REJECTION_SITE.with(|slot| slot.take())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoadEditStamp(u64);
 
@@ -617,7 +635,8 @@ pub(crate) fn prepare_upgrade(
         RoadUpgrade::ReverseOneWay => None,
         RoadUpgrade::TramEdit(pattern) => {
             if pattern.has_tram() {
-                super::validate_tram_options(pattern).map_err(|_| Rejection::InvalidRoadPattern)?;
+                super::validate_tram_options(pattern)
+                    .map_err(|_| site("prepare_upgrade:validate_tram_options(requested)", Rejection::InvalidRoadPattern))?;
             } else {
                 validate_pattern(pattern)?;
             }
@@ -644,7 +663,7 @@ pub(crate) fn prepare_upgrade(
             || existing.local_one_way
             || existing.lanes().any(|(kind, _, _)| kind.is_rail())
         {
-            return Err(Rejection::InvalidRoadPattern);
+            return Err(site("prepare_upgrade:tram_edit_precondition", Rejection::InvalidRoadPattern));
         }
         check_tram_conversion(sim, &map, road, budget)?;
         if existing.has_tram() {
@@ -684,8 +703,8 @@ pub(crate) fn prepare_upgrade(
     let same_geometry = pattern_matches(forward, &pattern.lanes_forward)
         && pattern_matches(backward, &pattern.lanes_backward);
     if !same_geometry && map.active_service_road(id) {
-        return Err(Rejection::BusyConflict);
-        }
+        return Err(site("prepare_upgrade:active_service_road", Rejection::BusyConflict));
+    }
     if !same_geometry
         && [road.src, road.dst].into_iter().any(|id| {
             map.get(id).is_some_and(|joint| {
@@ -696,7 +715,7 @@ pub(crate) fn prepare_upgrade(
             })
         })
     {
-        return Err(Rejection::FootpathAttached);
+        return Err(site("prepare_upgrade:footpath_attached", Rejection::FootpathAttached));
     }
     let mut direction_edits = None;
     let mut curb_edit = None;
@@ -883,21 +902,24 @@ fn check_tram_conversion(
     for joint in [road.src, road.dst] {
         let junction = &map.intersections()[joint];
         if junction.is_roundabout() || junction.has_rail_arm(map.roads()) {
-            return Err(Rejection::TramJunctionPolicy);
+            return Err(site("check_tram_conversion:roundabout_or_rail_arm", Rejection::TramJunctionPolicy));
         }
         if junction.roads.iter().any(|&id| map.roads()[id].is_walking_path()) {
-            return Err(Rejection::StaleRoadEdit);
+            return Err(site("check_tram_conversion:walking_path_arm", Rejection::StaleRoadEdit));
         }
         affected_roads.extend(junction.roads.iter().copied());
     }
     for joint in tram.grants.occupied_junctions() {
         budget.spend_road_work(1)?;
         if [road.src, road.dst].contains(&joint) {
-            return Err(Rejection::TramOccupied);
+            return Err(site("check_tram_conversion:occupied_junction", Rejection::TramOccupied));
         }
     }
-    if map.active_service_road(road.id) || !road.connected_buildings.is_empty() {
-        return Err(Rejection::BusyConflict);
+    if map.active_service_road(road.id) {
+        return Err(site("check_tram_conversion:active_service_road", Rejection::BusyConflict));
+    }
+    if !road.connected_buildings.is_empty() {
+        return Err(site("check_tram_conversion:connected_buildings", Rejection::BusyConflict));
     }
     budget.spend_road_work(transit.stops.len())?;
     if transit.stops.keys().any(|id| {
@@ -905,7 +927,7 @@ fn check_tram_conversion(
             .and_then(|(lane, _)| map.get(lane))
             .is_some_and(|lane| affected_roads.contains(&lane.parent))
     }) {
-        return Err(Rejection::BusyConflict);
+        return Err(site("check_tram_conversion:stop_on_end_junction_arm", Rejection::BusyConflict));
     }
     Ok(())
 }
@@ -1023,7 +1045,7 @@ fn prepare_curb_edit(
             match object {
                 ProjectKind::Building(id) => {
                     if map.buildings()[id].obb.intersects(&deck) {
-                        return Err(Rejection::BuildingOverlap);
+                        return Err(site("prepare_curb_edit:building_overlap", Rejection::BuildingOverlap));
                     }
                 }
                 ProjectKind::Road(other) if other != road.id => neighbours.push(other),
@@ -1040,20 +1062,26 @@ fn prepare_curb_edit(
                 .iter()
                 .any(|turn| remove.contains(&turn.src) || remove.contains(&turn.dst))
             {
-                return Err(Rejection::BusyConflict);
+                return Err(site("prepare_curb_edit:junction_rule_names_removed_lane", Rejection::BusyConflict));
             }
         }
     }
     let projection =
         super::prepare_road_replacement(map, road.id, pattern, budget.road_work_remaining())
-            .map_err(|error| match error {
-                ConnectionError::WorkLimit => Rejection::RoadWorkLimit,
-                ConnectionError::LandDenied(reason) => Rejection::LandDenied(reason),
-                error => Rejection::water_connection_error(error),
+            .map_err(|error| {
+                site(
+                    "prepare_curb_edit:prepare_road_replacement",
+                    match error {
+                        ConnectionError::WorkLimit => Rejection::RoadWorkLimit,
+                        ConnectionError::LandDenied(reason) => Rejection::LandDenied(reason),
+                        error => Rejection::water_connection_error(error),
+                    },
+                )
             })?;
     crate::map_dynamic::transit::guard_prepared_tram_edit(
         sim, &projection.tram_effects, tram_edit, budget,
-    )?;
+    )
+    .map_err(|reason| site("prepare_curb_edit:guard_prepared_tram_edit", reason))?;
     verify_curb_handoff(
         sim,
         map,
@@ -1077,7 +1105,7 @@ fn prepare_curb_edit(
             other.width * 0.5,
             [meets(other.src), meets(other.dst)],
         ) {
-            return Err(Rejection::RoadOverlap);
+            return Err(site("prepare_curb_edit:road_overlap", Rejection::RoadOverlap));
         }
     }
     let traffic = sim.read::<crate::transportation::DrivewayTraffic>();
@@ -1086,7 +1114,7 @@ fn prepare_curb_edit(
         .iter()
         .any(|&road| traffic.properties.protects_surface_road(road))
     {
-        return Err(Rejection::ParkingLotAccess);
+        return Err(site("prepare_curb_edit:parking_lot_access", Rejection::ParkingLotAccess));
     }
     let pattern_key = common::hash_iter(
         pattern
@@ -1231,7 +1259,7 @@ fn verify_curb_handoff(
             .get_travers()
             .is_some_and(|path| walking(path.kind))
         {
-            return Err(Rejection::BusyConflict);
+            return Err(site("verify_curb_handoff:pedestrian_on_moved_lane", Rejection::BusyConflict));
         }
     }
     Ok(())
@@ -1943,14 +1971,14 @@ fn verify_depots_connected(
     for (nodes, stranded) in groups.into_values() {
         // A stranded depot and any other depot of the component are cut.
         if stranded > 0 && stranded + nodes.len() > 1 {
-            return Err(Rejection::BusyConflict);
+            return Err(site("verify_depots_connected:depot_pair_disconnected", Rejection::BusyConflict));
         }
         let Some(&seed) = nodes.first().filter(|_| nodes.len() > 1) else {
             continue;
         };
         for forward in [true, false] {
             if !nodes.is_subset(&graph.flood([seed], forward, &nodes, budget)?) {
-                return Err(Rejection::BusyConflict);
+                return Err(site("verify_depots_connected:depot_pair_disconnected", Rejection::BusyConflict));
             }
         }
     }
@@ -1995,7 +2023,7 @@ fn verify_tram_service_routes(
             let from = transit.stored_stop_lane(from).ok_or(Rejection::BusyConflict)?;
             let to = transit.stored_stop_lane(to).ok_or(Rejection::BusyConflict)?;
             if removed.contains(&from.0) || removed.contains(&to.0) {
-                return Err(Rejection::BusyConflict);
+                return Err(site("verify_tram_service_routes:stop_lane_removed", Rejection::BusyConflict));
             }
             if from.0 == to.0 && from.1 <= to.1 {
                 continue;
@@ -2003,7 +2031,7 @@ fn verify_tram_service_routes(
             if !check(&after, from.0, to.0, budget.road_work_remaining())?
                 && check(before, from.0, to.0, budget.road_work_remaining())?
             {
-                return Err(Rejection::BusyConflict);
+                return Err(site("verify_tram_service_routes:tram_leg_disconnected", Rejection::BusyConflict));
             }
         }
     }
@@ -2097,7 +2125,7 @@ fn verify_service_routes(
     {
         for &(from, to) in &inside {
             if !graph.reaches(from, to, budget)? {
-                return Err(Rejection::BusyConflict);
+                return Err(site("verify_service_routes:transit_leg_disconnected", Rejection::BusyConflict));
             }
         }
         verify_depots_connected(map, &graph, &core, &candidates, budget)?;
@@ -2116,7 +2144,7 @@ fn verify_service_routes(
             }
         }
         if touches && !graph.reaches(from, to, budget)? && unchanged.reaches(from, to, budget)? {
-            return Err(Rejection::BusyConflict);
+            return Err(site("verify_service_routes:transit_leg_crossing_disconnected", Rejection::BusyConflict));
         }
     }
     Ok(())
@@ -2140,7 +2168,7 @@ fn verify_direction_handoff(
             .project(stop.berth)
             .is_close(stop.berth, road.width * 0.5 + 0.25)
         {
-            return Err(Rejection::BusyConflict);
+            return Err(site("verify_direction_handoff:stop_berth_near_road", Rejection::BusyConflict));
         }
     }
     let map = sim.map();
@@ -2158,11 +2186,14 @@ fn verify_direction_handoff(
         }
         if let Some(path) = vehicle.it.get_travers() {
             if affected(path.kind) {
-                return Err(if matches!(vehicle.vehicle.kind, crate::transportation::VehicleKind::Tram) {
-                    Rejection::TramOccupied
-                } else {
-                    Rejection::BusyConflict
-                });
+                return Err(site(
+                    "verify_direction_handoff:vehicle_on_changed_lane_or_turn",
+                    if matches!(vehicle.vehicle.kind, crate::transportation::VehicleKind::Tram) {
+                        Rejection::TramOccupied
+                    } else {
+                        Rejection::BusyConflict
+                    },
+                ));
             }
             // The nose can already be on an unchanged lane while the rear is
             // still sweeping the junction that will be rebuilt.
@@ -2176,7 +2207,7 @@ fn verify_direction_handoff(
                     if (entrance == road.src || entrance == road.dst)
                         && start.is_close(vehicle.trans.pos, rear + 0.8)
                     {
-                        return Err(Rejection::BusyConflict);
+                        return Err(site("verify_direction_handoff:vehicle_nose_at_end_junction", Rejection::BusyConflict));
                     }
                 }
             }
@@ -2192,7 +2223,7 @@ fn verify_direction_handoff(
             }
             budget.spend_road_work(lane.points.len())?;
             if lane.points.project_dist2(pos) < (extent + lane.kind.width() * 0.5).powi(2) {
-                return Err(Rejection::BusyConflict);
+                return Err(site("verify_direction_handoff:vehicle_between_traversals_on_lane", Rejection::BusyConflict));
             }
         }
         for joint in [road.src, road.dst] {
@@ -2207,7 +2238,7 @@ fn verify_direction_handoff(
             {
                 budget.spend_road_work(turn.points.len())?;
                 if turn.points.project_dist2(pos) < (extent + 1.0).powi(2) {
-                    return Err(Rejection::BusyConflict);
+                    return Err(site("verify_direction_handoff:vehicle_between_traversals_in_junction", Rejection::BusyConflict));
                 }
             }
         }
