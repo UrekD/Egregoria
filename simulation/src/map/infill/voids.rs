@@ -695,9 +695,45 @@ fn finish_void(
     } else {
         f32::from(pd) / f32::from(CHAMFER_ORTHO) - 0.5
     };
-    // Curb contact: free cells within CURB_TOUCH_M of a run.
+    // Curb contact: free cells within CURB_TOUCH_M of a run. A run whose world AABB lies farther
+    // than CURB_TOUCH_M from the raster AABB cannot touch any cell centre (the AABB gap is a lower
+    // bound on the distance from a cell centre to the run), so such runs are culled before the
+    // per-cell loop; the output is identical to the unculled double loop.
     let mut curb_cells = vec![false; (w * h) as usize];
     let mut per_run = vec![0u32; curb_runs.len()];
+    let corners = [
+        raster.frame.to_world(vec2(raster.off.0 as f32, raster.off.1 as f32)),
+        raster.frame.to_world(vec2(
+            (raster.off.0 + raster.w as i32) as f32,
+            raster.off.1 as f32,
+        )),
+        raster.frame.to_world(vec2(
+            raster.off.0 as f32,
+            (raster.off.1 + raster.h as i32) as f32,
+        )),
+        raster.frame.to_world(vec2(
+            (raster.off.0 + raster.w as i32) as f32,
+            (raster.off.1 + raster.h as i32) as f32,
+        )),
+    ];
+    let rx = corners
+        .iter()
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), p| {
+            (lo.min(p.x), hi.max(p.x))
+        });
+    let ry = corners
+        .iter()
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), p| {
+            (lo.min(p.y), hi.max(p.y))
+        });
+    let live: Vec<usize> = (0..curb_runs.len())
+        .filter(|&n| {
+            let (a, b) = curb_runs[n];
+            let gap_x = (a.x.min(b.x) - rx.1).max(rx.0 - a.x.max(b.x)).max(0.0);
+            let gap_y = (a.y.min(b.y) - ry.1).max(ry.0 - a.y.max(b.y)).max(0.0);
+            (gap_x * gap_x + gap_y * gap_y).sqrt() <= CURB_TOUCH_M
+        })
+        .collect();
     for j in 0..h {
         for i in 0..w {
             if !raster.get(i, j).is_void() {
@@ -705,7 +741,8 @@ fn finish_void(
             }
             let c = raster.center(i, j);
             let mut touched = false;
-            for (n, &(a, b)) in curb_runs.iter().enumerate() {
+            for &n in &live {
+                let (a, b) = curb_runs[n];
                 if seg_distance(c, a, b) <= CURB_TOUCH_M {
                     per_run[n] += 1;
                     touched = true;
@@ -1244,6 +1281,68 @@ mod tests {
         assert_eq!(c.run, 1);
         assert_eq!(c.cells, 20);
         assert!(v[0].curb_cells.iter().filter(|&&b| b).count() >= 40);
+    }
+
+    #[test]
+    fn curb_run_culling_matches_the_unculled_double_loop() {
+        // Reference: the original double loop over every run and every void cell.
+        let reference = |r: &Raster, runs: &[(Vec2, Vec2)]| -> (Vec<bool>, Option<CurbContact>) {
+            let (w, h) = (r.w as i32, r.h as i32);
+            let mut cells = vec![false; (w * h) as usize];
+            let mut per_run = vec![0u32; runs.len()];
+            for j in 0..h {
+                for i in 0..w {
+                    if !r.get(i, j).is_void() {
+                        continue;
+                    }
+                    let c = r.center(i, j);
+                    for (n, &(a, b)) in runs.iter().enumerate() {
+                        if seg_distance(c, a, b) <= CURB_TOUCH_M {
+                            per_run[n] += 1;
+                            cells[(j * w + i) as usize] = true;
+                        }
+                    }
+                }
+            }
+            // Same selection as finish_void: most touching cells, ties go to the lower index.
+            let curb = per_run
+                .iter()
+                .enumerate()
+                .filter(|&(_, &c)| c > 0)
+                .reduce(|best, cur| if cur.1 > best.1 { cur } else { best })
+                .map(|(run, cells)| CurbContact { run, cells: *cells });
+            (cells, curb)
+        };
+        let check = |r: &Raster, runs: &[(Vec2, Vec2)]| {
+            let v = voids_of(r, runs, &[]);
+            assert_eq!(v.len(), 1);
+            let (cells, curb) = reference(r, runs);
+            assert_eq!(v[0].curb_cells, cells);
+            assert_eq!(v[0].curb, curb);
+        };
+        // An existing curb fixture: three runs hugging the raster edges.
+        check(
+            &rect_raster((0, 0), 20, 10),
+            &[
+                (vec2(0.0, 0.0), vec2(0.0, 3.0)),
+                (vec2(0.0, 0.0), vec2(20.0, 0.0)),
+                (vec2(0.0, 10.0), vec2(20.0, 10.0)),
+            ],
+        );
+        // A big core with far, near, exactly-1 m, just-culled and straddling runs.
+        let big = rect_raster((0, 0), 300, 300);
+        check(
+            &big,
+            &[
+                (vec2(1000.0, 1000.0), vec2(1010.0, 1010.0)), // far: culled, touches nothing
+                (vec2(300.5, 0.0), vec2(300.5, 300.0)),       // near: kept, touches the last column
+                (vec2(301.0, 0.0), vec2(301.0, 300.0)),       // gap exactly CURB_TOUCH_M: kept, touches nothing
+                (vec2(301.5, 0.0), vec2(301.5, 300.0)),       // just past the cull radius
+                (vec2(-50.0, 150.0), vec2(400.0, 150.0)),     // straddles the whole core
+            ],
+        );
+        // The culled far run alone: no contact, no curb.
+        check(&big, &[(vec2(1000.0, 1000.0), vec2(1010.0, 1010.0))]);
     }
 
     #[test]
