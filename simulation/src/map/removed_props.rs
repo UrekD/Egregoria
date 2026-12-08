@@ -27,7 +27,10 @@ pub struct RemovedSet {
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "BTreeMap<BuildingID, RemovedSet>", into = "BTreeMap<BuildingID, RemovedSet>")]
+#[serde(
+    try_from = "BTreeMap<BuildingID, RemovedSet>",
+    into = "BTreeMap<BuildingID, RemovedSet>"
+)]
 pub struct RemovedProps {
     /// Shared copy-on-write: the renderer keeps the set a frame was built with.
     by_building: Arc<BTreeMap<BuildingID, RemovedSet>>,
@@ -93,12 +96,10 @@ impl RemovedProps {
         {
             by_building.remove(&building);
         }
-        let set = by_building
-            .entry(building)
-            .or_insert_with(|| RemovedSet {
-                model: model.to_owned(),
-                names: BTreeSet::new(),
-            });
+        let set = by_building.entry(building).or_insert_with(|| RemovedSet {
+            model: model.to_owned(),
+            names: BTreeSet::new(),
+        });
         set.names.len() < MAX_REMOVED_PER_BUILDING && set.names.insert(name.to_owned())
     }
 

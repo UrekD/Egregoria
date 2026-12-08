@@ -11,10 +11,10 @@
 //!
 //! Everything here is render-only and pure: the placement is a function of the building's pose,
 //! its id and the model's empties, so a chunk rebuilt on a building change draws the same props.
+use crate::gui::selectable::box_depth;
 use crate::rendering::building_models::mix;
 use engine::meshload::PropAttachment;
 use engine::MeshInstance;
-use crate::gui::selectable::box_depth;
 use geom::{LinearColor, Ray3, Vec2, Vec3, AABB3};
 use simulation::map::{BuildingID, RemovedProps};
 use slotmapd::Key;
@@ -409,11 +409,7 @@ impl ChunkProps {
 
     /// The cells whose drawn props differ between two sets of removed props: the only ones a
     /// change of the set has to rebuild.
-    pub fn changed_cells(
-        &self,
-        before: &RemovedProps,
-        after: &RemovedProps,
-    ) -> Vec<(i32, i32)> {
+    pub fn changed_cells(&self, before: &RemovedProps, after: &RemovedProps) -> Vec<(i32, i32)> {
         self.cells
             .iter()
             .filter(|(_, cell)| {
@@ -579,7 +575,8 @@ mod tests {
     /// What the props of a saved city come to: per building the model, its empties and what
     /// `place` keeps, and the totals. Not a check:
     /// `EGR_SLOT_ROOT=<dir with the slots> EGR_SLOTS=showcase_city cargo test -p native_app
-    /// report_props_in_saved_cities -- --ignored --nocapture`.
+    /// report_props_in_saved_cities -- --ignored --nocapture`. `EGR_PROPS_VERBOSE=1` also lists
+    /// every prop with its position.
     #[test]
     #[ignore = "reads saved cities from EGR_SLOT_ROOT"]
     fn report_props_in_saved_cities() {
@@ -637,6 +634,17 @@ mod tests {
                     "building {file} at ({:.0}, {:.0}): {} empties, {} placed, {} thinned",
                     placed.pos.x, placed.pos.y, counts.empties, counts.placed, counts.thinned
                 );
+                if std::env::var_os("EGR_PROPS_VERBOSE").is_some() {
+                    for prop in &props {
+                        println!(
+                            "  {} at ({:.1}, {:.1}, {:.1})",
+                            prop.name,
+                            prop.instance.pos.x,
+                            prop.instance.pos.y,
+                            prop.instance.pos.z
+                        );
+                    }
+                }
             }
             println!("total {slot}: {buildings} unbaked buildings, {total:?}");
             for (kind, count) in per_kind {
@@ -1118,9 +1126,24 @@ mod tests {
     fn chunk() -> ChunkProps {
         ChunkProps::new(
             vec![
-                pick(building(1), "house_2", "prop_tree_01", vec3(10.0, 10.0, 0.0)),
-                pick(building(1), "house_2", "prop_bench_01", vec3(20.0, 10.0, 0.0)),
-                pick(building(2), "house_2", "prop_tree_01", vec3(200.0, 10.0, 0.0)),
+                pick(
+                    building(1),
+                    "house_2",
+                    "prop_tree_01",
+                    vec3(10.0, 10.0, 0.0),
+                ),
+                pick(
+                    building(1),
+                    "house_2",
+                    "prop_bench_01",
+                    vec3(20.0, 10.0, 0.0),
+                ),
+                pick(
+                    building(2),
+                    "house_2",
+                    "prop_tree_01",
+                    vec3(200.0, 10.0, 0.0),
+                ),
             ],
             PropCounts::default(),
         )
@@ -1140,7 +1163,10 @@ mod tests {
     #[test]
     fn a_chunk_bins_its_props_by_cell() {
         let chunk = chunk();
-        assert_eq!(chunk.cells.keys().copied().collect::<Vec<_>>(), [(0, 0), (1, 0)]);
+        assert_eq!(
+            chunk.cells.keys().copied().collect::<Vec<_>>(),
+            [(0, 0), (1, 0)]
+        );
         assert_eq!(chunk.cells[&(0, 0)].picks.len(), 2);
         // The box of a cell holds the boxes of its props.
         let bounds = chunk.cells[&(0, 0)].bounds;
@@ -1183,7 +1209,9 @@ mod tests {
         let mut removed = RemovedProps::default();
         removed.remove(building(1), "house_1", "prop_tree_01");
         assert_eq!(drawn(&chunk, &removed).len(), 3);
-        assert!(chunk.changed_cells(&RemovedProps::default(), &removed).is_empty());
+        assert!(chunk
+            .changed_cells(&RemovedProps::default(), &removed)
+            .is_empty());
     }
 
     #[test]
@@ -1199,7 +1227,10 @@ mod tests {
         assert!((hit.unwrap().0 - 9.5).abs() < 1e-4);
 
         removed.remove(building(1), "house_2", "prop_tree_01");
-        assert_eq!(name(chunk.pick(&removed, ray, &range)), Some("prop_bench_01".to_owned()));
+        assert_eq!(
+            name(chunk.pick(&removed, ray, &range)),
+            Some("prop_bench_01".to_owned())
+        );
         // The next chunk's tree is behind the bench; a ray that starts after the bench finds it.
         let after = Ray3::new(vec3(100.0, 10.0, 1.0), Vec3::X);
         let hit = pick_prop([&chunk], &removed, after, &range).unwrap();

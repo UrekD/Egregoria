@@ -7,9 +7,7 @@ use geom::Camera;
 use geom::{LinearColor, Vec3};
 use prototypes::{GameDuration, GameTime, Money, RollingStockID};
 use simulation::economy::Government;
-use simulation::map::{
-    Map, MapSubscriber, RemovedProps, RenderMap, SubscriberChunkID, UpdateType,
-};
+use simulation::map::{Map, MapSubscriber, RemovedProps, RenderMap, SubscriberChunkID, UpdateType};
 use simulation::map_dynamic::{Itinerary, Transit};
 use simulation::multiplayer::chat::Message;
 use simulation::multiplayer::MultiplayerState;

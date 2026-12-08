@@ -316,11 +316,18 @@ pub(crate) fn demolition_controls(uiworld: &UiWorld) {
         summary.push(format!("{count} sites · {total}"));
     }
     if props > 0 {
-        summary.push(format!("{props} {}", if props == 1 { "prop" } else { "props" }));
+        summary.push(format!(
+            "{props} {}",
+            if props == 1 { "prop" } else { "props" }
+        ));
     }
     goryak::minrow(8.0, || {
         goryak::textc(goryak::on_secondary_container(), summary.join(" · "));
-        let confirm = if count > 0 { "Confirm demolition" } else { "Confirm removal" };
+        let confirm = if count > 0 {
+            "Confirm demolition"
+        } else {
+            "Confirm removal"
+        };
         if goryak::button_secondary(confirm).show().clicked {
             uiworld.commands().extend(state.pending_demolitions.drain(..));
         }
@@ -348,7 +355,10 @@ fn hovered_prop(
     let (depth, prop) = pick_prop(chunks, &removed, pick.ray(), &pick.range())?;
     map.get(prop.building)?;
     let picker = uiworld.read::<VehiclePicker>();
-    if picker.building_before(map, pick.ray(), pick.start(), depth).is_some() {
+    if picker
+        .building_before(map, pick.ray(), pick.start(), depth)
+        .is_some()
+    {
         return None;
     }
     Some(prop.clone())
@@ -363,19 +373,21 @@ fn remove_prop_command(prop: &PropPick) -> WorldCommand {
 }
 
 fn draw_prop_box(draw: &mut ImmediateDraw, bounds: AABB3, color: LinearColor) {
-    let (low, high) = (bounds.ll, bounds.ur);
+    // The base is lifted off the ground, which would hide it, and the lines are thick enough to
+    // read from the distances the lots are bulldozed at.
+    let (low, high) = (bounds.ll.z + 0.25, bounds.ur.z + 0.15);
     let ring = |z: f32| {
         vec![
-            Vec3::new(low.x, low.y, z),
-            Vec3::new(high.x, low.y, z),
-            Vec3::new(high.x, high.y, z),
-            Vec3::new(low.x, high.y, z),
+            Vec3::new(bounds.ll.x, bounds.ll.y, z),
+            Vec3::new(bounds.ur.x, bounds.ll.y, z),
+            Vec3::new(bounds.ur.x, bounds.ur.y, z),
+            Vec3::new(bounds.ll.x, bounds.ur.y, z),
         ]
     };
-    draw.polyline(ring(low.z), 0.12, true).color(color);
-    draw.polyline(ring(high.z), 0.12, true).color(color);
-    for (a, b) in ring(low.z).into_iter().zip(ring(high.z)) {
-        draw.line(a, b, 0.12).color(color);
+    draw.polyline(ring(low), 0.3, true).color(color);
+    draw.polyline(ring(high), 0.3, true).color(color);
+    for (a, b) in ring(low).into_iter().zip(ring(high)) {
+        draw.line(a, b, 0.3).color(color);
     }
 }
 

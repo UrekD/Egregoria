@@ -229,7 +229,10 @@ fn a_save_with_a_malformed_removed_set_is_refused() {
             house,
             crate::map::RemovedSet {
                 model: model.to_owned(),
-                names: names.iter().map(|name| (*name).to_owned()).collect::<BTreeSet<_>>(),
+                names: names
+                    .iter()
+                    .map(|name| (*name).to_owned())
+                    .collect::<BTreeSet<_>>(),
             },
         )])
     };

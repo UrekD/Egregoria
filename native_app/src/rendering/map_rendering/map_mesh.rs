@@ -30,9 +30,8 @@ use simulation::map::{
     Building, BuildingKind, CanonicalPosition, Density, EligiblePaintCells, Environment,
     Intersection, LaneKind, Lanes, LotID, LotKind, Map, MapSubscriber, MapSubscribers,
     ProjectFilter, ProjectKind, PylonPosition, RemovedProps, RenderMap, Road, Roads,
-    SubscriberChunkID, Turn,
-    TurnKind, UpdateType, ZoneCell, ZoneGrid, ZoneKind, CROSSWALK_WIDTH, ROAD_Z_OFFSET,
-    ZONE_CELL_SIZE,
+    SubscriberChunkID, Turn, TurnKind, UpdateType, ZoneCell, ZoneGrid, ZoneKind, CROSSWALK_WIDTH,
+    ROAD_Z_OFFSET, ZONE_CELL_SIZE,
 };
 use simulation::souls::growth::{check_growable_lot, GrowableLotError};
 use std::borrow::Cow;
@@ -1774,7 +1773,10 @@ impl MapMeshHandler {
         let mut rebuilt = 0;
         for cached in self.cache.values_mut().chain(self.staged.values_mut()) {
             for cell in cached.props.changed_cells(&before, removed) {
-                match self.builders.build_prop_cell(gfx, &cached.props, cell, removed) {
+                match self
+                    .builders
+                    .build_prop_cell(gfx, &cached.props, cell, removed)
+                {
                     Some(batches) => cached.prop_cells.insert(cell, batches),
                     None => cached.prop_cells.remove(&cell),
                 };

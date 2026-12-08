@@ -761,7 +761,9 @@ impl State {
                 .as_mut()
                 .and_then(|staged| staged.replacement.as_mut());
             for renderer in replacement.into_iter().chain(self.map_renderer.as_mut()) {
-                renderer.meshb.set_removed(&view.removed_props, &mut ctx.gfx);
+                renderer
+                    .meshb
+                    .set_removed(&view.removed_props, &mut ctx.gfx);
             }
         }
         if let Some(staged) = &mut self.staged_map {

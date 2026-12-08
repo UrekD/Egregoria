@@ -250,9 +250,9 @@ fn render_removed_props(uiworld: &UiWorld, sim: &Simulation, building: &Building
             .show()
             .clicked
     {
-        uiworld
-            .commands()
-            .push(WorldCommand::RestoreProps { building: building.id });
+        uiworld.commands().push(WorldCommand::RestoreProps {
+            building: building.id,
+        });
     }
 }
 
