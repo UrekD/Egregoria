@@ -9,7 +9,7 @@
 #![allow(dead_code)]
 
 use crate::economy::{TripMode, TripPurpose};
-use crate::map::Map;
+use crate::map::{BuildingID, Map};
 use crate::map_dynamic::{Destination, LineID, Router};
 use crate::souls::household::BASKET_TRAVEL_LIMIT;
 use crate::world::HumanID;
@@ -134,6 +134,7 @@ pub(crate) const UNIT_VECTORS_Q14: [(i16, i16); 64] = [
 /// `-ln(u)` in Q16 for `u = v / 2^32`, `1 <= v <= 2^32`: the exponent from the bit length, the
 /// mantissa from the table with linear interpolation.
 pub(crate) fn neglog_q16(v: u64) -> u32 {
+    debug_assert!(v != 0, "-ln(0) is not defined: draws are 1..=2^32");
     if v >= 1 << 32 {
         return 0;
     }
@@ -368,7 +369,7 @@ pub struct CityExtent {
 
 /// Exact integer sums of door positions rounded to metres, so the extent does not depend on the
 /// order the doors are visited in.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ExtentSums {
     pub n: i64,
     pub x: i64,
@@ -480,6 +481,76 @@ pub struct ModeCosts {
     /// Part C's reconcile sweep: the last resident visited, and the hour's action count.
     pub reconcile_cursor: Option<SoulID>,
     pub reconcile_actions_hour: (u64, u32),
+    /// The building scan of the hour in progress (see `HourlyScan`). Last in the layout.
+    pub scan: HourlyScan,
+}
+
+/// The hourly building scan, spread over the ticks of the hour. It folds a bounded number of
+/// buildings per tick into the accumulators below; the next game-hour boundary finishes what is
+/// left, publishes the accumulators as the city's extent, residential cells and driving
+/// population, and starts a new scan. Saved, so that a load part-way through the scan continues
+/// to the same result. `todo` is the buildings still to visit, in reverse visiting order: the map
+/// is a slot map with no way to resume at a key, so the order is fixed when the scan starts.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct HourlyScan {
+    pub todo: Vec<BuildingID>,
+    pub sums: ExtentSums,
+    pub residential: BTreeSet<(i16, i16)>,
+    pub driving: u32,
+}
+
+impl HourlyScan {
+    /// A scan of every building now on the map.
+    fn start(map: &Map) -> Self {
+        let mut todo: Vec<BuildingID> = map.buildings().keys().collect();
+        todo.reverse();
+        Self {
+            todo,
+            ..Self::default()
+        }
+    }
+
+    /// Folds up to `budget` buildings. A building that has gone since the scan started is skipped.
+    fn fold(
+        &mut self,
+        budget: usize,
+        map: &Map,
+        infos: &crate::map_dynamic::BuildingInfos,
+        world: &crate::world::World,
+    ) {
+        use crate::map::BuildingKind;
+
+        for _ in 0..budget {
+            let Some(id) = self.todo.pop() else {
+                return;
+            };
+            let Some(building) = map.buildings().get(id) else {
+                continue;
+            };
+            let info = infos.get(id);
+            let residential = building.kind == BuildingKind::House
+                || info.is_some_and(|info| !info.residents.is_empty());
+            let workplace =
+                building.kind.as_goods_company().is_some() && !building.is_abandoned_growable();
+            let door = building.door_pos.xy();
+            if residential {
+                self.residential.insert(cell_of(door, RESIDENTIAL_CELL_M));
+            }
+            if residential || workplace {
+                self.sums.add(door);
+            }
+            for soul in info.into_iter().flat_map(|info| &info.residents) {
+                if let SoulID::Human(human) = soul {
+                    self.driving += u32::from(
+                        world
+                            .humans
+                            .get(*human)
+                            .is_some_and(|human| human.router.personal_car.is_some()),
+                    );
+                }
+            }
+        }
+    }
 }
 
 impl ModeCosts {
@@ -594,13 +665,21 @@ impl ModeCosts {
         }
     }
 
-    /// The game-hour boundary pass: the city snapshot, relaxation of cells and `global` that took
-    /// no samples, and the sweep of stale pending entries.
-    pub(crate) fn apply_hourly(&mut self, hour: u64, now: Tick, snapshot: CitySnapshot) {
-        self.extent = snapshot.extent.extent(hour);
-        self.driving_population = snapshot.driving_population;
-        self.residential_cells = snapshot.residential_cells;
-        self.stop_cells = snapshot.stop_cells;
+    /// The game-hour boundary pass: publishes the finished building scan, takes the transit stops,
+    /// relaxes cells and `global` that took no samples, and sweeps the stale pending entries.
+    /// The caller has folded the rest of the scan before this and starts the next one after it.
+    pub(crate) fn apply_hourly(
+        &mut self,
+        hour: u64,
+        now: Tick,
+        stop_cells: BTreeMap<(i16, i16), Vec<LineID>>,
+        alive: impl Fn(HumanID) -> bool,
+    ) {
+        let scan = std::mem::take(&mut self.scan);
+        self.extent = scan.sums.extent(hour);
+        self.driving_population = scan.driving;
+        self.residential_cells = scan.residential;
+        self.stop_cells = stop_cells;
 
         let global = self.global.value();
         let touched = std::mem::take(&mut self.touched_cells);
@@ -616,100 +695,93 @@ impl ModeCosts {
         }
 
         let day = TICKS_PER_DAY;
-        self.pending.retain(|human, entry| {
-            snapshot.humans.contains(human) && entry.committed + day >= now.0
-        });
+        self.pending
+            .retain(|human, entry| alive(*human) && entry.committed + day >= now.0);
     }
 }
 
-/// What the hourly pass reads from the world, as plain data.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct CitySnapshot {
-    pub extent: ExtentSums,
-    pub driving_population: u32,
-    pub residential_cells: BTreeSet<(i16, i16)>,
-    pub stop_cells: BTreeMap<(i16, i16), Vec<LineID>>,
-    /// Every living human: pending entries of anyone else are dropped.
-    pub humans: BTreeSet<HumanID>,
-}
+/// The transit stops by cell, with the lines serving each. Read whole at the hour boundary: a
+/// city has a few hundred stops.
+fn stop_cells(sim: &crate::Simulation) -> BTreeMap<(i16, i16), Vec<LineID>> {
+    use crate::map_dynamic::Transit;
 
-impl CitySnapshot {
-    pub(crate) fn scan(sim: &crate::Simulation) -> Self {
-        use crate::map::BuildingKind;
-        use crate::map_dynamic::{BuildingInfos, Transit};
-
-        let mut snapshot = CitySnapshot::default();
-        {
-            let map = sim.map();
-            let infos = sim.read::<BuildingInfos>();
-            for building in map.buildings().values() {
-                let residential = building.kind == BuildingKind::House
-                    || infos
-                        .get(building.id)
-                        .is_some_and(|info| !info.residents.is_empty());
-                let workplace =
-                    building.kind.as_goods_company().is_some() && !building.is_abandoned_growable();
-                let door = building.door_pos.xy();
-                if residential {
-                    snapshot
-                        .residential_cells
-                        .insert(cell_of(door, RESIDENTIAL_CELL_M));
-                }
-                if residential || workplace {
-                    snapshot.extent.add(door);
-                }
+    let transit = sim.read::<Transit>();
+    let mut cells: BTreeMap<(i16, i16), Vec<LineID>> = BTreeMap::new();
+    for line in transit.lines.values() {
+        for stop in &line.stops {
+            let Some(stop) = transit.stops.get(*stop) else {
+                continue;
+            };
+            let lines = cells
+                .entry(cell_of(stop.pos.xy(), STOP_CELL_M))
+                .or_default();
+            if !lines.contains(&line.id) {
+                lines.push(line.id);
             }
         }
-        for (id, human) in &sim.world().humans {
-            snapshot.humans.insert(id);
-            snapshot.driving_population += u32::from(human.router.personal_car.is_some());
-        }
-        let transit = sim.read::<Transit>();
-        for line in transit.lines.values() {
-            for stop in &line.stops {
-                let Some(stop) = transit.stops.get(*stop) else {
-                    continue;
-                };
-                let lines = snapshot
-                    .stop_cells
-                    .entry(cell_of(stop.pos.xy(), STOP_CELL_M))
-                    .or_default();
-                if !lines.contains(&line.id) {
-                    lines.push(line.id);
-                }
-            }
-        }
-        for lines in snapshot.stop_cells.values_mut() {
-            lines.sort_unstable();
-        }
-        snapshot
     }
+    for lines in cells.values_mut() {
+        lines.sort_unstable();
+    }
+    cells
 }
 
-/// Runs the hourly pass when the game hour changed (or on the first tick, when `at_hour` is
-/// still unset, which is stored even for an empty city so that nothing rescans every tick).
+/// Advances the hourly pass: folds this tick's share of the building scan, and at a game-hour
+/// boundary (or on the first tick, when `at_hour` is still unset, which is stored even for an
+/// empty city so that nothing rescans every tick) finishes the scan, publishes it and starts the
+/// next. The first scan, and the one after loading a save without the section, is not chunked:
+/// there is nothing older to keep serving.
 pub(crate) fn mode_costs_update(sim: &mut crate::Simulation) {
     let now = crate::map_dynamic::transit::simulation_elapsed_ticks(sim);
+    mode_costs_step(sim, now);
+}
+
+fn mode_costs_step(sim: &crate::Simulation, now: Tick) {
+    use crate::map_dynamic::BuildingInfos;
+
     let hour = now.0 / TICKS_PER_HOUR;
-    if !sim.read::<ModeCosts>().due(hour) {
+    let mut costs = sim.write::<ModeCosts>();
+    let due = costs.due(hour);
+    if !due && costs.scan.todo.is_empty() {
         return;
     }
-    let snapshot = CitySnapshot::scan(sim);
-    sim.write::<ModeCosts>().apply_hourly(hour, now, snapshot);
+    let map = sim.map();
+    let infos = sim.read::<BuildingInfos>();
+    let world = sim.world();
+    if costs.extent.at_hour.is_none() {
+        costs.scan = HourlyScan::start(&map);
+    }
+    let budget = if due {
+        usize::MAX
+    } else {
+        map.buildings()
+            .len()
+            .div_ceil((TICKS_PER_HOUR / 2) as usize)
+    };
+    costs.scan.fold(budget, &map, &infos, world);
+    if due {
+        costs.apply_hourly(hour, now, stop_cells(sim), |human| {
+            world.humans.contains_key(human)
+        });
+        costs.scan = HourlyScan::start(&map);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
 // Router hooks. Each one is a single call from router.rs.
 // ---------------------------------------------------------------------------------------------
 
-/// A plan was labelled `mode`. The first Car label of a trip starts its timing; a Walk label for a
-/// trip that was timed as a Car trip is a fallback and penalises the destination cell.
+/// A plan was labelled `mode`. The first Car label of a trip starts its timing; a Walk label
+/// that the router reports as a fallback (`fell_back`: the park-fail walk or the owner's property
+/// walk) for a trip that was timed as a Car trip penalises the destination cell. Any other Walk
+/// relabel (a vanished car, a replan after parking) charges nothing.
 pub(crate) fn on_plan(
     mode_costs: &mut ModeCosts,
     human: HumanID,
     router: &Router,
     mode: TripMode,
     drives_own_car: bool,
+    fell_back: bool,
     now: Tick,
     origin: Vec2,
     car_pos: Option<Vec2>,
@@ -727,8 +799,11 @@ pub(crate) fn on_plan(
             } else {
                 car_pos.map_or(0.0, |car| car.distance(origin))
             };
+            // The sample is taken at the door, so the free-flow part carries the curb-to-door
+            // walk too, as `car_time_ticks` does.
             let freeflow = seconds_to_ticks(
-                access / walk_speed + origin.distance(dest) * DETOUR / CAR_FREEFLOW_PACE,
+                (access + CURB_TO_DOOR_M) / walk_speed
+                    + origin.distance(dest) * DETOUR / CAR_FREEFLOW_PACE,
             );
             mode_costs.commit_car(
                 human,
@@ -738,7 +813,7 @@ pub(crate) fn on_plan(
                 cell_of(dest, OVERHEAD_CELL_M),
             );
         }
-        TripMode::Walk => mode_costs.penalise_fallback(human, trip_start),
+        TripMode::Walk if fell_back => mode_costs.penalise_fallback(human, trip_start),
         _ => {}
     }
 }

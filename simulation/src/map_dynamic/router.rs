@@ -989,6 +989,9 @@ fn routing_changed(
         let router = &mut h.router;
         let pending = has_searches.then(|| driveways.properties.take_search(id)).flatten();
         let mut parking_budget = checked_property.then(|| PropertyBudget::new(now, pending));
+        // Set where an owner's drive is given up for a walk: the only walks that cost the
+        // destination cell a penalty.
+        let mut fell_back = false;
         let mut route = if let Some((steps, paths, ordinals)) = transit_steps {
             resources.write::<crate::map_dynamic::transit::JourneyStats>().install_plan(
                 id, router.trip_start.unwrap_or_else(|| elapsed_ticks(resources)), &steps, &transit, ordinals,
@@ -1032,6 +1035,7 @@ fn routing_changed(
                 None
             };
             if let Some(steps) = property_route {
+                fell_back = !drives(&steps);
                 Ok(steps)
             } else if checked_property && !prefers_public {
                 Err(RouterError::ReservingParkingSpot(
@@ -1072,6 +1076,7 @@ fn routing_changed(
                 &mut driveways.properties,
                 parking_budget.insert(PropertyBudget::new(now, None)),
             ) {
+                fell_back = !drives(&steps);
                 route = Ok(steps);
             }
         }
@@ -1092,6 +1097,7 @@ fn routing_changed(
                 );
                 if !truck {
                     crate::diagnostics::record_park_fail_walk();
+                    fell_back = true;
                     if h.location == Location::Vehicle(car) {
                         let recover_in_place = checked_property || has_public_parking;
                         let exit_pos = world.vehicles.get(car).map_or(h.trans.pos, |v| {
@@ -1152,7 +1158,9 @@ fn routing_changed(
         if mode != TripMode::Transit {
             let drives_own_car = router.personal_car.is_some()
                 && router.vehicle == router.personal_car
-                && !h.work.as_ref().is_some_and(|work| matches!(work.kind, WorkKind::Driver { .. }));
+                && !h.work.as_ref().is_some_and(|work| {
+                    matches!(work.kind, WorkKind::Driver { truck, .. } if Some(truck) == router.personal_car)
+                });
             let car_pos = router
                 .personal_car
                 .and_then(|car| world.vehicles.get(car))
@@ -1163,6 +1171,7 @@ fn routing_changed(
                 router,
                 mode,
                 drives_own_car,
+                fell_back,
                 elapsed_ticks(resources),
                 h.trans.pos.xy(),
                 car_pos,
@@ -1182,6 +1191,15 @@ fn routing_changed(
         router.steps.reverse();
     });
     resources.write::<crate::map_dynamic::mode_choice::ModeCosts>().fold_samples();
+}
+
+fn drives(steps: &[RoutingStep]) -> bool {
+    steps.iter().any(|step| {
+        matches!(
+            step,
+            RoutingStep::DriveTo(..) | RoutingStep::DriveProperty(..)
+        )
+    })
 }
 
 fn suspend_property_route(
@@ -5066,5 +5084,158 @@ mod tests {
         let steps = &ctx.g.world.humans[human].router.steps;
         assert!(!mse_drives(steps), "the car was driven off its own site: {steps:?}");
         assert_eq!(work.property_curb_rescues, 0);
+    }
+
+    fn msk_costs(ctx: &TestCtx) -> crate::map_dynamic::mode_choice::ModeCosts {
+        ctx.g.read::<crate::map_dynamic::mode_choice::ModeCosts>().clone()
+    }
+
+    fn msk_replan(ctx: &mut TestCtx, human: HumanID) -> Vec<RoutingStep> {
+        let (world, resources) = ctx.g.world_res();
+        world.humans[human].router.reset_dest();
+        routing_changed(world, resources, |_, _| None);
+        std::mem::take(&mut world.humans[human].router.steps)
+    }
+
+    #[test]
+    fn msk_a_park_fail_walk_charges_the_destination_cell() {
+        let (mut ctx, human, _) = parkfix_driving_owner();
+        let destination = RouteFixture::sidewalk_at(&ctx, vec3(850.0, 100.0, 0.0));
+        assert!(msk_costs(&ctx).pending.contains_key(&human), "the Car plan was not timed");
+        {
+            // The bay the plan holds is released by a replan: take everything else first.
+            let (world, resources) = ctx.g.world_res();
+            let router = &mut world.humans[human].router;
+            router.clear_steps(&mut resources.write::<ParkingManagement>());
+        }
+        mse_fill_curbs(&mut ctx, destination, 400.0);
+        crate::diagnostics::begin_benchmark_work();
+        let steps = msk_replan(&mut ctx, human);
+        let work = mse_work();
+        assert_eq!(work.park_fail_walks, 1);
+        assert!(!mse_drives(&steps), "{steps:?}");
+        let costs = msk_costs(&ctx);
+        let cell = crate::map_dynamic::mode_choice::cell_of(
+            destination.xy(),
+            crate::map_dynamic::mode_choice::OVERHEAD_CELL_M,
+        );
+        assert_eq!(costs.overhead[&cell].n, 1, "{:?}", costs.overhead);
+        assert!(!costs.pending.contains_key(&human));
+    }
+
+    #[test]
+    fn msk_a_walk_relabel_that_is_not_a_fallback_charges_nothing() {
+        let (mut ctx, human, _) = parkfix_driving_owner();
+        assert!(msk_costs(&ctx).pending.contains_key(&human), "the Car plan was not timed");
+        ctx.g.world.humans[human].router.walk_only_pickup = true;
+        let steps = msk_replan(&mut ctx, human);
+        assert!(!mse_drives(&steps), "{steps:?}");
+        let costs = msk_costs(&ctx);
+        assert!(costs.overhead.is_empty(), "{:?}", costs.overhead);
+        assert!(costs.pending.contains_key(&human), "the timing is kept until arrival");
+    }
+
+    #[test]
+    fn msk_a_property_walk_fallback_charges_the_destination_cell() {
+        let (mut ctx, human, _, destination) = mse_driveway_owner();
+        // The trip was timed as a Car trip when it was first planned.
+        let start = crate::map_dynamic::transit::elapsed_ticks(&ctx.g.resources);
+        ctx.g.write::<crate::map_dynamic::mode_choice::ModeCosts>().commit_car(
+            human,
+            start,
+            start,
+            0,
+            crate::map_dynamic::mode_choice::cell_of(
+                destination.xy(),
+                crate::map_dynamic::mode_choice::OVERHEAD_CELL_M,
+            ),
+        );
+        mse_fill_curbs(&mut ctx, destination, 400.0);
+        crate::diagnostics::begin_benchmark_work();
+        let steps = mse_plan(&mut ctx, human, destination).0;
+        let work = mse_work();
+        assert_eq!(work.property_walks, 1);
+        assert!(!mse_drives(&steps), "{steps:?}");
+        let costs = msk_costs(&ctx);
+        assert_eq!(costs.overhead.len(), 1, "{:?}", costs.overhead);
+        assert!(!costs.pending.contains_key(&human));
+    }
+
+    /// The owner's property search is still in flight when the game is saved: the timing starts
+    /// after the load exactly as it does without one.
+    #[test]
+    fn msk_a_save_with_a_deferred_property_search_resumes_hash_equal() {
+        use crate::map_dynamic::mode_choice::ModeCosts;
+        let (mut live, human, car, destination) = mse_driveway_owner();
+        mse_suspend(
+            &mut live,
+            human,
+            car,
+            destination,
+            Tick(u64::MAX / 4),
+            Vec::new(),
+            ParkingSource::Property,
+        );
+        live.g.world.humans[human]
+            .router
+            .go_to(Destination::Outside(destination));
+        assert!(live.g.read::<DrivewayTraffic>().properties.has_search(human));
+        assert!(live.g.read::<ModeCosts>().pending.is_empty());
+        let mut resumed: crate::Simulation =
+            Bincode::decode(&Bincode::encode(&live.g).unwrap()).unwrap();
+        assert_eq!(live.g.hashes(), resumed.hashes());
+        assert!(resumed.read::<DrivewayTraffic>().properties.has_search(human));
+        let mut schedule = crate::Simulation::schedule();
+        let mut timed = false;
+        for tick in 0..3000 {
+            parkfix_tick(&mut live, human);
+            resumed.world.humans[human].decision.wait = u8::MAX;
+            resumed.tick(&mut schedule, []);
+            assert_eq!(
+                live.g.hashes(),
+                resumed.hashes(),
+                "diverged {tick} ticks after the save"
+            );
+            timed |= live.g.read::<ModeCosts>().pending.contains_key(&human);
+        }
+        assert!(timed, "the Car plan was never timed");
+        assert_eq!(*live.g.read::<ModeCosts>(), *resumed.read::<ModeCosts>());
+    }
+
+    /// The owner drives out to a curb and comes back into their own driveway: the outbound
+    /// arrival is a sample, the arrival in the driveway is not.
+    #[test]
+    fn msk_a_return_into_the_own_driveway_is_not_sampled() {
+        use crate::map_dynamic::mode_choice::ModeCosts;
+        let (mut ctx, human, car, destination) = mse_driveway_owner();
+        let home = ctx.g.world.humans[human].home.house;
+        let trips = |ctx: &TestCtx| ctx.g.read::<crate::economy::TripStats>().car.completed;
+        let before = trips(&ctx);
+        ctx.g.world.humans[human]
+            .router
+            .go_to(Destination::Outside(destination));
+        let out = (0..9000).any(|_| {
+            parkfix_tick(&mut ctx, human);
+            trips(&ctx) > before
+        });
+        assert!(out, "the outbound trip never arrived");
+        assert_eq!(ctx.g.read::<ModeCosts>().global.n, 1, "the curb arrival is a sample");
+
+        ctx.g.world.humans[human]
+            .router
+            .go_to_for(Destination::Building(home), TripPurpose::Home);
+        let back = (0..9000).any(|_| {
+            parkfix_tick(&mut ctx, human);
+            trips(&ctx) > before + 1
+        });
+        assert!(back, "the return trip never arrived");
+        assert_eq!(
+            ctx.g.read::<DrivewayTraffic>().properties.parked_at(car),
+            Some(home),
+            "the car did not end in the driveway"
+        );
+        let costs = msk_costs(&ctx);
+        assert_eq!(costs.global.n, 1, "the driveway arrival must not be sampled");
+        assert!(costs.pending.is_empty());
     }
 }

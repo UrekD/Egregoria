@@ -184,13 +184,14 @@ fn ms_park_fail_penalises_destination_cell() {
     let mut c = ModeCosts::default();
     let mut router = Router::new(None);
     router.trip_start = Some(Tick(5));
-    let plan = |c: &mut ModeCosts, router: &Router, mode| {
+    let plan = |c: &mut ModeCosts, router: &Router, mode, fell_back| {
         mode_choice::on_plan(
             c,
             id,
             router,
             mode,
             true,
+            fell_back,
             Tick(100),
             at(0.0),
             Some(at(0.0)),
@@ -199,12 +200,16 @@ fn ms_park_fail_penalises_destination_cell() {
             WALK,
         );
     };
-    plan(&mut c, &router, TripMode::Car);
+    plan(&mut c, &router, TripMode::Car, false);
     let cell = mode_choice::cell_of(at(1_000.0), 256.0);
     assert_eq!(c.pending[&id].cell, cell);
     assert_eq!(c.pending[&id].committed, 100);
+    // A Walk relabel that is not a fallback charges nothing and keeps the timing.
+    let before = c.clone();
+    plan(&mut c, &router, TripMode::Walk, false);
+    assert_eq!(c, before);
     // The same trip then falls back to walking: the destination cell pays the ceiling.
-    plan(&mut c, &router, TripMode::Walk);
+    plan(&mut c, &router, TripMode::Walk, true);
     assert!(c.pending.is_empty());
     c.fold_samples();
     let ceiling = 4 * PRIOR_TICKS + TICKS_PER_HOUR as u32;
@@ -215,7 +220,7 @@ fn ms_park_fail_penalises_destination_cell() {
     assert_eq!(c.global.n, 0, "a penalty must not feed the city-wide level");
     // A walk with nothing pending changes nothing.
     let before = c.clone();
-    plan(&mut c, &router, TripMode::Walk);
+    plan(&mut c, &router, TripMode::Walk, true);
     assert_eq!(c, before);
 }
 
@@ -232,7 +237,8 @@ fn ms_overhead_relaxes_without_samples() {
         c.apply_hourly(
             hour,
             Tick(hour * TICKS_PER_HOUR),
-            mode_choice::CitySnapshot::default(),
+            Default::default(),
+            |_| true,
         );
     };
     hourly(&mut c, 1);
@@ -608,6 +614,7 @@ fn ms_trip_observer_bins_arrivals_by_distance_in_own_x_prior_units() {
 struct CarTrip {
     ctx: TestCtx,
     human: HumanID,
+    home: crate::map::BuildingID,
 }
 
 impl CarTrip {
@@ -626,7 +633,7 @@ impl CarTrip {
         person.pedestrian.walking_speed = WALK;
         person.router.go_to(Destination::Building(destination));
         person.decision.kind = HumanDecisionKind::GoTo(Destination::Building(destination));
-        Self { ctx, human }
+        Self { ctx, human, home }
     }
 
     fn pending(&self) -> bool {
@@ -679,4 +686,144 @@ fn ms_overhead_sample_identical_after_save_mid_car_trip() {
         a.global.n, 1,
         "the live and the loaded run both took the sample"
     );
+}
+
+/// The overhead sample a single finished trip left in the level, in ticks (one sample from the
+/// prior moves the level by a sixteenth of the difference).
+fn first_sample(costs: &ModeCosts) -> i64 {
+    assert_eq!(costs.global.n, 1, "exactly one sample expected");
+    i64::from(PRIOR_TICKS) + 16 * (i64::from(costs.global.ticks) - i64::from(PRIOR_TICKS))
+}
+
+#[test]
+fn ms_uncongested_curb_trip_sample_is_near_zero() {
+    let mut trip = CarTrip::new();
+    let mut committed = false;
+    let mut sampled = false;
+    for _ in 0..20_000 {
+        trip.ctx.tick_fast();
+        committed |= trip.pending();
+        if committed && !trip.pending() {
+            sampled = true;
+            break;
+        }
+    }
+    assert!(sampled, "the trip never arrived");
+    let sample = first_sample(&trip.ctx.g.read::<ModeCosts>());
+    // The curb-to-door walk is in the free-flow part: it is not overhead (counted twice it
+    // added ≈ 50 s, 3 728 ticks in all). What is left is unparking and parking, a quarter of
+    // the prior at most.
+    assert!(
+        sample.abs() < i64::from(PRIOR_TICKS / 4),
+        "an uncongested trip measured {sample} ticks of overhead"
+    );
+}
+
+#[test]
+fn ms_a_driver_with_another_truck_is_still_timed() {
+    use crate::souls::desire::{Work, WorkKind};
+    use crate::transportation::{spawn_parked_vehicle, VehicleKind};
+    let mut trip = CarTrip::new();
+    let door = trip.ctx.g.map().get(trip.home).unwrap().door_pos;
+    let truck = spawn_parked_vehicle(&mut trip.ctx.g, VehicleKind::Truck, door).unwrap();
+    trip.ctx.g.world.humans[trip.human].work = Some(Work::new(
+        trip.home,
+        WorkKind::Driver {
+            deliver_order: None,
+            truck,
+            load: None,
+        },
+        0.0,
+    ));
+    let timed = (0..6_000).any(|_| {
+        trip.ctx.tick_fast();
+        trip.pending()
+    });
+    assert!(timed, "a driver in their own car was excluded");
+}
+
+#[test]
+fn ms_a_truck_driver_in_the_truck_is_not_timed() {
+    use crate::souls::desire::{Work, WorkKind};
+    let mut trip = CarTrip::new();
+    let car = trip.ctx.g.world.humans[trip.human]
+        .router
+        .personal_car
+        .unwrap();
+    trip.ctx.g.world.humans[trip.human].work = Some(Work::new(
+        trip.home,
+        WorkKind::Driver {
+            deliver_order: None,
+            truck: car,
+            load: None,
+        },
+        0.0,
+    ));
+    let timed = (0..3_000).any(|_| {
+        trip.ctx.tick_fast();
+        trip.pending()
+    });
+    assert!(!timed, "the truck is not a personal car");
+}
+
+#[test]
+fn ms_chunked_scan_resumes_after_save_mid_hour() {
+    use crate::map_dynamic::mode_choice::ExtentSums;
+    const HOUSES: usize = 16;
+    let mut live = TestCtx::new();
+    live.build_roads(&[Vec3::new(100.0, 100.0, 0.0), Vec3::new(1_500.0, 100.0, 0.0)]);
+    for i in 0..HOUSES {
+        live.build_house_near(Vec2::new(150.0 + 80.0 * i as f32, 100.0));
+    }
+    let remaining = |ctx: &TestCtx| ctx.g.read::<ModeCosts>().scan.todo.len();
+    let buildings = live.g.map().buildings().len();
+    assert!(buildings >= HOUSES);
+    let per_tick = buildings.div_ceil((TICKS_PER_HOUR / 2) as usize);
+
+    // The first tick scans everything (nothing was measured yet) and starts the next hour's scan.
+    live.tick_fast();
+    assert_eq!(live.g.read::<ModeCosts>().extent.at_hour, Some(0));
+    assert!(live.g.read::<ModeCosts>().residential_cells.len() > 1);
+    assert_eq!(remaining(&live), buildings);
+
+    // A few ticks into the hour the scan is part-way and takes a bounded share per tick.
+    for _ in 0..5 {
+        let before = remaining(&live);
+        live.tick_fast();
+        assert!(
+            before - remaining(&live) <= per_tick,
+            "more than {per_tick} per tick"
+        );
+    }
+    assert!(
+        remaining(&live) > 0 && remaining(&live) < buildings,
+        "the save must fall inside the scan"
+    );
+    assert!(live.g.read::<ModeCosts>().scan.sums.n > 0);
+
+    let mut resumed: Simulation = Bincode::decode(&Bincode::encode(&live.g).unwrap()).unwrap();
+    assert_eq!(*live.g.read::<ModeCosts>(), *resumed.read::<ModeCosts>());
+    assert_eq!(live.g.hashes(), resumed.hashes());
+    let mut schedule = Simulation::schedule();
+    for tick in 0..=TICKS_PER_HOUR {
+        live.tick_fast();
+        resumed.tick(&mut schedule, []);
+        assert_eq!(
+            live.g.hashes(),
+            resumed.hashes(),
+            "diverged {tick} ticks after the save"
+        );
+    }
+    assert_eq!(*live.g.read::<ModeCosts>(), *resumed.read::<ModeCosts>());
+
+    // The hour boundary published exactly what a one-shot scan of the city gives.
+    let mut expected = ExtentSums::default();
+    for building in live.g.map().buildings().values() {
+        if building.kind == crate::map::BuildingKind::House {
+            expected.add(building.door_pos.xy());
+        }
+    }
+    let costs = live.g.read::<ModeCosts>();
+    assert_eq!(costs.extent, expected.extent(1));
+    assert_eq!(costs.driving_population, 0);
 }
