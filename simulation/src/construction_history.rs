@@ -685,9 +685,20 @@ impl Entry {
             }
         }
         {
+            // The geometry section above may have removed the building this entry also carries
+            // a prop patch for: do not re-insert a set for a building that is dead.
+            let live: BTreeSet<_> = self
+                .props
+                .0
+                .keys()
+                .copied()
+                .filter(|&id| sim.map().get(id).is_some())
+                .collect();
             let mut removed = sim.write::<RemovedProps>();
             for (&id, sides) in &self.props.0 {
-                removed.replace(id, sides[to].clone());
+                if live.contains(&id) {
+                    removed.replace(id, sides[to].clone());
+                }
             }
         }
         WorldCommand::charge_construction(sim, cost, BudgetCategory::Construction);
