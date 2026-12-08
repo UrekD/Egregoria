@@ -132,7 +132,49 @@ mod tests {
     /// Manifests larger than this are not read (the real one is a few tens of KiB).
     const MAX_MANIFEST_BYTES: u64 = 4 << 20;
 
-    placeholder
+    /// The text of the manifest object of asset `name`: from its `{` to the matching `}`, so a
+    /// lookup can never read a key that belongs to the next asset. Any whitespace is tolerated
+    /// around the `:`, so a minified or re-indented manifest parses the same as a pretty one.
+    fn asset<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+        let key = format!("\"{name}\"");
+        let mut from = 0usize;
+        while let Some(rel) = text[from..].find(&key) {
+            let after_key = from + rel + key.len();
+            if let Some(rest) = text[after_key..].trim_start().strip_prefix(':') {
+                if let Some(open_rest) = rest.trim_start().strip_prefix('{') {
+                    let open = text.len() - open_rest.len() - 1;
+                    let mut depth = 0usize;
+                    let mut in_string = false;
+                    let mut escaped = false;
+                    for (i, ch) in text[open..].char_indices() {
+                        if in_string {
+                            match (escaped, ch) {
+                                (true, _) => escaped = false,
+                                (false, '\\') => escaped = true,
+                                (false, '"') => in_string = false,
+                                _ => {}
+                            }
+                            continue;
+                        }
+                        match ch {
+                            '"' => in_string = true,
+                            '{' => depth += 1,
+                            '}' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    return Some(&text[open..open + i + 1]);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    return None;
+                }
+            }
+            from = after_key;
+        }
+        None
+    }
 
     /// The raw text after `"key":` inside one asset object.
     fn field<'a>(text: &'a str, name: &str, key: &str) -> Option<&'a str> {
