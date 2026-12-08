@@ -1773,11 +1773,7 @@ mod tests {
                 ]
                 .into_iter()
                 .fold(f32::MAX, f32::min);
-                assert!(
-                    d >= r1 + r2 - 1e-3,
-                    "segment overlap d={d} < {}",
-                    r1 + r2
-                );
+                assert!(d >= r1 + r2 - 1e-3, "segment overlap d={d} < {}", r1 + r2);
             }
         }
     }
@@ -1802,10 +1798,22 @@ mod tests {
         c.reserved
             .stamp_capsule(vec2(110.0, 205.0), vec2(120.0, 205.0), 0.35);
         // A perpendicular piece crossing the run is refused.
-        c.put_piece(PropKind::HedgeSegment, vec2(115.0, 203.0), vec2(115.0, 207.0));
-        assert!(c.props.is_empty(), "crossing piece must be refused: {:?}", c.props);
+        c.put_piece(
+            PropKind::HedgeSegment,
+            vec2(115.0, 203.0),
+            vec2(115.0, 207.0),
+        );
+        assert!(
+            c.props.is_empty(),
+            "crossing piece must be refused: {:?}",
+            c.props
+        );
         // A contiguous piece on the same line is kept: its own line is exempt.
-        c.put_piece(PropKind::HedgeSegment, vec2(120.0, 205.0), vec2(126.0, 205.0));
+        c.put_piece(
+            PropKind::HedgeSegment,
+            vec2(120.0, 205.0),
+            vec2(126.0, 205.0),
+        );
         assert_eq!(c.props.len(), 1);
     }
 

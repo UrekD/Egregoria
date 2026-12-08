@@ -702,7 +702,9 @@ fn finish_void(
     let mut curb_cells = vec![false; (w * h) as usize];
     let mut per_run = vec![0u32; curb_runs.len()];
     let corners = [
-        raster.frame.to_world(vec2(raster.off.0 as f32, raster.off.1 as f32)),
+        raster
+            .frame
+            .to_world(vec2(raster.off.0 as f32, raster.off.1 as f32)),
         raster.frame.to_world(vec2(
             (raster.off.0 + raster.w as i32) as f32,
             raster.off.1 as f32,
@@ -1336,9 +1338,9 @@ mod tests {
             &[
                 (vec2(1000.0, 1000.0), vec2(1010.0, 1010.0)), // far: culled, touches nothing
                 (vec2(300.5, 0.0), vec2(300.5, 300.0)),       // near: kept, touches the last column
-                (vec2(301.0, 0.0), vec2(301.0, 300.0)),       // gap exactly CURB_TOUCH_M: kept, touches nothing
-                (vec2(301.5, 0.0), vec2(301.5, 300.0)),       // just past the cull radius
-                (vec2(-50.0, 150.0), vec2(400.0, 150.0)),     // straddles the whole core
+                (vec2(301.0, 0.0), vec2(301.0, 300.0)), // gap exactly CURB_TOUCH_M: kept, touches nothing
+                (vec2(301.5, 0.0), vec2(301.5, 300.0)), // just past the cull radius
+                (vec2(-50.0, 150.0), vec2(400.0, 150.0)), // straddles the whole core
             ],
         );
         // The culled far run alone: no contact, no curb.
