@@ -275,10 +275,19 @@ pub struct PropPick {
     pub kind: usize,
     pub optional: bool,
     pub instance: MeshInstance,
+    /// The prop model's own bounds, which `instance` places in the world.
+    pub local: AABB3,
     pub aabb: AABB3,
 }
 
 impl PropPick {
+    /// The corners of the prop's box as it stands, turned with its building: the highlight.
+    /// `grow` is in meters.
+    pub fn corners(&self, grow: f32) -> [Vec3; 8] {
+        let grow = grow / self.instance.dir.mag();
+        world_corners(&self.instance, &self.local.expand(grow))
+    }
+
     /// Whether the player removed this prop from its building's lot.
     pub fn is_removed(&self, removed: &RemovedProps) -> bool {
         removed.is_removed(self.building, &self.model, &self.name)
@@ -300,25 +309,32 @@ pub fn label(name: &str) -> String {
     kind.replace('_', " ")
 }
 
-/// The world box of a prop instance whose model fills `local` (the prop model's own bounds).
-pub fn world_aabb(instance: &MeshInstance, local: &AABB3) -> AABB3 {
+/// The eight corners of `local` (the prop model's bounds) placed by `instance`. The index is
+/// `4 * x + 2 * y + z` with each 0 for the low side and 1 for the high one.
+pub fn world_corners(instance: &MeshInstance, local: &AABB3) -> [Vec3; 8] {
     let scale = instance.dir.mag();
     let along = instance.dir.xy() / scale;
     let across = Vec2::new(-along.y, along.x);
-    let corner = |x: f32, y: f32, z: f32| {
+    std::array::from_fn(|i| {
+        let pick = |low: f32, high: f32, bit: usize| if i >> bit & 1 == 1 { high } else { low };
+        let (x, y, z) = (
+            pick(local.ll.x, local.ur.x, 2),
+            pick(local.ll.y, local.ur.y, 1),
+            pick(local.ll.z, local.ur.z, 0),
+        );
         let offset = (along * x + across * y) * scale;
         instance.pos + offset.z(z * scale)
-    };
-    let mut aabb: Option<AABB3> = None;
-    for x in [local.ll.x, local.ur.x] {
-        for y in [local.ll.y, local.ur.y] {
-            for z in [local.ll.z, local.ur.z] {
-                let point = corner(x, y, z);
-                aabb = Some(aabb.map_or(AABB3::new(point, point), |aabb| aabb.union_vec(point)));
-            }
-        }
-    }
-    aabb.unwrap()
+    })
+}
+
+/// The world box of a prop instance whose model fills `local` (the prop model's own bounds).
+pub fn world_aabb(instance: &MeshInstance, local: &AABB3) -> AABB3 {
+    let corners = world_corners(instance, local);
+    corners[1..]
+        .iter()
+        .fold(AABB3::new(corners[0], corners[0]), |aabb, &corner| {
+            aabb.union_vec(corner)
+        })
 }
 
 /// Side of the square cells the props of a chunk are batched in, in meters. A batch is culled and
@@ -365,7 +381,25 @@ pub fn props_of(
 #[derive(Clone)]
 pub struct CellProps {
     pub bounds: AABB3,
+    /// The box around the origins of the optional props, which are culled with the cell's
+    /// optional batch (`OPTIONAL_PROP_DISTANCE_M` from the nearest of them).
+    pub optional_origins: Option<AABB3>,
     pub picks: Vec<PropPick>,
+}
+
+impl CellProps {
+    /// Whether the optional props of this cell are drawn for a camera at `camera`: the renderer
+    /// culls their batch by its distance to the box around their origins.
+    fn optional_drawn(&self, camera: Vec3) -> bool {
+        self.optional_origins.is_some_and(|origins| {
+            let nearest = Vec3::new(
+                camera.x.clamp(origins.ll.x, origins.ur.x),
+                camera.y.clamp(origins.ll.y, origins.ur.y),
+                camera.z.clamp(origins.ll.z, origins.ur.z),
+            );
+            (camera - nearest).mag() <= OPTIONAL_PROP_DISTANCE_M
+        })
+    }
 }
 
 /// The props one chunk places, by cell: what is drawn of a cell is `drawn`, and what a hover
@@ -386,9 +420,19 @@ impl ChunkProps {
                 .entry(prop_cell(pick.instance.pos))
                 .or_insert_with(|| CellProps {
                     bounds: pick.aabb,
+                    optional_origins: None,
                     picks: Vec::new(),
                 });
             cell.bounds = cell.bounds.union(pick.aabb);
+            if pick.optional {
+                let origin = pick.instance.pos;
+                cell.optional_origins = Some(
+                    cell.optional_origins
+                        .map_or(AABB3::new(origin, origin), |origins| {
+                            origins.union_vec(origin)
+                        }),
+                );
+            }
             cell.picks.push(pick);
         }
         Self { cells, counts }
@@ -421,7 +465,8 @@ impl ChunkProps {
             .collect()
     }
 
-    /// The nearest prop the ray hits within `range` that is not removed.
+    /// The nearest prop the ray hits within `range` that is not removed. A ray starts at the
+    /// camera, and the optional props are culled from far away, so they cannot be picked there.
     pub fn pick(
         &self,
         removed: &RemovedProps,
@@ -432,7 +477,12 @@ impl ChunkProps {
         self.cells
             .values()
             .filter(|cell| hit(cell.bounds).is_some())
-            .flat_map(|cell| &cell.picks)
+            .flat_map(|cell| {
+                let optional_drawn = cell.optional_drawn(ray.from);
+                cell.picks
+                    .iter()
+                    .filter(move |pick| optional_drawn || !pick.optional)
+            })
             .filter(|pick| !pick.is_removed(removed))
             .filter_map(|pick| Some((hit(pick.aabb)?, pick)))
             .min_by(|a, b| {
@@ -458,6 +508,55 @@ pub fn pick_prop<'a>(
                 .then_with(|| a.1.building.cmp(&b.1.building))
                 .then_with(|| a.1.name.cmp(&b.1.name))
         })
+}
+
+/// Which set of chunks a rebuilt prop cell belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PropLayer {
+    Cache,
+    Staged,
+}
+
+/// What a change of the removed props costs: the cells to build, once each, and the staged
+/// chunks that take the cells of their drawn twin instead of building them again.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RemovedPlan<K> {
+    pub builds: Vec<(PropLayer, K, (i32, i32))>,
+    pub copies: Vec<K>,
+}
+
+/// Plans `set_removed` for the drawn chunks and the ones being staged. A staged chunk whose
+/// props are the very ones of the drawn chunk of the same key (`shares_drawn`: it was cloned
+/// from it and had no building rebuild since) has the same changed cells and the same batches,
+/// so it copies them from the drawn one.
+pub fn plan_set_removed<'a, K: Copy>(
+    drawn: impl IntoIterator<Item = (K, &'a ChunkProps)>,
+    staged: impl IntoIterator<Item = (K, &'a ChunkProps, bool)>,
+    before: &RemovedProps,
+    after: &RemovedProps,
+) -> RemovedPlan<K> {
+    let mut plan = RemovedPlan {
+        builds: Vec::new(),
+        copies: Vec::new(),
+    };
+    for (key, props) in drawn {
+        for cell in props.changed_cells(before, after) {
+            plan.builds.push((PropLayer::Cache, key, cell));
+        }
+    }
+    for (key, props, shares_drawn) in staged {
+        let cells = props.changed_cells(before, after);
+        if shares_drawn {
+            if !cells.is_empty() {
+                plan.copies.push(key);
+            }
+        } else {
+            for cell in cells {
+                plan.builds.push((PropLayer::Staged, key, cell));
+            }
+        }
+    }
+    plan
 }
 
 #[cfg(test)]
@@ -1117,6 +1216,7 @@ mod tests {
             kind: 0,
             optional: false,
             aabb: world_aabb(&instance, &local),
+            local,
             instance,
         }
     }
@@ -1212,6 +1312,85 @@ mod tests {
         assert!(chunk
             .changed_cells(&RemovedProps::default(), &removed)
             .is_empty());
+    }
+
+    #[test]
+    fn a_removal_builds_each_changed_cell_once_even_when_cached_and_staged() {
+        let drawn = Arc::new(chunk());
+        let other = Arc::new(chunk());
+        let none = RemovedProps::default();
+        let mut removed = none.clone();
+        removed.remove(building(1), "house_2", "prop_tree_01");
+        // Chunk 7 is both drawn and staged from the same props: one build, then a copy. Chunk 8
+        // is only staged (rebuilt since, with props of its own): it builds its cell itself.
+        let plan = plan_set_removed(
+            [(7, &*drawn)],
+            [(7, &*drawn, true), (8, &*other, false)],
+            &none,
+            &removed,
+        );
+        assert_eq!(
+            plan,
+            RemovedPlan {
+                builds: vec![
+                    (PropLayer::Cache, 7, (0, 0)),
+                    (PropLayer::Staged, 8, (0, 0))
+                ],
+                copies: vec![7],
+            }
+        );
+        // The twin of a chunk that stays the same is not touched at all.
+        let same = plan_set_removed([(7, &*drawn)], [(7, &*drawn, true)], &removed, &removed);
+        assert_eq!(same.builds, []);
+        assert!(same.copies.is_empty());
+    }
+
+    #[test]
+    fn optional_props_cannot_be_picked_where_their_cell_is_culled() {
+        let mut far = pick(
+            building(1),
+            "house_2",
+            "prop_bin_01",
+            vec3(100.0, 10.0, 0.0),
+        );
+        far.optional = true;
+        let chunk = ChunkProps::new(vec![far], PropCounts::default());
+        let range = 0.0..=10_000.0;
+        let removed = RemovedProps::default();
+        let ray = |x: f32| Ray3::new(vec3(x, 10.0, 1.0), Vec3::X);
+        // Near enough for the optional batch to be drawn.
+        assert!(chunk.pick(&removed, ray(100.0 - 200.0), &range).is_some());
+        let edge = 100.0 - OPTIONAL_PROP_DISTANCE_M;
+        assert!(chunk.pick(&removed, ray(edge + 1.0), &range).is_some());
+        // Past the cull distance the bin is invisible, so a click goes through it.
+        assert!(chunk.pick(&removed, ray(edge - 1.0), &range).is_none());
+    }
+
+    #[test]
+    fn the_highlight_corners_turn_with_the_building() {
+        let local = AABB3::new(vec3(-0.5, -1.0, 0.0), vec3(0.5, 1.0, 2.0));
+        let mut turned = pick(
+            building(1),
+            "house_2",
+            "prop_bench_01",
+            vec3(10.0, 20.0, 0.0),
+        );
+        turned.local = local;
+        // Turned a quarter: the long side (2 m) now runs along x, so the oriented box is a
+        // 2 x 1 rectangle where the world-axis box of the same prop is not smaller.
+        turned.instance.dir = vec3(0.0, 1.0, 0.0);
+        let corners = turned.corners(0.0);
+        let near = |a: Vec3, b: Vec3| (a - b).mag() < 1e-4;
+        assert!(near(corners[0], vec3(11.0, 19.5, 0.0)), "{:?}", corners[0]);
+        assert!(near(corners[7], vec3(9.0, 20.5, 2.0)), "{:?}", corners[7]);
+        // Turned an eighth, the oriented box keeps its 1 x 2 footprint while the world box grows.
+        turned.instance.dir = vec3(1.0, 1.0, 0.0).normalize();
+        let corners = turned.corners(0.0);
+        let side = (corners[2] - corners[0]).mag();
+        let length = (corners[4] - corners[0]).mag();
+        assert!((side - 2.0).abs() < 1e-4 && (length - 1.0).abs() < 1e-4);
+        let aabb = world_aabb(&turned.instance, &local);
+        assert!(aabb.w() * aabb.h() > 2.0 + 1e-3);
     }
 
     #[test]

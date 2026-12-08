@@ -98,7 +98,10 @@ pub(crate) use lane_scoring::lane_scoring_update;
 pub use lane_scoring::{LaneScoringError, LaneScoringPilot};
 pub use light_policy::*;
 pub use map::*;
-pub use removed_props::{RemovedProps, RemovedSet, MAX_PROP_NAME_LEN, MAX_REMOVED_PER_BUILDING};
+pub use removed_props::{
+    RemovedProps, RemovedSet, MAX_BUILDINGS_WITH_REMOVED_PROPS, MAX_PROP_NAME_LEN,
+    MAX_REMOVED_PER_BUILDING,
+};
 pub(crate) use pathpark::PreparedWalkingPath;
 pub use pathpark::{CurbAnchor, PathCrossings, PathEndpoint, RoadSide};
 pub use spatial_map::*;

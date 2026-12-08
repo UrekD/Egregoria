@@ -157,20 +157,48 @@ fn removed_props_survive_a_save() {
 #[test]
 fn a_save_without_removed_props_loads_with_none() {
     use common::saveload::{Bincode, Encoder};
-    let (test, _) = city();
+    let (mut test, house) = city();
     let empty = Bincode::encode(&RemovedProps::default()).unwrap();
     assert_eq!(
         test.g.hashes()["removed_props"],
         common::hash_u64(&empty),
         "a city that removed nothing saves the empty set"
     );
-    let bytes = test
-        .g
-        .encode_slot(SnapshotRevision::new(1))
-        .unwrap()
-        .into_snapshot_bytes();
-    let loaded = Simulation::load_compressed_snapshot(&bytes, crate::MAX_SNAPSHOT_BYTES).unwrap();
+    test.apply(&[remove(house, "house_2", "prop_tree_03")]);
+    // An older save: the same city with the section taken out of its payload, loaded the way a
+    // slot is (the registry fills in what an optional section lacks).
+    let mut saved: crate::SimulationDeser =
+        Bincode::decode(&Bincode::encode(&test.g).unwrap()).unwrap();
+    assert!(saved.res.remove("removed_props").is_some());
+    let loaded = saved.into_sim().unwrap();
     assert!(loaded.read::<RemovedProps>().is_empty());
+    assert_eq!(loaded.hashes()["removed_props"], common::hash_u64(&empty));
+}
+
+#[test]
+fn the_building_cap_binds_writes_like_it_binds_loads() {
+    use common::saveload::{Bincode, Encoder};
+    use slotmapd::KeyData;
+    let building = |n: u64| BuildingID::from(KeyData::from_ffi(1 << 32 | n));
+    let mut props = RemovedProps::default();
+    let mut accepted = 0_u64;
+    for n in 1..=crate::map::MAX_BUILDINGS_WITH_REMOVED_PROPS as u64 + 5 {
+        accepted += u64::from(props.remove(building(n), "house_2", "prop_tree_03"));
+    }
+    assert_eq!(
+        accepted,
+        crate::map::MAX_BUILDINGS_WITH_REMOVED_PROPS as u64
+    );
+    // A building that already has a set still takes more props at the cap, and a save of the
+    // full set loads again.
+    assert!(props.remove(building(1), "house_2", "prop_tree_04"));
+    assert!(!props.remove(
+        building(crate::map::MAX_BUILDINGS_WITH_REMOVED_PROPS as u64 + 1),
+        "house_2",
+        "prop_tree_03"
+    ));
+    let bytes = Bincode::encode(&props).unwrap();
+    assert!(Bincode::decode::<RemovedProps>(&bytes).is_ok());
 }
 
 #[test]

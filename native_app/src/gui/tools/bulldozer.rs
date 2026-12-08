@@ -12,7 +12,7 @@ use crate::rendering::building_props::{pick_prop, ChunkProps, PropPick};
 use crate::rendering::immediate::ImmediateDraw;
 use crate::uiworld::UiWorld;
 use engine::MouseButton;
-use geom::{Camera, LinearColor, Ray3, Vec2, Vec3, AABB3};
+use geom::{Camera, LinearColor, Ray3, Vec2, Vec3};
 use prototypes::Money;
 use simulation::map::{
     BuildingID, BuildingKind, Intersection, IntersectionID, Map, MapProject, ProjectFilter,
@@ -288,6 +288,9 @@ fn queue_target(sim: &Simulation, target: ProjectKind, commands: &mut WorldComma
     }
 }
 
+/// Least width of the pending-removal summary, in pixels.
+const SUMMARY_MIN_WIDTH: f32 = 120.0;
+
 pub(crate) fn demolition_controls(uiworld: &UiWorld) {
     let mut state = uiworld.write::<BulldozerState>();
     if !uiworld.read::<Settings>().confirm_before_bulldozing {
@@ -322,7 +325,14 @@ pub(crate) fn demolition_controls(uiworld: &UiWorld) {
         ));
     }
     goryak::minrow(8.0, || {
-        goryak::textc(goryak::on_secondary_container(), summary.join(" · "));
+        // A short summary ("1 prop") would leave the bar narrower than the controls beside it.
+        let min = yakui::Constraints {
+            min: yakui::Vec2::new(SUMMARY_MIN_WIDTH, 0.0),
+            max: yakui::Vec2::splat(f32::INFINITY),
+        };
+        yakui::constrained(min, || {
+            goryak::textc(goryak::on_secondary_container(), summary.join(" · "));
+        });
         let confirm = if count > 0 {
             "Confirm demolition"
         } else {
@@ -372,21 +382,19 @@ fn remove_prop_command(prop: &PropPick) -> WorldCommand {
     }
 }
 
-fn draw_prop_box(draw: &mut ImmediateDraw, bounds: AABB3, color: LinearColor) {
-    // The base is lifted off the ground, which would hide it, and the lines are thick enough to
-    // read from the distances the lots are bulldozed at.
-    let (low, high) = (bounds.ll.z + 0.25, bounds.ur.z + 0.15);
-    let ring = |z: f32| {
-        vec![
-            Vec3::new(bounds.ll.x, bounds.ll.y, z),
-            Vec3::new(bounds.ur.x, bounds.ll.y, z),
-            Vec3::new(bounds.ur.x, bounds.ur.y, z),
-            Vec3::new(bounds.ll.x, bounds.ur.y, z),
-        ]
+fn draw_prop_box(draw: &mut ImmediateDraw, prop: &PropPick, color: LinearColor) {
+    // The box turns with the building. Its base is lifted off the ground, which would hide it,
+    // and the lines are thick enough to read from the distances the lots are bulldozed at.
+    let corners = prop.corners(0.15);
+    let ring = |z: usize| {
+        // The corner index is 4 * x + 2 * y + z: around the rectangle at height `z`.
+        [0, 4, 6, 2]
+            .map(|xy| corners[xy + z] + Vec3::new(0.0, 0.0, if z == 0 { 0.25 } else { 0.15 }))
     };
-    draw.polyline(ring(low), 0.3, true).color(color);
-    draw.polyline(ring(high), 0.3, true).color(color);
-    for (a, b) in ring(low).into_iter().zip(ring(high)) {
+    let (low, high) = (ring(0), ring(1));
+    draw.polyline(low.to_vec(), 0.3, true).color(color);
+    draw.polyline(high.to_vec(), 0.3, true).color(color);
+    for (a, b) in low.into_iter().zip(high) {
         draw.line(a, b, 0.3).color(color);
     }
 }
@@ -471,7 +479,7 @@ pub fn bulldozer(sim: &Simulation, uiworld: &UiWorld) {
         }
         let mut draw = uiworld.write::<ImmediateDraw>();
         let color = LinearColor::from(simulation::colors().gui_danger);
-        draw_prop_box(&mut draw, prop.aabb.expand(0.15), color);
+        draw_prop_box(&mut draw, &prop, color);
         let tooltip = &mut *uiworld.write::<ErrorTooltip>();
         tooltip.detail = Some(format!("Remove {}", prop.label()));
         tooltip.isworld = true;

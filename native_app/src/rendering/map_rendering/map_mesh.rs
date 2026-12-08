@@ -1,8 +1,8 @@
 use crate::gui::zoning::{density_name, zone_cell_color, zone_color, zone_name, ZoningPreview};
 use crate::rendering::building_models::{self, BuildingModels};
 use crate::rendering::building_props::{
-    self, ChunkProps, PropCounts, PropKinds, PropPick, PropPoint, OPTIONAL_PROP_DISTANCE_M,
-    PROP_LOD_DISTANCES_M, PROP_SHADOW_CASCADES,
+    self, ChunkProps, PropCounts, PropKinds, PropLayer, PropPick, PropPoint,
+    OPTIONAL_PROP_DISTANCE_M, PROP_LOD_DISTANCES_M, PROP_SHADOW_CASCADES,
 };
 use crate::rendering::immediate::ImmediateDraw;
 use crate::rendering::map_rendering::placeholder_color::placeholder_color;
@@ -165,8 +165,6 @@ pub struct MapMeshHandler {
     bus_stop_revision: Option<u64>,
     /// The props the player removed that the cached cells were built without.
     removed: RemovedProps,
-    /// How many prop cells were built after a change of `removed`, for the tests and the log.
-    cell_rebuilds: u64,
 }
 
 type PropCell = (i32, i32);
@@ -1707,7 +1705,6 @@ impl MapMeshHandler {
             bus_stop_batch: None,
             bus_stop_revision: None,
             removed: RemovedProps::default(),
-            cell_rebuilds: 0,
             cache: Default::default(),
             staged: Default::default(),
             rebuilt_version: None,
@@ -1764,33 +1761,54 @@ impl MapMeshHandler {
     }
 
     /// Catches the drawn props up with the props the player removed: only the cells whose props
-    /// changed are rebuilt, in the drawn chunks and in the ones being staged. Returns how many.
+    /// changed are rebuilt, once each, in the drawn chunks and in the ones being staged (a staged
+    /// chunk that still has the drawn one's props takes its cells). Returns how many were built.
     pub(crate) fn set_removed(&mut self, removed: &RemovedProps, gfx: &mut GfxContext) -> usize {
         if self.removed.is_same_set(removed) {
             return 0;
         }
         let before = std::mem::replace(&mut self.removed, removed.clone());
-        let mut rebuilt = 0;
-        for cached in self.cache.values_mut().chain(self.staged.values_mut()) {
-            for cell in cached.props.changed_cells(&before, removed) {
-                match self
-                    .builders
-                    .build_prop_cell(gfx, &cached.props, cell, removed)
-                {
-                    Some(batches) => cached.prop_cells.insert(cell, batches),
-                    None => cached.prop_cells.remove(&cell),
-                };
-                rebuilt += 1;
+        let plan = building_props::plan_set_removed(
+            self.cache
+                .iter()
+                .map(|(&key, cached)| (key, &*cached.props)),
+            self.staged.iter().map(|(&key, staged)| {
+                let shares = self
+                    .cache
+                    .get(&key)
+                    .is_some_and(|cached| Arc::ptr_eq(&cached.props, &staged.props));
+                (key, &*staged.props, shares)
+            }),
+            &before,
+            removed,
+        );
+        for &(layer, key, cell) in &plan.builds {
+            let chunks = match layer {
+                PropLayer::Cache => &mut self.cache,
+                PropLayer::Staged => &mut self.staged,
+            };
+            let Some(cached) = chunks.get_mut(&key) else {
+                continue;
+            };
+            match self
+                .builders
+                .build_prop_cell(gfx, &cached.props, cell, removed)
+            {
+                Some(batches) => cached.prop_cells.insert(cell, batches),
+                None => cached.prop_cells.remove(&cell),
+            };
+        }
+        for key in plan.copies {
+            if let (Some(cached), Some(staged)) = (self.cache.get(&key), self.staged.get_mut(&key))
+            {
+                staged.prop_cells = cached.prop_cells.clone();
             }
         }
-        self.cell_rebuilds += rebuilt as u64;
-        rebuilt
-    }
-
-    /// How many prop cells `set_removed` rebuilt so far.
-    #[allow(dead_code)] // Read by the prop render tests and the screenshots' log line.
-    pub fn cell_rebuilds(&self) -> u64 {
-        self.cell_rebuilds
+        log::debug!(
+            "removed props changed: {} prop cells rebuilt",
+            plan.builds.len()
+        );
+        plan.builds.len()
     }
 
     /// What the drawn chunks made of their models' prop empties.
@@ -2146,6 +2164,7 @@ impl MapBuilders {
                             kind: prop.kind,
                             optional: prop.optional,
                             aabb: building_props::world_aabb(&prop.instance, &builders.local),
+                            local: builders.local,
                             instance: prop.instance,
                         });
                     }

@@ -16,8 +16,9 @@ use crate::map::BuildingID;
 pub const MAX_PROP_NAME_LEN: usize = 64;
 /// Most props one building can have removed: more than any model has empties.
 pub const MAX_REMOVED_PER_BUILDING: usize = 512;
-/// Most buildings that can hold removed props.
-const MAX_BUILDINGS: usize = 262_144;
+/// Most buildings that can hold removed props: a save with more is refused, so a write stops
+/// there too.
+pub const MAX_BUILDINGS_WITH_REMOVED_PROPS: usize = 262_144;
 
 /// The props removed from one building, valid for one building model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,7 +47,7 @@ impl TryFrom<BTreeMap<BuildingID, RemovedSet>> for RemovedProps {
     type Error = String;
 
     fn try_from(by_building: BTreeMap<BuildingID, RemovedSet>) -> Result<Self, String> {
-        if by_building.len() > MAX_BUILDINGS {
+        if by_building.len() > MAX_BUILDINGS_WITH_REMOVED_PROPS {
             return Err("too many buildings with removed props".into());
         }
         for set in by_building.values() {
@@ -84,9 +85,14 @@ impl RemovedProps {
 
     /// Marks `name` of `building` drawn from `model` as removed. A set stored for another model
     /// is stale and is dropped first. Returns false if nothing changed (already removed, invalid
-    /// name, or the building's set is full).
+    /// name, the building's set is full, or too many buildings hold removed props).
     pub fn remove(&mut self, building: BuildingID, model: &str, name: &str) -> bool {
         if !Self::valid_model(model) || !Self::valid_name(name) {
+            return false;
+        }
+        if !self.by_building.contains_key(&building)
+            && self.by_building.len() >= MAX_BUILDINGS_WITH_REMOVED_PROPS
+        {
             return false;
         }
         let by_building = Arc::make_mut(&mut self.by_building);
