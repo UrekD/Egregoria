@@ -337,11 +337,11 @@ impl MapRenderer {
                 };
                 let w = r.width * 0.5 - offset;
                 for (point, dir) in r.interfaced_points().equipoints_dir(45.0, true) {
-                    // The prop model reaches out along +y, the old lamp's arm along +x.
+                    // The prop model's arm reaches along -y, the old lamp's along +x.
                     draw.mesh(
                         "props/street_lamp/street_lamp.glb",
                         point - dir.perp_up() * w,
-                        -dir,
+                        dir,
                     );
                 }
             }
