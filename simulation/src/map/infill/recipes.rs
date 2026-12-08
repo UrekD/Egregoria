@@ -1754,6 +1754,13 @@ mod tests {
         assert_ne!(base, after);
         assert!(base.props.len() <= 203, "{}", base.props.len());
         assert!(after.props.len() <= 203, "{}", after.props.len());
+        // The cap is real: the uncapped layout of the same void is well over the budget.
+        assert!(
+            compose_unthinned(&one_void(&r, &run, &[], &residential), &ctx(&h), &green())
+                .props
+                .len()
+                > 203
+        );
         let f0 = far(&base, 64.0);
         assert!(f0.len() > 20, "{}", f0.len());
         assert_eq!(f0, far(&after, 64.0));
