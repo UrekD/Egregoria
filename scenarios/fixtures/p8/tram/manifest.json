@@ -1,0 +1,168 @@
+{
+  "base_hashes_sha256": "e17b4c749171a39f1a427bc42a4890361d18779c3023dfb352a4d6d863a728bd",
+  "control_run": {
+    "end_tick": 864000,
+    "final_hashes_sha256": "4682147d0e99f97d3add1d5dd916b82190bd52f121e8be1c3ca755c751c7c0b8",
+    "intents_finished": 12597,
+    "intents_offered": 13828,
+    "legs": {
+      "LineID(1v1):0": {
+        "peak_riders": 6,
+        "rider_ticks": 220914
+      },
+      "LineID(1v1):1": {
+        "peak_riders": 8,
+        "rider_ticks": 272039
+      },
+      "LineID(1v1):2": {
+        "peak_riders": 3,
+        "rider_ticks": 51983
+      },
+      "LineID(1v1):3": {
+        "peak_riders": 5,
+        "rider_ticks": 69772
+      },
+      "LineID(2v1):0": {
+        "peak_riders": 9,
+        "rider_ticks": 211319
+      },
+      "LineID(2v1):1": {
+        "peak_riders": 9,
+        "rider_ticks": 226516
+      },
+      "LineID(2v1):2": {
+        "peak_riders": 7,
+        "rider_ticks": 157608
+      }
+    },
+    "observer_hash_neutral": true,
+    "offers_by_hour": [
+      3543,
+      377,
+      303,
+      259,
+      200,
+      202,
+      174,
+      195,
+      169,
+      504,
+      2299,
+      507,
+      676,
+      517,
+      497,
+      492,
+      464,
+      398,
+      377,
+      348,
+      355,
+      329,
+      321,
+      322
+    ],
+    "start_tick": 720000,
+    "stops": {
+      "StopID(1v1)": {
+        "offered_waits": 49,
+        "peak_waiting": 4,
+        "physical_arrivals": 58,
+        "wait_person_ticks": 72177
+      },
+      "StopID(2v1)": {
+        "offered_waits": 11,
+        "peak_waiting": 2,
+        "physical_arrivals": 21,
+        "wait_person_ticks": 25191
+      },
+      "StopID(3v1)": {
+        "offered_waits": 0,
+        "peak_waiting": 0,
+        "physical_arrivals": 22,
+        "wait_person_ticks": 0
+      },
+      "StopID(4v1)": {
+        "offered_waits": 26,
+        "peak_waiting": 5,
+        "physical_arrivals": 23,
+        "wait_person_ticks": 77970
+      },
+      "StopID(5v1)": {
+        "offered_waits": 42,
+        "peak_waiting": 7,
+        "physical_arrivals": 36,
+        "wait_person_ticks": 86764
+      },
+      "StopID(6v1)": {
+        "offered_waits": 38,
+        "peak_waiting": 6,
+        "physical_arrivals": 35,
+        "wait_person_ticks": 63261
+      }
+    },
+    "ticks": 144000,
+    "unknown_origin": 0
+  },
+  "gate_b0": {
+    "bus_lane_authorable": false,
+    "bus_lanes_after": 0,
+    "bus_lanes_before": 0,
+    "command_accepted": false,
+    "command_rejection": "BusyConflict",
+    "preview_rejection": "InvalidRoadPattern",
+    "road": "RoadID(1v1)"
+  },
+  "gate_c0": {
+    "candidate_search": {
+      "convertible_roads": 15,
+      "cycles_found": 0,
+      "preview_rejections": {
+        "BuildingOverlap": 4,
+        "BusyConflict": 161,
+        "InvalidRoadPattern": 31,
+        "LandDenied(ProtectedGateway)": 3,
+        "LandDenied(Unowned(LandTileId { x: 4, y: 7 }))": 1,
+        "RoadOverlap": 2,
+        "TramClearance": 1,
+        "TramJunctionPolicy": 10
+      },
+      "roads": 234,
+      "served_roads": 6,
+      "work_cap_hit": false
+    },
+    "candidates": [],
+    "tram_admission": true
+  },
+  "pins": {
+    "build_report_sha256": "e6e91602e9dab795801fee54d65e82d58c308458795bdd69a827cc991183155d",
+    "opening_failures": [],
+    "producer_head": "c522ba24d3bc17b40a3d417897be03efc5e182a5",
+    "provenance": {
+      "lesce_sha256": "ba6bf6be50435cd00402f024f60adfafef6dbf8851ca5768c1beb322612150db",
+      "sava_sha256": "a82e383d6b0a374685a31ecf13043a78ff4f1f04075a54461023f4ef6582512e"
+    },
+    "save_version": "0.16.0",
+    "setup_tape_note": "the slot is the setup: commissioning is baked into the zip, there is no setup tape",
+    "setup_tape_sha256": null,
+    "slot": "lesce_town",
+    "slot_zip_sha256": "02747fff8f3e42e7c4cb96f37db7faca188ac97aa8463fbb69de8cb29e14880b",
+    "snapshot_header_version": "0.16.0"
+  },
+  "scale": {
+    "buildings": 680,
+    "clock": "day 6 08:00",
+    "elapsed_tick": 720000,
+    "game_tick": 720001,
+    "humans": 3195,
+    "lanes": 1244,
+    "lines": 2,
+    "roads": 234,
+    "stops": 6
+  },
+  "selection": {
+    "frozen": null,
+    "ranking": []
+  },
+  "stage": "TRAM-TRE0"
+}
