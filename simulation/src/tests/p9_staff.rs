@@ -611,3 +611,68 @@ fn p9b_staff_reload_mid_patrol_resumes_it() {
         assert!(phases.contains(phase), "never saved in {phase}: {phases:?}");
     }
 }
+
+/// The stock fleet widened to two bays, patrols on, still one crew per shift:
+/// exactly one crew is on duty at any time.
+fn single_crew_two_bay_patrol_prototypes() {
+    prototypes::test_prototypes(
+        r#"
+        package.path = "../base_mod/?.lua"
+        require("data")
+        for _, prototype in ipairs(data) do
+            if prototype.name == "fire-station" then
+                prototype.fleet.bays = 2
+                prototype.fleet.patrol = true
+            end
+        end
+        "#,
+    );
+}
+
+/// A patrol must never take the only crew of its station: while it is out,
+/// every call fails with Staffing (the recall never fires without a spare
+/// crew), so the patrol must not start and the call must get its truck.
+#[test]
+fn p9b_staff_a_patrol_never_empties_a_single_crew_station() {
+    if !super::in_prototype_fixture_process(
+        module_path!(),
+        "p9b_staff_a_patrol_never_empties_a_single_crew_station",
+    ) {
+        return;
+    }
+    let mut test = TestCtx::new_fast();
+    single_crew_two_bay_patrol_prototypes();
+    let (mut test, station) = fire_station_on_parking_loop_with(test, 1);
+    let company = power_and_hire(&mut test, station);
+    let mut crew = Vec::new();
+    for x in [150.0, 185.0] {
+        let home = test.build_house_near(vec2(x, 435.0));
+        crew.push(seat_worker(&mut test, station, home));
+    }
+    test.g.world.companies[company].workers.0 = crew;
+    at_first_shift(&mut test);
+    house_on_loop(&mut test, 121.0);
+    test.tick_fast();
+    // The fixture really offers two bays and one on-shift crew, so the
+    // assertions below cannot pass vacuously.
+    let view = service_station(&test.g, station).unwrap();
+    assert_eq!(view.units.len(), 2, "the fixture must offer a second bay");
+    assert_eq!(crew_home(&test, station), 2, "the crew must be on duty");
+    assert!(
+        !tick_until(&mut test, 20_000, |test| patrol_unit(test, station).is_some()),
+        "the patrol took the station's only crew"
+    );
+    let target = house_on_loop(&mut test, 330.0);
+    assert!(offer_fixture_fire(&test.g, target));
+    assert!(
+        tick_until(&mut test, 6_000, |test| {
+            fire_incident(&test.g, target).is_some_and(|incident| {
+                test.g
+                    .read::<FireFleet>()
+                    .response(target, incident.id)
+                    .is_some()
+            })
+        }),
+        "no truck answered a call at a manned station"
+    );
+}

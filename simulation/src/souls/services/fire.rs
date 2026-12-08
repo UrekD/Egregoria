@@ -2503,6 +2503,8 @@ fn plan_patrol(sim: &Simulation, now: Tick, site: BuildingID) -> Option<PatrolPl
             return None;
         }
         let crews = home_crews(sim, site, station).ok()?;
+        // The patrol rides one crew, so a second crew must be home to answer
+        // calls while it is out: dispatch_crew cannot un-manned the station.
         let [crew, _, ..] = crews[..] else {
             return None;
         };
