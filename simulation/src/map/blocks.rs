@@ -88,15 +88,24 @@ impl RoadEdge {
         })
     }
 
-    /// None for roads the block graph ignores: water decks and degenerate geometry. A bridge that
-    /// lands on dry ground at either end is a block edge like any other road.
+    /// None for roads the block graph ignores: water decks, flyovers over dry land and
+    /// degenerate geometry. A water bridge that lands on dry ground at either end is a block
+    /// edge like any other road.
     pub fn from_road(map: &Map, road: &Road) -> Option<Self> {
         let wet = |id: IntersectionID| {
             map.intersections()
                 .get(id)
                 .is_some_and(|i| map.environment().is_water(i.pos.xy()))
         };
-        if is_water_deck(road.elevated_span(), wet(road.src), wet(road.dst)) {
+        let (src_wet, dst_wet) = (wet(road.src), wet(road.dst));
+        // Only elevated spans need the water-beneath test, and they are rare.
+        let deck_wet = road.elevated_span()
+            && road
+                .points()
+                .flatten()
+                .iter()
+                .any(|&p| map.environment().is_water(p));
+        if !is_bridge_edge(road.elevated_span(), src_wet, dst_wet, deck_wet) {
             return None;
         }
         Self::new(
@@ -149,10 +158,12 @@ impl RoadEdge {
     }
 }
 
-/// An elevated span with both ends over water is a deck, not frontage: nothing can be parcelled
-/// beside it. A span with a dry end is a land-ended bridge and does bound blocks.
-pub fn is_water_deck(elevated_span: bool, src_wet: bool, dst_wet: bool) -> bool {
-    elevated_span && src_wet && dst_wet
+/// Whether an elevated span belongs to the block graph. Edges are ground-level roads plus water
+/// bridges with at least one dry end: a span that touches water at an end or beneath the deck,
+/// but not a deck between two water bodies. A flyover or viaduct over dry land (elevated with dry
+/// ends and no water beneath) is NOT an edge: its deck never touches the ground.
+pub fn is_bridge_edge(elevated_span: bool, src_wet: bool, dst_wet: bool, deck_wet: bool) -> bool {
+    !elevated_span || (!(src_wet && dst_wet) && (src_wet || dst_wet || deck_wet))
 }
 
 /// A parcellable face: the area inside the curbs.
@@ -1505,17 +1516,24 @@ mod tests {
     }
 
     #[test]
-    fn only_spans_with_both_ends_over_water_are_decks() {
-        assert!(is_water_deck(true, true, true));
-        assert!(!is_water_deck(true, true, false), "land-ended at dst");
-        assert!(!is_water_deck(true, false, true), "land-ended at src");
+    fn ground_roads_and_dry_ended_water_bridges_are_edges() {
+        // Ground-level roads are always edges.
+        assert!(is_bridge_edge(false, false, false, false));
+        assert!(is_bridge_edge(false, true, true, true));
+        // Elevated: a water bridge (wet end or water beneath the deck) with at least one dry end.
+        assert!(is_bridge_edge(true, true, false, false), "land-ended at dst");
+        assert!(is_bridge_edge(true, false, true, false), "land-ended at src");
         assert!(
-            !is_water_deck(true, false, false),
-            "a flyover over dry land"
+            is_bridge_edge(true, false, false, true),
+            "dry-bank bridge over water"
         );
+        // A deck between two water bodies bounds nothing.
+        assert!(!is_bridge_edge(true, true, true, true));
+        assert!(!is_bridge_edge(true, true, true, false));
+        // A flyover or viaduct over dry land is not an edge.
         assert!(
-            !is_water_deck(false, true, true),
-            "a ground road is never a deck"
+            !is_bridge_edge(true, false, false, false),
+            "a flyover over dry land"
         );
     }
 
@@ -1578,6 +1596,28 @@ mod tests {
         for (id, _) in map.roads() {
             assert!(index.edge(id).is_some());
         }
+    }
+
+    #[test]
+    fn flyovers_over_dry_land_are_not_edges() {
+        let mut environment = Environment::new(1, 1);
+        environment.terrain_apply(environment.bounds(), |_| 0.5);
+        let mut map = Map::empty();
+        assert!(map.install_environment(environment));
+        // Two junctions 6 m above flat dry terrain: a grade-separated span over land.
+        let a = map.add_intersection(vec3(100.0, 100.0, 6.5));
+        let b = map.add_intersection(vec3(140.0, 100.0, 6.5));
+        let pattern = LanePatternBuilder::default().build();
+        let road = map.connect(a, b, &pattern, RoadSegmentKind::Straight).unwrap();
+        assert!(
+            map.roads()[road].elevated_span(),
+            "the fixture must be an elevated span"
+        );
+        let index = BlockIndex::rebuild(&map);
+        assert!(
+            index.edge(road).is_none(),
+            "a flyover over dry land is not a block edge"
+        );
     }
 
     #[test]
