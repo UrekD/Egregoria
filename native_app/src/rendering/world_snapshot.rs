@@ -7,7 +7,9 @@ use geom::Camera;
 use geom::{LinearColor, Vec3};
 use prototypes::{GameDuration, GameTime, Money, RollingStockID};
 use simulation::economy::Government;
-use simulation::map::{Map, MapSubscriber, RenderMap, SubscriberChunkID, UpdateType};
+use simulation::map::{
+    Map, MapSubscriber, RemovedProps, RenderMap, SubscriberChunkID, UpdateType,
+};
 use simulation::map_dynamic::{Itinerary, Transit};
 use simulation::multiplayer::chat::Message;
 use simulation::multiplayer::MultiplayerState;
@@ -154,6 +156,9 @@ pub(crate) struct WorldView {
     pub paused: bool,
     pub transit_stops: Arc<[Vec3]>,
     pub transit_revision: u64,
+    /// The props the player removed, which the map snapshot does not carry: removing one is no
+    /// change of the map, only of what is drawn on its lots.
+    pub removed_props: RemovedProps,
     tick: u64,
 }
 
@@ -381,6 +386,7 @@ impl SnapshotSource {
             paused,
             transit_stops,
             transit_revision: transit.revision,
+            removed_props: sim.read::<RemovedProps>().clone(),
             tick: boundary.tick,
         }));
         self.last_view = Some(now);

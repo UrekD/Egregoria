@@ -1,19 +1,22 @@
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use common::FastSet;
 
+use crate::gui::selectable::{PickRay, VehiclePicker};
 use crate::gui::specialbuilding::SpecialBuildingResource;
 use crate::gui::windows::settings::Settings;
 use crate::gui::{overlays::land_tiles::show_edit_error, ErrorTooltip, Tool};
 use crate::inputmap::{Bindings, DeckPicker, InputAction, InputMap, SurfaceHits, UnitInput};
+use crate::rendering::building_props::{pick_prop, ChunkProps, PropPick};
 use crate::rendering::immediate::ImmediateDraw;
 use crate::uiworld::UiWorld;
 use engine::MouseButton;
-use geom::{Camera, LinearColor, Ray3, Vec2};
+use geom::{Camera, LinearColor, Ray3, Vec2, Vec3, AABB3};
 use prototypes::Money;
 use simulation::map::{
     BuildingID, BuildingKind, Intersection, IntersectionID, Map, MapProject, ProjectFilter,
-    ProjectKind, Road, RoadID, Turn, ROAD_Z_OFFSET,
+    ProjectKind, RemovedProps, Road, RoadID, Turn, ROAD_Z_OFFSET,
 };
 use simulation::souls::demolition::{demolition_quote, demolition_status};
 use simulation::world_command::{WorldCommand, WorldCommands};
@@ -25,7 +28,10 @@ pub struct BulldozerState {
     initiating_button: Option<MouseButton>,
     previous_buttons: FastSet<MouseButton>,
     press_order: Vec<MouseButton>,
+    /// Demolitions and prop removals that wait for the player's confirmation.
     pending_demolitions: Vec<WorldCommand>,
+    /// The props the drawn chunks place, handed over by the renderer every frame.
+    props: Vec<Arc<ChunkProps>>,
 }
 
 #[derive(Default)]
@@ -64,6 +70,10 @@ impl BulldozerState {
                 self.press_order.retain(|&pending| pending != button);
             }
         }
+    }
+
+    pub(crate) fn set_drawn_props(&mut self, props: Vec<Arc<ChunkProps>>) {
+        self.props = props;
     }
 
     pub fn reset_gesture(&mut self) {
@@ -287,7 +297,12 @@ pub(crate) fn demolition_controls(uiworld: &UiWorld) {
     if state.pending_demolitions.is_empty() {
         return;
     }
-    let count = state.pending_demolitions.len();
+    let props = state
+        .pending_demolitions
+        .iter()
+        .filter(|command| matches!(command, WorldCommand::RemoveProp { .. }))
+        .count();
+    let count = state.pending_demolitions.len() - props;
     let total: prototypes::Money = state.pending_demolitions.iter().filter_map(|command| {
         match command {
             WorldCommand::MapStartDemolition { quote, .. } => Some(quote.price),
@@ -296,15 +311,72 @@ pub(crate) fn demolition_controls(uiworld: &UiWorld) {
     }).fold(prototypes::Money::ZERO, |total, price| {
         prototypes::Money::new_inner(total.inner().saturating_add(price.inner()))
     });
+    let mut summary = Vec::new();
+    if count > 0 {
+        summary.push(format!("{count} sites · {total}"));
+    }
+    if props > 0 {
+        summary.push(format!("{props} {}", if props == 1 { "prop" } else { "props" }));
+    }
     goryak::minrow(8.0, || {
-        goryak::textc(goryak::on_secondary_container(), format!("{count} sites · {total}"));
-        if goryak::button_secondary("Confirm demolition").show().clicked {
+        goryak::textc(goryak::on_secondary_container(), summary.join(" · "));
+        let confirm = if count > 0 { "Confirm demolition" } else { "Confirm removal" };
+        if goryak::button_secondary(confirm).show().clicked {
             uiworld.commands().extend(state.pending_demolitions.drain(..));
         }
         if goryak::button_secondary("Cancel").show().clicked {
             state.pending_demolitions.clear();
         }
     });
+}
+
+/// The prop under the pointer: the nearest one the ray hits, unless a building stands in front
+/// of it. Not while a stroke is under way, which belongs to roads and buildings.
+fn hovered_prop(
+    sim: &Simulation,
+    uiworld: &UiWorld,
+    map: &Map,
+    input: &InputMap,
+    state: &BulldozerState,
+) -> Option<PropPick> {
+    if !matches!(state.gesture, Gesture::Idle) || state.props.is_empty() {
+        return None;
+    }
+    let pick = PickRay::from_input(map, input)?;
+    let removed = sim.read::<RemovedProps>();
+    let chunks = state.props.iter().map(|chunk| &**chunk);
+    let (depth, prop) = pick_prop(chunks, &removed, pick.ray(), &pick.range())?;
+    map.get(prop.building)?;
+    let picker = uiworld.read::<VehiclePicker>();
+    if picker.building_before(map, pick.ray(), pick.start(), depth).is_some() {
+        return None;
+    }
+    Some(prop.clone())
+}
+
+fn remove_prop_command(prop: &PropPick) -> WorldCommand {
+    WorldCommand::RemoveProp {
+        building: prop.building,
+        model: prop.model.to_string(),
+        name: prop.name.to_string(),
+    }
+}
+
+fn draw_prop_box(draw: &mut ImmediateDraw, bounds: AABB3, color: LinearColor) {
+    let (low, high) = (bounds.ll, bounds.ur);
+    let ring = |z: f32| {
+        vec![
+            Vec3::new(low.x, low.y, z),
+            Vec3::new(high.x, low.y, z),
+            Vec3::new(high.x, high.y, z),
+            Vec3::new(low.x, high.y, z),
+        ]
+    };
+    draw.polyline(ring(low.z), 0.12, true).color(color);
+    draw.polyline(ring(high.z), 0.12, true).color(color);
+    for (a, b) in ring(low.z).into_iter().zip(ring(high.z)) {
+        draw.line(a, b, 0.12).color(color);
+    }
 }
 
 fn is_select_button(bindings: &Bindings, button: MouseButton) -> bool {
@@ -360,6 +432,39 @@ pub fn bulldozer(sim: &Simulation, uiworld: &UiWorld) {
     }
 
     let map = sim.map();
+    if let Some(prop) = hovered_prop(sim, uiworld, &map, &input, &state) {
+        let command = remove_prop_command(&prop);
+        let quoted = match command.preview(sim) {
+            Ok(_) => true,
+            Err(reason) => {
+                show_edit_error(uiworld, command.kind(), reason);
+                false
+            }
+        };
+        if pressed && !pointer.interrupted {
+            // The click belongs to the prop: it must not start a stroke over what is behind it.
+            state.cancel(held);
+            if quoted {
+                if !confirm_before_bulldozing {
+                    uiworld.commands().push(command);
+                } else if state.pending_demolitions.len() < 32
+                    && !state.pending_demolitions.iter().any(|pending| {
+                        matches!(pending, WorldCommand::RemoveProp { building, name, .. }
+                            if *building == prop.building && **name == *prop.name)
+                    })
+                {
+                    state.pending_demolitions.push(command);
+                }
+            }
+        }
+        let mut draw = uiworld.write::<ImmediateDraw>();
+        let color = LinearColor::from(simulation::colors().gui_danger);
+        draw_prop_box(&mut draw, prop.aabb.expand(0.15), color);
+        let tooltip = &mut *uiworld.write::<ErrorTooltip>();
+        tooltip.detail = Some(format!("Remove {}", prop.label()));
+        tooltip.isworld = true;
+        return;
+    }
     let mut candidates = WorldCommands::default();
     let mut picker = DeckPicker::new(&map);
     let projection = if drag_enabled {

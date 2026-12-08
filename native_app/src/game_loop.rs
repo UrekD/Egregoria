@@ -753,6 +753,17 @@ impl State {
                 });
             }
         }
+        // Removing a prop is no change of the map: the view carries the set, the renderer
+        // rebuilds the prop cells it changes.
+        if let Some(view) = self.views.latest().cloned() {
+            let replacement = self
+                .staged_map
+                .as_mut()
+                .and_then(|staged| staged.replacement.as_mut());
+            for renderer in replacement.into_iter().chain(self.map_renderer.as_mut()) {
+                renderer.meshb.set_removed(&view.removed_props, &mut ctx.gfx);
+            }
+        }
         if let Some(staged) = &mut self.staged_map {
             let renderer = staged
                 .replacement
@@ -800,6 +811,14 @@ impl State {
                 && frame.view.stamp.map_epoch == view.stamp.map_epoch
             {
                 frame.view = view.clone();
+            }
+        }
+        if *self.uiw.read::<Tool>() == Tool::Bulldozer {
+            if let Some(renderer) = &self.map_renderer {
+                let props = renderer.meshb.chunk_props();
+                self.uiw
+                    .write::<gui::bulldozer::BulldozerState>()
+                    .set_drawn_props(props);
             }
         }
     }

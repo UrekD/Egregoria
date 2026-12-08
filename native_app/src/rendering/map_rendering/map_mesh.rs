@@ -29,7 +29,8 @@ use prototypes::{
 use simulation::map::{
     Building, BuildingKind, CanonicalPosition, Density, EligiblePaintCells, Environment,
     Intersection, LaneKind, Lanes, LotID, LotKind, Map, MapSubscriber, MapSubscribers,
-    ProjectFilter, ProjectKind, PylonPosition, RenderMap, Road, Roads, SubscriberChunkID, Turn,
+    ProjectFilter, ProjectKind, PylonPosition, RemovedProps, RenderMap, Road, Roads,
+    SubscriberChunkID, Turn,
     TurnKind, UpdateType, ZoneCell, ZoneGrid, ZoneKind, CROSSWALK_WIDTH, ROAD_Z_OFFSET,
     ZONE_CELL_SIZE,
 };
@@ -163,13 +164,22 @@ pub struct MapMeshHandler {
     bus_stop_builder: SpriteBatchBuilder<false>,
     bus_stop_batch: Option<SpriteBatch>,
     bus_stop_revision: Option<u64>,
+    /// The props the player removed that the cached cells were built without.
+    removed: RemovedProps,
+    /// How many prop cells were built after a change of `removed`, for the tests and the log.
+    cell_rebuilds: u64,
 }
+
+type PropCell = (i32, i32);
 
 #[derive(Clone, Default)]
 struct CachedObj {
     road: Vec<Arc<Mesh>>,
     build: Vec<Arc<dyn Drawable>>,
+    /// The props the chunk places, and what the batches in `prop_cells` were built from.
     props: Arc<ChunkProps>,
+    /// One batch set per prop cell, apart from `build`: a removed prop rebuilds its cell only.
+    prop_cells: BTreeMap<PropCell, Arc<Vec<InstancedMesh>>>,
     lots: Option<Mesh>,
     arrows: Option<SpriteBatch>,
 }
@@ -180,6 +190,7 @@ impl CachedObj {
             && self.lots.is_none()
             && self.arrows.is_none()
             && self.build.is_empty()
+            && self.prop_cells.is_empty()
     }
 }
 
@@ -1696,6 +1707,8 @@ impl MapMeshHandler {
             bus_stop_builder: SpriteBatchBuilder::new(&bus_stop_texture, gfx),
             bus_stop_batch: None,
             bus_stop_revision: None,
+            removed: RemovedProps::default(),
+            cell_rebuilds: 0,
             cache: Default::default(),
             staged: Default::default(),
             rebuilt_version: None,
@@ -1741,10 +1754,41 @@ impl MapMeshHandler {
         }
     }
 
-    /// The props the chunk drew, with the box of each: for hovering and removing a single prop.
-    #[allow(dead_code)] // The bulldozer's prop picking (MODELS-7) reads it.
-    pub(crate) fn chunk_props(&self, chunk: SubscriberChunkID) -> Option<&Arc<ChunkProps>> {
-        self.cache.get(&chunk).map(|cached| &cached.props)
+    /// The props every drawn chunk places, with the box of each: for hovering and removing a
+    /// single prop. What is removed is not left out of them, see `ChunkProps`.
+    pub(crate) fn chunk_props(&self) -> Vec<Arc<ChunkProps>> {
+        self.cache
+            .values()
+            .filter(|cached| !cached.props.cells.is_empty())
+            .map(|cached| cached.props.clone())
+            .collect()
+    }
+
+    /// Catches the drawn props up with the props the player removed: only the cells whose props
+    /// changed are rebuilt, in the drawn chunks and in the ones being staged. Returns how many.
+    pub(crate) fn set_removed(&mut self, removed: &RemovedProps, gfx: &mut GfxContext) -> usize {
+        if self.removed.is_same_set(removed) {
+            return 0;
+        }
+        let before = std::mem::replace(&mut self.removed, removed.clone());
+        let mut rebuilt = 0;
+        for cached in self.cache.values_mut().chain(self.staged.values_mut()) {
+            for cell in cached.props.changed_cells(&before, removed) {
+                match self.builders.build_prop_cell(gfx, &cached.props, cell, removed) {
+                    Some(batches) => cached.prop_cells.insert(cell, batches),
+                    None => cached.prop_cells.remove(&cell),
+                };
+                rebuilt += 1;
+            }
+        }
+        self.cell_rebuilds += rebuilt as u64;
+        rebuilt
+    }
+
+    /// How many prop cells `set_removed` rebuilt so far.
+    #[allow(dead_code)] // Read by the prop render tests and the screenshots' log line.
+    pub fn cell_rebuilds(&self) -> u64 {
+        self.cell_rebuilds
     }
 
     /// What the drawn chunks made of their models' prop empties.
@@ -1812,11 +1856,19 @@ impl MapMeshHandler {
                 .flat_map(|x| x.build(gfx))
                 .collect::<Vec<_>>();
             buildmeshes.extend(b.build_models(gfx));
-            buildmeshes.extend(b.build_props(gfx));
-            cached.props = Arc::new(ChunkProps {
-                picks: std::mem::take(&mut b.prop_picks),
-                counts: b.prop_counts,
-            });
+            cached.props = Arc::new(ChunkProps::new(
+                std::mem::take(&mut b.prop_picks),
+                b.prop_counts,
+            ));
+            cached.prop_cells = cached
+                .props
+                .cells
+                .keys()
+                .filter_map(|&cell| {
+                    let batches = b.build_prop_cell(gfx, &cached.props, cell, &self.removed)?;
+                    Some((cell, batches))
+                })
+                .collect();
 
             if !buildmeshes.is_empty() {
                 cached.build.push(Arc::new(buildmeshes));
@@ -1863,6 +1915,9 @@ impl MapMeshHandler {
         profiling::scope!("prepare map mesh");
         for v in self.cache.values() {
             ctx.draw(v.build.clone());
+            for batches in v.prop_cells.values() {
+                ctx.draw(batches.clone());
+            }
             ctx.draw(v.road.clone());
             if options.show_arrows {
                 if let Some(ref x) = v.arrows {
@@ -2084,15 +2139,13 @@ impl MapBuilders {
                         };
                         self.prop_picks.push(PropPick {
                             building: prop.building,
-                            model: prop.model.clone(),
-                            name: prop.name.clone(),
+                            model: prop.model,
+                            name: prop.name,
                             kind: prop.kind,
+                            optional: prop.optional,
                             aabb: building_props::world_aabb(&prop.instance, &builders.local),
+                            instance: prop.instance,
                         });
-                        builders
-                            .builder(prop.instance.pos, prop.optional)
-                            .instances
-                            .push(prop.instance);
                     }
                 }
                 continue;
@@ -2203,16 +2256,33 @@ impl MapBuilders {
         built
     }
 
-    /// The props of this chunk's models, by prop model and cell: what `buildings_mesh` placed.
-    fn build_props(&mut self, gfx: &mut GfxContext) -> Vec<InstancedMesh> {
+    /// The batches of one prop cell of a chunk, one per prop model and distance class, left
+    /// without the props `removed` has: what `buildings_mesh` placed, drawn.
+    fn build_prop_cell(
+        &mut self,
+        gfx: &mut GfxContext,
+        props: &ChunkProps,
+        cell: PropCell,
+        removed: &RemovedProps,
+    ) -> Option<Arc<Vec<InstancedMesh>>> {
+        for pick in props.drawn(cell, removed) {
+            let Some(Some(builders)) = self.prop_builders.get_mut(pick.kind) else {
+                continue;
+            };
+            builders
+                .builder(pick.instance.pos, pick.optional)
+                .instances
+                .push(pick.instance);
+        }
         let mut built = Vec::new();
         for builders in self.prop_builders.iter_mut().flatten() {
-            for cell in builders.cells.values_mut() {
-                built.extend(cell.always.build(gfx));
-                built.extend(cell.optional.build(gfx));
+            for batches in builders.cells.values_mut() {
+                built.extend(batches.always.build(gfx));
+                built.extend(batches.optional.build(gfx));
             }
+            builders.cells.clear();
         }
-        built
+        (!built.is_empty()).then(|| Arc::new(built))
     }
 
     /// Returns the roof height.

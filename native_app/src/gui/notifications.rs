@@ -729,6 +729,8 @@ fn command_label(command: &str) -> &'static str {
         "UndoConstruction" => "Undo",
         "RedoConstruction" => "Redo",
         "MoveBuilding" => "Move building",
+        "RemoveProp" => "Remove prop",
+        "RestoreProps" => "Restore props",
         _ => "City action",
     }
 }

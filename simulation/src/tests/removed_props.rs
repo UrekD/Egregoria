@@ -244,3 +244,20 @@ fn a_save_with_a_malformed_removed_set_is_refused() {
     let good = Bincode::encode(&set("house_2", &["prop_tree_03"])).unwrap();
     assert!(Bincode::decode::<RemovedProps>(&good).is_ok());
 }
+
+#[test]
+fn a_removal_previews_for_a_live_building_only() {
+    let (mut test, house) = city();
+    let gone = test.build_house_near(vec2(300.0, 125.0));
+    test.remove_fixture_building(gone);
+    let restore = |building| WorldCommand::RestoreProps { building };
+    for command in [remove(house, "house_2", "prop_tree_03"), restore(house)] {
+        assert!(command.preview(&test.g).is_ok(), "{command:?}");
+    }
+    for command in [remove(gone, "house_2", "prop_tree_03"), restore(gone)] {
+        assert!(
+            matches!(command.preview(&test.g), Err(Rejection::MissingReference)),
+            "{command:?}"
+        );
+    }
+}

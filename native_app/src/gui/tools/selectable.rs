@@ -494,7 +494,7 @@ impl VehiclePicker {
         Some((VehicleHit { entity, part }, depth))
     }
 
-    fn building_before(
+    pub(crate) fn building_before(
         &self,
         map: &Map,
         ray: Ray3,
@@ -587,6 +587,21 @@ impl PickRay {
     }
 }
 
+impl PickRay {
+    pub(crate) fn ray(&self) -> Ray3 {
+        self.ray
+    }
+
+    pub(crate) fn start(&self) -> f32 {
+        self.start
+    }
+
+    /// The depths along the ray that the player can see: from the camera to the ground.
+    pub(crate) fn range(&self) -> std::ops::RangeInclusive<f32> {
+        self.start..=self.end
+    }
+}
+
 fn ray_segment(ray: Ray3, start: f32, end: f32) -> Segment {
     Segment::new(
         (ray.from + ray.dir * start).xy(),
@@ -608,7 +623,7 @@ fn instance_depth(ray: Ray3, transform: Transform, bounds: AABB3) -> Option<f32>
     box_depth(instance_ray(ray, transform)?, bounds)
 }
 
-fn box_depth(ray: Ray3, bounds: AABB3) -> Option<f32> {
+pub(crate) fn box_depth(ray: Ray3, bounds: AABB3) -> Option<f32> {
     // Slabs parallel to the ray still admit points lying exactly on the box.
     let mut start = 0.0_f32;
     let mut end = f32::INFINITY;

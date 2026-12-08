@@ -6,15 +6,20 @@
 //! culling, and can be told apart: a prop is identified by its building and the name of its empty
 //! (`prop_<kind>_<nn>`: the `nn` counts per kind, so it is the whole name that is unique).
 //!
+//! A prop the player removed is only left out when its cell is built: the simulation keeps the
+//! set of removed (building, model, name), see `simulation::map::RemovedProps`.
+//!
 //! Everything here is render-only and pure: the placement is a function of the building's pose,
 //! its id and the model's empties, so a chunk rebuilt on a building change draws the same props.
 use crate::rendering::building_models::mix;
 use engine::meshload::PropAttachment;
 use engine::MeshInstance;
-use geom::{LinearColor, Vec2, Vec3, AABB3};
-use simulation::map::BuildingID;
+use crate::gui::selectable::box_depth;
+use geom::{LinearColor, Ray3, Vec2, Vec3, AABB3};
+use simulation::map::{BuildingID, RemovedProps};
 use slotmapd::Key;
 use std::collections::BTreeMap;
+use std::ops::RangeInclusive;
 use std::sync::{Arc, OnceLock};
 
 const MANIFEST: &str = include_str!("../../../assets/models/props/manifest.tsv");
@@ -257,9 +262,8 @@ pub fn place(
     (placed, counts)
 }
 
-/// A prop instance a chunk drew, for hovering and removing it: the world box of its model.
-#[allow(dead_code)] // The bulldozer's prop picking (MODELS-7) reads these.
-#[derive(Debug, Clone)]
+/// A prop instance a chunk places, with the world box of its model for hovering it.
+#[derive(Clone)]
 pub struct PropPick {
     pub building: BuildingID,
     /// The manifest name of the building's model (`BuildingModel::name`), not its index: the
@@ -269,7 +273,31 @@ pub struct PropPick {
     pub model: Arc<str>,
     pub name: Arc<str>,
     pub kind: usize,
+    pub optional: bool,
+    pub instance: MeshInstance,
     pub aabb: AABB3,
+}
+
+impl PropPick {
+    /// Whether the player removed this prop from its building's lot.
+    pub fn is_removed(&self, removed: &RemovedProps) -> bool {
+        removed.is_removed(self.building, &self.model, &self.name)
+    }
+
+    /// The prop's kind as a player reads it: `prop_fence_segment_03` is a "fence segment".
+    pub fn label(&self) -> String {
+        label(&self.name)
+    }
+}
+
+/// `prop_bench_01` is a "bench", `prop_fence_segment_03` a "fence segment".
+pub fn label(name: &str) -> String {
+    let kind = name.strip_prefix("prop_").unwrap_or(name);
+    let kind = match kind.rsplit_once('_') {
+        Some((kind, index)) if index.bytes().all(|byte| byte.is_ascii_digit()) => kind,
+        _ => kind,
+    };
+    kind.replace('_', " ")
 }
 
 /// The world box of a prop instance whose model fills `local` (the prop model's own bounds).
@@ -332,12 +360,108 @@ pub fn props_of(
     Ok((!points.is_empty()).then_some(points))
 }
 
-/// The props one chunk draws, and what a hover needs to find them.
-#[derive(Debug, Default, Clone)]
-pub struct ChunkProps {
-    #[allow(dead_code)] // The bulldozer's prop picking (MODELS-7) reads it.
+/// The props of one cell, as the chunk placed them (before the removed ones are left out), and
+/// the box around them all.
+#[derive(Clone)]
+pub struct CellProps {
+    pub bounds: AABB3,
     pub picks: Vec<PropPick>,
+}
+
+/// The props one chunk places, by cell: what is drawn of a cell is `drawn`, and what a hover
+/// can find in it is `pick`. A removal never rebuilds the chunk, only the cells it changes
+/// (`changed_cells`).
+#[derive(Default, Clone)]
+pub struct ChunkProps {
+    pub cells: BTreeMap<(i32, i32), CellProps>,
     pub counts: PropCounts,
+}
+
+impl ChunkProps {
+    /// Bins `picks` by the cell their instance stands in.
+    pub fn new(picks: Vec<PropPick>, counts: PropCounts) -> Self {
+        let mut cells: BTreeMap<(i32, i32), CellProps> = BTreeMap::new();
+        for pick in picks {
+            let cell = cells
+                .entry(prop_cell(pick.instance.pos))
+                .or_insert_with(|| CellProps {
+                    bounds: pick.aabb,
+                    picks: Vec::new(),
+                });
+            cell.bounds = cell.bounds.union(pick.aabb);
+            cell.picks.push(pick);
+        }
+        Self { cells, counts }
+    }
+
+    /// What `cell` draws: its props that the player did not remove.
+    pub fn drawn<'a>(
+        &'a self,
+        cell: (i32, i32),
+        removed: &'a RemovedProps,
+    ) -> impl Iterator<Item = &'a PropPick> + 'a {
+        self.cells
+            .get(&cell)
+            .into_iter()
+            .flat_map(|cell| &cell.picks)
+            .filter(move |pick| !pick.is_removed(removed))
+    }
+
+    /// The cells whose drawn props differ between two sets of removed props: the only ones a
+    /// change of the set has to rebuild.
+    pub fn changed_cells(
+        &self,
+        before: &RemovedProps,
+        after: &RemovedProps,
+    ) -> Vec<(i32, i32)> {
+        self.cells
+            .iter()
+            .filter(|(_, cell)| {
+                cell.picks
+                    .iter()
+                    .any(|pick| pick.is_removed(before) != pick.is_removed(after))
+            })
+            .map(|(&cell, _)| cell)
+            .collect()
+    }
+
+    /// The nearest prop the ray hits within `range` that is not removed.
+    pub fn pick(
+        &self,
+        removed: &RemovedProps,
+        ray: Ray3,
+        range: &RangeInclusive<f32>,
+    ) -> Option<(f32, &PropPick)> {
+        let hit = |bounds: AABB3| box_depth(ray, bounds).filter(|depth| range.contains(depth));
+        self.cells
+            .values()
+            .filter(|cell| hit(cell.bounds).is_some())
+            .flat_map(|cell| &cell.picks)
+            .filter(|pick| !pick.is_removed(removed))
+            .filter_map(|pick| Some((hit(pick.aabb)?, pick)))
+            .min_by(|a, b| {
+                a.0.total_cmp(&b.0)
+                    .then_with(|| a.1.building.cmp(&b.1.building))
+                    .then_with(|| a.1.name.cmp(&b.1.name))
+            })
+    }
+}
+
+/// The nearest prop of `chunks` the ray hits within `range`.
+pub fn pick_prop<'a>(
+    chunks: impl IntoIterator<Item = &'a ChunkProps>,
+    removed: &RemovedProps,
+    ray: Ray3,
+    range: &RangeInclusive<f32>,
+) -> Option<(f32, &'a PropPick)> {
+    chunks
+        .into_iter()
+        .filter_map(|chunk| chunk.pick(removed, ray, range))
+        .min_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| a.1.building.cmp(&b.1.building))
+                .then_with(|| a.1.name.cmp(&b.1.name))
+        })
 }
 
 #[cfg(test)]
@@ -969,5 +1093,129 @@ mod tests {
             "{:?}",
             aabb.ur
         );
+    }
+
+    fn pick(building: BuildingID, model: &str, name: &str, pos: Vec3) -> PropPick {
+        let local = AABB3::new(vec3(-0.5, -0.5, 0.0), vec3(0.5, 0.5, 2.0));
+        let instance = MeshInstance {
+            pos,
+            dir: Vec3::X,
+            tint: LinearColor::WHITE,
+        };
+        PropPick {
+            building,
+            model: model.into(),
+            name: name.into(),
+            kind: 0,
+            optional: false,
+            aabb: world_aabb(&instance, &local),
+            instance,
+        }
+    }
+
+    /// Two cells of a chunk: a tree and a bench of building 1 in the first, a tree of building 2
+    /// (the same empty name) in the second.
+    fn chunk() -> ChunkProps {
+        ChunkProps::new(
+            vec![
+                pick(building(1), "house_2", "prop_tree_01", vec3(10.0, 10.0, 0.0)),
+                pick(building(1), "house_2", "prop_bench_01", vec3(20.0, 10.0, 0.0)),
+                pick(building(2), "house_2", "prop_tree_01", vec3(200.0, 10.0, 0.0)),
+            ],
+            PropCounts::default(),
+        )
+    }
+
+    fn drawn(chunk: &ChunkProps, removed: &RemovedProps) -> Vec<(BuildingID, String)> {
+        let mut drawn: Vec<_> = chunk
+            .cells
+            .keys()
+            .flat_map(|&cell| chunk.drawn(cell, removed))
+            .map(|pick| (pick.building, pick.name.to_string()))
+            .collect();
+        drawn.sort();
+        drawn
+    }
+
+    #[test]
+    fn a_chunk_bins_its_props_by_cell() {
+        let chunk = chunk();
+        assert_eq!(chunk.cells.keys().copied().collect::<Vec<_>>(), [(0, 0), (1, 0)]);
+        assert_eq!(chunk.cells[&(0, 0)].picks.len(), 2);
+        // The box of a cell holds the boxes of its props.
+        let bounds = chunk.cells[&(0, 0)].bounds;
+        assert!(bounds.contains(vec3(10.0, 10.0, 1.0)) && bounds.contains(vec3(20.0, 10.0, 1.0)));
+        assert!(!bounds.contains(vec3(200.0, 10.0, 1.0)));
+    }
+
+    #[test]
+    fn a_removed_prop_is_not_in_its_cell_and_only_that_cell_is_rebuilt() {
+        let chunk = chunk();
+        let none = RemovedProps::default();
+        let mut removed = none.clone();
+        // Only the tree of building 1: not the tree of building 2 that has the same name, nor
+        // the bench of building 1.
+        removed.remove(building(1), "house_2", "prop_tree_01");
+        assert_eq!(
+            drawn(&chunk, &removed),
+            [
+                (building(1), "prop_bench_01".to_owned()),
+                (building(2), "prop_tree_01".to_owned())
+            ]
+        );
+        assert_eq!(drawn(&chunk, &none).len(), 3);
+        assert_eq!(chunk.changed_cells(&none, &removed), [(0, 0)]);
+        assert_eq!(chunk.changed_cells(&removed, &none), [(0, 0)]);
+        assert!(chunk.changed_cells(&removed, &removed.clone()).is_empty());
+
+        // Removing the next one in the same cell is a rebuild of that cell again, not of the
+        // other.
+        let mut more = removed.clone();
+        more.remove(building(1), "house_2", "prop_bench_01");
+        assert_eq!(chunk.changed_cells(&removed, &more), [(0, 0)]);
+        more.remove(building(2), "house_2", "prop_tree_01");
+        assert_eq!(chunk.changed_cells(&removed, &more), [(0, 0), (1, 0)]);
+    }
+
+    #[test]
+    fn props_removed_for_another_model_stay_drawn() {
+        let chunk = chunk();
+        let mut removed = RemovedProps::default();
+        removed.remove(building(1), "house_1", "prop_tree_01");
+        assert_eq!(drawn(&chunk, &removed).len(), 3);
+        assert!(chunk.changed_cells(&RemovedProps::default(), &removed).is_empty());
+    }
+
+    #[test]
+    fn a_hover_picks_the_nearest_prop_that_is_not_removed() {
+        let chunk = chunk();
+        let mut removed = RemovedProps::default();
+        let range = 0.0..=1_000.0;
+        // Looking along +X at 1 m height from x = 0: the tree at 10 m is before the bench at 20 m.
+        let ray = Ray3::new(vec3(0.0, 10.0, 1.0), Vec3::X);
+        let name = |hit: Option<(f32, &PropPick)>| hit.map(|(_, pick)| pick.name.to_string());
+        let hit = chunk.pick(&removed, ray, &range);
+        assert_eq!(name(hit), Some("prop_tree_01".to_owned()));
+        assert!((hit.unwrap().0 - 9.5).abs() < 1e-4);
+
+        removed.remove(building(1), "house_2", "prop_tree_01");
+        assert_eq!(name(chunk.pick(&removed, ray, &range)), Some("prop_bench_01".to_owned()));
+        // The next chunk's tree is behind the bench; a ray that starts after the bench finds it.
+        let after = Ray3::new(vec3(100.0, 10.0, 1.0), Vec3::X);
+        let hit = pick_prop([&chunk], &removed, after, &range).unwrap();
+        assert_eq!((hit.1.building, hit.0), (building(2), 99.5));
+
+        // The visible range stops the ray at the ground it reaches.
+        assert!(pick_prop([&chunk], &removed, ray, &(0.0..=5.0)).is_none());
+        // A ray that misses every box picks nothing, in the cell's box or its props'.
+        let high = Ray3::new(vec3(0.0, 10.0, 5.0), Vec3::X);
+        assert!(pick_prop([&chunk], &RemovedProps::default(), high, &range).is_none());
+    }
+
+    #[test]
+    fn a_prop_reads_as_its_kind() {
+        assert_eq!(label("prop_bench_01"), "bench");
+        assert_eq!(label("prop_fence_segment_12"), "fence segment");
+        assert_eq!(label("prop_swing_set"), "swing set");
     }
 }
