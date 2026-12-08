@@ -1,3 +1,4 @@
+use super::modeshare::{self, PairedTape, ShiftWatch, Window};
 use crate::builders::{grid_city, paint_zone_blocks, place_grid_power_plant, place_service_sites};
 use crate::ScenarioCtx;
 use geom::{vec2, Vec2};
@@ -295,14 +296,27 @@ fn build_showcase(options: SimulationOptions) -> Result<(ScenarioCtx, usize), St
     }]);
     check_commands(&ctx.sim)?;
 
+    // MS-G (opt-in, `EGR_MODESHARE_DIR`): the report covers the operating days after
+    // commissioning and the following morning, with the lines running.
+    let mut report = None;
     for day in 1..=SHOWCASE_DAYS {
         if day <= SHOWCASE_COMMISSIONING_DAYS {
             let target = start + day * TICKS_PER_BUDGET_DAY;
             ctx.run_ticks(target - ctx.sim.get_tick());
         } else {
+            let (window, watch) = report.get_or_insert_with(|| {
+                (
+                    modeshare::enabled().then(|| Window::begin(&ctx.sim)),
+                    ShiftWatch::new(),
+                )
+            });
             for _ in 0..HOURS_PER_DAY {
                 resident_hours += ctx.sim.world().humans.len();
-                ctx.run_ticks(TICKS_PER_HOUR);
+                if window.is_some() {
+                    ctx.run_ticks_observed(TICKS_PER_HOUR, |sim| watch.observe(sim));
+                } else {
+                    ctx.run_ticks(TICKS_PER_HOUR);
+                }
             }
         }
         println!(
@@ -315,11 +329,61 @@ fn build_showcase(options: SimulationOptions) -> Result<(ScenarioCtx, usize), St
     }
     // Save during the following afternoon's commute so the traffic overlay has
     // vehicle samples directly after loading the snapshot.
-    ctx.run_ticks(8 * TICKS_PER_HOUR);
+    match report.as_mut() {
+        Some((Some(_), watch)) => {
+            ctx.run_ticks_observed(8 * TICKS_PER_HOUR, |sim| watch.observe(sim));
+        }
+        _ => ctx.run_ticks(8 * TICKS_PER_HOUR),
+    }
     super::services_basic::check_service_network(&ctx, plant, &sites, "Showcase City")?;
     check_showcase(&ctx.sim, plant, freight, &roads)?;
     FireScenarioRules::default().apply(&mut ctx.sim)?;
+    if let Some((Some(window), watch)) = report {
+        modeshare::emit(&window.finish(&ctx.sim, "showcase_city", Some(&watch), false))?;
+        showcase_paired_tape(&ctx.sim, modeshare::tape_days())?;
+    }
     Ok((ctx, resident_hours))
+}
+
+/// Two branches of the finished city, one with its lines and one with every line stripped
+/// (MS-PLAN r3 item 6). The helper that forks them is transit_basic's, so the snapshot is
+/// checked to hash equal at the fork. The stops stay on the control, unserved; the catchment
+/// is built from the stops of the lines and installed on both.
+fn showcase_fork_pair(sim: &Simulation) -> Result<(ScenarioCtx, ScenarioCtx, Vec<Vec2>), String> {
+    let mut branches = super::transit_basic::fork(sim, 2)?;
+    let mut control = ScenarioCtx::from_sim(branches.pop().unwrap());
+    let with = ScenarioCtx::from_sim(branches.pop().unwrap());
+    let lines = modeshare::strip_lines(&mut control.sim)?;
+    if lines == 0 || with.sim.read::<Transit>().lines.len() != lines {
+        return Err(format!(
+            "the control stripped {lines} lines of the with-line branch's {}",
+            with.sim.read::<Transit>().lines.len()
+        ));
+    }
+    let stops = modeshare::line_stops(&with.sim);
+    modeshare::install_catchment(&with.sim, &stops);
+    modeshare::install_catchment(&control.sim, &stops);
+    Ok((with, control, stops))
+}
+
+fn showcase_paired_tape(sim: &Simulation, days: u64) -> Result<(), String> {
+    let (mut with, mut control, _) = showcase_fork_pair(sim)?;
+    let mut tape = PairedTape::begin(&with.sim, &control.sim);
+    for _ in 0..days {
+        control.run_ticks(TICKS_PER_BUDGET_DAY);
+        with.run_ticks(TICKS_PER_BUDGET_DAY);
+        tape.close_day(&with.sim, &control.sim);
+    }
+    let verdict = modeshare::judge_catchment(tape.pooled(), false, false);
+    println!(
+        "Showcase City: catchment trips per tape day {:?}; {}",
+        tape.days.iter().map(|day| day.n).collect::<Vec<_>>(),
+        verdict.text()
+    );
+    for report in tape.reports(&with.sim, &control.sim, "showcase_city") {
+        modeshare::emit(&report)?;
+    }
+    Ok(())
 }
 
 fn build_grid(
@@ -712,6 +776,38 @@ mod tests {
         // Effective-food stockout ticks from the Realistic Showcase reference slot.
         let metrics = food_days([1_373; 3], [80_435_293, 16_958_082, 517_074]);
         assert!(check_scaled_showcase_food(scale, &metrics, RESIDENT_HOURS).is_ok());
+    }
+
+    /// MS-PLAN r3 item 6: the control branch of a showcase tape is the same city with every
+    /// line stripped, forked through transit_basic's helper (which refuses unequal hashes).
+    #[test]
+    fn showcase_fork_control_strips_lines_and_hashes_match() {
+        let mut ctx = ScenarioCtx::new(OPTIONS);
+        build_grid(&mut ctx, SHOWCASE_ORIGIN, 3).unwrap();
+        add_bus_loop(
+            &mut ctx.sim,
+            &[((0, 0), (1, 0)), ((2, 0), (2, 1)), ((1, 2), (0, 2))],
+        )
+        .unwrap();
+        assert_eq!(ctx.sim.read::<Transit>().lines.len(), 1);
+
+        let (mut with, mut control, stops) = showcase_fork_pair(&ctx.sim).unwrap();
+        assert_eq!(with.sim.read::<Transit>().lines.len(), 1);
+        assert_eq!(control.sim.read::<Transit>().lines.len(), 0);
+        // The stops stay, so the catchment is the same on both branches.
+        assert_eq!(stops.len(), 3);
+        assert_eq!(control.sim.read::<Transit>().stops.len(), 3);
+        // They hashed equal when forked (checked inside `fork`) and differ by the line now.
+        assert_ne!(with.sim.hashes(), control.sim.hashes());
+        assert_eq!(ctx.sim.hashes(), ctx.sim.hashes());
+
+        // Both run, and the tape counts per branch.
+        let mut tape = PairedTape::begin(&with.sim, &control.sim);
+        control.run_ticks(5);
+        with.run_ticks(5);
+        tape.close_day(&with.sim, &control.sim);
+        assert_eq!(tape.days.len(), 1);
+        assert_eq!(tape.pooled().n, 0);
     }
 
     #[test]

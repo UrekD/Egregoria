@@ -1113,6 +1113,7 @@ fn routing_changed(
                             let home = map.get(h.home.house).map(|home| home.door_pos);
                             cbuf_vehicle.exec_ent(car, move |sim| recover_car_later(sim, car, home));
                         } else {
+                            crate::diagnostics::record_car_killed_park_fail();
                             router.forget_vehicle(car);
                             cbuf_vehicle.kill(car);
                         }

@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) const CAR_FREEFLOW_PACE: f32 = 6.0; // m/real s; replaces the work.rs commute pace (same value)
 pub(crate) const DETOUR: f32 = 1.3; // road distance over straight distance
 pub(crate) const CURB_TO_DOOR_M: f32 = 60.0;
-pub(crate) const PARKING_PRIOR_SECONDS: u32 = 120;
+pub const PARKING_PRIOR_SECONDS: u32 = 120;
 pub(crate) const CAR_COST_PER_KM: Money = Money::new_bucks(2); // perceived only (decision 4)
 pub(crate) const TASTE_SPREAD_PERMILLE: u32 = 250;
 pub(crate) const PICKUP_CAP_M: f32 = 600.0; // 1.5 x PERSONAL_CAR_ACCESS_RADIUS
@@ -31,7 +31,7 @@ pub(crate) const PICKUP_CAP_M: f32 = 600.0; // 1.5 x PERSONAL_CAR_ACCESS_RADIUS
 pub(crate) const VALUE_OF_TIME_PER_GAME_HOUR: Money = Money::new_bucks(20);
 
 /// The prior parking overhead in ticks.
-pub(crate) const PRIOR_TICKS: u32 = PARKING_PRIOR_SECONDS * TICKS_PER_REALTIME_SECOND as u32;
+pub const PRIOR_TICKS: u32 = PARKING_PRIOR_SECONDS * TICKS_PER_REALTIME_SECOND as u32;
 /// Perceived running cost of a driven metre, in ticks of time at `VALUE_OF_TIME_PER_GAME_HOUR`.
 const RUNNING_TICKS_PER_M: f32 = (CAR_COST_PER_KM.0 as f32 / VALUE_OF_TIME_PER_GAME_HOUR.0 as f32)
     * TICKS_PER_HOUR as f32
@@ -41,7 +41,7 @@ const TPS: f32 = TICKS_PER_REALTIME_SECOND as f32;
 /// Grid sizes, metres.
 pub(crate) const OVERHEAD_CELL_M: f32 = 256.0;
 pub(crate) const RESIDENTIAL_CELL_M: f32 = 256.0;
-pub(crate) const STOP_CELL_M: f32 = 600.0;
+pub const STOP_CELL_M: f32 = 600.0;
 
 /// Constants that part K's P0 freezes for the later parts. They are read by those parts, not by K.
 ///
@@ -268,7 +268,7 @@ pub(crate) fn crossover_m(overhead_ticks: u32, walk_speed: f32) -> f32 {
 }
 
 /// The crossover at the prior overhead: the unit that trip distances are reported in.
-pub(crate) fn x_prior(walk_speed: f32) -> f32 {
+pub fn x_prior(walk_speed: f32) -> f32 {
     crossover_m(PRIOR_TICKS, walk_speed)
 }
 
@@ -370,7 +370,7 @@ pub struct CityExtent {
 /// Exact integer sums of door positions rounded to metres, so the extent does not depend on the
 /// order the doors are visited in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct ExtentSums {
+pub struct ExtentSums {
     pub n: i64,
     pub x: i64,
     pub y: i64,
@@ -830,7 +830,7 @@ pub(crate) fn destination_pos(map: &Map, dest: Destination) -> Option<Vec2> {
 // ---------------------------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum TripClass {
+pub enum TripClass {
     OwnerAccessibleCar,
     OwnerWithoutCar,
     Carless,
@@ -838,7 +838,7 @@ pub(crate) enum TripClass {
 
 /// What was known when the mode was chosen (written by part A).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct PlanRecord {
+pub struct PlanRecord {
     pub class: TripClass,
     pub walk_ticks: Option<u32>,
     /// The tasted car cost.
@@ -856,14 +856,14 @@ pub(crate) struct PlanRecord {
 
 /// Which mode the plan-time costs favoured, with a 10 % margin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Favoured {
+pub enum Favoured {
     Walk,
     Car,
     Neither,
 }
 
 impl PlanRecord {
-    pub(crate) fn favoured(&self) -> Favoured {
+    pub fn favoured(&self) -> Favoured {
         match (self.walk_ticks, self.car_ticks) {
             (Some(walk), Some(car)) if u64::from(car) * 10 <= u64::from(walk) * 9 => Favoured::Car,
             (Some(walk), Some(car)) if u64::from(walk) * 10 <= u64::from(car) * 9 => Favoured::Walk,
@@ -875,7 +875,7 @@ impl PlanRecord {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Mark {
+pub enum Mark {
     SpawnCarNoParking,
     CarLostAway,
 }
@@ -889,7 +889,7 @@ fn mode_index(mode: TripMode) -> u8 {
 }
 
 /// Distance in units of `X_prior`: below 0.5, 0.5-1, 1-2, 2-3, 3 and above.
-pub(crate) fn distance_bin(d_m: f32, x_prior_m: f32) -> u8 {
+pub fn distance_bin(d_m: f32, x_prior_m: f32) -> u8 {
     let units = d_m / x_prior_m;
     if units < 0.5 {
         0
@@ -905,17 +905,38 @@ pub(crate) fn distance_bin(d_m: f32, x_prior_m: f32) -> u8 {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct ArrivalBin {
+pub struct ArrivalBin {
     pub mode: u8,
     pub purpose: TripPurpose,
     pub class: Option<TripClass>,
     pub distance: Option<u8>,
 }
 
+pub const DISTANCE_BUCKET_M: f32 = 10.0;
+pub const MAX_DISTANCE_BUCKET: u16 = 500;
+
+/// What the router knew about the person's car when the trip ended, whatever the plan record
+/// says: carless, an owner on a walk-only errand (the car is not available for it), or an owner
+/// free to drive. Needs no plan record, so it is valid before part A writes any.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Holding {
+    Carless,
+    OwnerWalkOnly,
+    Owner,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct HoldingBin {
+    pub holding: Holding,
+    pub mode: u8,
+    pub purpose: TripPurpose,
+    pub distance: Option<u8>,
+}
+
 /// G-MS3's key: plan-time favoured mode, whether the overhead used was at most twice the
 /// prior, and the mode that was driven.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct PlanBin {
+pub struct PlanBin {
     pub favoured: Favoured,
     pub low_overhead: bool,
     pub mode: u8,
@@ -925,14 +946,14 @@ pub(crate) struct PlanBin {
 /// Stops on a grid. A trip is in the catchment when both ends are within `radius` of distinct
 /// stops and the straight distance is at least `min_d`.
 #[derive(Clone, Debug)]
-pub(crate) struct Catchment {
+pub struct Catchment {
     radius: f32,
     min_d: f32,
     cells: BTreeMap<(i32, i32), Vec<(u32, Vec2)>>,
 }
 
 impl Catchment {
-    pub(crate) fn new(stops: impl IntoIterator<Item = Vec2>, radius: f32, min_d: f32) -> Self {
+    pub fn new(stops: impl IntoIterator<Item = Vec2>, radius: f32, min_d: f32) -> Self {
         let mut cells: BTreeMap<(i32, i32), Vec<(u32, Vec2)>> = BTreeMap::new();
         for (i, stop) in stops.into_iter().enumerate() {
             cells
@@ -967,7 +988,7 @@ impl Catchment {
         best.map(|(_, id)| id)
     }
 
-    pub(crate) fn covers(&self, from: Vec2, to: Vec2) -> bool {
+    pub fn covers(&self, from: Vec2, to: Vec2) -> bool {
         from.distance(to) >= self.min_d
             && matches!((self.nearest(from), self.nearest(to)), (Some(a), Some(b)) if a != b)
     }
@@ -980,35 +1001,39 @@ pub struct TripObserver {
     plan_bins: BTreeMap<PlanBin, u64>,
     catchment: Option<Catchment>,
     catchment_trips: BTreeMap<(u8, Option<TripClass>), u64>,
+    holdings: BTreeMap<HoldingBin, u64>,
+    distance_hist: BTreeMap<(TripPurpose, u16), u64>,
+    catchment_holdings: BTreeMap<(u8, Holding), u64>,
     marks: BTreeSet<(HumanID, Mark)>,
 }
 
 /// One finished trip, as the router hook sees it.
-pub(crate) struct Arrival {
+pub struct Arrival {
     pub human: HumanID,
     pub mode: TripMode,
     pub purpose: TripPurpose,
     pub origin: Option<Vec2>,
     pub dest: Option<Vec2>,
     pub walk_speed: f32,
+    pub holding: Holding,
 }
 
 impl TripObserver {
     /// Written at the choice, first plan of a trip; replans overwrite.
-    pub(crate) fn record_plan(&mut self, human: HumanID, record: PlanRecord) {
+    pub fn record_plan(&mut self, human: HumanID, record: PlanRecord) {
         self.plans.insert(human, record);
     }
 
-    pub(crate) fn plan(&self, human: HumanID) -> Option<&PlanRecord> {
+    pub fn plan(&self, human: HumanID) -> Option<&PlanRecord> {
         self.plans.get(&human)
     }
 
     /// Installed by G after every fork; replaces any earlier predicate and keeps the counts.
-    pub(crate) fn install_catchment(&mut self, catchment: Catchment) {
+    pub fn install_catchment(&mut self, catchment: Catchment) {
         self.catchment = Some(catchment);
     }
 
-    pub(crate) fn set_mark(&mut self, human: HumanID, mark: Mark, on: bool) {
+    pub fn set_mark(&mut self, human: HumanID, mark: Mark, on: bool) {
         if on {
             self.marks.insert((human, mark));
         } else {
@@ -1016,23 +1041,40 @@ impl TripObserver {
         }
     }
 
-    pub(crate) fn has_mark(&self, human: HumanID, mark: Mark) -> bool {
+    pub fn has_mark(&self, human: HumanID, mark: Mark) -> bool {
         self.marks.contains(&(human, mark))
     }
 
-    pub(crate) fn mark_count(&self, mark: Mark) -> usize {
+    pub fn mark_count(&self, mark: Mark) -> usize {
         self.marks.iter().filter(|(_, m)| *m == mark).count()
     }
 
-    pub(crate) fn arrivals(&self) -> &BTreeMap<ArrivalBin, u64> {
+    pub fn arrivals(&self) -> &BTreeMap<ArrivalBin, u64> {
         &self.arrivals
     }
 
-    pub(crate) fn plan_bins(&self) -> &BTreeMap<PlanBin, u64> {
+    pub fn plan_bins(&self) -> &BTreeMap<PlanBin, u64> {
         &self.plan_bins
     }
 
-    pub(crate) fn catchment_trips(&self, mode: TripMode, class: Option<TripClass>) -> u64 {
+    /// Straight trip distances by purpose, in `DISTANCE_BUCKET_M` buckets (the last is open).
+    pub fn distance_hist(&self) -> &BTreeMap<(TripPurpose, u16), u64> {
+        &self.distance_hist
+    }
+
+    /// Arrivals by what the router knew of the person's car at the end of the trip.
+    pub fn holdings(&self) -> &BTreeMap<HoldingBin, u64> {
+        &self.holdings
+    }
+
+    pub fn catchment_trips_by_holding(&self, mode: TripMode, holding: Holding) -> u64 {
+        self.catchment_holdings
+            .get(&(mode_index(mode), holding))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn catchment_trips(&self, mode: TripMode, class: Option<TripClass>) -> u64 {
         self.catchment_trips
             .get(&(mode_index(mode), class))
             .copied()
@@ -1041,7 +1083,7 @@ impl TripObserver {
 
     /// O(1): bins the arrival by mode, purpose, class and distance, and by the plan-time
     /// favoured mode. Trips planned before a load have no record and are binned unclassified.
-    pub(crate) fn observe_arrival(&mut self, arrival: Arrival) {
+    pub fn observe_arrival(&mut self, arrival: Arrival) {
         let record = self.plans.remove(&arrival.human);
         let class = record.map(|r| r.class);
         let unit = record.map_or_else(|| x_prior(arrival.walk_speed), |r| r.x_prior_m);
@@ -1055,6 +1097,23 @@ impl TripObserver {
                 mode: mode_index(arrival.mode),
                 purpose: arrival.purpose,
                 class,
+                distance: distance.map(|(_, _, bin)| bin),
+            })
+            .or_default() += 1;
+        if let Some((from, to, _)) = distance {
+            let bucket =
+                (from.distance(to) / DISTANCE_BUCKET_M).min(f32::from(MAX_DISTANCE_BUCKET));
+            *self
+                .distance_hist
+                .entry((arrival.purpose, bucket as u16))
+                .or_default() += 1;
+        }
+        *self
+            .holdings
+            .entry(HoldingBin {
+                holding: arrival.holding,
+                mode: mode_index(arrival.mode),
+                purpose: arrival.purpose,
                 distance: distance.map(|(_, _, bin)| bin),
             })
             .or_default() += 1;
@@ -1074,6 +1133,10 @@ impl TripObserver {
                 *self
                     .catchment_trips
                     .entry((mode_index(arrival.mode), class))
+                    .or_default() += 1;
+                *self
+                    .catchment_holdings
+                    .entry((mode_index(arrival.mode), arrival.holding))
                     .or_default() += 1;
             }
         }
@@ -1121,5 +1184,10 @@ pub(crate) fn observe_trip_arrival(
             .target_dest
             .and_then(|dest| destination_pos(map, dest)),
         walk_speed,
+        holding: match (router.personal_car, router.walk_only_pickup) {
+            (None, _) => Holding::Carless,
+            (Some(_), true) => Holding::OwnerWalkOnly,
+            (Some(_), false) => Holding::Owner,
+        },
     });
 }

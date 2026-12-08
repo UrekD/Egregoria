@@ -17,6 +17,7 @@ use simulation::transportation::Location;
 use simulation::world_command::{CommandOutcomes, WorldCommand};
 use simulation::{HumanID, Simulation, SimulationOptions};
 
+use super::modeshare::{self, PairedTape};
 use crate::{Scenario, ScenarioCtx};
 
 pub const SCENARIO: (Scenario, SimulationOptions) = (
@@ -55,7 +56,11 @@ fn run(ctx: &mut ScenarioCtx) -> Result<(), String> {
 }
 
 fn compare_branches(ctx: &mut ScenarioCtx) -> Result<Simulation, String> {
+    // The report window opens on the empty city, so it covers the growth run: the baseline
+    // before any line exists.
+    let growth_window = modeshare::Window::begin(&ctx.sim);
     (super::growth_basic::SCENARIO.0.run)(ctx)?;
+    modeshare::emit(&growth_window.finish(&ctx.sim, "transit_basic", None, false))?;
     let start_tick = ctx.sim.get_tick();
     let start = elapsed_tick(&mut ctx.sim);
     let from_day = start / TICKS_PER_BUDGET_DAY;
@@ -67,6 +72,11 @@ fn compare_branches(ctx: &mut ScenarioCtx) -> Result<Simulation, String> {
 
     let mut control = ScenarioCtx::new(SCENARIO.1);
     control.sim = branches.pop().unwrap();
+    // G-MS4: the same catchment, the line's stops, on both branches. The control has no stops.
+    let stops = modeshare::line_stops(&ctx.sim);
+    modeshare::install_catchment(&ctx.sim, &stops);
+    modeshare::install_catchment(&control.sim, &stops);
+    let mut tape = PairedTape::begin(&ctx.sim, &control.sim);
     let control_start = totals(&control.sim, from_day);
     for now in start + 1..=start + TICKS_PER_BUDGET_DAY {
         control.run_ticks(1);
@@ -100,6 +110,7 @@ fn compare_branches(ctx: &mut ScenarioCtx) -> Result<Simulation, String> {
         }
     }
     let transit = totals(&ctx.sim, from_day).since(transit_start);
+    tape.close_day(&ctx.sim, &control.sim);
     let (boards, max_wait) = {
         let stats = ctx.sim.read::<TransitStats>();
         (
@@ -174,6 +185,7 @@ fn compare_branches(ctx: &mut ScenarioCtx) -> Result<Simulation, String> {
             totals(&ctx.sim, from_day).since(before.0),
             totals(&control.sim, from_day).since(before.1),
         ));
+        tape.close_day(&ctx.sim, &control.sim);
     }
     let trips: Vec<_> = days
         .iter()
@@ -181,6 +193,17 @@ fn compare_branches(ctx: &mut ScenarioCtx) -> Result<Simulation, String> {
         .collect();
     println!("transit_basic: car trips and passenger trips per day with/without the line {trips:?}");
     judge_car_trips(&trips)?;
+    // G-MS4 sits beside MS-E's judge, report-only until part C arms it.
+    let catchment = tape.pooled();
+    let verdict = modeshare::judge_catchment(catchment, false, false);
+    println!(
+        "transit_basic: catchment trips per tape day {:?}; {}",
+        tape.days.iter().map(|day| day.n).collect::<Vec<_>>(),
+        verdict.text()
+    );
+    for report in tape.reports(&ctx.sim, &control.sim, "transit_basic") {
+        modeshare::emit(&report)?;
+    }
     ctx.samples[transit_sample].extra.extend([
         ("bus_trips".into(), transit.bus as f64),
         ("car_trips".into(), transit.car as f64),
@@ -233,6 +256,21 @@ fn compare_branches(ctx: &mut ScenarioCtx) -> Result<Simulation, String> {
         ("give_ups".into(), transit.give_ups as f64),
         ("line_suspensions".into(), suspensions as f64),
         ("wait_attempts".into(), wait_attempts as f64),
+        ("catchment_trips".into(), catchment.n as f64),
+        (
+            "catchment_trips_per_day".into(),
+            catchment.n as f64 / tape.days.len().max(1) as f64,
+        ),
+        ("catchment_owner_car_trips".into(), catchment.owner_car as f64),
+        (
+            "catchment_owner_car_trips_without_transit".into(),
+            catchment.control_owner_car as f64,
+        ),
+        ("catchment_carless_trips".into(), catchment.carless_total as f64),
+        (
+            "catchment_carless_transit_trips".into(),
+            catchment.carless_transit as f64,
+        ),
     ]);
     Ok(control.sim)
 }
@@ -382,7 +420,7 @@ fn occupied_and_waiting(sim: &Simulation, line: LineID) -> bool {
     false
 }
 
-fn fork(sim: &Simulation, count: usize) -> Result<Vec<Simulation>, String> {
+pub(super) fn fork(sim: &Simulation, count: usize) -> Result<Vec<Simulation>, String> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let root = simulation::save_dir();
     fs::create_dir_all(root).map_err(|err| err.to_string())?;
@@ -640,6 +678,90 @@ impl Commutes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Feeds the observers of two empty cities the arrivals of a tape day and reads them back
+    /// through the paired tape: only trips that cross the stops of the line, at least two
+    /// crossovers long, count, and they count by what the traveller's car allowed.
+    #[test]
+    fn transit_basic_catchment_gate_classifies_trips() {
+        use simulation::economy::TripMode;
+        use simulation::map_dynamic::mode_choice::{Arrival, Holding, TripObserver};
+
+        let stops = [vec2(0.0, 0.0), vec2(1_000.0, 0.0)];
+        let with = ScenarioCtx::new(SCENARIO.1);
+        let control = ScenarioCtx::new(SCENARIO.1);
+        modeshare::install_catchment(&with.sim, &stops);
+        modeshare::install_catchment(&control.sim, &stops);
+        let mut tape = PairedTape::begin(&with.sim, &control.sim);
+
+        let trip = |sim: &Simulation, mode, holding, from: f32, to: f32, n| {
+            for _ in 0..n {
+                sim.write::<TripObserver>().observe_arrival(Arrival {
+                    human: HumanID::default(),
+                    mode,
+                    purpose: TripPurpose::Work,
+                    origin: Some(vec2(from, 0.0)),
+                    dest: Some(vec2(to, 0.0)),
+                    walk_speed: 1.2,
+                    holding,
+                });
+            }
+        };
+        // Day 1. Across the line (100 m from one stop to 100 m from the other): counted.
+        trip(&with.sim, TripMode::Car, Holding::Owner, 100.0, 900.0, 3);
+        trip(
+            &with.sim,
+            TripMode::Transit,
+            Holding::Carless,
+            100.0,
+            900.0,
+            2,
+        );
+        trip(&with.sim, TripMode::Walk, Holding::Carless, 900.0, 100.0, 1);
+        trip(
+            &with.sim,
+            TripMode::Walk,
+            Holding::OwnerWalkOnly,
+            100.0,
+            900.0,
+            1,
+        );
+        // Outside the catchment: both ends at one stop, a stop too far (800 m), too short.
+        trip(&with.sim, TripMode::Car, Holding::Owner, 100.0, 300.0, 5);
+        trip(&with.sim, TripMode::Car, Holding::Owner, 100.0, 1_800.0, 5);
+        trip(&with.sim, TripMode::Car, Holding::Owner, 400.0, 600.0, 5);
+        trip(&control.sim, TripMode::Car, Holding::Owner, 100.0, 900.0, 4);
+        tape.close_day(&with.sim, &control.sim);
+        assert_eq!(
+            tape.days[0],
+            modeshare::CatchmentTape {
+                owner_car: 3,
+                carless_transit: 2,
+                carless_total: 3,
+                control_owner_car: 4,
+                n: 3 + 1 + 3,
+            }
+        );
+
+        // Day 2 counts that day only.
+        trip(&with.sim, TripMode::Car, Holding::Owner, 100.0, 900.0, 1);
+        tape.close_day(&with.sim, &control.sim);
+        assert_eq!(tape.days[1].owner_car, 1);
+        assert_eq!(tape.days[1].carless_total, 0);
+        assert_eq!(tape.days[1].control_owner_car, 0);
+        let pooled = tape.pooled();
+        assert_eq!(
+            (pooled.owner_car, pooled.control_owner_car, pooled.n),
+            (4, 4, 8)
+        );
+        assert_eq!(tape.n_per_day(), 4.0);
+
+        // Too few trips: the gate is report-only now and fails as "insufficient" once armed.
+        assert!(!modeshare::judge_catchment(pooled, true, false).failed());
+        assert!(modeshare::judge_catchment(pooled, true, true)
+            .text()
+            .contains("insufficient catchment trips"));
+    }
 
     #[test]
     fn p3c_commute_comparison_counts_missing_pending_and_expired_attempts() {

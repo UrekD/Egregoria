@@ -39,6 +39,8 @@ pub struct BenchmarkWork {
     pub property_curb_rescues: u64,
     /// Owners that dropped their car and walked because no parking spot could be reserved.
     pub park_fail_walks: u64,
+    /// Of those, the owners whose car was destroyed on the spot (no recovery in place).
+    pub car_killed_park_fail: u64,
 }
 
 thread_local! {
@@ -56,6 +58,11 @@ pub fn end_benchmark_work() -> BenchmarkWork {
     BENCHMARK_WORK
         .take()
         .expect("benchmark work recording was not started")
+}
+
+/// The running window's counters so far, or `None` when no window is recording.
+pub fn benchmark_work() -> Option<BenchmarkWork> {
+    BENCHMARK_WORK.get()
 }
 
 fn record_benchmark_work(record: impl FnOnce(&mut BenchmarkWork)) {
@@ -85,6 +92,10 @@ pub(crate) fn record_property_curb_rescue() {
 
 pub(crate) fn record_park_fail_walk() {
     record_benchmark_work(|work| work.park_fail_walks += 1);
+}
+
+pub(crate) fn record_car_killed_park_fail() {
+    record_benchmark_work(|work| work.car_killed_park_fail += 1);
 }
 
 pub(crate) fn record_service_offer() {

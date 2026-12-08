@@ -1,3 +1,4 @@
+use super::modeshare::{self, ShiftWatch, Window};
 use crate::builders::{
     grid_city, paint_zone_blocks, place_freight_station, place_grid_power_plant,
     place_service_sites, CommandSink, UTILITY_SITES,
@@ -652,8 +653,12 @@ fn run_city(ctx: &mut ScenarioCtx) -> Result<(), String> {
             "mean terminal road distance differs by over {BLOCK} m (mixed {mixed_freight:.1} m, pure {pure_freight:.1} m)"
         ));
     }
-    let mixed = observe_days(ctx)?;
-    let pure = observe_days(&mut control)?;
+    // MS-G: the mode-share report of the mixed city's operating window.
+    let window = Window::begin(&ctx.sim);
+    let mut watch = ShiftWatch::new();
+    let mixed = observe_days(ctx, Some(&mut watch))?;
+    modeshare::emit(&window.finish(&ctx.sim, "zones2_city", Some(&watch), false))?;
+    let pure = observe_days(&mut control, None)?;
     ctx.samples
         .extend(control.samples.into_iter().map(|mut sample| {
             sample.label = format!("pure_control_{}", sample.label);
@@ -1789,7 +1794,10 @@ struct DistrictCapacity {
     filled_jobs: f64,
 }
 
-fn observe_days(ctx: &mut ScenarioCtx) -> Result<Observation, String> {
+fn observe_days(
+    ctx: &mut ScenarioCtx,
+    mut watch: Option<&mut ShiftWatch>,
+) -> Result<Observation, String> {
     let mut result = Observation::default();
     let mut totals = BTreeMap::new();
     let first_day = elapsed(&ctx.sim) / TICKS_PER_DAY;
@@ -1817,9 +1825,16 @@ fn observe_days(ctx: &mut ScenarioCtx) -> Result<Observation, String> {
                 })
                 .collect();
             if progress.is_empty() {
-                ctx.run_ticks(TICKS_PER_HOUR);
+                ctx.run_ticks_observed(TICKS_PER_HOUR, |sim| {
+                    if let Some(watch) = watch.as_deref_mut() {
+                        watch.observe(sim);
+                    }
+                });
             } else {
                 ctx.run_ticks_observed(TICKS_PER_HOUR, |sim| {
+                    if let Some(watch) = watch.as_deref_mut() {
+                        watch.observe(sim);
+                    }
                     for (id, previous) in &mut progress {
                         let Some(company) = sim.get(*id) else {
                             continue;
@@ -2045,8 +2060,8 @@ fn zones2_pure_control_matches_capacity_and_freight_distance() {
     let terminal = grow_pure_control(&mut pure, district_capacity(&mixed.sim)).unwrap();
     let pure_freight = mean_retail_freight_distance(&pure.sim, terminal).unwrap();
     assert!(!summaries(&pure.sim).any(|site| site.zone.kind == MixedUse));
-    let mixed = observe_days(&mut mixed).unwrap();
-    let pure = observe_days(&mut pure).unwrap();
+    let mixed = observe_days(&mut mixed, None).unwrap();
+    let pure = observe_days(&mut pure, None).unwrap();
 
     check_control_capacity(mixed.capacity, pure.capacity).unwrap();
     assert!(

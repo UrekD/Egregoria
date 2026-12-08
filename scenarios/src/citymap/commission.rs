@@ -4311,6 +4311,9 @@ pub fn check_loaded_opening(
     }
     let mut freight = FreightMonitor::new(&sim, &manifest.freight);
     let mut passengers = PassengerEvidence::new(&sim);
+    // MS-G: the mode-share report of the soak window. It only reads.
+    let modeshare_window = crate::builtin::modeshare::Window::begin(&sim);
+    let mut shift_watch = crate::builtin::modeshare::ShiftWatch::new();
     let initial_car_trips = sim.read::<TripStats>().car.completed;
     let plant = manifest
         .sites
@@ -4334,6 +4337,7 @@ pub fn check_loaded_opening(
         for dt in 1..=TICKS_PER_BUDGET_DAY {
             resident_ticks += sim.world().humans.len() as u64;
             sim.tick(&mut schedule, []);
+            shift_watch.observe(&sim);
             coal_stockout_ticks += u64::from(sim.read::<Market>().capital(plant, coal) <= 0);
             let tick = day_start + dt;
             minimum_cash = minimum_cash.min(sim.read::<Government>().money);
@@ -4527,6 +4531,15 @@ pub fn check_loaded_opening(
     {
         failures.push(format!("opening population/employment or final population stability failed ({} residents, {} employed)", opening.residents, opening.employed_residents));
     }
+    crate::builtin::modeshare::emit_stderr(&modeshare_window.finish(
+        &sim,
+        &format!(
+            "citymap_{:.3}_{:.3}",
+            plan.config.latitude, plan.config.longitude
+        ),
+        Some(&shift_watch),
+        false,
+    ))?;
     traffic.car_arrivals = sim.read::<TripStats>().car.completed - initial_car_trips;
     if !traffic_clear(
         traffic.car_arrivals,

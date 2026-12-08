@@ -594,6 +594,7 @@ fn ms_trip_observer_bins_arrivals_by_distance_in_own_x_prior_units() {
         origin: Some(at(0.0)),
         dest: Some(at(to)),
         walk_speed: 0.8,
+        holding: mode_choice::Holding::Owner,
     };
     // A slow walker's unit is 140 m: 60 m is below half of it, 100 m is not.
     observer.observe_arrival(arrival(TripMode::Walk, 60.0));
