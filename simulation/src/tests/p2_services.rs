@@ -683,6 +683,9 @@ fn p2d_house() -> (TestCtx, BuildingID, RoadID) {
 impl P2dProgression {
     fn new() -> Self {
         let (mut test, house, road) = p2d_house();
+        // Legacy hiring: the progression tests count a fixed two residents, and one of them
+        // is rostered on four companies, which a tiered job book cannot hold.
+        test.g.deactivate_households();
         let (_, plant) = p2b_place_company(&mut test, "coal-power-plant", vec2(200.0, 70.0), road);
         let (_, pump) = p2b_place_company(&mut test, "water-pump", vec2(250.0, 70.0), road);
         let (_, outlet) = p2b_place_company(&mut test, "sewage-outlet", vec2(300.0, 70.0), road);

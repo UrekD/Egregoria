@@ -1123,10 +1123,11 @@ mod tests {
                     .find(|site| site.kind == BuildingKind::House && site.development().is_none())
                     .unwrap()
                     .id;
-                let worker = spawn_human(sim, home).unwrap();
                 let pump = provider(sim, road, "water-pump", 450.0);
                 let outlet = provider(sim, road, "sewage-outlet", 510.0);
                 for company in [pump, outlet] {
+                    // One resident per roster: a job book seats a worker once.
+                    let worker = spawn_human(sim, home).unwrap();
                     crate::tests::staff(sim, company, worker);
                 }
                 sim.write::<GameTime>().tick.0 = TICKS_PER_HOUR + UtilityFlow::UPDATE_OFFSET;

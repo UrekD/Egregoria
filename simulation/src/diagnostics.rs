@@ -403,8 +403,9 @@ mod tests {
             .keys()
             .find(|id| !old_roads.contains(id))
             .unwrap();
-        let worker = spawn_human(&mut test.g, house).unwrap();
         for (offset, met) in [(-41.0, true), (-39.0, false)] {
+            // One resident per roster: a job book seats a worker once.
+            let worker = spawn_human(&mut test.g, house).unwrap();
             let building = test
                 .g
                 .map_mut()
