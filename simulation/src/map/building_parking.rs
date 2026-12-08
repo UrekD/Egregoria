@@ -1518,6 +1518,7 @@ impl BuildingParking {
                 .is_none_or(|approach| actor.trans.pos.distance2(approach.pos) > 1.5_f32.powi(2))
             || !site.sweep_clear(&path.into, car)
             || path.into.occupied(grid, actor.collider)
+            || path.into.tram_threat(grid)
         {
             return false;
         }
@@ -1552,6 +1553,7 @@ impl BuildingParking {
             || route.origin() != site.layout.access(slot).1
             || !site.sweep_clear(&path.out, car)
             || path.out.occupied(grid, None)
+            || path.out.tram_threat(grid)
         {
             return false;
         }

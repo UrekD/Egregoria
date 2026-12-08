@@ -404,6 +404,10 @@ pub struct RoadUpgradePreview {
     pub attached_buildings: usize,
     pub attached_lots: usize,
     pub changed_lane_costs: usize,
+    /// Curb bays a tram conversion removes with the parking lanes of the road.
+    pub displaced_bays: usize,
+    /// What the displaced parking lanes pay back; already taken off `cost`.
+    pub refund: Money,
     /// Present for geometry-changing requests while live handoffs are gated.
     pub projected_topology: Option<RoadTopologyPreview>,
 }
@@ -431,6 +435,8 @@ pub struct EditReceipt {
     pub debit: Money,
     pub retained_lanes: Vec<LaneID>,
     pub changed_lane_costs: usize,
+    pub displaced_bays: usize,
+    pub refund: Money,
 }
 
 /// A material stamp is reproducible after loading the same road or replaying its creation.
@@ -615,6 +621,8 @@ impl PreparedRoadEdit {
             debit: preview.cost,
             retained_lanes: preview.retained_lanes,
             changed_lane_costs: preview.changed_lane_costs,
+            displaced_bays: preview.displaced_bays,
+            refund: preview.refund,
         })
     }
 }
@@ -665,7 +673,7 @@ pub(crate) fn prepare_upgrade(
         {
             return Err(site("prepare_upgrade:tram_edit_precondition", Rejection::InvalidRoadPattern));
         }
-        check_tram_conversion(sim, &map, road, budget)?;
+        check_tram_conversion(sim, &map, road, replacement.expect("a tram edit names its layout"), budget)?;
         if existing.has_tram() {
             super::validate_tram_options(&existing).map_err(|_| Rejection::InvalidRoadPattern)?;
         } else {
@@ -815,6 +823,8 @@ pub(crate) fn prepare_upgrade(
             )?;
         }
     }
+    let mut displaced_bays = 0;
+    let mut refund = Money::ZERO;
     let cost = if same_geometry && lane_edits.is_empty() {
         Money::ZERO
     } else {
@@ -832,7 +842,27 @@ pub(crate) fn prepare_upgrade(
                     },
                 ))
                 .ok_or(Rejection::CostOverflow)?;
-                Government::lane_edit_cost(length, added)
+                if tram_edit {
+                    // The track takes the curb bays: each parking lane pays back what laying
+                    // it costs, setup excluded, and the bays are reported.
+                    let parking: Vec<_> = edit
+                        .remove
+                        .iter()
+                        .copied()
+                        .filter(|&id| map.lanes()[id].kind == LaneKind::Parking)
+                        .collect();
+                    displaced_bays = parking.iter().map(|&id| map.apron_spots(id).count()).sum();
+                    if !parking.is_empty() {
+                        let lanes = Government::lane_edit_cost(length, parking.len())
+                            .zip(Government::lane_edit_cost(length, 0))
+                            .and_then(|(with, setup)| with.inner().checked_sub(setup.inner()))
+                            .ok_or(Rejection::CostOverflow)?;
+                        refund = Money::new_inner(lanes);
+                    }
+                }
+                Government::lane_edit_cost(length, added).and_then(|gross| {
+                    gross.inner().checked_sub(refund.inner()).map(Money::new_inner)
+                })
             }
             None => Government::connection_cost_at_length(length, pattern),
         }
@@ -864,6 +894,8 @@ pub(crate) fn prepare_upgrade(
             attached_buildings,
             attached_lots,
             changed_lane_costs: lane_edits.len(),
+            displaced_bays,
+            refund,
             projected_topology,
         },
         map_identity: map.identity(),
@@ -894,11 +926,11 @@ fn check_tram_conversion(
     sim: &Simulation,
     map: &Map,
     road: &Road,
+    pattern: &LanePattern,
     budget: &mut PrepareBudget,
 ) -> Result<(), Rejection> {
     let tram = sim.read::<crate::map_dynamic::transit::TramTransit>();
     let transit = sim.read::<crate::map_dynamic::Transit>();
-    let mut affected_roads = BTreeSet::from([road.id]);
     for joint in [road.src, road.dst] {
         let junction = &map.intersections()[joint];
         if junction.is_roundabout() || junction.has_rail_arm(map.roads()) {
@@ -907,7 +939,6 @@ fn check_tram_conversion(
         if junction.roads.iter().any(|&id| map.roads()[id].is_walking_path()) {
             return Err(site("check_tram_conversion:walking_path_arm", Rejection::StaleRoadEdit));
         }
-        affected_roads.extend(junction.roads.iter().copied());
     }
     for joint in tram.grants.occupied_junctions() {
         budget.spend_road_work(1)?;
@@ -915,22 +946,46 @@ fn check_tram_conversion(
             return Err(site("check_tram_conversion:occupied_junction", Rejection::TramOccupied));
         }
     }
+    // A fire apron reaches the carriageway across the strip the track takes: it cannot be kept.
     if map.active_service_road(road.id) {
-        return Err(site("check_tram_conversion:active_service_road", Rejection::BusyConflict));
+        return Err(site("check_tram_conversion:active_service_apron", Rejection::BusyConflict));
     }
-    if !road.connected_buildings.is_empty() {
-        return Err(site("check_tram_conversion:connected_buildings", Rejection::BusyConflict));
+    // Buildings keep their sidewalk (the layout makes it mandatory) and reach their door by the
+    // driving lanes, which the curb edit keeps. A layout without any driving lane cuts them off.
+    if !road.connected_buildings.is_empty() && !pattern.lanes().any(|(kind, _, _)| kind == LaneKind::Driving) {
+        return Err(site(
+            "check_tram_conversion:building_without_driving_lane",
+            Rejection::InvalidRoadPattern,
+        ));
     }
+    // A stop loses its service when its berth is on this road, or so close to an end junction
+    // that the wider junction takes it. Stops further along the arms keep their place.
     budget.spend_road_work(transit.stops.len())?;
-    if transit.stops.keys().any(|id| {
-        transit.stored_stop_lane(id)
+    for (id, stop) in transit.stops.iter() {
+        let on_road = transit
+            .stored_stop_lane(id)
             .and_then(|(lane, _)| map.get(lane))
-            .is_some_and(|lane| affected_roads.contains(&lane.parent))
-    }) {
-        return Err(site("check_tram_conversion:stop_on_end_junction_arm", Rejection::BusyConflict));
+            .is_some_and(|lane| lane.parent == road.id);
+        let in_junction = [road.src, road.dst].into_iter().any(|joint| {
+            let junction = &map.intersections()[joint];
+            let interface = junction
+                .roads
+                .iter()
+                .map(|&arm| map.roads()[arm].interface_from(joint))
+                .fold(junction.radius, f32::max);
+            junction.pos.xy().is_close(stop.berth.xy(), interface + TRAM_JUNCTION_REACH)
+        });
+        if on_road || in_junction {
+            return Err(site("check_tram_conversion:stop_loses_service", Rejection::BusyConflict));
+        }
     }
     Ok(())
 }
+
+/// Metres past a junction's current reach (the longest arm interface) within which a stop can lose its berth to the wider
+/// junction: the margin a berth keeps from the end of its lane (15 m, `ServiceMode::berth_limits`)
+/// and the most a tram layout can widen a carriageway by, a track on each side.
+const TRAM_JUNCTION_REACH: f32 = 15.0 + 2.0 * 3.6;
 
 fn prepare_curb_edit(
     sim: &Simulation,
@@ -1090,6 +1145,7 @@ fn prepare_curb_edit(
         &lanes,
         width,
         &projection.reclipped_roads,
+        tram_edit,
         budget,
     )?;
     // Roads that meet this one at a junction overlap it there, in the junction; anywhere else,
@@ -1218,6 +1274,7 @@ fn verify_curb_handoff(
     placements: &[(LaneDirection, CurbLane)],
     width: f32,
     reclipped: &[RoadID],
+    tram_edit: bool,
     budget: &mut PrepareBudget,
 ) -> Result<(), Rejection> {
     let neighbours: Vec<LaneID> = reclipped
@@ -1244,6 +1301,11 @@ fn verify_curb_handoff(
         }
     }
     verify_direction_handoff(sim, road, removed, &moved, &[], budget)?;
+    // A walker on a lane the track moves is put back on the nearest sidewalk and routed again
+    // when the edit commits (`RoadEditTraffic::reconcile`), as it is after any rebuilt junction.
+    if tram_edit {
+        return Ok(());
+    }
     let world = sim.world();
     budget.spend_road_work(world.humans.len())?;
     let walking = |kind| match kind {
