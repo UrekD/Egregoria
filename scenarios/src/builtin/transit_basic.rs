@@ -726,6 +726,17 @@ mod tests {
             900.0,
             1,
         );
+        // A truck driver (no personal car) crossing the line's catchment is freight, not a
+        // passenger.
+        with.sim.write::<TripObserver>().observe_arrival(Arrival {
+            human: HumanID::default(),
+            mode: TripMode::Car,
+            purpose: TripPurpose::FreightOutbound,
+            origin: Some(vec2(100.0, 0.0)),
+            dest: Some(vec2(900.0, 0.0)),
+            walk_speed: 1.2,
+            holding: Holding::Carless,
+        });
         // Outside the catchment: both ends at one stop, a stop too far (800 m), too short.
         trip(&with.sim, TripMode::Car, Holding::Owner, 100.0, 300.0, 5);
         trip(&with.sim, TripMode::Car, Holding::Owner, 100.0, 1_800.0, 5);

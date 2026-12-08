@@ -1128,7 +1128,14 @@ impl TripObserver {
                 })
                 .or_default() += 1;
         }
-        if let (Some(catchment), Some((from, to, _))) = (&self.catchment, distance) {
+        // Freight is not the line's passengers: the trucks of drivers are left out, as in
+        // MS-E's car-trip count.
+        let passenger = !matches!(
+            arrival.purpose,
+            TripPurpose::FreightOutbound | TripPurpose::FreightReturn
+        );
+        if let (true, Some(catchment), Some((from, to, _))) = (passenger, &self.catchment, distance)
+        {
             if catchment.covers(from, to) {
                 *self
                     .catchment_trips
