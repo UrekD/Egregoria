@@ -1446,7 +1446,15 @@ mod tests {
 
         let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets");
         let split = |names: &str| -> Vec<String> { names.split(',').map(str::to_owned).collect() };
-        let kind_of = |name: &str| name.rsplit_once('_').unwrap().0.to_owned();
+        // The kind of a full empty name: `prop_bench_01` is `bench`, as the player reads it.
+        let kind_of = |name: &str| {
+            let kind = name.strip_prefix("prop_").unwrap_or(name);
+            match kind.rsplit_once('_') {
+                Some((kind, index)) if index.bytes().all(|byte| byte.is_ascii_digit()) => kind,
+                _ => kind,
+            }
+            .to_owned()
+        };
         let mut report = Vec::new();
         for line in include_str!("redone_model_props.tsv")
             .lines()
@@ -1463,11 +1471,8 @@ mod tests {
                 .file;
             assert!(file.ends_with(".noprops.glb"), "{model} is drawn baked");
             let (document, _) = load_mesh_geometry(&assets, std::path::Path::new(file)).unwrap();
-            let mut current: Vec<_> = attachments(&document)
-                .props
-                .into_iter()
-                .map(|empty| empty.name)
-                .collect();
+            let empties = attachments(&document).props;
+            let mut current: Vec<_> = empties.iter().map(|empty| empty.name.clone()).collect();
             current.sort();
             assert_eq!(
                 current,
@@ -1477,11 +1482,19 @@ mod tests {
             let old = split(old);
             let vanished: Vec<_> = old.iter().filter(|name| !current.contains(name)).collect();
             let added: Vec<_> = current.iter().filter(|name| !old.contains(name)).collect();
-            // A name that stays is the same kind of prop.
+            // A name that stays is the same kind of prop: the kind parsed from the old name is
+            // the kind the model's empty of that name carries.
             for name in old.iter().filter(|name| current.contains(name)) {
+                let kind = empties
+                    .iter()
+                    .find(|empty| empty.name == *name)
+                    .unwrap_or_else(|| panic!("{model}: {name} is gone"))
+                    .kind
+                    .clone();
                 assert_eq!(
                     kind_of(name),
-                    kind_of(current.iter().find(|n| *n == name).unwrap())
+                    kind,
+                    "{model}: {name} kept its name but changed its kind"
                 );
             }
             // A removal stored under a vanished name matches no placed prop.
