@@ -132,37 +132,7 @@ mod tests {
     /// Manifests larger than this are not read (the real one is a few tens of KiB).
     const MAX_MANIFEST_BYTES: u64 = 4 << 20;
 
-    /// The text of the manifest object of asset `name`: from its `{` to the matching `}`, so a
-    /// lookup can never read a key that belongs to the next asset.
-    fn asset<'a>(text: &'a str, name: &str) -> Option<&'a str> {
-        let open = text.find(&format!("\"{name}\": {{"))? + format!("\"{name}\": ").len();
-        let mut depth = 0usize;
-        let mut in_string = false;
-        let mut escaped = false;
-        for (i, ch) in text[open..].char_indices() {
-            if in_string {
-                match (escaped, ch) {
-                    (true, _) => escaped = false,
-                    (false, '\\') => escaped = true,
-                    (false, '"') => in_string = false,
-                    _ => {}
-                }
-                continue;
-            }
-            match ch {
-                '"' => in_string = true,
-                '{' => depth += 1,
-                '}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(&text[open..open + i + 1]);
-                    }
-                }
-                _ => {}
-            }
-        }
-        None
-    }
+    placeholder
 
     /// The raw text after `"key":` inside one asset object.
     fn field<'a>(text: &'a str, name: &str, key: &str) -> Option<&'a str> {
@@ -195,6 +165,23 @@ mod tests {
             .unwrap()
             .trim_start()
             .starts_with("\"-y\""));
+        // Arbitrary whitespace around the colon and brace is tolerated: a minified manifest and a
+        // re-indented one give the same fields as the pretty one above.
+        let minified = r#"{"assets": {"a": {"category": "props", "front": "-y"}, "b": {"size_m": [1.0, 2.0, 3.0]}}}"#;
+        assert!(field(minified, "a", "front")
+            .unwrap()
+            .trim_start()
+            .starts_with("\"-y\""));
+        assert!(field(minified, "b", "size_m")
+            .unwrap()
+            .trim_start()
+            .starts_with('['));
+        let reindented = "{\n  \"assets\"\n    : {\n    \"a\"\n      :\n      {\n      \"front\"\n        :\n        \"-y\"\n      }\n    }\n}";
+        assert!(field(reindented, "a", "front")
+            .unwrap()
+            .trim_start()
+            .starts_with("\"-y\""));
+        assert!(field(reindented, "b", "front").is_none());
     }
 
     #[test]
