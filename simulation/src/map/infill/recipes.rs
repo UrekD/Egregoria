@@ -428,10 +428,21 @@ pub fn develop_parking(void: &Void) -> Develop {
 // ---------------------------------------------------------------------------------------------
 // Reserved space.
 
+/// A reserved disc: its centre and radius, plus the capsule that stamped it when it came from
+/// `stamp_capsule` (`None` for a plain `put` disc or an existing tree). The own-line exemption in
+/// `capsule_is_free` applies only to discs of a capsule collinear with the piece's own run, so
+/// the stamping capsule has to travel with the disc.
+#[derive(Clone, Copy)]
+struct ReservedDisc {
+    p: Vec2,
+    r: f32,
+    capsule: Option<(Vec2, Vec2)>,
+}
+
 /// Reserved space shared by the layers: a bucketed set of discs (capsules are stamped as rows of
 /// discs). Later layers refuse positions whose clearance disc overlaps anything reserved.
 struct Reserved {
-    buckets: BTreeMap<(i32, i32), Vec<(Vec2, f32)>>,
+    buckets: BTreeMap<(i32, i32), Vec<ReservedDisc>>,
 }
 
 const BUCKET_M: f32 = 4.0;
@@ -453,19 +464,31 @@ impl Reserved {
     }
 
     fn stamp_disc(&mut self, p: Vec2, r: f32) {
-        let (x0, y0, x1, y1) = Self::range(p, r);
-        for by in y0..=y1 {
-            for bx in x0..=x1 {
-                self.buckets.entry((bx, by)).or_default().push((p, r));
-            }
-        }
+        self.push_disc(ReservedDisc {
+            p,
+            r,
+            capsule: None,
+        });
     }
 
     fn stamp_capsule(&mut self, a: Vec2, b: Vec2, r: f32) {
         let len = a.distance(b);
         let n = (len / 0.5).ceil().max(1.0) as usize;
         for k in 0..=n {
-            self.stamp_disc(a.lerp(b, k as f32 / n as f32), r);
+            self.push_disc(ReservedDisc {
+                p: a.lerp(b, k as f32 / n as f32),
+                r,
+                capsule: Some((a, b)),
+            });
+        }
+    }
+
+    fn push_disc(&mut self, d: ReservedDisc) {
+        let (x0, y0, x1, y1) = Self::range(d.p, d.r);
+        for by in y0..=y1 {
+            for bx in x0..=x1 {
+                self.buckets.entry((bx, by)).or_default().push(d);
+            }
         }
     }
 
@@ -474,7 +497,7 @@ impl Reserved {
         for by in y0..=y1 {
             for bx in x0..=x1 {
                 if let Some(v) = self.buckets.get(&(bx, by)) {
-                    if v.iter().any(|&(q, rq)| p.distance(q) < r + rq - 1e-4) {
+                    if v.iter().any(|d| p.distance(d.p) < r + d.r - 1e-4) {
                         return false;
                     }
                 }
@@ -483,31 +506,60 @@ impl Reserved {
         true
     }
 
+    /// Is the reserved capsule `ca -> cb` part of the piece's own run: collinear with `a -> b`
+    /// (parallel directions, no lateral offset) and not crossing the piece's interior — it may
+    /// only touch the piece at a shared endpoint, which is where contiguous run pieces join.
+    /// Anything else (a prop disc, a tree, a perpendicular or near-parallel capsule) is no
+    /// exemption at all.
+    fn capsule_on_piece_run(ca: Vec2, cb: Vec2, a: Vec2, b: Vec2) -> bool {
+        const TOL: f32 = 1e-3;
+        let ab = b - a;
+        let l2 = ab.mag2();
+        if l2 <= 1e-9 {
+            return false;
+        }
+        let len = l2.sqrt();
+        let u = ab / len;
+        let cd = cb - ca;
+        let cl = cd.mag();
+        if cl > 1e-9 && (u.x * cd.y - u.y * cd.x).abs() / cl > TOL {
+            return false;
+        }
+        // Both capsule endpoints on the piece's line: the lateral offset from the infinite line.
+        let lateral = |p: Vec2| {
+            let d = p - a;
+            (d - u * d.dot(u)).mag()
+        };
+        if lateral(ca) > TOL || lateral(cb) > TOL {
+            return false;
+        }
+        // The capsule must not cross the piece's interior: project both onto the piece's axis
+        // and require the two intervals to meet at most at an endpoint (a shared-endpoint joint).
+        let t = |p: Vec2| (p - a).dot(u);
+        let (t0, t1) = (t(ca), t(cb));
+        let (lo, hi) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
+        hi <= TOL || lo >= len - TOL
+    }
+
     /// Is the capsule `a -> b` of radius `r` clear of every reserved disc (exact
-    /// `point_segment_distance`)? Discs whose centre lies on the piece's own line are exempt: they
-    /// are the joints of contiguous run pieces on that line, not overlaps.
+    /// `point_segment_distance`)? Only discs stamped by a capsule on the piece's own run are
+    /// exempt (the joints of contiguous run pieces); every other overlapping disc refuses.
     fn capsule_is_free(&self, a: Vec2, b: Vec2, r: f32) -> bool {
         let mid = a.lerp(b, 0.5);
         // Circumscribed disc of the capsule plus headroom for any reserved disc radius.
         let reach = r + a.distance(b) * 0.5 + 2.0;
         let (x0, y0, x1, y1) = Self::range(mid, reach);
-        let ab = b - a;
-        let l2 = ab.mag2();
         for by in y0..=y1 {
             for bx in x0..=x1 {
                 if let Some(v) = self.buckets.get(&(bx, by)) {
-                    for &(q, rq) in v {
-                        if point_segment_distance(q, a, b) >= r + rq - 1e-4 {
+                    for d in v {
+                        if point_segment_distance(d.p, a, b) >= r + d.r - 1e-4 {
                             continue;
                         }
-                        // Unclamped projection: the distance to the infinite line through a, b.
-                        let lateral = if l2 <= 1e-9 {
-                            q.distance(a)
-                        } else {
-                            (a + ab * ((q - a).dot(ab) / l2) - q).mag()
-                        };
-                        if lateral < 1e-2 {
-                            continue;
+                        if let Some((ca, cb)) = d.capsule {
+                            if Self::capsule_on_piece_run(ca, cb, a, b) {
+                                continue;
+                            }
                         }
                         return false;
                     }
@@ -1815,6 +1867,67 @@ mod tests {
             vec2(126.0, 205.0),
         );
         assert_eq!(c.props.len(), 1);
+    }
+
+    #[test]
+    fn put_piece_refuses_a_prop_disc_centred_on_its_own_line() {
+        let r = park_raster(vec2(100.0, 200.0), vec2(148.0, 224.0));
+        let v = park_void(&r, &[]);
+        let h = flat;
+        let mut c = Composer {
+            void: &v,
+            ctx: &ctx(&h),
+            density: InfillDensity::Normal,
+            fill: FillType::PocketPark,
+            ground_id: 0,
+            reserved: Reserved::new(),
+            ground: Vec::new(),
+            props: Vec::new(),
+            pits: Vec::new(),
+        };
+        // A bench dropped on the line of a future hedge run: `put` stamps a plain disc with no
+        // stamping capsule.
+        c.put(PropKind::Bench, vec2(115.0, 205.0), vec2(0.0, -1.0), 1.0);
+        // A piece whose span contains the bench centre must be refused: the own-line exemption
+        // belongs to discs of a collinear capsule (the joints of a contiguous run), not to any
+        // disc whose centre happens to lie on the infinite line.
+        c.put_piece(
+            PropKind::HedgeSegment,
+            vec2(110.0, 205.0),
+            vec2(120.0, 205.0),
+        );
+        assert!(
+            c.props
+                .iter()
+                .all(|p| p.kind != PropKind::HedgeSegment),
+            "piece over a prop disc must be refused: {:?}",
+            c.props
+        );
+        // The same for a capsule on a parallel line 5 mm away: its discs overlap the piece's
+        // capsule for real, so they are not exempt either.
+        let mut c2 = Composer {
+            void: &v,
+            ctx: &ctx(&h),
+            density: InfillDensity::Normal,
+            fill: FillType::PocketPark,
+            ground_id: 0,
+            reserved: Reserved::new(),
+            ground: Vec::new(),
+            props: Vec::new(),
+            pits: Vec::new(),
+        };
+        c2.reserved
+            .stamp_capsule(vec2(110.0, 205.005), vec2(120.0, 205.005), 0.35);
+        c2.put_piece(
+            PropKind::HedgeSegment,
+            vec2(112.0, 205.0),
+            vec2(118.0, 205.0),
+        );
+        assert!(
+            c2.props.is_empty(),
+            "piece over a near-parallel capsule must be refused: {:?}",
+            c2.props
+        );
     }
 
     #[test]
