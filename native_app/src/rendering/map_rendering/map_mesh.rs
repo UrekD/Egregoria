@@ -34,6 +34,7 @@ use simulation::map::{
     ROAD_Z_OFFSET, ZONE_CELL_SIZE,
 };
 use simulation::souls::growth::{check_growable_lot, GrowableLotError};
+use slotmapd::Key;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::hash_map::Entry;
@@ -1953,6 +1954,48 @@ impl MapMeshHandler {
     }
 }
 
+/// How far past a lot's half diagonal the site's road probes reach: a road centre line that
+/// touches a lot edge runs about half a road width beyond it.
+const SITE_ROAD_REACH_M: f32 = 12.0;
+
+/// The roads near a building for the corner, terrace and style picks: the ones whose footprint
+/// reaches the lot, with their centre lines for [`building_models::site_info`].
+fn site_probes<'a>(
+    map: &'a RenderMap,
+    building: &'a Building,
+) -> Vec<building_models::RoadProbe<'a>> {
+    let obb = &building.obb;
+    let [width, depth] = obb.axis().map(Vec2::mag);
+    let radius = (width * width + depth * depth).sqrt() * 0.5 + SITE_ROAD_REACH_M;
+    map.spatial_map()
+        .query_around(obb.center(), radius, ProjectFilter::ROAD)
+        .filter_map(|object| match object {
+            ProjectKind::Road(id) => Some(id),
+            _ => None,
+        })
+        .filter_map(|id| {
+            let road = map.roads().get(id)?;
+            Some(building_models::RoadProbe {
+                id: id.data().as_ffi(),
+                width: road.width,
+                points: road.points().as_slice(),
+            })
+        })
+        .collect()
+}
+
+/// The site pick of a building: what its nearby roads say about it, and the instances the
+/// model picker draws for it — the corner model, the terrace units or the single model.
+fn site_placements<'a>(
+    map: &RenderMap,
+    models: &BuildingModels,
+    building: &'a Building,
+) -> Vec<building_models::Placement> {
+    let probes = site_probes(map, building);
+    let site = building_models::site_info(&building.obb, &probes);
+    building_models::placements_on_site(models, building, &site)
+}
+
 impl MapBuilders {
     fn arrows(arrow_builder: &mut SpriteBatchBuilder<false>, road: &Road, lanes: &Lanes) {
         let has_forward = road
@@ -2063,16 +2106,16 @@ impl MapBuilders {
             if building.kind == BuildingKind::SiteRemnant {
                 continue;
             }
-            let Some(placed) = building_models::placement(models, building) else {
-                continue;
-            };
-            if self.model_builders.contains_key(&placed.model) {
-                continue;
-            }
-            if let Some((builder, points)) = load_model(gfx, placed.model, &self.prop_builders) {
-                self.model_builders.insert(placed.model, builder);
-                if let Some(points) = points {
-                    self.model_props.insert(placed.model, points);
+            for placed in site_placements(map, models, building) {
+                if self.model_builders.contains_key(&placed.model) {
+                    continue;
+                }
+                if let Some((builder, points)) = load_model(gfx, placed.model, &self.prop_builders)
+                {
+                    self.model_builders.insert(placed.model, builder);
+                    if let Some(points) = points {
+                        self.model_props.insert(placed.model, points);
+                    }
                 }
             }
         }
@@ -2127,45 +2170,48 @@ impl MapBuilders {
                     append_building_face(&face, LinearColor::gray(0.24), vertices, indices);
                 });
             }
-            if let Some(placed) = building_models::placement(models, building) {
-                if placed.keeps_ground {
+            let placements = site_placements(map, models, building);
+            if !placements.is_empty() {
+                if placements[0].keeps_ground {
                     if let Some(shell) = crate::gui::selectable::PreparedShell::new(building) {
                         growable_mesh::append_ground(&mut self.houses_mesh, &shell);
                     }
                 }
-                self.model_instances
-                    .entry(placed.model)
-                    .or_default()
-                    .push(MeshInstance {
-                        pos: placed.pos,
-                        dir: placed.dir,
-                        tint: placed.tint,
-                    });
-                if let Some(points) = self.model_props.get(&placed.model) {
-                    let model: Arc<str> = models.model(placed.model).name().into();
-                    let (props, counts) = building_props::place(
-                        points,
-                        &model,
-                        building.id,
-                        placed.pos,
-                        placed.dir,
-                        placed.tint,
-                    );
-                    self.prop_counts += counts;
-                    for prop in props {
-                        let Some(Some(builders)) = self.prop_builders.get_mut(prop.kind) else {
-                            continue;
-                        };
-                        self.prop_picks.push(PropPick {
-                            building: prop.building,
-                            model: prop.model,
-                            name: prop.name,
-                            kind: prop.kind,
-                            optional: prop.optional,
-                            aabb: building_props::world_aabb(&prop.instance, &builders.local),
-                            local: builders.local,
-                            instance: prop.instance,
+                for placed in placements {
+                    self.model_instances
+                        .entry(placed.model)
+                        .or_default()
+                        .push(MeshInstance {
+                            pos: placed.pos,
+                            dir: placed.dir,
+                            tint: placed.tint,
                         });
+                    if let Some(points) = self.model_props.get(&placed.model) {
+                        let model: Arc<str> = models.model(placed.model).name().into();
+                        let (props, counts) = building_props::place(
+                            points,
+                            &model,
+                            building.id,
+                            placed.pos,
+                            placed.dir,
+                            placed.tint,
+                        );
+                        self.prop_counts += counts;
+                        for prop in props {
+                            let Some(Some(builders)) = self.prop_builders.get_mut(prop.kind) else {
+                                continue;
+                            };
+                            self.prop_picks.push(PropPick {
+                                building: prop.building,
+                                model: prop.model,
+                                name: prop.name,
+                                kind: prop.kind,
+                                optional: prop.optional,
+                                aabb: building_props::world_aabb(&prop.instance, &builders.local),
+                                local: builders.local,
+                                instance: prop.instance,
+                            });
+                        }
                     }
                 }
                 continue;
