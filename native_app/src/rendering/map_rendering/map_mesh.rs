@@ -41,6 +41,8 @@ use std::collections::hash_map::Entry;
 use std::collections::BTreeMap;
 use std::ops::{Mul, Neg, Range};
 use std::path::Path;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -1863,9 +1865,13 @@ impl MapMeshHandler {
         if kinds.contains(UpdateType::Building) {
             profiling::scope!("build building chunk");
 
+            // The site placements of the chunk's buildings, computed once per building and
+            // shared between the model loading and the draw below.
+            let models = BuildingModels::get();
+            let sites = chunk_sites(map, models, chunk);
             let b = &mut self.builders;
-            b.load_chunk_models(map, chunk, gfx);
-            b.buildings_mesh(map, chunk);
+            b.load_chunk_models(&sites, gfx);
+            b.buildings_mesh(map, &sites);
 
             cached.build.clear();
             cached.build.reserve(4);
@@ -1958,42 +1964,117 @@ impl MapMeshHandler {
 /// touches a lot edge runs about half a road width beyond it.
 const SITE_ROAD_REACH_M: f32 = 12.0;
 
+/// Counts [`site_placements`] calls, so a test can pin that a chunk rebuild computes them once
+/// per building instead of once per pass.
+#[cfg(test)]
+static SITE_PLACEMENT_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+/// A road probe clipped to the query circle: one segment of the road's centre line inside it,
+/// with the road's key and width.
+struct ClippedRoad {
+    id: u64,
+    width: f32,
+    points: Vec<Vec3>,
+}
+
+/// The part of one road segment inside a circle, its two ends with the height interpolated;
+/// None when the segment never reaches it. `site_info` only reads segments near the lot, so
+/// the rest of a long road's polyline never has to enter the probe.
+fn clip_segment_to_circle(a: Vec3, b: Vec3, center: Vec2, radius: f32) -> Option<[Vec3; 2]> {
+    let d = b - a;
+    let dd = d.x * d.x + d.y * d.y;
+    if dd <= f32::EPSILON {
+        return None; // zero length: it runs along nothing
+    }
+    let f = Vec2::new(a.x, a.y) - center;
+    let fd = f.x * d.x + f.y * d.y;
+    let disc = fd * fd - dd * (f.mag2() - radius * radius);
+    if disc < 0.0 {
+        return None;
+    }
+    let root = disc.sqrt();
+    let t0 = ((-fd - root) / dd).clamp(0.0, 1.0);
+    let t1 = ((-fd + root) / dd).clamp(0.0, 1.0);
+    if t0 > t1 {
+        return None;
+    }
+    Some([a + d * t0, a + d * t1])
+}
+
 /// The roads near a building for the corner, terrace and style picks: the ones whose footprint
-/// reaches the lot, with their centre lines for [`building_models::site_info`].
-fn site_probes<'a>(
-    map: &'a RenderMap,
-    building: &'a Building,
-) -> Vec<building_models::RoadProbe<'a>> {
+/// reaches the lot, each clipped to the query circle so a long road's far-away stretches never
+/// enter [`building_models::site_info`].
+fn site_probes(map: &RenderMap, building: &Building) -> Vec<ClippedRoad> {
     let obb = &building.obb;
     let [width, depth] = obb.axis().map(Vec2::mag);
     let radius = (width * width + depth * depth).sqrt() * 0.5 + SITE_ROAD_REACH_M;
-    map.spatial_map()
-        .query_around(obb.center(), radius, ProjectFilter::ROAD)
-        .filter_map(|object| match object {
-            ProjectKind::Road(id) => Some(id),
-            _ => None,
-        })
-        .filter_map(|id| {
-            let road = map.roads().get(id)?;
-            Some(building_models::RoadProbe {
-                id: id.data().as_ffi(),
-                width: road.width,
-                points: road.points().as_slice(),
-            })
-        })
-        .collect()
+    let center = obb.center();
+    let mut probes = Vec::new();
+    for object in map
+        .spatial_map()
+        .query_around(center, radius, ProjectFilter::ROAD)
+    {
+        let ProjectKind::Road(id) = object else {
+            continue;
+        };
+        let Some(road) = map.roads().get(id) else {
+            continue;
+        };
+        for pair in road.points().as_slice().windows(2) {
+            let &[from, to] = pair else {
+                continue;
+            };
+            if let Some(points) = clip_segment_to_circle(from, to, center, radius) {
+                probes.push(ClippedRoad {
+                    id: id.data().as_ffi(),
+                    width: road.width,
+                    points: points.to_vec(),
+                });
+            }
+        }
+    }
+    probes
 }
 
 /// The site pick of a building: what its nearby roads say about it, and the instances the
 /// model picker draws for it — the corner model, the terrace units or the single model.
-fn site_placements<'a>(
+fn site_placements(
     map: &RenderMap,
     models: &BuildingModels,
-    building: &'a Building,
+    building: &Building,
 ) -> Vec<building_models::Placement> {
+    #[cfg(test)]
+    SITE_PLACEMENT_CALLS.fetch_add(1, Ordering::Relaxed);
     let probes = site_probes(map, building);
+    let probes: Vec<building_models::RoadProbe> = probes
+        .iter()
+        .map(|probe| building_models::RoadProbe {
+            id: probe.id,
+            width: probe.width,
+            points: &probe.points,
+        })
+        .collect();
     let site = building_models::site_info(&building.obb, &probes);
     building_models::placements_on_site(models, building, &site)
+}
+
+/// The site placements of a chunk's buildings, computed once per building per chunk rebuild
+/// and shared between the model loading and the draw: both used to run their own spatial query
+/// and [`site_placements`] per building.
+fn chunk_sites<'a>(
+    map: &'a RenderMap,
+    models: &BuildingModels,
+    chunk: SubscriberChunkID,
+) -> Vec<(&'a Building, Vec<building_models::Placement>)> {
+    chunk_buildings(map, chunk)
+        .map(|building| {
+            if building.kind == BuildingKind::SiteRemnant {
+                (building, Vec::new())
+            } else {
+                (building, site_placements(map, models, building))
+            }
+        })
+        .collect()
 }
 
 impl MapBuilders {
@@ -2095,18 +2176,13 @@ impl MapBuilders {
     /// and keeps the simulation's massing.
     fn load_chunk_models(
         &mut self,
-        map: &RenderMap,
-        chunk: SubscriberChunkID,
+        sites: &[(&Building, Vec<building_models::Placement>)],
         gfx: &mut GfxContext,
     ) {
-        let models = BuildingModels::get();
         let started = Instant::now();
         let before = self.model_builders.len();
-        for building in chunk_buildings(map, chunk) {
-            if building.kind == BuildingKind::SiteRemnant {
-                continue;
-            }
-            for placed in site_placements(map, models, building) {
+        for (_, placements) in sites {
+            for placed in placements {
                 if self.model_builders.contains_key(&placed.model) {
                     continue;
                 }
@@ -2128,7 +2204,11 @@ impl MapBuilders {
         }
     }
 
-    fn buildings_mesh(&mut self, map: &RenderMap, chunk: SubscriberChunkID) {
+    fn buildings_mesh(
+        &mut self,
+        map: &RenderMap,
+        sites: &[(&Building, Vec<building_models::Placement>)],
+    ) {
         self.power_markers.clear();
         for v in self.buildsprites.values_mut() {
             v.clear();
@@ -2149,7 +2229,7 @@ impl MapBuilders {
         self.prop_counts = PropCounts::default();
 
         let models = BuildingModels::get();
-        for building in chunk_buildings(map, chunk) {
+        for (building, placements) in sites {
             if building.kind == BuildingKind::SiteRemnant {
                 if map.is_ruined(building.id) {
                     self.building_prism(building, Color::from_hex(0x64594d).into(), 0.65);
@@ -2170,7 +2250,7 @@ impl MapBuilders {
                     append_building_face(&face, LinearColor::gray(0.24), vertices, indices);
                 });
             }
-            let placements = site_placements(map, models, building);
+            let placements = placements.as_slice();
             if !placements.is_empty() {
                 if placements[0].keeps_ground {
                     if let Some(shell) = crate::gui::selectable::PreparedShell::new(building) {
@@ -2956,4 +3036,70 @@ pub(crate) fn intersection_mesh(
             add_idx(a as u32);
         });
     });
+}
+
+#[cfg(test)]
+mod site_tests {
+    use super::*;
+
+    /// The road probes clip to the query circle: only the part of a segment inside it stays,
+    /// its height interpolated; a segment that misses it clips to nothing.
+    #[test]
+    fn road_probes_clip_to_the_query_circle() {
+        let center = vec2(0.0, 0.0);
+        // A long road across the circle: only the middle 20 m of it stays.
+        let part =
+            clip_segment_to_circle(vec3(-100.0, 0.0, 0.0), vec3(100.0, 0.0, 20.0), center, 10.0)
+                .unwrap();
+        assert!((part[0].x + 10.0).abs() < 1e-3, "{part:?}");
+        assert!((part[1].x - 10.0).abs() < 1e-3, "{part:?}");
+        assert!(
+            (part[0].z - 9.0).abs() < 1e-3 && (part[1].z - 11.0).abs() < 1e-3,
+            "{part:?}"
+        );
+        // A segment that never reaches the circle clips to nothing.
+        let miss = [vec3(-100.0, 50.0, 0.0), vec3(100.0, 50.0, 0.0)];
+        assert!(clip_segment_to_circle(miss[0], miss[1], center, 10.0).is_none());
+        // A segment fully inside stays whole.
+        let inside = [vec3(-5.0, 0.0, 2.0), vec3(5.0, 0.0, 4.0)];
+        assert_eq!(
+            clip_segment_to_circle(inside[0], inside[1], center, 10.0).unwrap(),
+            inside
+        );
+        // A zero-length segment runs along nothing.
+        assert!(clip_segment_to_circle(inside[0], inside[0], center, 10.0).is_none());
+    }
+
+    /// A chunk rebuild computes each building's site placements once, shared between the model
+    /// loading and the draw — the two passes used to run the query and `site_info` each.
+    #[test]
+    fn a_chunk_rebuild_computes_each_buildings_site_placements_once() {
+        use scenarios::builders::{fill_houses, grid_city};
+        use scenarios::ScenarioCtx;
+        use simulation::SimulationOptions;
+
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let mut fixture = ScenarioCtx::new(SimulationOptions {
+            terrain_size: 4,
+            save_replay: false,
+            ..SimulationOptions::LEGACY
+        });
+        grid_city(&mut fixture, vec2(700.0, 700.0), 3, 3, 160.0);
+        let homes = fill_houses(&mut fixture, 8);
+        assert!(!homes.is_empty());
+        let render = fixture.sim.map().render_snapshot();
+        let house = fixture.sim.map().get(homes[0]).unwrap().clone();
+        let chunk = SubscriberChunkID::new(house.canonical_position());
+        let before = SITE_PLACEMENT_CALLS.load(Ordering::Relaxed);
+        let sites = chunk_sites(&render, BuildingModels::get(), chunk);
+        let calls = SITE_PLACEMENT_CALLS.load(Ordering::Relaxed) - before;
+        let buildings = sites
+            .iter()
+            .filter(|(building, _)| building.kind != BuildingKind::SiteRemnant)
+            .count();
+        assert!(!sites.is_empty());
+        // Exactly one computation per building: staging and drawing share it.
+        assert_eq!(calls, buildings);
+    }
 }
