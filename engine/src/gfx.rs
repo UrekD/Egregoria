@@ -180,6 +180,11 @@ pub struct Encoders {
 
 pub const N_CASCADES: usize = 4;
 
+/// The index of the projection that is `proj` itself, by address.
+fn cascade_of<'a>(mut projs: impl Iterator<Item = &'a Matrix4>, proj: &Matrix4) -> Option<usize> {
+    projs.position(|candidate| std::ptr::eq(candidate, proj))
+}
+
 #[derive(Copy, Clone)]
 #[repr(C)]
 pub struct RenderParams {
@@ -977,6 +982,14 @@ impl GfxContext {
         Some(pbr_enc.finish())
     }
 
+    /// The shadow cascade a pass drawing with this projection renders. `proj` must be the
+    /// reference `shadow_map_pass` hands to `Drawable::draw_depth`: it is matched by address, not
+    /// by value, because cascades can share a value. Anything else is `None`, which meshes
+    /// treat as "draw in every cascade".
+    pub(crate) fn cascade_index(&self, proj: &Matrix4) -> Option<usize> {
+        cascade_of(self.sun_params.iter().map(|u| &u.value().proj), proj)
+    }
+
     fn shadow_map_pass<'a>(
         &'a self,
         objsref: &'a [Box<dyn Drawable>],
@@ -1023,8 +1036,11 @@ impl GfxContext {
 
         sun_shadow_pass.set_bind_group(0, &u.bg, &[]);
 
+        let proj = &u.value().proj;
+        // `cascade_index` matches `proj` by address: a copy would draw vehicles in every cascade.
+        debug_assert!(self.cascade_index(proj).is_some());
         for obj in objsref.iter() {
-            obj.draw_depth(self, &mut sun_shadow_pass, Some(&u.value().proj));
+            obj.draw_depth(self, &mut sun_shadow_pass, Some(proj));
         }
     }
 
@@ -1388,3 +1404,19 @@ const SCREEN_UV_VERTICES: &[UvVertex] = &[
 ];
 
 const UV_INDICES: &[IndexType] = &[0, 1, 2, 0, 2, 3];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cascade_is_found_by_address_not_by_value() {
+        // Every cascade has the same value, as before the sun is set: only the address tells them apart.
+        let projs = [Matrix4::zero(); N_CASCADES];
+        for (i, proj) in projs.iter().enumerate() {
+            assert_eq!(cascade_of(projs.iter(), proj), Some(i));
+        }
+        let copy = projs[1];
+        assert_eq!(cascade_of(projs.iter(), &copy), None);
+    }
+}

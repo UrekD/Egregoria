@@ -14,7 +14,8 @@ use simulation::economy::cargo::{
 };
 use simulation::economy::Market;
 use simulation::map::{
-    Building, BuildingID, BuildingKind, Density, GrowableBusinessState, Zone, MAX_ZONE_AREA,
+    Building, BuildingID, BuildingKind, Density, GrowableBusinessState, RemovedProps, Zone,
+    MAX_ZONE_AREA,
 };
 use simulation::map_dynamic::{active_business, BuildingInfos, ElectricityFlow, UtilityStatus};
 use simulation::souls::demolition::{demolition_quote, demolition_status, DemolitionPhase, SiteRemnantCause};
@@ -37,6 +38,7 @@ use crate::gui::inspect::{
 use crate::gui::item_icon_yakui;
 use crate::gui::toolbox::building::BuildingIcons;
 use crate::gui::zoning::zone_name;
+use crate::rendering::building_models::{placement, BuildingModels};
 use crate::service_icon::ServiceIcon;
 use crate::uiworld::UiWorld;
 
@@ -109,6 +111,7 @@ pub fn inspect_building(uiworld: &UiWorld, sim: &Simulation, id: BuildingID) -> 
                 }
 
                 render_parking(uiworld, sim, building);
+                render_removed_props(uiworld, sim, building);
                 if staff_activity.is_none() || !diagnostics.blockers.is_empty() {
                     render_why(sim, &diagnostics.blockers);
                 }
@@ -231,6 +234,26 @@ pub fn inspect_building(uiworld: &UiWorld, sim: &Simulation, id: BuildingID) -> 
     });
 
     is_open
+}
+
+/// The way back for the props the bulldozer took off the lot (MODELS-7).
+fn render_removed_props(uiworld: &UiWorld, sim: &Simulation, building: &Building) {
+    let models = BuildingModels::get();
+    let Some(placed) = placement(models, building) else {
+        return;
+    };
+    let count = sim
+        .read::<RemovedProps>()
+        .count(building.id, models.model(placed.model).name());
+    if count > 0
+        && button_secondary(format!("Restore removed props ({count})"))
+            .show()
+            .clicked
+    {
+        uiworld.commands().push(WorldCommand::RestoreProps {
+            building: building.id,
+        });
+    }
 }
 
 fn render_remnant(uiworld: &UiWorld, sim: &Simulation, site: BuildingID) {

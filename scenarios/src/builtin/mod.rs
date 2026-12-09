@@ -3,6 +3,7 @@ pub mod demo_cities;
 pub mod determinism;
 mod economy_loop;
 mod fire;
+pub use fire::commissioned_station;
 pub mod growth_basic;
 pub mod pathpark;
 mod pathpark_resume;

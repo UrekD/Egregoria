@@ -447,6 +447,10 @@ impl engine::framework::State for State {
                 };
             }
         }
+        if let Some(view) = &driver_view {
+            let (hits, misses) = view.fire_truck_lookups();
+            ctx.gfx.perf.set_fire_truck_lookups(hits, misses);
+        }
         if driver_view.is_some() && !acquired {
             if let Some(profile) = &mut ctx.gfx.frame_profile {
                 profile.record_sim_read_lease(Duration::ZERO);
@@ -749,6 +753,19 @@ impl State {
                 });
             }
         }
+        // Removing a prop is no change of the map: the view carries the set, the renderer
+        // rebuilds the prop cells it changes.
+        if let Some(view) = self.views.latest().cloned() {
+            let replacement = self
+                .staged_map
+                .as_mut()
+                .and_then(|staged| staged.replacement.as_mut());
+            for renderer in replacement.into_iter().chain(self.map_renderer.as_mut()) {
+                renderer
+                    .meshb
+                    .set_removed(&view.removed_props, &mut ctx.gfx);
+            }
+        }
         if let Some(staged) = &mut self.staged_map {
             let renderer = staged
                 .replacement
@@ -796,6 +813,13 @@ impl State {
                 && frame.view.stamp.map_epoch == view.stamp.map_epoch
             {
                 frame.view = view.clone();
+            }
+        }
+        if *self.uiw.read::<Tool>() == Tool::Bulldozer {
+            if let Some(renderer) = &self.map_renderer {
+                self.uiw
+                    .write::<gui::bulldozer::BulldozerState>()
+                    .set_drawn_props(renderer.meshb.chunk_props());
             }
         }
     }
@@ -2360,7 +2384,20 @@ impl State {
 
         let sun = vec3(t.cos(), t.sin() * 0.5, t.sin() + 0.5).normalize();
 
-        self.uiw.insert(ctx.gfx.perf.as_static());
+        let counters = ctx.gfx.perf.as_static();
+        if self.report_frame_times {
+            eprintln!(
+                "perf_counters drawcalls {} triangles {} depth_drawcalls {} shadow_drawcalls {} shadow_triangles {} fire_truck_hits {} fire_truck_misses {}",
+                counters.total_drawcalls,
+                counters.total_triangles,
+                counters.depth_drawcalls,
+                counters.shadows_drawcalls,
+                counters.shadows_triangles,
+                counters.fire_truck_hits,
+                counters.fire_truck_misses,
+            );
+        }
+        self.uiw.insert(counters);
 
         let params = ctx.gfx.render_params.value_mut();
         params.time_always = self.uiw.time_always();

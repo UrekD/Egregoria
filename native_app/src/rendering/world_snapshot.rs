@@ -7,7 +7,7 @@ use geom::Camera;
 use geom::{LinearColor, Vec3};
 use prototypes::{GameDuration, GameTime, Money, RollingStockID};
 use simulation::economy::Government;
-use simulation::map::{Map, MapSubscriber, RenderMap, SubscriberChunkID, UpdateType};
+use simulation::map::{Map, MapSubscriber, RemovedProps, RenderMap, SubscriberChunkID, UpdateType};
 use simulation::map_dynamic::{Itinerary, Transit};
 use simulation::multiplayer::chat::Message;
 use simulation::multiplayer::MultiplayerState;
@@ -15,6 +15,7 @@ use simulation::transportation::{Location, VehicleKind};
 use simulation::{AnyEntity, HumanID, Simulation, TrainID, VehicleID, WagonID};
 
 use crate::gui::{capture_problem_markers, DemandSnapshot, ProblemMarker, ToolboxSnapshot};
+use crate::rendering::vehicle_mesh::FireTruckCache;
 use crate::sim_thread::{BatchId, Boundary};
 
 const VIEW_INTERVAL: Duration = Duration::from_millis(16);
@@ -153,6 +154,9 @@ pub(crate) struct WorldView {
     pub paused: bool,
     pub transit_stops: Arc<[Vec3]>,
     pub transit_revision: u64,
+    /// The props the player removed, which the map snapshot does not carry: removing one is no
+    /// change of the map, only of what is drawn on its lots.
+    pub removed_props: RemovedProps,
     tick: u64,
 }
 
@@ -209,6 +213,9 @@ pub(crate) struct SnapshotSource {
     last_hud: Option<Instant>,
     last_view: Option<Instant>,
     actor_pool: Vec<Arc<EntitySamples>>,
+    /// One for all pooled `EntitySamples`: a capture only runs when the boundary or the
+    /// transit changes, so a cache per slot would almost never see the same tick twice.
+    fire_trucks: FireTruckCache,
 }
 
 #[derive(Default)]
@@ -216,6 +223,8 @@ pub(crate) struct CaptureWork {
     pub actor_scan: bool,
     pub buffer_grows: u64,
     pub actor_pool_bytes: usize,
+    pub fire_truck_hits: u64,
+    pub fire_truck_misses: u64,
 }
 
 fn same_camera(a: &Camera, b: &Camera) -> bool {
@@ -238,6 +247,7 @@ impl SnapshotSource {
         let capture = self.map.as_mut().unwrap();
         if replaced {
             capture.replace_source(&map);
+            self.fire_trucks.reset();
         }
         if let Some(input) = capture.capture(&map, |map| {
             map.render_snapshot().with_parking_pavement(sim.parking_pavement_snapshot())
@@ -306,8 +316,9 @@ impl SnapshotSource {
             latest.unwrap().entities.clone()
         } else {
             let (entities, buffer_grows) =
-                Self::capture_actors(&mut self.actor_pool, sim, &transit);
+                Self::capture_actors(&mut self.actor_pool, &mut self.fire_trucks, sim, &transit);
             work.actor_scan = true;
+            (work.fire_truck_hits, work.fire_truck_misses) = self.fire_trucks.take_counts();
             work.buffer_grows = buffer_grows;
             work.actor_pool_bytes = self
                 .actor_pool
@@ -373,6 +384,7 @@ impl SnapshotSource {
             paused,
             transit_stops,
             transit_revision: transit.revision,
+            removed_props: sim.read::<RemovedProps>().clone(),
             tick: boundary.tick,
         }));
         self.last_view = Some(now);
@@ -382,17 +394,18 @@ impl SnapshotSource {
 
     fn capture_actors(
         pool: &mut Vec<Arc<EntitySamples>>,
+        fire_trucks: &mut FireTruckCache,
         sim: &Simulation,
         transit: &Transit,
     ) -> (Arc<EntitySamples>, u64) {
         for slot in pool.iter_mut() {
             if let Some(samples) = Arc::get_mut(slot) {
-                let grows = samples.capture(sim, transit);
+                let grows = samples.capture(sim, transit, fire_trucks);
                 return (slot.clone(), grows);
             }
         }
         let mut samples = EntitySamples::default();
-        let grows = samples.capture(sim, transit);
+        let grows = samples.capture(sim, transit, fire_trucks);
         let samples = Arc::new(samples);
         if pool.len() < ACTOR_POOL_SIZE {
             pool.push(samples.clone());
@@ -447,12 +460,14 @@ impl SelectionView {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
 pub(crate) enum ActorKind {
     Pedestrian,
     Car,
     Bus,
     Truck,
+    /// A fire station's engine. The simulation drives it as a `Truck`.
+    FireTruck,
     RollingStock(RollingStockID),
 }
 
@@ -461,7 +476,7 @@ pub(crate) struct ActorSample {
     pub kind: ActorKind,
     pub pose: MeshInstance,
     pub leader: Option<TrainID>,
-    parked: bool,
+    pub(super) parked: bool,
 }
 
 impl ActorSample {
@@ -533,7 +548,12 @@ impl EntitySamples {
         }
     }
 
-    fn capture(&mut self, sim: &Simulation, transit: &Transit) -> u64 {
+    fn capture(
+        &mut self,
+        sim: &Simulation,
+        transit: &Transit,
+        fire_trucks: &mut FireTruckCache,
+    ) -> u64 {
         let world = sim.world();
         let actor_capacity = self.actors.capacity();
         let reroute_capacity = self.reroutes.capacity();
@@ -557,6 +577,7 @@ impl EntitySamples {
                 });
             }
         }
+        let fire_trucks = fire_trucks.get(sim);
         for (id, v) in world.vehicles.iter() {
             if matches!(v.vehicle.kind, VehicleKind::Car)
                 && v.vehicle.state.is_parked()
@@ -568,6 +589,10 @@ impl EntitySamples {
             self.record_reroute(id.into(), v.trans.pos, &v.it);
             let (kind, tint) = match v.vehicle.kind {
                 VehicleKind::Car => (ActorKind::Car, v.vehicle.tint.into()),
+                // The engine keeps its own red, a tint would repaint it.
+                VehicleKind::Truck if fire_trucks.contains(&id) => {
+                    (ActorKind::FireTruck, LinearColor::WHITE)
+                }
                 VehicleKind::Truck => (ActorKind::Truck, v.vehicle.tint.into()),
                 VehicleKind::Bus => (
                     ActorKind::Bus,
@@ -707,6 +732,131 @@ mod tests {
         assert_eq!(old.spatial_map().objects().count(), old_objects);
         assert!(new.roads().len() > old_roads);
         assert!(new.spatial_map().objects().count() > old_objects);
+    }
+
+    #[test]
+    fn a_commissioned_station_shows_its_truck_as_a_fire_truck() {
+        use crate::rendering::vehicle_mesh::{fire_trucks, FireTruckCache};
+        use scenarios::ScenarioCtx;
+        use simulation::map_dynamic::Transit;
+        use simulation::souls::service_dispatch::service_station;
+        use std::collections::BTreeSet;
+
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let mut ctx = ScenarioCtx::new(simulation::SimulationOptions {
+            terrain_size: 2,
+            save_replay: false,
+            ..simulation::SimulationOptions::LEGACY
+        });
+        ctx.sim = Simulation::new_authored_flat(2, 0).unwrap();
+        assert!(fire_trucks(&ctx.sim).is_empty());
+        let mut samples = EntitySamples::default();
+        let mut cache = FireTruckCache::default();
+        samples.capture(&ctx.sim, &Transit::default(), &mut cache);
+        assert!(samples
+            .actors
+            .iter()
+            .all(|actor| actor.kind != ActorKind::FireTruck));
+
+        let station = scenarios::builtin::commissioned_station(&mut ctx).unwrap();
+        let truck = service_station(&ctx.sim, station).unwrap().truck;
+        assert_eq!(fire_trucks(&ctx.sim), BTreeSet::from([truck]));
+
+        // Nothing was dispatched: the truck stands in its bay and is drawn as the engine.
+        samples.capture(&ctx.sim, &Transit::default(), &mut cache);
+        let engines: Vec<_> = samples
+            .actors
+            .iter()
+            .filter(|actor| actor.kind == ActorKind::FireTruck)
+            .collect();
+        assert_eq!(engines.len(), 1);
+        assert!(engines[0].id == ActorId::Vehicle(truck));
+        let tint = engines[0].pose.tint;
+        assert_eq!([tint.r, tint.g, tint.b, tint.a], [1.0; 4]);
+        assert!(engines[0].parked);
+    }
+
+    #[test]
+    fn the_fire_truck_lookup_runs_once_per_tick() {
+        use crate::rendering::vehicle_mesh::FireTruckCache;
+
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let sim = Simulation::new_authored_flat(2, 0).unwrap();
+        let mut cache = FireTruckCache::default();
+        for _ in 0..5 {
+            assert!(cache.get(&sim).is_empty());
+        }
+        assert_eq!(cache.refreshes(), 1);
+    }
+
+    #[test]
+    fn the_fire_truck_cache_counts_its_hits_and_misses() {
+        use crate::rendering::vehicle_mesh::FireTruckCache;
+
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let sim = Simulation::new_authored_flat(2, 0).unwrap();
+        let mut cache = FireTruckCache::default();
+        for _ in 0..5 {
+            cache.get(&sim);
+        }
+        assert_eq!(cache.take_counts(), (4, 1));
+        // Reading the counts starts a new window; the cache itself is still warm.
+        cache.get(&sim);
+        assert_eq!(cache.take_counts(), (1, 0));
+        assert_eq!(cache.take_counts(), (0, 0));
+    }
+
+    #[test]
+    fn a_station_swapped_within_one_tick_refreshes_the_fire_truck_lookup() {
+        use crate::rendering::vehicle_mesh::FireTruckCache;
+        use simulation::map::BuildingID;
+        use slotmapd::KeyData;
+
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let sim = Simulation::new_authored_flat(2, 0).unwrap();
+        let station = |n| BuildingID::from(KeyData::from_ffi(n));
+        let mut cache = FireTruckCache::default();
+        cache.get_for(&sim, sim.get_tick(), vec![station(1 << 32 | 1)]);
+        // One station bulldozed, another commissioned: same tick, same count.
+        cache.get_for(&sim, sim.get_tick(), vec![station(1 << 32 | 2)]);
+        assert_eq!(cache.refreshes(), 2);
+        cache.get_for(&sim, sim.get_tick(), vec![station(1 << 32 | 2)]);
+        assert_eq!(cache.refreshes(), 2);
+    }
+
+    #[test]
+    fn replacing_the_world_drops_the_fire_truck_lookup() {
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let sim = Simulation::new_authored_flat(2, 0).unwrap();
+        let mut source = SnapshotSource::default();
+        source.capture_map(&sim, 1, false);
+        source.fire_trucks.get(&sim);
+        source.fire_trucks.get(&sim);
+        assert_eq!(source.fire_trucks.refreshes(), 1);
+        // An import with the same generation, tick and station ids must not reuse the old trucks.
+        source.capture_map(&sim, 1, true);
+        source.fire_trucks.get(&sim);
+        assert_eq!(source.fire_trucks.refreshes(), 2);
+    }
+
+    #[test]
+    fn captures_into_different_pool_slots_share_one_fire_truck_lookup() {
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let sim = Simulation::new_authored_flat(2, 0).unwrap();
+        let transit = Transit::default();
+        let mut pool = Vec::new();
+        let mut cache = FireTruckCache::default();
+        // The first capture is still held by a view, so the second takes another slot.
+        let (first, _) = SnapshotSource::capture_actors(&mut pool, &mut cache, &sim, &transit);
+        let (second, _) = SnapshotSource::capture_actors(&mut pool, &mut cache, &sim, &transit);
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(cache.refreshes(), 1);
     }
 
     #[test]

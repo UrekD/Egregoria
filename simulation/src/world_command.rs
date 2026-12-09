@@ -401,6 +401,11 @@ macro_rules! define_world_command {
             UndoConstruction,
             RedoConstruction,
             MoveBuilding { building: BuildingID, destination: BuildingMove },
+            /// Bulldoze one prop of a building's lot: `model` is the manifest name of the
+            /// building's model and `name` the full empty name (`prop_<kind>_NN`).
+            RemoveProp { building: BuildingID, model: String, name: String },
+            /// Bring back every prop removed from a building's lot.
+            RestoreProps { building: BuildingID },
         }
     };
 }
@@ -1638,6 +1643,8 @@ impl WorldCommand {
                 | MapPlaceParkingLot { .. }
                 | MapForceParkingLot { .. }
                 | MoveBuilding { .. }
+                | RemoveProp { .. }
+                | RestoreProps { .. }
         )
     }
 
@@ -1696,6 +1703,8 @@ impl WorldCommand {
                 | UndoConstruction
                 | RedoConstruction
                 | MoveBuilding { .. }
+                | RemoveProp { .. }
+                | RestoreProps { .. }
         )
     }
 
@@ -2106,6 +2115,11 @@ impl WorldCommand {
             | SetBuildingParkingOpen { .. }
             | BuyTile { .. } => true,
             MapRemoveBuilding(_) => true,
+            RemoveProp { model, name, .. } => {
+                crate::map::RemovedProps::valid_model(model)
+                    && crate::map::RemovedProps::valid_name(name)
+            }
+            RestoreProps { .. } => true,
             MoveBuilding {
                 destination: BuildingMove::Site { center, facing, .. },
                 ..
@@ -2298,6 +2312,8 @@ impl WorldCommand {
             UndoConstruction => "UndoConstruction",
             RedoConstruction => "RedoConstruction",
             MoveBuilding { .. } => "MoveBuilding",
+            RemoveProp { .. } => "RemoveProp",
+            RestoreProps { .. } => "RestoreProps",
         }
     }
 
@@ -2362,6 +2378,13 @@ impl WorldCommand {
     fn validate(&self, map: &Map) -> Result<(), Rejection> {
         let exists = match self {
             MapStartDemolition { site, .. } | MapRetrofitFireApron { site, .. } => map.get(*site).is_some(),
+            RemoveProp { building, .. } | RestoreProps { building } => {
+                if map.get(*building).is_none() {
+                    return Err(Rejection::MissingReference);
+                }
+                map.authorize_land_effects(PreparedEffects::Building(*building))?;
+                true
+            }
             MapUpgradeRoad { road, .. } => map.get(*road).is_some(),
             MapSetJunctionRules { junction, .. } => map.get(*junction).is_some(),
             MapRemoveIntersection(id) | MapUpdateIntersectionPolicy { inter: id, .. }
@@ -4563,6 +4586,19 @@ impl WorldCommand {
             | RedoConstruction
             | MoveBuilding { .. } => {
                 unreachable!("handled by the construction command layer")
+            }
+            RemoveProp {
+                building,
+                ref model,
+                ref name,
+            } => {
+                // The model and the name are checked against the manifest by the renderer, the
+                // only one that knows them: a removal that matches no prop is inert.
+                sim.write::<crate::map::RemovedProps>()
+                    .remove(building, model, name);
+            }
+            RestoreProps { building } => {
+                sim.write::<crate::map::RemovedProps>().restore(building);
             }
             MapRetrofitFireApron { .. } => unreachable!("prepared fire apron"),
             MapBuildHouse(id) => {

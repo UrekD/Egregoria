@@ -384,6 +384,8 @@ pub(crate) struct WorldView {
     actor_scans: AtomicU64,
     actor_buffer_grows: AtomicU64,
     actor_pool_bytes: AtomicU64,
+    fire_truck_hits: AtomicU64,
+    fire_truck_misses: AtomicU64,
 }
 
 #[derive(Default)]
@@ -429,6 +431,8 @@ impl WorldView {
             actor_scans: AtomicU64::new(0),
             actor_buffer_grows: AtomicU64::new(0),
             actor_pool_bytes: AtomicU64::new(0),
+            fire_truck_hits: AtomicU64::new(0),
+            fire_truck_misses: AtomicU64::new(0),
         }
     }
 
@@ -454,6 +458,14 @@ impl WorldView {
         }
     }
 
+    /// Fire-truck cache (hits, misses) over every capture so far; not gated on the wait profile.
+    pub(crate) fn fire_truck_lookups(&self) -> (u64, u64) {
+        (
+            self.fire_truck_hits.load(Ordering::Relaxed),
+            self.fire_truck_misses.load(Ordering::Relaxed),
+        )
+    }
+
     pub(crate) fn poll_render(&self, request: Option<ViewRequest>) -> Option<WorldUpdate> {
         let mut mailbox = self.snapshots.try_lock().ok()?;
         if let Some(request) = request {
@@ -470,6 +482,10 @@ impl WorldView {
     }
 
     fn record_capture(&self, start: Option<Instant>, counter: &AtomicU64, work: CaptureWork) {
+        self.fire_truck_hits
+            .fetch_add(work.fire_truck_hits, Ordering::Relaxed);
+        self.fire_truck_misses
+            .fetch_add(work.fire_truck_misses, Ordering::Relaxed);
         if let Some(start) = start {
             counter.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
             if work.actor_scan {

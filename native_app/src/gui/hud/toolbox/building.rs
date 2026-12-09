@@ -22,6 +22,7 @@ use simulation::{PopulationScale, Simulation};
 use crate::gui::specialbuilding::{SpecialBuildKind, SpecialBuildingResource};
 use crate::gui::textures::UiTextures;
 use crate::gui::{InspectedBuilding, InspectedEntity, PlacementPreview};
+use crate::rendering::service_mesh::render_asset;
 use crate::service_icon::ServiceIcon;
 use crate::uiworld::UiWorld;
 
@@ -225,7 +226,7 @@ fn building_choices(uiw: &UiWorld, sim: &Simulation, tab: BuildingTab) {
                                     }]
                                 }),
                                 size: descr.size,
-                                asset: descr.asset.clone(),
+                                asset: render_asset(descr).into_owned(),
                             });
                         }
                     });

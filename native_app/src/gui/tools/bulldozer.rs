@@ -1,19 +1,22 @@
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use common::FastSet;
 
+use crate::gui::selectable::{PickRay, VehiclePicker};
 use crate::gui::specialbuilding::SpecialBuildingResource;
 use crate::gui::windows::settings::Settings;
 use crate::gui::{overlays::land_tiles::show_edit_error, ErrorTooltip, Tool};
 use crate::inputmap::{Bindings, DeckPicker, InputAction, InputMap, SurfaceHits, UnitInput};
+use crate::rendering::building_props::{pick_prop, ChunkProps, PropPick};
 use crate::rendering::immediate::ImmediateDraw;
 use crate::uiworld::UiWorld;
 use engine::MouseButton;
-use geom::{Camera, LinearColor, Ray3, Vec2};
+use geom::{Camera, LinearColor, Ray3, Vec2, Vec3};
 use prototypes::Money;
 use simulation::map::{
     BuildingID, BuildingKind, Intersection, IntersectionID, Map, MapProject, ProjectFilter,
-    ProjectKind, Road, RoadID, Turn, ROAD_Z_OFFSET,
+    ProjectKind, RemovedProps, Road, RoadID, Turn, ROAD_Z_OFFSET,
 };
 use simulation::souls::demolition::{demolition_quote, demolition_status};
 use simulation::world_command::{WorldCommand, WorldCommands};
@@ -25,7 +28,10 @@ pub struct BulldozerState {
     initiating_button: Option<MouseButton>,
     previous_buttons: FastSet<MouseButton>,
     press_order: Vec<MouseButton>,
+    /// Demolitions and prop removals that wait for the player's confirmation.
     pending_demolitions: Vec<WorldCommand>,
+    /// The props the drawn chunks place, handed over by the renderer.
+    props: Vec<Arc<ChunkProps>>,
 }
 
 #[derive(Default)]
@@ -63,6 +69,23 @@ impl BulldozerState {
             } else {
                 self.press_order.retain(|&pending| pending != button);
             }
+        }
+    }
+
+    /// Keeps the props the drawn chunks place. Called every frame while bulldozing, so the held
+    /// list is only rebuilt when a chunk's props are not the very ones it already has.
+    pub(crate) fn set_drawn_props<'a>(
+        &mut self,
+        props: impl Iterator<Item = &'a Arc<ChunkProps>> + Clone,
+    ) {
+        let same = self.props.len() == props.clone().count()
+            && self
+                .props
+                .iter()
+                .zip(props.clone())
+                .all(|(held, drawn)| Arc::ptr_eq(held, drawn));
+        if !same {
+            self.props = props.cloned().collect();
         }
     }
 
@@ -278,6 +301,9 @@ fn queue_target(sim: &Simulation, target: ProjectKind, commands: &mut WorldComma
     }
 }
 
+/// Least width of the pending-removal summary, in pixels.
+const SUMMARY_MIN_WIDTH: f32 = 120.0;
+
 pub(crate) fn demolition_controls(uiworld: &UiWorld) {
     let mut state = uiworld.write::<BulldozerState>();
     if !uiworld.read::<Settings>().confirm_before_bulldozing {
@@ -287,7 +313,18 @@ pub(crate) fn demolition_controls(uiworld: &UiWorld) {
     if state.pending_demolitions.is_empty() {
         return;
     }
-    let count = state.pending_demolitions.len();
+    let props = state
+        .pending_demolitions
+        .iter()
+        .filter(|command| matches!(command, WorldCommand::RemoveProp { .. }))
+        .count();
+    // The restore that precedes a removal under a new model is not a site.
+    let restores = state
+        .pending_demolitions
+        .iter()
+        .filter(|command| matches!(command, WorldCommand::RestoreProps { .. }))
+        .count();
+    let count = state.pending_demolitions.len() - props - restores;
     let total: prototypes::Money = state.pending_demolitions.iter().filter_map(|command| {
         match command {
             WorldCommand::MapStartDemolition { quote, .. } => Some(quote.price),
@@ -296,15 +333,116 @@ pub(crate) fn demolition_controls(uiworld: &UiWorld) {
     }).fold(prototypes::Money::ZERO, |total, price| {
         prototypes::Money::new_inner(total.inner().saturating_add(price.inner()))
     });
+    let mut summary = Vec::new();
+    if count > 0 {
+        summary.push(format!("{count} sites · {total}"));
+    }
+    if props > 0 {
+        summary.push(format!(
+            "{props} {}",
+            if props == 1 { "prop" } else { "props" }
+        ));
+    }
     goryak::minrow(8.0, || {
-        goryak::textc(goryak::on_secondary_container(), format!("{count} sites · {total}"));
-        if goryak::button_secondary("Confirm demolition").show().clicked {
+        // A short summary ("1 prop") would leave the bar narrower than the controls beside it.
+        let min = yakui::Constraints {
+            min: yakui::Vec2::new(SUMMARY_MIN_WIDTH, 0.0),
+            max: yakui::Vec2::splat(f32::INFINITY),
+        };
+        yakui::constrained(min, || {
+            goryak::textc(goryak::on_secondary_container(), summary.join(" · "));
+        });
+        let confirm = if count > 0 {
+            "Confirm demolition"
+        } else {
+            "Confirm removal"
+        };
+        if goryak::button_secondary(confirm).show().clicked {
             uiworld.commands().extend(state.pending_demolitions.drain(..));
         }
         if goryak::button_secondary("Cancel").show().clicked {
             state.pending_demolitions.clear();
         }
     });
+}
+
+/// The prop under the pointer: the nearest one the ray hits, unless a building stands in front
+/// of it. Not while a stroke is under way, which belongs to roads and buildings.
+fn hovered_prop(
+    sim: &Simulation,
+    uiworld: &UiWorld,
+    map: &Map,
+    input: &InputMap,
+    state: &BulldozerState,
+) -> Option<PropPick> {
+    if !matches!(state.gesture, Gesture::Idle) || state.props.is_empty() {
+        return None;
+    }
+    let pick = PickRay::from_input(map, input)?;
+    let removed = sim.read::<RemovedProps>();
+    let chunks = state.props.iter().map(|chunk| &**chunk);
+    let (depth, prop) = pick_prop(chunks, &removed, pick.ray(), &pick.range())?;
+    map.get(prop.building)?;
+    let picker = uiworld.read::<VehiclePicker>();
+    if picker
+        .building_before(map, pick.ray(), pick.start(), depth)
+        .is_some()
+    {
+        return None;
+    }
+    Some(prop.clone())
+}
+
+fn remove_prop_command(prop: &PropPick) -> WorldCommand {
+    WorldCommand::RemoveProp {
+        building: prop.building,
+        model: prop.model.to_string(),
+        name: prop.name.to_string(),
+    }
+}
+
+/// What a click on `prop` sends. The simulation ignores a removal for another model than the one
+/// the building's removals were stored for, so removals of a model the building no longer has
+/// (an upgrade, a re-sync) are restored first: they are inert, and would block the new ones.
+/// A batch carries at most one restore per building (`pending` are the commands already queued):
+/// a second restore would wipe the removals the first one made room for.
+fn remove_prop_commands(
+    sim: &Simulation,
+    prop: &PropPick,
+    pending: &[WorldCommand],
+) -> Vec<WorldCommand> {
+    let stale = sim
+        .read::<RemovedProps>()
+        .is_stale(prop.building, &prop.model);
+    let restore = stale
+        && !pending.iter().any(|command| {
+            matches!(command, WorldCommand::RestoreProps { building, .. }
+                if *building == prop.building)
+        });
+    restore
+        .then_some(WorldCommand::RestoreProps {
+            building: prop.building,
+        })
+        .into_iter()
+        .chain([remove_prop_command(prop)])
+        .collect()
+}
+
+fn draw_prop_box(draw: &mut ImmediateDraw, prop: &PropPick, color: LinearColor) {
+    // The box turns with the building. Its base is lifted off the ground, which would hide it,
+    // and the lines are thick enough to read from the distances the lots are bulldozed at.
+    let corners = prop.corners(0.15);
+    let ring = |z: usize| {
+        // The corner index is 4 * x + 2 * y + z: around the rectangle at height `z`.
+        [0, 4, 6, 2]
+            .map(|xy| corners[xy + z] + Vec3::new(0.0, 0.0, if z == 0 { 0.25 } else { 0.15 }))
+    };
+    let (low, high) = (ring(0), ring(1));
+    draw.polyline(low.to_vec(), 0.3, true).color(color);
+    draw.polyline(high.to_vec(), 0.3, true).color(color);
+    for (a, b) in low.into_iter().zip(high) {
+        draw.line(a, b, 0.3).color(color);
+    }
 }
 
 fn is_select_button(bindings: &Bindings, button: MouseButton) -> bool {
@@ -360,6 +498,40 @@ pub fn bulldozer(sim: &Simulation, uiworld: &UiWorld) {
     }
 
     let map = sim.map();
+    if let Some(prop) = hovered_prop(sim, uiworld, &map, &input, &state) {
+        let command = remove_prop_command(&prop);
+        let quoted = match command.preview(sim) {
+            Ok(_) => true,
+            Err(reason) => {
+                show_edit_error(uiworld, command.kind(), reason);
+                false
+            }
+        };
+        if pressed && !pointer.interrupted {
+            // The click belongs to the prop: it must not start a stroke over what is behind it.
+            state.cancel(held);
+            if quoted {
+                let commands = remove_prop_commands(sim, &prop, &state.pending_demolitions);
+                if !confirm_before_bulldozing {
+                    uiworld.commands().extend(commands);
+                } else if state.pending_demolitions.len() < 32
+                    && !state.pending_demolitions.iter().any(|pending| {
+                        matches!(pending, WorldCommand::RemoveProp { building, name, .. }
+                            if *building == prop.building && **name == *prop.name)
+                    })
+                {
+                    state.pending_demolitions.extend(commands);
+                }
+            }
+        }
+        let mut draw = uiworld.write::<ImmediateDraw>();
+        let color = LinearColor::from(simulation::colors().gui_danger);
+        draw_prop_box(&mut draw, &prop, color);
+        let tooltip = &mut *uiworld.write::<ErrorTooltip>();
+        tooltip.detail = Some(format!("Remove {}", prop.label()));
+        tooltip.isworld = true;
+        return;
+    }
     let mut candidates = WorldCommands::default();
     let mut picker = DeckPicker::new(&map);
     let projection = if drag_enabled {
@@ -1266,5 +1438,57 @@ mod tests {
             matches!(ui.commands().as_ref(), [WorldCommand::MapRemoveRoad(id)] if *id == road_b)
         );
         open().publish();
+    }
+
+    /// Two clicks queue the same building's stale restore twice; the second would wipe the
+    /// removal the first made room for, so a batch carries at most one restore per building.
+    #[test]
+    fn two_prop_removals_on_one_stale_building_both_survive_the_confirm_batch() {
+        let mut city = city();
+        let house = fill_houses(&mut city, 1)[0];
+        // The house holds removals of a model it no longer has: the next removal restores first.
+        assert!(city
+            .sim
+            .write::<RemovedProps>()
+            .remove(house, "house_1", "prop_tree_03"));
+
+        let pick = |name: &str| PropPick {
+            building: house,
+            model: "house_2".into(),
+            name: name.into(),
+            kind: 0,
+            optional: false,
+            instance: engine::MeshInstance {
+                pos: Vec3::ZERO,
+                dir: Vec3::X,
+                tint: LinearColor::WHITE,
+            },
+            local: geom::AABB3::default(),
+            aabb: geom::AABB3::default(),
+        };
+
+        // The confirm mode queues both clicks before anything runs.
+        let mut pending: Vec<WorldCommand> = Vec::new();
+        let first = remove_prop_commands(&city.sim, &pick("prop_bench_01"), &pending);
+        pending.extend(first);
+        let second = remove_prop_commands(&city.sim, &pick("prop_small_tree_02"), &pending);
+        pending.extend(second);
+        assert_eq!(
+            pending
+                .iter()
+                .filter(|command| matches!(command, WorldCommand::RestoreProps { .. }))
+                .count(),
+            1,
+            "one restore per building: {} restores queued",
+            pending
+                .iter()
+                .filter(|command| matches!(command, WorldCommand::RestoreProps { .. }))
+                .count()
+        );
+
+        city.sim.apply_commands(pending.iter());
+        let removed = city.sim.read::<RemovedProps>();
+        assert!(removed.is_removed(house, "house_2", "prop_bench_01"));
+        assert!(removed.is_removed(house, "house_2", "prop_small_tree_02"));
     }
 }

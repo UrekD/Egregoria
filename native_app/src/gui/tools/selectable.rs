@@ -1,7 +1,10 @@
 use crate::gui::follow::FollowEntity;
 use crate::gui::{InspectedBuilding, InspectedEntity, InspectedRoad, Tool};
 use crate::inputmap::{InputAction, InputMap, SurfaceHits};
+use crate::rendering::building_models::{placement, BuildingModels};
 use crate::rendering::immediate::ImmediateDraw;
+use crate::rendering::service_mesh::{instance_dir, render_asset};
+use crate::rendering::vehicle_mesh::{fire_trucks, scaled_bounds, vehicle_model, VEHICLE_ACTORS};
 use crate::rendering::world_snapshot::{ActorKind, ViewStamp};
 use crate::uiworld::UiWorld;
 use common::{FastMap, FastSet};
@@ -20,10 +23,11 @@ use simulation::map::{
 };
 use simulation::transportation::VehicleKind;
 use simulation::{AnyEntity, Simulation, VehicleEnt, VehicleID, WagonEnt, WagonID};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::ops::RangeInclusive;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 pub fn select_radius(id: AnyEntity) -> f32 {
     match id {
@@ -187,8 +191,13 @@ pub(crate) struct VehiclePicker {
     grid: Grid<AnyEntity, Vec2>,
     radius: f32,
     building_meshes: FastMap<BuildingKind, PickMesh>,
+    /// The zoned-lot models by index in `BuildingModels`, parsed with the other pick meshes: the
+    /// geometry is the one the renderer draws, `None` when its file does not load.
+    model_meshes: Vec<OnceLock<Option<PickMesh>>>,
+    model_assets: PathBuf,
     prefab_radius: f32,
-    road_bounds: [Option<AABB3>; 3],
+    road_bounds: FastMap<ActorKind, AABB3>,
+    fire_trucks: BTreeSet<VehicleID>,
     rail_bounds: FastMap<RollingStockID, AABB3>,
 }
 
@@ -202,8 +211,11 @@ impl Default for VehiclePicker {
             grid: Grid::new(64),
             radius: 0.0,
             building_meshes: FastMap::default(),
+            model_meshes: Vec::new(),
+            model_assets: PathBuf::new(),
             prefab_radius: 0.0,
-            road_bounds: [None; 3],
+            road_bounds: FastMap::default(),
+            fire_trucks: BTreeSet::new(),
             rail_bounds: FastMap::default(),
         }
     }
@@ -257,9 +269,9 @@ impl VehiclePicker {
             .iter()
             .filter_map(|part| {
                 let bounds = match part.kind {
-                    ActorKind::Car => self.road_bounds(VehicleKind::Car),
-                    ActorKind::Truck => self.road_bounds(VehicleKind::Truck),
-                    ActorKind::Bus => self.road_bounds(VehicleKind::Bus),
+                    ActorKind::Car | ActorKind::Truck | ActorKind::Bus | ActorKind::FireTruck => {
+                        self.road_bounds(part.kind)
+                    }
                     ActorKind::RollingStock(stock) => *self.rail_bounds.get(&stock)?,
                     ActorKind::Pedestrian => return None,
                 };
@@ -284,23 +296,18 @@ impl VehiclePicker {
             .then_some(hit)
     }
 
-    pub(crate) fn load_models(&mut self, gfx: &mut GfxContext) {
-        fn bounds(gfx: &mut GfxContext, path: &Path) -> Option<AABB3> {
-            let mesh = gfx.mesh(path).ok()?;
-            mesh.lods.first().map(|lod| lod.aabb3)
-        }
-
-        let car = bounds(gfx, "simple_car.glb".as_ref());
-        let truck = bounds(gfx, "truck.glb".as_ref());
-        self.road_bounds = [
-            car,
-            truck,
-            truck.map(|b| AABB3::new(b.ll * 1.5, b.ur * 1.5)),
-        ];
+    pub(crate) fn load_models(&mut self, _gfx: &mut GfxContext) {
         self.load_pick_meshes(Path::new("assets"));
     }
 
     fn load_pick_meshes(&mut self, assets: &Path) {
+        self.road_bounds = VEHICLE_ACTORS
+            .into_iter()
+            .filter_map(|kind| {
+                let (bounds, _) = scaled_bounds(assets, vehicle_model(kind)?)?;
+                Some((kind, bounds))
+            })
+            .collect();
         self.rail_bounds = RollingStockPrototype::iter()
             .filter_map(|stock| {
                 let RenderAsset::Mesh { path } = &stock.asset else {
@@ -312,14 +319,16 @@ impl VehiclePicker {
 
         let kinds = GoodsCompanyPrototype::iter()
             .filter(|proto| legacy_growable(BuildingKind::GoodsCompany(proto.id)).is_none())
-            .map(|proto| (BuildingKind::GoodsCompany(proto.id), &proto.asset))
-            .chain(
-                FreightStationPrototype::iter()
-                    .map(|proto| (BuildingKind::RailFreightStation(proto.id), &proto.asset)),
-            );
+            .map(|proto| (BuildingKind::GoodsCompany(proto.id), render_asset(proto)))
+            .chain(FreightStationPrototype::iter().map(|proto| {
+                (
+                    BuildingKind::RailFreightStation(proto.id),
+                    Cow::Borrowed(&proto.asset),
+                )
+            }));
         self.building_meshes = kinds
             .filter_map(|(kind, asset)| {
-                let RenderAsset::Mesh { path } = asset else {
+                let RenderAsset::Mesh { path } = asset.as_ref() else {
                     return None;
                 };
                 Some((kind, PickMesh::load(assets, path)?))
@@ -329,6 +338,14 @@ impl VehiclePicker {
             self.building_meshes
                 .insert(BuildingKind::ExternalTrading, mesh);
         }
+        self.model_assets = assets.to_path_buf();
+        // Parsed when a hover first needs one (`drawn_model`): the 781 files take seconds and
+        // hundreds of MB, and a map draws a few dozen of them.
+        self.model_meshes = BuildingModels::get()
+            .models()
+            .iter()
+            .map(|_| OnceLock::new())
+            .collect();
         self.prefab_radius = self
             .building_meshes
             .values()
@@ -336,14 +353,26 @@ impl VehiclePicker {
             .fold(0.0, f32::max);
     }
 
-    fn road_bounds(&self, kind: VehicleKind) -> AABB3 {
-        let (index, length, width, height) = match kind {
-            VehicleKind::Car => (0, 2.8, 1.1, 1.9),
-            VehicleKind::Truck => (1, 4.0, 1.4, 3.7),
-            VehicleKind::Bus => (2, 6.0, 2.1, 5.6),
+    fn road_bounds(&self, kind: ActorKind) -> AABB3 {
+        let (length, width, height) = match kind {
+            ActorKind::Car => (2.8, 1.1, 1.9),
+            ActorKind::Truck | ActorKind::FireTruck => (4.0, 1.4, 3.7),
+            ActorKind::Bus => (6.0, 2.1, 5.6),
+            ActorKind::Pedestrian | ActorKind::RollingStock(_) => (1.0, 1.0, 2.0),
         };
-        self.road_bounds[index]
+        self.road_bounds
+            .get(&kind)
+            .copied()
             .unwrap_or_else(|| AABB3::new(vec3(-length, -width, 0.0), vec3(length, width, height)))
+    }
+
+    fn road_actor(&self, id: VehicleID, kind: VehicleKind) -> ActorKind {
+        match kind {
+            VehicleKind::Car => ActorKind::Car,
+            VehicleKind::Truck if self.fire_trucks.contains(&id) => ActorKind::FireTruck,
+            VehicleKind::Truck => ActorKind::Truck,
+            VehicleKind::Bus => ActorKind::Bus,
+        }
     }
 
     fn snapshot_key(sim: &Simulation) -> (u64, usize, usize) {
@@ -357,13 +386,14 @@ impl VehiclePicker {
             return false;
         }
         self.snapshot = Some(snapshot);
+        self.fire_trucks = fire_trucks(sim);
         drop(self.grid.clear());
         self.radius = 0.0;
         true
     }
 
     pub(crate) fn index_road(&mut self, id: VehicleID, vehicle: &VehicleEnt) {
-        let bounds = self.road_bounds(vehicle.vehicle.kind);
+        let bounds = self.road_bounds(self.road_actor(id, vehicle.vehicle.kind));
         self.radius = self.radius.max(pick_radius(bounds, vehicle.trans));
         self.grid.insert(vehicle.trans.pos.xy(), id.into());
     }
@@ -449,7 +479,7 @@ impl VehiclePicker {
                     return None;
                 }
                 let vehicle = sim.get(id)?;
-                let bounds = self.road_bounds(vehicle.vehicle.kind);
+                let bounds = self.road_bounds(self.road_actor(id, vehicle.vehicle.kind));
                 (part, instance_depth(ray, vehicle.trans, bounds)?)
             }
             AnyEntity::WagonID(id) => {
@@ -464,7 +494,7 @@ impl VehiclePicker {
         Some((VehicleHit { entity, part }, depth))
     }
 
-    fn building_before(
+    pub(crate) fn building_before(
         &self,
         map: &Map,
         ray: Ray3,
@@ -495,16 +525,40 @@ impl VehiclePicker {
             .into_iter()
             .filter_map(|id| {
                 let building = buildings.get(id)?;
-                let model = self
-                    .building_meshes
-                    .get(&building.kind)
-                    .filter(|_| building.development().is_none());
+                let model = self.drawn_model(building);
                 if model.is_none() && !building.obb.intersects(&segment) {
                     return None;
                 }
                 building_depth(building, ray, start..=end, model).map(|depth| (depth, id))
             })
             .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+    }
+}
+
+impl VehiclePicker {
+    /// The model a building is drawn with and the pose it is drawn at, so a click lands on what
+    /// the player sees: a service's own model, or the generated model standing in for a zoned
+    /// lot. `None` for a building drawn from its own massing, or whose model did not load.
+    fn drawn_model(&self, building: &Building) -> Option<(Transform, &PickMesh)> {
+        if building.development().is_none() {
+            if let Some(mesh) = self.building_meshes.get(&building.kind) {
+                let center = building.obb.center().z(building.height);
+                return Some((
+                    Transform::new_dir(center, instance_dir(&building.obb)?),
+                    mesh,
+                ));
+            }
+        }
+        let placed = placement(BuildingModels::get(), building)?;
+        let mesh = self
+            .model_meshes
+            .get(placed.model)?
+            .get_or_init(|| {
+                let file = &BuildingModels::get().model(placed.model).file;
+                PickMesh::load(&self.model_assets, Path::new(file))
+            })
+            .as_ref()?;
+        Some((Transform::new_dir(placed.pos, placed.dir), mesh))
     }
 }
 
@@ -533,6 +587,21 @@ impl PickRay {
     }
 }
 
+impl PickRay {
+    pub(crate) fn ray(&self) -> Ray3 {
+        self.ray
+    }
+
+    pub(crate) fn start(&self) -> f32 {
+        self.start
+    }
+
+    /// The depths along the ray that the player can see: from the camera to the ground.
+    pub(crate) fn range(&self) -> std::ops::RangeInclusive<f32> {
+        self.start..=self.end
+    }
+}
+
 fn ray_segment(ray: Ray3, start: f32, end: f32) -> Segment {
     Segment::new(
         (ray.from + ray.dir * start).xy(),
@@ -554,7 +623,7 @@ fn instance_depth(ray: Ray3, transform: Transform, bounds: AABB3) -> Option<f32>
     box_depth(instance_ray(ray, transform)?, bounds)
 }
 
-fn box_depth(ray: Ray3, bounds: AABB3) -> Option<f32> {
+pub(crate) fn box_depth(ray: Ray3, bounds: AABB3) -> Option<f32> {
     // Slabs parallel to the ray still admit points lying exactly on the box.
     let mut start = 0.0_f32;
     let mut end = f32::INFINITY;
@@ -588,13 +657,13 @@ fn legacy_growable(kind: BuildingKind) -> Option<&'static GrowableCompanyPrototy
     try_prototype(GrowableCompanyID::from(id)).filter(|proto| proto.growable)
 }
 
-struct PickMesh {
-    bounds: AABB3,
+pub(crate) struct PickMesh {
+    pub(crate) bounds: AABB3,
     triangles: Vec<[Vec3; 3]>,
 }
 
 impl PickMesh {
-    fn load(assets: &Path, path: &Path) -> Option<Self> {
+    pub(crate) fn load(assets: &Path, path: &Path) -> Option<Self> {
         use engine::meshload::{find_nodes, load_mesh_geometry};
         let (document, buffers) = load_mesh_geometry(assets, path).ok()?;
         let scene = document.default_scene()?;
@@ -660,15 +729,23 @@ fn building_depth(
     building: &Building,
     ray: Ray3,
     range: RangeInclusive<f32>,
-    model: Option<&PickMesh>,
+    model: Option<(Transform, &PickMesh)>,
 ) -> Option<f32> {
+    if let Some((transform, mesh)) = model {
+        let on_model =
+            instance_ray(ray, transform).and_then(|local| mesh.depth(local, range.clone()));
+        // The model stands inside the ground the shell keeps drawn: its walkway and skirts
+        // are clickable too.
+        let on_ground = building
+            .development()
+            .and_then(|_| PreparedShell::new(building)?.ground_depth(ray, range));
+        return match (on_model, on_ground) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+    }
     if building.development().is_some() {
         return PreparedShell::new(building)?.ray_depth(ray, range);
-    }
-    let center = building.obb.center().z(building.height);
-    let transform = Transform::new_dir(center, building.obb.axis()[0].try_normalize()?.z0());
-    if let Some(model) = model {
-        return model.depth(instance_ray(ray, transform)?, range);
     }
     let growable = legacy_growable(building.kind);
     let has_shell = building
@@ -679,7 +756,7 @@ fn building_depth(
         .any(|point| point.z > building.height + 0.2);
     let flat_sprite = match building.kind {
         BuildingKind::GoodsCompany(id) => try_prototype(id).is_some_and(|proto| {
-            matches!(proto.asset, RenderAsset::Sprite { .. })
+            render_asset(proto).is_sprite()
                 && proto.zone.is_none()
                 && proto.storage.is_none()
                 && try_prototype(ServiceID::from(id)).is_none()
@@ -705,6 +782,8 @@ fn building_depth(
         vec3(-width * 0.5, -length * 0.5, 0.0),
         vec3(width * 0.5, length * 0.5, height),
     );
+    let center = building.obb.center().z(building.height);
+    let transform = Transform::new_dir(center, instance_dir(&building.obb)?);
     instance_depth(ray, transform, bounds).filter(|depth| range.contains(depth))
 }
 
@@ -752,6 +831,11 @@ fn clip_pick_ray(ray: Ray3, bounds: AABB, limit: f32) -> Option<(f32, f32)> {
     }
     (start <= end).then_some((start, end))
 }
+
+/// The concrete the simulation lays around a shell: its walkway and retaining skirts. A model
+/// replaces the walls and roof but stands on this ground. The colour is the one
+/// `GrowableFormFit` meshes them in (`growable_shell.rs`, `let concrete`).
+pub(crate) const GROUND_COLOR: [f32; 4] = [0.37, 0.37, 0.37, 1.0];
 
 const MAX_SHELL_VERTICES: usize = 1_536;
 const MAX_SHELL_INDICES: usize = 2_304;
@@ -826,6 +910,16 @@ impl<'a> PreparedShell<'a> {
 
     fn ray_depth(&self, ray: Ray3, depth: RangeInclusive<f32>) -> Option<f32> {
         self.ray_hit(ray, depth).map(|(hit, _)| hit)
+    }
+
+    /// The nearest hit on the shell's ground alone, which a model leaves drawn.
+    fn ground_depth(&self, ray: Ray3, depth: RangeInclusive<f32>) -> Option<f32> {
+        self.faces()
+            .filter(|(_, _, color)| <[f32; 4]>::from(*color) == GROUND_COLOR)
+            .flat_map(|(face, _, _)| face_fan(face.len()).map(move |tri| tri.map(|i| face[i])))
+            .filter_map(|[a, b, c]| triangle_hit(ray, a, b, c, true))
+            .filter(|hit| depth.contains(hit))
+            .min_by(f32::total_cmp)
     }
 
     fn ray_hit(&self, ray: Ray3, depth: RangeInclusive<f32>) -> Option<(f32, Vec3)> {
@@ -1226,6 +1320,131 @@ pub(crate) mod tests {
             picker.pick(&sim, &input).map(|hit| (hit.entity, hit.part)),
             Some((train.into(), part.into())),
         );
+    }
+
+    #[test]
+    fn service_models_are_pickable_at_their_rendered_pose() {
+        use prototypes::GoodsCompanyID;
+
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let mut picker = VehiclePicker::default();
+        picker.load_pick_meshes(test_assets());
+        for name in [
+            "fire-station",
+            "police-station",
+            "clinic",
+            "school",
+            "garbage-depot",
+            "park",
+            "water-pump",
+            "sewage-outlet",
+        ] {
+            let kind = BuildingKind::GoodsCompany(GoodsCompanyID::new(name));
+            let mesh = picker
+                .building_meshes
+                .get(&kind)
+                .unwrap_or_else(|| panic!("{name} has no pick mesh"));
+            // Not a height check: a lower model under the same name is a valid swap.
+            assert!(mesh.bounds.ur.z > 2.0, "{name}: {:?}", mesh.bounds);
+            let center = mesh.bounds.center();
+            let ray = Ray3::new(vec3(center.x, center.y, 40.0), -Vec3::Z);
+            assert!(mesh.depth(ray, 0.0..=40.0).is_some(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_zoned_lot_is_picked_on_the_model_it_is_drawn_with() {
+        use crate::rendering::building_models::tests::profiled;
+
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let mut picker = VehiclePicker::default();
+        picker.load_pick_meshes(test_assets());
+        let building = profiled(
+            ZoneKind::Residential,
+            Density::Low,
+            GrowableSiteState::Active,
+        );
+        let placed = placement(BuildingModels::get(), &building).unwrap();
+        // The model is the whole house, 6 to 10 m of it standing on the 3 m grade at 0.9: a
+        // click on its upper floors hits, one beside the ground does not.
+        let down = |at: Vec2| Ray3::new(at.z(60.0), -Vec3::Z);
+        let hit = |at: Vec2| {
+            building_depth(
+                &building,
+                down(at),
+                0.0..=100.0,
+                picker.drawn_model(&building),
+            )
+        };
+        let depth = hit(placed.pos.xy()).expect("the model is pickable");
+        assert!(60.0 - depth > 3.0 + 3.0, "hit at z {}", 60.0 - depth);
+        assert!(hit(placed.pos.xy() + vec2(60.0, 0.0)).is_none());
+        // A model whose file cannot be read is not drawn, so it is not picked either.
+        picker.model_assets = PathBuf::from("/nonexistent");
+        picker.model_meshes = BuildingModels::get()
+            .models()
+            .iter()
+            .map(|_| OnceLock::new())
+            .collect();
+        assert!(picker.drawn_model(&building).is_none());
+    }
+
+    #[test]
+    fn the_walkway_a_model_stands_in_is_picked_with_its_building() {
+        use crate::rendering::building_models::tests::profiled;
+
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let mut picker = VehiclePicker::default();
+        picker.load_pick_meshes(test_assets());
+        let mut building = profiled(
+            ZoneKind::Residential,
+            Density::Low,
+            GrowableSiteState::Active,
+        );
+        // The model stands on x 12..30; the shell keeps a walkway on the street side of it, and
+        // its own massing (not drawn: the model replaces it) well off to the other side.
+        let quad = |x: [f32; 2], z: f32| {
+            vec![
+                vec3(x[0], 41.0, z),
+                vec3(x[1], 41.0, z),
+                vec3(x[1], 59.0, z),
+                vec3(x[0], 59.0, z),
+            ]
+        };
+        building
+            .mesh
+            .faces
+            .push((quad([6.0, 12.0], 3.0), GROUND_COLOR.into()));
+        building
+            .mesh
+            .faces
+            .push((quad([40.0, 50.0], 9.0), LinearColor::WHITE));
+        let hit = |at: Vec2| {
+            building_depth(
+                &building,
+                Ray3::new(at.z(60.0), -Vec3::Z),
+                0.0..=100.0,
+                picker.drawn_model(&building),
+            )
+        };
+        // Nothing is parsed at load: the first hover over a model reads only that one.
+        let parsed = |picker: &VehiclePicker| {
+            picker
+                .model_meshes
+                .iter()
+                .filter(|mesh| mesh.get().is_some())
+                .count()
+        };
+        assert_eq!(parsed(&picker), 0);
+        assert!(hit(vec2(21.0, 50.0)).is_some(), "the model itself");
+        assert_eq!(parsed(&picker), 1);
+        let walkway = hit(vec2(9.0, 50.0)).expect("the walkway is picked with the building");
+        assert!((60.0 - walkway - 3.0).abs() < 1e-3, "{walkway}");
+        assert!(hit(vec2(45.0, 50.0)).is_none(), "the hidden massing is not");
+        assert!(hit(vec2(60.0, 50.0)).is_none());
     }
 
     #[test]
