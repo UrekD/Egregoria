@@ -49,7 +49,7 @@ struct Observations {
     count: u32,
 }
 
-const LANE_SEARCH_RADIUS: f32 = 8.0;
+pub(crate) const LANE_SEARCH_RADIUS: f32 = 8.0;
 
 /// Identifies the map and the revision of its road network, including turns.
 pub fn road_network_revision(map: &Map) -> (u64, u64) {
@@ -198,7 +198,7 @@ pub(crate) fn within_lane(lane: &Lane, pos: Vec3) -> bool {
     lane.points.project_dist2(pos) <= half_width * half_width
 }
 
-fn vehicle_lane<'a>(
+pub(crate) fn vehicle_lane<'a>(
     map: &'a Map,
     entity: &VehicleEnt,
     fallback_bounds: Option<AABB>,
@@ -247,6 +247,65 @@ fn vehicle_lane<'a>(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpeedObservation {
+    pub effective_ratio: f64,
+    pub posted_ratio: f64,
+    pub meters_per_second: f64,
+}
+
+pub(crate) fn is_dwelling(transit: &Transit, id: VehicleID, ent: &VehicleEnt) -> bool {
+    matches!(ent.vehicle.kind, VehicleKind::Bus)
+        && transit
+            .runs
+            .get(&id)
+            .is_some_and(|run| run.dwell_until.is_some())
+}
+
+/// The parts of a speed sample which are already known before a lane has
+/// been resolved. Keep these at the observation boundary if lookup yields.
+#[derive(Clone, Copy)]
+pub(crate) struct VehicleSpeedSample {
+    speed: f32,
+    limit_factor: f32,
+}
+
+impl VehicleSpeedSample {
+    pub(crate) fn capture(ent: &VehicleEnt) -> Option<Self> {
+        let speed = match ent.vehicle.state {
+            VehicleState::RoadToPark(spline, progress, _) => {
+                spline.derivative(progress).mag() / TIME_TO_PARK
+            }
+            _ => ent.speed.0,
+        };
+        (ent.trans.pos.is_finite() && speed.is_finite()).then_some(Self {
+            speed,
+            limit_factor: ent.vehicle.kind.speed_factor() * ent.vehicle.max_speed_multiplier,
+        })
+    }
+
+    pub(crate) fn at_limit(self, limit: f32) -> Option<SpeedObservation> {
+        let vehicle_limit = self.limit_factor * limit;
+        if !limit.is_finite() || !vehicle_limit.is_finite() {
+            return None;
+        }
+        let effective_limit = limit.min(vehicle_limit);
+        if effective_limit <= 0.0 {
+            return None;
+        }
+        let speed = f64::from(self.speed);
+        Some(SpeedObservation {
+            effective_ratio: (speed / f64::from(effective_limit)).clamp(0.0, 1.0),
+            posted_ratio: (speed / f64::from(limit)).max(0.0),
+            meters_per_second: speed.max(0.0),
+        })
+    }
+}
+
+pub(crate) fn speed_observation(ent: &VehicleEnt, lane: &Lane) -> Option<SpeedObservation> {
+    VehicleSpeedSample::capture(ent)?.at_limit(lane.speed_limit)
+}
+
 fn sample_visible(
     sim: &Simulation,
     map: &Map,
@@ -261,43 +320,19 @@ fn sample_visible(
     let mut observations: FastMap<_, Observations> = FastMap::default();
     // Vehicle slot order fixes the order of floating-point additions.
     for (id, ent) in sim.world().vehicles.iter() {
-        if matches!(ent.vehicle.kind, VehicleKind::Bus)
-            && transit
-                .runs
-                .get(&id)
-                .is_some_and(|run| run.dwell_until.is_some())
-        {
+        if is_dwelling(&transit, id, ent) {
             continue;
         }
         let Some(lane) = vehicle_lane(map, ent, fallback_bounds, |road| requested.contains(&road))
         else {
             continue;
         };
-        let speed = match ent.vehicle.state {
-            VehicleState::RoadToPark(spline, progress, _) => {
-                spline.derivative(progress).mag() / TIME_TO_PARK
-            }
-            _ => ent.speed.0,
+        let Some(speed) = speed_observation(ent, lane) else {
+            continue;
         };
-        if !speed.is_finite() {
-            continue;
-        }
-
-        // Vehicle movement applies the kind factor and individual multiplier
-        // to the lane limit when computing free-flow speed.
-        let limit = lane.speed_limit;
-        let vehicle_limit =
-            ent.vehicle.kind.speed_factor() * ent.vehicle.max_speed_multiplier * limit;
-        if !limit.is_finite() || !vehicle_limit.is_finite() {
-            continue;
-        }
-        let effective_limit = limit.min(vehicle_limit);
-        if effective_limit <= 0.0 {
-            continue;
-        }
         let road = observations.entry(lane.parent).or_default();
-        road.total_speed += (f64::from(speed) / f64::from(effective_limit)).clamp(0.0, 1.0);
-        road.total_limit_ratio += (f64::from(speed) / f64::from(limit)).max(0.0);
+        road.total_speed += speed.effective_ratio;
+        road.total_limit_ratio += speed.posted_ratio;
         road.count = road.count.saturating_add(1);
     }
 
@@ -375,6 +410,242 @@ mod tests {
         let id = spawn_driving_vehicle(&mut ctx.g, kind, Transform::new(pos)).unwrap();
         ctx.g.world.vehicles[id].vehicle.max_speed_multiplier = 1.0;
         id
+    }
+
+    #[test]
+    fn p12_b1_paused_bootstrap_tracks_late_fire_placement_and_split_reservation() {
+        use crate::info_views::traffic::{RoadReadCursor, VisibleRoadPiece};
+        use crate::info_views::{ReadStatus, Work, WorkKind, WorkMeter};
+        use crate::map::{LanePatternBuilder, MapProject, ProjectKind};
+        use crate::map_dynamic::ParkingManagement;
+        use crate::souls::service_dispatch::{
+            commissioned_apron, relocate_station, service_station,
+        };
+        use crate::tests::p9_fire::fire_station_on_parking_loop;
+        use common::saveload::{Bincode, Encoder};
+
+        let (mut ctx, station) = fire_station_on_parking_loop();
+        let fire_truck = service_station(&ctx.g, station).unwrap().truck;
+        let mut apron = commissioned_apron(&ctx.g, station).unwrap();
+        let fire_road = apron.road;
+        let (fire_lane, parking_road, near, split, far_pose) = {
+            let map = ctx.g.map();
+            let fire_lane = apron.departure.lane;
+            let parking_road = map
+                .roads()
+                .values()
+                .find(|road| road.points.first().y == 410.0 && road.points.last().y == 410.0)
+                .unwrap()
+                .id;
+            let road = map.get(parking_road).unwrap();
+            let near = road.points.point_along(75.0);
+            let split = road.points.point_along(road.length() * 0.5);
+            let lane = map.get(fire_lane).unwrap();
+            (
+                fire_lane,
+                parking_road,
+                near,
+                split,
+                lane.points.point_along(77.0),
+            )
+        };
+        let parker = spawn_driving_vehicle(
+            &mut ctx.g,
+            VehicleKind::Car,
+            Transform::new(vec3(200.0, 280.0, near.z)),
+        )
+        .unwrap();
+        let (spot, target) = {
+            let map = ctx.g.map();
+            let mut parking = ctx.g.write::<ParkingManagement>();
+            let spot = parking.reserve_near(near, &map).unwrap();
+            let target = spot.get(&map.parking).unwrap();
+            assert_eq!(map.get(target.parent).unwrap().parent, parking_road);
+            let pose = target.trans;
+            (spot, pose)
+        };
+        let spot_id = spot.id();
+        ctx.g.world.vehicles[parker].begin_parking(
+            parker,
+            target,
+            spot,
+            &mut ctx.g.resources.write::<ParkingManagement>(),
+        );
+        let start = ctx.g.map().get(fire_lane).unwrap().points.point_along(25.0);
+        ctx.g.world.vehicles[fire_truck].trans.pos = start;
+        ctx.g.world.vehicles[fire_truck].vehicle.state = VehicleState::Driving;
+        ctx.g.world.vehicles[fire_truck].speed.0 = 5.0;
+        ctx.g.world.vehicles[fire_truck].collider = None;
+
+        // A paused boundary's automatic grant cannot finish this roster.
+        for _ in 0..300 {
+            crate::transportation::spawn_fire_truck(
+                &mut ctx.g,
+                Transform::new(vec3(200.0, 280.0, near.z)),
+            );
+        }
+        ctx.g.set_info_observation(true);
+        let seed_one = || WorkMeter::new(Work::uniform(0).with(WorkKind::Expansion, 1));
+        ctx.g.maintain_info_views(&mut seed_one());
+        let tick = ctx.g.get_tick();
+        let before = ctx.g.info_boundary();
+        let mut cursor = RoadReadCursor::default();
+        let read = |sim: &Simulation, road, cursor: &mut RoadReadCursor| {
+            sim.road_users(
+                road,
+                sim.info_view_stamp(),
+                cursor,
+                &mut WorkMeter::new(Work::uniform(8192)),
+            )
+        };
+        assert_ne!(
+            read(&ctx.g, fire_road, &mut cursor).status,
+            ReadStatus::Ready
+        );
+
+        // Fire moves its truck after the itinerary pass. The actual relocation
+        // path writes through the same vehicle point seam as dispatch and parking.
+        {
+            let (world, resources) = ctx.g.world_res();
+            crate::map_dynamic::itinerary_update(world, resources);
+        }
+        assert!(start.x.div_euclid(32.0) != far_pose.x.div_euclid(32.0));
+        apron.bay.pos = far_pose;
+        relocate_station(&mut ctx.g, station, apron);
+        {
+            let mut map = ctx.g.map_mut();
+            map.make_connection(
+                MapProject {
+                    pos: split,
+                    kind: ProjectKind::Road(parking_road),
+                },
+                MapProject::ground(split + vec3(0.0, -85.0, 0.0)),
+                None,
+                &LanePatternBuilder::default().build(),
+            )
+            .unwrap();
+            assert!(map.get(parking_road).is_none());
+        }
+        let split_road = {
+            let map = ctx.g.map();
+            let spot = map
+                .parking
+                .get(spot_id)
+                .expect("split retains the inbound reservation");
+            map.get(spot.parent).unwrap().parent
+        };
+        assert_ne!(parking_road, split_road);
+        let instant = *ctx.g.read::<prototypes::GameTime>();
+        // Leave the maintenance cursor cold at the first read of this boundary.
+        // SetGameTime exercises the real paused publication on the same tick.
+        ctx.g
+            .apply_commands([&crate::WorldCommand::SetGameTime(instant)]);
+        assert_eq!(ctx.g.get_tick(), tick);
+        assert!(ctx.g.info_boundary().edit_seq > before.edit_seq);
+        assert_eq!(
+            read(&ctx.g, parking_road, &mut cursor).status,
+            ReadStatus::Unavailable(crate::info_views::UnavailableReason::InvalidKey)
+        );
+
+        for (road, owner) in [(fire_road, fire_truck), (split_road, parker)] {
+            let page = read(&ctx.g, road, &mut cursor);
+            assert_ne!(page.status, ReadStatus::Ready);
+            assert!(page.rows.iter().all(|row| row.owner == owner.into()));
+        }
+        for _ in 0..64 {
+            ctx.g
+                .maintain_info_views(&mut WorkMeter::new(Work::uniform(1)));
+        }
+        for (road, owner) in [(fire_road, fire_truck), (split_road, parker)] {
+            let expected = sample_road_users(&ctx.g, road);
+            let mut cursor = RoadReadCursor::default();
+            let mut all = Vec::new();
+            for _ in 0..8192 {
+                let page = ctx.g.road_users(
+                    road,
+                    ctx.g.info_view_stamp(),
+                    &mut cursor,
+                    &mut WorkMeter::new(Work::uniform(1).with(WorkKind::CopiedByte, 256)),
+                );
+                assert!(page.work.count(WorkKind::Projection) <= 1);
+                all.extend(page.rows);
+                if page.status == ReadStatus::Ready {
+                    break;
+                }
+                assert!(page.cursor.is_some());
+            }
+            let (_, count, status) = cursor.counts().unwrap();
+            assert_eq!(status, ReadStatus::Ready);
+            assert_eq!(
+                (count.cars, count.trucks, count.buses, count.pedestrians),
+                (
+                    expected.cars.into(),
+                    expected.trucks.into(),
+                    expected.buses.into(),
+                    expected.pedestrians.into()
+                )
+            );
+            assert_eq!(
+                all.iter().filter(|row| row.owner == owner.into()).count(),
+                1
+            );
+            let current = all.iter().find(|row| row.owner == owner.into()).unwrap();
+            if owner == fire_truck {
+                assert_eq!(current.position, far_pose);
+            }
+            let live = ctx.g.road_live_speed(
+                VisibleRoadPiece { road, bounds: None },
+                ctx.g.info_boundary(),
+                &mut RoadReadCursor::default(),
+                &mut WorkMeter::new(Work::uniform(8192)),
+            );
+            assert_eq!(live.status, ReadStatus::Ready);
+            assert_eq!(
+                live.rows.len(),
+                sample(&ctx.g, [road].into_iter())[&road].samples as usize
+            );
+        }
+        assert_eq!(ctx.g.get_tick(), tick);
+
+        // A regular loaded slot reopens with a fresh source, the same answers
+        // as a cold clone and unchanged legacy bytes.
+        let (mut ordinary, [road, _], [lane, _]) = streets();
+        add_vehicle(&mut ordinary, lane, 32.0, VehicleKind::Car);
+        let bytes = Bincode::encode(&ordinary.g).unwrap();
+        let loaded: Simulation = Bincode::decode(&bytes).unwrap();
+        assert_eq!(ordinary.g.hashes(), loaded.hashes());
+        for sim in [&ordinary.g, &loaded] {
+            sim.set_info_observation(true);
+        }
+        let narrow = || WorkMeter::new(Work::uniform(1));
+        // Geometry and owner membership both advance under the supplied grant.
+        let mut a_cursor = RoadReadCursor::default();
+        let mut b_cursor = RoadReadCursor::default();
+        assert_eq!(
+            read(&ordinary.g, road, &mut a_cursor).status,
+            ReadStatus::Loading
+        );
+        assert_eq!(
+            read(&loaded, road, &mut b_cursor).status,
+            ReadStatus::Loading
+        );
+        for _ in 0..128 {
+            let mut a = narrow();
+            let mut b = narrow();
+            ordinary.g.maintain_info_views(&mut a);
+            loaded.maintain_info_views(&mut b);
+            assert_eq!(a.work(), b.work());
+            let a = read(&ordinary.g, road, &mut a_cursor);
+            let b = read(&loaded, road, &mut b_cursor);
+            assert_eq!((a.rows, a.work, a.status), (b.rows, b.work, b.status));
+            if a.status == ReadStatus::Ready {
+                break;
+            }
+        }
+        let a = read(&ordinary.g, road, &mut RoadReadCursor::default());
+        let b = read(&loaded, road, &mut RoadReadCursor::default());
+        assert_eq!(a.status, ReadStatus::Ready);
+        assert_eq!((a.rows, a.work, a.status), (b.rows, b.work, b.status));
     }
 
     #[test]

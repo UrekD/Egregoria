@@ -292,58 +292,102 @@ pub struct Map {
     pub(super) water_services: super::WaterServiceCache,
 }
 
+/// Immutable road records for a yielded traffic lookup.
+pub(crate) struct TrafficNetwork {
+    roads: ConstructionStore<RoadID, Road>,
+    lanes: ConstructionStore<LaneID, Lane>,
+}
+
+impl TrafficNetwork {
+    pub(crate) fn stores(&self) -> (&Roads, &Lanes) {
+        (&self.roads, &self.lanes)
+    }
+}
+
+/// The resumable position of one utility sample proof.
+#[derive(Clone, Debug, Default)]
+pub struct UtilityProof {
+    key: Option<(u64, u64)>,
+    after: Option<super::NetworkObjectID>,
+    checked: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UtilityProofStatus {
+    /// The grant ran out before the members were compared. Never cache this.
+    Pending,
+    Match,
+    Mismatch,
+}
+
 /// A detached, read-only source for presentation geometry.
-pub struct RenderMap(Map, BTreeMap<BuildingID, Vec<[Vec3; 2]>>);
+pub struct RenderMap {
+    map: Map,
+    parking_pavement: BTreeMap<BuildingID, Vec<[Vec3; 2]>>,
+}
 
 impl RenderMap {
+    pub fn matches_pick_source(&self, map: &Map) -> bool {
+        self.map.identity() == map.identity()
+            && self.map.directed_route_revision() == map.directed_route_revision()
+            && self.map.environment.base_revision == map.environment.base_revision
+            && self.map.environment().water_revision() == map.environment().water_revision()
+    }
+
+    pub fn road_pick_padding(&self) -> f32 {
+        self.map.spatial_map.road_pick_padding()
+    }
+
     pub fn with_parking_pavement(mut self, pavement: BTreeMap<BuildingID, Vec<[Vec3; 2]>>) -> Self {
-        self.1 = pavement;
+        self.parking_pavement = pavement;
         self
     }
 
     pub fn parking_pavement(&self, building: BuildingID) -> &[[Vec3; 2]] {
-        self.1.get(&building).map_or(&[], Vec::as_slice)
+        self.parking_pavement
+            .get(&building)
+            .map_or(&[], Vec::as_slice)
     }
 
     pub fn is_ruined(&self, id: BuildingID) -> bool {
-        self.0.is_ruined(id)
+        self.map.is_ruined(id)
     }
 
     pub fn environment(&self) -> &Environment {
-        self.0.environment()
+        self.map.environment()
     }
 
     pub fn spatial_map(&self) -> &SpatialMap {
-        self.0.spatial_map()
+        self.map.spatial_map()
     }
 
     pub fn roads(&self) -> &Roads {
-        self.0.roads()
+        self.map.roads()
     }
 
     pub fn lanes(&self) -> &Lanes {
-        self.0.lanes()
+        self.map.lanes()
     }
 
     pub fn intersections(&self) -> &Intersections {
-        self.0.intersections()
+        self.map.intersections()
     }
 
     pub fn buildings(&self) -> &Buildings {
-        self.0.buildings()
+        self.map.buildings()
     }
 
     pub fn lots(&self) -> &Lots {
-        self.0.lots()
+        self.map.lots()
     }
 
     pub fn canonical_position(&self, object: ProjectKind) -> Vec2 {
-        object.canonical_position(&self.0)
+        object.canonical_position(&self.map)
     }
 
     pub fn check_growable_lot(&self, lot: &Lot, zone: ZoneCell) -> Result<(), GrowableLotError> {
         // The footprint and initial form use only pinned map geometry.
-        crate::souls::growth::check_growable_lot(&self.0, lot, zone).map(|_| ())
+        crate::souls::growth::check_growable_lot(&self.map, lot, zone).map(|_| ())
     }
 }
 
@@ -483,22 +527,35 @@ impl Map {
         }
     }
 
+    pub(crate) fn traffic_network(&self) -> TrafficNetwork {
+        TrafficNetwork {
+            roads: self.roads.clone(),
+            lanes: self.lanes.clone(),
+        }
+    }
+
     /// Pin the immutable inputs used by terrain and map mesh preparation.
     /// The source has independent subscribers for the renderer's dirty chunks.
     pub fn render_snapshot(&self) -> RenderMap {
-        RenderMap(Self {
-            land_ownership: self.land_ownership.clone(),
-            no_frontage: self.no_frontage.clone(),
-            roads: self.roads.clone(),
-            lanes: self.lanes.clone(),
-            intersections: self.intersections.clone(),
-            buildings: self.buildings.clone(),
-            lots: self.lots.clone(),
-            spatial_map: self.spatial_map.clone(),
-            environment: self.environment.clone(),
-            ruins: self.ruins.clone(),
-            ..Self::empty()
-        }, BTreeMap::new())
+        RenderMap {
+            map: Self {
+                land_ownership: self.land_ownership.clone(),
+                no_frontage: self.no_frontage.clone(),
+                roads: self.roads.clone(),
+                lanes: self.lanes.clone(),
+                intersections: self.intersections.clone(),
+                buildings: self.buildings.clone(),
+                lots: self.lots.clone(),
+                spatial_map: self.spatial_map.clone(),
+                environment: self.environment.clone(),
+                ruins: self.ruins.clone(),
+                identity: self.identity,
+                walking_topology_generation: self.walking_topology_generation,
+                driving_policy_generation: self.driving_policy_generation,
+                ..Self::empty()
+            },
+            parking_pavement: BTreeMap::new(),
+        }
     }
 
     /// Advances whenever the buildings are borrowed mutably; unchanged means the
@@ -512,8 +569,86 @@ impl Map {
         self.lots.revision()
     }
 
-    pub(crate) fn identity(&self) -> u64 {
+    pub fn identity(&self) -> u64 {
         self.identity
+    }
+
+    pub fn terrain_view_revision(&self) -> (u64, u64) {
+        (
+            self.environment.base_revision,
+            self.environment.water_revision(),
+        )
+    }
+
+    /// A cheap dry-chunk rejection for the paged hydrology compositor.
+    pub fn water_chunk_may_be_wet(&self, chunk: TerrainChunkID) -> bool {
+        self.environment.water.sea_level_dm.is_some()
+            || self.environment.water.fresh.contains_key(&chunk)
+    }
+
+    /// Proof for the legacy utility publication until stamped point rows are
+    /// available. A cold or large component proves across frames: `Pending`
+    /// keeps the cursor in `proof`, only `Mismatch` means the sample is stale.
+    pub fn prove_utility_sample(
+        &self,
+        flow: &crate::map_dynamic::UtilityFlow,
+        id: super::ElectricityNetworkID,
+        proof: &mut UtilityProof,
+        meter: &mut crate::info_views::WorkMeter,
+    ) -> UtilityProofStatus {
+        use crate::info_views::WorkKind;
+        use std::ops::Bound::{Excluded, Unbounded};
+        if flow.water_pending(self) {
+            return UtilityProofStatus::Mismatch;
+        }
+        let Some((sampled, network)) = flow
+            .sampled_members
+            .get(&id)
+            .zip(self.electricity.networks.get(&id))
+        else {
+            return UtilityProofStatus::Mismatch;
+        };
+        if flow.sampled_topology_is_current(self) {
+            return UtilityProofStatus::Match;
+        }
+        let key = (
+            self.electricity.generation(),
+            self.environment().water_revision(),
+        );
+        if proof.key != Some(key) {
+            *proof = UtilityProof {
+                key: Some(key),
+                ..UtilityProof::default()
+            };
+        }
+        if sampled.len() != network.objects.len() {
+            return UtilityProofStatus::Mismatch;
+        }
+        let left = sampled.len() - proof.checked;
+        // Reserve both the member proof and the stock point reader's check.
+        let step = left.min(meter.remaining(WorkKind::Membership) as usize / 4);
+        if left > 0 && step == 0 {
+            return UtilityProofStatus::Pending;
+        }
+        let from = proof.after.map_or(Unbounded, Excluded);
+        let spent = u32::try_from(step * 4).unwrap_or(u32::MAX);
+        assert!(meter.spend(WorkKind::Membership, spent));
+        let mut theirs = sampled.range((from, Unbounded));
+        let mut ours = network.objects.range((from, Unbounded));
+        for _ in 0..step {
+            match (theirs.next(), ours.next()) {
+                (Some(a), Some(b)) if a == b => {
+                    proof.after = Some(*a);
+                    proof.checked += 1;
+                }
+                _ => return UtilityProofStatus::Mismatch,
+            }
+        }
+        if proof.checked == sampled.len() {
+            UtilityProofStatus::Match
+        } else {
+            UtilityProofStatus::Pending
+        }
     }
 
     /// Borrow the live terrain. Water edits go through the simulation dispatcher.
@@ -2706,6 +2841,18 @@ impl Map {
         zone: Option<Zone>,
         connected_road: Option<RoadID>,
     ) -> Result<PreparedSpecialBuilding, crate::world_command::Rejection> {
+        self.prepare_special_building_with_siting(obb, kind, gen, zone, connected_road, None)
+    }
+
+    pub(crate) fn prepare_special_building_with_siting(
+        &self,
+        obb: OBB,
+        kind: BuildingKind,
+        gen: BuildingGen,
+        zone: Option<Zone>,
+        connected_road: Option<RoadID>,
+        siting: Option<super::WaterSitingProof>,
+    ) -> Result<PreparedSpecialBuilding, crate::world_command::Rejection> {
         use crate::world_command::Rejection;
         let zone = zone
             .map(|zone| zone.normalized().ok_or(Rejection::InvalidZone))
@@ -2717,8 +2864,17 @@ impl Map {
         if !Building::dry_footprint(&self.environment, &obb, zone.as_ref()) {
             return Err(Rejection::WetFootprint);
         }
-        super::validate_water_service_placement(self, kind, obb, connected_road)
-            .map_err(Rejection::WaterServiceSite)?;
+        if let Some(siting) = siting {
+            let result = siting
+                .for_placement(self, kind, obb, connected_road)
+                .ok_or(Rejection::WaterWorkLimit)?;
+            if self.environment.strict_water_siting() {
+                result.map_err(Rejection::WaterServiceSite)?;
+            }
+        } else {
+            super::validate_water_service_placement(self, kind, obb, connected_road)
+                .map_err(Rejection::WaterServiceSite)?;
+        }
         if let Some(road) = connected_road {
             let road = self.roads.get(road).ok_or(Rejection::MissingReference)?;
             if road.is_walking_path() {

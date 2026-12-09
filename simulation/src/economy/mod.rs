@@ -395,7 +395,8 @@ pub fn market_update(world: &mut World, resources: &mut Resources) {
         if trade.kind == job_opening {
             if let SoulID::GoodsCompany(id) = trade.seller.0 {
                 let comp = world.companies.get_mut(id).unwrap();
-                comp.workers.0.push(trade.buyer.0.try_into().unwrap())
+                comp.workers.0.push(trade.buyer.0.try_into().unwrap());
+                crate::info_views::fields::regional_address_changed(resources, comp.comp.building);
             }
         }
         let category = if trade.money_delta < Money::ZERO {

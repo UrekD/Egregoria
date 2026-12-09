@@ -1,12 +1,15 @@
-use geom::{Circle, Intersect, Polygon, Shape, Vec2, Vec3, OBB};
+use geom::{Circle, Intersect, Polygon, Segment, Shape, Vec2, Vec3, AABB, OBB};
 use ordered_float::OrderedFloat;
 use prototypes::Size2D;
 use std::collections::BTreeSet;
+use std::task::Poll;
 
+use crate::info_views::{WorkKind, WorkMeter};
 use crate::world_command::Rejection;
 
 use super::{
-    Building, Intersection, IntersectionID, Map, ProjectFilter, ProjectKind, Road, RoadID, Turn,
+    Building, Intersection, IntersectionID, Map, ProjectFilter, ProjectKind, Road, RoadID,
+    SpatialPickCursor, Turn,
 };
 
 const CURB_SETBACK_M: f32 = 0.25;
@@ -44,6 +47,99 @@ pub struct PlacementPose {
     pub height: Option<f32>,
 }
 
+/// Road geometry for a provisional utility ghost. Authoritative placement
+/// still checks frontage, overlapping objects, siting and fallbacks.
+pub struct SpecialRoadPreview {
+    center: Vec2,
+    size: Size2D,
+    cursor: SpatialPickCursor,
+    seen: BTreeSet<RoadID>,
+    road: Option<(RoadID, usize)>,
+    best: Option<(OrderedFloat<f32>, RoadID, Vec2, Vec2)>,
+}
+
+impl SpecialRoadPreview {
+    pub fn new(center: Vec2, size: Size2D) -> Option<Self> {
+        let reach = size.diag() * 0.5;
+        if !center.is_finite() || !reach.is_finite() || reach <= 0.0 {
+            return None;
+        }
+        let cursor = SpatialPickCursor::new(AABB::centered(center, Vec2::splat(reach * 2.0)))?;
+        Some(Self {
+            center,
+            size,
+            cursor,
+            seen: BTreeSet::new(),
+            road: None,
+            best: None,
+        })
+    }
+
+    pub fn resume(&mut self, map: &Map, meter: &mut WorkMeter) -> Poll<Option<(OBB, RoadID)>> {
+        loop {
+            if self.road.is_none() {
+                match self
+                    .cursor
+                    .next(map.spatial_map(), ProjectFilter::ROAD, meter)
+                {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(None) => break,
+                    Poll::Ready(Some(ProjectKind::Road(id))) if self.seen.insert(id) => {
+                        if !map.roads()[id].is_walking_path() {
+                            self.road = Some((id, 0));
+                        }
+                    }
+                    Poll::Ready(Some(_)) => {}
+                }
+            }
+            let Some((id, segment)) = &mut self.road else {
+                continue;
+            };
+            let road = &map.roads()[*id];
+            let points = road.points().as_slice();
+            while let Some(points) = points.get(*segment..*segment + 2) {
+                if !meter.spend(WorkKind::Projection, 1) {
+                    return Poll::Pending;
+                }
+                *segment += 1;
+                let edge = Segment::new(points[0].xy(), points[1].xy());
+                let Some(tangent) = (edge.dst - edge.src).try_normalize() else {
+                    continue;
+                };
+                let projected = edge.project(self.center);
+                let distance = OrderedFloat(projected.distance2(self.center));
+                let limit = self.size.diag() * 0.5 + road.width * 0.5;
+                if distance.0 <= limit * limit
+                    && self
+                        .best
+                        .is_none_or(|(old, road, _, _)| (distance, *id) < (old, road))
+                {
+                    self.best = Some((distance, *id, projected, tangent));
+                }
+            }
+            self.road = None;
+        }
+        Poll::Ready(self.best.map(|(_, id, projected, tangent)| {
+            let normal = tangent.perpendicular();
+            let normal = if (self.center - projected).dot(normal) > 0.0 {
+                normal
+            } else {
+                -normal
+            };
+            let setback = self.size.w * 0.5 + map.roads()[id].width * 0.5 + CURB_SETBACK_M;
+            (
+                OBB::new(
+                    projected + normal * setback,
+                    normal,
+                    self.size.w,
+                    self.size.h,
+                ),
+                id,
+            )
+        }))
+    }
+}
+
 impl From<PlacementError> for PlacementFailure {
     fn from(error: PlacementError) -> Self {
         Self {
@@ -70,9 +166,22 @@ pub fn snap_special_building<T>(
     size: Size2D,
     mut validate: impl FnMut(&SpecialBuildArgs) -> Result<T, Rejection>,
 ) -> Result<(SpecialBuildArgs, T), PlacementFailure> {
+    match snap_special_building_preview(map, cursor, size, |args| Poll::Ready(validate(args))) {
+        Poll::Ready(result) => result,
+        Poll::Pending => unreachable!("ordinary placement validates each candidate synchronously"),
+    }
+}
+
+/// A pending nearer candidate retains priority over its fallback candidates.
+pub fn snap_special_building_preview<T>(
+    map: &Map,
+    cursor: Vec3,
+    size: Size2D,
+    mut validate: impl FnMut(&SpecialBuildArgs) -> Poll<Result<T, Rejection>>,
+) -> Poll<Result<(SpecialBuildArgs, T), PlacementFailure>> {
     let reach = size.diag() * 0.5;
     if !cursor.is_finite() || !reach.is_finite() || size.w <= 0.0 || size.h <= 0.0 {
-        return Err(PlacementError::InvalidTerrain.into());
+        return Poll::Ready(Err(PlacementError::InvalidTerrain.into()));
     }
 
     let cursor = cursor.xy();
@@ -93,7 +202,7 @@ pub fn snap_special_building<T>(
     candidates.sort_unstable_by_key(|&(distance, id, _)| (distance, id));
 
     let Some(&(OrderedFloat(nearest_distance), nearest_id, _)) = candidates.first() else {
-        return Err(PlacementError::NoRoad.into());
+        return Poll::Ready(Err(PlacementError::NoRoad.into()));
     };
     let fallback_limit = (nearest_distance * FALLBACK_DISTANCE_RATIO)
         .min(nearest_distance + FALLBACK_EXTRA_DISTANCE_M);
@@ -103,25 +212,31 @@ pub fn snap_special_building<T>(
         if distance > fallback_limit {
             break;
         }
-        let placement = snap_to_road(map, cursor, size, road).and_then(|mut args| {
-            args.using_fallback = id != nearest_id;
-            match validate(&args) {
-                Ok(payload) => Ok((args, payload)),
-                Err(reason) => Err(PlacementPose {
-                    obb: args.obb,
-                    height: Some(args.height),
+        let placement = match snap_to_road(map, cursor, size, road) {
+            Ok(mut args) => {
+                args.using_fallback = id != nearest_id;
+                match validate(&args) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(payload)) => Ok((args, payload)),
+                    Poll::Ready(Err(reason)) => Err(PlacementPose {
+                        obb: args.obb,
+                        height: Some(args.height),
+                    }
+                    .failure(PlacementError::CommandRejected(reason))),
                 }
-                .failure(PlacementError::CommandRejected(reason))),
             }
-        });
+            Err(error) => Err(error),
+        };
         match placement {
-            Ok(placement) => return Ok(placement),
+            Ok(placement) => return Poll::Ready(Ok(placement)),
             Err(error) => {
                 nearest_error.get_or_insert(error);
             }
         }
     }
-    Err(nearest_error.unwrap_or_else(|| PlacementError::NoRoad.into()))
+    Poll::Ready(Err(
+        nearest_error.unwrap_or_else(|| PlacementError::NoRoad.into())
+    ))
 }
 
 fn snap_to_road(

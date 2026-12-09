@@ -492,6 +492,21 @@ pub fn benchmark_layout_with_scale(
     report(ctx, Workload::Grid { case, fixture }, window)
 }
 
+/// Stock compact pilot for the P12 slot and receipt seams.
+pub fn p12_stock_fixture() -> Result<Simulation, String> {
+    let mut ctx = ScenarioCtx::new(SimulationOptions {
+        terrain_size: 16,
+        preset: MapPreset::Flat,
+        persons_per_agent: PopulationScale::REALISTIC.persons_per_agent(),
+        ..perf::OPTIONS
+    });
+    setup_grid(&mut ctx, 4, 16)?;
+    if ctx.sim.world().humans.len() != 16 {
+        return Err("P12 pilot expected 16 simulated residents".into());
+    }
+    Ok(ctx.sim)
+}
+
 fn setup_grid(ctx: &mut ScenarioCtx, side: usize, agents: usize) -> Result<(), String> {
     let origin = vec2(5_200.0, 900.0);
     let pattern = LanePatternBuilder::new().build();

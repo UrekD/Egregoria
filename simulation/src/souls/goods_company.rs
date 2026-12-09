@@ -320,6 +320,7 @@ pub fn company_system(world: &mut World, res: &mut Resources) {
         time: &time,
         cargo: &cargo,
         parking: &res.read(),
+        world_epoch: res.read::<crate::info_views::Observation>().world_epoch,
     };
     let mut rosters = res.write::<JobRosters>();
     rosters.forget_removed_companies(world);
@@ -478,7 +479,7 @@ pub fn company_system(world: &mut World, res: &mut Resources) {
             rosters.mark_staffed(me, &c.workers.0, world.humans.work_released());
         }
         if proto.storage.is_some() {
-            assignments.assign(c, &mut world.humans, &world.vehicles, &staffing);
+            assignments.assign(me, c, &mut world.humans, &world.vehicles, &staffing);
             return;
         }
         if c.comp.driver.is_some_and(|driver| {
@@ -505,7 +506,7 @@ pub fn company_system(world: &mut World, res: &mut Resources) {
                 || c.comp.trucks.len() > 1
                 || late_driver)
         {
-            let driver = assignments.assign(c, &mut world.humans, &world.vehicles, &staffing);
+            let driver = assignments.assign(me, c, &mut world.humans, &world.vehicles, &staffing);
             c.comp.driver = c.comp.driver.or(driver);
         }
 
@@ -546,6 +547,7 @@ struct FleetStaffing<'a> {
     /// Tells drivers bringing an empty truck back.
     cargo: &'a CargoBook,
     parking: &'a crate::map_dynamic::ParkingManagement,
+    world_epoch: u64,
 }
 
 impl FleetStaffing<'_> {
@@ -628,6 +630,7 @@ impl FleetAssignments {
     /// truck whose driver is late goes to a worker who is already there.
     fn assign(
         &mut self,
+        id: crate::CompanyID,
         company: &mut CompanyEnt,
         humans: &mut HumanStorage,
         vehicles: &slotmapd::HopSlotMap<VehicleID, VehicleEnt>,
@@ -645,6 +648,17 @@ impl FleetAssignments {
         trucks.clear();
         idle.clear();
         let building = company.comp.building;
+        let record = |truck, driver| {
+            staffing.cargo.manifest_drivers.lock().unwrap().assign(
+                staffing.world_epoch,
+                truck,
+                crate::info_views::freight::Assignment {
+                    company: id,
+                    depot: building,
+                    driver,
+                },
+            );
+        };
         for &worker in &company.workers.0 {
             let work = humans
                 .get(worker)
@@ -712,6 +726,7 @@ impl FleetAssignments {
                     load: None,
                 };
             });
+            record(truck, replacement);
             if company.comp.driver == Some(late) {
                 company.comp.driver = Some(replacement);
             }
@@ -728,6 +743,7 @@ impl FleetAssignments {
                     load: None,
                 };
             });
+            record(truck, worker);
         }
         first
     }
@@ -960,5 +976,95 @@ mod tests {
         f.run_company_system();
         assert_eq!(f.workplace(r[1]), Some(f.building(other)));
         assert!(f.is_staffed(shop));
+    }
+
+    /// H1 (INT-A): pairing an idle worker with a truck must record the driver in
+    /// the live freight manifest's driver registry, under the live world epoch.
+    #[test]
+    fn freight_manifest_records_fleet_assignments() {
+        let mut f = fixture();
+        // The DriverIndex is epoch-gated: it only records under a live epoch.
+        f.ctx.g.set_info_observation(true);
+        let ProjectKind::Road(road) = f
+            .ctx
+            .g
+            .map()
+            .project(vec3(440.0, 100.0, 0.0), 2.0, ProjectFilter::ROAD)
+            .kind
+        else {
+            panic!("no fixture road");
+        };
+        let proto = GoodsCompanyID::new("small-depot").prototype();
+        let building = f
+            .ctx
+            .g
+            .map_mut()
+            .build_special_building(
+                &OBB::new(vec2(440.0, 80.0), geom::Vec2::X, 40.0, 40.0),
+                BuildingKind::GoodsCompany(proto.id),
+                proto.bgen,
+                None,
+                Some(road),
+            )
+            .unwrap();
+        let company = f.ctx.g.world_mut_unchecked().insert(CompanyEnt {
+            trans: Transform::new(Vec3::ZERO),
+            comp: GoodsCompanyState {
+                proto: proto.id,
+                building,
+                max_workers: 12,
+                progress: 0.0,
+                driver: None,
+                trucks: vec![],
+            },
+            workers: Default::default(),
+            sold: Default::default(),
+            bought: Default::default(),
+        });
+        {
+            let mut infos = f.ctx.g.write::<BuildingInfos>();
+            infos.insert(building);
+            infos.set_owner(building, SoulID::GoodsCompany(company));
+        }
+        let door = f.ctx.g.map().get(building).unwrap().door_pos;
+        let truck = spawn_truck_at_depot(&mut f.ctx.g, door);
+        f.ctx.g.world_mut_unchecked().companies[company].comp.trucks = vec![truck];
+
+        // An idle worker at the depot waits for a truck.
+        let worker = f.residents[0];
+        {
+            let world = f.ctx.g.world_mut_unchecked();
+            world.companies[company].workers.0.push(worker);
+            world.humans.edit(worker, |human| {
+                human.location = Location::Building(building);
+                human.work = Some(Work::new(building, WorkKind::Worker, 0.0));
+            });
+        }
+
+        f.run_company_system();
+
+        // The pairing turned the worker into the truck's driver ...
+        assert!(matches!(
+            f.ctx.g.world().humans[worker].work.as_ref().unwrap().kind,
+            WorkKind::Driver { truck: paired, .. } if paired == truck
+        ));
+        // ... and recorded it in the live freight manifest's driver registry.
+        let epoch = f
+            .ctx
+            .g
+            .read::<crate::info_views::Observation>()
+            .world_epoch;
+        let recorded = f
+            .ctx
+            .g
+            .read::<CargoBook>()
+            .manifest_drivers
+            .lock()
+            .unwrap()
+            .get(epoch, truck);
+        assert_eq!(
+            recorded.map(|a| (a.company, a.depot, a.driver)),
+            Some((company, building, worker))
+        );
     }
 }

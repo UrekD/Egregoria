@@ -1344,7 +1344,9 @@ impl Market {
                             break;
                         };
                         let (_, donor, _) = donors.swap_remove(index);
-                        Self::release_worker(market, world, &map, job, donor, worker, workplace);
+                        Self::release_worker(
+                            market, world, resources, &map, job, donor, worker, workplace,
+                        );
                         SoulID::Human(worker)
                     }
                     None => break,
@@ -1406,7 +1408,9 @@ impl Market {
                     Some((id, worker))
                 });
                 if let Some((donor, worker)) = surplus {
-                    Self::release_worker(market, world, &map, job, donor, worker, workplace);
+                    Self::release_worker(
+                        market, world, resources, &map, job, donor, worker, workplace,
+                    );
                     trades.push(Self::hire_worker(
                         market,
                         job,
@@ -1451,6 +1455,7 @@ impl Market {
     fn release_worker(
         market: &mut SingleMarket,
         world: &mut World,
+        resources: &Resources,
         map: &Map,
         job: ItemID,
         donor: CompanyID,
@@ -1460,6 +1465,7 @@ impl Market {
         let company = &mut world.companies[donor];
         let previous = company.comp.building;
         company.workers.0.retain(|&id| id != worker);
+        crate::info_views::fields::regional_address_changed(resources, previous);
         let capital = market
             .capital
             .entry(SoulID::GoodsCompany(donor))

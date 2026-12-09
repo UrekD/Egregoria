@@ -186,6 +186,21 @@ impl ServiceIncidents {
         !self.active.is_empty()
     }
 
+    pub(crate) fn active_after(
+        &self,
+        after: Option<BuildingID>,
+    ) -> impl Iterator<Item = &FireIncidentView> {
+        use std::ops::Bound::Unbounded;
+        self.active
+            .range((after.map_or(Unbounded, Excluded), Unbounded))
+            .map(|(_, incident)| incident)
+    }
+
+    /// Changes whenever an incident starts or ends, for pages that walk the active table.
+    pub(crate) fn table_revision(&self) -> (u64, usize) {
+        (self.next_id, self.active.len())
+    }
+
     pub fn active(&self) -> impl Iterator<Item = &FireIncidentView> {
         self.active.values()
     }
@@ -250,10 +265,10 @@ impl ServiceIncidents {
         self.counters.admitted += 1;
     }
 
-    fn remove_active(&mut self, site: BuildingID) {
-        if let Some(incident) = self.active.remove(&site) {
-            self.scheduled.remove(&(incident.next_update, site));
-        }
+    fn remove_active(&mut self, site: BuildingID) -> Option<FireIncidentView> {
+        let incident = self.active.remove(&site)?;
+        self.scheduled.remove(&(incident.next_update, site));
+        Some(incident)
     }
 }
 
@@ -263,7 +278,11 @@ pub fn fire_incident(sim: &Simulation, site: BuildingID) -> Option<FireIncidentV
 
 pub(crate) fn remove_incident(sim: &Simulation, site: BuildingID) {
     let mut incidents = sim.write::<ServiceIncidents>();
-    incidents.remove_active(site);
+    if let Some(incident) = incidents.remove_active(site) {
+        if let Some(mut history) = sim.fire_history_write() {
+            history.end(incident, None);
+        }
+    }
     if let Some(offer) = incidents.pending.get(&site).copied() {
         incidents.remove_offer(offer);
         incidents.counters.ineligible += 1;
@@ -275,6 +294,7 @@ pub(crate) fn elapsed_tick(sim: &Simulation) -> Tick {
 }
 
 pub fn events_update(sim: &mut Simulation) {
+    sim.initialize_fire_history();
     let tick = elapsed_tick(sim);
     let mut loss = None;
     {
@@ -311,7 +331,11 @@ pub fn events_update(sim: &mut Simulation) {
             }
             incidents.scheduled.pop_first();
             let Some(building) = map.get(id) else {
-                incidents.active.remove(&id);
+                if let Some(incident) = incidents.active.remove(&id) {
+                    if let Some(mut display) = sim.fire_history_write() {
+                        display.end(incident, None);
+                    }
+                }
                 continue;
             };
             let incident = incidents.active.get_mut(&id).expect("scheduled incident");
@@ -320,7 +344,11 @@ pub fn events_update(sim: &mut Simulation) {
                 .suppression_started(sim, id, incident.id);
             let working_minutes = working.map_or(0, |start| tick.0.saturating_sub(start.0) / TICKS_PER_MINUTE);
             if working_minutes >= super::service_dispatch::SUPPRESSION_MINUTES {
+                let ended = *incident;
                 incidents.active.remove(&id);
+                if let Some(mut display) = sim.fire_history_write() {
+                    display.end(ended, None);
+                }
                 history.record(tick, id, FireEventKind::Extinguished);
                 continue;
             }
@@ -335,7 +363,11 @@ pub fn events_update(sim: &mut Simulation) {
                 incident.damage -= 1;
             }
             if incident.damage == LOSS_MINUTES as u8 {
+                let ended = *incident;
                 incidents.active.remove(&id);
+                if let Some(mut display) = sim.fire_history_write() {
+                    display.end(ended, Some(tick));
+                }
                 history.record(tick, id, FireEventKind::Collapsed);
                 // A site closure includes entity cleanup in the command drain.
                 // Leave the remaining due incidents scheduled for the next tick.
@@ -351,7 +383,7 @@ pub fn events_update(sim: &mut Simulation) {
             incidents.scheduled.insert((next_update, id));
         }
         if loss.is_none() {
-            process_offers(&map, &mut incidents, &mut history, tick);
+            process_offers(sim, &map, &mut incidents, &mut history, tick);
         }
     }
     if let Some(id) = loss {
@@ -361,6 +393,7 @@ pub fn events_update(sim: &mut Simulation) {
 }
 
 fn process_offers(
+    sim: &Simulation,
     map: &crate::map::Map,
     incidents: &mut ServiceIncidents,
     history: &mut Fires,
@@ -384,6 +417,9 @@ fn process_offers(
             continue;
         };
         incidents.start(offer, tick, site.obb.center().z(site.height));
+        if let Some(mut display) = sim.fire_history_write() {
+            display.ignite(incidents.active[&offer.site]);
+        }
         history.record(tick, offer.site, FireEventKind::Ignited);
     }
 }
@@ -479,6 +515,14 @@ pub fn offer_fixture_fire(sim: &Simulation, site: BuildingID) -> bool {
         site,
     });
     true
+}
+
+/// Keep a fixture fire from collapsing while a slow scenario plays out.
+#[cfg(test)]
+pub(crate) fn hold_fixture_fire(sim: &Simulation, site: BuildingID) {
+    if let Some(incident) = sim.write::<ServiceIncidents>().active.get_mut(&site) {
+        incident.damage = 0;
+    }
 }
 
 #[cfg(test)]

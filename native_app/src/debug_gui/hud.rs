@@ -74,6 +74,7 @@ impl VehicleHover {
             return;
         };
         if self.hit.is_none()
+            && !picker.hover_pending()
             && self
                 .last_pick
                 .is_some_and(|at| now.duration_since(at) < HOVER_REFRESH)
@@ -81,9 +82,10 @@ impl VehicleHover {
             return;
         }
         self.last_pick = Some(now);
-        self.hit = picker
-            .pick_displayed(ray, generation)
-            .filter(|hit| hit.valid_in(sim));
+        // A pick that yielded resumes next frame: the tooltip keeps its last hit.
+        if let std::task::Poll::Ready(hit) = picker.pick_displayed(ray, generation) {
+            self.hit = hit.filter(|hit| hit.valid_in(sim));
+        }
     }
 
     fn text_at(&mut self, uiworld: &UiWorld, sim: &Simulation, now: Instant) -> Option<&str> {

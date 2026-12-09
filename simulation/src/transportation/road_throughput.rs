@@ -2,11 +2,12 @@ use crate::map::{Map, RoadID};
 use crate::map_dynamic::transit::elapsed_ticks;
 use crate::utils::resources::Resources;
 use crate::World;
-use common::FastMap;
 use prototypes::TICKS_PER_MINUTE;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::Bound::{Excluded, Unbounded};
 
 pub const ROAD_HISTORY_TICKS: u64 = 10 * TICKS_PER_MINUTE;
+const IDLE_RETIRE_PER_TICK: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RoadUserKind {
@@ -26,10 +27,15 @@ struct TickEntries {
 /// from roadside parking. Turns and lane changes within one road add no entry.
 #[derive(Clone, Default)]
 pub struct RoadThroughput {
-    entries: FastMap<RoadID, VecDeque<TickEntries>>,
+    entries: BTreeMap<RoadID, VecDeque<TickEntries>>,
+    oldest: BTreeSet<(u64, RoadID)>,
+    checked_revision: Option<u64>,
+    check_after: Option<RoadID>,
+    checking_revision: Option<u64>,
     map_identity: Option<u64>,
     first_tick: u64,
     now: u64,
+    inserted_buckets: usize,
 }
 
 impl RoadThroughput {
@@ -55,27 +61,48 @@ impl RoadThroughput {
                 ..Self::default()
             };
         }
-        self.now = tick;
+        if self.now != tick {
+            self.now = tick;
+            self.inserted_buckets = 0;
+        }
     }
 
     pub fn record_entry(&mut self, road: RoadID, kind: RoadUserKind, tick: u64) {
         let entries = self.entries.entry(road).or_default();
-        if entries.back().is_none_or(|latest| latest.tick != tick) {
-            entries.push_back(TickEntries {
-                tick,
-                counts: [0; 4],
-            });
+        let old_head = entries.front().map(|entry| entry.tick);
+        let index = match entries.back() {
+            Some(last) if tick == last.tick => entries.len() - 1,
+            Some(last) if tick < last.tick => entries.partition_point(|entry| entry.tick < tick),
+            _ => entries.len(),
+        };
+        if entries.get(index).is_none_or(|entry| entry.tick != tick) {
+            self.inserted_buckets += 1;
+            entries.insert(
+                index,
+                TickEntries {
+                    tick,
+                    counts: [0; 4],
+                },
+            );
         }
-        let count = &mut entries.back_mut().unwrap().counts[kind as usize];
+        let count = &mut entries[index].counts[kind as usize];
         *count = count.saturating_add(1);
+        let head = entries[0].tick;
+        if old_head != Some(head) {
+            if let Some(old) = old_head {
+                self.oldest.remove(&(old, road));
+            }
+            self.oldest.insert((head, road));
+        }
     }
 
     /// Entries in the last ten game minutes, in car, truck, bus and pedestrian order.
     pub fn recent(&self, road: RoadID, now: u64) -> [u32; 4] {
-        let window = window_start(now)..=now;
         let mut totals = [0u32; 4];
         if let Some(entries) = self.entries.get(&road) {
-            for entry in entries.iter().filter(|entry| window.contains(&entry.tick)) {
+            let start = entries.partition_point(|entry| entry.tick < window_start(now));
+            let end = entries.partition_point(|entry| entry.tick <= now);
+            for entry in entries.range(start..end) {
                 for (total, count) in totals.iter_mut().zip(entry.counts) {
                     *total = total.saturating_add(count);
                 }
@@ -84,15 +111,53 @@ impl RoadThroughput {
         totals
     }
 
+    pub(crate) fn retire_road(&mut self, road: RoadID) {
+        if let Some(entries) = self.entries.remove(&road) {
+            self.oldest.remove(&(entries[0].tick, road));
+        }
+    }
+
     pub fn prune(&mut self, map: &Map, now: u64) {
-        let oldest = window_start(now);
-        self.entries.retain(|road, entries| {
-            if !map.roads().contains_key(*road) {
-                return false;
+        let cutoff = window_start(now);
+        // Keep the legacy check for deleted roads at a minute boundary, but
+        // spread it out and only start it when topology changed.
+        if self.checking_revision.is_none()
+            && now % TICKS_PER_MINUTE == 0
+            && self.checked_revision != Some(map.walking_topology_generation)
+        {
+            self.check_after = None;
+            self.checking_revision = Some(map.walking_topology_generation);
+        }
+        if self.checking_revision.is_some() {
+            for _ in 0..IDLE_RETIRE_PER_TICK {
+                let bound = self.check_after.map_or(Unbounded, Excluded);
+                let Some((&road, _)) = self.entries.range((bound, Unbounded)).next() else {
+                    self.checked_revision = self.checking_revision.take();
+                    break;
+                };
+                self.check_after = Some(road);
+                if map.get(road).is_none() {
+                    self.retire_road(road);
+                }
             }
-            entries.retain(|entry| entry.tick >= oldest);
-            !entries.is_empty()
-        });
+        }
+
+        // Each new bucket funds an expiration. The idle grant also catches
+        // up after traffic stops or the clock advances without new entries.
+        let retire = std::mem::take(&mut self.inserted_buckets).max(IDLE_RETIRE_PER_TICK);
+        for _ in 0..retire {
+            let Some(&(_, road)) = self.oldest.first().filter(|(tick, _)| *tick < cutoff) else {
+                break;
+            };
+            self.oldest.pop_first();
+            let entries = self.entries.get_mut(&road).unwrap();
+            entries.pop_front();
+            if let Some(entry) = entries.front() {
+                self.oldest.insert((entry.tick, road));
+            } else {
+                self.entries.remove(&road);
+            }
+        }
     }
 
     /// Counts and elapsed history since the current world began recording.
@@ -112,10 +177,8 @@ fn window_start(now: u64) -> u64 {
 
 pub fn road_throughput_update(_world: &mut World, resources: &mut Resources) {
     let now = elapsed_ticks(resources).0;
-    if now % TICKS_PER_MINUTE == 0 {
-        let map = resources.read::<Map>();
-        resources.write::<RoadThroughput>().prune(&map, now);
-    }
+    let map = resources.read::<Map>();
+    resources.write::<RoadThroughput>().prune(&map, now);
 }
 
 #[cfg(test)]
@@ -129,6 +192,81 @@ mod tests {
     use common::saveload::{Bincode, Encoder};
     use geom::vec3;
     use prototypes::{GameTime, Tick, TICKS_PER_MINUTE};
+
+    #[test]
+    fn p12_b1_expired_bucket_retires_between_minutes() {
+        let ctx = TestCtx::new();
+        ctx.build_roads(&[vec3(70.0, 180.0, 0.0), vec3(270.0, 180.0, 0.0)]);
+        let mut sim = ctx.g;
+        let (world, resources) = sim.world_res();
+        let road = resources.read::<Map>().roads().keys().next().unwrap();
+        let start = elapsed_ticks(resources).0;
+        let entry = start + 1;
+        let expiration = entry + ROAD_HISTORY_TICKS;
+        {
+            let mut through = resources.write::<RoadThroughput>();
+            through.begin_tick(&resources.read::<Map>(), entry);
+            through.record_entry(road, RoadUserKind::Car, entry);
+        }
+        let now = resources.read::<GameTime>().tick.0;
+        *resources.write::<GameTime>() = GameTime::new(Tick(now + expiration - start));
+        assert_ne!(expiration % TICKS_PER_MINUTE, 0);
+        road_throughput_update(world, resources);
+        let through = resources.read::<RoadThroughput>();
+        assert_eq!(through.recent(road, expiration), [0; 4]);
+        assert!(!through.entries.contains_key(&road));
+    }
+
+    #[test]
+    fn p12_b1_expiry_backlog_does_not_change_the_exact_window() {
+        let ctx = TestCtx::new();
+        ctx.build_roads(&[vec3(70.0, 180.0, 0.0), vec3(270.0, 180.0, 0.0)]);
+        let map = ctx.g.map();
+        let road = map.roads().keys().next().unwrap();
+        let mut history = RoadThroughput::default();
+        history.begin_tick(&map, 1);
+        for tick in 1..=IDLE_RETIRE_PER_TICK as u64 + 1 {
+            history.record_entry(road, RoadUserKind::Car, tick);
+        }
+        let now = ROAD_HISTORY_TICKS + IDLE_RETIRE_PER_TICK as u64 + 1;
+        history.begin_tick(&map, now);
+        history.record_entry(road, RoadUserKind::Truck, now);
+        history.prune(&map, now);
+        assert_eq!(history.entries[&road].len(), 2);
+        assert_eq!(
+            history.current_window(road),
+            ([0, 1, 0, 0], ROAD_HISTORY_TICKS)
+        );
+        history.prune(&map, now);
+        assert_eq!(history.entries[&road].len(), 1);
+        assert_eq!(history.oldest.len(), 1);
+    }
+
+    #[test]
+    fn p12_b1_fix_expiry_matches_sustained_insert_rate() {
+        let map = Map::default();
+        let mut roads = slotmapd::HopSlotMap::<RoadID, ()>::with_key();
+        let roads: Vec<_> = (0..300).map(|_| roads.insert(())).collect();
+        let mut history = RoadThroughput::default();
+        for tick in 1..=ROAD_HISTORY_TICKS * 3 {
+            history.begin_tick(&map, tick);
+            for &road in &roads {
+                history.record_entry(road, RoadUserKind::Car, tick);
+            }
+            // Topology has already been checked for this fixture's synthetic IDs.
+            history.checked_revision = Some(map.walking_topology_generation);
+            history.prune(&map, tick);
+        }
+        let now = ROAD_HISTORY_TICKS * 3;
+        assert_eq!(
+            history.recent(roads[0], now),
+            [ROAD_HISTORY_TICKS as u32, 0, 0, 0]
+        );
+        assert_eq!(
+            history.entries.values().map(VecDeque::len).sum::<usize>(),
+            roads.len() * ROAD_HISTORY_TICKS as usize
+        );
+    }
 
     #[test]
     fn u5_throughput_keeps_exactly_ten_minutes_across_minute_boundaries() {

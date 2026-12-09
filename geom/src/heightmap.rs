@@ -471,20 +471,26 @@ impl<const RESOLUTION: usize, const SIZE: u32> Heightmap<RESOLUTION, SIZE> {
     /// Returns height at any point using bilinear interpolation
     pub fn height(&self, p: Vec2) -> Option<f32> {
         let exact = self.height_nearest(p);
-        if let (Some(ll), Some(lr), Some(ul), Some(ur)) = (
-            exact,
-            self.height_nearest(p + Vec2::x(Self::CELL_SIZE)),
-            self.height_nearest(p + Vec2::y(Self::CELL_SIZE)),
-            self.height_nearest(p + vec2(Self::CELL_SIZE, Self::CELL_SIZE)),
-        ) {
-            let v = (p / Self::CELL_SIZE).fract();
+        Self::interpolate_height(
+            p,
+            [
+                exact,
+                self.height_nearest(p + Vec2::x(Self::CELL_SIZE)),
+                self.height_nearest(p + Vec2::y(Self::CELL_SIZE)),
+                self.height_nearest(p + vec2(Self::CELL_SIZE, Self::CELL_SIZE)),
+            ],
+        )
+    }
 
+    fn interpolate_height(p: Vec2, corners: [Option<f32>; 4]) -> Option<f32> {
+        if let [Some(ll), Some(lr), Some(ul), Some(ur)] = corners {
+            let v = (p / Self::CELL_SIZE).fract();
             let h01 = ll + v.x * (lr - ll);
             let h23 = ul + v.x * (ur - ul);
-
-            return Some(h01 + v.y * (h23 - h01));
+            Some(h01 + v.y * (h23 - h01))
+        } else {
+            corners[0]
         }
-        exact
     }
 
     /// Returns height and gradient at any point using bilinear interpolation
@@ -514,124 +520,240 @@ impl<const RESOLUTION: usize, const SIZE: u32> Heightmap<RESOLUTION, SIZE> {
         exact.zip(Some(Vec2::ZERO))
     }
 
-    /// Casts a ray on the heightmap, returning the point of intersection and the normal at that point
-    /// We assume height is between [-40.0; 2008]
+    /// Cast a ray using the same samples as the resumable picker.
     pub fn raycast(&self, ray: Ray3) -> Option<(Vec3, Vec3)> {
-        if !ray.dir.is_finite() {
-            return None;
+        match HeightmapRaycast::new(self, ray).resume(self, || true) {
+            std::task::Poll::Ready(result) => result,
+            std::task::Poll::Pending => unreachable!(),
         }
-        // Let's build an iterator over the chunks that intersect the ray (from nearest to furthest)
-        let start = ray.from.xy() / SIZE as f32;
-        let end = start + ray.dir.xy().normalize() * self.w.max(self.h) as f32 * 2.0;
-
-        let diff = end - start;
-        let l = diff.mag();
-        let speed = diff / l;
-
-        let mut t = 0.0;
-
-        let mut cur = start;
-
-        let intersecting_chunks = std::iter::once((start.x as isize, start.y as isize))
-            .chain(std::iter::from_fn(|| {
-                let x = cur.x - cur.x.floor();
-                let y = cur.y - cur.y.floor();
-
-                let t_x;
-                let t_y;
-
-                if speed.x >= 0.0 {
-                    t_x = (1.0 - x) / speed.x;
-                } else {
-                    t_x = -x / speed.x;
-                }
-                if speed.y >= 0.0 {
-                    t_y = (1.0 - y) / speed.y;
-                } else {
-                    t_y = -y / speed.y;
-                }
-
-                let min_t = t_x.min(t_y) + 0.0001;
-                t += min_t;
-                #[allow(clippy::neg_cmp_op_on_partial_ord)]
-                // reverse the condition to avoid infinite loop in case of NaN
-                if !(t < l) {
-                    return None;
-                }
-                cur += min_t * speed;
-                Some((cur.x as isize, cur.y as isize))
-            }))
-            .filter(|&(x, y)| x < self.w as isize && y < self.h as isize && x >= 0 && y >= 0)
-            .filter_map(|(x, y)| {
-                let chunk_id = (x as u16, y as u16);
-                let corner = vec2(x as f32, y as f32) * SIZE as f32;
-                let mut bbox = self.get_chunk(chunk_id)?.bbox(corner);
-                bbox.ll.z -= Self::CELL_SIZE; // give a bit of margin to avoid missing intersections when the heightmap is at the lowest
-                let (t_min, t_max) = bbox.raycast(ray)?;
-                Some((t_min, t_max))
-            });
-
-        // Now within those chunks, let's try to find the intersection point
-        // h < t * ray.dir.z + ray.from.z
-        for (t_min, t_max) in intersecting_chunks {
-            let mut t = t_min;
-            let t_step = Self::CELL_SIZE;
-
-            loop {
-                let p = ray.from + ray.dir * t;
-                let Some(h) = self.height(p.xy()) else {
-                    if t >= t_max {
-                        break;
-                    }
-                    t += t_step;
-                    continue;
-                };
-                if p.z < h {
-                    // we found a good candidate but we're not there yet
-                    // we still need to do one last binary search
-                    // to find the bilinear-filtered-corrected location
-
-                    let c = binary_search(0.0, 1.0, |c| {
-                        let t_test = t - t_step * 2.0 * (1.0 - c);
-                        let p = ray.from + ray.dir * t_test;
-                        let Some(h) = self.height(p.xy()) else {
-                            return false;
-                        };
-                        p.z < h
-                    });
-                    let t = t - t_step * 2.0 * (1.0 - c);
-
-                    return Some((ray.from + ray.dir * t, vec3(0.0, 0.0, 1.0)));
-                }
-                if t >= t_max {
-                    break;
-                }
-                t += t_step;
-            }
-        }
-
-        None
     }
 }
 
-/// Does a binary search on the interval [min; max] to find the first value for which f returns true
-fn binary_search(min: f32, max: f32, mut f: impl FnMut(f32) -> bool) -> f32 {
-    let mut min = min;
-    let mut max = max;
-    let mut mid = min + (max - min) * 0.5;
-    loop {
-        if f(mid) {
-            max = mid;
-        } else {
-            min = mid;
+/// A ray on one immutable heightmap. A visit is one chunk lookup or one
+/// height node read, including the corners sampled for final refinement.
+pub struct HeightmapRaycast {
+    ray: Ray3,
+    chunk_pos: Vec2,
+    chunk_speed: Vec2,
+    chunk_range: f32,
+    chunk_t: f32,
+    first: bool,
+    corners: [Option<f32>; 4],
+    next_corner: usize,
+    state: TerrainRayState,
+}
+
+enum TerrainRayState {
+    Chunk,
+    Sample {
+        t: f32,
+        end: f32,
+    },
+    Refine {
+        t: f32,
+        low: f32,
+        high: f32,
+        mid: f32,
+    },
+    Done(Option<(Vec3, Vec3)>),
+}
+
+impl HeightmapRaycast {
+    pub fn new<const RES: usize, const SIZE: u32>(map: &Heightmap<RES, SIZE>, ray: Ray3) -> Self {
+        let start = ray.from.xy() / SIZE as f32;
+        let end = start + ray.dir.xy().normalize() * map.w.max(map.h) as f32 * 2.0;
+        let diff = end - start;
+        let range = diff.mag();
+        Self {
+            ray,
+            chunk_pos: start,
+            chunk_speed: diff / range,
+            chunk_range: range,
+            chunk_t: 0.0,
+            first: true,
+            corners: [None; 4],
+            next_corner: 0,
+            state: if ray.dir.is_finite() {
+                TerrainRayState::Chunk
+            } else {
+                TerrainRayState::Done(None)
+            },
         }
-        let new_mid = min + (max - min) * 0.5;
-        if (new_mid - mid).abs() < 0.0001 {
-            break;
-        }
-        mid = new_mid;
     }
-    mid
+
+    pub fn resume<const RES: usize, const SIZE: u32>(
+        &mut self,
+        map: &Heightmap<RES, SIZE>,
+        mut visit: impl FnMut() -> bool,
+    ) -> std::task::Poll<Option<(Vec3, Vec3)>> {
+        use std::task::Poll;
+        loop {
+            self.state = match self.state {
+                TerrainRayState::Done(hit) => return Poll::Ready(hit),
+                TerrainRayState::Chunk => {
+                    if !self.first {
+                        let time_to_edge = |pos: f32, speed: f32| {
+                            let fraction = pos - pos.floor();
+                            if speed >= 0.0 {
+                                (1.0 - fraction) / speed
+                            } else {
+                                -fraction / speed
+                            }
+                        };
+                        let step = time_to_edge(self.chunk_pos.x, self.chunk_speed.x)
+                            .min(time_to_edge(self.chunk_pos.y, self.chunk_speed.y))
+                            + 0.0001;
+                        if !(self.chunk_t + step < self.chunk_range) {
+                            self.state = TerrainRayState::Done(None);
+                            continue;
+                        }
+                        if !visit() {
+                            return Poll::Pending;
+                        }
+                        self.chunk_t += step;
+                        self.chunk_pos += step * self.chunk_speed;
+                    } else {
+                        if !visit() {
+                            return Poll::Pending;
+                        }
+                        self.first = false;
+                    }
+                    let (x, y) = (self.chunk_pos.x as isize, self.chunk_pos.y as isize);
+                    let interval =
+                        if (0..map.w as isize).contains(&x) && (0..map.h as isize).contains(&y) {
+                            map.get_chunk((x as u16, y as u16)).and_then(|chunk| {
+                                let corner = vec2(x as f32, y as f32) * SIZE as f32;
+                                let mut bbox = chunk.bbox(corner);
+                                bbox.ll.z -= Heightmap::<RES, SIZE>::CELL_SIZE;
+                                bbox.raycast(self.ray)
+                            })
+                        } else {
+                            None
+                        };
+                    interval.map_or(TerrainRayState::Chunk, |(t, end)| TerrainRayState::Sample {
+                        t,
+                        end,
+                    })
+                }
+                TerrainRayState::Sample { t, end } => {
+                    let Poll::Ready(below) = self.below(map, t, &mut visit) else {
+                        return Poll::Pending;
+                    };
+                    if below {
+                        TerrainRayState::Refine {
+                            t,
+                            low: 0.0,
+                            high: 1.0,
+                            mid: 0.5,
+                        }
+                    } else if t >= end {
+                        TerrainRayState::Chunk
+                    } else {
+                        TerrainRayState::Sample {
+                            t: t + Heightmap::<RES, SIZE>::CELL_SIZE,
+                            end,
+                        }
+                    }
+                }
+                TerrainRayState::Refine {
+                    t,
+                    mut low,
+                    mut high,
+                    mid,
+                } => {
+                    let refined = t - Heightmap::<RES, SIZE>::CELL_SIZE * 2.0 * (1.0 - mid);
+                    let Poll::Ready(below) = self.below(map, refined, &mut visit) else {
+                        return Poll::Pending;
+                    };
+                    if below {
+                        high = mid;
+                    } else {
+                        low = mid;
+                    }
+                    let next = low + (high - low) * 0.5;
+                    if (next - mid).abs() < 0.0001 {
+                        TerrainRayState::Done(Some((
+                            self.ray.from + self.ray.dir * refined,
+                            Vec3::Z,
+                        )))
+                    } else {
+                        TerrainRayState::Refine {
+                            t,
+                            low,
+                            high,
+                            mid: next,
+                        }
+                    }
+                }
+            };
+        }
+    }
+
+    fn below<const RES: usize, const SIZE: u32>(
+        &mut self,
+        map: &Heightmap<RES, SIZE>,
+        t: f32,
+        visit: &mut impl FnMut() -> bool,
+    ) -> std::task::Poll<bool> {
+        use std::task::Poll;
+        let p = self.ray.from + self.ray.dir * t;
+        let pitch = Heightmap::<RES, SIZE>::CELL_SIZE;
+        let offsets = [
+            Vec2::ZERO,
+            Vec2::x(pitch),
+            Vec2::y(pitch),
+            vec2(pitch, pitch),
+        ];
+        while let Some(&offset) = offsets.get(self.next_corner) {
+            if !visit() {
+                return Poll::Pending;
+            }
+            self.corners[self.next_corner] = map.height_nearest(p.xy() + offset);
+            self.next_corner += 1;
+        }
+        self.next_corner = 0;
+        Poll::Ready(
+            Heightmap::<RES, SIZE>::interpolate_height(p.xy(), self.corners)
+                .is_some_and(|height| p.z < height),
+        )
+    }
+}
+
+/// A signed base-height sample at one fixed position, charged per stored node.
+#[derive(Default)]
+pub struct BaseHeightSample {
+    corners: [Option<u16>; 4],
+    visited: usize,
+}
+
+impl BaseHeightSample {
+    pub fn resume<const RES: usize, const SIZE: u32>(
+        &mut self,
+        map: &Heightmap<RES, SIZE>,
+        point: Vec2,
+        mut visit: impl FnMut() -> bool,
+    ) -> std::task::Poll<Option<f32>> {
+        use std::task::Poll;
+        let mut next = 0;
+        let mut pending = false;
+        let height = map.sample_base(point, |node| {
+            if next == self.visited {
+                if !visit() {
+                    pending = true;
+                    return None;
+                }
+                self.corners[next] = map.packed_base_node(node);
+                self.visited += 1;
+            }
+            next += 1;
+            self.corners[next - 1]
+        });
+        if pending {
+            Poll::Pending
+        } else {
+            Poll::Ready(height.map(|(height, _)| height))
+        }
+    }
 }
 
 const HALF_U16: u16 = u16::MAX >> 1;

@@ -65,7 +65,7 @@ pub struct State {
     applied_batch: Option<BatchId>,
     rendered_batch: Option<BatchId>,
     batch_in_flight: bool,
-    staged: Option<WorldCommands>,
+    staged: Option<Request>,
     sent_warp: u32,
     sampled_step: Option<(u64, u64, Option<Instant>)>,
     frame_profile_panel: crate::frame_profile::Panel,
@@ -83,6 +83,7 @@ pub struct State {
     delete: Option<PendingDelete>,
     camera_bounds: AABB,
     deferred_input: VecDeque<WorldInputSample>,
+    pending_hand: Option<WorldInputSample>,
     bulldozer_view: Option<DragView>,
     close_requested: bool,
     #[cfg(feature = "multiplayer")]
@@ -124,6 +125,7 @@ struct CapturedFrame {
     ground: Option<gui::overlays::GroundPrep>,
     audio: Option<AudioInputs>,
     world_draw: bool,
+    overlay: Option<(gui::overlays::OverlayMode, u64, u64)>,
 }
 
 #[derive(Default)]
@@ -180,12 +182,29 @@ type SaveResult = Result<(CityProgress, simulation::SavePhase), String>;
 
 const DEFERRED_INPUT_LIMIT: usize = 8;
 
+enum HandStep {
+    Dropped,
+    Pending,
+    Click(
+        geom::Ray3,
+        crate::inputmap::SurfaceHits,
+        gui::selectable::HandTarget,
+    ),
+}
+
 struct WorldInputSample {
     generation: u64,
     input: WorldInput,
     pointer: engine::PointerFrame,
     ray: Option<geom::Ray3>,
-    vehicle_hit: Option<gui::selectable::VehicleHit>,
+    hand_pick: Option<gui::selectable::HandPick>,
+    /// The click's winner, kept until the button is released.
+    hand_result: Option<(
+        geom::Ray3,
+        crate::inputmap::SurfaceHits,
+        gui::selectable::HandTarget,
+    )>,
+    overlay: gui::overlays::OverlayMode,
     press_events: Vec<egui::Event>,
     tool: Tool,
     company: Option<prototypes::GoodsCompanyID>,
@@ -211,10 +230,68 @@ impl DragView {
 }
 
 impl WorldInputSample {
+    fn is_hand_click(&self) -> bool {
+        self.tool == Tool::Hand && self.input.just_pressed(InputAction::Select)
+    }
+
+    /// Page a pending hand click from its press. The winner waits for the
+    /// release, and a map edit elsewhere never discards it: the target is
+    /// validated against the live map when the click is dispatched.
+    fn advance_hand_click(
+        &mut self,
+        sim: &Simulation,
+        picker: &gui::selectable::VehiclePicker,
+        released: bool,
+    ) -> HandStep {
+        let Some(pick) = self.hand_pick.as_mut() else {
+            return HandStep::Dropped;
+        };
+        if !pick.matches(sim) {
+            return HandStep::Dropped;
+        }
+        if self.hand_result.is_none() {
+            let mut meter = gui::overlays::cache::reference_frame_meter();
+            if let std::task::Poll::Ready(result) = pick.resume(picker, &mut meter) {
+                self.hand_result = Some(result);
+            }
+        }
+        match self.hand_result.take() {
+            Some((ray, surfaces, target)) if released => HandStep::Click(ray, surfaces, target),
+            result => {
+                self.hand_result = result;
+                HandStep::Pending
+            }
+        }
+    }
+
+    /// This frame as the UI systems see it while a click is still pending:
+    /// no press edge and no pick, so only the click's own dispatch selects.
+    fn ongoing(&self) -> Self {
+        Self {
+            generation: self.generation,
+            input: self.input.without_press(),
+            pointer: self.pointer.clone(),
+            ray: self.ray,
+            hand_pick: None,
+            hand_result: None,
+            overlay: self.overlay,
+            press_events: Vec::new(),
+            tool: self.tool,
+            company: self.company,
+            drag_view: self.drag_view,
+        }
+    }
+
     fn same_tool(&self, current: &Self) -> bool {
         self.generation == current.generation
             && self.tool == current.tool
             && self.company == current.company
+    }
+
+    fn hand_release(&self, pointer: &engine::PointerFrame) -> bool {
+        self.input
+            .select_mouse_button()
+            .is_none_or(|button| pointer.released_buttons.contains(&button))
     }
 
     fn drag_uses_changed_view(&self, current: Option<DragView>) -> bool {
@@ -336,6 +413,7 @@ impl engine::framework::State for State {
             delete: None,
             camera_bounds: AABB::zero(),
             deferred_input: VecDeque::new(),
+            pending_hand: None,
             bulldozer_view: None,
             close_requested: false,
             #[cfg(feature = "multiplayer")]
@@ -469,11 +547,20 @@ impl engine::framework::State for State {
         }
 
         if !acquired {
+            gui::overlays::clear_info_view();
             self.uiw.write::<SaveLoadState>().authoring_blocked = true;
-            if view_input {
+            if driver_view
+                .as_ref()
+                .is_some_and(|view| view.replacement_pending())
+            {
+                self.cancel_hand_click();
+            } else if view_input {
                 if session::world_interaction(&self.uiw) {
                     let sample = self.sample_world_input(ctx);
+                    self.invalidate_hand_click(&sample);
                     self.defer_world_input(sample);
+                } else {
+                    self.cancel_hand_click();
                 }
                 self.manage_io(ctx, None);
             }
@@ -499,6 +586,7 @@ impl engine::framework::State for State {
                         ground: None,
                         audio: None,
                         world_draw: false,
+                        overlay: None,
                     },
                 );
             }
@@ -515,6 +603,50 @@ impl engine::framework::State for State {
         self.close_requested = true;
         false
     }
+}
+
+pub(crate) fn stage_frame_commands(uiw: &UiWorld) -> Result<Option<Request>, WorldCommands> {
+    let commands = std::mem::take(&mut *uiw.commands());
+    let guard = uiw.write::<gui::overlays::cache::FrameGuard>().0.take();
+    if commands.is_empty() {
+        return Ok(None);
+    }
+    let fits = if guard.is_some() {
+        sim_thread::fits(&commands)
+    } else {
+        sim_thread::can_submit_batch(&commands)
+    };
+    if !fits {
+        return Err(commands);
+    }
+    Ok(Some(match guard {
+        Some((index, action)) => Request::GuardedBatch {
+            commands,
+            index,
+            action,
+        },
+        None => Request::Batch(commands),
+    }))
+}
+
+fn dispatch_hand_click(
+    sim: &Simulation,
+    uiw: &UiWorld,
+    input: WorldInput,
+    pointer: engine::PointerFrame,
+    ray: geom::Ray3,
+    surfaces: crate::inputmap::SurfaceHits,
+    target: gui::selectable::HandTarget,
+) {
+    {
+        let mut mapped = uiw.write::<InputMap>();
+        mapped.set_world_input(input);
+        mapped.set_hand_projection(ray, surfaces);
+    }
+    pointer.publish();
+    uiw.write::<gui::selectable::VehiclePicker>().hand_hit = Some(target);
+    gui::run_ui_systems(sim, uiw);
+    uiw.write::<gui::selectable::VehiclePicker>().hand_hit = None;
 }
 
 fn can_present_owned(available: bool, live_widgets: bool) -> bool {
@@ -541,6 +673,7 @@ impl State {
     fn needs_live_input_at_max(&self, ctx: &Context) -> bool {
         let pointer = ctx.input.pointer_frame(ctx.egui.last_mouse_captured);
         !self.deferred_input.is_empty()
+            || self.pending_hand.is_some()
             || pointer.interrupted
             || pointer.held_buttons.contains(&engine::MouseButton::Left)
             || pointer
@@ -578,6 +711,12 @@ impl State {
             gui::selectable::VehiclePicker::reset(&self.uiw, generation);
             *self.uiw.write::<VehicleHover>() = VehicleHover::default();
             self.deferred_input.clear();
+            self.pending_hand = None;
+            *self.uiw.write::<gui::InspectedEntity>() = Default::default();
+            *self.uiw.write::<gui::InspectedBuilding>() = Default::default();
+            *self.uiw.write::<gui::InspectedRoad>() = Default::default();
+            self.uiw.write::<FollowEntity>().0 = None;
+            self.uiw.write::<ImmediateDraw>().clear_persistent();
             self.all_audio.reset_world();
         }
         let epoch = if let Some(view) = driver_view {
@@ -600,6 +739,12 @@ impl State {
         self.uiw.write::<SaveLoadState>().authoring_blocked = !can_author;
         self.uiw.write::<gui::inspect::VehicleRouteFrame>().clear();
         let commands_observed = self.update_world(ctx, sim, scripted, view_input, world_draw);
+        let overlay = gui::overlays::current_overlay(
+            *self.uiw.read::<gui::overlays::OverlayMode>(),
+            &self.uiw,
+        );
+        let mut overlay_work = gui::overlays::cache::reference_frame_meter();
+        gui::overlays::capture_info_view(&self.uiw, sim, generation, epoch, &mut overlay_work);
 
         let paused = self.uiw.read::<Settings>().time_warp == 0
             || session::modal(&self.uiw)
@@ -625,9 +770,10 @@ impl State {
 
         self.immediate_renderer.clear();
         let ground = world_draw.then(|| {
-            let ground = gui::overlays::prepare_ground(&self.uiw, sim, generation);
+            let ground =
+                gui::overlays::prepare_ground(&self.uiw, sim, generation, &mut overlay_work);
             if !self.uiw.read::<SessionState>().interaction_blocked {
-                gui::overlays::draw(sim, &self.uiw);
+                gui::overlays::draw_frame(sim, &self.uiw, &mut overlay_work);
                 gui::inspect::draw_vehicle_route(sim, &self.uiw);
             }
             let mut tess = self.immediate_renderer.mk_tess();
@@ -661,6 +807,7 @@ impl State {
             ground,
             audio,
             world_draw,
+            overlay: world_draw.then_some((overlay, generation, epoch)),
         })
     }
 
@@ -679,6 +826,9 @@ impl State {
             hover.update_displayed(&picker, sim, ray, generation, Instant::now());
             hover.has_hit()
         } else {
+            self.uiw
+                .read::<gui::selectable::VehiclePicker>()
+                .cancel_hover();
             *hover = VehicleHover::default();
             false
         }
@@ -695,6 +845,7 @@ impl State {
     }
 
     fn reset_render_source(&mut self) {
+        gui::overlays::clear_info_view();
         *self.uiw.write::<gui::chat::GUIChatState>() = Default::default();
         self.local_snapshot = SnapshotSource::default();
         self.pending_map = None;
@@ -824,13 +975,39 @@ impl State {
         }
     }
 
-    fn present_captured(&mut self, ctx: &mut Context, frame: CapturedFrame) {
+    fn present_captured(&mut self, ctx: &mut Context, mut frame: CapturedFrame) {
+        if self
+            .driver
+            .as_ref()
+            .is_some_and(|driver| driver.view().replacement_pending())
+        {
+            self.cancel_hand_click();
+            gui::overlays::clear_info_view();
+            self.uiw.write::<ImmediateDraw>().clear_persistent();
+            return;
+        }
+        let mode = gui::overlays::current_overlay(
+            *self.uiw.read::<gui::overlays::OverlayMode>(),
+            &self.uiw,
+        );
+        let overlay_current = self.prepared.as_ref().is_some_and(|prepared| {
+            let stamp = prepared.view.stamp;
+            frame.overlay == Some((mode, stamp.generation, stamp.map_epoch))
+        });
+        if !overlay_current {
+            frame.ground = None;
+            frame.world_draw = false;
+            gui::overlays::clear_info_view();
+        }
         let renderers = self.prepared.as_ref().zip(self.map_renderer.as_mut());
         if let Some((prepared, renderer)) = renderers {
             if let Some(ground) = frame.ground {
                 ground.apply(renderer, &mut ctx.gfx);
             } else {
                 renderer.set_overlay_preview(&mut ctx.gfx, None);
+                renderer.set_water_overview(None);
+                renderer.set_ground_overlay(&mut ctx.gfx, None, true);
+                gui::overlays::invalidate_ground_epoch();
             }
             ctx.gfx.set_time(prepared.view.hud.time.timestamp as f32);
             if self.startup.is_none() && !self.uiw.read::<SessionState>().interaction_blocked {
@@ -912,6 +1089,7 @@ impl State {
                 };
                 if history_step.is_some_and(|redo| gui::queue_construction_step(&self.uiw, redo)) {
                     self.deferred_input.clear();
+                    self.pending_hand = None;
                     self.bulldozer_view = None;
                 }
                 let switches_tool = {
@@ -921,6 +1099,7 @@ impl State {
                 };
                 if switches_tool {
                     self.deferred_input.clear();
+                    self.pending_hand = None;
                     self.bulldozer_view = None;
                     gui::tool_shortcuts(&self.uiw);
                     let mut input = self.uiw.write::<InputMap>();
@@ -957,12 +1136,17 @@ impl State {
         }
         self.camera_bounds = sim.map().environment().bounds();
         let interaction = view_input && session::world_interaction(&self.uiw);
+        if !interaction {
+            self.cancel_hand_click();
+        }
         if interaction && world_draw && land_tiles::shortcut(&self.uiw, sim) {
             self.deferred_input.clear();
+            self.pending_hand = None;
             self.bulldozer_view = None;
         }
         if interaction {
             let mut sample = self.sample_world_input(ctx);
+            self.invalidate_hand_click(&sample);
             if !self.uiw.can_author() {
                 self.defer_world_input(sample);
             } else {
@@ -976,9 +1160,15 @@ impl State {
                 {
                     self.interrupt_bulldozer(&mut sample);
                     self.apply_world_input(sim, sample);
-                } else if let Some(deferred) =
-                    deferred.filter(|deferred| deferred.same_tool(&sample))
-                {
+                } else if let Some(deferred) = deferred.filter(|deferred| {
+                    deferred.same_tool(&sample)
+                        && (!deferred.is_hand_click() || deferred.overlay == sample.overlay)
+                }) {
+                    let mut deferred = deferred;
+                    deferred
+                        .pointer
+                        .released_buttons
+                        .extend(sample.pointer.released_buttons.iter().copied());
                     let input = sample.input.clone();
                     let pointer = sample.pointer.clone();
                     self.apply_world_input(sim, deferred);
@@ -1050,6 +1240,10 @@ impl State {
         let generation = self.uiw.read::<SessionState>().generation;
         let input = self.uiw.read::<InputMap>();
         let picker = self.uiw.read::<gui::selectable::VehiclePicker>();
+        let overlay = gui::overlays::current_overlay(
+            *self.uiw.read::<gui::overlays::OverlayMode>(),
+            &self.uiw,
+        );
         let ray = if pointer.blocked || ctx.egui.last_mouse_captured {
             None
         } else if tool == Tool::Hand {
@@ -1057,8 +1251,8 @@ impl State {
         } else {
             camera.unproj_ray(ctx.input.mouse.screen)
         };
-        let vehicle_hit = if tool == Tool::Hand && input.just_act.contains(&InputAction::Select) {
-            ray.and_then(|ray| picker.pick_displayed(ray, generation))
+        let hand_pick = if tool == Tool::Hand && input.just_act.contains(&InputAction::Select) {
+            ray.and_then(|ray| picker.hand_pick(ray, generation))
         } else {
             None
         };
@@ -1080,12 +1274,33 @@ impl State {
             input: input.world_input(),
             pointer,
             ray,
-            vehicle_hit,
+            hand_pick,
+            hand_result: None,
+            overlay,
             press_events,
             tool,
             company: self.placement_company(tool),
             drag_view: (tool == Tool::Bulldozer && self.uiw.read::<Settings>().bulldozer_drag)
                 .then(|| DragView::new(&camera)),
+        }
+    }
+
+    fn cancel_hand_click(&mut self) {
+        self.pending_hand = None;
+        self.deferred_input.retain(|sample| !sample.is_hand_click());
+    }
+
+    fn invalidate_hand_click(&mut self, current: &WorldInputSample) {
+        if current.tool != Tool::Hand
+            || current.pointer.blocked
+            || current.pointer.interrupted
+            || current.is_hand_click()
+            || self
+                .pending_hand
+                .as_ref()
+                .is_some_and(|pending| pending.overlay != current.overlay)
+        {
+            self.cancel_hand_click();
         }
     }
 
@@ -1104,6 +1319,57 @@ impl State {
     }
 
     fn apply_world_input(&mut self, sim: &Simulation, sample: WorldInputSample) {
+        let click = sample.is_hand_click();
+        let released = if click {
+            sample.hand_release(&sample.pointer)
+        } else {
+            self.pending_hand.as_mut().is_some_and(|pending| {
+                if pending.hand_release(&sample.pointer) {
+                    if let Some(button) = pending.input.select_mouse_button() {
+                        pending.pointer.released_buttons.insert(button);
+                    }
+                }
+                pending.hand_release(&pending.pointer)
+            })
+        };
+        if !click && self.pending_hand.is_none() {
+            self.dispatch_world_input(sim, sample);
+            return;
+        }
+        // The pick pages from the press on, and the UI keeps running while the
+        // button is held: the selection aura, shortcuts and hover stay live.
+        let ongoing = if click {
+            let ongoing = sample.ongoing();
+            self.pending_hand = Some(sample);
+            ongoing
+        } else {
+            sample
+        };
+        let mut pending = self.pending_hand.take().unwrap();
+        let step = pending.advance_hand_click(
+            sim,
+            &self.uiw.read::<gui::selectable::VehiclePicker>(),
+            released,
+        );
+        match step {
+            HandStep::Click(ray, surfaces, target) => dispatch_hand_click(
+                sim,
+                &self.uiw,
+                pending.input,
+                pending.pointer,
+                ray,
+                surfaces,
+                target,
+            ),
+            HandStep::Pending => {
+                self.pending_hand = Some(pending);
+                self.dispatch_world_input(sim, ongoing);
+            }
+            HandStep::Dropped => self.dispatch_world_input(sim, ongoing),
+        }
+    }
+
+    fn dispatch_world_input(&mut self, sim: &Simulation, sample: WorldInputSample) {
         self.bulldozer_view = if sample.input.select_held() && !sample.pointer.interrupted {
             sample.drag_view
         } else {
@@ -1112,7 +1378,8 @@ impl State {
         let tool = *self.uiw.read::<Tool>();
         let mut input = self.uiw.write::<InputMap>();
         input.set_world_input(sample.input);
-        input.set_world_ray(sample.ray, &sim.map(), tool.is_roadbuild());
+        let ray = if tool == Tool::Hand { None } else { sample.ray };
+        input.set_world_ray(ray, &sim.map(), tool.is_roadbuild());
         drop(input);
         sample.pointer.publish();
         if tool == Tool::Bulldozer {
@@ -1120,11 +1387,7 @@ impl State {
                 .write::<gui::bulldozer::BulldozerState>()
                 .record_press_order(&sample.press_events);
         }
-        if tool == Tool::Hand {
-            self.uiw.write::<gui::selectable::VehiclePicker>().hand_hit = Some(sample.vehicle_hit);
-        }
         gui::run_ui_systems(sim, &self.uiw);
-        self.uiw.write::<gui::selectable::VehiclePicker>().hand_hit = None;
     }
 
     fn draw_prepared(&mut self, ctx: &mut FrameContext<'_>, world_draw: bool) {
@@ -1510,25 +1773,22 @@ impl State {
         if self.staged.is_some() {
             return;
         }
-        let commands = std::mem::take(&mut *self.uiw.commands());
-        if commands.is_empty() {
-            return;
-        }
-        if sim_thread::can_submit_batch(&commands) {
-            self.staged = Some(commands);
-        } else {
-            gui::specialbuilding::reject_local_batch(&self.uiw, &commands);
-            land_tiles::reject_local_batch(&self.uiw, &commands);
-            gui::traffic_repair::reject_local_batch(&self.uiw, &commands);
-            for command in commands.iter() {
-                if let WorldCommand::EditWater(edit) = command {
-                    self.uiw
-                        .write::<TerraformingResource>()
-                        .water
-                        .receive_outcome(edit, &Err(simulation::map::WaterEditError::Limit));
+        match stage_frame_commands(&self.uiw) {
+            Ok(request) => self.staged = request,
+            Err(commands) => {
+                gui::specialbuilding::reject_local_batch(&self.uiw, &commands);
+                land_tiles::reject_local_batch(&self.uiw, &commands);
+                gui::traffic_repair::reject_local_batch(&self.uiw, &commands);
+                for command in commands.iter() {
+                    if let WorldCommand::EditWater(edit) = command {
+                        self.uiw
+                            .write::<TerraformingResource>()
+                            .water
+                            .receive_outcome(edit, &Err(simulation::map::WaterEditError::Limit));
+                    }
                 }
+                session::notify(&self.uiw, "This edit exceeds the simulation's batch limit.");
             }
-            session::notify(&self.uiw, "This edit exceeds the simulation's batch limit.");
         }
     }
 
@@ -1539,12 +1799,16 @@ impl State {
         let Some(driver) = &mut self.driver else {
             return;
         };
-        let Some(commands) = self.staged.take() else {
+        let Some(request) = self.staged.take() else {
             return;
         };
-        let land_purchase = land_tiles::queued_in(&self.uiw, &commands);
-        let traffic_edit = gui::traffic_repair::worker_batch_queued(&self.uiw, &commands);
-        match driver.submit(Request::Batch(commands)) {
+        let commands = match &request {
+            Request::Batch(commands) | Request::GuardedBatch { commands, .. } => commands,
+            _ => unreachable!("only world command batches are staged"),
+        };
+        let land_purchase = land_tiles::queued_in(&self.uiw, commands);
+        let traffic_edit = gui::traffic_repair::worker_batch_queued(&self.uiw, commands);
+        match driver.submit(request) {
             Ok(id) => {
                 if land_purchase {
                     land_tiles::bind_worker_batch(&self.uiw, id);
@@ -1555,13 +1819,19 @@ impl State {
                 self.last_batch = Some(id);
                 self.batch_in_flight = true;
             }
-            Err(SubmitErrorWithRequest(SubmitError::Full, Request::Batch(batch))) => {
-                self.staged = Some(batch);
+            Err(SubmitErrorWithRequest(SubmitError::Full, request)) => {
+                self.staged = Some(request);
             }
             Err(SubmitErrorWithRequest(SubmitError::Oversized, _)) => {
                 unreachable!("a sealed frame already passed admission")
             }
-            Err(_) => {}
+            Err(SubmitErrorWithRequest(_, request)) => {
+                // The worker will not answer this batch: clear the waiting repair.
+                if let Request::Batch(commands) | Request::GuardedBatch { commands, .. } = &request
+                {
+                    gui::traffic_repair::reject_unsent_batch(&self.uiw, commands);
+                }
+            }
         }
     }
 
@@ -2124,6 +2394,7 @@ impl State {
         self.staged = None;
         self.departure_target = None;
         self.deferred_input.clear();
+        self.pending_hand = None;
         self.bulldozer_view = None;
     }
 
@@ -2776,6 +3047,219 @@ mod p4_fix_esc_tests {
     }
 
     #[test]
+    fn p12_native_wet_hand_click_resumes_and_dispatches_the_presented_winner() {
+        use crate::gui::selectable::{pick_road, DisplayedVehicle, VehiclePicker};
+        use crate::inputmap::SurfaceHits;
+        use crate::rendering::world_snapshot::{ActorKind, ViewStamp};
+        use geom::{vec2, vec3, Polygon, Ray3, Transform, Vec3};
+        use simulation::info_views::{Work, WorkKind, WorkMeter};
+        use simulation::map::{LanePatternBuilder, Map, MapProject};
+        use simulation::transportation::{spawn_driving_vehicle, VehicleKind};
+        use std::task::Poll;
+
+        let mut uiw = playing_ui();
+        *uiw.write::<Tool>() = Tool::Hand;
+        let mut sim = Simulation::new_authored_flat(2, 41).unwrap();
+        let dry = sim.map().environment().height(vec2(180.0, 100.0)).unwrap();
+        let basin = Polygon::centered_rect(vec2(616.0, 100.0), 752.0, 128.0);
+        sim.fill_lake(&basin, (dry * 10.0).floor() as i16 - 1, 4.0)
+            .unwrap();
+        let road = {
+            let mut map = sim.write::<Map>();
+            let point = |x| MapProject::ground(vec3(x, 100.0, dry));
+            map.make_connection(
+                point(100.0),
+                point(220.0),
+                None,
+                &LanePatternBuilder::default().build(),
+            )
+            .unwrap()
+            .1
+        };
+        let deck = sim.map().roads()[road].interfaced_points().middle().z;
+        let car_pose = Transform::new_dir(vec3(150.0, 100.0, deck), Vec3::X);
+        let id = spawn_driving_vehicle(&mut sim, VehicleKind::Car, car_pose).unwrap();
+        let ray = Ray3::new(
+            vec3(2.0, 100.0, deck + 0.178),
+            vec3(1.0, 0.0, -0.001).normalize(),
+        );
+        let oracle = SurfaceHits::cast(sim.map().environment(), ray);
+        assert!(
+            oracle.water.is_some(),
+            "ray must cross real water before terrain"
+        );
+        assert_eq!(pick_road(&sim.map(), ray, oracle.nearest()), Some(road));
+
+        let map = Arc::new(sim.map().render_snapshot());
+        let stamp = ViewStamp {
+            generation: 1,
+            view_seq: 1,
+            completed_step: 0,
+            sample_time: Instant::now(),
+            map_epoch: 1,
+        };
+        let camera = Camera::new(ray.from, 800.0, 600.0);
+        uiw.insert(camera);
+        uiw.insert(OrbitCamera::from_camera(camera));
+        let mut picker = uiw.write::<VehiclePicker>();
+        picker
+            .record_displayed(stamp, camera, map.clone())
+            .push(DisplayedVehicle {
+                part: id.into(),
+                entity: id.into(),
+                kind: ActorKind::Car,
+                transform: car_pose,
+            });
+        assert_eq!(picker.pick_displayed_oracle(ray).unwrap().entity, id.into());
+        let vehicle_click = picker.hand_pick(ray, stamp.generation).unwrap();
+        // Present another actor pose before the saved click has consumed any page.
+        picker.record_displayed(stamp, camera, map);
+        let road_click = picker.hand_pick(ray, stamp.generation).unwrap();
+        drop(picker);
+
+        let mut input = InputMap::default();
+        input.just_act.insert(InputAction::Select);
+        let input = input.world_input();
+        for (mut click, vehicle, selected_road) in [
+            (vehicle_click, Some(id.into()), None),
+            (road_click, None, Some(road)),
+        ] {
+            let previous = uiw.read::<gui::InspectedEntity>().e;
+            let mut raw = 0;
+            let mut memberships = 0;
+            let mut dispatched = false;
+            for _ in 0..1024 {
+                let mut meter = WorkMeter::new(Work::uniform(1));
+                assert!(click.matches(&sim));
+                let hit = click.resume(&uiw.read::<VehiclePicker>(), &mut meter);
+                raw += meter.work().count(WorkKind::RawCell);
+                memberships += meter.work().count(WorkKind::Membership);
+                match hit {
+                    Poll::Pending => assert_eq!(uiw.read::<gui::InspectedEntity>().e, previous),
+                    Poll::Ready((ray, hits, target)) => {
+                        assert_eq!(hits.water, oracle.water);
+                        assert_eq!(hits.ground, oracle.ground);
+                        dispatch_hand_click(
+                            &sim,
+                            &uiw,
+                            input.clone(),
+                            Default::default(),
+                            ray,
+                            hits,
+                            target,
+                        );
+                        assert_eq!(uiw.read::<gui::InspectedEntity>().e, vehicle);
+                        assert_eq!(uiw.read::<gui::InspectedRoad>().0, selected_road);
+                        assert!(raw > 20);
+                        assert!(memberships > 0);
+                        dispatched = true;
+                        break;
+                    }
+                }
+            }
+            assert!(dispatched, "one-page click never reached dispatch");
+        }
+    }
+
+    #[test]
+    fn p12_f1_hand_click_pages_while_held_and_survives_unrelated_building_changes() {
+        use crate::gui::selectable::{HandTarget, VehiclePicker};
+        use crate::rendering::world_snapshot::ViewStamp;
+        use geom::{vec2, vec3, Ray3, Vec2, OBB};
+        use prototypes::BuildingGen;
+        use simulation::map::{BuildingKind, Map};
+
+        let mut uiw = playing_ui();
+        *uiw.write::<Tool>() = Tool::Hand;
+        let sim = Simulation::new_authored_flat(2, 41).unwrap();
+        let build = |center: Vec2| {
+            sim.write::<Map>()
+                .build_special_building(
+                    &OBB::new(center, Vec2::X, 20.0, 20.0),
+                    BuildingKind::House,
+                    BuildingGen::House,
+                    None,
+                    None,
+                )
+                .unwrap()
+        };
+        let house = build(vec2(300.0, 300.0));
+        let top = sim.map().buildings()[house].height + 40.0;
+        let ray = Ray3::new(vec3(300.0, 300.0, top), vec3(0.0, 0.0, -1.0));
+        let stamp = ViewStamp {
+            generation: 1,
+            view_seq: 1,
+            completed_step: 0,
+            sample_time: Instant::now(),
+            map_epoch: 1,
+        };
+        let camera = Camera::new(ray.from, 800.0, 600.0);
+        uiw.insert(camera);
+        uiw.insert(OrbitCamera::from_camera(camera));
+        let mut picker = uiw.write::<VehiclePicker>();
+        picker.record_displayed(stamp, camera, Arc::new(sim.map().render_snapshot()));
+        let pick = picker.hand_pick(ray, stamp.generation).unwrap();
+        drop(picker);
+
+        let mut input = InputMap::default();
+        input.just_act.insert(InputAction::Select);
+        input.act.insert(InputAction::Select);
+        let mut sample = WorldInputSample {
+            generation: 1,
+            input: input.world_input(),
+            pointer: Default::default(),
+            ray: Some(ray),
+            hand_pick: Some(pick),
+            hand_result: None,
+            overlay: gui::overlays::OverlayMode::Off,
+            press_events: Vec::new(),
+            tool: Tool::Hand,
+            company: None,
+            drag_view: None,
+        };
+        // The UI systems see the held button, not a second press.
+        let ongoing = sample.ongoing();
+        assert!(sample.is_hand_click() && !ongoing.is_hand_click());
+        assert!(ongoing.input.select_held() && ongoing.hand_pick.is_none());
+
+        let step = |sample: &mut WorldInputSample, released| {
+            let picker = uiw.read::<VehiclePicker>();
+            sample.advance_hand_click(&sim, &picker, released)
+        };
+        // The pick pages from the press, and holding never dispatches it.
+        for _ in 0..64 {
+            assert!(matches!(step(&mut sample, false), HandStep::Pending));
+            if sample.hand_result.is_some() {
+                break;
+            }
+        }
+        assert!(
+            sample.hand_result.is_some(),
+            "the pick never resolved while held"
+        );
+        assert_eq!(uiw.read::<gui::InspectedBuilding>().e, None);
+
+        // Growth elsewhere in the city does not drop the click.
+        build(vec2(1500.0, 1500.0));
+        assert!(sample.hand_pick.as_mut().unwrap().matches(&sim));
+        assert!(matches!(step(&mut sample, false), HandStep::Pending));
+        let HandStep::Click(ray, surfaces, target) = step(&mut sample, true) else {
+            panic!("the release did not commit the click");
+        };
+        assert!(matches!(target, HandTarget::Building(id) if id == house));
+        dispatch_hand_click(
+            &sim,
+            &uiw,
+            sample.input,
+            Default::default(),
+            ray,
+            surfaces,
+            target,
+        );
+        assert_eq!(uiw.read::<gui::InspectedBuilding>().e, Some(house));
+    }
+
+    #[test]
     fn client_max_missed_lease_preserves_confirm_button_release() {
         use yakui::event::Event;
         use yakui::input::MouseButton;
@@ -2831,7 +3315,9 @@ mod p4_fix_esc_tests {
             input: InputMap::default().world_input(),
             pointer: Default::default(),
             ray: None,
-            vehicle_hit: None,
+            hand_pick: None,
+            hand_result: None,
+            overlay: gui::overlays::OverlayMode::Off,
             press_events: Vec::new(),
             tool: Tool::SpecialBuilding,
             company,
@@ -2854,7 +3340,9 @@ mod p4_fix_esc_tests {
             input: InputMap::default().world_input(),
             pointer: Default::default(),
             ray: None,
-            vehicle_hit: None,
+            hand_pick: None,
+            hand_result: None,
+            overlay: gui::overlays::OverlayMode::Off,
             press_events: Vec::new(),
             tool: Tool::Bulldozer,
             company: None,

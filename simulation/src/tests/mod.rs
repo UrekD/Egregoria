@@ -29,6 +29,7 @@ mod p7_parking_stage;
 mod p7_road_edit;
 mod p8_resume;
 pub(crate) mod p9_fire;
+mod p12_e1_regional;
 mod pathpark_growables;
 pub(crate) mod pathpark_lifecycle;
 mod pathpark_playfix;
@@ -2120,7 +2121,7 @@ mod tiles_fix_regressions {
             // The pre-TILES dispatcher recorded the command before checking the building ID.
             let mut replay = sim.write::<Replay>();
             replay.push(tick, command);
-            replay.record_batch(start, false, tick);
+            replay.record_batch(start, false, tick, None);
         }
         let bytes = Bincode::encode(&sim).unwrap();
         let mut legacy: SimulationDeser = Bincode::decode(&bytes).unwrap();

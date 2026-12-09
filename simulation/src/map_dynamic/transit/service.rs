@@ -1146,6 +1146,57 @@ pub(in crate::map_dynamic) mod tests {
         (bus, transit.legs[&bus].expected_ticks)
     }
 
+    #[test]
+    fn p12_b1_fix_passenger_departure_survives_held_save_and_does_not_repeat() {
+        use crate::info_views::traffic::MovementEvent;
+        use crate::info_views::JournalRead;
+
+        let (mut ctx, line) = loop_fixture();
+        let (bus, _) = start_routed_bus(&mut ctx, line, true);
+        let mut schedule = crate::Simulation::schedule();
+        schedule.retain_systems(|name| name == "itinerary_update");
+        let advance = |sim: &mut crate::Simulation,
+                       schedule: &mut crate::utils::scheduler::SeqSchedule,
+                       speed| {
+            let tick = sim.get_tick();
+            *sim.write::<GameTime>() = GameTime::new(Tick(tick + 1));
+            sim.world.vehicles[bus].speed.0 = speed;
+            schedule.execute(sim);
+        };
+        let departures = |sim: &crate::Simulation| {
+            sim.movement_events(0, |read| {
+                let JournalRead::Changes(events) = read else {
+                    panic!("journal gap")
+                };
+                events
+                    .filter_map(|(_, event)| match event {
+                        MovementEvent::Road(motion) => motion
+                            .departure
+                            .map(|departure| (departure.run, departure.accepted.substep)),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        for _ in 0..4 {
+            advance(&mut ctx.g, &mut schedule, 0.0);
+        }
+        let bytes = Bincode::encode(&ctx.g).unwrap();
+        let mut loaded: crate::Simulation = Bincode::decode(&bytes).unwrap();
+        ctx.g.set_info_observation(true);
+        loaded.set_info_observation(true);
+        advance(&mut ctx.g, &mut schedule, 2.0);
+        advance(&mut loaded, &mut schedule, 2.0);
+        assert_eq!(departures(&ctx.g).len(), 1);
+        assert_eq!(departures(&loaded), departures(&ctx.g));
+
+        let bytes = Bincode::encode(&loaded).unwrap();
+        let mut mid_leg: crate::Simulation = Bincode::decode(&bytes).unwrap();
+        mid_leg.set_info_observation(true);
+        advance(&mut mid_leg, &mut schedule, 2.0);
+        assert!(departures(&mid_leg).is_empty());
+    }
+
     fn reach_berth(world: &mut World, resources: &Resources, bus: VehicleID, now: Tick) {
         let vehicle = &mut world.vehicles[bus];
         vehicle.trans.pos =

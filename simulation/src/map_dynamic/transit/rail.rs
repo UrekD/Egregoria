@@ -616,6 +616,33 @@ pub(super) fn can_serve(
 }
 
 impl RailTransit {
+    pub(crate) fn at_saved_rail_departure(
+        &self,
+        transit: &Transit,
+        run: &PassengerRailRun,
+        train: &TrainEnt,
+    ) -> bool {
+        let Some(line) = transit
+            .lines
+            .get(run.line)
+            .filter(|line| !line.stops.is_empty())
+        else {
+            return false;
+        };
+        let previous = run.next_call.checked_sub(1).unwrap_or(line.stops.len() - 1);
+        let Some(stop) = line.stops.get(previous) else {
+            return false;
+        };
+        let Some((pose, platform)) = self.poses.get(stop).zip(self.platforms.get(stop)) else {
+            return false;
+        };
+        train.trans.pos == pose.berth
+            && train.it.get_travers().is_some_and(|traversal| {
+                traversal.kind == crate::map::TraverseKind::Lane(platform.lane)
+                    && traversal.dir == crate::map::TraverseDirection::Forward
+            })
+    }
+
     /// Whether `train` has riders aboard and stands at the berth of the platform
     /// it is bound for, which no longer has a pose.
     pub(super) fn stands_at_closed_platform(
@@ -2506,6 +2533,51 @@ mod tests {
         assert!(sim.read::<RailTransit>().runs[&train].close_at.is_none());
         assert_eq!(sim.get(rider).unwrap().location, Location::RailTransit(train));
         (sim, line, train, rider)
+    }
+
+    #[test]
+    fn p12_b1_fix_rail_departure_survives_held_save_and_does_not_repeat() {
+        use crate::info_views::traffic::PassengerRun;
+        use crate::info_views::JournalRead;
+
+        let (mut sim, _, train, _) = occupied_train_under_way();
+        let initial = sim.world.trains[train].trans.pos;
+        let mut schedule = Simulation::schedule();
+        schedule.retain_systems(|name| name == "itinerary_update");
+        let advance =
+            |sim: &mut Simulation, schedule: &mut crate::utils::scheduler::SeqSchedule, speed| {
+                sim.world.trains[train].speed.0 = speed;
+                sim.tick(schedule, []);
+            };
+        for _ in 0..3 {
+            advance(&mut sim, &mut schedule, 0.0);
+        }
+        assert_eq!(sim.world.trains[train].trans.pos, initial);
+        let mut loaded = reloads(&sim).unwrap();
+        let read = |sim: &Simulation| {
+            sim.passenger_departures(0, |read| {
+                let JournalRead::Changes(events) = read else {
+                    panic!("journal gap")
+                };
+                events
+                    .map(|(_, event)| (event.run, event.accepted.owner, event.accepted.substep))
+                    .collect::<Vec<_>>()
+            })
+        };
+        for candidate in [&mut sim, &mut loaded] {
+            candidate.set_info_observation(true);
+            advance(candidate, &mut schedule, 2.0);
+        }
+        let departures = read(&sim);
+        assert!(matches!(
+            departures.as_slice(),
+            [(PassengerRun::Rail { .. }, _, 0)]
+        ));
+        assert_eq!(read(&loaded), departures);
+        let mut progressed = reloads(&loaded).unwrap();
+        progressed.set_info_observation(true);
+        advance(&mut progressed, &mut schedule, 2.0);
+        assert!(read(&progressed).is_empty());
     }
 
     /// Fire takes the second call's station, and the scan drops its platform pose

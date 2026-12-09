@@ -1,37 +1,55 @@
 use std::cell::RefCell;
 
 use geom::{vec2, Camera, Vec2, AABB, AABB3};
-use simulation::map::{Map, MapSubscriber, UpdateType};
+use simulation::info_views::{WorkKind, WorkMeter};
+use simulation::map::{Map, TerrainChunkID};
 
 #[derive(Default)]
 struct TerrainHeights {
-    map: usize,
-    changes: Option<MapSubscriber>,
+    source: Option<(u64, (u64, u64))>,
+    next_chunk: usize,
     range: [f32; 2],
+    complete: bool,
 }
 
 impl TerrainHeights {
-    fn get(&mut self, map: &Map) -> [f32; 2] {
-        let map_id = std::ptr::from_ref(&map.subscribers) as usize;
-        let new_map = self.map != map_id || self.changes.is_none();
-        if new_map {
-            self.map = map_id;
-            self.changes = Some(map.subscribers.subscribe(UpdateType::Terrain));
+    fn prepare(&mut self, map: &Map, meter: &mut WorkMeter) {
+        let source = Some((map.identity(), map.terrain_view_revision()));
+        if self.source != source {
+            *self = Self {
+                source,
+                ..Self::default()
+            };
         }
-        let changes = self.changes.as_mut().unwrap();
-        let cleared = changes.take_cleared();
-        let changed = changes.take_updated_chunks().next().is_some();
-        if new_map || cleared || changed {
-            // The chunk bounds include the heightmap's below-water range.
-            self.range = map
-                .environment()
-                .chunks()
-                .fold([0.0, 0.0], |[low, high], (_, chunk)| {
-                    let bounds = chunk.bbox(Vec2::ZERO);
-                    [low.min(bounds.ll.z), high.max(bounds.ur.z)]
-                });
+        let env = map.environment();
+        let (width, height) = env.size();
+        let width = usize::from(width);
+        let count = width * usize::from(height);
+        let end = (self.next_chunk + 8).min(count);
+        while self.next_chunk < end {
+            if !meter.spend(WorkKind::RawCell, 1) {
+                return;
+            }
+            let id = TerrainChunkID::new_i16(
+                (self.next_chunk % width) as i16,
+                (self.next_chunk / width) as i16,
+            );
+            self.next_chunk += 1;
+            if let Some(chunk) = env.get_chunk(id) {
+                let bounds = chunk.bbox(Vec2::ZERO);
+                self.range[0] = self.range[0].min(bounds.ll.z);
+                self.range[1] = self.range[1].max(bounds.ur.z);
+            }
         }
-        self.range
+        self.complete = self.next_chunk == count;
+    }
+
+    fn range(&self, map: &Map) -> [f32; 2] {
+        if self.complete && self.source == Some((map.identity(), map.terrain_view_revision())) {
+            self.range
+        } else {
+            [geom::unpack_height(0), geom::unpack_height(u16::MAX)]
+        }
     }
 }
 
@@ -45,13 +63,17 @@ pub(super) fn reset_world_cache() {
 
 #[cfg(test)]
 pub(super) fn world_cache_is_clear() -> bool {
-    TERRAIN_HEIGHTS.with_borrow(|cache| cache.changes.is_none() && cache.range == [0.0; 2])
+    TERRAIN_HEIGHTS.with_borrow(|cache| cache.source.is_none())
+}
+
+pub(super) fn prepare(map: &Map, meter: &mut WorkMeter) {
+    TERRAIN_HEIGHTS.with_borrow_mut(|cache| cache.prepare(map, meter));
 }
 
 /// Projects the frustum's intersection with the map's ground and building
 /// heights onto XY. Clipping to the map also handles views above the horizon.
 pub(crate) fn bounds(camera: &Camera, map: &Map) -> Option<AABB> {
-    let [bottom, top] = TERRAIN_HEIGHTS.with_borrow_mut(|cache| cache.get(map));
+    let [bottom, top] = TERRAIN_HEIGHTS.with_borrow(|cache| cache.range(map));
     footprint(camera, map.environment().bounds(), bottom, top + 32.0) // badge clearance
 }
 

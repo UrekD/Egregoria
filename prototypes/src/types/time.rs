@@ -35,6 +35,9 @@ pub const DELTA: f32 = DELTA_F64 as f32;
 /// Tick 0 is 08:00 on day 1.
 const CALENDAR_OFFSET_TICKS: u64 = TICKS_PER_DAY + 8 * TICKS_PER_HOUR;
 
+// Freight can look ahead to the next daily shift and sample another ten hours.
+const MAX_CALENDAR_SECONDS: i32 = i32::MAX - SECONDS_PER_DAY - 10 * SECONDS_PER_HOUR;
+
 /// Ticks covering `secs` game seconds, rounded to the nearest tick.
 pub const fn game_secs_to_ticks(secs: u64) -> u64 {
     (secs * TICKS_PER_MINUTE + SECONDS_PER_MINUTE as u64 / 2) / SECONDS_PER_MINUTE as u64
@@ -244,8 +247,22 @@ impl GameTime {
     pub const HOUR: i32 = SECONDS_PER_HOUR;
     pub const DAY: i32 = SECONDS_PER_DAY;
 
+    /// Last tick supported by the signed calendar and its lookahead.
+    pub const MAX_CALENDAR_TICK: Tick = Tick(
+        ((MAX_CALENDAR_SECONDS as u64 + 1) * TICKS_PER_MINUTE)
+            .div_ceil(SECONDS_PER_MINUTE as u64)
+            - 1
+            - CALENDAR_OFFSET_TICKS,
+    );
+
+    /// Calendar edits must leave room for the next schedule step.
+    pub fn is_valid_calendar_edit(&self) -> bool {
+        self.tick < Self::MAX_CALENDAR_TICK && self.timestamp.is_finite()
+    }
+
     pub fn new(tick: Tick) -> GameTime {
-        let calendar_ticks = tick.0 + CALENDAR_OFFSET_TICKS;
+        // Keep elapsed ticks moving after the displayed calendar reaches its limit.
+        let calendar_ticks = tick.min(Self::MAX_CALENDAR_TICK).0 + CALENDAR_OFFSET_TICKS;
         let seconds = (calendar_ticks * SECONDS_PER_MINUTE as u64 / TICKS_PER_MINUTE) as u32;
         let timestamp = calendar_ticks as f64 / TICKS_PER_SECOND_F64;
 
@@ -834,6 +851,22 @@ mod tests {
             GameTime::new(dt(5, 17, 30, 0).tick()).tick.0 % TICKS_PER_MINUTE,
             0
         );
+    }
+
+    #[test]
+    fn calendar_limit_keeps_the_projection_in_range() {
+        use super::*;
+
+        let last = GameTime::MAX_CALENDAR_TICK;
+        assert!(GameTime::new(Tick(last.0 - 1)).is_valid_calendar_edit());
+        let limit = GameTime::new(last);
+        assert!(!limit.is_valid_calendar_edit());
+        assert_eq!(limit.daytime.gamesec(), MAX_CALENDAR_SECONDS);
+
+        let next = GameTime::new(Tick(last.0 + 1));
+        assert_eq!(next.tick, Tick(last.0 + 1));
+        assert_eq!(next.daytime, limit.daytime);
+        assert_eq!(next.timestamp, limit.timestamp);
     }
 
     #[test]

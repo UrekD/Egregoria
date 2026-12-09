@@ -1627,6 +1627,7 @@ impl BuildingParking {
                     .is_some_and(|human| human.router.personal_car == Some(motion.car))
                 {
                     actor.it = route.into_itinerary();
+                    actor.it.arm_parking_departure();
                 } else {
                     actor.it = Itinerary::NONE;
                     recover(motion.car, site.layout.door);

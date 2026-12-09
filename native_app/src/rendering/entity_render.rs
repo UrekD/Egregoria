@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use super::vehicle_mesh::{load_vehicle_mesh, vehicle_model};
 use super::world_snapshot::{ActorKind, ActorSample, SelectionView, WorldView};
-use crate::gui::selectable::DisplayedVehicle;
+use crate::gui::selectable::{DisplayedActors, DisplayedVehicle};
 
 /// Vehicles farther than this from the camera draw their second LOD, in meters.
 pub const VEHICLE_LOD_DISTANCE: f32 = 150.0;
@@ -110,7 +110,7 @@ impl InstancedRender {
         view: &WorldView,
         previous: Option<&WorldView>,
         selection: SelectionView,
-        displayed: &mut Vec<DisplayedVehicle>,
+        displayed: &mut DisplayedActors,
         fctx: &mut FrameContext<'_>,
     ) {
         profiling::scope!("entity_render::render");
@@ -163,10 +163,7 @@ impl InstancedRender {
                 ActorKind::Truck => &mut self.trucks,
                 ActorKind::Bus => &mut self.buses,
                 ActorKind::FireTruck => &mut self.fire_trucks,
-                ActorKind::Pedestrian => {
-                    self.pedestrians.instances.push(instance);
-                    continue;
-                }
+                ActorKind::Pedestrian => &mut self.pedestrians,
                 ActorKind::RollingStock(id) => {
                     let Some(builder) = self.rolling_stock.get_mut(&id) else {
                         continue;

@@ -58,8 +58,9 @@ impl MapPrepInput {
 
 pub(crate) struct MapCapture {
     generation: u64,
+    map_identity: u64,
     epoch: u64,
-    changes: [(UpdateType, MapSubscriber); 5],
+    changes: MapSubscriber,
     water_revision: u64,
     needs_full: bool,
 }
@@ -68,41 +69,30 @@ impl MapCapture {
     pub fn new(generation: u64, map: &Map) -> Self {
         Self {
             generation,
+            map_identity: map.identity(),
             epoch: 0,
-            changes: [
-                UpdateType::Road | UpdateType::RoadSupport,
-                UpdateType::Building,
-                UpdateType::Terrain,
-                UpdateType::Water,
-                UpdateType::Land,
-            ]
-            .map(|kinds| {
-                (
-                    kinds,
-                    map.subscribers.subscribe_limited(kinds, MAX_DIRTY_CHUNKS),
-                )
-            }),
+            changes: map
+                .subscribers
+                .subscribe_limited(UpdateType::all(), MAX_DIRTY_CHUNKS),
             water_revision: map.environment().water_revision(),
             needs_full: true,
         }
     }
 
-    pub fn capture(&mut self, map: &Map, render_map: impl FnOnce(&Map) -> RenderMap) -> Option<MapPrepInput> {
-        let mut full_refresh = std::mem::take(&mut self.needs_full);
-        let mut affected_chunks = BTreeMap::new();
+    pub fn capture(
+        &mut self,
+        map: &Map,
+        render_map: impl FnOnce(&Map) -> RenderMap,
+    ) -> Option<MapPrepInput> {
+        let (cleared, mut affected_chunks) = self.changes.take_typed_changes(MAX_DIRTY_CHUNKS);
         let water_revision = map.environment().water_revision();
-        for (kinds, changes) in &mut self.changes {
-            let (cleared, chunks) = changes.take_changes(MAX_DIRTY_CHUNKS);
-            full_refresh |= cleared
-                || (kinds.contains(UpdateType::Water)
-                    && chunks.is_empty()
-                    && water_revision != self.water_revision);
-            for chunk in chunks {
-                *affected_chunks.entry(chunk).or_insert(UpdateType::empty()) |= *kinds;
-            }
-        }
+        let full_refresh = std::mem::take(&mut self.needs_full)
+            || cleared
+            || (water_revision != self.water_revision
+                && !affected_chunks
+                    .values()
+                    .any(|kinds| kinds.contains(UpdateType::Water)));
         self.water_revision = water_revision;
-        full_refresh |= affected_chunks.len() > MAX_DIRTY_CHUNKS;
         if full_refresh {
             affected_chunks.clear();
         } else if affected_chunks.is_empty() {
@@ -245,7 +235,7 @@ impl SnapshotSource {
             self.map = Some(MapCapture::new(generation, &map));
         }
         let capture = self.map.as_mut().unwrap();
-        if replaced {
+        if replaced || capture.map_identity != map.identity() {
             capture.replace_source(&map);
             self.fire_trucks.reset();
         }
@@ -292,6 +282,7 @@ impl SnapshotSource {
         };
         let markers_due = if request.camera.is_some() {
             !same_map
+                || crate::gui::overlays::cache::HUD_PAGE_PENDING.get()
                 || self.last_markers.is_none_or(|(at, _)| {
                     (camera_changed || !same_boundary) && (force || now - at >= HUD_INTERVAL)
                 })

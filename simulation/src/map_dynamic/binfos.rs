@@ -23,6 +23,19 @@ pub struct BuildingInfos {
     vacancies: Option<Vacancies>,
     #[serde(skip)]
     vacancy_changes: BTreeSet<BuildingID>,
+    #[serde(skip)]
+    utility_owner_revision: u64,
+    #[serde(skip)]
+    coverage_occupancy_revision: u64,
+    // Addresses whose owner changed since the regional utility publication last read them.
+    #[serde(skip)]
+    owner_changes: BTreeSet<BuildingID>,
+    // The latest occupancy change of each address, indexed both ways for coverage
+    // currency. Both hold at most one entry per address.
+    #[serde(skip)]
+    occupancy_by_revision: BTreeMap<u64, BuildingID>,
+    #[serde(skip)]
+    occupancy_latest: BTreeMap<BuildingID, u64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -49,6 +62,50 @@ impl VacancyTarget {
 }
 
 impl BuildingInfos {
+    pub(crate) fn utility_owner_revision(&self) -> u64 {
+        self.utility_owner_revision
+    }
+
+    pub(crate) fn coverage_occupancy_revision(&self) -> u64 {
+        self.coverage_occupancy_revision
+    }
+
+    /// Buildings whose occupancy changed after `sample`.
+    pub(crate) fn occupancy_changes_since(
+        &self,
+        sample: u64,
+    ) -> impl Iterator<Item = BuildingID> + '_ {
+        self.occupancy_by_revision
+            .range(sample.saturating_add(1)..)
+            .map(|(_, &building)| building)
+    }
+
+    pub(crate) fn first_owner_change(&self) -> Option<BuildingID> {
+        self.owner_changes.first().copied()
+    }
+
+    pub(crate) fn take_owner_change(&mut self, building: BuildingID) {
+        self.owner_changes.remove(&building);
+    }
+
+    pub(crate) fn owner_changes(&self) -> impl Iterator<Item = BuildingID> + '_ {
+        self.owner_changes.iter().copied()
+    }
+
+    fn owner_changed(&mut self, building: BuildingID) {
+        self.utility_owner_revision = self.utility_owner_revision.wrapping_add(1);
+        self.owner_changes.insert(building);
+    }
+
+    fn occupancy_changed(&mut self, building: BuildingID) {
+        self.coverage_occupancy_revision = self.coverage_occupancy_revision.wrapping_add(1);
+        let revision = self.coverage_occupancy_revision;
+        if let Some(previous) = self.occupancy_latest.insert(building, revision) {
+            self.occupancy_by_revision.remove(&previous);
+        }
+        self.occupancy_by_revision.insert(revision, building);
+    }
+
     pub fn insert(&mut self, building: BuildingID) {
         if self.assignment.get(building).is_none() {
             self.assignment.insert(building, BuildingInfo::default());
@@ -67,9 +124,13 @@ impl BuildingInfos {
 
     pub fn remove(&mut self, building: BuildingID) -> Option<BuildingInfo> {
         let info = self.assignment.remove(building)?;
+        if let Some(revision) = self.occupancy_latest.remove(&building) {
+            self.occupancy_by_revision.remove(&revision);
+        }
         self.business_addresses.remove(&building);
         self.mark_vacancy_changed(building);
         if let Some(owner) = info.owner {
+            self.owner_changed(building);
             if self.owners.get(&owner) == Some(&building) {
                 self.owners.remove(&owner);
             }
@@ -96,6 +157,7 @@ impl BuildingInfos {
     pub(crate) fn remove_soul_affiliations(&mut self, soul: SoulID) {
         self.remove_resident(soul);
         if let Some(building) = self.owners.remove(&soul) {
+            self.owner_changed(building);
             if let Some(info) = self.get_mut(building) {
                 if info.owner == Some(soul) {
                     info.owner = None;
@@ -128,6 +190,7 @@ impl BuildingInfos {
         if self.get(building).is_none() || self.residence_of(soul) == Some(building) {
             return;
         }
+        self.occupancy_changed(building);
         self.remove_resident(soul);
         self.residences.insert(soul, building);
         let info = self.get_mut(building).expect("registered residence");
@@ -143,7 +206,11 @@ impl BuildingInfos {
             return BTreeSet::new();
         };
         let residents = std::mem::take(&mut info.residents);
-        if info.owner.is_some_and(|owner| residents.contains(&owner)) {
+        let owner_left = info.owner.is_some_and(|owner| residents.contains(&owner));
+        if !residents.is_empty() {
+            self.occupancy_changed(building);
+        }
+        if owner_left {
             self.clear_owner(building);
         }
         for &resident in &residents {
@@ -157,6 +224,7 @@ impl BuildingInfos {
         let Some(building) = self.residences.remove(&soul) else {
             return;
         };
+        self.occupancy_changed(building);
         let Some(info) = self.get_mut(building) else {
             return;
         };
@@ -175,6 +243,7 @@ impl BuildingInfos {
     pub(crate) fn clear_owner(&mut self, building: BuildingID) {
         if let Some(owner) = self.get_mut(building).and_then(|info| info.owner.take()) {
             self.owners.remove(&owner);
+            self.owner_changed(building);
             self.mark_vacancy_changed(building);
         }
     }
@@ -190,6 +259,7 @@ impl BuildingInfos {
             self.owners.remove(&previous);
         }
         self.owners.insert(soul, building);
+        self.owner_changed(building);
         self.mark_vacancy_changed(building);
     }
 
@@ -286,6 +356,20 @@ impl BuildingInfos {
 
     pub fn owner(&self, building: BuildingID) -> Option<SoulID> {
         self.assignment.get(building).and_then(|x| x.owner)
+    }
+
+    pub(crate) fn next_freight_company(
+        &self,
+        after: Option<crate::CompanyID>,
+    ) -> Option<crate::CompanyID> {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+
+        let first = SoulID::GoodsCompany(slotmapd::KeyData::from_ffi(0).into());
+        let start = after.map_or(Included(first), |id| Excluded(SoulID::GoodsCompany(id)));
+        match self.owners.range((start, Unbounded)).next()?.0 {
+            &SoulID::GoodsCompany(id) => Some(id),
+            _ => None,
+        }
     }
 
     pub fn get_in(&mut self, building: BuildingID, e: SoulID) {

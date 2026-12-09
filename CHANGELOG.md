@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased (v0.16)
+
+Integration branch `int-v016`; the player-facing release notes are finalised in the v0.16.0 section.
+
+### Added
+- **Road traffic inspection (P12).** A traffic overlay reads published, measured lane rows; the road window leads with who is on a road and what passed, with live legend counts; road repair is guarded and reports before/after with player-facing text; freight manifests are exposed as indexed live assignments.
+- **Per-building prop editing (MODELS-7/8).** Single props of a placed building can be bulldozed and restored from the inspector, with undo and redo through the construction history. 845 building models are synced (64 mixed-use, 9 redone) and the street lamp, fire hydrant, midi bus and compact fire engine are drawn.
+
+### Changed
+- **Infill (INFILL I0–I3).** Blocks are derived faces of the road graph and the space left over between roads and lots is filled with native infill from kit recipes.
+- **Scale and multithreading (SCALE-S6).** Adaptive serial/parallel kernels with startup calibration, pooled route-search batches and fixed item-count chunking speed up large cities.
+
 ## v0.15.1
 
 Changes since v0.15.0.

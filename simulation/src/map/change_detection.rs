@@ -5,7 +5,8 @@
 use crate::map::{Building, Intersection, Lot, Road, TerrainChunkID, WaterDirtyChunks};
 use common::{ChunkID, ChunkID_1024};
 use geom::Vec2;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 // CanonicalPosition is a trait that describes the canonical position of an object.
@@ -29,7 +30,10 @@ bitflags::bitflags! {
 }
 
 #[derive(Default)]
-pub struct MapSubscribers(Mutex<Vec<MapSubscriber>>);
+pub struct MapSubscribers {
+    subscribers: Mutex<Vec<MapSubscriber>>,
+    geometry_revision: AtomicU64,
+}
 
 impl MapSubscribers {
     pub fn subscribe(&self, filter: UpdateType) -> MapSubscriber {
@@ -43,12 +47,15 @@ impl MapSubscribers {
     }
 
     fn add(&self, sub: MapSubscriber) -> MapSubscriber {
-        self.0.lock().unwrap().push(sub.clone());
+        let mut subscribers = self.subscribers.lock().unwrap();
+        subscribers.retain(|subscriber| Arc::strong_count(&subscriber.inner) > 1);
+        subscribers.push(sub.clone());
         sub
     }
 
     pub fn dispatch_all(&self, chunks: impl Iterator<Item = SubscriberChunkID>) {
-        let mut me = self.0.lock().unwrap();
+        self.bump_geometry(UpdateType::all());
+        let mut me = self.subscribers.lock().unwrap();
         for chunk in chunks.collect::<BTreeSet<_>>() {
             for sub in me.iter_mut() {
                 sub.dispatch(UpdateType::all(), chunk);
@@ -59,13 +66,14 @@ impl MapSubscribers {
     /// Derive subscriber buckets from existing terrain chunks, including odd outer rows/columns.
     pub fn dispatch_all_terrain(&self, chunks: impl Iterator<Item = TerrainChunkID>) {
         let buckets: BTreeSet<SubscriberChunkID> = chunks.map(TerrainChunkID::convert_up).collect();
-        for sub in self.0.lock().unwrap().iter() {
+        self.bump_geometry(UpdateType::all());
+        for sub in self.subscribers.lock().unwrap().iter() {
             let mut inner = sub.inner.lock().unwrap();
             inner.cleared = true;
             if sub.limit.is_some() {
                 inner.updated_chunks.clear();
-            } else if sub.filter.intersects(UpdateType::all()) {
-                inner.updated_chunks.clone_from(&buckets);
+            } else {
+                inner.updated_chunks = buckets.iter().map(|&id| (id, sub.filter)).collect();
             }
         }
     }
@@ -86,7 +94,8 @@ impl MapSubscribers {
     }
 
     pub fn dispatch_clear(&self) {
-        let mut me = self.0.lock().unwrap();
+        self.bump_geometry(UpdateType::all());
+        let mut me = self.subscribers.lock().unwrap();
         for sub in me.iter_mut() {
             sub.inner.lock().unwrap().cleared = true;
         }
@@ -110,18 +119,35 @@ impl MapSubscribers {
         update_type: UpdateType,
         chunks: impl Iterator<Item = SubscriberChunkID>,
     ) {
-        let mut me = self.0.lock().unwrap();
+        let mut me = self.subscribers.lock().unwrap();
+        let mut dispatched = false;
         for chunk in chunks {
+            dispatched = true;
             for sub in me.iter_mut() {
                 sub.dispatch(update_type, chunk);
             }
         }
+        if dispatched {
+            self.bump_geometry(update_type);
+        }
+    }
+
+    fn bump_geometry(&self, kinds: UpdateType) {
+        if kinds.intersects(
+            UpdateType::Road | UpdateType::Building | UpdateType::Terrain | UpdateType::Water,
+        ) {
+            self.geometry_revision.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn geometry_revision(&self) -> u64 {
+        self.geometry_revision.load(Ordering::Relaxed)
     }
 }
 
 #[derive(Default)]
 pub struct MapSubscriberInner {
-    pub updated_chunks: BTreeSet<SubscriberChunkID>,
+    updated_chunks: BTreeMap<SubscriberChunkID, UpdateType>,
     pub cleared: bool,
 }
 
@@ -145,11 +171,19 @@ impl MapSubscriber {
     /// Drain a render journal as one boundary. A subscriber that has fallen
     /// behind can use the full source instead of carrying an unbounded delta.
     pub fn take_changes(&mut self, limit: usize) -> (bool, BTreeSet<SubscriberChunkID>) {
+        let (cleared, chunks) = self.take_typed_changes(limit);
+        (cleared, chunks.into_keys().collect())
+    }
+
+    pub fn take_typed_changes(
+        &mut self,
+        limit: usize,
+    ) -> (bool, BTreeMap<SubscriberChunkID, UpdateType>) {
         let mut inner = self.inner.lock().unwrap();
         let cleared = std::mem::take(&mut inner.cleared);
         let chunks = std::mem::take(&mut inner.updated_chunks);
         if cleared || chunks.len() > limit {
-            (true, BTreeSet::new())
+            (true, BTreeMap::new())
         } else {
             (false, chunks)
         }
@@ -157,12 +191,12 @@ impl MapSubscriber {
 
     pub fn take_updated_chunks(&mut self) -> impl Iterator<Item = SubscriberChunkID> {
         let mut inner = self.inner.lock().unwrap();
-        std::mem::take(&mut inner.updated_chunks).into_iter()
+        std::mem::take(&mut inner.updated_chunks).into_keys()
     }
 
     pub fn take_one_updated_chunk(&mut self) -> Option<SubscriberChunkID> {
         let mut inner = self.inner.lock().unwrap();
-        inner.updated_chunks.pop_first()
+        inner.updated_chunks.pop_first().map(|(chunk, _)| chunk)
     }
 
     pub fn take_cleared(&mut self) -> bool {
@@ -171,14 +205,18 @@ impl MapSubscriber {
     }
 
     pub fn dispatch(&mut self, update_type: UpdateType, chunk_id: SubscriberChunkID) {
-        if !self.filter.intersects(update_type) {
+        let update_type = self.filter & update_type;
+        if update_type.is_empty() {
             return;
         }
         let mut inner = self.inner.lock().unwrap();
         if self.limit.is_some() && inner.cleared {
             return;
         }
-        inner.updated_chunks.insert(chunk_id);
+        *inner
+            .updated_chunks
+            .entry(chunk_id)
+            .or_insert(UpdateType::empty()) |= update_type;
         if self
             .limit
             .is_some_and(|limit| inner.updated_chunks.len() > limit)

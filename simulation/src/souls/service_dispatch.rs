@@ -211,6 +211,8 @@ pub struct FireFleet {
     assignments: BTreeMap<u64, BuildingID>,
     #[serde(deserialize_with = "decode_history")]
     history: VecDeque<FireResponseEvent>,
+    #[serde(skip)]
+    response_written: u64,
     #[serde(deserialize_with = "decode_alarms")]
     alarms: BTreeMap<(Tick, BuildingID, u64), Alarm>,
     dispatch_at: Tick,
@@ -461,7 +463,18 @@ impl FireFleet {
             .then_some(trip.phase_since)
     }
 
+    pub(crate) fn retained_response_range(&self) -> std::ops::Range<u64> {
+        let length = self.history.len() as u64;
+        let end = self.response_written.max(length);
+        end - length..end
+    }
+
+    pub(crate) fn response_event_at(&self, index: usize) -> Option<&FireResponseEvent> {
+        self.history.get(index)
+    }
+
     fn record(&mut self, station: BuildingID, trip: &Trip, now: Tick, kind: FireResponseEventKind) {
+        self.response_written = self.retained_response_range().end + 1;
         if self.history.len() == HISTORY_LIMIT {
             self.history.pop_front();
         }
@@ -495,6 +508,19 @@ impl FireFleet {
             phase: trip.phase,
             arrived: trip.phase == ServiceTripPhase::Working || trip.suppressed,
         })
+    }
+
+    pub(crate) fn station_truck(&self, id: BuildingID) -> Option<VehicleID> {
+        Some(self.stations.get(&id)?.truck)
+    }
+
+    pub(crate) fn incident_blocker(
+        &self,
+        incident: super::events::FireIncidentView,
+    ) -> Option<FireResponseBlocker> {
+        self.alarms
+            .get(&(incident.alarm_tick, incident.site, incident.id))?
+            .blocker
     }
 
     pub fn station_ids(&self) -> impl Iterator<Item = BuildingID> + '_ {
@@ -1465,6 +1491,18 @@ fn event(
     now: Tick,
     kind: FireResponseEventKind,
 ) {
+    if kind == FireResponseEventKind::Arrived
+        && sim.regional_mode_enabled(crate::info_views::fields::RegionalMode::Fire)
+    {
+        sim.initialize_fire_history();
+        if let Some(incident) =
+            fire_incident(sim, trip.site).filter(|incident| incident.id == trip.incident)
+        {
+            if let Some(mut history) = sim.fire_history_write() {
+                history.arrive(incident, now);
+            }
+        }
+    }
     sim.resources
         .write::<FireFleet>()
         .record(station, trip, now, kind);
@@ -1925,6 +1963,18 @@ pub(crate) fn restore_fire_fleet(sim: &Simulation) -> Result<(), &'static str> {
     let map = sim.map();
     let revision = access_revision(&map);
     let mut fleet = sim.resources.write::<FireFleet>();
+    if fleet
+        .history
+        .iter()
+        .any(|event| event.tick > now || event.incident == 0 || !event.position.is_finite())
+        || fleet
+            .history
+            .iter()
+            .zip(fleet.history.iter().skip(1))
+            .any(|(a, b)| a.tick > b.tick)
+    {
+        return Err("invalid persisted fire response history");
+    }
     let current = std::mem::take(&mut fleet.routes.current);
     fleet.routes.graph = Some(revision);
     let mut trucks = BTreeSet::new();
@@ -2114,6 +2164,347 @@ mod tests {
     use crate::transportation::road::{vehicle_decision_system, vehicle_state_update_system};
     use geom::{vec2, vec3, Vec2, OBB};
     use prototypes::{BuildingGen, DELTA};
+
+    fn arrivals(sim: &Simulation, incident: u64) -> Vec<Tick> {
+        sim.read::<FireFleet>()
+            .events()
+            .filter(|e| e.incident == incident && e.kind == FireResponseEventKind::Arrived)
+            .map(|e| e.tick)
+            .collect()
+    }
+
+    fn page_history(sim: &Simulation) {
+        for _ in 0..64 {
+            let mut meter = crate::info_views::WorkMeter::new(crate::info_views::Work::uniform(256));
+            sim.maintain_regional_views(sim.info_view_stamp(), &mut meter);
+            if !sim.fire_history().unwrap().paging {
+                return;
+            }
+        }
+        panic!("fire history paging did not finish");
+    }
+
+    /// Coordinator row E: a replacement arrival after a failed crew. The first arrival
+    /// is the only provable one; its row leaves the saved tail before the reload, and
+    /// the replacement the dispatcher sends after the reload must not certify anything.
+    #[test]
+    fn p12_e1_fire_replacement_after_evicted_arrival() {
+        use crate::info_views::fields::RegionalMode;
+        use common::saveload::{Bincode, Encoder};
+        use prototypes::TICKS_PER_HOUR;
+
+        const WINDOW: u64 = 24 * TICKS_PER_HOUR;
+        let (mut test, station, target, crew) = staffed_fire_at_alarm();
+        test.g.set_regional_modes(&[RegionalMode::Fire]);
+        test.g.set_info_observation(true);
+        let mut working = false;
+        for _ in 0..28_000 {
+            crate::souls::events::hold_fixture_fire(&test.g, target);
+            test.tick_fast();
+            working = service_station(&test.g, station).unwrap().phase == Some(ServiceTripPhase::Working);
+            if working {
+                break;
+            }
+        }
+        assert!(working, "the first crew reaches the fire");
+        let incident = fire_incident(&test.g, target).unwrap();
+        let first = arrivals(&test.g, incident.id);
+        assert_eq!(first.len(), 1);
+        let first_duration = first[0].0 - incident.alarm_tick.0;
+        let live = test.g.fire_history().unwrap();
+        assert_eq!(live.verified_arrivals, 1);
+        assert_eq!(live.p50_ticks, Some(first_duration));
+
+        // The failure is real: a responder leaves the door and the dispatcher releases the
+        // crew. Once it is flagged, the first arrival leaves the retained tail.
+        test.g.world.edit_human(crew[0], |human| human.trans.pos.y += 5.0);
+        for _ in 0..8 {
+            test.tick_fast();
+            let fleet = test.g.read::<FireFleet>();
+            if fleet.stations[&station].trip.as_ref().is_some_and(|trip| trip.failed) {
+                break;
+            }
+        }
+        {
+            let now = elapsed_tick(&test.g);
+            let mut fleet = test.g.write::<FireFleet>();
+            let trip = fleet.stations.get_mut(&station).unwrap().trip.take().unwrap();
+            assert!(trip.failed, "the displaced responder fails the crew");
+            for _ in 0..HISTORY_LIMIT {
+                fleet.record(station, &trip, now, FireResponseEventKind::Held);
+            }
+            fleet.stations.get_mut(&station).unwrap().trip = Some(trip);
+        }
+        let mut recovered = false;
+        for _ in 0..28_000 {
+            crate::souls::events::hold_fixture_fire(&test.g, target);
+            test.tick_fast();
+            recovered = service_station(&test.g, station).unwrap().recovered == 1;
+            if recovered {
+                break;
+            }
+        }
+        let trace = |sim: &Simulation| {
+            let fleet = sim.read::<FireFleet>();
+            let rows: Vec<_> = fleet.events().map(|e| (e.tick.0, e.kind)).skip(fleet.events().count().saturating_sub(6)).collect();
+            let fires: Vec<_> = sim.read::<crate::souls::events::Fires>().events_since(0).map(|e| (e.tick.0, e.kind)).collect();
+            format!("now {} station {:?} rows {rows:?} fires {fires:?}", elapsed_tick(sim).0, service_station(sim, station))
+        };
+        assert!(recovered, "the failed crew is recovered: {}", trace(&test.g));
+        assert!(
+            fire_incident(&test.g, target).is_some_and(|fire| fire.id == incident.id),
+            "the fire still burns: {}",
+            trace(&test.g)
+        );
+        assert!(arrivals(&test.g, incident.id).is_empty());
+
+        let mut reopened: Simulation = Bincode::decode(&Bincode::encode(&test.g).unwrap()).unwrap();
+        reopened.set_info_observation(true);
+        reopened.set_regional_modes(&[RegionalMode::Fire]);
+        let epoch = elapsed_tick(&reopened).0;
+        assert_eq!(reopened.fire_history().unwrap().verified_arrivals, 0);
+
+        let mut schedule = Simulation::schedule();
+        let mut second = None;
+        for _ in 0..60_000 {
+            crate::souls::events::hold_fixture_fire(&test.g, target);
+            crate::souls::events::hold_fixture_fire(&reopened, target);
+            test.tick_fast();
+            reopened.tick(&mut schedule, []);
+            if let [tick] = arrivals(&reopened, incident.id)[..] {
+                second = Some(tick);
+                break;
+            }
+        }
+        let second = second.unwrap_or_else(|| {
+            panic!(
+                "the dispatcher sends a replacement after the reload: {} / source {}",
+                trace(&reopened),
+                trace(&test.g)
+            )
+        });
+        assert!(second.0 > epoch);
+        assert_eq!(arrivals(&test.g, incident.id), [second]);
+
+        // Live, the incident keeps its first arrival; the replacement is not a second one.
+        let source = test.g.fire_history().unwrap();
+        assert_eq!(source.verified_arrivals, 1);
+        assert_eq!(source.p50_ticks, Some(first_duration));
+        assert_eq!(source.p95_ticks, Some(first_duration));
+
+        // After the reload the first arrival is unprovable: the replacement renews the
+        // gap, and the history is partial until that gap leaves the 24-hour window.
+        page_history(&reopened);
+        let history = reopened.fire_history().unwrap();
+        assert_eq!((history.verified_arrivals, history.p50_ticks, history.p95_ticks), (0, None, None));
+        assert!(!history.complete);
+        let at = |sim: &Simulation, tick: u64| {
+            let now = elapsed_tick(sim).0;
+            sim.write::<prototypes::GameTime>().tick = Tick(sim.get_tick() + tick.saturating_sub(now));
+            page_history(sim);
+            sim.fire_history().unwrap()
+        };
+        assert!(
+            !at(&reopened, epoch + WINDOW + 1).complete,
+            "the replacement renewed the gap after the epoch"
+        );
+        assert!(!at(&reopened, second.0 + WINDOW).complete);
+        let flipped = at(&reopened, second.0 + WINDOW + 1);
+        assert!(flipped.complete && !flipped.paging);
+        assert_eq!((flipped.verified_arrivals, flipped.p50_ticks), (0, None));
+    }
+
+    /// An incident already burning at the epoch is bound to the retained tail: a tail that
+    /// covers its whole life proves its first arrival (or that none has happened yet).
+    #[test]
+    fn p12_e1_fire_epoch_binds_active_incidents_to_the_retained_tail() {
+        use crate::info_views::fields::RegionalMode;
+
+        let (mut test, station, target, _) = staffed_fire_at_alarm();
+        for _ in 0..8 {
+            test.tick_fast();
+            if fire_incident(&test.g, target).is_some() {
+                break;
+            }
+        }
+        let incident = fire_incident(&test.g, target).unwrap();
+        assert!(incident.alarm_tick.0 > 0, "an older row can precede the alarm");
+        {
+            // One older response keeps the retained tail from starting inside the incident.
+            let mut fleet = test.g.write::<FireFleet>();
+            fleet.history.push_front(FireResponseEvent {
+                station,
+                site: target,
+                incident: 0,
+                position: Vec3::ZERO,
+                tick: Tick(0),
+                kind: FireResponseEventKind::Held,
+            });
+        }
+        let mut working = false;
+        for _ in 0..28_000 {
+            crate::souls::events::hold_fixture_fire(&test.g, target);
+            test.tick_fast();
+            working = service_station(&test.g, station).unwrap().phase == Some(ServiceTripPhase::Working);
+            if working {
+                break;
+            }
+        }
+        assert!(working);
+        let arrival = arrivals(&test.g, incident.id);
+        assert_eq!(arrival.len(), 1);
+
+        // Observation starts with the fire burning and its arrival already in the tail.
+        test.g.set_info_observation(true);
+        test.g.set_regional_modes(&[RegionalMode::Fire]);
+        let history = test.g.fire_history().unwrap();
+        assert_eq!(history.verified_arrivals, 1, "the tail proves the first arrival");
+        assert_eq!(history.p50_ticks, Some(arrival[0].0 - incident.alarm_tick.0));
+        assert!(history.paging, "the rest of the tail is still being read");
+        page_history(&test.g);
+        assert_eq!(test.g.fire_history().unwrap().verified_arrivals, 1);
+
+        // With nothing retained about it yet, a fire that starts burning before the epoch
+        // still has a provable first arrival.
+        let (mut test, station, target, _) = staffed_fire_at_alarm();
+        crate::souls::events::events_update(&mut test.g);
+        let incident = fire_incident(&test.g, target).unwrap();
+        test.g.set_info_observation(true);
+        test.g.set_regional_modes(&[RegionalMode::Fire]);
+        let mut working = false;
+        for _ in 0..28_000 {
+            crate::souls::events::hold_fixture_fire(&test.g, target);
+            test.tick_fast();
+            working = service_station(&test.g, station).unwrap().phase == Some(ServiceTripPhase::Working);
+            if working {
+                break;
+            }
+        }
+        assert!(working);
+        let arrival = arrivals(&test.g, incident.id)[0];
+        let history = test.g.fire_history().unwrap();
+        assert_eq!(history.verified_arrivals, 1);
+        assert_eq!(history.p50_ticks, Some(arrival.0 - incident.alarm_tick.0));
+    }
+
+    /// A second fire at the same site is its own incident: its arrival is bound by ID, and
+    /// the first fire's retained rows cannot stand in for it after a reload.
+    #[test]
+    fn p12_e1_fire_second_incident_at_one_site_binds_by_id_after_reload() {
+        use crate::info_views::fields::RegionalMode;
+        use common::saveload::{Bincode, Encoder};
+
+        let (mut test, station, target, _) = staffed_fire_at_alarm();
+        test.g.set_regional_modes(&[RegionalMode::Fire]);
+        test.g.set_info_observation(true);
+        let mut working = false;
+        for _ in 0..28_000 {
+            crate::souls::events::hold_fixture_fire(&test.g, target);
+            test.tick_fast();
+            working = service_station(&test.g, station).unwrap().phase == Some(ServiceTripPhase::Working);
+            if working {
+                break;
+            }
+        }
+        assert!(working);
+        let first = fire_incident(&test.g, target).unwrap();
+        let first_arrival = arrivals(&test.g, first.id)[0];
+        let first_duration = first_arrival.0 - first.alarm_tick.0;
+        assert_eq!(test.g.fire_history().unwrap().verified_arrivals, 1);
+
+        // The first fire ends and its rows leave the retained tail.
+        crate::souls::events::remove_incident(&test.g, target);
+        {
+            let now = elapsed_tick(&test.g);
+            let mut fleet = test.g.write::<FireFleet>();
+            let trip = fleet.stations.get_mut(&station).unwrap().trip.take().unwrap();
+            for _ in 0..HISTORY_LIMIT {
+                fleet.record(station, &trip, now, FireResponseEventKind::Held);
+            }
+            fleet.stations.get_mut(&station).unwrap().trip = Some(trip);
+        }
+        assert!(arrivals(&test.g, first.id).is_empty());
+
+        // The same building burns again.
+        test.tick_fast();
+        assert!(crate::souls::events::offer_fixture_fire(&test.g, target));
+        let mut second = None;
+        for _ in 0..16 {
+            test.tick_fast();
+            second = fire_incident(&test.g, target).filter(|fire| fire.id != first.id);
+            if second.is_some() {
+                break;
+            }
+        }
+        let second = second.expect("the site burns a second time");
+
+        let mut reopened: Simulation = Bincode::decode(&Bincode::encode(&test.g).unwrap()).unwrap();
+        reopened.set_info_observation(true);
+        reopened.set_regional_modes(&[RegionalMode::Fire]);
+        let mut schedule = Simulation::schedule();
+        let mut arrived = None;
+        for _ in 0..60_000 {
+            crate::souls::events::hold_fixture_fire(&test.g, target);
+            crate::souls::events::hold_fixture_fire(&reopened, target);
+            test.tick_fast();
+            reopened.tick(&mut schedule, []);
+            if let [tick] = arrivals(&reopened, second.id)[..] {
+                arrived = Some(tick);
+                break;
+            }
+        }
+        let arrived = arrived.unwrap_or_else(|| panic!("the second crew never arrived"));
+        let second_duration = arrived.0 - second.alarm_tick.0;
+
+        // Live, both incidents were certified once each, by their own alarm.
+        let source = test.g.fire_history().unwrap();
+        assert_eq!(source.verified_arrivals, 2);
+        assert_eq!(source.p50_ticks, Some(first_duration.min(second_duration)));
+        assert_eq!(source.p95_ticks, Some(first_duration.max(second_duration)));
+
+        // After the reload the first fire is gone; the second one is read from its own alarm.
+        page_history(&reopened);
+        let history = reopened.fire_history().unwrap();
+        assert_eq!(history.verified_arrivals, 1);
+        assert_eq!(history.p50_ticks, Some(second_duration));
+        assert_eq!(history.p95_ticks, Some(second_duration));
+    }
+
+    /// A save whose response history cannot have been written by the game is refused
+    /// with an error, never by aborting the process.
+    #[test]
+    fn p12_e1_fire_history_refuses_rows_the_game_cannot_have_written() {
+        use common::saveload::{Bincode, Encoder};
+
+        let (mut test, station) = crate::tests::p9_fire::fire_station_on_parking_loop();
+        test.g.write::<prototypes::GameTime>().tick.0 += 1_000;
+        let now = elapsed_tick(&test.g);
+        let row = |incident, tick: u64, position| FireResponseEvent {
+            station,
+            site: station,
+            incident,
+            position,
+            tick: Tick(tick),
+            kind: FireResponseEventKind::Held,
+        };
+        let reopens = |sim: &Simulation| Bincode::decode::<Simulation>(&Bincode::encode(sim).unwrap()).is_ok();
+        let set = |sim: &Simulation, rows: &[FireResponseEvent]| {
+            let mut fleet = sim.write::<FireFleet>();
+            fleet.history = rows.iter().copied().collect();
+            fleet.response_written = rows.len() as u64;
+        };
+        assert!(reopens(&test.g));
+        set(&test.g, &[row(1, 400, Vec3::ZERO), row(2, 500, Vec3::ZERO)]);
+        assert!(reopens(&test.g), "ordered rows with live incidents reopen");
+        set(&test.g, &[row(0, 400, Vec3::ZERO)]);
+        assert!(!reopens(&test.g), "incident 0 is never issued");
+        set(&test.g, &[row(1, now.0 + 1, Vec3::ZERO)]);
+        assert!(!reopens(&test.g), "a row cannot come from the future");
+        set(&test.g, &[row(1, 500, Vec3::ZERO), row(2, 400, Vec3::ZERO)]);
+        assert!(!reopens(&test.g), "rows are written in time order");
+        set(&test.g, &[row(1, 400, Vec3::new(f32::NAN, 0.0, 0.0))]);
+        assert!(!reopens(&test.g), "positions are finite");
+    }
 
     #[test]
     fn p9_round2_stock_parking_yields_to_an_active_sweep() {

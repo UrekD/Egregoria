@@ -33,7 +33,8 @@ use slotmapd::__impl::Serialize;
 use slotmapd::{new_key_type, HopSlotMap, Key};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Formatter};
-use std::ops::{Deref, DerefMut};
+use std::ops::{Deref, DerefMut, IndexMut};
+use std::sync::Mutex;
 
 new_key_type! {
     pub struct VehicleID;
@@ -568,14 +569,62 @@ fn unindexed_humans() -> HumanActivity {
     }
 }
 
+/// The roster makes owner bootstrap seekable without replaying a slot-map
+/// iterator from its start. The dirty set coalesces writes until publication.
+pub(crate) struct PoseJournal<K> {
+    pub(crate) roster: BTreeSet<K>,
+    pub(crate) changed: BTreeSet<K>,
+    pub(crate) last_serviced: Option<K>,
+    pub(crate) revision: u64,
+    pub(crate) lost: bool,
+    pub(crate) enabled: bool,
+}
+
+impl<K> Default for PoseJournal<K> {
+    fn default() -> Self {
+        Self {
+            roster: BTreeSet::new(),
+            changed: BTreeSet::new(),
+            last_serviced: None,
+            revision: 0,
+            lost: false,
+            enabled: false,
+        }
+    }
+}
+
+impl<K: Ord + Copy> PoseJournal<K> {
+    pub(crate) fn touch(&mut self, id: K) {
+        if self.enabled {
+            if self.changed.len() == crate::info_views::traffic::POSE_NOTICE_CAPACITY
+                && !self.changed.contains(&id)
+            {
+                self.changed.clear();
+                self.lost = true;
+            }
+            self.changed.insert(id);
+            self.revision += 1;
+        }
+    }
+}
+
+fn pose_roster<K: Ord>(keys: impl Iterator<Item = K>) -> Mutex<PoseJournal<K>> {
+    Mutex::new(PoseJournal {
+        roster: keys.collect(),
+        ..Default::default()
+    })
+}
+
 /// Ordered human storage with derived work sets. The serialized representation
 /// is the underlying slot map, including its slot generations.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Serialize)]
 #[serde(transparent)]
 pub struct HumanStorage {
     entities: HopSlotMap<HumanID, HumanEnt>,
-    #[serde(skip, default = "unindexed_humans")]
+    #[serde(skip)]
     activity: HumanActivity,
+    #[serde(skip)]
+    pub(crate) poses: Mutex<PoseJournal<HumanID>>,
 }
 
 impl Deref for HumanStorage {
@@ -592,6 +641,32 @@ impl DerefMut for HumanStorage {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.activity.invalidate();
         &mut self.entities
+    }
+}
+
+impl<'de> Deserialize<'de> for HumanStorage {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let entities = HopSlotMap::deserialize(deserializer)?;
+        let poses = pose_roster(entities.keys());
+        Ok(Self {
+            entities,
+            poses,
+            activity: unindexed_humans(),
+        })
+    }
+}
+
+impl std::ops::Index<HumanID> for HumanStorage {
+    type Output = HumanEnt;
+
+    fn index(&self, id: HumanID) -> &HumanEnt {
+        &self.entities[id]
+    }
+}
+
+impl IndexMut<HumanID> for HumanStorage {
+    fn index_mut(&mut self, id: HumanID) -> &mut HumanEnt {
+        self.get_mut(id).expect("invalid human ID")
     }
 }
 
@@ -617,6 +692,8 @@ pub(crate) struct HumanEdit<'a> {
     id: HumanID,
     human: &'a mut HumanEnt,
     activity: &'a mut HumanActivity,
+    poses: &'a mut PoseJournal<HumanID>,
+    before: Option<crate::info_views::traffic::OwnerPose>,
     refresh: HumanRefresh,
 }
 
@@ -657,10 +734,47 @@ impl Drop for HumanEdit<'_> {
             HumanRefresh::Itinerary => self.activity.refresh_itinerary(self.id, self.human),
             HumanRefresh::All => self.activity.refresh(self.id, self.human),
         }
+        if self.poses.enabled
+            && !matches!(self.refresh, HumanRefresh::None)
+            && self.before != crate::info_views::traffic::human_pose(self.human)
+        {
+            self.poses.touch(self.id);
+        }
     }
 }
 
 impl HumanStorage {
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (HumanID, &mut HumanEnt)> {
+        // Raw slot-map edits must also advance the release/engagement counters
+        // so cached roster and buy-order verdicts are rebuilt (as before the
+        // pose journal, when every mutable access went through DerefMut).
+        self.activity.invalidate();
+        let poses = self.poses.get_mut().unwrap();
+        self.entities.iter_mut().map(|(id, human)| {
+            poses.touch(id);
+            (id, human)
+        })
+    }
+
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut HumanEnt> {
+        self.iter_mut().map(|(_, human)| human)
+    }
+
+    pub fn get_mut(&mut self, id: HumanID) -> Option<&mut HumanEnt> {
+        let human = self.entities.get_mut(id)?;
+        self.activity.invalidate();
+        self.poses.get_mut().unwrap().touch(id);
+        Some(human)
+    }
+
+    pub fn insert(&mut self, human: HumanEnt) -> HumanID {
+        self.insert_indexed(human)
+    }
+
+    pub fn remove(&mut self, id: HumanID) -> Option<HumanEnt> {
+        self.remove_indexed(id)
+    }
+
     pub(crate) fn edit<R>(
         &mut self,
         id: HumanID,
@@ -674,10 +788,17 @@ impl HumanStorage {
         id: HumanID,
         edit: impl FnOnce(&mut HumanEdit<'_>) -> R,
     ) -> Option<R> {
+        let entity = self.entities.get_mut(id)?;
+        let poses = self.poses.get_mut().unwrap();
         let mut human = HumanEdit {
             id,
-            human: self.entities.get_mut(id)?,
+            before: poses
+                .enabled
+                .then(|| crate::info_views::traffic::human_pose(entity))
+                .flatten(),
+            human: entity,
             activity: &mut self.activity,
+            poses,
             refresh: HumanRefresh::None,
         };
         Some(edit(&mut human))
@@ -688,11 +809,17 @@ impl HumanStorage {
     }
 
     pub(crate) fn edit_each_split(&mut self, mut edit: impl FnMut(HumanID, &mut HumanEdit<'_>)) {
+        let poses = self.poses.get_mut().unwrap();
         for (id, human) in &mut self.entities {
             let mut human = HumanEdit {
                 id,
+                before: poses
+                    .enabled
+                    .then(|| crate::info_views::traffic::human_pose(human))
+                    .flatten(),
                 human,
                 activity: &mut self.activity,
+                poses,
                 refresh: HumanRefresh::None,
             };
             edit(id, &mut human);
@@ -866,6 +993,9 @@ impl HumanStorage {
 
     fn insert_indexed(&mut self, human: HumanEnt) -> HumanID {
         let id = self.entities.insert(human);
+        let poses = self.poses.get_mut().unwrap();
+        poses.roster.insert(id);
+        poses.touch(id);
         if !self.activity.dirty {
             self.activity.register(id, &self.entities[id]);
         }
@@ -874,6 +1004,9 @@ impl HumanStorage {
 
     fn remove_indexed(&mut self, id: HumanID) -> Option<HumanEnt> {
         let human = self.entities.remove(id)?;
+        let poses = self.poses.get_mut().unwrap();
+        poses.roster.remove(&id);
+        poses.touch(id);
         if self.activity.dirty {
             self.activity.invalidate();
         } else {
@@ -886,21 +1019,14 @@ impl HumanStorage {
 
 impl Entity for HumanEnt {
     type ID = HumanID;
+    type Storage = HumanStorage;
 
     fn storage(w: &World) -> &HopSlotMap<HumanID, Self> {
         &w.humans
     }
 
-    fn storage_mut(w: &mut World) -> &mut HopSlotMap<HumanID, Self> {
+    fn storage_mut(w: &mut World) -> &mut Self::Storage {
         &mut w.humans
-    }
-
-    fn insert(w: &mut World, human: Self) -> HumanID {
-        w.humans.insert_indexed(human)
-    }
-
-    fn remove(w: &mut World, id: HumanID) -> Option<Self> {
-        w.humans.remove_indexed(id)
     }
 }
 
@@ -940,6 +1066,7 @@ impl VehicleWork {
 struct PooledVehicleEdit {
     membership: Option<u8>,
     collider_changed: bool,
+    pose_changed: bool,
 }
 
 /// Distinct touches kept before the sets are rebuilt from the storage instead.
@@ -1083,14 +1210,29 @@ fn vehicle_collider_state(vehicle: &VehicleEnt) -> Option<(Transporter, [u32; 6]
 /// Mutable access through `get_mut`, `IndexMut`, `insert`, `remove` and the
 /// `edit_*` methods keeps the work sets incremental. Any other mutable access
 /// reaches the slot map through `DerefMut` and rebuilds the sets when next read.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Serialize)]
 #[serde(transparent)]
 pub struct VehicleStorage {
     entities: HopSlotMap<VehicleID, VehicleEnt>,
-    #[serde(skip, default = "unindexed_vehicles")]
+    #[serde(skip)]
     activity: VehicleActivity,
     #[serde(skip)]
     collider_changes: VehicleColliderChanges,
+    #[serde(skip)]
+    pub(crate) poses: Mutex<PoseJournal<VehicleID>>,
+}
+
+impl<'de> Deserialize<'de> for VehicleStorage {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let entities = HopSlotMap::deserialize(deserializer)?;
+        let poses = pose_roster(entities.keys());
+        Ok(Self {
+            entities,
+            activity: unindexed_vehicles(),
+            collider_changes: VehicleColliderChanges::default(),
+            poses,
+        })
+    }
 }
 
 fn unindexed_vehicles() -> VehicleActivity {
@@ -1139,6 +1281,7 @@ impl std::ops::IndexMut<VehicleID> for VehicleStorage {
         let vehicle = &mut self.entities[id];
         self.activity.touch(id, population);
         self.collider_changes.mark(VehicleActivity::slot(id));
+        self.poses.get_mut().unwrap().touch(id);
         vehicle
     }
 }
@@ -1198,11 +1341,27 @@ impl Drop for VehicleEdit<'_> {
 }
 
 impl VehicleStorage {
+    /// Visits every vehicle in slot order. Raw iteration keeps the pose journal
+    /// current as well as rebuilding the derived sets.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (VehicleID, &mut VehicleEnt)> {
+        self.invalidate_index();
+        let poses = self.poses.get_mut().unwrap();
+        self.entities.iter_mut().map(|(id, entity)| {
+            poses.touch(id);
+            (id, entity)
+        })
+    }
+
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut VehicleEnt> {
+        self.iter_mut().map(|(_, entity)| entity)
+    }
+
     pub fn get_mut(&mut self, id: VehicleID) -> Option<&mut VehicleEnt> {
         let population = self.entities.len();
         let vehicle = self.entities.get_mut(id)?;
         self.activity.touch(id, population);
         self.collider_changes.mark(VehicleActivity::slot(id));
+        self.poses.get_mut().unwrap().touch(id);
         Some(vehicle)
     }
 
@@ -1215,6 +1374,9 @@ impl VehicleStorage {
         if !self.activity.dirty {
             self.activity.register(id, &self.entities[id]);
         }
+        let poses = self.poses.get_mut().unwrap();
+        poses.roster.insert(id);
+        poses.touch(id);
         id
     }
 
@@ -1226,15 +1388,28 @@ impl VehicleStorage {
         if !self.activity.dirty {
             self.activity.unregister(id);
         }
+        let poses = self.poses.get_mut().unwrap();
+        poses.roster.remove(&id);
+        poses.touch(id);
         Some(vehicle)
     }
 
     /// Visits every vehicle in slot order.
     pub(crate) fn edit_each(&mut self, mut edit: impl FnMut(VehicleID, &mut VehicleEdit<'_>)) {
+        let poses_enabled = self.poses.get_mut().unwrap().enabled;
         for (id, vehicle) in &mut self.entities {
+            let before = poses_enabled
+                .then(|| crate::info_views::traffic::vehicle_pose(vehicle));
             let mut vehicle =
                 VehicleEdit::new(id, vehicle, &mut self.activity, &mut self.collider_changes);
             edit(id, &mut vehicle);
+            if poses_enabled
+                && before.is_some_and(|before| {
+                    before != crate::info_views::traffic::vehicle_pose(&vehicle)
+                })
+            {
+                self.poses.get_mut().unwrap().touch(id);
+            }
         }
     }
 
@@ -1298,6 +1473,7 @@ impl VehicleStorage {
             + Sync,
     ) -> KernelRun {
         self.activity.settle(&self.entities);
+        let poses_enabled = self.poses.get_mut().unwrap().enabled;
         let slots: Vec<usize> = self.activity.sets[VehicleWork::Collider as usize]
             .active_slots()
             .collect();
@@ -1331,6 +1507,8 @@ impl VehicleStorage {
             for (id, entity, result) in chunk {
                 let before = vehicle_collider_state(entity);
                 let parking = VehicleWork::needs_parking_step(&entity.vehicle.state);
+                let pose_before =
+                    poses_enabled.then(|| crate::info_views::traffic::vehicle_pose(entity));
                 let VehicleEnt {
                     trans,
                     speed,
@@ -1342,18 +1520,28 @@ impl VehicleStorage {
                 result.membership = (parking != VehicleWork::needs_parking_step(&vehicle.state))
                     .then(|| VehicleWork::membership(entity));
                 result.collider_changed = before != vehicle_collider_state(entity);
+                result.pose_changed = poses_enabled
+                    && pose_before.is_some_and(|before| {
+                        before != crate::info_views::traffic::vehicle_pose(entity)
+                    });
             }
         });
-        let results: Vec<_> = batch.into_iter().map(|(_, _, result)| result).collect();
+        let results: Vec<_> = batch
+            .into_iter()
+            .map(|(id, _, result)| (id, result))
+            .collect();
         // `mark` ignores slots while the queue is invalidated, so the flag goes
         // back to what it was before the results are recorded.
         self.collider_changes.invalidated = was_invalidated;
-        for (&slot, result) in slots.iter().zip(results) {
+        for (&slot, (id, result)) in slots.iter().zip(results) {
             if let Some(membership) = result.membership {
                 self.activity.set(slot, membership);
             }
             if result.collider_changed {
                 self.collider_changes.mark(slot);
+            }
+            if result.pose_changed {
+                self.poses.get_mut().unwrap().touch(id);
             }
         }
         self.activity.dirty = false;
@@ -1373,6 +1561,7 @@ impl VehicleStorage {
     ) {
         self.activity.settle(&self.entities);
         let kind = kind as usize;
+        let poses_enabled = self.poses.get_mut().unwrap().enabled;
         // A callback can only change its current slot. Copying each word
         // keeps the phase's order while allowing the callback to refresh it.
         for group in 0..self.activity.sets[kind].nonempty.len() {
@@ -1384,6 +1573,8 @@ impl VehicleStorage {
                     let slot = block * 64 + offset;
                     let id = self.activity.slots[slot].0;
                     let vehicle = &mut self.entities[id];
+                    let before = poses_enabled
+                        .then(|| crate::info_views::traffic::vehicle_pose(vehicle));
                     visit(
                         slot,
                         id,
@@ -1391,6 +1582,13 @@ impl VehicleStorage {
                         &mut self.activity,
                         &mut self.collider_changes,
                     );
+                    if poses_enabled
+                        && before.is_some_and(|before| {
+                            before != crate::info_views::traffic::vehicle_pose(vehicle)
+                        })
+                    {
+                        self.poses.get_mut().unwrap().touch(id);
+                    }
                 }
             }
         }
@@ -1483,21 +1681,14 @@ impl VehicleStorage {
 
 impl Entity for VehicleEnt {
     type ID = VehicleID;
+    type Storage = VehicleStorage;
 
     fn storage(w: &World) -> &HopSlotMap<VehicleID, Self> {
         &w.vehicles
     }
 
-    fn storage_mut(w: &mut World) -> &mut HopSlotMap<VehicleID, Self> {
+    fn storage_mut(w: &mut World) -> &mut Self::Storage {
         &mut w.vehicles
-    }
-
-    fn insert(w: &mut World, vehicle: Self) -> VehicleID {
-        w.vehicles.insert(vehicle)
-    }
-
-    fn remove(w: &mut World, id: VehicleID) -> Option<Self> {
-        w.vehicles.remove(id)
     }
 }
 
@@ -1868,11 +2059,49 @@ impl Simulation {
 }
 
 /// A trait that describes an entity, therefore having storage within the world
+/// Mutation entry points for an entity store. Human and vehicle stores
+/// retain their owner keys and point notices even through generic callers.
+pub trait EntityStorage<K: Key, V> {
+    fn insert(&mut self, entity: V) -> K;
+    fn remove(&mut self, id: K) -> Option<V>;
+}
+
+impl<K: Key, V> EntityStorage<K, V> for HopSlotMap<K, V> {
+    fn insert(&mut self, entity: V) -> K {
+        self.insert(entity)
+    }
+
+    fn remove(&mut self, id: K) -> Option<V> {
+        self.remove(id)
+    }
+}
+
+impl EntityStorage<HumanID, HumanEnt> for HumanStorage {
+    fn insert(&mut self, entity: HumanEnt) -> HumanID {
+        self.insert(entity)
+    }
+
+    fn remove(&mut self, id: HumanID) -> Option<HumanEnt> {
+        self.remove(id)
+    }
+}
+
+impl EntityStorage<VehicleID, VehicleEnt> for VehicleStorage {
+    fn insert(&mut self, entity: VehicleEnt) -> VehicleID {
+        self.insert(entity)
+    }
+
+    fn remove(&mut self, id: VehicleID) -> Option<VehicleEnt> {
+        self.remove(id)
+    }
+}
+
 pub trait Entity: 'static + Sized + Send {
     type ID: EntityID<Entity = Self>;
+    type Storage: EntityStorage<Self::ID, Self>;
 
     fn storage(w: &World) -> &HopSlotMap<Self::ID, Self>;
-    fn storage_mut(w: &mut World) -> &mut HopSlotMap<Self::ID, Self>;
+    fn storage_mut(w: &mut World) -> &mut Self::Storage;
 
     fn insert(w: &mut World, entity: Self) -> Self::ID {
         Self::storage_mut(w).insert(entity)
@@ -1912,12 +2141,13 @@ mod macros {
 
             impl Entity for $obj {
                 type ID = $id;
+                type Storage = HopSlotMap<Self::ID, Self>;
 
                 fn storage(w: &World) -> &HopSlotMap<Self::ID, Self> {
                     &w.$s
                 }
 
-                fn storage_mut(w: &mut World) -> &mut HopSlotMap<Self::ID, Self> {
+                fn storage_mut(w: &mut World) -> &mut Self::Storage {
                     &mut w.$s
                 }
             }

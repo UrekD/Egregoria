@@ -150,9 +150,13 @@ pub fn building_diagnostics(sim: &Simulation, id: BuildingID) -> Option<Building
     let business = active_business(building, &infos, sim.world());
     let load = effective_load(building, residences.by_building.get(&id), business);
     let power_flow = sim.read::<ElectricityFlow>();
-    let utilities =
+    let utilities = if sim.regional_mode_enabled(crate::info_views::fields::RegionalMode::Utilities)
+    {
+        sim.utility_site_status(id)
+    } else {
         sim.read::<UtilityFlow>()
-            .status_for_site(&map, &residences, &infos, sim.world(), id);
+            .status_for_site(&map, &residences, &infos, sim.world(), id)
+    };
     let power = site_power_status(&map, &power_flow, building);
     let mut blockers = Vec::new();
     if building.is_orphaned() {

@@ -63,6 +63,9 @@ pub struct Residences {
     pub(super) last_profile_hour: Option<u64>,
     #[serde(skip, default = "next_residence_generation")]
     residence_generation: u64,
+    // Addresses edited since the regional utility publication last read them.
+    #[serde(skip)]
+    changed: BTreeSet<BuildingID>,
 }
 
 /// Read access for callers that use `residences.by_building`.
@@ -99,14 +102,28 @@ impl Residences {
         self.residence_generation
     }
 
+    pub(crate) fn first_change(&self) -> Option<BuildingID> {
+        self.changed.first().copied()
+    }
+
+    pub(crate) fn take_change(&mut self, building: BuildingID) {
+        self.changed.remove(&building);
+    }
+
+    pub(crate) fn changes(&self) -> impl Iterator<Item = BuildingID> + '_ {
+        self.changed.iter().copied()
+    }
+
     pub(crate) fn insert(&mut self, building: BuildingID, residence: Residence) {
         self.entries.by_building.insert(building, residence);
         self.residence_generation = next_residence_generation();
+        self.changed.insert(building);
     }
 
     fn remove(&mut self, building: BuildingID) {
         if self.entries.by_building.remove(&building).is_some() {
             self.residence_generation = next_residence_generation();
+            self.changed.insert(building);
         }
         self.checks.remove(&building);
     }
@@ -123,6 +140,7 @@ impl Residences {
             .expect("registered residence");
         *residence = next;
         self.residence_generation = next_residence_generation();
+        self.changed.insert(building);
     }
 
     pub fn is_abandoned(&self, building: BuildingID) -> bool {
@@ -551,7 +569,15 @@ pub(crate) fn requirements_with_stores(
         |stores| has_retail_access(stores, door),
     );
     let pipes = connected_site_network(&map, building)
-        .and_then(|network| SiteUtilityReader::new(sim).network_pipes(network))
+        .and_then(|network| {
+            let mut reader =
+                if sim.regional_mode_enabled(crate::info_views::fields::RegionalMode::Utilities) {
+                    SiteUtilityReader::for_display(sim)
+                } else {
+                    SiteUtilityReader::new(sim)
+                };
+            reader.network_pipes(network)
+        })
         .unwrap_or_default();
     Progression {
         map: &map,

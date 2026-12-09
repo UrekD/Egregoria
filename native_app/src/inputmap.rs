@@ -127,6 +127,25 @@ pub(crate) struct WorldInput {
 }
 
 impl WorldInput {
+    pub(crate) fn select_mouse_button(&self) -> Option<engine::MouseButton> {
+        match self.select_press {
+            Some(UnitInput::Mouse(button)) => Some(button),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn just_pressed(&self, action: InputAction) -> bool {
+        self.just_act.contains(&action)
+    }
+
+    /// The same frame without the select press edge: held state only.
+    pub(crate) fn without_press(&self) -> Self {
+        let mut held = self.clone();
+        held.just_act.remove(&InputAction::Select);
+        held.select_press = None;
+        held
+    }
+
     pub(crate) fn select_held(&self) -> bool {
         self.act.contains(&InputAction::Select)
     }
@@ -141,6 +160,51 @@ impl WorldInput {
 pub(crate) struct SurfaceHits {
     pub ground: Option<(Vec3, Vec3)>,
     pub water: Option<WaterHit>,
+}
+
+/// Terrain and water share the hand click's meter and immutable render map.
+pub(crate) struct SurfaceProjection {
+    ray: Ray3,
+    terrain: geom::HeightmapRaycast,
+    ground: Option<Option<(Vec3, Vec3)>>,
+    water: Option<simulation::map::WaterRaycast>,
+}
+
+impl SurfaceProjection {
+    pub fn new(env: &Environment, ray: Ray3) -> Self {
+        Self {
+            ray,
+            terrain: env.terrain_ray(ray),
+            ground: None,
+            water: None,
+        }
+    }
+
+    pub fn resume(
+        &mut self,
+        env: &Environment,
+        meter: &mut simulation::info_views::WorkMeter,
+    ) -> std::task::Poll<SurfaceHits> {
+        use std::task::Poll;
+        if self.ground.is_none() {
+            let Poll::Ready(ground) = env.resume_terrain_ray(&mut self.terrain, meter) else {
+                return Poll::Pending;
+            };
+            self.ground = Some(ground);
+            let limit = ground.map_or(f32::MAX, |(point, _)| ray_parameter(self.ray, point));
+            self.water = env.water_ray(self.ray, limit);
+        }
+        let ground = self.ground.flatten();
+        if let Some(water) = self.water.as_mut() {
+            return env
+                .resume_water_ray(water, meter)
+                .map(|water| SurfaceHits { ground, water });
+        }
+        Poll::Ready(SurfaceHits {
+            ground,
+            water: None,
+        })
+    }
 }
 
 struct WorldProjection {
@@ -608,6 +672,18 @@ impl InputMap {
         self.unprojected_normal = ground.map(|(_, normal)| normal);
     }
 
+    pub(crate) fn set_hand_projection(&mut self, ray: Ray3, surfaces: SurfaceHits) {
+        self.ray = Some(ray);
+        self.world_projection = Some(WorldProjection {
+            ray,
+            surfaces,
+            deck: None,
+            picked_deck: false,
+        });
+        self.unprojected = surfaces.ground.map(|(pos, _)| pos.xy().z(pos.z.max(0.0)));
+        self.unprojected_normal = surfaces.ground.map(|(_, normal)| normal);
+    }
+
     fn world_projection(&self, ray: Ray3) -> Option<&WorldProjection> {
         self.world_projection
             .as_ref()
@@ -641,6 +717,11 @@ impl InputMap {
 
     pub(crate) fn select_press(&self) -> Option<UnitInput> {
         self.select_press.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_select_press_for_test(&mut self, press: Option<UnitInput>) {
+        self.select_press = press;
     }
 
     pub(crate) fn select_input_allowed(&self, input: &UnitInput) -> bool {
@@ -1553,5 +1634,40 @@ mod water_w4_tests {
         let edge = cast(96.0);
         assert!(edge.water.is_none());
         assert!(edge.nearest().is_some());
+    }
+}
+
+#[cfg(test)]
+mod info_view_projection_tests {
+    use super::*;
+    use simulation::info_views::{Work, WorkKind, WorkMeter};
+    use std::task::Poll;
+
+    #[test]
+    fn p12_native_shallow_wet_projection_charges_real_visits() {
+        let mut env = Environment::new(2, 1);
+        let basin = geom::Polygon::centered_rect(geom::vec2(480.0, 128.0), 832.0, 128.0);
+        env.fill_lake(&basin, -10, 4.0).unwrap();
+        let ray = Ray3::new(geom::vec3(80.0, 100.0, 1.0), geom::vec3(1.0, 0.0, -0.08));
+        let oracle = SurfaceHits::cast(&env, ray);
+        assert!(oracle.water.is_some() && oracle.ground.is_some());
+        let mut projection = SurfaceProjection::new(&env, ray);
+        let mut visits = 0;
+        for _ in 0..256 {
+            let mut work = WorkMeter::new(Work::uniform(1));
+            let hit = projection.resume(&env, &mut work);
+            let spent = work.work().count(WorkKind::RawCell);
+            visits += spent;
+            match hit {
+                Poll::Pending => assert_eq!(spent, 1),
+                Poll::Ready(hit) => {
+                    assert!(visits > 2);
+                    assert_eq!(hit.water, oracle.water);
+                    assert_eq!(hit.ground, oracle.ground);
+                    return;
+                }
+            }
+        }
+        panic!("wet ray did not finish in one-visit grants");
     }
 }

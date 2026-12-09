@@ -1,6 +1,6 @@
 use crate::economy::cargo::{
-    cancel_removed, stored_items, CargoBook, CargoRemoval, Endpoint, FreightFailure, FreightTrace,
-    LoadId,
+    cancel_removed, owns_truck_assignment, stored_items, CargoBook, CargoRemoval, Endpoint,
+    FreightFailure, FreightTrace, LoadId,
 };
 use geom::{Transform, Vec3};
 use itertools::Itertools;
@@ -241,6 +241,7 @@ pub(crate) fn relocate_garage(
 }
 
 pub(crate) fn reanchor_moved_site(sim: &mut Simulation, id: BuildingID) {
+    crate::info_views::fields::regional_address_changed(&sim.resources, id);
     use crate::map_dynamic::Destination;
 
     let (door, center) = {
@@ -314,7 +315,7 @@ fn remove_building(
     cause: Option<super::demolition::SiteRemnantCause>,
 ) -> Vec<HumanID> {
     let id = building.id;
-    cancel_removed(sim, CargoRemoval::Building(id));
+    crate::info_views::fields::regional_site_removed(sim, id, building.obb.center());
     let departing = if building.has_residential_use() {
         let (world, resources) = sim.world_res();
         let infos = resources.read::<BuildingInfos>();
@@ -468,6 +469,7 @@ pub(crate) fn human_dropped(sim: &mut Simulation, id: HumanID, human: &mut Human
         if entity.workers.0.len() == worker_count {
             return;
         }
+        crate::info_views::fields::regional_address_changed(resources, entity.comp.building);
 
         if let Some(building) = map.get(entity.comp.building) {
             let soul = SoulID::GoodsCompany(company);
@@ -553,7 +555,7 @@ pub(crate) fn company_dropped(sim: &mut Simulation, id: CompanyID, company: Comp
         mark_business_closed(sim, id, building);
     }
     sim.write::<ParkingManagement>().release_bays(building);
-    cancel_removed(sim, CargoRemoval::Soul(SoulID::GoodsCompany(id)));
+    crate::info_views::fields::regional_owner_removed(sim, building, SoulID::GoodsCompany(id));
     sim.write::<CargoBook>().forget_company(id);
     sim.write::<FreightTrace>().depots.remove(&id);
     write_off_physical_stock(sim, SoulID::GoodsCompany(id), company.comp.proto);
@@ -656,7 +658,11 @@ pub(crate) fn freight_station_dropped(
 ) {
     sim.write::<ParkingManagement>()
         .release_bays(station.f.building);
-    cancel_removed(sim, CargoRemoval::Soul(SoulID::FreightStation(id)));
+    crate::info_views::fields::regional_owner_removed(
+        sim,
+        station.f.building,
+        SoulID::FreightStation(id),
+    );
     clear_soul_references(sim, SoulID::FreightStation(id));
     clear_building_references(sim, station.f.building, None);
     let (world, resources) = sim.world_res();
@@ -1655,8 +1661,8 @@ fn respawn_truck_at_depot(sim: &mut Simulation, truck: VehicleID, spot: SpotRese
     replace_truck(sim, company, truck, replacement);
 }
 
-fn replace_truck(sim: &mut Simulation, company: CompanyID, old: VehicleID, new: VehicleID) {
-    let company = sim.world.companies.get_mut(company).unwrap();
+fn replace_truck(sim: &mut Simulation, id: CompanyID, old: VehicleID, new: VehicleID) {
+    let company = sim.world.companies.get_mut(id).unwrap();
     let truck = company
         .comp
         .trucks
@@ -1664,18 +1670,43 @@ fn replace_truck(sim: &mut Simulation, company: CompanyID, old: VehicleID, new: 
         .find(|truck| **truck == old)
         .unwrap();
     *truck = new;
+    let depot = company.comp.building;
+    let mut transferred = None;
     // Its driver keeps the job with the new truck, so removing the old one does not
     // cancel whatever trip they are on now.
     for &driver in company.workers.0.iter().chain(&company.comp.driver) {
         sim.world.humans.edit(driver, |human| {
-            if let Some(WorkKind::Driver { truck, .. }) =
-                human.work.as_mut().map(|work| &mut work.kind)
-            {
+            if let Some(work) = &mut human.work {
+                let WorkKind::Driver { truck, .. } = &mut work.kind else {
+                    return;
+                };
                 if *truck == old {
                     *truck = new;
+                    if work.workplace == depot
+                        && work.employer.is_none_or(|employer| employer == id)
+                        && owns_truck_assignment(company, driver, new)
+                    {
+                        transferred = Some(driver);
+                    }
                 }
             }
         });
+    }
+    if let Some(driver) = transferred {
+        let epoch = sim.read::<crate::info_views::Observation>().world_epoch;
+        sim.read::<CargoBook>()
+            .manifest_drivers
+            .lock()
+            .unwrap()
+            .assign(
+                epoch,
+                new,
+                crate::info_views::freight::Assignment {
+                    company: id,
+                    depot,
+                    driver,
+                },
+            );
     }
     sim.read::<ParCommandBuffer<VehicleEnt>>().kill(old);
 }

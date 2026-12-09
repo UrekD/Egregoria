@@ -22,7 +22,22 @@ pub struct CoverageGrid {
     // Presentation data is rebuilt by coverage passes after loading.
     #[serde(skip)]
     allocations: BTreeMap<ServiceKind, BTreeMap<BuildingID, ServiceAllocation>>,
+    #[serde(skip)]
+    display_sources: BTreeMap<ServiceKind, CoverageSources>,
 }
+
+struct CoverageSources {
+    topology: (u64, u64),
+    /// Position in the regional address-edit log when the pass read its inputs.
+    addresses: u64,
+    occupancy: u64,
+    /// Farthest any provider of this kind reaches.
+    max_radius_m: f32,
+    capacities: BTreeMap<BuildingID, f32>,
+}
+
+/// Slack for the offset between a building's center, its door and its footprint.
+const EXTENT_MARGIN_M: f32 = 64.0;
 
 #[derive(Clone, Copy, Default)]
 pub struct ServiceAllocation {
@@ -268,6 +283,24 @@ pub fn coverage_update(sim: &mut Simulation) {
             .map(|provider| (provider.building, provider.allocation))
             .collect(),
     );
+    if sim.regional_mode_enabled(crate::info_views::fields::RegionalMode::Coverage) {
+        grid.display_sources.insert(
+            kind,
+            CoverageSources {
+                topology: map.directed_route_revision(),
+                addresses: crate::info_views::fields::regional_address_seq(sim),
+                occupancy: sim.read::<BuildingInfos>().coverage_occupancy_revision(),
+                max_radius_m: prototypes::prototypes_iter::<prototypes::ServicePrototype>()
+                    .filter(|proto| proto.service_kind == kind)
+                    .map(|proto| proto.radius_m)
+                    .fold(0.0, f32::max),
+                capacities: providers
+                    .iter()
+                    .map(|provider| (provider.building, provider.capacity))
+                    .collect(),
+            },
+        );
+    }
     let revision = grid.revisions.entry(kind).or_default();
     *revision = revision.wrapping_add(1);
 }
@@ -280,28 +313,14 @@ fn active_providers(sim: &Simulation, kind: ServiceKind) -> Vec<Provider> {
         .companies
         .iter()
         .filter_map(|(id, company)| {
+            let building = map.get(company.comp.building)?;
             let proto = try_prototype(ServiceID::from(company.comp.proto))?;
             if proto.service_kind != kind {
                 return None;
             }
-            let building = map.get(company.comp.building)?;
             let road = building.connected_road?;
-            let business = active_business(building, &infos, sim.world())
-                .filter(|business| business.company == id)?;
-            if map
-                .electricity
-                .net_id(building.id)
-                .is_some_and(|net| electricity.blackout(net))
-            {
-                return None;
-            }
-            let productivity = if building.development().is_some() {
-                business.rates().staffed_fraction as f32
-            } else {
-                company.raw_productivity(proto, building.zone.as_ref())
-            };
-            let capacity = proto.capacity as f32 * productivity;
-            (capacity > 0.0).then_some(Provider {
+            let capacity = provider_capacity(sim, &map, &electricity, &infos, building, proto, id)?;
+            Some(Provider {
                 building: building.id,
                 road,
                 door: building.door_pos,
@@ -311,6 +330,154 @@ fn active_providers(sim: &Simulation, kind: ServiceKind) -> Vec<Provider> {
             })
         })
         .collect()
+}
+
+fn provider_capacity(
+    sim: &Simulation,
+    map: &Map,
+    electricity: &ElectricityFlow,
+    infos: &BuildingInfos,
+    building: &Building,
+    proto: &prototypes::ServicePrototype,
+    id: crate::CompanyID,
+) -> Option<f32> {
+    building.connected_road?;
+    let business =
+        active_business(building, infos, sim.world()).filter(|business| business.company == id)?;
+    if map
+        .electricity
+        .net_id(building.id)
+        .is_some_and(|net| electricity.blackout(net))
+    {
+        return None;
+    }
+    let productivity = if building.development().is_some() {
+        business.rates().staffed_fraction as f32
+    } else {
+        sim.world
+            .companies
+            .get(id)?
+            .raw_productivity(proto, building.zone.as_ref())
+    };
+    let capacity = proto.capacity as f32 * productivity;
+    (capacity > 0.0).then_some(capacity)
+}
+
+#[derive(Clone, Copy)]
+pub struct ServiceDisplayRow {
+    pub source: ServiceReachSource,
+    pub nominal_range_m: f32,
+    pub allocation: Option<ServiceAllocation>,
+    pub pending: bool,
+}
+
+impl CoverageGrid {
+    /// Whether the pass's inputs are unchanged within `radius_m` of `center`. Edits
+    /// elsewhere, such as a hire at an unrelated address, leave the sample current.
+    fn extent_current(
+        &self,
+        sim: &Simulation,
+        map: &Map,
+        kind: ServiceKind,
+        center: Vec2,
+        radius_m: f32,
+    ) -> bool {
+        let Some(sample) = self.display_sources.get(&kind) else {
+            return false;
+        };
+        // A blackout or a new power network shows as a provider's capacity changing,
+        // which each row compares; only routes can change reach without that.
+        if sample.topology != map.directed_route_revision() {
+            return false;
+        }
+        let reach = radius_m + EXTENT_MARGIN_M;
+        if crate::info_views::fields::regional_address_edit_near(
+            sim,
+            sample.addresses,
+            center,
+            reach,
+        ) {
+            return false;
+        }
+        let infos = sim.read::<BuildingInfos>();
+        // A removed building also recorded an address edit with its position.
+        let mut changes = infos.occupancy_changes_since(sample.occupancy);
+        !changes.any(|id| {
+            map.get(id)
+                .is_some_and(|site| site.obb.center().distance(center) <= reach)
+        })
+    }
+
+    pub(crate) fn provider_current(
+        &self,
+        sim: &Simulation,
+        map: &Map,
+        kind: ServiceKind,
+        building: &Building,
+        radius_m: f32,
+    ) -> bool {
+        self.extent_current(sim, map, kind, building.door_pos.xy(), radius_m)
+    }
+
+    /// A receiver's score reads every provider that can reach it.
+    pub(crate) fn receiver_current(
+        &self,
+        sim: &Simulation,
+        map: &Map,
+        kind: ServiceKind,
+        building: &Building,
+    ) -> bool {
+        let radius = self
+            .display_sources
+            .get(&kind)
+            .map_or(0.0, |sample| sample.max_radius_m);
+        self.extent_current(sim, map, kind, building.obb.center(), radius)
+    }
+}
+
+pub(crate) fn service_display_row(
+    sim: &Simulation,
+    map: &Map,
+    building: &Building,
+    kind: ServiceKind,
+) -> Option<ServiceDisplayRow> {
+    let proto = try_prototype(ServiceID::from(building.kind.as_goods_company()?))?;
+    if proto.service_kind != kind {
+        return None;
+    }
+    let infos = sim.read::<BuildingInfos>();
+    let electricity = sim.read::<ElectricityFlow>();
+    let effective_capacity = match infos.owner(building.id) {
+        Some(SoulID::GoodsCompany(id)) => {
+            provider_capacity(sim, map, &electricity, &infos, building, proto, id)
+        }
+        _ => None,
+    }
+    .unwrap_or_default();
+    let grid = sim.read::<CoverageGrid>();
+    let published = grid.display_sources.get(&kind);
+    let sampled_capacity = published
+        .and_then(|sample| sample.capacities.get(&building.id))
+        .copied()
+        .unwrap_or_default();
+    let pending = !grid.provider_current(sim, map, kind, building, proto.radius_m)
+        || sampled_capacity != effective_capacity;
+    let allocation = (!pending && effective_capacity > 0.0)
+        .then(|| grid.service_allocation(building.id, kind))
+        .flatten();
+    Some(ServiceDisplayRow {
+        source: ServiceReachSource {
+            building: building.id,
+            center: building.obb.center(),
+            served_distance_m: allocation
+                .filter(|value| value.people > 0.0)
+                .map_or(0.0, |value| value.distance_m),
+            effective_capacity,
+        },
+        nominal_range_m: proto.radius_m,
+        allocation,
+        pending,
+    })
 }
 
 fn coverage_receivers(building: &Building, infos: &BuildingInfos, sim: &Simulation) -> usize {
@@ -593,6 +760,10 @@ impl RoadSearch {
 #[cfg(test)]
 #[path = "../tests/p2a_coverage.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/p12_e1_coverage.rs"]
+mod p12_e1_tests;
 
 #[cfg(test)]
 mod u3_tests {

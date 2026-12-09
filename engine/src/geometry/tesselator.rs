@@ -428,33 +428,7 @@ impl<'a> Tesselator<'a> {
                     pvert(a + (nor * (offset - halfthick)).z0());
                 }
 
-                let ae = unwrap_or!((elbow - a).xy().try_normalize(), continue);
-                let ce = unwrap_or!((elbow - c).xy().try_normalize(), continue);
-
-                let dir = match (ae + ce).try_normalize() {
-                    Some(x) => {
-                        let d = ae.perp_dot(ce);
-
-                        if d.abs() < 0.01 {
-                            -ae.perpendicular()
-                        } else if d < 0.0 {
-                            -x
-                        } else {
-                            x
-                        }
-                    }
-                    None => -ae.perpendicular(),
-                };
-
-                let mut sin_theta = ae.perp_dot(dir);
-
-                if sin_theta < 0.1 {
-                    sin_theta = 0.1;
-                }
-
-                //let mul = 1.0 + (1.0 + ae.dot(ce).min(0.0)) * (std::f32::consts::SQRT_2 - 1.0);
-                let mul = 1.0 / sin_theta;
-
+                let (mul, dir) = unwrap_or!(Self::polyline_join(a, elbow, c), continue);
                 let p1 = elbow + (mul * dir * (offset + halfthick)).z0();
                 let p2 = elbow + (mul * dir * (offset - halfthick)).z0();
                 pvert(p1);
@@ -474,6 +448,26 @@ impl<'a> Tesselator<'a> {
             }
         });
         true
+    }
+
+    /// The direction and miter scale used for a rendered polyline elbow.
+    pub fn polyline_join(a: Vec3, elbow: Vec3, c: Vec3) -> Option<(f32, Vec2)> {
+        let ae = (elbow - a).xy().try_normalize()?;
+        let ce = (elbow - c).xy().try_normalize()?;
+        let dir = match (ae + ce).try_normalize() {
+            Some(direction) => {
+                let turn = ae.perp_dot(ce);
+                if turn.abs() < 0.01 {
+                    -ae.perpendicular()
+                } else if turn < 0.0 {
+                    -direction
+                } else {
+                    direction
+                }
+            }
+            None => -ae.perpendicular(),
+        };
+        Some((1.0 / ae.perp_dot(dir).max(0.1), dir))
     }
 
     pub fn draw_polyline(&mut self, points: &[Vec3], thickness: f32, loops: bool) -> bool {

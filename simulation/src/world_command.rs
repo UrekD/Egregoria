@@ -2,11 +2,13 @@ use crate::map::building_parking::{
     spend_parking_work, GarageKind, ParkingLayout, ParkingRebase, SurfaceLotDraft,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Write};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use prototypes::{try_prototype, Money, RollingStockID};
+use common::saveload::{Bincode, Encoder};
+use prototypes::{try_prototype, Money, RollingStockID, Tick};
 use serde::{Deserialize, Serialize};
 
 use geom::{vec3, Polygon, Vec2, Vec3, OBB};
@@ -59,6 +61,93 @@ const MAX_ZONE_VERTICES: usize = 256;
 const MAX_ROAD_COORD: f32 = 512.0 * crate::NewGameOptions::MAX_TERRAIN_CHUNKS as f32 + 1_500.0;
 const MIN_ROAD_COORD: f32 = -1_500.0;
 
+/// A runtime-only predicate run on the simulation owner immediately before
+/// the indexed command is recorded or applied.
+#[derive(Clone, Copy)]
+pub struct CommandGuard<'a> {
+    pub index: usize,
+    pub check: &'a dyn Fn(&Simulation, &WorldCommand) -> bool,
+}
+
+// The native and headless replay drivers share the same operation envelope.
+pub fn fits_replay_batch(commands: &[(Tick, WorldCommand)]) -> bool {
+    const REPLAY_COMMANDS: usize = 16_384;
+    const REPLAY_BYTES: usize = 4 * 1024 * 1024;
+    const REPLAY_WORK: usize = 32_768;
+
+    struct LimitedWriter(usize);
+    impl Write for LimitedWriter {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.0 = self.0.checked_sub(data.len()).ok_or(io::ErrorKind::InvalidData)?;
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    commands.len() <= REPLAY_COMMANDS
+        && command_preparation_fits(
+            commands.iter().map(|(_, command)| command),
+            REPLAY_WORK,
+            true,
+        )
+        && Bincode::encode_writer(&commands, LimitedWriter(REPLAY_BYTES)).is_ok()
+}
+
+// Include generated objects and indexed outcomes as well as the command itself.
+pub fn command_preparation_fits<'a>(
+    commands: impl Iterator<Item = &'a WorldCommand>,
+    limit: usize,
+    replay: bool,
+) -> bool {
+    let mut remaining = limit;
+    for command in commands {
+        use WorldCommand::*;
+        let expanded = match command {
+            // An Init in a playback batch is rejected without bootstrapping.
+            Init(_) if !replay => return false,
+            SpawnRandomCars { n_cars } if replay || *n_cars <= 512 => *n_cars,
+            AddTrain { n_wagons, .. } if replay || *n_wagons <= 128 => *n_wagons as usize,
+            SpawnTrain { wagons, .. } if replay || wagons.len() <= 128 => wagons.len(),
+            SpawnRandomCars { .. } | AddTrain { .. } | SpawnTrain { .. } => return false,
+            MapLoadParis => 11_348 + 17_958,
+            MapLoadTestField { size, .. } => {
+                let size = *size as usize;
+                size.saturating_mul(size.saturating_add(size.saturating_sub(1).saturating_mul(2)))
+            }
+            MapMakeConnection { pat, .. } => pat.lanes().count(),
+            MapMakeMultipleConnections(projects, links) => {
+                if projects.len().saturating_add(links.len()) > remaining {
+                    return false;
+                }
+                links.iter().fold(projects.len(), |work, (_, _, _, pat)| {
+                    work.saturating_add(2).saturating_add(pat.lanes().count())
+                })
+            }
+            Terraform { radius, .. } => ((radius / 100.0).powi(2) as usize).min(400),
+            ZonePaint { area, .. } => {
+                // Cells are 8 m square. Charge for the footprint and cap the
+                // cost of shapes that the map will reject before applying.
+                ((area.axis()[0].mag() * area.axis()[1].mag() / 256.0) as usize).min(625)
+            }
+            UpdateZone { zone, .. }
+            | MapBuildSpecialBuilding {
+                zone: Some(zone), ..
+            } => zone.poly.0.len(),
+            TransitCreateLine { stops } | TransitEditLine { stops, .. } => stops.len(),
+            // These can scan or rebuild a significant part of the existing map.
+            SetLotLayout(_) | EditWater(_) => 1_024,
+            _ => 0,
+        };
+        let Some(left) = remaining.checked_sub(expanded.saturating_add(1)) else {
+            return false;
+        };
+        remaining = left;
+    }
+    true
+}
 fn in_road_domain(point: Vec2) -> bool {
     point.is_finite()
         && (MIN_ROAD_COORD..=MAX_ROAD_COORD).contains(&point.x)
@@ -548,8 +637,9 @@ impl Rejection {
 pub struct PrepareBudget {
     guard_terraform: bool,
     reject_surface: bool,
-    shared_topology: bool,
+    pub(crate) shared_topology: bool,
     preview_topology: bool,
+    preview_siting: Option<crate::map::WaterSitingProof>,
     pub(crate) authored_connections: bool,
     demolition_preparations: u8,
     remaining: usize,
@@ -562,6 +652,7 @@ impl PrepareBudget {
             reject_surface: false,
             shared_topology: false,
             preview_topology: false,
+            preview_siting: None,
             authored_connections: false,
             demolition_preparations: 32,
             remaining: work_units.min(MAX_WATER_BATCH_WORK),
@@ -592,13 +683,11 @@ impl PrepareBudget {
         let mut batch = Self {
             guard_terraform,
             reject_surface: false,
-            shared_topology: commands.iter().any(|command| {
-                matches!(
-                    command,
-                    MapUpgradeRoad { .. } | MapSetJunctionRules { .. } | MapMakeWalkingPath { .. }
-                )
-            }),
+            shared_topology: commands
+                .iter()
+                .any(|command| command.shares_topology_work()),
             preview_topology: false,
+            preview_siting: None,
             authored_connections: false,
             demolition_preparations: 32,
             remaining: MAX_WATER_BATCH_WORK,
@@ -1186,6 +1275,7 @@ pub struct CommandOutcomes {
     batch_in_progress: bool,
     batch_rejection: Option<Rejection>,
     irreversible_clearance: Option<usize>,
+    expired_guards: Vec<usize>,
     connections: BTreeMap<usize, ConnectionBatchOutcome>,
     tile_purchases: BTreeMap<usize, Result<TilePurchased, Rejection>>,
     water_edits: BTreeMap<usize, Result<WaterEditOutcome, WaterEditError>>,
@@ -1208,6 +1298,17 @@ impl CommandOutcomes {
 
     pub fn batch_rejection(&self) -> Option<Rejection> {
         self.batch_rejection
+    }
+
+    pub fn expired_guards(&self) -> &[usize] {
+        &self.expired_guards
+    }
+
+    pub(crate) fn expire_guard(&mut self, index: usize) {
+        self.expired_guards.push(index);
+        let start = self.command_start();
+        self.last.push(("InfoViewGuard", Rejection::StaleRoadEdit));
+        self.record_command(index, start);
     }
 
     pub fn batch_seq(&self) -> u64 {
@@ -1275,6 +1376,7 @@ impl CommandOutcomes {
         self.accepted.clear();
         self.batch_rejection = None;
         self.irreversible_clearance = None;
+        self.expired_guards.clear();
         self.command_ranges.clear();
         self.links.clear();
         self.connections.clear();
@@ -1315,6 +1417,54 @@ impl CommandOutcomes {
         }
     }
 
+    pub(crate) fn in_batch(&self) -> bool {
+        self.batch_in_progress
+    }
+
+    pub(crate) fn append_group(&mut self, offset: usize, group: Self) {
+        let rejection_offset = self.last.len();
+        let link_offset = self.links.len();
+        self.sequence = group.sequence;
+        self.batch_rejection = self.batch_rejection.or(group.batch_rejection);
+        self.last.extend(group.last);
+        self.links.extend(group.links);
+        self.accepted
+            .extend(group.accepted.into_iter().map(|index| offset + index));
+        self.expired_guards
+            .extend(group.expired_guards.into_iter().map(|index| offset + index));
+        self.command_ranges
+            .extend(
+                group
+                    .command_ranges
+                    .into_iter()
+                    .map(|range| CommandOutcomeRanges {
+                        rejections: range.rejections.start + rejection_offset
+                            ..range.rejections.end + rejection_offset,
+                        links: range.links.start + link_offset..range.links.end + link_offset,
+                    }),
+            );
+        fn append<T>(
+            destination: &mut BTreeMap<usize, T>,
+            group: BTreeMap<usize, T>,
+            offset: usize,
+        ) {
+            destination.extend(
+                group
+                    .into_iter()
+                    .map(|(index, outcome)| (offset + index, outcome)),
+            );
+        }
+        append(&mut self.connections, group.connections, offset);
+        append(&mut self.tile_purchases, group.tile_purchases, offset);
+        append(&mut self.water_edits, group.water_edits, offset);
+        append(&mut self.road_edits, group.road_edits, offset);
+        append(&mut self.junction_edits, group.junction_edits, offset);
+        append(&mut self.demolitions, group.demolitions, offset);
+        append(&mut self.walking_paths, group.walking_paths, offset);
+        append(&mut self.parking_garages, group.parking_garages, offset);
+        append(&mut self.parking_lots, group.parking_lots, offset);
+    }
+
     pub(crate) fn command_start(&self) -> (usize, usize) {
         (self.last.len(), self.links.len())
     }
@@ -1347,6 +1497,329 @@ mod tests {
     use super::*;
     use crate::tests::TestCtx;
     use crate::{ParCommandBuffer, VehicleEnt, VehicleID};
+
+    #[test]
+    fn p12_r2_valid_guard_keeps_one_construction_undo() {
+        check_guarded_construction_undo(true, false);
+    }
+
+    #[test]
+    fn p12_r2_expired_guard_keeps_one_construction_undo() {
+        check_guarded_construction_undo(false, false);
+    }
+
+    #[test]
+    fn p12_r3_guarded_construction_undo_keeps_prefix_preflight() {
+        check_guarded_construction_undo(true, true);
+    }
+
+    fn p12_construction_world() -> Simulation {
+        crate::tests::init_test_simulation();
+        Simulation::new_with_options(crate::SimulationOptions {
+            terrain_size: 16,
+            preset: crate::MapPreset::Flat,
+            seed: 41,
+            ..crate::SimulationOptions::LEGACY
+        })
+    }
+
+    fn p12_ground(sim: &Simulation, x: f32, y: f32) -> MapProject {
+        let xy = geom::vec2(x, y);
+        MapProject::ground(xy.z(sim.map().environment().height(xy).unwrap()))
+    }
+
+    fn p12_wide_connection(sim: &Simulation) -> WorldCommand {
+        let pattern = LanePattern {
+            lanes_forward: vec![(LaneKind::Driving, 9.0); 17],
+            lanes_backward: vec![(LaneKind::Driving, 9.0); 16],
+            local_one_way: false,
+        };
+        MapMakeMultipleConnections(
+            vec![p12_ground(sim, 120.0, 360.0), p12_ground(sim, 280.0, 360.0)],
+            vec![(0, 1, None, pattern)],
+        )
+    }
+
+    fn p12_quoted_upgrade(sim: &Simulation, road: RoadID) -> WorldCommand {
+        use crate::map::road_edit::{preview_road_upgrade, road_edit_stamp};
+
+        let mut budget = PrepareBudget::for_preview(65_536);
+        let expected = road_edit_stamp(sim, road, &mut budget).unwrap();
+        let change = RoadUpgrade::Replace(LanePatternBuilder::new().speed_limit(13.0).build());
+        let quote = preview_road_upgrade(sim, road, expected, &change, &mut budget)
+            .unwrap()
+            .quote;
+        MapUpgradeRoad {
+            road,
+            expected,
+            change,
+            quote,
+        }
+    }
+
+    fn p12_build_repair_target(sim: &mut Simulation, y: f32) -> RoadID {
+        let existing: BTreeSet<_> = sim.map().roads().keys().collect();
+        sim.apply_commands([&MapMakeConnection {
+            from: p12_ground(sim, 120.0, y),
+            to: p12_ground(sim, 280.0, y),
+            inter: None,
+            pat: LanePatternBuilder::default().build(),
+        }]);
+        sim.map()
+            .roads()
+            .keys()
+            .find(|road| !existing.contains(road))
+            .expect("repair target built")
+    }
+
+    fn assert_p12_wide_connection_rejected(sim: &Simulation) {
+        let outcomes = sim.read::<CommandOutcomes>();
+        assert_eq!(
+            outcomes.rejections_for(0),
+            &[("MapMakeMultipleConnections", Rejection::WaterWorkLimit)]
+        );
+        assert_eq!(
+            outcomes.connection_batch(0).unwrap().links,
+            [Err(Rejection::WaterWorkLimit)]
+        );
+    }
+
+    #[test]
+    fn p12_r3_ordinary_batch_prepares_a_connection_before_a_quoted_upgrade() {
+        let mut sim = p12_construction_world();
+        let road = p12_build_repair_target(&mut sim, 180.0);
+        let connection = p12_wide_connection(&sim);
+        let upgrade = p12_quoted_upgrade(&sim, road);
+
+        sim.tick(&mut Simulation::schedule(), [&connection, &upgrade]);
+
+        assert_p12_wide_connection_rejected(&sim);
+        let outcomes = sim.read::<CommandOutcomes>();
+        assert_eq!(outcomes.accepted, [1]);
+        assert!(matches!(outcomes.road_edit(1), Some(Ok(_))));
+        assert_eq!(sim.map().roads().len(), 5);
+    }
+
+    #[test]
+    fn p12_r3_replays_the_ordinary_batch_recorded_before_round_two() {
+        let mut snapshot = p12_construction_world();
+        let road = p12_build_repair_target(&mut snapshot, 180.0);
+        let connection = p12_wide_connection(&snapshot);
+        let upgrade = p12_quoted_upgrade(&snapshot, road);
+
+        // b0b13ff1 recorded both commands in one advancing batch, even though
+        // the connection was rejected and only the upgrade changed the city.
+        let mut recording = snapshot.read::<Replay>().clone();
+        let tick = Tick(snapshot.get_tick());
+        let start = recording.command_count();
+        recording.push(tick, connection);
+        recording.push(tick, upgrade.clone());
+        recording.record_batch(start, true, tick, None);
+
+        snapshot.tick(&mut Simulation::schedule(), [&upgrade]);
+        assert_eq!(snapshot.read::<CommandOutcomes>().accepted, [0]);
+        assert_eq!(snapshot.map().roads().len(), 5);
+        recording.record_step(Tick(snapshot.get_tick()));
+        *snapshot.write::<Replay>() = recording.clone();
+
+        let revision = crate::SnapshotRevision::new(1);
+        let sidecar = crate::ReplayJson::encode_sidecar(&recording, revision).unwrap();
+        let recording = Simulation::decode_replay_sidecar(&sidecar, Some(revision)).unwrap();
+        let (mut replayed, mut cursor) = Simulation::from_replay(recording);
+        let mut schedule = Simulation::schedule();
+        while !cursor.advance_tick(&mut replayed, &mut schedule) {}
+
+        assert_eq!(replayed.map().roads().len(), 5);
+        assert_p12_wide_connection_rejected(&replayed);
+        assert_eq!(replayed.hashes(), snapshot.hashes());
+    }
+
+    #[test]
+    fn p12_r3_replays_topology_enabled_at_the_guarded_repair() {
+        use crate::map::road_edit::road_edit_stamp;
+
+        let mut sim = p12_construction_world();
+        let road = p12_build_repair_target(&mut sim, 180.0);
+        let original_roads = sim.map().roads().len();
+        let original_stamp = road_edit_stamp(&sim, road, &mut PrepareBudget::for_preview(65_536));
+        let invalid = SetGameTime(GameTime::new(Tick(u64::MAX)));
+        let connection = p12_wide_connection(&sim);
+        let upgrade = p12_quoted_upgrade(&sim, road);
+        let mut batch = WorldCommands::from(vec![invalid, connection, upgrade]);
+        batch.track_construction(&sim);
+        let guard = CommandGuard {
+            index: 2,
+            check: &|_, _| true,
+        };
+
+        sim.tick_with_command_guard(&mut Simulation::schedule(), batch.iter(), Some(&guard));
+        assert_eq!(sim.read::<CommandOutcomes>().accepted, [1, 2]);
+        assert_eq!(sim.map().roads().len(), original_roads + 1);
+
+        // The rejected clock edit is omitted from replay, moving the repair to index 1.
+        let revision = crate::SnapshotRevision::new(1);
+        let sidecar = crate::ReplayJson::encode_sidecar(&sim.read::<Replay>(), revision).unwrap();
+        let recording = Simulation::decode_replay_sidecar(&sidecar, Some(revision)).unwrap();
+        let (mut replayed, mut cursor) = Simulation::from_replay(recording);
+        let mut schedule = Simulation::schedule();
+        while !cursor.advance_tick(&mut replayed, &mut schedule) {}
+        assert_eq!(replayed.read::<CommandOutcomes>().accepted, [0, 1]);
+        assert_eq!(replayed.hashes(), sim.hashes());
+
+        for world in [&mut sim, &mut replayed] {
+            world.apply_commands([&UndoConstruction]);
+            assert_eq!(world.read::<CommandOutcomes>().accepted, [0]);
+            assert_eq!(world.map().roads().len(), original_roads);
+            assert_eq!(
+                road_edit_stamp(world, road, &mut PrepareBudget::for_preview(65_536)),
+                original_stamp,
+            );
+        }
+        assert_eq!(replayed.hashes(), sim.hashes());
+    }
+
+    fn p12_gameplay_hashes(sim: &Simulation) -> BTreeMap<String, u64> {
+        let mut hashes = sim.hashes();
+        hashes.remove(crate::ReplayJson::RESOURCE_NAME);
+        hashes
+    }
+
+    fn check_guarded_construction_undo(valid: bool, preflight: bool) {
+        use crate::map::road_edit::road_edit_stamp;
+
+        let mut sim = p12_construction_world();
+        let mut ordinary = p12_construction_world();
+        let existing_road_count = sim.map().roads().len();
+        let road = p12_build_repair_target(&mut sim, 180.0);
+        p12_build_repair_target(&mut ordinary, 180.0);
+        let later_repair = preflight.then(|| {
+            let later_road = p12_build_repair_target(&mut sim, 760.0);
+            p12_build_repair_target(&mut ordinary, 760.0);
+            p12_quoted_upgrade(&sim, later_road)
+        });
+        let endpoint = |x, y| p12_ground(&sim, x, y);
+        let pattern = LanePatternBuilder::default().build();
+        let independent = MapMakeMultipleConnections(
+            vec![endpoint(120.0, 360.0), endpoint(280.0, 360.0)],
+            vec![(0, 1, None, pattern.clone())],
+        );
+        let connection = MapMakeConnection {
+            from: endpoint(120.0, 560.0),
+            to: endpoint(280.0, 560.0),
+            inter: None,
+            pat: pattern,
+        };
+        let (junction, turn) = {
+            let map = sim.map();
+            let junction = map.get(map.get(road).unwrap().src).unwrap();
+            (junction.id, junction.turn_policy)
+        };
+        let repair = p12_quoted_upgrade(&sim, road);
+        let MapUpgradeRoad { expected, .. } = repair else {
+            unreachable!()
+        };
+        let prefix = if preflight {
+            p12_wide_connection(&sim)
+        } else if valid {
+            independent
+        } else {
+            MapUpdateIntersectionPolicy {
+                inter: junction,
+                turn,
+                light: LightPolicy::StopSigns,
+            }
+        };
+        let mut ordinary_batch = WorldCommands::from(vec![prefix.clone()]);
+        if valid {
+            ordinary_batch.push(repair.clone());
+        }
+        ordinary_batch.push(connection.clone());
+        let mut batch = WorldCommands::from(vec![prefix, repair, connection]);
+        if let Some(later_repair) = later_repair {
+            ordinary_batch.push(later_repair.clone());
+            batch.push(later_repair);
+        }
+        ordinary_batch.track_construction(&ordinary);
+        batch.track_construction(&sim);
+        let world_token = if valid {
+            sim.info_world_token()
+        } else {
+            ordinary.info_world_token()
+        };
+        let guard = CommandGuard {
+            index: 1,
+            check: &|sim, _| {
+                sim.info_world_token() == world_token
+                    && road_edit_stamp(sim, road, &mut PrepareBudget::for_preview(65_536))
+                        == Ok(expected)
+            },
+        };
+        let state = |sim: &Simulation| {
+            let map = sim.map();
+            (map.roads().len(), map.get(junction).unwrap().light_policy)
+        };
+        let initial = state(&sim);
+        assert_eq!(
+            initial,
+            (
+                existing_road_count + 1 + usize::from(preflight),
+                LightPolicy::Auto,
+            )
+        );
+        let start = sim.get_tick();
+        sim.tick_with_command_guard(&mut Simulation::schedule(), batch.iter(), Some(&guard));
+        ordinary.tick(&mut Simulation::schedule(), ordinary_batch.iter());
+        assert_eq!(sim.get_tick(), start + 1);
+        assert_eq!(state(&sim), state(&ordinary));
+        assert_eq!(
+            state(&sim).0,
+            initial.0 + if valid && !preflight { 2 } else { 1 }
+        );
+        if preflight {
+            assert_p12_wide_connection_rejected(&sim);
+            assert_eq!(sim.read::<CommandOutcomes>().accepted, [1, 2, 3]);
+        } else if valid {
+            assert_eq!(sim.read::<CommandOutcomes>().accepted, [0, 1, 2]);
+        } else {
+            assert_eq!(state(&sim).1, LightPolicy::StopSigns);
+            assert_eq!(sim.read::<CommandOutcomes>().accepted, [0, 2]);
+            assert_eq!(sim.read::<CommandOutcomes>().expired_guards(), [1]);
+        }
+        assert_eq!(p12_gameplay_hashes(&sim), p12_gameplay_hashes(&ordinary));
+
+        sim.apply_commands([&UndoConstruction]);
+        ordinary.apply_commands([&UndoConstruction]);
+        assert_eq!(state(&ordinary), initial);
+        assert_eq!(
+            state(&sim),
+            state(&ordinary),
+            "one Undo should restore the full frame"
+        );
+
+        let (mut replayed, mut cursor) = Simulation::from_replay(sim.read::<crate::Replay>().clone());
+        let mut schedule = Simulation::schedule();
+        while !cursor.advance_tick(&mut replayed, &mut schedule) {}
+        assert_eq!(sim.hashes(), replayed.hashes());
+        assert_eq!(p12_gameplay_hashes(&sim), p12_gameplay_hashes(&ordinary));
+    }
+
+    #[test]
+    fn p12_r2_live_refuses_an_out_of_range_calendar_edit() {
+        let mut sim = TestCtx::new().g;
+        let original = *sim.read::<GameTime>();
+        let command = SetGameTime(GameTime {
+            tick: Tick(u64::MAX - 1),
+            ..original
+        });
+        sim.apply_commands([&command]);
+        assert_eq!(sim.get_tick(), original.tick.0);
+        assert_eq!(
+            sim.read::<CommandOutcomes>().rejections_for(0),
+            &[("SetGameTime", Rejection::InvalidCommandEncoding)],
+        );
+        sim.tick(&mut Simulation::schedule(), [&command]);
+        assert_eq!(sim.get_tick(), original.tick.0 + 1);
+    }
 
     #[test]
     fn scale_t0_rejections_follow_batch_input_indices() {
@@ -1621,6 +2094,20 @@ impl WorldCommands {
 }
 
 impl WorldCommand {
+    pub(crate) fn shares_topology_work(&self) -> bool {
+        matches!(
+            self,
+            MapUpgradeRoad { .. } | MapSetJunctionRules { .. } | MapMakeWalkingPath { .. }
+        )
+    }
+
+    pub(crate) fn uses_optional_shared_topology(&self) -> bool {
+        matches!(
+            self,
+            MapUpdateIntersectionPolicy { .. } | MapMakeMultipleConnections(..)
+        )
+    }
+
     pub(crate) fn is_tracked_construction(&self) -> bool {
         matches!(
             self,
@@ -2053,7 +2540,7 @@ impl WorldCommand {
             }
             MapLoadTestField { pos, spacing, .. } => pos.is_finite() && spacing.is_finite(),
             UpdateZone { zone, .. } => finite_zone(zone),
-            SetGameTime(time) => time.timestamp.is_finite(),
+            SetGameTime(time) => time.is_valid_calendar_edit(),
             ZonePaint {
                 area,
                 kind,
@@ -2649,6 +3136,26 @@ impl WorldCommand {
         sim: &Simulation,
         work_limit: usize,
     ) -> Result<ActionPreview, Rejection> {
+        self.preview_internal(sim, work_limit, None)
+    }
+
+    pub fn preview_with_water_siting(
+        &self,
+        sim: &Simulation,
+        siting: crate::map::WaterSitingProof,
+    ) -> Result<ActionPreview, Rejection> {
+        if !matches!(self, MapBuildSpecialBuilding { .. }) {
+            return Err(Rejection::WaterWorkLimit);
+        }
+        self.preview_internal(sim, MAX_WATER_BATCH_WORK, Some(siting))
+    }
+
+    fn preview_internal(
+        &self,
+        sim: &Simulation,
+        work_limit: usize,
+        siting: Option<crate::map::WaterSitingProof>,
+    ) -> Result<ActionPreview, Rejection> {
         if let Some(error) = self.wire_error() {
             return Err(error.unwrap_or_else(|error| Rejection::water_error(&error)));
         }
@@ -2656,6 +3163,7 @@ impl WorldCommand {
         let mut budget = PrepareBudget::new(&[self], map.environment());
         budget.remaining = budget.remaining.min(work_limit);
         budget.preview_topology = true;
+        budget.preview_siting = siting;
         self.guard_driveways(sim, &mut budget.remaining)?;
         self.admitted(map.land_ownership().is_tiled(), &budget)?;
         drop(map);
@@ -4015,8 +4523,14 @@ impl WorldCommand {
             connected_road,
         } = self
         {
-            let building =
-                map.prepare_special_building(*pos, *kind, *gen, zone.clone(), *connected_road)?;
+            let building = map.prepare_special_building_with_siting(
+                *pos,
+                *kind,
+                *gen,
+                zone.clone(),
+                *connected_road,
+                budget.preview_siting,
+            )?;
             let (apron, extra) = if is_fire_station(*kind) {
                 let (road, door, footprint) = building.fire_frontage();
                 let (apron, price) = prepare_new_apron(
@@ -4638,7 +5152,7 @@ impl WorldCommand {
             SetGameTime(gt) => {
                 let mut time = sim.write::<GameTime>();
                 sim.write::<Budget>().shift_clock(time.tick, gt.tick);
-                *time = gt;
+                *time = GameTime::new(gt.tick);
             }
             SetTaxRate {
                 zone,

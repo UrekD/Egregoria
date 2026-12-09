@@ -342,7 +342,7 @@ impl ScenarioCtx {
         Self::from_sim(Simulation::new_with_options(opts))
     }
 
-    pub(crate) fn initialize() {
+    pub fn initialize() {
         static INIT: Once = Once::new();
         INIT.call_once(|| {
             let executable = std::env::current_exe().ok();

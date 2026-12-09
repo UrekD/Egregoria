@@ -9,6 +9,7 @@ use flat_spatial::storage::{CellIdx, SparseStorage};
 use flat_spatial::AABBGrid;
 use geom::{Circle, Intersect, Shape, ShapeEnum, Vec2, AABB};
 use itertools::Either;
+use ordered_float::OrderedFloat;
 use serde::{Deserialize, Serialize};
 use slotmapd::Key;
 use std::collections::BTreeMap;
@@ -107,6 +108,76 @@ pub trait SpatialMapObject {
     }
 }
 
+/// Cursor over raw broad-grid memberships in one rectangular query on a
+/// pinned render map. Results include broad-phase false positives.
+pub struct SpatialPickCursor {
+    cells: CellRange,
+    cell: CellIdx,
+    slot: Option<(usize, usize)>,
+    done: bool,
+}
+
+impl SpatialPickCursor {
+    pub fn new(bounds: AABB) -> Option<Self> {
+        let cells = CellRange::checked(bounds)?;
+        Some(Self {
+            cells,
+            cell: cells.first,
+            slot: None,
+            done: false,
+        })
+    }
+
+    fn advance_cell(&mut self) {
+        self.slot = None;
+        if self.cell.0 < self.cells.last.0 {
+            self.cell.0 += 1;
+        } else if self.cell.1 < self.cells.last.1 {
+            self.cell = (self.cells.first.0, self.cell.1 + 1);
+        } else {
+            self.done = true;
+        }
+    }
+
+    pub fn next(
+        &mut self,
+        map: &SpatialMap,
+        filter: ProjectFilter,
+        meter: &mut crate::info_views::WorkMeter,
+    ) -> std::task::Poll<Option<ProjectKind>> {
+        use crate::info_views::WorkKind;
+        use std::task::Poll;
+        while !self.done {
+            if self.slot.is_none() {
+                if !meter.spend(WorkKind::RawCell, 1) {
+                    return Poll::Pending;
+                }
+                let count = map
+                    .broad
+                    .storage
+                    .cell(self.cell)
+                    .map_or(0, |cell| cell.entries.len());
+                self.slot = Some((0, count));
+            }
+            let (slot, count) = self.slot.as_mut().unwrap();
+            if *slot < *count {
+                if !meter.spend(WorkKind::Membership, 1) {
+                    return Poll::Pending;
+                }
+                let (handle, _) = map.broad.storage.cell(self.cell).unwrap().entries[*slot];
+                *slot += 1;
+                let kind = map.broad.objects[handle].obj;
+                if filter.test(&kind) {
+                    return Poll::Ready(Some(kind));
+                }
+            } else {
+                self.advance_cell();
+            }
+        }
+        Poll::Ready(None)
+    }
+}
+
 /// Cursor for a single 24 m sidewalk query on an unchanged map.
 #[derive(Default)]
 pub(crate) struct ParkingWalkRoadCursor {
@@ -124,6 +195,7 @@ pub struct SpatialMap {
     cuts: AABBGrid<ProjectKind, AABB>,
     cut_ids: BTreeMap<ProjectKind, AABBGridHandle>,
     near: BTreeMap<ProjectKind, std::sync::Arc<ShapeEnum>>,
+    road_radii: BTreeMap<OrderedFloat<f32>, usize>,
     ids: BTreeMap<ProjectKind, AABBGridHandle>,
     building_centers: BTreeMap<u32, BuildingCenters>,
     center_revision: u64,
@@ -348,6 +420,7 @@ impl Default for SpatialMap {
             cuts: AABBGrid::new(512),
             cut_ids: Default::default(),
             near: Default::default(),
+            road_radii: Default::default(),
             ids: Default::default(),
             building_centers: Default::default(),
             center_revision: 0,
@@ -356,6 +429,44 @@ impl Default for SpatialMap {
 }
 
 impl SpatialMap {
+    /// Ordered traversal of existing building memberships for city summaries.
+    pub fn next_building(&self, after: Option<BuildingID>) -> Option<BuildingID> {
+        use std::ops::Bound::{Excluded, Included};
+
+        let first = BuildingID::from(slotmapd::KeyData::from_ffi(0));
+        let start = after.map_or(Included(ProjectKind::Building(first)), |building| {
+            Excluded(ProjectKind::Building(building))
+        });
+        match self
+            .ids
+            .range((
+                start,
+                Included(ProjectKind::Building(BuildingID::default())),
+            ))
+            .next()
+        {
+            Some((ProjectKind::Building(id), _)) => Some(*id),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn next_road(&self, after: Option<RoadID>) -> Option<RoadID> {
+        use std::ops::Bound::{Excluded, Included};
+
+        let first = RoadID::from(slotmapd::KeyData::from_ffi(0));
+        let start = after.map_or(Included(ProjectKind::Road(first)), |road| {
+            Excluded(ProjectKind::Road(road))
+        });
+        match self
+            .ids
+            .range((start, Included(ProjectKind::Road(RoadID::default()))))
+            .next()
+        {
+            Some((ProjectKind::Road(id), _)) => Some(*id),
+            _ => None,
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn removal_scan_entries(&self) -> usize {
         self.broad.removal_scan_entries
@@ -426,6 +537,42 @@ impl SpatialMap {
         Ok(None)
     }
 
+    pub fn road_pick_padding(&self) -> f32 {
+        // The deck tessellator caps a join at ten times the half-width.
+        self.road_radii
+            .last_key_value()
+            .map_or(0.0, |(radius, _)| 10.0 * radius.0)
+    }
+
+    fn set_near(&mut self, kind: ProjectKind, shape: ShapeEnum) {
+        if matches!(kind, ProjectKind::Road(_)) {
+            self.remove_near(kind);
+            if let ShapeEnum::BoldLine(line) = &shape {
+                *self
+                    .road_radii
+                    .entry(OrderedFloat(line.radius))
+                    .or_default() += 1;
+            }
+        }
+        self.near.insert(kind, shape.into());
+    }
+
+    fn remove_near(&mut self, kind: ProjectKind) {
+        if let Some(shape) = self.near.remove(&kind) {
+            if let (ProjectKind::Road(_), ShapeEnum::BoldLine(line)) = (kind, shape.as_ref()) {
+                let key = OrderedFloat(line.radius);
+                if let std::collections::btree_map::Entry::Occupied(mut count) =
+                    self.road_radii.entry(key)
+                {
+                    *count.get_mut() -= 1;
+                    if *count.get() == 0 {
+                        count.remove();
+                    }
+                }
+            }
+        }
+    }
+
     pub fn insert(&mut self, obj: &impl SpatialMapObject) {
         let kind = obj.kind();
         let shape = obj.shape();
@@ -434,7 +581,7 @@ impl SpatialMap {
             self.broad.remove(old_handle);
         }
         self.update_auxiliary(obj);
-        self.near.insert(kind, shape.into());
+        self.set_near(kind, shape);
         if let Some((id, center)) = kind.as_building().zip(obj.building_center()) {
             self.set_building_center(id, center);
         }
@@ -450,7 +597,7 @@ impl SpatialMap {
             if let Some(handle) = self.cut_ids.remove(&kind) {
                 self.cuts.remove(handle);
             }
-            self.near.remove(&kind);
+            self.remove_near(kind);
             if let Some(id) = kind.as_building() {
                 self.remove_building_center(id);
             }
@@ -479,7 +626,7 @@ impl SpatialMap {
         if let Some(id) = self.ids.get(&kind) {
             self.broad.set_aabb(*id, shape.bbox());
             self.update_auxiliary(obj);
-            self.near.insert(kind, shape.into());
+            self.set_near(kind, shape);
             if let Some((id, center)) = kind.as_building().zip(obj.building_center()) {
                 self.set_building_center(id, center);
             }

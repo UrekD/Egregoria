@@ -25,6 +25,8 @@ pub struct EnvGrid {
     by_building: BTreeMap<BuildingID, u8>,
     #[serde(default)]
     service_access: BTreeMap<BuildingID, f32>,
+    #[serde(skip)]
+    pub(crate) regional_revision: u64,
 }
 
 impl EnvGrid {
@@ -123,6 +125,7 @@ pub fn env_update(sim: &mut Simulation) {
     let coverage = sim.read::<CoverageGrid>();
     let utilities = sim.read::<UtilityFlow>();
     let mut env = sim.write::<EnvGrid>();
+    env.regional_revision = env.regional_revision.wrapping_add(1);
 
     // The building slot map iterates in slot order, including after reload.
     for building in map.buildings().values() {

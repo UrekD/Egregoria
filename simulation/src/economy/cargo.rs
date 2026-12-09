@@ -105,6 +105,11 @@ pub use trace::{
     FreightRecord, FreightStage, FreightTrace, RailShipment, StaleFreightCursor,
 };
 
+use crate::info_views::freight::{
+    DriverIndex, LoadIndex, ManifestData, ManifestItems, ManifestState,
+};
+use crate::info_views::{WorkKind as ViewWorkKind, WorkMeter};
+
 // Matching runs on game-minute boundaries, where the retry windows land (two real seconds).
 const FREIGHT_MATCH_INTERVAL: u64 = TICKS_PER_MINUTE;
 // Loading and parking slack is truck movement, so real time.
@@ -267,6 +272,8 @@ pub struct TruckLoad {
     routing_error_since: Option<u64>,
     #[serde(skip)]
     parking: LoadParking,
+    #[serde(skip)]
+    accepted_departure: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -598,6 +605,10 @@ pub struct CargoBook {
     has_parking_history: bool,
     shipments: BTreeMap<ShipmentId, Shipment>,
     loads: BTreeMap<LoadId, TruckLoad>,
+    #[serde(skip)]
+    load_index: LoadIndex,
+    #[serde(skip)]
+    pub(crate) manifest_drivers: std::sync::Mutex<DriverIndex>,
     policies: BTreeMap<CompanyID, WarehousePolicy>,
     restocking: BTreeSet<CompanyID>,
     #[serde(skip)]
@@ -652,6 +663,8 @@ impl Default for CargoBook {
             has_parking_history: true,
             shipments: BTreeMap::new(),
             loads: BTreeMap::new(),
+            load_index: LoadIndex::default(),
+            manifest_drivers: Default::default(),
             policies: BTreeMap::new(),
             restocking: BTreeSet::new(),
             restock_cutoffs: BTreeMap::new(),
@@ -709,16 +722,52 @@ impl CargoBook {
             restock_cutoffs: self.restock_cutoffs.clone(),
             restock_loads: self.restock_loads.clone(),
         };
-        Bincode::encode_writer(&tail, output)
+        Bincode::encode_writer(&tail, &mut *output)?;
+        let departed: Vec<_> = self
+            .loads
+            .iter()
+            .filter_map(|(&id, load)| load.accepted_departure.then_some(id))
+            .collect();
+        if !departed.is_empty() {
+            Bincode::encode_writer(&1u8, &mut *output)?;
+            Bincode::encode_writer(&departed, output)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn has_progress_tail(&self) -> bool {
         !self.restock_cutoffs.is_empty() || !self.restock_loads.is_empty() || !self.loads.is_empty()
     }
 
-    pub(crate) fn restore_progress_tail(&mut self, input: &[u8]) -> std::io::Result<()> {
+    pub(crate) fn restore_progress_tail(&mut self, mut input: &[u8]) -> std::io::Result<()> {
         use common::saveload::{Bincode, Encoder};
-        let tail: FreightProgressTail = Bincode::decode(input)?;
+        let tail: FreightProgressTail = Bincode::decode_reader(&mut input)?;
+        if !input.is_empty() {
+            let invalid = || {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid freight departure tail",
+                )
+            };
+            let version: u8 = Bincode::decode_reader(&mut input)?;
+            let count: usize = Bincode::decode_reader(&mut input)?;
+            if version != 1 || count == 0 || count > self.loads.len() {
+                return Err(invalid());
+            }
+            let mut last = None;
+            for _ in 0..count {
+                let id: LoadId = Bincode::decode_reader(&mut input)?;
+                let load = self.loads.get_mut(&id).ok_or_else(invalid)?;
+                if last.is_some_and(|last| last >= id) || !load.used_truck {
+                    return Err(invalid());
+                }
+                last = Some(id);
+                load.accepted_departure = true;
+            }
+            if !input.is_empty() {
+                return Err(invalid());
+            }
+        }
         for (id, parking) in tail.parking {
             let Some(load) = self.loads.get_mut(&id) else {
                 return Err(std::io::Error::new(
@@ -849,6 +898,208 @@ impl CargoBook {
         let id = self.next_id;
         self.next_id += 1;
         id
+    }
+
+    pub(crate) fn maintain_manifests(
+        &mut self,
+        world: &World,
+        infos: &BuildingInfos,
+        epoch: u64,
+        meter: &mut WorkMeter,
+    ) -> bool {
+        use std::ops::Bound::{Excluded, Unbounded};
+
+        let drivers = self.manifest_drivers.get_mut().unwrap();
+        // Share expansion credits with the road user index. Both freight
+        // cursors get a turn even when the maintenance grant is one row.
+        let grant = meter.remaining(ViewWorkKind::Expansion).div_ceil(2);
+        let mut changed = false;
+        for _ in 0..grant {
+            if self.load_index.ready && drivers.ready(epoch) {
+                break;
+            }
+            meter.spend(ViewWorkKind::Expansion, 1);
+            if drivers.ready(epoch) || (!self.load_index.ready && !self.load_index.seed_driver_next)
+            {
+                let start = self.load_index.after.map_or(Unbounded, Excluded);
+                if let Some((&id, load)) = self.loads.range((start, Unbounded)).next() {
+                    changed |= self.load_index.insert(load.vehicle, id);
+                    self.load_index.after = Some(id);
+                } else {
+                    self.load_index.ready = true;
+                    changed = true;
+                }
+                self.load_index.seed_driver_next = true;
+            } else {
+                changed |= drivers.seed_one(epoch, world, infos);
+                self.load_index.seed_driver_next = false;
+            }
+        }
+        changed
+    }
+
+    fn insert_load(&mut self, id: LoadId, load: TruckLoad) {
+        self.load_index.insert(load.vehicle, id);
+        self.loads.insert(id, load);
+    }
+
+    fn remove_load(&mut self, id: LoadId) -> Option<TruckLoad> {
+        let load = self.loads.remove(&id)?;
+        self.load_index.remove(load.vehicle, id);
+        Some(load)
+    }
+
+    pub(crate) fn live_truck_manifest<'a>(
+        &'a self,
+        trace: &'a FreightTrace,
+        world: &World,
+        map: &Map,
+        infos: &BuildingInfos,
+        parking: &ParkingManagement,
+        truck: VehicleID,
+        epoch: u64,
+    ) -> ManifestData<'a> {
+        if let Some(fleet) = self.station_trucks.get(&truck) {
+            let Some(trip) = fleet
+                .trip
+                .as_ref()
+                .filter(|_| fleet.station.live(world, map, infos))
+            else {
+                return ManifestData::default();
+            };
+            if trip.returning && trip.items.is_empty() {
+                return ManifestData {
+                    state: ManifestState::EmptyReturn,
+                    destination: Some(fleet.station.building),
+                    ..ManifestData::default()
+                };
+            }
+            if let Some((buyer, fragments)) = trace.truck_shipment(self, truck) {
+                if buyer.live(world, map, infos) && !fragments.is_empty() {
+                    return ManifestData {
+                        state: ManifestState::Loaded,
+                        destination: Some(buyer.building),
+                        items: ManifestItems::Fragments(fragments),
+                        ..ManifestData::default()
+                    };
+                }
+            }
+            return ManifestData::default();
+        }
+
+        if let VehicleState::ReturningToDepot { spot, .. } = &world.vehicles[truck].vehicle.state {
+            let depot = parking
+                .return_depot(spot.id())
+                .filter(|_| {
+                    parking.vehicle_claimant(spot.id()) == Some(truck)
+                        && spot.get(&map.parking).is_some()
+                })
+                .and_then(|company| {
+                    let entity = world.companies.get(company)?;
+                    entity.comp.trucks.contains(&truck).then_some(Endpoint {
+                        soul: company.into(),
+                        building: entity.comp.building,
+                    })
+                })
+                .filter(|depot| depot.live(world, map, infos));
+            return depot.map_or_else(ManifestData::default, |depot| ManifestData {
+                state: ManifestState::EmptyReturn,
+                destination: Some(depot.building),
+                ..ManifestData::default()
+            });
+        }
+
+        if let Some(returning) = self.returning.get(&truck) {
+            let live = returning.depot.live(world, map, infos);
+            let driver = manifest_driver(world, returning.depot, returning.driver, truck, None);
+            return if let (true, Some(_)) = (live, driver) {
+                ManifestData {
+                    state: ManifestState::EmptyReturn,
+                    driver: Some(returning.driver),
+                    destination: Some(returning.depot.building),
+                    ..ManifestData::default()
+                }
+            } else {
+                ManifestData::default()
+            };
+        }
+
+        if let Some(id) = self.load_index.get(truck) {
+            let Some(load) = self.loads.get(&id).filter(|load| load.vehicle == truck) else {
+                return ManifestData::default();
+            };
+            let depot = load.depot(world);
+            let Some((human, Some(order))) =
+                manifest_driver(world, depot, load.driver, truck, Some(id))
+            else {
+                return ManifestData::default();
+            };
+            if order != load.destination()
+                || !load.destination.live(world, map, infos)
+                || (!load.picked_up() && !load.source.live(world, map, infos))
+            {
+                return ManifestData::default();
+            }
+            let collecting = depot == load.destination;
+            let (state, destination) = if collecting {
+                if load.picked_up() {
+                    (ManifestState::Loaded, load.destination())
+                } else if load.used_truck
+                    && human.router.target_dest != Some(Destination::Building(load.source()))
+                {
+                    (ManifestState::Unknown, load.source())
+                } else {
+                    (ManifestState::Collecting, load.source())
+                }
+            } else if load.accepted_departure || load.parking.destination.is_some() {
+                (ManifestState::Loaded, load.destination())
+            } else if load.used_truck {
+                (ManifestState::Unknown, load.destination())
+            } else {
+                (ManifestState::Planned, load.destination())
+            };
+            return ManifestData {
+                state,
+                driver: Some(load.driver),
+                destination: Some(destination),
+                items: if state == ManifestState::Unknown {
+                    ManifestItems::None
+                } else {
+                    ManifestItems::Quantities(&load.items)
+                },
+            };
+        }
+
+        let drivers = self.manifest_drivers.lock().unwrap();
+        let mut result = ManifestData::default();
+        if !self.load_index.ready || !drivers.ready(epoch) {
+            result.state = ManifestState::IndexBuilding;
+        }
+        if let Some(assignment) = drivers.get(epoch, truck) {
+            let depot = Endpoint {
+                soul: assignment.company.into(),
+                building: assignment.depot,
+            };
+            if depot.live(world, map, infos)
+                && owns_truck_assignment(
+                    &world.companies[assignment.company],
+                    assignment.driver,
+                    truck,
+                )
+            {
+                if let Some((human, order)) =
+                    manifest_driver(world, depot, assignment.driver, truck, None)
+                {
+                    result.driver = Some(assignment.driver);
+                    result.destination = order.filter(|&order| {
+                        human.router.selected_vehicle() == Some(truck)
+                            && human.router.target_dest == Some(Destination::Building(order))
+                            && map.get(order).is_some()
+                    });
+                }
+            }
+        }
+        result
     }
 
     pub fn manifest_for(&self, vehicle: VehicleID) -> Option<&TruckLoad> {
@@ -1497,6 +1748,32 @@ impl CargoBook {
     }
 }
 
+fn manifest_driver(
+    world: &World,
+    depot: Endpoint,
+    driver: HumanID,
+    truck: VehicleID,
+    load: Option<LoadId>,
+) -> Option<(&HumanEnt, Option<BuildingID>)> {
+    let human = world.humans.get(driver)?;
+    let work = human.work.as_ref()?;
+    let WorkKind::Driver {
+        truck: assigned,
+        deliver_order,
+        load: token,
+    } = work.kind
+    else {
+        return None;
+    };
+    (work.workplace == depot.building
+        && assigned == truck
+        && token == load
+        && work
+            .employer
+            .is_none_or(|company| depot.soul == SoulID::GoodsCompany(company)))
+    .then_some((human, deliver_order))
+}
+
 /// A road edit may reopen any route. Suspended routes are matched again, and
 /// queued shipments are checked on this tick's update instead of the next match.
 pub(crate) fn on_topology_changed(sim: &mut Simulation) {
@@ -1887,7 +2164,7 @@ fn driver_truck(
     };
     (work.workplace == source.building
         && company.workers.0.contains(&driver)
-        && company.comp.trucks.contains(&truck)
+        && owns_truck_assignment(company, driver, truck)
         && world
             .vehicles
             .get(truck)
@@ -2007,14 +2284,20 @@ fn owns_assignment(
     driver: HumanID,
     truck: VehicleID,
 ) -> bool {
-    world.companies.get(company).is_some_and(|entity| {
-        let proto = entity.comp.proto.prototype();
-        (entity.comp.driver == Some(driver)
+    driver_truck(world, source, company, driver) == Some(truck)
+}
+
+pub(crate) fn owns_truck_assignment(
+    company: &CompanyEnt,
+    driver: HumanID,
+    truck: VehicleID,
+) -> bool {
+    let proto = company.comp.proto.prototype();
+    company.comp.trucks.contains(&truck)
+        && (company.comp.driver == Some(driver)
             || proto.storage.is_some()
             || proto.n_trucks > 1
-            || entity.comp.trucks.len() > 1)
-            && driver_truck(world, source, company, driver) == Some(truck)
-    })
+            || company.comp.trucks.len() > 1)
 }
 
 /// Physical items a warehouse can hold, without duplicates. Household items
@@ -3585,7 +3868,7 @@ fn launch_pull(
     }
     book.road_freight_tracking.loaded(load, truck, portions);
     book.returning.remove(&truck);
-    book.loads.insert(
+    book.insert_load(
         load,
         TruckLoad {
             vehicle: truck,
@@ -3601,6 +3884,7 @@ fn launch_pull(
             used_truck: false,
             routing_error_since: None,
             parking: LoadParking::default(),
+            accepted_departure: false,
         },
     );
     world.edit_human(driver, |human| {
@@ -3782,7 +4066,7 @@ fn dispatch(
             }
             book.road_freight_tracking.loaded(load, truck, planned);
             book.returning.remove(&truck);
-            book.loads.insert(
+            book.insert_load(
                 load,
                 TruckLoad {
                     vehicle: truck,
@@ -3798,6 +4082,7 @@ fn dispatch(
                     used_truck: false,
                     routing_error_since: None,
                     parking: LoadParking::default(),
+                    accepted_departure: false,
                 },
             );
             world.edit_human(driver, |human| {
@@ -4026,7 +4311,7 @@ pub fn complete_delivery(
         .ok_or(DeliveryRejection::UnknownLoad)?;
     check_unload(world, resources, manifest, load, driver, truck, at, now)?;
 
-    let manifest = book.loads.remove(&load).unwrap();
+    let manifest = book.remove_load(load).unwrap();
     book.restock_loads.remove(&load);
     book.road_freight_tracking.finish_load(load, true);
     let at_depot = manifest.collected_by_destination(world);
@@ -4110,6 +4395,17 @@ pub(crate) enum CargoRemoval {
 pub(crate) fn cancel_removed(sim: &mut Simulation, removal: CargoRemoval) {
     let (world, resources) = sim.world_res();
     let mut book = resources.write::<CargoBook>();
+    // The regional lifecycle producer delivers site and owner teardown here
+    // before the endpoint's identity is cleared from the city.
+    match removal {
+        CargoRemoval::Driver(driver) => book
+            .manifest_drivers
+            .get_mut()
+            .unwrap()
+            .forget_driver(driver),
+        CargoRemoval::Truck(truck) => book.manifest_drivers.get_mut().unwrap().forget_truck(truck),
+        _ => {}
+    }
     let now = elapsed_ticks(resources).0;
     let map = resources.read::<Map>();
     if let CargoRemoval::Building(building) = removal {
@@ -4303,7 +4599,7 @@ fn release(
         restore(shipment.source, shipment.quantity, world);
     }
     for id in loads {
-        let load = book.loads.remove(&id).unwrap();
+        let load = book.remove_load(id).unwrap();
         book.restock_loads.remove(&id);
         if matches!(load.destination.soul, SoulID::FreightStation(_)) {
             resources.write::<FreightTrace>().release_export_space(
@@ -4560,6 +4856,16 @@ pub fn cargo_update(world: &mut World, resources: &mut Resources) {
                 } if token == id && dest == load.destination())
             });
             let assigned = load.assigned(world);
+            if !collecting
+                && !load.accepted_departure
+                && holds_load
+                && assigned
+                && to_destination
+                && human.location == Location::Vehicle(load.vehicle)
+                && vehicle.it.accepted_freight_motion_at(now)
+            {
+                load.accepted_departure = true;
+            }
             let on_the_road = human.location == Location::Vehicle(load.vehicle)
                 && matches!(
                     vehicle.vehicle.state,
@@ -5615,6 +5921,8 @@ mod tests {
 mod lifecycle_tests {
     use super::*;
     use crate::economy::{DailyEconomyMetrics, FreightReceipt};
+    use crate::info_views::freight::{ManifestPage, ManifestState};
+    use crate::info_views::{ReadStatus, UnavailableReason, Work as ViewWork, WorkMeter};
     use crate::map::{BuildingKind, Pathfinder};
     use crate::map_dynamic::{freight_bays_eligible, RouterError, RoutingStep, SpotReservation};
     use crate::souls::desire::Work;
@@ -5625,6 +5933,680 @@ mod lifecycle_tests {
     use common::saveload::{Bincode, Encoder};
     use geom::{vec2, vec3, Vec2, OBB};
     use prototypes::{BuildingGen, GameTime, GoodsCompanyID, RecTimeInterval};
+
+    fn p12_live_manifest(sim: &Simulation, truck: VehicleID) -> ManifestPage {
+        sim.manifest_at(
+            truck.into(),
+            None,
+            &mut WorkMeter::new(ViewWork::uniform(64)),
+        )
+    }
+
+    fn p12_rail_manifest(sim: &Simulation, train: crate::TrainID) -> ManifestPage {
+        sim.manifest_at(
+            train.into(),
+            None,
+            &mut WorkMeter::new(ViewWork::uniform(64)),
+        )
+    }
+
+    fn p12_resume_manifest(sim: &Simulation) -> Simulation {
+        let bytes = sim
+            .encode_slot(crate::SnapshotRevision::new(12))
+            .unwrap()
+            .into_snapshot_bytes();
+        let resumed = Simulation::load_compressed_snapshot(&bytes, usize::MAX).unwrap();
+        resumed.set_info_observation(true);
+        resumed
+    }
+
+    fn p12_seed_manifests(sim: &Simulation) {
+        sim.maintain_info_views(&mut WorkMeter::new(ViewWork::uniform(10_000)));
+    }
+
+    #[test]
+    fn p12_c1_pickup_resume_pages_and_site_removal() {
+        let (mut f, depot, driver, truck) = pull_fixture();
+        mine_driver_is_late(&mut f);
+        f.update(FREIGHT_MATCH_INTERVAL);
+        let id = f.token();
+        let site = f.source.building;
+        let sim = p12_resume_manifest(&f.ctx.g);
+        assert_eq!(
+            p12_live_manifest(&sim, truck).state,
+            ManifestState::IndexBuilding
+        );
+        p12_seed_manifests(&sim);
+        assert_eq!(
+            p12_live_manifest(&sim, truck).state,
+            ManifestState::Collecting
+        );
+        assert_eq!(p12_live_manifest(&sim, truck).driver, Some(driver));
+
+        // A legacy truck headed back to the depot may only have boarded.
+        f.ctx
+            .g
+            .write::<CargoBook>()
+            .loads
+            .get_mut(&id)
+            .unwrap()
+            .used_truck = true;
+        f.ctx.g.world.humans.edit(driver, |human| {
+            human.router.target_dest = Some(Destination::Building(depot.building));
+        });
+        let ambiguous = p12_resume_manifest(&f.ctx.g);
+        p12_seed_manifests(&ambiguous);
+        assert_eq!(
+            p12_live_manifest(&ambiguous, truck).state,
+            ManifestState::Unknown
+        );
+
+        f.ctx.g.write::<CargoBook>().record_truck_parking(
+            id,
+            driver,
+            truck,
+            depot.building,
+            site,
+            ParkingSpotID::default(),
+        );
+        let sim = p12_resume_manifest(&f.ctx.g);
+        p12_seed_manifests(&sim);
+        let mut meter =
+            WorkMeter::new(ViewWork::uniform(64).with(crate::info_views::WorkKind::Payload, 0));
+        let page = sim.manifest_at(truck.into(), None, &mut meter);
+        assert_eq!(page.state, ManifestState::Loaded);
+        assert!(page.items.is_empty());
+        let next = page.next.expect("payload should yield");
+        let page = sim.manifest_at(
+            truck.into(),
+            Some(next),
+            &mut WorkMeter::new(ViewWork::uniform(64)),
+        );
+        assert_eq!(page.status, ReadStatus::Ready);
+        assert_eq!(page.items[0].item, Some(Fixture::coal()));
+        assert_eq!(page.items[0].units, depot_policy().capacity);
+
+        f.ctx.g.set_info_observation(true);
+        p12_seed_manifests(&f.ctx.g);
+        f.ctx.remove_fixture_building(site);
+        assert_eq!(
+            p12_live_manifest(&f.ctx.g, truck).state,
+            ManifestState::Loaded
+        );
+        f.ctx.remove_fixture_building(depot.building);
+        assert_eq!(
+            p12_live_manifest(&f.ctx.g, truck).status,
+            ReadStatus::Unavailable(UnavailableReason::InvalidKey)
+        );
+        assert_eq!(
+            sim.manifest_at(
+                f.truck.into(),
+                Some(next),
+                &mut WorkMeter::new(ViewWork::uniform(64))
+            )
+            .status,
+            ReadStatus::Unavailable(UnavailableReason::InvalidKey)
+        );
+    }
+
+    #[test]
+    fn p12_c1_assigned_driver_and_company_return_are_live() {
+        let mut f = Fixture::new();
+        f.ctx.g.set_info_observation(true);
+        p12_seed_manifests(&f.ctx.g);
+        let page = p12_live_manifest(&f.ctx.g, f.truck);
+        assert_eq!(page.state, ManifestState::Unknown);
+        assert_eq!(page.driver, Some(f.driver));
+
+        let SoulID::GoodsCompany(company) = f.source.soul else {
+            unreachable!()
+        };
+        f.ctx.g.world.companies[company].comp.driver = None;
+        f.ctx.g.world.humans.edit(f.driver, |human| {
+            human.work.as_mut().unwrap().kind = WorkKind::Worker
+        });
+        assert_eq!(p12_live_manifest(&f.ctx.g, f.truck).driver, None);
+        let (world, res) = f.ctx.g.world_res();
+        crate::souls::goods_company::company_system(world, res);
+        assert_eq!(p12_live_manifest(&f.ctx.g, f.truck).driver, Some(f.driver));
+
+        let at = f.destination.building;
+        f.ctx.g.world.humans.edit(f.driver, |human| {
+            let WorkKind::Driver { deliver_order, .. } = &mut human.work.as_mut().unwrap().kind
+            else {
+                unreachable!()
+            };
+            *deliver_order = Some(at);
+            human.router.use_vehicle(Some(f.truck));
+        });
+        assert_eq!(p12_live_manifest(&f.ctx.g, f.truck).destination, None);
+        f.ctx.g.world.humans.edit(f.driver, |human| {
+            human.router.target_dest = Some(Destination::Building(at))
+        });
+        assert_eq!(p12_live_manifest(&f.ctx.g, f.truck).destination, Some(at));
+        f.ctx.g.world.humans.edit(f.driver, |human| {
+            human.router.target_dest = None;
+            human.work.as_mut().unwrap().kind = WorkKind::Driver {
+                truck: f.truck,
+                load: None,
+                deliver_order: None,
+            };
+        });
+
+        f.seed(16, 0);
+        f.update(FREIGHT_MATCH_INTERVAL);
+        let token = f.token();
+        assert_eq!(
+            p12_live_manifest(&f.ctx.g, f.truck).state,
+            ManifestState::Planned
+        );
+        let (driver, truck, at) = (f.driver, f.truck, f.destination.building);
+        unload_fixture(&mut f, driver, truck, at);
+        assert!(!f.ctx.g.read::<CargoBook>().loads.contains_key(&token));
+        let page = p12_live_manifest(&f.ctx.g, truck);
+        assert_eq!(page.state, ManifestState::EmptyReturn);
+        assert_eq!(page.driver, Some(driver));
+        assert!(page.items.is_empty());
+
+        f.ctx.g.world.humans.edit(driver, |human| human.work = None);
+        p12_seed_manifests(&f.ctx.g);
+        let page = p12_live_manifest(&f.ctx.g, truck);
+        assert_eq!(page.state, ManifestState::Unknown);
+        assert_eq!(page.driver, None);
+    }
+
+    #[test]
+    fn p12_c1_manifest_bootstrap_checks_fleet_and_appointed_driver() {
+        let mut f = Fixture::new();
+        let depot = warehouse(&mut f, "small-depot");
+        let (other, _) = staff_depot(&mut f, depot);
+        let SoulID::GoodsCompany(source) = f.source.soul else {
+            unreachable!()
+        };
+        let mut wrong_job = f.ctx.g.world().humans[f.driver].work.clone().unwrap();
+        wrong_job.workplace = depot.building;
+        wrong_job.employer = None;
+        f.ctx.g.world_mut_unchecked().humans[other].work = Some(wrong_job);
+
+        let resumed = p12_resume_manifest(&f.ctx.g);
+        p12_seed_manifests(&resumed);
+        assert_eq!(p12_live_manifest(&resumed, f.truck).driver, Some(f.driver));
+
+        let mut resumed = resumed;
+        resumed.world.companies[source].comp.driver = None;
+        assert_eq!(p12_live_manifest(&resumed, f.truck).driver, None);
+        let resumed = p12_resume_manifest(&resumed);
+        p12_seed_manifests(&resumed);
+        assert_eq!(p12_live_manifest(&resumed, f.truck).driver, None);
+    }
+
+    #[test]
+    fn p12_c1_seller_requires_accepted_motion_and_restores_departure() {
+        let mut f = Fixture::new();
+        f.seed(16, 0);
+        f.update(FREIGHT_MATCH_INTERVAL);
+        let id = f.token();
+        let truck = f.truck;
+        let resumed = p12_resume_manifest(&f.ctx.g);
+        p12_seed_manifests(&resumed);
+        assert_eq!(
+            p12_live_manifest(&resumed, truck).state,
+            ManifestState::Planned
+        );
+
+        // The legacy used-truck flag alone can mean the driver only boarded.
+        f.ctx
+            .g
+            .write::<CargoBook>()
+            .loads
+            .get_mut(&id)
+            .unwrap()
+            .used_truck = true;
+        f.ctx.g.set_info_observation(true);
+        p12_seed_manifests(&f.ctx.g);
+        assert_eq!(
+            p12_live_manifest(&f.ctx.g, truck).state,
+            ManifestState::Unknown
+        );
+        f.ctx.g.set_info_observation(false);
+        for _ in 0..10_000 {
+            f.ctx.tick_fast();
+            if f.ctx
+                .g
+                .read::<CargoBook>()
+                .loads
+                .get(&id)
+                .is_some_and(|load| load.accepted_departure)
+            {
+                break;
+            }
+        }
+        let resumed = p12_resume_manifest(&f.ctx.g);
+        p12_seed_manifests(&resumed);
+        let page = p12_live_manifest(&resumed, truck);
+        assert_eq!(page.state, ManifestState::Loaded);
+        assert_eq!(page.items.iter().map(|line| line.units).sum::<u32>(), 16);
+        assert_eq!(f.ctx.g.hashes(), resumed.hashes());
+
+        let invalid =
+            Bincode::encode(&(FreightProgressTail::default(), 1u8, vec![LoadId(u64::MAX)]))
+                .unwrap();
+        assert!(resumed
+            .write::<CargoBook>()
+            .restore_progress_tail(&invalid)
+            .is_err());
+    }
+
+    #[test]
+    fn p12_c1_terminal_items_return_and_pose_are_live() {
+        let mut f = Fixture::with_companies("industrial-l1", "commercial-l1");
+        let terminal = import_station(&mut f);
+        let buyer = f.destination;
+        let door = f.ctx.g.map().get(terminal.building).unwrap().door_pos;
+        for _ in 0..=FREIGHT_MATCH_INTERVAL {
+            f.ctx.tick_fast();
+        }
+        assert_eq!(
+            f.ctx
+                .g
+                .write::<CargoBook>()
+                .unload_train(terminal.soul, TRAIN_CAPACITY),
+            0
+        );
+        f.ctx.g.set_info_observation(true);
+        let mut loaded = None;
+        for _ in 0..TRUCK_TRIP {
+            f.ctx.tick_fast();
+            loaded =
+                f.ctx
+                    .g
+                    .read::<CargoBook>()
+                    .station_trucks
+                    .iter()
+                    .find_map(|(&truck, fleet)| {
+                        let trip = fleet.trip.as_ref()?;
+                        (!trip.returning)
+                            .then(|| (truck, trip.items.iter().map(|line| line.units).sum::<u32>()))
+                    });
+            if loaded.is_some() {
+                break;
+            }
+        }
+        let (truck, units) = loaded.expect("a station truck should dispatch");
+        for sim in [&f.ctx.g, &p12_resume_manifest(&f.ctx.g)] {
+            let page = p12_live_manifest(sim, truck);
+            assert_eq!(page.state, ManifestState::Loaded);
+            assert_eq!(page.driver, None);
+            assert_eq!(page.destination, Some(buyer.building));
+            assert_eq!(page.items.iter().map(|line| line.units).sum::<u32>(), units);
+            assert!(page.items.iter().all(|line| line.fragment.is_some()));
+        }
+        for _ in 0..TRUCK_TRIP {
+            f.ctx.tick_fast();
+            if f.ctx.g.read::<CargoBook>().station_trucks[&truck]
+                .trip
+                .as_ref()
+                .is_some_and(|trip| trip.returning)
+            {
+                break;
+            }
+        }
+        let page = p12_live_manifest(&f.ctx.g, truck);
+        assert_eq!(page.state, ManifestState::EmptyReturn);
+        assert_eq!(page.destination, Some(terminal.building));
+        assert!(page.items.is_empty());
+        let resumed = p12_resume_manifest(&f.ctx.g);
+        assert_eq!(
+            p12_live_manifest(&resumed, truck).state,
+            ManifestState::EmptyReturn
+        );
+
+        let (world, res) = f.ctx.g.world_res();
+        world.vehicles.poses.lock().unwrap().changed.clear();
+        park_station_truck(world, res, &res.read(), truck, terminal);
+        assert!(world
+            .vehicles
+            .poses
+            .lock()
+            .unwrap()
+            .changed
+            .contains(&truck));
+        assert_eq!(world.vehicles[truck].trans.pos, door);
+    }
+
+    fn p12_rail_call(
+        sim: &mut Simulation,
+        terminal: Endpoint,
+        train: crate::TrainID,
+        gate: RailAnchor,
+        berth: RailAnchor,
+        leg: RailLeg,
+    ) -> FreightCallKey {
+        use crate::souls::freight_station::FreightTrainState;
+
+        let outside_gate = sim.map().external_train_stations[0];
+        let now = crate::map_dynamic::transit::simulation_elapsed_ticks(sim).0;
+        let mut trace = sim.write::<FreightTrace>();
+        let key = FreightCallKey {
+            terminal,
+            train,
+            outside_gate,
+            epoch: trace.next_id(),
+        };
+        let mut call = CallManifest {
+            key,
+            gate,
+            gate_departure: gate,
+            berth,
+            leg,
+            departed: false,
+            reached: false,
+            departure_recorded: false,
+            retry_at: 0,
+            last_motion: now,
+            imports: Vec::new(),
+            exports: Vec::new(),
+            exports_loaded: false,
+        };
+        if leg == RailLeg::Outbound {
+            trace.reserve_exports(&mut call, 4);
+            assert_eq!(trace.load_exports(&mut call, now), 4);
+        }
+        trace.calls.insert(train, call);
+        drop(trace);
+
+        let SoulID::FreightStation(station) = terminal.soul else {
+            unreachable!()
+        };
+        let state = if leg == RailLeg::Outbound {
+            FreightTrainState::Moving
+        } else {
+            FreightTrainState::Arriving
+        };
+        sim.world.freight_stations[station]
+            .f
+            .trains
+            .push((train, state));
+        key
+    }
+
+    fn p12_rail_tracks(sim: &Simulation) -> (LaneID, LaneID, crate::map::IntersectionID) {
+        use crate::map::{LanePatternBuilder, MapProject, ProjectKind};
+
+        let mut map = sim.map_mut();
+        let rail = LanePatternBuilder::new().rail(true).one_way(true);
+        let (junction, approach) = map
+            .make_connection(
+                MapProject::ground(vec3(620.0, 710.0, 0.0)),
+                MapProject::ground(vec3(820.0, 710.0, 0.0)),
+                None,
+                &rail.speed_limit(30.0).build(),
+            )
+            .unwrap();
+        let start = MapProject {
+            kind: ProjectKind::Intersection(junction),
+            pos: map.get(junction).unwrap().pos,
+        };
+        let (_, exit) = map
+            .make_connection(
+                start,
+                MapProject::ground(vec3(1060.0, 710.0, 0.0)),
+                None,
+                &rail.speed_limit(25.0).build(),
+            )
+            .unwrap();
+        let lane = |road: RoadID| map.get(road).unwrap().lanes_iter().next().unwrap().0;
+        (lane(approach), lane(exit), junction)
+    }
+
+    fn p12_step_rail(
+        sim: &mut Simulation,
+        train: crate::TrainID,
+        speed: f32,
+        after: &mut u64,
+    ) -> Vec<(
+        crate::info_views::traffic::TrackMotion,
+        Option<crate::info_views::freight::RailActivation>,
+    )> {
+        use crate::info_views::traffic::MovementEvent;
+        use crate::info_views::JournalRead;
+
+        *sim.write::<GameTime>() = GameTime::new(Tick(sim.get_tick() + 1));
+        sim.world.trains[train].speed.0 = speed;
+        let (world, resources) = sim.world_res();
+        crate::map_dynamic::itinerary_update(world, resources);
+        sim.freight_movement_events(*after, |read| {
+            let JournalRead::Changes(rows) = read else {
+                panic!("expected delivered freight movements");
+            };
+            let mut steps = Vec::new();
+            for (sequence, event) in rows {
+                *after = *sequence;
+                let MovementEvent::Track {
+                    accepted,
+                    motion,
+                    activation,
+                    ..
+                } = *event
+                else {
+                    continue;
+                };
+                assert_eq!(motion.train, train);
+                assert_eq!(accepted.owner, train.into());
+                assert_eq!(accepted.boundary.elapsed_tick, motion.tick);
+                assert_eq!(accepted.traversal, Some(motion.directed_traversal));
+                assert_eq!((accepted.from, accepted.to), (motion.from, motion.to));
+                assert_ne!(motion.from, motion.to);
+                assert_eq!(accepted.substep, steps.len() as u32);
+                assert_eq!(motion.substep, accepted.substep);
+                assert_eq!(accepted.freight_departed, activation.is_some());
+                steps.push((motion, activation));
+            }
+            steps
+        })
+    }
+
+    #[test]
+    fn p12_c1_rail_activation_resume_keeps_the_call_and_real_motion() {
+        use crate::map::TraverseKind;
+        use crate::souls::freight_station::freight_station_system;
+        use crate::transportation::train::{
+            cancel_train_route, spawn_train, RailWagonKind, TrainReservations,
+        };
+
+        for interrupted in [false, true] {
+            let mut f = Fixture::new();
+            let terminal = station(&mut f, true);
+            let sim = &mut f.ctx.g;
+            let (approach, exit, junction) = p12_rail_tracks(sim);
+            let (berth, gate, start_offset) = {
+                let map = sim.map();
+                let approach = map.get(approach).unwrap();
+                let exit = map.get(exit).unwrap();
+                let start_offset = approach.points.length() - if interrupted { 0.0 } else { 20.0 };
+                (
+                    RailAnchor::project(approach, approach.points.point_along(start_offset))
+                        .unwrap(),
+                    RailAnchor::project(exit, exit.points.point_along(75.0)).unwrap(),
+                    start_offset,
+                )
+            };
+            let train = spawn_train(
+                sim,
+                &[prototypes::RollingStockID::new("locomotive")],
+                RailWagonKind::Freight,
+                approach,
+                start_offset,
+            )
+            .unwrap();
+            let route = Itinerary::route_rail(
+                Tick(sim.get_tick()),
+                &sim.map(),
+                berth.position,
+                approach,
+                exit,
+                145.0,
+            )
+            .expect("connected outbound itinerary");
+            sim.world.trains[train].it = route;
+            let key = p12_rail_call(sim, terminal, train, gate, berth, RailLeg::Outbound);
+            let mut sim = p12_resume_manifest(sim);
+            let mut sequence = 0;
+            let start = sim.world.trains[train].trans.pos;
+            // At the turn the movement guard holds a moving train until it has the reservation.
+            let held_speed = if interrupted { 30.0 } else { 0.0 };
+            assert!(p12_step_rail(&mut sim, train, held_speed, &mut sequence).is_empty());
+            assert_eq!(sim.world.trains[train].trans.pos, start);
+            assert_eq!(p12_rail_manifest(&sim, train).state, ManifestState::Planned);
+
+            sim.write::<TrainReservations>()
+                .reservations
+                .insert(junction, train);
+            let steps = p12_step_rail(&mut sim, train, 30.0, &mut sequence);
+            let (motion, activation) = steps.first().expect("first accepted outbound substep");
+            if interrupted {
+                assert!(
+                    matches!(motion.directed_traversal.kind, TraverseKind::Turn(turn) if turn.src == approach && turn.dst == exit)
+                );
+            } else {
+                assert_eq!(motion.directed_traversal.kind, TraverseKind::Lane(approach));
+            }
+            let activation = activation.unwrap();
+            assert_eq!(activation.call, key);
+            assert!(!activation.inbound);
+            assert!(!sim.read::<FreightTrace>().calls[&train].reached);
+            assert_eq!(p12_rail_manifest(&sim, train).state, ManifestState::Loaded);
+
+            let mut sim = p12_resume_manifest(&sim);
+            let page = p12_rail_manifest(&sim, train);
+            assert_eq!(page.state, ManifestState::Loaded);
+            assert_eq!(page.destination, Some(key.outside_gate));
+            assert_eq!((page.items[0].item, page.items[0].units), (None, 4));
+            assert_eq!(sim.read::<FreightTrace>().calls[&train].key, key);
+
+            let mut sequence = 0;
+            if interrupted {
+                let (world, resources) = sim.world_res();
+                cancel_train_route(
+                    train,
+                    &mut world.trains[train],
+                    &mut resources.write::<TrainReservations>(),
+                );
+                assert!(p12_step_rail(&mut sim, train, 30.0, &mut sequence).is_empty());
+                assert!(!sim.read::<FreightTrace>().calls[&train].reached);
+                *sim.write::<GameTime>() = GameTime::new(Tick(sim.get_tick() + TICKS_PER_HOUR));
+            } else {
+                let mut crossed_gate = false;
+                let speed = 30.0;
+                let remaining = {
+                    let actor = &sim.world.trains[train];
+                    actor
+                        .it
+                        .remaining_path(&sim.map(), actor.trans.pos)
+                        .unwrap()
+                };
+                let distance: f32 = remaining.windows(2).map(|p| p[0].distance(p[1])).sum();
+                let ticks = (distance / (speed * prototypes::DELTA)).ceil() as usize + 1;
+                for _ in 0..ticks {
+                    for (motion, activation) in p12_step_rail(&mut sim, train, speed, &mut sequence)
+                    {
+                        assert!(activation.is_none(), "activation is already saved");
+                        crossed_gate |= motion.directed_traversal.kind == TraverseKind::Lane(exit)
+                            && gate.before(motion.from)
+                            && !gate.before(motion.to);
+                    }
+                    if sim.world.trains[train].it.has_ended(0.0) {
+                        break;
+                    }
+                }
+                assert!(crossed_gate);
+                assert!(sim.world.trains[train].it.has_ended(0.0));
+                assert!(sim.read::<FreightTrace>().calls[&train].reached);
+            }
+            let (world, resources) = sim.world_res();
+            freight_station_system(world, resources);
+            assert!(!sim.read::<FreightTrace>().calls.contains_key(&train));
+            assert_eq!(p12_rail_manifest(&sim, train).state, ManifestState::Unknown);
+        }
+    }
+
+    #[test]
+    fn p12_c1_same_lane_inbound_activates_only_on_forward_marker_crossing() {
+        use crate::map::{TraverseDirection, TraverseKind};
+        use crate::transportation::train::{spawn_train, RailWagonKind};
+
+        let mut f = Fixture::new();
+        let terminal = import_station(&mut f);
+        let sim = &mut f.ctx.g;
+        let (_, lane, _) = p12_rail_tracks(sim);
+        let (gate, berth, before) = {
+            let map = sim.map();
+            let lane = map.get(lane).unwrap();
+            let anchor =
+                |offset| RailAnchor::project(lane, lane.points.point_along(offset)).unwrap();
+            (anchor(75.0), anchor(150.0), lane.points.point_along(74.75))
+        };
+        let train = spawn_train(
+            sim,
+            &[prototypes::RollingStockID::new("locomotive")],
+            RailWagonKind::Freight,
+            lane,
+            75.25,
+        )
+        .unwrap();
+        let key = p12_rail_call(sim, terminal, train, gate, berth, RailLeg::Inbound);
+        let route =
+            Itinerary::route_rail(Tick(sim.get_tick()), &sim.map(), before, lane, lane, 150.0)
+                .unwrap();
+        sim.world.trains[train].it = route.clone();
+        let mut sim = p12_resume_manifest(sim);
+        let mut sequence = 0;
+        assert!(p12_step_rail(&mut sim, train, 30.0, &mut sequence).is_empty());
+        assert_eq!(p12_rail_manifest(&sim, train).state, ManifestState::Planned);
+
+        // A started inbound call may move, but crossing the marker in reverse is not a departure.
+        sim.write::<FreightTrace>()
+            .calls
+            .get_mut(&train)
+            .unwrap()
+            .leg = RailLeg::InboundStarted;
+        sim.world.trains[train].it = Itinerary::rail_reverse_for_test(lane, before);
+        let reverse = p12_step_rail(&mut sim, train, 30.0, &mut sequence);
+        assert!(reverse
+            .iter()
+            .any(|(motion, _)| !gate.before(motion.from) && gate.before(motion.to)));
+        for (motion, activation) in reverse {
+            assert_eq!(motion.directed_traversal.kind, TraverseKind::Lane(lane));
+            assert_eq!(motion.directed_traversal.dir, TraverseDirection::Backward);
+            assert!(activation.is_none());
+        }
+        assert_eq!(p12_rail_manifest(&sim, train).state, ManifestState::Planned);
+
+        sim.world.trains[train].it = route;
+        let crossing = p12_step_rail(&mut sim, train, 30.0, &mut sequence);
+        let departures: Vec<_> = crossing
+            .iter()
+            .filter_map(|(motion, activation)| activation.map(|activation| (motion, activation)))
+            .collect();
+        assert_eq!(departures.len(), 1);
+        let (motion, activation) = departures[0];
+        assert_eq!(motion.directed_traversal.kind, TraverseKind::Lane(lane));
+        assert_eq!(motion.directed_traversal.dir, TraverseDirection::Forward);
+        assert!(gate.before(motion.from) && !gate.before(motion.to));
+        assert_eq!(activation.call, key);
+        assert!(activation.inbound);
+        assert_eq!(
+            p12_rail_manifest(&sim, train).state,
+            ManifestState::EmptyReturn
+        );
+        let mut resumed = p12_resume_manifest(&sim);
+        assert_eq!(
+            p12_rail_manifest(&resumed, train).state,
+            ManifestState::EmptyReturn
+        );
+        let continued = p12_step_rail(&mut resumed, train, 30.0, &mut 0);
+        assert!(!continued.is_empty() && continued.iter().all(|(_, token)| token.is_none()));
+    }
 
     fn fixture_input(sim: &Simulation, destination: Endpoint, item: ItemID) -> Option<Input> {
         destination_input(
@@ -8684,6 +9666,16 @@ mod lifecycle_tests {
         };
         let parking = f.ctx.g.read::<ParkingManagement>();
         assert_eq!(parking.bay_owner(spot.id()), Some(mine));
+        drop(parking);
+        f.ctx.g.set_info_observation(true);
+        let resumed = p12_resume_manifest(&f.ctx.g);
+        for sim in [&f.ctx.g, &resumed] {
+            let page = p12_live_manifest(sim, truck);
+            assert_eq!(page.status, ReadStatus::Ready);
+            assert_eq!(page.state, ManifestState::EmptyReturn);
+            assert_eq!(page.destination, Some(mine));
+            assert!(page.items.is_empty());
+        }
     }
 
     #[test]
@@ -10957,6 +11949,15 @@ mod lifecycle_tests {
             human.router.go_to(Destination::Building(elsewhere));
             human.decision.kind = HumanDecisionKind::GoTo(Destination::Building(elsewhere));
         }
+        f.ctx.g.set_info_observation(true);
+        p12_seed_manifests(&f.ctx.g);
+        let epoch = f.ctx.g.info_view_stamp().world_epoch;
+        {
+            let cargo = f.ctx.g.read::<CargoBook>();
+            let drivers = cargo.manifest_drivers.lock().unwrap();
+            assert!(drivers.ready(epoch));
+            assert_eq!(drivers.get(epoch, f.truck).unwrap().driver, f.driver);
+        }
         f.update(started + DELIVERY_EXPIRY);
         drain_commands(&mut f);
         drain_commands(&mut f);
@@ -10978,6 +11979,7 @@ mod lifecycle_tests {
             ),
             "the driver keeps the job with the replacement truck"
         );
+        assert_eq!(p12_live_manifest(&f.ctx.g, fleet[0]).driver, Some(f.driver));
     }
 
     #[test]

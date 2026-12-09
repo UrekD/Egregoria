@@ -1,46 +1,59 @@
 use std::cell::RefCell;
+#[cfg(test)]
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::task::Poll;
 
 use engine::heightmap::{GroundOverlayDisc, GroundOverlayImage};
 use engine::{GfxContext, WaterOverviewAtlas};
-use geom::{vec2, LinearColor, Vec2};
-use prototypes::{try_prototype, ServiceID};
-use simulation::map::{ElectricityNetworkID, Map, MapSubscriber, UpdateType};
+use geom::{vec2, LinearColor, Vec2, OBB};
+use prototypes::{try_prototype, ServiceID, ServiceKind, ServicePrototype};
+use simulation::info_views::{WorkKind, WorkMeter};
+use simulation::map::{Building, Map, ProjectFilter, ProjectKind, RoadID, SpatialPickCursor};
 use simulation::map_dynamic::{
-    service_reach_sources, utility_network_at_road, EnvGrid, ServiceReachSource,
-    SiteUtilityReader, UtilityFlow, UtilityNetworkReadout, POLLUTION_RADIUS,
+    active_business, BuildingInfos, CoverageGrid, ElectricityFlow, EnvGrid, UtilityNetworkReadout,
+    POLLUTION_RADIUS,
 };
 use simulation::souls::happiness::Happiness;
 use simulation::Simulation;
 
-use super::{current_overlay, legend, placement_overlay, OverlayMode};
+use super::cache::GEOMETRY_EDITS;
+use super::{current_overlay, fields, legend, placement_overlay, OverlayMode};
 use crate::gui::{PlacementPreview, Tool};
 use crate::rendering::MapRenderer;
 use crate::uiworld::UiWorld;
 
-const PITCH: f32 = EnvGrid::CELL_SIZE;
-const FIELD_INTERVAL: Duration = Duration::from_millis(500);
-const SCORE_RADIUS: f32 = 128.0;
+pub(super) const PITCH: f32 = EnvGrid::CELL_SIZE;
+pub(super) const SCORE_RADIUS: f32 = 128.0;
 
 #[derive(Default)]
 struct GroundCache {
-    world: Option<u64>,
-    changes: Option<MapSubscriber>,
+    world: Option<(u64, u64)>,
+    scalar_job: Option<ScalarJob>,
+    scalar_image: Option<(ScalarKey, Arc<Atlas>, u64)>,
+    scalar_uploaded: Option<u64>,
+    /// The shown image read geometry that has since changed under it.
+    scalar_stale: bool,
+    watch: Option<super::cache::DirtyWatch>,
+    placement_samples: super::cache::UtilitySamples,
+    preview: Option<PreviewJob>,
     mode: OverlayMode,
-    key: Option<FieldKey>,
-    last_upload: Option<Instant>,
     revision: u64,
     empty: bool,
     placement_network: Option<UtilityNetworkReadout>,
+    regional: Option<fields::RegionalRaster>,
+    regional_key: Option<fields::RasterKey>,
+    regional_image: Option<(FieldKey, Arc<Atlas>, u64)>,
+    regional_loading: bool,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(PartialEq)]
 struct FieldKey {
     topology: u64,
     data: u64,
-    focus: Option<ElectricityNetworkID>,
+    focus: Option<simulation::map::ElectricityNetworkID>,
+    regional: fields::RasterKey,
 }
 
 thread_local! {
@@ -54,19 +67,30 @@ pub(super) fn reset_world_cache() {
 /// An atlas computed against the previous geometry cannot accompany a new map.
 pub(crate) fn invalidate_ground_epoch() -> bool {
     CACHE.with_borrow_mut(|cache| {
-        cache.key = None;
-        cache.last_upload = None;
+        cache.scalar_uploaded = None;
+        cache.regional = None;
+        cache.regional_key = None;
+        cache.regional_image = None;
         cache.mode.scale().is_some()
     })
 }
 
 #[cfg(test)]
 pub(super) fn world_cache_is_clear() -> bool {
-    CACHE.with_borrow(|cache| cache.world.is_none() && cache.key.is_none())
+    CACHE.with_borrow(|cache| cache.world.is_none() && cache.scalar_job.is_none())
 }
 
 pub(super) fn is_empty(mode: OverlayMode) -> bool {
     CACHE.with_borrow(|cache| cache.mode == mode && cache.empty)
+}
+
+pub(super) fn regional_loading(mode: OverlayMode) -> bool {
+    CACHE.with_borrow(|cache| cache.mode == mode && cache.regional_loading)
+}
+
+/// Whether `mode` is drawn from the regional replacements rather than the legacy fields.
+pub(super) fn regional_active(mode: OverlayMode) -> bool {
+    CACHE.with_borrow(|cache| cache.mode == mode && cache.regional_key.is_some())
 }
 
 pub(super) fn placement_network() -> Option<UtilityNetworkReadout> {
@@ -76,161 +100,741 @@ pub(super) fn placement_network() -> Option<UtilityNetworkReadout> {
 #[derive(Default)]
 pub(crate) struct GroundPrep {
     water: Option<Arc<WaterOverviewAtlas>>,
-    preview: Option<GroundOverlayDisc>,
     clear: bool,
-    upload: Option<(Atlas, FieldKey, u64, bool)>,
+    scalar: Option<(Arc<Atlas>, u64, bool)>,
+    retired: Option<ScalarJob>,
 }
 
 impl GroundPrep {
     pub(crate) fn apply(self, renderer: &mut MapRenderer, gfx: &mut GfxContext) {
         renderer.set_water_overview(self.water);
-        renderer.set_overlay_preview(gfx, self.preview);
+        renderer.set_overlay_preview(gfx, None);
         if self.clear {
             renderer.set_ground_overlay(gfx, None, true);
         }
-        if let Some((atlas, key, revision, mode_changed)) = self.upload {
-            if renderer.set_ground_overlay(gfx, Some(atlas.image(revision)), mode_changed) {
-                CACHE.with_borrow_mut(|cache| {
-                    cache.key = Some(key);
-                    cache.last_upload = Some(Instant::now());
-                    cache.empty = atlas.rgba.chunks_exact(4).all(|pixel| pixel[3] == 0);
-                });
+        if let Some((atlas, revision, first)) = self.scalar {
+            if renderer.set_ground_overlay(gfx, Some(atlas.image(revision)), first) {
+                CACHE.with_borrow_mut(|cache| cache.scalar_uploaded = Some(revision));
             }
         }
     }
 }
 
-pub(crate) fn prepare_ground(uiw: &UiWorld, sim: &Simulation, world_generation: u64) -> GroundPrep {
+pub(crate) fn prepare_ground(
+    uiw: &UiWorld,
+    sim: &Simulation,
+    world_generation: u64,
+    meter: &mut WorkMeter,
+) -> GroundPrep {
     let mode = current_overlay(*uiw.read::<OverlayMode>(), uiw);
+    let map = sim.map();
+    let visible = super::view::bounds(&uiw.camera().camera, &map);
     let mut prep = GroundPrep {
         water: (mode == OverlayMode::WaterBodies)
-            .then(|| super::water_bodies::prepare(&sim.map(), world_generation))
+            .then(|| super::water_bodies::prepare_page(&map, world_generation, visible, meter))
             .flatten(),
         ..GroundPrep::default()
     };
+    if mode != OverlayMode::Off {
+        super::view::prepare(&map, meter);
+    }
     let preview = (*uiw.read::<Tool>() == Tool::SpecialBuilding && !crate::session::modal(uiw))
         .then(|| uiw.read::<PlacementPreview>());
     let preview = preview.as_deref();
-    prep.preview = preview.and_then(preview_disc);
-    let placement_network = preview
+    let placement_road = preview
         .filter(|_| mode.is_utility())
         .and_then(|preview| preview.ghost.map(|(_, road)| road))
-        .and_then(|road| utility_network_at_road(sim, road));
-    let focus = placement_network
-        .as_ref()
-        .and_then(|network| network.network);
-
+        .filter(|&road| map.get(road).is_some());
     CACHE.with_borrow_mut(|cache| {
-        let new_world = cache.world != Some(world_generation);
+        let world = Some((world_generation, map.identity()));
+        let new_world = cache.world != world;
         let mode_changed = cache.mode != mode || new_world;
         if new_world {
             *cache = GroundCache {
-                world: Some(world_generation),
+                world,
                 ..GroundCache::default()
             };
         }
-        cache.placement_network = placement_network;
-        let Some(scale) = mode.scale() else {
-            if mode_changed {
-                prep.clear = true;
-            }
-            cache.mode = mode;
-            cache.key = None;
-            cache.last_upload = None;
-            return;
-        };
-
-        let map = sim.map();
-        let changes = cache.changes.get_or_insert_with(|| {
-            map.subscribe(UpdateType::Building | UpdateType::Road | UpdateType::Terrain)
+        cache.placement_network = placement_road.map(|road| {
+            let network = map.electricity.net_id(road);
+            let sample =
+                network.and_then(
+                    |id| match cache.placement_samples.sample(sim, &map, id, meter) {
+                        Poll::Ready(sample) => sample,
+                        Poll::Pending => None,
+                    },
+                );
+            sample.unwrap_or_else(|| UtilityNetworkReadout {
+                network,
+                electricity: super::cache::utility_display(sim, OverlayMode::Power, network),
+                water: super::cache::utility_display(sim, OverlayMode::Water, network),
+                sewage: super::cache::utility_display(sim, OverlayMode::Sewage, network),
+                power_totals: network.map(|id| sim.read::<ElectricityFlow>().network_stats(id)),
+                utility_totals: None,
+            })
         });
-        let topology_changed =
-            changes.take_cleared() | changes.take_updated_chunks().next().is_some();
-        // Keep the key dirty when a change arrives during the upload cooldown.
-        if topology_changed {
-            cache.key = None;
+        if let Some(disc) = preview.and_then(preview_disc) {
+            let revision = map.terrain_view_revision();
+            if cache.preview.as_ref().is_none_or(|job| {
+                job.disc.center != disc.center
+                    || job.disc.radius != disc.radius
+                    || job.disc.color.r != disc.color.r
+                    || job.revision != revision
+            }) {
+                cache.preview = Some(PreviewJob::new(disc, revision, &map));
+            }
+            cache.preview.as_mut().unwrap().draw_page(
+                &map,
+                &mut uiw.write::<crate::rendering::immediate::ImmediateDraw>(),
+                meter,
+            );
+        } else {
+            cache.preview = None;
         }
-        let key = FieldKey {
-            topology: UtilityFlow::topology_revision(&map),
-            data: mode.data_version(sim, &map),
-            focus,
-        };
-        if !mode_changed
-            && (cache.key.as_ref() == Some(&key)
-                || cache
-                    .last_upload
-                    .is_some_and(|at| at.elapsed() < FIELD_INTERVAL))
-        {
-            return;
-        }
-        if new_world {
+        if mode_changed {
             prep.clear = true;
+            cache.scalar_uploaded = None;
+            cache.scalar_image = None;
+            prep.retired = cache.scalar_job.take();
         }
-
-        let bounds = map.environment().bounds();
-        let mut atlas = Atlas::new(bounds.ll, bounds.ur - bounds.ll);
         cache.mode = mode;
-        if atlas.len() == 0 {
-            prep.clear = true;
-            cache.key = Some(key);
-            cache.empty = true;
-            return;
+        if let Some(source) = fields::ground_revision(sim, mode) {
+            let focus = cache
+                .placement_network
+                .as_ref()
+                .and_then(|network| network.network);
+            cache.prepare_regional(sim, &map, visible, source, focus, meter, &mut prep);
+        } else {
+            cache.regional_loading = false;
+            cache.regional = None;
+            cache.regional_key = None;
+            cache.regional_image = None;
+            if scalar_mode(mode) {
+                cache.prepare_scalar(sim, &map, visible, meter, &mut prep);
+            }
         }
-
-        match mode {
-            OverlayMode::Coverage(kind) => {
-                for (pixel, reach) in atlas.rgba.chunks_exact_mut(4).zip(radial_field(
-                    &atlas.layout,
-                    &service_reach_sources(sim, kind),
-                )) {
-                    encode_reach(pixel, reach);
-                }
-            }
-            OverlayMode::Pollution => {
-                for (pixel, pollution) in atlas
-                    .rgba
-                    .chunks_exact_mut(4)
-                    .zip(pollution_field(&atlas.layout, &sim.read::<EnvGrid>()))
-                {
-                    encode(
-                        pixel,
-                        scale.color(pollution),
-                        (pollution / 18.0).sqrt().min(1.0),
-                    );
-                }
-            }
-            OverlayMode::LandValue | OverlayMode::Happiness => {
-                let field = if mode == OverlayMode::LandValue {
-                    score_field(
-                        &atlas.layout,
-                        land_value_samples(&map, &sim.read::<EnvGrid>()),
-                    )
-                } else {
-                    let happiness = sim.read::<Happiness>();
-                    let scores = map.buildings().values().filter_map(|building| {
-                        let score = happiness.by_building.get(&building.id)?;
-                        Some((building.obb.center(), f32::from(*score)))
-                    });
-                    score_field(&atlas.layout, scores)
-                };
-                for (pixel, [sum, weight]) in atlas.rgba.chunks_exact_mut(4).zip(field) {
-                    if weight > 0.0 {
-                        encode(pixel, scale.color(sum / weight), weight.min(1.0));
-                    }
-                }
-            }
-            OverlayMode::Power | OverlayMode::Water | OverlayMode::Sewage => {
-                atlas.paint_roads(sim, &map, mode, focus);
-            }
-            OverlayMode::Off
-            | OverlayMode::Traffic
-            | OverlayMode::Transit
-            | OverlayMode::WaterBodies => unreachable!(),
-        }
-        cache.revision = cache.revision.wrapping_add(1);
-        prep.upload = Some((atlas, key, cache.revision, mode_changed));
     });
     prep
+}
+
+/// Draw dry, tile-aligned patches, so filtering across a wet texel cannot
+/// tint a river or erase a narrow strip of land alongside it.
+struct PreviewJob {
+    disc: GroundOverlayDisc,
+    revision: (u64, u64),
+    first: [i32; 2],
+    last: [i32; 2],
+    next: [i32; 2],
+    patches: Vec<(Vec2, f32, f32)>,
+}
+
+impl PreviewJob {
+    const PITCH: f32 = 16.0;
+
+    fn new(disc: GroundOverlayDisc, revision: (u64, u64), map: &Map) -> Self {
+        let env = map.environment().bounds();
+        let extent = Vec2::splat(disc.radius);
+        let lower = (disc.center - extent).max(env.ll) / Self::PITCH;
+        let upper = (disc.center + extent).min(env.ur) / Self::PITCH;
+        let first = [lower.x.floor() as i32, lower.y.floor() as i32];
+        let last = [upper.x.ceil() as i32, upper.y.ceil() as i32];
+        Self {
+            disc,
+            revision,
+            first,
+            last,
+            next: first,
+            patches: Vec::new(),
+        }
+    }
+
+    fn draw_page(
+        &mut self,
+        map: &Map,
+        draw: &mut crate::rendering::immediate::ImmediateDraw,
+        meter: &mut WorkMeter,
+    ) {
+        let env = map.environment();
+        while self.next[0] < self.last[0] && self.next[1] < self.last[1] {
+            if !meter.spend(WorkKind::Projection, 1) {
+                break;
+            }
+            let [x, y] = self.next;
+            self.next = if x + 1 < self.last[0] {
+                [x + 1, y]
+            } else {
+                [self.first[0], y + 1]
+            };
+            let center = vec2(x as f32 + 0.5, y as f32 + 0.5) * Self::PITCH;
+            let distance = center.distance(self.disc.center);
+            if distance <= self.disc.radius && !env.is_water(center) {
+                if let Some(height) = env.height(center) {
+                    let opacity = if self.disc.radius - distance < Self::PITCH {
+                        1.0
+                    } else {
+                        0.30
+                    };
+                    self.patches.push((center, height + 0.12, opacity));
+                }
+            }
+        }
+        for &(center, height, opacity) in &self.patches {
+            if !meter.spend(WorkKind::Vertex, 4) {
+                break;
+            }
+            let mut color = self.disc.color;
+            color.a *= opacity;
+            draw.obb(OBB::new(center, Vec2::X, Self::PITCH, Self::PITCH), height)
+                .color(color);
+        }
+    }
+}
+
+#[derive(PartialEq)]
+struct ScalarKey {
+    mode: OverlayMode,
+    data: u64,
+    clip: [i32; 4],
+}
+
+impl ScalarKey {
+    /// The clip with the distance a source outside it can still paint inside it.
+    fn reach(&self) -> geom::AABB {
+        let [left, bottom, right, top] = self.clip;
+        geom::AABB::new_ll_ur(
+            vec2(left as f32, bottom as f32) * 256.0,
+            vec2(right as f32, top as f32) * 256.0,
+        )
+        .expand(self.mode.reach())
+    }
+}
+
+impl OverlayMode {
+    fn reach(self) -> f32 {
+        match self {
+            Self::Pollution => 0.0,
+            mode if mode.is_utility() => 96.0,
+            Self::Coverage(kind) => ServicePrototype::iter()
+                .filter(|proto| proto.service_kind == kind)
+                .map(|proto| proto.radius_m)
+                .fold(0.0, f32::max),
+            _ => SCORE_RADIUS,
+        }
+    }
+}
+
+impl GroundCache {
+    /// The regional replacement for the legacy fields: one paged raster per
+    /// visible region and source revision, shown until its successor is whole.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_regional(
+        &mut self,
+        sim: &Simulation,
+        map: &Map,
+        visible: Option<geom::AABB>,
+        source: simulation::info_views::fields::RegionalRevision,
+        focus: Option<simulation::map::ElectricityNetworkID>,
+        meter: &mut WorkMeter,
+        prep: &mut GroundPrep,
+    ) {
+        let Some(bounds) = visible.filter(|visible| visible.area() > 0.0) else {
+            prep.clear = true;
+            self.scalar_uploaded = None;
+            self.regional = None;
+            self.regional_image = None;
+            return;
+        };
+        let region = fields::RasterKey::new(self.mode, source, bounds, map, focus);
+        let key = FieldKey {
+            topology: source.graph,
+            data: source.data,
+            focus,
+            regional: region,
+        };
+        if self.regional_key != Some(region) {
+            prep.clear = true;
+            self.scalar_uploaded = None;
+            self.regional = None;
+            self.regional_key = Some(region);
+            self.regional_image = None;
+        }
+        if self
+            .regional_image
+            .as_ref()
+            .is_none_or(|(shown, _, _)| *shown != key)
+        {
+            self.regional_loading = true;
+            if self.regional.is_none() {
+                self.regional = fields::RegionalRaster::start(region, meter);
+            }
+            if self
+                .regional
+                .as_mut()
+                .is_some_and(|job| job.advance(sim, map, meter))
+            {
+                let (atlas, pending) = self.regional.take().unwrap().finish();
+                self.regional_loading = pending;
+                self.revision = self.revision.wrapping_add(1);
+                self.empty = atlas.rgba.chunks_exact(4).all(|pixel| pixel[3] == 0);
+                self.regional_image = Some((key, Arc::new(atlas), self.revision));
+            }
+        }
+        if let Some((_, atlas, revision)) = &self.regional_image {
+            if atlas.len() == 0 {
+                prep.clear = true;
+            } else if self.scalar_uploaded != Some(*revision)
+                && meter.spend(WorkKind::Upload, 1)
+                && meter.spend(WorkKind::CopiedByte, atlas.rgba.len() as u32)
+            {
+                prep.scalar = Some((atlas.clone(), *revision, self.scalar_uploaded.is_none()));
+            }
+        }
+    }
+
+    fn prepare_scalar(
+        &mut self,
+        sim: &Simulation,
+        map: &Map,
+        visible: Option<geom::AABB>,
+        meter: &mut WorkMeter,
+        prep: &mut GroundPrep,
+    ) {
+        let Some(visible) = visible.filter(|visible| visible.area() > 0.0) else {
+            prep.clear = true;
+            self.scalar_uploaded = None;
+            return;
+        };
+        let key = scalar_key(sim, map, self.mode, visible);
+        // Only edits inside what the page reads restart it, and the shown
+        // image stays up until its replacement is complete.
+        let dirty = self
+            .watch
+            .get_or_insert_with(|| super::cache::DirtyWatch::new(map))
+            .drain(map);
+        if self
+            .scalar_image
+            .as_ref()
+            .is_some_and(|(shown, _, _)| dirty.touches(shown.reach(), GEOMETRY_EDITS))
+        {
+            self.scalar_stale = true;
+        }
+        if let Some(job) = self.scalar_job.as_mut() {
+            // An edit under a running job cannot starve it: it finishes, is
+            // shown, and the next job starts from the edited map.
+            job.dirtied |= dirty.touches(job.key.reach(), GEOMETRY_EDITS);
+        }
+        let needs_update = self.scalar_stale
+            || self
+                .scalar_image
+                .as_ref()
+                .is_none_or(|(shown, _, _)| *shown != key);
+        if needs_update {
+            // A data-only change lets the running job finish: the next job then
+            // starts from the newer rows, and the page can never be starved.
+            if self
+                .scalar_job
+                .as_ref()
+                .is_none_or(|job| job.key.mode != key.mode || job.key.clip != key.clip)
+            {
+                if prep.retired.is_none() {
+                    prep.retired = self.scalar_job.take();
+                }
+                self.scalar_job = Some(ScalarJob::new(key));
+            }
+            if self.scalar_job.as_mut().unwrap().resume(sim, map, meter) {
+                let job = self.scalar_job.take().unwrap();
+                self.revision = self.revision.wrapping_add(1);
+                self.empty = !job.has_color;
+                self.scalar_stale = job.dirtied;
+                let ScalarJob { key, atlas, .. } = job;
+                self.scalar_image = Some((key, Arc::new(atlas), self.revision));
+            }
+        }
+        if let Some((_, atlas, revision)) = &self.scalar_image {
+            if self.scalar_uploaded != Some(*revision)
+                && meter.spend(WorkKind::Upload, 1)
+                && meter.spend(WorkKind::CopiedByte, atlas.rgba.len() as u32)
+            {
+                prep.scalar = Some((atlas.clone(), *revision, self.scalar_uploaded.is_none()));
+            }
+        }
+    }
+}
+
+pub(super) fn scalar_pending(mode: OverlayMode) -> bool {
+    scalar_mode(mode)
+        && CACHE.with_borrow(|cache| {
+            // A replacement job under a shown image is not a loading state.
+            cache.mode != mode || cache.scalar_uploaded.is_none()
+        })
+}
+
+struct ScalarJob {
+    key: ScalarKey,
+    atlas: Atlas,
+    candidates: Option<SpatialPickCursor>,
+    seen: BTreeSet<ProjectKind>,
+    road: Option<RoadPaint>,
+    dirtied: bool,
+    samples: super::cache::UtilitySamples,
+    /// A road whose utility sample is still being proven.
+    waiting: Option<RoadID>,
+    painted: common::FastMap<usize, [u8; 4]>,
+    contribution: Option<Contribution>,
+    values: common::FastMap<usize, [f32; 2]>,
+    pixel: usize,
+    has_color: bool,
+}
+
+struct RoadPaint {
+    id: RoadID,
+    segment: usize,
+    color: [f32; 4],
+}
+
+struct Contribution {
+    segment: [Vec2; 2],
+    color: Option<[f32; 4]>,
+    inverse_length_squared: f32,
+    radius: f32,
+    score: f32,
+    first: [i32; 2],
+    last: [i32; 2],
+    next: [i32; 2],
+}
+
+impl Contribution {
+    fn new(
+        layout: &AtlasLayout,
+        segment: [Vec2; 2],
+        radius: f32,
+        score: f32,
+        color: Option<[f32; 4]>,
+    ) -> Self {
+        let [start, end] = segment;
+        let grid = |p: Vec2| (p - layout.origin) / layout.pitch - Vec2::splat(0.5);
+        let margin = Vec2::splat(radius);
+        let min = grid(start.min(end) - margin);
+        let max = grid(start.max(end) + margin);
+        let first = [(min.x.ceil() as i32).max(0), (min.y.ceil() as i32).max(0)];
+        let last = [
+            (max.x.floor() as i32).min(layout.size[0] as i32 - 1),
+            (max.y.floor() as i32).min(layout.size[1] as i32 - 1),
+        ];
+        Self {
+            segment,
+            color,
+            inverse_length_squared: start.distance2(end).max(f32::EPSILON).recip(),
+            radius,
+            score,
+            first,
+            last,
+            next: first,
+        }
+    }
+
+    fn next_pixel(&mut self, layout: &AtlasLayout) -> Option<(usize, f32)> {
+        let [x, y] = self.next;
+        if x > self.last[0] || y > self.last[1] {
+            return None;
+        }
+        self.next = if x < self.last[0] {
+            [x + 1, y]
+        } else {
+            [self.first[0], y + 1]
+        };
+        let index = y as usize * layout.size[0] as usize + x as usize;
+        let point = layout.center(x, y);
+        let [start, end] = self.segment;
+        let delta = end - start;
+        let along = ((point - start).dot(delta) * self.inverse_length_squared).clamp(0.0, 1.0);
+        let distance = point.distance(start + delta * along);
+        let width = if self.color.is_some() {
+            layout.pitch
+        } else {
+            self.radius
+        };
+        let weight = ((self.radius - distance) / width).clamp(0.0, 1.0);
+        Some((index, weight.max(0.0)))
+    }
+}
+
+fn scalar_mode(mode: OverlayMode) -> bool {
+    matches!(
+        mode,
+        OverlayMode::LandValue
+            | OverlayMode::Happiness
+            | OverlayMode::Pollution
+            | OverlayMode::Coverage(_)
+            | OverlayMode::Power
+            | OverlayMode::Water
+            | OverlayMode::Sewage
+    )
+}
+
+fn scalar_key(sim: &Simulation, map: &Map, mode: OverlayMode, visible: geom::AABB) -> ScalarKey {
+    let aligned = |v: f32| v / 256.0;
+    let clip = [
+        aligned(visible.ll.x).floor() as i32,
+        aligned(visible.ll.y).floor() as i32,
+        aligned(visible.ur.x).ceil() as i32,
+        aligned(visible.ur.y).ceil() as i32,
+    ];
+    let data = match mode {
+        OverlayMode::Coverage(kind) => sim.read::<CoverageGrid>().revision(kind),
+        OverlayMode::Water | OverlayMode::Sewage => {
+            simulation::map_dynamic::city_field_tick(sim).saturating_sub(1)
+                / simulation::economy::balance::DEMAND_INTERVAL_TICKS
+        }
+        _ => mode.data_version(sim, map),
+    };
+    ScalarKey { mode, data, clip }
+}
+
+impl ScalarJob {
+    fn new(key: ScalarKey) -> Self {
+        let [left, bottom, right, top] = key.clip;
+        let origin = vec2(left as f32, bottom as f32) * 256.0;
+        let extent = vec2((right - left) as f32, (top - bottom) as f32) * 256.0;
+        let pitch = (extent.x.max(extent.y) / (512.0 * PITCH)).ceil().max(1.0) * PITCH;
+        let layout = AtlasLayout {
+            origin,
+            extent,
+            pitch,
+            size: [
+                (extent.x / pitch).ceil() as u32,
+                (extent.y / pitch).ceil() as u32,
+            ],
+        };
+        let pad = key.mode.reach();
+        let candidates = if key.mode == OverlayMode::Pollution {
+            None
+        } else {
+            SpatialPickCursor::new(geom::AABB::new_ll_ur(origin, origin + extent).expand(pad))
+        };
+        let rgba = Vec::with_capacity(layout.len() * 4);
+        Self {
+            key,
+            atlas: Atlas { layout, rgba },
+            candidates,
+            seen: BTreeSet::new(),
+            road: None,
+            dirtied: false,
+            samples: Default::default(),
+            waiting: None,
+            painted: common::FastMap::default(),
+            contribution: None,
+            values: common::FastMap::default(),
+            pixel: 0,
+            has_color: false,
+        }
+    }
+
+    fn resume(&mut self, sim: &Simulation, map: &Map, meter: &mut WorkMeter) -> bool {
+        let env = sim.read::<EnvGrid>();
+        let happiness = sim.read::<Happiness>();
+        let coverage = sim.read::<CoverageGrid>();
+        let mode = self.key.mode;
+        let reached = matches!(mode, OverlayMode::Coverage(_));
+        let layout = &self.atlas.layout;
+        while let Some(cursor) = &mut self.candidates {
+            if let Some(contribution) = &mut self.contribution {
+                while meter.spend(WorkKind::Projection, 1) {
+                    let Some((index, weight)) = contribution.next_pixel(layout) else {
+                        self.contribution = None;
+                        break;
+                    };
+                    if weight == 0.0 {
+                        continue;
+                    }
+                    if let Some(color) = contribution.color {
+                        let pixel = self.painted.entry(index).or_default();
+                        let opacity = weight * contribution.score;
+                        if alpha_byte(color[3] * opacity) > pixel[3] {
+                            encode(pixel, color, opacity);
+                        }
+                        continue;
+                    }
+                    let value = self.values.entry(index).or_default();
+                    if reached {
+                        value[0] = value[0].max(weight);
+                    } else {
+                        let weight = weight * weight;
+                        value[0] += weight * contribution.score;
+                        value[1] += weight;
+                    }
+                }
+                if self.contribution.is_some() {
+                    return false;
+                }
+            }
+            if let Some(active) = &mut self.road {
+                let road = &map.roads()[active.id];
+                let points = road.interfaced_points().as_slice();
+                if let Some(seg) = points.get(active.segment..active.segment + 2) {
+                    if !meter.spend(WorkKind::Projection, 1) {
+                        return false;
+                    }
+                    active.segment += 1;
+                    self.contribution = Some(Contribution::new(
+                        layout,
+                        [seg[0].xy(), seg[1].xy()],
+                        road.width * 0.5 + 36.0,
+                        0.75,
+                        Some(active.color),
+                    ));
+                    continue;
+                }
+                self.road = None;
+            }
+            if let Some(id) = self.waiting {
+                let network = map.electricity.net_id(id);
+                let state = if mode == OverlayMode::Power {
+                    super::cache::utility_display(sim, mode, network)
+                } else {
+                    let sample = match network {
+                        Some(network) => match self.samples.sample(sim, map, network, meter) {
+                            Poll::Ready(sample) => sample,
+                            // Still proving: resume here with the next grant.
+                            Poll::Pending => return false,
+                        },
+                        None => None,
+                    };
+                    sample.map_or_else(
+                        || super::cache::utility_display(sim, mode, network),
+                        |sample| mode.utility_state(&sample),
+                    )
+                };
+                self.waiting = None;
+                self.road = Some(RoadPaint {
+                    id,
+                    segment: 0,
+                    color: legend::utility_color(state),
+                });
+                continue;
+            }
+            let filter = if mode.is_utility() {
+                ProjectFilter::ROAD
+            } else {
+                ProjectFilter::BUILDING
+            };
+            match cursor.next(map.spatial_map(), filter, meter) {
+                Poll::Pending => return false,
+                Poll::Ready(None) => self.candidates = None,
+                Poll::Ready(Some(kind @ ProjectKind::Road(id))) if self.seen.insert(kind) => {
+                    self.waiting = Some(id);
+                }
+                Poll::Ready(Some(kind @ ProjectKind::Building(id))) if self.seen.insert(kind) => {
+                    let building = &map.buildings()[id];
+                    let sample = match mode {
+                        OverlayMode::LandValue => env
+                            .land_value_sample(id)
+                            .map(|score| (f32::from(score), SCORE_RADIUS)),
+                        OverlayMode::Happiness => happiness
+                            .by_building
+                            .get(&id)
+                            .map(|&score| (f32::from(score), SCORE_RADIUS)),
+                        OverlayMode::Coverage(kind) => service_capacity(sim, map, building, kind)
+                            .filter(|active| *active)
+                            .and_then(|_| coverage.served_distance(id, kind))
+                            .map(|distance| (1.0, distance)),
+                        _ => None,
+                    };
+                    if let Some((score, radius)) = sample.filter(|(_, radius)| *radius > 0.0) {
+                        self.contribution = Some(Contribution::new(
+                            layout,
+                            [building.obb.center(); 2],
+                            radius,
+                            score,
+                            None,
+                        ));
+                    }
+                }
+                Poll::Ready(Some(_)) => {}
+            }
+        }
+
+        let scale = mode.scale().unwrap();
+        while self.pixel < layout.len() {
+            let mask_tiles = if reached
+                && self.values.contains_key(&self.pixel)
+                && map.environment().has_water_configuration()
+            {
+                let side = (layout.pitch * 2.0 / 16.0).ceil() as u32 + 2;
+                side * side
+            } else {
+                0
+            };
+            if !meter.spend(WorkKind::Projection, 1 + mask_tiles)
+                || !meter.spend(WorkKind::CopiedByte, 4)
+            {
+                return false;
+            }
+            let point = layout.center(
+                (self.pixel % layout.size[0] as usize) as i32,
+                (self.pixel / layout.size[0] as usize) as i32,
+            );
+            let mut pixel = self.painted.remove(&self.pixel).unwrap_or_default();
+            if mode == OverlayMode::Pollution {
+                let pollution = env.pollution_at(point);
+                encode(
+                    &mut pixel,
+                    scale.color(pollution),
+                    (pollution / 18.0).sqrt().min(1.0),
+                );
+            } else if let Some([sum, weight]) = self.values.remove(&self.pixel) {
+                if reached {
+                    // Mask the linear sampler's footprint, including a one-texel
+                    // margin around wet cells.
+                    let corner = Vec2::splat(layout.pitch);
+                    let mask = geom::AABB::new_ll_ur(point - corner, point + corner);
+                    if !map
+                        .environment()
+                        .intersects_water(&geom::Polygon::centered_rect(
+                            mask.center(),
+                            mask.w(),
+                            mask.h(),
+                        ))
+                    {
+                        encode_reach(&mut pixel, sum);
+                    }
+                } else if weight > 0.0 {
+                    encode(&mut pixel, scale.color(sum / weight), weight.min(1.0));
+                }
+            }
+            self.has_color |= pixel[3] != 0;
+            self.atlas.rgba.extend_from_slice(&pixel);
+            self.pixel += 1;
+        }
+        true
+    }
+}
+
+pub(super) fn service_capacity(
+    sim: &Simulation,
+    map: &Map,
+    building: &Building,
+    kind: ServiceKind,
+) -> Option<bool> {
+    let service = try_prototype(ServiceID::from(building.kind.as_goods_company()?))
+        .filter(|service| service.service_kind == kind)?;
+    let power = sim.read::<ElectricityFlow>();
+    let infos = sim.read::<BuildingInfos>();
+    let active = building.connected_road.is_some()
+        && !map
+            .electricity
+            .net_id(building.id)
+            .is_some_and(|net| power.blackout(net))
+        && active_business(building, &infos, sim.world()).is_some_and(|business| {
+            sim.get(business.company).is_some_and(|company| {
+                if building.development().is_some() {
+                    business.rates().staffed_fraction > 0.0
+                } else {
+                    company.raw_productivity(service, building.zone.as_ref()) > 0.0
+                }
+            })
+        });
+    Some(active)
 }
 
 pub(super) fn preview_disc(preview: &PlacementPreview) -> Option<GroundOverlayDisc> {
@@ -254,28 +858,30 @@ pub(super) fn preview_disc(preview: &PlacementPreview) -> Option<GroundOverlayDi
     })
 }
 
-struct Atlas {
-    layout: AtlasLayout,
-    rgba: Vec<u8>,
+pub(super) struct Atlas {
+    pub(super) layout: AtlasLayout,
+    pub(super) rgba: Vec<u8>,
 }
 
-struct AtlasLayout {
-    origin: Vec2,
-    extent: Vec2,
-    size: [u32; 2],
+pub(super) struct AtlasLayout {
+    pub(super) origin: Vec2,
+    pub(super) extent: Vec2,
+    pub(super) size: [u32; 2],
+    pub(super) pitch: f32,
 }
 
 impl AtlasLayout {
-    fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         self.size[0] as usize * self.size[1] as usize
     }
 
-    fn center(&self, x: i32, y: i32) -> Vec2 {
-        self.origin + vec2(x as f32 + 0.5, y as f32 + 0.5) * PITCH
+    pub(super) fn center(&self, x: i32, y: i32) -> Vec2 {
+        self.origin + vec2(x as f32 + 0.5, y as f32 + 0.5) * self.pitch
     }
 
+    #[cfg(test)]
     fn visit(&self, min: Vec2, max: Vec2, mut sample: impl FnMut(usize, Vec2)) {
-        let to_texel = |pos: Vec2| (pos - self.origin) / PITCH - Vec2::splat(0.5);
+        let to_texel = |pos: Vec2| (pos - self.origin) / self.pitch - Vec2::splat(0.5);
         let min = to_texel(min);
         let max = to_texel(max);
         let x0 = (min.x.ceil() as i32).max(0);
@@ -292,6 +898,7 @@ impl AtlasLayout {
 }
 
 impl Atlas {
+    #[cfg(test)]
     fn new(origin: Vec2, extent: Vec2) -> Self {
         let size = [
             (extent.x / PITCH).ceil() as u32,
@@ -300,6 +907,7 @@ impl Atlas {
         let layout = AtlasLayout {
             origin,
             extent,
+            pitch: PITCH,
             size,
         };
         let rgba = vec![0; layout.len() * 4];
@@ -320,14 +928,15 @@ impl Atlas {
         }
     }
 
+    #[cfg(test)]
     fn paint_roads(
         &mut self,
         sim: &Simulation,
         map: &Map,
         mode: OverlayMode,
-        focus: Option<ElectricityNetworkID>,
+        focus: Option<simulation::map::ElectricityNetworkID>,
     ) {
-        let mut utilities = SiteUtilityReader::for_display(sim);
+        let mut utilities = simulation::map_dynamic::SiteUtilityReader::for_display(sim);
         let mut colors = BTreeMap::new();
         for (id, road) in map.roads() {
             let network = map.electricity.net_id(id);
@@ -366,11 +975,11 @@ impl Atlas {
     }
 }
 
-fn alpha_byte(alpha: f32) -> u8 {
+pub(super) fn alpha_byte(alpha: f32) -> u8 {
     (255.0 * alpha.clamp(0.0, 1.0)).round() as u8
 }
 
-fn encode(out: &mut [u8], [r, g, b, opacity]: [f32; 4], weight: f32) {
+pub(super) fn encode(out: &mut [u8], [r, g, b, opacity]: [f32; 4], weight: f32) {
     let alpha = (opacity * weight).clamp(0.0, 1.0);
     out.copy_from_slice(&[
         alpha_byte(r * alpha),
@@ -384,7 +993,11 @@ fn encode_reach(pixel: &mut [u8], reach: f32) {
     encode(pixel, legend::REACH_COLOR, reach);
 }
 
-fn radial_field(layout: &AtlasLayout, sources: &[ServiceReachSource]) -> Vec<f32> {
+#[cfg(test)]
+fn radial_field(
+    layout: &AtlasLayout,
+    sources: &[simulation::map_dynamic::ServiceReachSource],
+) -> Vec<f32> {
     let mut field = vec![0.0_f32; layout.len()];
     for source in sources {
         if source.effective_capacity <= 0.0 || source.served_distance_m <= 0.0 {
@@ -399,6 +1012,7 @@ fn radial_field(layout: &AtlasLayout, sources: &[ServiceReachSource]) -> Vec<f32
     field
 }
 
+#[cfg(test)]
 fn pollution_field(layout: &AtlasLayout, grid: &EnvGrid) -> Vec<f32> {
     let mut field = vec![0.0; layout.len()];
     let first_cell = layout.origin / PITCH;
@@ -412,6 +1026,7 @@ fn pollution_field(layout: &AtlasLayout, grid: &EnvGrid) -> Vec<f32> {
     field
 }
 
+#[cfg(test)]
 fn land_value_samples<'a>(
     map: &'a Map,
     env: &'a EnvGrid,
@@ -422,6 +1037,7 @@ fn land_value_samples<'a>(
     })
 }
 
+#[cfg(test)]
 fn score_field(layout: &AtlasLayout, scores: impl Iterator<Item = (Vec2, f32)>) -> Vec<[f32; 2]> {
     let mut field = vec![[0.0; 2]; layout.len()];
     for (center, score) in scores {
@@ -441,6 +1057,161 @@ mod tests {
     use simulation::map_dynamic::{EnvCell, EnvGrid, ServiceReachSource};
 
     use super::*;
+
+    #[test]
+    fn p12_native_pipe_sample_turns_pending_on_a_water_edit() {
+        use prototypes::{GameTime, Tick};
+        use scenarios::{builders::grid_city, ScenarioCtx};
+        use simulation::map_dynamic::utility_flow_update;
+        use simulation::SimulationOptions;
+
+        let mut fixture = ScenarioCtx::new(SimulationOptions {
+            terrain_size: 4,
+            ..SimulationOptions::LEGACY
+        });
+        let road = grid_city(&mut fixture, vec2(580.0, 720.0), 2, 1, 200.0).roads[0];
+        let network = fixture.sim.map().electricity.net_id(road).unwrap();
+        let sample = |sim: &Simulation| {
+            // Each ask is a new page, as when the overlay is first opened.
+            let mut samples = super::super::cache::UtilitySamples::default();
+            match samples.sample(
+                sim,
+                &sim.map(),
+                network,
+                &mut super::super::cache::reference_frame_meter(),
+            ) {
+                Poll::Ready(sample) => sample,
+                Poll::Pending => panic!("a two-road network proves in one frame"),
+            }
+        };
+        assert!(sample(&fixture.sim).is_none());
+        *fixture.sim.write::<GameTime>() = GameTime::new(Tick(DEMAND_INTERVAL_TICKS + 1));
+        utility_flow_update(&mut fixture.sim);
+        assert!(sample(&fixture.sim).is_some());
+
+        fixture
+            .sim
+            .fill_lake(
+                &geom::Polygon::centered_rect(vec2(1760.0, 1760.0), 128.0, 128.0),
+                -10,
+                4.0,
+            )
+            .unwrap();
+        assert!(sample(&fixture.sim).is_none());
+        *fixture.sim.write::<GameTime>() = GameTime::new(Tick(2 * DEMAND_INTERVAL_TICKS + 1));
+        utility_flow_update(&mut fixture.sim);
+        assert!(sample(&fixture.sim).is_some());
+    }
+
+    #[test]
+    fn p12_f1_scalar_overlay_completes_while_the_city_grows_elsewhere() {
+        use scenarios::ScenarioCtx;
+        use simulation::SimulationOptions;
+
+        use super::super::cache::fixtures::{view_ui, FarGrowth};
+
+        let mut ctx = ScenarioCtx::new(SimulationOptions {
+            terrain_size: 4,
+            ..SimulationOptions::LEGACY
+        });
+        let mut growth = FarGrowth::new(&mut ctx);
+        let mode = OverlayMode::LandValue;
+        let ui = view_ui(vec2(700.0, 700.0), 250.0, mode);
+        reset_world_cache();
+        let mut grown = 0;
+        let mut ready = None;
+        for frame in 0..400 {
+            if grown < 30 {
+                grown += usize::from(growth.grow(&mut ctx));
+            }
+            let prep = prepare_ground(
+                &ui,
+                &ctx.sim,
+                1,
+                &mut super::super::cache::reference_frame_meter(),
+            );
+            if prep.scalar.is_some() {
+                ready = Some((frame, grown));
+                break;
+            }
+        }
+        let (frame, grown) = ready.expect("the page never reached Ready");
+        assert!(
+            (4..30).contains(&grown),
+            "{grown} buildings were added during {frame} frames: the page waited for growth to stop"
+        );
+    }
+
+    #[test]
+    fn p12_f1_scalar_overlay_keeps_its_image_until_the_replacement_is_whole() {
+        use scenarios::builders::{grid_city, place_company};
+        use scenarios::ScenarioCtx;
+        use simulation::SimulationOptions;
+
+        use super::super::cache::fixtures::view_ui;
+
+        let mut ctx = ScenarioCtx::new(SimulationOptions {
+            terrain_size: 4,
+            ..SimulationOptions::LEGACY
+        });
+        grid_city(&mut ctx, vec2(700.0, 700.0), 2, 2, 200.0);
+        let mode = OverlayMode::LandValue;
+        let ui = view_ui(vec2(800.0, 800.0), 300.0, mode);
+        reset_world_cache();
+        let mut frame = |ctx: &ScenarioCtx| {
+            prepare_ground(
+                &ui,
+                &ctx.sim,
+                1,
+                &mut super::super::cache::reference_frame_meter(),
+            )
+        };
+        let first = (0..400)
+            .find_map(|_| frame(&ctx).scalar.map(|(_, revision, _)| revision))
+            .expect("the first image never completed");
+        CACHE.with_borrow_mut(|cache| cache.scalar_uploaded = Some(first));
+        place_company(&mut ctx, "bakery", vec2(760.0, 700.0)).unwrap();
+        let mut replaced = None;
+        for _ in 0..400 {
+            let prep = frame(&ctx);
+            assert!(!prep.clear, "the shown image was wiped by an edit under it");
+            if let Some((_, revision, _)) = prep.scalar {
+                replaced = Some(revision);
+                break;
+            }
+        }
+        assert_ne!(replaced.expect("the replacement never completed"), first);
+    }
+
+    #[test]
+    fn p12_native_wet_preview_keeps_dry_shore_patches() {
+        scenarios::ensure_repo_root_cwd();
+        simulation::init::init();
+        let mut sim = Simulation::new_authored_flat(2, 41).unwrap();
+        sim.fill_lake(
+            &geom::Polygon::centered_rect(vec2(416.0, 256.0), 128.0, 128.0),
+            -10,
+            4.0,
+        )
+        .unwrap();
+        let map = sim.map();
+        let disc = GroundOverlayDisc {
+            center: vec2(352.0, 256.0),
+            radius: 64.0,
+            color: LinearColor::new(1.0, 1.0, 1.0, 1.0),
+        };
+        let mut preview = PreviewJob::new(disc, map.terrain_view_revision(), &map);
+        preview.draw_page(
+            &map,
+            &mut crate::rendering::immediate::ImmediateDraw::default(),
+            &mut super::super::cache::reference_frame_meter(),
+        );
+        assert!(preview.patches.iter().any(|(point, _, _)| point.x >= 336.0));
+        assert!(preview
+            .patches
+            .iter()
+            .all(|(point, _, _)| !map.environment().is_water(*point)));
+    }
 
     #[test]
     fn u3_radial_falloff_overlap_and_inactive_source() {
@@ -526,7 +1297,8 @@ mod tests {
         use scenarios::ScenarioCtx;
         use simulation::map::BuildingKind;
         use simulation::map_dynamic::{
-            electricity_flow_system, utility_flow_update, UtilityNetworkState,
+            electricity_flow_system, utility_flow_update, utility_network_at_road, UtilityFlow,
+            UtilityNetworkState,
         };
         use simulation::souls::{human::spawn_human, lifecycle::despawn_company};
         use simulation::world_command::WorldCommand;

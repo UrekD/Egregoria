@@ -180,6 +180,7 @@ pub fn unpark(sim: &mut Simulation, vehicle: VehicleID) {
 
     let v = unwrap_ret!(sim.world.vehicles.get_mut(vehicle));
     v.collider = Some(coll);
+    crate::info_views::traffic::arm_unpark(sim, vehicle);
 }
 
 /// How far from its old bay a parked car looks for a new one after a map edit removed its spot.
@@ -2346,6 +2347,7 @@ mod pathpark_driveway {
                             unreachable!()
                         };
                         actor.it = route.into_itinerary();
+                        actor.it.arm_parking_departure();
                         sync_actor(grid, actor);
                         // The receiving point includes a full car extent beyond the merge.
                         return true;

@@ -205,6 +205,10 @@ impl Environment {
             .map(|((x, y), c)| (TerrainChunkID::new_i16(x as i16, y as i16), c))
     }
 
+    pub fn terrain_revision(&self) -> u64 {
+        self.base_revision
+    }
+
     pub fn covered_chunks(&self, bounds: AABB) -> impl Iterator<Item = TerrainChunkID> {
         self.heightmap
             .covered_chunks(bounds)
@@ -213,6 +217,20 @@ impl Environment {
 
     pub fn raycast(&self, ray: Ray3) -> Option<(Vec3, Vec3)> {
         self.heightmap.raycast(ray)
+    }
+
+    pub fn terrain_ray(&self, ray: Ray3) -> geom::HeightmapRaycast {
+        geom::HeightmapRaycast::new(&self.heightmap, ray)
+    }
+
+    pub fn resume_terrain_ray(
+        &self,
+        cursor: &mut geom::HeightmapRaycast,
+        meter: &mut crate::info_views::WorkMeter,
+    ) -> std::task::Poll<Option<(Vec3, Vec3)>> {
+        cursor.resume(&self.heightmap, || {
+            meter.spend(crate::info_views::WorkKind::RawCell, 1)
+        })
     }
 
     pub fn set_overrides(
