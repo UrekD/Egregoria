@@ -860,9 +860,8 @@ pub(crate) fn prepare_upgrade(
                         refund = Money::new_inner(lanes);
                     }
                 }
-                Government::lane_edit_cost(length, added).and_then(|gross| {
-                    gross.inner().checked_sub(refund.inner()).map(Money::new_inner)
-                })
+                Government::lane_edit_cost(length, added)
+                    .map(|gross| Government::net_curb_edit_cost(gross, refund))
             }
             None => Government::connection_cost_at_length(length, pattern),
         }
@@ -3000,5 +2999,34 @@ mod tram_claim_edit_tests {
             Err(Rejection::TramOccupied)
         ));
         assert_eq!(sim.hashes(), before);
+    }
+
+    /// TRAM-STREET-f: a conversion pattern can displace pricier curb than the track it adds —
+    /// e.g. six parking bays refunded against one added tram lane, which charges four cost units
+    /// (government.rs). On a long street the per-bay charge outweighs the 50 $ setup fee, so the
+    /// refund outgrows the gross. The net cost then clamps to zero: there is nothing to charge,
+    /// and that must not fail as a cost overflow.
+    #[test]
+    fn a_curb_refund_over_the_gross_clamps_the_net_cost_to_zero() {
+        // A 1 km street: each lane unit costs 30 $ (0.03 $/m), the setup fee 50 $.
+        let length = 1_000.0;
+        let gross = Government::lane_edit_cost(length, 4).unwrap(); // one tram lane = 4 units
+        let refund = Government::lane_edit_cost(length, 6)
+            .unwrap()
+            .inner()
+            - Government::lane_edit_cost(length, 0).unwrap().inner(); // six parking bays
+        assert_eq!(gross, Money::new_inner(170 * 10_000));
+        assert_eq!(Money::new_inner(refund), Money::new_inner(180 * 10_000));
+        assert_eq!(
+            Government::net_curb_edit_cost(gross, Money::new_inner(refund)),
+            Money::ZERO,
+            "a refund larger than the gross must charge nothing, not overflow"
+        );
+        // The normal direction still nets out.
+        let gross = Government::lane_edit_cost(length, 8).unwrap();
+        assert_eq!(
+            Government::net_curb_edit_cost(gross, Money::new_inner(refund)),
+            Money::new_inner(110 * 10_000)
+        );
     }
 }
