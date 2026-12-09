@@ -32,10 +32,7 @@ impl GrowableForm {
         let dm = |axis: f32| (f64::from(axis) * 10.0).round() as i32 as u32;
         let xy = (u64::from(dm(center.x)) << 32) | u64::from(dm(center.y));
         let salt = 1 + u64::from(zone.kind.ordinal()) * 3 + u64::from(zone.density.ordinal());
-        let mut bits = xy ^ salt.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        bits = (bits ^ (bits >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        bits = (bits ^ (bits >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        bits ^= bits >> 31;
+        let bits = common::mix64(xy, salt);
         Self::ALL[(bits % 3) as usize]
     }
 
