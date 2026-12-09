@@ -3,13 +3,14 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use geom::{Transform, Vec3};
 use prototypes::{Tick, DELTA, TICKS_PER_REALTIME_SECOND};
+use slotmapd::Key;
 
 use super::{
-    detach_for_replan, elapsed_ticks, line_times, walkable_egress, Berth, BusRecovery, BusRun,
-    RetryPhase, Transit, TransitStop, GIVE_UP_TICKS,
+    detach_for_replan, elapsed_ticks, line_times, tram, walkable_egress, Berth, BusRecovery,
+    BusRun, LineMode, RetryPhase, ServiceMode, TramTransit, Transit, TransitStop, GIVE_UP_TICKS,
 };
-use crate::economy::{on_wait_timeout, TripProgress};
-use crate::map::Map;
+use crate::economy::{on_wait_timeout, Budget, BudgetCategory, TripProgress};
+use crate::map::{LaneKind, Map, TraverseKind};
 use crate::map_dynamic::{Itinerary, LineID, Router, RoutingStep, StopID, OBJECTIVE_OK_DIST};
 use crate::transportation::{spawn_driving_vehicle, Location, TransportGrid, VehicleKind};
 use crate::utils::resources::Resources;
@@ -18,26 +19,32 @@ use crate::{
 };
 
 /// Boarding is agent movement, so the dwell is in real time.
-pub(super) const DWELL_TICKS: u64 = 3 * TICKS_PER_REALTIME_SECOND;
+const DWELL_TICKS: u64 = ServiceMode::Bus.spec().dwell_ticks;
 const MAX_CONSECUTIVE_SKIPS: u8 = 3;
 const MISSED_HEADWAYS: u64 = 3;
-pub const BUS_CAPACITY: usize = 40;
+pub const BUS_CAPACITY: usize = ServiceMode::Bus.spec().capacity as usize;
 const BERTH_DISTANCE: f32 = 6.0;
 const BOARDING_DISTANCE: f32 = 8.0;
 const ARRIVAL_SPEED: f32 = 0.5;
 const BRAKING_GRACE_TICKS: u64 = 3 * TICKS_PER_REALTIME_SECOND;
-const BUS_SPEED: f32 = 8.0;
+pub(super) const SPAWN_RETRY_TICKS: u64 = 100;
 
-fn travel_ticks(distance: f32) -> u64 {
+fn travel_ticks(distance: f32, mode: ServiceMode) -> u64 {
     // DELTA is the physics step in real seconds.
-    ((distance / (BUS_SPEED * DELTA)).ceil() as u64).max(1)
+    ((distance / (mode.estimate_speed() * DELTA)).ceil() as u64).max(1)
 }
 
-pub(super) fn direct_travel_ticks(from: Vec3, to: Vec3) -> u64 {
-    travel_ticks(from.distance(to)).saturating_add(50)
+pub(super) fn direct_travel_ticks_for(from: Vec3, to: Vec3, mode: ServiceMode) -> u64 {
+    travel_ticks(from.distance(to), mode).saturating_add(50)
 }
 
-pub(super) fn route_ticks(map: &Map, it: &Itinerary, position: Vec3, to: Berth) -> u64 {
+pub(super) fn route_ticks_for(
+    map: &Map,
+    it: &Itinerary,
+    position: Vec3,
+    to: Berth,
+    mode: ServiceMode,
+) -> u64 {
     let mut previous = position;
     let mut distance = 0.0;
     for &point in it.local_path().iter().rev() {
@@ -54,7 +61,7 @@ pub(super) fn route_ticks(map: &Map, it: &Itinerary, position: Vec3, to: Berth) 
         }
     }
     // Leave time for acceleration and braking even when two berths are close together.
-    travel_ticks(distance).saturating_add(50)
+    travel_ticks(distance, mode).saturating_add(50)
 }
 
 pub(super) fn begin_leg(
@@ -72,15 +79,12 @@ pub(super) fn begin_leg(
         vehicle.it = Itinerary::NONE;
         return;
     };
+    let mode = vehicle_mode(vehicle);
     let start = from.and_then(|stop| transit.berth(map, stop));
-    let it = if let Some(start) = start {
-        Itinerary::route_between_lanes(now, map, start.lane_offset(), berth.lane_offset())
-    } else {
-        Itinerary::route_to_lane(now, vehicle.trans.pos, map, berth.lane, berth.offset)
-    };
+    let it = service_route(map, vehicle, start, berth, now, mode);
     let expected = it.as_ref().map_or_else(
-        || nominal_leg_ticks(transit, run, vehicle.trans.pos, berth.pos),
-        |it| route_ticks(map, it, vehicle.trans.pos, berth),
+        || nominal_leg_ticks(transit, run, vehicle.trans.pos, berth.pos, mode),
+        |it| route_ticks_for(map, it, vehicle.trans.pos, berth, mode),
     );
     install_leg(
         transit,
@@ -89,11 +93,65 @@ pub(super) fn begin_leg(
         now,
         from,
         expected,
-        it.unwrap_or_else(|| Itinerary::wait_for_reroute_to_lane(berth.lane, berth.offset)),
+        it.unwrap_or_else(|| tram::wait_for_service_route(berth, mode)),
     );
 }
 
-fn nominal_leg_ticks(transit: &Transit, run: &BusRun, position: Vec3, berth: Vec3) -> u64 {
+fn vehicle_mode(vehicle: &VehicleEnt) -> ServiceMode {
+    if matches!(vehicle.vehicle.kind, VehicleKind::Tram) {
+        ServiceMode::Tram
+    } else {
+        ServiceMode::Bus
+    }
+}
+
+fn service_route(
+    map: &Map,
+    vehicle: &VehicleEnt,
+    start: Option<Berth>,
+    berth: Berth,
+    now: Tick,
+    mode: ServiceMode,
+) -> Option<Itinerary> {
+    match mode {
+        ServiceMode::Bus => match start {
+            Some(start) => {
+                Itinerary::route_between_lanes(now, map, start.lane_offset(), berth.lane_offset())
+            }
+            None => Itinerary::route_to_lane(now, vehicle.trans.pos, map, berth.lane, berth.offset),
+        },
+        ServiceMode::Tram => {
+            let from = tram_lane_from_pose(map, vehicle, start)?;
+            let mut work = crate::map::MAX_WATER_BATCH_WORK;
+            tram::route_from(map, from, vehicle.trans.pos, berth, &mut work).ok()
+        }
+    }
+}
+
+pub(super) fn tram_lane_from_pose(map: &Map, vehicle: &VehicleEnt, start: Option<Berth>) -> Option<crate::map::LaneID> {
+    let from = if let Some(start) = start {
+        start.lane
+    } else if let Some(step) = vehicle.it.get_travers() {
+        let TraverseKind::Lane(lane) = step.kind else { return None };
+        lane
+    } else {
+        crate::transportation::tram_grant::retry_lane(
+            map, vehicle.trans.pos, VehicleKind::Tram.body_length() * 0.5,
+        )?
+    };
+    let lane = map.get(from)?;
+    let (point, _, dir) = lane.points.project_segment_dir(vehicle.trans.pos);
+    (lane.kind == LaneKind::Tram && point.is_close(vehicle.trans.pos, 0.25)
+        && dir.dot(vehicle.trans.dir) > 0.0).then_some(from)
+}
+
+fn nominal_leg_ticks(
+    transit: &Transit,
+    run: &BusRun,
+    position: Vec3,
+    berth: Vec3,
+    mode: ServiceMode,
+) -> u64 {
     let len = transit.lines[run.line].stops.len();
     let previous = (run.next_stop_idx + len - 1) % len;
     transit
@@ -102,10 +160,10 @@ fn nominal_leg_ticks(transit: &Transit, run: &BusRun, position: Vec3, berth: Vec
         .and_then(|times| times.nominal.get(previous))
         .copied()
         .unwrap_or(0)
-        .max(direct_travel_ticks(position, berth))
+        .max(direct_travel_ticks_for(position, berth, mode))
 }
 
-fn install_leg(
+pub(super) fn install_leg(
     transit: &mut Transit,
     bus: VehicleID,
     vehicle: &mut VehicleEnt,
@@ -123,12 +181,21 @@ fn install_leg(
     leg.expected_ticks = expected;
 }
 
-fn at_berth(vehicle: &VehicleEnt, stop: &TransitStop) -> bool {
-    vehicle.trans.pos.distance2(stop.berth) <= BERTH_DISTANCE * BERTH_DISTANCE
+fn at_berth(transit: &Transit, map: &Map, vehicle: &VehicleEnt, stop: &TransitStop) -> bool {
+    if vehicle.trans.pos.distance2(stop.berth) > BERTH_DISTANCE * BERTH_DISTANCE {
+        return false;
+    }
+    vehicle_mode(vehicle) == ServiceMode::Bus
+        || transit
+            .berths
+            .get(&stop.id)
+            .is_some_and(|berth| tram::at_platform(map, vehicle, *berth))
 }
 
-fn arrived(vehicle: &VehicleEnt, stop: &TransitStop) -> bool {
-    at_berth(vehicle, stop) && vehicle.it.has_ended(0.0) && vehicle.speed.0 < ARRIVAL_SPEED
+fn arrived(transit: &Transit, map: &Map, vehicle: &VehicleEnt, stop: &TransitStop) -> bool {
+    at_berth(transit, map, vehicle, stop)
+        && vehicle.it.has_ended(0.0)
+        && vehicle.speed.0 < ARRIVAL_SPEED
 }
 
 fn scheduled_leg(transit: &Transit, bus: VehicleID, run: &BusRun) -> Option<usize> {
@@ -150,13 +217,15 @@ fn has_recent_call(
     transit: &Transit,
     recovery: &BusRecovery,
     world: &World,
+    map: &Map,
     line: LineID,
     failed: VehicleID,
     now: Tick,
+    mode: ServiceMode,
 ) -> bool {
     let headway = transit
-        .headway(line)
-        .unwrap_or_else(|| transit.nominal_bus_headway(line));
+        .headway_for(line, mode)
+        .unwrap_or_else(|| transit.nominal_headway(line, mode));
     recovery
         .last_call
         .get(&line)
@@ -175,7 +244,7 @@ fn has_recent_call(
                             .get(run.next_stop_idx)
                             .and_then(|&stop| transit.stops.get(stop)),
                     )
-                    .is_some_and(|(vehicle, stop)| arrived(vehicle, stop))
+                    .is_some_and(|(vehicle, stop)| arrived(transit, map, vehicle, stop))
         })
 }
 
@@ -203,6 +272,7 @@ pub fn bus_line_statuses(sim: &Simulation) -> BTreeMap<LineID, BusLineStatus> {
     let transit = sim.read::<Transit>();
     let recovery = sim.read::<BusRecovery>();
     let rail = sim.read::<super::RailTransit>();
+    let tram = sim.read::<TramTransit>();
     let now = super::simulation_elapsed_ticks(sim);
     let mut running = BTreeSet::new();
     let mut delayed = BTreeSet::new();
@@ -228,9 +298,7 @@ pub fn bus_line_statuses(sim: &Simulation) -> BTreeMap<LineID, BusLineStatus> {
         .lines
         .iter()
         .filter_map(|(id, line)| {
-            if rail.lines.contains_key(&id) {
-                return None;
-            }
+            let mode = transit.line_mode(&tram, &rail, id).road()?;
             let status = if line.suspended {
                 match (line.target_vehicles, recovery.phase(id)) {
                     (0, _) => BusLineStatus::Suspended {
@@ -244,7 +312,7 @@ pub fn bus_line_statuses(sim: &Simulation) -> BTreeMap<LineID, BusLineStatus> {
                     },
                     // Dispatch starts the cooldown for a legacy suspension next tick.
                     (_, None) => BusLineStatus::Suspended {
-                        retry_in_ticks: Some(transit.nominal_bus_headway(id)),
+                        retry_in_ticks: Some(transit.nominal_headway(id, mode)),
                     },
                 }
             } else if line.target_vehicles > 0 && delayed.contains(&id) {
@@ -266,6 +334,7 @@ pub fn transit_dispatch_update(world: &mut World, resources: &mut Resources) {
         return;
     }
     let rail = resources.read::<super::RailTransit>();
+    let tram = resources.read::<TramTransit>();
     let now = elapsed_ticks(resources);
     let map = resources.read::<Map>();
     let vehicles = resources.read::<ParCommandBuffer<VehicleEnt>>();
@@ -277,6 +346,7 @@ pub fn transit_dispatch_update(world: &mut World, resources: &mut Resources) {
         let Some(vehicle) = world.vehicles.get_mut(bus) else {
             continue;
         };
+        let mode = vehicle_mode(vehicle);
         let run = &transit.runs[&bus];
         let Some(line) = transit.lines.get(run.line) else {
             continue;
@@ -292,7 +362,11 @@ pub fn transit_dispatch_update(world: &mut World, resources: &mut Resources) {
             line.suspended && matches!(recovery.phase(run.line), Some(RetryPhase::Testing { .. }));
 
         if let Some(until) = run.dwell_until {
-            if now < until || (line.suspended && !testing) || line.target_vehicles == 0 {
+            if now < until
+                || (line.suspended && !testing)
+                || line.target_vehicles == 0
+                || mode == ServiceMode::Tram
+            {
                 continue;
             }
             let next = (run.next_stop_idx + 1) % line.stops.len();
@@ -301,15 +375,15 @@ pub fn transit_dispatch_update(world: &mut World, resources: &mut Resources) {
                 crate::diagnostics::record_service_offer();
             }
             begin_leg(&mut transit, &map, bus, vehicle, now, Some(stop_id));
-        } else if arrived(vehicle, stop) {
+        } else if arrived(&transit, &map, vehicle, stop) {
             let line_id = run.line;
             let actual = now.0.saturating_sub(run.leg_started.0);
             let scheduled = scheduled_leg(&transit, bus, run);
             if testing {
                 let calls = recovery.record_test_call(line_id, scheduled.is_some());
                 if calls == line.stops.len() {
-                    if !bus_loop_routable(&transit, &map, line_id) {
-                        recovery.defer(line_id, now, transit.nominal_bus_headway(line_id));
+                    if !loop_routable(&transit, &map, line_id, mode) {
+                        recovery.defer(line_id, now, transit.nominal_headway(line_id, mode));
                         vehicles.kill(bus);
                         continue;
                     }
@@ -319,7 +393,7 @@ pub fn transit_dispatch_update(world: &mut World, resources: &mut Resources) {
                     crate::diagnostics::record_service_completion();
                     transit.lines[line_id].suspended = false;
                     transit.revision += 1;
-                    log::info!("Bus line {line_id:?} resumed");
+                    log::info!("{mode:?} line {line_id:?} resumed");
                 }
             } else {
                 crate::diagnostics::record_service_completion();
@@ -338,19 +412,21 @@ pub fn transit_dispatch_update(world: &mut World, resources: &mut Resources) {
                 }
             }
             let run = transit.runs.get_mut(&bus).unwrap();
-            run.dwell_until = Some(Tick(now.0.saturating_add(DWELL_TICKS)));
+            run.dwell_until = Some(Tick(now.0.saturating_add(mode.spec().dwell_ticks)));
             run.failures = 0;
-            vehicle.it = Itinerary::NONE;
+            if mode == ServiceMode::Bus {
+                vehicle.it = Itinerary::NONE;
+            }
         } else {
             let planned_leg = transit.legs.get(&bus).filter(|leg| leg.expected_ticks > 0);
             let expected = planned_leg.map_or_else(
-                || nominal_leg_ticks(&transit, run, vehicle.trans.pos, stop.berth),
+                || nominal_leg_ticks(&transit, run, vehicle.trans.pos, stop.berth, mode),
                 |leg| leg.expected_ticks,
             );
             // Buses completing a scheduled call during retirement get the same
             // traffic allowance. A finished route at the berth gets time to brake.
             let completed_route = vehicle.it.has_ended(0.0);
-            let braking = completed_route && at_berth(vehicle, stop);
+            let braking = completed_route && at_berth(&transit, &map, vehicle, stop);
             let timeout = if vehicle.it.get_route().is_some() && (!completed_route || braking) {
                 let braking_grace = if braking { BRAKING_GRACE_TICKS } else { 0 };
                 scheduled_leg_ticks(&transit, bus, run, expected)
@@ -361,19 +437,25 @@ pub fn transit_dispatch_update(world: &mut World, resources: &mut Resources) {
                 expected.saturating_mul(3)
             };
             if now.0.saturating_sub(run.leg_started.0) <= timeout {
-                if planned_leg.is_some() && vehicle.it.is_missing() && !at_berth(vehicle, stop) {
+                if planned_leg.is_some()
+                    && vehicle.it.is_missing()
+                    && !at_berth(&transit, &map, vehicle, stop)
+                {
                     if let Some(berth) = transit.berth(&map, stop_id) {
                         // An in-flight route loss is distinct from arriving or
                         // skipping a stop. Keep the run and its riders together.
-                        vehicle.it = Itinerary::wait_for_reroute_to_lane(berth.lane, berth.offset);
+                        vehicle.it = tram::wait_for_service_route(berth, mode);
                     }
                 }
+                continue;
+            }
+            if mode == ServiceMode::Tram && tram::has_grant(resources, bus) {
                 continue;
             }
             let line_id = run.line;
             if line.suspended || line.target_vehicles == 0 {
                 if testing {
-                    recovery.defer(line_id, now, transit.nominal_bus_headway(line_id));
+                    recovery.defer(line_id, now, transit.nominal_headway(line_id, mode));
                 }
                 vehicles.kill(bus);
                 continue;
@@ -390,11 +472,11 @@ pub fn transit_dispatch_update(world: &mut World, resources: &mut Resources) {
             }
             // A blocked bus retires when the line still makes calls. Suspend
             // service only after a gap measured against the line's timetable.
-            if has_recent_call(&transit, &recovery, world, line_id, bus, now) {
+            if has_recent_call(&transit, &recovery, world, &map, line_id, bus, now, mode) {
                 vehicles.kill(bus);
             } else {
                 transit.suspend(line_id, now);
-                recovery.defer(line_id, now, transit.nominal_bus_headway(line_id));
+                recovery.defer(line_id, now, transit.nominal_headway(line_id, mode));
                 suspensions.push((line_id, bus));
             }
         }
@@ -415,50 +497,97 @@ pub fn transit_dispatch_update(world: &mut World, resources: &mut Resources) {
             if bus != trigger && (run.dwell_until.is_some() || vehicle.it.get_route().is_some()) {
                 continue;
             }
+            if vehicle_mode(vehicle) == ServiceMode::Tram && tram::has_grant(resources, bus) {
+                continue;
+            }
             if !route_to_retirement_stop(&mut transit, &map, bus, vehicle, now) {
                 vehicles.kill(bus);
             }
         }
     }
 
+    let mut dispatch_trams = Vec::new();
     let dispatch: Vec<_> = transit
         .lines
         .iter()
         .filter_map(|(id, line)| {
-            if line.target_vehicles == 0 || rail.lines.contains_key(&id) {
+            if line.target_vehicles == 0 {
                 return None;
             }
+            let mode = transit.line_mode(&tram, &rail, id).road()?;
             let running = counts.get(&id).copied().unwrap_or(0);
-            if !line.suspended {
-                return (running < usize::from(line.target_vehicles)).then_some((id, false));
-            }
-            match recovery.phase(id) {
-                Some(RetryPhase::Cooldown(until)) => {
-                    (running == 0 && now >= until).then_some((id, true))
+            let retry = if !line.suspended {
+                (running < usize::from(line.target_vehicles)).then_some(false)
+            } else {
+                match recovery.phase(id) {
+                    Some(RetryPhase::Cooldown(until)) => {
+                        (running == 0 && now >= until).then_some(true)
+                    }
+                    // Start a cooldown for legacy suspensions and for a test
+                    // vehicle lost outside dispatch.
+                    None | Some(RetryPhase::Testing { .. }) if running == 0 => {
+                        recovery.defer(id, now, transit.nominal_headway(id, mode));
+                        None
+                    }
+                    _ => None,
                 }
-                // Start a cooldown for legacy suspensions and for a test bus lost
-                // outside dispatch (for example during road construction).
-                None | Some(RetryPhase::Testing { .. }) if running == 0 => {
-                    recovery.defer(id, now, transit.nominal_bus_headway(id));
-                    None
-                }
-                _ => None,
+            }?;
+            if mode == ServiceMode::Bus {
+                return Some((id, retry));
             }
+            if tram
+                .spawn_retry
+                .get(&id)
+                .is_none_or(|&after| now.0 >= after)
+            {
+                dispatch_trams.push((id, retry));
+            }
+            None
         })
         .collect();
-    if !dispatch.is_empty() {
-        // The scheduler drains this before boarding. A single callback keeps
-        // spawn order stable when multiple lines share a berth.
+    if dispatch.is_empty() {
+        queue_tram_dispatch(&vehicles, dispatch_trams, now);
+    } else {
+        // Keep the existing bus order. Queue tram purchases from this callback
+        // so the command buffer cannot reorder callbacks with equal keys.
         vehicles.exec_ent(VehicleID::default(), move |sim| {
             for (line, retry) in dispatch {
                 if retry {
-                    retry_bus_line(sim, line, now);
+                    retry_road_line(sim, line, now, ServiceMode::Bus);
                 } else {
                     spawn_bus(sim, line, now);
                 }
             }
+            queue_tram_dispatch(
+                &sim.read::<ParCommandBuffer<VehicleEnt>>(),
+                dispatch_trams,
+                now,
+            );
         });
     }
+}
+
+fn queue_tram_dispatch(
+    vehicles: &ParCommandBuffer<VehicleEnt>,
+    mut dispatch: Vec<(LineID, bool)>,
+    now: Tick,
+) {
+    if dispatch.is_empty() {
+        return;
+    }
+    dispatch.sort_unstable_by_key(|(id, _)| id.data().as_ffi());
+    vehicles.exec_ent(VehicleID::default(), move |sim| {
+        for (line, retry) in dispatch {
+            if TramTransit::purchase_deferred(sim) {
+                break;
+            }
+            if retry {
+                retry_road_line(sim, line, now, ServiceMode::Tram);
+            } else {
+                purchase_tram(sim, line, now);
+            }
+        }
+    });
 }
 
 fn route_to_retirement_stop(
@@ -468,16 +597,17 @@ fn route_to_retirement_stop(
     vehicle: &mut VehicleEnt,
     now: Tick,
 ) -> bool {
+    let mode = vehicle_mode(vehicle);
     let run = &transit.runs[&bus];
     let stops = &transit.lines[run.line].stops;
     if let Some((index, berth, it)) = (0..stops.len()).find_map(|i| {
         let index = (run.next_stop_idx + i) % stops.len();
         let berth = transit.berth(map, stops[index])?;
-        let it = Itinerary::route_to_lane(now, vehicle.trans.pos, map, berth.lane, berth.offset)?;
+        let it = service_route(map, vehicle, None, berth, now, mode)?;
         Some((index, berth, it))
     }) {
         transit.runs.get_mut(&bus).unwrap().next_stop_idx = index;
-        let expected = route_ticks(map, &it, vehicle.trans.pos, berth);
+        let expected = route_ticks_for(map, &it, vehicle.trans.pos, berth, mode);
         install_leg(transit, bus, vehicle, now, None, expected, it);
         true
     } else {
@@ -485,18 +615,24 @@ fn route_to_retirement_stop(
     }
 }
 
-fn bus_loop_routable(transit: &Transit, map: &Map, line: LineID) -> bool {
+fn loop_routable(transit: &Transit, map: &Map, line: LineID, mode: ServiceMode) -> bool {
     let berths: Option<Vec<_>> = transit.lines[line]
         .stops
         .iter()
         .map(|&stop| transit.berth(map, stop))
         .collect();
     berths.is_some_and(|berths| {
-        berths.len() >= 2 && line_times(map, &berths).all(|ticks| ticks.is_some())
+        let mut work = crate::map::MAX_WATER_BATCH_WORK;
+        berths.len() >= 2 && line_times(map, &berths, mode, &mut work, &mut None).all(|ticks| ticks.is_ok())
     })
 }
 
+#[cfg(test)]
 fn retry_bus_line(sim: &mut Simulation, line: LineID, now: Tick) {
+    retry_road_line(sim, line, now, ServiceMode::Bus);
+}
+
+fn retry_road_line(sim: &mut Simulation, line: LineID, now: Tick, mode: ServiceMode) {
     // The line or its retry entry may be gone by the time the callback runs.
     if !sim.read::<BusRecovery>().retries.contains_key(&line) {
         return;
@@ -505,15 +641,20 @@ fn retry_bus_line(sim: &mut Simulation, line: LineID, now: Tick) {
         let transit = sim.read::<Transit>();
         transit.lines.contains_key(line).then(|| {
             (
-                bus_loop_routable(&transit, &sim.map(), line),
-                transit.nominal_bus_headway(line),
+                loop_routable(&transit, &sim.map(), line, mode),
+                transit.nominal_headway(line, mode),
             )
         })
     }) else {
         sim.write::<BusRecovery>().forget(line);
         return;
     };
-    if routable && spawn_bus(sim, line, now) {
+    let spawned = routable
+        && match mode {
+            ServiceMode::Bus => spawn_bus(sim, line, now),
+            ServiceMode::Tram => purchase_tram(sim, line, now),
+        };
+    if spawned {
         if let Some(retry) = sim.write::<BusRecovery>().retries.get_mut(&line) {
             retry.phase = RetryPhase::Testing { calls: 0 };
         }
@@ -535,6 +676,7 @@ fn spawn_bus(sim: &mut Simulation, line: LineID, now: Tick) -> bool {
         pos: berth.pos,
         dir: berth.dir,
     };
+    // TRAM-AUDIT: tram purchasing and dispatch will remain separate from this bus spawn.
     let Some(bus) = spawn_driving_vehicle(sim, VehicleKind::Bus, trans) else {
         return false;
     };
@@ -551,7 +693,82 @@ fn spawn_bus(sim: &mut Simulation, line: LineID, now: Tick) -> bool {
     true
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub(super) fn purchase_tram(sim: &mut Simulation, line: LineID, now: Tick) -> bool {
+    if TramTransit::purchase_deferred(sim) {
+        return false;
+    }
+    if sim
+        .read::<Transit>()
+        .runs
+        .keys()
+        .filter(|&&id| {
+            sim.get(id)
+                .is_some_and(|v| matches!(v.vehicle.kind, VehicleKind::Tram))
+        })
+        .take(tram::MAX_TRAM_RUNS)
+        .count()
+        == tram::MAX_TRAM_RUNS
+    {
+        return false;
+    }
+    let berth = {
+        let transit = sim.read::<Transit>();
+        let tram = sim.read::<TramTransit>();
+        let rail = sim.read::<super::RailTransit>();
+        let Some(info) = transit.lines.get(line) else {
+            return false;
+        };
+        if transit.line_mode(&tram, &rail, line) != LineMode::Tram
+            || tram
+                .spawn_retry
+                .get(&line)
+                .is_some_and(|&after| now.0 < after)
+            || transit.runs.values().filter(|run| run.line == line).count()
+                >= usize::from(info.target_vehicles)
+        {
+            return false;
+        }
+        let Some(&stop) = info.stops.first() else {
+            return false;
+        };
+        transit.berth(&sim.map(), stop)
+    };
+    let Some(berth) = berth else { return false };
+
+    let it = {
+        let map = sim.map();
+        let mut work = crate::map::MAX_WATER_BATCH_WORK;
+        tram::route_from(&map, berth.lane, berth.pos, berth, &mut work)
+    };
+    let pose = Transform {
+        pos: berth.pos,
+        dir: berth.dir,
+    };
+    let Some(vehicle) = it.ok().and_then(|it| tram::spawn_at_berth(sim, pose, it)) else {
+        sim.write::<TramTransit>()
+            .spawn_retry
+            .insert(line, now.0.saturating_add(SPAWN_RETRY_TICKS));
+        return false;
+    };
+    let spec = ServiceMode::Tram.spec();
+    sim.write::<TramTransit>().spawn_retry.remove(&line);
+    sim.write::<Transit>().runs.insert(
+        vehicle,
+        BusRun {
+            line,
+            next_stop_idx: 0,
+            dwell_until: Some(Tick(now.0.saturating_add(spec.dwell_ticks))),
+            leg_started: now,
+            failures: 0,
+        },
+    );
+    Budget::apply(&sim.resources, BudgetCategory::Construction, -spec.purchase);
+    true
+}
+
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub(super) enum ServiceVehicle {
     Bus(VehicleID),
     Rail(crate::world::TrainID),
@@ -575,6 +792,8 @@ struct StopService {
     closed: bool,
     remaining: usize,
     capacity: usize,
+    access_clear: bool,
+    depart: bool,
     boarding: bool,
     platform: Option<super::rail::PlatformPose>,
     occurrence: super::journey::ServiceOccurrence,
@@ -620,13 +839,19 @@ pub fn transit_board_update(world: &mut World, resources: &mut Resources) {
         let Some(vehicle) = world.vehicles.get(bus) else {
             continue;
         };
-        if !at_berth(vehicle, stop) {
+        if !at_berth(&transit, &map, vehicle, stop) {
             continue;
         }
         let force_alight = line.suspended || line.target_vehicles == 0;
         let testing =
             line.suspended && matches!(recovery.phase(run.line), Some(RetryPhase::Testing { .. }));
         let retiring = (force_alight && !testing) || *count > line.target_vehicles as usize;
+        let mode = vehicle_mode(vehicle);
+        let tram = mode == ServiceMode::Tram;
+        let access_clear = !tram || tram::platform_access_clear(resources, stop.walk_pos);
+        let depart = tram && access_clear && !retiring
+            && (!line.suspended || testing)
+            && run.dwell_until.is_some_and(|until| now >= until);
         service.insert(
             ServiceVehicle::Bus(bus),
             StopService {
@@ -636,8 +861,10 @@ pub fn transit_board_update(world: &mut World, resources: &mut Resources) {
                 force_alight,
                 closed: false,
                 remaining: 0,
-                capacity: BUS_CAPACITY,
-                boarding: !retiring && !line.suspended,
+                capacity: mode.spec().capacity as usize,
+                access_clear,
+                depart,
+                boarding: access_clear && !retiring && !line.suspended,
                 platform: None,
                 occurrence: super::journey::ServiceOccurrence {
                     vehicle: ServiceVehicle::Bus(bus),
@@ -647,7 +874,7 @@ pub fn transit_board_update(world: &mut World, resources: &mut Resources) {
                 },
             },
         );
-        if !retiring && !line.suspended {
+        if access_clear && !retiring && !line.suspended {
             queues.entry((run.line, stop.id)).or_default();
         }
     }
@@ -689,6 +916,8 @@ pub fn transit_board_update(world: &mut World, resources: &mut Resources) {
                 closed,
                 remaining: 0,
                 capacity: config.capacity,
+                access_clear: true,
+                depart: false,
                 boarding,
                 platform: rail.poses.get(&stop.id).copied(),
                 occurrence: super::journey::ServiceOccurrence {
@@ -828,13 +1057,20 @@ pub fn transit_board_update(world: &mut World, resources: &mut Resources) {
             .map(|(stop, waiting)| (stop, BoardingQueue::new(waiting, |id| stats.boarding_ordinal(id))))
             .collect()
     };
+    let mut departures = Vec::new();
     for (vehicle, at) in service {
+        if !at.access_clear {
+            continue;
+        }
         if let ServiceVehicle::Bus(bus) = vehicle {
             if let Some(leg) = transit.legs.get_mut(&bus) {
                 leg.skipped.clear();
             }
             if at.retiring && at.remaining == 0 {
                 vehicles.kill(bus);
+            }
+            if at.depart {
+                departures.push((bus, at.stop));
             }
         }
         if !at.boarding {
@@ -888,6 +1124,16 @@ pub fn transit_board_update(world: &mut World, resources: &mut Resources) {
                 human.router.trip_mode = TripProgress::RodeTransit;
             });
         }
+    }
+    for (id, stop) in departures {
+        let run = &transit.runs[&id];
+        let line = &transit.lines[run.line];
+        let next = (run.next_stop_idx + 1) % line.stops.len();
+        if !line.suspended {
+            crate::diagnostics::record_service_offer();
+        }
+        transit.runs.get_mut(&id).unwrap().next_stop_idx = next;
+        begin_leg(&mut transit, &map, id, &mut world.vehicles[id], now, Some(stop));
     }
 }
 
@@ -963,7 +1209,13 @@ fn alight_passenger(
     vehicle: ServiceVehicle,
     resources: &Resources,
 ) {
-    let walk_pos = at.platform.map_or(transit.stops[at.stop].walk_pos, |pose| pose.boarding);
+    let walk_pos = at
+        .platform
+        .map_or(transit.stops[at.stop].walk_pos, |pose| pose.boarding);
+    if !at.access_clear {
+        at.remaining += 1;
+        return;
+    }
     let Some(RoutingStep::RideTransit { line, alight }) = human.router.cur_step() else {
         if let ServiceVehicle::Rail(train) = vehicle {
             resources.write::<super::RailTransit>().alight(train, id);

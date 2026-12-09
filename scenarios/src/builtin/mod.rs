@@ -5,6 +5,7 @@ mod economy_loop;
 mod fire;
 pub use fire::commissioned_station;
 pub mod growth_basic;
+pub mod p8_tram;
 pub mod pathpark;
 mod pathpark_resume;
 pub mod perf;

@@ -904,7 +904,14 @@ fn routing_changed(
             {
                 let now = elapsed_ticks(resources);
                 let paths = transit_paths.get_or_insert_with(|| {
-                    TransitPaths::with_rail(&transit, rail.as_deref(), now, &headway)
+                    let tram = resources.read::<crate::map_dynamic::transit::TramTransit>();
+                    TransitPaths::with_modes(&transit, rail.as_deref(), Some(&tram), now, |transit, line, mode| {
+                        if mode == crate::map_dynamic::transit::ServiceMode::Tram {
+                            transit.headway_for(line, mode)
+                        } else {
+                            headway(transit, line)
+                        }
+                    })
                 });
                 if paths.has_service() {
                     let origin = match h.location {
@@ -1489,10 +1496,14 @@ pub fn routing_update_system(world: &mut World, resources: &mut Resources) {
                 | RoutingStep::ParkProperty(..) => true,
                 RoutingStep::Park(_, _) => true,
                 // A parking manoeuvre finishes before the car can leave its spot.
-                RoutingStep::Unpark(vehicle) => world
-                    .vehicles
-                    .get(vehicle)
-                    .is_none_or(|v| !matches!(v.vehicle.state, VehicleState::RoadToPark(..))),
+                RoutingStep::Unpark(vehicle) => world.vehicles.get(vehicle).is_none_or(|v| {
+                    !matches!(v.vehicle.state, VehicleState::RoadToPark(..))
+                        && crate::transportation::tram_grant::vehicle_placement_clear(
+                            resources,
+                            v.trans,
+                            v.vehicle.kind,
+                        )
+                }),
                 RoutingStep::GetInVehicle(vehicle) => world
                     .vehicles
                     .get(vehicle)
@@ -1730,6 +1741,11 @@ fn walk_inside(body: HumanID, h: &mut HumanEnt, cbuf: &ParCommandBuffer<HumanEnt
 fn walk_outside(body: HumanID, pos: Vec3, cbuf: &ParCommandBuffer<HumanEnt>, loc: &mut Location) {
     *loc = Location::Outside;
     cbuf.exec_ent(body, move |sim| {
+        let Some(pos) =
+            crate::transportation::tram_grant::pedestrian_recovery_position(&sim.resources, pos)
+        else {
+            return;
+        };
         let coll = put_pedestrian_in_transport_grid(&mut sim.write::<TransportGrid>(), pos);
         sim.world.edit_human(body, |h| {
             h.trans.pos = pos;
@@ -2305,15 +2321,19 @@ impl Router {
     }
 
     fn restore_walking(human: &mut HumanEnt, pos: Vec3, resources: &Resources) {
+        let recovered =
+            crate::transportation::tram_grant::pedestrian_recovery_position(resources, pos);
         let mut grid = resources.write::<TransportGrid>();
         if let Some(collider) = human.collider.take() {
             grid.remove_maintain(collider.0);
         }
-        let collider = put_pedestrian_in_transport_grid(&mut grid, pos);
-        grid.get_mut(collider.0).unwrap().1.height = pos.z;
-        human.collider = Some(collider);
+        human.collider = recovered.map(|pos| {
+            let collider = put_pedestrian_in_transport_grid(&mut grid, pos);
+            grid.get_mut(collider.0).unwrap().1.height = pos.z;
+            human.trans.pos = pos;
+            collider
+        });
         human.location = Location::Outside;
-        human.trans.pos = pos;
         human.it = Itinerary::NONE;
         human.speed.0 = 0.0;
     }

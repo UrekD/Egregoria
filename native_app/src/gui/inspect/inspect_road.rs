@@ -24,7 +24,7 @@ use simulation::info_views::{
 use simulation::map::{BuildingKind, LaneKind, Map, Road, RoadID, TraverseDirection};
 use simulation::transportation::road_throughput::RoadUserKind;
 use simulation::transportation::road_throughput::ROAD_HISTORY_TICKS;
-use simulation::transportation::traffic_metrics::road_is_elevated;
+use simulation::transportation::traffic_metrics::{road_is_elevated, RoadUsers, TruckCargo};
 use simulation::transportation::RoadThroughput;
 use simulation::{AnyEntity, Simulation};
 use slotmapd::Key;
@@ -519,7 +519,7 @@ pub(crate) fn inspect_road(uiw: &UiWorld, sim: &Simulation, road: RoadID) -> boo
         return false;
     };
     let details = RoadDetails::new(&map, segment);
-    let has_vehicles = details.driving > 0;
+    let has_vehicles = details.driving > 0 || details.tram > 0;
     let has_pedestrians = details.walking > 0;
     let readout = INSPECTION.with_borrow(|inspection| {
         (inspection.road == Some(road))
@@ -547,10 +547,25 @@ pub(crate) fn inspect_road(uiw: &UiWorld, sim: &Simulation, road: RoadID) -> boo
                     readout.render_vehicles(uiw, sim);
                 }
                 if history {
-                    let (entries, duration) = sim.read::<RoadThroughput>().current_window(road);
+                    // INT-B (tram-tre port): trams count separately from buses here.
+                    let throughput = sim.read::<RoadThroughput>();
+                    let (mut entries, duration) = throughput.current_window(road);
+                    let trams = (details.tram > 0).then(|| {
+                        throughput.recent_count(
+                            road,
+                            RoadUserKind::Tram,
+                            simulation::map_dynamic::transit::simulation_elapsed_ticks(sim).0,
+                        )
+                    });
+                    if let Some(trams) = trams {
+                        entries[2] = entries[2].saturating_sub(trams);
+                    }
                     mincolumn(3.0, || {
                         textc(on_primary_container(), history_label(duration));
                         traffic_counts(entries, has_vehicles, has_pedestrians);
+                        if let Some(trams) = trams {
+                            textc(on_secondary_container(), format!("Trams {trams}"));
+                        }
                     });
                 }
                 inspect_utility::render(sim, road);
@@ -601,6 +616,7 @@ impl Inspection {
                     RoadUserKind::Truck => "Truck",
                     RoadUserKind::Bus => "Bus",
                     RoadUserKind::Pedestrian => "Pedestrian",
+                    RoadUserKind::Tram => "Tram",
                 };
                 let detail = row.speed.map_or_else(
                     || format!("{heading} · stopped at a stop or speed unknown"),
@@ -642,6 +658,10 @@ fn count_line(counts: RoadUserCounts, vehicles: bool, pedestrians: bool) -> Stri
             "Cars {} · Trucks {} · Buses {}",
             counts.cars, counts.trucks, counts.buses
         ));
+        // INT-B (tram-tre port): trams read out separately from buses.
+        if counts.trams > 0 {
+            parts.push(format!("Trams {}", counts.trams));
+        }
     }
     if pedestrians {
         parts.push(format!("Pedestrians {}", counts.pedestrians));
@@ -678,7 +698,7 @@ fn users_lines(view: &UsersView, vehicles: bool, pedestrians: bool, now: u64) ->
     }
     if let Some(counts) = view.counts.filter(|_| view.exact) {
         let listed = view.rows.len() as u64;
-        let vehicles = counts.cars + counts.trucks + counts.buses;
+        let vehicles = counts.cars + counts.trucks + counts.buses + counts.trams;
         if vehicles > listed {
             lines.push(format!("Listing the first {listed} of {vehicles} vehicles"));
         }
@@ -861,6 +881,7 @@ pub(crate) struct RoadDetails {
     pub(crate) driving: u32,
     biking: u32,
     rail: u32,
+    tram: u32,
     walking: u32,
     limit: f32,
 }
@@ -870,6 +891,7 @@ impl RoadDetails {
         let mut driving = 0;
         let mut biking = 0;
         let mut rail = 0;
+        let mut tram = 0;
         let mut walking = 0;
         let mut driving_limit: f32 = 0.0;
         let mut other_limit: f32 = 0.0;
@@ -889,16 +911,29 @@ impl RoadDetails {
                     other_limit = other_limit.max(limit);
                 }
                 LaneKind::Walking => walking += 1,
+                LaneKind::Tram => {
+                    tram += 1;
+                    other_limit = other_limit.max(limit);
+                }
                 LaneKind::Parking => {}
             }
         }
-        let kind = match (driving + biking > 0, rail > 0, road_is_elevated(road)) {
-            (true, _, false) => "Street",
-            (true, _, true) => "Road bridge",
-            (false, true, false) => "Railway",
-            (false, true, true) => "Rail bridge",
-            (false, false, false) => "Footpath",
-            (false, false, true) => "Footbridge",
+        let kind = match (
+            driving + biking > 0,
+            rail > 0,
+            tram > 0,
+            road_is_elevated(road),
+        ) {
+            (true, _, true, false) => "Street-running tram track",
+            (true, _, true, true) => "Road bridge with tram tracks",
+            (false, _, true, false) => "Dedicated tram track",
+            (false, _, true, true) => "Tram bridge",
+            (true, _, false, false) => "Street",
+            (true, _, false, true) => "Road bridge",
+            (false, true, false, false) => "Railway",
+            (false, true, false, true) => "Rail bridge",
+            (false, false, false, false) => "Footpath",
+            (false, false, false, true) => "Footbridge",
         };
         let limit = if driving > 0 {
             driving_limit
@@ -910,6 +945,7 @@ impl RoadDetails {
             driving,
             biking,
             rail,
+            tram,
             walking,
             limit,
         }
@@ -920,6 +956,7 @@ impl RoadDetails {
             (self.driving, "traffic"),
             (self.biking, "biking"),
             (self.rail, "rail"),
+            (self.tram, "tram"),
             (self.walking, "walking"),
         ]
         .into_iter()
@@ -1006,6 +1043,62 @@ fn interval_minutes(interval: ObservedInterval) -> u64 {
 
 fn window_ready(interval: ObservedInterval) -> bool {
     interval_minutes(interval) >= COMPLETED_MINUTES && interval.resolution == Resolution::Numeric
+}
+
+/// INT-B: kept from tram-tre for reference; the p12 info-view architecture renders
+/// cargo through manifest_lines instead, so this has no call site on this branch.
+#[allow(dead_code)]
+fn truck_cargo(map: &Map, users: &RoadUsers, track_road: bool) {
+    if users.cargo.is_empty() {
+        return;
+    }
+    mincolumn(4.0, || {
+        textc(on_primary_container(), "Truck cargo");
+        for (index, row) in users.cargo.iter().enumerate() {
+            let destination =
+                row.destination
+                    .and_then(|id| map.get(id))
+                    .map(|building| match building.kind {
+                        BuildingKind::GoodsCompany(id) => id.prototype().label.as_str(),
+                        BuildingKind::RailFreightStation(id) => id.prototype().label.as_str(),
+                        BuildingKind::House => "House",
+                        BuildingKind::TrainStation => "Train station",
+                        BuildingKind::ExternalTrading => "External trading",
+                        BuildingKind::SiteRemnant => "Closed site",
+                        BuildingKind::ParkingGarage(kind) => kind.label(),
+                        BuildingKind::ParkingLot { .. } => "Surface parking lot",
+                    });
+            let truck = if track_road {
+                format!("Truck {}", index + 1)
+            } else {
+                format!("Truck {:?}", row.truck.data())
+            };
+            match &row.cargo {
+                TruckCargo::Manifest(items) => {
+                    textc(on_secondary_container(), truck);
+                    for item in items {
+                        let name =
+                            try_prototype(item.item).map_or("Unknown item", |item| &item.label);
+                        let destination = destination.unwrap_or("destination unknown");
+                        textc(
+                            on_secondary_container(),
+                            format!("{name} × {} to {destination}", item.units),
+                        );
+                    }
+                }
+                TruckCargo::EmptyReturn => {
+                    textc(on_secondary_container(), format!("{truck} · Empty return"))
+                }
+                TruckCargo::Unknown => {
+                    let text = destination.map_or_else(
+                        || format!("{truck} · Cargo unknown"),
+                        |destination| format!("{truck} · Cargo unknown · To {destination}"),
+                    );
+                    textc(on_secondary_container(), text);
+                }
+            }
+        }
+    });
 }
 
 #[cfg(test)]

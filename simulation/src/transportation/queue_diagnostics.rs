@@ -71,6 +71,7 @@ pub enum QueueHoldReason {
     InvalidTraversal,
     NoRoute,
     Unknown,
+    Grant,
 }
 
 impl QueueHoldReason {
@@ -755,7 +756,7 @@ fn read_chain(
         });
         match (reason, blocker) {
             (
-                QueueHoldReason::Signal | QueueHoldReason::StopDwell | QueueHoldReason::BusDwell,
+                QueueHoldReason::Signal | QueueHoldReason::StopDwell | QueueHoldReason::BusDwell | QueueHoldReason::Grant,
                 _,
             ) => {
                 result.chain_end = BlockerChainEnd::LawfulWait;

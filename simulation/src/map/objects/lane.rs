@@ -17,9 +17,11 @@ pub enum LaneKind {
     Parking,
     Walking,
     Rail,
+    Tram,
 }
 
 impl LaneKind {
+    // TRAM-AUDIT: keep reserved tracks out of ordinary road turns and motor access.
     #[inline]
     pub fn vehicles(self) -> bool {
         matches!(self, LaneKind::Driving | LaneKind::Biking | LaneKind::Bus)
@@ -27,20 +29,31 @@ impl LaneKind {
 
     #[inline]
     pub fn needs_light(self) -> bool {
-        matches!(self, LaneKind::Driving | LaneKind::Biking | LaneKind::Bus)
+        matches!(self, LaneKind::Driving | LaneKind::Biking | LaneKind::Bus | LaneKind::Tram)
     }
 
     #[inline]
     pub fn needs_arrows(self) -> bool {
         matches!(
             self,
-            LaneKind::Driving | LaneKind::Biking | LaneKind::Bus | LaneKind::Rail
+            LaneKind::Driving | LaneKind::Biking | LaneKind::Bus | LaneKind::Rail | LaneKind::Tram
         )
     }
 
+    // TRAM-AUDIT: use is_track only at shared rail and tram exclusion sites.
     #[inline]
     pub fn is_rail(self) -> bool {
         matches!(self, LaneKind::Rail)
+    }
+
+    #[inline]
+    pub fn is_tram(self) -> bool {
+        matches!(self, Self::Tram)
+    }
+
+    #[inline]
+    pub fn is_track(self) -> bool {
+        matches!(self, Self::Rail | Self::Tram)
     }
 
     #[inline]
@@ -50,6 +63,7 @@ impl LaneKind {
             LaneKind::Parking => 2.5,
             LaneKind::Walking => 3.0,
             LaneKind::Rail => 5.3,
+            LaneKind::Tram => 3.6,
         }
     }
 }
@@ -125,7 +139,20 @@ impl SmallRoadPreset {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TramOptionError {
+    UnpairedTracks,
+    MissingSidewalk,
+    Parking,
+    Rail,
+    UnsupportedLayout,
+}
+
 impl LanePattern {
+    pub fn has_tram(&self) -> bool {
+        self.lanes().any(|(kind, _, _)| kind.is_tram())
+    }
+
     pub(in crate::map) fn has_local_one_way_layout(&self) -> bool {
         let is_driving_side = |side: &[(LaneKind, f32)]| {
             matches!(
@@ -172,6 +199,12 @@ impl LanePattern {
     /// speeds and the speeds of curb lanes that stay are kept. `None` for a rail pattern, or
     /// where parking is asked for beside a side without a driving lane.
     pub fn with_curbs(&self, parking: RoadSides, sidewalks: RoadSides) -> Option<LanePattern> {
+        if self.has_tram() {
+            return (parking == RoadSides::None
+                && sidewalks == RoadSides::Both
+                && crate::map::validate_tram_options(self).is_ok())
+            .then(|| self.clone());
+        }
         if self.lanes().any(|(kind, _, _)| kind.is_rail()) {
             return None;
         }
@@ -228,6 +261,9 @@ impl LanePattern {
 
     /// Whether curb parking may go on `sides`: only beside a side that has a driving lane.
     pub fn allows_curb_parking(&self, sides: RoadSides) -> bool {
+        if self.has_tram() {
+            return sides == RoadSides::None;
+        }
         let driving = |side: &[(LaneKind, f32)]| side.iter().any(|&(kind, _)| kind == LaneKind::Driving);
         (!sides.left() || driving(&self.lanes_backward))
             && (!sides.right() || driving(&self.lanes_forward))
@@ -315,6 +351,22 @@ impl Default for LanePatternBuilder {
 }
 
 impl LanePatternBuilder {
+    /// A pair of reserved curb tracks and sidewalks with zero to two driving lanes on each side.
+    pub fn tram(driving_lanes_per_side: u8) -> Result<LanePattern, TramOptionError> {
+        if driving_lanes_per_side > 2 {
+            return Err(TramOptionError::UnsupportedLayout);
+        }
+        let mut side = vec![(LaneKind::Driving, Self::new().speed_limit); usize::from(driving_lanes_per_side)];
+        side.extend([(LaneKind::Tram, Self::new().speed_limit), (LaneKind::Walking, 1.4)]);
+        let pattern = LanePattern {
+            lanes_forward: side.clone(),
+            lanes_backward: side,
+            local_one_way: false,
+        };
+        crate::map::validate_tram_options(&pattern)?;
+        Ok(pattern)
+    }
+
     pub const fn new() -> Self {
         LanePatternBuilder {
             n_lanes: 1,
@@ -553,3 +605,16 @@ impl Lane {
 }
 
 debug_inspect_impl!(LaneID);
+
+#[cfg(test)]
+#[test]
+fn p8_tram_map_curb_options_lock_tracks_and_sidewalks() {
+    let pattern = LanePatternBuilder::tram(1).unwrap();
+    assert!(!pattern.allows_curb_parking(RoadSides::Both));
+    assert!(pattern.with_curbs(RoadSides::Both, RoadSides::Both).is_none());
+    assert!(pattern.with_curbs(RoadSides::None, RoadSides::Right).is_none());
+    assert_eq!(
+        pattern.with_curbs(RoadSides::None, RoadSides::Both),
+        Some(pattern)
+    );
+}

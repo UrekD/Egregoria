@@ -15,12 +15,13 @@ pub enum RoadUserKind {
     Truck,
     Bus,
     Pedestrian,
+    Tram,
 }
 
 #[derive(Clone)]
 struct TickEntries {
     tick: u64,
-    counts: [u32; 4],
+    counts: [u32; 5],
 }
 
 /// Counts changes of road on reaching a travel lane, including departures
@@ -81,7 +82,8 @@ impl RoadThroughput {
                 index,
                 TickEntries {
                     tick,
-                    counts: [0; 4],
+                    // INT-B: RoadUserKind gained Tram; the bucket must hold all five counts.
+                    counts: [0; 5],
                 },
             );
         }
@@ -96,9 +98,27 @@ impl RoadThroughput {
         }
     }
 
-    /// Entries in the last ten game minutes, in car, truck, bus and pedestrian order.
+    /// Entries in the last ten game minutes, in car, truck, bus/tram and pedestrian order.
     pub fn recent(&self, road: RoadID, now: u64) -> [u32; 4] {
-        let mut totals = [0u32; 4];
+        let [cars, trucks, buses, pedestrians, trams] = self.recent_by_kind(road, now);
+        [cars, trucks, buses.saturating_add(trams), pedestrians]
+    }
+
+    /// Entries in the last ten game minutes for one road user category.
+    pub fn recent_count(&self, road: RoadID, kind: RoadUserKind, now: u64) -> u32 {
+        let window = window_start(now)..=now;
+        self.entries
+            .get(&road)
+            .into_iter()
+            .flatten()
+            .filter(|entry| window.contains(&entry.tick))
+            .fold(0u32, |total, entry| {
+                total.saturating_add(entry.counts[kind as usize])
+            })
+    }
+
+    fn recent_by_kind(&self, road: RoadID, now: u64) -> [u32; 5] {
+        let mut totals = [0u32; 5];
         if let Some(entries) = self.entries.get(&road) {
             let start = entries.partition_point(|entry| entry.tick < window_start(now));
             let end = entries.partition_point(|entry| entry.tick <= now);
@@ -266,6 +286,21 @@ mod tests {
             history.entries.values().map(VecDeque::len).sum::<usize>(),
             roads.len() * ROAD_HISTORY_TICKS as usize
         );
+    }
+
+    #[test]
+    fn p8_tram_spine_public_throughput_counts_buses_and_trams_together() {
+        let ctx = TestCtx::new();
+        let map = ctx.g.map();
+        let road = RoadID::default();
+        let mut through = RoadThroughput::default();
+        through.begin_tick(&map, 1);
+        for kind in [RoadUserKind::Car, RoadUserKind::Bus, RoadUserKind::Tram, RoadUserKind::Pedestrian] {
+            through.record_entry(road, kind, 1);
+        }
+        assert_eq!(through.current_window(road), ([1, 0, 2, 1], 1));
+        assert_eq!(through.recent_count(road, RoadUserKind::Bus, 1), 1);
+        assert_eq!(through.recent_count(road, RoadUserKind::Tram, 1), 1);
     }
 
     #[test]

@@ -35,6 +35,21 @@ pub enum PathKind {
     Pedestrian,
     Vehicle,
     Rail,
+    Tram,
+}
+
+/// Route selection for a road-going vehicle.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PathMode {
+    Vehicle,
+    Tram,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum TramRouteError {
+    EndpointNotTram,
+    NoRoute,
+    Budget,
 }
 
 impl Pathfinder for PathKind {
@@ -49,6 +64,7 @@ impl Pathfinder for PathKind {
             PathKind::Pedestrian => PedestrianPath.path(map, tick, start, end),
             PathKind::Vehicle => CarPath.path(map, tick, start, end),
             PathKind::Rail => RailPath.path(map, tick, start, end),
+            PathKind::Tram => TramPath.path(map, tick, start, end),
         }
     }
 
@@ -57,6 +73,7 @@ impl Pathfinder for PathKind {
             PathKind::Pedestrian => PedestrianPath.nearest_lane(map, pos),
             PathKind::Vehicle => CarPath.nearest_lane(map, pos),
             PathKind::Rail => RailPath.nearest_lane(map, pos),
+            PathKind::Tram => TramPath.nearest_lane(map, pos),
         }
     }
 
@@ -65,6 +82,7 @@ impl Pathfinder for PathKind {
             PathKind::Pedestrian => PedestrianPath.local_route(map, lane, start, end),
             PathKind::Vehicle => CarPath.local_route(map, lane, start, end),
             PathKind::Rail => RailPath.local_route(map, lane, start, end),
+            PathKind::Tram => TramPath.local_route(map, lane, start, end),
         }
     }
 
@@ -73,6 +91,7 @@ impl Pathfinder for PathKind {
             PathKind::Pedestrian => PedestrianPath.authorized_lane(kind),
             PathKind::Vehicle => CarPath.authorized_lane(kind),
             PathKind::Rail => RailPath.authorized_lane(kind),
+            PathKind::Tram => kind.is_tram(),
         }
     }
 }
@@ -548,8 +567,66 @@ impl Pathfinder for RailPath {
     }
 }
 
+struct TramPath;
+
+pub fn tram_path(
+    map: &Map,
+    start: Traversable,
+    end: LaneID,
+    budget: &mut usize,
+) -> Result<Vec<Traversable>, TramRouteError> {
+    tram_path_with_graph(map, start, end, budget, &mut None)
+}
+
+pub(crate) fn tram_path_with_graph<'a>(
+    map: &'a Map,
+    start: Traversable,
+    end: LaneID,
+    budget: &mut usize,
+    graph: &mut Option<&'a super::tram_routes::TramRoutes>,
+) -> Result<Vec<Traversable>, TramRouteError> {
+    let source = start.destination_lane();
+    if ![source, end].into_iter().all(|id| map.get(id).is_some_and(|lane| lane.kind.is_tram())) {
+        return Err(TramRouteError::EndpointNotTram);
+    }
+    if start.dir != TraverseDirection::Forward
+        || matches!(start.kind, TraverseKind::Turn(id)
+            if !map.get(id.parent).and_then(|joint| joint.find_turn(id))
+                .is_some_and(|turn| turn.kind == crate::map::TurnKind::Tram))
+    {
+        return Err(TramRouteError::NoRoute);
+    }
+    let graph = match *graph {
+        Some(graph) => graph,
+        None => *graph.insert(map.tram_routes_for_work(budget)?),
+    };
+    let path = graph.path(map, source, end, budget)?;
+    build_driving_traversals(map, start, path.into_iter()).ok_or(TramRouteError::NoRoute)
+}
+
+impl Pathfinder for TramPath {
+    fn path(&self, map: &Map, _: Tick, start: Traversable, end: LaneID) -> Option<Vec<Traversable>> {
+        let mut work = super::MAX_WATER_BATCH_WORK;
+        tram_path(map, start, end, &mut work).ok()
+    }
+
+    fn nearest_lane(&self, map: &Map, pos: Vec3) -> Option<LaneID> {
+        map.nearest_lane(pos, LaneKind::Tram, None)
+    }
+
+    fn local_route(&self, map: &Map, lane: LaneID, start: Vec3, end: Vec3) -> Option<PolyLine3> {
+        map.get(lane).filter(|lane| lane.kind.is_tram())?;
+        CarPath.local_route(map, lane, start, end)
+    }
+
+    fn authorized_lane(&self, kind: LaneKind) -> bool {
+        kind.is_tram()
+    }
+}
+
 struct CarPath;
 
+// TRAM-AUDIT: tram routing and edit proofs need their own kind-filtered successors.
 pub(super) fn lane_turn_successors(map: &Map, lane: LaneID) -> impl Iterator<Item = LaneID> + '_ {
     map.lanes
         .get(lane)
@@ -1190,6 +1267,7 @@ impl Pathfinder for CarPath {
     }
 
     fn authorized_lane(&self, kind: LaneKind) -> bool {
+        // TRAM-AUDIT: ordinary car routes exclude reserved tram tracks.
         matches!(kind, LaneKind::Driving | LaneKind::Bus)
     }
 }

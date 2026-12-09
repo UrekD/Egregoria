@@ -1,11 +1,15 @@
 use common::FastMap;
-use engine::{FrameContext, GfxContext, InstancedMeshBuilder, LodSelect, SpriteBatchBuilder};
-use geom::{InfiniteFrustrum, Intersect3, LinearColor, Transform, Vec3, AABB3, V3};
+use engine::meshload::load_scaled_mesh;
+use engine::{
+    FrameContext, GfxContext, InstancedMeshBuilder, LodSelect, MeshBuilder, MeshVertex,
+    SpriteBatchBuilder,
+};
+use geom::{vec3, InfiniteFrustrum, Intersect3, LinearColor, Transform, Vec3, AABB3, V3};
 use prototypes::{RenderAsset, RollingStockID, RollingStockPrototype};
 use std::time::Instant;
 
 use super::vehicle_mesh::{load_vehicle_mesh, vehicle_model};
-use super::world_snapshot::{ActorKind, ActorSample, SelectionView, WorldView};
+use super::world_snapshot::{ActorId, ActorKind, ActorSample, SelectionView, WorldView};
 use crate::gui::selectable::{DisplayedActors, DisplayedVehicle};
 
 /// Vehicles farther than this from the camera draw their second LOD, in meters.
@@ -48,6 +52,7 @@ pub struct InstancedRender {
     pub trucks: InstancedMeshBuilder<true>,
     pub buses: InstancedMeshBuilder<true>,
     pub fire_trucks: InstancedMeshBuilder<true>,
+    trams: MeshBuilder<true>,
     pub pedestrians: InstancedMeshBuilder<true>,
 }
 
@@ -99,6 +104,7 @@ impl InstancedRender {
             trucks,
             buses,
             fire_trucks,
+            trams: MeshBuilder::new(gfx.tess_material),
             pedestrians: InstancedMeshBuilder::new_ref(
                 &gfx.mesh("pedestrian.glb".as_ref()).unwrap(),
             ),
@@ -118,6 +124,7 @@ impl InstancedRender {
         self.trucks.instances.clear();
         self.buses.instances.clear();
         self.fire_trucks.instances.clear();
+        self.trams.clear();
         self.pedestrians.instances.clear();
         self.rolling_stock
             .values_mut()
@@ -163,6 +170,27 @@ impl InstancedRender {
                 ActorKind::Truck => &mut self.trucks,
                 ActorKind::Bus => &mut self.buses,
                 ActorKind::FireTruck => &mut self.fire_trucks,
+                // INT-B (tram-tre): trams draw as collision-section meshes, not instances.
+                ActorKind::TramSection { length } => {
+                    let ActorId::TramSection(_, section) = actor.id else {
+                        unreachable!()
+                    };
+                    let transform = Transform::new_dir(actor.pose.pos, actor.pose.dir);
+                    draw_tram_section(
+                        &mut self.trams,
+                        transform,
+                        length,
+                        section,
+                        actor.pose.tint,
+                    );
+                    displayed.push(DisplayedVehicle {
+                        part: actor.id.entity(),
+                        entity: actor.entity(),
+                        kind: actor.kind,
+                        transform,
+                    });
+                    continue;
+                }
                 ActorKind::Pedestrian => &mut self.pedestrians,
                 ActorKind::RollingStock(id) => {
                     let Some(builder) = self.rolling_stock.get_mut(&id) else {
@@ -209,6 +237,9 @@ impl InstancedRender {
         if let Some(x) = self.fire_trucks.build(fctx.gfx) {
             fctx.objs.push(Box::new(x));
         }
+        if let Some(x) = self.trams.build(fctx.gfx) {
+            fctx.objs.push(Box::new(x));
+        }
         if let Some(x) = self.pedestrians.build(fctx.gfx) {
             fctx.objs.push(Box::new(x));
         }
@@ -219,6 +250,123 @@ impl InstancedRender {
             }
         });
     }
+}
+
+fn draw_tram_section(
+    mesh: &mut MeshBuilder<true>,
+    pose: Transform,
+    length: f32,
+    section: u8,
+    tint: LinearColor,
+) {
+    let half = length * 0.5;
+    let left = -pose.dir.perp_up();
+    let world = |p: Vec3| pose.pos + p.x * pose.dir + p.y * left + p.z * Vec3::Z;
+    let shell = LinearColor::new(0.78, 0.84, 0.81, 1.0);
+    let windows = LinearColor::new(0.035, 0.10, 0.15, 1.0);
+    let bellows = LinearColor::new(0.10, 0.13, 0.15, 1.0);
+    mesh.extend_with(None, |vertices, index| {
+        let offset = vertices.len() as u32;
+        let mut cuboid = |lo: Vec3, hi: Vec3, color: LinearColor| {
+            for (normal, face) in [
+                (
+                    Vec3::Z,
+                    [
+                        vec3(lo.x, lo.y, hi.z),
+                        vec3(hi.x, lo.y, hi.z),
+                        hi,
+                        vec3(lo.x, hi.y, hi.z),
+                    ],
+                ),
+                (
+                    pose.dir,
+                    [
+                        vec3(hi.x, lo.y, lo.z),
+                        vec3(hi.x, hi.y, lo.z),
+                        hi,
+                        vec3(hi.x, lo.y, hi.z),
+                    ],
+                ),
+                (
+                    -pose.dir,
+                    [
+                        vec3(lo.x, hi.y, lo.z),
+                        lo,
+                        vec3(lo.x, lo.y, hi.z),
+                        vec3(lo.x, hi.y, hi.z),
+                    ],
+                ),
+                (
+                    left,
+                    [
+                        vec3(hi.x, hi.y, lo.z),
+                        vec3(lo.x, hi.y, lo.z),
+                        vec3(lo.x, hi.y, hi.z),
+                        hi,
+                    ],
+                ),
+                (
+                    -left,
+                    [
+                        lo,
+                        vec3(hi.x, lo.y, lo.z),
+                        vec3(hi.x, lo.y, hi.z),
+                        vec3(lo.x, lo.y, hi.z),
+                    ],
+                ),
+            ] {
+                let base = vertices.len() as u32 - offset;
+                vertices.extend(face.map(|p| MeshVertex {
+                    position: world(p).into(),
+                    normal,
+                    color: color.into(),
+                    ..Default::default()
+                }));
+                for i in [0, 1, 2, 0, 2, 3] {
+                    index(base + i);
+                }
+            }
+        };
+        let back = -half + if section != 0 { 0.23 } else { 0.0 };
+        let front = half - if section != 2 { 0.23 } else { 0.0 };
+        cuboid(vec3(back, -1.5, 0.48), vec3(front, 1.5, 3.45), shell);
+        cuboid(vec3(-half, -1.13, 0.20), vec3(half, 1.13, 3.15), bellows);
+        cuboid(
+            vec3(back - 0.006, -1.505, 0.62),
+            vec3(front + 0.006, 1.505, 1.18),
+            tint,
+        );
+        for i in 0..4 {
+            let spacing = (front - back) / 4.0;
+            let start = back + spacing * i as f32 + 0.18;
+            let end = start + spacing - 0.36;
+            if end > start {
+                cuboid(vec3(start, -1.51, 1.55), vec3(end, 1.51, 2.85), windows);
+            }
+        }
+        if section == 1 {
+            cuboid(vec3(-0.66, -0.65, 3.45), vec3(0.66, 0.65, 3.65), bellows);
+        } else {
+            let end = if section == 0 { back } else { front };
+            cuboid(
+                vec3(end - 0.01, -1.17, 1.62),
+                vec3(end + 0.01, 1.17, 2.88),
+                windows,
+            );
+            let lights = if section == 0 {
+                LinearColor::RED
+            } else {
+                LinearColor::WHITE
+            };
+            for y in [-0.95, 0.95] {
+                cuboid(
+                    vec3(end - 0.02, y - 0.16, 0.94),
+                    vec3(end + 0.02, y + 0.16, 1.16),
+                    lights,
+                );
+            }
+        }
+    });
 }
 
 #[cfg(test)]

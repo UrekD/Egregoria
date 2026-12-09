@@ -85,6 +85,9 @@ pub mod terrain;
 mod traffic_control;
 mod traversable;
 mod turn_policy;
+pub(crate) mod tram_routes;
+pub use tram_routes::{TramPreviewGraph, TramPreviewSearch};
+
 mod water;
 mod water_serde;
 pub mod zonegrid;
@@ -1130,6 +1133,10 @@ mod pathpark {
     }
 
     impl PreparedWalkingPath {
+        pub(crate) fn tram_effects(&self) -> &super::TramEditEffects {
+            &self.legs[0].topology.tram_effects
+        }
+
         pub(crate) fn affected_projects(&self) -> impl Iterator<Item = ProjectKind> + '_ {
             self.legs
                 .iter()

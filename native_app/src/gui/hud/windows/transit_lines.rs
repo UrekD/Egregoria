@@ -10,7 +10,7 @@ use prototypes::Money;
 use simulation::economy::TransitStats;
 use simulation::map_dynamic::transit::{
     bus_line_statuses, simulation_elapsed_ticks, BusLineStatus, JourneyStats, LineJourneyStats,
-    PassengerRailLine, RailSchedule, RailTransit,
+    LineMode, PassengerRailLine, RailSchedule, RailTransit, ServiceMode, TramTransit,
 };
 use simulation::map_dynamic::{LineID, Transit, TransitLine};
 use simulation::world_command::WorldCommand;
@@ -46,6 +46,7 @@ pub(crate) struct PanelState {
     lines: Vec<LineDetails>,
     commands: Vec<WorldCommand>,
     edit: Option<LineID>,
+    fleet_edit: FleetEdit,
     /// Trips waiting for a passenger route search, and how long the oldest has.
     waiting: (usize, u64),
     /// Content size the player chose; kept while the app runs.
@@ -99,11 +100,50 @@ impl Default for PanelState {
             lines: Vec::new(),
             commands: Vec::new(),
             edit: None,
+            fleet_edit: FleetEdit::default(),
             waiting: (0, 0),
             size: DEFAULT_SIZE,
             resize_from: None,
             viewport: Rc::new(Cell::new(Vec2::ZERO)),
         }
+    }
+}
+
+#[derive(Default)]
+struct FleetEdit(Option<(LineID, u8)>);
+
+impl FleetEdit {
+    fn target(&self, line: LineID, current: u8) -> u8 {
+        self.0
+            .filter(|(id, _)| *id == line)
+            .map_or(current, |(_, target)| target)
+    }
+
+    fn update(
+        &mut self,
+        line: LineID,
+        current: u8,
+        value: Option<u8>,
+        pointer: &engine::PointerFrame,
+    ) -> Option<WorldCommand> {
+        use engine::MouseButton::Left;
+        if pointer.interrupted {
+            self.0 = None;
+            return None;
+        }
+        if pointer.held_buttons.contains(&Left) {
+            if let Some(target) = value {
+                self.0 = Some((line, target));
+            }
+            return None;
+        }
+        let (id, target) = self.0?;
+        if id != line {
+            return None;
+        }
+        self.0 = None;
+        (pointer.released_buttons.contains(&Left) && target != current)
+            .then_some(WorldCommand::TransitSetVehicles { line, n: target })
     }
 }
 
@@ -131,6 +171,8 @@ impl RailSummary {
 
 struct LineDetails {
     line: TransitLine,
+    mode: LineMode,
+    tram_capacity: u64,
     bus_status: Option<BusLineStatus>,
     running: usize,
     boardings: u64,
@@ -163,6 +205,8 @@ impl super::GUIWindows {
             let stats = sim.read::<TransitStats>();
             let journeys = sim.read::<JourneyStats>();
             let rail = sim.read::<RailTransit>();
+            let tram = sim.read::<TramTransit>();
+            let tram_capacity = sim.population_scale().persons(usize::from(ServiceMode::Tram.spec().capacity));
             state.waiting = journeys.pending_metrics(simulation_elapsed_ticks(sim));
             let mut running = BTreeMap::<_, usize>::new();
             let mut rail_loads = BTreeMap::<_, (usize, usize)>::new();
@@ -182,10 +226,12 @@ impl super::GUIWindows {
                     *running.entry(run.line).or_default() += 1;
                 }
             }
-            state
-                .lines
-                .extend(transit.lines.values().map(|line| LineDetails {
+            state.lines.extend(transit.lines.values().map(|line| {
+                let mode = transit.line_mode(&tram, &rail, line.id);
+                LineDetails {
                     line: line.clone(),
+                    mode,
+                    tram_capacity,
                     bus_status: bus_statuses.get(&line.id).copied(),
                     running: running.get(&line.id).copied().unwrap_or_default(),
                     boardings: stats.boardings.get(&line.id).copied().unwrap_or_default(),
@@ -193,7 +239,8 @@ impl super::GUIWindows {
                     rail: rail.lines.get(&line.id).map(RailSummary::of),
                     rail_aboard: rail_loads.get(&line.id).map_or(0, |load| load.0),
                     rail_full: rail_loads.get(&line.id).map_or(0, |load| load.1),
-                }));
+                }
+            }));
         }
         edit
     }
@@ -207,6 +254,7 @@ pub(super) fn transit_lines(uiworld: &UiWorld, opened: &mut bool) {
         lines,
         commands,
         edit,
+        fleet_edit,
         waiting,
         size,
         resize_from,
@@ -214,6 +262,15 @@ pub(super) fn transit_lines(uiworld: &UiWorld, opened: &mut bool) {
     } = &mut *state;
     let mut start_edit = false;
     let can_author = uiworld.can_author();
+    if !*opened
+        || !can_author
+        || fleet_edit
+            .0
+            .is_some_and(|(id, _)| !lines.iter().any(|details| details.line.id == id))
+    {
+        fleet_edit.0 = None;
+    }
+    let pointer = engine::pointer_frame();
     Window {
         title: "Transit lines".into(),
         pad: Pad::all(14.0),
@@ -248,7 +305,7 @@ pub(super) fn transit_lines(uiworld: &UiWorld, opened: &mut bool) {
                             if index != 0 {
                                 divider(outline().with_alpha(0.4), 2.0, 1.0);
                             }
-                            if render_line(details, commands, can_author) {
+                            if render_line(details, commands, fleet_edit, &pointer, can_author) {
                                 *edit = Some(details.line.id);
                                 start_edit = true;
                             }
@@ -285,7 +342,12 @@ pub(super) fn transit_lines(uiworld: &UiWorld, opened: &mut bool) {
     }
 }
 
+#[cfg(test)]
 fn bus_status_text(status: Option<BusLineStatus>, suspended: bool) -> Option<String> {
+    road_status_text(status, suspended, "buses")
+}
+
+fn road_status_text(status: Option<BusLineStatus>, suspended: bool, fleet: &str) -> Option<String> {
     Some(match status {
         Some(BusLineStatus::Delayed) => "Delayed".into(),
         // Only a countdown that is still running is shown in minutes.
@@ -298,7 +360,7 @@ fn bus_status_text(status: Option<BusLineStatus>, suspended: bool) -> Option<Str
         Some(BusLineStatus::Suspended {
             retry_in_ticks: Some(_),
         }) => "Suspended — retrying soon".into(),
-        Some(BusLineStatus::WaitingForBuses) => "Suspended — waiting for buses to clear".into(),
+        Some(BusLineStatus::WaitingForBuses) => format!("Suspended — waiting for {fleet} to clear"),
         Some(BusLineStatus::TestingRoute) => "Suspended — testing route".into(),
         Some(BusLineStatus::Suspended {
             retry_in_ticks: None,
@@ -308,25 +370,31 @@ fn bus_status_text(status: Option<BusLineStatus>, suspended: bool) -> Option<Str
     })
 }
 
-fn render_line(details: &LineDetails, commands: &mut Vec<WorldCommand>, can_author: bool) -> bool {
+fn render_line(
+    details: &LineDetails,
+    commands: &mut Vec<WorldCommand>,
+    fleet_edit: &mut FleetEdit,
+    pointer: &engine::PointerFrame,
+    can_author: bool,
+) -> bool {
     let line = &details.line;
     let color = on_secondary_container();
+    let (kind, fleet) = match details.mode {
+        LineMode::Bus => ("Bus", "buses"),
+        LineMode::Tram => ("Tram", "trams"),
+        LineMode::Rail => ("Rail", "trains"),
+    };
     minrow(8.0, || {
         let [r, g, b, a] = <[f32; 4]>::from(geom::LinearColor::from(line.color));
         colored_box_container(Color::from_linear(Vec4::new(r, g, b, a)), || {
             fixed_spacer((13.0, 13.0));
         });
-        let kind = if details.rail.is_some() {
-            "Rail"
-        } else {
-            "Bus"
-        };
         titlec(
             color,
             format!("{kind} line {}", line.id.data().as_ffi() as u32),
         );
     });
-    if let Some(status) = bus_status_text(details.bus_status, line.suspended) {
+    if let Some(status) = road_status_text(details.bus_status, line.suspended, fleet) {
         textc(error(), status);
     }
     textc(
@@ -394,7 +462,21 @@ fn render_line(details: &LineDetails, commands: &mut Vec<WorldCommand>, can_auth
             }
         }
     }
-    for row in line.stops.chunks(8) {
+    if details.mode == LineMode::Tram {
+        let spec = ServiceMode::Tram.spec();
+        textc(
+            color,
+            format!(
+                "Capacity {} per tram · {} purchase · {} upkeep/day",
+                details.tram_capacity, spec.purchase, spec.upkeep_per_day
+            ),
+        );
+    }
+    for row in line
+        .stops
+        .chunks(8)
+        .filter(|_| details.mode != LineMode::Tram)
+    {
         let stops = row
             .iter()
             .map(|stop| (stop.data().as_ffi() as u32).to_string())
@@ -405,19 +487,13 @@ fn render_line(details: &LineDetails, commands: &mut Vec<WorldCommand>, can_auth
 
     minrow(18.0, || {
         mincolumn(0.0, || {
-            let fleet = if details.rail.is_some() {
-                "trains"
-            } else {
-                "buses"
-            };
-            textc(color, format!("Target {fleet}  {}", line.target_vehicles));
-            let mut slider = Slider::new(f64::from(line.target_vehicles), 0.0, 10.0);
+            let target = fleet_edit.target(line.id, line.target_vehicles);
+            textc(color, format!("Target {fleet}  {target}"));
+            let mut slider = Slider::new(f64::from(target), 0.0, 10.0);
             slider.step = Some(1.0);
-            if let Some(value) = slider.show().value.filter(|_| can_author) {
-                commands.push(WorldCommand::TransitSetVehicles {
-                    line: line.id,
-                    n: value as u8,
-                });
+            let value = slider.show().value.map(|value| value as u8);
+            if can_author {
+                commands.extend(fleet_edit.update(line.id, line.target_vehicles, value, pointer));
             }
         });
         mincolumn(0.0, || {
@@ -456,6 +532,8 @@ impl PanelState {
     pub(crate) fn seed_edit(&mut self, line: &TransitLine) {
         self.lines.push(LineDetails {
             line: line.clone(),
+            mode: LineMode::Bus,
+            tram_capacity: 0,
             bus_status: None,
             running: 0,
             boardings: 0,
@@ -520,6 +598,8 @@ mod ux1516_tests {
                 color: Default::default(),
                 suspended: false,
             },
+            mode: LineMode::Bus,
+            tram_capacity: 0,
             bus_status: None,
             running: 0,
             boardings: 0,
@@ -728,4 +808,29 @@ mod ux1516_tests {
         let body = frame(&mut ui, &uiw, fitted(&uiw)).unwrap();
         assert_clear_of_hud(SMALL, body);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn tram_ui_fleet_slider_commits_only_the_released_target() {
+    use engine::MouseButton::Left;
+    let id = LineID::null();
+    let mut slider = FleetEdit::default();
+    let mut pointer = engine::PointerFrame::default();
+    pointer.held_buttons.insert(Left);
+    assert!(slider.update(id, 1, Some(9), &pointer).is_none());
+    assert_eq!(slider.target(id, 1), 9);
+    assert!(slider.update(id, 1, Some(1), &pointer).is_none());
+    pointer.held_buttons.clear();
+    pointer.released_buttons.insert(Left);
+    assert!(slider.update(id, 1, None, &pointer).is_none());
+    pointer.released_buttons.clear();
+    pointer.held_buttons.insert(Left);
+    assert!(slider.update(id, 1, Some(3), &pointer).is_none());
+    pointer.held_buttons.clear();
+    pointer.released_buttons.insert(Left);
+    assert!(
+        matches!(slider.update(id, 1, None, &pointer), Some(WorldCommand::TransitSetVehicles { line, n: 3 }) if line == id)
+    );
+    assert!(slider.update(id, 1, None, &pointer).is_none());
 }

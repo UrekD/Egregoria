@@ -41,6 +41,7 @@ mod roadtools2;
 mod population_scale;
 mod removed_props;
 mod test_iso;
+mod tram_a0;
 mod vehicles;
 mod zone2_lot_layout;
 mod zones2;

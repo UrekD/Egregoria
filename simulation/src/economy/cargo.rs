@@ -5230,6 +5230,13 @@ fn dispatch_station_trucks(
         if fleet.trip.is_some() || !matches!(vehicle.vehicle.state, VehicleState::ParkedAtDepot) {
             continue;
         }
+        if !crate::transportation::tram_grant::vehicle_placement_clear(
+            resources,
+            vehicle.trans,
+            VehicleKind::Truck,
+        ) {
+            continue;
+        }
         let runs = active.entry(fleet.station).or_default();
         if *runs >= usize::from(trace.terminal_policy(fleet.station).policy.max_truck_runs) {
             continue;

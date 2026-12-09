@@ -61,18 +61,23 @@ pub fn vehicle_hold_reason(
     let grid = sim.read::<TransportGrid>();
     let collider = vehicle.collider?.0;
     let (_, own_state) = grid.get(collider)?;
-    let neighbours = grid.query_around(vehicle.trans.pos.xy(), 12.0)
+    let neighbours = grid
+        .query_around(
+            vehicle.trans.pos.xy(),
+            grid.road_query_radius(0.0, own_state),
+        )
         .filter(|&(handle, _)| handle != collider)
-        .filter_map(|(handle, pos)| Some(((Some(handle), grid.get(handle)?.1), pos)));
+        .filter_map(|(handle, pos)| Some(((handle, grid.get(handle)?.1), pos)));
     let (distance, _, reason) = calc_front_dist(
         &vehicle.vehicle,
         map,
         &vehicle.trans,
         own_state,
+        grid.body(collider, own_state),
         &vehicle.it,
         RoundaboutArea::at(map, &vehicle.it, vehicle.trans.pos),
         neighbours,
-        |neighbour| neighbour,
+        |(handle, state)| (Some(handle), state, grid.body(handle, state)),
         0.8,
         &[],
     );
@@ -136,18 +141,19 @@ pub(crate) fn stopped_vehicle_blockers(sim: &crate::Simulation) -> BTreeMap<Vehi
         let area = RoundaboutArea::at(&map, &vehicle.it, vehicle.trans.pos);
         let stop_dist = state.speed.powi(2) / (2.0 * vehicle.vehicle.kind.deceleration());
         let neighbours = grid
-            .query_around(position, 12.0 + stop_dist)
+            .query_around(position, grid.road_query_radius(stop_dist, state))
             .filter(|&(handle, _)| handle != collider)
-            .map(|(handle, pos)| ((Some(handle), grid.get(handle).unwrap().1), pos));
+            .map(|(handle, pos)| ((handle, grid.get(handle).unwrap().1), pos));
         let (distance, _, reason) = calc_front_dist(
             &vehicle.vehicle,
             &map,
             &vehicle.trans,
             state,
+            grid.body(collider, state),
             &vehicle.it,
             area,
             neighbours,
-            |neighbour| neighbour,
+            |(handle, state)| (Some(handle), state, grid.body(handle, state)),
             (0.8 + stop_dist).min(STOPPED_BLOCK_DISTANCE),
             merge_limits.released(id),
         );
@@ -1014,6 +1020,8 @@ pub fn vehicle_decision_system(world: &mut World, resources: &mut Resources) {
     let time = &*resources.read::<GameTime>();
     let grid = &*resources.read::<TransportGrid>();
     let fleet = resources.read::<FireFleet>();
+    let tram = resources.read::<crate::map_dynamic::transit::TramTransit>();
+    let tram_sweeps = tram.grants.sweeps(map);
     let sweeps = fleet.has_sweeps();
     let timing = sweeps && resources.read::<FireWorkTiming>().enabled;
     let mut elapsed = Duration::ZERO;
@@ -1040,9 +1048,10 @@ pub fn vehicle_decision_system(world: &mut World, resources: &mut Resources) {
     world
         .vehicles
         .edit_vehicle_colliders(|id, it, trans, speed, vehicle, collider| {
-            if sweeps
+            if (sweeps || !tram_sweeps.is_empty())
                 && !parking_step_clear(
                     &fleet,
+                    &tram_sweeps,
                     map,
                     id,
                     trans,
@@ -1057,6 +1066,9 @@ pub fn vehicle_decision_system(world: &mut World, resources: &mut Resources) {
             let traversal = observing.then(|| it.get_travers().copied()).flatten();
             let area = roundabouts.at(it, trans.pos);
             let watched = observing && diagnostics.watches(traversal);
+            let tram_owns_approach = matches!(vehicle.kind, VehicleKind::Tram)
+                && super::tram_grant::approaching_turn(it)
+                    .is_some_and(|turn| tram.grants.admits_tram(Some(id), turn));
             let mut hold = if watched {
                 vehicle_decision_traced::<true>(
                     map,
@@ -1070,6 +1082,7 @@ pub fn vehicle_decision_system(world: &mut World, resources: &mut Resources) {
                     &collider,
                     area,
                     merge_limits.released(id),
+                    tram_owns_approach,
                 )
             } else {
                 vehicle_decision_traced::<false>(
@@ -1084,9 +1097,31 @@ pub fn vehicle_decision_system(world: &mut World, resources: &mut Resources) {
                     &collider,
                     area,
                     merge_limits.released(id),
+                    tram_owns_approach,
                 );
                 None
             };
+            // INT-B (tram-tre): grant speed caps and Grant holds. The callback has no
+            // VehicleEnt, so road_speed_cap takes the entity parts directly.
+            if !tram_sweeps.is_empty() || matches!(vehicle.kind, VehicleKind::Tram) {
+                let body = grid.body(collider.0, grid.get(collider.0).unwrap().1);
+                if let Some(cap) = super::tram_grant::road_speed_cap(
+                    map,
+                    &tram.grants,
+                    &tram_sweeps,
+                    id,
+                    vehicle.kind,
+                    it,
+                    trans,
+                    speed.0,
+                    body,
+                ) {
+                    if speed.0 > cap {
+                        speed.0 = cap;
+                        hold = Some(QueueHoldReason::Grant);
+                    }
+                }
+            }
             if let Some(reason) = apply_ring_caps(&merge_limits, id, area, vehicle, speed) {
                 hold = Some(reason);
             }
@@ -1101,6 +1136,9 @@ pub fn vehicle_decision_system(world: &mut World, resources: &mut Resources) {
 
 /// Pooled vehicle decisions. Traced (diagnostics) and fire-sweep passes stay
 /// serial: they write shared state from inside the per-vehicle callback.
+/// INT-B: active tram sweeps also force the serial pass — grant speed caps and
+/// Grant holds are not part of the pooled decision, and `tram_owns_approach`
+/// is false for every non-tram vehicle the pooled pass can see.
 pub(crate) fn vehicle_decision_kernel(
     world: &mut World,
     resources: &mut Resources,
@@ -1110,7 +1148,17 @@ pub(crate) fn vehicle_decision_kernel(
         vehicle_decision_system(world, resources);
         return KernelRun::serial(world.vehicles.active_len(VehicleWork::Collider));
     };
-    if resources.read::<FireFleet>().has_sweeps() || resources.read::<QueueDiagnostics>().observing()
+    let tram_sweeps_active = {
+        let map = resources.read::<Map>();
+        !resources
+            .read::<crate::map_dynamic::transit::TramTransit>()
+            .grants
+            .sweeps(&map)
+            .is_empty()
+    };
+    if resources.read::<FireFleet>().has_sweeps()
+        || resources.read::<QueueDiagnostics>().observing()
+        || tram_sweeps_active
     {
         vehicle_decision_system(world, resources);
         return KernelRun::serial(world.vehicles.active_len(VehicleWork::Collider));
@@ -1145,6 +1193,7 @@ pub(crate) fn vehicle_decision_kernel(
                 &collider,
                 area,
                 merge_limits.released(id),
+                false,
             );
             apply_ring_caps(&merge_limits, id, area, vehicle, speed);
         },
@@ -1175,6 +1224,7 @@ pub fn vehicle_decision(
         collider,
         area,
         &[],
+        false,
     );
 }
 
@@ -1190,6 +1240,7 @@ fn vehicle_decision_traced<const OBSERVE: bool>(
     collider: &Transporter,
     area: RoundaboutArea,
     released: &[GridHandle],
+    tram_owns_approach: bool,
 ) -> Option<QueueHoldReason> {
     let (_, own_state) = grid.get(collider.0).expect("Handle not in transport grid");
     let ((desired_speed, desired_dir), reason) = if matches!(
@@ -1205,14 +1256,23 @@ fn vehicle_decision_traced<const OBSERVE: bool>(
             time,
             trans,
             own_state,
+            grid.body(collider.0, own_state),
             it,
             area,
-            grid.query_around(trans.pos.xy(), 12.0 + danger_length),
+            grid.query_around(
+                trans.pos.xy(),
+                grid.road_query_radius(danger_length, own_state),
+            ),
             |handle| {
                 let state = grid.get(handle).expect("Handle not in transport grid").1;
-                ((OBSERVE || !released.is_empty()).then_some(handle), state)
+                (
+                    (OBSERVE || !released.is_empty()).then_some(handle),
+                    state,
+                    grid.body(handle, state),
+                )
             },
             released,
+            tram_owns_approach,
         )
     } else {
         ((0.0, Vec3::ZERO), None)
@@ -1236,6 +1296,8 @@ pub fn vehicle_state_update_system(world: &mut World, resources: &mut Resources)
     let buffer = &*resources.read::<ParCommandBuffer<VehicleEnt>>();
     let map = &*resources.read::<Map>();
     let fleet = resources.read::<FireFleet>();
+    let tram = resources.read::<crate::map_dynamic::transit::TramTransit>();
+    let tram_sweeps = tram.grants.sweeps(map);
     let sweeps = fleet.has_sweeps();
     let timing = sweeps && resources.read::<FireWorkTiming>().enabled;
     let mut elapsed = Duration::ZERO;
@@ -1291,10 +1353,11 @@ pub fn vehicle_state_update_system(world: &mut World, resources: &mut Resources)
             return;
         }
         let was_parking = matches!(v.vehicle.state, VehicleState::RoadToPark(..));
-        if sweeps
-            && was_parking
+        if was_parking
+            && (sweeps || !tram_sweeps.is_empty())
             && !parking_step_clear(
                 &fleet,
+                &tram_sweeps,
                 map,
                 ent,
                 &v.trans,
@@ -1332,6 +1395,7 @@ pub fn vehicle_state_update_system(world: &mut World, resources: &mut Resources)
 
 fn parking_step_clear(
     fleet: &FireFleet,
+    tram: &super::tram_grant::SweepIndex,
     map: &Map,
     id: VehicleID,
     trans: &Transform,
@@ -1349,11 +1413,14 @@ fn parking_step_clear(
     } else {
         spline.get(progress)
     };
-    let clear = fleet.sweep_allows(
+    let radius = vehicle.kind.width() * 0.5;
+    let clear = !tram.along(trans.pos, next, radius).any(|(owner, state, sweep)| {
+        *owner != id && sweep.blocks_step(*state, trans.pos, next, radius)
+    }) && fleet.sweep_allows(
         junction_admission::EntryOwner::Vehicle(id),
         trans.pos,
         next,
-        vehicle.kind.width() * 0.5,
+        radius,
     );
     if let Some((elapsed, start)) = elapsed.zip(start) {
         *elapsed += start.elapsed();
@@ -1471,11 +1538,13 @@ pub fn calc_decision<'a>(
         time,
         trans,
         self_obj,
+        super::footprint_on_route(map, it, trans.pos, self_obj, None),
         it,
         RoundaboutArea::at(map, it, trans.pos),
         neighs.map(|(pos, state)| (state, pos)),
-        |state| (None, state),
+        |state| (None, state, super::footprint(state)),
         &[],
+        false,
     )
     .0
 }
@@ -1487,11 +1556,13 @@ fn calc_decision_traced<'a, N>(
     time: &GameTime,
     trans: &Transform,
     self_obj: &TransportState,
+    own_body: super::Footprint,
     it: &Itinerary,
     area: RoundaboutArea,
     neighs: impl Iterator<Item = (N, Vec2)>,
-    resolve: impl FnMut(N) -> (Option<GridHandle>, &'a TransportState),
+    resolve: impl FnMut(N) -> (Option<GridHandle>, &'a TransportState, super::Footprint),
     released: &[GridHandle],
+    tram_owns_approach: bool,
 ) -> ((f32, Vec3), Option<QueueHoldReason>) {
     let default_return = ((0.0, trans.dir), Some(QueueHoldReason::Unknown));
     if vehicle.wait_time > 0.0 {
@@ -1512,7 +1583,9 @@ fn calc_decision_traced<'a, N>(
     let stop_dist = time_to_stop * speed * 0.5;
 
     let controlled = junction_admission::controls_road_decision(map, it, trans.pos);
-    if controlled && matches!(vehicle.state, VehicleState::Panicking(_)) {
+    if (controlled || matches!(vehicle.kind, VehicleKind::Tram))
+        && matches!(vehicle.state, VehicleState::Panicking(_))
+    {
         vehicle.state = VehicleState::Driving;
         vehicle.flag = 0;
     }
@@ -1528,6 +1601,7 @@ fn calc_decision_traced<'a, N>(
         map,
         trans,
         self_obj,
+        own_body,
         it,
         area,
         neighs,
@@ -1549,7 +1623,11 @@ fn calc_decision_traced<'a, N>(
         }
     } else if speed.abs() < STOPPED_SPEED && front_dist < stopped_gap {
         let me_u64: u64 = me.data().as_ffi();
-        if !controlled && me_u64 == flag && matches!(vehicle.state, VehicleState::Driving) {
+        if !controlled
+            && !matches!(vehicle.kind, VehicleKind::Tram)
+            && me_u64 == flag
+            && matches!(vehicle.state, VehicleState::Driving)
+        {
             vehicle.state = VehicleState::Panicking(time.instant());
             log::info!("gridlock!")
         }
@@ -1586,7 +1664,11 @@ fn calc_decision_traced<'a, N>(
     {
         if let Some(l) = map.lanes().get(*l_id) {
             speed = l.speed_limit;
-            if !controlled {
+            if !controlled && !tram_owns_approach {
+                #[cfg(feature = "junction-work")]
+                if super::junction_work::watches(Some(l.dst)) {
+                    super::junction_work::record(|work| work.entry_decisions += 1);
+                }
                 let light = l.control_point();
 
                 match l.control.get_behavior(time.seconds) {
@@ -1596,7 +1678,12 @@ fn calc_decision_traced<'a, N>(
                             OBJECTIVE_OK_DIST * 1.05
                                 + 2.0
                                 + stop_dist
-                                + (vehicle.kind.width() * 0.5 - OBJECTIVE_OK_DIST).max(0.0),
+                                + (if matches!(vehicle.kind, VehicleKind::Tram) {
+                                    self_obj.radius
+                                } else {
+                                    vehicle.kind.width() * 0.5
+                                } - OBJECTIVE_OK_DIST)
+                                    .max(0.0),
                         ) {
                             return ((0.0, dir_to_pos), Some(QueueHoldReason::Signal));
                         }
@@ -2153,15 +2240,28 @@ fn calc_front_dist<'a, N>(
     map: &Map,
     trans: &Transform,
     self_obj: &TransportState,
+    own_body: super::Footprint,
     it: &Itinerary,
     area: RoundaboutArea,
     neighs: impl Iterator<Item = (N, Vec2)>,
-    mut resolve: impl FnMut(N) -> (Option<GridHandle>, &'a TransportState),
+    mut resolve: impl FnMut(N) -> (Option<GridHandle>, &'a TransportState, super::Footprint),
     cutoff: f32,
     released: &[GridHandle],
 ) -> (f32, u64, QueueHoldReason) {
+    #[cfg(feature = "junction-work")]
+    let neighs = {
+        let junction = it.get_travers().and_then(|step| step.destination_intersection(map.lanes()));
+        let measure = super::junction_work::watches(junction);
+        neighs.inspect(move |_| {
+            if measure {
+                super::junction_work::record(|work| work.neighbour_candidates += 1);
+            }
+        })
+    };
     if matches!(area, RoundaboutArea::Ordinary) {
-        calc_front_dist_ordinary(vehicle, trans, self_obj, it, neighs, resolve, cutoff)
+        calc_front_dist_ordinary(
+            vehicle, trans, self_obj, own_body, it, neighs, resolve, cutoff,
+        )
     } else {
         calc_front_dist_at_roundabout(
             vehicle,
@@ -2171,7 +2271,7 @@ fn calc_front_dist<'a, N>(
             it,
             area,
             neighs.map(|(neighbour, pos)| {
-                let (handle, state) = resolve(neighbour);
+                let (handle, state, _) = resolve(neighbour);
                 (handle, pos, state)
             }),
             cutoff,
@@ -2185,9 +2285,10 @@ fn calc_front_dist_ordinary<'a, N>(
     vehicle: &Vehicle,
     trans: &Transform,
     self_obj: &TransportState,
+    own_body: super::Footprint,
     it: &Itinerary,
     neighs: impl Iterator<Item = (N, Vec2)>,
-    mut resolve: impl FnMut(N) -> (Option<GridHandle>, &'a TransportState),
+    mut resolve: impl FnMut(N) -> (Option<GridHandle>, &'a TransportState, super::Footprint),
     cutoff: f32,
 ) -> (f32, u64, QueueHoldReason) {
     let pos = trans.pos.xy();
@@ -2212,11 +2313,36 @@ fn calc_front_dist_ordinary<'a, N>(
         if angle < 0.0 {
             continue;
         }
-        let (handle, other) = resolve(neighbour);
+        let (handle, other, theirs) = resolve(neighbour);
         if (other.height - trans.pos.z).abs() > 5.0 {
             continue;
         }
         let is_vehicle = other.group == TransportationGroup::Vehicles;
+        if radius > super::tram_footprint::BUS_RADIUS
+            || other.radius > super::tram_footprint::BUS_RADIUS
+        {
+            let mine = own_body;
+            let travel = towards.dot(dir);
+            let lateral_axis = dir.perpendicular();
+            let beside = towards.dot(lateral_axis);
+            let side = lateral_axis * beside.signum();
+            let overlap = super::footprints_overlap((pos, mine), (other_pos, theirs));
+            if overlap
+                || (angle > cone_angle && beside.abs() < mine.extent(side) + theirs.extent(-side))
+            {
+                let clearance = if overlap {
+                    0.0
+                } else {
+                    travel - mine.extent(dir) - theirs.extent(-dir)
+                };
+                if clearance < closest {
+                    closest = clearance;
+                    flag = other.flag;
+                    blocker = front_hold_reason(handle, other.group);
+                }
+            }
+            continue;
+        }
         if angle > cone_angle
             && (!is_vehicle || other.dir.dot(dir) > 0.0)
             && (!on_lane || towards.perp_dot(dir).abs() < lateral_limit)

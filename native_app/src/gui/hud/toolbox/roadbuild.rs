@@ -8,7 +8,7 @@ use goryak::{image_button, mincolumn, minrow, on_secondary_container, padxy, pri
 use simulation::map::{LanePatternBuilder, RoadSides};
 
 use crate::gui::hud::toolbox::updown_value;
-use crate::gui::road_options::sides_picker;
+use crate::gui::road_options::{sides_picker, street_tram_enabled, TramTrack};
 use crate::gui::roadbuild::{HeightReference, RoadBuildResource, Snapping};
 use crate::gui::textures::UiTextures;
 use crate::uiworld::UiWorld;
@@ -210,7 +210,8 @@ pub fn roadbuild_properties(uiw: &UiWorld) {
                 let mut l = List::column();
                 l.main_axis_size = MainAxisSize::Min;
                 l.show(|| {
-                    let is_active = same_road_type(&state.pattern_builder, builder);
+                    let is_active = state.tram_track.is_none()
+                        && same_road_type(&state.pattern_builder, builder);
                     let (default_col, hover_col) = if is_active {
                         let c = Color::WHITE.adjust(0.5);
                         (c, c)
@@ -228,6 +229,7 @@ pub fn roadbuild_properties(uiw: &UiWorld) {
                     .clicked
                     {
                         state.pattern_builder = *builder;
+                        state.set_tram_track(None);
                     }
 
                     if is_active {
@@ -247,7 +249,48 @@ pub fn roadbuild_properties(uiw: &UiWorld) {
             }
         });
     });
-    curb_options(&mut state.pattern_builder);
+    if simulation::map_dynamic::transit::tram_enabled() {
+        padxy(12.0, 4.0, || {
+            mincolumn(4.0, || {
+                minrow(8.0, || {
+                    for track in [TramTrack::Dedicated, TramTrack::Street, TramTrack::Retrofit] {
+                        if track != TramTrack::Dedicated && !street_tram_enabled() {
+                            continue;
+                        }
+                        if goryak::selectable_label_primary(
+                            state.tram_track == Some(track),
+                            track.label(),
+                        )
+                        .clicked
+                        {
+                            state.set_tram_track(Some(track));
+                        }
+                    }
+                });
+                if let Some((refused, message)) = &state.tram_readout {
+                    let color = if *refused {
+                        goryak::error()
+                    } else {
+                        on_secondary_container()
+                    };
+                    textc(color, message.clone());
+                } else if state.tram_track == Some(TramTrack::Retrofit) {
+                    textc(
+                        on_secondary_container(),
+                        "Choose a two-way street with sidewalks.",
+                    );
+                } else if state.tram_track.is_some() {
+                    textc(
+                        on_secondary_container(),
+                        "Choose two endpoints to lay tracks.",
+                    );
+                }
+            });
+        });
+    }
+    if state.tram_track.is_none() {
+        curb_options(&mut state.pattern_builder);
+    }
 }
 
 /// Whether two builders are the same kind of road, whatever their parking and sidewalks.

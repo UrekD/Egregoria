@@ -6,7 +6,9 @@ use crate::rendering::building_models::{placement, BuildingModels};
 use crate::rendering::immediate::ImmediateDraw;
 use crate::rendering::service_mesh::{instance_dir, render_asset};
 use crate::rendering::vehicle_mesh::{fire_trucks, scaled_bounds, vehicle_model, VEHICLE_ACTORS};
-use crate::rendering::world_snapshot::{ActorKind, ViewStamp};
+use crate::rendering::world_snapshot::{
+    tram_section_bounds, tram_section_poses, ActorKind, ViewStamp,
+};
 use crate::uiworld::UiWorld;
 use common::{FastMap, FastSet};
 use engine::{GfxContext, Tesselator};
@@ -23,7 +25,7 @@ use simulation::map::{
     Building, BuildingID, BuildingKind, Buildings, Map, ProjectFilter, ProjectKind, RenderMap,
     Road, RoadID, Roads, SpatialMap, SpatialPickCursor,
 };
-use simulation::transportation::VehicleKind;
+use simulation::transportation::{TransportGrid, VehicleKind};
 use simulation::{AnyEntity, Simulation, VehicleEnt, VehicleID, WagonEnt, WagonID};
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -349,6 +351,8 @@ impl VehiclePicker {
             ActorKind::Car | ActorKind::Truck | ActorKind::Bus | ActorKind::FireTruck => {
                 Some(self.road_bounds(part))
             }
+            // INT-B (tram-tre): trams are picked through their collision sections.
+            ActorKind::TramSection { length } => Some(tram_section_bounds(length)),
             ActorKind::RollingStock(stock) => self.rail_bounds.get(&stock).copied(),
             ActorKind::Pedestrian => None,
         }
@@ -523,6 +527,9 @@ impl VehiclePicker {
             ActorKind::Car => (2.8, 1.1, 1.9),
             ActorKind::Truck | ActorKind::FireTruck => (4.0, 1.4, 3.7),
             ActorKind::Bus => (6.0, 2.1, 5.6),
+            // INT-B (tram-tre): conservative broad phase around the vehicle centre.
+            // Narrow-phase hits use the collision sections.
+            ActorKind::TramSection { length } => return tram_section_bounds(length),
             ActorKind::Pedestrian | ActorKind::RollingStock(_) => (1.0, 1.0, 2.0),
         };
         self.road_bounds
@@ -537,6 +544,11 @@ impl VehiclePicker {
             VehicleKind::Truck if self.fire_trucks.contains(&id) => ActorKind::FireTruck,
             VehicleKind::Truck => ActorKind::Truck,
             VehicleKind::Bus => ActorKind::Bus,
+            // INT-B (tram-tre): the indexed pick path sees trams as one broad-phase
+            // section; part_depth narrows the hit onto the real sections.
+            VehicleKind::Tram => {
+                ActorKind::TramSection { length: VehicleKind::Tram.body_length() + 3.0 }
+            }
         }
     }
 
@@ -644,8 +656,23 @@ impl VehiclePicker {
                     return None;
                 }
                 let vehicle = sim.get(id)?;
-                let bounds = self.road_bounds(self.road_actor(id, vehicle.vehicle.kind));
-                (part, instance_depth(ray, vehicle.trans, bounds)?)
+                // INT-B (tram-tre): tram hits test the collision sections; every
+                // other vehicle keeps master's displayed-actor bounds.
+                let depth = if matches!(vehicle.vehicle.kind, VehicleKind::Tram) {
+                    tram_section_poses(&sim.read::<TransportGrid>(), vehicle)?
+                        .into_iter()
+                        .filter_map(|(pose, length)| {
+                            instance_depth(ray, pose, tram_section_bounds(length))
+                        })
+                        .min_by(f32::total_cmp)?
+                } else {
+                    instance_depth(
+                        ray,
+                        vehicle.trans,
+                        self.road_bounds(self.road_actor(id, vehicle.vehicle.kind)),
+                    )?
+                };
+                (part, depth)
             }
             AnyEntity::WagonID(id) => {
                 let wagon = sim.get(id)?;

@@ -39,7 +39,7 @@ fn usage() -> String {
         ])
         .collect::<Vec<_>>()
         .join("|");
-    format!("Usage: scenarios <{names}> [--json out.json] [--hashes out.jsonl] [--check-projection baseline.json] [--twice | --gate (perf_10k only)] [--background-fire (perf_10k only)] [--sim-threads K]\n       scenarios demo-cities --save-root <dir>\n       scenarios scaled-showcase --save-root <dir>\n       scenarios pathpark-fixture --save-root <dir>\n       scenarios water-fixtures --save-root <new-dir>\n       scenarios water-perf-fixtures --save-root <new-dir> [--allow-missing-bridge]\n       scenarios osm-city --input <overpass.json> --save-root <dir> [--replace] [--check]\n       scenarios citymap-schematic --out DIR [--input PATH] [--sava-input PATH]\n       scenarios citymap-spacing --json PATH [--jobs N] [--timing PATH]\n       scenarios citymap-build --out DIR [--input PATH] [--sava-input PATH] [--dry]\n       scenarios perf_scale --houses H --warmup W --ticks T [--sim-threads K]\n       scenarios perf-scale --agents N --layout compact|growing --warmup W --ticks T [--sim-threads K] [--persons-per-agent N]\n       scenarios traffic-repair compare --fixtures repair-cohort,repair-no-loss [--twice] [--resume] [--replay] [--json PATH]\n       scenarios traffic-repair compare --root DIR --fixtures ID --edit QUOTE.json [--twice] [--resume] [--replay] [--json PATH]\n       scenarios traffic-repair soak --root DIR --fixtures ID --days N [--twice] [--resume] [--replay] [--json PATH]\n       scenarios traffic-repair perf --agents N --layout compact|growing --warmup W --ticks T --pairs N --modes LIST [--manifest PATH] [--json PATH]\n       scenarios traffic-repair stage --manifest PATH --class release|diagnostic --out DIR [--bundle-root DIR] [--run-source SHA]\n       scenarios bench-slot --root DIR --slot ID --warmup W --ticks T [--sim-threads K] [--background-fire]\n       scenarios p12-fixture --root DIR --slot ID --manifest PATH [--revision N]\n       scenarios p12-tape --root DIR --slot ID --manifest PATH [--observe]")
+    format!("Usage: scenarios <{names}> [--json out.json] [--hashes out.jsonl] [--check-projection baseline.json] [--twice | --gate (perf_10k only)] [--background-fire (perf_10k only)] [--sim-threads K]\n       scenarios demo-cities --save-root <dir>\n       scenarios scaled-showcase --save-root <dir>\n       scenarios pathpark-fixture --save-root <dir>\n       scenarios water-fixtures --save-root <new-dir>\n       scenarios water-perf-fixtures --save-root <new-dir> [--allow-missing-bridge]\n       scenarios osm-city --input <overpass.json> --save-root <dir> [--replace] [--check]\n       scenarios citymap-schematic --out DIR [--input PATH] [--sava-input PATH]\n       scenarios citymap-spacing --json PATH [--jobs N] [--timing PATH]\n       scenarios citymap-build --out DIR [--input PATH] [--sava-input PATH] [--dry]\n       scenarios perf_scale --houses H --warmup W --ticks T [--sim-threads K]\n       scenarios perf-scale --agents N --layout compact|growing --warmup W --ticks T [--sim-threads K] [--persons-per-agent N] [--tram-arm JSON]\n       scenarios traffic-repair compare --fixtures repair-cohort,repair-no-loss [--twice] [--resume] [--replay] [--json PATH]\n       scenarios traffic-repair compare --root DIR --fixtures ID --edit QUOTE.json [--twice] [--resume] [--replay] [--json PATH]\n       scenarios traffic-repair soak --root DIR --fixtures ID --days N [--twice] [--resume] [--replay] [--json PATH]\n       scenarios traffic-repair perf --agents N --layout compact|growing --warmup W --ticks T --pairs N --modes LIST [--manifest PATH] [--json PATH]\n       scenarios traffic-repair stage --manifest PATH --class release|diagnostic --out DIR [--bundle-root DIR] [--run-source SHA]\n       scenarios bench-slot --root DIR --slot ID --warmup W --ticks T [--sim-threads K] [--background-fire] [--tram-arm JSON]\n       scenarios p12-fixture --root DIR --slot ID --manifest PATH [--revision N]\n       scenarios p12-tape --root DIR --slot ID --manifest PATH [--observe]")
 }
 
 fn main() -> ExitCode {
@@ -115,9 +115,16 @@ fn run_benchmark(name: &str, mut args: impl Iterator<Item = OsString>) -> Result
     let mut workers = None;
     let mut scale = None;
     let mut background_fire = false;
+    let mut tram_arm = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--background-fire") if name == "bench-slot" && !background_fire => background_fire = true,
+            Some("--tram-arm") if name != "perf_scale" && tram_arm.is_none() => {
+                let path = path_arg(&mut args, "--tram-arm", "a JSON file")?;
+                let file = File::open(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+                tram_arm = Some(serde_json::from_reader(BufReader::new(file))
+                    .map_err(|error| format!("{}: {error}", path.display()))?);
+            }
             Some("--houses") if name == "perf_scale" && agents.is_none() => {
                 agents = Some(number_arg(&mut args, "--houses")?);
             }
@@ -158,14 +165,16 @@ fn run_benchmark(name: &str, mut args: impl Iterator<Item = OsString>) -> Result
     let warmup_ticks = warmup.ok_or_else(|| format!("{name} requires --warmup"))?;
     let measured_ticks = ticks.ok_or_else(|| format!("{name} requires --ticks"))?;
     let workers = workers.unwrap_or(1);
+    let tram_arm = tram_arm.unwrap_or_default();
     let report = if name == "bench-slot" {
-        perf_scale::bench_slot_with_fire_profile(
+        perf_scale::bench_slot_with_tram_arm(
             &root.ok_or("bench-slot requires --root")?,
             &slot.ok_or("bench-slot requires --slot")?,
             warmup_ticks,
             measured_ticks,
             workers,
             background_fire,
+            &tram_arm,
         )?
     } else {
         let case = perf_scale::PerfCase {
@@ -181,10 +190,11 @@ fn run_benchmark(name: &str, mut args: impl Iterator<Item = OsString>) -> Result
         if name == "perf_scale" {
             perf_scale::benchmark_paris(case)?
         } else {
-            perf_scale::benchmark_layout_with_scale(
+            perf_scale::benchmark_layout_with_tram_arm(
                 case,
                 layout.ok_or("perf-scale requires --layout")?,
                 scale.unwrap_or_default(),
+                &tram_arm,
             )?
         }
     };

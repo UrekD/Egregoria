@@ -385,6 +385,8 @@ pub struct RoadUserCounts {
     pub trucks: u64,
     pub buses: u64,
     pub pedestrians: u64,
+    /// INT-B: trams are sampled as their own category (tram-tre).
+    pub trams: u64,
 }
 
 impl RoadUserCounts {
@@ -394,6 +396,7 @@ impl RoadUserCounts {
             RoadUserKind::Truck => &mut self.trucks,
             RoadUserKind::Bus => &mut self.buses,
             RoadUserKind::Pedestrian => &mut self.pedestrians,
+            RoadUserKind::Tram => &mut self.trams,
         };
         *count += 1;
     }
@@ -1975,6 +1978,7 @@ fn vehicle_kind(kind: VehicleKind) -> RoadUserKind {
         VehicleKind::Car => RoadUserKind::Car,
         VehicleKind::Truck => RoadUserKind::Truck,
         VehicleKind::Bus => RoadUserKind::Bus,
+        VehicleKind::Tram => RoadUserKind::Tram,
     }
 }
 
@@ -3451,6 +3455,8 @@ fn motion_order(event: CommittedMovement) -> MotionOrder {
 fn permits(mode: RoadUserKind, kind: LaneKind) -> bool {
     match mode {
         RoadUserKind::Pedestrian => kind == LaneKind::Walking,
+        // INT-B: tram users only ever travel on tram lanes.
+        RoadUserKind::Tram => kind == LaneKind::Tram,
         _ => matches!(kind, LaneKind::Driving | LaneKind::Bus),
     }
 }

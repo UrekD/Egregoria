@@ -34,6 +34,7 @@ pub enum TurnKind {
     WalkingCorner,
     Driving,
     Rail,
+    Tram,
 }
 
 impl TurnKind {
@@ -128,7 +129,7 @@ impl Turn {
                     dst_road.dir_from(parent.id),
                     ring.curb_radius() + LaneKind::Walking.width() * 0.5,
                 )),
-                _ => None,
+                TurnKind::Crosswalk | TurnKind::Rail | TurnKind::Tram => None,
             };
             if let Some(points) = points {
                 self.points.extend(points.skip(1));
@@ -136,13 +137,38 @@ impl Turn {
             }
         }
 
-        let spline = Self::spline(pos_src.xy(), pos_dst.xy(), src_dir, dst_dir);
+        let spline = if self.kind == TurnKind::Tram {
+            Self::tram_spline(pos_src.xy(), pos_dst.xy(), src_dir, dst_dir)
+        } else {
+            Self::spline(pos_src.xy(), pos_dst.xy(), src_dir, dst_dir)
+        };
+        let chord = geom::Segment::new(pos_src.xy(), pos_dst.xy());
         self.points.extend(
             spline
                 .smart_points(0.3, 0.0, 1.0)
                 .skip(1)
-                .map(|x| x.z(pos_src.z)),
+                .map(|x| {
+                    let z = if self.kind == TurnKind::Tram {
+                        pos_src.z + (pos_dst.z - pos_src.z) * chord.project_t(x)
+                    } else {
+                        pos_src.z
+                    };
+                    x.z(z)
+                }),
         );
+    }
+
+    pub(crate) fn tram_spline(from: Vec2, to: Vec2, entry: Vec2, exit: Vec2) -> Spline {
+        if entry.dot(exit) > 0.999_999 {
+            let handle = (to - from).dot(entry) / 3.0;
+            return Spline {
+                from,
+                to,
+                from_derivative: entry * handle,
+                to_derivative: exit * handle,
+            };
+        }
+        Self::spline(from, to, entry, exit)
     }
 
     /// Return points of a nice spline from `from` to `to` with derivatives `from_dir` and `to_dir`
@@ -177,7 +203,7 @@ impl RoundaboutGeometry {
             .turn_policy
             .roundabout
             .filter(|_| intersection.is_roundabout())?;
-        if intersection.roads.len() > 16 || intersection.has_rail_arm(roads) {
+        if intersection.roads.len() > 16 || intersection.has_track_arm(roads) {
             return None;
         }
         let center = intersection.pos.up(ROAD_Z_OFFSET);
@@ -251,6 +277,7 @@ impl RoundaboutGeometry {
         // any excursions between tessellation vertices.
         let mut entries = BTreeSet::new();
         let mut exits = BTreeSet::new();
+        // TRAM-AUDIT: Ring transitions cover stock driving turns. Check tram geometry separately.
         for turn in turns.iter().filter(|turn| turn.kind == TurnKind::Driving) {
             let points = turn.points.as_slice();
             for (unique, transition, mouth) in [
@@ -306,6 +333,7 @@ impl RoundaboutGeometry {
                 })
                 .collect::<Vec<_>>()
         };
+        // TRAM-AUDIT: Ring path clearance measures stock driving turns.
         for turn in turns.filter(|turn| turn.kind == TurnKind::Driving) {
             let points = turn.points.as_slice();
             if points.len() <= TRANSITION_STEPS {

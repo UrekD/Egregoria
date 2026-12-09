@@ -167,14 +167,13 @@ fn budget_day(tick: u64) -> u64 {
 }
 
 /// Sample the live fleet once per elapsed tick after dispatch and boarding.
-/// Settle accumulated bus-ticks, including dwell, at elapsed-hour boundaries.
+/// Settle accumulated road-service ticks, including dwell, at elapsed-hour boundaries.
 pub fn accrue_transit_upkeep(world: &World, resources: &Resources) {
     use crate::economy::transit_stats::UpkeepAccrual;
     use crate::economy::TransitStats;
+    use crate::map_dynamic::transit::{ServiceMode, TramTransit};
     use crate::map_dynamic::Transit;
     use crate::transportation::VehicleKind;
-
-    const BUS_UPKEEP_PER_DAY: Money = Money::new_bucks(25);
 
     let tick = resources.read::<Budget>().elapsed_ticks(resources.tick());
     let mut stats = resources.write::<TransitStats>();
@@ -185,19 +184,17 @@ pub fn accrue_transit_upkeep(world: &World, resources: &Resources) {
     if tick <= previous {
         return;
     }
-    let running = resources
-        .read::<Transit>()
-        .runs
-        .keys()
-        .filter(|&&id| {
-            world
-                .vehicles
-                .get(id)
-                .is_some_and(|vehicle| matches!(vehicle.vehicle.kind, VehicleKind::Bus))
-        })
-        .count() as u64;
-    let mut pending = pending + running;
-    if pending == 0 {
+    let mut pending = pending;
+    let mut tram = resources.write::<TramTransit>();
+    let mut tram_pending = tram.tram_pending;
+    for &id in resources.read::<Transit>().runs.keys() {
+        match world.vehicles.get(id).map(|vehicle| vehicle.vehicle.kind) {
+            Some(VehicleKind::Bus) => pending += 1,
+            Some(VehicleKind::Tram) => tram_pending += 1,
+            _ => {}
+        }
+    }
+    if pending == 0 && tram_pending == 0 {
         return;
     }
     if matches!(stats.upkeep, UpkeepAccrual::LegacyHour(_)) {
@@ -213,12 +210,16 @@ pub fn accrue_transit_upkeep(world: &World, resources: &Resources) {
     if tick % TICKS_PER_HOUR == 0 {
         let delta = resources.write::<Budget>().hourly_delta(
             BudgetCategory::TransitUpkeep,
-            -i128::from(pending) * i128::from(BUS_UPKEEP_PER_DAY.inner()),
+            -(i128::from(pending) * i128::from(ServiceMode::Bus.spec().upkeep_per_day.inner())
+                + i128::from(tram_pending)
+                    * i128::from(ServiceMode::Tram.spec().upkeep_per_day.inner())),
             i128::from(TICKS_PER_HOUR),
         );
         Budget::apply(resources, BudgetCategory::TransitUpkeep, delta);
         pending = 0;
+        tram_pending = 0;
     }
+    tram.tram_pending = tram_pending;
     stats.upkeep = UpkeepAccrual::BusTicks { tick, pending };
 }
 

@@ -5,6 +5,7 @@
 Integration branch `int-v016`; the player-facing release notes are finalised in the v0.16.0 section.
 
 ### Added
+- **Trams (TRAM-TRE).** A new passenger transit mode: lay validated tram track and place tram stop turnouts, run scheduled tram lines with fleet upkeep from the transit lines window, and street-running trams that reserve junction approaches while sharing roads with traffic. Live junction edits and vehicle reservations stay loadable across saves; the mode stays behind the developer build opt-in for v0.16.
 - **Road traffic inspection (P12).** A traffic overlay reads published, measured lane rows; the road window leads with who is on a road and what passed, with live legend counts; road repair is guarded and reports before/after with player-facing text; freight manifests are exposed as indexed live assignments.
 - **Per-building prop editing (MODELS-7/8).** Single props of a placed building can be bulldozed and restored from the inspector, with undo and redo through the construction history. 845 building models are synced (64 mixed-use, 9 redone) and the street lamp, fire hydrant, midi bus and compact fire engine are drawn.
 

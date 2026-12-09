@@ -272,6 +272,9 @@ pub struct Map {
     pub(super) lane_scoring: Option<LaneScoringPilot>,
     // Derived from lanes and turns. Map deserialization starts with an empty cache.
     pub(super) driving_reachability: OnceLock<DrivingReachability>,
+    pub(super) tram_road_count: usize,
+    pub(super) tram_lanes: BTreeSet<LaneID>,
+    pub(super) tram_routes: OnceLock<super::tram_routes::TramRoutes>,
     pub(super) walking_routes: OnceLock<WalkingRoutes>,
     // Imported networks reserve usable lane length when rebuilding junction geometry.
     pub(super) import_lane_reserve: bool,
@@ -442,6 +445,8 @@ impl Map {
             land_frontage: self.land_frontage.clone(),
             lots_by_road: self.lots_by_road.clone(),
             roads: self.roads.clone(),
+            tram_road_count: self.tram_road_count,
+            tram_lanes: self.tram_lanes.clone(),
             lanes: self.lanes.clone(),
             intersections: self.intersections.clone(),
             buildings: self.buildings.clone(),
@@ -513,6 +518,9 @@ impl Map {
             junction_rules: BTreeMap::new(),
             lane_scoring: None,
             driving_reachability: OnceLock::new(),
+            tram_road_count: 0,
+            tram_lanes: BTreeSet::new(),
+            tram_routes: OnceLock::new(),
             walking_routes: OnceLock::new(),
             import_lane_reserve: false,
             lot_layout: LotLayout::default(),
@@ -1033,6 +1041,7 @@ impl Map {
         if old_mask != rules.forbidden() {
             self.driving_graph_changed();
             self.intersections[id].apply_turn_mask(Some(&rules));
+            self.rebuild_tram_conflicts(id);
         }
         if rules.is_empty() {
             self.junction_rules.remove(&id);
@@ -1084,6 +1093,10 @@ impl Map {
         for (id, rules) in state.rules {
             self.intersections[id].apply_turn_mask(Some(&rules));
             self.junction_rules.insert(id, rules);
+            self.rebuild_tram_conflicts(id);
+            if self.junction_has_tram(id) && !self.intersections[id].tram_conflicts_ready() {
+                return Err(invalid());
+            }
         }
         self.junction_policy_revision = state.revision;
         self.driving_policy_generation = state.driving_revision;
@@ -1205,6 +1218,13 @@ impl Map {
     pub(crate) fn commit_intersection_policy(&mut self, next: Intersection) {
         let id = next.id;
         let inter = &self.intersections[id];
+        if next.light_policy != inter.light_policy && self.junction_has_tram(id)
+            && self.equivalent_junction_signal(id, next.turn_policy, next.light_policy)
+        {
+            self.intersections[id].light_policy = next.light_policy;
+            self.subscribers.dispatch(UpdateType::Road, &self.intersections[id]);
+            return;
+        }
         if next.turn_policy.roundabout == inter.turn_policy.roundabout
             && inter
                 .roads
@@ -1225,6 +1245,26 @@ impl Map {
             self.invalidate(id);
         }
         self.check_invariants();
+    }
+
+    pub(crate) fn equivalent_junction_signal(
+        &self,
+        id: IntersectionID,
+        turn: super::TurnPolicy,
+        light: super::LightPolicy,
+    ) -> bool {
+        self.get(id).is_some_and(|joint| {
+            if joint.turn_policy != turn {
+                return false;
+            }
+            if joint.light_policy == light {
+                return true;
+            }
+            let mut projected = joint.clone();
+            projected.light_policy = light;
+            super::traffic_control::validate_tram_policy(&projected, &self.roads, self.junction_rules(id)).is_ok()
+                && light.resolve_at(joint, &self.roads) == joint.light_policy.resolve_at(joint, &self.roads)
+        })
     }
 
     #[cfg(test)]
@@ -1252,6 +1292,13 @@ impl Map {
             .ok_or(ConnectionError::InvalidEndpoint)?
             .clone();
         let changed_roundabout = next.turn_policy.roundabout != turn.roundabout;
+        next.turn_policy = turn;
+        next.light_policy = light;
+        if next.is_roundabout() && super::turn_policy::tram_arm_count(&next, &self.roads) != 0 {
+            return Err(ConnectionError::RoundaboutTrackConflict);
+        }
+        super::traffic_control::validate_tram_policy(&next, &self.roads, self.junction_rules(id))
+            .map_err(|_| ConnectionError::TramJunctionPolicy)?;
         self.check_junction_edit(id, changed_roundabout)?;
         // A ring that is already there stays as it is; one that is asked for
         // must be big enough for the roads that meet at it.
@@ -1271,6 +1318,7 @@ impl Map {
         let preview = if changed_roundabout
             || self.environment.strict_water_siting()
             || self.land_ownership.is_tiled()
+            || super::turn_policy::tram_arm_count(&next, &self.roads) != 0
         {
             let mut work = WaterTopologyWork::new();
             work.remaining = *remaining;
@@ -1456,6 +1504,14 @@ impl Map {
         &self,
         src: IntersectionID,
     ) -> Result<(), ConnectionError> {
+        self.stage_remove_intersection(src, &mut WaterTopologyWork::new()).map(|_| ())
+    }
+
+    pub(crate) fn stage_remove_intersection(
+        &self,
+        src: IntersectionID,
+        work: &mut WaterTopologyWork,
+    ) -> Result<super::TramEditEffects, ConnectionError> {
         if !self.intersections.contains_key(src) {
             return Err(ConnectionError::InvalidEndpoint);
         }
@@ -1472,12 +1528,13 @@ impl Map {
             || self.intersections[src].roads.iter().any(|&road| {
                 self.get(road).is_some_and(|road| {
                     self.beside_working_ring(road.src) || self.beside_working_ring(road.dst)
+                        || self.junction_has_tram(road.src) || self.junction_has_tram(road.dst)
                 })
             })
         {
-            super::prepare_junction_removal(self, src, &mut WaterTopologyWork::new().geometry())?;
+            return super::prepare_junction_removal(self, src, &mut work.geometry());
         }
-        Ok(())
+        Ok(super::TramEditEffects::default())
     }
 
     pub(crate) fn try_remove_intersection(
@@ -1860,7 +1917,10 @@ impl Map {
         interpoint: Option<Vec2>,
         pattern: &LanePattern,
     ) -> bool {
-        if interpoint.is_some_and(|point| !point.is_finite()) || pattern.lanes().next().is_none() {
+        if super::validate_tram_options(pattern).is_err()
+            || interpoint.is_some_and(|point| !point.is_finite())
+            || pattern.lanes().next().is_none()
+        {
             return false;
         }
         for lanes in [&pattern.lanes_forward, &pattern.lanes_backward] {
@@ -1917,6 +1977,9 @@ impl Map {
         elbow: Option<Vec2>,
         pattern: &LanePattern,
     ) -> Result<ConnectionOutcome, ConnectionError> {
+        if pattern.has_tram() && !crate::map_dynamic::transit::tram_enabled() {
+            return Err(ConnectionError::InvalidEndpoint);
+        }
         let mut work = self
             .needs_topology_preparation()
             .then(WaterTopologyWork::new);
@@ -1956,10 +2019,13 @@ impl Map {
         if pattern.is_walking_path() {
             return Err(ConnectionError::InvalidEndpoint);
         }
+        super::validate_tram_options(pattern).map_err(|_| ConnectionError::InvalidTramPattern)?;
         let mut local;
         if work.is_none()
             && (self.land_ownership.is_tiled()
                 || self.checks_rail_sweeps(pattern)
+                || pattern.has_tram()
+                || self.tram_edit_needs_projection([from.kind, to.kind], pattern)
                 || !self.active_service_frontages.is_empty())
         {
             local = WaterTopologyWork::new();
@@ -2239,6 +2305,16 @@ impl Map {
         if self.checks_rail_sweeps(pattern) {
             self.authorize_rail_deck(&prepared.preview.deck, pattern, &mut work.remaining)?;
         }
+        if pattern.has_tram() {
+            let allowance = work.remaining.min(16_384);
+            let mut budget = crate::world_command::PrepareBudget::for_preview(allowance);
+            let result = self.authorize_roundabout_islands(&prepared.preview.deck, pattern.width(), &mut budget);
+            work.remaining -= allowance - *budget.road_work_remaining();
+            match result {
+                Err(ConnectionError::RoundaboutRailConflict) => return Err(ConnectionError::RoundaboutTrackConflict),
+                other => other?,
+            }
+        }
         self.authorize_service_frontage(&prepared.preview.deck, pattern.width(), &mut work.remaining)?;
         Ok((profile_samples, Some(prepared)))
     }
@@ -2368,6 +2444,53 @@ impl Map {
         Ok(())
     }
 
+    pub(crate) fn has_tram_tracks(&self) -> bool {
+        self.tram_road_count != 0
+    }
+
+    pub(super) fn tram_validation_work(&self) -> usize {
+        // Whole-map validation covers up to two independently built junctions
+        // per track road. Use the same allowance per local construction.
+        super::MAX_WATER_BATCH_WORK
+            .saturating_mul(self.tram_road_count.saturating_mul(2).max(1))
+            .saturating_add(self.roads.len())
+    }
+
+    pub(crate) fn junction_has_tram(&self, id: IntersectionID) -> bool {
+        self.has_tram_tracks() && self.get(id).is_some_and(|junction| {
+            super::turn_policy::tram_arm_count(junction, &self.roads) != 0
+        })
+    }
+
+    pub(super) fn count_tram_roads(&mut self) {
+        self.tram_road_count = self.roads.values().filter(|road| {
+            road.lanes_iter().any(|(_, kind)| kind.is_tram())
+        }).count();
+    }
+
+    pub(super) fn rebuild_tram_lanes(&mut self) {
+        self.tram_lanes = self
+            .lanes
+            .iter()
+            .filter_map(|(id, lane)| lane.kind.is_tram().then_some(id))
+            .collect();
+    }
+
+    fn tram_edit_needs_projection(&self, endpoints: [ProjectKind; 2], pattern: &LanePattern) -> bool {
+        self.has_tram_tracks() && (pattern.lanes().any(|(k, _, _)| k.is_rail())
+            || endpoints.into_iter().any(|endpoint| match endpoint {
+                ProjectKind::Road(id) => self.get(id).is_some_and(|road| {
+                    [road.src, road.dst].into_iter().any(|id| {
+                        super::turn_policy::tram_arm_count(&self.intersections[id], &self.roads) != 0
+                    })
+                }),
+                ProjectKind::Intersection(id) => self.get(id).is_some_and(|junction| {
+                    super::turn_policy::tram_arm_count(junction, &self.roads) != 0
+                }),
+                _ => false,
+            }))
+    }
+
     pub(crate) fn checks_rail_sweeps(&self, pattern: &LanePattern) -> bool {
         self.has_junction_controller() && pattern.lanes().any(|(kind, _, _)| kind.is_rail())
     }
@@ -2456,13 +2579,13 @@ impl Map {
                     let [first, second] = *self.intersections[junction].roads else {
                         unreachable!("prepared merge has two arms");
                     };
-                    self.merge_road_checked(first, second, None, Some(frontage_work))
+                    self.merge_road_checked(first, second, None, Some(frontage_work), None)
                         .map(|road| road.map(|road| ([first, second], road)))
                 } else {
                     continue;
                 }
             } else {
-                self.merge_shallow_junction(junction, work.as_deref_mut())
+                self.merge_shallow_junction(junction, work.as_deref_mut(), None)
             };
             if let Ok(Some((old, new))) = merged {
                 super::remap_merged_roads(&mut replacements, old, new);
@@ -2626,11 +2749,15 @@ impl Map {
         &mut self,
         id: IntersectionID,
         mut work: Option<&mut WaterTopologyWork>,
+        guard: Option<&mut dyn FnMut(&super::TramEditEffects, &mut usize) -> bool>,
     ) -> Result<Option<([RoadID; 2], RoadID)>, ConnectionError> {
         let Some(intersection) = self.intersections.get(id) else {
             return Ok(None);
         };
         if let [first, second] = *intersection.roads {
+            if self.junction_has_tram(id) {
+                return Ok(None);
+            }
             let angle = self.roads[first]
                 .dir_from(id)
                 .dot(self.roads[second].dir_from(id));
@@ -2654,7 +2781,7 @@ impl Map {
                     work.spend_profile_samples(samples);
                 }
                 return self
-                    .merge_road_checked(first, second, work, None)
+                    .merge_road_checked(first, second, work, None, guard)
                     .map(|merged| merged.map(|new| ([first, second], new)));
             }
         }
@@ -2904,6 +3031,7 @@ impl Map {
         )
         .ok_or(Rejection::InvalidBuilding)?;
         self.authorize_building_grade(obb, building.base_height())?;
+        self.check_tram_building(building.record())?;
         Ok(PreparedSpecialBuilding {
             building,
             shape: obb,
@@ -2968,6 +3096,7 @@ impl Map {
             .height(gate)
             .ok_or(Rejection::InvalidBuilding)?);
         prepared.building.set_garage_appearance(kind, door);
+        self.check_tram_building(prepared.building.record())?;
         let parking = prepare_public_garage(self, kind, entrance, shape, door)
             .ok_or(Rejection::InvalidBuilding)?;
         Ok((prepared, parking))
@@ -3175,6 +3304,7 @@ impl Map {
             return Err(Rejection::WaterWorkLimit);
         }
         building.set_lot_appearance(pad, layout.door(), &layout.surface_stalls());
+        self.check_tram_building(building.record())?;
         let prepared = PreparedSpecialBuilding {
             building,
             shape: pad.shape,
@@ -3388,6 +3518,8 @@ impl Map {
         .ok_or(GrowableLotError::InfeasibleGrade)?;
         self.authorize_building_grade(lot.shape, building.base_height())
             .map_err(GrowableLotError::LandDenied)?;
+        self.check_tram_building(building.record())
+            .map_err(|_| GrowableLotError::Obstructed)?;
         Ok(PreparedGrowable {
             lot: lot.id,
             frontage: lot.parent,
@@ -3577,6 +3709,7 @@ impl Map {
         )?;
         self.authorize_building_grade(lot.shape, building.base_height())
             .ok()?;
+        self.check_tram_building(building.record()).ok()?;
         let id = self.insert_building(building);
 
         self.consume_building_lot(lot_id, id, growable);
@@ -3623,6 +3756,14 @@ impl Map {
     }
 
     pub(crate) fn prepare_remove_road(&self, road_id: RoadID) -> Result<(), ConnectionError> {
+        self.stage_remove_road(road_id, &mut WaterTopologyWork::new()).map(|_| ())
+    }
+
+    pub(crate) fn stage_remove_road(
+        &self,
+        road_id: RoadID,
+        work: &mut WaterTopologyWork,
+    ) -> Result<super::TramEditEffects, ConnectionError> {
         let road = self.get(road_id).ok_or(ConnectionError::InvalidEndpoint)?;
         if !road.is_walking_path() {
             self.check_junction_topology_edit(road.src)?;
@@ -3632,10 +3773,12 @@ impl Map {
             || self.land_ownership.is_tiled()
             || self.beside_working_ring(road.src)
             || self.beside_working_ring(road.dst)
+            || self.junction_has_tram(road.src)
+            || self.junction_has_tram(road.dst)
         {
-            super::prepare_road_removal(self, road_id, &mut WaterTopologyWork::new().geometry())?;
+            return super::prepare_road_removal(self, road_id, &mut work.geometry());
         }
-        Ok(())
+        Ok(super::TramEditEffects::default())
     }
 
     pub(crate) fn try_remove_road(&mut self, road_id: RoadID) -> Result<Road, ConnectionError> {
@@ -3848,6 +3991,33 @@ impl Map {
 
     // Private mutating
 
+    pub(super) fn insert_lane(&mut self, mut lane: Lane) -> LaneID {
+        let is_tram = lane.kind.is_tram();
+        let id = self.lanes.insert_with_key(|id| {
+            lane.id = id;
+            lane
+        });
+        if is_tram {
+            self.tram_lanes.insert(id);
+        }
+        id
+    }
+
+    pub(super) fn remove_lane(&mut self, id: LaneID) {
+        if self.lanes.remove(id).is_some_and(|lane| lane.kind.is_tram()) {
+            self.tram_lanes.remove(&id);
+        }
+    }
+
+    // History applies lane records in bulk and may replace the kind at an existing ID.
+    pub(crate) fn sync_tram_lane(&mut self, id: LaneID) {
+        if self.lanes.get(id).is_some_and(|lane| lane.kind.is_tram()) {
+            self.tram_lanes.insert(id);
+        } else {
+            self.tram_lanes.remove(&id);
+        }
+    }
+
     pub(crate) fn directed_route_revision(&self) -> (u64, u64) {
         (
             self.walking_topology_generation,
@@ -3869,6 +4039,7 @@ impl Map {
     fn invalidate_lane_routes(&mut self) {
         self.walking_topology_generation += 1;
         self.driving_reachability.take();
+        self.tram_routes.take();
         self.walking_routes.take();
         self.lane_scoring = None;
     }
@@ -3940,11 +4111,29 @@ impl Map {
     pub(crate) fn driving_graph_changed(&mut self) {
         self.driving_policy_generation += 1;
         self.driving_reachability.take();
+        self.tram_routes.take();
+    }
+
+    fn rebuild_tram_conflicts(&mut self, id: IntersectionID) {
+        self.intersections[id].tram_conflicts = if self.junction_has_tram(id) {
+            let junction = &self.intersections[id];
+            let mut work = super::MAX_WATER_BATCH_WORK;
+            let turns: Vec<_> = junction.turns().collect();
+            super::turn_policy::tram_conflicts(junction, &self.lanes, &self.roads, &turns, &mut work)
+                .inspect_err(|error| log::error!("Could not derive tram conflicts at {id:?}: {error:?}"))
+                .ok()
+        } else {
+            None
+        };
     }
 
     pub(super) fn refresh_junction_paths(&mut self, id: IntersectionID, update_signals: bool) {
         let walking = self.walking_turns(id);
         self.intersections[id].update_turns(&self.lanes, &self.roads);
+        if self.junction_has_tram(id) {
+            self.intersections[id].apply_turn_mask(self.junction_rules.get(&id));
+        }
+        self.rebuild_tram_conflicts(id);
         if self.intersections[id].roundabout_geometry().is_some() {
             let mut work = WaterTopologyWork::new();
             if super::check_roundabout_rail(
@@ -4007,7 +4196,7 @@ impl Map {
                 }),
                 _ => (),
             }
-            self.lanes.remove(lane);
+            self.remove_lane(lane);
         }
         let mut keys = Vec::with_capacity(lanes.len());
         for (direction, placement) in lanes {
@@ -4023,18 +4212,17 @@ impl Map {
                     lane.speed_limit = speed;
                     (id, kind)
                 }
-                CurbLane::Add(mut lane) => {
+                CurbLane::Add(lane) => {
                     let kind = lane.kind;
-                    let id = self.lanes.insert_with_key(|id| {
-                        lane.id = id;
-                        lane
-                    });
-                    (id, kind)
+                    (self.insert_lane(lane), kind)
                 }
             };
             keys.push((lane, kind, direction));
         }
         let road = &mut self.roads[id];
+        let had_tram = road.lanes_iter().any(|(_, k)| k.is_tram());
+        let has_tram = keys.iter().any(|(_, k, _)| k.is_tram());
+        self.tram_road_count = self.tram_road_count + usize::from(has_tram) - usize::from(had_tram);
         road.width = width;
         road.install_lane_keys(keys);
         let (src, dst) = (road.src, road.dst);
@@ -4075,6 +4263,7 @@ impl Map {
 
     pub(crate) fn finalize_import(&mut self, junctions: &[IntersectionID], roads: &[RoadID]) {
         self.import_lane_reserve = true;
+        self.count_tram_roads();
         self.lane_topology_changed();
         for &id in junctions {
             let junction = &mut self.intersections[id];
@@ -4291,6 +4480,7 @@ impl Map {
     /// and potentially empty intersections.
     fn remove_raw_road(&mut self, road_id: RoadID) -> Option<Road> {
         let road = self.roads.remove(road_id)?;
+        self.tram_road_count -= usize::from(road.lanes_iter().any(|(_, k)| k.is_tram()));
         self.retire_land_frontage(road_id);
         self.invalidate_lane_routes();
         self.record_walking_edit(|edits| {
@@ -4305,7 +4495,7 @@ impl Map {
         self.electricity.remove_object(road_id);
 
         for (id, _) in road.lanes_iter() {
-            self.lanes.remove(id);
+            self.remove_lane(id);
         }
 
         if let Some(i) = self.intersections.get_mut(road.src) {
@@ -4435,7 +4625,7 @@ impl Map {
         let mut work = self
             .needs_topology_preparation()
             .then(WaterTopologyWork::new);
-        self.merge_road_checked(road1, road2, work.as_mut(), None)
+        self.merge_road_checked(road1, road2, work.as_mut(), None, None)
             .ok()
             .flatten()
     }
@@ -4446,6 +4636,7 @@ impl Map {
         road2: RoadID,
         work: Option<&mut WaterTopologyWork>,
         prepared_frontage: Option<usize>,
+        guard: Option<&mut dyn FnMut(&super::TramEditEffects, &mut usize) -> bool>,
     ) -> Result<Option<RoadID>, ConnectionError> {
         let r1 = self
             .roads
@@ -4513,8 +4704,9 @@ impl Map {
         // The merged road replaces two roads at the ends: a ring there must still be one.
         let at_ring =
             self.beside_working_ring(r1_extremity) || self.beside_working_ring(r2_extremity);
+        let track = self.has_tram_tracks() || pat1.has_tram();
         if prepared_frontage.is_none()
-            && (self.land_ownership.is_tiled() || check_water || work.is_some() || at_ring)
+            && (self.land_ownership.is_tiled() || check_water || work.is_some() || at_ring || track)
         {
             if self.intersections[same_inter].roads.len() != 2 {
                 return Ok(None);
@@ -4522,10 +4714,10 @@ impl Map {
             let mut local = WaterTopologyWork::new();
             let work = match work {
                 Some(work) => work,
-                None if at_ring && !self.land_ownership.is_tiled() && !check_water => &mut local,
+                None if (at_ring || track) && !self.land_ownership.is_tiled() && !check_water => &mut local,
                 None => return Err(ConnectionError::WorkLimit),
             };
-            frontage_work = super::prepare_merge(
+            let (frontage, effects) = super::prepare_merge(
                 self,
                 road1,
                 road2,
@@ -4537,6 +4729,12 @@ impl Map {
                 check_water,
                 &mut work.geometry(),
             )?;
+            if !effects.lanes.is_empty() || !effects.junctions.is_empty() {
+                if !guard.is_some_and(|guard| guard(&effects, &mut work.remaining)) {
+                    return Ok(None);
+                }
+            }
+            frontage_work = frontage;
         }
 
         let r1 = self.remove_raw_road(road1).expect("validated merge road");
@@ -4740,8 +4938,12 @@ impl Map {
             inherited_span,
         );
         self.roads.record_inserted(rid);
-        for (id, _) in self.roads[rid].lanes_iter() {
+        self.tram_road_count += usize::from(pattern.has_tram());
+        for (id, kind) in self.roads[rid].lanes_iter() {
             self.lanes.record_inserted(id);
+            if kind.is_tram() {
+                self.tram_lanes.insert(id);
+            }
         }
         self.invalidate_lane_routes();
         self.note_walking_road(rid);
@@ -5076,6 +5278,14 @@ impl Map {
 
     pub fn building_overlaps(&self, obb: OBB) -> bool {
         self.building_overlaps_at(obb).next().is_some() || self.service_apron_overlaps(&obb)
+    }
+
+    fn check_tram_building(&self, building: &Building) -> Result<(), crate::world_command::Rejection> {
+        if !self.has_tram_tracks() {
+            return Ok(());
+        }
+        let mut work = super::MAX_WATER_BATCH_WORK;
+        super::traffic_control::check_building_tram_clearance(self, building, &mut work)
     }
 
     fn building_overlaps_at(&self, obb: OBB) -> impl Iterator<Item = BuildingID> + '_ {

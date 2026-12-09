@@ -13,7 +13,7 @@ use prototypes::{try_prototype, ItemID};
 use simulation::economy::cargo::{CargoBook, FreightFragment, FreightTrace, ItemQuantity};
 use simulation::economy::TripPurpose;
 use simulation::map::{BuildingID, BuildingKind, LaneKind, Map, RoadID};
-use simulation::map_dynamic::transit::{StopID, Transit, BUS_CAPACITY};
+use simulation::map_dynamic::transit::{ServiceMode, StopID, Transit};
 use simulation::map_dynamic::{Destination, Itinerary, ItineraryTarget, RouterError};
 use simulation::souls::desire::WorkKind;
 use simulation::souls::freight_station::FreightTrainState;
@@ -224,7 +224,7 @@ pub(crate) fn inspect_vehicle(uiworld: &UiWorld, sim: &Simulation, id: AnyEntity
         child_spacing: 5.0,
     }
     .show(|| {
-        if cfg!(debug_assertions) {
+        if cfg!(debug_assertions) && view.kind != "Tram" {
             textc(on_secondary_container(), format!("{id:?}"));
         }
         for (index, line) in view
@@ -348,6 +348,7 @@ fn road_trip(
             VehicleKind::Car => "Car",
             VehicleKind::Truck => "Truck",
             VehicleKind::Bus => "Bus",
+            VehicleKind::Tram => "Tram",
         },
         operator: None,
         operator_link: None,
@@ -364,10 +365,37 @@ fn road_trip(
     match vehicle.vehicle.kind {
         VehicleKind::Car => car_trip(sim, map, operators.get(sim, id), &mut view),
         VehicleKind::Truck => truck_trip(sim, map, id, details, &mut view, operators),
-        VehicleKind::Bus => bus_trip(sim, map, id, details, &mut view),
+        VehicleKind::Bus | VehicleKind::Tram => {
+            let mode = if matches!(vehicle.vehicle.kind, VehicleKind::Tram) {
+                ServiceMode::Tram
+            } else {
+                ServiceMode::Bus
+            };
+            road_service_trip(sim, map, id, mode, &mut view);
+            if details {
+                let passengers = match mode {
+                    ServiceMode::Bus => road_passengers(sim, id),
+                    ServiceMode::Tram => sim.world().humans.transit_riders(id).collect(),
+                };
+                let scale = sim.population_scale();
+                view.passengers = Some((
+                    format!(
+                        "{} / {}",
+                        scale.persons(passengers.len()),
+                        scale.persons(usize::from(mode.spec().capacity))
+                    ),
+                    passengers,
+                ));
+            }
+        }
     }
     if !vehicle.vehicle.state.is_parked() && view.destination.is_none() {
-        view.destination = itinerary_destination(map, &vehicle.it, LaneKind::Driving);
+        let kind = if matches!(vehicle.vehicle.kind, VehicleKind::Tram) {
+            LaneKind::Tram
+        } else {
+            LaneKind::Driving
+        };
+        view.destination = itinerary_destination(map, &vehicle.it, kind);
     }
     Some(view)
 }
@@ -582,10 +610,22 @@ fn buyer_line(map: &Map, buyers: impl IntoIterator<Item = BuildingID>) -> Option
     Some(format!("Buyers: {}", labels.join(", ")))
 }
 
-fn bus_trip(sim: &Simulation, map: &Map, id: VehicleID, details: bool, view: &mut TripView) {
+fn road_service_trip(
+    sim: &Simulation,
+    map: &Map,
+    id: VehicleID,
+    mode: ServiceMode,
+    view: &mut TripView,
+) {
     let transit = sim.read::<Transit>();
     if let Some(run) = transit.runs.get(&id) {
-        view.purpose = Some(format!("Bus line {}", run.line.data().as_ffi() as u32));
+        view.purpose = Some(match mode {
+            ServiceMode::Bus => format!("Bus line {}", run.line.data().as_ffi() as u32),
+            ServiceMode::Tram => transit.lines.get(run.line).map_or_else(
+                || "Tram line".into(),
+                |line| crate::gui::hud::toolbox::transit::tram_line_name(line),
+            ),
+        });
         view.operator = Some("Operator: City transit".into());
         if let Some(line) = transit
             .lines
@@ -593,7 +633,12 @@ fn bus_trip(sim: &Simulation, map: &Map, id: VehicleID, details: bool, view: &mu
             .filter(|line| !line.stops.is_empty())
         {
             let index = run.next_stop_idx;
-            let label = |stop| stop_label(map, &transit, stop);
+            let label = |stop| match mode {
+                ServiceMode::Bus => stop_label(map, &transit, stop),
+                ServiceMode::Tram => transit.stops.get(stop).map(|stop| {
+                    format!("Tram stop · {:.0}, {:.0}", stop.walk_pos.x, stop.walk_pos.y)
+                }),
+            };
             if run.dwell_until.is_some() {
                 view.state = if line.suspended || line.target_vehicles == 0 {
                     "Service paused".into()
@@ -612,25 +657,16 @@ fn bus_trip(sim: &Simulation, map: &Map, id: VehicleID, details: bool, view: &mu
     } else {
         view.purpose = Some("Out of service".into());
     }
-    if details {
-        let passengers: Vec<_> = sim
-            .world()
-            .humans
-            .iter()
-            .filter_map(|(human_id, human)| {
-                (human.location == Location::Transit(id)).then_some(human_id)
-            })
-            .collect();
-        let scale = sim.population_scale();
-        view.passengers = Some((
-            format!(
-                "{} / {}",
-                scale.persons(passengers.len()),
-                scale.persons(BUS_CAPACITY)
-            ),
-            passengers,
-        ));
-    }
+}
+
+fn road_passengers(sim: &Simulation, id: VehicleID) -> Vec<HumanID> {
+    sim.world()
+        .humans
+        .iter()
+        .filter_map(|(human_id, human)| {
+            (human.location == Location::Transit(id)).then_some(human_id)
+        })
+        .collect()
 }
 
 fn rail_trip(sim: &Simulation, map: &Map, id: TrainID, details: bool) -> Option<TripView> {
@@ -785,7 +821,7 @@ fn road_state(sim: &Simulation, map: &Map, id: VehicleID) -> String {
     if let Some(reason) = vehicle_hold_reason(sim, map, id) {
         let state = match reason {
             QueueHoldReason::Unknown => return "Waiting at junction".into(),
-            QueueHoldReason::Signal | QueueHoldReason::StopDwell | QueueHoldReason::ExitFull => {
+            QueueHoldReason::Signal | QueueHoldReason::Grant | QueueHoldReason::StopDwell | QueueHoldReason::ExitFull => {
                 "Waiting at junction"
             }
             QueueHoldReason::InvalidTraversal | QueueHoldReason::NoRoute => "Stuck",
@@ -886,6 +922,9 @@ fn stop_label(map: &Map, transit: &Transit, id: StopID) -> Option<String> {
 }
 
 fn road_label(id: RoadID, kind: LaneKind) -> String {
+    if kind == LaneKind::Tram {
+        return "Tram track".into();
+    }
     let name = if kind == LaneKind::Rail {
         "Track"
     } else {
@@ -1275,4 +1314,40 @@ mod tests {
             .join("\n");
         (tooltip, inspector)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn tram_ui_passenger_index_follows_boarding_transfer_and_alighting() {
+    use simulation::map::{LanePatternBuilder, MapProject};
+    use simulation::souls::human::spawn_human;
+    use simulation::world_command::WorldCommand;
+    use slotmapd::KeyData;
+
+    scenarios::ensure_repo_root_cwd();
+    crate::init::init();
+    let mut sim = Simulation::new_authored_flat(1, 6042).unwrap();
+    sim.apply_commands([&WorldCommand::MapMakeConnection {
+        from: MapProject::ground(geom::vec3(100.0, 200.0, 0.0)),
+        to: MapProject::ground(geom::vec3(500.0, 200.0, 0.0)),
+        inter: None,
+        pat: LanePatternBuilder::new().build(),
+    }]);
+    let lot = sim.map().lots().keys().next().expect("street with a lot");
+    sim.apply_commands([&WorldCommand::MapBuildHouse(lot)]);
+    let house = sim.map().buildings().keys().next().expect("house");
+    let rider = spawn_human(&mut sim, house).expect("resident");
+    let vehicles = [1, 2].map(|index| VehicleID::from(KeyData::from_ffi((1 << 32) | index)));
+    let world = sim.world_mut_unchecked();
+    world.reconcile_derived("test fixture");
+    for (index, vehicle) in vehicles.into_iter().enumerate() {
+        world.edit_human(rider, |human| human.location = Location::Transit(vehicle));
+        assert_eq!(
+            world.humans.transit_riders(vehicle).collect::<Vec<_>>(),
+            [rider]
+        );
+        assert_eq!(world.humans.transit_riders(vehicles[1 - index]).count(), 0);
+    }
+    world.edit_human(rider, |human| human.location = Location::Outside);
+    assert_eq!(world.humans.transit_riders(vehicles[1]).count(), 0);
 }

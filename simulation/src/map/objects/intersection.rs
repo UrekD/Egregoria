@@ -44,6 +44,9 @@ pub struct Intersection {
     #[serde(skip)]
     crosswalks: Vec<TurnID>,
 
+    #[serde(skip)]
+    pub(crate) tram_conflicts: Option<crate::map::ConflictSet>,
+
     // sorted by angle
     pub roads: Vec<RoadID>,
 
@@ -60,6 +63,7 @@ impl Intersection {
             turns: Default::default(),
             legal_turns: None,
             crosswalks: Vec::new(),
+            tram_conflicts: Default::default(),
             roundabout_layout: None,
             roads: Default::default(),
             turn_policy: Default::default(),
@@ -219,7 +223,7 @@ impl Intersection {
         let roundabout = self
             .turn_policy
             .roundabout
-            .filter(|policy| motor_junction && policy.radius >= 4.0 && !self.has_rail_arm(roads));
+            .filter(|policy| motor_junction && policy.radius >= 4.0 && !self.has_track_arm(roads));
         self.set_interfaces(roads, arms, false);
         let Some(roundabout) = roundabout.filter(|_| arms.len() >= 2) else {
             return;
@@ -281,8 +285,23 @@ impl Intersection {
                 let elbow = (dir1 + dir2) * 0.5;
 
                 if elbow.mag() < 0.001 {
-                    roads[r1_id].set_interface(id, 1.0);
-                    roads[r2_id].set_interface(id, 1.0);
+                    let track = [r1, r2].map(|road| {
+                        road.lanes_iter().any(|(_, kind)| kind.is_tram())
+                    });
+                    let lateral = (r1w - r2w).abs() * 0.5;
+                    let setback = if track == [true, true] && lateral > 0.0 {
+                        use crate::map::{TRAM_BODY_LENGTH, TRAM_HALF_WIDTH, TRAM_MIN_TURN_RADIUS, TRAM_SWEEP_PAD};
+                        let section = TRAM_BODY_LENGTH / 3.0;
+                        let clearance = LaneKind::Tram.width() * 0.5 - TRAM_HALF_WIDTH - TRAM_SWEEP_PAD;
+                        // Keep the articulated chords within the kerb clearance
+                        // at both ends of a taper (peak curvature 6 * lateral / span²).
+                        let radius = (section.powi(2) / (8.0 * clearance)).max(TRAM_MIN_TURN_RADIUS);
+                        (6.0 * radius * lateral).sqrt() * 0.5 + 1.0
+                    } else {
+                        1.0
+                    };
+                    roads[r1_id].set_interface(id, setback);
+                    roads[r2_id].set_interface(id, setback);
                     return;
                 }
 
@@ -462,6 +481,18 @@ impl Intersection {
             .any(|&id| roads[id].lanes_iter().any(|(_, kind)| kind.is_rail()))
     }
 
+    pub(crate) fn has_track_arm(&self, roads: &Roads) -> bool {
+        self.roads.iter().any(|&id| roads[id].lanes_iter().any(|(_, kind)| kind.is_track()))
+    }
+
+    pub fn tram_conflicts(&self, turn: TurnID) -> &[TurnID] {
+        self.tram_conflicts.as_ref().and_then(|conflicts| conflicts.get(&turn)).map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn tram_conflicts_ready(&self) -> bool {
+        self.tram_conflicts.is_some()
+    }
+
     pub(super) fn roundabout_port(&self, roads: &Roads, arm: RoadID, entry: bool) -> f32 {
         let index = self.roads.iter().position(|&road| road == arm).unwrap();
         let count = self.roads.len();
@@ -494,6 +525,7 @@ impl Intersection {
         self.roads.iter().flat_map(move |&x| {
             let r = roads.get(x)?;
             r.outgoing_lanes_from(id).iter().find(|(_, kind)| {
+                // TRAM-AUDIT: include tram when track geometry contributes to junction clearance.
                 matches!(kind, LaneKind::Driving | LaneKind::Rail | LaneKind::Bus)
             })?;
             r.other_end(id)

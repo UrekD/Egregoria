@@ -99,6 +99,11 @@ impl SimDrop for VehicleEnt {
         }
         res.write::<crate::transportation::DrivewayTraffic>()
             .vehicle_removed(id);
+        if matches!(self.vehicle.kind, VehicleKind::Tram) {
+            res.write::<crate::map_dynamic::transit::TramTransit>()
+                .grants
+                .release_all(id);
+        }
         lifecycle::vehicle_dropped(sim, id, self.trans.pos);
     }
 }
@@ -333,6 +338,7 @@ struct HumanTransportIndex {
     by_human: slotmapd::SecondaryMap<HumanID, HumanTransportRefs>,
     owners: BTreeMap<VehicleID, BTreeSet<HumanID>>,
     riders: BTreeMap<VehicleID, BTreeSet<HumanID>>,
+    transit_riders: BTreeMap<VehicleID, BTreeSet<HumanID>>,
 }
 
 #[derive(Default)]
@@ -340,6 +346,7 @@ struct HumanTransportRefs {
     curb: Vec<ParkingSpotID>,
     owned: Option<VehicleID>,
     riding: Option<VehicleID>,
+    transit: Option<VehicleID>,
 }
 
 impl HumanTransportIndex {
@@ -383,10 +390,32 @@ impl HumanTransportIndex {
         if refs.riding.is_some() {
             Self::replace_vehicle(id, &mut self.riders, refs.riding, None);
         }
+        // INT-B: transit riders join the same cleanup (tram-tre).
+        if refs.transit.is_some() {
+            Self::replace_vehicle(id, &mut self.transit_riders, refs.transit, None);
+        }
         for bay in refs.curb {
             if self.curb.get(&bay) == Some(&id) {
                 self.curb.remove(&bay);
             }
+        }
+    }
+
+    fn update_transit(&mut self, id: HumanID, human: Option<&HumanEnt>) {
+        let transit = human.and_then(|human| match human.location {
+            Location::Transit(vehicle) => Some(vehicle),
+            _ => None,
+        });
+        if !self.by_human.contains_key(id) {
+            if transit.is_none() {
+                return;
+            }
+            self.by_human.insert(id, HumanTransportRefs::default());
+        }
+        let refs = &mut self.by_human[id];
+        if refs.transit != transit {
+            Self::replace_vehicle(id, &mut self.transit_riders, refs.transit, transit);
+            refs.transit = transit;
         }
     }
 
@@ -448,6 +477,7 @@ impl HumanActivity {
         }
         self.slots[slot].0 = id;
         self.transport.register(id, human);
+        self.transport.update_transit(id, Some(human));
         self.set(slot, HumanWork::membership(human) | engagement(human));
     }
 
@@ -488,6 +518,7 @@ impl HumanActivity {
             self.released += 1;
             self.engaged += 1;
         } else {
+            self.transport.update_transit(id, Some(human));
             self.transport.update(id, human);
             self.set(
                 Self::slot(id),
@@ -939,6 +970,21 @@ impl HumanStorage {
             .copied()
             .collect();
         (owner, riders)
+    }
+
+    pub fn transit_riders(&self, vehicle: VehicleID) -> impl Iterator<Item = HumanID> + '_ {
+        self.activity
+            .transport
+            .transit_riders
+            .get(&vehicle)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(move |&id| {
+                self.entities
+                    .get(id)
+                    .is_some_and(|human| human.location == Location::Transit(vehicle))
+            })
     }
 
     pub(crate) fn edit_active_movement_in_pool(
@@ -1830,6 +1876,7 @@ impl World {
                 VehicleKind::Car => RoadUserKind::Car,
                 VehicleKind::Truck => RoadUserKind::Truck,
                 VehicleKind::Bus => RoadUserKind::Bus,
+                VehicleKind::Tram => RoadUserKind::Tram,
             });
             (&mut vehicle.it, &mut vehicle.trans, vehicle.speed.0, kind)
         });

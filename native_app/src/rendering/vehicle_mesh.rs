@@ -50,7 +50,7 @@ pub fn vehicle_model(kind: ActorKind) -> Option<VehicleModel> {
         ActorKind::Truck => ("delivery_van.glb", VehicleKind::Truck),
         ActorKind::Bus => ("midi_bus.glb", VehicleKind::Bus),
         ActorKind::FireTruck => ("compact_fire_engine.glb", VehicleKind::Truck),
-        ActorKind::Pedestrian | ActorKind::RollingStock(_) => None?,
+        ActorKind::Pedestrian | ActorKind::RollingStock(_) | ActorKind::TramSection { .. } => None?,
     };
     Some(VehicleModel { file, sim })
 }

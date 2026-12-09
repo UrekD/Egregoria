@@ -32,7 +32,7 @@ struct Component {
 
 impl DrivingReachability {
     pub(super) fn build(map: &Map) -> Self {
-        let lane_ids: Vec<_> = map.lanes.keys().collect();
+        let lane_ids: Vec<_> = map.lanes.iter().filter_map(|(id, lane)| (!lane.kind.is_tram()).then_some(id)).collect();
         let mut index = SecondaryMap::with_capacity(lane_ids.len());
         for (i, &lane) in lane_ids.iter().enumerate() {
             index.insert(lane, i);
@@ -183,6 +183,14 @@ impl DrivingReachability {
 }
 
 // Iterative Kosaraju: visit lanes in slot order and successors in turn order.
+pub(super) fn track_components(
+    forward: &[Vec<usize>],
+    reverse: &[Vec<usize>],
+) -> (Vec<usize>, Vec<bool>) {
+    let (labels, components) = strong_components(forward, reverse);
+    (labels, components.into_iter().map(|component| component.cyclic).collect())
+}
+
 fn strong_components(
     forward: &[Vec<usize>],
     reverse: &[Vec<usize>],

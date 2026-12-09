@@ -7,6 +7,7 @@ use crate::rendering::building_props::{
 use crate::rendering::immediate::ImmediateDraw;
 use crate::rendering::map_rendering::placeholder_color::placeholder_color;
 use crate::rendering::service_mesh::{instance_dir, render_asset};
+use crate::rendering::world_snapshot::TransitStopMarker;
 use crate::rendering::MapRenderOptions;
 use crate::rendering::{BUILDING_LOD2_DISTANCE, BUILDING_LOD_DISTANCE};
 use crate::service_icon::ServiceIcon;
@@ -165,6 +166,8 @@ pub struct MapMeshHandler {
     bus_stop_revision: Option<u64>,
     /// The props the player removed that the cached cells were built without.
     removed: RemovedProps,
+    tram_stop_builder: MeshBuilder<false>,
+    tram_stop_mesh: Option<Mesh>,
 }
 
 type PropCell = (i32, i32);
@@ -179,11 +182,14 @@ struct CachedObj {
     prop_cells: BTreeMap<PropCell, Arc<Vec<InstancedMesh>>>,
     lots: Option<Mesh>,
     arrows: Option<SpriteBatch>,
+    /// Tram rails, wire and poles, one mesh per width tier. See `TRAM_LINE_SCALES`.
+    tram: [Option<Arc<Mesh>>; TRAM_LINE_SCALES.len()],
 }
 
 impl CachedObj {
     fn is_empty(&self) -> bool {
         self.road.is_empty()
+            && self.tram.iter().all(Option::is_none)
             && self.lots.is_none()
             && self.arrows.is_none()
             && self.build.is_empty()
@@ -256,6 +262,25 @@ struct MapBuilders {
     crosswalk_builder: MeshBuilder<false>,
     mesh_map: MeshBuilder<false>,
     mesh_lots: MeshBuilder<false>,
+    tram_lines: [MeshBuilder<false>; TRAM_LINE_SCALES.len()],
+}
+
+/// Widths of tram rails, overhead wire and poles are multiplied by one of these. Every tier is
+/// built once per chunk and `tram_line_tier` picks which one is drawn, so the lines never drop
+/// below `TRAM_LINE_MIN_PIXELS` on screen without rebuilding anything when the camera moves.
+const TRAM_LINE_SCALES: [f32; 5] = [1.0, 1.6, 2.6, 4.2, 6.8];
+const TRAM_LINE_MIN_PIXELS: f32 = 1.6;
+/// The thinnest tram line feature, the overhead wire.
+const TRAM_LINE_BASE_WIDTH: f32 = 0.34;
+
+fn tram_line_tier(cam: &Camera) -> usize {
+    let fovy = cam.fovy.to_radians();
+    let meters_per_pixel = 2.0 * (cam.dist / fovy.sin()) * (fovy * 0.5).tan() / cam.viewport_h;
+    let wanted = TRAM_LINE_MIN_PIXELS * meters_per_pixel / TRAM_LINE_BASE_WIDTH;
+    TRAM_LINE_SCALES
+        .iter()
+        .position(|&scale| scale >= wanted)
+        .unwrap_or(TRAM_LINE_SCALES.len() - 1)
 }
 
 const ZONING_OVERVIEW_DISTANCE: f32 = 900.0;
@@ -1696,6 +1721,7 @@ impl MapMeshHandler {
             prop_counts: PropCounts::default(),
             zonemeshes,
             mesh_lots: MeshBuilder::new(gfx.tess_material),
+            tram_lines: std::array::from_fn(|_| MeshBuilder::new(gfx.tess_material)),
         };
 
         let bus_stop_texture = ServiceIcon::BusStop.texture(gfx);
@@ -1705,6 +1731,8 @@ impl MapMeshHandler {
             bus_stop_batch: None,
             bus_stop_revision: None,
             removed: RemovedProps::default(),
+            tram_stop_builder: MeshBuilder::new(gfx.tess_material),
+            tram_stop_mesh: None,
             cache: Default::default(),
             staged: Default::default(),
             rebuilt_version: None,
@@ -1731,22 +1759,42 @@ impl MapMeshHandler {
 
     pub(crate) fn draw_transit_stops(
         &mut self,
-        positions: &[Vec3],
+        stops: &[TransitStopMarker],
         revision: u64,
         ctx: &mut FrameContext<'_>,
     ) {
         if self.bus_stop_revision != Some(revision) {
             self.bus_stop_builder.clear();
+            self.tram_stop_builder.clear();
             let dir = upright_sprite([Vec2::X, Vec2::Y]).0.z0();
-            for position in positions {
-                self.bus_stop_builder
-                    .push(position.up(1.2), dir, LinearColor::WHITE, (12.0, 12.0));
+            let mut tram = self.tram_stop_builder.mk_tess();
+            for stop in stops {
+                if stop.tram {
+                    let top = stop.pos.up(3.2);
+                    tram.set_color(LinearColor::gray(0.55));
+                    tram.draw_stroke_full(stop.pos, top, Vec2::X, 0.18);
+                    tram.draw_stroke_full(stop.pos, top, Vec2::Y, 0.18);
+                    tram.set_color(crate::gui::road_options::TRAM_TRACK_COLOR);
+                    tram.draw_stroke_full(top.up(-0.9), top.up(0.8), Vec2::X, 1.65);
+                    tram.draw_stroke_full(top.up(-0.9), top.up(0.8), Vec2::Y, 1.65);
+                } else {
+                    self.bus_stop_builder.push(
+                        stop.pos.up(1.2),
+                        dir,
+                        LinearColor::WHITE,
+                        (12.0, 12.0),
+                    );
+                }
             }
             self.bus_stop_batch = self.bus_stop_builder.build(ctx.gfx);
+            self.tram_stop_mesh = self.tram_stop_builder.build(ctx.gfx);
             self.bus_stop_revision = Some(revision);
         }
         if let Some(batch) = &self.bus_stop_batch {
             ctx.draw(batch.clone());
+        }
+        if let Some(mesh) = &self.tram_stop_mesh {
+            ctx.draw(mesh.clone());
         }
     }
 
@@ -1856,6 +1904,9 @@ impl MapMeshHandler {
             }
 
             cached.lots = b.mesh_lots.build(gfx);
+            for (slot, builder) in cached.tram.iter_mut().zip(&mut b.tram_lines) {
+                *slot = builder.build(gfx).map(Arc::new);
+            }
             cached.arrows = b.arrow_builder.build(gfx);
         }
 
@@ -1930,14 +1981,24 @@ impl MapMeshHandler {
         }
     }
 
-    pub fn draw(&mut self, map: &RenderMap, options: MapRenderOptions, ctx: &mut FrameContext<'_>) {
+    pub fn draw(
+        &mut self,
+        map: &RenderMap,
+        cam: &Camera,
+        options: MapRenderOptions,
+        ctx: &mut FrameContext<'_>,
+    ) {
         profiling::scope!("prepare map mesh");
+        let tram_tier = tram_line_tier(cam);
         for v in self.cache.values() {
             ctx.draw(v.build.clone());
             for batches in v.prop_cells.values() {
                 ctx.draw(batches.clone());
             }
             ctx.draw(v.road.clone());
+            if let Some(ref x) = v.tram[tram_tier] {
+                ctx.draw(x.clone());
+            }
             if options.show_arrows {
                 if let Some(ref x) = v.arrows {
                     ctx.draw(x.clone());
@@ -2480,11 +2541,60 @@ impl MapBuilders {
         //}
     }
 
+    fn draw_tram_track(tess: &mut Tesselator, points: &PolyLine3, poles: bool, scale: f32) {
+        let Some(first) = points.first_dir() else {
+            return;
+        };
+        let Some(last) = points.last_dir() else {
+            return;
+        };
+        // Keep the rail pair legible against both asphalt and the track bed at city zoom.
+        let rail_width = 0.38 * scale;
+        // Widen outwards so the gap between the rails stays the same.
+        let rail_offset = 0.66 + (rail_width - 0.38) * 0.5;
+        tess.set_color(LinearColor::new(0.66, 0.70, 0.69, 1.0));
+        for offset in [-rail_offset, rail_offset] {
+            tess.draw_polyline_full(
+                points.iter().map(|p| p.up(0.075)),
+                first.xy(),
+                last.xy(),
+                rail_width,
+                offset,
+            );
+        }
+        // Pale copper stands out against both the dark asphalt and the grass.
+        tess.set_color(LinearColor::new(0.92, 0.72, 0.38, 1.0));
+        let wire_height = 5.2;
+        tess.draw_polyline_full(
+            points.iter().map(|p| p.up(wire_height)),
+            first.xy(),
+            last.xy(),
+            TRAM_LINE_BASE_WIDTH * scale,
+            0.0,
+        );
+        if poles {
+            // Poles are fat enough already, only grow them half as fast.
+            let scale = scale.sqrt();
+            for (p, dir) in points.equipoints_dir(32.0, true) {
+                let Some(dir) = dir.xy().try_normalize() else {
+                    continue;
+                };
+                let mast = p + dir.perpendicular().z0() * -2.35;
+                let top = mast.up(wire_height + 0.24);
+                tess.draw_stroke_full(mast, top, dir, 0.38 * scale);
+                tess.draw_stroke_full(mast, top, dir.perpendicular(), 0.38 * scale);
+                tess.draw_stroke(top, p.up(wire_height), 0.33 * scale);
+            }
+        }
+    }
+
     fn map_mesh(&mut self, map: &RenderMap, chunk: SubscriberChunkID) {
         self.arrow_builder.clear();
         self.crosswalk_builder.clear();
         self.mesh_map.clear();
         self.mesh_lots.clear();
+        self.tram_lines.iter_mut().for_each(MeshBuilder::clear);
+        let tram_lines = &mut self.tram_lines;
 
         let mut tess_map = self.mesh_map.mk_tess();
         let mut tess_lots = self.mesh_lots.mk_tess();
@@ -2576,6 +2686,7 @@ impl MapBuilders {
                     match l.kind {
                         LaneKind::Walking => hig_col,
                         LaneKind::Parking => low_col,
+                        LaneKind::Tram => LinearColor::new(0.12, 0.15, 0.14, 1.0),
                         _ => mid_col,
                     },
                     l.kind.width() - 0.25,
@@ -2587,6 +2698,11 @@ impl MapBuilders {
                     0.25,
                     l.dist_from_bottom - road.width * 0.5 + l.kind.width(),
                 );
+                if l.kind == LaneKind::Tram {
+                    for (builder, scale) in tram_lines.iter_mut().zip(TRAM_LINE_SCALES) {
+                        Self::draw_tram_track(&mut builder.mk_tess(), &l.points, true, scale);
+                    }
+                }
             }
         }
 
@@ -2639,13 +2755,18 @@ impl MapBuilders {
                 tess_map.draw_polyline_with_dir(&p, first_dir, last_dir, w - 0.25);
             }
 
-            // Rail turns
             for turn in inter
                 .turns()
-                .filter(|turn| matches!(turn.kind, TurnKind::Rail))
+                .filter(|turn| matches!(turn.kind, TurnKind::Rail | TurnKind::Tram))
             {
-                ppoly.clear_extend(turn.points.as_slice());
-                Self::draw_rail(&mut tess_map, &ppoly, 0.0, false);
+                if turn.kind == TurnKind::Tram {
+                    for (builder, scale) in tram_lines.iter_mut().zip(TRAM_LINE_SCALES) {
+                        Self::draw_tram_track(&mut builder.mk_tess(), &turn.points, false, scale);
+                    }
+                } else {
+                    ppoly.clear_extend(turn.points.as_slice());
+                    Self::draw_rail(&mut tess_map, &ppoly, 0.0, false);
+                }
             }
         }
 
@@ -2910,4 +3031,39 @@ pub(crate) fn intersection_mesh(
             add_idx(a as u32);
         });
     });
+}
+
+#[cfg(test)]
+mod tram_line_tests {
+    use super::*;
+
+    fn camera_at(dist: f32) -> Camera {
+        let mut cam = Camera::new(Vec3::ZERO, 1280.0, 720.0);
+        cam.dist = dist;
+        cam
+    }
+
+    #[test]
+    fn tram_lines_keep_a_minimum_screen_width() {
+        let mut previous = 0;
+        for dist in [20.0, 100.0, 175.0, 300.0, 490.0, 900.0] {
+            let cam = camera_at(dist);
+            let tier = tram_line_tier(&cam);
+            assert!(
+                tier >= previous,
+                "tier must not shrink as the camera pulls back"
+            );
+            previous = tier;
+
+            let fovy = cam.fovy.to_radians();
+            let meters_per_pixel = 2.0 * (dist / fovy.sin()) * (fovy * 0.5).tan() / 720.0;
+            let pixels = TRAM_LINE_BASE_WIDTH * TRAM_LINE_SCALES[tier] / meters_per_pixel;
+            if tier + 1 < TRAM_LINE_SCALES.len() {
+                assert!(pixels >= TRAM_LINE_MIN_PIXELS, "{dist}: {pixels} px");
+            }
+        }
+        assert_eq!(tram_line_tier(&camera_at(20.0)), 0);
+        assert_eq!(tram_line_tier(&camera_at(100.0)), 0);
+        assert!(tram_line_tier(&camera_at(490.0)) >= 3);
+    }
 }

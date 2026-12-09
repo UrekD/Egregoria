@@ -26,6 +26,7 @@ pub struct RoadUsers {
     pub cars: u32,
     pub trucks: u32,
     pub buses: u32,
+    pub trams: u32,
     pub pedestrians: u32,
     pub cargo: Vec<TruckCargoRow>,
 }
@@ -128,6 +129,7 @@ pub fn sample_road_users(sim: &Simulation, road: RoadID) -> RoadUsers {
         match vehicle.vehicle.kind {
             VehicleKind::Car => users.cars += 1,
             VehicleKind::Bus => users.buses += 1,
+            VehicleKind::Tram => users.trams += 1,
             VehicleKind::Truck => {
                 users.trucks += 1;
                 let cargo = match cargo.manifest_for(id) {
@@ -235,11 +237,16 @@ pub(crate) fn vehicle_lane<'a>(
                 {
                     return None;
                 }
-                let id = map.nearest_lane(pos, LaneKind::Driving, Some(LANE_SEARCH_RADIUS))?;
+                let kind = if matches!(entity.vehicle.kind, VehicleKind::Tram) {
+                    LaneKind::Tram
+                } else {
+                    LaneKind::Driving
+                };
+                let id = map.nearest_lane(pos, kind, Some(LANE_SEARCH_RADIUS))?;
                 map.get(id)?
             };
             (requested(lane.parent)
-                && matches!(lane.kind, LaneKind::Driving | LaneKind::Bus)
+                && road_lane_for(entity.vehicle.kind, lane.kind)
                 && within_lane(lane, pos))
             .then_some(lane)
         }
@@ -255,7 +262,8 @@ pub struct SpeedObservation {
 }
 
 pub(crate) fn is_dwelling(transit: &Transit, id: VehicleID, ent: &VehicleEnt) -> bool {
-    matches!(ent.vehicle.kind, VehicleKind::Bus)
+    // INT-B: trams dwell on runs like buses do.
+    matches!(ent.vehicle.kind, VehicleKind::Bus | VehicleKind::Tram)
         && transit
             .runs
             .get(&id)
@@ -304,6 +312,14 @@ impl VehicleSpeedSample {
 
 pub(crate) fn speed_observation(ent: &VehicleEnt, lane: &Lane) -> Option<SpeedObservation> {
     VehicleSpeedSample::capture(ent)?.at_limit(lane.speed_limit)
+}
+
+fn road_lane_for(vehicle: VehicleKind, lane: LaneKind) -> bool {
+    if matches!(vehicle, VehicleKind::Tram) {
+        lane == LaneKind::Tram
+    } else {
+        matches!(lane, LaneKind::Driving | LaneKind::Bus)
+    }
 }
 
 fn sample_visible(

@@ -61,6 +61,7 @@ pub enum VehicleKind {
     Car,
     Truck,
     Bus,
+    Tram,
 }
 
 #[derive(Debug, Serialize, Deserialize, Inspect)]
@@ -92,11 +93,21 @@ pub fn put_vehicle_in_transport_grid(sim: &Simulation, w: f32, trans: Transform)
 }
 
 impl VehicleKind {
+    /// Longitudinal length of the body. Legacy road users use the diameter of
+    /// their round collider for both dimensions.
+    pub fn body_length(self) -> f32 {
+        match self {
+            Self::Tram => 22.0,
+            _ => self.width(),
+        }
+    }
+
     pub fn width(self) -> f32 {
         match self {
             VehicleKind::Car => 4.5,
             VehicleKind::Truck => 6.0,
             VehicleKind::Bus => 9.0,
+            VehicleKind::Tram => 3.0,
         }
     }
 
@@ -105,12 +116,14 @@ impl VehicleKind {
             VehicleKind::Car => 3.0,
             VehicleKind::Truck => 2.5,
             VehicleKind::Bus => 2.0,
+            VehicleKind::Tram => 1.1,
         }
     }
 
     pub fn deceleration(self) -> f32 {
         match self {
             VehicleKind::Car | VehicleKind::Bus | VehicleKind::Truck => 6.0,
+            VehicleKind::Tram => 2.4,
         }
     }
 
@@ -119,6 +132,7 @@ impl VehicleKind {
             VehicleKind::Car => 0.5,
             VehicleKind::Truck => 3.0,
             VehicleKind::Bus => 4.0,
+            VehicleKind::Tram => 14.0,
         }
     }
 
@@ -126,6 +140,7 @@ impl VehicleKind {
         match self {
             VehicleKind::Car => 1.0,
             VehicleKind::Truck | VehicleKind::Bus => 0.8,
+            VehicleKind::Tram => 10.5 / 9.0,
         }
     }
 
@@ -133,7 +148,7 @@ impl VehicleKind {
         match self {
             VehicleKind::Car => 1.0,
             VehicleKind::Truck => 0.9,
-            VehicleKind::Bus => 0.8,
+            VehicleKind::Bus | VehicleKind::Tram => 0.8,
         }
     }
 }
@@ -162,9 +177,19 @@ pub fn unpark(sim: &mut Simulation, vehicle: VehicleID) {
     if sim.read::<DrivewayTraffic>().owns(vehicle) {
         return;
     }
-    let v = unwrap_ret!(sim.world.vehicles.get_mut(vehicle));
+    let v = unwrap_ret!(sim.world.vehicles.get(vehicle));
     let w = v.vehicle.kind.width();
     let trans = v.trans;
+    if matches!(v.vehicle.kind, VehicleKind::Tram)
+        || !super::tram_grant::placement_clear(
+            &sim.resources,
+            trans.pos,
+            super::tram_footprint::Footprint::Disc(w * 0.5),
+        )
+    {
+        return;
+    }
+    let v = &mut sim.world.vehicles[vehicle];
 
     match std::mem::replace(&mut v.vehicle.state, VehicleState::Driving) {
         VehicleState::Parked(spot) => sim.write::<ParkingManagement>().free(spot),
@@ -322,6 +347,14 @@ fn apply_parking_relocation(
             .relocate_truck_parking(vehicle, old, new_spot.as_ref().map(|(spot, _)| spot.id()));
     }
     let width = v.vehicle.kind.width();
+    let placement_held = release_pose.is_some_and(|pose| {
+        !super::tram_grant::placement_clear(
+            &sim.resources,
+            pose.pos,
+            super::tram_footprint::Footprint::Disc(width * 0.5),
+        )
+    });
+    let release_pose = release_pose.filter(|_| !placement_held);
     if let Some(collider) = sim.world.vehicles[vehicle].collider.take() {
         sim.write::<TransportGrid>().remove_maintain(collider.0);
     }
@@ -343,6 +376,14 @@ fn apply_parking_relocation(
         v.trans.pos = door;
     }
     v.collider = released;
+    if placement_held {
+        v.vehicle.state = if matches!(v.vehicle.kind, VehicleKind::Truck) {
+            VehicleState::ParkedAtDepot
+        } else {
+            VehicleState::ParkedOffRoad
+        };
+        v.it = Itinerary::NONE;
+    }
     if let Some(pose) = release_pose {
         v.trans = pose;
     }
@@ -538,14 +579,27 @@ pub(crate) fn edit_lane_pose(
             if reserved.iter().any(|&(other, size)| overlaps(other, size)) {
                 continue;
             }
-            let extent = Vec2::splat(radius + VehicleKind::Bus.width() * 0.5);
+            let body = super::footprint(&TransportState {
+                radius,
+                dir: dir.xy(),
+                ..Default::default()
+            });
+            let extent = Vec2::splat(body.bound() + grid.max_radius());
             let mut occupied = false;
             for (handle, point) in grid.query(pos.xy() - extent, pos.xy() + extent) {
                 spend_water_work(remaining, 1).ok()?;
                 if own.is_none_or(|own| own.0 != handle) {
-                    occupied |= grid
-                        .get(handle)
-                        .is_some_and(|(_, state)| overlaps(point.z(state.height), state.radius));
+                    occupied |= grid.get(handle).is_some_and(|(_, state)| {
+                        if grid.max_radius() <= VehicleKind::Bus.width() * 0.5 {
+                            overlaps(point.z(state.height), state.radius)
+                        } else {
+                            (pos.z - state.height).abs() <= LEVEL_TOLERANCE
+                                && super::footprints_overlap(
+                                    (pos.xy(), body),
+                                    (point, grid.body(handle, state)),
+                                )
+                        }
+                    });
                 }
             }
             let pose = Transform::new_dir(pos, dir);
@@ -631,6 +685,7 @@ pub(crate) fn recover_edit_vehicles(
         }
         let vehicle = &sim.world.vehicles[car];
         let trans = vehicle.trans;
+        // TRAM-AUDIT: retire tram service through the tram lifecycle before ordinary relocation.
         if matches!(vehicle.vehicle.kind, VehicleKind::Bus) {
             sim.read::<crate::utils::par_command_buffer::ParCommandBuffer<VehicleEnt>>()
                 .kill(car);
@@ -694,6 +749,7 @@ pub(crate) fn evacuate_site_parking(sim: &mut Simulation, site: crate::map::Buil
     let mut remaining = MAX_WATER_BATCH_WORK;
     for (id, driver, was_stored) in actors {
         if let Some(car) = sim.world.vehicles.get(id) {
+            // TRAM-AUDIT: tram bodies must stay out of driveway and parking recovery.
             let at_driveway = car.it.driveway_phase().is_some();
             if was_stored || at_driveway {
                 let (trans, width, collider) = (car.trans, car.vehicle.kind.width(), car.collider);
@@ -717,7 +773,13 @@ pub(crate) fn evacuate_site_parking(sim: &mut Simulation, site: crate::map::Buil
                         collider,
                         &destinations,
                         &mut remaining,
-                        |_, _| Some(true),
+                        |pose, _| {
+                            Some(super::tram_grant::placement_clear(
+                                &sim.resources,
+                                pose.pos,
+                                super::tram_footprint::Footprint::Disc(width * 0.5),
+                            ))
+                        },
                     )
                 } else {
                     None
@@ -857,6 +919,9 @@ pub fn spawn_parked_vehicle(
     kind: VehicleKind,
     near: Vec3,
 ) -> Option<VehicleID> {
+    if matches!(kind, VehicleKind::Tram) {
+        return None;
+    }
     let map = sim.map();
     let mut pm = sim.write::<ParkingManagement>();
     let spot_id = pm.reserve_near(near, &map).ok()?;
@@ -891,6 +956,10 @@ pub fn spawn_parked_vehicle_with_spot(
     kind: VehicleKind,
     spot_id: SpotReservation,
 ) -> Option<VehicleID> {
+    if matches!(kind, VehicleKind::Tram) {
+        sim.write::<ParkingManagement>().free(spot_id);
+        return None;
+    }
     if matches!(kind, VehicleKind::Truck) {
         sim.write::<ParkingManagement>()
             .track_truck_reservation(&spot_id);
@@ -913,7 +982,19 @@ pub fn spawn_parked_vehicle_with_spot(
 pub fn spawn_driving_vehicle(
     sim: &mut Simulation,
     kind: VehicleKind,
+    trans: Transform,
+) -> Option<VehicleID> {
+    if matches!(kind, VehicleKind::Tram) {
+        return None;
+    }
+    spawn_on_route(sim, kind, trans, Itinerary::NONE)
+}
+
+pub(super) fn spawn_on_route(
+    sim: &mut Simulation,
+    kind: VehicleKind,
     mut trans: Transform,
+    itinerary: Itinerary,
 ) -> Option<VehicleID> {
     let length_sq = trans.dir.mag2();
     if !trans.pos.is_finite() || !length_sq.is_finite() || trans.dir.xy().mag2() < f32::EPSILON {
@@ -921,18 +1002,56 @@ pub fn spawn_driving_vehicle(
     }
     trans.dir /= length_sq.sqrt();
 
-    let radius = kind.width() * 0.5;
+    let tram = matches!(kind, VehicleKind::Tram);
+    if tram {
+        let map = sim.map();
+        let traversal = itinerary.get_travers()?;
+        let crate::map::TraverseKind::Lane(lane) = traversal.kind else {
+            return None;
+        };
+        let lane = map.get(lane)?;
+        if lane.kind != LaneKind::Tram
+            || traversal.dir != crate::map::TraverseDirection::Forward
+            || !itinerary.is_tram_route()
+            || lane.points.len() < 2
+        {
+            return None;
+        }
+        let (position, _, direction) = lane.points.project_segment_dir(trans.pos);
+        let offset = crate::map_dynamic::distance_on_path(&lane.points, trans.pos);
+        let half = kind.body_length() * 0.5;
+        if !trans.pos.is_close(position, 0.25)
+            || trans.dir.dot(direction) <= 0.0
+            || offset < half + super::tram_grant::CLEAR_MARGIN
+            || offset + half > lane.points.length()
+        {
+            return None;
+        }
+    }
+    let state = TransportState {
+        radius: kind.body_length() * 0.5,
+        dir: trans.dir.xy(),
+        ..Default::default()
+    };
+    let body = if tram {
+        super::footprint_on_route(&sim.map(), &itinerary, trans.pos, &state, None)
+    } else {
+        super::footprint(&state)
+    };
+    if !super::tram_grant::placement_clear(&sim.resources, trans.pos, body) {
+        return None;
+    }
     {
         let grid = sim.read::<TransportGrid>();
         let center = trans.pos.xy();
-        let extent = Vec2::splat(radius + VehicleKind::Bus.width() * 0.5);
+        let extent = Vec2::splat(body.bound() + grid.max_radius());
         if grid
             .query_aabb(center - extent, center + extent)
             .any(|(id, pos)| {
                 grid.get(id).is_some_and(|(_, other)| {
-                    other.group == TransportationGroup::Vehicles
+                    (other.group == TransportationGroup::Vehicles || tram)
                         && (trans.pos.z - other.height).abs() <= 5.0
-                        && center.is_close(pos, radius + other.radius)
+                        && super::footprints_overlap((center, body), (pos, grid.body(id, other)))
                 })
             })
         {
@@ -940,22 +1059,30 @@ pub fn spawn_driving_vehicle(
         }
     }
 
+    let id = spawn_admitted_driving_vehicle(sim, kind, trans, itinerary);
+    if tram {
+        let handle = sim.world.vehicles[id].collider.unwrap().0;
+        sim.write::<TransportGrid>().set_tram_body(handle, body);
+    }
+    Some(id)
+}
+
+/// Allocate a collider only after the caller has checked the spawn pose.
+pub(super) fn spawn_admitted_driving_vehicle(
+    sim: &mut Simulation,
+    kind: VehicleKind,
+    trans: Transform,
+    itinerary: Itinerary,
+) -> VehicleID {
     let mut rng = sim.write::<RandProvider>();
     let tint = match kind {
         VehicleKind::Car => get_random_car_color(&mut rng),
-        VehicleKind::Truck | VehicleKind::Bus => Color::WHITE,
+        VehicleKind::Truck | VehicleKind::Bus | VehicleKind::Tram => Color::WHITE,
     };
     let vehicle = Vehicle::with_state(kind, VehicleState::Driving, tint, &mut rng);
     drop(rng);
 
-    let id = make_vehicle_entity(sim, trans, vehicle, Itinerary::NONE, true);
-    let collider = sim.world.vehicles[id].collider.unwrap();
-    sim.write::<TransportGrid>()
-        .get_mut(collider.0)
-        .unwrap()
-        .1
-        .height = trans.pos.z;
-    Some(id)
+    insert_vehicle_entity(sim, trans, vehicle, itinerary, true)
 }
 
 pub(crate) fn spawn_fire_truck(sim: &mut Simulation, bay: Transform) -> VehicleID {
@@ -981,15 +1108,28 @@ pub(crate) fn spawn_truck_at_depot(sim: &mut Simulation, door: Vec3) -> VehicleI
     make_vehicle_entity(sim, Transform::new(door), vehicle, Itinerary::NONE, false)
 }
 
-pub fn make_vehicle_entity(
+pub(crate) fn make_vehicle_entity(
     sim: &mut Simulation,
     trans: Transform,
     vehicle: Vehicle,
     it: Itinerary,
     mk_collider: bool,
 ) -> VehicleID {
-    let w = vehicle.kind.width();
+    assert!(
+        !matches!(vehicle.kind, VehicleKind::Tram),
+        "tram vehicles are disabled"
+    );
+    insert_vehicle_entity(sim, trans, vehicle, it, mk_collider)
+}
 
+fn insert_vehicle_entity(
+    sim: &mut Simulation,
+    trans: Transform,
+    vehicle: Vehicle,
+    it: Itinerary,
+    mk_collider: bool,
+) -> VehicleID {
+    let w = vehicle.kind.body_length();
     let mut collider = None;
     if mk_collider {
         collider = Some(put_vehicle_in_transport_grid(sim, w, trans));
@@ -1005,6 +1145,57 @@ pub fn make_vehicle_entity(
         sim.write::<ParkingManagement>().claim_vehicle(spot, id);
     }
     id
+}
+
+/// Whether a tram fits inside a platform window, expressed in metres along its berth lane.
+pub fn tram_berth_reached(
+    map: &Map,
+    itinerary: &Itinerary,
+    pose: Transform,
+    lane: LaneID,
+    direction: Vec3,
+    platform: std::ops::RangeInclusive<f32>,
+    length: f32,
+) -> bool {
+    use crate::map::{TraverseDirection, TraverseKind};
+
+    if !itinerary.get_travers().is_some_and(|step| {
+        step.kind == TraverseKind::Lane(lane) && step.dir == TraverseDirection::Forward
+    }) || !pose.pos.is_finite()
+        || !pose.dir.is_finite()
+        || !direction.is_finite()
+        || pose.dir.dot(direction) <= 0.0
+        || !length.is_finite()
+        || length <= 0.0
+    {
+        return false;
+    }
+    let Some(lane) = map.get(lane).filter(|lane| lane.kind == LaneKind::Tram) else {
+        return false;
+    };
+    if lane.points.len() < 2 {
+        return false;
+    }
+    let (point, segment) = lane.points.project_segment(pose.pos);
+    if !pose.pos.is_close(point, 0.25) {
+        return false;
+    }
+    let Some(start) = segment.checked_sub(1) else {
+        return false;
+    };
+    let offset = lane
+        .points
+        .segments()
+        .take(start)
+        .map(|edge| edge.src.distance(edge.dst))
+        .sum::<f32>()
+        + lane.points[start].distance(point);
+    let rear = offset - length * 0.5;
+    let front = offset + length * 0.5;
+    rear >= 0.0
+        && front <= lane.points.length()
+        && platform.contains(&rear)
+        && platform.contains(&front)
 }
 
 pub fn get_random_car_color(r: &mut RandProvider) -> Color {
@@ -1049,10 +1240,15 @@ impl Vehicle {
         tint: Color,
         rng: &mut RandProvider,
     ) -> Self {
+        let speed_multiplier = 0.95 + 0.1 * rng.next_f32();
         Self {
             ang_velocity: 0.0,
             wait_time: 0.0,
-            max_speed_multiplier: 0.95 + 0.1 * rng.next_f32(),
+            max_speed_multiplier: if matches!(kind, VehicleKind::Tram) {
+                1.0
+            } else {
+                speed_multiplier
+            },
             state,
             kind,
             tint,
@@ -2075,6 +2271,8 @@ mod pathpark_driveway {
             }
             let map = resources.read::<Map>();
             let now = crate::map_dynamic::transit::elapsed_ticks(resources).0;
+            let tram_reservations = resources.read::<crate::map_dynamic::transit::TramTransit>();
+            let tram_sweeps = tram_reservations.grants.sweeps(&map);
             let mut grid = resources.write::<TransportGrid>();
             traffic.properties.update(world, &mut grid, |car, door| {
                 let cbuf = resources.read::<crate::ParCommandBuffer<crate::VehicleEnt>>();
@@ -2083,7 +2281,7 @@ mod pathpark_driveway {
                 });
             });
             for facility in &mut traffic.facilities {
-                if facility.advance(world, &map, &mut grid, now) {
+                if facility.advance(world, &map, &mut grid, now, &tram_sweeps) {
                     facility.claim = None;
                 }
             }
@@ -2235,6 +2433,7 @@ mod pathpark_driveway {
             map: &Map,
             grid: &mut TransportGrid,
             now: u64,
+            tram_sweeps: &crate::transportation::tram_grant::SweepIndex,
         ) -> bool {
             let Some(claim) = &mut self.claim else {
                 return false;
@@ -2243,15 +2442,26 @@ mod pathpark_driveway {
                 return true;
             };
             let geometry = self.geometry;
+            let position = actor.trans.pos;
+            let blocked = |next| {
+                tram_sweeps.along(position, next, car_extent()).any(|(_, state, sweep)| {
+                    sweep.blocks_step(*state, position, next, car_extent())
+                })
+            };
             match &mut claim.motion {
                 Motion::Held => {
-                    if !geometry.into.occupied(grid, actor.collider) {
+                    if !blocked(geometry.into.pose(0).pos)
+                        && !geometry.into.occupied(grid, actor.collider)
+                    {
                         actor.trans = geometry.into.pose(0);
                         actor.it = Itinerary::at_driveway(DrivewayPhase::Entering);
                         claim.motion = Motion::Entering(0);
                     }
                 }
                 Motion::Entering(tick) => {
+                    if blocked(geometry.into.pose(*tick + 1).pos) {
+                        return false;
+                    }
                     *tick += 1;
                     actor.trans = geometry.into.pose(*tick);
                     if *tick == MOTION_TICKS {
@@ -2310,6 +2520,15 @@ mod pathpark_driveway {
                             DirectedSearchResult::Feasible(plan) => request.ready = Some(plan),
                         }
                     }
+                    if tram_sweeps.near(geometry.out.pose(0).pos, car_extent()).any(|(_, _, sweep)| {
+                        sweep.overlaps(
+                            geometry.out.pose(0).pos,
+                            crate::transportation::tram_footprint::Footprint::Disc(car_extent()),
+                        )
+                    }) {
+                        *blocker = Some(DrivewayBlocker::ReceivingSpace);
+                        return false;
+                    }
                     match request.check_sweep(&geometry.out, grid, &mut slice) {
                         Some(false) => {
                             let route = request.ready.take().unwrap();
@@ -2338,6 +2557,9 @@ mod pathpark_driveway {
                     }
                 }
                 Motion::Exiting { tick, .. } => {
+                    if blocked(geometry.out.pose(*tick + 1).pos) {
+                        return false;
+                    }
                     *tick += 1;
                     actor.trans = geometry.out.pose(*tick);
                     if *tick == MOTION_TICKS {
@@ -2442,3 +2664,7 @@ mod pathpark_driveway {
         VehicleKind::Car.width() * 0.5
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/p8_tram_motion.rs"]
+mod p8_tram_motion;

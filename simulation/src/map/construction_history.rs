@@ -701,8 +701,15 @@ impl MapPatch {
             }
         }
 
+        let counts = |side: usize| self.roads.0.values().filter(|sides| {
+            sides[side].as_ref().is_some_and(|road| road.lanes_iter().any(|(_, k)| k.is_tram()))
+        }).count();
+        map.tram_road_count = map.tram_road_count + counts(to) - counts(from);
         apply_hop(&mut map.roads, staged.roads, &self.roads, to);
         apply_hop(&mut map.lanes, staged.lanes, &self.lanes, to);
+        for &id in self.lanes.0.keys() {
+            map.sync_tram_lane(id);
+        }
         apply_hop(
             &mut map.intersections,
             staged.junctions,

@@ -24,6 +24,10 @@ const MAX_TURN_SEGMENT_PAIRS: usize = 16_384;
 const STOP_DWELL: u64 = game_secs_to_ticks(1);
 const AGE_PRIORITY: u64 = game_secs_to_ticks(60);
 pub(crate) const GAP: f32 = 0.8;
+
+pub(crate) const fn receiving_storage(length: f32) -> f32 {
+    length + GAP
+}
 pub(crate) const VEHICLE_BODY_RADIUS: f32 = 1.0;
 pub(crate) fn roundabout_exit_storage() -> f32 {
     super::VehicleKind::Bus.width() + GAP
@@ -346,9 +350,33 @@ pub(crate) struct EntryBoundary {
     pub controlled: bool,
     bounded: bool,
     overlaps: bool,
+    tram_reserved: bool,
 }
 
 impl EntryBoundary {
+    pub(crate) fn admit_tram(
+        &self,
+        grants: &super::tram_grant::TramGrants,
+        owner: EntryOwner,
+    ) -> Result<(), HoldReason> {
+        #[cfg(feature = "junction-work")]
+        if super::junction_work::watches(Some(self.crossing.turn.parent)) {
+            super::junction_work::record(|work| work.entry_decisions += 1);
+        }
+        if !self.valid || !self.bounded || self.crossing.backwards {
+            return Err(HoldReason::InvalidTraversal);
+        }
+        let vehicle = match owner {
+            EntryOwner::Vehicle(id) => Some(id),
+            EntryOwner::Human(_) => None,
+        };
+        if grants.admits_tram(vehicle, self.crossing.turn) {
+            Ok(())
+        } else {
+            Err(HoldReason::Conflict)
+        }
+    }
+
     pub(crate) fn reached_by(&self, travel: f32) -> bool {
         travel > self.distance
     }
@@ -608,7 +636,41 @@ pub(crate) fn entry_boundary(
     travel: f32,
     half_extent: f32,
 ) -> Option<EntryBoundary> {
-    if !map.needs_junction_entry_checks() {
+    entry_boundary_inner(map, it, position, travel, half_extent, false, None)
+}
+
+pub(crate) fn tram_entry_boundary(
+    map: &Map,
+    it: &Itinerary,
+    position: Vec3,
+    travel: f32,
+    half_extent: f32,
+) -> Option<EntryBoundary> {
+    entry_boundary_inner(map, it, position, travel, half_extent, true, None)
+}
+
+pub(crate) fn entry_boundary_with_trams(
+    map: &Map,
+    it: &Itinerary,
+    position: Vec3,
+    travel: f32,
+    user: MovingOwner,
+    trams: &super::tram_grant::TramGrants,
+) -> Option<EntryBoundary> {
+    let reservations = (!trams.is_empty()).then_some((trams, user.owner));
+    entry_boundary_inner(map, it, position, travel, user.half_extent, false, reservations)
+}
+
+fn entry_boundary_inner(
+    map: &Map,
+    it: &Itinerary,
+    position: Vec3,
+    travel: f32,
+    half_extent: f32,
+    tram_check: bool,
+    reservations: Option<(&super::tram_grant::TramGrants, EntryOwner)>,
+) -> Option<EntryBoundary> {
+    if !tram_check && reservations.is_none() && !map.needs_junction_entry_checks() {
         return None;
     }
     let route = it.get_route()?;
@@ -618,12 +680,20 @@ pub(crate) fn entry_boundary(
     let roundabout = map.is_yield_roundabout(crossing.turn.parent);
     let controlled = configured(map, crossing.turn.parent).is_some()
         && !(roundabout && turn_kind(map, crossing.turn) == Some(TurnKind::WalkingCorner));
-    if !controlled && rules.is_none_or(|rules| rules.allows(crossing.turn)) {
-        return None;
-    }
     // Endpoint proximity is a lower bound even for curved approach paths.
     let terminal = it.local_path().first().copied()?;
-    if position.distance(terminal) > travel + half_extent + HOLD_TOLERANCE {
+    let mouth_distance = position.distance(terminal);
+    if mouth_distance > travel + half_extent + HOLD_TOLERANCE {
+        return None;
+    }
+    let tram_reserved = reservations.is_some_and(|(trams, owner)| {
+        let vehicle = match owner {
+            EntryOwner::Vehicle(id) => Some(id),
+            EntryOwner::Human(_) => None,
+        };
+        trams.blocks_entry(map, vehicle, crossing.turn, Some((position, half_extent)))
+    });
+    if !tram_check && !tram_reserved && !controlled && rules.is_none_or(|rules| rules.allows(crossing.turn)) {
         return None;
     }
     let valid = map.allows_turn(crossing.turn)
@@ -631,7 +701,12 @@ pub(crate) fn entry_boundary(
         && route.cur.destination_lane() == crossing.from_lane()
         && route.cur.destination_intersection(map.lanes()) == Some(crossing.turn.parent)
         && (!crossing.backwards || crossing.turn.bidirectional);
-    let distance = remaining_distance(it, position).map(|distance| distance - half_extent);
+    let distance = remaining_distance(it, position).map(|distance| {
+        // A newly routed car can have a lead-in waypoint beyond the mouth.
+        // Use the physical distance there while a reservation closes entry.
+        let distance = if tram_reserved { distance.min(mouth_distance) } else { distance };
+        distance - half_extent
+    });
     Some(EntryBoundary {
         crossing,
         distance: distance.unwrap_or(0.0).max(0.0),
@@ -639,6 +714,7 @@ pub(crate) fn entry_boundary(
         controlled,
         bounded: distance.is_some(),
         overlaps: distance.is_some_and(|distance| distance < -0.0001),
+        tram_reserved,
     })
 }
 
@@ -718,9 +794,10 @@ impl JunctionFrame {
                 MAX_LOCAL_OWNERS
             };
             let mut complete = true;
+            let mut capped = false;
             for (i, (handle, position)) in grid.query(center - reach, center + reach).enumerate() {
                 if i == candidate_limit {
-                    complete = false;
+                    capped = true;
                     break;
                 }
                 if roundabout && !position.is_close(center, reach.x) {
@@ -737,7 +814,15 @@ impl JunctionFrame {
                     _ => {}
                 }
             }
-            if !complete {
+            #[cfg(feature = "junction-work")]
+            let record_query = |capped| {
+                if super::junction_work::watches(Some(junction)) {
+                    super::junction_work::query(capped);
+                }
+            };
+            if !complete || capped {
+                #[cfg(feature = "junction-work")]
+                record_query(capped);
                 deferred.insert(junction);
                 continue;
             }
@@ -838,7 +923,10 @@ impl JunctionFrame {
                     speed: actor.speed,
                 });
             }
-            if !complete || active_owners > MAX_LOCAL_OWNERS {
+            let capped = active_owners > MAX_LOCAL_OWNERS;
+            #[cfg(feature = "junction-work")]
+            record_query(capped);
+            if !complete || capped {
                 deferred.insert(junction);
                 continue;
             }
@@ -1099,8 +1187,21 @@ impl JunctionFrame {
         boundary: &EntryBoundary,
         on_initial_approach: bool,
     ) -> Result<(), HoldReason> {
+        #[cfg(feature = "junction-work")]
+        if matches!(owner, EntryOwner::Vehicle(_))
+            && super::junction_work::watches(Some(boundary.crossing.turn.parent))
+        {
+            super::junction_work::record(|work| work.entry_decisions += 1);
+        }
         if !boundary.valid {
             return Err(HoldReason::InvalidTraversal);
+        }
+        if boundary.tram_reserved {
+            let entered = on_initial_approach && (boundary.overlaps
+                || state.crossings.get(&owner) == Some(&boundary.crossing));
+            if !entered {
+                return Err(HoldReason::Conflict);
+            }
         }
         if !boundary.controlled {
             return Ok(());
@@ -1134,6 +1235,81 @@ impl JunctionFrame {
     }
 }
 
+pub(super) fn tram_receiving_room(
+    world: &World,
+    map: &Map,
+    grid: &TransportGrid,
+    id: VehicleID,
+    turn: TurnID,
+    half_extent: f32,
+) -> bool {
+    #[cfg(feature = "junction-work")]
+    super::junction_work::query(false);
+    let Some(lane) = map.get(turn.dst) else {
+        return false;
+    };
+    let crossing = Crossing {
+        turn,
+        backwards: false,
+    };
+    let user = MovingOwner {
+        owner: EntryOwner::Vehicle(id),
+        half_extent,
+    };
+    let request = EntryRequest {
+        user,
+        crossing,
+        role: ApproachRole::Priority,
+        boundary: EntryBoundary {
+            crossing,
+            distance: 0.0,
+            valid: true,
+            controlled: true,
+            bounded: true,
+            tram_reserved: false,
+            overlaps: false,
+        },
+        speed: 0.0,
+    };
+    let start = lane.points.first().xy();
+    let reach = receiving_storage(half_extent * 2.0) + grid.max_radius() + 3.0;
+    let mut actors = Vec::new();
+    #[cfg(feature = "junction-work")]
+    let measure = super::junction_work::watches(Some(turn.parent));
+    for (index, (handle, _)) in grid.query_around(start, reach).enumerate() {
+        #[cfg(feature = "junction-work")]
+        if measure {
+            super::junction_work::record(|work| work.grant_probes += 1);
+        }
+        if index >= 256 {
+            #[cfg(feature = "junction-work")]
+            super::junction_work::record(|work| work.capped_queries += 1);
+            return false;
+        }
+        match grid.collider_owner(world, handle) {
+            ColliderOwnerLookup::Owned(TraversalOwner::Vehicle(vehicle)) => {
+                actors.extend(Actor::get(world, EntryOwner::Vehicle(vehicle)));
+            }
+            ColliderOwnerLookup::Owned(_) => {}
+            ColliderOwnerLookup::Missing | ColliderOwnerLookup::Deferred => {
+                if grid
+                    .get(handle)
+                    .is_some_and(|(_, state)| state.group == TransportationGroup::Vehicles)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    let vehicles: Vec<_> = actors.iter().collect();
+    let receiving = receiving_room(map, &request, &vehicles, &mut 32_768);
+    #[cfg(feature = "junction-work")]
+    if receiving.is_none() {
+        super::junction_work::record(|work| work.capped_queries += 1);
+    }
+    receiving == Some(true)
+}
+
 fn receiving_room(
     map: &Map,
     request: &EntryRequest,
@@ -1141,7 +1317,7 @@ fn receiving_room(
     work: &mut usize,
 ) -> Option<bool> {
     let lane = map.get(request.crossing.to_lane())?;
-    let needed = request.user.half_extent * 2.0 + GAP;
+    let needed = receiving_storage(request.user.half_extent * 2.0);
     if lane.points.length() < needed {
         return Some(false);
     }
@@ -1244,6 +1420,7 @@ fn still_occupies(map: &Map, crossing: Crossing, actor: &Actor<'_>) -> bool {
                 || (turn.kind == TurnKind::WalkingCorner
                     && !map.is_yield_roundabout(crossing.turn.parent))
         }
+        // TRAM-AUDIT: tram turn entry needs the swept claim alongside configured admission.
         EntryOwner::Vehicle(_) => turn.kind == TurnKind::Driving,
     };
     if !proper_mode || turn.points.len() > MAX_PATH_POINTS {
@@ -1788,5 +1965,64 @@ impl JunctionAdmission {
                 stopped_since: Some(0),
             },
         );
+    }
+}
+
+#[cfg(all(test, feature = "junction-work"))]
+#[test]
+fn p7_junction_counts_roundabout_queries_at_the_active_owner_limit() {
+    use super::{junction_work, transport_grid_synchronize, VehicleKind};
+    use crate::map::RoundaboutPolicy;
+    use crate::map_dynamic::Itinerary;
+    use crate::tests::TestCtx;
+    use geom::{vec3, Transform};
+
+    let mut ctx = TestCtx::new();
+    let position = vec3(260.0, 260.0, 0.0);
+    ctx.build_roads(&[vec3(90.0, 260.0, 0.0), position, vec3(430.0, 260.0, 0.0)]);
+    ctx.build_roads(&[position, vec3(260.0, 430.0, 0.0)]);
+    let junction = {
+        let mut map = ctx.g.map_mut();
+        let junction = map
+            .intersections()
+            .values()
+            .find(|inter| inter.pos == position)
+            .unwrap()
+            .id;
+        map.update_intersection(junction, |inter| {
+            inter.turn_policy.roundabout = Some(RoundaboutPolicy { radius: 28.0 });
+        });
+        assert!(map.is_yield_roundabout(junction));
+        junction
+    };
+    let spawn = |sim: &mut crate::Simulation| {
+        super::vehicle::spawn_admitted_driving_vehicle(
+            sim,
+            VehicleKind::Car,
+            Transform::new(position),
+            Itinerary::NONE,
+        );
+    };
+    for _ in 0..MAX_LOCAL_OWNERS {
+        spawn(&mut ctx.g);
+    }
+    for (owners, capped) in [(MAX_LOCAL_OWNERS, 0), (MAX_LOCAL_OWNERS + 1, 1)] {
+        if capped == 1 {
+            spawn(&mut ctx.g);
+        }
+        let (world, resources) = ctx.g.world_res();
+        transport_grid_synchronize(world, resources);
+        let map = resources.read::<Map>();
+        let grid = resources.read::<TransportGrid>();
+        let reach = Vec2::splat(map.intersections()[junction].radius + LOCAL_MARGIN);
+        let center = position.xy();
+        assert_eq!(grid.query(center - reach, center + reach).count(), owners);
+        assert!(owners < MAX_ROUNDABOUT_CANDIDATES);
+
+        junction_work::begin(&[junction]);
+        JunctionFrame::prepare(world, &map, &grid, &mut JunctionAdmission::default(), 0, &|_| false);
+        let work = junction_work::finish().unwrap();
+        assert_eq!(work.queries, 1, "{owners} active owners");
+        assert_eq!(work.capped_queries, capped, "{owners} active owners");
     }
 }

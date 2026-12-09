@@ -226,6 +226,10 @@ impl PreparedGrowableAppearance {
 pub(in crate::map) struct PreparedBuilding(Building);
 
 impl PreparedBuilding {
+    pub(in crate::map) fn record(&self) -> &Building {
+        &self.0
+    }
+
     pub(in crate::map) fn connected_road(&self) -> Option<RoadID> {
         self.0.connected_road
     }

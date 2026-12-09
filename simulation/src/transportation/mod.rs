@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use slotmapd::Key;
 
 use egui_inspect::InspectVec2Rotation;
-use geom::Vec2;
+use geom::{Transform, Vec2};
 pub use pedestrian::*;
 pub use vehicle::*;
 
@@ -22,15 +22,29 @@ use traffic_grid::{Probe, SpatialGrid};
 
 pub mod pedestrian;
 pub(crate) mod junction_admission;
+pub mod junction_work;
 pub mod queue_diagnostics;
+pub mod tram_footprint;
+pub mod tram_grant;
 pub mod road;
 pub mod road_throughput;
 pub use road_throughput::{RoadThroughput, RoadUserKind};
 pub mod testing_vehicles;
 mod traffic_grid;
 pub mod traffic_metrics;
+pub use tram_footprint::{footprint, footprints_overlap};
+use tram_footprint::{footprint_on_route, Footprint};
 pub mod train;
 mod vehicle;
+
+/// Spawn a service tram at the start of an installed, directed track itinerary.
+pub fn spawn_driving_tram(
+    sim: &mut Simulation,
+    pose: Transform,
+    itinerary: Itinerary,
+) -> Option<VehicleID> {
+    vehicle::spawn_on_route(sim, VehicleKind::Tram, pose, itinerary)
+}
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Location {
@@ -116,6 +130,10 @@ pub struct TransportGrid {
     untracked_positions: bool,
     #[serde(skip)]
     grid_edits: Vec<(GridHandle, bool)>,
+    #[serde(skip)]
+    trams: usize,
+    #[serde(skip)]
+    tram_bodies: FastMap<GridHandle, Footprint>,
 }
 
 fn positions_may_be_pending() -> bool {
@@ -220,6 +238,8 @@ impl Clone for TransportGrid {
             external_positions_pending: self.external_positions_pending,
             untracked_positions: self.untracked_positions,
             grid_edits: self.grid_edits.clone(),
+            trams: self.trams,
+            tram_bodies: self.tram_bodies.clone(),
         }
     }
 }
@@ -237,12 +257,83 @@ impl TransportGrid {
             external_positions_pending: false,
             untracked_positions: false,
             grid_edits: Vec::new(),
+            trams: 0,
+            tram_bodies: FastMap::default(),
         }
     }
 
     pub fn insert(&mut self, pos: Vec2, state: TransportState) -> GridHandle {
         self.admission_refresh = true;
+        self.trams += usize::from(state.radius > tram_footprint::BUS_RADIUS);
         self.grid.insert(pos, state)
+    }
+
+    pub(crate) fn restore_tram_bodies(
+        &mut self,
+        world: &World,
+        map: &Map,
+        grants: &tram_grant::TramGrants,
+    ) {
+        self.tram_bodies.clear();
+        for (id, vehicle) in world.vehicles.iter() {
+            if !matches!(vehicle.vehicle.kind, VehicleKind::Tram) {
+                continue;
+            }
+            if let Some(collider) = vehicle.collider {
+                let Some((_, state)) = self.grid.get(collider.0) else {
+                    continue;
+                };
+                let claimed = grants
+                    .claim(id)
+                    .filter(|claim| claim.state == tram_grant::ClaimState::Active)
+                    .map(|claim| claim.turn);
+                let body = footprint_on_route(map, &vehicle.it, vehicle.trans.pos, state, claimed);
+                self.tram_bodies.insert(collider.0, body);
+            }
+        }
+        self.trams = self.tram_bodies.len();
+    }
+
+    pub(super) fn set_tram_body(&mut self, handle: GridHandle, body: Footprint) {
+        self.tram_bodies.insert(handle, body);
+    }
+
+    /// The three collision sections relative to the simulated vehicle centre.
+    pub fn tram_body_sections(&self, vehicle: &crate::VehicleEnt) -> Option<[geom::OBB; 3]> {
+        if !matches!(vehicle.vehicle.kind, VehicleKind::Tram) {
+            return None;
+        }
+        let handle = vehicle.collider?.0;
+        let (_, state) = self.grid.get(handle)?;
+        self.body(handle, state).sections(Vec2::ZERO)
+    }
+
+    pub(crate) fn body(&self, handle: GridHandle, state: &TransportState) -> Footprint {
+        if state.radius <= tram_footprint::BUS_RADIUS {
+            return Footprint::Disc(state.radius);
+        }
+        self.tram_bodies
+            .get(&handle)
+            .copied()
+            .unwrap_or_else(|| footprint(state))
+    }
+
+    pub fn max_radius(&self) -> f32 {
+        if self.trams != 0 {
+            VehicleKind::Tram.body_length() * 0.5 + tram_footprint::TRAM_HALF_WIDTH
+        } else {
+            tram_footprint::BUS_RADIUS
+        }
+    }
+
+    pub(super) fn road_query_radius(&self, braking_distance: f32, own: &TransportState) -> f32 {
+        let stock_reach = 12.0_f32;
+        let body_reach = if self.trams == 0 {
+            stock_reach
+        } else {
+            stock_reach.max(footprint(own).bound() + self.max_radius() + 2.0)
+        };
+        body_reach + braking_distance
     }
 
     pub fn set_position(&mut self, handle: GridHandle, pos: Vec2) {
@@ -260,12 +351,24 @@ impl TransportGrid {
     pub fn remove(&mut self, handle: GridHandle) -> Option<TransportState> {
         let state = self.grid.remove(handle)?;
         self.forget_collider(handle);
+        if self.trams != 0 {
+            self.tram_bodies.remove(&handle);
+        }
+        self.trams = self
+            .trams
+            .saturating_sub(usize::from(state.radius > tram_footprint::BUS_RADIUS));
         Some(state)
     }
 
     pub fn remove_maintain(&mut self, handle: GridHandle) -> Option<TransportState> {
         let state = self.grid.remove_maintain(handle)?;
         self.forget_collider(handle);
+        if self.trams != 0 {
+            self.tram_bodies.remove(&handle);
+        }
+        self.trams = self
+            .trams
+            .saturating_sub(usize::from(state.radius > tram_footprint::BUS_RADIUS));
         Some(state)
     }
 
@@ -281,6 +384,8 @@ impl TransportGrid {
         self.external_positions_pending = false;
         self.grid_edits.clear();
         self.untracked_positions = false;
+        self.trams = 0;
+        self.tram_bodies.clear();
         self.grid.clear()
     }
 
@@ -789,6 +894,31 @@ pub fn transport_grid_synchronize(world: &mut World, resources: &mut Resources) 
     world.reconcile_derived("transport grid synchronize");
     let mut transport_grid = resources.write::<TransportGrid>();
     transport_grid.synchronize_owners(world);
+    // INT-B (tram-tre port): replacing a world can reassign existing handles without an
+    // insert. After pruning, every unaccounted handle may have an owner in the new world;
+    // a full rebuild picks them up.
+    if transport_grid.humans.len + transport_grid.vehicles.len != transport_grid.len() {
+        transport_grid.initialized = false;
+        transport_grid.synchronize_owners(world);
+    }
+    drop(transport_grid);
+    // INT-B (tram-tre port): keep tram footprints and the tram count current after every
+    // sync (the tram branch did this inside its serial synchronize_owners via tram_geometry).
+    sync_tram_bodies(world, resources);
+}
+
+/// INT-B (tram-tre port): refreshes the tram footprints and the tram count after a
+/// grid synchronization. The tram branch maintained them inside its serial
+/// `synchronize_owners` via a `tram_geometry` argument; master's pooled sync paths
+/// have no such hook, so the entry points call this instead.
+fn sync_tram_bodies(world: &World, resources: &mut Resources) {
+    if resources.read::<TransportGrid>().trams == 0 {
+        return;
+    }
+    let map = resources.read::<Map>();
+    let tram = resources.read::<crate::map_dynamic::transit::TramTransit>();
+    let mut grid = resources.write::<TransportGrid>();
+    grid.restore_tram_bodies(world, &map, &tram.grants);
 }
 
 pub(crate) fn transport_grid_sync_kernel(
@@ -803,8 +933,12 @@ pub(crate) fn transport_grid_sync_kernel(
         return KernelRun::serial(items);
     };
     profiling::scope!("physics::transport_grid_synchronize");
-    let mut transport_grid = resources.write::<TransportGrid>();
-    if transport_grid.synchronize_owners_pooled(world, kernel) {
+    let pooled = {
+        let mut transport_grid = resources.write::<TransportGrid>();
+        transport_grid.synchronize_owners_pooled(world, kernel)
+    };
+    sync_tram_bodies(world, resources);
+    if pooled {
         KernelRun::parallel(items)
     } else {
         KernelRun::Fallback { items }

@@ -7,7 +7,7 @@ use slotmapd::Key;
 
 use crate::map::{
     BuildingID, Buildings, ElectricityCache, Environment, Intersections, Lanes, LotOrigin, Lots,
-    Map, ParkingSpots, Roads, SpatialMap, TraverseKind,
+    Map, ParkingSpots, Roads, SpatialMap, TraverseKind, TurnKind,
 };
 
 #[derive(Serialize, Deserialize)]
@@ -213,6 +213,12 @@ impl SerializedMap {
                     }
                 }
             }
+            if road.lanes_iter().any(|(_, kind)| kind.is_tram()) {
+                let pattern = road.pattern(&self.lanes);
+                super::validate_tram_options(&pattern).map_err(|error| {
+                    format!("road {id:?} has an invalid tram pattern: {error:?}")
+                })?;
+            }
             for &building in &road.connected_buildings {
                 if self
                     .buildings
@@ -221,6 +227,11 @@ impl SerializedMap {
                 {
                     return Err(format!("road {id:?} has an invalid building {building:?}"));
                 }
+            }
+        }
+        for (id, lane) in self.lanes.iter() {
+            if lane.kind.is_tram() && !listed_lanes.contains(&id) {
+                return Err(format!("lane {id:?} is a roadless tram track"));
             }
         }
         for (id, intersection) in self.intersections.iter() {
@@ -239,6 +250,16 @@ impl SerializedMap {
                 }
             }
             for turn in intersection.raw_turns() {
+                let tram = turn.kind == TurnKind::Tram;
+                let [src, dst] = [turn.id.src, turn.id.dst].map(|lane| self.lanes.get(lane));
+                let track = |lane: Option<&super::Lane>| lane.is_some_and(|lane| lane.kind.is_tram());
+                if (tram || track(src) || track(dst))
+                    && (!tram || !track(src) || !track(dst) || turn.id.bidirectional
+                        || src.is_none_or(|lane| lane.dst != id)
+                        || dst.is_none_or(|lane| lane.src != id))
+                {
+                    return Err(format!("intersection {id:?} has an invalid tram turn"));
+                }
                 // The routing graph skips dangling endpoints in legacy snapshots.
                 if turn.id.parent != id
                     || ![turn.id.src, turn.id.dst].into_iter().all(|key| {
@@ -410,6 +431,40 @@ impl SerializedMap {
             lot_origins,
             ..Map::empty()
         };
+        m.count_tram_roads();
+        m.rebuild_tram_lanes();
+        if m.has_tram_tracks() {
+            let joints: Vec<_> = m.intersections.iter().filter_map(|(id, joint)| {
+                (super::turn_policy::tram_arm_count(joint, &m.roads) != 0).then_some(id)
+            }).collect();
+            for id in &joints {
+                let saved = m.intersections[*id].clone();
+                super::traffic_control::repair_tram_policy(&mut m.intersections[*id], &m.roads);
+                m.refresh_junction_paths(*id, true);
+                let check_turn = |turn: &&super::Turn| {
+                    turn.kind == TurnKind::Tram || !saved.is_roundabout()
+                };
+                let canonical = &m.intersections[*id];
+                let same_turn = |(a, b): (&super::Turn, &super::Turn)| {
+                    a.id == b.id && a.kind == b.kind
+                        && a.points.as_slice() == b.points.as_slice()
+                        && a.points.length() == b.points.length()
+                };
+                let saved_turns = saved.raw_turns().filter(check_turn);
+                let canonical_turns = canonical.raw_turns().filter(check_turn);
+                if saved.raw_turns().filter(check_turn).count()
+                    != canonical.raw_turns().filter(check_turn).count()
+                    || !saved_turns.zip(canonical_turns).all(same_turn)
+                {
+                    return Err(format!("intersection {id:?} has invalid saved tram junction turns"));
+                }
+            }
+            let mut work = m.tram_validation_work();
+            super::validate_saved_tram_decks(&m, &mut work)
+                .map_err(|error| format!("invalid saved tram deck: {error}"))?;
+            super::turn_policy::validate_tram_network(&m, m.roads.keys(), joints, &mut work)
+                .map_err(|error| format!("invalid saved tram geometry: {error:?}"))?;
+        }
         let mut previous_paths = BTreeMap::new();
         // Reapplying the import reserve to already clipped roads can shift
         // their endpoints. Current snapshots already carry the finished clips.
@@ -658,5 +713,144 @@ mod tests {
                 .expect("invalid polyline");
             assert!(error.to_string().contains("polyline"), "{error}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tram_map_load_tests {
+    use super::*;
+    use crate::map::{LaneDirection, LaneKind, LanePatternBuilder, RoadSegmentKind};
+    use crate::Simulation;
+    use common::saveload::{Bincode, Encoder};
+    use geom::{vec3, PolyLine3, Vec3};
+
+    #[test]
+    fn p8_tram_spine_load_preserves_valid_auto_signals() {
+        use crate::map::LightPolicy;
+
+        crate::tests::init_test_simulation();
+        let sim = Simulation::new_authored_flat(2, 66).unwrap();
+        let mut map = sim.map_mut();
+        let joint = map.add_intersection(vec3(250.0, 250.0, 10.0));
+        let track = LanePatternBuilder::tram(1).unwrap();
+        let ordinary = LanePatternBuilder::new().parking(false).build();
+        let ends = [
+            map.add_intersection(vec3(100.0, 250.0, 10.0)),
+            map.add_intersection(vec3(400.0, 250.0, 10.0)),
+            map.add_intersection(vec3(250.0, 400.0, 10.0)),
+        ];
+        let roads = [
+            map.connect(ends[0], joint, &track, RoadSegmentKind::Straight).unwrap(),
+            map.connect(joint, ends[1], &track, RoadSegmentKind::Straight).unwrap(),
+            map.connect(joint, ends[2], &ordinary, RoadSegmentKind::Straight).unwrap(),
+        ];
+        map.finalize_import(&[joint, ends[0], ends[1], ends[2]], &roads);
+        map.try_update_intersection(joint, |joint| joint.light_policy = LightPolicy::Auto).unwrap();
+        let bytes = Bincode::encode(&*map).unwrap();
+        let resumed = Bincode::decode::<Map>(&bytes).unwrap();
+        assert_eq!(resumed.intersections()[joint].light_policy, LightPolicy::Auto);
+        assert_eq!(Bincode::encode(&resumed).unwrap(), bytes);
+    }
+
+    #[test]
+    fn p8_tram_fix_accepts_equivalent_signal_policies() {
+        use crate::map::LightPolicy;
+        use crate::world_command::{CommandOutcomes, WorldCommand};
+
+        crate::tests::init_test_simulation();
+        let mut sim = Simulation::new_authored_flat(2, 66).unwrap();
+        let (joint, turn) = {
+            let mut map = sim.map_mut();
+            let joint = map.add_intersection(vec3(250.0, 250.0, 10.0));
+            let ends = [
+                map.add_intersection(vec3(100.0, 250.0, 10.0)),
+                map.add_intersection(vec3(400.0, 250.0, 10.0)),
+                map.add_intersection(vec3(250.0, 400.0, 10.0)),
+            ];
+            let track = LanePatternBuilder::tram(1).unwrap();
+            let ordinary = LanePatternBuilder::new().parking(false).build();
+            let roads = [
+                map.connect(ends[0], joint, &track, RoadSegmentKind::Straight).unwrap(),
+                map.connect(joint, ends[1], &track, RoadSegmentKind::Straight).unwrap(),
+                map.connect(joint, ends[2], &ordinary, RoadSegmentKind::Straight).unwrap(),
+            ];
+            map.finalize_import(&[joint, ends[0], ends[1], ends[2]], &roads);
+            map.try_update_intersection(joint, |joint| joint.light_policy = LightPolicy::Auto).unwrap();
+            (joint, map.intersections()[joint].turn_policy)
+        };
+        WorldCommand::MapUpdateIntersectionPolicy { inter: joint, turn, light: LightPolicy::Lights }.apply(&mut sim);
+        assert!(sim.read::<CommandOutcomes>().rejections_for(0).is_empty());
+        assert_eq!(sim.map().intersections()[joint].light_policy, LightPolicy::Lights);
+    }
+
+    #[test]
+    fn p8_tram_fix_load_refuses_off_deck_turn_geometry() {
+        crate::tests::init_test_simulation();
+        let sim = Simulation::new_authored_flat(2, 66).unwrap();
+        let mut map = sim.map_mut();
+        let a = map.add_intersection(vec3(100.0, 100.0, 10.0));
+        let b = map.add_intersection(vec3(250.0, 100.0, 10.0));
+        let c = map.add_intersection(vec3(400.0, 100.0, 10.0));
+        let pat = LanePatternBuilder::tram(0).unwrap();
+        let ab = map.connect(a, b, &pat, RoadSegmentKind::Straight).unwrap();
+        let bc = map.connect(b, c, &pat, RoadSegmentKind::Straight).unwrap();
+        map.finalize_import(&[a, b, c], &[ab, bc]);
+        let turn = map.intersections()[b].turns().find(|turn| turn.kind == TurnKind::Tram).unwrap();
+        let mut bytes = Bincode::encode(&*map).unwrap();
+        Bincode::decode::<Map>(&bytes).unwrap();
+        let valid = Bincode::encode(turn).unwrap();
+        let mut invalid = turn.clone();
+        invalid.points = PolyLine3::new(turn.points.iter().map(|p| *p - Vec3::Z * 40.0).collect());
+        let invalid = Bincode::encode(&invalid).unwrap();
+        let index = bytes.windows(valid.len()).position(|window| window == valid).unwrap();
+        bytes.splice(index..index + valid.len(), invalid);
+        assert!(Bincode::decode::<Map>(&bytes).is_err());
+    }
+
+    #[test]
+    fn p8_tram_spine_load_rejects_off_deck_track() {
+        crate::tests::init_test_simulation();
+        let sim = Simulation::new_authored_flat(2, 66).unwrap();
+        let mut map = sim.map_mut();
+        let a = map.add_intersection(vec3(100.0, 100.0, 10.0));
+        let b = map.add_intersection(vec3(250.0, 100.0, 10.0));
+        let track = LanePatternBuilder::tram(0).unwrap();
+        let road = map.connect(a, b, &track, RoadSegmentKind::Straight).unwrap();
+        map.finalize_import(&[a, b], &[road]);
+        let valid = Bincode::encode(&*map).unwrap();
+        Bincode::decode::<Map>(&valid).unwrap();
+        let lanes: Vec<_> = map.roads()[road].lanes_iter()
+            .filter_map(|(id, kind)| kind.is_tram().then_some(id)).collect();
+        for id in lanes {
+            let displaced = map.lanes[id].points.iter().map(|point| *point - Vec3::Z * 40.0).collect();
+            map.lanes[id].points = PolyLine3::new(displaced);
+        }
+        let invalid = Bincode::encode(&*map).unwrap();
+        assert!(Bincode::decode::<Map>(&invalid).is_err());
+    }
+
+    #[test]
+    fn p8_tram_map_load_rejects_a_track_without_its_sidewalk() {
+        crate::tests::init_test_simulation();
+        let sim = Simulation::new_authored_flat(2, 66).unwrap();
+        let mut map = sim.map_mut();
+        let a = map.add_intersection(vec3(100.0, 100.0, 10.0));
+        let b = map.add_intersection(vec3(250.0, 100.0, 10.0));
+        let track = LanePatternBuilder::tram(0).unwrap();
+        let road = map.connect(a, b, &track, RoadSegmentKind::Straight).unwrap();
+        map.finalize_import(&[a, b], &[road]);
+        let valid = Bincode::encode(&*map).unwrap();
+        Bincode::decode::<Map>(&valid).expect("a valid tram map round-trips");
+
+        let [forward, backward] = map.roads()[road].directed_lanes();
+        let replacement: Vec<_> = forward
+            .iter().copied().rev().filter(|&(_, kind)| kind != LaneKind::Walking)
+            .map(|(id, kind)| (id, kind, LaneDirection::Forward))
+            .chain(backward.iter().map(|&(id, kind)| (id, kind, LaneDirection::Backward)))
+            .collect();
+        map.roads[road].install_lane_keys(replacement);
+        let invalid = Bincode::encode(&*map).unwrap();
+        let error = Bincode::decode::<Map>(&invalid).err().expect("missing tram-side sidewalk");
+        assert!(error.to_string().contains("MissingSidewalk"), "{error}");
     }
 }

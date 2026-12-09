@@ -214,6 +214,10 @@ fn register_systems_and_resources() {
     register_kernel("pedestrian_decision_system", pedestrian_decision_kernel);
     register_kernel("transport_grid_synchronize", transport_grid_sync_kernel);
     register_system("locomotive_system", locomotive_system);
+    register_system(
+        "tram_grant_update",
+        crate::transportation::tram_grant::tram_grant_update,
+    );
     register_kernel("vehicle_decision_system", vehicle_decision_kernel);
     register_system("vehicle_state_update_system", vehicle_state_update_system);
     register_system("transit_stop_update", transit_stop_update);
@@ -387,6 +391,7 @@ fn register_systems_and_resources() {
     register_optional_resource::<crate::map_dynamic::transit::RailRefresh>(
         "passenger_rail_refresh",
     );
+    register_optional_resource::<crate::map_dynamic::transit::TramTransit>("passenger_tram");
 }
 
 fn register_utility_water_sample() {

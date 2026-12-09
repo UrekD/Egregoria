@@ -181,7 +181,8 @@ fn check_apron_with_return(
         let candidates = match kind {
             LaneKind::Driving => &mut drive,
             LaneKind::Walking => &mut walk,
-            _ => continue,
+            // TRAM-AUDIT: reserved transit lanes do not provide building access.
+            LaneKind::Biking | LaneKind::Bus | LaneKind::Parking | LaneKind::Rail | LaneKind::Tram => continue,
         };
         let lane = map.get(id).ok_or(AccessError::MissingFrontage)?;
         let (nearest, offset) = project_offset(&lane.points, door, work)?;

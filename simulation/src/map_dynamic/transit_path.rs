@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use super::{LineID, RoutingStep, StopID, Transit};
 use crate::map::{Map, PathKind, Pathfinder, RouteSearch, TraverseDirection};
 use crate::map_dynamic::transit::{
-    RailSchedule, RailTransit, TransitLine, TransitStop, GIVE_UP_TICKS, WAIT_NOT_STARTED,
+    RailSchedule, RailTransit, ServiceMode, TramTransit, TransitLine, TransitStop, GIVE_UP_TICKS,
+    WAIT_NOT_STARTED,
 };
 use crate::map_dynamic::{BusRun, Itinerary, ItineraryTarget};
 use crate::transportation::Location;
@@ -24,7 +25,6 @@ const ROUTE_CANDIDATES_PER_SLICE: usize = 64;
 const MAX_CACHED_TRANSFERS: usize = 1_024;
 const STOP_ACCESS_RADIUS: f32 = 600.0;
 const CAR_SPEED: f64 = 10.0;
-const BUS_SPEED: f64 = 8.0;
 const PARKING_SECONDS: f64 = 120.0;
 const VALUE_OF_TIME_PER_GAME_HOUR: Money = Money::new_bucks(20);
 // Allow the pedestrian to accelerate and the router to enter the queue.
@@ -448,6 +448,18 @@ impl<'a> TransitPaths<'a> {
         now: Tick,
         headway: impl Fn(&Transit, LineID) -> Option<u64>,
     ) -> Self {
+        Self::with_modes(transit, rail, None, now, |transit, id, _| {
+            headway(transit, id)
+        })
+    }
+
+    pub(super) fn with_modes(
+        transit: &'a Transit,
+        rail: Option<&RailTransit>,
+        tram: Option<&TramTransit>,
+        now: Tick,
+        headway: impl Fn(&Transit, LineID, ServiceMode) -> Option<u64>,
+    ) -> Self {
         let mut paths = Self {
             transit,
             lines: BTreeMap::new(),
@@ -466,6 +478,7 @@ impl<'a> TransitPaths<'a> {
                 continue;
             }
             let rail_line = rail.and_then(|rail| rail.lines.get(&id).map(|line| (rail, line)));
+            let mode = transit.line_mode_with_overlays(tram, rail, id).road().unwrap_or(ServiceMode::Bus);
             let headway = if let Some((rail, config)) = rail_line {
                 if rail.topology_dirty || line.target_vehicles == 0 || config.is_retiring() {
                     continue;
@@ -477,7 +490,7 @@ impl<'a> TransitPaths<'a> {
                     .headway_ticks
                     .max(cycle.div_ceil(u64::from(line.target_vehicles)))
             } else {
-                let Some(headway) = headway(transit, id) else {
+                let Some(headway) = headway(transit, id, mode) else {
                     continue;
                 };
                 headway
@@ -513,7 +526,7 @@ impl<'a> TransitPaths<'a> {
                     Some(departures),
                 )
             } else {
-                match transit.directed_leg_times(id) {
+                match transit.directed_leg_times_for(id, mode) {
                     Some((times, dwell)) => {
                         let active_runs = runs
                             .get(&id)
@@ -536,10 +549,17 @@ impl<'a> TransitPaths<'a> {
                             .iter()
                             .zip(stops.iter().cycle().skip(1))
                             .map(|(from, to)| {
-                                travel_ticks(from.berth.distance(to.berth), BUS_SPEED)
+                                travel_ticks(
+                                    from.berth.distance(to.berth),
+                                    f64::from(mode.estimate_speed()),
+                                )
                             })
                             .collect(),
-                        0,
+                        if mode == ServiceMode::Tram {
+                            mode.spec().dwell_ticks
+                        } else {
+                            0
+                        },
                         None,
                     ),
                 }
@@ -3020,4 +3040,66 @@ mod tests {
             assert_eq!(pending.endpoints[end].walks.len(), 1, "the far stop was routed to at end {end}");
         }
     }
+}
+
+#[test]
+fn p8_tram_service_planner_picks_a_bus_to_tram_transfer_over_walking() {
+    use crate::map::LaneKind;
+    use crate::tests::TestCtx;
+    use geom::{vec3, Color};
+
+    let ctx = TestCtx::new_fast();
+    ctx.build_roads(&[vec3(100., 500., 0.), vec3(1_650., 500., 0.)]);
+    let map = ctx.g.map();
+    let on_sidewalk = |x| {
+        let point = vec3(x, 510., 0.);
+        let lane = map.nearest_lane(point, LaneKind::Walking, None).unwrap();
+        map.lanes()[lane].points.project(point)
+    };
+    let mut transit = Transit::default();
+    let mut overlay = TramTransit::default();
+    let mut insert = |a, b, mode| {
+        let stops = [a, b].map(|x| {
+            let pos = on_sidewalk(x);
+            let stop = transit.stops.insert_with_key(|id| TransitStop {
+                id,
+                pos,
+                dir: Vec2::X,
+                walk_pos: pos,
+                berth: pos,
+            });
+            if mode == ServiceMode::Tram {
+                overlay.stops.insert(stop);
+            }
+            stop
+        });
+        transit.lines.insert_with_key(|id| TransitLine {
+            id,
+            stops: stops.to_vec(),
+            target_vehicles: 1,
+            fare: Money::ZERO,
+            color: Color::WHITE,
+            suspended: false,
+        })
+    };
+    let bus = insert(220., 850., ServiceMode::Bus);
+    let tram = insert(870., 1_490., ServiceMode::Tram);
+    let paths = TransitPaths::with_modes(&transit, None, Some(&overlay), Tick(0), |_, _, _| Some(200));
+    let (steps, _, _) = paths.winning_steps(
+        on_sidewalk(220.),
+        on_sidewalk(1_490.),
+        &Location::Outside,
+        &map,
+        Tick(0),
+        None,
+        1.4,
+        None,
+        None,
+        |_| true,
+    ).unwrap();
+    let rides: Vec<_> = steps.iter().filter_map(|step| match step {
+        RoutingStep::RideTransit { line, .. } => Some(*line),
+        _ => None,
+    }).collect();
+    assert_eq!(rides, [bus, tram]);
 }

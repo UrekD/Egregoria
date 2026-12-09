@@ -142,8 +142,15 @@ const PRE_FLEET_VERSION: &str = "0.13.0";
 /// The stock v0.14 releases, before passenger journeys and rail: v0.14.0 and its patch releases
 /// share one snapshot layout and prototype registry, and their replays are obsolete.
 const PRE_PASSENGER_VERSION: &str = "0.14.0";
-/// The release before v0.15.1: the same snapshot layout, its replays obsolete.
-const PRE_PATCH_VERSION: &str = "0.15.0";
+/// The releases before the tram introduction: v0.15.0 (incl. its pre-roof dev builds) and the
+/// v0.15.1 patch share the current snapshot layout; their recordings are legacy and are
+/// migrated or discarded on load (INT-B: unified on the PRE_TRAM names from tram-tre).
+const PRE_TRAM_VERSION: &str = "0.15.0";
+const PRE_TRAM_IDENTITIES: &[&str] = &[
+    "0.15.0+commands.9",
+    "0.15.0+commands.8",
+    "0.15.1+commands.9",
+];
 const STOCK_PRE_FIRE_REGISTRY: u64 = 0x3043_cb34_6553_1b7d;
 const STOCK_PRE_SCALE_REGISTRY: u64 = 0x72b8_f131_c320_71d4;
 /// The effective prototype registry of the released v0.14.0 build (tag v0.14.0, 65b92468).
@@ -173,22 +180,22 @@ enum SnapshotSchema {
     Current,
     /// Current layout before passenger journeys, rail and their saved search work.
     PrePassenger,
-    /// v0.15.0 snapshots share the current layout and carry obsolete replays.
-    PrePatch,
     P9Wave1,
     PathPark,
     P7P8,
     P6,
     PreOrigin,
     PreScale,
+    /// v0.15.0/v0.15.1 snapshots share the current layout and carry legacy recordings.
+    PreTram,
 }
 
 impl SnapshotSchema {
     fn for_version(version: &str) -> Option<Self> {
         Some(match version {
             VERSION => Self::Current,
+            PRE_TRAM_VERSION | "0.15.1" => Self::PreTram,
             version if pre_passenger_release(version) => Self::PrePassenger,
-            PRE_PATCH_VERSION => Self::PrePatch,
             PRE_P7_VERSION => Self::P6,
             PRE_ORIGIN_VERSION => Self::PreOrigin,
             PRE_SCALE_VERSION => Self::PreScale,
@@ -218,16 +225,20 @@ impl SnapshotSchema {
         Ok(schema)
     }
 
-    /// Snapshots written with the current resource layout.
+    /// Snapshots written with the current map, parking and incident layout.
     fn has_current_layout(self) -> bool {
-        matches!(self, Self::Current | Self::PrePassenger | Self::PrePatch)
+        matches!(self, Self::Current | Self::PreTram | Self::PrePassenger)
+    }
+
+    fn has_tram_overlay(self) -> bool {
+        matches!(self, Self::Current)
     }
 
     fn registry(self) -> Result<u64, SaveLoadError> {
         let installed = prototypes::try_prototypes().ok_or(SaveLoadError::PrototypeRegistry)?;
         let projection = installed.pre_fire_fingerprint();
         match self {
-            Self::Current | Self::PrePatch => Ok(installed.fingerprint()),
+            Self::Current | Self::PreTram => Ok(installed.fingerprint()),
             Self::PrePassenger => Ok(installed.pre_passenger_fingerprint()),
             Self::P9Wave1 => Ok(installed.pre_parking_fingerprint()),
             Self::PathPark => Ok(installed.pathpark_fingerprint()),
@@ -257,11 +268,11 @@ impl SnapshotSchema {
     fn accepts_legacy_replay(self, version: &str, snapshot_version: &str) -> bool {
         match self {
             Self::Current => false,
+            Self::PreTram => PRE_TRAM_IDENTITIES.contains(&version),
             Self::PrePassenger => matches!(
                 version.split_once('+'),
                 Some((release, "commands.7")) if pre_passenger_release(release)
             ),
-            Self::PrePatch => matches!(version, "0.15.0+commands.9" | "0.15.0+commands.8"),
             Self::P9Wave1 => version == "0.13.0+commands.3",
             Self::PathPark => version == match snapshot_version {
                 PRE_PROPERTY_PARKING_VERSION => "0.12.0+commands.3",
@@ -2600,9 +2611,8 @@ impl SimulationDeser {
         let version = self._header.version.as_str();
         let schema = SnapshotSchema::for_registry(version, registry)?;
         let has_incidents = schema.has_current_layout() || schema == SnapshotSchema::P9Wave1;
-        // Passenger journeys and rail postdate every other layout, which therefore
-        // never carries them: they load as empty.
-        let has_passengers = matches!(schema, SnapshotSchema::Current | SnapshotSchema::PrePatch);
+        // Passenger journeys and rail are present starting with PreTram.
+        let has_passengers = matches!(schema, SnapshotSchema::Current | SnapshotSchema::PreTram);
         for (resource, required) in [
             ("service_incidents", has_incidents),
             ("site_remnants", has_incidents),
@@ -2610,6 +2620,7 @@ impl SimulationDeser {
             ("passenger_journey_stats", has_passengers),
             ("passenger_rail", has_passengers),
             ("passenger_rail_refresh", has_passengers),
+            ("passenger_tram", schema.has_tram_overlay()),
         ] {
             if self.res.contains_key(resource) != required {
                 return Err(corrupt(format!("Unexpected presence or absence of resource {resource}")));
@@ -2655,12 +2666,12 @@ impl SimulationDeser {
                     }
                 }
                 let Some(data) = self.res.get(l.name) else {
-                    // Passenger journeys and rail postdate every other schema.
-                    let required = (has_passengers
-                        && matches!(
-                            l.name,
-                            "passenger_journey_stats" | "passenger_rail" | "passenger_rail_refresh"
-                        ))
+                    let required = (schema.has_tram_overlay() && l.name == "passenger_tram")
+                        || (has_passengers
+                            && matches!(
+                                l.name,
+                                "passenger_journey_stats" | "passenger_rail" | "passenger_rail_refresh"
+                            ))
                         || (requires_driveways && l.name == "driveway_traffic")
                         || (requires_property_parking && l.name == "property_parking")
                         || (requires_surface_lots && l.name == "surface_lots");
@@ -2737,6 +2748,37 @@ impl SimulationDeser {
             && *sim.read::<souls::events::FireScenarioRules>() != Default::default()
         {
             return Err(corrupt("Recorded city contains fire scenario overrides".into()));
+        }
+        {
+            let tram = sim.read::<transit::TramTransit>();
+            let has_trams =
+                !tram.is_empty()
+                    || sim.world.vehicles.values().any(|entry| {
+                        matches!(entry.vehicle.kind, transportation::VehicleKind::Tram)
+                    });
+            if has_trams {
+                if !transportation::tram_grant::tram_snapshot_motion_allowed() {
+                    return Err(corrupt("Tram service is disabled".into()));
+                }
+            }
+            if (has_trams || sim.map().has_tram_tracks())
+                && !transportation::tram_grant::tram_motion_fixture_only()
+            {
+                transit::validate_tram_service_snapshot(&sim).map_err(&corrupt)?;
+            }
+            if has_trams {
+                let map = sim.map();
+                let mut grid = sim.write::<transportation::TransportGrid>();
+                if !tram.grants.validate(
+                    &map,
+                    &sim.world,
+                    &grid,
+                    transit::elapsed_ticks(&sim.resources).0,
+                ) {
+                    return Err(corrupt("Invalid tram junction reservations".into()));
+                }
+                grid.restore_tram_bodies(&sim.world, &map, &tram.grants);
+            }
         }
         validate_loaded_prototypes(&sim).map_err(&corrupt)?;
         crate::souls::demolition::restore_remnants(&mut sim).map_err(|reason| corrupt(reason.into()))?;

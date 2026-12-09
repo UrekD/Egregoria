@@ -2,7 +2,7 @@ use common::{FastMap, FastSet};
 use engine::{Context, LampLights, LightChunkID};
 use flat_spatial::AABBGrid;
 use geom::{Vec3, AABB3, V3};
-use simulation::map::{ProjectFilter, ProjectKind, RenderMap, SubscriberChunkID};
+use simulation::map::{LaneKind, ProjectFilter, ProjectKind, RenderMap, SubscriberChunkID};
 
 pub struct LampsRender {
     lamp_memory: FastMap<LightChunkID, Vec<Vec3>>,
@@ -50,8 +50,18 @@ impl LampsRender {
             if road.lanes_iter().all(|(_, kind)| kind.is_rail()) {
                 continue;
             }
-            for (point, _) in road.points().equipoints_dir(45.0, true) {
-                add_light(point + 8.0 * V3::Z);
+            let tram = road.lanes_iter().any(|(_, kind)| kind == LaneKind::Tram);
+            // Wired corridors use the visible sidewalk lamps as their light anchors.
+            let (points, offset) = if tram {
+                (
+                    road.interfaced_points(),
+                    road.width * 0.5 - LaneKind::Walking.width(),
+                )
+            } else {
+                (road.points(), 0.0)
+            };
+            for (point, dir) in points.equipoints_dir(45.0, true) {
+                add_light(point - dir.perp_up() * offset + 8.0 * V3::Z);
             }
         }
         for i in chunk_inter {

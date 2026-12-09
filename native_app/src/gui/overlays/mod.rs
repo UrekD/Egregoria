@@ -127,6 +127,7 @@ struct OverlayCache {
     fire_summary: String,
     tick: u64,
     data_version: u64,
+    transit_routes: transit::Routes,
 }
 
 thread_local! {
@@ -381,12 +382,23 @@ pub(crate) fn draw_frame(sim: &Simulation, uiworld: &UiWorld, meter: &mut WorkMe
             cache.facilities = None;
         }
         match mode {
-            OverlayMode::Transit if rebuild => transit::draw(
-                &map,
-                &sim.read::<Transit>(),
-                &sim.read::<simulation::map_dynamic::transit::RailTransit>(),
-                &mut draw,
-            ),
+            OverlayMode::Transit => {
+                let transit = sim.read::<Transit>();
+                if rebuild {
+                    transit::draw(
+                        &map,
+                        &transit,
+                        &sim.read::<simulation::map_dynamic::transit::RailTransit>(),
+                        &sim.read::<simulation::map_dynamic::transit::TramTransit>(),
+                        &mut cache.transit_routes,
+                        &mut draw,
+                    );
+                }
+                // INT-B (tram-tre port, S3): pending tram route legs animate within
+                // the per-frame work grant, so stop markers keep drawing while the
+                // static line marks stay cached.
+                cache.transit_routes.advance(&map, &transit, &mut draw);
+            }
             OverlayMode::Traffic => traffic::draw(sim, &map, uiworld, &mut draw, rebuild, meter),
             OverlayMode::WaterBodies => water_bodies::draw(&camera(), &mut draw, reset, meter),
             _ if fields_view => {
@@ -944,7 +956,7 @@ pub(crate) fn selector(uiworld: &UiWorld, show_unfinished_ui: bool) {
         WaterBodies => water_bodies::legend(),
         Transit => {
             let empty = uiworld.read::<ImmediateDraw>().persistent_orders.is_empty();
-            transit::legend(empty);
+            CACHE.with_borrow(|cache| transit::legend(empty, &cache.transit_routes));
         }
         Traffic if !show_traffic => {}
         mode if mode.is_stub() => {}
