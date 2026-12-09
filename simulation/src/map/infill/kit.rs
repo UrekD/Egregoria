@@ -209,7 +209,7 @@ mod tests {
             .starts_with("\"-y\""));
         // Arbitrary whitespace around the colon and brace is tolerated: a minified manifest and a
         // re-indented one give the same fields as the pretty one above.
-        let minified = r#"{"assets": {"a": {"category": "props", "front": "-y"}, "b": {"size_m": [1.0, 2.0, 3.0]}}}"#;
+        let minified = r#"{"assets":{"a":{"front":"-y"},"b":{"size_m":[1.0,2.0,3.0]}}}"#;
         assert!(field(minified, "a", "front")
             .unwrap()
             .trim_start()
