@@ -865,22 +865,25 @@ fn place(
             }]);
         }
     }
-    // The terrace: a residential medium lot whose frontage tiles exactly draws a row of
-    // end + mid + end units instead of the single model, standing on the lot's street edge.
+    // The terrace: a residential medium lot whose drawn frontage tiles exactly draws a row of
+    // end + mid + end units instead of the single model. On a profiled site the row tiles the
+    // shell ground the simulation froze for it — the inset is respected, so no unit footprint
+    // overhangs it — and stands on that ground's street edge at scale 1, which fits by
+    // construction and so respects the minimum scale.
     if site.is_some() {
-        if let Some(units) = models.terrace(zone, density, &building.obb, key, style.as_deref()) {
-            let across = dir_towards(&building.obb, door)?.xy();
+        if let Some(units) = models.terrace(zone, density, &ground, key, style.as_deref()) {
+            let across = dir_towards(&ground, door)?.xy();
             let street = Vec2::new(0.0, -1.0).rotated_by(across);
-            let [_, lot_depth] = building.obb.axis().map(Vec2::mag);
+            let [_, ground_depth] = ground.axis().map(Vec2::mag);
             return Some(
                 units
                     .into_iter()
                     .map(|unit| {
                         let model = models.model(unit.model);
-                        let forward = ((lot_depth - model.depth) * 0.5).max(0.0);
+                        let forward = ((ground_depth - model.depth) * 0.5).max(0.0);
                         Placement {
                             model: unit.model,
-                            pos: (building.obb.center() + across * unit.lateral + street * forward)
+                            pos: (ground.center() + across * unit.lateral + street * forward)
                                 .z(base_z),
                             dir: across.z0(),
                             tint,
@@ -2346,8 +2349,9 @@ industrial_low	industrial	low	20	20	9	{SHA}	-
         assert!(["traditional", "brick"].contains(&corner(None).unwrap().as_str()));
     }
 
-    /// A profiled medium residential lot on the site path draws its terrace units: several
-    /// instances, the ends' open sides outward, standing on the lot's street edge.
+    /// A profiled medium residential lot on the site path draws its terrace units inside the
+    /// shell ground the simulation froze for it: several instances, the ends' open sides
+    /// outward, standing on the ground's street edge, and no unit footprint past the inset.
     #[test]
     fn a_medium_lot_tiles_its_terrace_on_site() {
         init();
@@ -2355,7 +2359,7 @@ industrial_low	industrial	low	20	20	9	{SHA}	-
         let key = (0..1000u64)
             .find(|key| mix(*key) % TERRACE_EVERY == 0)
             .unwrap();
-        let lot = lot_at(vec2(100.0, 100.0), 30.0, 20.0);
+        let lot = lot_at(vec2(100.0, 100.0), 30.0, 22.0);
         let building = profiled_lot(ZoneKind::Residential, Density::Medium, lot, key);
         let site = SiteInfo::default();
         let placements = placements_on_site(&models, &building, &site);
@@ -2364,7 +2368,9 @@ industrial_low	industrial	low	20	20	9	{SHA}	-
             .iter()
             .map(|placed| models.model(placed.model).width)
             .collect();
-        assert_eq!(widths.iter().sum::<f32>(), 30.0);
+        // The row tiles the shell ground — the lot minus the 1 m inset all round — not the lot:
+        // 28 m, not the lot's 30 m frontage.
+        assert_eq!(widths.iter().sum::<f32>(), 28.0);
         assert_eq!(
             models.model(placements[0].model).open_side.as_deref(),
             Some("-x")
@@ -2376,19 +2382,33 @@ industrial_low	industrial	low	20	20	9	{SHA}	-
                 .as_deref(),
             Some("+x")
         );
+        // No unit footprint exceeds the shell ground: the inset is respected.
+        let ground = lot.expand(-1.0);
+        let [ground_width, ground_depth] = ground.axis().map(Vec2::mag);
         for placed in &placements {
-            // The units run along the frontage (+X), their -Y on the street (-Y), at the lot's
-            // street edge and base height.
+            let depth = models.model(placed.model).depth;
+            assert!(
+                (placed.pos.x - 100.0).abs() + models.model(placed.model).width / 2.0
+                    <= ground_width / 2.0 + 1e-3,
+                "{placed:?}"
+            );
+            assert!(
+                (placed.pos.y - 100.0).abs() + depth / 2.0 <= ground_depth / 2.0 + 1e-3,
+                "{placed:?}"
+            );
+        }
+        for placed in &placements {
+            // The units run along the frontage (+X), their -Y on the street (-Y), standing on
+            // the ground at the base height.
             assert!(
                 placed.dir.xy().normalize().distance(Vec2::X) < 1e-4,
                 "{placed:?}"
             );
             assert!((placed.pos.z - 3.0).abs() < 1e-4, "{:?}", placed.pos);
-            assert!((placed.pos.y - 100.0).abs() < 1e-4, "{:?}", placed.pos);
             assert!(placed.keeps_ground);
         }
-        // In order along the frontage, from its left edge.
-        let mut x = 100.0 - 15.0;
+        // In order along the ground's frontage, from its left edge.
+        let mut x = 100.0 - 14.0;
         for (placed, width) in placements.iter().zip(&widths) {
             assert!(
                 (placed.pos.x - (x + width / 2.0)).abs() < 1e-4,
