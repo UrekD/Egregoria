@@ -202,18 +202,19 @@ pub fn site_info(lot: &OBB, probes: &[RoadProbe]) -> SiteInfo {
         .map(|roads| roads.iter().copied().collect())
         .unwrap_or_default();
     // A corner lot: the corner model's frontages (`-y`, `+x`) cover an edge and the next one
-    // round it, so the facing is a consecutive edge pair. The lot's own frontage edge comes
-    // first, so a lot fronting its street keeps the street as the primary frontage; the side
-    // street takes `-Y` only where that is the single quarter turn the frontages allow.
-    let corner = [(0, 1), (3, 0), (1, 2), (2, 3)]
-        .into_iter()
-        .find(|&(primary, secondary)| {
-            let (Some(front), Some(side)) = (touched.get(&primary), touched.get(&secondary)) else {
-                return false;
-            };
-            front.iter().any(|road| !side.contains(road))
-                || side.iter().any(|road| !front.contains(road))
-        });
+    // round it, so the facing is a consecutive edge pair. The pair must involve the frontage
+    // edge (0): a lot whose frontage lost its road to a road edit is not a corner even when
+    // its back and side edges touch roads — the corner model would then face the back corner
+    // while the sim door faces edge 0. The lot's own frontage edge comes first, so a lot
+    // fronting its street keeps the street as the primary frontage; the side street takes
+    // `-Y` only where that is the single quarter turn the frontages allow.
+    let corner = [(0, 1), (3, 0)].into_iter().find(|&(primary, secondary)| {
+        let (Some(front), Some(side)) = (touched.get(&primary), touched.get(&secondary)) else {
+            return false;
+        };
+        front.iter().any(|road| !side.contains(road))
+            || side.iter().any(|road| !front.contains(road))
+    });
     SiteInfo {
         front_roads,
         corner,
@@ -2006,6 +2007,12 @@ industrial_low	industrial	low	20	20	9	{SHA}	-
         );
         // A road too far from every edge touches none.
         let info = site_of(&[(12u64, vec2(-40.0, -30.0), vec2(40.0, -30.0), 8.0)]);
+        assert_eq!(info.front_roads, Vec::<u64>::new());
+        assert_eq!(info.corner, None);
+        // The frontage lost its road (a road edit) but the back and side edges still touch
+        // roads: NOT a corner — the corner model's frontages must involve the frontage edge,
+        // or it would face the back corner while the sim door faces edge 0.
+        let info = site_of(&[plus, minus, back]);
         assert_eq!(info.front_roads, Vec::<u64>::new());
         assert_eq!(info.corner, None);
     }
