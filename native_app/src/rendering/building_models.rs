@@ -120,6 +120,12 @@ const TERRACE_UNIT_SALT: u64 = 0x756e_6974;
 /// touch it: the curb gap between the lot line and the asphalt.
 const EDGE_TOUCH_MARGIN_M: f32 = 1.5;
 
+/// How much of a lot edge a road segment must run ALONG to touch it — the overlap of their
+/// projections, at least this many metres or this share of the edge, whichever is smaller: a
+/// parallel road that stops short of the lot, even with its end near a corner, fronts nothing.
+const EDGE_MIN_RUN_M: f32 = 4.0;
+const EDGE_RUN_SHARE: f32 = 0.3;
+
 /// How parallel a road's segment must run to a lot edge (as a cosine) to touch it: the corner's
 /// two streets run along their edges, not across them, and a road crossing an edge at an angle
 /// touches none.
@@ -156,12 +162,16 @@ fn edge_normal(lot: &OBB, edge: usize) -> Option<Vec2> {
 }
 
 /// True when one of the road's segments runs within `reach` of `edge` along it: a road the lot
-/// fronts, not one it crosses at an angle.
+/// fronts, not one it crosses at an angle, and not one that merely stops short of it with its
+/// end near a corner.
 fn touches(probe: &RoadProbe, edge: &Segment, reach: f32) -> bool {
     let flat = |point: &Vec3| Vec2::new(point.x, point.y);
-    let Some(edge_dir) = edge.vec().try_normalize() else {
+    let edge_vec = edge.vec();
+    let Some(edge_dir) = edge_vec.try_normalize() else {
         return false;
     };
+    let edge_len = edge_vec.mag();
+    let min_run = EDGE_MIN_RUN_M.min(edge_len * EDGE_RUN_SHARE);
     probe.points.windows(2).any(|pair| {
         let segment = Segment::new(flat(&pair[0]), flat(&pair[1]));
         segment.distance(edge) <= reach
@@ -169,6 +179,13 @@ fn touches(probe: &RoadProbe, edge: &Segment, reach: f32) -> bool {
                 .vec()
                 .try_normalize()
                 .is_some_and(|dir| edge_dir.dot(dir).abs() >= EDGE_PARALLEL_DOT)
+            && {
+                // The overlap of the segment's projection onto the edge, along the edge.
+                let t0 = (segment.src - edge.src).dot(edge_dir);
+                let t1 = (segment.dst - edge.src).dot(edge_dir);
+                let overlap = (t0.max(t1)).min(edge_len) - (t0.min(t1)).max(0.0);
+                overlap >= min_run
+            }
     })
 }
 
@@ -2015,6 +2032,17 @@ industrial_low	industrial	low	20	20	9	{SHA}	-
         let info = site_of(&[plus, minus, back]);
         assert_eq!(info.front_roads, Vec::<u64>::new());
         assert_eq!(info.corner, None);
+        // A parallel road that stops short of the lot: its end is near the lot corner, but it
+        // never runs ALONG the edge — not a front road, and so no corner.
+        let info = site_of(&[(13u64, vec2(11.0, -13.0), vec2(60.0, -13.0), 8.0)]);
+        assert!(info.front_roads.is_empty());
+        assert_eq!(info.corner, None);
+        // Short of the minimum run along the edge (3.5 m of the 20 m edge): still no touch.
+        let info = site_of(&[(15u64, vec2(6.5, -13.0), vec2(60.0, -13.0), 8.0)]);
+        assert!(info.front_roads.is_empty());
+        // At the minimum run (4 m along the edge) the road touches it.
+        let info = site_of(&[(14u64, vec2(6.0, -13.0), vec2(60.0, -13.0), 8.0)]);
+        assert_eq!(info.front_roads, [14]);
     }
 
     /// The pick never depends on the order the spatial index hands the roads out in.
