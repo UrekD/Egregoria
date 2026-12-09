@@ -382,7 +382,7 @@ impl Intersection {
             .zip(points2)
             .map(|((p1, _), (p2, _))| (p1.xy(), p2.xy()))
             .find(|p| p.0.distance(p.1) > w)
-            .map(|p| (position.xy().distance(p.0) + position.xy().distance(p.0)) * 0.5)
+            .map(|p| (position.xy().distance(p.0) + position.xy().distance(p.1)) * 0.5)
             .unwrap_or(50.0)
     }
 
@@ -568,3 +568,60 @@ impl Intersection {
 }
 
 debug_inspect_impl!(IntersectionID);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::map::SpatialMap;
+    use geom::{vec2, PolyLine3};
+
+    /// Two roads meeting at an angle: the two side points the solver picks are
+    /// at different distances from the junction centre, so the interface must
+    /// be the mean of BOTH distances, not the distance to one of them twice.
+    #[test]
+    fn interface_calc_numerically_averages_the_distances_to_both_side_points() {
+        let mut intersections = Intersections::default();
+        let mut spatial = SpatialMap::default();
+        let centre = vec2(0.0, 0.0).z0();
+        let junction = Intersection::make(&mut intersections, &mut spatial, centre);
+        let other = Intersection::make(
+            &mut intersections,
+            &mut spatial,
+            vec2(0.0, -100.0).z0(),
+        );
+
+        let mut roads = Roads::default();
+        // Along +x through the junction; src is the junction.
+        let r1 = Road::insert_profile(
+            &mut roads,
+            junction,
+            Intersection::make(&mut intersections, &mut spatial, vec2(100.0, 0.0).z0()),
+            PolyLine3::new(vec![vec2(-10.0, 0.0).z0(), vec2(10.0, 0.0).z0()]),
+            8.0,
+            false,
+        );
+        // Along -y; dst is the junction, so its points get reversed towards it.
+        let r2 = Road::insert_profile(
+            &mut roads,
+            other,
+            junction,
+            PolyLine3::new(vec![vec2(0.0, -20.0).z0(), vec2(0.0, 20.0).z0()]),
+            8.0,
+            false,
+        );
+
+        let got = Intersection::interface_calc_numerically(junction, centre, 8.0, 8.0, &roads[r1], &roads[r2]);
+
+        // The first point pair farther apart than the combined width sits at
+        // (-9, 0) and (0, -19): distances 9 and 19 from the centre.
+        let p0 = vec2(-9.0, 0.0);
+        let p1 = vec2(0.0, -19.0);
+        let expected = (vec2(0.0, 0.0).distance(p0) + vec2(0.0, 0.0).distance(p1)) * 0.5;
+        assert_eq!(expected, 14.0);
+        // The old bug doubled the distance to p0 and returned 9.0 here.
+        assert!(
+            (got - expected).abs() < 1e-4,
+            "interface {got} != mean of both side-point distances {expected}"
+        );
+    }
+}
