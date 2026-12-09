@@ -24,7 +24,7 @@ pub const PROFILED_MIN_SCALE: f32 = 0.85;
 /// Walls are darkened like the shell's own when the site is abandoned.
 const ABANDONED_TINT: f32 = 0.34;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct BuildingModel {
     /// Under `assets/models`: the `.noprops.glb` when the model has one.
     pub file: String,
@@ -32,6 +32,17 @@ pub struct BuildingModel {
     pub width: f32,
     pub depth: f32,
     pub height: f32,
+    /// The procedural style tag (`style` column: brick / industrial / modern / postwar /
+    /// traditional), `None` for a hand-made model or a row without the column. The picker does
+    /// not use it yet; the style-coherent block pick of MODELS-10b will.
+    pub style: Option<String>,
+    /// The `row` column: `mid` or `end` for the pieces of a row house, `None` otherwise.
+    pub row: Option<String>,
+    /// The `open_side` column (`-x` / `+x`) of a row end: which side has no neighbour.
+    pub open_side: Option<String>,
+    /// The `frontages` column: the street sides a corner model faces (`-y`, `+x`), empty for a
+    /// model with one frontage.
+    pub frontages: Vec<String>,
 }
 
 impl BuildingModel {
@@ -48,6 +59,13 @@ impl BuildingModel {
     /// `.noprops.glb`.
     pub fn baked_file(&self) -> String {
         format!("buildings/{}.glb", self.name())
+    }
+
+    /// True for a model a single lot may take. A row piece or a corner model fronts several
+    /// lots or two streets: only the corner and row detection of MODELS-10b may place one, and
+    /// the generic single-lot pick stays out of their way until it exists.
+    pub fn is_single_lot(&self) -> bool {
+        self.row.is_none() && self.frontages.is_empty()
     }
 }
 
@@ -99,11 +117,14 @@ impl BuildingModels {
         })
     }
 
-    /// Tab separated `name zone density width depth height sha256 noprops_sha256` lines; `#`
-    /// starts a comment. The checksums belong to `scripts/sync_building_models.py`, which keeps
-    /// the files in sync with the Blender output; they are only checked for being present. The
-    /// last one is `-` for a model without a `.noprops.glb`, whose props are baked into it:
-    /// the unbaked variant is the one drawn, its props instanced by `building_props`.
+    /// Tab separated `name zone density width depth height sha256 noprops_sha256` lines, with
+    /// the optional trailing columns `style row open_side frontages` of the MODELS-10 assets;
+    /// `#` starts a comment. The checksums belong to `scripts/sync_building_models.py`, which
+    /// keeps the files in sync with the Blender output; they are only checked for being present.
+    /// The noprops one is `-` for a model without a `.noprops.glb`, whose props are baked into
+    /// it: the unbaked variant is the one drawn, its props instanced by `building_props`. An
+    /// optional column is `-` when the model has no value for it, and a line stops at the last
+    /// column it has: the old 8-field lines still parse.
     pub fn parse(manifest: &str) -> Result<Self, String> {
         let mut index = Self::default();
         for (number, line) in manifest.lines().enumerate() {
@@ -112,8 +133,19 @@ impl BuildingModels {
             }
             let at = |what: &str| format!("line {}: {what}", number + 1);
             let fields: Vec<_> = line.split('\t').collect();
-            let [name, zone, dens, width, depth, height, sha, noprops] = fields[..] else {
-                return Err(at("expected 8 fields"));
+            if !(8..=12).contains(&fields.len()) {
+                return Err(at("expected 8 to 12 fields"));
+            }
+            let [name, zone, dens, width, depth, height, sha, noprops] = fields[..8] else {
+                unreachable!("the field count was just checked")
+            };
+            // The optional trailing columns, in order, `-` or absent for no value.
+            let rest = &fields[8..];
+            let column = |at: usize| {
+                rest.get(at)
+                    .copied()
+                    .map(str::to_owned)
+                    .filter(|value| !value.is_empty() && value != "-")
             };
             let is_sha =
                 |sha: &str| sha.len() == 64 && sha.bytes().all(|byte| byte.is_ascii_hexdigit());
@@ -132,6 +164,30 @@ impl BuildingModels {
                     .filter(|size| size.is_finite() && *size > 0.0)
                     .ok_or_else(|| at("size is not a positive number"))
             };
+            let style = column(0);
+            let row = column(1);
+            if let Some(row) = &row {
+                if row != "mid" && row != "end" {
+                    return Err(at("row is neither mid nor end"));
+                }
+            }
+            let open_side = column(2);
+            if open_side.is_some() && row.is_none() {
+                return Err(at("open_side without a row"));
+            }
+            if let Some(side) = &open_side {
+                if side != "-x" && side != "+x" {
+                    return Err(at("open_side is neither -x nor +x"));
+                }
+            }
+            let frontages: Vec<String> = column(3)
+                .map(|list| list.split(',').map(str::to_owned).collect())
+                .unwrap_or_default();
+            for side in &frontages {
+                if !matches!(side.as_str(), "-x" | "+x" | "-y" | "+y") {
+                    return Err(at("frontage is not a side (-x, +x, -y, +y)"));
+                }
+            }
             index
                 .cells
                 .entry((zone, dens.ordinal()))
@@ -147,6 +203,10 @@ impl BuildingModels {
                 width: size(width)?,
                 depth: size(depth)?,
                 height: size(height)?,
+                style,
+                row,
+                open_side,
+                frontages,
             });
         }
         Ok(index)
@@ -187,7 +247,16 @@ impl BuildingModels {
         min_scale: f32,
         key: u64,
     ) -> Option<Choice> {
-        let candidates = self.cells.get(&(zone, density.ordinal()))?;
+        // Row pieces and corner models stay out: they need the corner and row detection of
+        // MODELS-10b, and a plain lot must keep drawing the plain models.
+        let candidates: Vec<usize> = self
+            .cells
+            .get(&(zone, density.ordinal()))?
+            .iter()
+            .copied()
+            .filter(|&index| self.models[index].is_single_lot())
+            .collect();
+        let candidates = candidates.as_slice();
         let scale_of = |model: &BuildingModel| {
             let fit = |room: f32, size: f32| {
                 if size <= room + FIT_EPSILON_M {
@@ -368,6 +437,7 @@ pub(crate) mod tests {
             width: 1.0,
             depth: 1.0,
             height: 1.0,
+            ..Default::default()
         };
         assert_eq!(unbaked.name(), "office_high");
         assert_eq!(unbaked.baked_file(), "buildings/office_high.glb");
@@ -450,8 +520,18 @@ tower\toffice\thigh\t30\t30\t40
     #[test]
     fn a_malformed_manifest_names_the_line() {
         for (text, error) in [
-            ("a\tresidential\tlow\t1\t1\t1", "line 1: expected 8 fields"),
-            ("a\toffice\thigh\t1\t1\t1\tSHA", "line 1: expected 8 fields"),
+            (
+                "a\tresidential\tlow\t1\t1\t1",
+                "line 1: expected 8 to 12 fields",
+            ),
+            (
+                "a\toffice\thigh\t1\t1\t1\tSHA",
+                "line 1: expected 8 to 12 fields",
+            ),
+            (
+                "a\toffice\thigh\t1\t1\t1\tSHA\t-\tm\tmid\t-x\t-y\t+\textra",
+                "line 1: expected 8 to 12 fields",
+            ),
             ("\na\tgarden\tlow\t1\t1\t1\tSHA\t-", "line 2: unknown zone"),
             (
                 "a\toffice\tdense\t1\t1\t1\tSHA\t-",
@@ -476,6 +556,225 @@ tower\toffice\thigh\t30\t30\t40
         ] {
             let text = text.replace("SHA", SHA);
             assert_eq!(BuildingModels::parse(&text).unwrap_err(), error);
+        }
+    }
+
+    /// The optional `style row open_side frontages` columns of the MODELS-10 assets: a line
+    /// carries them up to the last one it has a value for, `-` for a gap, and the old 8-field
+    /// lines still parse.
+    #[test]
+    fn the_optional_columns_parse() {
+        let models = BuildingModels::parse(&format!(
+            "plain\tresidential\tlow\t12\t12\t8\t{SHA}\t-\n\
+             styled\tresidential\tlow\t12\t12\t8\t{SHA}\t-\tmodern\n\
+             mid\tresidential\tmedium\t6\t20\t9\t{SHA}\t-\ttraditional\tmid\n\
+             end\tresidential\tmedium\t6\t20\t9\t{SHA}\t-\tbrick\tend\t-x\n\
+             corner\tcommercial\tlow\t20\t20\t9\t{SHA}\t-\tpostwar\t-\t-\t-y,+x\n"
+        ))
+        .unwrap();
+        let none = (None, None, None, Vec::<String>::new());
+        let [plain, styled, mid, end, corner] = &models.models()[..5] else {
+            unreachable!("the manifest above has five rows")
+        };
+        let columns = |model: &BuildingModel| {
+            (
+                model.style.clone(),
+                model.row.clone(),
+                model.open_side.clone(),
+                model.frontages.clone(),
+            )
+        };
+        assert_eq!(columns(plain), none);
+        assert!(plain.is_single_lot());
+        assert_eq!(
+            columns(styled),
+            (Some("modern".to_owned()), None, None, vec![])
+        );
+        assert!(styled.is_single_lot());
+        assert_eq!(
+            columns(mid),
+            (
+                Some("traditional".to_owned()),
+                Some("mid".to_owned()),
+                None,
+                vec![]
+            )
+        );
+        assert!(!mid.is_single_lot());
+        assert_eq!(
+            columns(end),
+            (
+                Some("brick".to_owned()),
+                Some("end".to_owned()),
+                Some("-x".to_owned()),
+                vec![]
+            )
+        );
+        assert!(!end.is_single_lot());
+        assert_eq!(
+            columns(corner),
+            (
+                Some("postwar".to_owned()),
+                None,
+                None,
+                vec!["-y".to_owned(), "+x".to_owned()]
+            )
+        );
+        assert!(!corner.is_single_lot());
+    }
+
+    #[test]
+    fn the_optional_columns_are_checked() {
+        for (text, error) in [
+            (
+                "a\tresidential\tlow\t1\t1\t1\tSHA\t-\tmodern\tside",
+                "line 1: row is neither mid nor end",
+            ),
+            (
+                "a\tresidential\tlow\t1\t1\t1\tSHA\t-\t-\t-\t-x",
+                "line 1: open_side without a row",
+            ),
+            (
+                "a\tresidential\tlow\t1\t1\t1\tSHA\t-\t-\tend\t+z",
+                "line 1: open_side is neither -x nor +x",
+            ),
+            (
+                "a\tresidential\tlow\t1\t1\t1\tSHA\t-\t-\t-\t-\t-y,+z",
+                "line 1: frontage is not a side (-x, +x, -y, +y)",
+            ),
+        ] {
+            let text = text.replace("SHA", SHA);
+            assert_eq!(BuildingModels::parse(&text).unwrap_err(), error);
+        }
+    }
+
+    /// Row pieces and corner models are indexed, but the generic single-lot pick must not draw
+    /// them: they need the corner and row detection of MODELS-10b.
+    #[test]
+    fn row_and_corner_models_stay_out_of_the_single_lot_pick() {
+        let models = BuildingModels::parse(&format!(
+            "plain\tresidential\tlow\t16\t16\t9\t{SHA}\t-\n\
+             mid\tresidential\tlow\t8\t20\t9\t{SHA}\t-\ttraditional\tmid\n\
+             end\tresidential\tlow\t8\t20\t9\t{SHA}\t-\ttraditional\tend\t-x\n\
+             corner\tresidential\tlow\t20\t20\t9\t{SHA}\t-\ttraditional\t-\t-\t-y,+x\n"
+        ))
+        .unwrap();
+        assert_eq!(models.models().len(), 4);
+        let pick = |w: f32, d: f32| {
+            models
+                .select(ZoneKind::Residential, Density::Low, w, d, 1.0, 0)
+                .map(|choice| models.model(choice.index).name().to_owned())
+        };
+        // The 16 m lot takes the plain model, not the bigger corner one.
+        assert_eq!(pick(16.0, 16.0).as_deref(), Some("plain"));
+        // A narrow lot that only the row pieces would fit stays undrawn until MODELS-10b.
+        assert_eq!(pick(8.0, 20.0), None);
+        // A cell of nothing but corner models picks nothing.
+        let corners = BuildingModels::parse(&format!(
+            "corner\tresidential\tlow\t20\t20\t9\t{SHA}\t-\ttraditional\t-\t-\t-y,+x\n"
+        ))
+        .unwrap();
+        assert!(corners
+            .select(ZoneKind::Residential, Density::Low, 20.0, 20.0, 1.0, 0)
+            .is_none());
+    }
+
+    /// Pinned before the MODELS-10a sync brought in the row, row-end and corner models: the
+    /// generic single-lot pick draws exactly the models it drew before the sync, for the same
+    /// building id. A change here is a change of every city's skyline.
+    #[test]
+    fn the_row_and_corner_sync_leaves_the_single_lot_picks_alike() {
+        let models = BuildingModels::get();
+        let pick = |zone, density, width, depth, min_scale, key| {
+            models
+                .select(zone, density, width, depth, min_scale, key)
+                .map(|choice| models.model(choice.index).name().to_owned())
+        };
+        let (r, c, o, i, m) = (
+            ZoneKind::Residential,
+            ZoneKind::Commercial,
+            ZoneKind::Office,
+            ZoneKind::Industrial,
+            ZoneKind::MixedUse,
+        );
+        assert_eq!(
+            [0, 1, 2, 3].map(|key| pick(r, Density::Low, 16.0, 16.0, 1.0, key)),
+            [
+                Some("residential_low_16x16_s015".to_owned()),
+                Some("residential_low_16x16_s001".to_owned()),
+                Some("residential_low_16x16_s014".to_owned()),
+                Some("residential_low_16x16_s013".to_owned()),
+            ]
+        );
+        assert_eq!(
+            [0, 1, 2, 5].map(|key| pick(r, Density::Low, 20.0, 20.0, 1.0, key)),
+            [
+                Some("residential_low_20x20_s015".to_owned()),
+                Some("residential_low_20x20_s008".to_owned()),
+                Some("residential_low_20x20_s001".to_owned()),
+                Some("residential_low_20x20_s004".to_owned()),
+            ]
+        );
+        assert_eq!(
+            [4, 9].map(|key| pick(r, Density::Low, 30.0, 30.0, 1.0, key)),
+            [
+                Some("residential_low_20x20_s010".to_owned()),
+                Some("residential_low_20x20_s007".to_owned()),
+            ]
+        );
+        assert_eq!(
+            [3, 7].map(|key| pick(r, Density::Medium, 20.0, 20.0, PROFILED_MIN_SCALE, key)),
+            [
+                Some("residential_medium_20x20_s008".to_owned()),
+                Some("residential_medium_20x20_s008".to_owned()),
+            ]
+        );
+        assert_eq!(
+            [0, 2, 6].map(|key| pick(c, Density::Low, 20.0, 20.0, 1.0, key)),
+            [
+                Some("commercial_low_20x20_s004".to_owned()),
+                Some("commercial_low".to_owned()),
+                Some("commercial_low_20x20_s001".to_owned()),
+            ]
+        );
+        assert_eq!(
+            [1, 8].map(|key| pick(c, Density::High, 30.0, 30.0, 1.0, key)),
+            [
+                Some("commercial_high_v2".to_owned()),
+                Some("commercial_high".to_owned()),
+            ]
+        );
+        assert_eq!(
+            [2, 11].map(|key| pick(o, Density::High, 30.0, 30.0, 1.0, key)),
+            [
+                Some("office_high".to_owned()),
+                Some("office_high_v2".to_owned()),
+            ]
+        );
+        assert_eq!(
+            [0, 3].map(|key| pick(i, Density::Low, 20.0, 20.0, 1.0, key)),
+            [
+                Some("industrial_low_v2".to_owned()),
+                Some("industrial_low_v2".to_owned()),
+            ]
+        );
+        assert_eq!(
+            [1, 4].map(|key| pick(m, Density::Medium, 20.0, 20.0, 1.0, key)),
+            [
+                Some("mixed_use_v2".to_owned()),
+                Some("mixed_use".to_owned()),
+            ]
+        );
+        assert_eq!(
+            [5, 13].map(|key| pick(r, Density::High, 18.0, 18.0, PROFILED_MIN_SCALE, key)),
+            [
+                Some("residential_high_20x18_s002".to_owned()),
+                Some("residential_high_20x18_s007".to_owned()),
+            ]
+        );
+        // The new 6-8 m wide row pieces would fit a narrow lot; they must not leak into it.
+        for key in 0..3u64 {
+            assert_eq!(pick(r, Density::Medium, 8.0, 20.0, 1.0, key), None);
         }
     }
 
@@ -930,6 +1229,7 @@ tower\toffice\thigh\t30\t30\t40
             width: side,
             depth: side,
             height: 8.0,
+            ..Default::default()
         };
         let door = vec2(12.0, 55.0);
         let dir = dir_towards(&ground, door).unwrap();
