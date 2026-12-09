@@ -1799,7 +1799,7 @@ mod tests {
                 let d = Vec2::new(p.dir.x, p.dir.y);
                 let d = d.try_normalize().unwrap_or(vec2(1.0, 0.0));
                 let c = vec2(p.pos.x, p.pos.y);
-                (c - d * half, c + d * half, p.kind.entry().size_m[1] * 0.5)
+                (c - d * half, c + d * half, (p.kind.entry().size_m[1] * 0.5).max(0.2))
             })
             .collect();
         for (i, (a1, b1, r1)) in segs.iter().enumerate() {
@@ -1813,21 +1813,35 @@ mod tests {
                 if same_line {
                     continue;
                 }
-                let m1 = (*a1 + *b1) * 0.5;
-                let m2 = (*a2 + *b2) * 0.5;
-                let d = [
-                    point_segment_distance(*a1, *a2, *b2),
-                    point_segment_distance(*b1, *a2, *b2),
-                    point_segment_distance(*a2, *a1, *b1),
-                    point_segment_distance(*b2, *a1, *b1),
-                    point_segment_distance(m1, *a2, *b2),
-                    point_segment_distance(m2, *a1, *b1),
-                ]
-                .into_iter()
-                .fold(f32::MAX, f32::min);
+                // Real segment-segment distance: 0 when the segments meet, else the smallest of
+                // the four endpoint-to-segment distances (exact when they do not meet).
+                let d = segment_segment_distance(*a1, *b1, *a2, *b2);
                 assert!(d >= r1 + r2 - 1e-3, "segment overlap d={d} < {}", r1 + r2);
             }
         }
+    }
+
+    /// The distance between segments `a1 -> b1` and `a2 -> b2`: 0 when they intersect (or touch),
+    /// else the smallest of the four endpoint-to-segment distances, which is exact for disjoint
+    /// segments (the closest pair always contains an endpoint then).
+    fn segment_segment_distance(a1: Vec2, b1: Vec2, a2: Vec2, b2: Vec2) -> f32 {
+        let cross = |o: Vec2, a: Vec2, b: Vec2| {
+            (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+        };
+        let (d1, d2) = (cross(a2, b2, a1), cross(a2, b2, b1));
+        let (d3, d4) = (cross(a1, b1, a2), cross(a1, b1, b2));
+        let meets = (d1 > 0.0) != (d2 > 0.0) && (d3 > 0.0) != (d4 > 0.0);
+        if meets {
+            return 0.0;
+        }
+        [
+            point_segment_distance(a1, a2, b2),
+            point_segment_distance(b1, a2, b2),
+            point_segment_distance(a2, a1, b1),
+            point_segment_distance(b2, a1, b1),
+        ]
+        .into_iter()
+        .fold(f32::MAX, f32::min)
     }
 
     #[test]
