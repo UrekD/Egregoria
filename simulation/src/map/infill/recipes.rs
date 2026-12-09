@@ -443,6 +443,9 @@ struct ReservedDisc {
 /// discs). Later layers refuse positions whose clearance disc overlaps anything reserved.
 struct Reserved {
     buckets: BTreeMap<(i32, i32), Vec<ReservedDisc>>,
+    /// Largest disc radius stamped so far: `capsule_is_free` must widen its bucket query window
+    /// by it, or a large disc's buckets can fall outside the window and be missed.
+    max_r: f32,
 }
 
 const BUCKET_M: f32 = 4.0;
@@ -451,6 +454,7 @@ impl Reserved {
     fn new() -> Reserved {
         Reserved {
             buckets: BTreeMap::new(),
+            max_r: 0.0,
         }
     }
 
@@ -484,6 +488,7 @@ impl Reserved {
     }
 
     fn push_disc(&mut self, d: ReservedDisc) {
+        self.max_r = self.max_r.max(d.r);
         let (x0, y0, x1, y1) = Self::range(d.p, d.r);
         for by in y0..=y1 {
             for bx in x0..=x1 {
@@ -546,8 +551,10 @@ impl Reserved {
     /// exempt (the joints of contiguous run pieces); every other overlapping disc refuses.
     fn capsule_is_free(&self, a: Vec2, b: Vec2, r: f32) -> bool {
         let mid = a.lerp(b, 0.5);
-        // Circumscribed disc of the capsule plus headroom for any reserved disc radius.
-        let reach = r + a.distance(b) * 0.5 + 2.0;
+        // Circumscribed disc of the capsule plus the largest reserved disc radius: any disc that
+        // can overlap the capsule lies within this reach of the midpoint, so its buckets are in
+        // the query window.
+        let reach = r + a.distance(b) * 0.5 + self.max_r;
         let (x0, y0, x1, y1) = Self::range(mid, reach);
         for by in y0..=y1 {
             for bx in x0..=x1 {
