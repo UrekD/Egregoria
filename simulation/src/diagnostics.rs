@@ -33,6 +33,12 @@ pub struct BenchmarkWork {
     pub rail_completions: u64,
     pub service_offers: u64,
     pub service_completions: u64,
+    /// Car owners planned on foot because no property parking route was found.
+    pub property_walks: u64,
+    /// Owners whose property search ran dry and that drove to a free curb instead of walking.
+    pub property_curb_rescues: u64,
+    /// Owners that dropped their car and walked because no parking spot could be reserved.
+    pub park_fail_walks: u64,
 }
 
 thread_local! {
@@ -67,6 +73,18 @@ pub(crate) fn record_trip_offer(purpose: TripPurpose) {
         TripPurpose::FreightReturn => {}
         _ => work.person_offers += 1,
     });
+}
+
+pub(crate) fn record_property_walk() {
+    record_benchmark_work(|work| work.property_walks += 1);
+}
+
+pub(crate) fn record_property_curb_rescue() {
+    record_benchmark_work(|work| work.property_curb_rescues += 1);
+}
+
+pub(crate) fn record_park_fail_walk() {
+    record_benchmark_work(|work| work.park_fail_walks += 1);
 }
 
 pub(crate) fn record_service_offer() {

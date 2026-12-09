@@ -4,6 +4,7 @@ mod dispatch;
 mod electricity;
 mod environment;
 mod itinerary;
+pub(crate) mod mode_choice;
 mod parking;
 mod property_walk;
 mod router;

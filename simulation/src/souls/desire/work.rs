@@ -1,5 +1,6 @@
 use crate::economy::cargo::LoadId;
 use crate::map::BuildingID;
+use crate::map_dynamic::mode_choice::CAR_FREEFLOW_PACE;
 use crate::map_dynamic::{Destination, Router};
 use crate::souls::human::HumanDecisionKind;
 use crate::transportation::Location;
@@ -14,8 +15,6 @@ use serde::{Deserialize, Serialize};
 
 /// The pace of a walker, metres per real second: the middle of what people walk at.
 pub(crate) const USUAL_WALKING_PACE: f32 = 1.2;
-/// A car's average pace on the way to work, metres per real second.
-const CAR_COMMUTE_PACE: f32 = 6.0;
 /// What a driver walks from the curb to the door, metres.
 const CURB_TO_DOOR: f32 = 60.0;
 /// Road distance over straight distance.
@@ -28,7 +27,7 @@ pub(crate) const MAX_COMMUTE_LEAD: i32 = 3 * SECONDS_PER_HOUR;
 pub(crate) fn commute_seconds(home: Vec2, door: Vec2, has_car: bool, walking_speed: f32) -> f32 {
     let distance = home.distance(door) * COMMUTE_DETOUR;
     if has_car {
-        distance / CAR_COMMUTE_PACE + CURB_TO_DOOR / walking_speed
+        distance / CAR_FREEFLOW_PACE + CURB_TO_DOOR / walking_speed
     } else {
         distance / walking_speed
     }

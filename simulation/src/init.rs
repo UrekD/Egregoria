@@ -328,6 +328,7 @@ fn register_systems_and_resources() {
     register_resource_default::<RandomVehicles, Bincode>("random_vehicles");
     register_resource_default::<Map, Bincode>("map");
     register_junction_policies();
+    register_mode_costs();
     register_junction_admission();
     register_driveway_traffic();
     register_property_parking();
@@ -440,6 +441,30 @@ fn register_simulation_options() {
                     options.persons_per_agent = Bincode::decode(input)?;
                 }
                 sim.resources.insert(options);
+                Ok(())
+            }),
+        });
+    }
+}
+
+/// The mode-choice cost state is an optional section: saves without it load `Default`.
+fn register_mode_costs() {
+    use crate::map_dynamic::mode_choice::{mode_costs_update, ModeCosts, TripObserver};
+
+    register_resource_noserialize::<TripObserver>();
+    register_system_sim("mode_costs_update", mode_costs_update);
+    unsafe {
+        INIT_FUNCS.push(InitFunc {
+            f: Box::new(|sim| sim.insert(ModeCosts::default())),
+        });
+        SAVELOAD_FUNCS.push(SaveLoadFunc {
+            name: "mode_costs",
+            optional: true,
+            save: Box::new(|sim, output| {
+                Bincode::encode_writer(&*sim.read::<ModeCosts>(), output)
+            }),
+            load: Box::new(|sim, data| {
+                sim.resources.insert(Bincode::decode::<ModeCosts>(data)?);
                 Ok(())
             }),
         });
