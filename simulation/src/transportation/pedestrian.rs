@@ -2,6 +2,7 @@ use crate::map_dynamic::Itinerary;
 use crate::transportation::{
     Speed, TransportGrid, TransportState, TransportationGroup, Transporter,
 };
+use crate::utils::par::{KernelCtx, KernelRun};
 use crate::utils::rand_provider::RandProvider;
 use crate::utils::resources::Resources;
 use crate::{HumanEnt, HumanWork, World};
@@ -89,21 +90,43 @@ pub fn random_pedestrian_shirt_color(r: &mut RandProvider) -> Color {
 pub fn pedestrian_decision_system(world: &mut World, _resources: &mut Resources) {
     profiling::scope!("transportation::pedestrian_decision_system");
     world.humans.edit_active(HumanWork::Pedestrian, |_, human| {
-        let human: &mut HumanEnt = human;
-        let p = &mut human.pedestrian;
-        if p.can_cache_still(&human.speed, &human.it) {
-            let before = <[f32; 3]>::from(human.trans.dir).map(f32::to_bits);
-            if p.still_direction == Some(before) {
-                return;
-            }
-            let dir = angle_lerpxy(human.trans.dir, human.trans.dir, DELTA);
-            let after = <[f32; 3]>::from(dir).map(f32::to_bits);
-            p.still_direction = (before == after).then_some(before);
-            human.trans.dir = dir;
+        decide_pedestrian(human);
+    });
+}
+
+pub(crate) fn pedestrian_decision_kernel(
+    world: &mut World,
+    resources: &mut Resources,
+    kernel: KernelCtx<'_>,
+) -> KernelRun {
+    match kernel {
+        KernelCtx::Serial => {
+            pedestrian_decision_system(world, resources);
+            KernelRun::serial(world.humans.active_len(HumanWork::Pedestrian))
+        }
+        KernelCtx::Pool(_) => {
+            profiling::scope!("transportation::pedestrian_decision_system");
+            world
+                .humans
+                .edit_active_movement_in_pool(HumanWork::Pedestrian, kernel, decide_pedestrian)
+        }
+    }
+}
+
+fn decide_pedestrian(human: &mut HumanEnt) {
+    let p = &mut human.pedestrian;
+    if p.can_cache_still(&human.speed, &human.it) {
+        let before = <[f32; 3]>::from(human.trans.dir).map(f32::to_bits);
+        if p.still_direction == Some(before) {
             return;
         }
-        pedestrian_decision(&mut human.it, &mut human.trans, &mut human.speed, p);
-    });
+        let dir = angle_lerpxy(human.trans.dir, human.trans.dir, DELTA);
+        let after = <[f32; 3]>::from(dir).map(f32::to_bits);
+        p.still_direction = (before == after).then_some(before);
+        human.trans.dir = dir;
+        return;
+    }
+    pedestrian_decision(&mut human.it, &mut human.trans, &mut human.speed, p);
 }
 
 pub fn pedestrian_decision(

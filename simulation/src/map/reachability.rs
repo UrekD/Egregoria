@@ -6,8 +6,6 @@ use common::FastSet;
 use slotmapd::SecondaryMap;
 
 const COMPONENT_EDGE_BUDGET: usize = 256;
-const MAX_INDEXED_LANES: usize = 128 * 1024;
-const MAX_INDEXED_TURNS: usize = 512 * 1024;
 
 pub(super) struct DrivingReachability {
     lanes: SecondaryMap<LaneID, LaneReachability>,
@@ -42,8 +40,7 @@ impl DrivingReachability {
 
         let mut forward = vec![Vec::new(); lane_ids.len()];
         let mut reverse = vec![Vec::new(); lane_ids.len()];
-        let mut index_routes = lane_ids.len() <= MAX_INDEXED_LANES;
-        let mut edge_count = 0;
+        let mut index_routes = true;
         for (src, &lane) in lane_ids.iter().enumerate() {
             for dst in lane_turn_successors(map, lane) {
                 let Some(&dst) = index.get(dst) else {
@@ -54,7 +51,6 @@ impl DrivingReachability {
                 };
                 forward[src].push(dst);
                 reverse[dst].push(src);
-                edge_count += 1;
             }
         }
 
@@ -85,7 +81,9 @@ impl DrivingReachability {
         Self {
             lanes,
             components,
-            routes: (index_routes && edge_count <= MAX_INDEXED_TURNS).then_some(DrivingRoutes {
+            // The index is as large as the lane graph it was built from, which
+            // the map already holds; it has no size at which routing stops using it.
+            routes: index_routes.then_some(DrivingRoutes {
                 lanes: lane_ids,
                 successors: forward,
             }),
@@ -109,6 +107,7 @@ impl DrivingReachability {
         // The dummy root can only reach its own lane by cycling through a turn.
         let dummy = lanes.len();
         let path = indexed_astar::astar(
+            indexed_astar::Graph::Driving,
             lanes.len() + 1,
             dummy,
             |node| {
@@ -239,6 +238,7 @@ fn strong_components(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use slotmapd::Key;
 
     #[test]
     fn pfb2a3_component_search_defers_after_budget() {
@@ -272,5 +272,33 @@ mod tests {
         assert!(index.can_reach(start, end));
         index.components[1].successors.clear();
         assert!(!index.can_reach(start, end));
+    }
+
+    /// A map of lanes with no turns: enough to size the index, cheap to build.
+    fn lane_only_map(lanes: usize, kind: crate::map::LaneKind) -> Map {
+        let mut map = Map::empty();
+        let junction = map.add_intersection(geom::Vec3::ZERO);
+        for _ in 0..lanes {
+            map.lanes.insert_with_key(|id| crate::map::Lane {
+                id,
+                parent: crate::map::RoadID::null(),
+                src: junction,
+                dst: junction,
+                kind,
+                control: crate::map::TrafficControl::Always,
+                speed_limit: 10.0,
+                points: geom::PolyLine3::new(vec![geom::Vec3::ZERO, geom::Vec3::X * 10.0]),
+                dist_from_bottom: 0.0,
+            });
+        }
+        map
+    }
+
+    #[test]
+    fn scale_s5_driving_index_is_not_capped_by_lane_count() {
+        // The index used to stop at 128 * 1024 lanes; past it every route fell
+        // back to the unindexed search.
+        let map = lane_only_map(128 * 1024 + 1, crate::map::LaneKind::Driving);
+        assert!(DrivingReachability::build(&map).routes.is_some());
     }
 }

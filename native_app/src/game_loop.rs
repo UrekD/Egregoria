@@ -50,7 +50,7 @@ use crate::sim_thread::{
 };
 use crate::uiworld::{ReceivedCommands, SaveLoadState, UiWorld};
 use prototypes::GameTime;
-use simulation::utils::scheduler::SeqSchedule;
+use simulation::utils::scheduler::{KernelStats, SeqSchedule};
 use simulation::world_command::{WorldCommand, WorldCommands};
 
 pub const VERSION: &str = include_str!("../../VERSION");
@@ -1384,7 +1384,10 @@ impl State {
     fn pump_simulation(&mut self, frame_profiling: bool) {
         gui::traffic_repair::submit_comparison_capture(&self.uiw, self.driver.as_mut());
         let Some(driver) = self.driver.as_mut() else {
-            self.uiw.write::<Timings>().per_game_system = self.game_schedule.times();
+            let mut timings = self.uiw.write::<Timings>();
+            timings.per_game_system = self.game_schedule.times();
+            timings.simulation_workers = self.game_schedule.workers().get();
+            timings.kernel_stats = self.game_schedule.kernel_stats().collect();
             return;
         };
         driver.pump_inline();
@@ -1483,6 +1486,8 @@ impl State {
             }
             let mut timings = self.uiw.write::<Timings>();
             timings.per_game_system = status.schedule_samples.to_vec();
+            timings.simulation_workers = status.simulation_workers;
+            timings.kernel_stats = status.kernel_stats;
             let step = (status.boundary.generation, status.boundary.completed_step);
             let previous = self.sampled_step.replace((step.0, step.1, at));
             if previous.map(|(generation, step, _)| (generation, step)) != Some(step) {
@@ -1780,6 +1785,9 @@ impl State {
                     self.driver = None;
                     self.sim = owner.world;
                     self.game_schedule = owner.schedule;
+                    self.game_schedule
+                        .set_workers(std::num::NonZeroUsize::MIN)
+                        .expect("switching to serial simulation needs no pool");
                     self.uiw.write::<SessionState>().generation = generation;
                     gui::traffic_repair::network_reset(&self.uiw, generation);
                     let mut io = self.uiw.write::<SaveLoadState>();
@@ -3195,4 +3203,6 @@ pub struct Timings {
     pub gui_time: History,
     pub total_cpu_time: History,
     pub per_game_system: Vec<(String, f32)>,
+    pub simulation_workers: usize,
+    pub kernel_stats: Arc<[(&'static str, KernelStats)]>,
 }

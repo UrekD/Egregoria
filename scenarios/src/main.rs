@@ -37,7 +37,7 @@ fn usage() -> String {
         ])
         .collect::<Vec<_>>()
         .join("|");
-    format!("Usage: scenarios <{names}> [--json out.json] [--hashes out.jsonl] [--check-projection baseline.json] [--twice | --gate (perf_10k only)] [--background-fire (perf_10k only)]\n       scenarios demo-cities --save-root <dir>\n       scenarios scaled-showcase --save-root <dir>\n       scenarios pathpark-fixture --save-root <dir>\n       scenarios water-fixtures --save-root <new-dir>\n       scenarios water-perf-fixtures --save-root <new-dir> [--allow-missing-bridge]\n       scenarios osm-city --input <overpass.json> --save-root <dir> [--replace] [--check]\n       scenarios citymap-schematic --out DIR [--input PATH] [--sava-input PATH]\n       scenarios citymap-spacing --json PATH [--jobs N] [--timing PATH]\n       scenarios citymap-build --out DIR [--input PATH] [--sava-input PATH] [--dry]\n       scenarios perf_scale --houses H --warmup W --ticks T [--sim-threads K]\n       scenarios perf-scale --agents N --layout compact|growing --warmup W --ticks T [--sim-threads K] [--persons-per-agent N]\n       scenarios traffic-repair compare --fixtures repair-cohort,repair-no-loss [--twice] [--resume] [--replay] [--json PATH]\n       scenarios traffic-repair compare --root DIR --fixtures ID --edit QUOTE.json [--twice] [--resume] [--replay] [--json PATH]\n       scenarios traffic-repair soak --root DIR --fixtures ID --days N [--twice] [--resume] [--replay] [--json PATH]\n       scenarios traffic-repair perf --agents N --layout compact|growing --warmup W --ticks T --pairs N --modes LIST [--manifest PATH] [--json PATH]\n       scenarios traffic-repair stage --manifest PATH --class release|diagnostic --out DIR [--bundle-root DIR] [--run-source SHA]\n       scenarios bench-slot --root DIR --slot ID --warmup W --ticks T [--sim-threads K] [--background-fire]")
+    format!("Usage: scenarios <{names}> [--json out.json] [--hashes out.jsonl] [--check-projection baseline.json] [--twice | --gate (perf_10k only)] [--background-fire (perf_10k only)] [--sim-threads K]\n       scenarios demo-cities --save-root <dir>\n       scenarios scaled-showcase --save-root <dir>\n       scenarios pathpark-fixture --save-root <dir>\n       scenarios water-fixtures --save-root <new-dir>\n       scenarios water-perf-fixtures --save-root <new-dir> [--allow-missing-bridge]\n       scenarios osm-city --input <overpass.json> --save-root <dir> [--replace] [--check]\n       scenarios citymap-schematic --out DIR [--input PATH] [--sava-input PATH]\n       scenarios citymap-spacing --json PATH [--jobs N] [--timing PATH]\n       scenarios citymap-build --out DIR [--input PATH] [--sava-input PATH] [--dry]\n       scenarios perf_scale --houses H --warmup W --ticks T [--sim-threads K]\n       scenarios perf-scale --agents N --layout compact|growing --warmup W --ticks T [--sim-threads K] [--persons-per-agent N]\n       scenarios traffic-repair compare --fixtures repair-cohort,repair-no-loss [--twice] [--resume] [--replay] [--json PATH]\n       scenarios traffic-repair compare --root DIR --fixtures ID --edit QUOTE.json [--twice] [--resume] [--replay] [--json PATH]\n       scenarios traffic-repair soak --root DIR --fixtures ID --days N [--twice] [--resume] [--replay] [--json PATH]\n       scenarios traffic-repair perf --agents N --layout compact|growing --warmup W --ticks T --pairs N --modes LIST [--manifest PATH] [--json PATH]\n       scenarios traffic-repair stage --manifest PATH --class release|diagnostic --out DIR [--bundle-root DIR] [--run-source SHA]\n       scenarios bench-slot --root DIR --slot ID --warmup W --ticks T [--sim-threads K] [--background-fire]")
 }
 
 fn main() -> ExitCode {
@@ -61,6 +61,20 @@ fn path_arg(
         .ok_or_else(|| format!("{flag} requires {kind}"))?;
     // Prototype initialization changes the process working directory.
     std::path::absolute(Path::new(&path)).map_err(|err| err.to_string())
+}
+
+/// `--sim-threads`: `auto` is reported as 0, a count as itself.
+fn threads_arg(args: &mut impl Iterator<Item = OsString>) -> Result<usize, String> {
+    let value = args.next().ok_or("--sim-threads requires auto or a count")?;
+    let value = value.to_string_lossy();
+    if value == "auto" {
+        return Ok(0);
+    }
+    match value.parse::<usize>() {
+        Ok(0) => Err("--sim-threads must be greater than zero".into()),
+        Ok(workers) => Ok(workers),
+        Err(_) => Err("--sim-threads requires auto or a count".into()),
+    }
 }
 
 fn number_arg<T: std::str::FromStr>(
@@ -130,7 +144,7 @@ fn run_benchmark(name: &str, mut args: impl Iterator<Item = OsString>) -> Result
             }
             Some("--ticks") if ticks.is_none() => ticks = Some(number_arg(&mut args, "--ticks")?),
             Some("--sim-threads") if workers.is_none() => {
-                workers = Some(number_arg(&mut args, "--sim-threads")?)
+                workers = Some(threads_arg(&mut args)?)
             }
             Some("--persons-per-agent") if name == "perf-scale" && scale.is_none() => {
                 let n = number_arg(&mut args, "--persons-per-agent")?;
@@ -290,12 +304,16 @@ fn run() -> Result<(), String> {
     let mut twice = false;
     let mut gate = false;
     let mut background_fire = false;
+    let mut workers = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--twice") if !twice => twice = true,
             Some("--gate") if !gate => gate = true,
             Some("--background-fire") if name == PERF_10K.0.name && !background_fire => {
                 background_fire = true;
+            }
+            Some("--sim-threads") if workers.is_none() => {
+                workers = Some(threads_arg(&mut args)?);
             }
             Some("--json") if json.is_none() => {
                 json = Some(path_arg(&mut args, "--json", "an output path")?)
@@ -359,6 +377,9 @@ fn run() -> Result<(), String> {
             None => None,
         };
         let mut ctx = ScenarioCtx::new(*options);
+        if let Some(workers) = workers {
+            ctx.set_sim_threads(perf_scale::thread_setting(workers))?;
+        }
         if json.is_some() && matches!(scenario.name, "perf" | "perf_10k" | "pathpark_scale") {
             ctx.enable_perf_timings();
         }
@@ -509,7 +530,7 @@ mod tests {
     }
 
     #[test]
-    fn scale_m0_exposes_the_serial_worker_contract() {
+    fn scale_l3_rejects_zero_simulation_workers() {
         for (name, workload) in [
             ("perf_scale", vec!["--houses", "1"]),
             ("bench-slot", vec!["--root", ".", "--slot", "city"]),
@@ -517,12 +538,9 @@ mod tests {
             let args =
                 workload
                     .into_iter()
-                    .chain(["--warmup", "0", "--ticks", "1", "--sim-threads", "2"]);
+                    .chain(["--warmup", "0", "--ticks", "1", "--sim-threads", "0"]);
             let err = run_benchmark(name, args.map(OsString::from)).unwrap_err();
-            assert!(
-                err.contains("only one simulation worker is available"),
-                "{err}"
-            );
+            assert_eq!(err, "--sim-threads must be greater than zero");
         }
     }
 

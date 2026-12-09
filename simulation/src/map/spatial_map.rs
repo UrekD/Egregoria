@@ -10,7 +10,9 @@ use flat_spatial::AABBGrid;
 use geom::{Circle, Intersect, Shape, ShapeEnum, Vec2, AABB};
 use itertools::Either;
 use serde::{Deserialize, Serialize};
+use slotmapd::Key;
 use std::collections::BTreeMap;
+use std::ops::Bound::Excluded;
 use std::ops::{BitOr, Neg, Sub};
 
 // A generated lot is at most 40 m square and can span at most 3x3 cells.
@@ -99,6 +101,10 @@ pub trait SpatialMapObject {
     fn cut_influence(&self) -> Option<AABB> {
         None
     }
+
+    fn building_center(&self) -> Option<Vec2> {
+        None
+    }
 }
 
 /// Cursor for a single 24 m sidewalk query on an unchanged map.
@@ -119,6 +125,22 @@ pub struct SpatialMap {
     cut_ids: BTreeMap<ProjectKind, AABBGridHandle>,
     near: BTreeMap<ProjectKind, std::sync::Arc<ShapeEnum>>,
     ids: BTreeMap<ProjectKind, AABBGridHandle>,
+    building_centers: BTreeMap<u32, BuildingCenters>,
+    center_revision: u64,
+}
+
+// A slot block has at most this many centers, including after slot reuse.
+pub(crate) const BUILDING_CENTER_BLOCK: u32 = 256;
+
+#[derive(Clone)]
+pub(crate) struct BuildingCenters {
+    pub revision: u64,
+    pub points: Vec<(BuildingID, Vec2)>,
+    pub bounds: AABB,
+}
+
+fn center_block(id: BuildingID) -> u32 {
+    id.data().as_ffi() as u32 / BUILDING_CENTER_BLOCK
 }
 
 // The broad grid uses the same storage and handles as AABBGrid, whose public
@@ -327,6 +349,8 @@ impl Default for SpatialMap {
             cut_ids: Default::default(),
             near: Default::default(),
             ids: Default::default(),
+            building_centers: Default::default(),
+            center_revision: 0,
         }
     }
 }
@@ -411,6 +435,9 @@ impl SpatialMap {
         }
         self.update_auxiliary(obj);
         self.near.insert(kind, shape.into());
+        if let Some((id, center)) = kind.as_building().zip(obj.building_center()) {
+            self.set_building_center(id, center);
+        }
     }
 
     pub fn remove(&mut self, kind: impl Into<ProjectKind>) {
@@ -424,6 +451,9 @@ impl SpatialMap {
                 self.cuts.remove(handle);
             }
             self.near.remove(&kind);
+            if let Some(id) = kind.as_building() {
+                self.remove_building_center(id);
+            }
         } else {
             warn!(
                 "trying to remove {:?} from spatial map but it wasn't present",
@@ -450,12 +480,69 @@ impl SpatialMap {
             self.broad.set_aabb(*id, shape.bbox());
             self.update_auxiliary(obj);
             self.near.insert(kind, shape.into());
+            if let Some((id, center)) = kind.as_building().zip(obj.building_center()) {
+                self.set_building_center(id, center);
+            }
         } else {
             warn!(
                 "trying to update shape {:?} from spatial map but it wasn't present",
                 kind
             )
         }
+    }
+
+    fn set_building_center(&mut self, id: BuildingID, center: Vec2) {
+        let block = self
+            .building_centers
+            .entry(center_block(id))
+            .or_insert_with(|| BuildingCenters {
+                revision: 0,
+                points: Vec::new(),
+                bounds: AABB::new_ll_ur(center, center),
+            });
+        if let Some((_, point)) = block.points.iter_mut().find(|(owner, _)| *owner == id) {
+            if *point == center {
+                return;
+            }
+            *point = center;
+            block.recalculate_bounds();
+        } else {
+            block.points.push((id, center));
+            block.bounds =
+                AABB::new_ll_ur(block.bounds.ll.min(center), block.bounds.ur.max(center));
+        }
+        self.center_revision += 1;
+        block.revision = self.center_revision;
+    }
+
+    fn remove_building_center(&mut self, id: BuildingID) {
+        let key = center_block(id);
+        let Some(block) = self.building_centers.get_mut(&key) else {
+            return;
+        };
+        let Some(index) = block.points.iter().position(|&(owner, _)| owner == id) else {
+            return;
+        };
+        block.points.swap_remove(index);
+        self.center_revision += 1;
+        if block.points.is_empty() {
+            self.building_centers.remove(&key);
+        } else {
+            block.recalculate_bounds();
+            block.revision = self.center_revision;
+        }
+    }
+
+    pub(crate) fn center_revision(&self) -> u64 {
+        self.center_revision
+    }
+
+    pub(crate) fn center_block_count(&self) -> usize {
+        self.building_centers.len()
+    }
+
+    pub(crate) fn center_blocks(&self) -> impl Iterator<Item = (u32, &BuildingCenters)> + '_ {
+        self.building_centers.iter().map(|(&id, block)| (id, block))
     }
 
     pub(super) fn update_auxiliary(&mut self, obj: &impl SpatialMapObject) {
@@ -775,6 +862,37 @@ impl SpatialMap {
     pub fn objects(&self) -> impl Iterator<Item = &ProjectKind> + '_ {
         self.ids.keys()
     }
+
+    pub(crate) fn lots_after(&self, after: Option<LotID>) -> impl Iterator<Item = LotID> + '_ {
+        let lower = after.map_or(ProjectKind::Building(BuildingID::null()), ProjectKind::Lot);
+        self.ids
+            .range((Excluded(lower), Excluded(ProjectKind::Ground)))
+            .filter_map(|(&kind, _)| kind.to_lot())
+    }
+
+    pub(super) fn next_intersection(&self, after: Option<IntersectionID>) -> Option<IntersectionID> {
+        use std::ops::Bound::{Excluded, Unbounded};
+
+        // Intersection keys are the first variant in ProjectKind order.
+        let lower = after.map_or(Unbounded, |id| Excluded(ProjectKind::Intersection(id)));
+        match self.ids.range((lower, Unbounded)).next()?.0 {
+            ProjectKind::Intersection(id) => Some(*id),
+            _ => None,
+        }
+    }
+}
+
+impl BuildingCenters {
+    fn recalculate_bounds(&mut self) {
+        let first = self.points[0].1;
+        let (ll, ur) = self
+            .points
+            .iter()
+            .fold((first, first), |(ll, ur), &(_, pos)| {
+                (ll.min(pos), ur.max(pos))
+            });
+        self.bounds = AABB::new_ll_ur(ll, ur);
+    }
 }
 
 impl SpatialMapObject for Intersection {
@@ -846,6 +964,10 @@ impl SpatialMapObject for Building {
 
     fn cut_influence(&self) -> Option<AABB> {
         Some(self.obb.expand(25.0).bbox())
+    }
+
+    fn building_center(&self) -> Option<Vec2> {
+        Some(self.obb.center())
     }
 }
 

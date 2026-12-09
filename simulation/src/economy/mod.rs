@@ -10,13 +10,16 @@
 use crate::utils::resources::Resources;
 use crate::SoulID;
 use crate::World;
+use common::FastMap;
 use egui_inspect::Inspect;
+use geom::Vec3;
 use ordered_float::OrderedFloat;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 pub mod balance;
 mod budget;
@@ -31,12 +34,12 @@ pub mod progression;
 pub mod transit_stats;
 mod trip_stats;
 
-use crate::map::{BuildingKind, LaneID, LaneKind, Map, TraverseDirection};
+use crate::map::{BuildingID, BuildingKind, LaneID, LaneKind, Map, TraverseDirection};
 use crate::map_dynamic::transit::elapsed_ticks;
 use crate::map_dynamic::BuildingInfos;
 use crate::souls::household::settle_local_pickup;
 use crate::transportation::Location;
-use crate::world::HumanID;
+use crate::world::{CompanyID, HumanID};
 pub use budget::*;
 pub use citystats::*;
 pub use demand::*;
@@ -58,10 +61,43 @@ pub struct Bought(pub BTreeMap<ItemID, Vec<Trade>>);
 #[derive(Inspect, Debug, Default, Serialize, Deserialize)]
 pub struct Workers(pub Vec<HumanID>);
 
+/// Walking components and nearest door lanes of the current map. Each road
+/// batch revalidates the entries that could have changed.
 #[derive(Default)]
 pub(crate) struct WalkingComponents {
-    generation: u64,
-    labels: BTreeMap<LaneID, LaneID>,
+    /// `(map identity, walking edit revision)` of the cached values.
+    key: Option<(u64, u64)>,
+    edits: Option<Arc<Mutex<crate::map::WalkingEdits>>>,
+    labels: FastMap<LaneID, LaneID>,
+    members: FastMap<LaneID, Vec<LaneID>>,
+    doors: FastMap<BuildingID, DoorComponent>,
+    door_index: market::DoorIndex,
+    pending_doors: BTreeSet<BuildingID>,
+    /// Last residence whose door was resolved ahead of the demand sample.
+    warm_cursor: Option<BuildingID>,
+    /// Residence generation the running warm-up pass started at.
+    warm_pass: Option<u64>,
+    /// Residence generation a finished pass covered. Edits queue their own doors.
+    warm_done: Option<u64>,
+    /// Door lookups that ran `Map::nearest_lane`.
+    #[cfg(test)]
+    pub(crate) door_scans: u64,
+    /// Door entries tested against changed roads.
+    #[cfg(test)]
+    pub(crate) door_candidates: u64,
+    /// Lanes labelled by flood fills.
+    #[cfg(test)]
+    pub(crate) flooded_lanes: u64,
+}
+
+/// The walking lane nearest to a door, and how near, for the door position the
+/// lookup ran at.
+#[derive(Clone, Copy)]
+pub(super) struct DoorComponent {
+    pub(super) pos: Vec3,
+    pub(super) lane: Option<LaneID>,
+    pub(super) distance2: f32,
+    pub(super) ring: usize,
 }
 
 static NEXT_STAMP: AtomicU64 = AtomicU64::new(1);
@@ -142,21 +178,77 @@ pub(crate) struct JobRosters {
     orders: Option<u64>,
     applicants: Vec<HumanID>,
     stale: Vec<SoulID>,
+    /// Rosters whose every worker was seen holding `Work`, by company, with the
+    /// `HumanStorage::work_released` value they were seen at.
+    staffed: FastMap<CompanyID, (u64, Vec<HumanID>)>,
+    /// The job orders and `HumanStorage::work_engaged` value at which every
+    /// applicant was last seen able to apply.
+    probed: Option<(u64, u64)>,
+    /// Eligibility passes over the applicants.
+    #[cfg(test)]
+    pub(crate) probes: usize,
+}
+
+/// Whether two rosters hold the same workers in the same order. Rosters are
+/// nearly always unchanged, so every entry is compared without an early exit,
+/// which keeps the loop straight-line.
+fn same_roster(a: &[HumanID], b: &[HumanID]) -> bool {
+    use slotmapd::Key;
+    a.len() == b.len()
+        && a.iter().zip(b).fold(0_u64, |diff, (x, y)| {
+            diff | (x.data().as_ffi() ^ y.data().as_ffi())
+        }) == 0
 }
 
 impl JobRosters {
+    /// Whether `roster` is exactly the roster whose workers were all seen holding
+    /// `Work`, and nobody has lost `Work` since (`released` is the current
+    /// `HumanStorage::work_released`).
+    pub(crate) fn is_staffed(&self, company: CompanyID, roster: &[HumanID], released: u64) -> bool {
+        self.staffed.get(&company).is_some_and(|(seen, staffed)| {
+            *seen == released && same_roster(staffed, roster)
+        })
+    }
+
+    /// Records that every worker on `roster` holds `Work`.
+    pub(crate) fn mark_staffed(&mut self, company: CompanyID, roster: &[HumanID], released: u64) {
+        let (seen, staffed) = self.staffed.entry(company).or_default();
+        *seen = released;
+        staffed.clear();
+        staffed.extend_from_slice(roster);
+    }
+
+    /// Forgets the rosters of companies that no longer exist.
+    pub(crate) fn forget_removed_companies(&mut self, world: &World) {
+        if self.staffed.len() > world.companies.len() {
+            self.staffed
+                .retain(|company, _| world.companies.contains_key(*company));
+        }
+    }
+
     /// Returns the sorted, deduplicated workers. The second value is true when rebuilt.
     pub(crate) fn refresh(&mut self, world: &World) -> (&[HumanID], bool) {
-        let workers = || {
-            world
-                .companies
-                .values()
-                .flat_map(|company| company.workers.0.iter().copied())
-        };
-        let rebuilt = !workers().eq(self.flat.iter().copied());
+        // The snapshot is the rosters in company order, so each roster is one
+        // slice of it.
+        let mut covered = 0;
+        let unchanged = world.companies.values().all(|company| {
+            let roster = company.workers.0.as_slice();
+            let same = self
+                .flat
+                .get(covered..covered + roster.len())
+                .is_some_and(|snapshot| same_roster(snapshot, roster));
+            covered += roster.len();
+            same
+        }) && covered == self.flat.len();
+        let rebuilt = !unchanged;
         if rebuilt {
             self.flat.clear();
-            self.flat.extend(workers());
+            self.flat.extend(
+                world
+                    .companies
+                    .values()
+                    .flat_map(|company| company.workers.0.iter().copied()),
+            );
             self.sorted.clone_from(&self.flat);
             self.sorted.sort_unstable();
             self.sorted.dedup();
@@ -176,6 +268,20 @@ impl EcoStats {
     }
 }
 
+/// Resolves what the demand sample and the shoppers ask of the walking
+/// components, for a game that was just loaded.
+pub(crate) fn warm_walking_components(world: &World, resources: &Resources) {
+    let (Ok(residences), Ok(map)) = (
+        resources.try_read::<crate::souls::residence::Residences>(),
+        resources.try_read::<Map>(),
+    ) else {
+        return;
+    };
+    resources
+        .write::<WalkingComponents>()
+        .warm_all(world, &map, &residences);
+}
+
 pub fn market_update(world: &mut World, resources: &mut Resources) {
     profiling::scope!("economy::market_update");
     let mut m = resources.write::<Market>();
@@ -187,10 +293,10 @@ pub fn market_update(world: &mut World, resources: &mut Resources) {
     let map = resources.read::<Map>();
     let infos = resources.read::<BuildingInfos>();
     let mut components = resources.write::<WalkingComponents>();
-    if components.generation != map.walking_topology_generation {
-        components.labels.clear();
-        components.generation = map.walking_topology_generation;
-    }
+    components.warm_homes(
+        &map,
+        &resources.read::<crate::souls::residence::Residences>(),
+    );
     let mut freight_policy = resources.write::<cargo::FreightTrace>();
     let mut buyer_lanes = BTreeMap::new();
     let mut seller_lanes = BTreeMap::new();
@@ -261,8 +367,8 @@ pub fn market_update(world: &mut World, resources: &mut Resources) {
                     })
             });
             seller_lane.is_some_and(|seller_lane| {
-                walking_component(&map, &mut components.labels, buyer_lane)
-                    == walking_component(&map, &mut components.labels, seller_lane)
+                components.lane_component(&map, buyer_lane)
+                    == components.lane_component(&map, seller_lane)
             })
         },
         &BTreeMap::new(),
@@ -331,15 +437,18 @@ pub fn market_update(world: &mut World, resources: &mut Resources) {
 /// Labels walking lanes connected by sidewalk corners and crossings for the current topology.
 fn walking_component(
     map: &Map,
-    components: &mut BTreeMap<LaneID, LaneID>,
+    components: &mut FastMap<LaneID, LaneID>,
+    members: &mut FastMap<LaneID, Vec<LaneID>>,
     start: LaneID,
 ) -> LaneID {
     if let Some(&component) = components.get(&start) {
         return component;
     }
     let mut pending = vec![start];
+    let mut group = Vec::new();
     components.insert(start, start);
     while let Some(id) = pending.pop() {
+        group.push(id);
         let lane = &map.lanes()[id];
         for intersection in [lane.src, lane.dst] {
             for (turn, direction) in map.intersections()[intersection].turns_from(id) {
@@ -348,7 +457,7 @@ fn walking_component(
                     TraverseDirection::Backward => turn.src,
                 };
                 if map.lanes()[adjacent].kind == LaneKind::Walking {
-                    if let std::collections::btree_map::Entry::Vacant(entry) =
+                    if let std::collections::hash_map::Entry::Vacant(entry) =
                         components.entry(adjacent)
                     {
                         entry.insert(start);
@@ -358,5 +467,126 @@ fn walking_component(
             }
         }
     }
+    members.insert(start, group);
     start
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::souls::goods_company::GoodsCompanyState;
+    use crate::tests::TestCtx;
+    use crate::world::CompanyEnt;
+    use geom::Transform;
+    use prototypes::GoodsCompanyID;
+    use slotmapd::KeyData;
+
+    fn worker(id: u64) -> HumanID {
+        HumanID::from(KeyData::from_ffi((1 << 32) | id))
+    }
+
+    fn company(ctx: &mut TestCtx, roster: &[u64]) -> CompanyID {
+        ctx.g.world_mut_unchecked().insert(CompanyEnt {
+            trans: Transform::new(Vec3::ZERO),
+            comp: GoodsCompanyState {
+                proto: GoodsCompanyID::new("commercial-l1"),
+                building: BuildingID::default(),
+                max_workers: 12,
+                progress: 0.0,
+                driver: None,
+                trucks: vec![],
+            },
+            workers: Workers(roster.iter().map(|&id| worker(id)).collect()),
+            sold: Default::default(),
+            bought: Default::default(),
+        })
+    }
+
+    #[test]
+    fn scale_s2_roster_snapshot_compares_like_the_flattened_rosters() {
+        let mut ctx = TestCtx::new_fast();
+        let a = company(&mut ctx, &[3, 1]);
+        let b = company(&mut ctx, &[2, 1]);
+        let mut rosters = JobRosters::default();
+        let flattened = |ctx: &TestCtx| -> Vec<HumanID> {
+            ctx.g
+                .world()
+                .companies
+                .values()
+                .flat_map(|company| company.workers.0.iter().copied())
+                .collect()
+        };
+        // (edit, whether the snapshot of the flattened rosters changes)
+        type Edit = Box<dyn Fn(&mut TestCtx)>;
+        let edits: Vec<(&str, Edit, bool)> = vec![
+            ("first sight", Box::new(|_| {}), true),
+            ("unchanged", Box::new(|_| {}), false),
+            (
+                "in place",
+                Box::new(move |ctx| ctx.g.world.companies[b].workers.0[1] = worker(4)),
+                true,
+            ),
+            (
+                // [3,1],[2,4] -> [3],[1,2,4]: the same sequence in another split.
+                "boundary moves",
+                Box::new(move |ctx| {
+                    let moved = ctx.g.world.companies[a].workers.0.pop().unwrap();
+                    ctx.g.world.companies[b].workers.0.insert(0, moved);
+                }),
+                false,
+            ),
+            (
+                "roster grows",
+                Box::new(move |ctx| ctx.g.world.companies[a].workers.0.push(worker(9))),
+                true,
+            ),
+            (
+                "roster shrinks",
+                Box::new(move |ctx| {
+                    ctx.g.world.companies[b].workers.0.pop();
+                }),
+                true,
+            ),
+            (
+                "new empty company",
+                Box::new(|ctx| {
+                    company(ctx, &[]);
+                }),
+                false,
+            ),
+            (
+                "new staffed company",
+                Box::new(|ctx| {
+                    company(ctx, &[7, 8]);
+                }),
+                true,
+            ),
+            (
+                "company removed",
+                Box::new(move |ctx| {
+                    ctx.g.world_mut_unchecked().companies.remove(a);
+                }),
+                true,
+            ),
+            (
+                "last roster emptied",
+                Box::new(move |ctx| ctx.g.world.companies[b].workers.0.clear()),
+                true,
+            ),
+        ];
+        let mut previous = Vec::new();
+        for (name, edit, changes) in edits {
+            edit(&mut ctx);
+            let now = flattened(&ctx);
+            assert_eq!(previous != now, changes, "{name}: fixture");
+            let (sorted, rebuilt) = rosters.refresh(ctx.g.world());
+            assert_eq!(rebuilt, changes, "{name}");
+            let mut expected = now.clone();
+            expected.sort_unstable();
+            expected.dedup();
+            // A rebuild is only skipped when the sorted roster is already right.
+            assert_eq!(sorted, &expected[..], "{name}");
+            previous = now;
+        }
+    }
 }

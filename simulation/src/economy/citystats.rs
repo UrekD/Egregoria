@@ -15,6 +15,9 @@ pub struct CityStats {
     pub vehicles: u32,
     pub money: Money,
     pub history: CityStatsHistory,
+    /// Map identity, buildings revision and residential building count of the last sample.
+    #[serde(skip)]
+    residences_seen: Option<(u64, u64, u32)>,
 }
 
 #[derive(Default, Copy, Clone, Serialize, Deserialize)]
@@ -82,17 +85,23 @@ pub fn citystats_update(sim: &mut Simulation) {
     let world = sim.world();
     let mut stats = sim.write::<CityStats>();
     stats.population = world.humans.len() as u32;
-    stats.employed = world
-        .humans
-        .values()
-        .filter(|human| human.work.is_some())
-        .count() as u32;
-    stats.residences = sim
-        .map()
-        .buildings()
-        .values()
-        .filter(|building| building.has_residential_use())
-        .count() as u32;
+    stats.employed = world.humans.employed() as u32;
+    stats.residences = {
+        let map = sim.map();
+        let key = (map.identity(), map.buildings_revision());
+        match stats.residences_seen {
+            Some((identity, revision, count)) if (identity, revision) == key => count,
+            _ => {
+                let count = map
+                    .buildings()
+                    .values()
+                    .filter(|building| building.has_residential_use())
+                    .count() as u32;
+                stats.residences_seen = Some((key.0, key.1, count));
+                count
+            }
+        }
+    };
     stats.companies = world.companies.len() as u32;
     stats.vehicles = world.vehicles.len() as u32;
     stats.money = sim.read::<Government>().money;
@@ -118,6 +127,109 @@ mod tests {
     use common::saveload::{Bincode, Encoder};
     use geom::vec3;
     use prototypes::{GameTime, Tick, TICKS_PER_MINUTE};
+
+    use crate::map::Density;
+    use crate::souls::desire::{Work, WorkKind};
+    use crate::souls::human::spawn_human;
+    use crate::souls::residence::{Residence, Residences};
+    use crate::Simulation;
+    use geom::{vec2, Vec2};
+    use prototypes::ResidencePrototypeID;
+
+    /// Samples the stats on a minute boundary and returns them with the plain
+    /// scan of the same world.
+    fn sampled_and_scanned(sim: &mut Simulation, minute: u64) -> ((u32, u32), (u32, u32)) {
+        *sim.write::<GameTime>() = GameTime::new(Tick(minute * TICKS_PER_MINUTE));
+        super::citystats_update(sim);
+        let stats = sim.read::<CityStats>();
+        let employed = sim
+            .world()
+            .humans
+            .values()
+            .filter(|human| human.work.is_some())
+            .count() as u32;
+        let residences = sim
+            .map()
+            .buildings()
+            .values()
+            .filter(|building| building.has_residential_use())
+            .count() as u32;
+        ((stats.employed, stats.residences), (employed, residences))
+    }
+
+    #[test]
+    fn scale_s2b_citystats_counters_match_a_scan_through_edits_and_loads() {
+        let mut ctx = TestCtx::new();
+        ctx.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(700.0, 100.0, 0.0)]);
+        let houses: Vec<_> = (0..4)
+            .map(|i| ctx.build_house_near(vec2(150.0 + 130.0 * i as f32, 125.0)))
+            .collect();
+        ctx.g.write::<Residences>().by_building.insert(
+            houses[0],
+            Residence {
+                prototype: ResidencePrototypeID::new("residence-low-l1"),
+                density: Density::Low,
+                level: 1,
+                capacity: 8,
+            },
+        );
+        let people: Vec<_> = (0..5)
+            .map(|_| spawn_human(&mut ctx.g, houses[0]).unwrap())
+            .collect();
+        // Edits from here on go through the indexed path the counters rely on.
+        ctx.g.world.reconcile_derived("test");
+        let mut minute = 1;
+        let mut check = |sim: &mut Simulation, what: &str| {
+            minute += 1;
+            let (sampled, scanned) = sampled_and_scanned(sim, minute);
+            assert_eq!(sampled, scanned, "{what}");
+            sampled
+        };
+        assert_eq!(check(&mut ctx.g, "start").1, 4);
+        assert!(!ctx.g.world().humans.activity_is_stale());
+
+        let work = |_: &Simulation| Work::new(houses[0], WorkKind::Worker, 0.0);
+        for &id in &people[..3] {
+            let w = work(&ctx.g);
+            ctx.g.world.edit_human(id, |human| human.work = Some(w));
+        }
+        assert_eq!(check(&mut ctx.g, "hired").0, 3);
+        ctx.g.world.edit_human(people[1], |human| human.work = None);
+        assert_eq!(check(&mut ctx.g, "released").0, 2);
+        // The removal is queued and happens when the tick drains the buffer.
+        crate::souls::lifecycle::despawn_human(&mut ctx.g, people[0]);
+        crate::souls::lifecycle::despawn_human(&mut ctx.g, people[4]);
+        ctx.tick();
+        assert!(!ctx.g.world().humans.contains_key(people[0]));
+        assert!(!ctx.g.world().humans.contains_key(people[4]));
+        assert!(!ctx.g.world().humans.activity_is_stale());
+        assert_eq!(check(&mut ctx.g, "residents left").0, 1);
+
+        // Nothing changed on the map, so the count is the one remembered.
+        ctx.g.write::<CityStats>().residences_seen.as_mut().unwrap().2 += 100;
+        let (sampled, scanned) = sampled_and_scanned(&mut ctx.g, 1000);
+        assert_eq!(sampled.1, scanned.1 + 100);
+        ctx.g.map_mut().remove_building(houses[1]).unwrap();
+        assert_eq!(check(&mut ctx.g, "a house removed").1, 3);
+        ctx.g.map_mut().remove_building(houses[2]).unwrap();
+        assert_eq!(check(&mut ctx.g, "another house removed").1, 2);
+        ctx.build_house_near(vec2(450.0, 125.0));
+        assert_eq!(check(&mut ctx.g, "a house built").1, 3);
+
+        // A loaded game counts for itself, and keeps counting.
+        let mut loaded: Simulation = Bincode::decode(&Bincode::encode(&ctx.g).unwrap()).unwrap();
+        loaded.world.reconcile_derived("test");
+        assert_eq!(check(&mut loaded, "loaded"), (1, 3));
+        assert!(loaded.world().humans.contains_key(people[2]));
+        assert!(!loaded.world().humans.activity_is_stale());
+        let w = work(&loaded);
+        loaded.world.edit_human(people[2], |human| human.work = Some(w));
+        let w = work(&loaded);
+        loaded.world.edit_human(people[3], |human| human.work = Some(w));
+        assert_eq!(check(&mut loaded, "hired after the load").0, 2);
+        loaded.map_mut().close_building(houses[3]).unwrap();
+        assert_eq!(check(&mut loaded, "closed after the load").1, 2);
+    }
 
     #[test]
     fn citystats_repairs_out_of_range_history_cursor() {

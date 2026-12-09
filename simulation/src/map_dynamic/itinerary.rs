@@ -14,8 +14,9 @@ use crate::transportation::{
     put_pedestrian_in_transport_grid, Location, RoadThroughput, RoadUserKind, TransportGrid,
     VehicleKind,
 };
+use crate::utils::par::{self, KernelCtx, KernelRun};
 use crate::utils::resources::Resources;
-use crate::world::TrainID;
+use crate::world::{TrainID, VehicleEnt, VehicleID, VehicleWork};
 use crate::{HumanWork, World};
 use egui_inspect::egui::Ui;
 use egui_inspect::{Inspect, InspectArgs};
@@ -275,25 +276,51 @@ impl Route {
 
 pub const OBJECTIVE_OK_DIST: f32 = 3.0;
 const REROUTE_WAIT_TICKS: u16 = 200;
+/// The failed endpoints remembered on any map; larger maps remember one per lane.
 const MAX_REROUTE_FAILURES: usize = 8_192;
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct RerouteKey {
     kind: PathKind,
     start: [u32; 3],
     end: RerouteTarget,
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum RerouteTarget {
     Position([u32; 3]),
     DirectedLane(LaneID, u32),
 }
 
+impl RerouteKey {
+    fn new(kind: PathKind, start: Vec3, target: ItineraryTarget) -> Self {
+        // Exact endpoints preserve same-lane direction checks and changes in origin.
+        Self {
+            kind,
+            start: <[f32; 3]>::from(start).map(f32::to_bits),
+            end: match target {
+                ItineraryTarget::Position(end) => {
+                    RerouteTarget::Position(<[f32; 3]>::from(end).map(f32::to_bits))
+                }
+                ItineraryTarget::DirectedLane(lane, offset) => {
+                    RerouteTarget::DirectedLane(lane, offset.to_bits())
+                }
+            },
+        }
+    }
+}
+
+/// Endpoints whose search failed on this map revision, evicted least recently
+/// asked for first. Not serialized: whether a search is skipped never changes
+/// its answer, only the work spent on it.
 #[derive(Default)]
 pub(crate) struct RerouteFailures {
     map_revision: (u64, u64, u64),
-    entries: BTreeSet<RerouteKey>,
+    /// Each failure with the `clock` value of the last time it was asked for.
+    entries: BTreeMap<RerouteKey, u64>,
+    /// The same failures by that value, so the oldest is the first.
+    recency: BTreeMap<u64, RerouteKey>,
+    clock: u64,
 }
 
 impl RerouteFailures {
@@ -305,12 +332,28 @@ impl RerouteFailures {
         );
         if self.map_revision != revision {
             if (self.map_revision.0, self.map_revision.1) == (revision.0, revision.1) {
-                self.entries.retain(|key| key.kind != PathKind::Vehicle);
+                self.entries.retain(|key, _| key.kind != PathKind::Vehicle);
+                self.recency.retain(|_, key| key.kind != PathKind::Vehicle);
             } else {
                 self.entries.clear();
+                self.recency.clear();
             }
             self.map_revision = revision;
         }
+    }
+
+    /// Distinct failing endpoints grow with the map, so does what is remembered.
+    fn capacity(map: &Map) -> usize {
+        map.lanes().len().max(MAX_REROUTE_FAILURES)
+    }
+
+    /// Records `key` as asked for now.
+    fn touch(&mut self, key: RerouteKey) {
+        self.clock += 1;
+        if let Some(previous) = self.entries.insert(key.clone(), self.clock) {
+            self.recency.remove(&previous);
+        }
+        self.recency.insert(self.clock, key);
     }
 
     fn route(
@@ -321,33 +364,172 @@ impl RerouteFailures {
         map: &Map,
         kind: PathKind,
     ) -> Option<Itinerary> {
-        // Exact endpoints preserve same-lane direction checks and changes in origin.
-        let key = RerouteKey {
-            kind,
-            start: <[f32; 3]>::from(start).map(f32::to_bits),
-            end: match target {
-                ItineraryTarget::Position(end) => {
-                    RerouteTarget::Position(<[f32; 3]>::from(end).map(f32::to_bits))
-                }
-                ItineraryTarget::DirectedLane(lane, offset) => {
-                    RerouteTarget::DirectedLane(lane, offset.to_bits())
-                }
-            },
-        };
-        if self.entries.contains(&key) {
+        self.route_prepared(tick, start, target, map, kind, None)
+    }
+
+    /// `route`, taking the search from `prepared` when it answers exactly this
+    /// request. The cache is consulted and updated in the caller's order either
+    /// way, so a prepared answer only replaces the work of the search.
+    fn route_prepared(
+        &mut self,
+        tick: Tick,
+        start: Vec3,
+        target: ItineraryTarget,
+        map: &Map,
+        kind: PathKind,
+        prepared: Option<PreparedRoute>,
+    ) -> Option<Itinerary> {
+        let key = RerouteKey::new(kind, start, target);
+        if self.entries.contains_key(&key) {
+            self.touch(key);
             return None;
         }
 
         // The tick seeds vehicle and rail search costs. Reachability for these
         // endpoints depends on the lane geometry and turns in this map revision.
-        let result = Itinerary::route_to_target(tick, start, target, map, kind);
+        let result = match prepared {
+            Some(prepared) if prepared.tick == tick && prepared.key == key => prepared.result,
+            _ => Itinerary::route_to_target(tick, start, target, map, kind),
+        };
         if result.is_none() {
-            if self.entries.len() == MAX_REROUTE_FAILURES {
-                self.entries.pop_first();
+            let capacity = Self::capacity(map);
+            while self.entries.len() >= capacity {
+                let Some((_, oldest)) = self.recency.pop_first() else {
+                    break;
+                };
+                self.entries.remove(&oldest);
             }
-            self.entries.insert(key);
+            self.touch(key);
         }
         result
+    }
+}
+
+/// A search answered ahead of the movement pass that asks for it.
+pub(crate) struct PreparedRoute {
+    tick: Tick,
+    key: RerouteKey,
+    result: Option<Itinerary>,
+}
+
+/// Vehicle route searches answered by `reroute_batch_kernel` for the next
+/// `itinerary_update`. Derived and not serialized; each batch replaces the last.
+#[derive(Default)]
+pub(crate) struct PreparedReroutes {
+    routes: BTreeMap<VehicleID, PreparedRoute>,
+}
+
+/// Vehicles per task of the route batch. A search costs milliseconds against
+/// microseconds for an entity step, so chunks are far smaller than
+/// `CHUNK_ITEMS`; like it, a constant, so the partition never depends on workers.
+const ROUTE_CHUNK_ITEMS: usize = 2;
+
+struct RouteRequest {
+    key: RerouteKey,
+    start: Vec3,
+    target: ItineraryTarget,
+}
+
+/// Answer, ahead of the movement pass, the vehicle searches it is about to ask
+/// for. A search is a pure function of (tick, endpoints, map), and the pass
+/// recheck the failure cache and the exact endpoints in its own order, so this
+/// changes only where the work runs.
+pub(crate) fn reroute_batch_kernel(
+    world: &mut World,
+    resources: &mut Resources,
+    kernel: KernelCtx<'_>,
+) -> KernelRun {
+    profiling::scope!("map_dynamic::reroute_batch");
+    let map = &*resources.read::<Map>();
+    let tick = resources.read::<GameTime>().tick;
+    let mut prepared = resources.write::<PreparedReroutes>();
+    prepared.routes.clear();
+    let mut parking = resources.write::<ParkingManagement>();
+    let failures = &mut parking.reroute_failures;
+    failures.sync_map(map);
+
+    // The movement pass refuses searches for fleet trucks, so none is answered.
+    let fleet = resources.read::<crate::souls::service_dispatch::FireFleet>();
+    // One search per distinct key; the vehicles that share it get a copy. The
+    // pass would repeat an identical search, or hit the failure cache.
+    let mut requests: Vec<RouteRequest> = Vec::new();
+    let mut asked: BTreeMap<RerouteKey, usize> = BTreeMap::new();
+    let mut askers: Vec<(VehicleID, usize)> = Vec::new();
+    let mut collect = |id: VehicleID, vehicle: &VehicleEnt| {
+        if let ItineraryKind::WaitForReroute {
+            kind: kind @ PathKind::Vehicle,
+            target,
+            wait_ticks: 0,
+        } = vehicle.it.kind
+        {
+            let key = RerouteKey::new(kind, vehicle.trans.pos, target);
+            if vehicle.it.reversed_local_path.is_empty()
+                && !failures.entries.contains_key(&key)
+                && !fleet.owns_truck(id)
+            {
+                let index = *asked.entry(key.clone()).or_insert_with(|| {
+                    requests.push(RouteRequest {
+                        key,
+                        start: vehicle.trans.pos,
+                        target,
+                    });
+                    requests.len() - 1
+                });
+                askers.push((id, index));
+            }
+        }
+    };
+    match world.vehicles.settled_active(VehicleWork::Moving) {
+        Some(active) => {
+            let vehicles = &world.vehicles;
+            for id in active {
+                collect(id, &vehicles[id]);
+            }
+        }
+        None => {
+            for (id, vehicle) in world.vehicles.iter() {
+                collect(id, vehicle);
+            }
+        }
+    }
+    if requests.is_empty() {
+        return KernelRun::serial(0);
+    }
+
+    // The reachability index is built on first use and shared by every search.
+    let prime = map.prime_driving_reachability();
+    let results = par::map_chunks_of(kernel, ROUTE_CHUNK_ITEMS, &requests, |_, chunk| {
+        chunk
+            .iter()
+            .map(|request| {
+                Itinerary::route_to_target(
+                    tick,
+                    request.start,
+                    request.target,
+                    map,
+                    request.key.kind,
+                )
+            })
+            .collect::<Vec<_>>()
+    });
+    let results: Vec<_> = results.into_iter().flatten().collect();
+    for (vehicle, index) in askers {
+        prepared.routes.insert(
+            vehicle,
+            PreparedRoute {
+                tick,
+                key: requests[index].key.clone(),
+                result: results[index].clone(),
+            },
+        );
+    }
+    let items = requests.len();
+    match kernel {
+        KernelCtx::Serial => KernelRun::serial(items),
+        KernelCtx::Pool(_) => KernelRun::Parallel {
+            items,
+            driving_cache_prime: prime,
+        },
     }
 }
 
@@ -2053,6 +2235,9 @@ fn movement_reaches_lane(lane: &Lane, from: Vec3, to: Vec3) -> bool {
     if from_dist2 <= half_width * half_width {
         return true;
     }
+    if from == to {
+        return false;
+    }
     // Every point of the movement is within its length of the start. A start
     // farther than that from the lane cannot reach it. The margin covers rounding.
     let reach = half_width + from.distance(to) + 1.0;
@@ -2061,9 +2246,6 @@ fn movement_reaches_lane(lane: &Lane, from: Vec3, to: Vec3) -> bool {
     }
     if within_lane(lane, to) {
         return true;
-    }
-    if from == to {
-        return false;
     }
     let movement = Segment3::new(from, to);
     let along_movement = movement.vec();
@@ -2117,6 +2299,19 @@ struct MovementAdmission<'a> {
     discharged: Option<crate::map::TurnID>,
 }
 
+/// Scheduler entry for `itinerary_update`. Movement shares sinks (grid,
+/// throughput, admission, reroute cache) across users, so it runs serially.
+pub(crate) fn itinerary_kernel(
+    world: &mut World,
+    resources: &mut Resources,
+    _kernel: KernelCtx<'_>,
+) -> KernelRun {
+    itinerary_update(world, resources);
+    KernelRun::serial(
+        world.humans.active_len(HumanWork::Itinerary) + world.vehicles.active_len(VehicleWork::Moving),
+    )
+}
+
 pub fn itinerary_update(world: &mut World, resources: &mut Resources) {
     profiling::scope!("map_dynamic::itinerary_update");
     let driveways = resources.read::<crate::transportation::DrivewayTraffic>();
@@ -2136,12 +2331,16 @@ fn update_itineraries<const DRIVEWAYS: bool>(
     let map = &*resources.read::<Map>();
     let failures = &mut resources.write::<ParkingManagement>().reroute_failures;
     failures.sync_map(map);
+    // Searches the batch kernel answered for this tick; each is claimed by the
+    // vehicle that asks for it, or dropped when the request turns out different.
+    let mut prepared = std::mem::take(&mut resources.write::<PreparedReroutes>().routes);
     let mut throughput = resources.write::<RoadThroughput>();
     let tick = elapsed_ticks(resources).0;
     throughput.begin_tick(map, tick);
     let mut remaining_egress_checks = MAX_EGRESS_CHECKS_PER_TICK;
     let mut checked_clear = Vec::new();
-    if map.needs_junction_entry_checks() {
+    let checks_entries = map.needs_junction_entry_checks();
+    if checks_entries {
         world.humans.edit_active(HumanWork::Itinerary, |id, human| {
             if remaining_egress_checks != 0
                 && human.location == Location::Outside
@@ -2169,8 +2368,9 @@ fn update_itineraries<const DRIVEWAYS: bool>(
     let timing = sweeps && resources.read::<FireWorkTiming>().enabled;
     let mut sweep_elapsed = std::time::Duration::ZERO;
     let mut junction_frame = if map.has_junction_controller() {
+        world.reconcile_derived("junction admission");
         let mut grid = resources.write::<TransportGrid>();
-        grid.refresh_admission_colliders(world);
+        grid.refresh_admission_collider_changes(world);
         let incidents = (fleet.has_outbound()
             && resources.read::<crate::souls::events::FireScenarioRules>().emergency_junction_preference)
             .then(|| resources.read::<crate::souls::events::ServiceIncidents>());
@@ -2219,14 +2419,16 @@ fn update_itineraries<const DRIVEWAYS: bool>(
                 }
             }
         });
-        let mut admission = user.map(|user| MovementAdmission {
-            frame: &mut junction_frame,
-            state: &mut junction_state,
-            user,
-            hold: None,
-            observe_discharge: observing && matches!(user.owner, EntryOwner::Vehicle(_)),
-            discharged: None,
-        });
+        let mut admission = user
+            .filter(|_| checks_entries || observing)
+            .map(|user| MovementAdmission {
+                frame: &mut junction_frame,
+                state: &mut junction_state,
+                user,
+                hold: None,
+                observe_discharge: observing && matches!(user.owner, EntryOwner::Vehicle(_)),
+                discharged: None,
+            });
         let mut driveway_held = false;
         let driveway = user.filter(|_| DRIVEWAYS).map(|user| DrivewayMovement {
             traffic: driveways,
@@ -2265,7 +2467,14 @@ fn update_itineraries<const DRIVEWAYS: bool>(
                 if truck.is_some_and(|truck| fleet.owns_truck(truck)) {
                     return None;
                 }
-                failures.route(time.tick, start, target, map, kind)
+                let prepared = match user {
+                    Some(MovingOwner {
+                        owner: EntryOwner::Vehicle(id),
+                        ..
+                    }) => prepared.remove(&id),
+                    _ => None,
+                };
+                failures.route_prepared(time.tick, start, target, map, kind, prepared)
             },
             record,
             admission.as_mut(),
@@ -2354,12 +2563,14 @@ fn update_itineraries<const DRIVEWAYS: bool>(
             _ => {}
         }
     });
-    for (id, vehicle) in world.vehicles.iter_mut() {
+    // Inert itineraries only matter to the traversal index, which sees every vehicle.
+    let visit_inert = observed.is_some();
+    let mut step = |id: crate::VehicleID, vehicle: &mut crate::VehicleEnt| {
         if vehicle.it.is_inert() {
             if let Some(index) = &mut observed {
                 index.record(map, TraversalOwner::Vehicle(id), &vehicle.it);
             }
-            continue;
+            return;
         }
         let kind = match vehicle.vehicle.kind {
             VehicleKind::Car => RoadUserKind::Car,
@@ -2397,6 +2608,11 @@ fn update_itineraries<const DRIVEWAYS: bool>(
         if let Some(index) = &mut observed {
             index.record(map, TraversalOwner::Vehicle(id), &vehicle.it);
         }
+    };
+    if visit_inert {
+        world.vehicles.edit_each(|id, vehicle| step(id, vehicle));
+    } else {
+        world.vehicles.edit_active(VehicleWork::Moving, |id, vehicle| step(id, vehicle));
     }
 
     let reservations = resources.read::<TrainReservations>();
@@ -4412,5 +4628,72 @@ mod pathpark_route {
                 Deferred
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod scale_s5_tests {
+    use super::*;
+    use slotmapd::Key;
+
+    const ENDPOINT: ItineraryTarget = ItineraryTarget::Position(Vec3::ZERO);
+
+    fn attempts() -> usize {
+        ROUTE_ATTEMPTS.with(|attempts| attempts.get())
+    }
+
+    /// Fails without a search for every start: the map has no walking lane.
+    fn fail(failures: &mut RerouteFailures, map: &Map, i: usize) {
+        let start = geom::vec3(i as f32, 0.0, 0.0);
+        assert!(failures
+            .route(Tick(0), start, ENDPOINT, map, PathKind::Pedestrian)
+            .is_none());
+    }
+
+    #[test]
+    fn scale_s5_reroute_failures_evict_the_least_recently_used() {
+        let map = Map::empty();
+        let mut failures = RerouteFailures::default();
+        for i in 0..MAX_REROUTE_FAILURES {
+            fail(&mut failures, &map, i);
+        }
+        // Using the oldest entry makes it the newest.
+        ROUTE_ATTEMPTS.with(|attempts| attempts.set(0));
+        fail(&mut failures, &map, 0);
+        assert_eq!(attempts(), 0, "a remembered failure is not searched again");
+        fail(&mut failures, &map, MAX_REROUTE_FAILURES);
+        assert_eq!(attempts(), 1);
+
+        fail(&mut failures, &map, 0);
+        assert_eq!(attempts(), 1, "the recently used failure was evicted");
+        fail(&mut failures, &map, 1);
+        assert_eq!(attempts(), 2, "the least recently used failure stayed");
+    }
+
+    #[test]
+    fn scale_s5_reroute_failures_scale_with_the_map() {
+        let mut map = Map::empty();
+        let junction = map.add_intersection(Vec3::ZERO);
+        let lanes = MAX_REROUTE_FAILURES + 808;
+        for _ in 0..lanes {
+            map.lanes.insert_with_key(|id| crate::map::Lane {
+                id,
+                parent: crate::map::RoadID::null(),
+                src: junction,
+                dst: junction,
+                kind: crate::map::LaneKind::Rail,
+                control: crate::map::TrafficControl::Always,
+                speed_limit: 10.0,
+                points: geom::PolyLine3::new(vec![Vec3::ZERO, Vec3::X * 10.0]),
+                dist_from_bottom: 0.0,
+            });
+        }
+        let mut failures = RerouteFailures::default();
+        for i in 0..lanes {
+            fail(&mut failures, &map, i);
+        }
+        ROUTE_ATTEMPTS.with(|attempts| attempts.set(0));
+        fail(&mut failures, &map, 0);
+        assert_eq!(attempts(), 0, "more failures than the old fixed cap fit");
     }
 }

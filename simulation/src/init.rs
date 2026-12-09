@@ -26,7 +26,7 @@ use crate::map_dynamic::transit::{
     transit_board_update, transit_dispatch_update, transit_stop_update,
 };
 use crate::map_dynamic::{
-    coverage_update, dispatch_system, electricity_flow_system, env_update, itinerary_update,
+    coverage_update, dispatch_system, electricity_flow_system, env_update, itinerary_kernel, reroute_batch_kernel,
     routing_changed_system, routing_update_system, utility_flow_update, BuildingInfos,
     CoverageGrid, Destination, Dispatcher, ElectricityFlow, EnvGrid, ParkingManagement, Transit,
     UtilityFlow,
@@ -40,24 +40,25 @@ use crate::souls::happiness::{happiness_update, Happiness};
 use crate::souls::household::{household_update, HouseholdClaims};
 use crate::souls::human::update_decision_system;
 use crate::souls::service_dispatch::{advance_fire_trips, dispatch_fire, FireFleet};
-use crate::transportation::pedestrian_decision_system;
-use crate::transportation::road::{vehicle_decision_system, vehicle_state_update_system};
+use crate::transportation::pedestrian_decision_kernel;
+use crate::transportation::road::{vehicle_decision_kernel, vehicle_state_update_system};
 use crate::transportation::road_throughput::{road_throughput_update, RoadThroughput};
 use crate::transportation::testing_vehicles::{random_vehicles_update, RandomVehicles};
 use crate::transportation::train::{
     locomotive_system, train_reservations_update, TrainReservations,
 };
-use crate::transportation::{transport_grid_synchronize, TransportGrid, TransportState};
+use crate::transportation::{transport_grid_sync_kernel, TransportGrid, TransportState};
 use crate::utils::replay::ReplayJson;
 use crate::utils::resources::Resources;
+use crate::utils::scheduler::{KernelFn, RunnableSystem, SeqSchedule};
 use crate::world::{
     CompanyEnt, FreightStationEnt, FreightStationID, HumanEnt, HumanID, TrainEnt, VehicleEnt,
     WagonEnt,
 };
 use crate::World;
 use crate::{
-    add_souls_to_empty_buildings, utils, ParCommandBuffer, RandProvider, Replay, RunnableSystem,
-    Simulation, SimulationOptions, INITIAL_TICK,
+    add_souls_to_empty_buildings, utils, ParCommandBuffer, RandProvider, Replay, Simulation,
+    SimulationOptions, INITIAL_TICK,
 };
 
 pub fn init() {
@@ -210,10 +211,10 @@ fn register_systems_and_resources() {
     register_system("update_decision_system", update_decision_system);
     register_system("household_update", household_update);
     register_system("company_system", company_system);
-    register_system("pedestrian_decision_system", pedestrian_decision_system);
-    register_system("transport_grid_synchronize", transport_grid_synchronize);
+    register_kernel("pedestrian_decision_system", pedestrian_decision_kernel);
+    register_kernel("transport_grid_synchronize", transport_grid_sync_kernel);
     register_system("locomotive_system", locomotive_system);
-    register_system("vehicle_decision_system", vehicle_decision_system);
+    register_kernel("vehicle_decision_system", vehicle_decision_kernel);
     register_system("vehicle_state_update_system", vehicle_state_update_system);
     register_system("transit_stop_update", transit_stop_update);
     register_system("transit_dispatch_update", transit_dispatch_update);
@@ -224,7 +225,8 @@ fn register_systems_and_resources() {
     });
     register_system("routing_changed_system", routing_changed_system);
     register_system("routing_update_system", routing_update_system);
-    register_system("itinerary_update", itinerary_update);
+    register_kernel("reroute_batch", reroute_batch_kernel);
+    register_kernel("itinerary_update", itinerary_kernel);
     register_system("lane_scoring_update", crate::map::lane_scoring_update);
     register_system(
         "queue_diagnostics_update",
@@ -265,6 +267,7 @@ fn register_systems_and_resources() {
     register_system_sim("progression_update", progression_update);
 
     register_resource_noserialize::<crate::world_command::CommandOutcomes>();
+    register_resource_noserialize::<crate::map_dynamic::PreparedReroutes>();
     register_resource_noserialize::<ParCommandBuffer<VehicleEnt>>();
     register_resource_noserialize::<ParCommandBuffer<TrainEnt>>();
     register_resource_noserialize::<ParCommandBuffer<HumanEnt>>();
@@ -337,7 +340,7 @@ fn register_systems_and_resources() {
     register_pending_construction_cuts();
     register_resource_default::<TrainReservations, Bincode>("train_reservations");
     register_resource_noinit::<Government, Bincode>("government");
-    register_resource_default::<crate::map::ZoneGrid, Bincode>("zone_grid");
+    register_zone_grid();
     register_resource_default::<crate::souls::residence::Residences, Bincode>("residences");
     register_resource_default::<crate::economy::ZoneDemand, Bincode>("zone_demand");
     register_resource_default::<crate::economy::Budget, Bincode>("budget");
@@ -481,6 +484,26 @@ fn register_junction_policies() {
             }),
             load: Box::new(|sim, data| {
                 sim.map_mut().load_junction_policies(Bincode::decode(data)?)
+            }),
+        });
+    }
+}
+
+fn register_zone_grid() {
+    use crate::{map::ZoneGrid, souls::growth};
+
+    register_resource_noserialize::<ZoneGrid>();
+    unsafe {
+        SAVELOAD_FUNCS.push(SaveLoadFunc {
+            name: "zone_grid",
+            optional: false,
+            save: Box::new(|sim, output| {
+                Bincode::encode_writer(&*sim.read::<ZoneGrid>(), &mut *output)?;
+                growth::save_progress(sim, output)
+            }),
+            load: Box::new(|sim, mut data| {
+                sim.resources.insert(Bincode::decode_reader::<ZoneGrid>(&mut data)?);
+                growth::load_progress(sim, data)
             }),
         });
     }
@@ -882,13 +905,32 @@ pub(crate) struct SaveLoadFunc {
 impl SaveLoadFunc {
     pub fn encode(&self, sim: &Simulation) -> Vec<u8> {
         let mut output = crate::SlotBuffer::new(usize::MAX);
-        (self.save)(sim, &mut output).unwrap();
+        if self.name == "zone_grid" {
+            // Checkpoints include the deferred pass, while the snapshot also
+            // carries the derived tree inventory used to resume its work.
+            Bincode::encode_writer(&*sim.read::<crate::map::ZoneGrid>(), &mut output).unwrap();
+            crate::souls::growth::checkpoint_progress(sim, &mut output).unwrap();
+        } else {
+            (self.save)(sim, &mut output).unwrap();
+        }
         output.bytes
     }
 }
 
-pub(crate) struct GSystem {
-    pub(crate) s: Box<dyn Fn() -> Box<dyn RunnableSystem>>,
+pub(crate) enum GSystem {
+    Ordinary(Box<dyn Fn() -> Box<dyn RunnableSystem>>),
+    Kernel(&'static str, KernelFn),
+}
+
+impl GSystem {
+    pub(crate) fn add_to(&self, schedule: &mut SeqSchedule) {
+        match self {
+            Self::Ordinary(factory) => {
+                schedule.add_system(factory());
+            }
+            Self::Kernel(name, run) => schedule.add_kernel(name, *run),
+        }
+    }
 }
 
 pub(crate) static mut INIT_FUNCS: Vec<InitFunc> = Vec::new();
@@ -905,22 +947,26 @@ pub(crate) static mut GSYSTEMS: Vec<GSystem> = Vec::new();
 
 fn register_system(name: &'static str, s: fn(&mut World, &mut Resources)) {
     unsafe {
-        GSYSTEMS.push(GSystem {
-            s: Box::new(move || {
-                Box::new(utils::scheduler::RunnableFn {
-                    f: move |sim| s(&mut sim.world, &mut sim.resources),
-                    name,
-                })
-            }),
-        });
+        GSYSTEMS.push(GSystem::Ordinary(Box::new(move || {
+            Box::new(utils::scheduler::RunnableFn {
+                f: move |sim| s(&mut sim.world, &mut sim.resources),
+                name,
+            })
+        })));
     }
 }
 
 fn register_system_sim(name: &'static str, s: fn(&mut Simulation)) {
     unsafe {
-        GSYSTEMS.push(GSystem {
-            s: Box::new(move || Box::new(utils::scheduler::RunnableFn { f: s, name })),
-        });
+        GSYSTEMS.push(GSystem::Ordinary(Box::new(move || {
+            Box::new(utils::scheduler::RunnableFn { f: s, name })
+        })));
+    }
+}
+
+fn register_kernel(name: &'static str, run: KernelFn) {
+    unsafe {
+        GSYSTEMS.push(GSystem::Kernel(name, run));
     }
 }
 

@@ -11,8 +11,9 @@ use crate::transportation::{
     TraversalOwner,
 };
 use crate::transportation::{Vehicle, VehicleKind, VehicleState, TIME_TO_PARK};
+use crate::utils::par::{KernelCtx, KernelRun};
 use crate::utils::resources::Resources;
-use crate::world::{VehicleEnt, VehicleID};
+use crate::world::{VehicleEnt, VehicleID, VehicleWork};
 use crate::ParCommandBuffer;
 use crate::World;
 use common::FastMap;
@@ -103,7 +104,7 @@ pub(crate) fn stopped_vehicle_blockers(sim: &crate::Simulation) -> BTreeMap<Vehi
     let map = sim.map();
     // The simulation grid was last synchronized before itinerary movement.
     let mut grid = sim.read::<TransportGrid>().clone();
-    grid.refresh_admission_colliders(world);
+    grid.synchronize_snapshot(world);
     let transit = sim.read::<Transit>();
     let cutoff = crate::diagnostics::elapsed_tick(sim);
     let admission = sim.read::<junction_admission::JunctionAdmission>();
@@ -978,6 +979,35 @@ fn roundabout_merge_limits(
     holds
 }
 
+fn apply_ring_caps(
+    merge_limits: &RoundaboutHolds,
+    id: VehicleID,
+    area: RoundaboutArea,
+    vehicle: &Vehicle,
+    speed: &mut Speed,
+) -> Option<QueueHoldReason> {
+    if !matches!(area, RoundaboutArea::Ring(_)) {
+        return None;
+    }
+    let mut hold = None;
+    let deceleration = vehicle.kind.deceleration();
+    if let Some((cap, blocker)) = merge_limits.entry_cap(id, deceleration) {
+        if speed.0 > cap {
+            speed.0 = cap;
+            hold = Some(QueueHoldReason::Conflict(Some(blocker)));
+        }
+    }
+    // Ring traffic asked to give way, and a driver kept off the ring after
+    // its hold line, stop as the hold line does.
+    if let Some((cap, blocker)) = merge_limits.ring_cap(id, deceleration) {
+        if speed.0 > cap {
+            speed.0 = cap;
+            hold = Some(QueueHoldReason::Conflict(Some(blocker)));
+        }
+    }
+    hold
+}
+
 pub fn vehicle_decision_system(world: &mut World, resources: &mut Resources) {
     profiling::scope!("transportation::vehicle_decision_system");
     let map = &*resources.read::<Map>();
@@ -1007,73 +1037,118 @@ pub fn vehicle_decision_system(world: &mut World, resources: &mut Resources) {
     );
     drop(admission);
     let roundabouts = RoundaboutAreas::new(map);
-    for (id, entity) in world.vehicles.iter_mut() {
-        let Some(collider) = entity.collider else {
-            continue;
-        };
-        if sweeps && !parking_step_clear(&fleet, map, id, entity, 0.0, timing.then_some(&mut elapsed)) {
-            entity.speed.0 = 0.0;
-            continue;
-        }
-        let traversal = observing
-            .then(|| entity.it.get_travers().copied())
-            .flatten();
-        let area = roundabouts.at(&entity.it, entity.trans.pos);
-        let watched = observing && diagnostics.watches(traversal);
-        let mut hold = if watched {
-            vehicle_decision_traced::<true>(
-                map,
-                time,
-                grid,
-                id,
-                &mut entity.it,
-                &mut entity.trans,
-                &mut entity.speed,
-                &mut entity.vehicle,
-                &collider,
-                area,
-                merge_limits.released(id),
-            )
-        } else {
+    world
+        .vehicles
+        .edit_vehicle_colliders(|id, it, trans, speed, vehicle, collider| {
+            if sweeps
+                && !parking_step_clear(
+                    &fleet,
+                    map,
+                    id,
+                    trans,
+                    vehicle,
+                    0.0,
+                    timing.then_some(&mut elapsed),
+                )
+            {
+                speed.0 = 0.0;
+                return;
+            }
+            let traversal = observing.then(|| it.get_travers().copied()).flatten();
+            let area = roundabouts.at(it, trans.pos);
+            let watched = observing && diagnostics.watches(traversal);
+            let mut hold = if watched {
+                vehicle_decision_traced::<true>(
+                    map,
+                    time,
+                    grid,
+                    id,
+                    it,
+                    trans,
+                    speed,
+                    vehicle,
+                    &collider,
+                    area,
+                    merge_limits.released(id),
+                )
+            } else {
+                vehicle_decision_traced::<false>(
+                    map,
+                    time,
+                    grid,
+                    id,
+                    it,
+                    trans,
+                    speed,
+                    vehicle,
+                    &collider,
+                    area,
+                    merge_limits.released(id),
+                );
+                None
+            };
+            if let Some(reason) = apply_ring_caps(&merge_limits, id, area, vehicle, speed) {
+                hold = Some(reason);
+            }
+            if let Some(reason) = hold.filter(|_| watched) {
+                diagnostics.record_hold(id, traversal, tick, reason);
+            }
+        });
+    if timing {
+        resources.write::<FireWorkTiming>().movement += elapsed;
+    }
+}
+
+/// Pooled vehicle decisions. Traced (diagnostics) and fire-sweep passes stay
+/// serial: they write shared state from inside the per-vehicle callback.
+pub(crate) fn vehicle_decision_kernel(
+    world: &mut World,
+    resources: &mut Resources,
+    kernel: KernelCtx<'_>,
+) -> KernelRun {
+    let KernelCtx::Pool(_) = kernel else {
+        vehicle_decision_system(world, resources);
+        return KernelRun::serial(world.vehicles.active_len(VehicleWork::Collider));
+    };
+    if resources.read::<FireFleet>().has_sweeps() || resources.read::<QueueDiagnostics>().observing()
+    {
+        vehicle_decision_system(world, resources);
+        return KernelRun::serial(world.vehicles.active_len(VehicleWork::Collider));
+    }
+    profiling::scope!("transportation::vehicle_decision_system");
+    let map = &*resources.read::<Map>();
+    let time = &*resources.read::<GameTime>();
+    let grid = &*resources.read::<TransportGrid>();
+    let admission = resources.read::<junction_admission::JunctionAdmission>();
+    let merge_limits = roundabout_merge_limits(
+        world,
+        map,
+        grid,
+        &admission,
+        crate::map_dynamic::transit::elapsed_ticks(resources).0,
+    );
+    drop(admission);
+    let roundabouts = RoundaboutAreas::new(map);
+    world.vehicles.edit_vehicle_colliders_in_pool(
+        kernel,
+        |id, it, trans, speed, vehicle, collider| {
+            let area = roundabouts.at(it, trans.pos);
             vehicle_decision_traced::<false>(
                 map,
                 time,
                 grid,
                 id,
-                &entity.it,
-                &mut entity.trans,
-                &mut entity.speed,
-                &mut entity.vehicle,
+                it,
+                trans,
+                speed,
+                vehicle,
                 &collider,
                 area,
                 merge_limits.released(id),
             );
-            None
-        };
-        if matches!(area, RoundaboutArea::Ring(_)) {
-            let deceleration = entity.vehicle.kind.deceleration();
-            if let Some((cap, blocker)) = merge_limits.entry_cap(id, deceleration) {
-                if entity.speed.0 > cap {
-                    entity.speed.0 = cap;
-                    hold = Some(QueueHoldReason::Conflict(Some(blocker)));
-                }
-            }
-            // Ring traffic asked to give way, and a driver kept off the ring after
-            // its hold line, stop as the hold line does.
-            if let Some((cap, blocker)) = merge_limits.ring_cap(id, deceleration) {
-                if entity.speed.0 > cap {
-                    entity.speed.0 = cap;
-                    hold = Some(QueueHoldReason::Conflict(Some(blocker)));
-                }
-            }
-        }
-        if let Some(reason) = hold.filter(|_| watched) {
-            diagnostics.record_hold(id, traversal, tick, reason);
-        }
-    }
-    if timing {
-        resources.write::<FireWorkTiming>().movement += elapsed;
-    }
+            apply_ring_caps(&merge_limits, id, area, vehicle, speed);
+        },
+    )
 }
 
 pub fn vehicle_decision(
@@ -1189,7 +1264,7 @@ pub fn vehicle_state_update_system(world: &mut World, resources: &mut Resources)
     }
     recently_parked.clear();
 
-    world.vehicles.iter_mut().for_each(|(ent, v)| {
+    let mut step = |ent: VehicleID, v: &mut VehicleEnt| {
         if !changed && matches!(v.vehicle.state, VehicleState::Parked(_)) {
             return;
         }
@@ -1216,8 +1291,17 @@ pub fn vehicle_state_update_system(world: &mut World, resources: &mut Resources)
             return;
         }
         let was_parking = matches!(v.vehicle.state, VehicleState::RoadToPark(..));
-        if sweeps && was_parking
-            && !parking_step_clear(&fleet, map, ent, v, DELTA / TIME_TO_PARK, timing.then_some(&mut elapsed))
+        if sweeps
+            && was_parking
+            && !parking_step_clear(
+                &fleet,
+                map,
+                ent,
+                &v.trans,
+                &v.vehicle,
+                DELTA / TIME_TO_PARK,
+                timing.then_some(&mut elapsed),
+            )
         {
             return;
         }
@@ -1233,7 +1317,14 @@ pub fn vehicle_state_update_system(world: &mut World, resources: &mut Resources)
         if was_parking && matches!(v.vehicle.state, VehicleState::Parked(_)) {
             recently_parked.push(ent);
         }
-    });
+    };
+    if changed {
+        world.vehicles.edit_each(|ent, v| step(ent, v));
+    } else {
+        world
+            .vehicles
+            .edit_active(VehicleWork::Parking, |ent, v| step(ent, v));
+    }
     if timing {
         resources.write::<FireWorkTiming>().movement += elapsed;
     }
@@ -1243,11 +1334,12 @@ fn parking_step_clear(
     fleet: &FireFleet,
     map: &Map,
     id: VehicleID,
-    entity: &VehicleEnt,
+    trans: &Transform,
+    vehicle: &Vehicle,
     advance: f32,
     elapsed: Option<&mut Duration>,
 ) -> bool {
-    let VehicleState::RoadToPark(spline, progress, spot) = &entity.vehicle.state else {
+    let VehicleState::RoadToPark(spline, progress, spot) = &vehicle.state else {
         return true;
     };
     let start = elapsed.as_ref().map(|_| Instant::now());
@@ -1259,9 +1351,9 @@ fn parking_step_clear(
     };
     let clear = fleet.sweep_allows(
         junction_admission::EntryOwner::Vehicle(id),
-        entity.trans.pos,
+        trans.pos,
         next,
-        entity.vehicle.kind.width() * 0.5,
+        vehicle.kind.width() * 0.5,
     );
     if let Some((elapsed, start)) = elapsed.zip(start) {
         *elapsed += start.elapsed();

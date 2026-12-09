@@ -10,7 +10,6 @@ use crate::map::{
 use crate::map_dynamic::{transit, Itinerary, ItineraryLeader, ParkingManagement};
 use crate::souls::add_souls_to_empty_buildings;
 use crate::utils::resources::{Ref, RefMut, Resources};
-use crate::utils::scheduler::RunnableSystem;
 use crate::world_command::{CommandOutcomes, PrepareBudget, Rejection, WorldCommand};
 use common::saveload::{
     self, AtomicWriteError, Bincode, CompressedBincode, Encoder, SlotEntry,
@@ -21,12 +20,14 @@ use economy::progression::ProgressionMode;
 use economy::BudgetCategory;
 use geom::{Polygon, Vec2, Vec3};
 use prototypes::{prototype, ColorsPrototype, ColorsPrototypeID, GameTime, Tick};
+use rayon::ThreadPoolBuildError;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter};
 use std::hash::Hash;
 use std::io::{Read, Seek, Write};
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::ptr::addr_of;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -621,12 +622,19 @@ impl Simulation {
     pub fn schedule() -> SeqSchedule {
         let mut schedule = SeqSchedule::default();
         unsafe {
-            for s in &*addr_of!(GSYSTEMS) {
-                let s = (s.s)();
-                schedule.add_system(s);
+            for system in &*addr_of!(GSYSTEMS) {
+                system.add_to(&mut schedule);
             }
         }
         schedule
+    }
+
+    pub fn schedule_with_workers(
+        workers: NonZeroUsize,
+    ) -> Result<SeqSchedule, ThreadPoolBuildError> {
+        let mut schedule = Self::schedule();
+        schedule.set_workers(workers)?;
+        Ok(schedule)
     }
 
     pub fn new(gen_terrain: bool) -> Simulation {
@@ -2548,6 +2556,10 @@ impl SimulationDeser {
         sim.write::<ParkingManagement>()
             .restore_vehicle_claims(&sim.world);
         sim.world.reconcile_derived("after resource decode");
+        {
+            let (world, resources) = sim.world_res();
+            crate::economy::warm_walking_components(world, resources);
+        }
 
         log::info!(
             "took {}s to deserialize in total",
