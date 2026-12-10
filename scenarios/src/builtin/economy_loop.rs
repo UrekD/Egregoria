@@ -3,6 +3,7 @@ use prototypes::{
     CompanyKind, GameTime, GoodsCompanyID, ItemID, RecTimeInterval, Tick, TICKS_PER_HOUR,
 };
 use simulation::economy::cargo::{CargoBook, IMPORT_WAIT_WARNING};
+use simulation::economy::jobtiers::JobTiers;
 use simulation::economy::{DailyEconomyMetrics, Market, TripPurpose, TICKS_PER_BUDGET_DAY};
 use simulation::map::Density::{High, Low};
 use simulation::map::ZoneKind::{Commercial, Industrial, Office, Residential};
@@ -10,6 +11,7 @@ use simulation::map::{
     BuildingID, BuildingKind, LaneKind, LanePatternBuilder, PathKind, ProjectFilter, ProjectKind,
 };
 use simulation::map_dynamic::{BuildingInfos, Itinerary};
+use simulation::souls::demography::Demography;
 use simulation::souls::desire::{Work, WorkKind};
 use simulation::souls::freight_station::train_stop;
 use simulation::souls::goods_company::enable_growable_freight;
@@ -23,6 +25,8 @@ use crate::builders::{
     place_grid_power_plant, place_service_sites, UTILITY_SITES,
 };
 use crate::{Scenario, ScenarioCtx};
+
+const MEASUREMENT_DAYS: u64 = 2;
 
 pub(super) const SCENARIO: (Scenario, SimulationOptions) = (
     Scenario {
@@ -64,19 +68,10 @@ fn run(ctx: &mut ScenarioCtx) -> Result<(), String> {
             ctx.run_ticks(TICKS_PER_BUDGET_DAY);
         }
     } else {
-        build_fixture(ctx)?;
-        ctx.run_ticks(2 * TICKS_PER_BUDGET_DAY);
+        warm_up_fixture(ctx)?;
     }
 
-    let now = simulation::map_dynamic::transit::elapsed_ticks(
-        ctx.sim.unrestricted_world_res().unwrap().1,
-    )
-    .0;
-    let offset = now % TICKS_PER_BUDGET_DAY;
-    if offset != 0 {
-        ctx.run_ticks(TICKS_PER_BUDGET_DAY - offset);
-    }
-    let first_day = now.div_ceil(TICKS_PER_BUDGET_DAY);
+    let first_day = start_measurement(ctx);
     ctx.sample("warmup");
 
     let mut total_resident_days = 0.0;
@@ -86,19 +81,13 @@ fn run(ctx: &mut ScenarioCtx) -> Result<(), String> {
     let mut total_due = 0;
     let mut total_filled = 0;
     let mut total_food_stockout = 0.0;
-    let mut total_loads = 0;
-    let mut total_load_units = 0;
-    let mut total_late = 0;
-    let mut total_cancelled = 0;
-    let mut total_coal_stockout = 0;
-    let mut total_coal_road = 0;
-    let mut total_coal_station = 0;
+    let mut freight_totals = FreightTotals::default();
     let coal = ItemID::new("coal");
     let goods = ItemID::new("goods");
     let plant = GoodsCompanyID::new("coal-power-plant");
     let failures_before = ctx.sim.read::<Market>().basket_failures().clone();
 
-    for day in first_day..first_day + 2 {
+    for day in first_day..first_day + MEASUREMENT_DAYS {
         let mut resident_hours = 0;
         let mut employed_hours = 0;
         for _ in 0..24 {
@@ -150,13 +139,13 @@ fn run(ctx: &mut ScenarioCtx) -> Result<(), String> {
             imports.slow.len(),
             IMPORT_WAIT_WARNING / TICKS_PER_HOUR,
         );
-        total_loads += loads;
-        total_load_units += load_units;
-        total_late += late;
-        total_cancelled += cancelled;
-        total_coal_stockout += coal_stockout;
-        total_coal_road += coal_road;
-        total_coal_station += coal_station;
+        freight_totals.loads += loads;
+        freight_totals.units += load_units;
+        freight_totals.late += late;
+        freight_totals.cancelled += cancelled;
+        freight_totals.coal_stockout += coal_stockout;
+        freight_totals.coal_road += coal_road;
+        freight_totals.coal_station += coal_station;
         println!(
             "economy_loop freight day {day}: {loads} deliveries, {load_units} units, {late} late, \
              {cancelled} cancelled; plant received {coal_road} coal by road and {coal_station} \
@@ -229,25 +218,33 @@ fn run(ctx: &mut ScenarioCtx) -> Result<(), String> {
         market.household_losses(),
         market.seller_losses(),
     );
-    let mean_load = total_load_units as f64 / total_loads.max(1) as f64;
-    // A cancelled load is a missed delivery.
-    let on_time = total_loads.saturating_sub(total_late) as f64
-        / (total_loads + total_cancelled).max(1) as f64;
-    let station_share =
-        total_coal_station as f64 / (total_coal_road + total_coal_station).max(1) as f64;
+    let FreightTotals {
+        loads,
+        units: load_units,
+        cancelled,
+        coal_road,
+        coal_station,
+        coal_stockout,
+        ..
+    } = freight_totals;
+    let mean_load = freight_totals.mean_load();
+    let station_share = coal_station as f64 / (coal_road + coal_station).max(1) as f64;
     println!(
-        "economy_loop freight totals: {total_loads} deliveries, {mean_load:.2} units/load, \
-         {:.1}% on time, {total_cancelled} cancelled; plant received {total_coal_road} coal by road \
-         and {total_coal_station} from stations ({:.1}% station share), \
-         {total_coal_stockout} coal plant input stockout ticks",
-        100.0 * on_time,
+        "economy_loop freight totals: {loads} deliveries, {load_units} units, {mean_load:.2} units/load, \
+         {:.1}% on time, {cancelled} cancelled; plant received {coal_road} coal by road \
+         and {coal_station} from stations ({:.1}% station share), \
+         {coal_stockout} coal plant input stockout ticks",
+        100.0 * freight_totals.on_time(),
         100.0 * station_share,
     );
-    if total_loads == 0
-        || mean_load < 8.0
-        || on_time < 0.9
-        || !plant_supplied_by_road(total_coal_road, total_coal_station, total_coal_stockout)
-    {
+    let legacy_units = if ctx.sim.read::<Demography>().is_active() {
+        let units = legacy_control_units()?;
+        println!("economy_loop legacy hiring control: {units} units delivered (stock fixture)");
+        Some(units)
+    } else {
+        None
+    };
+    if !freight_totals.meets_targets(legacy_units) {
         return Err("City missed one or more road freight targets".into());
     }
     if showcase.is_some()
@@ -262,6 +259,80 @@ fn run(ctx: &mut ScenarioCtx) -> Result<(), String> {
         return Err("Showcase City missed one or more household economy targets".into());
     }
     Ok(())
+}
+
+#[derive(Default)]
+struct FreightTotals {
+    loads: u64,
+    units: u64,
+    late: u64,
+    cancelled: u64,
+    coal_road: u64,
+    coal_station: u64,
+    coal_stockout: u64,
+}
+
+impl FreightTotals {
+    fn mean_load(&self) -> f64 {
+        self.units as f64 / self.loads.max(1) as f64
+    }
+
+    fn on_time(&self) -> f64 {
+        // A cancelled load is a missed delivery.
+        self.loads.saturating_sub(self.late) as f64 / (self.loads + self.cancelled).max(1) as f64
+    }
+
+    fn meets_targets(&self, legacy_units: Option<u64>) -> bool {
+        let on_time = self.on_time();
+        let meets_delivery_targets = match legacy_units {
+            // INT-V016 freight ruling (2026-12-10), based on notes-INT-G-fix:
+            // households delivered 505 vs 384 units in 67 vs 47 loads, 98.5% on time.
+            Some(units) => self.units >= units && on_time >= 0.95 && self.cancelled == 0,
+            None => self.mean_load() >= 8.0 && on_time >= 0.9,
+        };
+        meets_delivery_targets
+            && self.loads > 0
+            && plant_supplied_by_road(self.coal_road, self.coal_station, self.coal_stockout)
+    }
+}
+
+fn warm_up_fixture(ctx: &mut ScenarioCtx) -> Result<(), String> {
+    build_fixture(ctx)?;
+    ctx.run_ticks(2 * TICKS_PER_BUDGET_DAY);
+    Ok(())
+}
+
+fn start_measurement(ctx: &mut ScenarioCtx) -> u64 {
+    let now = simulation::diagnostics::elapsed_tick(&ctx.sim).0;
+    let offset = now % TICKS_PER_BUDGET_DAY;
+    if offset != 0 {
+        ctx.run_ticks(TICKS_PER_BUDGET_DAY - offset);
+    }
+    now.div_ceil(TICKS_PER_BUDGET_DAY)
+}
+
+fn legacy_control_units() -> Result<u64, String> {
+    // Both arms use the stock fixture's seed and measurement window. For a
+    // prebuilt city, use the same stock benchmark without changing the saved city.
+    let mut control = ScenarioCtx::new(SCENARIO.1);
+    *control.sim.write::<Demography>() = Demography::default();
+    *control.sim.write::<JobTiers>() = JobTiers::default();
+    warm_up_fixture(&mut control).map_err(|error| format!("legacy hiring control: {error}"))?;
+
+    let first_day = start_measurement(&mut control);
+    let mut total = 0;
+    for day in first_day..first_day + MEASUREMENT_DAYS {
+        control.run_ticks(TICKS_PER_BUDGET_DAY);
+        let metrics = control.sim.read::<DailyEconomyMetrics>();
+        let units = metrics
+            .closed_day(day, (day + 1) * TICKS_PER_BUDGET_DAY)
+            .and_then(|data| data.load_units)
+            .ok_or_else(|| {
+                format!("legacy hiring control: no freight measurements for day {day}")
+            })?;
+        total += units;
+    }
+    Ok(total)
 }
 
 /// The coal plant runs on trucked coal. A live station fills any order the
@@ -604,7 +675,45 @@ fn staff_dispatch(
 
 #[cfg(test)]
 mod tests {
-    use super::plant_supplied_by_road;
+    use super::{plant_supplied_by_road, FreightTotals};
+
+    #[test]
+    fn household_freight_targets_reject_regressions_and_accept_the_int_c5_trace() {
+        let mut freight = FreightTotals {
+            loads: 67,
+            units: 505,
+            late: 1,
+            coal_road: 163,
+            ..Default::default()
+        };
+        assert!(freight.meets_targets(Some(384)));
+        assert!(!freight.meets_targets(None), "legacy floor still applies");
+
+        freight.units = 383;
+        assert!(
+            !freight.meets_targets(Some(384)),
+            "fewer units than control"
+        );
+        freight.units = 384;
+        assert!(freight.meets_targets(Some(384)), "equal to control");
+
+        freight.late = 4;
+        assert!(!freight.meets_targets(Some(384)), "less than 95% on time");
+        freight.late = 1;
+        freight.cancelled = 1;
+        assert!(!freight.meets_targets(Some(384)), "a cancellation");
+        freight.cancelled = 0;
+        freight.coal_stockout = 1;
+        assert!(!freight.meets_targets(Some(384)), "a coal stockout tick");
+
+        let legacy = FreightTotals {
+            loads: 47,
+            units: 384,
+            coal_road: 133,
+            ..Default::default()
+        };
+        assert!(legacy.meets_targets(None));
+    }
 
     #[test]
     fn station_imports_cannot_pass_the_coal_freight_gate() {
