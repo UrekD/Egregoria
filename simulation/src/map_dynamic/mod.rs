@@ -8,6 +8,7 @@ pub(crate) mod mode_choice;
 mod parking;
 mod property_walk;
 mod router;
+pub(crate) use router::PERSONAL_CAR_ACCESS_RADIUS;
 pub mod transit;
 mod utilities;
 

@@ -32,7 +32,7 @@ mod transit_path;
 pub(super) use transit_path::PendingSearch;
 use transit_path::{SearchSlice, TransitPaths, ValidatedWalk};
 
-const PERSONAL_CAR_ACCESS_RADIUS: f32 = 4.0 * NEAR_PARKING_RADIUS;
+pub(crate) const PERSONAL_CAR_ACCESS_RADIUS: f32 = 4.0 * NEAR_PARKING_RADIUS;
 
 const PASSENGER_WORK_PER_TICK: usize = 8192;
 const RESUMED_REQUESTS_PER_TICK: usize = 40;
@@ -1335,11 +1335,15 @@ pub fn routing_update_system(world: &mut World, resources: &mut Resources) {
                         return;
                     };
                     let mut traffic = resources.write::<DrivewayTraffic>();
-                    let properties = &mut traffic.properties;
+                    let DrivewayTraffic {
+                        properties,
+                        tram_crossings,
+                        ..
+                    } = &mut *traffic;
                     let held = properties.held_access(car);
                     if plan.is_some() {
                         let now = elapsed_ticks(resources);
-                        if now.0.saturating_sub(started.0) > 240 {
+                        if now.0.saturating_sub(started.0) > 240 && !tram_crossings.waiting(car) {
                             h.router.last_error = Some(RouterError::PropertyParkingBlocked);
                             h.router.reset_dest();
                             return;
@@ -1378,6 +1382,17 @@ pub fn routing_update_system(world: &mut World, resources: &mut Resources) {
                                 car,
                                 actor,
                                 route.as_ref().clone(),
+                                |sweep, grid| {
+                                    let tram = resources
+                                        .read::<crate::map_dynamic::transit::TramTransit>();
+                                    tram_crossings.admit(
+                                        car,
+                                        sweep,
+                                        grid,
+                                        &tram.grants.sweeps(map),
+                                        now.0,
+                                    )
+                                },
                             ) {
                                 return;
                             }
@@ -1407,12 +1422,16 @@ pub fn routing_update_system(world: &mut World, resources: &mut Resources) {
                         return;
                     };
                     let mut traffic = resources.write::<DrivewayTraffic>();
-                    let properties = &mut traffic.properties;
+                    let DrivewayTraffic {
+                        properties,
+                        tram_crossings,
+                        ..
+                    } = &mut *traffic;
                     if properties.parked_at(car) == Some(site) {
                         true
                     } else if properties.is_moving(car) {
                         false
-                    } else if elapsed_ticks(resources) >= deadline
+                    } else if (elapsed_ticks(resources) >= deadline && !tram_crossings.waiting(car))
                         || h.router.personal_car != Some(car)
                         || !properties.has_arrival(car, site, body)
                         || !parking_eligible(
@@ -1436,6 +1455,17 @@ pub fn routing_update_system(world: &mut World, resources: &mut Resources) {
                             &mut resources.write::<TransportGrid>(),
                             car,
                             actor,
+                            |sweep, grid| {
+                                let tram =
+                                    resources.read::<crate::map_dynamic::transit::TramTransit>();
+                                tram_crossings.admit(
+                                    car,
+                                    sweep,
+                                    grid,
+                                    &tram.grants.sweeps(map),
+                                    elapsed_ticks(resources).0,
+                                )
+                            },
                         );
                         false
                     }

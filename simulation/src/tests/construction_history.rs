@@ -187,7 +187,8 @@ fn construction_history_moves_garage_atomically_and_can_undo_it() {
             &map,
             &mut grid,
             car,
-            &mut sim.world.vehicles[car]
+            &mut sim.world.vehicles[car],
+            |_, _| true,
         ));
         for _ in 0..400 {
             if traffic.properties.parked_at(car).is_some() {

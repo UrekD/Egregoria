@@ -14,6 +14,7 @@ use std::time::Duration;
 // Captures share the old blocks. Recording after a capture copies at most
 // one partial block. Playback flattens once to keep its borrowed batch API.
 const REPLAY_BLOCK_LEN: usize = 256;
+const PRE_TRAM_STREET_REPLAY_VERSION: &str = "0.16.0+commands.10";
 const PRE_ROOF_REPLAY_VERSION: &str = "0.15.0+commands.8";
 
 #[derive(Debug, Clone)]
@@ -546,12 +547,14 @@ impl ReplayJson {
         JSON::encode_writer(replay, output)
     }
 
-    /// Reads the replay resource in a Current snapshot. The pre-roof identity
-    /// `0.15.0+commands.8` is the only legacy exception. Its recording is discarded.
+    /// Loads a city saved with an earlier command identity and drops its obsolete recording.
     /// Standalone replays require the current identity.
     pub(crate) fn decode_snapshot(bytes: &[u8]) -> io::Result<Replay> {
         let header: ReplayHeader = JSON::decode(bytes)?;
-        if header.version == PRE_ROOF_REPLAY_VERSION {
+        if matches!(
+            header.version.as_str(),
+            PRE_ROOF_REPLAY_VERSION | PRE_TRAM_STREET_REPLAY_VERSION
+        ) {
             let legacy: LegacySnapshotReplay = JSON::decode(bytes)?;
             let discarded = legacy.enabled || legacy.commands || legacy.timeline.is_some();
             if discarded || header.registry.is_some() {
@@ -1102,7 +1105,7 @@ fn p7_snapshot_discards_active_or_nonempty_p6_replay() {
 fn hotfix_release_rejects_old_replays_and_loads_their_snapshots() {
     let sim = crate::tests::TestCtx::new().g;
     let registry = crate::STOCK_PRE_FIRE_REGISTRY;
-    assert_eq!(replay_version(), "0.16.0+commands.10");
+    assert_eq!(replay_version(), "0.16.0+commands.11");
     for release in ["0.12.0", "0.12.9", "0.13.0", "0.13.1"] {
         let mut prior = Replay {
             version: format!("{release}+commands.2"),

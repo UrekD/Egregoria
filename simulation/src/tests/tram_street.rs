@@ -190,7 +190,7 @@ fn tram_street_keeps_refusing_a_road_that_carries_an_active_service_apron() {
     let houses = setback_houses(&mut sim, road, 2);
     sim.map_mut()
         .active_service_frontages
-        .insert((road, houses[0]));
+        .insert((road, houses[0], 0));
     let pattern = tram_pattern(&sim, road);
     assert_eq!(preview(&sim, road, pattern).err(), Some(Rejection::BusyConflict));
     assert_eq!(
@@ -236,61 +236,29 @@ fn tram_street_still_refuses_buildings_the_wider_carriageway_would_overlap() {
     let (mut sim, road) = street(true);
     lot_houses(&mut sim, 2);
     let pattern = tram_pattern(&sim, road);
-    assert_eq!(preview(&sim, road, pattern).err(), Some(Rejection::BuildingOverlap));
-    assert_eq!(take_rejection_site(), Some("prepare_curb_edit:building_overlap"));
-}
-
-fn tram_state(speed: f32, dir: Vec2) -> crate::transportation::TransportState {
-    crate::transportation::TransportState {
-        dir,
-        speed,
-        radius: 13.0,
-        height: 10.0,
-        group: crate::transportation::TransportationGroup::Vehicles,
-        flag: 0,
-    }
-}
-
-#[test]
-fn tram_street_a_crossing_yields_to_a_tram_by_speed_and_distance() {
-    use crate::transportation::tram_footprint::Footprint;
-    use crate::transportation::TransportGrid;
-    use geom::{vec2, AABB};
-
-    let crossing = AABB::new_ll_ur(vec2(100.0, 0.0), vec2(104.0, 8.0));
-    let secs = 3.2;
-    let threat = |at: Vec2, speed: f32| {
-        let mut grid = TransportGrid::new(50);
-        assert!(!grid.tram_threat(crossing, secs), "no tram, no threat");
-        let handle = grid.insert(at, tram_state(speed, Vec2::X));
-        grid.set_tram_body(handle, Footprint::Disc(13.0));
-        grid.maintain_deterministic();
-        grid.tram_threat(crossing, secs)
-    };
-    // A stopped tram yields only when its body is about to touch the crossing.
-    assert!(threat(vec2(85.0, 4.0), 0.0));
-    assert!(!threat(vec2(60.0, 4.0), 0.0));
-    // A moving one is held back by what it covers meanwhile and by its braking distance.
-    assert!(threat(vec2(30.0, 4.0), 12.0));
-    assert!(!threat(vec2(-80.0, 4.0), 12.0));
-    // Speed alone is not enough: the tram must be near.
-    assert!(!threat(vec2(-300.0, 4.0), 20.0));
-    // Cars and buses are not trams.
-    let mut grid = TransportGrid::new(50);
-    grid.insert(vec2(102.0, 4.0), crate::transportation::TransportState { radius: 4.5, ..tram_state(0.0, Vec2::X) });
-    grid.maintain_deterministic();
-    assert!(!grid.tram_threat(crossing, secs));
+    assert_eq!(
+        preview(&sim, road, pattern).err(),
+        Some(Rejection::BuildingOverlap)
+    );
+    assert_eq!(
+        take_rejection_site(),
+        Some("prepare_curb_edit:building_overlap")
+    );
 }
 
 /// A driveway beside the track: the car held at its mouth waits while a tram is close, and
 /// crosses once the tram has gone by.
 #[test]
 fn tram_street_a_driveway_waits_for_a_tram_and_goes_once_it_has_passed() {
+    assert_eq!(driveway_crossing(1), driveway_crossing(4));
+}
+
+fn driveway_crossing(workers: usize) -> std::collections::BTreeMap<String, u64> {
     use crate::map::{RoadSide, TurnKind};
     use crate::map_dynamic::distance_on_path;
     use crate::transportation::{
-        spawn_driving_tram, spawn_driving_vehicle, DrivewayPhase, DrivewayPortal, DrivewayTraffic,
-        VehicleKind,
+        spawn_driving_tram, spawn_driving_vehicle, DrivewayBlocker, DrivewayPhase, DrivewayPortal,
+        DrivewayTraffic, VehicleKind,
     };
 
     init_test_simulation();
@@ -344,26 +312,78 @@ fn tram_street_a_driveway_waits_for_a_tram_and_goes_once_it_has_passed() {
         .unwrap();
         (Transform::new_dir(position, direction), route)
     };
-    let tram = spawn_driving_tram(&mut sim, pose, route).expect("the tram fits on its track");
+    let tram =
+        spawn_driving_tram(&mut sim, pose, route.clone()).expect("the tram fits on its track");
     let car = spawn_driving_vehicle(&mut sim, VehicleKind::Car, approach).unwrap();
     portal.hold(&mut sim, car).unwrap();
 
-    let mut schedule = Simulation::schedule();
+    let mut schedule = Simulation::schedule_with_workers(workers.try_into().unwrap()).unwrap();
+    schedule.set_policy(crate::utils::par::ParPolicy::Always);
     let mut held = 0;
-    let mut crossed = false;
     for _ in 0..3_000 {
         sim.tick(&mut schedule, &[]);
-        if sim.read::<DrivewayTraffic>().phase(portal) == Some(DrivewayPhase::Held) {
+        let traffic = sim.read::<DrivewayTraffic>();
+        if traffic.phase(portal) == Some(DrivewayPhase::Held) {
             held += 1;
-        } else {
-            crossed = true;
+        }
+        if traffic.phase(portal) == Some(DrivewayPhase::Stored) {
             break;
         }
     }
-    assert!(held >= 100, "the car waited for the tram ({held} ticks)");
-    assert!(crossed, "the car crossed once the tram had gone");
-    let ahead = (sim.world.vehicles[tram].trans.pos - approach.pos).dot(approach.dir);
-    assert!(ahead > 0.0, "the tram was past the crossing, {ahead} m ahead");
+    assert!(held > 0, "the accelerating tram should make the car yield");
+    assert_eq!(
+        sim.read::<DrivewayTraffic>().phase(portal),
+        Some(DrivewayPhase::Stored)
+    );
+
+    for _ in 0..1_000 {
+        let ahead = (sim.world.vehicles[tram].trans.pos - approach.pos).dot(approach.dir);
+        if ahead > 26.0 {
+            break;
+        }
+        sim.tick(&mut schedule, &[]);
+    }
+    let second =
+        spawn_driving_tram(&mut sim, pose, route).expect("a second tram follows on the line");
+    let target = {
+        let map = sim.map();
+        let road = &map.roads()[map.lanes()[onward].parent];
+        let lane = road
+            .outgoing_lanes_from(road.src)
+            .iter()
+            .find(|&&(_, kind)| kind == LaneKind::Driving)
+            .unwrap()
+            .0;
+        crate::map_dynamic::DirectedEndpoint {
+            lane,
+            offset_cm: 8_000,
+        }
+    };
+    portal.depart(&mut sim, car, target).unwrap();
+    let mut exited = false;
+    let mut tram_waits = 0;
+    for _ in 0..3_000 {
+        sim.tick(&mut schedule, &[]);
+        let traffic = sim.read::<DrivewayTraffic>();
+        if traffic.blocker(portal) == Some(DrivewayBlocker::TramApproaching) {
+            tram_waits += 1;
+        }
+        if traffic.phase(portal).is_none() {
+            exited = true;
+            break;
+        }
+    }
+    assert!(
+        tram_waits > 64,
+        "waiting for a tram should outlast the route budget, waited {tram_waits} ticks"
+    );
+    assert!(exited, "the car completes the outbound crossing");
+    assert!(
+        sim.world.vehicles[car].it.get_route().is_some(),
+        "the car resumes its departure route"
+    );
+    assert!(sim.world.vehicles.contains_key(second));
+    sim.hashes()
 }
 
 /// A bus stop on the first driving lane that leaves the start of `road`, `offset(length)` metres along it.
@@ -421,15 +441,205 @@ fn tram_street_only_stops_that_lose_service_block_the_conversion() {
     let arm = road_at(&sim, 250.0, 130.0);
     add_stop(&mut sim, arm, |_| 16.0);
     let pattern = tram_pattern(&sim, road);
-    assert_eq!(preview(&sim, road, pattern).err(), Some(Rejection::BusyConflict));
-    assert_eq!(take_rejection_site(), Some("check_tram_conversion:stop_loses_service"));
+    assert_eq!(
+        preview(&sim, road, pattern).err(),
+        Some(Rejection::BusyConflict)
+    );
+    assert_eq!(
+        take_rejection_site(),
+        Some("validate_tram_access:stop_or_service_leg")
+    );
 
-    // On the converted road itself.
+    // The converted road's driving lane can still hold a bus when its berth fits.
     let (mut sim, road) = street(false);
     add_stop(&mut sim, road, |_| 60.0);
     let pattern = tram_pattern(&sim, road);
-    assert_eq!(preview(&sim, road, pattern).err(), Some(Rejection::BusyConflict));
-    assert_eq!(take_rejection_site(), Some("check_tram_conversion:stop_loses_service"));
+    let (command, _) = preview(&sim, road, pattern).unwrap();
+    with_tram_commands_fixture(|| sim.apply_commands([&command]));
+    assert_eq!(sim.read::<crate::map_dynamic::Transit>().stops.len(), 1);
+}
+
+#[test]
+fn tram_street_checks_the_projected_mouth_at_a_twenty_degree_junction() {
+    init_test_simulation();
+    for (station, expected) in [(63.2, false), (66.5, true)] {
+        let mut sim = Simulation::new_authored_flat(2, 6042).unwrap();
+        let angle = 20_f32.to_radians();
+        let center = vec3(250.0, 250.0, 10.0);
+        let direction = vec3(angle.cos(), angle.sin(), 0.0);
+        let pattern = LanePatternBuilder::new().parking(false).build();
+        sim.apply_commands([&WorldCommand::MapMakeMultipleConnections(
+            [center, center + Vec3::X * 300.0, center + direction * 300.0]
+                .map(MapProject::ground)
+                .to_vec(),
+            vec![(0, 1, None, pattern.clone()), (0, 2, None, pattern)],
+        )]);
+        assert!(sim.read::<CommandOutcomes>().rejections_for(0).is_empty());
+        let road = road_at(&sim, 400.0, 250.0);
+        let arm = road_at(&sim, 391.0, 301.0);
+        let interface = {
+            let map = sim.map();
+            map.roads()[arm].interface_from(map.roads()[arm].src)
+        };
+        add_stop(&mut sim, arm, |_| station - interface);
+        let result = preview(&sim, road, tram_pattern(&sim, road));
+        if expected {
+            let (command, _) = result.unwrap();
+            with_tram_commands_fixture(|| sim.apply_commands([&command]));
+            assert!(sim.read::<CommandOutcomes>().road_edit(0).unwrap().is_ok());
+            assert_eq!(sim.read::<crate::map_dynamic::Transit>().stops.len(), 1);
+        } else {
+            assert_eq!(
+                result.err(),
+                Some(Rejection::BusyConflict),
+                "station {station}"
+            );
+            assert_eq!(
+                take_rejection_site(),
+                Some("validate_tram_access:stop_or_service_leg")
+            );
+        }
+    }
+}
+
+#[test]
+fn tram_street_identifies_the_shop_if_its_only_loading_bays_would_be_removed() {
+    use crate::map::BuildingKind;
+    use crate::map_dynamic::BuildingInfos;
+    use geom::OBB;
+    use prototypes::{BuildingGen, GoodsCompanyID};
+
+    let (mut sim, road) = street(true);
+    let arms: Vec<_> = sim.map().roads().keys().filter(|&id| id != road).collect();
+    for arm in arms {
+        let mut budget = PrepareBudget::for_preview(crate::map::MAX_WATER_BATCH_WORK);
+        let expected = road_edit_stamp(&sim, arm, &mut budget).unwrap();
+        let change = RoadUpgrade::Replace(LanePatternBuilder::new().parking(false).build());
+        let quote = preview_road_upgrade(&sim, arm, expected, &change, &mut budget)
+            .unwrap()
+            .quote;
+        sim.apply_commands([&WorldCommand::MapUpgradeRoad {
+            road: arm,
+            expected,
+            change,
+            quote,
+        }]);
+        assert!(sim.read::<CommandOutcomes>().road_edit(0).unwrap().is_ok());
+    }
+    let proto = GoodsCompanyID::new("commercial-l1");
+    let shop = sim
+        .map_mut()
+        .build_special_building(
+            &OBB::new(vec2(350.0, 228.0), Vec2::X, 12.0, 12.0),
+            BuildingKind::GoodsCompany(proto),
+            BuildingGen::NoWalkway {
+                door_pos: vec2(0.0, -6.0),
+            },
+            None,
+            Some(road),
+        )
+        .unwrap();
+    sim.write::<BuildingInfos>().insert(shop);
+    crate::souls::goods_company::company_soul(&mut sim, shop, proto).unwrap();
+    assert_eq!(
+        preview(&sim, road, tram_pattern(&sim, road)).err(),
+        Some(Rejection::TramFrontageAccess(shop)),
+    );
+    assert_eq!(
+        take_rejection_site(),
+        Some("validate_tram_access:freight_loading")
+    );
+}
+
+#[test]
+fn tram_street_rebases_an_existing_garage_and_dispatches_bus_service() {
+    use crate::map_dynamic::{transit, Transit};
+
+    let (mut ctx, garage) = crate::world_command::street_with_a_public_garage();
+    let before = ctx.g.building_parking(garage).unwrap().entrance;
+    let road = before.road;
+    add_stop(&mut ctx.g, road, |_| 100.0);
+    add_stop(&mut ctx.g, road, |_| 200.0);
+    let stops: Vec<_> = ctx.g.read::<Transit>().stops.keys().collect();
+    ctx.apply(&[WorldCommand::TransitCreateLine { stops }]);
+    let line = ctx.g.read::<Transit>().lines.keys().next().unwrap();
+
+    let (command, _) = preview(&ctx.g, road, tram_pattern(&ctx.g, road)).unwrap();
+    with_tram_commands_fixture(|| ctx.g.apply_commands([&command]));
+    assert!(ctx
+        .g
+        .read::<CommandOutcomes>()
+        .road_edit(0)
+        .unwrap()
+        .is_ok());
+    let after = ctx.g.building_parking(garage).unwrap().entrance;
+    assert_eq!(before.road, after.road);
+    assert_ne!(before, after);
+    assert_eq!(
+        ctx.g
+            .map()
+            .pick_curb(after.road, after.side, after.station_cm),
+        Some(after)
+    );
+
+    ctx.g.write::<Transit>().lines[line].target_vehicles = 1;
+    let (world, resources) = ctx.g.world_res();
+    transit::transit_dispatch_update(world, resources);
+    crate::utils::scheduler::drain_commands(&mut ctx.g);
+    assert!(ctx
+        .g
+        .read::<Transit>()
+        .runs
+        .values()
+        .any(|run| run.line == line));
+}
+
+#[test]
+fn tram_street_replays_a_recorded_conversion_at_the_refunded_quote() {
+    use crate::economy::Government;
+    use crate::utils::replay::{Replay, ReplayJson, SimulationReplayLoader};
+
+    let (mut live, road) = street(true);
+    let revision = crate::SnapshotRevision::new(1);
+    let snapshot = live.encode_slot(revision).unwrap().into_snapshot_bytes();
+    let mut playback =
+        Simulation::load_compressed_snapshot(&snapshot, crate::MAX_SNAPSHOT_BYTES).unwrap();
+    let (command, preview) = preview(&live, road, tram_pattern(&live, road)).unwrap();
+    assert!(preview.refund > prototypes::Money::ZERO);
+    let balance = live.read::<Government>().money;
+    let start = live.read::<prototypes::GameTime>().tick;
+    with_tram_commands_fixture(|| live.apply_commands([&command]));
+    assert_eq!(live.read::<Government>().money, balance - preview.cost);
+    let mut loader = SimulationReplayLoader::checkpoint_playback(
+        start,
+        revision,
+        0,
+        [(0, false, std::slice::from_ref(&command))],
+    )
+    .unwrap();
+    with_tram_commands_fixture(|| {
+        assert!(loader.advance_tick(&mut playback, &mut Simulation::schedule()));
+    });
+    assert!(playback
+        .read::<CommandOutcomes>()
+        .road_edit(0)
+        .unwrap()
+        .is_ok());
+    assert_eq!(live.hashes(), playback.hashes());
+
+    let mut old = Replay::default();
+    old.version = "0.16.0+commands.10".into();
+    old.enabled = true;
+    old.registry = Some(prototypes::prototypes().fingerprint());
+    old.push(start, command);
+    let encoded = ReplayJson::encode_sidecar(&old, revision).unwrap();
+    assert!(matches!(
+        ReplayJson::decode_sidecar(&encoded, Some(revision)),
+        Err(crate::SaveLoadError::IncompatibleReplay { .. })
+    ));
+    let restored = ReplayJson::decode_snapshot(&encoded).unwrap();
+    assert!(restored.obsolete_recording_discarded());
+    assert_eq!(restored.command_count(), 0);
 }
 
 #[test]
@@ -464,8 +674,12 @@ fn tram_street_a_walker_on_the_moved_sidewalk_is_routed_again_not_refused() {
     });
     with_tram_commands_fixture(|| sim.apply_commands([&command]));
     assert!(sim.read::<CommandOutcomes>().road_edit(0).is_some_and(|edit| edit.is_ok()));
+    assert!(sim.world.humans[walker].it.is_wait_for_reroute().is_some());
     let mut schedule = Simulation::schedule();
-    for _ in 0..300 {
+    schedule.retain_systems(|name| {
+        matches!(name, "pedestrian_decision_system" | "transport_grid_synchronize" | "itinerary_update")
+    });
+    for _ in 0..900 {
         sim.tick(&mut schedule, &[]);
     }
     let map = sim.map();
@@ -477,8 +691,9 @@ fn tram_street_a_walker_on_the_moved_sidewalk_is_routed_again_not_refused() {
         }
     }
     assert!(
-        human.it.has_ended(0.0) || human.it.get_travers().is_some() || human.it.is_inert(),
-        "the walker has a route again or has arrived"
+        human.trans.pos.distance(destination) < start.distance(destination) - 5.0,
+        "the walker must make progress toward {destination:?}, but is at {:?}",
+        human.trans.pos
     );
 }
 

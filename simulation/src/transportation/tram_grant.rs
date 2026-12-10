@@ -123,6 +123,11 @@ impl SweepIndex {
         }
     }
 
+    pub(crate) fn active_sweep(&self, tram: VehicleID) -> Option<&Sweep> {
+        let (_, state, sweep) = self.entries.get(&tram)?;
+        (*state == ClaimState::Active).then_some(sweep)
+    }
+
     pub(crate) fn near(&self, pos: Vec3, radius: f32) -> impl Iterator<Item = &TramSweep> {
         self.along(pos, pos, radius)
     }
@@ -543,6 +548,21 @@ impl Sweep {
     }
 
     pub(crate) fn blocks_step(&self, state: ClaimState, from: Vec3, to: Vec3, radius: f32) -> bool {
+        self.blocks_step_with_deck_reach(state, from, to, radius, DECK_REACH)
+    }
+
+    pub(crate) fn blocks_driveway(&self, from: Vec3, to: Vec3, radius: f32) -> bool {
+        self.blocks_step_with_deck_reach(ClaimState::Active, from, to, radius, 1.25)
+    }
+
+    fn blocks_step_with_deck_reach(
+        &self,
+        state: ClaimState,
+        from: Vec3,
+        to: Vec3,
+        radius: f32,
+        deck_reach: f32,
+    ) -> bool {
         if from == to {
             return false;
         }
@@ -561,8 +581,8 @@ impl Sweep {
         }
         let step = Segment::new(from.xy(), to.xy());
         self.poses.iter().any(|&(point, body)| {
-            if point.z + DECK_REACH < from.z.min(to.z)
-                || point.z - DECK_REACH > from.z.max(to.z)
+            if point.z + deck_reach < from.z.min(to.z)
+                || point.z - deck_reach > from.z.max(to.z)
                 || !step
                     .project(point.xy())
                     .is_close(point.xy(), radius + self.reach)
@@ -785,6 +805,7 @@ pub(crate) fn tram_grant_update(world: &mut World, resources: &mut Resources) {
     }
     let map = resources.read::<Map>();
     let fire = resources.read::<crate::souls::service_dispatch::FireFleet>();
+    let driveways = resources.read::<super::DrivewayTraffic>();
     let tick = elapsed_ticks(resources).0;
     let time = resources.read::<GameTime>().seconds;
     let mut overlay = resources.write::<TramTransit>();
@@ -901,7 +922,27 @@ pub(crate) fn tram_grant_update(world: &mut World, resources: &mut Resources) {
         };
         let age = tick - claim.since;
         let receiving = signal_allows
-            && super::junction_admission::tram_receiving_room(world, &map, &grid, id, turn, half_length);
+            && !driveways.crosses_tram_grant(sweep)
+            && !driveways.priority_crossing_before_grant(
+                &map,
+                &tram.it,
+                tram.trans.pos,
+                grid.body(
+                    tram.collider.unwrap().0,
+                    grid.get(tram.collider.unwrap().0).unwrap().1,
+                ),
+                tram.speed.0,
+                tick,
+                sweep,
+            )
+            && super::junction_admission::tram_receiving_room(
+                world,
+                &map,
+                &grid,
+                id,
+                turn,
+                half_length,
+            );
         let full_clear = receiving && !sweep.occupied(&grid, tram.collider);
         let trimmed = if receiving && !full_clear {
             // A tram following behind may already occupy the upstream part
@@ -1927,7 +1968,7 @@ mod tests {
 
     #[test]
     fn int_b_f_tram_cooldown_holds_at_stock_green_approach() {
-        for half in [11.0, 8.0] {
+        for (workers, half) in [(1, 11.0), (1, 8.0), (4, 11.0), (4, 8.0)] {
             let (mut sim, turn) = crossing(false);
             let tram = place_tram(&mut sim, turn, 11.1, half);
             {
@@ -1947,7 +1988,9 @@ mod tests {
                 grants.claims.get_mut(&tram).unwrap().half_length = half;
                 assert!(grants.sweeps(&map).is_empty());
             }
-            let mut schedule = Simulation::schedule();
+            let mut schedule =
+                Simulation::schedule_with_workers(workers.try_into().unwrap()).unwrap();
+            schedule.set_policy(crate::utils::par::ParPolicy::Always);
             schedule.retain_systems(|name| name == "itinerary_update");
             for _ in 0..10 {
                 sim.world.vehicles[tram].speed.0 = 0.4 / DELTA;

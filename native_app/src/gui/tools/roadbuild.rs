@@ -1020,7 +1020,19 @@ impl RoadBuildResource {
                         .color(simulation::colors().gui_primary);
                     }
                 }
-                self.tram_readout = Some((false, format!("{} · Track conversion", quote.cost)));
+                let mut readout = format!("{} · Track conversion", quote.cost);
+                if quote.displaced_bays > 0 || quote.refund > prototypes::Money::ZERO {
+                    let bays = if quote.displaced_bays == 1 {
+                        "bay"
+                    } else {
+                        "bays"
+                    };
+                    readout.push_str(&format!(
+                        " · {} curb {bays} removed · {} refund",
+                        quote.displaced_bays, quote.refund,
+                    ));
+                }
+                self.tram_readout = Some((false, readout));
                 if selecting {
                     return Some(WorldCommand::MapUpgradeRoad {
                         road: id,

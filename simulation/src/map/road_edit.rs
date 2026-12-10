@@ -446,9 +446,12 @@ pub fn road_edit_stamp(
     budget: &mut PrepareBudget,
 ) -> Result<RoadEditStamp, Rejection> {
     let map = sim.map();
-    let road = map.get(road).ok_or(Rejection::MissingReference)?;
-    reserve_target(road, budget)?;
-    stamp(&map, road, &[])
+    let road = map
+        .get(road)
+        .ok_or_else(|| site("road_edit_stamp:road", Rejection::MissingReference))?;
+    reserve_target(road, budget)
+        .map_err(|reason| site("road_edit_stamp:reserve_target", reason))?;
+    stamp(&map, road, &[]).map_err(|reason| site("road_edit_stamp:stamp", reason))
 }
 
 pub fn preview_road_edit(
@@ -479,7 +482,17 @@ pub fn preview_road_upgrade(
     change: &RoadUpgrade,
     budget: &mut PrepareBudget,
 ) -> Result<RoadUpgradePreview, Rejection> {
-    Ok(prepare_upgrade(sim, road, expected, change, budget)?.preview)
+    take_rejection_site();
+    prepare_upgrade(sim, road, expected, change, budget)
+        .map(|prepared| prepared.preview)
+        .map_err(|reason| {
+            REJECTION_SITE.with(|slot| {
+                if slot.get().is_none() {
+                    slot.set(Some("prepare_upgrade"));
+                }
+                reason
+            })
+        })
 }
 
 pub(crate) struct PreparedRoadEdit {
@@ -489,6 +502,7 @@ pub(crate) struct PreparedRoadEdit {
     lane_edits: Vec<(LaneID, f32)>,
     direction_edits: Option<DirectionEdits>,
     curb_edit: Option<CurbEdit>,
+    tram_rebase: Option<super::building_parking::ParkingRebase>,
     new_stamp: RoadEditStamp,
 }
 
@@ -574,6 +588,7 @@ impl PreparedRoadEdit {
             lane_edits,
             direction_edits,
             curb_edit,
+            tram_rebase,
             new_stamp,
         } = self;
         if preview.projected_topology.is_some() {
@@ -612,16 +627,20 @@ impl PreparedRoadEdit {
             RoadEditStatus::NoChange
         };
         let new_stamp = if changes_topology {
-            let rebase = stage_single(
-                sim,
-                remaining,
-                BTreeSet::new(),
-                |map, remaining| map.reach_around(joints.clone(), BTreeSet::new(), remaining),
-                |twin, _| {
-                    apply(twin, direction_edits.clone(), curb_edit.clone());
-                    Ok(())
-                },
-            )?;
+            let rebase = if let Some(rebase) = tram_rebase {
+                Some(rebase)
+            } else {
+                stage_single(
+                    sim,
+                    remaining,
+                    BTreeSet::new(),
+                    |map, remaining| map.reach_around(joints.clone(), BTreeSet::new(), remaining),
+                    |twin, _| {
+                        apply(twin, direction_edits.clone(), curb_edit.clone());
+                        Ok(())
+                    },
+                )?
+            };
             let traffic = crate::map_dynamic::RoadEditTraffic::capture(
                 sim,
                 &sim.map(),
@@ -678,9 +697,12 @@ pub(crate) fn prepare_upgrade(
     let map = sim.map();
     let road = map.get(id).ok_or(Rejection::MissingReference)?;
     reserve_target(road, budget)?;
-    let current = stamp(&map, road, &[])?;
+    let current = stamp(&map, road, &[]).map_err(|reason| site("prepare_upgrade:stamp", reason))?;
     if current != expected {
-        return Err(Rejection::StaleRoadEdit);
+        return Err(site(
+            "prepare_upgrade:stale_stamp",
+            Rejection::StaleRoadEdit,
+        ));
     }
     let traffic = sim.read::<crate::transportation::DrivewayTraffic>();
     if traffic.properties.protects_surface_road(id) {
@@ -709,7 +731,8 @@ pub(crate) fn prepare_upgrade(
         validate_pattern_layout(&existing)?;
     }
     if map.land_ownership().is_tiled() {
-        authorize_road_deck(&map, road, budget)?;
+        authorize_road_deck(&map, road, budget)
+            .map_err(|reason| site("prepare_upgrade:authorize_road_deck", reason))?;
     }
     let pattern = if let Some(pattern) = replacement {
         pattern
@@ -751,6 +774,7 @@ pub(crate) fn prepare_upgrade(
     }
     let mut direction_edits = None;
     let mut curb_edit = None;
+    let mut tram_rebase = None;
     let local_reversal = matches!(change, RoadUpgrade::ReverseOneWay) && road.is_local_one_way();
     let (deck, projected_topology, material, retained_lanes, lane_edits) = if same_geometry {
         let retained = road.lanes_iter().map(|(id, _)| id).collect::<Vec<_>>();
@@ -785,6 +809,7 @@ pub(crate) fn prepare_upgrade(
             edits,
         )
     } else if let Some(curb) = prepare_curb_edit(sim, &map, road, pattern, tram_edit, budget)? {
+        tram_rebase = curb.tram_rebase;
         curb_edit = Some(curb.edit);
         (
             curb.deck,
@@ -926,6 +951,7 @@ pub(crate) fn prepare_upgrade(
         lane_edits,
         direction_edits,
         curb_edit,
+        tram_rebase,
         new_stamp,
     })
 }
@@ -936,6 +962,7 @@ fn is_curb(kind: LaneKind) -> bool {
 
 struct PreparedCurbEdit {
     edit: CurbEdit,
+    tram_rebase: Option<super::building_parking::ParkingRebase>,
     deck: PolyLine3,
     material: u64,
     retained: Vec<LaneID>,
@@ -953,7 +980,6 @@ fn check_tram_conversion(
     budget: &mut PrepareBudget,
 ) -> Result<(), Rejection> {
     let tram = sim.read::<crate::map_dynamic::transit::TramTransit>();
-    let transit = sim.read::<crate::map_dynamic::Transit>();
     for joint in [road.src, road.dst] {
         let junction = &map.intersections()[joint];
         if junction.is_roundabout() || junction.has_rail_arm(map.roads()) {
@@ -981,34 +1007,8 @@ fn check_tram_conversion(
             Rejection::InvalidRoadPattern,
         ));
     }
-    // A stop loses its service when its berth is on this road, or so close to an end junction
-    // that the wider junction takes it. Stops further along the arms keep their place.
-    budget.spend_road_work(transit.stops.len())?;
-    for (id, stop) in transit.stops.iter() {
-        let on_road = transit
-            .stored_stop_lane(id)
-            .and_then(|(lane, _)| map.get(lane))
-            .is_some_and(|lane| lane.parent == road.id);
-        let in_junction = [road.src, road.dst].into_iter().any(|joint| {
-            let junction = &map.intersections()[joint];
-            let interface = junction
-                .roads
-                .iter()
-                .map(|&arm| map.roads()[arm].interface_from(joint))
-                .fold(junction.radius, f32::max);
-            junction.pos.xy().is_close(stop.berth.xy(), interface + TRAM_JUNCTION_REACH)
-        });
-        if on_road || in_junction {
-            return Err(site("check_tram_conversion:stop_loses_service", Rejection::BusyConflict));
-        }
-    }
     Ok(())
 }
-
-/// Metres past a junction's current reach (the longest arm interface) within which a stop can lose its berth to the wider
-/// junction: the margin a berth keeps from the end of its lane (15 m, `ServiceMode::berth_limits`)
-/// and the most a tram layout can widen a carriageway by, a track on each side.
-const TRAM_JUNCTION_REACH: f32 = 15.0 + 2.0 * 3.6;
 
 fn prepare_curb_edit(
     sim: &Simulation,
@@ -1045,7 +1045,8 @@ fn prepare_curb_edit(
         if joint.is_roundabout() || joint.has_rail_arm(map.roads()) {
             return Err(Rejection::RoadTopologyUnavailable);
         }
-        map.authorize_land_effects(PreparedEffects::Junction(id))?;
+        map.authorize_land_effects(PreparedEffects::Junction(id))
+            .map_err(|reason| site("prepare_curb_edit:authorize_junction", reason.into()))?;
         reserve_junction(map, id, budget)?;
     }
 
@@ -1200,18 +1201,212 @@ fn prepare_curb_edit(
             .lanes()
             .map(|(kind, dir, speed)| (kind as u8, dir as u8, speed.to_bits())),
     );
+    let edit = CurbEdit {
+        width,
+        remove,
+        lanes,
+        frontage_work: projection.frontage_work,
+    };
+    let tram_rebase = tram_edit
+        .then(|| validate_tram_access(sim, map, road, &projection.reclipped_roads, &edit, budget))
+        .transpose()?;
     Ok(Some(PreparedCurbEdit {
-        edit: CurbEdit {
-            width,
-            remove,
-            lanes,
-            frontage_work: projection.frontage_work,
-        },
+        edit,
+        tram_rebase,
         deck: projection.preview.deck,
         material: common::hash_u64((projection.material, pattern_key)),
         retained,
         speed_edits,
     }))
+}
+
+fn validate_tram_access(
+    sim: &Simulation,
+    live: &Map,
+    road: &Road,
+    reclipped: &[RoadID],
+    edit: &CurbEdit,
+    budget: &mut PrepareBudget,
+) -> Result<super::building_parking::ParkingRebase, Rejection> {
+    use crate::map_dynamic::ParkingManagement;
+    use crate::transportation::DrivewayTraffic;
+
+    let reach = live
+        .reach_around(
+            BTreeSet::from([road.src, road.dst]),
+            BTreeSet::new(),
+            budget.road_work_remaining(),
+        )
+        .map_err(|_| site("validate_tram_access:road_reach", Rejection::RoadWorkLimit))?;
+    let traffic = sim.read::<DrivewayTraffic>();
+    let protected = traffic
+        .protected_motion_roads(live, budget.road_work_remaining())
+        .map_err(|_| {
+            site(
+                "validate_tram_access:driveway_motion_work",
+                Rejection::RoadWorkLimit,
+            )
+        })?;
+    if !protected.is_disjoint(&reach) {
+        return Err(site(
+            "validate_tram_access:driveway_motion",
+            Rejection::BusyConflict,
+        ));
+    }
+    let affected: BTreeSet<_> = reclipped.iter().copied().chain([road.id]).collect();
+    budget
+        .spend_road_work(live.stage_cost())
+        .map_err(|reason| site("validate_tram_access:stage", reason))?;
+    let mut staged = live.clone();
+    staged.install_curb_lanes(road.id, edit.clone());
+    let rebase = traffic
+        .properties
+        .prepare_rebase(
+            &mut staged,
+            &reach,
+            &sim.read::<ParkingManagement>(),
+            &BTreeSet::new(),
+            budget.road_work_remaining(),
+        )
+        .map_err(|reason| site("validate_tram_access:entrance_rebase", reason))?;
+    if let Some(frontage) = rebase.retired_frontage() {
+        return Err(site(
+            "validate_tram_access:entrance_rebase",
+            Rejection::TramFrontageAccess(frontage),
+        ));
+    }
+    crate::map_dynamic::transit::verify_projected_road_stops(sim, live, &staged, &affected, budget)
+        .map_err(|reason| site("validate_tram_access:stop_or_service_leg", reason))?;
+
+    let mut before_parking = traffic.properties.projected_curb_masks(
+        live,
+        &Default::default(),
+        budget.road_work_remaining(),
+    )?;
+    let mut after_parking =
+        traffic
+            .properties
+            .projected_curb_masks(&staged, &rebase, budget.road_work_remaining())?;
+    // Freight matching can search over several junctions, so a depot's loading bay may
+    // be on a different road. Check matching and the truck router's curb fallback.
+    for depot in depot_buildings(sim, budget)? {
+        let Some((before, after)) = live.get(depot).zip(staged.get(depot)) else {
+            continue;
+        };
+        if !crate::map_dynamic::freight_bays_eligible(before.kind) {
+            continue;
+        }
+        let matching_lost = freight_access_lane(live, depot, budget)?.is_some()
+            && freight_access_lane(&staged, depot, budget)?.is_none();
+        let loading_lost =
+            before_parking.projected_loading_access(live, before, budget.road_work_remaining())
+                && !after_parking.projected_loading_access(
+                    &staged,
+                    after,
+                    budget.road_work_remaining(),
+                );
+        if *budget.road_work_remaining() == 0 {
+            return Err(site(
+                "validate_tram_access:loading_work",
+                Rejection::RoadWorkLimit,
+            ));
+        }
+        if matching_lost || loading_lost {
+            return Err(site(
+                "validate_tram_access:freight_loading",
+                Rejection::TramFrontageAccess(depot),
+            ));
+        }
+    }
+
+    // Curb removal also affects nearby buildings on neighbouring roads. A car can
+    // look for a bay within its parking radius, even beyond the roads that reclip.
+    let changed_curbs: Vec<_> = affected
+        .iter()
+        .filter_map(|&id| {
+            let road = &live.roads()[id];
+            road.lanes_iter()
+                .any(|(_, kind)| kind == LaneKind::Parking)
+                .then_some(road)
+        })
+        .collect();
+    let radius = crate::map_dynamic::PERSONAL_CAR_ACCESS_RADIUS;
+    let influence_work = changed_curbs
+        .iter()
+        .map(|road| road.points().len())
+        .sum::<usize>();
+    for (frontage, building) in live.buildings().iter() {
+        budget.spend_road_work(1 + influence_work)?;
+        let door = building.door_pos;
+        if !building
+            .connected_road
+            .is_some_and(|id| affected.contains(&id))
+            && !changed_curbs.iter().any(|road| {
+                road.points()
+                    .project_2d(door.xy())
+                    .xy()
+                    .is_close(door.xy(), radius + road.width * 0.5)
+            })
+        {
+            continue;
+        }
+        if traffic
+            .properties
+            .projected_car_access(&staged, &rebase, frontage, door)
+            || !personal_curb_access(live, building, &mut before_parking, budget)?
+        {
+            continue;
+        }
+        let projected = &staged.buildings()[frontage];
+        if !personal_curb_access(&staged, projected, &mut after_parking, budget)? {
+            return Err(site(
+                "validate_tram_access:car_parking",
+                Rejection::TramFrontageAccess(frontage),
+            ));
+        }
+    }
+    Ok(rebase)
+}
+
+fn personal_curb_access(
+    map: &Map,
+    building: &super::Building,
+    parking: &mut crate::map_dynamic::ParkingManagement,
+    budget: &mut PrepareBudget,
+) -> Result<bool, Rejection> {
+    let Some(road) = building.connected_road.and_then(|id| map.get(id)) else {
+        return Ok(false);
+    };
+    let Some(_) = nearest_driving_lane(map, building.door_pos, budget)? else {
+        return Ok(false);
+    };
+    let parking = parking.peek_near_radius(
+        building.door_pos,
+        map,
+        crate::map_dynamic::PERSONAL_CAR_ACCESS_RADIUS,
+        budget.road_work_remaining(),
+        |spot| {
+            map.parking_to_drive(spot).is_none_or(|target| {
+                !road.lanes_iter().any(|(lane, kind)| {
+                    kind == LaneKind::Driving
+                        && map.driving_component(lane) == map.driving_component(target)
+                })
+            })
+        },
+    );
+    if *budget.road_work_remaining() == 0 && parking.is_none() {
+        return Err(Rejection::RoadWorkLimit);
+    }
+    Ok(parking.is_some())
+}
+
+pub(crate) fn driving_leg_reaches(
+    map: &Map,
+    from: (LaneID, f32),
+    to: (LaneID, f32),
+    budget: &mut PrepareBudget,
+) -> Result<bool, Rejection> {
+    EditedGraph::unchanged(map).reaches(from, to, budget)
 }
 
 /// Metres between the samples along a carriageway that are tested for overlap.
@@ -1323,7 +1518,7 @@ fn verify_curb_handoff(
             }
         }
     }
-    verify_direction_handoff(sim, road, removed, &moved, &[], budget)?;
+    verify_direction_handoff(sim, road, removed, &moved, &[], tram_edit, budget)?;
     // A walker on a lane the track moves is put back on the nearest sidewalk and routed again
     // when the edit commits (`RoadEditTraffic::reconcile`), as it is after any rebuilt junction.
     if tram_edit {
@@ -1502,7 +1697,7 @@ fn prepare_same_width_directions(
             _ => None,
         })
         .collect();
-    verify_direction_handoff(sim, road, &remove, &remove, &added, budget)?;
+    verify_direction_handoff(sim, road, &remove, &remove, &added, false, budget)?;
     Ok(Some((
         DirectionEdits { remove, lanes },
         retained,
@@ -2140,6 +2335,7 @@ fn verify_service_routes(
     map: &Map,
     removed: &[LaneID],
     added: &[(IntersectionID, IntersectionID)],
+    projected_stops: bool,
     budget: &mut PrepareBudget,
 ) -> Result<(), Rejection> {
     verify_tram_service_routes(sim, map, removed, budget)?;
@@ -2172,6 +2368,9 @@ fn verify_service_routes(
     let mut crossing = Vec::new();
     for (from, to) in legs {
         budget.spend_road_work(LOOKUP_WORK)?;
+        if projected_stops && (removed.contains(&from.0) || removed.contains(&to.0)) {
+            continue; // Check the replacement berths on the staged topology.
+        }
         let leg = (
             (from.0, f32::from_bits(from.1)),
             (to.0, f32::from_bits(to.1)),
@@ -2243,22 +2442,27 @@ fn verify_direction_handoff(
     removed: &[LaneID],
     changed: &[LaneID],
     added: &[(IntersectionID, IntersectionID)],
+    projected_stops: bool,
     budget: &mut PrepareBudget,
 ) -> Result<(), Rejection> {
-    let transit = sim.read::<crate::map_dynamic::Transit>();
-    for stop in transit.stops.values() {
-        budget.spend_road_work(road.interfaced_points().len())?;
-        if road
-            .interfaced_points()
-            .project(stop.berth)
-            .is_close(stop.berth, road.width * 0.5 + 0.25)
-        {
-            return Err(site("verify_direction_handoff:stop_berth_near_road", Rejection::BusyConflict));
+    if !projected_stops {
+        let transit = sim.read::<crate::map_dynamic::Transit>();
+        for stop in transit.stops.values() {
+            budget.spend_road_work(road.interfaced_points().len())?;
+            if road
+                .interfaced_points()
+                .project(stop.berth)
+                .is_close(stop.berth, road.width * 0.5 + 0.25)
+            {
+                return Err(site(
+                    "verify_direction_handoff:stop_berth_near_road",
+                    Rejection::BusyConflict,
+                ));
+            }
         }
     }
     let map = sim.map();
-    drop(transit);
-    verify_service_routes(sim, &map, removed, added, budget)?;
+    verify_service_routes(sim, &map, removed, added, projected_stops, budget)?;
     let vehicles = &sim.world().vehicles;
     budget.spend_road_work(vehicles.len())?;
     let affected = |kind| match kind {

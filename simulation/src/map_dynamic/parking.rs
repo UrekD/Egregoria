@@ -1228,6 +1228,25 @@ impl ParkingManagement {
         None
     }
 
+    /// Finds loading access with the unoccupied-curb fallback used by truck arrivals.
+    pub(crate) fn projected_loading_access(
+        &mut self,
+        map: &Map,
+        site: &Building,
+        work: &mut usize,
+    ) -> bool {
+        self.reserve_near_inner(
+            site.door_pos,
+            map,
+            None,
+            7,
+            |spot| truck_reaches_bay(map, site, spot),
+            None,
+            Some(work),
+        )
+        .is_ok()
+    }
+
     pub(crate) fn reserve_freight_curb(
         &mut self,
         map: &Map,

@@ -300,20 +300,40 @@ pub fn preview_tram_edit(
     sim: &Simulation,
     road: RoadID,
 ) -> Result<(LanePattern, RoadUpgradePreview), Rejection> {
+    preview_tram_edit_at(sim, road).map_err(|(_, reason)| reason)
+}
+
+fn preview_tram_edit_at(
+    sim: &Simulation,
+    road: RoadID,
+) -> Result<(LanePattern, RoadUpgradePreview), (&'static str, Rejection)> {
     let pattern = {
         let map = sim.map();
-        let road = map.roads().get(road).ok_or(Rejection::MissingReference)?;
-        tram_pattern(road.pattern(map.lanes())).ok_or(Rejection::InvalidRoadPattern)?
+        let road = map
+            .roads()
+            .get(road)
+            .ok_or(("preview_tram_edit:road", Rejection::MissingReference))?;
+        tram_pattern(road.pattern(map.lanes())).ok_or((
+            "preview_tram_edit:tram_pattern",
+            Rejection::InvalidRoadPattern,
+        ))?
     };
     let mut budget = PrepareBudget::for_preview(MAX_WATER_BATCH_WORK);
-    let stamp = road_edit_stamp(sim, road, &mut budget)?;
+    let stamp = road_edit_stamp(sim, road, &mut budget)
+        .map_err(|reason| (take_rejection_site().unwrap_or("road_edit_stamp"), reason))?;
     let preview = preview_road_upgrade(
         sim,
         road,
         stamp,
         &RoadUpgrade::TramEdit(pattern.clone()),
         &mut budget,
-    )?;
+    )
+    .map_err(|reason| {
+        (
+            take_rejection_site().unwrap_or("preview_road_upgrade"),
+            reason,
+        )
+    })?;
     Ok((pattern, preview))
 }
 
@@ -352,19 +372,14 @@ pub fn find_candidates(sim: &Simulation) -> (Vec<Candidate>, CandidateSearch) {
             search.served_roads += 1;
             continue;
         }
-        take_rejection_site();
-        match preview_tram_edit(sim, id) {
+        match preview_tram_edit_at(sim, id) {
             Ok(_) => {
                 search.convertible_roads += 1;
                 graph.entry(src).or_default().push((id, dst, length));
                 graph.entry(dst).or_default().push((id, src, length));
             }
-            Err(reason) => {
+            Err((site, reason)) => {
                 let reason = format!("{reason:?}");
-                let site = take_rejection_site().unwrap_or(match reason.as_str() {
-                    "InvalidRoadPattern" => "preview_tram_edit:tram_pattern(no outer Walking or <2 lanes a side)",
-                    _ => "untagged",
-                });
                 search
                     .rejection_sites
                     .entry(format!("{site} ({reason})"))

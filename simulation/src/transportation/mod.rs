@@ -24,14 +24,15 @@ pub mod pedestrian;
 pub(crate) mod junction_admission;
 pub mod junction_work;
 pub mod queue_diagnostics;
-pub mod tram_footprint;
-pub mod tram_grant;
 pub mod road;
 pub mod road_throughput;
 pub use road_throughput::{RoadThroughput, RoadUserKind};
 pub mod testing_vehicles;
 mod traffic_grid;
 pub mod traffic_metrics;
+mod tram_crossing;
+pub mod tram_footprint;
+pub mod tram_grant;
 pub use tram_footprint::{footprint, footprints_overlap};
 use tram_footprint::{footprint_on_route, Footprint};
 pub mod train;
@@ -108,10 +109,6 @@ impl Default for TransportState {
     }
 }
 
-
-/// Metres of room a driveway leaves a tram beyond its body, braking and travel.
-const TRAM_CROSSING_MARGIN: f32 = 6.0;
-
 #[derive(Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct TransportGrid {
@@ -138,6 +135,8 @@ pub struct TransportGrid {
     trams: usize,
     #[serde(skip)]
     tram_bodies: FastMap<GridHandle, Footprint>,
+    #[serde(skip)]
+    tram_approaches: FastMap<GridHandle, Vec<geom::Segment3>>,
 }
 
 fn positions_may_be_pending() -> bool {
@@ -244,6 +243,7 @@ impl Clone for TransportGrid {
             grid_edits: self.grid_edits.clone(),
             trams: self.trams,
             tram_bodies: self.tram_bodies.clone(),
+            tram_approaches: self.tram_approaches.clone(),
         }
     }
 }
@@ -263,6 +263,7 @@ impl TransportGrid {
             grid_edits: Vec::new(),
             trams: 0,
             tram_bodies: FastMap::default(),
+            tram_approaches: FastMap::default(),
         }
     }
 
@@ -279,6 +280,7 @@ impl TransportGrid {
         grants: &tram_grant::TramGrants,
     ) {
         self.tram_bodies.clear();
+        self.tram_approaches.clear();
         for (id, vehicle) in world.vehicles.iter() {
             if !matches!(vehicle.vehicle.kind, VehicleKind::Tram) {
                 continue;
@@ -293,24 +295,43 @@ impl TransportGrid {
                     .map(|claim| claim.turn);
                 let body = footprint_on_route(map, &vehicle.it, vehicle.trans.pos, state, claimed);
                 self.tram_bodies.insert(collider.0, body);
+                let reach = state.radius
+                    + tram_crossing::arrival_distance(
+                        state.speed.max(0.0),
+                        MOTION_TICKS as f32 * prototypes::DELTA,
+                    )
+                    + 2.0;
+                self.tram_approaches.insert(
+                    collider.0,
+                    tram_crossing::approach(map, &vehicle.it, vehicle.trans.pos, reach),
+                );
             }
         }
         self.trams = self.tram_bodies.len();
     }
 
-    /// Whether a tram is on `area` or can reach it before a car that starts across it now has
-    /// cleared it, `crossing_secs` later. A tram is held to be able to cover its braking distance
-    /// as well as what it travels meanwhile, so the car is across before the tram has to brake
-    /// for it. Driveways yield to trams by this rule, one tick at a time: it reads only grid state.
-    pub(crate) fn tram_threat(&self, area: geom::AABB, crossing_secs: f32) -> bool {
-        let deceleration = VehicleKind::Tram.deceleration();
-        self.tram_bodies.iter().any(|(&handle, body)| {
+    pub(crate) fn is_tram(&self, handle: GridHandle) -> bool {
+        self.tram_bodies.contains_key(&handle)
+    }
+
+    pub(crate) fn tram_threat(&self, sweep: &Sweep, priority: bool) -> bool {
+        self.tram_bodies.iter().any(|(&handle, &body)| {
             let Some((pos, state)) = self.grid.get(handle) else {
                 return false;
             };
-            let speed = state.speed.abs();
-            let reach = speed * crossing_secs + speed * speed / (2.0 * deceleration);
-            area.expand(body.bound() + reach + TRAM_CROSSING_MARGIN).contains(pos)
+            let pos = pos.z(state.height);
+            let speed = state.speed.max(0.0);
+            let reach = if priority {
+                tram_crossing::stopping_distance(speed)
+            } else {
+                tram_crossing::arrival_distance(speed, MOTION_TICKS as f32 * prototypes::DELTA)
+            };
+            tram_crossing::body_on_sweep(sweep, pos, body)
+                || self
+                    .tram_approaches
+                    .get(&handle)
+                    .and_then(|path| tram_crossing::distance(sweep, path, state.radius))
+                    .is_some_and(|distance| distance < reach)
         })
     }
 
@@ -373,6 +394,7 @@ impl TransportGrid {
         self.forget_collider(handle);
         if self.trams != 0 {
             self.tram_bodies.remove(&handle);
+            self.tram_approaches.remove(&handle);
         }
         self.trams = self
             .trams
@@ -385,6 +407,7 @@ impl TransportGrid {
         self.forget_collider(handle);
         if self.trams != 0 {
             self.tram_bodies.remove(&handle);
+            self.tram_approaches.remove(&handle);
         }
         self.trams = self
             .trams

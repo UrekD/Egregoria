@@ -714,6 +714,12 @@ pub(crate) struct ParkingRebase {
     failed_roads: BTreeSet<RoadID>,
 }
 
+impl ParkingRebase {
+    pub(crate) fn retired_frontage(&self) -> Option<BuildingID> {
+        self.retire.first().copied()
+    }
+}
+
 pub(crate) fn spend_parking_work(remaining: &mut usize, units: usize) -> Result<(), Rejection> {
     crate::map::spend_water_work(remaining, units).map_err(|_| Rejection::RoadWorkLimit)
 }
@@ -1330,6 +1336,70 @@ impl BuildingParking {
         garages.into_iter().take(4).map(|(_, id)| id).collect()
     }
 
+    /// The bays physically masked by a facility, independent of temporary occupancy.
+    pub(crate) fn projected_curb_masks(
+        &self,
+        map: &Map,
+        rebase: &ParkingRebase,
+        remaining: &mut usize,
+    ) -> Result<ParkingManagement, Rejection> {
+        let mut parking = ParkingManagement::default();
+        for (&id, site) in &self.sites {
+            if rebase.retire.contains(&id) {
+                continue;
+            }
+            let layout = rebase
+                .layouts
+                .get(&id)
+                .map_or(&site.layout, |(layout, _)| layout);
+            spend_parking_work(remaining, 1 + layout.masks.len())?;
+            for &spot in &layout.masks {
+                if map.parking.contains(spot) {
+                    parking.mask(spot);
+                }
+            }
+        }
+        Ok(parking)
+    }
+
+    pub(crate) fn projected_car_access(
+        &self,
+        map: &Map,
+        rebase: &ParkingRebase,
+        frontage: BuildingID,
+        destination: Vec3,
+    ) -> bool {
+        let Some(road) = map
+            .get(frontage)
+            .and_then(|b| b.connected_road)
+            .and_then(|id| map.get(id))
+        else {
+            return false;
+        };
+        std::iter::once(frontage)
+            .chain(self.nearby_public_parking(destination, 16))
+            .filter_map(|id| {
+                if rebase.retire.contains(&id) {
+                    return None;
+                }
+                rebase
+                    .layouts
+                    .get(&id)
+                    .map(|(layout, _)| layout)
+                    .or_else(|| self.sites.get(&id).map(|site| &site.layout))
+            })
+            .any(|layout| {
+                let approach = layout.access(0).0;
+                let Some(component) = map.driving_component(approach.lane) else {
+                    return false;
+                };
+                approach.transform(map).is_some()
+                    && road
+                        .lanes_iter()
+                        .any(|(lane, _)| map.driving_component(lane) == Some(component))
+            })
+    }
+
     /// The nearest public garage or lot with room that is within walking distance of
     /// `destination`. Drivers try it before the curb, since it was built to serve the area.
     pub(crate) fn preferred_public_parking(&self, destination: Vec3) -> Option<BuildingID> {
@@ -1498,6 +1568,7 @@ impl BuildingParking {
         grid: &mut TransportGrid,
         car: VehicleID,
         actor: &mut crate::world::VehicleEnt,
+        tram_allows: impl FnOnce(&Sweep, &TransportGrid) -> bool,
     ) -> bool {
         let Some(arrival) = self.arrivals.get(&car) else {
             return false;
@@ -1518,7 +1589,7 @@ impl BuildingParking {
                 .is_none_or(|approach| actor.trans.pos.distance2(approach.pos) > 1.5_f32.powi(2))
             || !site.sweep_clear(&path.into, car)
             || path.into.occupied(grid, actor.collider)
-            || path.into.tram_threat(grid)
+            || !tram_allows(&path.into, grid)
         {
             return false;
         }
@@ -1542,6 +1613,7 @@ impl BuildingParking {
         car: VehicleID,
         actor: &mut crate::world::VehicleEnt,
         route: DirectedPlan,
+        tram_allows: impl FnOnce(&Sweep, &TransportGrid) -> bool,
     ) -> bool {
         let Some(id) = self.parked_at(car) else {
             return false;
@@ -1553,7 +1625,7 @@ impl BuildingParking {
             || route.origin() != site.layout.access(slot).1
             || !site.sweep_clear(&path.out, car)
             || path.out.occupied(grid, None)
-            || path.out.tram_threat(grid)
+            || !tram_allows(&path.out, grid)
         {
             return false;
         }

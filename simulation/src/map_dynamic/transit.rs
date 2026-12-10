@@ -16,7 +16,7 @@ use crate::map_dynamic::itinerary::ItineraryTarget;
 use crate::map_dynamic::{Destination, Itinerary, Router, RoutingStep};
 use crate::transportation::Location;
 use crate::utils::resources::Resources;
-use crate::world_command::{Rejection, WorldCommand};
+use crate::world_command::{PrepareBudget, Rejection, WorldCommand};
 use crate::{HumanEnt, HumanID, ParCommandBuffer, Simulation, VehicleEnt, VehicleID, World};
 
 mod journey;
@@ -916,8 +916,27 @@ pub fn stops_removed_by_demolition(
     let mut work = WaterTopologyWork::new();
     let clips = crate::map::demolition_road_clips(&map, edits, &mut work.geometry())?;
     let remaining = &mut work.remaining;
+    let affected = affected_road_stops(&map, &transit, clips.keys().copied(), remaining)?;
+    let mut removed = Vec::new();
+    for id in affected {
+        let stop = &transit.stops[id];
+        if resolve_projected_stop(&map, stop, tram.road_stop_mode(id), Some(&clips), remaining)?
+            .is_none()
+        {
+            removed.push((id, stop.pos));
+        }
+    }
+    Ok(removed)
+}
+
+fn affected_road_stops(
+    map: &Map,
+    transit: &Transit,
+    roads: impl IntoIterator<Item = RoadID>,
+    remaining: &mut usize,
+) -> Result<BTreeSet<StopID>, ConnectionError> {
     let mut affected = BTreeSet::new();
-    for &road in clips.keys() {
+    for road in roads {
         for (lane, _) in map.roads()[road].lanes_iter() {
             if let Some(stops) = transit.stops_by_lane.get(&lane) {
                 spend_water_work(remaining, stops.len())?;
@@ -925,42 +944,115 @@ pub fn stops_removed_by_demolition(
             }
         }
     }
+    Ok(affected)
+}
 
-    let mut removed = Vec::new();
+fn resolve_projected_stop(
+    map: &Map,
+    stop: &TransitStop,
+    mode: ServiceMode,
+    clips: Option<&BTreeMap<RoadID, Option<geom::PolyLine3>>>,
+    remaining: &mut usize,
+) -> Result<Option<(Vec3, Berth)>, ConnectionError> {
+    let bounds = AABB::centered(stop.pos.xy(), Vec2::splat(BERTH_REACH * 2.0));
+    map.spatial_map()
+        .reserve_construction_query(bounds, remaining)?;
     let mut roads = Vec::new();
+    for road in stop_roads(map, stop.pos) {
+        let clip_points = clips
+            .and_then(|clips| clips.get(&road.id))
+            .and_then(Option::as_ref)
+            .map_or(0, |clip| clip.len());
+        let units = (road.points().len() + clip_points).saturating_mul(road.n_lanes());
+        spend_water_work(remaining, units)?;
+        roads.push(road);
+    }
+    Ok(
+        resolve_stop_on_roads(map, stop.pos, stop.dir, roads.into_iter(), clips, mode)
+            .ok()
+            .flatten(),
+    )
+}
+
+/// The staged road already contains the projected clips and replacement lane offsets.
+pub(crate) fn verify_projected_road_stops(
+    sim: &Simulation,
+    live: &Map,
+    staged: &Map,
+    roads: &BTreeSet<RoadID>,
+    budget: &mut PrepareBudget,
+) -> Result<(), Rejection> {
+    let transit = sim.read::<Transit>();
+    let tram = sim.read::<TramTransit>();
+    let rail = sim.read::<RailTransit>();
+    let affected = affected_road_stops(
+        live,
+        &transit,
+        roads.iter().copied(),
+        budget.road_work_remaining(),
+    )
+    .map_err(|_| Rejection::RoadWorkLimit)?;
+    let mut moved = BTreeMap::new();
     for id in affected {
-        let Some(stop) = transit.stops.get(id) else {
+        if rail.platforms.contains_key(&id) {
             continue;
-        };
-        let bounds = AABB::centered(stop.pos.xy(), Vec2::splat(BERTH_REACH * 2.0));
-        map.spatial_map()
-            .reserve_construction_query(bounds, remaining)?;
-        for road in stop_roads(&map, stop.pos) {
-            let clip_points = clips
-                .get(&road.id)
-                .and_then(Option::as_ref)
-                .map_or(0, |clip| clip.len());
-            let units = (road.points().len() + clip_points).saturating_mul(road.n_lanes());
-            spend_water_work(remaining, units)?;
-            roads.push(road);
         }
-        let mode = tram.road_stop_mode(id);
-        if resolve_stop_on_roads(
-            &map,
-            stop.pos,
-            stop.dir,
-            roads.drain(..),
-            Some(&clips),
-            mode,
+        let stop = &transit.stops[id];
+        let (_, berth) = resolve_projected_stop(
+            staged,
+            stop,
+            tram.road_stop_mode(id),
+            None,
+            budget.road_work_remaining(),
         )
-        .ok()
-        .flatten()
-        .is_none()
-        {
-            removed.push((id, stop.pos));
+        .map_err(|_| Rejection::RoadWorkLimit)?
+        .ok_or(Rejection::BusyConflict)?;
+        if transit.berths.get(&id) != Some(&berth) {
+            moved.insert(id, berth);
         }
     }
-    Ok(removed)
+    if moved.is_empty() {
+        return Ok(());
+    }
+
+    let mut tram_graph = None;
+    for line in transit.lines.values().filter(|line| !line.suspended) {
+        budget.spend_road_work(1 + line.stops.len())?;
+        let Some(mode) = transit.line_mode(&tram, &rail, line.id).road() else {
+            continue;
+        };
+        for (&from, &to) in line.stops.iter().zip(line.stops.iter().cycle().skip(1)) {
+            if !moved.contains_key(&from) && !moved.contains_key(&to) {
+                continue;
+            }
+            let berth = |id| moved.get(&id).or_else(|| transit.berths.get(&id)).copied();
+            let (from, to) = berth(from).zip(berth(to)).ok_or(Rejection::BusyConflict)?;
+            match mode {
+                ServiceMode::Bus => {
+                    if !crate::map::road_edit::driving_leg_reaches(
+                        staged,
+                        from.lane_offset(),
+                        to.lane_offset(),
+                        budget,
+                    )? {
+                        return Err(Rejection::BusyConflict);
+                    }
+                }
+                ServiceMode::Tram => {
+                    tram::route_from_with_graph(
+                        staged,
+                        from.lane,
+                        from.pos,
+                        to,
+                        budget.road_work_remaining(),
+                        &mut tram_graph,
+                    )
+                    .map_err(tram::route_rejection)?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn resolve_stop_checked(

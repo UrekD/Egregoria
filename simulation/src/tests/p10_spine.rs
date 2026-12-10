@@ -944,7 +944,7 @@ fn p10_rejects_staged_district_variants_in_versioned_replays() {
     let envelope = |command: &WorldCommand| {
         let command = String::from_utf8(JSON::encode(command).unwrap()).unwrap();
         format!(
-            r#"{{"version":"0.16.0+commands.10","registry":{registry},"revision":1,"enabled":true,"commands":[[1,{command}]],"last_tick_recorded":1}}"#
+            r#"{{"version":"0.16.0+commands.11","registry":{registry},"revision":1,"enabled":true,"commands":[[1,{command}]],"last_tick_recorded":1}}"#
         )
     };
     let ordinary = envelope(&WorldCommand::MapLoadParis);

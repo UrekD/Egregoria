@@ -1024,6 +1024,8 @@ pub fn vehicle_decision_system(world: &mut World, resources: &mut Resources) {
     let claims = registry.read().unwrap();
     let tram = resources.read::<crate::map_dynamic::transit::TramTransit>();
     let tram_sweeps = tram.grants.sweeps(map);
+    let driveways = resources.read::<super::DrivewayTraffic>();
+    let crossing_tick = crate::map_dynamic::transit::elapsed_ticks(resources).0;
     let sweeps = claims.has_sweeps();
     let timing = sweeps && resources.read::<FireWorkTiming>().enabled;
     let mut elapsed = Duration::ZERO;
@@ -1117,6 +1119,23 @@ pub fn vehicle_decision_system(world: &mut World, resources: &mut Resources) {
                     trans,
                     speed.0,
                     body,
+                ) {
+                    if speed.0 > cap {
+                        speed.0 = cap;
+                        hold = Some(QueueHoldReason::Grant);
+                    }
+                }
+            }
+            if matches!(vehicle.kind, VehicleKind::Tram) {
+                let body = grid.body(collider.0, grid.get(collider.0).unwrap().1);
+                if let Some(cap) = driveways.tram_crossing_speed(
+                    map,
+                    it,
+                    trans.pos,
+                    body,
+                    speed.0,
+                    crossing_tick,
+                    tram_sweeps.active_sweep(id),
                 ) {
                     if speed.0 > cap {
                         speed.0 = cap;

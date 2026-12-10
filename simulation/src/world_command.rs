@@ -668,6 +668,7 @@ pub enum Rejection {
     FireAccess(AccessError),
     StaleFireApronQuote,
     ParkingLotAccess,
+    TramFrontageAccess(BuildingID),
     ParkingEntranceTooClose,
     ParkingLotSite(crate::map::building_parking::LotFault),
     NoConstructionHistory,
@@ -4218,6 +4219,11 @@ impl WorldCommand {
                 }
             }
             MapLoadParis | MapLoadTestField { .. } => return Err(Rejection::BusyConflict),
+            // Tram edits prove driveway access against their staged geometry in prepare_upgrade.
+            MapUpgradeRoad {
+                change: RoadUpgrade::TramEdit(_),
+                ..
+            } => return Ok(()),
             MapRemoveRoad(_)
             | MapUpgradeRoad { .. }
             | MapRemoveIntersection(_)
@@ -6165,7 +6171,7 @@ fn p7_mixed_dry_connections_share_remaining_work_at_each_index() {
 
 /// A loop of streets with a public garage whose entrance is on the lower street at x = 150.
 #[cfg(test)]
-fn street_with_a_public_garage() -> (crate::tests::TestCtx, BuildingID) {
+pub(crate) fn street_with_a_public_garage() -> (crate::tests::TestCtx, BuildingID) {
     use crate::map::building_parking::parking_entrance_near;
 
     let ctx = crate::tests::TestCtx::new();

@@ -1282,6 +1282,8 @@ mod pathpark_driveway {
     const MAX_LOCAL_COLLIDERS: usize = 128;
     pub(crate) const MOTION_TICKS: u16 = 160;
     const EXIT_SEARCH_TICKS: u64 = 64;
+    const TRAM_MAX_WAIT_TICKS: u64 = 120;
+    const MAX_CROSSING_REQUESTS: usize = 4096;
     const EXIT_WORK_PER_TICK: usize = 32;
     const SAME_DECK: f32 = 1.25;
 
@@ -1313,6 +1315,7 @@ mod pathpark_driveway {
         ReceivingSpace,
         NoRoute,
         BudgetExhausted,
+        TramApproaching,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1403,11 +1406,6 @@ mod pathpark_driveway {
             AABB { ll, ur }
         }
 
-        /// A tram is on the sweep or near enough to arrive before a car could cross it.
-        pub(crate) fn tram_threat(&self, grid: &TransportGrid) -> bool {
-            grid.tram_threat(self.bounds(), MOTION_TICKS as f32 * prototypes::DELTA)
-        }
-
         pub(crate) fn occupied(&self, grid: &TransportGrid, actor: Option<Transporter>) -> bool {
             let Some(samples) = self.sample_grid(grid, actor, || true) else {
                 return true;
@@ -1437,7 +1435,7 @@ mod pathpark_driveway {
                 if index == MAX_LOCAL_COLLIDERS {
                     return None;
                 }
-                if !bounds.contains(pos) || actor == Some(Transporter(id)) {
+                if !bounds.contains(pos) || actor == Some(Transporter(id)) || grid.is_tram(id) {
                     continue;
                 }
                 let Some((_, state)) = grid.get(id) else {
@@ -1461,6 +1459,78 @@ mod pathpark_driveway {
             let point = segment.project(sample.pos.z(sample.height));
             (point.z - sample.height).abs() <= SAME_DECK
                 && point.xy().distance2(sample.pos) < sample.radius * sample.radius
+        }
+    }
+
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    struct TramCrossingRequest {
+        sweep: Sweep,
+        since: u64,
+        last: u64,
+    }
+
+    #[derive(Default)]
+    pub(crate) struct TramCrossingRequests(BTreeMap<VehicleID, TramCrossingRequest>);
+
+    #[derive(Deserialize)]
+    #[serde(transparent)]
+    struct SavedTramCrossingRequests(
+        #[serde(deserialize_with = "bounded_command_vec::<_, _, MAX_CROSSING_REQUESTS>")]
+        Vec<(VehicleID, TramCrossingRequest)>,
+    );
+
+    impl TramCrossingRequests {
+        pub(crate) fn waiting(&self, car: VehicleID) -> bool {
+            self.0.contains_key(&car)
+        }
+
+        fn prune(&mut self, now: u64) {
+            self.0
+                .retain(|_, request| now.saturating_sub(request.last) <= 1);
+        }
+
+        fn priority(now: u64, request: &TramCrossingRequest) -> bool {
+            now.saturating_sub(request.since) >= TRAM_MAX_WAIT_TICKS
+        }
+
+        pub(crate) fn admit(
+            &mut self,
+            car: VehicleID,
+            sweep: &Sweep,
+            grid: &TransportGrid,
+            grants: &crate::transportation::tram_grant::SweepIndex,
+            now: u64,
+        ) -> bool {
+            use crate::transportation::tram_grant::ClaimState::Active;
+            let priority = self
+                .0
+                .get(&car)
+                .is_some_and(|request| request.sweep == *sweep && Self::priority(now, request));
+            let has_active_grant = sweep.segments().any(|segment| {
+                grants
+                    .along(segment.src, segment.dst, car_extent())
+                    .any(|(_, state, grant)| {
+                        *state == Active
+                            && grant.blocks_driveway(segment.src, segment.dst, car_extent())
+                    })
+            });
+            if has_active_grant || grid.tram_threat(sweep, priority) {
+                if self.0.len() < MAX_CROSSING_REQUESTS || self.waiting(car) {
+                    let request = self.0.entry(car).or_insert(TramCrossingRequest {
+                        sweep: *sweep,
+                        since: now,
+                        last: now,
+                    });
+                    if request.sweep != *sweep {
+                        request.sweep = *sweep;
+                        request.since = now;
+                    }
+                    request.last = now;
+                }
+                return false;
+            }
+            self.0.remove(&car);
+            true
         }
     }
 
@@ -1826,6 +1896,8 @@ mod pathpark_driveway {
         facilities: Vec<Facility>,
         #[serde(skip)]
         pub(crate) properties: crate::map::building_parking::BuildingParking,
+        #[serde(skip)]
+        pub(crate) tram_crossings: TramCrossingRequests,
         /// The route-search revision a load decoded, for `into_sim` to reapply
         /// once the map rebuilds are done.
         #[serde(skip)]
@@ -2011,7 +2083,10 @@ mod pathpark_driveway {
                     Some((facility.id, request.sweep.as_ref()?))
                 })
                 .collect();
-            if pending.is_empty() {
+            if !self.tram_crossings.0.is_empty() {
+                let crossings: Vec<_> = self.tram_crossings.0.iter().collect();
+                Bincode::encode_writer(&(self, revision, pending, crossings), output)
+            } else if pending.is_empty() {
                 Bincode::encode_writer(&(self, revision), output)
             } else {
                 Bincode::encode_writer(&(self, revision, pending), output)
@@ -2022,8 +2097,24 @@ mod pathpark_driveway {
             if let Ok(legacy) = Bincode::decode(data) {
                 return Ok(legacy);
             }
-            let (mut traffic, revision, SavedSweepChecks(checks)): (Self, _, _) =
-                Bincode::decode(data)?;
+            let (mut traffic, revision, SavedSweepChecks(checks)) = if let Ok(existing) =
+                Bincode::decode::<(Self, _, SavedSweepChecks)>(data)
+            {
+                existing
+            } else {
+                let (mut traffic, revision, checks, SavedTramCrossingRequests(crossings)): (
+                    Self,
+                    _,
+                    SavedSweepChecks,
+                    _,
+                ) = Bincode::decode(data)?;
+                for (car, request) in crossings {
+                    if traffic.tram_crossings.0.insert(car, request).is_some() {
+                        return Err(std::io::Error::other("duplicate driveway crossing request"));
+                    }
+                }
+                (traffic, revision, checks)
+            };
             for (portal, check) in checks {
                 let index = traffic
                     .index(portal)
@@ -2199,8 +2290,117 @@ mod pathpark_driveway {
                 })
         }
 
+        fn active_sweeps(&self) -> impl Iterator<Item = Sweep> + '_ {
+            self.facilities
+                .iter()
+                .filter_map(|f| {
+                    f.claim
+                        .as_ref()?
+                        .motion
+                        .sweep(&f.geometry)
+                        .map(|(_, sweep)| *sweep)
+                })
+                .chain(self.properties.active_sweeps().map(|(_, sweep)| sweep))
+        }
+
+        fn sweep_crosses_grant(
+            sweep: &Sweep,
+            grant: &crate::transportation::tram_grant::Sweep,
+        ) -> bool {
+            sweep
+                .segments()
+                .any(|segment| grant.blocks_driveway(segment.src, segment.dst, car_extent()))
+        }
+
+        pub(crate) fn crosses_tram_grant(
+            &self,
+            grant: &crate::transportation::tram_grant::Sweep,
+        ) -> bool {
+            self.active_sweeps()
+                .any(|sweep| Self::sweep_crosses_grant(&sweep, grant))
+        }
+
+        fn priority_sweeps(&self, now: u64) -> impl Iterator<Item = &Sweep> + '_ {
+            self.tram_crossings
+                .0
+                .values()
+                .filter(move |request| {
+                    TramCrossingRequests::priority(now, request)
+                        && now.saturating_sub(request.last) <= 1
+                })
+                .map(|request| &request.sweep)
+        }
+
+        pub(crate) fn priority_crossing_before_grant(
+            &self,
+            map: &Map,
+            it: &Itinerary,
+            pos: Vec3,
+            body: crate::transportation::Footprint,
+            speed: f32,
+            now: u64,
+            grant: &crate::transportation::tram_grant::Sweep,
+        ) -> bool {
+            use crate::transportation::tram_crossing;
+
+            let mut sweeps = self
+                .priority_sweeps(now)
+                .filter(|sweep| Self::sweep_crosses_grant(sweep, grant))
+                .peekable();
+            if sweeps.peek().is_none() {
+                return false;
+            }
+            let half_length = body.bound();
+            let braking = tram_crossing::stopping_distance(speed);
+            let path = tram_crossing::approach(map, it, pos, half_length + braking + 6.0);
+            sweeps.any(|sweep| {
+                !tram_crossing::body_on_sweep(sweep, pos, body)
+                    && tram_crossing::distance(sweep, &path, half_length)
+                        .is_none_or(|distance| distance >= braking)
+            })
+        }
+
+        pub(crate) fn tram_crossing_speed(
+            &self,
+            map: &Map,
+            it: &Itinerary,
+            pos: Vec3,
+            body: crate::transportation::Footprint,
+            speed: f32,
+            now: u64,
+            grant: Option<&crate::transportation::tram_grant::Sweep>,
+        ) -> Option<f32> {
+            use crate::transportation::tram_crossing;
+
+            let pending = self
+                .priority_sweeps(now)
+                .filter(|sweep| grant.is_none_or(|grant| !Self::sweep_crosses_grant(sweep, grant)));
+            let mut sweeps = self
+                .active_sweeps()
+                .map(|sweep| (sweep, true))
+                .chain(pending.map(|sweep| (*sweep, false)))
+                .peekable();
+            sweeps.peek()?;
+            let half_length = body.bound();
+            let braking = tram_crossing::stopping_distance(speed);
+            let path = tram_crossing::approach(map, it, pos, half_length + braking + 6.0);
+            sweeps
+                .filter_map(|(sweep, active)| {
+                    if tram_crossing::body_on_sweep(&sweep, pos, body) {
+                        return None; // A tram already on a waiting car's sweep clears it first.
+                    }
+                    let distance = tram_crossing::distance(&sweep, &path, half_length)?;
+                    if !active && distance + 1.0 < braking {
+                        return None; // This tram is too close to brake for the new priority.
+                    }
+                    Some(tram_crossing::speed_limit(distance))
+                })
+                .min_by(f32::total_cmp)
+        }
+
         pub(crate) fn vehicle_removed(&mut self, vehicle: VehicleID) {
             self.properties.vehicle_removed(vehicle);
+            self.tram_crossings.0.remove(&vehicle);
             for facility in &mut self.facilities {
                 if facility
                     .claim
@@ -2275,11 +2475,12 @@ mod pathpark_driveway {
 
         pub(crate) fn update(world: &mut World, resources: &mut Resources) {
             let mut traffic = resources.write::<Self>();
+            let now = crate::map_dynamic::transit::elapsed_ticks(resources).0;
+            traffic.tram_crossings.prune(now);
             if traffic.proof_is_empty() && !traffic.properties.has_runtime_work() {
                 return;
             }
             let map = resources.read::<Map>();
-            let now = crate::map_dynamic::transit::elapsed_ticks(resources).0;
             let tram_reservations = resources.read::<crate::map_dynamic::transit::TramTransit>();
             let tram_sweeps = tram_reservations.grants.sweeps(&map);
             let mut grid = resources.write::<TransportGrid>();
@@ -2289,8 +2490,13 @@ mod pathpark_driveway {
                     crate::map_dynamic::recover_car_later(sim, car, Some(door));
                 });
             });
-            for facility in &mut traffic.facilities {
-                if facility.advance(world, &map, &mut grid, now, &tram_sweeps) {
+            let Self {
+                facilities,
+                tram_crossings,
+                ..
+            } = &mut *traffic;
+            for facility in facilities {
+                if facility.advance(world, &map, &mut grid, now, &tram_sweeps, tram_crossings) {
                     facility.claim = None;
                 }
             }
@@ -2303,6 +2509,19 @@ mod pathpark_driveway {
             grid: &TransportGrid,
             now: u64,
         ) -> Result<(), &'static str> {
+            if self.tram_crossings.0.iter().any(|(&car, request)| {
+                world
+                    .vehicles
+                    .get(car)
+                    .is_none_or(|actor| !matches!(actor.vehicle.kind, VehicleKind::Car))
+                    || request.since > request.last
+                    || request.last > now
+                    || now.saturating_sub(request.last) > 2
+                    || !request.sweep.points.iter().all(|point| point.is_finite())
+                    || !request.sweep.end_dir.is_finite()
+            }) {
+                return Err("invalid saved driveway tram wait");
+            }
             let mut owners = BTreeSet::new();
             let mut claim_colliders = BTreeSet::new();
             if !self.facilities.windows(2).all(|p| p[0].id < p[1].id) {
@@ -2443,7 +2662,9 @@ mod pathpark_driveway {
             grid: &mut TransportGrid,
             now: u64,
             tram_sweeps: &crate::transportation::tram_grant::SweepIndex,
+            crossings: &mut TramCrossingRequests,
         ) -> bool {
+            use crate::transportation::tram_grant::ClaimState::Active;
             let Some(claim) = &mut self.claim else {
                 return false;
             };
@@ -2453,15 +2674,17 @@ mod pathpark_driveway {
             let geometry = self.geometry;
             let position = actor.trans.pos;
             let blocked = |next| {
-                tram_sweeps.along(position, next, car_extent()).any(|(_, state, sweep)| {
-                    sweep.blocks_step(*state, position, next, car_extent())
-                })
+                tram_sweeps
+                    .along(position, next, car_extent())
+                    .any(|(_, state, sweep)| {
+                        *state == Active && sweep.blocks_driveway(position, next, car_extent())
+                    })
             };
             match &mut claim.motion {
                 Motion::Held => {
                     if !blocked(geometry.into.pose(0).pos)
                         && !geometry.into.occupied(grid, actor.collider)
-                        && !geometry.into.tram_threat(grid)
+                        && crossings.admit(claim.vehicle, &geometry.into, grid, tram_sweeps, now)
                     {
                         actor.trans = geometry.into.pose(0);
                         actor.it = Itinerary::at_driveway(DrivewayPhase::Entering);
@@ -2490,6 +2713,9 @@ mod pathpark_driveway {
                     let Some(request) = exit else {
                         return false;
                     };
+                    if *blocker == Some(DrivewayBlocker::TramApproaching) {
+                        request.deadline = request.deadline.saturating_add(1);
+                    }
                     if request.deadline <= now {
                         *exit = None;
                         *blocker = Some(DrivewayBlocker::BudgetExhausted);
@@ -2530,21 +2756,11 @@ mod pathpark_driveway {
                             DirectedSearchResult::Feasible(plan) => request.ready = Some(plan),
                         }
                     }
-                    if tram_sweeps.near(geometry.out.pose(0).pos, car_extent()).any(|(_, _, sweep)| {
-                        sweep.overlaps(
-                            geometry.out.pose(0).pos,
-                            crate::transportation::tram_footprint::Footprint::Disc(car_extent()),
-                        )
-                    }) {
-                        *blocker = Some(DrivewayBlocker::ReceivingSpace);
+                    if !crossings.admit(claim.vehicle, &geometry.out, grid, tram_sweeps, now) {
+                        *blocker = Some(DrivewayBlocker::TramApproaching);
                         return false;
                     }
-                    // The car crosses the track: it waits for a tram that is on the road or
-                    // close enough to arrive before it is across.
-                    if geometry.out.tram_threat(grid) {
-                        *blocker = Some(DrivewayBlocker::ReceivingSpace);
-                        return false;
-                    }
+                    *blocker = None;
                     match request.check_sweep(&geometry.out, grid, &mut slice) {
                         Some(false) => {
                             let route = request.ready.take().unwrap();

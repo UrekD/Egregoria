@@ -1195,6 +1195,10 @@ pub(crate) fn command_message(command: &str, reason: Rejection) -> std::borrow::
             "A driveway or parking entrance is in the way. Move the junction clear of it"
         }
         (_, ParkingLotAccess) => "This edit would alter a surface parking lot's access",
+        (_, TramFrontageAccess(building)) => {
+            return format!("This track would cut off parking or loading access for {building:?}")
+                .into();
+        }
         ("MapMakeConnection" | "MapMakeMultipleConnections", BusyConflict) => {
             "Traffic is using a lane or driveway affected by this edit"
         }
