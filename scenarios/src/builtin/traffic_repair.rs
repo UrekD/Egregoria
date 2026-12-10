@@ -241,6 +241,9 @@ pub(crate) fn prepare_repair_fixture_initialized(arm: FixtureArm) -> Result<Repa
             ));
         }
     }
+    // The authored drivers joined their rosters directly. Record their jobs
+    // before capturing the checkpoint used by both comparison arms.
+    simulation::economy::jobtiers::migrate_filled_jobs(&ctx.sim);
 
     // Launch from the front of each departure curb first. Later releases
     // enter behind earlier cars, away from their advancing queue.
