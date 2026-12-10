@@ -242,9 +242,7 @@ fn assert_migrated(sim: &Simulation, recorded: bool) {
         assert_eq!(replay.obsolete_recording_discarded(), recorded);
         assert!(!replay.enabled);
         assert_eq!(replay.command_count(), 0);
-        assert!(!String::from_utf8(JSON::encode(&*replay).unwrap())
-            .unwrap()
-            .contains(r#""timeline""#));
+        assert!(!replay.has_timeline());
         assert_eq!(replay.version, replay_version());
     }
     let bytes = sim
