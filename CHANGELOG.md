@@ -1,26 +1,30 @@
 # Changelog
 
-## Unreleased (v0.16)
+## v0.16.0
 
-Integration branch `int-v016`; the player-facing release notes are finalised in the v0.16.0 section.
+Changes since v0.15.1.
 
 ### Added
-- **Trams (TRAM-TRE).** A new passenger transit mode: lay validated tram track and place tram stop turnouts, run scheduled tram lines with fleet upkeep from the transit lines window, and street-running trams that reserve junction approaches while sharing roads with traffic. Live junction edits and vehicle reservations stay loadable across saves; the mode stays behind the developer build opt-in for v0.16.
-- **Road traffic inspection (P12).** A traffic overlay reads published, measured lane rows; the road window leads with who is on a road and what passed, with live legend counts; road repair is guarded and reports before/after with player-facing text; freight manifests are exposed as indexed live assignments.
-- **Per-building prop editing (MODELS-7/8).** Single props of a placed building can be bulldozed and restored from the inspector, with undo and redo through the construction history. 845 building models are synced (64 mixed-use, 9 redone) and the street lamp, fire hydrant, midi bus and compact fire engine are drawn.
-- **Households (P10-A).** Optional household, job-tier, district, income and goal save resources; new games run the household life course and match workers to jobs by education tier. Saves from v0.15.x and earlier load as cities without households, matched by the earlier job matcher.
+- **Road traffic inspection.** The traffic overlay counts vehicles by lane. The road window shows who is on a road and what passed through, including freight assignments. Repair previews show what will change, and the road window reports the result after you apply an edit.
+- **Building props.** Bulldoze individual props on placed buildings and restore them from the building inspector. Prop edits support undo and redo. The update adds or refreshes 845 building models and draws street lamps, fire hydrants, midi buses and compact fire engines.
+- **Fire station staffing.** Stations can run several crews per shift, dispatch up to four trucks per bay and send out patrols. The station inspector shows crews, trucks and open calls. A patrol leaves at least one crew at the station. New stock stations have two truck bays and fourteen jobs, enough to staff two crews per shift and cover shift changes.
+- **Households.** In new cities, residents form households and progress through life stages. Hiring takes education into account. Cities also save their districts, income and goals.
+- **Infill.** Roads form blocks, and infill adds pieces such as fences to open spaces between roads and lots.
 
 ### Changed
-- **Mode choice (MS-K).** A measured mode-choice cost kernel with saved `ModeCosts` and car-overhead hooks ranks walk/drive/transit options per trip; the curb-rescue lookup runs as a persisted search stage and no longer depends on the unsaved radius cache.
-- **Infill (INFILL I0–I3).** Blocks are derived faces of the road graph and the space left over between roads and lots is filled with native infill from kit recipes.
-- **Scale and multithreading (SCALE-S6).** Adaptive serial/parallel kernels with startup calibration, pooled route-search batches and fixed item-count chunking speed up large cities.
-- New stock fire stations have two truck bays and fourteen jobs, enough to staff two crews per shift and cover shift changes.
-- Capacity-only residence edits no longer restart a utility network's pipe-demand scan, so a large water network can finish its staffing check while its homes change.
-- Reloading a city now restores the route-search revision counters even when no search was pending, so a search started after a reload matches the uninterrupted run.
+- Trip planning uses measured costs to rank walking, driving and transit. It can resume searches for alternative curb parking after loading a city.
+- Large cities do less work per tick and can spread more of their simulation work across processor cores.
+- Changing a home's capacity no longer restarts a water network's pipe-demand scan. Route searches started after a reload produce the same results as in an uninterrupted city.
 
 ### Fixed
-- The numeric intersection interface averages both side-point distances instead of one, so junction geometry reads the same from either approach.
-- Construction undo and redo restore every commissioned fire-station bay. Moving a station preserves its full fleet when the destination can fit it.
+- Construction undo and redo restore every commissioned fire-station bay. Moving a station preserves its fleet when the new site fits all of its bays.
+- Undoing a bulldozer operation that removed a building and individual props restores the recorded prop removals. Redo applies them again.
+- Junction geometry uses both sides of a connecting road to set the interface distance.
+- Residents with severe medical cases can still receive an ambulance when they cannot walk to a clinic. Transit selections survive edits, and transit tools validate changes when released.
+
+### Saves and replays
+
+City saves from v0.12.0 through v0.15.1 remain loadable. Existing cities keep the earlier hiring system with households disabled. The game discards older recordings embedded in a city save. Standalone replays require the version that recorded them, and multiplayer peers must use the current game version.
 
 ## v0.15.1
 
