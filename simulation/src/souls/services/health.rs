@@ -3951,6 +3951,52 @@ mod tests {
     }
 
     #[test]
+    fn int_c5_clinic_retirement_updates_the_next_roster_refresh() {
+        let (mut test, _, clinic, _, [retiring, remaining]) = ambulance_city();
+        let sim = &mut test.g;
+        let (_, _, spec) = clinic_at(sim, clinic).unwrap();
+        let next_seat = refresh_ambulance_roster(sim, clinic, spec, &mut AccessBudget(1));
+        assert_eq!(next_seat, 1);
+        sim.write::<HealthFleet>()
+            .depots
+            .get_mut(&clinic)
+            .unwrap()
+            .roster_cursor = next_seat;
+        use crate::souls::demography::{demography_update, Demography, LifeEvent, LIFE_YEAR_DAYS};
+        {
+            let mut demo = sim.write::<Demography>();
+            let life = demo.lives.get_mut(&retiring).unwrap();
+            let previous = life.retire_event.unwrap();
+            let due = (0, previous.1);
+            life.born_life_day = -65 * i64::from(LIFE_YEAR_DAYS);
+            life.retire_event = Some(due);
+            demo.due.remove(&previous);
+            demo.due.insert(due, LifeEvent::Retire(retiring));
+        }
+
+        demography_update(sim);
+        assert!(sim.get(retiring).unwrap().work.is_none());
+        let snapshot = Bincode::encode(sim).unwrap();
+        let mut reloaded = Simulation::decode_snapshot(&snapshot).unwrap();
+
+        for city in [sim, &mut reloaded] {
+            let initial_cursor = city.read::<HealthFleet>().depots[&clinic].roster_cursor;
+            for _ in 0..2 {
+                let now = city.read::<HealthFleet>().depots[&clinic].roster_at;
+                refresh_ambulance_rosters(city, now, ROSTER_REFRESH_SLICE);
+            }
+            let fleet = city.read::<HealthFleet>();
+            assert_eq!(initial_cursor, 0);
+            assert_eq!(fleet.depots[&clinic].roster, [remaining]);
+            assert_eq!(fleet.depots[&clinic].roster_cursor, 0);
+            assert_eq!(
+                city.get(remaining).unwrap().work.as_ref().unwrap().work_inter,
+                prototypes::RecTimeInterval::new((0, 0), (8, 0)),
+            );
+        }
+    }
+
+    #[test]
     fn p9b_2b_fix_route_work_resumes_under_small_slices() {
         // A bay visit and two crew checks must fit in the same callback.
         let slice = 3;

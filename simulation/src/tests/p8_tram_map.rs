@@ -363,13 +363,12 @@ fn p8_tram_map_stock_tape_hashes() {
         );
     }
     assert_eq!(sim.map().roads().len(), 5);
+    assert_eq!(sim.map().directed_route_revision(), (33, 0));
     let mut hashes = sim.hashes();
     hashes.remove("replay");
     hashes.remove("passenger_tram");
-    // INT-C1: the tape is re-frozen for the merged tree. The five p9b service
-    // resources join the stock hashes, and driveway_traffic carries the merged
-    // topology generation stamp (p9b's map features advance the generation
-    // counters where master's did not). Every shared resource is unchanged.
+    // The driveway resource saves the route generation. The four raw-road
+    // removals advance it from 29 to 33 with route invalidation in place.
     let expected = [
         ("binfos", 14827190432344535844),
         ("budget", 17938059891410835717),
@@ -382,7 +381,7 @@ fn p8_tram_map_stock_tape_hashes() {
         ("daily_economy_metrics", 956286968014291186),
         ("demography", 13919996363201335209),
         ("dispatcher", 956286968014291186),
-        ("driveway_traffic", 7558882991872560528),
+        ("driveway_traffic", 322510715289857619),
         ("ecostats", 9958049724417292717),
         ("electricity_flow", 956286968014291186),
         ("env_grid", 1675276472254757908),

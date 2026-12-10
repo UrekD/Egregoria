@@ -1353,6 +1353,7 @@ pub(super) fn open_employer<'a>(
 
 struct TieredMatcher<'a> {
     world: &'a mut World,
+    resources: &'a Resources,
     market: &'a mut SingleMarket,
     tiers: &'a mut JobTiers,
     work: &'a mut JobMatchWork,
@@ -2126,6 +2127,7 @@ impl TieredMatcher<'_> {
         debug_assert_eq!(entity.workers.0[donor.roster_index], donor.worker);
         self.work.inspections += entity.workers.0.len() - donor.roster_index - 1;
         entity.workers.0.remove(donor.roster_index);
+        crate::health::set_ambulance_worker(self.resources, previous, donor.worker, false);
         Market::clear_transferred_work(
             self.world,
             &self.map,
@@ -2644,7 +2646,7 @@ impl Market {
         *self.seller_losses.entry(item).or_default() += units;
     }
 
-    pub(super) fn sync_job_openings(&mut self, company: CompanyID, door: Vec2, offered: u32) {
+    pub(crate) fn sync_job_openings(&mut self, company: CompanyID, door: Vec2, offered: u32) {
         self.m(ItemID::new("job-opening"))
             .reconcile_openings(company, door, offered);
     }
@@ -2749,6 +2751,7 @@ impl Market {
         tiers.pipes.begin(&map, &mut residences, &mut work);
         let mut matcher = TieredMatcher {
             world,
+            resources,
             market,
             tiers,
             work: &mut work,

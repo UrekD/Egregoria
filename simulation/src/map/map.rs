@@ -4691,6 +4691,7 @@ impl Map {
         if self.service_frontages.contains_key(&road_id) {
             self.changed_service_roads.insert(road_id);
         }
+        self.invalidate_lane_routes();
         self.record_walking_edit(|edits| {
             edits.lanes.extend(
                 road.lanes_iter()

@@ -14,7 +14,7 @@ use super::access::{
     walking_corridor, AccessBudget, AccessError, DirectedLaneAnchor, DriveSearch, FireApronPreview,
     APRON_WORK, MAX_FIRE_ROUTE,
 };
-use crate::economy::WalkingComponents;
+use crate::economy::{Market, WalkingComponents};
 use crate::map::{BuildingID, BuildingKind, Map, RecordPatch, RoadID, Traversable, TraverseKind};
 use crate::map_dynamic::{
     active_business, BuildingInfos, ElectricityFlow, Itinerary, ParkingManagement,
@@ -24,7 +24,7 @@ use crate::transportation::{
     put_pedestrian_in_transport_grid, Location, TransportGrid, VehicleKind, VehicleState,
 };
 use crate::world_command::Rejection;
-use crate::{HumanID, Simulation, VehicleID};
+use crate::{HumanID, Simulation, SoulID, VehicleID};
 
 use super::claims::{
     ClaimConflict, ClaimKey, ClaimOwner, ClaimRegistry, ClaimSet, ClaimTicket, GeoClaim, PersonRole,
@@ -2527,7 +2527,7 @@ pub(crate) fn recover_edited_truck(sim: &mut Simulation, truck: VehicleID) -> bo
     trip.inbound = None;
     transition(&mut trip, elapsed_tick(sim), ServiceTripPhase::LeavingTruck);
     let mut fleet = sim.write::<FireFleet>();
-    let owner = bay_owner(site, bay);
+    let owner = response_owner(site, bay, trip.incident);
     sim.read::<ClaimRegistry>()
         .write()
         .unwrap()
@@ -2708,6 +2708,61 @@ fn shift(seat: usize, spec: &FireServiceSpec, daytime: &prototypes::DayTime) -> 
         (start - start_before * 60).rem_euclid(24 * 3600),
         (start + end_after * 60).rem_euclid(24 * 3600),
     )
+}
+
+/// Expand the old stock station's job cap and keep one crew in each of its
+/// original shifts. The open seats are filled by the usual hiring and roster passes.
+pub(crate) fn migrate_legacy_staffing(sim: &mut Simulation) {
+    let service = ServiceID::new("fire-station");
+    let Some(stock) = try_prototype(service) else {
+        return;
+    };
+    // Match the stock recipe projected by the legacy registry digest.
+    let Some(spec) = stock.fire.filter(|spec| {
+        stock.n_workers == 14 && spec.bays == 2 && spec.crews_per_shift == 2 && !spec.patrol
+    }) else {
+        return;
+    };
+    let prototype = prototypes::GoodsCompanyID::from(service);
+    let crew_size = usize::from(spec.crew_per_trip);
+    let old_shift_seats = crew_size * usize::from(spec.shift_count);
+    let new_seats_per_shift = crew_size * usize::from(spec.crews_per_shift);
+    let (world, resources) = sim.world_res();
+    let map = resources.read::<Map>();
+    let infos = resources.read::<BuildingInfos>();
+    let mut market = resources.write::<Market>();
+    let mut fleet = resources.write::<FireFleet>();
+    for (company, entity) in world.companies.iter_mut() {
+        if entity.comp.proto != prototype || entity.comp.max_workers != 8 {
+            continue;
+        }
+        let site = entity.comp.building;
+        let Some(building) = map.get(site).filter(|building| {
+            building.kind.as_goods_company() == Some(prototype)
+                && infos.owner(site) == Some(SoulID::GoodsCompany(company))
+        }) else {
+            continue;
+        };
+        entity.comp.max_workers = stock.n_workers;
+        let vacancies = stock.n_workers.saturating_sub(entity.workers.0.len() as u32);
+        market.sync_job_openings(company, building.door_pos.xy(), vacancies);
+
+        if let Some(station) = fleet
+            .stations
+            .get_mut(&site)
+            .filter(|station| station.roster.len() == WIRE_SEATS)
+        {
+            let old = std::mem::replace(&mut station.roster, vec![None; spec.roster_seats()]);
+            for (index, worker) in old.into_iter().enumerate() {
+                let seat = if index < old_shift_seats {
+                    index / crew_size * new_seats_per_shift + index % crew_size
+                } else {
+                    spec.shift_seats() + index - old_shift_seats
+                };
+                station.roster[seat] = worker;
+            }
+        }
+    }
 }
 
 fn station_powered(map: &Map, power: &ElectricityFlow, site: BuildingID) -> bool {
@@ -5227,6 +5282,31 @@ mod tests {
     }
 
     #[test]
+    fn int_c5_edit_recovery_releases_the_active_sweep_before_reload() {
+        let (mut test, station, _, _) = staffed_fire_at_alarm();
+        for _ in 0..10_000 {
+            if service_station(&test.g, station).unwrap().phase == Some(ServiceTripPhase::Merging) {
+                break;
+            }
+            test.tick_fast();
+        }
+        assert_eq!(
+            service_station(&test.g, station).unwrap().phase,
+            Some(ServiceTripPhase::Merging)
+        );
+        let truck = test.g.read::<FireFleet>().stations[&station].units[0].truck;
+        let claimed = |sim: &Simulation| {
+            sim.read::<ClaimRegistry>().read().unwrap().sweeps().any(|(id, _)| id == truck)
+        };
+        assert!(claimed(&test.g));
+        assert!(recover_edited_truck(&mut test.g, truck));
+        let snapshot = Bincode::encode(&test.g).unwrap();
+        let reloaded = Simulation::decode_snapshot(&snapshot).unwrap();
+        assert!(!claimed(&reloaded));
+        assert_eq!(claimed(&test.g), claimed(&reloaded));
+    }
+
+    #[test]
     fn p9b_fix_boarding_restore_leaves_the_departure_sweep_available() {
         let (mut test, station, _, _) = staffed_fire_at_alarm();
         test.tick_fast();
@@ -7230,6 +7310,92 @@ mod tests {
         // The save must still load.
         let bytes = Bincode::encode(&test.g).unwrap();
         Simulation::decode_snapshot(&bytes).unwrap();
+    }
+
+    #[test]
+    fn int_c5_legacy_fire_station_keeps_all_three_shifts_and_relief() {
+        let (mut test, station) = fire_station_on_parking_loop();
+        let company = power_and_hire(&mut test, station);
+        let crew: Vec<_> = (0..8)
+            .map(|seat| {
+                let home = test.build_house_near(vec2(115.0 + seat as f32 * 36.0, 435.0));
+                seat_worker(&mut test, station, home)
+            })
+            .collect();
+        let live_spec = fire_spec(&test.g.map(), station).unwrap();
+        assert_eq!(live_spec.roster_seats(), 14);
+        let legacy_spec = FireServiceSpec {
+            bays: 1,
+            crews_per_shift: 1,
+            ..live_spec
+        };
+        release_units_from(&mut test.g, station, 1);
+        crate::utils::scheduler::drain_commands(&mut test.g);
+        test.g.world.companies[company].workers.0 = crew.clone();
+        test.g.world.companies[company].comp.max_workers = 8;
+        let job = prototypes::ItemID::new("job-opening");
+        let soul = SoulID::GoodsCompany(company);
+        let door = test.g.map().get(station).unwrap().door_pos.xy();
+        test.g.write::<Market>().sync_job_openings(company, door, 0);
+        let daytime = test.g.read::<GameTime>().daytime;
+        for (seat, &worker) in crew.iter().enumerate() {
+            test.g.world.edit_human(worker, |human| {
+                human.work.as_mut().unwrap().work_inter = shift(seat, &legacy_spec, &daytime);
+            });
+        }
+        test.g
+            .write::<FireFleet>()
+            .stations
+            .get_mut(&station)
+            .unwrap()
+            .roster = crew.iter().copied().map(Some).collect();
+
+        let mut snapshot: crate::SimulationDeser =
+            Bincode::decode(&Bincode::encode(&test.g).unwrap()).unwrap();
+        snapshot._header.version = "0.15.1".into();
+        let registry = crate::SnapshotSchema::PreTram.registry().unwrap();
+        snapshot
+            .res
+            .insert("prototype_registry".into(), Bincode::encode(&registry).unwrap());
+        snapshot.res.insert("replay".into(), format!(
+            r#"{{"version":"0.15.1+commands.9","enabled":false,"registry":{registry},"commands":[],"last_tick_recorded":1}}"#
+        ).into_bytes());
+        for name in ["passenger_tram", "mode_costs", "removed_props"]
+            .into_iter()
+            .chain(crate::NEW_SERVICE_RESOURCES)
+            .chain(crate::HOUSEHOLD_RESOURCES)
+        {
+            assert!(snapshot.res.remove(name).is_some());
+        }
+        let mut loaded = snapshot.into_sim().unwrap();
+        let saved_time = *loaded.read::<GameTime>();
+        staffing_changed(&loaded, station);
+        let now = elapsed_tick(&loaded);
+        update_rosters(&mut loaded, now);
+        for game_hour in [20, 4, 12] {
+            loaded.write::<GameTime>().daytime.hour = game_hour as i32;
+            let fleet = loaded.read::<FireFleet>();
+            let active = home_crews(&loaded, station, &fleet.stations[&station]).unwrap();
+            let shift_index = (game_hour / 8) as usize;
+            assert_eq!(
+                active,
+                [[crew[2 * shift_index], crew[2 * shift_index + 1]]],
+                "hour {game_hour}"
+            );
+        }
+        assert_eq!(loaded.world.companies[company].comp.max_workers, 14);
+        {
+            let market = loaded.read::<Market>();
+            assert_eq!(market.capital(soul, job), 6);
+            assert_eq!(market.inner()[&job].sell_order(soul).unwrap().qty, 6);
+        }
+        let roster = |sim: &Simulation| sim.read::<FireFleet>().stations[&station].roster.clone();
+        assert_eq!(&roster(&loaded)[12..], &[Some(crew[6]), Some(crew[7])]);
+
+        *loaded.write::<GameTime>() = saved_time;
+        let reloaded = Simulation::decode_snapshot(&Bincode::encode(&loaded).unwrap()).unwrap();
+        assert_eq!(roster(&loaded), roster(&reloaded));
+        assert_eq!(reloaded.read::<Market>().capital(soul, job), 6);
     }
 
     #[test]

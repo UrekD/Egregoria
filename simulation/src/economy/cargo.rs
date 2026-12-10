@@ -2630,9 +2630,16 @@ fn assigned_driver(
     assigned_drivers(world, source, company).next()
 }
 
-/// Whether the booking's destination is a depot with a driver, other than the
-/// one being removed, to collect it from a source that cannot send it.
-fn depot_collects(world: &World, shipment: &Shipment, removed: Option<CargoRemoval>) -> bool {
+/// A depot with an eligible collector whose pickup leg is open.
+/// Booking retention and removals share this rule.
+fn depot_can_collect(
+    world: &World,
+    suspended: &BTreeMap<(Endpoint, Endpoint), SuspendedRoute>,
+    map: &Map,
+    shipment: &Shipment,
+    now: u64,
+    eligible: impl FnMut((HumanID, VehicleID)) -> bool,
+) -> bool {
     let SoulID::GoodsCompany(depot) = shipment.destination.soul else {
         return false;
     };
@@ -2640,23 +2647,7 @@ fn depot_collects(world: &World, shipment: &Shipment, removed: Option<CargoRemov
         return false;
     };
     entity.comp.proto.prototype().storage.is_some()
-        && assigned_drivers(world, shipment.destination, depot).any(|(driver, truck)| {
-            !matches!(removed, Some(CargoRemoval::Driver(gone, _)) if gone == driver)
-                && !matches!(removed, Some(CargoRemoval::Truck(gone, _)) if gone == truck)
-        })
-}
-
-/// A depot that collects the booking and whose pickup leg is not cooling down.
-/// Booking retention and removals share it, so they cannot drift apart.
-fn depot_can_collect(
-    world: &World,
-    suspended: &BTreeMap<(Endpoint, Endpoint), SuspendedRoute>,
-    map: &Map,
-    shipment: &Shipment,
-    removed: Option<CargoRemoval>,
-    now: u64,
-) -> bool {
-    depot_collects(world, shipment, removed)
+        && assigned_drivers(world, shipment.destination, depot).any(eligible)
         && !leg_suspended(suspended, map, shipment.destination, shipment.source, now)
 }
 
@@ -4903,8 +4894,11 @@ fn removal_keys(
                                     &book.suspended,
                                     &map,
                                     shipment,
-                                    Some(removal),
                                     now,
+                                    |(driver, truck)| {
+                                        !matches!(removal, CargoRemoval::Driver(gone, _) if gone == driver)
+                                            && !matches!(removal, CargoRemoval::Truck(gone, _) if gone == truck)
+                                    },
                                 )
                         })
                     })
@@ -5275,22 +5269,34 @@ pub(crate) fn cancel_departing_drivers(sim: &mut Simulation, drivers: &BTreeSet<
     REMOVAL_PASSES.set(REMOVAL_PASSES.get() + 1);
     let (world, resources) = sim.world_res();
     let mut book = resources.write::<CargoBook>();
-    let shipments = book
-        .shipments
-        .iter()
-        .filter_map(|(&id, shipment)| {
-            let SoulID::GoodsCompany(company) = shipment.source.soul else {
-                return None;
-            };
-            let entity = world.companies.get(company)?;
-            let driver = entity.comp.driver?;
-            if !drivers.contains(&driver) {
-                return None;
-            }
-            let proto = entity.comp.proto.prototype();
-            (proto.storage.is_none() && proto.n_trucks == 1).then_some(id)
-        })
-        .collect();
+    let shipments = {
+        let map = resources.read::<Map>();
+        let now = elapsed_ticks(resources).0;
+        book.shipments
+            .iter()
+            .filter_map(|(&id, shipment)| {
+                let SoulID::GoodsCompany(company) = shipment.source.soul else {
+                    return None;
+                };
+                let entity = world.companies.get(company)?;
+                let driver = entity.comp.driver?;
+                let proto = entity.comp.proto.prototype();
+                (drivers.contains(&driver)
+                    && proto.storage.is_none()
+                    && proto.n_trucks == 1
+                    && entity.comp.trucks.len() <= 1
+                    && !depot_can_collect(
+                        world,
+                        &book.suspended,
+                        &map,
+                        shipment,
+                        now,
+                        |(driver, _)| !drivers.contains(&driver),
+                    ))
+                .then_some(id)
+            })
+            .collect()
+    };
     let loads = book
         .loads
         .iter()
@@ -5667,7 +5673,7 @@ pub fn cargo_update(world: &mut World, resources: &mut Resources) {
             return false;
         };
         assigned_driver(world, shipment.source, company).is_some()
-            || depot_can_collect(world, suspended, &map, shipment, None, now)
+            || depot_can_collect(world, suspended, &map, shipment, now, |_| true)
     };
     let mut shipments: BTreeSet<_> = book
         .shipments
@@ -10446,6 +10452,56 @@ mod lifecycle_tests {
     #[test]
     fn freight6_a_removed_mine_driver_keeps_the_booking_a_depot_collects() {
         booked_mine_loses_its_worker(false);
+    }
+
+    #[test]
+    fn int_c5_depot_collects_after_the_mine_drivers_death() {
+        use crate::souls::demography::{demography_update, Demography};
+
+        for (depot_survives, pickup_open) in [(true, true), (false, true), (true, false)] {
+            let (mut f, depot, puller, depot_truck) = pull_fixture();
+            let mine = f.source;
+            let capacity = depot_policy().capacity;
+            f.ctx
+                .g
+                .write::<Market>()
+                .produce(depot.soul, Fixture::coal(), 40);
+            let booking = book_coal(&mut f, mine, depot, capacity);
+            depot_driver_is_away(&mut f, puller);
+            f.at_tick(FREIGHT_MATCH_INTERVAL.next_multiple_of(10));
+            if !pickup_open {
+                let map = f.ctx.g.map();
+                f.ctx.g.write::<CargoBook>().suspend_route(&map, depot, mine, 0);
+            }
+            {
+                let mut demo = f.ctx.g.write::<Demography>();
+                demo.departures.insert(f.driver);
+                if !depot_survives {
+                    demo.departures.insert(puller);
+                }
+            }
+            demography_update(&mut f.ctx.g);
+            assert!(f.ctx.g.get(f.driver).is_none());
+            assert_eq!(f.ctx.g.get(puller).is_some(), depot_survives);
+            let should_collect = depot_survives && pickup_open;
+            assert_eq!(
+                f.ctx.g.read::<CargoBook>().shipments.contains_key(&booking),
+                should_collect,
+                "depot survives: {depot_survives}, pickup leg open: {pickup_open}"
+            );
+            if !should_collect {
+                continue;
+            }
+
+            depot_driver_arrives(&mut f.ctx.g, puller, depot);
+            f.update(2 * FREIGHT_MATCH_INTERVAL);
+            let book = f.ctx.g.read::<CargoBook>();
+            let load = book.manifest_for(depot_truck).expect("depot collecting the booking");
+            assert_eq!(
+                (load.source(), load.driver, load.units()),
+                (mine.building, puller, capacity)
+            );
+        }
     }
 
     #[test]

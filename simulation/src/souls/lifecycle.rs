@@ -585,6 +585,9 @@ pub(super) fn retire_worker(sim: &mut Simulation, id: HumanID) {
     if let Some(company) = company {
         release_employer(sim, company, id);
     }
+    if let Some(site) = workplace {
+        crate::health::set_ambulance_worker(&sim.resources, site, id, false);
+    }
     let (world, resources) = sim.world_res();
     world.edit_human(id, |human| {
         human.bought.0.remove(&job);
@@ -967,14 +970,15 @@ fn clear_company_workers(sim: &mut Simulation, id: CompanyID, company: &CompanyE
     let mut parking = resources.write::<ParkingManagement>();
     for &worker in &company.workers.0 {
         world.edit_human(worker, |human| {
-            if !human
+            let Some(work) = human
                 .work
                 .as_ref()
-                .is_some_and(|work| work.employer == Some(id))
-            {
+                .filter(|work| work.employer == Some(id))
+            else {
                 return;
-            }
+            };
 
+            crate::health::set_ambulance_worker(resources, work.workplace, worker, false);
             human.work = None;
             human.household.attended_shift = None;
             labor::apply_for_job(resources, worker, human.trans.pos.xy());
@@ -1747,6 +1751,7 @@ fn clear_references(
         let mut cancel = door.is_some() || seller_removed;
         if let Some(work) = &mut human.work {
             if buildings.contains_key(&work.workplace) {
+                crate::health::set_ambulance_worker(resources, work.workplace, human_id, false);
                 human.work = None;
                 human.household.attended_shift = None;
                 labor::apply_for_job(resources, human_id, human.trans.pos.xy());
