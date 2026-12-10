@@ -258,9 +258,14 @@ fn g_c0_excludes_a_corridor_whose_tram_tape_has_a_rejected_command() {
     let (candidates, search) = find_candidates(&ring());
     assert_eq!(candidates.len(), 1, "{search:?}");
     let mut sim = ring();
-    let tram = with_tram_admission(|| run_tram_tape(&mut sim, &candidates[0])).unwrap();
+    let (tram, tram_enabled) = with_tram_admission(|| {
+        (
+            run_tram_tape(&mut sim, &candidates[0]).unwrap(),
+            simulation::map_dynamic::transit::tram_enabled(),
+        )
+    });
     assert!(tram.rejected > 0 && !tram.passed(), "{:#?}", tram.records);
-    let wanted = if cfg!(feature = "tram-benchmark") {
+    let wanted = if tram_enabled {
         "TramCurve"
     } else {
         "TransitNotImplemented"
@@ -272,7 +277,7 @@ fn g_c0_excludes_a_corridor_whose_tram_tape_has_a_rejected_command() {
         "{wanted}: {:#?}",
         tram.records
     );
-    if !cfg!(feature = "tram-benchmark") {
+    if !tram_enabled {
         assert_eq!(tram.tram_lanes, 0);
     }
 }
