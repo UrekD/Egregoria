@@ -1368,15 +1368,16 @@ impl BuildingParking {
         rebase: &ParkingRebase,
         frontage: BuildingID,
         destination: Vec3,
-    ) -> bool {
+        remaining: &mut usize,
+    ) -> Result<bool, Rejection> {
         let Some(road) = map
             .get(frontage)
             .and_then(|b| b.connected_road)
             .and_then(|id| map.get(id))
         else {
-            return false;
+            return Ok(false);
         };
-        std::iter::once(frontage)
+        let layouts = std::iter::once(frontage)
             .chain(self.nearby_public_parking(destination, 16))
             .filter_map(|id| {
                 if rebase.retire.contains(&id) {
@@ -1387,17 +1388,27 @@ impl BuildingParking {
                     .get(&id)
                     .map(|(layout, _)| layout)
                     .or_else(|| self.sites.get(&id).map(|site| &site.layout))
-            })
-            .any(|layout| {
-                let approach = layout.access(0).0;
-                let Some(component) = map.driving_component(approach.lane) else {
-                    return false;
-                };
-                approach.transform(map).is_some()
-                    && road
-                        .lanes_iter()
-                        .any(|(lane, _)| map.driving_component(lane) == Some(component))
-            })
+            });
+        for layout in layouts {
+            let approach = layout.access(0).0;
+            let Some(component) = map.driving_component(approach.lane) else {
+                continue;
+            };
+            if approach.transform(map).is_some()
+                && road
+                    .lanes_iter()
+                    .any(|(lane, _)| map.driving_component(lane) == Some(component))
+                && crate::map_dynamic::parking_walk_reaches(
+                    map,
+                    layout.door,
+                    destination,
+                    remaining,
+                )?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The nearest public garage or lot with room that is within walking distance of

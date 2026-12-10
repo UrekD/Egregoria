@@ -721,14 +721,22 @@ pub(crate) fn prepare_upgrade(
         }
         check_tram_conversion(sim, &map, road, replacement.expect("a tram edit names its layout"), budget)?;
         if existing.has_tram() {
-            super::validate_tram_options(&existing).map_err(|_| Rejection::InvalidRoadPattern)?;
+            super::validate_tram_options(&existing).map_err(|_| {
+                site(
+                    "prepare_upgrade:validate_tram_options(existing)",
+                    Rejection::InvalidRoadPattern,
+                )
+            })?;
         } else {
-            validate_pattern_layout(&existing)?;
+            validate_pattern_layout(&existing).map_err(|reason| {
+                site("prepare_upgrade:validate_pattern_layout(existing)", reason)
+            })?;
         }
     } else if existing.has_tram() {
         return Err(Rejection::CurbEditUnsupported);
     } else {
-        validate_pattern_layout(&existing)?;
+        validate_pattern_layout(&existing)
+            .map_err(|reason| site("prepare_upgrade:validate_pattern_layout(existing)", reason))?;
     }
     if map.land_ownership().is_tiled() {
         authorize_road_deck(&map, road, budget)
@@ -1289,6 +1297,7 @@ fn validate_tram_access(
             .projected_curb_masks(&staged, &rebase, budget.road_work_remaining())?;
     // Freight matching can search over several junctions, so a depot's loading bay may
     // be on a different road. Check matching and the truck router's curb fallback.
+    let mut matching_components = BTreeMap::new();
     for depot in depot_buildings(sim, budget)? {
         let Some((before, after)) = live.get(depot).zip(staged.get(depot)) else {
             continue;
@@ -1296,21 +1305,41 @@ fn validate_tram_access(
         if !crate::map_dynamic::freight_bays_eligible(before.kind) {
             continue;
         }
-        let matching_lost = freight_access_lane(live, depot, budget)?.is_some()
-            && freight_access_lane(&staged, depot, budget)?.is_none();
-        let loading_lost =
-            before_parking.projected_loading_access(live, before, budget.road_work_remaining())
-                && !after_parking.projected_loading_access(
-                    &staged,
-                    after,
-                    budget.road_work_remaining(),
-                );
-        if *budget.road_work_remaining() == 0 {
-            return Err(site(
-                "validate_tram_access:loading_work",
-                Rejection::RoadWorkLimit,
-            ));
-        }
+        let matching_lost = if let Some(lane) = freight_access_lane(live, depot, budget)? {
+            let before_component = live.driving_component(lane).unwrap();
+            if let Some(after_component) = freight_access_lane(&staged, depot, budget)?
+                .and_then(|lane| staged.driving_component(lane))
+            {
+                // Dispatch matches depots by equality within each map's driving components.
+                // Component IDs themselves can change when a map is rebuilt.
+                let (first_component, first_depot) = *matching_components
+                    .entry(before_component)
+                    .or_insert((after_component, depot));
+                if first_component != after_component {
+                    let frontage = if staged.driving_component(lane) == Some(after_component) {
+                        first_depot
+                    } else {
+                        depot
+                    };
+                    return Err(site(
+                        "validate_tram_access:freight_component",
+                        Rejection::TramFrontageAccess(frontage),
+                    ));
+                }
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+        let loading_work = |reason| site("validate_tram_access:loading_work", reason);
+        let loading_lost = before_parking
+            .projected_loading_access(live, before, budget.road_work_remaining())
+            .map_err(loading_work)?
+            && !after_parking
+                .projected_loading_access(&staged, after, budget.road_work_remaining())
+                .map_err(loading_work)?;
         if matching_lost || loading_lost {
             return Err(site(
                 "validate_tram_access:freight_loading",
@@ -1350,15 +1379,20 @@ fn validate_tram_access(
         {
             continue;
         }
-        if traffic
-            .properties
-            .projected_car_access(&staged, &rebase, frontage, door)
-            || !personal_curb_access(live, building, &mut before_parking, budget)?
-        {
-            continue;
-        }
         let projected = &staged.buildings()[frontage];
-        if !personal_curb_access(&staged, projected, &mut after_parking, budget)? {
+        if personal_curb_access(live, building, &mut before_parking, budget)?
+            && !personal_curb_access(&staged, projected, &mut after_parking, budget)?
+            && !traffic
+                .properties
+                .projected_car_access(
+                    &staged,
+                    &rebase,
+                    frontage,
+                    projected.door_pos,
+                    budget.road_work_remaining(),
+                )
+                .map_err(|reason| site("validate_tram_access:garage_walk_work", reason))?
+        {
             return Err(site(
                 "validate_tram_access:car_parking",
                 Rejection::TramFrontageAccess(frontage),
@@ -1377,10 +1411,7 @@ fn personal_curb_access(
     let Some(road) = building.connected_road.and_then(|id| map.get(id)) else {
         return Ok(false);
     };
-    let Some(_) = nearest_driving_lane(map, building.door_pos, budget)? else {
-        return Ok(false);
-    };
-    let parking = parking.peek_near_radius(
+    let parking = parking.projected_parking_access(
         building.door_pos,
         map,
         crate::map_dynamic::PERSONAL_CAR_ACCESS_RADIUS,
@@ -1393,10 +1424,7 @@ fn personal_curb_access(
                 })
             })
         },
-    );
-    if *budget.road_work_remaining() == 0 && parking.is_none() {
-        return Err(Rejection::RoadWorkLimit);
-    }
+    )?;
     Ok(parking.is_some())
 }
 
@@ -1960,54 +1988,13 @@ const ROUTE_INDEX_WORK: usize = 256;
 /// gives up, as in `ParkingManagement::reserve_near`.
 const CURB_SEARCH_ROUNDS: usize = 7;
 
-/// The driving lane nearest `pos`, charging the broad-phase cells, the roads
-/// and the lane segments the lookup visits. Searches the same widening radii as
-/// `Map::nearest_lane`.
 fn nearest_driving_lane(
     map: &Map,
     pos: geom::Vec3,
     budget: &mut PrepareBudget,
 ) -> Result<Option<LaneID>, Rejection> {
-    for radius in [20.0, 100.0] {
-        // The query reads every membership of the cells under its circle,
-        // then tests each road it finds and projects onto its lanes.
-        let reach = geom::vec2(radius, radius);
-        let bounds = AABB::new_ll_ur(pos.xy() - reach, pos.xy() + reach);
-        map.spatial_map()
-            .reserve_construction_query(bounds, budget.road_work_remaining())
-            .map_err(|_| Rejection::RoadWorkLimit)?;
-        for project in map
-            .spatial_map()
-            .construction_candidates(bounds, ProjectFilter::ROAD)
-        {
-            let ProjectKind::Road(id) = project else {
-                continue;
-            };
-            let road = map.get(id).ok_or(Rejection::MissingReference)?;
-            budget.spend_road_work(road.points().len())?;
-            for (lane, kind) in road.lanes_iter() {
-                if kind == LaneKind::Driving {
-                    let lane = map.get(lane).ok_or(Rejection::MissingReference)?;
-                    budget.spend_road_work(lane.points.len())?;
-                }
-            }
-        }
-        if let Some(lane) = map.nearest_lane(pos, LaneKind::Driving, Some(radius)) {
-            return Ok(Some(lane));
-        }
-    }
-    // No road within 100 m: the lookup scans every lane, and projects onto
-    // each driving one.
-    budget.spend_road_work(map.lanes().len())?;
-    let points = map
-        .lanes()
-        .values()
-        .filter(|lane| lane.kind == LaneKind::Driving)
-        .fold(0usize, |points, lane| {
-            points.saturating_add(lane.points.len())
-        });
-    budget.spend_road_work(points)?;
-    Ok(map.nearest_lane(pos, LaneKind::Driving, None))
+    map.nearest_driving_lane_metered(pos, None, budget.road_work_remaining())
+        .map_err(|_| Rejection::RoadWorkLimit)
 }
 
 /// Charges the search `ParkingManagement::reserve_near` makes for a curb bay
@@ -2825,6 +2812,193 @@ mod tests {
                 Err(Rejection::RoadWorkLimit)
             );
         }
+    }
+
+    #[test]
+    fn tram_street_preserves_freight_pairs_when_the_replacement_bay_changes_component() {
+        use crate::map::MapProject;
+
+        let mut ctx = TestCtx::new();
+        let (road, north) = {
+            let mut map = ctx.g.map_mut();
+            let a = (250.0, 300.0);
+            let b = (550.0, 300.0);
+            let mut connect = |from: (f32, f32), to: (f32, f32), one_way, parking, speed| {
+                let ground = |(x, y)| vec3(x, y, 0.0);
+                let from = map.project(ground(from), 0.0, ProjectFilter::ALL);
+                let to_pos = ground(to);
+                let to = map.project(to_pos, 0.0, ProjectFilter::ALL);
+                let to = if to.kind == ProjectKind::Ground {
+                    MapProject::ground(to_pos)
+                } else {
+                    to
+                };
+                let pattern = LanePatternBuilder::new()
+                    .one_way(one_way)
+                    .parking(parking)
+                    .speed_limit(speed)
+                    .build();
+                map.make_connection(from, to, None, &pattern).unwrap().1
+            };
+            let road = connect(a, b, false, true, 12.0);
+            // Each direction of the frontage belongs to its own loop.
+            let north_path = [
+                b,
+                (550.0, 420.0),
+                (550.0, 540.0),
+                (250.0, 540.0),
+                (250.0, 420.0),
+                a,
+            ];
+            let south_path = [a, (250.0, 160.0), (550.0, 160.0), b];
+            let mut north = Vec::new();
+            for (i, pair) in north_path.windows(2).enumerate() {
+                north.push(connect(pair[0], pair[1], true, i == 2, 13.0 + i as f32));
+            }
+            let mut south = Vec::new();
+            for (i, pair) in south_path.windows(2).enumerate() {
+                south.push(connect(pair[0], pair[1], true, i == 2, 13.0 + i as f32));
+            }
+            // Keep the transfer from the south loop to the north loop at B,
+            // but disallow the reverse at A. The curb search traverses turns
+            // in either direction and can discover the south loop's bay.
+            let joint = map.roads()[road].src;
+            let turn = map.intersections()[joint]
+                .turns()
+                .find(|turn| {
+                    map.lanes()[turn.id.src].parent == north[4]
+                        && map.lanes()[turn.id.dst].parent == south[0]
+                        && turn.kind == crate::map::TurnKind::Driving
+                })
+                .unwrap()
+                .id;
+            map.install_junction_rules(joint, JunctionRules::new(vec![], vec![turn]).unwrap());
+            (road, north[2])
+        };
+        let a = depot(&mut ctx, vec2(475.0, 275.0), road);
+        let b = depot(&mut ctx, vec2(400.0, 565.0), north);
+        let mut budget = PrepareBudget::for_preview(crate::map::MAX_WATER_BATCH_WORK);
+        let component = |map: &Map, depot, budget: &mut PrepareBudget| {
+            let lane = freight_access_lane(map, depot, budget).unwrap().unwrap();
+            map.driving_component(lane).unwrap()
+        };
+        let convert = {
+            let map = ctx.g.map();
+            assert_eq!(
+                component(&map, a, &mut budget),
+                component(&map, b, &mut budget)
+            );
+            let mut projected = map.clone();
+            let bare = LanePatternBuilder::new()
+                .parking(false)
+                .speed_limit(12.0)
+                .build();
+            let curb =
+                prepare_curb_edit(&ctx.g, &map, &map.roads()[road], &bare, false, &mut budget)
+                    .unwrap()
+                    .unwrap();
+            projected.install_curb_lanes(road, curb.edit);
+            assert_ne!(
+                component(&projected, a, &mut budget),
+                component(&projected, b, &mut budget),
+                "both depots still have parking, but on separate driving loops",
+            );
+            let mut pattern = map.roads()[road].pattern(map.lanes());
+            for side in [&mut pattern.lanes_forward, &mut pattern.lanes_backward] {
+                let curb = side
+                    .iter_mut()
+                    .find(|(kind, _)| *kind == LaneKind::Parking)
+                    .unwrap();
+                curb.0 = LaneKind::Tram;
+            }
+            RoadUpgrade::TramEdit(pattern)
+        };
+        let proto = GoodsCompanyID::new("flour-factory");
+        for building in [a, b] {
+            crate::souls::goods_company::company_soul(&mut ctx.g, building, proto)
+                .expect("a depot with a freight fleet");
+        }
+        let stamp = road_edit_stamp(&ctx.g, road, &mut budget).unwrap();
+        assert_eq!(
+            preview_road_upgrade(&ctx.g, road, stamp, &convert, &mut budget).err(),
+            Some(Rejection::TramFrontageAccess(a)),
+        );
+        assert_eq!(
+            take_rejection_site(),
+            Some("validate_tram_access:freight_component")
+        );
+    }
+
+    #[test]
+    fn tram_street_reports_the_existing_layout_rejection_site() {
+        let ctx = TestCtx::new();
+        let road = {
+            let mut map = ctx.g.map_mut();
+            let ground = |x| crate::map::MapProject::ground(vec3(x, 100.0, 0.0));
+            let mut unsupported = LanePatternBuilder::new().build();
+            unsupported.lanes_forward.insert(0, (LaneKind::Bus, 12.0));
+            map.make_connection(ground(75.0), ground(450.0), None, &unsupported)
+                .unwrap()
+                .1
+        };
+        let mut budget = PrepareBudget::for_preview(crate::map::MAX_WATER_BATCH_WORK);
+        let stamp = road_edit_stamp(&ctx.g, road, &mut budget).unwrap();
+        let change = RoadUpgrade::TramEdit(LanePatternBuilder::tram(1).unwrap());
+        assert_eq!(
+            preview_road_upgrade(&ctx.g, road, stamp, &change, &mut budget).err(),
+            Some(Rejection::InvalidRoadPattern),
+        );
+        assert_eq!(
+            take_rejection_site(),
+            Some("prepare_upgrade:validate_pattern_layout(existing)")
+        );
+    }
+
+    #[test]
+    fn tram_street_meters_projected_loading_lookup_and_rejected_bays() {
+        let ctx = TestCtx::new();
+        ctx.build_roads(&[vec3(75.0, 100.0, 0.0), vec3(450.0, 100.0, 0.0)]);
+        let road = {
+            let map = ctx.g.map();
+            let lane = map
+                .nearest_lane(vec3(245.0, 100.0, 0.0), LaneKind::Driving, None)
+                .unwrap();
+            map.lanes()[lane].parent
+        };
+        let mut ctx = ctx;
+        let depot = depot(&mut ctx, vec2(245.0, 130.0), road);
+        let map = ctx.g.map();
+        let site = &map.buildings()[depot];
+        let mut parking = crate::map_dynamic::ParkingManagement::default();
+        let mut tiny = 1;
+        assert_eq!(
+            parking.projected_loading_access(&map, site, &mut tiny),
+            Err(Rejection::RoadWorkLimit),
+        );
+
+        let lane = map
+            .nearest_lane(site.door_pos, LaneKind::Driving, None)
+            .unwrap();
+        let curb = map.roads()[road]
+            .parking_next_to(&map.lanes()[lane])
+            .unwrap();
+        let bays = map
+            .parking
+            .closest_spots(curb, site.door_pos)
+            .unwrap()
+            .collect::<Vec<_>>();
+        let mut open = 1_000_000;
+        assert!(parking
+            .projected_loading_access(&map, site, &mut open)
+            .unwrap());
+        for &bay in &bays[..bays.len() - 1] {
+            parking.mask(bay);
+        }
+        let mut masked = 1_000_000;
+        assert!(parking
+            .projected_loading_access(&map, site, &mut masked)
+            .unwrap());
+        assert!(open - masked >= bays.len() - 1);
     }
 
     #[test]

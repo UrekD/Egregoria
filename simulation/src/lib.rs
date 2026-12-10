@@ -204,6 +204,8 @@ enum SnapshotSchema {
     PreScale,
     /// v0.15.0/v0.15.1 snapshots use the passenger layout and legacy recordings.
     PreTram,
+    /// The v0.16 tram preview predates the new service and household resources.
+    TramPreview,
 }
 
 impl SnapshotSchema {
@@ -233,24 +235,31 @@ impl SnapshotSchema {
             version: version.to_owned(),
         })?;
         // The unreleased P9 Wave 1 build shared the v0.13.0 version string.
-        let schema = if version == PRE_FLEET_VERSION
-            && Self::P9Wave1.check_registry(fingerprint).is_ok()
-        {
-            Self::P9Wave1
-        } else {
-            schema
-        };
+        let schema =
+            if version == PRE_FLEET_VERSION && Self::P9Wave1.check_registry(fingerprint).is_ok() {
+                Self::P9Wave1
+            } else if version == "0.16.0"
+                && schema.check_registry(fingerprint).is_err()
+                && Self::TramPreview.check_registry(fingerprint).is_ok()
+            {
+                Self::TramPreview
+            } else {
+                schema
+            };
         schema.check_registry(fingerprint)?;
         Ok(schema)
     }
 
     /// Snapshots written with the current map, parking and incident layout.
     fn has_current_layout(self) -> bool {
-        matches!(self, Self::Current | Self::PreTram | Self::PrePassenger)
+        matches!(
+            self,
+            Self::Current | Self::TramPreview | Self::PreTram | Self::PrePassenger
+        )
     }
 
     fn has_tram_overlay(self) -> bool {
-        matches!(self, Self::Current)
+        matches!(self, Self::Current | Self::TramPreview)
     }
 
     /// The 0.14 map layout: the current layout minus the passenger and tram overlays.
@@ -271,6 +280,7 @@ impl SnapshotSchema {
         let projection = installed.pre_fire_fingerprint();
         match self {
             Self::Current => Ok(installed.fingerprint()),
+            Self::TramPreview => Ok(installed.tram_preview_fingerprint()),
             Self::PreTram => Ok(installed.pre_tram_fingerprint()),
             Self::PrePassenger => Ok(installed.pre_passenger_fingerprint()),
             Self::P9Wave1 => Ok(installed.pre_parking_fingerprint()),
@@ -301,6 +311,7 @@ impl SnapshotSchema {
     fn accepts_legacy_replay(self, version: &str, snapshot_version: &str) -> bool {
         match self {
             Self::Current => false,
+            Self::TramPreview => version == "0.16.0+commands.10",
             Self::PreTram => PRE_TRAM_IDENTITIES.contains(&version),
             Self::PrePassenger => matches!(
                 version.split_once('+'),
@@ -2802,7 +2813,7 @@ impl SimulationDeser {
         // household resources exist only in the current layout, which requires all
         // of them; every older layout (PreTram included) loads as a city without
         // households, matched by the earlier job matcher.
-        let has_passengers = matches!(schema, SnapshotSchema::Current | SnapshotSchema::PreTram);
+        let has_passengers = schema.has_tram_overlay() || schema == SnapshotSchema::PreTram;
         // Waste, care and patrol fleets belong to the current layout only: a legacy
         // profile must not carry them, and the current layout must not miss them.
         for resource in NEW_SERVICE_RESOURCES {
@@ -3030,7 +3041,10 @@ impl SimulationDeser {
             .map_err(|reason| corrupt(reason.into()))?;
         crate::souls::events::restore_incidents(&sim, !has_incidents)
             .map_err(|reason| corrupt(reason.into()))?;
-        if matches!(schema, SnapshotSchema::PreTram | SnapshotSchema::PrePassenger) {
+        if matches!(
+            schema,
+            SnapshotSchema::TramPreview | SnapshotSchema::PreTram | SnapshotSchema::PrePassenger
+        ) {
             services::fire::migrate_legacy_staffing(&mut sim);
         }
         services::restore_services(&sim)
@@ -3485,6 +3499,30 @@ mod p4_fix_ac_tests {
         assert_eq!(registry.pathpark_fingerprint(), 0xf8f8_19b2_cb99_cf48);
         assert_eq!(registry.fire_fingerprint(), 0x4eae_9d92_7f82_4d13);
         assert_ne!(registry.fingerprint(), registry.fire_fingerprint());
+    }
+
+    #[test]
+    fn tram_street_loads_the_preview_registry_used_by_the_lesce_pins() {
+        let city = crate::tests::TestCtx::new_fast();
+        let archived_registry = 0x55db_238c_ed35_d68au64;
+        let mut snapshot: SimulationDeser =
+            Bincode::decode(&Bincode::encode(&city.g).unwrap()).unwrap();
+        snapshot.res.insert(
+            "prototype_registry".into(),
+            Bincode::encode(&archived_registry).unwrap(),
+        );
+        for resource in NEW_SERVICE_RESOURCES.into_iter().chain(HOUSEHOLD_RESOURCES) {
+            snapshot.res.remove(resource);
+        }
+        snapshot.res.insert("replay".into(), format!(
+            r#"{{"version":"0.16.0+commands.10","registry":{archived_registry},"enabled":true,"commands":[]}}"#
+        ).into_bytes());
+        assert!(snapshot
+            .schema()
+            .is_ok_and(|schema| schema == SnapshotSchema::TramPreview));
+        let restored = snapshot.into_sim().unwrap();
+        assert!(restored.read::<Replay>().obsolete_recording_discarded());
+        assert!(SnapshotSchema::for_registry("0.16.0", Some(archived_registry ^ 1)).is_err());
     }
 
     #[test]

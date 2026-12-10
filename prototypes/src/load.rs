@@ -112,8 +112,11 @@ impl Prototypes {
 
     fn project_legacy_fingerprints(&mut self) -> io::Result<()> {
         (_, _, self.pre_tram_fingerprint) = self.legacy_fingerprints()?;
-        (self.pathpark_fingerprint, self.pre_passenger_fingerprint) =
-            self.parking_migration_fingerprints()?;
+        (
+            self.pathpark_fingerprint,
+            self.pre_passenger_fingerprint,
+            self.tram_preview_fingerprint,
+        ) = self.parking_migration_fingerprints()?;
         // The v0.14.x registry gate (P9): after the registry bump that moved the stock
         // parking declarations into base_mod, that encoding is the parking projection
         // with the fire services folded in — the registry the released v0.14.0 build
@@ -145,7 +148,7 @@ impl Prototypes {
 
     /// These stock declarations used to be supplied by code at runtime. Project
     /// them out of the historical registry encoding for snapshot imports.
-    fn parking_migration_fingerprints(&mut self) -> io::Result<(u64, u64)> {
+    fn parking_migration_fingerprints(&mut self) -> io::Result<(u64, u64, u64)> {
         let garage = Some(GrowableParking::Garage {
             spaces: 4,
             fallback_surface_spaces: 0,
@@ -184,9 +187,7 @@ impl Prototypes {
                 }
             }
         }
-        let projected = self
-            .legacy_fingerprints()
-            .map(|(pathpark, passenger, _)| (pathpark, passenger));
+        let projected = self.legacy_fingerprints();
         for (id, parking) in residences {
             self.residence.get_mut(&id).unwrap().parking = parking;
         }
@@ -218,6 +219,11 @@ impl Prototypes {
     /// Registry encoding used by v0.15 saves before the v0.16 service changes.
     pub fn pre_tram_fingerprint(&self) -> u64 {
         self.pre_tram_fingerprint
+    }
+
+    /// Registry used by the tram preview before medium growables declared parking.
+    pub fn tram_preview_fingerprint(&self) -> u64 {
+        self.tram_preview_fingerprint
     }
 }
 

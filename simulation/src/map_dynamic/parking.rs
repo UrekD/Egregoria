@@ -6,6 +6,7 @@ use crate::map::{
 };
 use crate::services::claims::ServiceCurbOwner;
 use crate::transportation::VehicleState;
+use crate::world_command::Rejection;
 use crate::{CompanyID, SoulID, VehicleEnt, VehicleID, World};
 use common::saveload::{Bincode, Encoder};
 use common::{AccessCmp, FastMap};
@@ -100,6 +101,11 @@ struct RadiusSearchCache {
 struct RadiusSearch {
     start_road: RoadID,
     curbs: Vec<(ParkingSpotID, bool)>,
+}
+
+enum CurbSearchWork<'a> {
+    LaneVisits(&'a mut usize),
+    Preview(&'a mut usize),
 }
 
 #[derive(Copy, Clone, Debug, Serialize, Deserialize)]
@@ -662,8 +668,7 @@ impl ParkingManagement {
     }
 
     /// The curb bay [`Self::reserve_near_radius`] would reserve, left free and out of the search
-    /// statistics. `skip` rules bays out. The search visits at most `lanes` lanes and leaves the
-    /// number it did not need in `lanes`.
+    /// statistics. `skip` rules bays out. The router caps the number of lanes it inspects.
     pub(crate) fn peek_near_radius(
         &mut self,
         near: Vec3,
@@ -672,11 +677,54 @@ impl ParkingManagement {
         lanes: &mut usize,
         skip: impl Fn(ParkingSpotID) -> bool,
     ) -> Option<ParkingSpotID> {
+        self.reserve_near_inner(
+            near,
+            map,
+            Some(radius),
+            usize::MAX,
+            |s| !skip(s),
+            None,
+            Some(CurbSearchWork::LaneVisits(lanes)),
+        )
+        .ok()
+        .map(|spot| spot.id())
+    }
+
+    pub(crate) fn projected_parking_access(
+        &mut self,
+        near: Vec3,
+        map: &Map,
+        radius: f32,
+        work: &mut usize,
+        skip: impl Fn(ParkingSpotID) -> bool,
+    ) -> Result<Option<ParkingSpotID>, Rejection> {
         // Never answered from `radius_searches`: it is not saved, so a hit would charge less work
         // than the same lookup after a load.
-        self.reserve_near_inner(near, map, Some(radius), usize::MAX, |s| !skip(s), None, Some(lanes))
-            .ok()
-            .map(|spot| spot.id())
+        self.peek_curb(near, map, Some(radius), usize::MAX, |s| !skip(s), work)
+    }
+
+    fn peek_curb(
+        &mut self,
+        near: Vec3,
+        map: &Map,
+        radius: Option<f32>,
+        depth: usize,
+        accept: impl Fn(ParkingSpotID) -> bool,
+        work: &mut usize,
+    ) -> Result<Option<ParkingSpotID>, Rejection> {
+        match self.reserve_near_inner(
+            near,
+            map,
+            radius,
+            depth,
+            accept,
+            None,
+            Some(CurbSearchWork::Preview(work)),
+        ) {
+            Ok(spot) => Ok(Some(spot.id())),
+            Err(_) if *work == 0 => Err(Rejection::RoadWorkLimit),
+            Err(_) => Ok(None),
+        }
     }
 
     fn try_reserve_curb(
@@ -712,12 +760,28 @@ impl ParkingManagement {
         depth: usize,
         accept: impl Fn(ParkingSpotID) -> bool,
         mut search: Option<&mut RadiusSearch>,
-        mut peek: Option<&mut usize>,
+        mut peek: Option<CurbSearchWork<'_>>,
     ) -> Result<SpotReservation, ParkingReserveError> {
         use ParkingReserveError as E;
-        let lane = map
-            .nearest_lane(near, LaneKind::Driving, radius)
-            .ok_or(E::FindingNearestLane)?;
+        let lane = match &mut peek {
+            Some(CurbSearchWork::Preview(work)) => map
+                .nearest_driving_lane_metered(near, radius, work)
+                .map_err(|_| {
+                    **work = 0;
+                    E::FindingNearestLane
+                })?,
+            _ => map.nearest_lane(near, LaneKind::Driving, radius),
+        }
+        .ok_or(E::FindingNearestLane)?;
+        let peeking = peek.is_some();
+        let mut charge = |units, lane_visit| {
+            let work = match &mut peek {
+                Some(CurbSearchWork::Preview(work)) => work,
+                Some(CurbSearchWork::LaneVisits(work)) if lane_visit => work,
+                _ => return Ok(()),
+            };
+            crate::map::spend_water_work(work, units).map_err(|_| E::NoSpotFoundAfterSearch)
+        };
         let lane = map.lanes().get(lane).ok_or(E::FetchingLaneData)?;
         let start_road = lane.parent;
         if let Some(search) = search.as_deref_mut() {
@@ -733,28 +797,29 @@ impl ParkingManagement {
         let mut visited = BTreeSet::new();
         let intersections = map.intersections();
         let roads = map.roads();
-        'levels: for _ in 0..depth {
+        for _ in 0..depth {
             if potential.is_empty() {
                 break;
             }
             for lane in potential.iter() {
-                if let Some(lanes) = peek.as_deref_mut() {
-                    if *lanes == 0 {
-                        break 'levels;
-                    }
-                    *lanes -= 1;
-                }
+                charge(1, true)?;
                 let lane = lane.0;
-                if !visited.insert(lane.id)
-                    || max_dist2.is_some_and(|max| {
-                        lane.points.project_2d(near.xy()).xy().distance2(near.xy()) > max
-                    })
-                {
+                if !visited.insert(lane.id) {
                     continue;
+                }
+                if let Some(max) = max_dist2 {
+                    charge(lane.points.len(), false)?;
+                    if lane.points.project_2d(near.xy()).xy().distance2(near.xy()) > max {
+                        continue;
+                    }
                 }
 
                 let inter_dst = unwrap_or!(intersections.get(lane.dst), continue);
                 let inter_src = unwrap_or!(intersections.get(lane.src), continue);
+                charge(
+                    inter_dst.raw_turns().len() + inter_src.raw_turns().len(),
+                    false,
+                )?;
 
                 next.extend(
                     inter_dst
@@ -769,11 +834,16 @@ impl ParkingManagement {
                 );
 
                 let parent = unwrap_or!(roads.get(lane.parent), continue);
+                charge(parent.n_lanes(), false)?;
                 let plane = unwrap_or!(parent.parking_next_to(lane), continue);
 
+                // Finding the nearest bay scans the curb. The subsequent spiral
+                // can inspect every bay again if it is masked or unreachable.
+                charge(map.parking.lane_spots.get(plane).map_or(0, Vec::len), false)?;
                 if let Some(p_iter) = map.parking.closest_spots(plane, near) {
                     let other_road = lane.parent != start_road;
                     for spot in p_iter {
+                        charge(1, false)?;
                         if !max_dist2.is_none_or(|max| {
                             map.parking
                                 .get(spot)
@@ -786,7 +856,7 @@ impl ParkingManagement {
                                 search.curbs.push((spot, other_road));
                             }
                         }
-                        if peek.is_some() {
+                        if peeking {
                             // A lookup: the bay is neither taken nor counted as a search.
                             if self.is_curb_open(spot) && accept(spot) {
                                 return Ok(SpotReservation(spot));
@@ -801,7 +871,7 @@ impl ParkingManagement {
             std::mem::swap(&mut potential, &mut next);
             next.clear();
         }
-        if peek.is_none() {
+        if !peeking {
             self.finish_search(map, start_road, None);
         }
         Err(E::NoSpotFoundAfterSearch)
@@ -1234,17 +1304,16 @@ impl ParkingManagement {
         map: &Map,
         site: &Building,
         work: &mut usize,
-    ) -> bool {
-        self.reserve_near_inner(
+    ) -> Result<bool, Rejection> {
+        self.peek_curb(
             site.door_pos,
             map,
             None,
             7,
             |spot| truck_reaches_bay(map, site, spot),
-            None,
-            Some(work),
+            work,
         )
-        .is_ok()
+        .map(|spot| spot.is_some())
     }
 
     pub(crate) fn reserve_freight_curb(

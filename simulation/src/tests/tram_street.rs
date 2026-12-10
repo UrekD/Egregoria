@@ -552,6 +552,79 @@ fn tram_street_identifies_the_shop_if_its_only_loading_bays_would_be_removed() {
 }
 
 #[test]
+fn tram_street_refuses_a_garage_fallback_across_a_sidewalk_break() {
+    use crate::map::building_parking::{parking_entrance_near, GarageKind};
+
+    let (mut sim, road) = street(true);
+    let [house] = setback_houses(&mut sim, road, 1).try_into().unwrap();
+    let stock = LanePatternBuilder::new().parking(false).build();
+    let link = LanePatternBuilder::new()
+        .parking(false)
+        .sidewalk_sides(crate::map::RoadSides::new(false, false))
+        .build();
+    let ground = |x, y| MapProject::ground(vec3(x, y, 10.0));
+    let linked = {
+        let map = sim.map();
+        map.project(vec3(450.0, 60.0, 10.0), 0.0, crate::map::ProjectFilter::ALL)
+    };
+    sim.apply_commands([&WorldCommand::MapMakeMultipleConnections(
+        vec![linked, ground(560.0, 60.0), ground(560.0, 280.0)],
+        vec![(0, 1, None, link), (1, 2, None, stock.clone())],
+    )]);
+    assert!(sim.read::<CommandOutcomes>().rejections_for(0).is_empty());
+    let arms: Vec<_> = sim
+        .map()
+        .roads()
+        .iter()
+        .filter_map(|(id, arm)| {
+            (id != road && arm.lanes_iter().any(|(_, kind)| kind == LaneKind::Parking))
+                .then_some(id)
+        })
+        .collect();
+    for arm in arms {
+        let mut budget = PrepareBudget::for_preview(crate::map::MAX_WATER_BATCH_WORK);
+        let expected = road_edit_stamp(&sim, arm, &mut budget).unwrap();
+        let change = RoadUpgrade::Replace(stock.clone());
+        let quote = preview_road_upgrade(&sim, arm, expected, &change, &mut budget)
+            .unwrap()
+            .quote;
+        sim.apply_commands([&WorldCommand::MapUpgradeRoad {
+            road: arm,
+            expected,
+            change,
+            quote,
+        }]);
+        assert!(sim.read::<CommandOutcomes>().road_edit(0).unwrap().is_ok());
+    }
+
+    let entrance = parking_entrance_near(&sim.map(), vec3(542.0, 190.0, 10.0)).unwrap();
+    sim.apply_commands([&WorldCommand::MapPlaceParkingGarage {
+        kind: GarageKind::MultiStorey,
+        entrance,
+    }]);
+    let garage = sim
+        .read::<CommandOutcomes>()
+        .parking_garage(0)
+        .unwrap()
+        .unwrap();
+    {
+        let map = sim.map();
+        let gate = map.buildings()[garage].door_pos;
+        let door = map.buildings()[house].door_pos;
+        assert!(Itinerary::route(Tick(0), gate, door, &map, PathKind::Vehicle).is_some());
+        assert!(Itinerary::route(Tick(0), gate, door, &map, PathKind::Pedestrian).is_none());
+    }
+    assert_eq!(
+        preview(&sim, road, tram_pattern(&sim, road)).err(),
+        Some(Rejection::TramFrontageAccess(house)),
+    );
+    assert_eq!(
+        take_rejection_site(),
+        Some("validate_tram_access:car_parking")
+    );
+}
+
+#[test]
 fn tram_street_rebases_an_existing_garage_and_dispatches_bus_service() {
     use crate::map_dynamic::{transit, Transit};
 

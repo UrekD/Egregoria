@@ -20,6 +20,28 @@ pub(super) enum WalkResult {
     Unavailable,
 }
 
+/// Check the same sidewalk anchors and route as the parking router during an edit preview.
+pub(crate) fn parking_walk_reaches(
+    map: &Map,
+    start: Vec3,
+    destination: Vec3,
+    remaining: &mut usize,
+) -> Result<bool, crate::world_command::Rejection> {
+    let limit = (*remaining).min(MAX_WALK_WORK);
+    let mut work = limit;
+    let result = ParkingWalkSearch::new(map, start, destination).advance(map, &mut work);
+    let edit_budget_limited = *remaining < MAX_WALK_WORK;
+    *remaining -= limit - work;
+    match result {
+        WalkResult::Ready(plan) => Ok(plan.into_itinerary(map).is_some()),
+        WalkResult::Unavailable => Ok(false),
+        WalkResult::Deferred if edit_budget_limited => {
+            Err(crate::world_command::Rejection::RoadWorkLimit)
+        }
+        WalkResult::Deferred => Ok(false),
+    }
+}
+
 // Save the input and its debit. Restoring a cursor replays that debit against
 // the current map, so a save cannot supply its own anchor or frontier.
 #[derive(Clone, Copy, Serialize, Deserialize)]

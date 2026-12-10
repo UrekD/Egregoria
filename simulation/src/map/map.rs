@@ -5628,6 +5628,57 @@ impl Map {
         self.nearest_lane_with_ring(p, kind, cutoff).0
     }
 
+    /// The driving lookup used by parking, with a work limit for edit previews.
+    pub(crate) fn nearest_driving_lane_metered(
+        &self,
+        pos: Vec3,
+        cutoff: Option<f32>,
+        work: &mut usize,
+    ) -> Result<Option<LaneID>, WaterEditError> {
+        let rings = cutoff
+            .as_ref()
+            .map_or(Self::NEAREST_LANE_RINGS.as_slice(), std::slice::from_ref);
+        for &radius in rings {
+            let reach = Vec2::splat(radius);
+            let bounds = AABB::new_ll_ur(pos.xy() - reach, pos.xy() + reach);
+            self.spatial_map.reserve_construction_query(bounds, work)?;
+            for candidate in self
+                .spatial_map
+                .construction_candidates(bounds, ProjectFilter::ROAD)
+            {
+                let ProjectKind::Road(id) = candidate else {
+                    continue;
+                };
+                let road = &self.roads[id];
+                spend_water_work(work, road.points().len() + road.n_lanes())?;
+                for (lane, kind) in road.lanes_iter() {
+                    if kind == LaneKind::Driving {
+                        spend_water_work(work, self.lanes[lane].points.len())?;
+                    }
+                }
+            }
+            if let Some(lane) = self.nearest_lane(pos, LaneKind::Driving, Some(radius)) {
+                return Ok(Some(lane));
+            }
+        }
+        if cutoff.is_some() {
+            return Ok(None);
+        }
+        // The unrestricted lookup falls back to a scan when both local rings miss.
+        spend_water_work(work, self.lanes.len())?;
+        let mut nearest = None;
+        for (id, lane) in self
+            .lanes
+            .iter()
+            .filter(|(_, lane)| lane.kind == LaneKind::Driving)
+        {
+            spend_water_work(work, lane.points.len())?;
+            let key = (OrderedFloat(lane.points.project_dist2(pos)), id);
+            nearest = Some(nearest.map_or(key, |previous| key.min(previous)));
+        }
+        Ok(nearest.map(|(_, lane)| lane))
+    }
+
     pub(crate) fn nearest_lane_with_ring(
         &self,
         p: Vec3,

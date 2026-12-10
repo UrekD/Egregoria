@@ -7,6 +7,7 @@ mod itinerary;
 pub(crate) mod mode_choice;
 mod parking;
 mod property_walk;
+pub(crate) use property_walk::parking_walk_reaches;
 mod router;
 pub(crate) use router::PERSONAL_CAR_ACCESS_RADIUS;
 pub mod transit;

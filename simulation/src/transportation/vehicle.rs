@@ -1501,6 +1501,27 @@ mod pathpark_driveway {
             grants: &crate::transportation::tram_grant::SweepIndex,
             now: u64,
         ) -> bool {
+            if !self.check(car, sweep, grid, grants, now) {
+                return false;
+            }
+            self.complete(car);
+            true
+        }
+
+        fn complete(&mut self, car: VehicleID) {
+            self.0.remove(&car);
+        }
+
+        /// A sliced portal clearance check can use the gap on a later tick.
+        /// Keep refreshing the request until the maneuver commits or is abandoned.
+        fn check(
+            &mut self,
+            car: VehicleID,
+            sweep: &Sweep,
+            grid: &TransportGrid,
+            grants: &crate::transportation::tram_grant::SweepIndex,
+            now: u64,
+        ) -> bool {
             use crate::transportation::tram_grant::ClaimState::Active;
             let priority = self
                 .0
@@ -1529,7 +1550,13 @@ mod pathpark_driveway {
                 }
                 return false;
             }
-            self.0.remove(&car);
+            if let Some(request) = self
+                .0
+                .get_mut(&car)
+                .filter(|request| request.sweep == *sweep)
+            {
+                request.last = now;
+            }
             true
         }
     }
@@ -2717,6 +2744,7 @@ mod pathpark_driveway {
                         request.deadline = request.deadline.saturating_add(1);
                     }
                     if request.deadline <= now {
+                        crossings.complete(claim.vehicle);
                         *exit = None;
                         *blocker = Some(DrivewayBlocker::BudgetExhausted);
                         return false;
@@ -2727,6 +2755,7 @@ mod pathpark_driveway {
                             while request.cleanup_work < plan.retained_work() {
                                 if !request.search.charge(&mut slice) {
                                     if request.search.exhausted() {
+                                        crossings.complete(claim.vehicle);
                                         *exit = None;
                                         *blocker = Some(DrivewayBlocker::BudgetExhausted);
                                     }
@@ -2744,11 +2773,13 @@ mod pathpark_driveway {
                         match request.search.advance(map, &mut slice) {
                             DirectedSearchResult::Deferred => return false,
                             DirectedSearchResult::Unavailable => {
+                                crossings.complete(claim.vehicle);
                                 *exit = None;
                                 *blocker = Some(DrivewayBlocker::NoRoute);
                                 return false;
                             }
                             DirectedSearchResult::BudgetExhausted => {
+                                crossings.complete(claim.vehicle);
                                 *exit = None;
                                 *blocker = Some(DrivewayBlocker::BudgetExhausted);
                                 return false;
@@ -2756,13 +2787,14 @@ mod pathpark_driveway {
                             DirectedSearchResult::Feasible(plan) => request.ready = Some(plan),
                         }
                     }
-                    if !crossings.admit(claim.vehicle, &geometry.out, grid, tram_sweeps, now) {
+                    if !crossings.check(claim.vehicle, &geometry.out, grid, tram_sweeps, now) {
                         *blocker = Some(DrivewayBlocker::TramApproaching);
                         return false;
                     }
                     *blocker = None;
                     match request.check_sweep(&geometry.out, grid, &mut slice) {
                         Some(false) => {
+                            crossings.complete(claim.vehicle);
                             let route = request.ready.take().unwrap();
                             actor.trans = geometry.out.pose(0);
                             let collider = grid.insert(
@@ -2781,6 +2813,7 @@ mod pathpark_driveway {
                             claim.motion = Motion::Exiting { tick: 0, route };
                         }
                         _ if request.search.exhausted() => {
+                            crossings.complete(claim.vehicle);
                             *exit = None;
                             *blocker = Some(DrivewayBlocker::BudgetExhausted);
                         }
@@ -2831,6 +2864,190 @@ mod pathpark_driveway {
         use super::*;
         use crate::tests::pathpark_lifecycle::road_chain;
         use common::saveload::{Bincode, Encoder};
+
+        #[test]
+        fn tram_street_portal_keeps_its_gap_through_sliced_clearance() {
+            use crate::map::{LaneKind, LanePatternBuilder, MapProject, RoadSide, TurnKind};
+            use crate::transportation::{footprint, spawn_driving_vehicle, tram_grant::TramGrants};
+            use crate::world_command::{with_tram_commands_fixture, WorldCommand};
+            use geom::{vec3, Segment3};
+
+            crate::tests::init_test_simulation();
+            let mut sim = Simulation::new_authored_flat(2, 55).unwrap();
+            let track = LanePatternBuilder::tram(1).unwrap();
+            with_tram_commands_fixture(|| {
+                sim.apply_commands([&WorldCommand::MapMakeMultipleConnections(
+                    [100.0, 300.0, 500.0]
+                        .map(|x| MapProject::ground(vec3(x, 200.0, 10.0)))
+                        .to_vec(),
+                    vec![(0, 1, None, track.clone()), (1, 2, None, track)],
+                )]);
+            });
+            let (anchor, turn, target) = {
+                let map = sim.map();
+                let (road, first) = map.roads().iter().next().unwrap();
+                let turn = map.intersections()[first.dst]
+                    .turns()
+                    .find(|t| t.kind == TurnKind::Tram && map.lanes()[t.id.src].parent == road)
+                    .unwrap()
+                    .id;
+                let next = &map.roads()[map.lanes()[turn.dst].parent];
+                let lane = next
+                    .outgoing_lanes_from(first.dst)
+                    .iter()
+                    .find(|&&(_, kind)| kind == LaneKind::Driving)
+                    .unwrap()
+                    .0;
+                (
+                    map.pick_curb(road, RoadSide::Right, 16_000).unwrap(),
+                    turn,
+                    DirectedEndpoint {
+                        lane,
+                        offset_cm: 8_000,
+                    },
+                )
+            };
+            let portal = DrivewayPortal::place(&mut sim, anchor).unwrap();
+            let approach = portal.approach(&sim).unwrap();
+            let car = spawn_driving_vehicle(&mut sim, VehicleKind::Car, approach).unwrap();
+            portal.hold(&mut sim, car).unwrap();
+            let mut crossings = TramCrossingRequests::default();
+            let mut grants = TramGrants::default();
+            {
+                let map = sim.resources.read::<Map>();
+                let mut traffic = sim.resources.write::<DrivewayTraffic>();
+                let mut grid = sim.resources.write::<TransportGrid>();
+                let index = traffic.index(portal).unwrap();
+                let facility = &mut traffic.facilities[index];
+                for now in 0..=u64::from(MOTION_TICKS) {
+                    facility.advance(
+                        &mut sim.world,
+                        &map,
+                        &mut grid,
+                        now,
+                        &grants.sweeps(&map),
+                        &mut crossings,
+                    );
+                }
+                assert!(matches!(
+                    facility.claim.as_ref().unwrap().motion,
+                    Motion::Stored { .. }
+                ));
+            }
+            portal.depart(&mut sim, car, target).unwrap();
+            let map = sim.resources.read::<Map>();
+            let mut traffic = sim.resources.write::<DrivewayTraffic>();
+            let mut grid = sim.resources.write::<TransportGrid>();
+            let index = traffic.index(portal).unwrap();
+            let facility = &mut traffic.facilities[index];
+            let sweep = facility.geometry.out;
+            let Motion::Stored {
+                exit: Some(exit), ..
+            } = &mut facility.claim.as_mut().unwrap().motion
+            else {
+                unreachable!()
+            };
+            let DirectedSearchResult::Feasible(plan) = exit.search.advance(&map, &mut 2_048) else {
+                panic!("departure route");
+            };
+            exit.ready = Some(plan);
+
+            // These stable colliders are in the broad phase on another deck.
+            // Their 48 segment checks force at least two clearance slices.
+            let sample = sweep.pose(MOTION_TICKS / 2).pos;
+            for _ in 0..3 {
+                grid.insert(
+                    sample.xy(),
+                    TransportState {
+                        height: sample.z + 6.0,
+                        ..Default::default()
+                    },
+                );
+            }
+            let (clear, direction) = map.lanes()[turn.dst].points.point_dir_along(22.0);
+            let state = TransportState {
+                dir: direction.xy(),
+                height: clear.z,
+                speed: 12.0,
+                radius: VehicleKind::Tram.body_length() * 0.5,
+                ..Default::default()
+            };
+            let mut tram_ids = slotmapd::HopSlotMap::<VehicleID, ()>::with_key();
+            let first = tram_ids.insert(());
+            let second = tram_ids.insert(());
+            let step = state.speed * prototypes::DELTA;
+            let first_start = clear - direction * (TRAM_MAX_WAIT_TICKS as f32 * step);
+            let headway = (clear - sample).dot(direction) + 60.0;
+            let first_handle = grid.insert(first_start.xy(), state);
+            let second_handle = grid.insert((first_start - direction * headway).xy(), state);
+            let third_handle = grid.insert((first_start - direction * (2.0 * headway)).xy(), state);
+            let place_at = |grid: &mut TransportGrid, handle, pos: Vec3| {
+                grid.set_position(handle, pos.xy());
+                grid.set_tram_body(handle, footprint(&state));
+                grid.tram_approaches
+                    .insert(handle, vec![Segment3::new(pos, pos + direction * 80.0)]);
+                grid.maintain_deterministic();
+            };
+            grants.reserve_fixture(&map, first, turn, 0);
+            assert!(DrivewayTraffic::sweep_crosses_grant(
+                &sweep,
+                grants.sweeps(&map).active_sweep(first).unwrap()
+            ));
+            for now in 0..=TRAM_MAX_WAIT_TICKS {
+                let at = first_start + direction * (now as f32 * step);
+                place_at(&mut grid, first_handle, at);
+                place_at(&mut grid, second_handle, at - direction * headway);
+                if now == TRAM_MAX_WAIT_TICKS {
+                    grants.cool_fixture(first);
+                    assert!(grid.tram_threat(&sweep, false));
+                    assert!(!grid.tram_threat(&sweep, true));
+                }
+                facility.advance(
+                    &mut sim.world,
+                    &map,
+                    &mut grid,
+                    now,
+                    &grants.sweeps(&map),
+                    &mut crossings,
+                );
+            }
+            assert!(matches!(&facility.claim.as_ref().unwrap().motion,
+                Motion::Stored { exit: Some(exit), blocker: None } if exit.sweep.is_some()));
+
+            let next = TRAM_MAX_WAIT_TICKS + 1;
+            grants.reserve_fixture(&map, second, turn, next);
+            let tail_clear = TRAM_MAX_WAIT_TICKS + (headway / step).ceil() as u64;
+            for now in next..=tail_clear {
+                let at = first_start + direction * (now as f32 * step);
+                place_at(&mut grid, first_handle, at);
+                place_at(&mut grid, second_handle, at - direction * headway);
+                place_at(&mut grid, third_handle, at - direction * (2.0 * headway));
+                if now == tail_clear {
+                    grants.cool_fixture(second);
+                    assert!(grid.tram_threat(&sweep, false));
+                    assert!(!grid.tram_threat(&sweep, true));
+                }
+                facility.advance(
+                    &mut sim.world,
+                    &map,
+                    &mut grid,
+                    now,
+                    &grants.sweeps(&map),
+                    &mut crossings,
+                );
+                if now == next {
+                    assert_eq!(
+                        crossings.0[&car].since, 0,
+                        "the next grant must not restart the wait"
+                    );
+                }
+            }
+            assert!(matches!(
+                facility.claim.as_ref().unwrap().motion,
+                Motion::Exiting { .. }
+            ));
+            assert!(!crossings.waiting(car));
+        }
 
         #[test]
         fn pathpark_rejects_overlapping_saved_pads() {
