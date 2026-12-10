@@ -1,5 +1,6 @@
 use super::property_walk::{
-    LegacyWalkPlan, LegacyWalkSearch, ParkingWalkPlan, ParkingWalkSearch, WalkResult,
+    is_direct_walk, LegacyWalkPlan, LegacyWalkSearch, ParkingWalkPlan, ParkingWalkSearch,
+    WalkResult,
 };
 use crate::economy::{on_arrival, on_cancel, on_start, TripMode, TripProgress, TripPurpose};
 use crate::map::building_parking::BuildingParking;
@@ -21,7 +22,7 @@ use crate::utils::resources::Resources;
 use crate::world::{CompanyID, HumanEnt, HumanID, VehicleEnt, VehicleID};
 use crate::{HumanWork, ParCommandBuffer, SoulID, World};
 use egui_inspect::Inspect;
-use geom::{PolyLine3, Transform, Vec3};
+use geom::{Transform, Vec3};
 use prototypes::{Tick, TICKS_PER_MINUTE};
 use serde::{Deserialize, Serialize};
 use slotmapd::HopSlotMap;
@@ -218,15 +219,6 @@ enum ParkingSource {
     // destination, as the plain route would pick it, within the near and then the far radius.
     RescueNear,
     RescueFar,
-}
-
-/// Whether walking `path` from `gate` is not much longer than going straight to `destination`.
-/// The path may begin before `gate`, as lane waypoints do.
-fn is_direct_walk(path: Vec<Vec3>, gate: Vec3, destination: Vec3) -> bool {
-    let line = PolyLine3::new(path);
-    let (projected, _) = line.project_segment(gate);
-    let walk = line.length() - line.length_at_proj(projected);
-    walk <= 2.0 * gate.distance(destination) + 40.0
 }
 
 impl ParkingSearchStage {
@@ -2748,13 +2740,6 @@ impl Router {
             return fallback(budget);
         }
 
-        // A public site tried ahead of the curb must also be a short walk, not a trip around the
-        // block because a road lies between it and the destination.
-        let direct_walk = |gate: Vec3, egress: &Itinerary| {
-            egress
-                .remaining_path(map, gate)
-                .is_none_or(|path| is_direct_walk(path, gate, destination))
-        };
         let garage = |site,
                       resume_slot: Option<u8>,
                       preferred: bool,
@@ -2772,7 +2757,8 @@ impl Router {
                 let (drive, egress) =
                     budget.candidate_route(map, origin, target, candidate, gate, destination)?;
                 let egress = egress.into_itinerary(map)?;
-                if preferred && !direct_walk(gate, &egress) {
+                if preferred && !is_direct_walk(egress.remaining_path(map, gate), gate, destination)
+                {
                     return None;
                 }
                 properties.hold(site, slot, driver, car).then_some((
@@ -2898,12 +2884,8 @@ impl Router {
                         }
                     }
                     ParkingSource::DiscoverGarages => {
-                        let limit = if allow_shared { 16 } else { 64 };
                         budget.selection.nearby = properties
-                            .nearby_public_parking(destination, limit)
-                            .into_iter()
-                            .filter(|&site| Some(site) != building)
-                            .take(3)
+                            .fallback_public_parking(destination, building, allow_shared)
                             .map(ParkingCandidate::Facility)
                             .collect();
                         budget.selection.nearby.reverse();
@@ -3211,20 +3193,20 @@ mod tests {
             vec3(300.0, 68.0, 0.0),
             vec3(150.0, 68.0, 0.0),
         ];
-        assert!(!super::is_direct_walk(around, gate, destination));
+        assert!(!super::is_direct_walk(Some(around), gate, destination));
         let straight = vec![
             vec3(0.0, 108.0, 0.0),
             vec3(150.0, 108.0, 0.0),
             vec3(150.0, 68.0, 0.0),
         ];
-        assert!(super::is_direct_walk(straight, gate, destination));
+        assert!(super::is_direct_walk(Some(straight), gate, destination));
         let short_hop = vec![
             gate,
             vec3(170.0, 108.0, 0.0),
             vec3(170.0, 68.0, 0.0),
             destination,
         ];
-        assert!(super::is_direct_walk(short_hop, gate, destination));
+        assert!(super::is_direct_walk(Some(short_hop), gate, destination));
     }
     use prototypes::{ItemID, Money};
 

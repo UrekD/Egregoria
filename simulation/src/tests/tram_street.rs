@@ -625,6 +625,95 @@ fn tram_street_refuses_a_garage_fallback_across_a_sidewalk_break() {
 }
 
 #[test]
+fn tram_street_refuses_when_only_the_fourth_garage_has_a_walk() {
+    use crate::map::building_parking::{parking_entrance_near, GarageKind};
+    use crate::transportation::DrivewayTraffic;
+
+    init_test_simulation();
+    let mut sim = Simulation::new_authored_flat(2, 6042).unwrap();
+    let curb = LanePatternBuilder::new().build();
+    let stock = LanePatternBuilder::new().parking(false).build();
+    let link = LanePatternBuilder::new()
+        .parking(false)
+        .sidewalk_sides(crate::map::RoadSides::new(false, false))
+        .build();
+    let points = [
+        (250., 200.),
+        (450., 200.),
+        (250., 60.),
+        (450., 60.),
+        (60., 60.),
+        (510., 60.),
+        (510., 310.),
+        (120., 310.),
+    ]
+    .map(|(x, y)| MapProject::ground(vec3(x, y, 10.0)));
+    // The north street has a driving connection to the house's street.
+    // The sidewalk network reaches the garage on the southwest street.
+    sim.apply_commands([&WorldCommand::MapMakeMultipleConnections(
+        points.to_vec(),
+        vec![
+            (0, 1, None, curb),
+            (0, 2, None, stock.clone()),
+            (1, 3, None, stock.clone()),
+            (2, 4, None, stock.clone()),
+            (3, 5, None, link.clone()),
+            (5, 6, None, link),
+            (6, 7, None, stock),
+        ],
+    )]);
+    assert_eq!(sim.read::<CommandOutcomes>().accepted, [0]);
+    let road = road_at(&sim, 350., 200.);
+    let [house] = setback_houses(&mut sim, road, 1).try_into().unwrap();
+    let garage_at = |sim: &mut Simulation, x, y| {
+        let entrance = parking_entrance_near(&sim.map(), vec3(x, y, 10.0)).unwrap();
+        sim.apply_commands([&WorldCommand::MapPlaceParkingGarage {
+            kind: GarageKind::MultiStorey,
+            entrance,
+        }]);
+        sim.read::<CommandOutcomes>()
+            .parking_garage(0)
+            .unwrap()
+            .unwrap()
+    };
+    let walkable = garage_at(&mut sim, 125., 78.);
+    assert!(preview(&sim, road, tram_pattern(&sim, road)).is_ok());
+    let nearest = garage_at(&mut sim, 300., 292.);
+    garage_at(&mut sim, 210., 292.);
+    garage_at(&mut sim, 390., 292.);
+    assert!(sim.building_parking(house).is_none());
+    {
+        let map = sim.map();
+        let door = map.buildings()[house].door_pos;
+        let traffic = sim.read::<DrivewayTraffic>();
+        let ranked = traffic.properties.nearby_public_parking(door, 16);
+        assert_eq!(ranked.len(), 4);
+        assert_eq!(ranked[3], walkable);
+        assert_eq!(
+            traffic.properties.preferred_public_parking(door),
+            Some(nearest)
+        );
+        for (index, garage) in ranked.into_iter().enumerate() {
+            let gate = map.buildings()[garage].door_pos;
+            assert!(Itinerary::route(Tick(0), gate, door, &map, PathKind::Vehicle).is_some());
+            assert_eq!(
+                crate::map_dynamic::parking_walk_reaches(&map, gate, door, false, &mut 2_048)
+                    .unwrap(),
+                index == 3
+            );
+        }
+    }
+    assert_eq!(
+        preview(&sim, road, tram_pattern(&sim, road)).err(),
+        Some(Rejection::TramFrontageAccess(house))
+    );
+    assert_eq!(
+        take_rejection_site(),
+        Some("validate_tram_access:car_parking")
+    );
+}
+
+#[test]
 fn tram_street_rebases_an_existing_garage_and_dispatches_bus_service() {
     use crate::map_dynamic::{transit, Transit};
 

@@ -1512,6 +1512,16 @@ mod pathpark_driveway {
             self.0.remove(&car);
         }
 
+        fn refresh(&mut self, car: VehicleID, sweep: &Sweep, now: u64) {
+            if let Some(request) = self
+                .0
+                .get_mut(&car)
+                .filter(|request| request.sweep == *sweep)
+            {
+                request.last = now;
+            }
+        }
+
         /// A sliced portal clearance check can use the gap on a later tick.
         /// Keep refreshing the request until the maneuver commits or is abandoned.
         fn check(
@@ -1550,13 +1560,7 @@ mod pathpark_driveway {
                 }
                 return false;
             }
-            if let Some(request) = self
-                .0
-                .get_mut(&car)
-                .filter(|request| request.sweep == *sweep)
-            {
-                request.last = now;
-            }
+            self.refresh(car, sweep, now);
             true
         }
     }
@@ -2749,6 +2753,9 @@ mod pathpark_driveway {
                         *blocker = Some(DrivewayBlocker::BudgetExhausted);
                         return false;
                     }
+                    // A stale route can take several slices to replace. Keep the existing
+                    // crossing request live while the car still intends to use this exit.
+                    crossings.refresh(claim.vehicle, &geometry.out, now);
                     let mut slice = EXIT_WORK_PER_TICK;
                     if request.search.stale(map) {
                         if let Some(plan) = &request.ready {
@@ -3047,6 +3054,112 @@ mod pathpark_driveway {
                 Motion::Exiting { .. }
             ));
             assert!(!crossings.waiting(car));
+        }
+
+        #[test]
+        fn tram_street_portal_keeps_its_wait_through_replanning_and_reload() {
+            use crate::map::{LanePatternBuilder, MapProject};
+            use crate::tests::pathpark_lifecycle::{road_target, store_car};
+            use crate::transportation::footprint;
+            use crate::world_command::{CommandOutcomes, WorldCommand};
+            use geom::vec3;
+            use prototypes::{GameTime, Tick};
+
+            let (mut ctx, roads, portal) = road_chain(5);
+            let car = store_car(&mut ctx, portal);
+            let target = road_target(&ctx.g, roads[4]);
+            portal.depart(&mut ctx.g, car, target).unwrap();
+            let sweep = {
+                let traffic = ctx.g.read::<DrivewayTraffic>();
+                traffic.facilities[traffic.index(portal).unwrap()]
+                    .geometry
+                    .out
+            };
+            let block = |sim: &Simulation| {
+                let pose = sweep.pose(MOTION_TICKS / 2);
+                let state = TransportState {
+                    dir: pose.dir.xy(),
+                    height: pose.pos.z,
+                    radius: VehicleKind::Tram.body_length() * 0.5,
+                    ..Default::default()
+                };
+                let mut grid = sim.write::<TransportGrid>();
+                let handle = grid.insert(pose.pos.xy(), state);
+                grid.set_tram_body(handle, footprint(&state));
+                handle
+            };
+            // Advance the driveway system with a tram body on the crossing.
+            let advance = |sim: &mut Simulation| {
+                let tick = sim.read::<GameTime>().tick;
+                *sim.write::<GameTime>() = GameTime::new(Tick(tick.0 + 1));
+                DrivewayTraffic::update(&mut sim.world, &mut sim.resources);
+            };
+            let tram = block(&ctx.g);
+            for _ in 0..EXIT_SEARCH_TICKS {
+                advance(&mut ctx.g);
+                if ctx.g.read::<DrivewayTraffic>().tram_crossings.waiting(car) {
+                    break;
+                }
+            }
+            let since = ctx.g.read::<DrivewayTraffic>().tram_crossings.0[&car].since;
+            for _ in 0..TRAM_MAX_WAIT_TICKS {
+                advance(&mut ctx.g);
+            }
+            let now = crate::map_dynamic::transit::simulation_elapsed_ticks(&ctx.g).0;
+            assert_eq!(now - since, TRAM_MAX_WAIT_TICKS);
+            assert_eq!(
+                ctx.g.read::<DrivewayTraffic>().blocker(portal),
+                Some(DrivewayBlocker::TramApproaching)
+            );
+
+            ctx.g
+                .apply_commands([&WorldCommand::MapMakeMultipleConnections(
+                    vec![
+                        MapProject::ground(vec3(210., 260., 0.)),
+                        MapProject::ground(vec3(380., 260., 0.)),
+                    ],
+                    vec![(0, 1, None, LanePatternBuilder::default().build())],
+                )]);
+            assert_eq!(ctx.g.read::<CommandOutcomes>().accepted, [0]);
+            ctx.g.write::<TransportGrid>().remove_maintain(tram);
+            advance(&mut ctx.g);
+            {
+                let traffic = ctx.g.read::<DrivewayTraffic>();
+                assert_eq!(traffic.phase(portal), Some(DrivewayPhase::Stored));
+                assert_eq!(traffic.blocker(portal), None);
+            }
+            let mut loaded: Simulation =
+                Bincode::decode(&Bincode::encode(&ctx.g).unwrap()).unwrap();
+            assert_eq!(
+                loaded.read::<DrivewayTraffic>().tram_crossings.0[&car].since,
+                since
+            );
+
+            for sim in [&mut loaded, &mut ctx.g] {
+                let tram = block(sim);
+                advance(sim);
+                {
+                    let traffic = sim.read::<DrivewayTraffic>();
+                    assert_eq!(
+                        traffic.blocker(portal),
+                        Some(DrivewayBlocker::TramApproaching)
+                    );
+                    assert_eq!(
+                        traffic
+                            .tram_crossings
+                            .0
+                            .get(&car)
+                            .map(|request| request.since),
+                        Some(since),
+                        "replanning across two ticks must preserve the original wait"
+                    );
+                }
+                sim.write::<TransportGrid>().remove_maintain(tram);
+                advance(sim);
+                let traffic = sim.read::<DrivewayTraffic>();
+                assert_eq!(traffic.phase(portal), Some(DrivewayPhase::Exiting));
+                assert!(!traffic.tram_crossings.waiting(car));
+            }
         }
 
         #[test]

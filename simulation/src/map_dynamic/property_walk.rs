@@ -20,11 +20,23 @@ pub(super) enum WalkResult {
     Unavailable,
 }
 
+/// Whether walking the path from the gate is short enough for preferred parking.
+pub(super) fn is_direct_walk(path: Option<Vec<Vec3>>, gate: Vec3, destination: Vec3) -> bool {
+    let Some(path) = path else {
+        return true;
+    };
+    let line = PolyLine3::new(path);
+    let (projected, _) = line.project_segment(gate);
+    let walk = line.length() - line.length_at_proj(projected);
+    walk <= 2.0 * gate.distance(destination) + 40.0
+}
+
 /// Check the same sidewalk anchors and route as the parking router during an edit preview.
 pub(crate) fn parking_walk_reaches(
     map: &Map,
     start: Vec3,
     destination: Vec3,
+    require_direct: bool,
     remaining: &mut usize,
 ) -> Result<bool, crate::world_command::Rejection> {
     let limit = (*remaining).min(MAX_WALK_WORK);
@@ -33,7 +45,10 @@ pub(crate) fn parking_walk_reaches(
     let edit_budget_limited = *remaining < MAX_WALK_WORK;
     *remaining -= limit - work;
     match result {
-        WalkResult::Ready(plan) => Ok(plan.into_itinerary(map).is_some()),
+        WalkResult::Ready(plan) => Ok(plan.into_itinerary(map).is_some_and(|itinerary| {
+            !require_direct
+                || is_direct_walk(itinerary.remaining_path(map, start), start, destination)
+        })),
         WalkResult::Unavailable => Ok(false),
         WalkResult::Deferred if edit_budget_limited => {
             Err(crate::world_command::Rejection::RoadWorkLimit)

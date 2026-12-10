@@ -1336,6 +1336,20 @@ impl BuildingParking {
         garages.into_iter().take(4).map(|(_, id)| id).collect()
     }
 
+    /// Public facilities the router queues after excluding the destination's own site.
+    pub(crate) fn fallback_public_parking(
+        &self,
+        destination: Vec3,
+        building: Option<BuildingID>,
+        allow_shared: bool,
+    ) -> impl Iterator<Item = BuildingID> {
+        let inspections = if allow_shared { 16 } else { 64 };
+        self.nearby_public_parking(destination, inspections)
+            .into_iter()
+            .filter(move |&site| Some(site) != building)
+            .take(3)
+    }
+
     /// The bays physically masked by a facility, independent of temporary occupancy.
     pub(crate) fn projected_curb_masks(
         &self,
@@ -1377,19 +1391,28 @@ impl BuildingParking {
         else {
             return Ok(false);
         };
-        let layouts = std::iter::once(frontage)
-            .chain(self.nearby_public_parking(destination, 16))
-            .filter_map(|id| {
-                if rebase.retire.contains(&id) {
-                    return None;
-                }
-                rebase
-                    .layouts
-                    .get(&id)
-                    .map(|(layout, _)| layout)
-                    .or_else(|| self.sites.get(&id).map(|site| &site.layout))
-            });
-        for layout in layouts {
+        // The preferred public site is the nearest, so it is already in the
+        // fallback queue unless it is the frontage's own site.
+        let preferred = self
+            .preferred_public_parking(destination)
+            .filter(|&site| site != frontage);
+        let candidates = std::iter::once(frontage).chain(self.fallback_public_parking(
+            destination,
+            Some(frontage),
+            true,
+        ));
+        for id in candidates {
+            if rebase.retire.contains(&id) {
+                continue;
+            }
+            let Some(layout) = rebase
+                .layouts
+                .get(&id)
+                .map(|(layout, _)| layout)
+                .or_else(|| self.sites.get(&id).map(|site| &site.layout))
+            else {
+                continue;
+            };
             let approach = layout.access(0).0;
             let Some(component) = map.driving_component(approach.lane) else {
                 continue;
@@ -1402,6 +1425,7 @@ impl BuildingParking {
                     map,
                     layout.door,
                     destination,
+                    Some(id) == preferred,
                     remaining,
                 )?
             {

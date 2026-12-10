@@ -241,7 +241,7 @@ pub(crate) fn road_chain(count: usize) -> (TestCtx, Vec<crate::map::RoadID>, Dri
     (ctx, roads, portal)
 }
 
-fn store_car(ctx: &mut TestCtx, portal: DrivewayPortal) -> crate::VehicleID {
+pub(crate) fn store_car(ctx: &mut TestCtx, portal: DrivewayPortal) -> crate::VehicleID {
     let approach = portal.approach(&ctx.g).unwrap();
     let car = spawn_driving_vehicle(&mut ctx.g, VehicleKind::Car, approach).unwrap();
     portal.hold(&mut ctx.g, car).unwrap();
@@ -254,7 +254,7 @@ fn store_car(ctx: &mut TestCtx, portal: DrivewayPortal) -> crate::VehicleID {
     panic!("car never reached storage");
 }
 
-fn road_target(sim: &Simulation, id: crate::map::RoadID) -> DirectedEndpoint {
+pub(crate) fn road_target(sim: &Simulation, id: crate::map::RoadID) -> DirectedEndpoint {
     let map = sim.map();
     let road = &map.roads()[id];
     let lane = road
