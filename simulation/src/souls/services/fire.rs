@@ -15,7 +15,7 @@ use super::access::{
     APRON_WORK, MAX_FIRE_ROUTE,
 };
 use crate::economy::WalkingComponents;
-use crate::map::{BuildingID, BuildingKind, Map, RoadID, Traversable, TraverseKind};
+use crate::map::{BuildingID, BuildingKind, Map, RecordPatch, RoadID, Traversable, TraverseKind};
 use crate::map_dynamic::{
     active_business, BuildingInfos, ElectricityFlow, Itinerary, ParkingManagement,
 };
@@ -354,6 +354,10 @@ impl Station {
         &self.units[0].apron
     }
 
+    fn aprons(&self) -> Vec<FireApronPreview> {
+        self.units.iter().map(|unit| unit.apron.clone()).collect()
+    }
+
     /// Whether a call could take a truck here now.
     fn idle(&self) -> bool {
         self.units
@@ -426,9 +430,9 @@ pub struct FireFleet {
     /// numbers its rows (P12-E1).
     #[serde(skip)]
     response_written: u64,
-    /// First-unit aprons captured before a construction batch, for undo.
+    /// Aprons in bay order, captured before a construction edit.
     #[serde(skip)]
-    construction_before: Option<BTreeMap<BuildingID, Option<FireApronPreview>>>,
+    construction_before: Option<BTreeMap<BuildingID, Option<Vec<FireApronPreview>>>>,
     #[serde(deserialize_with = "decode_alarms")]
     alarms: BTreeMap<(Tick, BuildingID, u64), Alarm>,
     #[serde(skip)]
@@ -1962,7 +1966,8 @@ pub(crate) fn reconcile_idle_aprons(sim: &mut Simulation) {
             if station.busy() {
                 continue;
             }
-            let aprons: Vec<_> = station.units.iter().map(|unit| unit.apron.clone()).collect();
+            let aprons = station.aprons();
+            fleet.track_construction_apron(site);
             (site, aprons)
         };
         // The first bay that lost its frontage takes the later bays with it;
@@ -2010,7 +2015,7 @@ fn regrow_bays(sim: &mut Simulation, site: BuildingID) {
             if station.units.len() >= usize::from(spec.bays) {
                 return;
             }
-            station.units.iter().map(|unit| unit.apron.clone()).collect::<Vec<_>>()
+            station.aprons()
         };
         let bay = units.len() as u8;
         let Some(unit) = add_bay(sim, site, bay, &units) else {
@@ -2086,21 +2091,8 @@ pub(crate) fn commission(
     site: BuildingID,
     apron: FireApronPreview,
 ) -> Result<(), Rejection> {
-    if !sim
-        .read::<ParkingManagement>()
-        .can_reserve_service_curb(&apron.parking_displacements)
-    {
-        return Err(Rejection::FireAccess(AccessError::OccupiedCurb));
-    }
-    let owner = bay_owner(site, 0);
-    sim.read::<ClaimRegistry>()
-        .write()
-        .unwrap()
-        .try_claim_all(&curb_claims(&apron, owner), &apron_claims(&apron, owner))
-        .map_err(|_| Rejection::FireAccess(AccessError::OccupiedCurb))?;
-    guard_frontage(sim, site, 0, &apron, curb_owner(site, 0));
-    let road = apron.road;
-    let mut units = vec![commission_unit(sim, owner, apron)];
+    claim_apron(sim, site, 0, &apron)?;
+    let mut units = vec![commission_unit(sim, bay_owner(site, 0), apron)];
     // Further trucks take their own bays along the same frontage. A frontage
     // too short for them leaves the station with the trucks that fit.
     let spec = fire_spec(&sim.map(), site).expect("commissioned fire prototype");
@@ -2111,12 +2103,21 @@ pub(crate) fn commission(
         };
         units.push(unit);
     }
-    let mut fleet = sim.resources.write::<FireFleet>();
-    let range = station_range(&sim.map(), site).expect("commissioned fire prototype");
+    install_station(sim, site, units);
+    Ok(())
+}
+
+fn install_station(sim: &Simulation, site: BuildingID, units: Vec<Unit>) {
+    let road = units[0].apron.road;
+    let map = sim.map();
+    let spec = fire_spec(&map, site).expect("commissioned fire prototype");
+    let range = station_range(&map, site).expect("commissioned fire prototype");
+    let mut fleet = sim.write::<FireFleet>();
+    fleet.track_construction_apron(site);
     fleet.station_ranges.insert(site, range);
     fleet.station_power.insert(
         site,
-        station_powered(&sim.map(), &sim.read::<ElectricityFlow>(), site),
+        station_powered(&map, &sim.read::<ElectricityFlow>(), site),
     );
     fleet.road_stations.entry(road).or_default().insert(site);
     fleet.roster_dirty.insert(site);
@@ -2135,6 +2136,27 @@ pub(crate) fn commission(
         )
         .is_none());
     fleet.roster_at = Tick(0);
+}
+
+fn claim_apron(
+    sim: &Simulation,
+    site: BuildingID,
+    bay: u8,
+    apron: &FireApronPreview,
+) -> Result<(), Rejection> {
+    if !sim
+        .read::<ParkingManagement>()
+        .can_reserve_service_curb(&apron.parking_displacements)
+    {
+        return Err(Rejection::FireAccess(AccessError::OccupiedCurb));
+    }
+    let owner = bay_owner(site, bay);
+    sim.read::<ClaimRegistry>()
+        .write()
+        .unwrap()
+        .try_claim_all(&curb_claims(apron, owner), &apron_claims(apron, owner))
+        .map_err(|_| Rejection::FireAccess(AccessError::OccupiedCurb))?;
+    guard_frontage(sim, site, bay, apron, curb_owner(site, bay));
     Ok(())
 }
 
@@ -2159,21 +2181,8 @@ fn add_bay(
         &mut AccessBudget(APRON_WORK),
     )
     .ok()?;
-    let owner = bay_owner(site, bay);
-    if !sim
-        .read::<ParkingManagement>()
-        .can_reserve_service_curb(&extra.parking_displacements)
-        || sim
-            .read::<ClaimRegistry>()
-            .write()
-            .unwrap()
-            .try_claim_all(&curb_claims(&extra, owner), &apron_claims(&extra, owner))
-            .is_err()
-    {
-        return None;
-    }
-    guard_frontage(sim, site, bay, &extra, curb_owner(site, bay));
-    Some(commission_unit(sim, owner, extra))
+    claim_apron(sim, site, bay, &extra).ok()?;
+    Some(commission_unit(sim, bay_owner(site, bay), extra))
 }
 
 /// Parks a new truck on an apron whose curb and frontage are already claimed.
@@ -2199,7 +2208,12 @@ pub(crate) fn clearance_blocked(sim: &Simulation, site: BuildingID) -> bool {
 }
 
 pub(crate) fn release_station(sim: &mut Simulation, site: BuildingID) {
-    let Some(station) = sim.resources.write::<FireFleet>().stations.remove(&site) else {
+    let station = {
+        let mut fleet = sim.write::<FireFleet>();
+        fleet.track_construction_apron(site);
+        fleet.stations.remove(&site)
+    };
+    let Some(station) = station else {
         return;
     };
     assert!(!station.busy(), "occupied station clearance");
@@ -2214,13 +2228,7 @@ pub(crate) fn release_station(sim: &mut Simulation, site: BuildingID) {
         fleet.roster_cursor = None;
         fleet.roster_at = Tick(0);
         fleet.invalidate_routes();
-        if let Some(sites) = fleet.road_stations.get_mut(&road) {
-            sites.remove(&site);
-            if sites.is_empty() {
-                fleet.road_stations.remove(&road);
-                fleet.changed_aprons.remove(&road);
-            }
-        }
+        fleet.unindex_station_road(site, road);
         if let Some(range) = fleet.station_ranges.remove(&site) {
             if was_ready {
                 fleet.station_grid.remove(site, door, range);
@@ -2265,8 +2273,18 @@ impl FireFleet {
         })
     }
 
-    pub(crate) fn construction_apron(&self, id: BuildingID) -> Option<&FireApronPreview> {
-        self.stations.get(&id).map(|station| &station.units[0].apron)
+    pub(crate) fn construction_apron(&self, id: BuildingID) -> Option<Vec<FireApronPreview>> {
+        self.stations.get(&id).map(Station::aprons)
+    }
+
+    fn unindex_station_road(&mut self, site: BuildingID, road: RoadID) {
+        if let Some(sites) = self.road_stations.get_mut(&road) {
+            sites.remove(&site);
+            if sites.is_empty() {
+                self.road_stations.remove(&road);
+                self.changed_aprons.remove(&road);
+            }
+        }
     }
 
     pub(crate) fn begin_construction_history(&mut self) {
@@ -2275,15 +2293,15 @@ impl FireFleet {
 
     pub(crate) fn finish_construction_history(
         &mut self,
-    ) -> crate::map::RecordPatch<BuildingID, FireApronPreview> {
+    ) -> RecordPatch<BuildingID, Vec<FireApronPreview>> {
         let changes = self.construction_before.take().unwrap();
-        crate::map::RecordPatch(
+        RecordPatch(
             changes
                 .into_iter()
                 .filter_map(|(id, before)| {
                     let after = self.construction_apron(id);
-                    (!crate::map::same_record(before.as_ref(), after))
-                        .then(|| (id, [before, after.cloned()]))
+                    (!crate::map::same_record(before.as_ref(), after.as_ref()))
+                        .then_some((id, [before, after]))
                 })
                 .collect(),
         )
@@ -2292,9 +2310,7 @@ impl FireFleet {
     fn track_construction_apron(&mut self, id: BuildingID) {
         if let Some(history) = &mut self.construction_before {
             history.entry(id).or_insert_with(|| {
-                self.stations
-                    .get(&id)
-                    .map(|station| station.units[0].apron.clone())
+                self.stations.get(&id).map(Station::aprons)
             });
         }
     }
@@ -2309,30 +2325,152 @@ impl FireFleet {
     }
 }
 
-pub(crate) fn release_apron_claims(sim: &Simulation, site: BuildingID, apron: &FireApronPreview) {
-    release_frontage(sim, site, apron, curb_owner(site, 0), bay_owner(site, 0));
+/// Checks the target aprons together, allowing the history entry to release
+/// the frontage and curb claims it currently owns before restoring them.
+pub(crate) fn check_construction_aprons(
+    sim: &Simulation,
+    patch: &RecordPatch<BuildingID, Vec<FireApronPreview>>,
+    from: usize,
+    to: usize,
+) -> Result<(), Rejection> {
+    let mut released = BTreeSet::new();
+    let mut keys = Vec::new();
+    let mut geometry = Vec::new();
+    for (&site, sides) in &patch.0 {
+        if let Some(aprons) = &sides[from] {
+            released.extend((0..aprons.len()).map(|bay| bay_owner(site, bay as u8)));
+        }
+        if let Some(aprons) = &sides[to] {
+            for (bay, apron) in aprons.iter().enumerate() {
+                let owner = bay_owner(site, bay as u8);
+                keys.extend(curb_claims(apron, owner));
+                geometry.extend(apron_claims(apron, owner));
+            }
+        }
+    }
+    sim.read::<ClaimRegistry>()
+        .read()
+        .unwrap()
+        .check_replacing_frontages(&keys, &geometry, &released)
+        .map_err(|_| Rejection::ConstructionTrafficInUse)
 }
 
-/// Swaps a station's first apron under a construction edit, keeping the response
-/// history's before-image so the batch can be undone.
-pub(crate) fn relocate_station(sim: &mut Simulation, site: BuildingID, apron: FireApronPreview) {
+pub(crate) fn release_apron_claims(sim: &Simulation, site: BuildingID, aprons: &[FireApronPreview]) {
+    for (bay, apron) in aprons.iter().enumerate() {
+        let bay = bay as u8;
+        release_frontage(sim, site, apron, curb_owner(site, bay), bay_owner(site, bay));
+    }
+}
+
+pub(crate) fn prepare_relocation(
+    sim: &Simulation,
+    site: BuildingID,
+    first: FireApronPreview,
+    footprint: geom::OBB,
+    remaining: &mut usize,
+) -> Result<Vec<FireApronPreview>, Rejection> {
+    let count = sim
+        .read::<FireFleet>()
+        .stations
+        .get(&site)
+        .map_or(1, |station| station.units.len());
+    let mut aprons = vec![first];
+    if count == 1 {
+        return Ok(aprons);
+    }
+
+    let mut reserved = vec![footprint];
+    reserved.extend(aprons[0].protected_footprints());
+    for _ in 1..count {
+        // Later bays may need to search past the access already planned for the first bay.
+        let allowance = (*remaining).min(2 * APRON_WORK);
+        let mut work = AccessBudget(allowance);
+        let first = &aprons[0];
+        let apron = check_garbage_apron(sim, Some(first.road), first.door, &reserved, &mut work);
+        *remaining -= allowance - work.0;
+        let apron = apron.map_err(Rejection::FireAccess)?;
+        reserved.extend(apron.protected_footprints());
+        aprons.push(apron);
+    }
+    let mut keys = Vec::new();
+    let mut geometry = Vec::new();
+    for (bay, apron) in aprons.iter().enumerate() {
+        let owner = bay_owner(BuildingID::default(), bay as u8);
+        keys.extend(curb_claims(apron, owner));
+        geometry.extend(apron_claims(apron, owner));
+    }
+    sim.read::<ClaimRegistry>()
+        .read()
+        .unwrap()
+        .check(&keys, &geometry)
+        .map_err(|_| Rejection::FireAccess(AccessError::OccupiedCurb))?;
+    Ok(aprons)
+}
+
+/// Moves the existing trucks in bay order and records their original aprons.
+pub(crate) fn relocate_station(sim: &mut Simulation, site: BuildingID, aprons: Vec<FireApronPreview>) {
     let previous = {
         let mut fleet = sim.write::<FireFleet>();
         fleet.track_construction_apron(site);
-        fleet.stations.get_mut(&site).map(|station| {
-            let unit = &mut station.units[0];
-            debug_assert!(unit.trip.is_none());
-            (std::mem::replace(&mut unit.apron, apron.clone()), unit.truck)
-        })
+        fleet.construction_apron(site)
     };
-    let Some((previous, truck)) = previous else {
-        commission(sim, site, apron)
-            .expect("a relocation only reaches frontages the quote already cleared");
+    if let Some(previous) = previous {
+        release_apron_claims(sim, site, &previous);
+        restore_station_aprons(sim, site, aprons);
+    } else {
+        let [first]: [FireApronPreview; 1] = aprons.try_into().expect("uncommissioned station");
+        commission(sim, site, first).expect("prepared frontage is still available");
+    }
+}
+
+/// Installs exactly the recorded bays after the previous frontage was released.
+pub(crate) fn restore_station_aprons(
+    sim: &mut Simulation,
+    site: BuildingID,
+    aprons: Vec<FireApronPreview>,
+) {
+    let road = aprons[0].road;
+    let previous = sim.write::<FireFleet>().stations.get_mut(&site).map(|station| {
+        debug_assert!(!station.busy());
+        std::mem::take(&mut station.units)
+    });
+    let old_frontage = previous
+        .as_ref()
+        .map(|units| (units[0].apron.road, units[0].apron.door));
+    let mut previous = previous.unwrap_or_default().into_iter();
+    let mut units = Vec::with_capacity(aprons.len());
+    for (bay, apron) in aprons.into_iter().enumerate() {
+        let bay = bay as u8;
+        claim_apron(sim, site, bay, &apron).expect("prepared frontage is still available");
+        let unit = if let Some(mut unit) = previous.next() {
+            sim.world.vehicles[unit.truck].trans = apron.bay;
+            unit.apron = apron;
+            unit
+        } else {
+            commission_unit(sim, bay_owner(site, bay), apron)
+        };
+        units.push(unit);
+    }
+    for (offset, unit) in previous.enumerate() {
+        release_unit(sim, site, (units.len() + offset) as u8, unit);
+    }
+    let Some((old_road, old_door)) = old_frontage else {
+        install_station(sim, site, units);
         return;
     };
-    release_apron_claims(sim, site, &previous);
-    guard_frontage(sim, site, 0, &apron, curb_owner(site, 0));
-    sim.world.vehicles[truck].trans = apron.bay;
+    let door = units[0].apron.door;
+    let mut fleet = sim.write::<FireFleet>();
+    fleet.stations.get_mut(&site).unwrap().units = units;
+    if old_road != road {
+        fleet.unindex_station_road(site, old_road);
+        fleet.road_stations.entry(road).or_default().insert(site);
+    }
+    if old_door != door && fleet.idle_ready.remove(&site) {
+        let range = fleet.station_ranges[&site];
+        fleet.station_grid.remove(site, old_door, range);
+        fleet.refresh_station_grid(site);
+    }
+    fleet.invalidate_routes();
 }
 
 pub(crate) fn recover_edited_truck(sim: &mut Simulation, truck: VehicleID) -> bool {
@@ -4822,6 +4960,136 @@ mod tests {
     use crate::transportation::road::{vehicle_decision_system, vehicle_state_update_system};
     use geom::{vec2, vec3, Intersect, Transform, Vec2, OBB};
     use prototypes::{BuildingGen, DELTA};
+
+    #[test]
+    fn p9_fire_construction_undo_restores_the_second_bay_after_a_road_edit() {
+        use crate::map::{LanePatternBuilder, MapProject, ProjectFilter, ProjectKind};
+        use crate::tests::p9_fire::fire_station_on_parking_loop_with;
+        use crate::tests::p9_staff::two_crew_prototypes;
+        use crate::world_command::{CommandOutcomes, WorldCommand, WorldCommands};
+
+        if !crate::tests::in_prototype_fixture_process(
+            module_path!(),
+            "p9_fire_construction_undo_restores_the_second_bay_after_a_road_edit",
+        ) {
+            return;
+        }
+        let test = crate::tests::TestCtx::new_fast();
+        two_crew_prototypes(false);
+        let (mut test, site) = fire_station_on_parking_loop_with(test, 1);
+        let aprons = |sim: &Simulation| sim.read::<FireFleet>().construction_apron(site).unwrap();
+        let before = aprons(&test.g);
+        assert_eq!(before.len(), 2);
+        let bay = before[1].bay.pos;
+        let command = WorldCommand::MapMakeConnection {
+            from: MapProject::ground(bay + vec3(0.0, 100.0, 0.0)),
+            to: MapProject::ground(bay + vec3(0.0, 3.0, 0.0)),
+            inter: None,
+            pat: LanePatternBuilder::default()
+                .one_way(true)
+                .parking(false)
+                .sidewalks(false)
+                .build(),
+        };
+        let apply = |sim: &mut Simulation, command| {
+            let mut batch = WorldCommands::from(vec![command]);
+            batch.track_construction(sim);
+            sim.apply_commands(batch.iter());
+            assert_eq!(sim.read::<CommandOutcomes>().rejections_for(0), []);
+        };
+        apply(&mut test.g, command);
+        {
+            let map = test.g.map();
+            let meets_new_road = |apron: &FireApronPreview| {
+                map.spatial_map()
+                    .query(apron.envelope, ProjectFilter::ROAD)
+                    .any(|object| matches!(object, ProjectKind::Road(road) if road != apron.road))
+            };
+            assert!(!meets_new_road(&before[0]));
+            assert!(meets_new_road(&before[1]));
+        }
+        let after = aprons(&test.g);
+        assert!(crate::map::same_record(before.first(), after.first()));
+        assert_eq!(after.len(), 2);
+        assert_ne!(before[1].bay.pos, after[1].bay.pos);
+
+        apply(&mut test.g, WorldCommand::UndoConstruction);
+        assert!(crate::map::same_record(Some(&before), Some(&aprons(&test.g))));
+        apply(&mut test.g, WorldCommand::RedoConstruction);
+        assert!(crate::map::same_record(Some(&after), Some(&aprons(&test.g))));
+    }
+
+    #[test]
+    fn p9_fire_construction_moves_both_bays_and_their_trucks() {
+        use crate::tests::p9_fire::fire_station_on_parking_loop_with;
+        use crate::tests::p9_staff::two_crew_prototypes;
+        use crate::world_command::{BuildingMove, CommandOutcomes, WorldCommand, WorldCommands};
+
+        if !crate::tests::in_prototype_fixture_process(
+            module_path!(),
+            "p9_fire_construction_moves_both_bays_and_their_trucks",
+        ) {
+            return;
+        }
+        let test = crate::tests::TestCtx::new_fast();
+        two_crew_prototypes(false);
+        let (mut test, site) = fire_station_on_parking_loop_with(test, 1);
+        let road = test
+            .g
+            .map()
+            .roads()
+            .values()
+            .find(|road| road.points().first().y == 410.0 && road.points().last().y == 410.0)
+            .unwrap()
+            .id;
+        let bays = |sim: &Simulation| {
+            sim.read::<FireFleet>().stations[&site]
+                .units
+                .iter()
+                .enumerate()
+                .map(|(bay, unit)| {
+                    let vehicle = &sim.world.vehicles[unit.truck];
+                    assert_eq!(vehicle.trans.pos, unit.apron.bay.pos);
+                    assert!(sim
+                        .map()
+                        .service_frontage_keys()
+                        .any(|key| key == (unit.apron.road, site, bay as u8)));
+                    (unit.truck, unit.apron.road, unit.apron.bay.pos)
+                })
+                .collect::<Vec<_>>()
+        };
+        let apply = |sim: &mut Simulation, command| {
+            let mut batch = WorldCommands::from(vec![command]);
+            batch.track_construction(sim);
+            sim.apply_commands(batch.iter());
+            assert_eq!(sim.read::<CommandOutcomes>().rejections_for(0), []);
+        };
+        let before = bays(&test.g);
+        assert_eq!(before.len(), 2);
+        apply(
+            &mut test.g,
+            WorldCommand::MoveBuilding {
+                building: site,
+                destination: BuildingMove::Site {
+                    center: vec2(220.0, 378.0),
+                    facing: -Vec2::Y,
+                    frontage: Some(road),
+                },
+            },
+        );
+        let after = bays(&test.g);
+        assert_eq!(after.len(), before.len());
+        for (&(truck, old_road, old_bay), &(new_truck, new_road, new_bay)) in before.iter().zip(&after) {
+            assert_eq!(truck, new_truck);
+            assert_ne!(old_road, new_road);
+            assert_eq!(new_road, road);
+            assert_ne!(old_bay, new_bay);
+        }
+        apply(&mut test.g, WorldCommand::UndoConstruction);
+        assert_eq!(bays(&test.g), before);
+        apply(&mut test.g, WorldCommand::RedoConstruction);
+        assert_eq!(bays(&test.g), after);
+    }
 
     #[test]
     fn p9b_fix_stationless_alarm_gets_an_attempt() {

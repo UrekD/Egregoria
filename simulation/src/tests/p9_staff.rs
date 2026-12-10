@@ -17,7 +17,7 @@ use crate::transportation::Location;
 use crate::{HumanID, SoulID};
 
 /// The stock fire station with two crews per shift and two trucks.
-fn two_crew_prototypes(patrol: bool) {
+pub(crate) fn two_crew_prototypes(patrol: bool) {
     prototypes::test_prototypes(&format!(
         r#"
         package.path = "../base_mod/?.lua"

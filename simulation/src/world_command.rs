@@ -57,14 +57,12 @@ use crate::multiplayer::MultiplayerState;
 use crate::services::access::{
     check_apron, AccessBudget, AccessError, FireApronPreview, APRON_WORK,
 };
-use crate::services::fire::{
-    commission, commissioned_apron, is_fire_station, prepare_new_apron, prepare_retrofit,
-    FireApronQuote,
-};
+use crate::services::fire::{is_fire_station, prepare_new_apron, prepare_retrofit, FireApronQuote};
 use crate::souls::demolition::{
     prepare_demolition, start_demolition, DemolitionQuote, DemolitionReceipt,
 };
 use crate::souls::residence;
+use crate::souls::service_dispatch::{commission, commissioned_apron, relocate_station};
 use crate::transportation::testing_vehicles::RandomVehicles;
 use crate::transportation::train::{spawn_train, RailWagonKind};
 use crate::transportation::{spawn_parked_vehicle_with_spot, unpark, VehicleKind};
@@ -1031,7 +1029,7 @@ pub(crate) enum PreparedAction<'a> {
     Move {
         source: crate::map::PreparedBuildingRemoval,
         target: crate::map::PreparedSpecialBuilding,
-        apron: Option<Box<FireApronPreview>>,
+        aprons: Option<Vec<FireApronPreview>>,
         parking: Option<ParkingLayout>,
         cost: Money,
     },
@@ -1289,13 +1287,13 @@ impl PreparedAction<'_> {
             Self::Move {
                 source,
                 target,
-                apron,
+                aprons,
                 parking,
                 cost,
             } => {
                 let id = sim.map_mut().commit_building_move(source, target);
-                if let Some(apron) = apron {
-                    crate::souls::service_dispatch::relocate_station(sim, id, *apron);
+                if let Some(aprons) = aprons {
+                    relocate_station(sim, id, aprons);
                 }
                 if let Some(layout) = parking {
                     crate::souls::lifecycle::relocate_garage(sim, id, layout);
@@ -3491,7 +3489,7 @@ impl WorldCommand {
         let map = sim.map();
         let removal = map.prepare_building_removal(source, &mut budget.remaining)?;
         let site = map.get(source).ok_or(Rejection::MissingReference)?;
-        let mut apron = None;
+        let mut aprons = None;
         let mut parking = None;
         let (target, price, removal_cost) = match (kind, destination) {
             (BuildingKind::ParkingGarage(kind), BuildingMove::Garage { entrance }) => {
@@ -3540,7 +3538,11 @@ impl WorldCommand {
                 else {
                     unreachable!("service placement always prepares a special building");
                 };
-                apron = fire_apron;
+                if let Some(first) = fire_apron {
+                    aprons = Some(crate::services::fire::prepare_relocation(
+                        sim, source, *first, footprint, &mut budget.remaining,
+                    )?);
+                }
                 let removal = crate::souls::demolition::demolition_quote(sim, source)?
                     .quote
                     .price;
@@ -3558,7 +3560,7 @@ impl WorldCommand {
         Ok(PreparedAction::Move {
             source: removal,
             target,
-            apron,
+            aprons,
             parking,
             cost,
         })
