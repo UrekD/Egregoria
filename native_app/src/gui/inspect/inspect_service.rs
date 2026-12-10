@@ -954,6 +954,7 @@ mod tests {
     };
     use scenarios::builders::{fill_houses, grid_city};
     use scenarios::ScenarioCtx;
+    use simulation::economy::jobtiers::migrate_filled_jobs;
     use simulation::map::{BuildingKind, PathKind, ProjectFilter, ProjectKind};
     use simulation::map_dynamic::{coverage_update, Router, RouterError};
     use simulation::souls::desire::{Work, WorkKind};
@@ -1405,6 +1406,7 @@ mod tests {
                 worker
             });
         sim.world_mut_unchecked().companies[company].workers.0 = workers.to_vec();
+        migrate_filled_jobs(sim);
         let [on_shift, visitor, _] = workers;
         *sim.write::<GameTime>() = GameTime::new(Tick(2 * TICKS_PER_HOUR));
         fixture.run_ticks(1);
@@ -1572,6 +1574,7 @@ mod tests {
         };
         let worker = spawn_human(sim, home).unwrap();
         sim.world_mut_unchecked().companies[company].workers.0 = vec![worker];
+        migrate_filled_jobs(sim);
         fixture.submit(&[WorldCommand::MapRemoveRoad(road)]);
         fixture.run_ticks(1);
 
