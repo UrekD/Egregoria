@@ -3137,7 +3137,7 @@ mod tram_edit_tests {
     }
 
     #[test]
-    fn p8_tram_map_conversion_preserves_other_transit_and_refuses_a_served_road() {
+    fn p8_tram_map_conversion_preserves_other_transit_and_refuses_to_remove_a_tram_berth() {
         crate::tests::init_test_simulation();
         let mut sim = Simulation::new_authored_flat(2, 64).unwrap();
         let stock = LanePatternBuilder::new().parking(false).build();
@@ -3182,7 +3182,18 @@ mod tram_edit_tests {
         assert_eq!(sim.hashes()["transit"], before["transit"]);
         assert!(sim.map().roads()[road].pattern(sim.map().lanes()).has_tram());
 
-        add_stop(&mut sim, road, 0.5);
+        let (pos, dir) = {
+            let map = sim.map();
+            let lane = map.roads()[road]
+                .lanes_iter()
+                .find_map(|(id, kind)| (kind == LaneKind::Tram).then_some(id))
+                .unwrap();
+            let path = &map.lanes()[lane].points;
+            path.point_dir_along(path.length() * 0.5)
+        };
+        crate::world_command::with_tram_commands_fixture(|| {
+            sim.apply_commands([&WorldCommand::TransitAddTramStop { pos, dir }]);
+        });
         assert_eq!(sim.read::<Transit>().stops.len(), 3);
         let before = sim.hashes();
         let stamp = road_edit_stamp(&sim, road, &mut budget).unwrap();
