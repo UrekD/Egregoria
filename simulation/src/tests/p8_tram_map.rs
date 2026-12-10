@@ -332,7 +332,12 @@ fn p8_tram_map_stock_tape_hashes() {
     let ground = |x, y| MapProject::ground(vec2(x, y).z(0.0));
     let road = LanePatternBuilder::new().parking(false).build();
     let rail = LanePatternBuilder::new().rail(true).build();
-    let pedestrian = crate::map::SmallRoadPreset::PedestrianStreet.lane_pattern();
+    // The recorded tape predates the 4.0 m/s placement preset.
+    let pedestrian = LanePattern {
+        lanes_forward: vec![(LaneKind::Walking, 1.4)],
+        lanes_backward: vec![(LaneKind::Walking, 1.4)],
+        local_one_way: false,
+    };
     let walking = crate::map::SmallRoadPreset::WalkingPath.lane_pattern();
     let single = |x, pattern| WorldCommand::MapMakeConnection {
         from: ground(x, 100.0),
