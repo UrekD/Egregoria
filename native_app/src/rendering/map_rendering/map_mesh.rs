@@ -3243,6 +3243,80 @@ mod site_tests {
         assert_eq!(completed[&chunk].bits(), UpdateType::Road.bits());
     }
 
+    #[test]
+    fn a_single_long_imported_segment_yields_during_frontage_invalidation() {
+        use simulation::map::import::{ImportedCity, ImportedJunction, ImportedLink};
+        use simulation::map::{LanePatternBuilder, LightPolicy};
+        use simulation::world_command::WorldCommand;
+        use simulation::{MapPreset, NewGameOptions, Simulation};
+
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let points = [Vec2::splat(100.0), Vec2::splat(4100.0)];
+        let city = ImportedCity {
+            junctions: points
+                .into_iter()
+                .enumerate()
+                .map(|(id, position)| ImportedJunction {
+                    id,
+                    position,
+                    roundabout_radius: None,
+                    light_policy: LightPolicy::Auto,
+                })
+                .collect(),
+            links: vec![ImportedLink {
+                source_way_ids: vec![],
+                from: 0,
+                to: 1,
+                points: points.to_vec(),
+                pattern: LanePatternBuilder::default().sidewalks(false).build(),
+                frontage: false,
+            }],
+            boundary_stubs: vec![],
+        };
+        let options = NewGameOptions {
+            preset: MapPreset::Flat,
+            terrain_chunks: NewGameOptions::MIN_TERRAIN_CHUNKS,
+            ..NewGameOptions::default()
+        };
+        let (mut sim, network) = Simulation::from_imported_city(&city, &options).unwrap();
+        let road = network.roads[&0];
+        let before = Arc::new(sim.map().render_snapshot());
+        assert_eq!(before.roads().len(), 1);
+        assert_eq!(before.roads()[road].points().len(), 2);
+        let chunk = SubscriberChunkID::new(before.roads()[road].canonical_position());
+        sim.apply_commands([&WorldCommand::MapRemoveRoad(road)]);
+        let after = sim.map().render_snapshot();
+        assert!(after.roads().is_empty());
+
+        let dirty = BTreeMap::from([(chunk, UpdateType::Road)]);
+        let mut staging = super::super::MapStaging::new(dirty, Some(before));
+        let mut completed = BTreeMap::new();
+        for frame in 0..128 {
+            let mut grant = 128usize;
+            if staging.resume(
+                &after,
+                &mut completed,
+                || {
+                    let available = grant > 0;
+                    grant = grant.saturating_sub(1);
+                    available
+                },
+                |_, _| {},
+            ) {
+                assert!(frame > 0, "one grant must not drain the segment query");
+                assert_eq!(completed.len(), 1);
+                assert_eq!(completed[&chunk].bits(), UpdateType::Road.bits());
+                return;
+            }
+            assert!(
+                completed.is_empty(),
+                "chunk staging must wait for the query"
+            );
+        }
+        panic!("the segment query must resume where it paused");
+    }
+
     /// A chunk rebuild computes each building's site placements once, shared between the model
     /// loading and the draw — the two passes used to run the query and `site_info` each.
     #[test]

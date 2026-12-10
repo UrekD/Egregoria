@@ -1,3 +1,4 @@
+use crate::info_views::{WorkKind, WorkMeter};
 use crate::map::{
     spend_water_work, Building, BuildingID, CanonicalPosition, Intersection, IntersectionID, Lot,
     LotID, Map, Road, RoadID, WaterEditError,
@@ -15,6 +16,7 @@ use slotmapd::Key;
 use std::collections::BTreeMap;
 use std::ops::Bound::Excluded;
 use std::ops::{BitOr, Neg, Sub};
+use std::task::Poll;
 
 // A generated lot is at most 40 m square and can span at most 3x3 cells.
 const GENERATED_LOT_CELLS: usize = 9;
@@ -111,21 +113,48 @@ pub trait SpatialMapObject {
 /// Cursor over raw broad-grid memberships in one rectangular query on a
 /// pinned render map. Results include broad-phase false positives.
 pub struct SpatialPickCursor {
+    memberships: GridMembershipCursor,
+}
+
+impl SpatialPickCursor {
+    pub fn new(bounds: AABB) -> Option<Self> {
+        Some(Self {
+            memberships: GridMembershipCursor::new(CellRange::checked(bounds)?),
+        })
+    }
+
+    pub fn next(
+        &mut self,
+        map: &SpatialMap,
+        filter: ProjectFilter,
+        meter: &mut WorkMeter,
+    ) -> Poll<Option<ProjectKind>> {
+        self.memberships.next(
+            |cell| map.broad.entries(cell),
+            |kind| meter.spend(kind, 1),
+            |_, handle| {
+                let kind = map.broad.objects[handle].obj;
+                filter.test(&kind).then_some(kind)
+            },
+        )
+    }
+}
+
+struct GridMembershipCursor {
     cells: CellRange,
     cell: CellIdx,
     slot: Option<(usize, usize)>,
     done: bool,
 }
 
-impl SpatialPickCursor {
-    pub fn new(bounds: AABB) -> Option<Self> {
-        let cells = CellRange::checked(bounds)?;
-        Some(Self {
+impl GridMembershipCursor {
+    fn new(cells: CellRange) -> Self {
+        Self {
             cells,
             cell: cells.first,
             slot: None,
-            done: false,
-        })
+            done: cells.first.0 > cells.last.0 || cells.first.1 > cells.last.1,
+        }
     }
 
     fn advance_cell(&mut self) {
@@ -139,42 +168,97 @@ impl SpatialPickCursor {
         }
     }
 
-    pub fn next(
+    fn next<'a, T>(
         &mut self,
-        map: &SpatialMap,
-        filter: ProjectFilter,
-        meter: &mut crate::info_views::WorkMeter,
-    ) -> std::task::Poll<Option<ProjectKind>> {
-        use crate::info_views::WorkKind;
-        use std::task::Poll;
+        entries: impl Fn(CellIdx) -> &'a [(AABBGridHandle, bool)],
+        mut spend: impl FnMut(WorkKind) -> bool,
+        mut candidate: impl FnMut(CellIdx, AABBGridHandle) -> Option<T>,
+    ) -> Poll<Option<T>> {
         while !self.done {
             if self.slot.is_none() {
-                if !meter.spend(WorkKind::RawCell, 1) {
+                if !spend(WorkKind::RawCell) {
                     return Poll::Pending;
                 }
-                let count = map
-                    .broad
-                    .storage
-                    .cell(self.cell)
-                    .map_or(0, |cell| cell.entries.len());
-                self.slot = Some((0, count));
+                self.slot = Some((0, entries(self.cell).len()));
             }
             let (slot, count) = self.slot.as_mut().unwrap();
             if *slot < *count {
-                if !meter.spend(WorkKind::Membership, 1) {
+                if !spend(WorkKind::Membership) {
                     return Poll::Pending;
                 }
-                let (handle, _) = map.broad.storage.cell(self.cell).unwrap().entries[*slot];
+                let (handle, _) = entries(self.cell)[*slot];
                 *slot += 1;
-                let kind = map.broad.objects[handle].obj;
-                if filter.test(&kind) {
-                    return Poll::Ready(Some(kind));
+                if let Some(result) = candidate(self.cell, handle) {
+                    return Poll::Ready(Some(result));
                 }
             } else {
                 self.advance_cell();
             }
         }
         Poll::Ready(None)
+    }
+}
+
+/// Resumable equivalent of `SpatialMap::building_candidates` on an unchanged map.
+pub struct BuildingCandidateCursor {
+    bounds: AABB,
+    primary: GridMembershipCursor,
+    additional: GridMembershipCursor,
+}
+
+impl BuildingCandidateCursor {
+    pub fn new(map: &SpatialMap, bounds: AABB) -> Self {
+        let storage = map.occupancy.storage();
+        let additional = CellRange {
+            first: storage.cell_id(bounds.ll),
+            last: storage.cell_id(bounds.ur),
+        };
+        Self {
+            bounds,
+            primary: GridMembershipCursor::new(map.broad.cell_range(bounds)),
+            additional: GridMembershipCursor::new(additional),
+        }
+    }
+
+    /// Ask for work before visiting each cell or membership, including misses.
+    pub fn next(
+        &mut self,
+        map: &SpatialMap,
+        can_continue: &mut impl FnMut() -> bool,
+    ) -> Poll<Option<BuildingID>> {
+        let bounds = self.bounds;
+        let cells = self.primary.cells;
+        let primary = self.primary.next(
+            |cell| map.broad.entries(cell),
+            |_| can_continue(),
+            |cell, handle| {
+                let object = &map.broad.objects[handle];
+                let id = object.obj.as_building()?;
+                let first = map.broad.storage.cell_id(object.aabb.ll);
+                (cell == cells.first_shared_cell(first) && bounds.intersects(&object.aabb))
+                    .then_some(id)
+            },
+        );
+        if primary != Poll::Ready(None) {
+            return primary;
+        }
+
+        let storage = map.occupancy.storage();
+        let cells = self.additional.cells;
+        self.additional.next(
+            |cell| storage.cell(cell).map_or(&[], |cell| cell.objs.as_slice()),
+            |_| can_continue(),
+            |cell, handle| {
+                let object = map.occupancy.get(handle).unwrap();
+                let id = object.obj.as_building()?;
+                let first = storage.cell_id(object.aabb.ll);
+                if cell != cells.first_shared_cell(first) || !bounds.intersects(&object.aabb) {
+                    return None;
+                }
+                let primary_bounds = map.broad.objects[map.ids[&object.obj]].aabb;
+                (!bounds.intersects(&primary_bounds)).then_some(id)
+            },
+        )
     }
 }
 
@@ -241,6 +325,14 @@ struct CellRange {
 }
 
 impl CellRange {
+    // Visit an object only in its first query cell to avoid storing seen handles.
+    fn first_shared_cell(self, object_first: CellIdx) -> CellIdx {
+        (
+            self.first.0.max(object_first.0),
+            self.first.1.max(object_first.1),
+        )
+    }
+
     fn checked(bounds: AABB) -> Option<Self> {
         // Keep the same boundary convention as SparseStorage::cell_id.
         const COORD_LIMIT: f32 = 4_194_304.0;
@@ -270,6 +362,12 @@ impl CellRange {
 }
 
 impl BroadGrid {
+    fn entries(&self, cell: CellIdx) -> &[(AABBGridHandle, bool)] {
+        self.storage
+            .cell(cell)
+            .map_or(&[], |cell| cell.entries.as_slice())
+    }
+
     fn cell_range(&self, bounds: AABB) -> CellRange {
         CellRange {
             first: self.storage.cell_id(bounds.ll),
@@ -1266,6 +1364,72 @@ fn p7_spatial_projection_order_and_allocator() {
         map.project(pos, 1.0, ProjectFilter::ALL).kind,
         ProjectKind::Lot(last)
     );
+}
+
+#[cfg(test)]
+#[test]
+fn building_candidate_cursor_matches_both_grids_with_one_unit_grants() {
+    use geom::vec2;
+
+    struct BuildingBounds(BuildingID, AABB, Option<AABB>);
+
+    impl SpatialMapObject for BuildingBounds {
+        fn kind(&self) -> ProjectKind {
+            ProjectKind::Building(self.0)
+        }
+
+        fn shape(&self) -> ShapeEnum {
+            self.1.into()
+        }
+
+        fn additional_occupancy(&self) -> Option<AABB> {
+            self.2
+        }
+    }
+
+    let rect = |x1, y1, x2, y2| AABB::new_ll_ur(vec2(x1, y1), vec2(x2, y2));
+    let mut ids = slotmapd::HopSlotMap::<BuildingID, ()>::with_key();
+    let [first, both, additional, miss] = [(); 4].map(|()| ids.insert(()));
+    let mut map = SpatialMap::default();
+    for building in [
+        BuildingBounds(first, rect(40., 4., 110., 12.), None),
+        BuildingBounds(
+            both,
+            rect(495., 5., 525., 10.),
+            Some(rect(490., 3., 545., 15.)),
+        ),
+        BuildingBounds(
+            additional,
+            rect(495., 55., 530., 65.),
+            Some(rect(480., 5., 535., 14.)),
+        ),
+        BuildingBounds(miss, rect(530., 30., 545., 40.), None),
+    ] {
+        map.insert(&building);
+    }
+    let bounds = rect(49., 0., 555., 20.);
+    let expected: Vec<_> = map.building_candidates(bounds).collect();
+    assert_eq!(expected, [first, both, additional]);
+
+    let mut cursor = BuildingCandidateCursor::new(&map, bounds);
+    let mut next = || {
+        let mut grant = Some(());
+        cursor.next(&map, &mut || grant.take().is_some())
+    };
+    assert_eq!(next(), Poll::Pending, "the first grant visits a cell");
+    assert_eq!(next(), Poll::Ready(Some(first)));
+    let mut hits = vec![first];
+    for _ in 0..64 {
+        match next() {
+            Poll::Ready(Some(id)) => hits.push(id),
+            Poll::Pending => {}
+            Poll::Ready(None) => {
+                assert_eq!(hits, expected);
+                return;
+            }
+        }
+    }
+    panic!("the cursor must complete both grid scans");
 }
 
 #[cfg(test)]
